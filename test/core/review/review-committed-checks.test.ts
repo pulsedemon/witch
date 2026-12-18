@@ -98,7 +98,7 @@ test('a citation in a link label uses only the linked revision, even across line
   assert.deepEqual(
     failures.map(({ line, message }) => [line, message]),
     [
-      [3, 'a.ts:2 is past the end of a.ts (1 lines)'],
+      [3, 'a.ts:2 is past the end of a.ts (1 line)'],
       [4, 'a.ts:3 is past the end of a.ts (2 lines)'],
     ],
   );
@@ -123,11 +123,12 @@ test('full, collapsed and shortcut references keep the code in their labels', as
   );
 });
 
-test('a slash after yield starts a regex but a slash after a yield property divides', async () => {
+test('a slash after yield in a generator starts a regex but a slash after a yield property divides', async () => {
   const { root, commit } = await committed({
-    'plan.md': '`g.ts:2-3`\n`g.ts:1-3`\n`g.ts:5-6`\n',
+    'plan.md':
+      '`g.ts:2-3`\n`g.ts:1-3`\n`g.ts:5-6`\n`g.ts:10-11`\n`g.ts:13-14`\n`g.ts:17-18`\n`g.ts:23-24`\n`g.ts:28-29`\n',
     'g.ts':
-      'function* matches(input: string) {\n  const text = input.trim();\n  yield /[{]/u.test(text);\n}\nconst ratio = item.yield / total(\n  1,\n  2,\n);\n',
+      'function* matches(input: string) {\n  const text = input.trim();\n  yield /[{]/u.test(text);\n}\nconst ratio = item.yield / total(\n  1,\n  2,\n);\nclass Walker {\n  *walk(text: string) {\n    yield /[{]/u.test(text);\n  }\n  static *each(text: string) {\n    yield /[{]/u.test(text);\n  }\n}\nfunction* typed(): Generator<RegExp> & {} {\n  yield /[{]/u;\n}\nfunction* shaped(x: boolean) {\n  type T = { function(): void };\n  if (x) {\n    if (x) {\n      yield /[{]/u;\n    }\n  }\n}\nfunction* rates(item: { yield: number }) {\n  yield item.yield / total(\n    1);\n}\n',
   });
 
   const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
@@ -138,20 +139,49 @@ test('a slash after yield starts a regex but a slash after a yield property divi
     [
       [2, 'range ends at line 3, but a block it opens closes at line 4'],
       [3, 'range ends at line 6, but a block it opens closes at line 8'],
+      [4, 'range ends at line 11, but a block it opens closes at line 12'],
+      [5, 'range ends at line 14, but a block it opens closes at line 15'],
+      [6, 'range ends at line 18, but a block it opens closes at line 19'],
+      [7, 'range ends at line 24, but a block it opens closes at line 25'],
+      [8, 'range ends at line 29, but a block it opens closes at line 31'],
     ],
   );
 });
 
-test('blob checks require an exact GitHub host in URL and scp-style origins', async () => {
+test('a slash after a variable or parameter named yield outside a generator divides', async () => {
+  const { root, commit } = await committed({
+    'plan.md':
+      '`script.js:1-2`\n`nested.js:3-4`\n`nested.js:9-10`\n`nested.js:14-15`\n',
+    'script.js':
+      'const yield = 12;\nconst ratio = yield / total(\n  1, 2\n);\n',
+    'nested.js':
+      'function* outer() {\n  function inner(yield) {\n    return yield / total(\n      1, 2\n    );\n  }\n  function each(yield) {\n    log(yield)\n    if (yield) {\n      return [1].map((v) => yield / f(\n        v));\n    }\n    const v = yield ? log(yield) : 0;\n    if (v) {\n      return yield / f(\n        v);\n    }\n  }\n}\n',
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+  const failures = await checkTargets(root, snapshot, { root, commit });
+
+  assert.deepEqual(
+    failures.map(({ line, message }) => [line, message]),
+    [
+      [1, 'range ends at line 2, but a block it opens closes at line 4'],
+      [2, 'range ends at line 4, but a block it opens closes at line 5'],
+      [3, 'range ends at line 10, but a block it opens closes at line 12'],
+      [4, 'range ends at line 15, but a block it opens closes at line 17'],
+    ],
+  );
+});
+
+test('blob checks require an exact GitHub host, in any letter case and with its default port, in links and URL and scp-style origins', async () => {
   const { root, commit } = await committed({ 'a.ts': 'one\n' });
 
   await writeFile(
     join(root, 'plan.md'),
-    `[line](https://github.com/owner/repo/blob/${commit}/a.ts#L2)\n`,
+    `[line](https://github.com/owner/repo/blob/${commit}/a.ts#L2)\n[line](HTTPS://GitHub.com/owner/repo/blob/${commit}/a.ts#L2)\n[line](https://github.com:443/owner/repo/blob/${commit}/a.ts#L2)\n[line](https://github.com:0443/owner/repo/blob/${commit}/a.ts#L2)\n`,
   );
 
   const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
-  const missing = ['a.ts:2 is past the end of a.ts (1 lines)'];
+  const missing = Array(4).fill('a.ts:2 is past the end of a.ts (1 line)');
 
   for (const [origin, expected] of [
     ['ssh://git@notgithub.com/owner/repo.git', []],
@@ -169,6 +199,51 @@ test('blob checks require an exact GitHub host in URL and scp-style origins', as
       origin,
     );
   }
+});
+
+test('an escaped angle bracket opens no HTML comment that would hide a link', async () => {
+  const { root, commit } = await committed({
+    'plan.md': '\\<!-- [gone](missing.md)\n',
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+  const failures = await checkTargets(root, snapshot, { root, commit });
+
+  assert.deepEqual(
+    failures.map(({ line, message }) => [line, message]),
+    [[1, 'link target missing.md does not exist']],
+  );
+});
+
+test('a padded or double-backtick link label still names an identifier', async () => {
+  const { root, commit } = await committed({
+    'a.ts': 'one\n',
+    'plan.md':
+      '[` nope `](a.ts#L1)\n[``nope``](a.ts#L1)\n[`\nnope\n`](a.ts#L1)\n[`open`](b.ts#L1)\n',
+    'b.ts': 'πopen\n',
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+  const failures = await checkTargets(root, snapshot, { root, commit });
+
+  assert.deepEqual(
+    failures.map(({ line, message }) => [line, message]),
+    [
+      [1, '`nope` does not appear at a.ts:1'],
+      [2, '`nope` does not appear at a.ts:1'],
+      [3, '`nope` does not appear at a.ts:1'],
+      [6, '`open` does not appear at b.ts:1'],
+    ],
+  );
+});
+
+test("a heading's slug drops a whole tag whose attribute holds a >", async () => {
+  const { root, commit } = await committed({
+    'plan.md': '# <span title="1>2">Hello</span>\n\n[x](#hello)\n',
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+  assert.deepEqual(await checkTargets(root, snapshot, { root, commit }), []);
 });
 
 test('committed mechanical checks ignore the untracked alias of a reviewed file', async () => {
@@ -282,7 +357,7 @@ test('lazy quote continuations skip writing rules while checking links and citat
     ),
     [
       [2, 'link target missing.md does not exist'],
-      [2, 'example.ts:9 is past the end of example.ts (1 lines)'],
+      [2, 'example.ts:9 is past the end of example.ts (1 line)'],
       [6, 'uppercase CI in prose'],
       [8, 'em dash in prose'],
       [10, 'uppercase CI in prose'],

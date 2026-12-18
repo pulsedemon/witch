@@ -9,6 +9,7 @@ import { realpath } from 'node:fs/promises';
 import { dirname, extname, join, relative, resolve } from 'node:path';
 import { decodeHTMLStrict } from 'entities';
 import { gone, unlessGone } from '../../persistence/json.js';
+import { escapeRegExp } from '../../regexp.js';
 import { gitIn, topLevel } from '../repository/checkout-git.js';
 import {
   insideDirectory,
@@ -17,6 +18,7 @@ import {
   ReviewInputError,
 } from './review-files.js';
 import type { TargetSnapshot } from './review-files.js';
+import { openBlock } from './open-block.js';
 import {
   checkWriting,
   citedLines,
@@ -48,7 +50,9 @@ const scripts = new Set([
   '.cjs',
 ]);
 
-const identifier = /^[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)*(\(\))?$/;
+const identifier =
+  /^[$_\p{ID_Start}][$\p{ID_Continue}]*(\.[$_\p{ID_Start}][$\p{ID_Continue}]*)*(\(\))?$/u;
+
 const citation = /^([^\s:`]+):(\d+)(?:-(\d+))?$/;
 
 type Fail = (line: number, message: string) => void;
@@ -174,6 +178,13 @@ export async function checkTargets(
 
         const shown =
           'revision' in target ? target.path : relative(cwd, target.path);
+
+        // a decoded %00 names no file, and the filesystem and Git reject it
+        if (target.path.includes('\0')) {
+          fail(number, `link target ${link.target} does not exist`);
+
+          continue;
+        }
 
         // an empty fragment and #top go to the top of any page
         const anchor = link.anchor?.toLowerCase() === 'top' ? '' : link.anchor;
@@ -496,7 +507,7 @@ interface MarkdownLine {
 }
 
 const singleLineBlock =
-  /^ {0,3}(?:#{1,6}(?:\s|$)|([-*_])(?:[ \t]*\1){2,}[ \t]*$|[-=]+[ \t]*$)/;
+  /^ {0,3}(?:#{1,6}(?:\s|$)|([-*_])(?:[ \t]*\1){2,}[ \t]*$|(?:-+|=+)[ \t]*$)/;
 
 function* markdownProse(
   text: string,
@@ -662,7 +673,9 @@ function segments(line: string): Segment[] {
   while (index < line.length) {
     // an HTML comment or tag that starts first keeps its backticks
     html.lastIndex = index;
-    const raw = line[index] === '<' ? html.exec(line) : null;
+
+    const raw =
+      line[index] === '<' && !escaped(line, index) ? html.exec(line) : null;
 
     if (raw) {
       flush();
@@ -855,9 +868,13 @@ function resolveLink(
   from: string,
   repository: Repository,
 ): { path: string } | { revision: string; path: string } | undefined {
+  // the scheme and host are case-insensitive, the path isn't
+  const host = /^https:\/\/github\.com(?::0*443)?\//i.exec(target);
+
   const blob =
-    /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/([^/]+)\/([^?#]+)/.exec(
-      target,
+    host &&
+    /^([^/]+)\/([^/]+)\/blob\/([^/]+)\/([^?#]+)/.exec(
+      target.slice(host[0].length),
     );
 
   if (blob) {
@@ -893,9 +910,14 @@ function decode(text: string): string {
   }
 }
 
-/** a link text that is exactly one quoted identifier. */
+/** a link text that is exactly one quoted identifier, in a code span of any tick count, with CommonMark's padding removed. */
 function quoted(text: string): string | undefined {
-  const name = /^`([^`]+)`$/.exec(text)?.[1];
+  const content = /^(`+)([^`]+)\1$/.exec(text)?.[2]?.replace(/\r?\n/g, ' ');
+
+  const name =
+    content?.startsWith(' ') && content.endsWith(' ') && content.trim()
+      ? content.slice(1, -1)
+      : content;
 
   return name && identifier.test(name) ? name : undefined;
 }
@@ -928,9 +950,10 @@ function checkIdentifier(
   const cited = citedLines(text, start, end);
 
   if (
-    !new RegExp(`(?<![\\w$])${word.replace(/\$/g, '\\$')}(?![\\w$])`).test(
-      cited,
-    )
+    !new RegExp(
+      `(?<![$\\p{ID_Continue}])${escapeRegExp(word)}(?![$\\p{ID_Continue}])`,
+      'u',
+    ).test(cited)
   )
     fail(line, `\`${name}\` does not appear at ${shown}:${span(start, end)}`);
 }
@@ -959,7 +982,7 @@ function checkRange(
   if (end > count) {
     fail(
       line,
-      `${shown}:${span(start, end)} is past the end of ${shown} (${count} lines)`,
+      `${shown}:${span(start, end)} is past the end of ${shown} (${count} ${count === 1 ? 'line' : 'lines'})`,
     );
 
     return false;
@@ -979,268 +1002,6 @@ function checkRange(
     );
 
   return true;
-}
-
-/**
- * where a block the range opens closes, when the range ends inside it. lexing starts at line 1 so string, comment and
- * regex state carries into the range; depth counts from the range's first line, ignoring closers of earlier blocks.
- */
-function openBlock(
-  text: string,
-  start: number,
-  end: number,
-  jsx: boolean,
-): number | 'never' | undefined {
-  let depth = 0;
-  let line = 1;
-
-  let state:
-    | 'code'
-    | 'line'
-    | 'block'
-    | 'regex'
-    | "'"
-    | '"'
-    | '`'
-    | 'tag'
-    | 'attribute'
-    | 'text' = 'code';
-
-  let klass = false;
-  // the last significant character and word in code, which decide whether a `/` starts a regex
-  let previous = '';
-  let word = '';
-  let gap = false;
-  // a backslash before a line ending, LF or CRLF, continues a string onto the next line
-  let continued = false;
-  // a JSX attribute's quote, whether the tag closes an element, and the elements open in the current JSX tree
-  let quote = '';
-  let closing = false;
-  let elements = 0;
-  // every brace in code, and the count each open template interpolation or JSX expression started at, so its `}` returns
-  let braces = 0;
-
-  const returns: {
-    braces: number;
-    state: '`' | 'tag' | 'text';
-    elements: number;
-    closing: boolean;
-  }[] = [];
-
-  const expression = (from: '`' | 'tag' | 'text') => {
-    returns.push({ braces, state: from, elements, closing });
-    state = 'code';
-    // an expression starts where a `/` opens a regex
-    previous = '{';
-    word = '';
-  };
-
-  const operand = (index: number) =>
-    previous === '' ||
-    '(,=:[!&|?{};'.includes(previous) ||
-    (previous === '>' && text[before(text, index) - 1] === '=') ||
-    word === 'return' ||
-    word === 'yield';
-
-  const settled = () =>
-    line < end ? false : depth === 0 ? (line === end ? 'ok' : line) : false;
-
-  for (let index = 0; index < text.length; index++) {
-    const char = text[index]!;
-    const next = text[index + 1];
-
-    if (char === '\n') {
-      const done = settled();
-
-      if (done === 'ok') return;
-
-      if (done) return done;
-
-      if (
-        !continued &&
-        (state === 'line' ||
-          state === 'regex' ||
-          state === "'" ||
-          state === '"')
-      )
-        state = 'code';
-
-      continued = false;
-      klass = false;
-      gap = true;
-      line++;
-
-      continue;
-    }
-
-    if (state === 'line') continue;
-
-    if (state === 'block') {
-      if (char === '*' && next === '/') {
-        state = 'code';
-        index++;
-      }
-
-      continue;
-    }
-
-    if (state === 'regex') {
-      if (char === '\\') index++;
-      else if (char === '[') klass = true;
-      else if (char === ']') klass = false;
-      else if (char === '/' && !klass) {
-        state = 'code';
-        previous = 'x';
-      }
-
-      continue;
-    }
-
-    if (state === 'attribute') {
-      if (char === quote) state = 'tag';
-
-      continue;
-    }
-
-    if (state === 'tag') {
-      if (char === '"' || char === "'") {
-        state = 'attribute';
-        quote = char;
-      } else if (char === '{') expression('tag');
-      else if (char === '>') {
-        if (closing) elements--;
-        else if (text[before(text, index)] !== '/') elements++;
-
-        if (elements > 0) state = 'text';
-        else {
-          state = 'code';
-          previous = 'x';
-          word = '';
-        }
-      }
-
-      continue;
-    }
-
-    // JSX text holds no delimiters, only tags and expressions
-    if (state === 'text') {
-      if (char === '{') expression('text');
-      else if (char === '<') {
-        state = 'tag';
-        closing = next === '/';
-      }
-
-      continue;
-    }
-
-    if (state !== 'code') {
-      if (
-        char === '\\' &&
-        (next === '\n' || `${next}${text[index + 2]}` === '\r\n')
-      ) {
-        continued = true;
-
-        if (next === '\r') index++;
-      } else if (char === '\\') index++;
-      else if (state === '`' && char === '$' && next === '{') {
-        expression('`');
-        index++;
-      } else if (char === state) {
-        state = 'code';
-        previous = 'x';
-      }
-
-      continue;
-    }
-
-    if (char === '}' && returns.at(-1)?.braces === braces) {
-      ({ state, elements, closing } = returns.pop()!);
-
-      continue;
-    }
-
-    if (char === '/' && next === '/') {
-      state = 'line';
-
-      continue;
-    }
-
-    if (char === '/' && next === '*') {
-      state = 'block';
-      index++;
-
-      continue;
-    }
-
-    if (char === "'" || char === '"' || char === '`') {
-      state = char;
-      word = '';
-
-      continue;
-    }
-
-    if (
-      jsx &&
-      char === '<' &&
-      operand(index) &&
-      ((element.lastIndex = index), element.test(text))
-    ) {
-      state = 'tag';
-      closing = false;
-      elements = 0;
-
-      continue;
-    }
-
-    if (char === '/' && next !== '>' && previous !== '<' && operand(index)) {
-      state = 'regex';
-      word = '';
-      klass = false;
-
-      continue;
-    }
-
-    if (/\s/.test(char)) {
-      gap = true;
-
-      continue;
-    }
-
-    if (!/[\w$]/.test(char)) word = '';
-    else if (previous === '.') word = '.' + char;
-    else if (!gap && /[\w$]/.test(previous)) word += char;
-    else word = char;
-
-    gap = false;
-    previous = char;
-
-    if (char === '{') braces++;
-    else if (char === '}') braces--;
-
-    if (line < start) continue;
-
-    if (char === '{' || char === '(' || char === '[') depth++;
-    else if ((char === '}' || char === ')' || char === ']') && depth > 0)
-      depth--;
-  }
-
-  const done = settled();
-
-  if (done === 'ok') return;
-
-  return done || 'never';
-}
-
-/** a tag opening an element or fragment, unlike a `<T,>`, `<T = U>` or `<T extends U>` type parameter list. */
-const element = /<(?:>|[A-Za-z](?![\w$]*\s*(?:,|=|extends\s)))/y;
-
-/** the index of the last non-space character before `index`. */
-function before(text: string, index: number): number {
-  let at = index - 1;
-
-  while (at >= 0 && /\s/.test(text[at]!)) at--;
-
-  return at;
 }
 
 /** GitHub's heading anchors, plus HTML id attributes and <a> name attributes, from a markdown file's prose. */
@@ -1306,7 +1067,7 @@ function anchors(text: string): Set<string> {
 
     if (
       !line.trim() ||
-      /^ {0,3}(#|[-*+]\s|\d+[.)]\s|>)/.test(line) ||
+      /^ {0,3}(#{1,6}(?:\s|$)|[-*+]\s|\d+[.)]\s|>)/.test(line) ||
       /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/.test(line) ||
       underline.test(line)
     ) {
@@ -1362,11 +1123,14 @@ function slug(
 
   return segments(heading)
     .map((part) =>
-      part.code ? `\uE000${code.push(part.text) - 1}\uE001` : part.raw,
+      part.code
+        ? `\uE000${code.push(part.text) - 1}\uE001`
+        : part.html
+          ? ''
+          : part.raw,
     )
     .join('')
     .trim()
-    .replace(/<\/?[a-z][^>]*>/gi, '')
     .replace(/\*/g, '')
     .replace(
       /(?<![\p{L}\p{N}_])(_+)(?=\S)(.+?)(?<=\S)\1(?![\p{L}\p{N}_])/gu,
