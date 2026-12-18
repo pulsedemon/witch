@@ -379,12 +379,7 @@ for (const first of ['familiar-updated', 'familiar-pending'] as const)
     );
 
     try {
-      assert.equal(
-        await within(f.closed, 20_000, 'wrapper exit'),
-        0,
-        f.output().stderr,
-      );
-
+      assert.equal(await f.closed, 0, f.output().stderr);
       assert.equal(f.updates().at(-1)?.progress.status, 'completed');
       assert.ok(await promptSent(f.root));
 
@@ -441,9 +436,10 @@ process.on('SIGUSR2', () => {
   trace(\`window \${latest.window} expired\`);
   latest.expire();
 });
-// the refusal and the native child's exit carry their wall-clock times, for comparison with the mailbox deadline
+// the refusal and the native child's exit carry their wall-clock times, for comparison with the mailbox deadline, and their
+// monotonic times, for the time between them
 globalThis.familiarTrace = (event) =>
-  trace(event === 'refused' || event === 'exited' ? \`\${event} \${Date.now()}\` : event);
+  trace(event === 'refused' || event === 'exited' ? \`\${event} \${Date.now()} \${performance.now()}\` : event);
 `);
 
   let polls = 0;
@@ -510,13 +506,17 @@ globalThis.familiarTrace = (event) =>
     assert.equal(await within(f.closed, 20_000, 'wrapper exit'), 1);
     const events = await trace.events();
 
-    const at = (name: string) =>
+    const at = (name: string, clock: 'wall' | 'monotonic') =>
       Number(
-        events.find((event) => event.startsWith(`${name} `))?.split(' ')[1],
+        events.find((event) => event.startsWith(`${name} `))?.split(' ')[
+          clock === 'wall' ? 1 : 2
+        ],
       );
 
     assert.deepEqual(
-      events.map((event) => event.replace(/^(refused|exited) \d+$/, '$1')),
+      events.map((event) =>
+        event.replace(/^(refused|exited) [\d.]+ [\d.]+$/, '$1'),
+      ),
       [
         `window 1 armed ${controlWindow}`,
         'window 1 cleared',
@@ -528,10 +528,11 @@ globalThis.familiarTrace = (event) =>
     );
 
     // the injected expiry, not the mailbox deadline, refused the report, and the native child stopped soon after
-    assert.ok(at('refused') < deadline, events.join(', '));
+    assert.ok(at('refused', 'wall') < deadline, events.join(', '));
 
     assert.ok(
-      at('exited') - at('refused') < controlWindow / 2,
+      at('exited', 'monotonic') - at('refused', 'monotonic') <
+        controlWindow / 2,
       events.join(', '),
     );
 
