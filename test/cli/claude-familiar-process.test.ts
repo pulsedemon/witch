@@ -127,7 +127,7 @@ test(
   },
 );
 
-/** a wrapper preload that holds each process report's inbox removal past the wrapper's 1 s cleanup bound, logging each held path. */
+/** a wrapper preload that holds each process report's inbox removal, logging each held path and whether its report's validation had already run, then ends the removal bound at once and moves `performance.now()` on by the bound, as if the wait had passed. */
 async function stalledReportCleanup() {
   const root = await scratch('witch-stalled-cleanup-');
   const log = join(root, 'stalls.jsonl');
@@ -136,18 +136,37 @@ async function stalledReportCleanup() {
   await writeFile(
     hook,
     `import { appendFileSync, promises, readFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import timers from 'node:timers/promises';
 const rm = promises.rm;
+const delay = timers.setTimeout;
+const now = performance.now.bind(performance);
+let skipped = 0;
+let holding = false;
 promises.rm = async (path, ...rest) => {
   let report = false;
   try {
     report = JSON.parse(readFileSync(path, 'utf8')).action?.kind === 'familiar-process';
   } catch {}
   if (report) {
-    appendFileSync(${JSON.stringify(log)}, JSON.stringify({ path }) + '\\n');
+    appendFileSync(${JSON.stringify(log)}, JSON.stringify({ path, validated: globalThis.reportValidated === true }) + '\\n');
+    globalThis.reportValidated = false;
+    holding = true;
     await new Promise(() => {});
   }
   return rm(path, ...rest);
 };
+// the removal bound is the control path's only unreferenced delay
+timers.setTimeout = (ms, value, options) => {
+  if (!holding || options?.ref !== false) return delay(ms, value, options);
+  holding = false;
+  return new Promise((resolve) => setImmediate(() => {
+    skipped += ms;
+    resolve(value);
+  }));
+};
+performance.now = () => now() + skipped;
+syncBuiltinESMExports();
 `,
   );
 
@@ -155,7 +174,7 @@ promises.rm = async (path, ...rest) => {
     (await readFile(log, 'utf8'))
       .trim()
       .split('\n')
-      .map((line) => JSON.parse(line) as { path: string });
+      .map((line) => JSON.parse(line) as { path: string; validated: boolean });
 
   return { preload: ['--import', hook], stalls };
 }
@@ -189,6 +208,8 @@ for (const first of ['familiar-updated', 'familiar-pending'] as const)
           ...preload,
           '--import',
           cliDeadlineHook('validated-cutoff', cleared),
+          '--import',
+          cliDeadlineHook('pending-retry'),
         ],
       },
     );
@@ -207,6 +228,12 @@ for (const first of ['familiar-updated', 'familiar-pending'] as const)
       );
 
       assert.ok(stall, 'the first poll held its cleanup');
+
+      assert.ok(
+        (await stalls()).every(({ validated }) => validated),
+        'a removal was held before its report validated',
+      );
+
       // otherwise the window timer could fire during the held cleanup
       assert.ok(await stat(cleared), 'validation cleared the window timer');
     } finally {

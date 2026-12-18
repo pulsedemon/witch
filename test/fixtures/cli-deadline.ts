@@ -52,17 +52,24 @@ const patches = {
     match: /(review\.verifyReceipt\(expected\),\s*)stopDeadline\(\)/,
     replacement: '$1globalThis.reviewDeadline(stopDeadline())',
   },
-  // a process report's reply validates just before its cutoff, however long the host took
+  // a process report's reply validates just before its cutoff, however long the host took; `reportValidated` tells a held removal that its validation already ran
   'validated-cutoff': {
     file: 'cli/familiar-run',
-    match: /validatedAt = performance\.now\(\);/,
-    replacement: 'validatedAt = performance.now(); cutoff = validatedAt + 1;',
+    match: /validated: \(\) => \{/,
+    replacement:
+      'validated: () => { cutoff = performance.now() + 1; globalThis.reportValidated = true;',
     // `_destroyed` is Node's own flag on a cleared timer; the mark shows validation cleared the window timer
     marker: {
       match:
         /(const outcome = await Promise\.race\(\[call, abandoned, expired\]\);)/,
       replacement: '$1 if (timer._destroyed) MARK',
     },
+  },
+  'pending-retry': {
+    file: 'cli/familiar-run',
+    match: /await Promise\.race\(\[delay\(100\), abandoned\]\);/,
+    replacement:
+      'await Promise.race([new Promise((resolve) => setImmediate(resolve)), abandoned]);',
   },
   'send-deadline': {
     file: 'cli/cli-familiar',
