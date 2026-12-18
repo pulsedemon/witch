@@ -61,7 +61,12 @@ const promptSent = (root: string) =>
         return true;
       }
     },
-    () => false,
+    (error: unknown) => {
+      // another failure, such as running out of descriptors, can't show the prompt is absent
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+
+      throw error;
+    },
   );
 
 test('a Claude wrapper reports its own and its native child’s pids and sends the prompt only once Witch accepts them', async () => {
@@ -152,9 +157,11 @@ let skipped = 0;
 let holding = false;
 promises.rm = async (path, ...rest) => {
   let report = false;
-  try {
-    report = JSON.parse(readFileSync(path, 'utf8')).action?.kind === 'familiar-process';
-  } catch {}
+  // only the published request; a failed publication's temporary file still gets cleaned up
+  if (String(path).endsWith('.json'))
+    try {
+      report = JSON.parse(readFileSync(path, 'utf8')).action?.kind === 'familiar-process';
+    } catch {}
   if (report) {
     appendFileSync(${JSON.stringify(log)}, JSON.stringify({ path, validated: globalThis.reportValidated === true, cleared: globalThis.reportTimer?._destroyed === true }) + '\\n');
     globalThis.reportValidated = false;
@@ -222,8 +229,10 @@ for (const first of ['familiar-updated', 'familiar-pending'] as const)
           ...preload,
           '--import',
           cliDeadlineHook('validated-cutoff'),
-          '--import',
-          cliDeadlineHook('pending-retry'),
+          // only a pending reply reaches the retry wait
+          ...(first === 'familiar-pending'
+            ? ['--import', cliDeadlineHook('pending-retry')]
+            : []),
         ],
       },
     );
