@@ -28,8 +28,11 @@ export function openBlock(
   let previous = '';
   let word = '';
   let gap = false;
-  // whether that character ends an `=>`, after which an expression starts
+  // the significant character before that word, a `*` when it names a generator method
+  let lead = '';
+  // whether that character ends an `=>`, after which an expression starts, or an `++` or `--`, after which one doesn't
   let arrow = false;
+  let doubled = false;
   // a backslash before a line ending, LF or CRLF, continues a string onto the next line
   let continued = false;
   // a JSX attribute's quote, whether the tag closes an element, and the elements open in the current JSX tree
@@ -38,16 +41,23 @@ export function openBlock(
   let elements = 0;
   // every brace in code, and the count each open template interpolation or JSX expression started at, so its `}` returns
   let braces = 0;
-  // `yield` names a variable only outside generators, so it divides only outside every function or in a body a
-  // `function` keyword without `*` opens; any other body, such as a method's, may be a generator's
+  // `yield` names a variable only outside generators, so it divides only outside every function or in a function or
+  // method body without a `*`; a body whose head isn't read, such as a computed method name's, may be a generator's
   const bodies: { braces: number; generator: boolean }[] = [];
-  // each open `(`: whether it follows a control keyword, and after a `function` keyword whether it's a generator's
+  // each open `(`: whether it follows a control keyword, and whether a generator's parameters follow it
   const groups: { control: boolean; generator?: boolean }[] = [];
   let signature: 'function' | 'generator' | undefined;
 
-  // after a non-control `)`, the body `{` it opens, directly or after a `:` return type at the same nesting
+  // after a non-control `)`, the body `{` it opens, directly or after a `:` return type at the same nesting, where
+  // `<` counts open type arguments
   let header:
-    | { parens: number; braces: number; generator?: boolean; typed: boolean }
+    | {
+        parens: number;
+        braces: number;
+        generator?: boolean;
+        typed: boolean;
+        angles: number;
+      }
     | undefined;
 
   const returns: {
@@ -68,15 +78,13 @@ export function openBlock(
     word = '';
   };
 
-  const operand = (index: number) =>
+  const operand = () =>
     previous === '' ||
-    '(,=:[!&|?{};*%^~'.includes(previous) ||
-    // unlike the second `+` of `i++`
-    ((previous === '+' || previous === '-') &&
-      text[before(text, index) - 1] !== previous) ||
+    '(,=:[!&|?{};*%^~/'.includes(previous) ||
+    ((previous === '+' || previous === '-') && !doubled) ||
     (previous === '>' && arrow) ||
-    // in JSX they also end a tag or start a closing one
-    (!jsx && (previous === '<' || previous === '>')) ||
+    // in JSX a `<` can start a closing tag
+    (!jsx && previous === '<') ||
     keyword.test(word) ||
     (word === 'yield' && bodies.at(-1)?.generator === true);
 
@@ -222,7 +230,7 @@ export function openBlock(
     if (
       jsx &&
       char === '<' &&
-      operand(index) &&
+      operand() &&
       ((element.lastIndex = index), element.test(text))
     ) {
       state = 'tag';
@@ -232,7 +240,7 @@ export function openBlock(
       continue;
     }
 
-    if (char === '/' && !(jsx && next === '>') && operand(index)) {
+    if (char === '/' && operand()) {
       state = 'regex';
       word = '';
       klass = false;
@@ -246,19 +254,29 @@ export function openBlock(
       continue;
     }
 
-    if (word === 'function' && (gap || !/[\w$]/.test(char)))
-      signature = 'function';
+    const part = identifier.test(char);
+
+    if (word === 'function' && (gap || !part)) signature = 'function';
 
     if (char === '*' && signature === 'function') signature = 'generator';
     else if (char === '(') {
+      const method = /^[$_#\p{ID_Start}]/u.test(word);
+      const control = !(method && lead === '*') && controls.test(word);
+
       groups.push({
-        control: control.test(word),
+        control,
         generator:
-          signature === undefined ? undefined : signature === 'generator',
+          signature !== undefined
+            ? signature === 'generator'
+            : method && !control
+              ? lead === '*'
+              : undefined,
       });
 
       signature = undefined;
-    } else if (!/[\w$]/.test(char)) signature = undefined;
+
+      if (control) header = undefined;
+    } else if (!part) signature = undefined;
 
     if (header && (braces < header.braces || groups.length < header.parens))
       header = undefined;
@@ -267,22 +285,36 @@ export function openBlock(
       braces === header.braces &&
       groups.length === header.parens
     ) {
-      // a `{` after a type operator opens a type literal in the return type
-      if (char === '{' && !(header.typed && ':|&<,[?'.includes(previous))) {
+      // in a return type, a `{` in type arguments or after a type operator opens a type literal
+      if (
+        char === '{' &&
+        !(
+          header.typed &&
+          (header.angles > 0 ||
+            ':|&<,[?'.includes(previous) ||
+            typeOperator.test(word))
+        )
+      ) {
         bodies.push({ braces, generator: header.generator !== false });
         header = undefined;
       } else if (char === ':') header.typed = true;
+      else if (header.typed && char === '<') header.angles++;
+      else if (header.typed && char === '>' && previous !== '=')
+        header.angles = Math.max(0, header.angles - 1);
       else if (char !== '{' && (!header.typed || char === ';'))
         header = undefined;
     }
 
-    if (!/[\w$]/.test(char)) word = '';
-    else if (previous === '.') word = '.' + char;
-    else if (!gap && /[\w$]/.test(previous)) word += char;
-    else word = char;
+    if (!part) word = '';
+    else if (!gap && identifier.test(previous)) word += char;
+    else {
+      lead = previous;
+      word = previous === '.' ? '.' + char : char;
+    }
 
-    gap = false;
     arrow = previous === '=' && char === '>';
+    doubled = (char === '+' || char === '-') && previous === char && !gap;
+    gap = false;
     previous = char;
 
     if (char === '{') braces++;
@@ -295,12 +327,14 @@ export function openBlock(
 
       // a statement, which can open with a regex, follows a control keyword's head
       if (group?.control) previous = ';';
-      else if (group)
+      // a `)` inside a return type leaves the signature's header pending
+      else if (group && !header?.typed)
         header = {
           parens: groups.length,
           braces,
           generator: group.generator,
           typed: false,
+          angles: 0,
         };
     }
 
@@ -320,14 +354,19 @@ export function openBlock(
 
 /** a tag opening an element or fragment, unlike a `<T,>`, `<T = U>` or `<T extends U>` type parameter list. */
 const element =
-  /<(?:>|[\p{ID_Start}_$](?![\p{ID_Continue}$]*\s*(?:,|=|extends\s)))/uy;
+  /<(?:>|[\p{ID_Start}_$](?![\p{ID_Continue}$]*(?:\s*[,=]|\s+extends(?![\p{ID_Continue}$]))))/uy;
+
+/** a character of a JavaScript identifier or private name. */
+const identifier = /[$#\p{ID_Continue}]/u;
+/** a type keyword an operand follows, so a `{` after it in a return type opens a type literal. */
+const typeOperator = /^(?:keyof|typeof|extends|infer|is)$/;
 
 /** a keyword an operand follows, so a `/` after it starts a regex. */
 const keyword =
   /^(?:return|throw|typeof|void|delete|case|in|instanceof|else|do)$/;
 
 /** a keyword whose parenthesized head a block follows, unlike a function's parameter list. */
-const control = /^(?:if|for|while|switch|catch|with)$/;
+const controls = /^(?:if|for|while|switch|catch|with)$/;
 
 /** the index of the last non-space character before `index`. */
 function before(text: string, index: number): number {

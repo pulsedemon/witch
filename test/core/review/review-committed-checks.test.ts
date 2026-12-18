@@ -128,7 +128,7 @@ test('a slash after yield in a generator starts a regex but a slash after a yiel
     'plan.md':
       '`g.ts:2-3`\n`g.ts:1-3`\n`g.ts:5-6`\n`g.ts:10-11`\n`g.ts:13-14`\n`g.ts:17-18`\n`g.ts:23-24`\n',
     'g.ts':
-      'function* matches(input: string) {\n  const text = input.trim();\n  yield /[{]/u.test(text);\n}\nconst ratio = item.yield / total(\n  1,\n  2,\n);\nclass Walker {\n  *walk(text: string) {\n    yield /[{]/u.test(text);\n  }\n  static *each(text: string) {\n    yield /[{]/u.test(text);\n  }\n}\nfunction* typed(): Generator<boolean> & {} {\n  yield /[{]/u;\n}\nfunction* shaped(x: boolean) {\n  type T = { function(): void };\n  if (x) {\n    if (x) {\n      yield /[{]/u;\n    }\n  }\n}\n',
+      'function* matches(input: string) {\n  const text = input.trim();\n  yield /[{]/u.test(text);\n}\nconst ratio = item.yield / total(\n  1,\n  2,\n);\nclass Walker {\n  *walk(text: string) {\n    yield /[{]/u.test(text);\n  }\n  static *each(text: string) {\n    yield /[{]/u.test(text);\n  }\n}\nfunction* typed(): Generator<RegExp> & {} {\n  yield /[{]/u;\n}\nfunction* shaped(x: boolean) {\n  type T = { function(): void };\n  if (x) {\n    if (x) {\n      yield /[{]/u;\n    }\n  }\n}\n',
   });
 
   const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
