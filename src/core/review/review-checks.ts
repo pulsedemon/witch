@@ -859,7 +859,7 @@ function resolveLink(
   repository: Repository,
 ): { path: string } | { revision: string; path: string } | undefined {
   // the scheme and host are case-insensitive, the path isn't
-  const host = /^https:\/\/github\.com(?::443)?\//i.exec(target);
+  const host = /^https:\/\/github\.com(?::0*443)?\//i.exec(target);
 
   const blob =
     host &&
@@ -940,9 +940,10 @@ function checkIdentifier(
   const cited = citedLines(text, start, end);
 
   if (
-    !new RegExp(`(?<![\\w$])${word.replace(/\$/g, '\\$')}(?![\\w$])`).test(
-      cited,
-    )
+    !new RegExp(
+      `(?<![$\\p{ID_Continue}])${word.replace(/\$/g, '\\$')}(?![$\\p{ID_Continue}])`,
+      'u',
+    ).test(cited)
   )
     fail(line, `\`${name}\` does not appear at ${shown}:${span(start, end)}`);
 }

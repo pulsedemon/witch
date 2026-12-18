@@ -177,11 +177,11 @@ test('blob checks require an exact GitHub host, in any letter case and with its 
 
   await writeFile(
     join(root, 'plan.md'),
-    `[line](https://github.com/owner/repo/blob/${commit}/a.ts#L2)\n[line](HTTPS://GitHub.com/owner/repo/blob/${commit}/a.ts#L2)\n[line](https://github.com:443/owner/repo/blob/${commit}/a.ts#L2)\n`,
+    `[line](https://github.com/owner/repo/blob/${commit}/a.ts#L2)\n[line](HTTPS://GitHub.com/owner/repo/blob/${commit}/a.ts#L2)\n[line](https://github.com:443/owner/repo/blob/${commit}/a.ts#L2)\n[line](https://github.com:0443/owner/repo/blob/${commit}/a.ts#L2)\n`,
   );
 
   const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
-  const missing = Array(3).fill('a.ts:2 is past the end of a.ts (1 line)');
+  const missing = Array(4).fill('a.ts:2 is past the end of a.ts (1 line)');
 
   for (const [origin, expected] of [
     ['ssh://git@notgithub.com/owner/repo.git', []],
@@ -219,7 +219,8 @@ test('a padded or double-backtick link label still names an identifier', async (
   const { root, commit } = await committed({
     'a.ts': 'one\n',
     'plan.md':
-      '[` nope `](a.ts#L1)\n[``nope``](a.ts#L1)\n[`\nnope\n`](a.ts#L1)\n',
+      '[` nope `](a.ts#L1)\n[``nope``](a.ts#L1)\n[`\nnope\n`](a.ts#L1)\n[`open`](b.ts#L1)\n',
+    'b.ts': 'πopen\n',
   });
 
   const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
@@ -231,6 +232,7 @@ test('a padded or double-backtick link label still names an identifier', async (
       [1, '`nope` does not appear at a.ts:1'],
       [2, '`nope` does not appear at a.ts:1'],
       [3, '`nope` does not appear at a.ts:1'],
+      [6, '`open` does not appear at b.ts:1'],
     ],
   );
 });
