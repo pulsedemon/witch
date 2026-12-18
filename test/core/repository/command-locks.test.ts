@@ -21,7 +21,7 @@ import { settled, unlessAborted, written } from '../../fixtures/within.js';
 
 /**
  * a guard whose cwd holds `probe` logs to `log` the end of its stdin (`released`), each signal it sends its group
- * (`stop`), its command's exit (`leader exited`) and its first wait after a membership check that followed that exit
+ * before sending it (`stop`), its command's exit (`leader exited`) and its first wait after a membership check that followed that exit
  * (`stayed`). with a `deadline` file there too, its timeout fires when that file changes instead of after its delay,
  * after one more run of its repeating stop (`deadline <delay>`).
  */
@@ -41,9 +41,10 @@ const note = (line) => {
 };
 if (probing) {
   const send = process.kill.bind(process);
-  process.kill = (...args) => {
-    note('stop');
-    return send(...args);
+  // only a real signal to the group is a stop, not a liveness check of a process
+  process.kill = (pid, signal) => {
+    if (pid < 0 && signal) note('stop');
+    return send(pid, signal);
   };
   process.stdin.once('end', () => note('released'));
   const children = require('node:child_process');
@@ -248,8 +249,9 @@ test('the guard stops its command at its timeout after a release without a stop'
   const reached = lines.indexOf(`deadline ${timeout}`);
   assert.notEqual(reached, -1, 'the guard reached its deadline');
 
+  // the caller's own release path signals the group without a guard `stop`, so the member's receipt must follow too
   assert.equal(
-    lines.slice(0, reached).includes('stop'),
+    lines.slice(0, reached).some((line) => line === 'stop' || line === 'term'),
     false,
     'the release itself stopped the command',
   );
