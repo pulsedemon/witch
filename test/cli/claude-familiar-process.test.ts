@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import type { ChildProcess } from 'node:child_process';
 import { readFile, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { test } from 'vitest';
@@ -37,19 +38,10 @@ const reports = (requests: { action: { kind: string } }[]) =>
 const nativePid = async (root: string) =>
   Number(await readFile(join(root, 'started'), 'utf8'));
 
-const alive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
-
-    return true;
-  } catch {
-    return false;
-  }
-};
-
 /**
- * a wrapper preload that appends, in the order the wrapper reaches them, each `familiarTrace` event and a `stdin` entry for
- * every chunk written to the native child's input, whichever call site writes it; `extra` adds hook source with `trace` in scope.
+ * a wrapper preload that appends, in the order the wrapper sees them, each `familiarTrace` event, a `stdin` entry for every
+ * chunk written to the native child's input, whichever call site writes it, and `exited` once that child exits; `extra` adds
+ * hook source with `trace` in scope.
  */
 async function traced(extra = '') {
   const root = await scratch('witch-process-trace-');
@@ -70,6 +62,7 @@ childProcess.spawn = (...args) => {
   const child = spawn(...args);
   const { stdin } = child;
   if (stdin && String(args[0]).endsWith('/claude')) {
+    child.once('exit', () => trace('exited'));
     const write = stdin.write.bind(stdin);
     const end = stdin.end.bind(stdin);
     stdin.write = (chunk, ...rest) => {
@@ -168,14 +161,36 @@ test('a Claude wrapper reports its own and its native child’s pids and sends t
 });
 
 test('a process report Witch keeps answering pending for longer than one control window still sends the prompt once accepted', async () => {
-  // each wait between polls moves the wrapper's clocks on by a whole window, so the later replies validate past the first poll's cutoff and mailbox deadline
+  // each wait between polls moves the wrapper's clocks on by a whole window and fires the timers that come due, so the later
+  // replies validate past the first poll's cutoff, mailbox deadline and any window timer still armed
   const trace = await traced(`const now = performance.now.bind(performance);
 const wall = Date.now;
+const arm = globalThis.setTimeout;
+const cancel = globalThis.clearTimeout;
+const armed = new Map();
 let skipped = 0;
 performance.now = () => now() + skipped;
 Date.now = () => wall() + skipped;
+globalThis.setTimeout = (callback, ms = 0, ...args) => {
+  const timer = arm(() => {
+    armed.delete(timer);
+    callback(...args);
+  }, ms);
+  armed.set(timer, { due: performance.now() + ms, callback, args });
+  return timer;
+};
+globalThis.clearTimeout = (timer) => {
+  armed.delete(timer);
+  cancel(timer);
+};
 globalThis.windowRetry = () => {
   skipped += ${controlWindow};
+  for (const [timer, { due, callback, args }] of armed)
+    if (due <= performance.now()) {
+      armed.delete(timer);
+      cancel(timer);
+      callback(...args);
+    }
   return new Promise((resolve) => setImmediate(resolve));
 };
 `);
@@ -370,18 +385,20 @@ process.on('SIGUSR2', () => {
 `);
 
   let polls = 0;
+  const launched = Promise.withResolvers<ChildProcess>();
 
   const f = await claudeFamiliar(
     'success',
-    offering(async ({ wrapper }) => {
+    offering(async () => {
       if (++polls === 1) return { kind: 'familiar-pending' };
 
-      process.kill(wrapper, 'SIGUSR2');
+      // the fixture's own handle, not the pid under test
+      (await launched.promise).kill('SIGUSR2');
 
-      // the host answers one request at a time, so this reply waits until the wrapper has given up
+      // the host answers one request at a time, so this reply waits until the wrapper has given up and its native child exited
       await written(
         trace.log,
-        async () => (await trace.events()).includes('refused'),
+        async () => (await trace.events()).includes('exited'),
         signal,
       );
 
@@ -402,6 +419,8 @@ process.on('SIGUSR2', () => {
     },
   );
 
+  launched.resolve(f.child);
+
   try {
     assert.equal(await f.closed, 1, f.output().stderr);
 
@@ -411,20 +430,20 @@ process.on('SIGUSR2', () => {
       `window 2 armed ${controlWindow}`,
       'window 2 expired',
       'refused',
+      'exited',
     ]);
 
     const terminal = f.updates().at(-1);
     assert.equal(terminal?.progress.status, 'failed');
     assert.match(terminal.progress.report ?? '', /did not accept it within/);
-    const [, unanswered] = reports(f.requests);
-    assert.ok(unanswered);
-    assert.equal(alive(unanswered.child), false);
   } finally {
     await f.close();
   }
 });
 
 test('a refused process report fails the familiar, stops its native child and never sends the prompt', async () => {
+  const trace = await traced();
+
   const f = await claudeFamiliar(
     'success',
     offering(() => {
@@ -432,6 +451,9 @@ test('a refused process report fails the familiar, stops its native child and ne
         'The reported native process is not the wrapper’s child.',
       );
     }),
+    undefined,
+    [],
+    { preload: trace.preload },
   );
 
   try {
@@ -439,16 +461,21 @@ test('a refused process report fails the familiar, stops its native child and ne
     const terminal = f.updates().at(-1);
     assert.equal(terminal?.progress.status, 'failed');
     assert.match(terminal.progress.report ?? '', /process report/);
-    assert.equal(await promptSent(f.root), false);
+    assert.deepEqual(await trace.events(), ['exited']);
   } finally {
     await f.close();
   }
 });
 
 test('a wrapper stopped while its process report is still pending settles stopped and exits without sending the prompt', async () => {
+  const trace = await traced();
+
   const f = await claudeFamiliar(
     'success',
     offering(() => ({ kind: 'familiar-pending' })),
+    undefined,
+    [],
+    { preload: trace.preload },
   );
 
   try {
@@ -457,12 +484,10 @@ test('a wrapper stopped while its process report is still pending settles stoppe
       () => reports(f.requests).length >= 2,
     );
 
-    const started = performance.now();
     f.child.kill('SIGTERM');
     assert.equal(await within(f.closed, 15_000, 'wrapper exit'), 130);
-    assert.ok(performance.now() - started < 15_000);
     assert.equal(f.updates().at(-1)?.progress.status, 'stopped');
-    assert.equal(await promptSent(f.root), false);
+    assert.deepEqual(await trace.events(), ['exited']);
   } finally {
     await f.close();
   }
