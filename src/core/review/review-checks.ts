@@ -902,10 +902,12 @@ function decode(text: string): string {
 
 /** a link text that is exactly one quoted identifier, in a code span of any tick count, with CommonMark's padding removed. */
 function quoted(text: string): string | undefined {
-  const content = /^(`+)([^`]+)\1$/.exec(text)?.[2];
+  const content = /^(`+)([^`]+)\1$/.exec(text)?.[2]?.replace(/\r?\n/g, ' ');
 
   const name =
-    content && /^ .*\S.* $/.test(content) ? content.slice(1, -1) : content;
+    content?.startsWith(' ') && content.endsWith(' ') && content.trim()
+      ? content.slice(1, -1)
+      : content;
 
   return name && identifier.test(name) ? name : undefined;
 }

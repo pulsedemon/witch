@@ -217,7 +217,8 @@ test('an escaped angle bracket opens no HTML comment that would hide a link', as
 test('a padded or double-backtick link label still names an identifier', async () => {
   const { root, commit } = await committed({
     'a.ts': 'one\n',
-    'plan.md': '[` nope `](a.ts#L1)\n[``nope``](a.ts#L1)\n',
+    'plan.md':
+      '[` nope `](a.ts#L1)\n[``nope``](a.ts#L1)\n[`\nnope\n`](a.ts#L1)\n',
   });
 
   const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
@@ -228,6 +229,7 @@ test('a padded or double-backtick link label still names an identifier', async (
     [
       [1, '`nope` does not appear at a.ts:1'],
       [2, '`nope` does not appear at a.ts:1'],
+      [3, '`nope` does not appear at a.ts:1'],
     ],
   );
 });
