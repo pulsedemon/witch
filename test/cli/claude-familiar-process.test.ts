@@ -343,7 +343,9 @@ syncBuiltinESMExports();
 }
 
 for (const first of ['familiar-updated', 'familiar-pending'] as const)
-  test(`a process report whose ${first === 'familiar-updated' ? 'acceptance' : 'pending reply'} is validated just before the cutoff counts though its mailbox cleanup runs past it`, async () => {
+  test(`a process report whose ${first === 'familiar-updated' ? 'acceptance' : 'pending reply'} is validated just before the cutoff counts though its mailbox cleanup runs past it`, async ({
+    signal,
+  }) => {
     const { preload, stalls } = await stalledReportCleanup();
     let polls = 0;
 
@@ -379,7 +381,8 @@ for (const first of ['familiar-updated', 'familiar-pending'] as const)
     );
 
     try {
-      assert.equal(await f.closed, 0, f.output().stderr);
+      // the runner's timeout aborts the wait, so cleanup still runs
+      assert.equal(await unlessAborted(f.closed, signal), 0, f.output().stderr);
       assert.equal(f.updates().at(-1)?.progress.status, 'completed');
       assert.ok(await promptSent(f.root));
 
@@ -448,7 +451,8 @@ globalThis.familiarTrace = (event) =>
   const answer = Promise.withResolvers<void>();
 
   const f = await claudeFamiliar(
-    'success',
+    // stays alive without its input, so only the wrapper's stop ends it
+    'claude-closed-input',
     offering(async ({ deadline }) => {
       if (++polls === 1) return { kind: 'familiar-pending' };
 
@@ -550,7 +554,8 @@ test('a refused process report fails the familiar, stops its native child and ne
   const trace = await traced();
 
   const f = await claudeFamiliar(
-    'success',
+    // stays alive without its input, so only the wrapper's stop ends it
+    'claude-closed-input',
     offering(() => {
       throw new Error(
         'The reported native process is not the wrapper’s child.',
@@ -565,7 +570,12 @@ test('a refused process report fails the familiar, stops its native child and ne
     assert.equal(await within(f.closed, 20_000, 'wrapper exit'), 1);
     const terminal = f.updates().at(-1);
     assert.equal(terminal?.progress.status, 'failed');
-    assert.match(terminal.progress.report ?? '', /process report/);
+
+    assert.match(
+      terminal.progress.report ?? '',
+      /process report: The reported native process is not the wrapper’s child\./,
+    );
+
     assert.deepEqual(await trace.events(), ['exited']);
   } finally {
     await f.close();
@@ -578,7 +588,8 @@ test('a wrapper stopped while its process report is still pending settles stoppe
   const trace = await traced();
 
   const f = await claudeFamiliar(
-    'success',
+    // stays alive without its input, so only the wrapper's stop ends it
+    'claude-closed-input',
     offering(() => ({ kind: 'familiar-pending' })),
     undefined,
     [],
@@ -587,13 +598,27 @@ test('a wrapper stopped while its process report is still pending settles stoppe
     },
   );
 
+  const watching = new AbortController();
+
   try {
-    await f.received(() => reports(f.requests).length >= 2, signal);
+    await Promise.race([
+      f.received(
+        () => reports(f.requests).length >= 2,
+        AbortSignal.any([signal, watching.signal]),
+      ),
+      f.closed.then((code) =>
+        assert.fail(
+          `the wrapper exited with ${code} before its second poll\n${f.output().stderr}`,
+        ),
+      ),
+    ]);
+
     f.child.kill('SIGTERM');
     assert.equal(await within(f.closed, 15_000, 'wrapper exit'), 130);
     assert.equal(f.updates().at(-1)?.progress.status, 'stopped');
     assert.deepEqual(await trace.events(), ['exited']);
   } finally {
+    watching.abort();
     await f.close();
   }
 });
