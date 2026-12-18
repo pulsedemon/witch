@@ -51,11 +51,13 @@ const alive = (pid: number) => {
   }
 };
 
+/** the stand-in records its launch file when its input ends, prompt or not, so only a recorded prompt counts; a missing or half-written file is no prompt yet. */
 const promptSent = (root: string) =>
-  stat(join(root, 'launched.json')).then(
-    () => true,
-    () => false,
-  );
+  readFile(join(root, 'launched.json'), 'utf8')
+    .then(
+      (text) => (JSON.parse(text) as { prompt?: unknown }).prompt !== undefined,
+    )
+    .catch(() => false);
 
 test('a Claude wrapper reports its own and its native child’s pids and sends the prompt only once Witch accepts them', async () => {
   let root = '';
@@ -203,7 +205,7 @@ for (const first of ['familiar-updated', 'familiar-pending'] as const)
       undefined,
       [],
       {
-        // the cutoff falls just after validation, and the held cleanup runs past it
+        // the cutoff falls after validation, and the held cleanup runs past it
         preload: [
           ...preload,
           '--import',

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { constants, promises as files } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import timerPromises, { setImmediate } from 'node:timers/promises';
 import { onTestFinished, test, vi } from 'vitest';
 import {
@@ -36,6 +36,7 @@ const entries = (directory: string) => files.readdir(directory);
 const arbitrated = (bound: ControlBinding, deadline: number) =>
   ({ ...envelope(bound), version: 2, deadline }) satisfies ControlRequest;
 
+/** finish hooks run in reverse order, so a test registers the release of any gate a handler waits on after this, or the close waits on that handler. */
 async function host(
   bound: ControlBinding,
   handle: (request: ControlRequest) => Promise<ControlOutcome>,
@@ -79,12 +80,10 @@ function pauseAfterRequestRead() {
     },
   );
 
-  onTestFinished(() => resume.resolve());
-
   return { reached: reached.promise, resume: resume.resolve };
 }
 
-/** resolves with the id of the first request `matches` accepts once the host read pass that read it ends, when every entry in that pass has had its admission decision. */
+/** `ended(call)` resolves with the id of the first request `matches` accepts once a successful host read pass ends after reading it, when every entry still listed has had its admission decision, and fails if `call` settles first. */
 function decided(matches: (request: ControlRequest) => boolean) {
   const read = files.readFile;
   const ended = Promise.withResolvers<string>();
@@ -117,10 +116,19 @@ function decided(matches: (request: ControlRequest) => boolean) {
     if (id) ended.resolve(id);
   };
 
-  return { recovered, ended: ended.promise };
+  // a call that fails to publish its request would otherwise leave this wait pending and its rejection unhandled
+  const settled = (call: Promise<unknown>) =>
+    Promise.race([
+      ended.promise,
+      call.then(() => {
+        throw new Error('the call settled before the host decided on it');
+      }),
+    ]);
+
+  return { recovered, ended: settled };
 }
 
-/** the ids the host has started to take, recorded as `start` calls `take`, before any of its file operations. */
+/** the ids the host has started to take, recorded at entry to `take`, before its file operations. */
 function takes() {
   const taking = vi.spyOn(
     ControlHost.prototype as unknown as { take(id: string): Promise<unknown> },
@@ -130,18 +138,23 @@ function takes() {
   return () => taking.mock.calls.map(([id]) => id);
 }
 
-/** holds every mailbox removal and ends the client's removal bound, the control path's only unreferenced delay, once one is held; returns the bound lengths it ended. */
+/** holds every mailbox removal until the test finishes and ends the client's removal bound, the control path's only unreferenced delay, once one is held; returns the bound lengths it ended. */
 function stallRemovals(held?: () => void) {
   const bounds: number[] = [];
   const delay = timerPromises.setTimeout;
+  const rm = files.rm;
+  const release = Promise.withResolvers<void>();
   let holding = false;
 
-  vi.spyOn(files, 'rm').mockImplementation(() => {
-    holding = true;
-    held?.();
+  const removal = vi
+    .spyOn(files, 'rm')
+    .mockImplementation(async (...args: Parameters<typeof files.rm>) => {
+      holding = true;
+      held?.();
+      await release.promise;
 
-    return new Promise<void>(() => {});
-  });
+      return rm(...args);
+    });
 
   const timer = vi.spyOn(timerPromises, 'setTimeout').mockImplementation(((
     ms?: number,
@@ -157,7 +170,10 @@ function stallRemovals(held?: () => void) {
 
   syncBuiltinESMExports();
 
+  // both spies are restored before the sync, so no named builtin export keeps either
   onTestFinished(() => {
+    release.resolve();
+    removal.mockRestore();
     timer.mockRestore();
     syncBuiltinESMExports();
   });
@@ -192,7 +208,6 @@ test('a request queued behind a slow handler is withdrawn at its deadline and ne
     queued.recovered,
   );
 
-  // finish hooks run in reverse order, so this opens the gate before the host's close waits on it
   onTestFinished(() => gate.resolve());
 
   const slow = callControl(
@@ -213,7 +228,7 @@ test('a request queued behind a slow handler is withdrawn at its deadline and ne
     true,
   );
 
-  const id = await queued.ended;
+  const id = await queued.ended(withdrawn);
   vi.setSystemTime(deadline);
   await assert.rejects(withdrawn, ControlWithdrawn);
 
@@ -258,7 +273,6 @@ test('a concurrent request is answered beside a stalled handler while other requ
     third.recovered,
   );
 
-  // finish hooks run in reverse order, so this opens the gate before the host's close waits on it
   onTestFinished(() => gate.resolve());
 
   const send = (action: ControlRequest['action'], deadline: number) =>
@@ -269,14 +283,9 @@ test('a concurrent request is answered beside a stalled handler while other requ
   await within(reached.promise, 3000, 'the stalled handler');
   const queued = send(release(), Date.now() + 10_000);
   const withdrawn = send(release(), deadline);
-  const id = await third.ended;
+  await third.ended(withdrawn);
   vi.setSystemTime(deadline);
   await assert.rejects(withdrawn, ControlWithdrawn);
-
-  assert.ok(
-    !taken().includes(id),
-    'the host took a request behind a busy handler',
-  );
 
   assert.equal(
     (await send({ kind: 'peers' }, Date.now() + 3000)).kind,
@@ -284,6 +293,8 @@ test('a concurrent request is answered beside a stalled handler while other requ
   );
 
   assert.deepEqual(handled, ['release', 'peers']);
+  // only the stalled release and the concurrent peers request; a queued release taken early fails here
+  assert.equal(taken().length, 2);
   gate.resolve();
   assert.equal((await slow).kind, 'released');
   assert.equal((await queued).kind, 'released');
@@ -296,31 +307,34 @@ test('closing waits for a handler still running after its scan ended', async () 
   const bound = await binding();
   const gate = Promise.withResolvers<void>();
   const reached = Promise.withResolvers<void>();
-  onTestFinished(() => gate.resolve());
+  const scanned = Promise.withResolvers<void>();
+  // seeded with no client, so nothing renotifies and no other scan can hold the close
+  const request = arbitrated(bound, Date.now() + 60_000);
+  await mailbox(bound, request);
 
-  const { host: opened } = await host(bound, async () => {
-    reached.resolve();
-    await gate.promise;
-
-    return released;
-  });
-
-  const slow = callControl(
+  const { host: opened } = await host(
     bound,
-    { kind: 'peers' },
-    Date.now() + 10_000,
-    undefined,
+    async () => {
+      reached.resolve();
+      await gate.promise;
+
+      return released;
+    },
     true,
+    undefined,
+    () => scanned.resolve(),
   );
 
+  onTestFinished(() => gate.resolve());
   await within(reached.promise, 3000, 'the stalled handler');
+  await scanned.promise;
   let closed = false;
   const closing = opened.close().then(() => (closed = true));
   await setImmediate();
   assert.equal(closed, false);
   gate.resolve();
   await closing;
-  assert.equal((await slow).kind, 'released');
+  assert.ok(await replied(join(replies(bound), `${request.id}.json`)));
 });
 
 test('with no host reading the mailbox an arbitrated request is withdrawn at its deadline', async () => {
@@ -349,7 +363,6 @@ test('a handler that takes an arbitrated request in time and finishes after its 
   const bound = await binding();
   const entered = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<void>();
-  onTestFinished(() => finish.resolve());
 
   await host(bound, async () => {
     entered.resolve();
@@ -358,6 +371,7 @@ test('a handler that takes an arbitrated request in time and finishes after its 
     return released;
   });
 
+  onTestFinished(() => finish.resolve());
   const calling = callControl(bound, { kind: 'peers' }, 2000, undefined, true);
   await within(entered.promise, 3000, 'the handler');
   // past the client's deadline, inside its further window
@@ -384,12 +398,15 @@ test('a taken request whose deadline passes right after the host reads the clock
   const lstat = files.lstat;
   const now = Date.now;
   let reads = 0;
+  let lookups = 0;
 
-  // the take's inbox recheck marks the moment; the clock then reads once before the deadline, and after it from then on
+  // the take's inbox recheck, the request's second lookup after the scan's, marks the moment; the clock then reads once
+  // before the deadline, and after it from then on
   vi.spyOn(files, 'lstat').mockImplementation(async (...args) => {
     const stats = await lstat(...args);
 
-    if (String(args[0]).endsWith(`${request.id}.json`)) reads = 1;
+    if (String(args[0]).endsWith(`${request.id}.json`) && ++lookups === 2)
+      reads = 1;
 
     return stats;
   });
@@ -476,6 +493,8 @@ test('a host that takes a request after its client withdrew and cleaned up remov
     return released;
   });
 
+  onTestFinished(() => paused.resume());
+
   // the call can reject while the test still waits, so its handler is attached first
   const withdrawn = assert.rejects(
     callControl(bound, { kind: 'peers' }, 1300, undefined, true),
@@ -507,6 +526,7 @@ test('a withdrawal created between the host reading a request and taking it is s
     return released;
   });
 
+  onTestFinished(() => paused.resume());
   await paused.reached;
 
   await files.writeFile(join(replies(bound), `${request.id}.json`), '', {
@@ -536,7 +556,6 @@ test('a late reply stays until the host expires the exchange at its deadline plu
   const request = arbitrated(bound, 1200);
   const entered = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<void>();
-  onTestFinished(() => finish.resolve());
   await mailbox(bound, request);
 
   const { host: opened } = await host(bound, async () => {
@@ -546,6 +565,7 @@ test('a late reply stays until the host expires the exchange at its deadline plu
     return released;
   });
 
+  onTestFinished(() => finish.resolve());
   await entered.promise;
   // the last moment before expiry, so a host that drops the exchange any earlier fails
   vi.setSystemTime(request.deadline + 2 * window - 1);
@@ -640,13 +660,28 @@ test('a version 2 request sent to a host that does not arbitrate is refused with
 });
 
 test('a symlink planted at the reply path leaves a version 2 result unknown', async () => {
+  // the deadline never passes, so the client is still polling when the link lands
+  vi.useFakeTimers({ toFake: ['Date'], now: 1000 });
   const bound = await binding();
   await files.mkdir(inbox(bound));
   await files.mkdir(replies(bound));
+  const open = files.open;
+  const polled = Promise.withResolvers<string>();
+
+  vi.spyOn(files, 'open').mockImplementation(
+    (...args: Parameters<typeof files.open>) => {
+      const path = descriptorPath(String(args[0]));
+
+      if (path.startsWith(`${replies(bound)}/`))
+        polled.resolve(basename(path, '.json'));
+
+      return open(...args);
+    },
+  );
 
   // the call can reject while the reply is still being planted, so its handler is attached first
   const unknown = assert.rejects(
-    callControl(bound, { kind: 'peers' }, Date.now() + 500, undefined, true),
+    callControl(bound, { kind: 'peers' }, 1500, undefined, true),
     (error: unknown) => {
       assert.ok(error instanceof Error);
       assert.ok(!(error instanceof ControlWithdrawn));
@@ -656,16 +691,16 @@ test('a symlink planted at the reply path leaves a version 2 result unknown', as
     },
   );
 
-  let id = '';
-
-  await until('the published request', async () => {
-    id =
-      (await entries(inbox(bound)))
-        .find((name) => name.endsWith('.json'))
-        ?.slice(0, -5) ?? '';
-
-    return !!id;
-  });
+  const id = await within(
+    Promise.race([
+      polled.promise,
+      unknown.then(() => {
+        throw new Error('the call settled before it polled for its reply');
+      }),
+    ]),
+    3000,
+    "the client's protected reply read",
+  );
 
   const forged = join(bound.directory, 'forged.json');
   await files.writeFile(forged, `${JSON.stringify({ ...released, id })}\n`);
@@ -811,7 +846,6 @@ test('a bounded call that has entered withdrawal still returns a reply the host 
   const bound = await binding();
   const entered = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<void>();
-  onTestFinished(() => finish.resolve());
   const deadline = 1300;
   const attempted = watchWithdrawal(bound, deadline);
 
@@ -822,6 +856,7 @@ test('a bounded call that has entered withdrawal still returns a reply the host 
     return released;
   });
 
+  onTestFinished(() => finish.resolve());
   const calling = bounded(bound, deadline);
   await entered.promise;
   // exactly the deadline, so each step after it still gets the whole further window
