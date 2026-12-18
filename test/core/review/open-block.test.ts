@@ -56,10 +56,12 @@ test('a slash starts a regex after an increment and a plus, and in a for-of head
     undefined,
   );
 
-  assert.equal(
-    openBlock('for (const of of /[{]/.source) {\n  f(of);\n}\n', 1, 3, true),
-    undefined,
-  );
+  for (const binding of ['const of', '(x)'])
+    assert.equal(
+      openBlock(`for (${binding} of /[{]/.source) {\n  f(x);\n}\n`, 1, 3, true),
+      undefined,
+      binding,
+    );
 
   // a variable named `of`, after the loop's own `of` or in a classic loop, divides
   assert.equal(
@@ -67,15 +69,24 @@ test('a slash starts a regex after an increment and a plus, and in a for-of head
     3,
   );
 
-  assert.equal(
-    openBlock('for (let n = of / total(\n  1,\n  2)\n; n; ) {}\n', 1, 2, true),
-    4,
-  );
+  for (const head of ['let n = of', '; typeof of'])
+    assert.equal(
+      openBlock(`for (${head} / total(\n  1,\n  2)\n; ; ) {}\n`, 1, 2, true),
+      4,
+      head,
+    );
 });
 
-test('a hashbang and a line comment ended by U+2028 hide no code', () => {
+test('a hashbang and a line comment ended by U+2028 or a bare CR hide no code', () => {
   assert.equal(openBlock('#!/usr/bin/env node (\nf(\n  1);\n', 1, 2, true), 3);
   assert.equal(openBlock('let a = 1; // note\u2028f(\n  1);\n', 1, 1, true), 2);
+
+  assert.equal(
+    openBlock('let k = x// note\u2028in /[{]/;\nf(\n  1);\n', 1, 2, true),
+    3,
+  );
+
+  assert.equal(openBlock('#! node\rf(\n  1,\n  2\n)\n', 1, 2, true), 4);
 });
 
 test('a range past its end closes where its block does, though another opens on that line', () => {
@@ -126,7 +137,7 @@ test('a method reads yield by the star before its own name', () => {
     4,
   );
 
-  // a method's body can start on the next line, in an object literal or a class
+  // a method's body can start on the next line
   assert.equal(
     openBlock(
       'function* g() {\n  const o = {\n    ratio(yield)\n    {\n      return yield / total(\n        1);\n    },\n  };\n}\n',
@@ -137,9 +148,10 @@ test('a method reads yield by the star before its own name', () => {
     6,
   );
 
+  // an object after a conditional's `:` holds methods too
   assert.equal(
     openBlock(
-      'class A {\n  m(yield)\n  {\n    return yield / f(\n      1);\n  }\n}\n',
+      'function* g(flag) {\n  const o = flag ? null : {\n    ratio(yield) {\n      return yield / total(\n        1);\n    },\n  };\n}\n',
       4,
       4,
       true,
@@ -147,11 +159,11 @@ test('a method reads yield by the star before its own name', () => {
     5,
   );
 
-  // a class's heritage expression can hold an object before the class body
+  // a generator method can be named `function`
   assert.equal(
     openBlock(
-      'class A extends (c ? B : {}) {\n  m(yield) {\n    return yield / f(\n      1);\n  }\n}\n',
-      3,
+      'const o = {\n  *function() {\n    yield /[{]/;\n  },\n};\n',
+      2,
       3,
       true,
     ),
@@ -206,18 +218,18 @@ test('a for-await loop and a block after a call keep the generator they sit in',
     5,
   );
 
-  // a label's brace and a property named `class` open no member scope
+  // a label's brace opens a block, and a property named `class` opens nothing after it
   for (const before of ['outer: {\n', 'const o = { class: 1 };\n{\n']) {
-    const call = before.split('\n').length + 1;
+    const block = before.split('\n').length + 2;
 
     assert.equal(
       openBlock(
-        `function* g() {\n${before}f() {\nyield /[{]/;\n}\n}\n}\n`,
-        call,
-        call + 1,
+        `function* g() {\n${before}f()\n{\nyield /[{]/;\n}\n}\n}\n`,
+        block,
+        block + 1,
         true,
       ),
-      call + 2,
+      block + 2,
       before,
     );
   }
@@ -292,10 +304,17 @@ test("a JSX element name can start with an underscore, and a type parameter's ex
     3,
   );
 
-  assert.equal(
-    openBlock('const e = <Box extends> ( </Box>;\nf(\n  1);\n', 1, 2, true),
-    3,
-  );
+  for (const attribute of ['extends', 'extends-mode="button"'])
+    assert.equal(
+      openBlock(
+        `const e = <Box ${attribute}> ( </Box>;\nf(\n  1);\n`,
+        1,
+        2,
+        true,
+      ),
+      3,
+      attribute,
+    );
 
   assert.equal(
     openBlock(

@@ -46,17 +46,20 @@ export function openBlock(
   // `yield` names a variable only outside generators, so it divides only outside every function or in a function or
   // method body without a `*`; a body whose head isn't read, such as a computed method name's, may be a generator's
   const bodies: { braces: number; generator: boolean }[] = [];
-  // each open `{`: whether it opens a class body or object literal, where a word before `(` names a method rather than
-  // a call; `classy` holds the brace and paren counts a `class` keyword sat at until its body opens
+  // each open `{`: whether it opens an object literal, where a word before `(` names a method rather than a call; a
+  // class body needs no entry, since its strict code never names a variable `yield`
   const members: boolean[] = [];
-  let classy: { braces: number; parens: number } | undefined;
+  // each open `{`'s count of `?` still waiting for their `:`, which tells a conditional's `:` from a label's
+  const questions: number[] = [0];
+  // whether the last `:` closed a conditional
+  let conditional = false;
 
   // each open `(`: whether it follows a control keyword or `for`, whether a generator's parameters follow it, and
   // whether it follows a plain word, which may be a call rather than a method
   const groups: {
     control: boolean;
     loop: boolean;
-    // whether the loop's `of` has passed, after which `of` is a variable
+    // whether the loop's `of` or a `;` has passed, after which `of` is a variable
     separated?: boolean;
     generator?: boolean;
     call: boolean;
@@ -100,8 +103,9 @@ export function openBlock(
     word === 'of' &&
     groups.at(-1)?.loop === true &&
     !groups.at(-1)!.separated &&
-    (identifier.test(lead) || lead === ']' || lead === '}') &&
-    !declaration.test(former);
+    (identifier.test(lead) || ')]}'.includes(lead)) &&
+    !declaration.test(former) &&
+    !keyword.test(former);
 
   const operand = () =>
     previous === '' ||
@@ -149,8 +153,15 @@ export function openBlock(
     }
 
     if (state === 'line') {
-      // JavaScript also ends a line comment at these separators, though citations count only LF lines
-      if (char === '\u2028' || char === '\u2029') state = 'code';
+      // JavaScript also ends a line comment at these terminators, though citations count only LF lines
+      if (
+        char === '\u2028' ||
+        char === '\u2029' ||
+        (char === '\r' && next !== '\n')
+      ) {
+        state = 'code';
+        gap = true;
+      }
 
       continue;
     }
@@ -293,28 +304,26 @@ export function openBlock(
 
     // an escape is part of an identifier
     if (char === '\\' && next === 'u') {
-      const close = text.indexOf('}', index);
-
-      index =
-        text[index + 2] !== '{' ? index + 5 : close < 0 ? text.length : close;
+      if (text[index + 2] !== '{') index += 5;
+      else {
+        const close = text.indexOf('}', index);
+        index = close < 0 ? text.length : close;
+      }
 
       char = '_';
     }
 
     const part = identifier.test(char);
 
-    if (word === 'function' && (gap || !part)) signature = 'function';
-
-    // unlike a property named `class`, the keyword comes before a name, `extends` or the body
-    if (word === 'class' && (gap || !part) && (part || char === '{'))
-      classy = { braces, parens: groups.length };
+    // after a `*`, `function` names a generator method
+    if (word === 'function' && (gap || !part) && lead !== '*')
+      signature = 'function';
 
     const member =
       char === '{' &&
-      ((classy?.braces === braces && classy.parens === groups.length) ||
-        (previous !== '' && '(,=[?'.includes(previous)) ||
-        // a label's `:` opens a block, a property's an object
-        (previous === ':' && members.at(-1) === true) ||
+      ((previous !== '' && '(,=[?'.includes(previous)) ||
+        // a property's or a conditional's `:` opens an object, a label's a block
+        (previous === ':' && (members.at(-1) === true || conditional)) ||
         word === 'return' ||
         word === 'yield');
 
@@ -394,6 +403,20 @@ export function openBlock(
       word = previous === '.' ? '.' + char : char;
     }
 
+    // a conditional's `?`, unlike `?.` and `??`
+    if (char === '?' && next !== '.' && next !== '?' && previous !== '?')
+      questions[questions.length - 1]!++;
+    else if (char === ':') {
+      conditional = questions.at(-1)! > 0;
+
+      if (conditional) questions[questions.length - 1]!--;
+    } else if (char === ';') {
+      questions[questions.length - 1] = 0;
+
+      // a `;` in a loop's head makes it a classic loop
+      if (groups.at(-1)?.loop) groups.at(-1)!.separated = true;
+    }
+
     arrow = previous === '=' && char === '>';
 
     doubled =
@@ -405,13 +428,12 @@ export function openBlock(
     if (char === '{') {
       braces++;
       members.push(member);
-
-      if (member) classy = undefined;
+      questions.push(0);
     } else if (char === '}') {
       braces--;
       members.pop();
 
-      if (classy && braces < classy.braces) classy = undefined;
+      if (questions.length > 1) questions.pop();
 
       if (bodies.at(-1)?.braces === braces) bodies.pop();
     } else if (char === ')') {
@@ -451,13 +473,13 @@ export function openBlock(
 
 /** a tag opening an element or fragment, unlike a `<T,>`, `<T = U>` or `<T extends U>` type parameter list. */
 const element =
-  /<(?:>|[\p{ID_Start}_$](?![\p{ID_Continue}$]*(?:\s*[,=]|\s+extends(?![\p{ID_Continue}$]|\s*(?:[=>]|\/(?![/*]))))))/uy;
+  /<(?:>|[\p{ID_Start}_$](?![\p{ID_Continue}$]*(?:\s*[,=]|\s+extends(?![\p{ID_Continue}$:-]|\s*(?:[=>]|\/(?![/*]))))))/uy;
 
 /** a character of a JavaScript identifier or private name. */
 const identifier = /[$#\p{ID_Continue}\uD800-\uDFFF]/u;
-/** a type keyword an operand follows, so a `{` after it in a return type opens a type literal. */
 /** a declaration keyword, after which a for-of loop's `of` is the binding's name. */
 const declaration = /^(?:const|let|var|using)$/;
+/** a type keyword an operand follows, so a `{` after it in a return type opens a type literal. */
 const typeOperator = /^(?:keyof|typeof|extends|infer|is)$/;
 
 /** a keyword an operand follows, so a `/` after it starts a regex. */
