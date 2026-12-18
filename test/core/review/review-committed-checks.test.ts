@@ -126,9 +126,9 @@ test('full, collapsed and shortcut references keep the code in their labels', as
 test('a slash after yield in a generator starts a regex but a slash after a yield property divides', async () => {
   const { root, commit } = await committed({
     'plan.md':
-      '`g.ts:2-3`\n`g.ts:1-3`\n`g.ts:5-6`\n`g.ts:10-11`\n`g.ts:13-14`\n',
+      '`g.ts:2-3`\n`g.ts:1-3`\n`g.ts:5-6`\n`g.ts:10-11`\n`g.ts:13-14`\n`g.ts:17-18`\n`g.ts:23-24`\n',
     'g.ts':
-      'function* matches(input: string) {\n  const text = input.trim();\n  yield /[{]/u.test(text);\n}\nconst ratio = item.yield / total(\n  1,\n  2,\n);\nclass Walker {\n  *walk(text: string) {\n    yield /[{]/u.test(text);\n  }\n  static *each(text: string) {\n    yield /[{]/u.test(text);\n  }\n}\n',
+      'function* matches(input: string) {\n  const text = input.trim();\n  yield /[{]/u.test(text);\n}\nconst ratio = item.yield / total(\n  1,\n  2,\n);\nclass Walker {\n  *walk(text: string) {\n    yield /[{]/u.test(text);\n  }\n  static *each(text: string) {\n    yield /[{]/u.test(text);\n  }\n}\nfunction* typed(): Generator<boolean> & {} {\n  yield /[{]/u;\n}\nfunction* shaped(x: boolean) {\n  type T = { function(): void };\n  if (x) {\n    if (x) {\n      yield /[{]/u;\n    }\n  }\n}\n',
   });
 
   const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
@@ -141,17 +141,20 @@ test('a slash after yield in a generator starts a regex but a slash after a yiel
       [3, 'range ends at line 6, but a block it opens closes at line 8'],
       [4, 'range ends at line 11, but a block it opens closes at line 12'],
       [5, 'range ends at line 14, but a block it opens closes at line 15'],
+      [6, 'range ends at line 18, but a block it opens closes at line 19'],
+      [7, 'range ends at line 24, but a block it opens closes at line 25'],
     ],
   );
 });
 
 test('a slash after a variable or parameter named yield outside a generator divides', async () => {
   const { root, commit } = await committed({
-    'plan.md': '`script.js:1-2`\n`nested.js:3-4`\n',
+    'plan.md':
+      '`script.js:1-2`\n`nested.js:3-4`\n`nested.js:9-10`\n`nested.js:14-15`\n',
     'script.js':
       'const yield = 12;\nconst ratio = yield / total(\n  1, 2\n);\n',
     'nested.js':
-      'function* outer() {\n  function inner(yield) {\n    return yield / total(\n      1, 2\n    );\n  }\n}\n',
+      'function* outer() {\n  function inner(yield) {\n    return yield / total(\n      1, 2\n    );\n  }\n  function each(yield) {\n    log(yield)\n    if (yield) {\n      return [1].map((v) => yield / f(\n        v));\n    }\n    const v = yield ? log(yield) : 0;\n    if (v) {\n      return yield / f(\n        v);\n    }\n  }\n}\n',
   });
 
   const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
@@ -162,6 +165,8 @@ test('a slash after a variable or parameter named yield outside a generator divi
     [
       [1, 'range ends at line 2, but a block it opens closes at line 4'],
       [2, 'range ends at line 4, but a block it opens closes at line 5'],
+      [3, 'range ends at line 10, but a block it opens closes at line 12'],
+      [4, 'range ends at line 15, but a block it opens closes at line 17'],
     ],
   );
 });

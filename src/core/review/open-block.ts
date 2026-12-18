@@ -28,6 +28,8 @@ export function openBlock(
   let previous = '';
   let word = '';
   let gap = false;
+  // whether that character ends an `=>`, after which an expression starts
+  let arrow = false;
   // a backslash before a line ending, LF or CRLF, continues a string onto the next line
   let continued = false;
   // a JSX attribute's quote, whether the tag closes an element, and the elements open in the current JSX tree
@@ -36,12 +38,17 @@ export function openBlock(
   let elements = 0;
   // every brace in code, and the count each open template interpolation or JSX expression started at, so its `}` returns
   let braces = 0;
-  let parens = 0;
-  // `yield` is a keyword only directly in a generator's body; elsewhere a script can name a variable or parameter `yield`
+  // `yield` names a variable only outside generators, so it divides only outside every function or in a body a
+  // `function` keyword without `*` opens; any other body, such as a method's, may be a generator's
   const bodies: { braces: number; generator: boolean }[] = [];
-  // a function or generator method before its `(`, then before its body's `{` at the same paren count
+  // each open `(`: whether it follows a control keyword, and after a `function` keyword whether it's a generator's
+  const groups: { control: boolean; generator?: boolean }[] = [];
   let signature: 'function' | 'generator' | undefined;
-  let header: { parens: number; generator: boolean } | undefined;
+
+  // after a non-control `)`, the body `{` it opens, directly or after a `:` return type at the same nesting
+  let header:
+    | { parens: number; braces: number; generator?: boolean; typed: boolean }
+    | undefined;
 
   const returns: {
     braces: number;
@@ -52,6 +59,9 @@ export function openBlock(
 
   const expression = (from: '`' | 'tag' | 'text') => {
     returns.push({ braces, state: from, elements, closing });
+
+    if (line >= start) depth++;
+
     state = 'code';
     // an expression starts where a `/` opens a regex
     previous = '{';
@@ -60,9 +70,14 @@ export function openBlock(
 
   const operand = (index: number) =>
     previous === '' ||
-    '(,=:[!&|?{};'.includes(previous) ||
-    (previous === '>' && text[before(text, index) - 1] === '=') ||
-    word === 'return' ||
+    '(,=:[!&|?{};*%^~'.includes(previous) ||
+    // unlike the second `+` of `i++`
+    ((previous === '+' || previous === '-') &&
+      text[before(text, index) - 1] !== previous) ||
+    (previous === '>' && arrow) ||
+    // in JSX they also end a tag or start a closing one
+    (!jsx && (previous === '<' || previous === '>')) ||
+    keyword.test(word) ||
     (word === 'yield' && bodies.at(-1)?.generator === true);
 
   const settled = () =>
@@ -179,6 +194,8 @@ export function openBlock(
     if (char === '}' && returns.at(-1)?.braces === braces) {
       ({ state, elements, closing } = returns.pop()!);
 
+      if (line >= start && depth > 0) depth--;
+
       continue;
     }
 
@@ -215,7 +232,7 @@ export function openBlock(
       continue;
     }
 
-    if (char === '/' && next !== '>' && previous !== '<' && operand(index)) {
+    if (char === '/' && !(jsx && next === '>') && operand(index)) {
       state = 'regex';
       word = '';
       klass = false;
@@ -232,17 +249,32 @@ export function openBlock(
     if (word === 'function' && (gap || !/[\w$]/.test(char)))
       signature = 'function';
 
-    if (char === '*')
-      signature =
-        signature === 'function' ||
-        '{};,'.includes(previous) ||
-        modifier.test(word)
-          ? 'generator'
-          : undefined;
-    else if (char === '(' && signature) {
-      header = { parens, generator: signature === 'generator' };
+    if (char === '*' && signature === 'function') signature = 'generator';
+    else if (char === '(') {
+      groups.push({
+        control: control.test(word),
+        generator:
+          signature === undefined ? undefined : signature === 'generator',
+      });
+
       signature = undefined;
-    } else if (!/[\w$#[\].]/.test(char)) signature = undefined;
+    } else if (!/[\w$]/.test(char)) signature = undefined;
+
+    if (header && (braces < header.braces || groups.length < header.parens))
+      header = undefined;
+    else if (
+      header &&
+      braces === header.braces &&
+      groups.length === header.parens
+    ) {
+      // a `{` after a type operator opens a type literal in the return type
+      if (char === '{' && !(header.typed && ':|&<,[?'.includes(previous))) {
+        bodies.push({ braces, generator: header.generator !== false });
+        header = undefined;
+      } else if (char === ':') header.typed = true;
+      else if (char !== '{' && (!header.typed || char === ';'))
+        header = undefined;
+    }
 
     if (!/[\w$]/.test(char)) word = '';
     else if (previous === '.') word = '.' + char;
@@ -250,21 +282,27 @@ export function openBlock(
     else word = char;
 
     gap = false;
+    arrow = previous === '=' && char === '>';
     previous = char;
 
-    if (char === '{') {
-      if (header?.parens === parens) {
-        bodies.push({ braces, generator: header.generator });
-        header = undefined;
-      }
-
-      braces++;
-    } else if (char === '}') {
+    if (char === '{') braces++;
+    else if (char === '}') {
       braces--;
 
       if (bodies.at(-1)?.braces === braces) bodies.pop();
-    } else if (char === '(') parens++;
-    else if (char === ')') parens--;
+    } else if (char === ')') {
+      const group = groups.pop();
+
+      // a statement, which can open with a regex, follows a control keyword's head
+      if (group?.control) previous = ';';
+      else if (group)
+        header = {
+          parens: groups.length,
+          braces,
+          generator: group.generator,
+          typed: false,
+        };
+    }
 
     if (line < start) continue;
 
@@ -281,9 +319,15 @@ export function openBlock(
 }
 
 /** a tag opening an element or fragment, unlike a `<T,>`, `<T = U>` or `<T extends U>` type parameter list. */
-const element = /<(?:>|[A-Za-z](?![\w$]*\s*(?:,|=|extends\s)))/y;
-/** a word that can come before a generator method's `*`, unlike an operand before multiplication. */
-const modifier = /^(?:async|static|public|private|protected|override)$/;
+const element =
+  /<(?:>|[\p{ID_Start}_$](?![\p{ID_Continue}$]*\s*(?:,|=|extends\s)))/uy;
+
+/** a keyword an operand follows, so a `/` after it starts a regex. */
+const keyword =
+  /^(?:return|throw|typeof|void|delete|case|in|instanceof|else|do)$/;
+
+/** a keyword whose parenthesized head a block follows, unlike a function's parameter list. */
+const control = /^(?:if|for|while|switch|catch|with)$/;
 
 /** the index of the last non-space character before `index`. */
 function before(text: string, index: number): number {
