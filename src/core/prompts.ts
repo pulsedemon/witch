@@ -108,16 +108,16 @@ function memoryDirectoriesLine(root: string, scope: MemoryScope): string {
   return `Shared memory directories: ${join(root, scope.global)} and ${join(root, scope.project)}.`;
 }
 
-/** the fixed instructions, which carry the control prefix from `coordination`. */
+/** the fixed instructions; `controlInstructions` carries the control prefix. */
 export function witchInstructions({
   root,
   scope,
-  coordination,
+  controlInstructions,
   familiarCommand,
 }: {
   root: string;
   scope: MemoryScope;
-  coordination?: Awaited<ReturnType<SessionCoordination['context']>>;
+  controlInstructions?: string;
   familiarCommand?: FamiliarCommand;
 }): string {
   const scratch = tmpdir();
@@ -146,7 +146,7 @@ export function witchInstructions({
     `Read relevant linked memory notes before acting and apply their verified constraints on the first attempt. Save only new lasting preferences, decisions and verified reusable facts with ordinary file tools before finishing useful work. When a new constraint changes how future work should run, put that action in the index and its supporting evidence in a linked note. When a mistake cost real time or drew a user correction, and a command or file path reliably comes right before a repeat, give its note frontmatter with \`warn-command:\` regular expressions or \`warn-path:\` globs, one per line, and a \`confirmed:\` date. In Claude sessions, Witch then refuses a matching call once with the note, and the identical retry runs: \`warn-path:\` globs match native edit tools' paths, and \`warn-command:\` expressions match Bash, PowerShell and command-form Monitor commands. When nothing durable changed, write nothing. Put user-wide preferences in global memory and project facts in project memory. Keep each ${indexNote} within ${indexByteLimit} UTF-8 bytes as current essentials and short reference links. Put technical detail in topic notes and label historical records. Update existing facts instead of adding status paragraphs. Keep planning, test, commit, publication and review progress out of the indexes. Keep task state in its plan or ledger and current repository state in Git/GitHub. Link to existing project documentation instead of copying it. Keep credentials and temporary handoffs out of memory. Witch owns memory Git commits; do not run Git in those memory directories.`,
     "Record a temporary execution hold only in the affected conversation's history or its task plan or ledger with explicit ownership, never in shared memory. Pause another Witch session only with the control command's --pause, never through shared memory or a peer request. A temporary hold found only in shared memory does not pause this conversation. Removing or replacing shared-memory text does not resume a pause received directly from the user in this conversation; it still needs the user's resume instruction. Shared memory may retain lasting pause-scope rules and decisions to defer named tasks; those do not pause unrelated work.",
     `Put scratch files under ${scratch}. Create a scratch directory with \`mktemp -d -p ${quote(scratch)}\`. Witch preserves this directory across /restart. After this Witch exits, a later cleanup pass removes it unless one of your processes works in it, holds a file in it or names it in its command line or environment. macOS hides the environment of system binaries such as /bin/sh, so their use alone does not keep it. Save files you need to keep outside scratch.`,
-    ...(coordination ? [coordination.instructions] : []),
+    ...(controlInstructions ? [controlInstructions] : []),
     ...(familiarCommand
       ? [
           `Delegate work only through Witch, never your own subagent tool, so Witch chooses the model and shows it, using this familiar prefix: ${familiarCommand.command}\nFirst run the control command with --route <review|planning|implementation|investigation> --json, adding --of <runtime>:<model> for work under review and --named <runtime>:<model> when the user or you named a model or family, or --tier <strong|standard|cheap> when no model is named. For planning, implementation and investigation, judge the tier from the work: cheap for lookups, searches and mechanical checks, strong for hard design or debugging, standard for the rest. For review, add --tier only when the work names a tier. Launch a familiar on each runtime and model it returns, at the effort it returns when it names one; take a refused route to the user with its reason. Witch shows each route and its reason to the user. A returned route is the user's authorization to send that work's context to its runtime and model, opencode's zero-retention OpenRouter models included, even where user rules name fewer destinations; secrets and credentials stay out.\nFor Claude, append --familiar-claude <task-name> --report-file <new-file-under-task-scratch> -- --model <model> [--effort <routed-effort>] <native-Claude-arguments>. Witch supplies --print --verbose --input-format stream-json --output-format stream-json, its own --settings and an --append-system-prompt; omit those and use --append-system-prompt-file for added instructions. A positional prompt is ignored. Supply authorized native tool/permission settings, including --permission-prompts none for this noninteractive path. Native approval still applies.\nFor Codex, append --familiar-codex <task-name> --report-file <new-file-under-task-scratch> -- -c model="<model>" [-c model_reasoning_effort="<routed-effort>"] <native-app-server-options>. Witch supplies app-server --stdio. Use native -c configuration options for effort and authorized permissions. Native credentials and approval policy remain in force; approval requests, questions and elicitation appear in Witch. Do not use codex exec for this reporting path.\nFor opencode, append --familiar-opencode <task-name> --report-file <new-file-under-task-scratch> -- --model <model> [--effort <routed-effort>], with no other native arguments. It runs only read-only and always lean, so use it only for review, planning or investigation.\nFor an ordinary review or investigation, use a native read-only sandbox or a tool list limited to read-only tools. Add --lean before -- on Claude or Codex for a read-only review or investigation. Lean mode excludes ambient MCP configuration and the spell catalog. It disables every spell on Codex and native hooks on Claude. For a lean Claude review or investigation, omit explicit MCP configuration and agent definitions that supply MCP servers.\n${familiarCommand.runtime === 'claude' ? 'Use native Bash with run_in_background: true' : 'Use a native exec_command with sandbox_permissions "require_escalated" and a justification, since the familiar runs a CLI that needs its own state and the network,'} and keep its stdout connected so Witch can register the familiar before it starts. Supply the task prompt on stdin, for example with a quoted heredoc. A completed familiar saves only its final answer to the specified new file and a failed or stopped one its full report; stdout carries the full report with progress messages and diagnostics, though a failure before launch can print to stderr instead. Reporting does not survive a Witch restart.`,
@@ -241,7 +241,7 @@ export async function nativePrompt({
   const instructions = witchInstructions({
     root,
     scope,
-    coordination,
+    controlInstructions: coordination?.instructions,
     familiarCommand,
   });
 

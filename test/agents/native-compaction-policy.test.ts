@@ -240,6 +240,41 @@ test('Claude compact hooks read the newest held reader, and a released reader ha
   assert.deepEqual(await hook(input, undefined, options), {});
 });
 
+test("releasing a callback's earlier binding leaves its newer binding answering above a different reader", async () => {
+  const policy = new ClaudeContext(() => ({
+    getContextUsage: async () => context(1_000_000, 967_000),
+    getSettings: async () => ({ sources: [] }),
+    applyFlagSettings: async () => {},
+  }));
+
+  const shared = async () => 'shared context';
+  const first = policy.bind(shared);
+  policy.bind(async () => 'middle context');
+  policy.bind(shared);
+  first();
+  const hook = policy.hooks!.SessionStart![0]!.hooks[0]!;
+
+  assert.deepEqual(
+    await hook(
+      {
+        hook_event_name: 'SessionStart',
+        source: 'compact',
+        session_id: 'session',
+        transcript_path: '/transcript',
+        cwd: '/project',
+      },
+      undefined,
+      { signal: new AbortController().signal },
+    ),
+    {
+      hookSpecificOutput: {
+        hookEventName: 'SessionStart',
+        additionalContext: 'shared context',
+      },
+    },
+  );
+});
+
 const catalog = async () => ({
   models: [
     {

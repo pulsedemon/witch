@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test, vi } from 'vitest';
 import type { ControlBinding } from '../../../src/persistence/control.js';
 import { callControl } from '../../../src/persistence/control.js';
+import { Memory } from '../../../src/memory/memory.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import type { RegisterCleanup } from '../../fixtures/cleanup.js';
@@ -22,8 +23,11 @@ function prefixBinding(context: string | undefined): ControlBinding {
     ?.split('\n')
     .find((text) => text.startsWith('Control command: '));
 
+  // a quoted value ends at a lone quote; quote() writes an inner one as '\''
   const flag = (name: string) =>
-    line?.match(new RegExp(`'--control-${name}' '([^']+)'`))?.[1];
+    line
+      ?.match(new RegExp(`'--control-${name}' '((?:[^']|'\\\\'')*)'`))?.[1]
+      ?.replaceAll(`'\\''`, "'");
 
   const [directory, conversation, activation] = [
     flag('dir'),
@@ -52,8 +56,11 @@ test('a compaction in a run the agent starts on its own restores the current pre
   const a = await started(t.onTestFinished);
   const { options } = a.a.sessions.at(-1)!;
   options.onEvent({ type: 'running', running: true });
+  const reads = vi.spyOn(a.coordination, 'context');
   // Claude runs the hook before it reports the replacement
   const restored = await hook(a);
+  // a stalled ledger read or discovery would hold the native run waiting on the hook
+  assert.equal(reads.mock.calls.length, 0);
   options.onEvent({ type: 'compacted' });
   const bound = prefixBinding(restored);
   assert.deepEqual(bound, await a.binding());
@@ -68,8 +75,27 @@ test('a compaction in a run the agent starts on its own restores the current pre
 
   if (claimed.kind !== 'claimed') assert.fail(JSON.stringify(claimed));
 
-  assert.deepEqual((await a.query()).ownClaim?.id, claimed.claim.id);
+  const own = (await a.query()).ownClaim;
+  assert.deepEqual(own?.id, claimed.claim.id);
+  assert.deepEqual(a.coordination.work.opened(own), [url]);
   options.onEvent({ type: 'running', running: false, run: 'completed' });
+});
+
+test("an origin change during the session leaves restored memory paths on the session's granted scope", async (t) => {
+  const a = await started(t.onTestFinished);
+
+  const directories = (text: string | undefined) =>
+    text?.split('\n\n').find((line) => line.startsWith('Shared memory'));
+
+  const granted = directories(await hook(a));
+  assert.ok(granted);
+
+  vi.spyOn(Memory.prototype, 'scopePaths').mockResolvedValue({
+    global: 'global',
+    project: 'projects/moved',
+  });
+
+  assert.equal(directories(await hook(a)), granted);
 });
 
 test("a reconnect empties the old session's reader and binds one carrying the new activation", async (t) => {
@@ -84,13 +110,13 @@ test("a reconnect empties the old session's reader and binds one carrying the ne
   assert.deepEqual(prefixBinding(await hook(a)), after);
 });
 
-test('a restorer whose coordination read fails returns nothing and posts no notice', async (t) => {
+test('a restorer whose control prefix is refused returns nothing and posts no notice', async (t) => {
   const a = await started(t.onTestFinished);
   const items = a.coordinator.snapshot.items.length;
 
-  vi.spyOn(a.coordination, 'context').mockRejectedValueOnce(
-    new Error('ledger unavailable'),
-  );
+  vi.spyOn(a.coordination, 'commandPrefixes').mockImplementationOnce(() => {
+    throw new Error('This control activation is no longer current');
+  });
 
   assert.equal(await hook(a), undefined);
   assert.equal(a.coordinator.snapshot.items.length, items);

@@ -4,9 +4,9 @@ import { waitWhile } from './snapshot.js';
 import { errorMessage } from '../errors.js';
 import type { AgentSession, SendOptions, TurnResult } from '../agents/types.js';
 import type { Phase } from './state.js';
-import type { Workspace } from '../memory/workspace.js';
+import type { MemoryScope } from '../memory/memory.js';
 import type { SessionCoordination } from './coordination/coordination.js';
-import type { ConversationRecord } from './state.js';
+import { coordinationInstructions } from './coordination/coordination-policy.js';
 import { familiarCommand, witchInstructions } from './prompts.js';
 
 interface Request {
@@ -85,28 +85,27 @@ export async function compactSession(
   return cancelled() ? interrupted : result;
 }
 
-/** what a compaction no Witch turn covers restores; memory stays with the next turn, which owns the scope grant and revision. */
-export async function idleCompactionContext(
+/** what a compaction no Witch turn covers restores, from the connect's scope and the published claim state; memory stays with the next turn. */
+export function idleCompactionContext(
   session: AgentSession,
-  host: {
-    workspace(): Workspace;
-
-    conversation(): ConversationRecord;
-  },
+  root: string,
+  scope: MemoryScope,
   coordination?: SessionCoordination,
-): Promise<string | undefined> {
+): string | undefined {
   try {
-    const workspace = host.workspace();
-    const scope = await workspace.memory.scopePaths(host.conversation().cwd);
-
     return witchInstructions({
-      root: workspace.root,
+      root,
       scope,
-      coordination: await coordination?.context(scope.project),
+      controlInstructions:
+        coordination &&
+        coordinationInstructions(
+          coordination.snapshot,
+          coordination.commandPrefixes().control,
+        ),
       familiarCommand: familiarCommand(session, coordination),
     });
   } catch {
-    // the native hook can't show a notice, so the compaction goes on as it would without a restorer
+    // a stale activation refuses the prefix; the native hook can't show a notice, so the compaction goes on unrestored
     return undefined;
   }
 }

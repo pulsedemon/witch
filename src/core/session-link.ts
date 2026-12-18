@@ -543,9 +543,16 @@ export class SessionLink {
         this.observeCheckout();
       });
 
+      const granted = scope;
+
       this.stopRestoring = session.restoreCompactionContext?.(async () =>
         this.connected === session
-          ? idleCompactionContext(session, this.host, this.coordination)
+          ? idleCompactionContext(
+              session,
+              workspace.root,
+              granted,
+              this.coordination,
+            )
           : undefined,
       );
 

@@ -305,10 +305,12 @@ export class FixtureAgent implements AgentAdapter {
     const session: AgentSession = {
       checkoutStopped,
       restoreCompactionContext: (read) => {
-        readers.push(read);
+        // a wrapper per registration, as Claude's handler keeps, so a remover takes out only its own binding
+        const entry = () => read();
+        readers.push(entry);
 
         return () => {
-          const index = readers.lastIndexOf(read);
+          const index = readers.indexOf(entry);
 
           if (index >= 0) readers.splice(index, 1);
         };
