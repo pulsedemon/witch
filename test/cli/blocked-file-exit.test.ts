@@ -23,6 +23,7 @@ import { fcntlSync } from 'fs-ext';
 import { test } from 'vitest';
 import type { TestContext } from 'vitest';
 import { controlPrefix } from '../../src/cli/cli-control.js';
+import { controlWindow } from '../../src/persistence/control-window.js';
 import { ControlHost } from '../../src/persistence/control.js';
 import type {
   ControlBinding,
@@ -30,10 +31,6 @@ import type {
   ControlRequest,
 } from '../../src/persistence/control.js';
 import { quote } from '../../src/shell.js';
-import {
-  cliDeadlineHook,
-  shortControlWindow,
-} from '../fixtures/cli-deadline.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
 import { unlessAborted, until } from '../fixtures/within.js';
@@ -181,7 +178,6 @@ async function launch(command: string, options: Launch) {
   );
 
   await writeFile(gate, 'go\n');
-  const started = performance.now();
 
   if (options.stalledStdout) {
     let ended = false;
@@ -217,7 +213,6 @@ async function launch(command: string, options: Launch) {
   try {
     const status = await unlessAborted(exited, signal);
     signal.removeEventListener('abort', hung);
-    const elapsed = performance.now() - started;
 
     const after = [
       Number(await readFile(stdinAfter, 'utf8')),
@@ -239,7 +234,6 @@ async function launch(command: string, options: Launch) {
     return {
       root,
       status,
-      elapsed,
       stdout: output[0]!.text(),
       stderr: output[1]!.text(),
       initial,
@@ -466,10 +460,7 @@ for (const [mode, step, part] of [
       {
         mode,
         context: t,
-        env: {
-          WITCH_CONTROL_PROTOCOL: '2',
-          WITCH_TEST_IMPORT: `--import ${pathToFileURL(fixture('blocked-exit.mjs')).href} --import ${cliDeadlineHook('control-window')}`,
-        },
+        env: { WITCH_CONTROL_PROTOCOL: '2' },
       },
     );
 
@@ -487,8 +478,19 @@ for (const [mode, step, part] of [
     );
 
     assert.deepEqual(run.events, []);
-    // not before the request deadline plus the further window
-    assert.ok(run.elapsed >= 2 * shortControlWindow, `took ${run.elapsed} ms`);
+
+    // nothing ends the held step at the request deadline; its cutoff does at the further window, before the report
+    assert.deepEqual(
+      run.entries.filter(
+        (entry) => 'clock' in entry || 'fired' in entry || 'reported' in entry,
+      ),
+      [
+        { clock: 'request deadline' },
+        { fired: 2 * controlWindow },
+        { reported: true },
+      ],
+    );
+
     assertInherited(run);
   });
 
