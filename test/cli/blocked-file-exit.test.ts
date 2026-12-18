@@ -239,19 +239,22 @@ async function launch(command: string, options: Launch) {
     const status = await unlessAborted(exited, signal);
     signal.removeEventListener('abort', hung);
 
-    // a shell that failed before recording stdin's flags reports through its status and stderr
+    // a shell that failed before recording stdin's flags, leaving the file absent or empty, reports through its status and stderr
     const stdinFlags = await readFile(stdinAfter, 'utf8').catch(
-      async (error: unknown) => {
+      (error: unknown) => {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
 
-        await unlessAborted(shellErrorClosed, signal);
-
-        throw new Error(
-          `the shell exited with ${status} before recording stdin's flags\n${shellError}`,
-          { cause: error },
-        );
+        return '';
       },
     );
+
+    if (!stdinFlags) {
+      await unlessAborted(shellErrorClosed, signal);
+
+      throw new Error(
+        `the shell exited with ${status} before recording stdin's flags\n${shellError}`,
+      );
+    }
 
     const after = [Number(stdinFlags), ...shared.map(watchedFlags)];
     closeWriters();
@@ -261,7 +264,17 @@ async function launch(command: string, options: Launch) {
       signal,
     );
 
-    const entries = (await readFile(log, 'utf8'))
+    // a preload that failed before logging leaves the command's status and stderr as the report
+    const logged = await readFile(log, 'utf8').catch((error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+
+      throw new Error(
+        `the command exited with ${status} before its preload logged anything\n${output[1]!.text()}`,
+        { cause: error },
+      );
+    });
+
+    const entries = logged
       .trim()
       .split('\n')
       .map((line) => JSON.parse(line) as Record<string, unknown>);

@@ -166,7 +166,7 @@ else if (mode === 'release') {
       if (!inMailbox('(inbox|replies)').test(named))
         return original(path, ...rest);
 
-      // so a cutoff computed from the request write's earlier clock reading would come due after the last limit
+      // a cutoff armed with a delay calculated from a stale clock reading then comes due after the last limit
       advance(now + 1);
 
       if (!part.test(named)) return original(path, ...rest);
