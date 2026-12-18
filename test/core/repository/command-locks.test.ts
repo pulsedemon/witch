@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { constants } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { appendFile, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -17,23 +17,97 @@ import {
 } from '../../fixtures/lock-guard.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { quote } from '../../../src/shell.js';
-import {
-  eventually,
-  settled,
-  unlessAborted,
-  written,
-} from '../../fixtures/within.js';
+import { settled, unlessAborted, written } from '../../fixtures/within.js';
 
-/** runs `script` under `sh`, or `command`, with a held lock and a FIFO that reports the guard's exit; `free` says whether the lock can be taken. */
+/**
+ * a guard whose cwd holds `probe` logs to `log` the end of its stdin (`released`), each signal it sends its group
+ * (`stop`), its command's exit (`leader exited`) and its first wait after a membership check that followed that exit
+ * (`stayed`). with a `deadline` file there too, its timeout fires when that file changes instead of after its delay,
+ * after one more run of its repeating stop (`deadline`).
+ */
+vi.mock('../../../src/core/repository/lock-guard.js', async (original) => {
+  const probe = String.raw`
+const probe = require('node:fs');
+const probing = probe.existsSync('probe');
+const probeDelay = JSON.parse(process.argv[1])[4];
+const probeDeadline = probing && probe.existsSync('deadline');
+let probeRepeat;
+let probeChecked = false;
+let probeStayed = false;
+const note = (line) => {
+  try {
+    probe.appendFileSync('log', line + '\n', { flag: probe.constants.O_WRONLY | probe.constants.O_APPEND });
+  } catch {}
+};
+if (probing) {
+  const send = process.kill.bind(process);
+  process.kill = (...args) => {
+    note('stop');
+    return send(...args);
+  };
+  process.stdin.once('end', () => note('released'));
+  const children = require('node:child_process');
+  const launch = children.spawn;
+  let leaderGone = false;
+  let spawned = 0;
+  // these listeners come before the guard's own, which run in the same emit
+  children.spawn = (...args) => {
+    const child = launch(...args);
+    if (spawned++ === 0)
+      child.on('exit', () => {
+        leaderGone = true;
+        note('leader exited');
+      });
+    else if (leaderGone) child.on('close', () => (probeChecked = true));
+    return child;
+  };
+}
+const setInterval = (callback, ...rest) => {
+  probeRepeat = callback;
+  return globalThis.setInterval(callback, ...rest);
+};
+const setTimeout = (callback, delay, ...rest) => {
+  if (probeDeadline && delay === probeDelay) {
+    const watcher = probe.watch('deadline', () => {
+      watcher.close();
+      probeRepeat?.();
+      note('deadline');
+      callback();
+    });
+    return watcher;
+  }
+  if (probeChecked && !probeStayed && delay === 50) {
+    probeStayed = true;
+    note('stayed');
+  }
+  return globalThis.setTimeout(callback, delay, ...rest);
+};
+`;
+
+  const { lockGuard } = await original<{ lockGuard: string }>();
+
+  return { lockGuard: probe + lockGuard };
+});
+
+/**
+ * runs `script` under `sh`, or `command`, with a held lock and a FIFO that reports the guard's exit; `free` says whether
+ * the lock can be taken. `probe` turns on the guard probe, and with a timeout `deadline` fires the guard's.
+ */
 async function guarded(
   signal: AbortSignal,
   script: (log: string) => string,
-  command = 'sh',
-  timeout = 0,
+  { command = 'sh', timeout = 0, probe = false } = {},
 ) {
   const cwd = await scratch('witch-command-locks-');
   const log = join(cwd, 'log');
   await writeFile(log, '');
+
+  if (probe) await writeFile(join(cwd, 'probe'), '');
+
+  const deadline = join(cwd, 'deadline');
+
+  if (probe && timeout > 0) await writeFile(deadline, '');
+
   const path = join(cwd, 'lock');
   const lock = await openLocked(path, constants.O_RDWR | constants.O_CREAT);
   const guard = await guardExit(cwd);
@@ -81,6 +155,8 @@ async function guarded(
   return {
     run,
     settled: done,
+    lines,
+    deadline: () => appendFile(deadline, 'x'),
     stop,
     close,
     lock,
@@ -133,23 +209,26 @@ test('the guard repeats the stop after the caller is released', async ({
 test('the guard stops its command at its timeout after a release without a stop', async ({
   signal,
 }) => {
-  const timeout = 500;
-  const started = performance.now();
-
+  // the caller's own timer can't fire during the test, so only the guard's deadline can stop the command
   const command = await guarded(
     signal,
     (log) => memberScript(log, { exitOn: 1 }),
-    'sh',
-    timeout,
+    { timeout: 3_600_000, probe: true },
   );
 
   await command.member();
   command.close.abort(new NativeStop({ deadline: performance.now() }));
   await assert.rejects(command.run, NativeStopTimeout);
+  await command.logged((line) => line === 'released');
+  await command.deadline();
   await command.terms(1);
+  const lines = await command.lines();
+  const reached = lines.indexOf('deadline');
+  assert.notEqual(reached, -1, 'the guard reached its deadline');
 
-  assert.ok(
-    performance.now() - started >= timeout,
+  assert.equal(
+    lines.slice(0, reached).includes('stop'),
+    false,
     'the release itself stopped the command',
   );
 
@@ -158,31 +237,29 @@ test('the guard stops its command at its timeout after a release without a stop'
   assert.equal(await command.free(), true);
 });
 
-test('a command the guard stops at its timeout fails even when it exits cleanly', async () => {
-  const cwd = await scratch('witch-command-locks-timeout-');
-
-  const lock = await openLocked(
-    join(cwd, 'lock'),
-    constants.O_RDWR | constants.O_CREAT,
-  );
-
-  onTestFinished(() => lock.close().catch(() => {}));
-  // only the guard's timer fires, as when the caller's is late
+test('a command the guard stops at its timeout fails even when it exits cleanly', async ({
+  signal,
+}) => {
+  // only the guard's deadline fires, as when the caller's timer is late
   vi.useFakeTimers({ toFake: ['setTimeout'] });
   onTestFinished(() => void vi.useRealTimers());
 
-  const run = runCommand(
-    'sh',
-    ['-c', `trap 'exit 0' TERM; while :; do sleep 0.05; done`],
-    {
-      cwd,
-      timeout: 100,
-      killSignal: 'SIGTERM',
-      locks: [lock],
-    },
+  const command = await guarded(
+    signal,
+    (log) =>
+      `trap 'exit 0' TERM; echo ready >> ${quote(log)}; while :; do sleep 0.05; done`,
+    { timeout: 100, probe: true },
   );
 
-  await assert.rejects(run, /Timed out after 100 ms/);
+  onTestFinished(() => command.stop.abort());
+  // a command that fails to start settles the run instead of getting ready
+  await Promise.race([command.logged((line) => line === 'ready'), command.run]);
+  await command.deadline();
+
+  await assert.rejects(command.run, {
+    message: /Timed out after 100 ms/,
+    code: 0,
+  });
 });
 
 test('a guard outlives the command it leads while a member the command left lives', async ({
@@ -191,36 +268,26 @@ test('a guard outlives the command it leads while a member the command left live
   // the member's output goes elsewhere, so only the guard can keep the command pending
   const command = await guarded(
     signal,
-    (log) =>
-      `${memberScript(log, { leave: true, quiet: true })}\necho leader $$ >> ${quote(log)}`,
+    (log) => memberScript(log, { leave: true, quiet: true }),
+    { probe: true },
   );
 
   const member = await command.member();
+  await command.logged((line) => line === 'leader exited');
+  const gone = command.exited();
 
-  const leader = Number(
-    (await command.logged((line) => line.startsWith('leader '))).slice(7),
-  );
+  // a guard that let go at the leader's exit would end at its next check of the group instead of waiting again
+  await Promise.race([
+    command.logged((line) => line === 'stayed'),
+    gone.then(() => assert.fail('the guard exited while its member lived')),
+  ]);
 
-  await eventually(signal, 'the leader to exit', () => {
-    try {
-      process.kill(leader, 0);
-
-      return false;
-    } catch {
-      return true;
-    }
-  });
-
-  // the guard stops its group every 50 ms. a guard that let go at the leader's exit would be gone by its next check of
-  // the group, within one period, so a third stop means it has checked and found the member
-  command.stop.abort();
-  await command.terms(3);
   await command.lock.close();
   assert.equal(command.settled(), false);
   assert.equal(await command.free(), false, 'the guard holds the lock');
   process.kill(member, 'SIGKILL');
-  await assert.rejects(command.run, { name: 'AbortError' });
-  await command.exited();
+  await unlessAborted(command.run, signal);
+  await gone;
   assert.equal(await command.free(), true);
 });
 
@@ -262,7 +329,10 @@ test('a member left unreaped by a parent outside the group does not hold the loc
 test('a command that cannot start fails and frees its lock', async ({
   signal,
 }) => {
-  const command = await guarded(signal, () => '', './missing');
+  const command = await guarded(signal, () => '', {
+    command: './missing',
+  });
+
   await assert.rejects(command.run, /Command failed/);
   await command.lock.close();
   assert.equal(await command.free(), true);
