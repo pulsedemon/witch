@@ -49,8 +49,8 @@ const nativePid = async (root: string) =>
 
 /**
  * a wrapper preload that appends, in the order the wrapper sees them, each `familiarTrace` event, a `stdin` entry for every
- * chunk written to the native child's input, whichever call site writes it, `signal <name>` for each signal the wrapper sends
- * that child, and `exited <signal or code>` once it exits; `extra` adds hook source with `trace` in scope and can replace `familiarTrace` to
+ * chunk written to the native child's input, whichever call site writes it, `signal <name>` for each signal the wrapper tries
+ * to send that child, and `exited <signal or code>` once it exits; `extra` adds hook source with `trace` in scope and can replace `familiarTrace` to
  * annotate events.
  */
 async function traced(extra = '') {
@@ -100,6 +100,10 @@ ${extra}`,
 
   return { preload: ['--import', hook], log, events };
 }
+
+/** a stall after SIGTERM can let the wrapper's kill escalation try SIGKILL before the child's exit arrives, so that attempt is dropped. */
+const stopEvents = (events: string[]) =>
+  events.filter((event) => event !== 'signal SIGKILL');
 
 /** whether every input to the native child followed the `accepting`th validated reply, which must be the last. */
 const sentAfter = (events: string[], accepting: number) => {
@@ -527,7 +531,7 @@ globalThis.familiarTrace = (event) =>
       );
 
     assert.deepEqual(
-      events.map((event) =>
+      stopEvents(events).map((event) =>
         event.replace(/^(refused|exited \S+) [\d.]+ [\d.]+$/, '$1'),
       ),
       [
@@ -586,7 +590,7 @@ test('a refused process report fails the familiar, stops its native child and ne
     );
 
     // the wrapper's own stop, not an input that ended, ends the child
-    assert.deepEqual(await trace.events(), [
+    assert.deepEqual(stopEvents(await trace.events()), [
       'signal SIGTERM',
       'exited SIGTERM',
     ]);
@@ -629,7 +633,7 @@ test('a wrapper stopped while its process report is still pending settles stoppe
     assert.equal(await within(f.closed, 15_000, 'wrapper exit'), 130);
     assert.equal(f.updates().at(-1)?.progress.status, 'stopped');
 
-    assert.deepEqual(await trace.events(), [
+    assert.deepEqual(stopEvents(await trace.events()), [
       'signal SIGTERM',
       'exited SIGTERM',
     ]);
