@@ -9,6 +9,7 @@ import { realpath } from 'node:fs/promises';
 import { dirname, extname, join, relative, resolve } from 'node:path';
 import { decodeHTMLStrict } from 'entities';
 import { gone, unlessGone } from '../../persistence/json.js';
+import { escapeRegExp } from '../../regexp.js';
 import { gitIn, topLevel } from '../repository/checkout-git.js';
 import {
   insideDirectory,
@@ -941,7 +942,7 @@ function checkIdentifier(
 
   if (
     !new RegExp(
-      `(?<![$\\p{ID_Continue}])${word.replace(/\$/g, '\\$')}(?![$\\p{ID_Continue}])`,
+      `(?<![$\\p{ID_Continue}])${escapeRegExp(word)}(?![$\\p{ID_Continue}])`,
       'u',
     ).test(cited)
   )
