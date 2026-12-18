@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFile, stat, writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { test } from 'vitest';
 import type { FamiliarAction } from '../../src/agents/familiar-report.js';
@@ -51,13 +51,18 @@ const alive = (pid: number) => {
   }
 };
 
-/** the stand-in records its launch file when its input ends, prompt or not, so only a recorded prompt counts; a missing or half-written file is no prompt yet. */
+/** the stand-in records its launch file once it has read its expected input frames or its input ends, prompt or not, so a complete record counts only with a prompt; a record still being written counts as sent, since the stand-in already has its input. */
 const promptSent = (root: string) =>
-  readFile(join(root, 'launched.json'), 'utf8')
-    .then(
-      (text) => (JSON.parse(text) as { prompt?: unknown }).prompt !== undefined,
-    )
-    .catch(() => false);
+  readFile(join(root, 'launched.json'), 'utf8').then(
+    (text) => {
+      try {
+        return (JSON.parse(text) as { prompt?: unknown }).prompt !== undefined;
+      } catch {
+        return true;
+      }
+    },
+    () => false,
+  );
 
 test('a Claude wrapper reports its own and its native child’s pids and sends the prompt only once Witch accepts them', async () => {
   let root = '';
@@ -129,7 +134,7 @@ test(
   },
 );
 
-/** a wrapper preload that holds each process report's inbox removal, logging each held path and whether its report's validation had already run, then ends the removal bound at once and moves `performance.now()` on by the bound, as if the wait had passed. */
+/** a wrapper preload that holds each process report's inbox removal, logging each held path, whether its report's validation had already run and whether its window timer was already cleared (`_destroyed` is Node's own flag on a cleared timer), then ends the removal bound at once and moves `performance.now()` on by the bound, as if the wait had passed. */
 async function stalledReportCleanup() {
   const root = await scratch('witch-stalled-cleanup-');
   const log = join(root, 'stalls.jsonl');
@@ -151,8 +156,9 @@ promises.rm = async (path, ...rest) => {
     report = JSON.parse(readFileSync(path, 'utf8')).action?.kind === 'familiar-process';
   } catch {}
   if (report) {
-    appendFileSync(${JSON.stringify(log)}, JSON.stringify({ path, validated: globalThis.reportValidated === true }) + '\\n');
+    appendFileSync(${JSON.stringify(log)}, JSON.stringify({ path, validated: globalThis.reportValidated === true, cleared: globalThis.reportTimer?._destroyed === true }) + '\\n');
     globalThis.reportValidated = false;
+    globalThis.reportTimer = undefined;
     holding = true;
     await new Promise(() => {});
   }
@@ -176,7 +182,14 @@ syncBuiltinESMExports();
     (await readFile(log, 'utf8'))
       .trim()
       .split('\n')
-      .map((line) => JSON.parse(line) as { path: string; validated: boolean });
+      .map(
+        (line) =>
+          JSON.parse(line) as {
+            path: string;
+            validated: boolean;
+            cleared: boolean;
+          },
+      );
 
   return { preload: ['--import', hook], stalls };
 }
@@ -184,7 +197,6 @@ syncBuiltinESMExports();
 for (const first of ['familiar-updated', 'familiar-pending'] as const)
   test(`a process report whose ${first === 'familiar-updated' ? 'acceptance' : 'pending reply'} is validated just before the cutoff counts though its mailbox cleanup runs past it`, async () => {
     const { preload, stalls } = await stalledReportCleanup();
-    const cleared = join(await scratch('witch-validated-cutoff-'), 'marker');
     let polls = 0;
 
     const f = await claudeFamiliar(
@@ -205,11 +217,11 @@ for (const first of ['familiar-updated', 'familiar-pending'] as const)
       undefined,
       [],
       {
-        // the cutoff falls after validation, and the held cleanup runs past it
+        // the cutoff falls just after validation, and the held cleanup runs past it
         preload: [
           ...preload,
           '--import',
-          cliDeadlineHook('validated-cutoff', cleared),
+          cliDeadlineHook('validated-cutoff'),
           '--import',
           cliDeadlineHook('pending-retry'),
         ],
@@ -237,7 +249,10 @@ for (const first of ['familiar-updated', 'familiar-pending'] as const)
       );
 
       // otherwise the window timer could fire during the held cleanup
-      assert.ok(await stat(cleared), 'validation cleared the window timer');
+      assert.ok(
+        (await stalls()).every(({ cleared }) => cleared),
+        'a removal was held before validation cleared its window timer',
+      );
     } finally {
       await f.close();
     }

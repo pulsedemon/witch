@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { constants, promises as files } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import timerPromises, { setImmediate } from 'node:timers/promises';
 import { onTestFinished, test, vi } from 'vitest';
+import type { MockInstance } from 'vitest';
 import {
   callControl,
   ControlHost,
@@ -83,11 +84,21 @@ function pauseAfterRequestRead() {
   return { reached: reached.promise, resume: resume.resolve };
 }
 
-/** `ended(call)` resolves with the id of the first request `matches` accepts once a successful host read pass ends after reading it, when every entry still listed has had its admission decision, and fails if `call` settles first. */
-function decided(matches: (request: ControlRequest) => boolean) {
+/** `ended(call)` resolves with the id of the first request `matches` accepts once a successful host read pass ends after reading it, when every entry still listed has had its admission decision, and its client has made a protected read of its reply, so it is polling; it fails if `call` settles first. */
+function decided(
+  bound: ControlBinding,
+  matches: (request: ControlRequest) => boolean,
+) {
   const read = files.readFile;
-  const ended = Promise.withResolvers<string>();
+  const open = files.open;
+  const ready = Promise.withResolvers<string>();
+  const polled = new Set<string>();
   let id: string | undefined;
+  let scanned = false;
+
+  const check = () => {
+    if (id && scanned && polled.has(id)) ready.resolve(id);
+  };
 
   vi.spyOn(files, 'readFile').mockImplementation(
     async (...args: Parameters<typeof files.readFile>) => {
@@ -112,14 +123,35 @@ function decided(matches: (request: ControlRequest) => boolean) {
     },
   );
 
+  vi.spyOn(files, 'open').mockImplementation(
+    (...args: Parameters<typeof files.open>) => {
+      const [path, flags] = args;
+      const file = descriptorPath(String(path));
+
+      // the host's take and the client's withdrawal create the reply exclusively; a poll only reads it
+      if (
+        dirname(file) === replies(bound) &&
+        !(typeof flags === 'number' && flags & constants.O_EXCL)
+      ) {
+        polled.add(basename(file, '.json'));
+        check();
+      }
+
+      return open(...args);
+    },
+  );
+
   const recovered = () => {
-    if (id) ended.resolve(id);
+    if (!id) return;
+
+    scanned = true;
+    check();
   };
 
   // a call that fails to publish its request would otherwise leave this wait pending and its rejection unhandled
   const settled = (call: Promise<unknown>) =>
     Promise.race([
-      ended.promise,
+      ready.promise,
       call.then(() => {
         throw new Error('the call settled before the host decided on it');
       }),
@@ -138,12 +170,13 @@ function takes() {
   return () => taking.mock.calls.map(([id]) => id);
 }
 
-/** holds every mailbox removal until the test finishes and ends the client's removal bound, the control path's only unreferenced delay, once one is held; returns the bound lengths it ended. */
+/** holds every mailbox removal until the test finishes. `requested(call)` resolves with the length of the client's removal bound, the control path's only unreferenced delay, once it is asked for while a removal is held, and fails if `call` settles first; `end()` ends that bound. */
 function stallRemovals(held?: () => void) {
-  const bounds: number[] = [];
   const delay = timerPromises.setTimeout;
   const rm = files.rm;
   const release = Promise.withResolvers<void>();
+  const requested = Promise.withResolvers<number>();
+  const ended = Promise.withResolvers<void>();
   let holding = false;
 
   const removal = vi
@@ -163,9 +196,9 @@ function stallRemovals(held?: () => void) {
   ) => {
     if (!holding || options?.ref !== false) return delay(ms, value, options);
 
-    bounds.push(ms!);
+    requested.resolve(ms!);
 
-    return Promise.resolve(value);
+    return ended.promise.then(() => value);
   }) as typeof delay);
 
   syncBuiltinESMExports();
@@ -178,7 +211,16 @@ function stallRemovals(held?: () => void) {
     syncBuiltinESMExports();
   });
 
-  return bounds;
+  // a call that fails before its cleanup would otherwise leave this wait pending and its rejection unhandled
+  const bounded = (call: Promise<unknown>) =>
+    Promise.race([
+      requested.promise,
+      call.then(() => {
+        throw new Error('the call settled before its removal bound');
+      }),
+    ]);
+
+  return { requested: bounded, end: () => ended.resolve() };
 }
 
 test('a request queued behind a slow handler is withdrawn at its deadline and never runs', async () => {
@@ -188,7 +230,7 @@ test('a request queued behind a slow handler is withdrawn at its deadline and ne
   const reached = Promise.withResolvers<void>();
   const handled: string[] = [];
   const deadline = 1300;
-  const queued = decided((request) => request.deadline === deadline);
+  const queued = decided(bound, (request) => request.deadline === deadline);
   const taken = takes();
 
   const { host: opened, failures } = await host(
@@ -253,7 +295,7 @@ test('a concurrent request is answered beside a stalled handler while other requ
   const reached = Promise.withResolvers<void>();
   const handled: string[] = [];
   const deadline = 1300;
-  const third = decided((request) => request.deadline === deadline);
+  const third = decided(bound, (request) => request.deadline === deadline);
   const taken = takes();
 
   const { host: opened, failures } = await host(
@@ -686,6 +728,8 @@ test('a symlink planted at the reply path leaves a version 2 result unknown', as
       assert.ok(error instanceof Error);
       assert.ok(!(error instanceof ControlWithdrawn));
       assert.match(error.message, /result unknown/);
+      // the protected read refused the planted link, rather than some earlier read failing
+      assert.equal((error.cause as NodeJS.ErrnoException).code, 'ELOOP');
 
       return true;
     },
@@ -734,9 +778,9 @@ test('a failed inbox removal after a withdrawal leaves the reply in place', asyn
 test('a stalled removal after a validated reply still returns that reply', async () => {
   const bound = await binding();
   await host(bound, async () => released);
-  const bounds = stallRemovals();
+  const removal = stallRemovals();
 
-  const result = await callControl(
+  const calling = callControl(
     bound,
     { kind: 'peers' },
     Date.now() + 3000,
@@ -744,8 +788,9 @@ test('a stalled removal after a validated reply still returns that reply', async
     true,
   );
 
-  assert.equal(result.kind, 'released');
-  assert.deepEqual(bounds, [1000]);
+  assert.equal(await removal.requested(calling), 1000);
+  removal.end();
+  assert.equal((await calling).kind, 'released');
 });
 
 /** a bounded call to a version 2 host: the control command's call. */
@@ -872,9 +917,21 @@ test('a bounded call keeps a reply validated before its last limit while the rem
   vi.useFakeTimers({ toFake: ['Date'], now: 1000 });
   const bound = await binding();
   await host(bound, async () => released);
-  const bounds = stallRemovals(() => vi.setSystemTime(1200 + window));
-  const result = await bounded(bound, 1200);
+  let armed: MockInstance<typeof setTimeout> | undefined;
+
+  // the clock passes the last limit as the removals stall, and timers armed from then on are recorded
+  const removal = stallRemovals(() => {
+    vi.setSystemTime(1200 + window);
+    armed ??= vi.spyOn(globalThis, 'setTimeout');
+  });
+
+  const calling = bounded(bound, 1200);
+  assert.equal(await removal.requested(calling), 1000);
+
+  // a cutoff armed over the cleanup ends the call here, before the removal bound does
+  for (const [callback] of armed!.mock.calls) (callback as () => void)();
+
+  removal.end();
+  assert.equal((await calling).kind, 'released');
   assert.ok(Date.now() >= 1200 + window, 'the removals ran past the limit');
-  assert.equal(result.kind, 'released');
-  assert.deepEqual(bounds, [1000]);
 });
