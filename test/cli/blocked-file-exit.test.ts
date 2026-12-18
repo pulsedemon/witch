@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   closeSync,
@@ -7,6 +8,7 @@ import {
   existsSync,
   openSync,
   readFileSync,
+  writeSync,
 } from 'node:fs';
 import {
   chmod,
@@ -34,7 +36,7 @@ import type {
 import { quote } from '../../src/shell.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
-import { unlessAborted, until } from '../fixtures/within.js';
+import { unlessAborted } from '../fixtures/within.js';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const fixture = (name: string) => join(repository, 'test/fixtures', name);
@@ -50,6 +52,14 @@ const distinct = [
 ] as const;
 
 const refused: ControlOutcome = { kind: 'error', message: 'refused' };
+// the preload samples the production window, so the expected deadline must be independent
+const expectedSettleWindow = 1000;
+
+const throughWindow = [
+  { settle: expectedSettleWindow - 1 },
+  { poll: 10 },
+  { settle: expectedSettleWindow },
+];
 
 type Mode =
   | 'read'
@@ -70,23 +80,34 @@ interface Launch {
   env?: NodeJS.ProcessEnv;
   /** closes the stderr pipe's reader before launch. */
   unreadStderr?: boolean;
-  /** stops the stdout reader until after the settle window, so the preload can queue a write below the high-water mark. */
+  /** stops the stdout reader until the drain after the settle window, so the preload can queue a write below the high-water mark. */
   stalledStdout?: boolean;
   cwd?: string;
   /** the running test, whose signal aborts at its timeout so a hung command is stopped and its log reported. */
   context: TestContext;
 }
 
-/** a FIFO's two open descriptions; the test keeps the writer to read the flags it shares with the CLI. */
-function fifo(path: string) {
+/**
+ * a FIFO's two open descriptions, opened without blocking and added to `held` as each opens.
+ * the test keeps the writer to read the flags it shares with the CLI, or to fill the gate.
+ */
+function fifo(path: string, held: Set<number>) {
   execFileSync('mkfifo', [path]);
   const reader = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  held.add(reader);
   const writer = openSync(path, constants.O_WRONLY);
+  held.add(writer);
 
   return { reader, writer };
 }
 
 const watchedFlags = (fd: number) => fcntlSync(fd, getFlags) & watched;
+
+/** resolves once the child runs; a failed spawn, such as on a missing working directory, can emit `error` without `exit`. */
+const started = (child: ChildProcess) =>
+  new Promise<void>((resolve, reject) =>
+    child.once('spawn', resolve).once('error', reject),
+  );
 
 /**
  * runs a shell command with stdout and stderr on FIFOs this test shares and stdin on a pipe from `sh`,
@@ -96,148 +117,140 @@ async function launch(command: string, options: Launch) {
   const root = await scratch('witch-blocked-exit-');
   const log = join(root, 'log');
   const blocked = join(root, 'blocked');
-  const gate = join(root, 'gate');
   const input = join(root, 'input');
   const stdinAfter = join(root, 'stdin-after');
   execFileSync('mkfifo', [blocked]);
-  execFileSync('mkfifo', [gate]);
   await writeFile(input, options.stdin ?? '');
-  const pipes = ['stdout', 'stderr'].map((name) => fifo(join(root, name)));
-  const shared = pipes.map((pipe) => pipe.writer);
   const initial = options.initial ?? [0, 0, 0];
-
-  // a Node stream on a FIFO misses its end of file on macOS, so `cat` reads each one
-  const output = pipes.map(({ reader }, index) => {
-    if (index === 1 && options.unreadStderr) {
-      closeSync(reader);
-
-      return { ended: Promise.resolve(), text: () => '' };
-    }
-
-    // a stopped or blocked cat left by a timed-out test would hold an inherited stderr, and Vitest waits on it
-    const cat = spawn('cat', [], { stdio: [reader, 'pipe', 'ignore'] });
-    closeSync(reader);
-
-    if (index === 0 && options.stalledStdout) cat.kill('SIGSTOP');
-
-    let text = '';
-
-    cat
-      .stdout!.setEncoding('utf8')
-      .on('data', (chunk: string) => (text += chunk));
-
-    const ended = new Promise<void>((resolve) =>
-      cat.once('close', () => resolve()),
-    );
-
-    return { ended, text: () => text, cat };
-  });
-
-  const flags = `${quote(process.execPath)} ${quote(fixture('stdin-flags.mjs'))}`;
-
-  const script = [
-    `read -r _ < ${quote(gate)} || exit 90`,
-    `cat ${quote(input)} 3>&- 4>&- | {`,
-    `  ${flags} ${initial[0]} > /dev/null || exit 91`,
-    `  NODE_OPTIONS="$WITCH_TEST_IMPORT" ${command} >&3 2>&4 3>&- 4>&-`,
-    '  status=$?',
-    `  ${flags} > ${quote(stdinAfter)} 3>&- 4>&- || exit 92`,
-    '  exit $status',
-    '}',
-  ].join('\n');
-
-  const child = spawn('/bin/sh', ['-c', script], {
-    cwd: options.cwd ?? root,
-    env: {
-      ...process.env,
-      // the fixture host takes version 1 requests; the deadline cases select version 2
-      WITCH_CONTROL_PROTOCOL: undefined,
-      // with one inherited thread, the held FIFO open would block every other file request
-      UV_THREADPOOL_SIZE: '4',
-      WITCH_TEST_IMPORT: `--import ${pathToFileURL(fixture('blocked-exit.mjs')).href}`,
-      WITCH_TEST_BLOCKED_EXIT: JSON.stringify({
-        log,
-        fifo: blocked,
-        mode: options.mode,
-        write: options.write,
-        small: options.stalledStdout,
-      }),
-      ...options.env,
-    },
-    stdio: ['ignore', 'ignore', 'pipe', ...shared],
-    // its own group, so a timeout can stop the CLI under `sh` too
-    detached: true,
-  });
-
-  const exited = new Promise<number | null>((resolve) =>
-    child.once('exit', (code) => resolve(code)),
-  );
-
-  // the shell's own stderr, where its steps around the command report their failures
-  let shellError = '';
-
-  child
-    .stderr!.setEncoding('utf8')
-    .on('data', (chunk: string) => (shellError += chunk));
-
-  const shellErrorClosed = new Promise<void>((resolve) =>
-    child.stderr!.once('close', () => resolve()),
-  );
-
-  // libuv's spawn clears O_NONBLOCK on every descriptor it hands over, so the flags are set after it
-  shared.forEach((fd, index) =>
-    fcntlSync(
-      fd,
-      setFlags,
-      (fcntlSync(fd, getFlags) & ~watched) | initial[index + 1]!,
-    ),
-  );
-
-  await writeFile(gate, 'go\n');
-
-  if (options.stalledStdout) {
-    let ended = false;
-    void exited.then(() => (ended = true));
-    const logged = () => readFile(log, 'utf8').catch(() => '');
-
-    void until(
-      'a queued small write',
-      async () => ended || (await logged()).includes('"queued"'),
-      Infinity,
-    ).then(async () => {
-      // a finishing step that misses the queued write replaces itself as its settle window ends, instead of draining
-      await until(
-        'the drain after the settle window',
-        async () => ended || (await logged()).includes('"drain"'),
-        Infinity,
-      );
-
-      output[0]!.cat?.kill('SIGCONT');
-    });
-  }
-
   const { signal } = options.context;
+  const held = new Set<number>();
+
+  const close = (fd: number) => {
+    if (held.delete(fd)) closeSync(fd);
+  };
+
+  const output: {
+    ended: Promise<void>;
+    text: () => string;
+    cat?: ChildProcess;
+  }[] = [];
+
+  let child: ChildProcess | undefined;
 
   // the timeout's failure reports only itself, so a hung command's log goes on the test as an annotation
   const hung = () =>
     void options.context.annotate(
-      `the command never exited\n${existsSync(log) ? readFileSync(log, 'utf8') : ''}${output[1]!.text()}`,
+      `the command never exited\n${existsSync(log) ? readFileSync(log, 'utf8') : ''}${output[1]?.text() ?? ''}`,
     );
 
   signal.addEventListener('abort', hung, { once: true });
-  let closed = false;
-
-  const closeWriters = () => {
-    if (closed) return;
-
-    closed = true;
-
-    for (const fd of shared) closeSync(fd);
-  };
 
   try {
+    const pipes = ['stdout', 'stderr'].map((name) =>
+      fifo(join(root, name), held),
+    );
+
+    const shared = pipes.map(({ writer }) => writer);
+    const gatePath = join(root, 'gate');
+    const gate = fifo(gatePath, held);
+
+    // a Node stream on a FIFO misses its end of file on macOS, so `cat` reads each one
+    for (const [index, { reader }] of pipes.entries()) {
+      if (index === 1 && options.unreadStderr) {
+        close(reader);
+        output.push({ ended: Promise.resolve(), text: () => '' });
+
+        continue;
+      }
+
+      const cat = spawn('cat', [], { stdio: [reader, 'pipe', 'ignore'] });
+      close(reader);
+      let text = '';
+
+      const ended = new Promise<void>((resolve) =>
+        cat.once('close', () => resolve()),
+      );
+
+      output.push({ ended, text: () => text, cat });
+      await started(cat);
+
+      if (index === 0 && options.stalledStdout) cat.kill('SIGSTOP');
+
+      cat
+        .stdout!.setEncoding('utf8')
+        .on('data', (chunk: string) => (text += chunk));
+    }
+
+    const flags = `${quote(process.execPath)} ${quote(fixture('stdin-flags.mjs'))}`;
+
+    const script = [
+      `read -r _ < ${quote(gatePath)} || exit 90`,
+      `cat ${quote(input)} 3>&- 4>&- | {`,
+      `  ${flags} ${initial[0]} > /dev/null || exit 91`,
+      `  NODE_OPTIONS="$WITCH_TEST_IMPORT" ${command} >&3 2>&4 3>&- 4>&-`,
+      '  status=$?',
+      `  ${flags} > ${quote(stdinAfter)} 3>&- 4>&- || exit 92`,
+      '  exit $status',
+      '}',
+    ].join('\n');
+
+    const shell = spawn('/bin/sh', ['-c', script], {
+      cwd: options.cwd ?? root,
+      env: {
+        ...process.env,
+        // the fixture host takes version 1 requests; the deadline cases select version 2
+        WITCH_CONTROL_PROTOCOL: undefined,
+        // with one inherited thread, the held FIFO open would block every other file request
+        UV_THREADPOOL_SIZE: '4',
+        WITCH_TEST_IMPORT: `--import ${pathToFileURL(fixture('blocked-exit.mjs')).href}`,
+        WITCH_TEST_BLOCKED_EXIT: JSON.stringify({
+          log,
+          fifo: blocked,
+          mode: options.mode,
+          write: options.write,
+          stalled: options.stalledStdout ? output[0]!.cat!.pid : undefined,
+        }),
+        ...options.env,
+      },
+      stdio: ['ignore', 'ignore', 'pipe', ...shared],
+      // its own group, so a timeout can stop the CLI under `sh` too
+      detached: true,
+    });
+
+    child = shell;
+
+    const exited = new Promise<number | null>((resolve) =>
+      shell.once('exit', (code) => resolve(code)),
+    );
+
+    await started(shell);
+    // the shell's own stderr, where its steps around the command report their failures
+    let shellError = '';
+
+    shell
+      .stderr!.setEncoding('utf8')
+      .on('data', (chunk: string) => (shellError += chunk));
+
+    const shellErrorClosed = new Promise<void>((resolve) =>
+      shell.stderr!.once('close', () => resolve()),
+    );
+
+    // libuv's spawn clears O_NONBLOCK on every descriptor it hands over, so the flags are set after it
+    shared.forEach((fd, index) =>
+      fcntlSync(
+        fd,
+        setFlags,
+        (fcntlSync(fd, getFlags) & ~watched) | initial[index + 1]!,
+      ),
+    );
+
+    // the gate's own read end lets the test open its writer and queue the start signal before the shell opens the FIFO
+    writeSync(gate.writer, 'go\n');
     const status = await unlessAborted(exited, signal);
     signal.removeEventListener('abort', hung);
+
+    // the preload resumes a stalled reader at the drain after the settle window; a step that skips the drain leaves it to this
+    for (const { cat } of output) cat?.kill('SIGCONT');
 
     // a shell that failed before recording stdin's flags, leaving the file absent or empty, reports through its status and stderr
     const stdinFlags = await readFile(stdinAfter, 'utf8').catch(
@@ -257,7 +270,7 @@ async function launch(command: string, options: Launch) {
     }
 
     const after = [Number(stdinFlags), ...shared.map(watchedFlags)];
-    closeWriters();
+    shared.forEach(close);
 
     await unlessAborted(
       Promise.all(output.map((stream) => stream.ended)),
@@ -288,15 +301,27 @@ async function launch(command: string, options: Launch) {
       after,
       entries,
       events: entries.flatMap((entry) => entry.event ?? []),
+      settle: entries.filter((entry) => 'settle' in entry || 'poll' in entry),
       resources: entries.findLast((entry) => entry.resources)?.resources as
         string[] | undefined,
     };
   } finally {
-    if (child.exitCode === null && child.signalCode === null)
-      process.kill(-child.pid!, 'SIGKILL');
+    signal.removeEventListener('abort', hung);
 
-    closeWriters();
+    if (
+      child?.pid !== undefined &&
+      child.exitCode === null &&
+      child.signalCode === null
+    )
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch {
+        // a group that ends after the check fails the signal with ESRCH, or EPERM on macOS
+      }
 
+    for (const fd of held) closeSync(fd);
+
+    // a stopped or blocked cat keeps its stdout pipe open after a timeout
     for (const { cat } of output) {
       cat?.kill('SIGCONT');
       cat?.kill();
@@ -376,6 +401,7 @@ test('a control command blocked on a file request exits with its status, complet
     assert.equal(run.stderr, `refused\n${'e'.repeat(write)}`);
     assert.ok(run.resources?.includes('FSReqPromise'), String(run.resources));
     assert.deepEqual(run.events, []);
+    assert.deepEqual(run.settle, throughWindow);
     assertInherited(run);
   }
 });
@@ -390,12 +416,22 @@ test('a small write queued behind a stalled reader reaches stdout before the pro
     stalledStdout: true,
   });
 
-  const queued = run.entries.find((entry) => 'queued' in entry)!;
   assert.equal(run.status, 1, run.stderr);
+  const queued = run.entries.find((entry) => 'queued' in entry);
+  assert.ok(queued, JSON.stringify(run.entries));
   assert.ok(Number(queued.queued) > 0, JSON.stringify(queued));
   assert.equal(queued.needDrain, false);
   assert.equal(run.stdout, 's'.repeat(Number(queued.written)));
   assert.deepEqual(run.events, []);
+  assert.deepEqual(run.settle, throughWindow);
+
+  // the drain that delivers the queued write runs once the window is over, not inside it
+  assert.ok(
+    run.entries.findIndex((entry) => entry.drain) >
+      run.entries.findIndex((entry) => entry.settle === expectedSettleWindow),
+    JSON.stringify(run.entries),
+  );
+
   assertInherited(run);
 });
 
@@ -451,6 +487,7 @@ test('a familiar blocked on a file request exits with its status and complete re
     );
 
     assert.equal(exitedNaturally(run.events), mode === 'none');
+    assert.deepEqual(run.settle, mode === 'none' ? [] : throughWindow);
     assertInherited(run);
   }
 });
@@ -470,6 +507,7 @@ test('a control command launched through the source prefix from outside the chec
   assert.equal(run.stdout, '');
   assert.equal(run.stderr, 'refused\n');
   assert.deepEqual(run.events, []);
+  assert.deepEqual(run.settle, throughWindow);
   assertInherited(run);
 });
 
@@ -485,6 +523,14 @@ for (const mailbox of ['inbox', 'replies'] as const)
     assert.equal(run.status, 1, run.stderr);
     assert.equal(run.stderr, 'refused\n');
     assert.ok(run.entries.some((entry) => entry.stalled));
+
+    // one shared window for both removals
+    assert.deepEqual(
+      run.entries.filter((entry) => 'removal' in entry),
+      [{ removal: 1000 }],
+    );
+
+    assert.deepEqual(run.settle, throughWindow);
     assertInherited(run);
 
     // the inbox removal comes first, so a stalled one leaves both files
@@ -537,6 +583,7 @@ for (const [mode, step, part] of [
     );
 
     assert.deepEqual(run.events, []);
+    assert.deepEqual(run.settle, throughWindow);
 
     // the wait on the held request outlasts the request deadline; the cutoff ends it one window later and the CLI reports while the request stays blocked
     assert.deepEqual(
@@ -570,6 +617,7 @@ test('a blocked file close with no other file request pending exits the same way
   );
 
   assert.deepEqual(run.events, []);
+  assert.deepEqual(run.settle, throughWindow);
   assertInherited(run);
 });
 

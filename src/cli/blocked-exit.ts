@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 const getFlags = 3;
 const setFlags = 4;
 /** how long abandoned file requests get to settle before the process is replaced. */
-const settleWindow = 1000;
+export const settleWindow = 1000;
 const poll = 10;
 
 type Fcntl = (fd: number, command: number, flags?: number) => number;
@@ -90,7 +90,10 @@ function filesPending() {
     .some((name) => name.startsWith('FSReq') || name === 'CloseReq');
 }
 
-/** returns only when the flags can't be restored or `execve` fails, leaving them as they were. */
+/**
+ * if setting a flag or calling `process.execve` throws, try to undo the flag changes.
+ * Node aborts if the `execve` system call fails, so rollback can't run then.
+ */
 function replace({ fcntl, nonblocking }: Snapshot) {
   const changed: [fd: number, flags: number][] = [];
 
@@ -109,7 +112,7 @@ function replace({ fcntl, nonblocking }: Snapshot) {
     try {
       flags = fcntl(fd, getFlags);
     } catch {
-      // a fd closed since the snapshot is no longer shared
+      // a descriptor that can no longer be read can't be restored through it
       continue;
     }
 
