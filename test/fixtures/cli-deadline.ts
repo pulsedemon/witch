@@ -66,6 +66,31 @@ const patches = {
     replacement:
       'await Promise.race([new Promise((resolve) => setImmediate(resolve)), abandoned]);',
   },
+  // the preload's `windowRetry` decides how the wait between process report polls ends
+  'window-retry': {
+    file: 'cli/familiar-run',
+    match: /await Promise\.race\(\[delay\(100\), abandoned\]\);/,
+    replacement: 'await Promise.race([globalThis.windowRetry(), abandoned]);',
+  },
+  'process-window': {
+    file: 'cli/familiar-run',
+    match: /timer = setTimeout\(\(\) => reject\(late\(\)\), controlWindow\);/,
+    replacement:
+      'timer = globalThis.processWindow(() => reject(late()), controlWindow);',
+  },
+  // trace points for the preload's `familiarTrace`: a process report's reply read and validated, and its refusal
+  'reply-validated': {
+    file: 'cli/familiar-run',
+    match: /validatedAt = performance\.now\(\);/,
+    replacement:
+      "validatedAt = performance.now(); globalThis.familiarTrace('validated');",
+  },
+  'report-refused': {
+    file: 'cli/cli-familiar',
+    match: /task\.failed\(outcome\.refused\);/,
+    replacement:
+      "globalThis.familiarTrace('refused'); task.failed(outcome.refused);",
+  },
   'send-deadline': {
     file: 'cli/cli-familiar',
     match: /sending = setTimeout\(/,

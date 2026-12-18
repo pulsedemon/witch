@@ -4,17 +4,13 @@ import { basename, join } from 'node:path';
 import { test } from 'vitest';
 import type { FamiliarAction } from '../../src/agents/familiar-report.js';
 import type { ControlOutcome } from '../../src/persistence/control.js';
+import { controlWindow } from '../../src/persistence/control-window.js';
 import { claudeFamiliar } from '../fixtures/claude-familiar.js';
-import {
-  cliDeadlineHook,
-  shortControlWindow,
-} from '../fixtures/cli-deadline.js';
+import { cliDeadlineHook } from '../fixtures/cli-deadline.js';
 import { scratch } from '../fixtures/scratch.js';
-import { eventually, until, within } from '../fixtures/within.js';
+import { until, within, written } from '../fixtures/within.js';
 
 type Process = Extract<FamiliarAction, { kind: 'familiar-process' }>;
-
-const shortWindow = ['--import', cliDeadlineHook('control-window')];
 
 /** a host that offers process reports and answers each one with `answer`. */
 const offering =
@@ -51,6 +47,64 @@ const alive = (pid: number) => {
   }
 };
 
+/**
+ * a wrapper preload that appends, in the order the wrapper reaches them, each `familiarTrace` event and a `stdin` entry for
+ * every chunk written to the native child's input, whichever call site writes it; `extra` adds hook source with `trace` in scope.
+ */
+async function traced(extra = '') {
+  const root = await scratch('witch-process-trace-');
+  const log = join(root, 'trace');
+  const hook = join(root, 'trace.mjs');
+  // `written` watches the file, so it exists before the wrapper starts
+  await writeFile(log, '');
+
+  await writeFile(
+    hook,
+    `import { appendFileSync } from 'node:fs';
+import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const trace = (event) => appendFileSync(${JSON.stringify(log)}, event + '\\n');
+globalThis.familiarTrace = trace;
+const spawn = childProcess.spawn;
+childProcess.spawn = (...args) => {
+  const child = spawn(...args);
+  const { stdin } = child;
+  if (stdin && String(args[0]).endsWith('/claude')) {
+    const write = stdin.write.bind(stdin);
+    const end = stdin.end.bind(stdin);
+    stdin.write = (chunk, ...rest) => {
+      trace('stdin');
+      return write(chunk, ...rest);
+    };
+    stdin.end = (chunk, ...rest) => {
+      if (chunk != null && typeof chunk !== 'function') trace('stdin');
+      return end(chunk, ...rest);
+    };
+  }
+  return child;
+};
+syncBuiltinESMExports();
+${extra}`,
+  );
+
+  const events = async () =>
+    (await readFile(log, 'utf8')).split('\n').filter(Boolean);
+
+  return { preload: ['--import', hook], log, events };
+}
+
+/** whether every input to the native child followed the `accepting`th validated reply, which must be the last. */
+const sentAfter = (events: string[], accepting: number) => {
+  const validated = events.flatMap((event, index) =>
+    event === 'validated' ? [index] : [],
+  );
+
+  return (
+    validated.length === accepting &&
+    events.indexOf('stdin') > validated.at(-1)!
+  );
+};
+
 /** the stand-in records its launch file once it has read its expected input frames or its input ends, prompt or not, so a complete record counts only with a prompt; a record still being written counts as sent, since the stand-in already has its input. */
 const promptSent = (root: string) =>
   readFile(join(root, 'launched.json'), 'utf8').then(
@@ -70,22 +124,26 @@ const promptSent = (root: string) =>
   );
 
 test('a Claude wrapper reports its own and its native child’s pids and sends the prompt only once Witch accepts them', async () => {
-  let root = '';
-  // whether the native child had its prompt at each poll, the accepting one included
-  const sent: (boolean | undefined)[] = [];
+  const trace = await traced();
+  let polls = 0;
 
   const f = await claudeFamiliar(
     'success',
-    offering(async () => {
-      sent.push(root ? await promptSent(root) : undefined);
-
-      return sent.length < 3
-        ? { kind: 'familiar-pending' }
-        : { kind: 'familiar-updated' };
-    }),
+    offering(() =>
+      ++polls < 3 ? { kind: 'familiar-pending' } : { kind: 'familiar-updated' },
+    ),
+    undefined,
+    [],
+    {
+      preload: [
+        ...trace.preload,
+        '--import',
+        cliDeadlineHook('reply-validated'),
+        '--import',
+        cliDeadlineHook('pending-retry'),
+      ],
+    },
   );
-
-  root = f.root;
 
   try {
     assert.equal(await within(f.closed, 20_000, 'wrapper exit'), 0);
@@ -93,6 +151,7 @@ test('a Claude wrapper reports its own and its native child’s pids and sends t
     assert.ok(report);
     assert.equal(report.wrapper, f.child.pid);
     assert.equal(report.child, await nativePid(f.root));
+    assert.equal(repeats.length, 2);
 
     assert.ok(
       repeats.every(
@@ -100,44 +159,57 @@ test('a Claude wrapper reports its own and its native child’s pids and sends t
       ),
     );
 
-    assert.deepEqual(sent, [false, false, false]);
+    const events = await trace.events();
+    assert.ok(sentAfter(events, 3), events.join(', '));
     assert.ok(await promptSent(f.root));
   } finally {
     await f.close();
   }
 });
 
-test(
-  'a process report Witch keeps answering pending for longer than one control window still sends the prompt once accepted',
-  {
-    timeout: shortControlWindow + 30_000,
-  },
-  async () => {
-    let first: number | undefined;
+test('a process report Witch keeps answering pending for longer than one control window still sends the prompt once accepted', async () => {
+  // each wait between polls moves the wrapper's clocks on by a whole window, so the later replies validate past the first poll's cutoff and mailbox deadline
+  const trace = await traced(`const now = performance.now.bind(performance);
+const wall = Date.now;
+let skipped = 0;
+performance.now = () => now() + skipped;
+Date.now = () => wall() + skipped;
+globalThis.windowRetry = () => {
+  skipped += ${controlWindow};
+  return new Promise((resolve) => setImmediate(resolve));
+};
+`);
 
-    const f = await claudeFamiliar(
-      'success',
-      offering(() => {
-        first ??= performance.now();
+  let polls = 0;
 
-        return performance.now() - first < shortControlWindow + 1000
-          ? { kind: 'familiar-pending' }
-          : { kind: 'familiar-updated' };
-      }),
-      undefined,
-      [],
-      { preload: shortWindow },
-    );
+  const f = await claudeFamiliar(
+    'success',
+    offering(() =>
+      ++polls < 3 ? { kind: 'familiar-pending' } : { kind: 'familiar-updated' },
+    ),
+    undefined,
+    [],
+    {
+      preload: [
+        ...trace.preload,
+        '--import',
+        cliDeadlineHook('reply-validated'),
+        '--import',
+        cliDeadlineHook('window-retry'),
+      ],
+    },
+  );
 
-    try {
-      assert.equal(await f.closed, 0);
-      assert.equal(f.updates().at(-1)?.progress.status, 'completed');
-      assert.ok(await promptSent(f.root));
-    } finally {
-      await f.close();
-    }
-  },
-);
+  try {
+    assert.equal(await f.closed, 0, f.output().stderr);
+    assert.equal(f.updates().at(-1)?.progress.status, 'completed');
+    const events = await trace.events();
+    assert.ok(sentAfter(events, 3), events.join(', '));
+    assert.ok(await promptSent(f.root));
+  } finally {
+    await f.close();
+  }
+});
 
 /** a wrapper preload that holds each process report's inbox removal, logging each held path, whether its report's validation had already run and whether its window timer was already cleared (`_destroyed` is Node's own flag on a cleared timer), then ends the removal bound at once and moves `performance.now()` on by the bound, as if the wait had passed. */
 async function stalledReportCleanup() {
@@ -269,50 +341,88 @@ for (const first of ['familiar-updated', 'familiar-pending'] as const)
     }
   });
 
-test(
-  'a poll Witch leaves unanswered after a pending reply fails the familiar within its window, stops the native child and never sends the prompt',
-  {
-    timeout: shortControlWindow + 30_000,
-  },
-  async ({ signal }) => {
-    let polls = 0;
-    let stoppedAfter: number | undefined;
+test('a poll Witch leaves unanswered after a pending reply fails the familiar within its window, stops the native child and never sends the prompt', async ({
+  signal,
+}) => {
+  // each poll's window is a numbered token that expires only on SIGUSR2; an expired token is spent, as a fired timer is
+  const trace = await traced(`const cancel = globalThis.clearTimeout;
+const tokens = new WeakSet();
+let armed = 0;
+let latest;
+globalThis.processWindow = (expire, ms) => {
+  latest = { window: ++armed, expire, spent: false };
+  tokens.add(latest);
+  trace(\`window \${latest.window} armed \${ms}\`);
+  return latest;
+};
+globalThis.clearTimeout = (handle) => {
+  if (!tokens.has(handle)) return cancel(handle);
+  if (handle.spent) return;
+  handle.spent = true;
+  trace(\`window \${handle.window} cleared\`);
+};
+process.on('SIGUSR2', () => {
+  if (!latest || latest.spent) return;
+  latest.spent = true;
+  trace(\`window \${latest.window} expired\`);
+  latest.expire();
+});
+`);
 
-    const f = await claudeFamiliar(
-      'success',
-      offering(async ({ child }) => {
-        if (++polls === 1) return { kind: 'familiar-pending' };
+  let polls = 0;
 
-        // the host answers one request at a time, so this reply waits only until the wrapper has given up
-        const silent = performance.now();
+  const f = await claudeFamiliar(
+    'success',
+    offering(async ({ wrapper }) => {
+      if (++polls === 1) return { kind: 'familiar-pending' };
 
-        await eventually(
-          signal,
-          'the native child stopped',
-          () => !alive(child),
-        );
+      process.kill(wrapper, 'SIGUSR2');
 
-        stoppedAfter = performance.now() - silent;
+      // the host answers one request at a time, so this reply waits until the wrapper has given up
+      await written(
+        trace.log,
+        async () => (await trace.events()).includes('refused'),
+        signal,
+      );
 
-        return { kind: 'familiar-pending' };
-      }),
-      undefined,
-      [],
-      { preload: shortWindow },
-    );
+      return { kind: 'familiar-pending' };
+    }),
+    undefined,
+    [],
+    {
+      preload: [
+        ...trace.preload,
+        '--import',
+        cliDeadlineHook('process-window'),
+        '--import',
+        cliDeadlineHook('pending-retry'),
+        '--import',
+        cliDeadlineHook('report-refused'),
+      ],
+    },
+  );
 
-    try {
-      assert.equal(await f.closed, 1);
-      assert.ok(stoppedAfter! < shortControlWindow + 10_000);
-      const terminal = f.updates().at(-1);
-      assert.equal(terminal?.progress.status, 'failed');
-      assert.match(terminal.progress.report ?? '', /did not accept it within/);
-      assert.equal(await promptSent(f.root), false);
-    } finally {
-      await f.close();
-    }
-  },
-);
+  try {
+    assert.equal(await f.closed, 1, f.output().stderr);
+
+    assert.deepEqual(await trace.events(), [
+      `window 1 armed ${controlWindow}`,
+      'window 1 cleared',
+      `window 2 armed ${controlWindow}`,
+      'window 2 expired',
+      'refused',
+    ]);
+
+    const terminal = f.updates().at(-1);
+    assert.equal(terminal?.progress.status, 'failed');
+    assert.match(terminal.progress.report ?? '', /did not accept it within/);
+    const [, unanswered] = reports(f.requests);
+    assert.ok(unanswered);
+    assert.equal(alive(unanswered.child), false);
+  } finally {
+    await f.close();
+  }
+});
 
 test('a refused process report fails the familiar, stops its native child and never sends the prompt', async () => {
   const f = await claudeFamiliar(
