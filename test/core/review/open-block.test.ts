@@ -37,7 +37,36 @@ test('a slash divides after an increment, even across a comment, after type argu
     2,
   );
 
-  assert.equal(openBlock('const r = πin / total(\n  1);\n', 1, 1, true), 2);
+  for (const name of ['πin', '𐐀in', '\\u{62}in'])
+    assert.equal(
+      openBlock(`const r = ${name} / total(\n  1);\n`, 1, 1, true),
+      2,
+      name,
+    );
+});
+
+test('a slash starts a regex after an increment and a plus, and in a for-of head', () => {
+  assert.equal(
+    openBlock('let k = x+++/[{]/.source;\nf(\n  1);\n', 1, 2, true),
+    3,
+  );
+
+  assert.equal(
+    openBlock('for (const x of /[{]/.source) {\n  f(x);\n}\n', 1, 3, true),
+    undefined,
+  );
+});
+
+test('a range past its end closes where its block does, though another opens on that line', () => {
+  assert.equal(
+    openBlock(
+      'function first() {\n  a();\n} function next() {\n  b();\n}\n',
+      1,
+      2,
+      true,
+    ),
+    3,
+  );
 });
 
 test('a slash starts a regex after a division and before a `>` outside a tag', () => {
@@ -84,12 +113,35 @@ test("a generator's return type keeps its header through parentheses, type argum
     'Generator<RegExp, keyof { done: boolean }>',
     'Generator<RegExp, readonly { done: boolean }[]>',
     'keyof { done: boolean }',
+    'Generator<RegExp, { if(): void }>',
   ])
     assert.equal(
       openBlock(`function* g(): ${type} {\n  yield /[{]/;\n}\n`, 1, 2, false),
       3,
       type,
     );
+});
+
+test('a for-await loop and a block after a call keep the generator they sit in', () => {
+  assert.equal(
+    openBlock(
+      'async function* g(xs) {\n  for await (const x of xs) {\n    yield /[({]/.test(x);\n  }\n}\n',
+      2,
+      3,
+      true,
+    ),
+    4,
+  );
+
+  assert.equal(
+    openBlock(
+      'function* g() {\n  f()\n  {\n    yield /[{]/;\n  }\n}\n',
+      3,
+      4,
+      true,
+    ),
+    5,
+  );
 });
 
 test("a control statement's head drops a call's pending return type", () => {
@@ -120,6 +172,16 @@ test("a JSX element name can start with an underscore, and a type parameter's ex
   assert.equal(
     openBlock(
       'const f = <_T extends{}>(x: _T) => x;\nconst z = f(\n  1);\n',
+      1,
+      2,
+      true,
+    ),
+    3,
+  );
+
+  assert.equal(
+    openBlock(
+      'const e = <Box extends="button"> ( </Box>;\nf(\n  1);\n',
       1,
       2,
       true,
