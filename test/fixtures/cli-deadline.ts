@@ -52,17 +52,19 @@ const patches = {
     match: /(review\.verifyReceipt\(expected\),\s*)stopDeadline\(\)/,
     replacement: '$1globalThis.reviewDeadline(stopDeadline())',
   },
-  // a process report's reply validates just before its cutoff, however long the host took
+  // a process report's reply validates just before its cutoff, however long the host took, and a held removal moves the clock a whole 1 s bound past
+  // it; set beside the capture, `reportValidated` and `reportTimer` tell that removal whether validation was timed and its window timer cleared
   'validated-cutoff': {
     file: 'cli/familiar-run',
     match: /validatedAt = performance\.now\(\);/,
-    replacement: 'validatedAt = performance.now(); cutoff = validatedAt + 1;',
-    // `_destroyed` is Node's own flag on a cleared timer; the mark shows validation cleared the window timer
-    marker: {
-      match:
-        /(const outcome = await Promise\.race\(\[call, abandoned, expired\]\);)/,
-      replacement: '$1 if (timer._destroyed) MARK',
-    },
+    replacement:
+      'validatedAt = performance.now(); cutoff = validatedAt + 1; globalThis.reportValidated = true; globalThis.reportTimer = timer;',
+  },
+  'pending-retry': {
+    file: 'cli/familiar-run',
+    match: /await Promise\.race\(\[delay\(100\), abandoned\]\);/,
+    replacement:
+      'await Promise.race([new Promise((resolve) => setImmediate(resolve)), abandoned]);',
   },
   'send-deadline': {
     file: 'cli/cli-familiar',
@@ -81,7 +83,7 @@ const patches = {
       replacement: 'MARK unsent ??= setTimeout(',
     },
   },
-  // marks only: the terminal snapshot is pushed once this point is passed
+  // marks only: the wrapper reaches its terminal report call here, which queues the snapshot unless reporting already failed
   'terminal-report': {
     file: 'cli/cli-familiar',
     marker: {
@@ -135,9 +137,12 @@ if (deadline) {
         const mark = `process.getBuiltinModule('node:fs').writeFileSync(${JSON.stringify(decodeURIComponent(markerPath))}, '');`;
         const before = patched;
 
+        // `$` in the marker path would otherwise read as a replacement pattern
         patched = patched.replace(
           marker.match,
-          marker.replacement.replace('MARK', () => mark),
+          marker.replacement.replace('MARK', () =>
+            mark.replaceAll('$', '$$$$'),
+          ),
         );
 
         if (patched === before)
