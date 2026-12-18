@@ -492,6 +492,16 @@ test('a familiar blocked on a file request exits with its status and complete re
   }
 });
 
+test('a file close awaited just before the finishing step is not taken for a pending request', () => {
+  const checks = execFileSync(
+    process.execPath,
+    [fixture('finish-after-close.mjs')],
+    { encoding: 'utf8' },
+  );
+
+  assert.deepEqual(JSON.parse(checks), [[], []]);
+});
+
 test('a control command launched through the source prefix from outside the checkout restores its inherited flags', async (t) => {
   const binding = await host(t);
   const prefix = controlPrefix(binding, join(repository, 'src/cli.ts'));

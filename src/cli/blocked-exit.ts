@@ -1,5 +1,8 @@
 import { constants } from 'node:fs';
-import { setTimeout as delay } from 'node:timers/promises';
+import {
+  setImmediate as nextTurn,
+  setTimeout as delay,
+} from 'node:timers/promises';
 
 /** `fcntl` commands, equal on macOS and Linux. */
 const getFlags = 3;
@@ -61,6 +64,8 @@ export async function finishCommand(): Promise<void> {
 
   if (!snapshot || !process.execve) return;
 
+  // a file request whose promise already settled stays listed until its libuv callback returns
+  await nextTurn();
   const start = performance.now();
 
   while (filesPending() && performance.now() - start < settleWindow)
