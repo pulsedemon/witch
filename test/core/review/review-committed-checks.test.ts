@@ -98,7 +98,7 @@ test('a citation in a link label uses only the linked revision, even across line
   assert.deepEqual(
     failures.map(({ line, message }) => [line, message]),
     [
-      [3, 'a.ts:2 is past the end of a.ts (1 lines)'],
+      [3, 'a.ts:2 is past the end of a.ts (1 line)'],
       [4, 'a.ts:3 is past the end of a.ts (2 lines)'],
     ],
   );
@@ -171,16 +171,16 @@ test('a slash after a variable or parameter named yield outside a generator divi
   );
 });
 
-test('blob checks require an exact GitHub host in URL and scp-style origins', async () => {
+test('blob checks require an exact GitHub host, in any letter case, in links and URL and scp-style origins', async () => {
   const { root, commit } = await committed({ 'a.ts': 'one\n' });
 
   await writeFile(
     join(root, 'plan.md'),
-    `[line](https://github.com/owner/repo/blob/${commit}/a.ts#L2)\n`,
+    `[line](https://github.com/owner/repo/blob/${commit}/a.ts#L2)\n[line](HTTPS://GitHub.com/owner/repo/blob/${commit}/a.ts#L2)\n`,
   );
 
   const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
-  const missing = ['a.ts:2 is past the end of a.ts (1 lines)'];
+  const missing = Array(2).fill('a.ts:2 is past the end of a.ts (1 line)');
 
   for (const [origin, expected] of [
     ['ssh://git@notgithub.com/owner/repo.git', []],
@@ -198,6 +198,47 @@ test('blob checks require an exact GitHub host in URL and scp-style origins', as
       origin,
     );
   }
+});
+
+test('an escaped angle bracket opens no HTML comment that would hide a link', async () => {
+  const { root, commit } = await committed({
+    'plan.md': '\\<!-- [gone](missing.md)\n',
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+  const failures = await checkTargets(root, snapshot, { root, commit });
+
+  assert.deepEqual(
+    failures.map(({ line, message }) => [line, message]),
+    [[1, 'link target missing.md does not exist']],
+  );
+});
+
+test('a padded or double-backtick link label still names an identifier', async () => {
+  const { root, commit } = await committed({
+    'a.ts': 'one\n',
+    'plan.md': '[` nope `](a.ts#L1)\n[``nope``](a.ts#L1)\n',
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+  const failures = await checkTargets(root, snapshot, { root, commit });
+
+  assert.deepEqual(
+    failures.map(({ line, message }) => [line, message]),
+    [
+      [1, '`nope` does not appear at a.ts:1'],
+      [2, '`nope` does not appear at a.ts:1'],
+    ],
+  );
+});
+
+test("a heading's slug drops a whole tag whose attribute holds a >", async () => {
+  const { root, commit } = await committed({
+    'plan.md': '# <span title="1>2">Hello</span>\n\n[x](#hello)\n',
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+  assert.deepEqual(await checkTargets(root, snapshot, { root, commit }), []);
 });
 
 test('committed mechanical checks ignore the untracked alias of a reviewed file', async () => {
@@ -311,7 +352,7 @@ test('lazy quote continuations skip writing rules while checking links and citat
     ),
     [
       [2, 'link target missing.md does not exist'],
-      [2, 'example.ts:9 is past the end of example.ts (1 lines)'],
+      [2, 'example.ts:9 is past the end of example.ts (1 line)'],
       [6, 'uppercase CI in prose'],
       [8, 'em dash in prose'],
       [10, 'uppercase CI in prose'],

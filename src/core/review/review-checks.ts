@@ -663,7 +663,9 @@ function segments(line: string): Segment[] {
   while (index < line.length) {
     // an HTML comment or tag that starts first keeps its backticks
     html.lastIndex = index;
-    const raw = line[index] === '<' ? html.exec(line) : null;
+
+    const raw =
+      line[index] === '<' && !escaped(line, index) ? html.exec(line) : null;
 
     if (raw) {
       flush();
@@ -856,9 +858,13 @@ function resolveLink(
   from: string,
   repository: Repository,
 ): { path: string } | { revision: string; path: string } | undefined {
+  // the scheme and host are case-insensitive, the path isn't
+  const host = /^https:\/\/github\.com\//i.exec(target);
+
   const blob =
-    /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/([^/]+)\/([^?#]+)/.exec(
-      target,
+    host &&
+    /^([^/]+)\/([^/]+)\/blob\/([^/]+)\/([^?#]+)/.exec(
+      target.slice(host[0].length),
     );
 
   if (blob) {
@@ -894,9 +900,12 @@ function decode(text: string): string {
   }
 }
 
-/** a link text that is exactly one quoted identifier. */
+/** a link text that is exactly one quoted identifier, in a code span of any tick count, with CommonMark's padding removed. */
 function quoted(text: string): string | undefined {
-  const name = /^`([^`]+)`$/.exec(text)?.[1];
+  const content = /^(`+)([^`]+)\1$/.exec(text)?.[2];
+
+  const name =
+    content && /^ .*\S.* $/.test(content) ? content.slice(1, -1) : content;
 
   return name && identifier.test(name) ? name : undefined;
 }
@@ -960,7 +969,7 @@ function checkRange(
   if (end > count) {
     fail(
       line,
-      `${shown}:${span(start, end)} is past the end of ${shown} (${count} lines)`,
+      `${shown}:${span(start, end)} is past the end of ${shown} (${count} ${count === 1 ? 'line' : 'lines'})`,
     );
 
     return false;
@@ -1101,11 +1110,14 @@ function slug(
 
   return segments(heading)
     .map((part) =>
-      part.code ? `\uE000${code.push(part.text) - 1}\uE001` : part.raw,
+      part.code
+        ? `\uE000${code.push(part.text) - 1}\uE001`
+        : part.html
+          ? ''
+          : part.raw,
     )
     .join('')
     .trim()
-    .replace(/<\/?[a-z][^>]*>/gi, '')
     .replace(/\*/g, '')
     .replace(
       /(?<![\p{L}\p{N}_])(_+)(?=\S)(.+?)(?<=\S)\1(?![\p{L}\p{N}_])/gu,
