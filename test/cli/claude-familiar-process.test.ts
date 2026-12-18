@@ -9,7 +9,10 @@ import type {
 } from '../../src/persistence/control.js';
 import { controlWindow } from '../../src/persistence/control-window.js';
 import { claudeFamiliar } from '../fixtures/claude-familiar.js';
-import { cliDeadlineHook } from '../fixtures/cli-deadline.js';
+import {
+  cliDeadlineHook,
+  shortControlWindow,
+} from '../fixtures/cli-deadline.js';
 import { scratch } from '../fixtures/scratch.js';
 import { unlessAborted, until, within, written } from '../fixtures/within.js';
 
@@ -161,8 +164,9 @@ test('a Claude wrapper reports its own and its native child’s pids and sends t
 });
 
 test('a process report Witch keeps answering pending for longer than one control window still sends the prompt once accepted', async () => {
-  // each wait between polls moves the wrapper's clocks on by a whole window and fires the timers and promise timers that come
-  // due, so the later replies validate past the first poll's cutoff, mailbox deadline and any window timer still armed
+  // each wait between polls moves the wrapper's clocks on by a whole shortened window and fires the timers and promise timers
+  // that come due, so the later replies validate past the first poll's cutoff, mailbox deadline and any window timer still
+  // armed; each jump stays below the gap the wrapper reports as a suspension
   const trace = await traced(`import timers from 'node:timers/promises';
 const now = performance.now.bind(performance);
 const wall = Date.now;
@@ -201,6 +205,8 @@ timers.setTimeout = (ms = 0, value, options) =>
     armed.set(key, {
       due: performance.now() + ms,
       fire: () => {
+        // a wait its caller already aborted rejects through the real one
+        if (options?.signal?.aborted) return;
         early.abort();
         resolve(value);
       },
@@ -216,7 +222,7 @@ syncBuiltinESMExports();
 globalThis.familiarTrace = (event) =>
   trace(event === 'validated' ? \`validated \${performance.now()}\` : event);
 globalThis.windowRetry = () => {
-  skipped += ${controlWindow};
+  skipped += ${shortControlWindow};
   for (const [key, { due, fire }] of armed)
     if (due <= performance.now()) {
       armed.delete(key);
@@ -242,13 +248,17 @@ globalThis.windowRetry = () => {
         cliDeadlineHook('reply-validated'),
         '--import',
         cliDeadlineHook('window-retry'),
+        '--import',
+        cliDeadlineHook('control-window'),
       ],
     },
   );
 
   try {
     assert.equal(await within(f.closed, 20_000, 'wrapper exit'), 0);
-    assert.equal(f.updates().at(-1)?.progress.status, 'completed');
+    const { progress } = f.updates().at(-1)!;
+    assert.equal(progress.status, 'completed');
+    assert.doesNotMatch(progress.report ?? '', /suspended/);
     const events = await trace.events();
     assert.ok(sentAfter(events, 3), events.join(', '));
 
@@ -256,7 +266,7 @@ globalThis.windowRetry = () => {
       event.startsWith('validated ') ? [Number(event.split(' ')[1])] : [],
     );
 
-    assert.ok(accepted! - first! > controlWindow, events.join(', '));
+    assert.ok(accepted! - first! > shortControlWindow, events.join(', '));
     assert.ok(await promptSent(f.root));
   } finally {
     await f.close();
@@ -309,10 +319,17 @@ syncBuiltinESMExports();
 `,
   );
 
+  // no held cleanup leaves no log
   const stalls = async () =>
-    (await readFile(log, 'utf8'))
-      .trim()
+    (
+      await readFile(log, 'utf8').catch((error: unknown) => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return '';
+
+        throw error;
+      })
+    )
       .split('\n')
+      .filter(Boolean)
       .map(
         (line) =>
           JSON.parse(line) as {
@@ -424,9 +441,9 @@ process.on('SIGUSR2', () => {
   trace(\`window \${latest.window} expired\`);
   latest.expire();
 });
-// the native child's exit carries its wall-clock time, for comparison with the mailbox deadline
+// the refusal and the native child's exit carry their wall-clock times, for comparison with the mailbox deadline
 globalThis.familiarTrace = (event) =>
-  trace(event === 'exited' ? \`exited \${Date.now()}\` : event);
+  trace(event === 'refused' || event === 'exited' ? \`\${event} \${Date.now()}\` : event);
 `);
 
   let polls = 0;
@@ -492,18 +509,31 @@ globalThis.familiarTrace = (event) =>
     answer.resolve();
     assert.equal(await within(f.closed, 20_000, 'wrapper exit'), 1);
     const events = await trace.events();
-    const exited = /^exited (\d+)$/.exec(events.at(-1) ?? '');
-    assert.ok(exited, events.join(', '));
-    // the injected expiry, not the mailbox deadline, ended the run
-    assert.ok(Number(exited[1]) < deadline);
 
-    assert.deepEqual(events.slice(0, -1), [
-      `window 1 armed ${controlWindow}`,
-      'window 1 cleared',
-      `window 2 armed ${controlWindow}`,
-      'window 2 expired',
-      'refused',
-    ]);
+    const at = (name: string) =>
+      Number(
+        events.find((event) => event.startsWith(`${name} `))?.split(' ')[1],
+      );
+
+    assert.deepEqual(
+      events.map((event) => event.replace(/^(refused|exited) \d+$/, '$1')),
+      [
+        `window 1 armed ${controlWindow}`,
+        'window 1 cleared',
+        `window 2 armed ${controlWindow}`,
+        'window 2 expired',
+        'refused',
+        'exited',
+      ],
+    );
+
+    // the injected expiry, not the mailbox deadline, refused the report, and the native child stopped soon after
+    assert.ok(at('refused') < deadline, events.join(', '));
+
+    assert.ok(
+      at('exited') - at('refused') < controlWindow / 2,
+      events.join(', '),
+    );
 
     const terminal = f.updates().at(-1);
     assert.equal(terminal?.progress.status, 'failed');
