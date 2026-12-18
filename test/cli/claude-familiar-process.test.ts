@@ -50,7 +50,7 @@ const nativePid = async (root: string) =>
 /**
  * a wrapper preload that appends, in the order the wrapper sees them, each `familiarTrace` event, a `stdin` entry for every
  * chunk written to the native child's input, whichever call site writes it, `signal <name>` for each signal the wrapper sends
- * that child, and `exited` once it exits; `extra` adds hook source with `trace` in scope and can replace `familiarTrace` to
+ * that child, and `exited <signal or code>` once it exits; `extra` adds hook source with `trace` in scope and can replace `familiarTrace` to
  * annotate events.
  */
 async function traced(extra = '') {
@@ -72,7 +72,7 @@ childProcess.spawn = (...args) => {
   const child = spawn(...args);
   const { stdin } = child;
   if (stdin && String(args[0]).endsWith('/claude')) {
-    child.once('exit', () => globalThis.familiarTrace('exited'));
+    child.once('exit', (code, signal) => globalThis.familiarTrace(\`exited \${signal ?? code}\`));
     const kill = child.kill.bind(child);
     child.kill = (signal = 'SIGTERM') => {
       trace(\`signal \${signal}\`);
@@ -445,7 +445,7 @@ process.on('SIGUSR2', () => {
 // the refusal and the native child's exit carry their wall-clock times, for comparison with the mailbox deadline, and their
 // monotonic times, for the time between them
 globalThis.familiarTrace = (event) =>
-  trace(event === 'refused' || event === 'exited' ? \`\${event} \${Date.now()} \${performance.now()}\` : event);
+  trace(event === 'refused' || event.startsWith('exited') ? \`\${event} \${Date.now()} \${performance.now()}\` : event);
 `);
 
   let polls = 0;
@@ -517,16 +517,18 @@ globalThis.familiarTrace = (event) =>
     assert.equal(await within(f.closed, 20_000, 'wrapper exit'), 1);
     const events = await trace.events();
 
+    // the two times end each annotated event
     const at = (name: string, clock: 'wall' | 'monotonic') =>
       Number(
-        events.find((event) => event.startsWith(`${name} `))?.split(' ')[
-          clock === 'wall' ? 1 : 2
-        ],
+        events
+          .find((event) => event.startsWith(`${name} `))
+          ?.split(' ')
+          .at(clock === 'wall' ? -2 : -1),
       );
 
     assert.deepEqual(
       events.map((event) =>
-        event.replace(/^(refused|exited) [\d.]+ [\d.]+$/, '$1'),
+        event.replace(/^(refused|exited \S+) [\d.]+ [\d.]+$/, '$1'),
       ),
       [
         `window 1 armed ${controlWindow}`,
@@ -535,7 +537,7 @@ globalThis.familiarTrace = (event) =>
         'window 2 expired',
         'refused',
         'signal SIGTERM',
-        'exited',
+        'exited SIGTERM',
       ],
     );
 
@@ -584,13 +586,18 @@ test('a refused process report fails the familiar, stops its native child and ne
     );
 
     // the wrapper's own stop, not an input that ended, ends the child
-    assert.deepEqual(await trace.events(), ['signal SIGTERM', 'exited']);
+    assert.deepEqual(await trace.events(), [
+      'signal SIGTERM',
+      'exited SIGTERM',
+    ]);
   } finally {
     await f.close();
   }
 });
 
-test('a wrapper stopped while its process report is still pending settles stopped and exits without sending the prompt', async () => {
+test('a wrapper stopped while its process report is still pending settles stopped and exits without sending the prompt', async ({
+  signal,
+}) => {
   const trace = await traced();
 
   const f = await claudeFamiliar(
@@ -603,11 +610,13 @@ test('a wrapper stopped while its process report is still pending settles stoppe
     },
   );
 
+  const watching = new AbortController();
+
   try {
     await Promise.race([
       f.received(
         () => reports(f.requests).length >= 2,
-        'a pending process report',
+        AbortSignal.any([signal, watching.signal]),
       ),
       f.closed.then((code) =>
         assert.fail(
@@ -619,8 +628,13 @@ test('a wrapper stopped while its process report is still pending settles stoppe
     f.child.kill('SIGTERM');
     assert.equal(await within(f.closed, 15_000, 'wrapper exit'), 130);
     assert.equal(f.updates().at(-1)?.progress.status, 'stopped');
-    assert.deepEqual(await trace.events(), ['signal SIGTERM', 'exited']);
+
+    assert.deepEqual(await trace.events(), [
+      'signal SIGTERM',
+      'exited SIGTERM',
+    ]);
   } finally {
+    watching.abort();
     await f.close();
   }
 });
