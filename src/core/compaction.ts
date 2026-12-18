@@ -4,6 +4,10 @@ import { waitWhile } from './snapshot.js';
 import { errorMessage } from '../errors.js';
 import type { AgentSession, SendOptions, TurnResult } from '../agents/types.js';
 import type { Phase } from './state.js';
+import type { MemoryScope } from '../memory/memory.js';
+import type { SessionCoordination } from './coordination/coordination.js';
+import { coordinationInstructions } from './coordination/coordination-policy.js';
+import { familiarCommand, witchInstructions } from './prompts.js';
 
 interface Request {
   conversation?: string;
@@ -79,6 +83,31 @@ export async function compactSession(
 
   // a snapshot listener can cancel from inside the notice
   return cancelled() ? interrupted : result;
+}
+
+/** what a compaction no Witch turn covers restores, from the connect's scope and the published claim state; memory stays with the next turn. */
+export function idleCompactionContext(
+  session: AgentSession,
+  root: string,
+  scope: MemoryScope,
+  coordination?: SessionCoordination,
+): string | undefined {
+  try {
+    return witchInstructions({
+      root,
+      scope,
+      controlInstructions:
+        coordination &&
+        coordinationInstructions(
+          coordination.snapshot,
+          coordination.commandPrefixes().control,
+        ),
+      familiarCommand: familiarCommand(session, coordination),
+    });
+  } catch {
+    // a stale activation refuses the prefix; the native hook can't show a notice, so the compaction goes on unrestored
+    return undefined;
+  }
 }
 
 /** native hooks restore context before continuation; a context-only steer covers missing hook restoration. */

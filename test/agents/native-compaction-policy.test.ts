@@ -197,13 +197,14 @@ test("a usage publish that throws in Claude's background context read leaves no 
   }
 });
 
-test('Claude compact hooks retain the current context reader when an older turn releases its reader', async () => {
+test('Claude compact hooks read the newest held reader, and a released reader hands back to the one under it', async () => {
   const policy = new ClaudeContext(() => ({
     getContextUsage: async () => context(1_000_000, 967_000),
     getSettings: async () => ({ sources: [] }),
     applyFlagSettings: async () => {},
   }));
 
+  const idle = policy.bind(async () => 'idle context');
   const old = policy.bind(async () => 'old context');
   const current = policy.bind(async () => 'current accepted context');
   old();
@@ -227,7 +228,51 @@ test('Claude compact hooks retain the current context reader when an older turn 
   });
 
   current();
+
+  assert.deepEqual(await hook(input, undefined, options), {
+    hookSpecificOutput: {
+      hookEventName: 'SessionStart',
+      additionalContext: 'idle context',
+    },
+  });
+
+  idle();
   assert.deepEqual(await hook(input, undefined, options), {});
+});
+
+test("releasing a callback's earlier binding leaves its newer binding answering above a different reader", async () => {
+  const policy = new ClaudeContext(() => ({
+    getContextUsage: async () => context(1_000_000, 967_000),
+    getSettings: async () => ({ sources: [] }),
+    applyFlagSettings: async () => {},
+  }));
+
+  const shared = async () => 'shared context';
+  const first = policy.bind(shared);
+  policy.bind(async () => 'middle context');
+  policy.bind(shared);
+  first();
+  const hook = policy.hooks!.SessionStart![0]!.hooks[0]!;
+
+  assert.deepEqual(
+    await hook(
+      {
+        hook_event_name: 'SessionStart',
+        source: 'compact',
+        session_id: 'session',
+        transcript_path: '/transcript',
+        cwd: '/project',
+      },
+      undefined,
+      { signal: new AbortController().signal },
+    ),
+    {
+      hookSpecificOutput: {
+        hookEventName: 'SessionStart',
+        additionalContext: 'shared context',
+      },
+    },
+  );
 });
 
 const catalog = async () => ({

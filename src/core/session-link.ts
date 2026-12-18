@@ -36,6 +36,7 @@ import {
 } from './state.js';
 import type { ConversationOutput } from './conversation-output.js';
 import type { AccountUsage } from './runtime/usage.js';
+import { idleCompactionContext } from './compaction.js';
 import { CheckoutUse } from './repository/checkout-git.js';
 import type { WorkTreeChanges } from './repository/work-tree-changes.js';
 
@@ -100,6 +101,7 @@ export class SessionLink {
   private connection?: object;
   private disconnecting = false;
   private stopWatchingBackground?: () => void;
+  private stopRestoring?: () => void;
   private aborter?: AbortController;
   private compactions = 0;
   private independentWrites = 0;
@@ -541,6 +543,19 @@ export class SessionLink {
         this.observeCheckout();
       });
 
+      const granted = scope;
+
+      this.stopRestoring = session.restoreCompactionContext?.(async () =>
+        this.connected === session
+          ? idleCompactionContext(
+              session,
+              workspace.root,
+              granted,
+              this.coordination,
+            )
+          : undefined,
+      );
+
       this.sessionProject = scope.project;
       recordSession(conversation, agent, session.info);
       await this.host.save();
@@ -661,6 +676,8 @@ export class SessionLink {
     this.disconnecting = true;
     this.stopWatchingBackground?.();
     this.stopWatchingBackground = undefined;
+    this.stopRestoring?.();
+    this.stopRestoring = undefined;
     this.connected = undefined;
     const keep = (id: string) => this.ownsFamiliar(id) || reviews.has(id);
     const ended = this.ended(keep);
