@@ -140,18 +140,9 @@ async function guarded(
     return (await lines()).find(match)!;
   };
 
-  /** resolves once a line matching `match` follows the first `marker` line. */
-  const follows = (marker: string, match: (line: string) => boolean) =>
-    written(
-      log,
-      async () => {
-        const all = await lines();
-        const at = all.indexOf(marker);
-
-        return at !== -1 && all.slice(at + 1).some(match);
-      },
-      signal,
-    );
+  /** resolves once the log's lines satisfy `check`. */
+  const seen = (check: (lines: string[]) => boolean) =>
+    written(log, async () => check(await lines()), signal);
 
   const member = async () => {
     // a command that ends first settles the run instead of logging its member
@@ -177,8 +168,9 @@ async function guarded(
     close,
     lock,
     exited: guard.exited,
+    log,
     logged,
-    follows,
+    seen,
     member,
     free: async () => {
       const probe = await tryOpenLocked(path, constants.O_RDONLY);
@@ -209,15 +201,22 @@ test('a released command leaves its lock with the guard until a member ignoring 
 test('the guard repeats the stop after the caller is released', async ({
   signal,
 }) => {
-  const command = await guarded(signal, (log) => memberScript(log), {
-    probe: true,
-  });
-
+  const command = await guarded(signal, (log) => memberScript(log));
   const member = await command.member();
   command.close.abort(new NativeStop({ deadline: performance.now() }));
   command.stop.abort();
   await assert.rejects(command.run, NativeStopTimeout);
-  await command.follows('released', (line) => line === 'stop');
+  await appendFile(command.log, 'caller released\n');
+
+  // the stop through stdin can arrive after the marker too, so only a second SIGTERM shows the guard repeated it
+  await command.seen((lines) => {
+    const terms = lines.filter((line) => line === 'term').length;
+
+    return (
+      terms >= 2 && lines.indexOf('caller released') < lines.lastIndexOf('term')
+    );
+  });
+
   await command.lock.close();
   process.kill(member, 'SIGKILL');
   await command.exited();
