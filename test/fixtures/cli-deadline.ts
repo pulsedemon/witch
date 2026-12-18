@@ -52,7 +52,7 @@ const patches = {
     match: /(review\.verifyReceipt\(expected\),\s*)stopDeadline\(\)/,
     replacement: '$1globalThis.reviewDeadline(stopDeadline())',
   },
-  // a process report's reply validates just before its cutoff, however long the host took, and a held removal moves the clock a whole 1 s bound past
+  // the cutoff falls 1 ms after a process report's reply passes mailbox validation, and a held removal moves the clock a whole 1 s bound past
   // it; set beside the capture, `reportValidated` and `reportTimer` tell that removal whether validation was timed and its window timer cleared
   'validated-cutoff': {
     file: 'cli/familiar-run',
@@ -136,6 +136,11 @@ if (deadline) {
   const patch = patches[deadline];
   const { file } = patch;
   const marker = 'marker' in patch ? patch.marker : undefined;
+
+  // a marker-only hook loaded without its path would leave the source unchanged
+  if (!('match' in patch) && !markerPath)
+    throw new Error(`${deadline} needs a marker path`);
+
   const cli = process.argv[1]!;
   const target = new URL(file + extname(cli), pathToFileURL(cli)).href;
 

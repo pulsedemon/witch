@@ -89,7 +89,7 @@ ${extra}`,
 /** whether every input to the native child followed the `accepting`th validated reply, which must be the last. */
 const sentAfter = (events: string[], accepting: number) => {
   const validated = events.flatMap((event, index) =>
-    event === 'validated' ? [index] : [],
+    event.startsWith('validated') ? [index] : [],
   );
 
   return (
@@ -206,6 +206,9 @@ timers.setTimeout = (ms = 0, value, options) =>
       .finally(() => armed.delete(key));
   });
 syncBuiltinESMExports();
+// the wrapper's clock at each validated reply
+globalThis.familiarTrace = (event) =>
+  trace(event === 'validated' ? \`validated \${performance.now()}\` : event);
 globalThis.windowRetry = () => {
   skipped += ${controlWindow};
   for (const [key, { due, fire }] of armed)
@@ -242,6 +245,12 @@ globalThis.windowRetry = () => {
     assert.equal(f.updates().at(-1)?.progress.status, 'completed');
     const events = await trace.events();
     assert.ok(sentAfter(events, 3), events.join(', '));
+
+    const [first, , accepted] = events.flatMap((event) =>
+      event.startsWith('validated ') ? [Number(event.split(' ')[1])] : [],
+    );
+
+    assert.ok(accepted! - first! > controlWindow, events.join(', '));
     assert.ok(await promptSent(f.root));
   } finally {
     await f.close();
@@ -407,7 +416,9 @@ process.on('SIGUSR2', () => {
 `);
 
   let polls = 0;
+  let stoppedAfter: number | undefined;
   const launched = Promise.withResolvers<ChildProcess>();
+  const wrapperExited = new AbortController();
 
   const f = await claudeFamiliar(
     'success',
@@ -416,13 +427,17 @@ process.on('SIGUSR2', () => {
 
       // the fixture's own handle, not the pid under test
       (await launched.promise).kill('SIGUSR2');
+      const expired = performance.now();
 
-      // the host answers one request at a time, so this reply waits until the wrapper has given up and its native child exited
+      // the host answers one request at a time, so this reply waits until the wrapper has given up and its native child
+      // exited; a wrapper that exits first ends the wait and fails on its trace
       await written(
         trace.log,
         async () => (await trace.events()).includes('exited'),
-        signal,
-      );
+        AbortSignal.any([signal, wrapperExited.signal]),
+      ).catch(() => {});
+
+      stoppedAfter = performance.now() - expired;
 
       return { kind: 'familiar-pending' };
     }),
@@ -442,6 +457,7 @@ process.on('SIGUSR2', () => {
   );
 
   launched.resolve(f.child);
+  void f.closed.finally(() => wrapperExited.abort());
 
   try {
     assert.equal(await f.closed, 1, f.output().stderr);
@@ -455,6 +471,8 @@ process.on('SIGUSR2', () => {
       'exited',
     ]);
 
+    // the stop follows the refusal, well inside the real mailbox deadline that would otherwise end the run
+    assert.ok(stoppedAfter! < controlWindow / 2);
     const terminal = f.updates().at(-1);
     assert.equal(terminal?.progress.status, 'failed');
     assert.match(terminal.progress.report ?? '', /did not accept it within/);
