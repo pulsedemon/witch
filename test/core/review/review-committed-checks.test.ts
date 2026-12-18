@@ -123,11 +123,12 @@ test('full, collapsed and shortcut references keep the code in their labels', as
   );
 });
 
-test('a slash after yield starts a regex but a slash after a yield property divides', async () => {
+test('a slash after yield in a generator starts a regex but a slash after a yield property divides', async () => {
   const { root, commit } = await committed({
-    'plan.md': '`g.ts:2-3`\n`g.ts:1-3`\n`g.ts:5-6`\n',
+    'plan.md':
+      '`g.ts:2-3`\n`g.ts:1-3`\n`g.ts:5-6`\n`g.ts:10-11`\n`g.ts:13-14`\n',
     'g.ts':
-      'function* matches(input: string) {\n  const text = input.trim();\n  yield /[{]/u.test(text);\n}\nconst ratio = item.yield / total(\n  1,\n  2,\n);\n',
+      'function* matches(input: string) {\n  const text = input.trim();\n  yield /[{]/u.test(text);\n}\nconst ratio = item.yield / total(\n  1,\n  2,\n);\nclass Walker {\n  *walk(text: string) {\n    yield /[{]/u.test(text);\n  }\n  static *each(text: string) {\n    yield /[{]/u.test(text);\n  }\n}\n',
   });
 
   const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
@@ -138,6 +139,29 @@ test('a slash after yield starts a regex but a slash after a yield property divi
     [
       [2, 'range ends at line 3, but a block it opens closes at line 4'],
       [3, 'range ends at line 6, but a block it opens closes at line 8'],
+      [4, 'range ends at line 11, but a block it opens closes at line 12'],
+      [5, 'range ends at line 14, but a block it opens closes at line 15'],
+    ],
+  );
+});
+
+test('a slash after a variable or parameter named yield outside a generator divides', async () => {
+  const { root, commit } = await committed({
+    'plan.md': '`script.js:1-2`\n`nested.js:3-4`\n',
+    'script.js':
+      'const yield = 12;\nconst ratio = yield / total(\n  1, 2\n);\n',
+    'nested.js':
+      'function* outer() {\n  function inner(yield) {\n    return yield / total(\n      1, 2\n    );\n  }\n}\n',
+  });
+
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+  const failures = await checkTargets(root, snapshot, { root, commit });
+
+  assert.deepEqual(
+    failures.map(({ line, message }) => [line, message]),
+    [
+      [1, 'range ends at line 2, but a block it opens closes at line 4'],
+      [2, 'range ends at line 4, but a block it opens closes at line 5'],
     ],
   );
 });
