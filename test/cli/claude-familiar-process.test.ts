@@ -242,6 +242,8 @@ for (const first of ['familiar-updated', 'familiar-pending'] as const)
       );
 
       assert.ok(stall, 'the first poll held its cleanup');
+      // a pending reply polls again; an accepted one doesn't
+      assert.equal(polls, first === 'familiar-pending' ? 2 : 1);
 
       assert.ok(
         (await stalls()).every(({ validated }) => validated),

@@ -137,9 +137,12 @@ if (deadline) {
         const mark = `process.getBuiltinModule('node:fs').writeFileSync(${JSON.stringify(decodeURIComponent(markerPath))}, '');`;
         const before = patched;
 
+        // `$` in the marker path would otherwise read as a replacement pattern
         patched = patched.replace(
           marker.match,
-          marker.replacement.replace('MARK', () => mark),
+          marker.replacement.replace('MARK', () =>
+            mark.replaceAll('$', '$$$$'),
+          ),
         );
 
         if (patched === before)

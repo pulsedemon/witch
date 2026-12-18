@@ -5,7 +5,6 @@ import { syncBuiltinESMExports } from 'node:module';
 import { basename, dirname, join } from 'node:path';
 import timerPromises, { setImmediate } from 'node:timers/promises';
 import { onTestFinished, test, vi } from 'vitest';
-import type { MockInstance } from 'vitest';
 import {
   callControl,
   ControlHost,
@@ -271,14 +270,15 @@ test('a request queued behind a slow handler is withdrawn at its deadline and ne
   );
 
   const id = await queued.ended(withdrawn);
-  vi.setSystemTime(deadline);
-  await assert.rejects(withdrawn, ControlWithdrawn);
 
+  // checked before the clock moves: a taken request would keep the client polling on the frozen clock
   assert.ok(
     !taken().includes(id),
     'the host took a request behind a busy handler',
   );
 
+  vi.setSystemTime(deadline);
+  await assert.rejects(withdrawn, ControlWithdrawn);
   gate.resolve();
   assert.equal((await slow).kind, 'released');
   await opened.drain();
@@ -325,7 +325,14 @@ test('a concurrent request is answered beside a stalled handler while other requ
   await within(reached.promise, 3000, 'the stalled handler');
   const queued = send(release(), Date.now() + 10_000);
   const withdrawn = send(release(), deadline);
-  await third.ended(withdrawn);
+  const id = await third.ended(withdrawn);
+
+  // checked before the clock moves: a taken request would keep the client polling on the frozen clock
+  assert.ok(
+    !taken().includes(id),
+    'the host took a request behind a busy handler',
+  );
+
   vi.setSystemTime(deadline);
   await assert.rejects(withdrawn, ControlWithdrawn);
 
@@ -376,7 +383,13 @@ test('closing waits for a handler still running after its scan ended', async () 
   assert.equal(closed, false);
   gate.resolve();
   await closing;
-  assert.ok(await replied(join(replies(bound), `${request.id}.json`)));
+
+  assert.deepEqual(
+    JSON.parse(
+      await files.readFile(join(replies(bound), `${request.id}.json`), 'utf8'),
+    ),
+    { ...released, id: request.id },
+  );
 });
 
 test('with no host reading the mailbox an arbitrated request is withdrawn at its deadline', async () => {
@@ -468,6 +481,12 @@ test('a taken request whose deadline passes right after the host reads the clock
     ...released,
     id: request.id,
   });
+
+  // the stub gave the reading just before the deadline and at least one after it
+  assert.ok(
+    reads > 2,
+    "the clock never crossed the deadline after the take's recheck",
+  );
 
   assert.deepEqual(failures, []);
 });
@@ -917,19 +936,31 @@ test('a bounded call keeps a reply validated before its last limit while the rem
   vi.useFakeTimers({ toFake: ['Date'], now: 1000 });
   const bound = await binding();
   await host(bound, async () => released);
-  let armed: MockInstance<typeof setTimeout> | undefined;
+  // the clock passes the last limit as the removals stall
+  const removal = stallRemovals(() => vi.setSystemTime(1200 + window));
+  const schedule = globalThis.setTimeout;
+  const armed: { callback: () => void; timer: NodeJS.Timeout }[] = [];
 
-  // the clock passes the last limit as the removals stall, and timers armed from then on are recorded
-  const removal = stallRemovals(() => {
-    vi.setSystemTime(1200 + window);
-    armed ??= vi.spyOn(globalThis, 'setTimeout');
-  });
+  // only the control module's timers, so the runner's own stay untouched
+  vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+    callback: () => void,
+    ...rest: number[]
+  ) => {
+    const timer = schedule(callback, ...rest);
+
+    if (new Error().stack?.includes('/persistence/control.'))
+      armed.push({ callback, timer });
+
+    return timer;
+  }) as typeof setTimeout);
 
   const calling = bounded(bound, 1200);
   assert.equal(await removal.requested(calling), 1000);
 
-  // a cutoff armed over the cleanup ends the call here, before the removal bound does
-  for (const [callback] of armed!.mock.calls) (callback as () => void)();
+  // any timer the call left running over the cleanup, such as a cutoff armed before it, fires here before the removal
+  // bound ends; Node marks a fired or cleared timer `_destroyed`
+  for (const { callback, timer } of armed)
+    if (!(timer as unknown as { _destroyed: boolean })._destroyed) callback();
 
   removal.end();
   assert.equal((await calling).kind, 'released');
