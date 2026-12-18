@@ -19,7 +19,6 @@ type Process = Extract<FamiliarAction, { kind: 'familiar-process' }>;
 const offering =
   (
     answer: (
-      action: Process,
       request: ControlRequest,
     ) => Promise<ControlOutcome> | ControlOutcome,
   ) =>
@@ -32,7 +31,7 @@ const offering =
         processReport: true as const,
       };
 
-    if (action.kind === 'familiar-process') return answer(action, request);
+    if (action.kind === 'familiar-process') return answer(request);
 
     return { kind: 'familiar-updated' as const };
   };
@@ -48,7 +47,7 @@ const nativePid = async (root: string) =>
 /**
  * a wrapper preload that appends, in the order the wrapper sees them, each `familiarTrace` event, a `stdin` entry for every
  * chunk written to the native child's input, whichever call site writes it, and `exited` once that child exits; `extra` adds
- * hook source with `trace` in scope.
+ * hook source with `trace` in scope and can replace `familiarTrace` to annotate events.
  */
 async function traced(extra = '') {
   const root = await scratch('witch-process-trace-');
@@ -69,7 +68,7 @@ childProcess.spawn = (...args) => {
   const child = spawn(...args);
   const { stdin } = child;
   if (stdin && String(args[0]).endsWith('/claude')) {
-    child.once('exit', () => trace('exited'));
+    child.once('exit', () => globalThis.familiarTrace('exited'));
     const write = stdin.write.bind(stdin);
     const end = stdin.end.bind(stdin);
     stdin.write = (chunk, ...rest) => {
@@ -425,6 +424,9 @@ process.on('SIGUSR2', () => {
   trace(\`window \${latest.window} expired\`);
   latest.expire();
 });
+// the native child's exit carries its wall-clock time, for comparison with the mailbox deadline
+globalThis.familiarTrace = (event) =>
+  trace(event === 'exited' ? \`exited \${Date.now()}\` : event);
 `);
 
   let polls = 0;
@@ -434,7 +436,7 @@ process.on('SIGUSR2', () => {
 
   const f = await claudeFamiliar(
     'success',
-    offering(async (_, { deadline }) => {
+    offering(async ({ deadline }) => {
       if (++polls === 1) return { kind: 'familiar-pending' };
 
       unanswered.resolve(deadline);
@@ -479,25 +481,28 @@ process.on('SIGUSR2', () => {
     const stopped = await Promise.race([
       written(
         trace.log,
-        async () => (await trace.events()).includes('exited'),
+        async () =>
+          (await trace.events()).some((event) => event.startsWith('exited')),
         AbortSignal.any([signal, watching.signal]),
       ),
       f.closed.then(() => false),
     ]);
 
     assert.ok(stopped, 'the wrapper exited before its native child');
-    // the injected expiry, not the mailbox deadline, ended the run
-    assert.ok(Date.now() < deadline);
     answer.resolve();
     assert.equal(await within(f.closed, 20_000, 'wrapper exit'), 1);
+    const events = await trace.events();
+    const exited = /^exited (\d+)$/.exec(events.at(-1) ?? '');
+    assert.ok(exited, events.join(', '));
+    // the injected expiry, not the mailbox deadline, ended the run
+    assert.ok(Number(exited[1]) < deadline);
 
-    assert.deepEqual(await trace.events(), [
+    assert.deepEqual(events.slice(0, -1), [
       `window 1 armed ${controlWindow}`,
       'window 1 cleared',
       `window 2 armed ${controlWindow}`,
       'window 2 expired',
       'refused',
-      'exited',
     ]);
 
     const terminal = f.updates().at(-1);
