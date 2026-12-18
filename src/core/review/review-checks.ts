@@ -50,7 +50,9 @@ const scripts = new Set([
   '.cjs',
 ]);
 
-const identifier = /^[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)*(\(\))?$/;
+const identifier =
+  /^[$_\p{ID_Start}][$\p{ID_Continue}]*(\.[$_\p{ID_Start}][$\p{ID_Continue}]*)*(\(\))?$/u;
+
 const citation = /^([^\s:`]+):(\d+)(?:-(\d+))?$/;
 
 type Fail = (line: number, message: string) => void;
@@ -176,6 +178,13 @@ export async function checkTargets(
 
         const shown =
           'revision' in target ? target.path : relative(cwd, target.path);
+
+        // a decoded %00 names no file, and the filesystem and Git reject it
+        if (target.path.includes('\0')) {
+          fail(number, `link target ${link.target} does not exist`);
+
+          continue;
+        }
 
         // an empty fragment and #top go to the top of any page
         const anchor = link.anchor?.toLowerCase() === 'top' ? '' : link.anchor;
@@ -498,7 +507,7 @@ interface MarkdownLine {
 }
 
 const singleLineBlock =
-  /^ {0,3}(?:#{1,6}(?:\s|$)|([-*_])(?:[ \t]*\1){2,}[ \t]*$|[-=]+[ \t]*$)/;
+  /^ {0,3}(?:#{1,6}(?:\s|$)|([-*_])(?:[ \t]*\1){2,}[ \t]*$|(?:-+|=+)[ \t]*$)/;
 
 function* markdownProse(
   text: string,
@@ -1058,7 +1067,7 @@ function anchors(text: string): Set<string> {
 
     if (
       !line.trim() ||
-      /^ {0,3}(#|[-*+]\s|\d+[.)]\s|>)/.test(line) ||
+      /^ {0,3}(#{1,6}(?:\s|$)|[-*+]\s|\d+[.)]\s|>)/.test(line) ||
       /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/.test(line) ||
       underline.test(line)
     ) {
