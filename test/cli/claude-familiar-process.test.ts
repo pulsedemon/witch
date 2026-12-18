@@ -98,16 +98,10 @@ const sentAfter = (events: string[], accepting: number) => {
   );
 };
 
-/** the stand-in records its launch file once it has read its expected input frames or its input ends, prompt or not, so a complete record counts only with a prompt; a record still being written counts as sent, since the stand-in already has its input. */
+/** the stand-in records its launch file once it has read its expected input frames or its input ends, prompt or not, so a record counts only with a prompt; read it after the wrapper exits, which waits for the stand-in to close. */
 const promptSent = (root: string) =>
   readFile(join(root, 'launched.json'), 'utf8').then(
-    (text) => {
-      try {
-        return (JSON.parse(text) as { prompt?: unknown }).prompt !== undefined;
-      } catch {
-        return true;
-      }
-    },
+    (text) => (JSON.parse(text) as { prompt?: unknown }).prompt !== undefined,
     (error: unknown) => {
       // another failure, such as running out of descriptors, can't show the prompt is absent
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
@@ -161,12 +155,15 @@ test('a Claude wrapper reports its own and its native child’s pids and sends t
 });
 
 test('a process report Witch keeps answering pending for longer than one control window still sends the prompt once accepted', async () => {
-  // each wait between polls moves the wrapper's clocks on by a whole window and fires the timers that come due, so the later
-  // replies validate past the first poll's cutoff, mailbox deadline and any window timer still armed
-  const trace = await traced(`const now = performance.now.bind(performance);
+  // each wait between polls moves the wrapper's clocks on by a whole window and fires the timers and promise timers that come
+  // due, so the later replies validate past the first poll's cutoff, mailbox deadline and any window timer still armed
+  const trace = await traced(`import timers from 'node:timers/promises';
+const now = performance.now.bind(performance);
 const wall = Date.now;
 const arm = globalThis.setTimeout;
 const cancel = globalThis.clearTimeout;
+const wait = timers.setTimeout;
+// each pending timer's virtual due time and how to fire it early
 const armed = new Map();
 let skipped = 0;
 performance.now = () => now() + skipped;
@@ -176,20 +173,45 @@ globalThis.setTimeout = (callback, ms = 0, ...args) => {
     armed.delete(timer);
     callback(...args);
   }, ms);
-  armed.set(timer, { due: performance.now() + ms, callback, args });
+  armed.set(timer, {
+    due: performance.now() + ms,
+    fire: () => {
+      cancel(timer);
+      callback(...args);
+    },
+  });
   return timer;
 };
 globalThis.clearTimeout = (timer) => {
   armed.delete(timer);
   cancel(timer);
 };
+// the real wait keeps its own abort and ref behavior; firing early abandons it
+timers.setTimeout = (ms = 0, value, options) =>
+  new Promise((resolve, reject) => {
+    const early = new AbortController();
+    const key = {};
+    const signal = options?.signal ? AbortSignal.any([options.signal, early.signal]) : early.signal;
+    armed.set(key, {
+      due: performance.now() + ms,
+      fire: () => {
+        early.abort();
+        resolve(value);
+      },
+    });
+    wait(ms, value, { ...options, signal })
+      .then(resolve, (error) => {
+        if (!early.signal.aborted) reject(error);
+      })
+      .finally(() => armed.delete(key));
+  });
+syncBuiltinESMExports();
 globalThis.windowRetry = () => {
   skipped += ${controlWindow};
-  for (const [timer, { due, callback, args }] of armed)
+  for (const [key, { due, fire }] of armed)
     if (due <= performance.now()) {
-      armed.delete(timer);
-      cancel(timer);
-      callback(...args);
+      armed.delete(key);
+      fire();
     }
   return new Promise((resolve) => setImmediate(resolve));
 };
