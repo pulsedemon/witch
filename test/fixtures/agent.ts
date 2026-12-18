@@ -181,6 +181,8 @@ export class FixtureAgent implements AgentAdapter {
   modelsSkills?: Skill[];
   /** what a completed turn reports as its session's usage. */
   turnUsage?: Usage;
+  /** the compact-hook readers its sessions hold, newest last, which Claude's hook reads from the end. */
+  readonly compactionReaders: (() => Promise<string | undefined>)[] = [];
   /** runs before a connect does anything else. */
   beforeConnect?: (options: SessionOptions) => Promise<void>;
   /** runs before checkModel decides. */
@@ -298,8 +300,19 @@ export class FixtureAgent implements AgentAdapter {
     const takesModel = () =>
       !closed && !!turn && !shell && (this.takesModel || replied());
 
+    const readers = this.compactionReaders;
+
     const session: AgentSession = {
       checkoutStopped,
+      restoreCompactionContext: (read) => {
+        readers.push(read);
+
+        return () => {
+          const index = readers.lastIndexOf(read);
+
+          if (index >= 0) readers.splice(index, 1);
+        };
+      },
       get info() {
         return info;
       },

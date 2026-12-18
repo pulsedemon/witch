@@ -39,7 +39,12 @@ import {
   peerAnswerOutputSchema,
   type PeerAnswerBatch,
 } from './coordination/peer-answers.js';
-import { nativePrompt, shellCommand, skillCall } from './prompts.js';
+import {
+  familiarCommand,
+  nativePrompt,
+  shellCommand,
+  skillCall,
+} from './prompts.js';
 import {
   mergeInstruction,
   type MergeFollowup,
@@ -907,13 +912,7 @@ export class TurnRunner {
           coordination: resent ? resent.coordination : coordination,
           pendingContext: resent ? undefined : pendingContext,
           command: resent ? undefined : command,
-          familiarCommand:
-            session.familiar && this.coordination
-              ? {
-                  command: this.coordination.commandPrefixes().familiar,
-                  runtime: session.info.agent,
-                }
-              : undefined,
+          familiarCommand: familiarCommand(session, this.coordination),
           familiarLaunchCommand: this.coordination?.familiarLaunchCommand(
             activity.id,
           ),
@@ -1110,111 +1109,117 @@ export class TurnRunner {
             generation = this.link.generation;
             let watch: ClaimPolicyWatch | undefined = undefined;
 
-            const stopResend = resendAfterCompaction(
-              session,
-              {
-                link: this.link,
-                compaction: this.compaction,
-                host: this.host,
-                resends: this.resends,
-              },
-              async () => {
-                const current = await this.coordination?.context(scope.project);
+            const stopResend = answer // an answer runs in its own process, leaving the owner's idle restorer
+              ? undefined
+              : resendAfterCompaction(
+                  session,
+                  {
+                    link: this.link,
+                    compaction: this.compaction,
+                    host: this.host,
+                    resends: this.resends,
+                  },
+                  async () => {
+                    const current = await this.coordination?.context(
+                      scope.project,
+                    );
 
-                return {
-                  text: (await context({ coordination: current })).context,
-                  policy: current?.snapshot,
-                };
-              },
-              (policy) => watch?.delivered(policy),
-            );
+                    return {
+                      text: (await context({ coordination: current })).context,
+                      policy: current?.snapshot,
+                    };
+                  },
+                  (policy) => watch?.delivered(policy),
+                );
 
-            if (eligible && inbox)
-              reports = this.reserveFamiliarReports(
-                inbox,
-                checking,
-                () => over() || blocked(),
-                silent === 'reports',
+            try {
+              if (eligible && inbox)
+                reports = this.reserveFamiliarReports(
+                  inbox,
+                  checking,
+                  () => over() || blocked(),
+                  silent === 'reports',
+                );
+
+              const dispatch = () => {
+                if (over() || blocked() || (bound && checking.aborted))
+                  return false;
+
+                const why = lost();
+
+                if (why !== undefined) refused?.(why);
+
+                return why === undefined;
+              };
+
+              const join = () => {
+                if (typed) steering = this.host.steerQueued();
+              };
+
+              const submission =
+                pendingHandoff || choice
+                  ? turnSubmission(
+                      this.host.files(),
+                      session,
+                      placement,
+                      dispatch,
+                      input.context === undefined ? 'input' : 'context',
+                      {
+                        submitted: join,
+                        choice,
+                        beforeContext: reports?.beforeContext,
+                      },
+                    )
+                  : undefined;
+
+              const sending = session.send(input.prompt, {
+                ...submission,
+                skill: skillCall(prompt, this.host.snapshot().skills),
+                context: input.context,
+                ...(report?.handoff && { canInjectContext: checked }),
+                ...((placement || canDispatch || typed) && {
+                  canDispatch: dispatch,
+                }),
+                ...(reports
+                  ? { familiarReports: reports.prepare }
+                  : report && {
+                      familiarReports: report.handoff
+                        ? async () =>
+                            (await checked()) ? [report.text] : false
+                        : [report.text],
+                    }),
+                purpose: purposes[kind],
+                answer: batch && {
+                  outputSchema: peerAnswerOutputSchema,
+                  requestFile: batch.file,
+                },
+                images,
+                ...(typed && { typed }),
+              });
+
+              inputSent = true;
+
+              watch = watchClaimPolicy(
+                this.coordination,
+                kind === 'turn' || kind === 'correction' || steerable
+                  ? coordination?.snapshot
+                  : undefined,
+                (text) =>
+                  !this.host.cancelled() && this.link.session === session
+                    ? session.steer(text, { contextOnly: true })
+                    : Promise.resolve(false),
               );
 
-            const dispatch = () => {
-              if (over() || blocked() || (bound && checking.aborted))
-                return false;
+              // a moved turn must spend its own batch before any follower can replace its receipt.
+              if (!submission?.onWrite) join();
 
-              const why = lost();
+              result = await sending.finally(() => watch?.stop());
 
-              if (why !== undefined) refused?.(why);
-
-              return why === undefined;
-            };
-
-            const join = () => {
-              if (typed) steering = this.host.steerQueued();
-            };
-
-            const submission =
-              pendingHandoff || choice
-                ? turnSubmission(
-                    this.host.files(),
-                    session,
-                    placement,
-                    dispatch,
-                    input.context === undefined ? 'input' : 'context',
-                    {
-                      submitted: join,
-                      choice,
-                      beforeContext: reports?.beforeContext,
-                    },
-                  )
-                : undefined;
-
-            const sending = session.send(input.prompt, {
-              ...submission,
-              skill: skillCall(prompt, this.host.snapshot().skills),
-              context: input.context,
-              ...(report?.handoff && { canInjectContext: checked }),
-              ...((placement || canDispatch || typed) && {
-                canDispatch: dispatch,
-              }),
-              ...(reports
-                ? { familiarReports: reports.prepare }
-                : report && {
-                    familiarReports: report.handoff
-                      ? async () => ((await checked()) ? [report.text] : false)
-                      : [report.text],
-                  }),
-              purpose: purposes[kind],
-              answer: batch && {
-                outputSchema: peerAnswerOutputSchema,
-                requestFile: batch.file,
-              },
-              images,
-              ...(typed && { typed }),
-            });
-
-            inputSent = true;
-
-            watch = watchClaimPolicy(
-              this.coordination,
-              kind === 'turn' || kind === 'correction' || steerable
-                ? coordination?.snapshot
-                : undefined,
-              (text) =>
-                !this.host.cancelled() && this.link.session === session
-                  ? session.steer(text, { contextOnly: true })
-                  : Promise.resolve(false),
-            );
-
-            // a moved turn must spend its own batch before any follower can replace its receipt.
-            if (!submission?.onWrite) join();
-
-            result = await sending.finally(() => {
-              watch?.stop();
-              stopResend();
-            });
-
-            if (requests)
-              await recordPeerAnswers(result, requests, this.coordination!);
+              if (requests)
+                await recordPeerAnswers(result, requests, this.coordination!);
+            } finally {
+              stopResend?.();
+            }
           }
         }
       } catch (error) {

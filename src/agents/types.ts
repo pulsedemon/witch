@@ -544,7 +544,7 @@ export interface AgentSession {
   /** current native context percentage, or undefined when no usable sample is available. */
   contextUsage(): Promise<number | undefined>;
 
-  /** supplies context through a native hook that runs before post-compaction inference. */
+  /** supplies context through a native hook that runs before post-compaction inference; the newest binding not yet removed answers. */
   restoreCompactionContext?(
     read: () => Promise<string | undefined>,
   ): () => void;
