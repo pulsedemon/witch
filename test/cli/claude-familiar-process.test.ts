@@ -3,7 +3,10 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { test } from 'vitest';
 import type { FamiliarAction } from '../../src/agents/familiar-report.js';
-import type { ControlOutcome } from '../../src/persistence/control.js';
+import type {
+  ControlOutcome,
+  ControlRequest,
+} from '../../src/persistence/control.js';
 import { controlWindow } from '../../src/persistence/control-window.js';
 import { claudeFamiliar } from '../fixtures/claude-familiar.js';
 import { cliDeadlineHook } from '../fixtures/cli-deadline.js';
@@ -14,9 +17,14 @@ type Process = Extract<FamiliarAction, { kind: 'familiar-process' }>;
 
 /** a host that offers process reports and answers each one with `answer`. */
 const offering =
-  (answer: (action: Process) => Promise<ControlOutcome> | ControlOutcome) =>
-  async (request: { action: FamiliarAction | { kind: string } }) => {
-    const { action } = request as { action: FamiliarAction };
+  (
+    answer: (
+      action: Process,
+      request: ControlRequest,
+    ) => Promise<ControlOutcome> | ControlOutcome,
+  ) =>
+  async (request: ControlRequest) => {
+    const { action } = request;
 
     if (action.kind === 'familiar-register')
       return {
@@ -24,7 +32,7 @@ const offering =
         processReport: true as const,
       };
 
-    if (action.kind === 'familiar-process') return answer(action);
+    if (action.kind === 'familiar-process') return answer(action, request);
 
     return { kind: 'familiar-updated' as const };
   };
@@ -355,7 +363,12 @@ for (const first of ['familiar-updated', 'familiar-pending'] as const)
     );
 
     try {
-      assert.equal(await f.closed, 0, f.output().stderr);
+      assert.equal(
+        await within(f.closed, 20_000, 'wrapper exit'),
+        0,
+        f.output().stderr,
+      );
+
       assert.equal(f.updates().at(-1)?.progress.status, 'completed');
       assert.ok(await promptSent(f.root));
 
@@ -415,15 +428,16 @@ process.on('SIGUSR2', () => {
 `);
 
   let polls = 0;
-  const unanswered = Promise.withResolvers<void>();
+  // the unanswered request's mailbox deadline, past which the wrapper would give up without its window
+  const unanswered = Promise.withResolvers<number>();
   const answer = Promise.withResolvers<void>();
 
   const f = await claudeFamiliar(
     'success',
-    offering(async () => {
+    offering(async (_, { deadline }) => {
       if (++polls === 1) return { kind: 'familiar-pending' };
 
-      unanswered.resolve();
+      unanswered.resolve(deadline);
       // the host answers one request at a time, so the test holds this reply until the wrapper has given up
       await answer.promise;
 
@@ -447,10 +461,20 @@ process.on('SIGUSR2', () => {
   const watching = new AbortController();
 
   try {
-    await unlessAborted(unanswered.promise, signal);
+    const deadline = await unlessAborted(
+      Promise.race([
+        unanswered.promise,
+        f.closed.then((code) =>
+          assert.fail(
+            `the wrapper exited with ${code} before its second poll\n${f.output().stderr}`,
+          ),
+        ),
+      ]),
+      signal,
+    );
+
     // the fixture's own handle, not the pid under test
     f.child.kill('SIGUSR2');
-    const expired = performance.now();
 
     const stopped = await Promise.race([
       written(
@@ -461,9 +485,9 @@ process.on('SIGUSR2', () => {
       f.closed.then(() => false),
     ]);
 
-    // the stop follows the refusal, well inside the real mailbox deadline that would otherwise end the run
     assert.ok(stopped, 'the wrapper exited before its native child');
-    assert.ok(performance.now() - expired < controlWindow / 2);
+    // the injected expiry, not the mailbox deadline, ended the run
+    assert.ok(Date.now() < deadline);
     answer.resolve();
     assert.equal(await within(f.closed, 20_000, 'wrapper exit'), 1);
 

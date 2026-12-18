@@ -99,7 +99,8 @@ const patches = {
   'closed-input': {
     file: 'cli/cli-familiar',
     match: /unsent \?\?= setTimeout\(/,
-    replacement: 'unsent ??= ((expire) => setImmediate(expire))(',
+    // a timer, not an immediate, so the wrapper's `clearTimeout` still cancels it
+    replacement: 'unsent ??= ((expire) => setTimeout(expire, 0))(',
   },
   'broken-pipe': {
     file: 'cli/cli-familiar',
