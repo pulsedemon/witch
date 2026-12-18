@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import type { ChildProcess } from 'node:child_process';
 import { readFile, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { test } from 'vitest';
@@ -9,7 +8,7 @@ import { controlWindow } from '../../src/persistence/control-window.js';
 import { claudeFamiliar } from '../fixtures/claude-familiar.js';
 import { cliDeadlineHook } from '../fixtures/cli-deadline.js';
 import { scratch } from '../fixtures/scratch.js';
-import { until, within, written } from '../fixtures/within.js';
+import { unlessAborted, until, within, written } from '../fixtures/within.js';
 
 type Process = Extract<FamiliarAction, { kind: 'familiar-process' }>;
 
@@ -241,7 +240,7 @@ globalThis.windowRetry = () => {
   );
 
   try {
-    assert.equal(await f.closed, 0, f.output().stderr);
+    assert.equal(await within(f.closed, 20_000, 'wrapper exit'), 0);
     assert.equal(f.updates().at(-1)?.progress.status, 'completed');
     const events = await trace.events();
     assert.ok(sentAfter(events, 3), events.join(', '));
@@ -416,28 +415,17 @@ process.on('SIGUSR2', () => {
 `);
 
   let polls = 0;
-  let stoppedAfter: number | undefined;
-  const launched = Promise.withResolvers<ChildProcess>();
-  const wrapperExited = new AbortController();
+  const unanswered = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<void>();
 
   const f = await claudeFamiliar(
     'success',
     offering(async () => {
       if (++polls === 1) return { kind: 'familiar-pending' };
 
-      // the fixture's own handle, not the pid under test
-      (await launched.promise).kill('SIGUSR2');
-      const expired = performance.now();
-
-      // the host answers one request at a time, so this reply waits until the wrapper has given up and its native child
-      // exited; a wrapper that exits first ends the wait and fails on its trace
-      await written(
-        trace.log,
-        async () => (await trace.events()).includes('exited'),
-        AbortSignal.any([signal, wrapperExited.signal]),
-      ).catch(() => {});
-
-      stoppedAfter = performance.now() - expired;
+      unanswered.resolve();
+      // the host answers one request at a time, so the test holds this reply until the wrapper has given up
+      await answer.promise;
 
       return { kind: 'familiar-pending' };
     }),
@@ -456,11 +444,28 @@ process.on('SIGUSR2', () => {
     },
   );
 
-  launched.resolve(f.child);
-  void f.closed.finally(() => wrapperExited.abort());
+  const watching = new AbortController();
 
   try {
-    assert.equal(await f.closed, 1, f.output().stderr);
+    await unlessAborted(unanswered.promise, signal);
+    // the fixture's own handle, not the pid under test
+    f.child.kill('SIGUSR2');
+    const expired = performance.now();
+
+    const stopped = await Promise.race([
+      written(
+        trace.log,
+        async () => (await trace.events()).includes('exited'),
+        AbortSignal.any([signal, watching.signal]),
+      ),
+      f.closed.then(() => false),
+    ]);
+
+    // the stop follows the refusal, well inside the real mailbox deadline that would otherwise end the run
+    assert.ok(stopped, 'the wrapper exited before its native child');
+    assert.ok(performance.now() - expired < controlWindow / 2);
+    answer.resolve();
+    assert.equal(await within(f.closed, 20_000, 'wrapper exit'), 1);
 
     assert.deepEqual(await trace.events(), [
       `window 1 armed ${controlWindow}`,
@@ -471,12 +476,12 @@ process.on('SIGUSR2', () => {
       'exited',
     ]);
 
-    // the stop follows the refusal, well inside the real mailbox deadline that would otherwise end the run
-    assert.ok(stoppedAfter! < controlWindow / 2);
     const terminal = f.updates().at(-1);
     assert.equal(terminal?.progress.status, 'failed');
     assert.match(terminal.progress.report ?? '', /did not accept it within/);
   } finally {
+    watching.abort();
+    answer.resolve();
     await f.close();
   }
 });
