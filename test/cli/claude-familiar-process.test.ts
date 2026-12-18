@@ -14,7 +14,7 @@ import {
   shortControlWindow,
 } from '../fixtures/cli-deadline.js';
 import { scratch } from '../fixtures/scratch.js';
-import { unlessAborted, until, within, written } from '../fixtures/within.js';
+import { unlessAborted, within, written } from '../fixtures/within.js';
 
 type Process = Extract<FamiliarAction, { kind: 'familiar-process' }>;
 
@@ -572,7 +572,9 @@ test('a refused process report fails the familiar, stops its native child and ne
   }
 });
 
-test('a wrapper stopped while its process report is still pending settles stopped and exits without sending the prompt', async () => {
+test('a wrapper stopped while its process report is still pending settles stopped and exits without sending the prompt', async ({
+  signal,
+}) => {
   const trace = await traced();
 
   const f = await claudeFamiliar(
@@ -580,15 +582,13 @@ test('a wrapper stopped while its process report is still pending settles stoppe
     offering(() => ({ kind: 'familiar-pending' })),
     undefined,
     [],
-    { preload: trace.preload },
+    {
+      preload: [...trace.preload, '--import', cliDeadlineHook('pending-retry')],
+    },
   );
 
   try {
-    await until(
-      'a pending process report',
-      () => reports(f.requests).length >= 2,
-    );
-
+    await f.received(() => reports(f.requests).length >= 2, signal);
     f.child.kill('SIGTERM');
     assert.equal(await within(f.closed, 15_000, 'wrapper exit'), 130);
     assert.equal(f.updates().at(-1)?.progress.status, 'stopped');
