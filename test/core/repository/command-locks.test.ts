@@ -23,7 +23,7 @@ import { settled, unlessAborted, written } from '../../fixtures/within.js';
  * a guard whose cwd holds `probe` logs to `log` the end of its stdin (`released`), each signal it sends its group
  * (`stop`), its command's exit (`leader exited`) and its first wait after a membership check that followed that exit
  * (`stayed`). with a `deadline` file there too, its timeout fires when that file changes instead of after its delay,
- * after one more run of its repeating stop (`deadline`).
+ * after one more run of its repeating stop (`deadline <delay>`).
  */
 vi.mock('../../../src/core/repository/lock-guard.js', async (original) => {
   const probe = String.raw`
@@ -71,12 +71,12 @@ const setTimeout = (callback, delay, ...rest) => {
     const watcher = probe.watch('deadline', () => {
       watcher.close();
       probeRepeat?.();
-      note('deadline');
+      note('deadline ' + delay);
       callback();
     });
     return watcher;
   }
-  if (probeChecked && !probeStayed && delay === 50) {
+  if (probeChecked && !probeStayed) {
     probeStayed = true;
     note('stayed');
   }
@@ -210,10 +210,12 @@ test('the guard stops its command at its timeout after a release without a stop'
   signal,
 }) => {
   // the caller's own timer can't fire during the test, so only the guard's deadline can stop the command
+  const timeout = 3_600_000;
+
   const command = await guarded(
     signal,
     (log) => memberScript(log, { exitOn: 1 }),
-    { timeout: 3_600_000, probe: true },
+    { timeout, probe: true },
   );
 
   await command.member();
@@ -223,7 +225,7 @@ test('the guard stops its command at its timeout after a release without a stop'
   await command.deadline();
   await command.terms(1);
   const lines = await command.lines();
-  const reached = lines.indexOf('deadline');
+  const reached = lines.indexOf(`deadline ${timeout}`);
   assert.notEqual(reached, -1, 'the guard reached its deadline');
 
   assert.equal(
@@ -260,6 +262,8 @@ test('a command the guard stops at its timeout fails even when it exits cleanly'
     message: /Timed out after 100 ms/,
     code: 0,
   });
+
+  assert.ok((await command.lines()).includes('deadline 100'));
 });
 
 test('a guard outlives the command it leads while a member the command left lives', async ({
@@ -374,12 +378,22 @@ for (const mode of ['exit', 'execve'])
         (await lines()).find((line) => line.startsWith('member '))!.slice(7),
       );
 
-      const replaced = once(createInterface({ input: child.stdout }), 'line');
-      const exited = once(child, 'exit');
+      // a helper that closes its output without a line fails the wait instead of leaving it pending
+      const outcome =
+        mode === 'exit'
+          ? once(child, 'exit')
+          : new Promise<string[]>((resolve, reject) =>
+              createInterface({ input: child.stdout })
+                .once('line', (line) => resolve([line]))
+                .once('close', () =>
+                  reject(new Error('the helper closed its output')),
+                ),
+            );
+
       child.stdin.write('go\n');
 
       assert.deepEqual(
-        await (mode === 'exit' ? exited : replaced),
+        await unlessAborted(outcome, signal),
         mode === 'exit' ? [0, null] : ['replaced'],
       );
 
