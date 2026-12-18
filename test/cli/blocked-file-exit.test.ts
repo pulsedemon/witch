@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
@@ -21,6 +21,7 @@ import {
 } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { fcntlSync } from 'fs-ext';
 import { test } from 'vitest';
 import type { TestContext } from 'vitest';
@@ -490,6 +491,19 @@ test('a familiar blocked on a file request exits with its status and complete re
     assert.deepEqual(run.settle, mode === 'none' ? [] : throughWindow);
     assertInherited(run);
   }
+});
+
+test('a file close awaited just before the finishing step is not taken for a pending request', async (t) => {
+  const { stdout } = await promisify(execFile)(
+    process.execPath,
+    [fixture('finish-after-close.mjs')],
+    { encoding: 'utf8', signal: t.signal },
+  );
+
+  const checks = JSON.parse(stdout) as string[][];
+  assert.ok(checks.length > 0, stdout);
+
+  for (const requests of checks) assert.deepEqual(requests, [], stdout);
 });
 
 test('a control command launched through the source prefix from outside the checkout restores its inherited flags', async (t) => {

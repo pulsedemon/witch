@@ -3,24 +3,30 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { test } from 'vitest';
 import type { FamiliarAction } from '../../src/agents/familiar-report.js';
-import type { ControlOutcome } from '../../src/persistence/control.js';
+import type {
+  ControlOutcome,
+  ControlRequest,
+} from '../../src/persistence/control.js';
+import { controlWindow } from '../../src/persistence/control-window.js';
 import { claudeFamiliar } from '../fixtures/claude-familiar.js';
 import {
   cliDeadlineHook,
   shortControlWindow,
 } from '../fixtures/cli-deadline.js';
 import { scratch } from '../fixtures/scratch.js';
-import { eventually, until, within } from '../fixtures/within.js';
+import { unlessAborted, within, written } from '../fixtures/within.js';
 
 type Process = Extract<FamiliarAction, { kind: 'familiar-process' }>;
 
-const shortWindow = ['--import', cliDeadlineHook('control-window')];
-
 /** a host that offers process reports and answers each one with `answer`. */
 const offering =
-  (answer: (action: Process) => Promise<ControlOutcome> | ControlOutcome) =>
-  async (request: { action: FamiliarAction | { kind: string } }) => {
-    const { action } = request as { action: FamiliarAction };
+  (
+    answer: (
+      request: ControlRequest,
+    ) => Promise<ControlOutcome> | ControlOutcome,
+  ) =>
+  async (request: ControlRequest) => {
+    const { action } = request;
 
     if (action.kind === 'familiar-register')
       return {
@@ -28,7 +34,7 @@ const offering =
         processReport: true as const,
       };
 
-    if (action.kind === 'familiar-process') return answer(action);
+    if (action.kind === 'familiar-process') return answer(request);
 
     return { kind: 'familiar-updated' as const };
   };
@@ -41,26 +47,80 @@ const reports = (requests: { action: { kind: string } }[]) =>
 const nativePid = async (root: string) =>
   Number(await readFile(join(root, 'started'), 'utf8'));
 
-const alive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
+/**
+ * a wrapper preload that appends, in the order the wrapper sees them, each `familiarTrace` event, a `stdin` entry for every
+ * chunk written to the native child's input, whichever call site writes it, `signal <name>` for each signal the wrapper tries
+ * to send that child, and `exited <signal or code>` once it exits; `extra` adds hook source with `trace` in scope and can replace `familiarTrace` to
+ * annotate events.
+ */
+async function traced(extra = '') {
+  const root = await scratch('witch-process-trace-');
+  const log = join(root, 'trace');
+  const hook = join(root, 'trace.mjs');
+  // `written` watches the file, so it exists before the wrapper starts
+  await writeFile(log, '');
 
-    return true;
-  } catch {
-    return false;
+  await writeFile(
+    hook,
+    `import { appendFileSync } from 'node:fs';
+import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const trace = (event) => appendFileSync(${JSON.stringify(log)}, event + '\\n');
+globalThis.familiarTrace = trace;
+const spawn = childProcess.spawn;
+childProcess.spawn = (...args) => {
+  const child = spawn(...args);
+  const { stdin } = child;
+  if (stdin && String(args[0]).endsWith('/claude')) {
+    child.once('exit', (code, signal) => globalThis.familiarTrace(\`exited \${signal ?? code}\`));
+    const kill = child.kill.bind(child);
+    child.kill = (signal = 'SIGTERM') => {
+      trace(\`signal \${signal}\`);
+      return kill(signal);
+    };
+    const write = stdin.write.bind(stdin);
+    const end = stdin.end.bind(stdin);
+    stdin.write = (chunk, ...rest) => {
+      trace('stdin');
+      return write(chunk, ...rest);
+    };
+    stdin.end = (chunk, ...rest) => {
+      if (chunk != null && typeof chunk !== 'function') trace('stdin');
+      return end(chunk, ...rest);
+    };
   }
+  return child;
+};
+syncBuiltinESMExports();
+${extra}`,
+  );
+
+  const events = async () =>
+    (await readFile(log, 'utf8')).split('\n').filter(Boolean);
+
+  return { preload: ['--import', hook], log, events };
+}
+
+/** a stall after SIGTERM can let the wrapper's kill escalation try SIGKILL before the child's exit arrives, so that attempt is dropped. */
+const stopEvents = (events: string[]) =>
+  events.filter((event) => event !== 'signal SIGKILL');
+
+/** whether every input to the native child followed the `accepting`th validated reply, which must be the last. */
+const sentAfter = (events: string[], accepting: number) => {
+  const validated = events.flatMap((event, index) =>
+    event.startsWith('validated') ? [index] : [],
+  );
+
+  return (
+    validated.length === accepting &&
+    events.indexOf('stdin') > validated.at(-1)!
+  );
 };
 
-/** the stand-in records its launch file once it has read its expected input frames or its input ends, prompt or not, so a complete record counts only with a prompt; a record still being written counts as sent, since the stand-in already has its input. */
+/** the stand-in records its launch file once it has read its expected input frames or its input ends, prompt or not, so a record counts only with a prompt; read it after the wrapper exits, which waits for the stand-in to close. */
 const promptSent = (root: string) =>
   readFile(join(root, 'launched.json'), 'utf8').then(
-    (text) => {
-      try {
-        return (JSON.parse(text) as { prompt?: unknown }).prompt !== undefined;
-      } catch {
-        return true;
-      }
-    },
+    (text) => (JSON.parse(text) as { prompt?: unknown }).prompt !== undefined,
     (error: unknown) => {
       // another failure, such as running out of descriptors, can't show the prompt is absent
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
@@ -70,22 +130,26 @@ const promptSent = (root: string) =>
   );
 
 test('a Claude wrapper reports its own and its native child’s pids and sends the prompt only once Witch accepts them', async () => {
-  let root = '';
-  // whether the native child had its prompt at each poll, the accepting one included
-  const sent: (boolean | undefined)[] = [];
+  const trace = await traced();
+  let polls = 0;
 
   const f = await claudeFamiliar(
     'success',
-    offering(async () => {
-      sent.push(root ? await promptSent(root) : undefined);
-
-      return sent.length < 3
-        ? { kind: 'familiar-pending' }
-        : { kind: 'familiar-updated' };
-    }),
+    offering(() =>
+      ++polls < 3 ? { kind: 'familiar-pending' } : { kind: 'familiar-updated' },
+    ),
+    undefined,
+    [],
+    {
+      preload: [
+        ...trace.preload,
+        '--import',
+        cliDeadlineHook('reply-validated'),
+        '--import',
+        cliDeadlineHook('pending-retry'),
+      ],
+    },
   );
-
-  root = f.root;
 
   try {
     assert.equal(await within(f.closed, 20_000, 'wrapper exit'), 0);
@@ -93,6 +157,7 @@ test('a Claude wrapper reports its own and its native child’s pids and sends t
     assert.ok(report);
     assert.equal(report.wrapper, f.child.pid);
     assert.equal(report.child, await nativePid(f.root));
+    assert.equal(repeats.length, 2);
 
     assert.ok(
       repeats.every(
@@ -100,44 +165,123 @@ test('a Claude wrapper reports its own and its native child’s pids and sends t
       ),
     );
 
-    assert.deepEqual(sent, [false, false, false]);
+    const events = await trace.events();
+    assert.ok(sentAfter(events, 3), events.join(', '));
     assert.ok(await promptSent(f.root));
   } finally {
     await f.close();
   }
 });
 
-test(
-  'a process report Witch keeps answering pending for longer than one control window still sends the prompt once accepted',
-  {
-    timeout: shortControlWindow + 30_000,
-  },
-  async () => {
-    let first: number | undefined;
+test('a process report Witch keeps answering pending for longer than one control window still sends the prompt once accepted', async () => {
+  // each wait between polls moves the wrapper's clocks on by a whole shortened window and fires the timers and promise timers
+  // that come due, so the later replies validate past the first poll's cutoff, mailbox deadline and any window timer still
+  // armed; each jump stays below the gap the wrapper reports as a suspension
+  const trace = await traced(`import timers from 'node:timers/promises';
+const now = performance.now.bind(performance);
+const wall = Date.now;
+const arm = globalThis.setTimeout;
+const cancel = globalThis.clearTimeout;
+const wait = timers.setTimeout;
+// each pending timer's virtual due time and how to fire it early
+const armed = new Map();
+let skipped = 0;
+performance.now = () => now() + skipped;
+Date.now = () => wall() + skipped;
+globalThis.setTimeout = (callback, ms = 0, ...args) => {
+  const timer = arm(() => {
+    armed.delete(timer);
+    callback(...args);
+  }, ms);
+  armed.set(timer, {
+    due: performance.now() + ms,
+    fire: () => {
+      cancel(timer);
+      callback(...args);
+    },
+  });
+  return timer;
+};
+globalThis.clearTimeout = (timer) => {
+  armed.delete(timer);
+  cancel(timer);
+};
+// the real wait keeps its own abort and ref behavior; firing early abandons it
+timers.setTimeout = (ms = 0, value, options) =>
+  new Promise((resolve, reject) => {
+    const early = new AbortController();
+    const key = {};
+    const signal = options?.signal ? AbortSignal.any([options.signal, early.signal]) : early.signal;
+    armed.set(key, {
+      due: performance.now() + ms,
+      fire: () => {
+        // a wait its caller already aborted rejects through the real one
+        if (options?.signal?.aborted) return;
+        early.abort();
+        resolve(value);
+      },
+    });
+    wait(ms, value, { ...options, signal })
+      .then(resolve, (error) => {
+        if (!early.signal.aborted) reject(error);
+      })
+      .finally(() => armed.delete(key));
+  });
+syncBuiltinESMExports();
+// the wrapper's clock at each validated reply
+globalThis.familiarTrace = (event) =>
+  trace(event === 'validated' ? \`validated \${performance.now()}\` : event);
+globalThis.windowRetry = () => {
+  skipped += ${shortControlWindow};
+  for (const [key, { due, fire }] of armed)
+    if (due <= performance.now()) {
+      armed.delete(key);
+      fire();
+    }
+  return new Promise((resolve) => setImmediate(resolve));
+};
+`);
 
-    const f = await claudeFamiliar(
-      'success',
-      offering(() => {
-        first ??= performance.now();
+  let polls = 0;
 
-        return performance.now() - first < shortControlWindow + 1000
-          ? { kind: 'familiar-pending' }
-          : { kind: 'familiar-updated' };
-      }),
-      undefined,
-      [],
-      { preload: shortWindow },
+  const f = await claudeFamiliar(
+    'success',
+    offering(() =>
+      ++polls < 3 ? { kind: 'familiar-pending' } : { kind: 'familiar-updated' },
+    ),
+    undefined,
+    [],
+    {
+      preload: [
+        ...trace.preload,
+        '--import',
+        cliDeadlineHook('reply-validated'),
+        '--import',
+        cliDeadlineHook('window-retry'),
+        '--import',
+        cliDeadlineHook('control-window'),
+      ],
+    },
+  );
+
+  try {
+    assert.equal(await within(f.closed, 20_000, 'wrapper exit'), 0);
+    const { progress } = f.updates().at(-1)!;
+    assert.equal(progress.status, 'completed');
+    assert.doesNotMatch(progress.report ?? '', /suspended/);
+    const events = await trace.events();
+    assert.ok(sentAfter(events, 3), events.join(', '));
+
+    const [first, , accepted] = events.flatMap((event) =>
+      event.startsWith('validated ') ? [Number(event.split(' ')[1])] : [],
     );
 
-    try {
-      assert.equal(await f.closed, 0);
-      assert.equal(f.updates().at(-1)?.progress.status, 'completed');
-      assert.ok(await promptSent(f.root));
-    } finally {
-      await f.close();
-    }
-  },
-);
+    assert.ok(accepted! - first! > shortControlWindow, events.join(', '));
+    assert.ok(await promptSent(f.root));
+  } finally {
+    await f.close();
+  }
+});
 
 /** a wrapper preload that holds each process report's inbox removal, logging each held path, whether its report's validation had already run and whether its window timer was already cleared (`_destroyed` is Node's own flag on a cleared timer), then ends the removal bound at once and moves `performance.now()` on by the bound, as if the wait had passed. */
 async function stalledReportCleanup() {
@@ -185,10 +329,17 @@ syncBuiltinESMExports();
 `,
   );
 
+  // no held cleanup leaves no log
   const stalls = async () =>
-    (await readFile(log, 'utf8'))
-      .trim()
+    (
+      await readFile(log, 'utf8').catch((error: unknown) => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return '';
+
+        throw error;
+      })
+    )
       .split('\n')
+      .filter(Boolean)
       .map(
         (line) =>
           JSON.parse(line) as {
@@ -269,52 +420,153 @@ for (const first of ['familiar-updated', 'familiar-pending'] as const)
     }
   });
 
-test(
-  'a poll Witch leaves unanswered after a pending reply fails the familiar within its window, stops the native child and never sends the prompt',
-  {
-    timeout: shortControlWindow + 30_000,
-  },
-  async ({ signal }) => {
-    let polls = 0;
-    let stoppedAfter: number | undefined;
+test('a poll Witch leaves unanswered after a pending reply fails the familiar within its window, stops the native child and never sends the prompt', async ({
+  signal,
+}) => {
+  // each poll's window is a numbered token that expires only on SIGUSR2; an expired token is spent, as a fired timer is
+  const trace = await traced(`const cancel = globalThis.clearTimeout;
+const tokens = new WeakSet();
+let armed = 0;
+let latest;
+globalThis.processWindow = (expire, ms) => {
+  latest = { window: ++armed, expire, spent: false };
+  tokens.add(latest);
+  trace(\`window \${latest.window} armed \${ms}\`);
+  return latest;
+};
+globalThis.clearTimeout = (handle) => {
+  if (!tokens.has(handle)) return cancel(handle);
+  if (handle.spent) return;
+  handle.spent = true;
+  trace(\`window \${handle.window} cleared\`);
+};
+process.on('SIGUSR2', () => {
+  if (!latest || latest.spent) return;
+  latest.spent = true;
+  trace(\`window \${latest.window} expired\`);
+  latest.expire();
+});
+// the refusal and the native child's exit carry their wall-clock times, for comparison with the mailbox deadline, and their
+// monotonic times, for the time between them
+globalThis.familiarTrace = (event) =>
+  trace(event === 'refused' || event.startsWith('exited') ? \`\${event} \${Date.now()} \${performance.now()}\` : event);
+`);
 
-    const f = await claudeFamiliar(
-      'success',
-      offering(async ({ child }) => {
-        if (++polls === 1) return { kind: 'familiar-pending' };
+  let polls = 0;
+  // the unanswered request's mailbox deadline, past which the wrapper would give up without its window
+  const unanswered = Promise.withResolvers<number>();
+  const answer = Promise.withResolvers<void>();
 
-        // the host answers one request at a time, so this reply waits only until the wrapper has given up
-        const silent = performance.now();
+  const f = await claudeFamiliar(
+    'success',
+    offering(async ({ deadline }) => {
+      if (++polls === 1) return { kind: 'familiar-pending' };
 
-        await eventually(
-          signal,
-          'the native child stopped',
-          () => !alive(child),
-        );
+      unanswered.resolve(deadline);
+      // the host answers one request at a time, so the test holds this reply until the wrapper has given up
+      await answer.promise;
 
-        stoppedAfter = performance.now() - silent;
+      return { kind: 'familiar-pending' };
+    }),
+    undefined,
+    [],
+    {
+      preload: [
+        ...trace.preload,
+        '--import',
+        cliDeadlineHook('process-window'),
+        '--import',
+        cliDeadlineHook('pending-retry'),
+        '--import',
+        cliDeadlineHook('report-refused'),
+      ],
+    },
+  );
 
-        return { kind: 'familiar-pending' };
-      }),
-      undefined,
-      [],
-      { preload: shortWindow },
+  const watching = new AbortController();
+
+  try {
+    const deadline = await unlessAborted(
+      Promise.race([
+        unanswered.promise,
+        f.closed.then((code) =>
+          assert.fail(
+            `the wrapper exited with ${code} before its second poll\n${f.output().stderr}`,
+          ),
+        ),
+      ]),
+      signal,
     );
 
-    try {
-      assert.equal(await f.closed, 1);
-      assert.ok(stoppedAfter! < shortControlWindow + 10_000);
-      const terminal = f.updates().at(-1);
-      assert.equal(terminal?.progress.status, 'failed');
-      assert.match(terminal.progress.report ?? '', /did not accept it within/);
-      assert.equal(await promptSent(f.root), false);
-    } finally {
-      await f.close();
-    }
-  },
-);
+    // the fixture's own handle, not the pid under test
+    f.child.kill('SIGUSR2');
+
+    const watched = await Promise.race([
+      written(
+        trace.log,
+        async () =>
+          (await trace.events()).some((event) => event.startsWith('exited')),
+        AbortSignal.any([signal, watching.signal]),
+      ),
+      f.closed.then(() => false),
+    ]);
+
+    // a closure that wins the race can still follow an exit the trace already holds
+    const stopped =
+      watched ||
+      (await trace.events()).some((event) => event.startsWith('exited'));
+
+    assert.ok(stopped, 'the wrapper exited before its native child');
+    answer.resolve();
+    assert.equal(await within(f.closed, 20_000, 'wrapper exit'), 1);
+    const events = await trace.events();
+
+    // the two times end each annotated event
+    const at = (name: string, clock: 'wall' | 'monotonic') =>
+      Number(
+        events
+          .find((event) => event.startsWith(`${name} `))
+          ?.split(' ')
+          .at(clock === 'wall' ? -2 : -1),
+      );
+
+    assert.deepEqual(
+      stopEvents(events).map((event) =>
+        event.replace(/^(refused|exited \S+) [\d.]+ [\d.]+$/, '$1'),
+      ),
+      [
+        `window 1 armed ${controlWindow}`,
+        'window 1 cleared',
+        `window 2 armed ${controlWindow}`,
+        'window 2 expired',
+        'refused',
+        'signal SIGTERM',
+        'exited SIGTERM',
+      ],
+    );
+
+    // the injected expiry, not the mailbox deadline, refused the report, and the native child stopped soon after
+    assert.ok(at('refused', 'wall') < deadline, events.join(', '));
+
+    assert.ok(
+      at('exited', 'monotonic') - at('refused', 'monotonic') <
+        controlWindow / 2,
+      events.join(', '),
+    );
+
+    const terminal = f.updates().at(-1);
+    assert.equal(terminal?.progress.status, 'failed');
+    assert.match(terminal.progress.report ?? '', /did not accept it within/);
+  } finally {
+    watching.abort();
+    answer.resolve();
+    await f.close();
+  }
+});
 
 test('a refused process report fails the familiar, stops its native child and never sends the prompt', async () => {
+  const trace = await traced();
+
   const f = await claudeFamiliar(
     'success',
     offering(() => {
@@ -322,38 +574,71 @@ test('a refused process report fails the familiar, stops its native child and ne
         'The reported native process is not the wrapper’s child.',
       );
     }),
+    undefined,
+    [],
+    { preload: trace.preload },
   );
 
   try {
     assert.equal(await within(f.closed, 20_000, 'wrapper exit'), 1);
     const terminal = f.updates().at(-1);
     assert.equal(terminal?.progress.status, 'failed');
-    assert.match(terminal.progress.report ?? '', /process report/);
-    assert.equal(await promptSent(f.root), false);
+
+    assert.match(
+      terminal.progress.report ?? '',
+      /process report: The reported native process is not the wrapper’s child\./,
+    );
+
+    // the wrapper's own stop, not an input that ended, ends the child
+    assert.deepEqual(stopEvents(await trace.events()), [
+      'signal SIGTERM',
+      'exited SIGTERM',
+    ]);
   } finally {
     await f.close();
   }
 });
 
-test('a wrapper stopped while its process report is still pending settles stopped and exits without sending the prompt', async () => {
+test('a wrapper stopped while its process report is still pending settles stopped and exits without sending the prompt', async ({
+  signal,
+}) => {
+  const trace = await traced();
+
   const f = await claudeFamiliar(
     'success',
     offering(() => ({ kind: 'familiar-pending' })),
+    undefined,
+    [],
+    {
+      preload: [...trace.preload, '--import', cliDeadlineHook('pending-retry')],
+    },
   );
 
-  try {
-    await until(
-      'a pending process report',
-      () => reports(f.requests).length >= 2,
-    );
+  const watching = new AbortController();
 
-    const started = performance.now();
+  try {
+    await Promise.race([
+      f.received(
+        () => reports(f.requests).length >= 2,
+        AbortSignal.any([signal, watching.signal]),
+      ),
+      f.closed.then((code) =>
+        assert.fail(
+          `the wrapper exited with ${code} before its second poll\n${f.output().stderr}`,
+        ),
+      ),
+    ]);
+
     f.child.kill('SIGTERM');
     assert.equal(await within(f.closed, 15_000, 'wrapper exit'), 130);
-    assert.ok(performance.now() - started < 15_000);
     assert.equal(f.updates().at(-1)?.progress.status, 'stopped');
-    assert.equal(await promptSent(f.root), false);
+
+    assert.deepEqual(stopEvents(await trace.events()), [
+      'signal SIGTERM',
+      'exited SIGTERM',
+    ]);
   } finally {
+    watching.abort();
     await f.close();
   }
 });

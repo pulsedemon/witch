@@ -52,7 +52,7 @@ const patches = {
     match: /(review\.verifyReceipt\(expected\),\s*)stopDeadline\(\)/,
     replacement: '$1globalThis.reviewDeadline(stopDeadline())',
   },
-  // a process report's reply validates just before its cutoff, however long the host took, and a held removal moves the clock a whole 1 s bound past
+  // the cutoff falls 1 ms after a process report's reply passes mailbox validation, and a held removal moves the clock a whole 1 s bound past
   // it; set beside the capture, `reportValidated` and `reportTimer` tell that removal whether validation was timed and its window timer cleared
   'validated-cutoff': {
     file: 'cli/familiar-run',
@@ -66,6 +66,31 @@ const patches = {
     replacement:
       'await Promise.race([new Promise((resolve) => setImmediate(resolve)), abandoned]);',
   },
+  // the preload's `windowRetry` decides how the wait between process report polls ends
+  'window-retry': {
+    file: 'cli/familiar-run',
+    match: /await Promise\.race\(\[delay\(100\), abandoned\]\);/,
+    replacement: 'await Promise.race([globalThis.windowRetry(), abandoned]);',
+  },
+  'process-window': {
+    file: 'cli/familiar-run',
+    match: /timer = setTimeout\(\(\) => reject\(late\(\)\), controlWindow\);/,
+    replacement:
+      'timer = globalThis.processWindow(() => reject(late()), controlWindow);',
+  },
+  // trace points for the preload's `familiarTrace`: a process report's reply read and validated, and its refusal
+  'reply-validated': {
+    file: 'cli/familiar-run',
+    match: /validatedAt = performance\.now\(\);/,
+    replacement:
+      "validatedAt = performance.now(); globalThis.familiarTrace('validated');",
+  },
+  'report-refused': {
+    file: 'cli/cli-familiar',
+    match: /task\.failed\(outcome\.refused\);/,
+    replacement:
+      "globalThis.familiarTrace('refused'); task.failed(outcome.refused);",
+  },
   'send-deadline': {
     file: 'cli/cli-familiar',
     match: /sending = setTimeout\(/,
@@ -74,7 +99,8 @@ const patches = {
   'closed-input': {
     file: 'cli/cli-familiar',
     match: /unsent \?\?= setTimeout\(/,
-    replacement: 'unsent ??= ((expire) => setImmediate(expire))(',
+    // a timer, not an immediate, so the wrapper's `clearTimeout` still cancels it
+    replacement: 'unsent ??= ((expire) => setTimeout(expire, 0))(',
   },
   'broken-pipe': {
     file: 'cli/cli-familiar',
@@ -111,6 +137,11 @@ if (deadline) {
   const patch = patches[deadline];
   const { file } = patch;
   const marker = 'marker' in patch ? patch.marker : undefined;
+
+  // a marker-only hook loaded without its path would leave the source unchanged
+  if (!('match' in patch) && !markerPath)
+    throw new Error(`${deadline} needs a marker path`);
+
   const cli = process.argv[1]!;
   const target = new URL(file + extname(cli), pathToFileURL(cli)).href;
 

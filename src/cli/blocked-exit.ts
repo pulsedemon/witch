@@ -1,5 +1,8 @@
 import { constants } from 'node:fs';
-import { setTimeout as delay } from 'node:timers/promises';
+import {
+  setImmediate as nextTurn,
+  setTimeout as delay,
+} from 'node:timers/promises';
 
 /** `fcntl` commands, equal on macOS and Linux. */
 const getFlags = 3;
@@ -54,13 +57,16 @@ async function record() {
 /**
  * finishes a command that has its status once stdout and stderr are drained.
  * a file request still blocked in libuv's threadpool would hold `process.exit()` and the natural exit open,
- * so the process is replaced by a shell that exits with the status, after the inherited flags are restored.
+ * so one still pending after the settle window gets the process replaced by a shell that exits with the status, after the
+ * inherited flags are restored. without recorded flags or `process.execve`, the command keeps Node's own exit.
  */
 export async function finishCommand(): Promise<void> {
   await drained();
 
   if (!snapshot || !process.execve) return;
 
+  // a file request whose promise already settled stays listed until its libuv callback returns
+  await nextTurn();
   const start = performance.now();
 
   while (filesPending() && performance.now() - start < settleWindow)
