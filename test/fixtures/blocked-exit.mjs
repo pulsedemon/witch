@@ -20,12 +20,14 @@ record({ flags: [0, 1, 2].map((fd) => fcntlSync(fd, 3)) });
 process.on('beforeExit', () => record({ event: 'beforeExit' }));
 process.on('exit', () => record({ event: 'exit' }));
 
-// a FIFO with no writer blocks the open in a threadpool thread until the test or this fixture opens it for writing
+// a FIFO with no writer blocks the open in a threadpool thread until `release` mode opens it for writing
 const blockedRead = () =>
   void readFile(fifo).then(() => record({ read: true }));
 
-/** a file directly in the named mailbox directory. */
-const inMailbox = (directory) => new RegExp(`/${directory}/[^/]+$`);
+/** a request or reply file, or its temporary, directly in the named mailbox directory. */
+const inMailbox = (directory) =>
+  new RegExp(`/${directory}/[^/]+\\.json(\\.[^/]+\\.tmp)?$`);
+
 const resources = process.getActiveResourcesInfo;
 let checks = 0;
 let seen;
@@ -164,7 +166,7 @@ else if (mode === 'release') {
       if (!inMailbox('(inbox|replies)').test(named))
         return original(path, ...rest);
 
-      // a cutoff armed after this access reads a later time than the request write did
+      // so a cutoff computed from the request write's earlier clock reading would come due after the last limit
       advance(now + 1);
 
       if (!part.test(named)) return original(path, ...rest);
@@ -182,10 +184,15 @@ else if (mode === 'release') {
       };
 
       // after the step's cutoff is armed, even when the hold engaged synchronously inside `writeJson`
+      // each step yields a turn, so a cutoff that fires in it reports before the clock moves on
       setImmediate(() => {
         advance(start + controlWindow);
         record({ clock: 'request deadline' });
-        setImmediate(() => advance(start + 2 * controlWindow));
+
+        setImmediate(() => {
+          advance(start + 2 * controlWindow - 1);
+          setImmediate(() => advance(start + 2 * controlWindow));
+        });
       });
 
       return hold(fifo).then(() => original(path, ...rest));

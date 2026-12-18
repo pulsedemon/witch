@@ -164,13 +164,24 @@ async function launch(command: string, options: Launch) {
       }),
       ...options.env,
     },
-    stdio: ['ignore', 'ignore', 'ignore', ...shared],
+    stdio: ['ignore', 'ignore', 'pipe', ...shared],
     // its own group, so a timeout can stop the CLI under `sh` too
     detached: true,
   });
 
   const exited = new Promise<number | null>((resolve) =>
     child.once('exit', (code) => resolve(code)),
+  );
+
+  // the shell's own stderr, where its steps around the command report their failures
+  let shellError = '';
+
+  child
+    .stderr!.setEncoding('utf8')
+    .on('data', (chunk: string) => (shellError += chunk));
+
+  const shellErrorClosed = new Promise<void>((resolve) =>
+    child.stderr!.once('close', () => resolve()),
   );
 
   // libuv's spawn clears O_NONBLOCK on every descriptor it hands over, so the flags are set after it
@@ -228,11 +239,21 @@ async function launch(command: string, options: Launch) {
     const status = await unlessAborted(exited, signal);
     signal.removeEventListener('abort', hung);
 
-    const after = [
-      Number(await readFile(stdinAfter, 'utf8')),
-      ...shared.map(watchedFlags),
-    ];
+    // a shell that failed before recording stdin's flags reports through its status and stderr
+    const stdinFlags = await readFile(stdinAfter, 'utf8').catch(
+      async (error: unknown) => {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
 
+        await unlessAborted(shellErrorClosed, signal);
+
+        throw new Error(
+          `the shell exited with ${status} before recording stdin's flags\n${shellError}`,
+          { cause: error },
+        );
+      },
+    );
+
+    const after = [Number(stdinFlags), ...shared.map(watchedFlags)];
     closeWriters();
 
     await unlessAborted(
@@ -314,8 +335,10 @@ function bound(binding: ControlBinding, entry: string) {
     .join(' ');
 }
 
-/** a file directly in the named mailbox directory. */
-const inMailbox = (directory: string) => new RegExp(`/${directory}/[^/]+$`);
+/** a request or reply file, or its temporary, directly in the named mailbox directory. */
+const inMailbox = (directory: string) =>
+  new RegExp(`/${directory}/[^/]+\\.json(\\.[^/]+\\.tmp)?$`);
+
 const releaseCall = () => `--release ${randomUUID()}`;
 
 /** whether Node's natural exit ran, which a replaced process skips. */
