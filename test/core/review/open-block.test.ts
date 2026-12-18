@@ -56,11 +56,26 @@ test('a slash starts a regex after an increment and a plus, and in a for-of head
     undefined,
   );
 
-  // a variable named `of` after the loop's own `of` divides
+  assert.equal(
+    openBlock('for (const of of /[{]/.source) {\n  f(of);\n}\n', 1, 3, true),
+    undefined,
+  );
+
+  // a variable named `of`, after the loop's own `of` or in a classic loop, divides
   assert.equal(
     openBlock('for (const n of of / total(\n  1)\n) {}\n', 1, 1, true),
     3,
   );
+
+  assert.equal(
+    openBlock('for (let n = of / total(\n  1,\n  2)\n; n; ) {}\n', 1, 2, true),
+    4,
+  );
+});
+
+test('a hashbang and a line comment ended by U+2028 hide no code', () => {
+  assert.equal(openBlock('#!/usr/bin/env node (\nf(\n  1);\n', 1, 2, true), 3);
+  assert.equal(openBlock('let a = 1; // note\u2028f(\n  1);\n', 1, 1, true), 2);
 });
 
 test('a range past its end closes where its block does, though another opens on that line', () => {
@@ -131,6 +146,17 @@ test('a method reads yield by the star before its own name', () => {
     ),
     5,
   );
+
+  // a class's heritage expression can hold an object before the class body
+  assert.equal(
+    openBlock(
+      'class A extends (c ? B : {}) {\n  m(yield) {\n    return yield / f(\n      1);\n  }\n}\n',
+      3,
+      3,
+      true,
+    ),
+    4,
+  );
 });
 
 test("a generator's return type keeps its header through parentheses, type arguments and type operators", () => {
@@ -179,6 +205,22 @@ test('a for-await loop and a block after a call keep the generator they sit in',
     ),
     5,
   );
+
+  // a label's brace and a property named `class` open no member scope
+  for (const before of ['outer: {\n', 'const o = { class: 1 };\n{\n']) {
+    const call = before.split('\n').length + 1;
+
+    assert.equal(
+      openBlock(
+        `function* g() {\n${before}f() {\nyield /[{]/;\n}\n}\n}\n`,
+        call,
+        call + 1,
+        true,
+      ),
+      call + 2,
+      before,
+    );
+  }
 });
 
 test("a call's ternary colon is no return type", () => {
@@ -252,6 +294,16 @@ test("a JSX element name can start with an underscore, and a type parameter's ex
 
   assert.equal(
     openBlock('const e = <Box extends> ( </Box>;\nf(\n  1);\n', 1, 2, true),
+    3,
+  );
+
+  assert.equal(
+    openBlock(
+      'const f = <T extends /* c */ object>(x: T) => x;\nconst z = f(\n  1);\n',
+      1,
+      2,
+      true,
+    ),
     3,
   );
 });

@@ -47,15 +47,17 @@ export function openBlock(
   // method body without a `*`; a body whose head isn't read, such as a computed method name's, may be a generator's
   const bodies: { braces: number; generator: boolean }[] = [];
   // each open `{`: whether it opens a class body or object literal, where a word before `(` names a method rather than
-  // a call; `classy` holds from a `class` keyword to its body
+  // a call; `classy` holds the brace and paren counts a `class` keyword sat at until its body opens
   const members: boolean[] = [];
-  let classy = false;
+  let classy: { braces: number; parens: number } | undefined;
 
   // each open `(`: whether it follows a control keyword or `for`, whether a generator's parameters follow it, and
   // whether it follows a plain word, which may be a call rather than a method
   const groups: {
     control: boolean;
     loop: boolean;
+    // whether the loop's `of` has passed, after which `of` is a variable
+    separated?: boolean;
     generator?: boolean;
     call: boolean;
   }[] = [];
@@ -93,6 +95,14 @@ export function openBlock(
     word = '';
   };
 
+  // the `of` between a for-of loop's binding and its iterable, not a variable named `of`
+  const separator = () =>
+    word === 'of' &&
+    groups.at(-1)?.loop === true &&
+    !groups.at(-1)!.separated &&
+    (identifier.test(lead) || lead === ']' || lead === '}') &&
+    !declaration.test(former);
+
   const operand = () =>
     previous === '' ||
     '(,=:[!&|?{};*%^~/'.includes(previous) ||
@@ -101,12 +111,14 @@ export function openBlock(
     // in JSX a `<` can start a closing tag
     (!jsx && previous === '<') ||
     keyword.test(word) ||
-    // the `of` after a loop's binding, not a variable named `of` after it
-    (word === 'of' && former !== 'of' && groups.at(-1)?.loop === true) ||
+    separator() ||
     (word === 'yield' && bodies.at(-1)?.generator === true);
 
   const settled = () =>
     line < end ? false : depth === 0 ? (line === end ? 'ok' : line) : false;
+
+  // a hashbang is a comment
+  if (text.startsWith('#!')) state = 'line';
 
   for (let index = 0; index < text.length; index++) {
     let char = text[index]!;
@@ -136,7 +148,12 @@ export function openBlock(
       continue;
     }
 
-    if (state === 'line') continue;
+    if (state === 'line') {
+      // JavaScript also ends a line comment at these separators, though citations count only LF lines
+      if (char === '\u2028' || char === '\u2029') state = 'code';
+
+      continue;
+    }
 
     if (state === 'block') {
       if (char === '*' && next === '/') {
@@ -288,12 +305,16 @@ export function openBlock(
 
     if (word === 'function' && (gap || !part)) signature = 'function';
 
-    if (word === 'class' && (gap || !part)) classy = true;
+    // unlike a property named `class`, the keyword comes before a name, `extends` or the body
+    if (word === 'class' && (gap || !part) && (part || char === '{'))
+      classy = { braces, parens: groups.length };
 
     const member =
       char === '{' &&
-      (classy ||
-        (previous !== '' && '(,=:[?'.includes(previous)) ||
+      ((classy?.braces === braces && classy.parens === groups.length) ||
+        (previous !== '' && '(,=[?'.includes(previous)) ||
+        // a label's `:` opens a block, a property's an object
+        (previous === ':' && members.at(-1) === true) ||
         word === 'return' ||
         word === 'yield');
 
@@ -366,6 +387,8 @@ export function openBlock(
     if (!part) word = '';
     else if (!gap && identifier.test(previous)) word += char;
     else {
+      if (separator()) groups.at(-1)!.separated = true;
+
       lead = previous;
       former = word;
       word = previous === '.' ? '.' + char : char;
@@ -382,10 +405,13 @@ export function openBlock(
     if (char === '{') {
       braces++;
       members.push(member);
-      classy = false;
+
+      if (member) classy = undefined;
     } else if (char === '}') {
       braces--;
       members.pop();
+
+      if (classy && braces < classy.braces) classy = undefined;
 
       if (bodies.at(-1)?.braces === braces) bodies.pop();
     } else if (char === ')') {
@@ -425,11 +451,13 @@ export function openBlock(
 
 /** a tag opening an element or fragment, unlike a `<T,>`, `<T = U>` or `<T extends U>` type parameter list. */
 const element =
-  /<(?:>|[\p{ID_Start}_$](?![\p{ID_Continue}$]*(?:\s*[,=]|\s+extends(?![\p{ID_Continue}$]|\s*[=>/]))))/uy;
+  /<(?:>|[\p{ID_Start}_$](?![\p{ID_Continue}$]*(?:\s*[,=]|\s+extends(?![\p{ID_Continue}$]|\s*(?:[=>]|\/(?![/*]))))))/uy;
 
 /** a character of a JavaScript identifier or private name. */
 const identifier = /[$#\p{ID_Continue}\uD800-\uDFFF]/u;
 /** a type keyword an operand follows, so a `{` after it in a return type opens a type literal. */
+/** a declaration keyword, after which a for-of loop's `of` is the binding's name. */
+const declaration = /^(?:const|let|var|using)$/;
 const typeOperator = /^(?:keyof|typeof|extends|infer|is)$/;
 
 /** a keyword an operand follows, so a `/` after it starts a regex. */
