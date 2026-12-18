@@ -55,6 +55,12 @@ test('a slash starts a regex after an increment and a plus, and in a for-of head
     openBlock('for (const x of /[{]/.source) {\n  f(x);\n}\n', 1, 3, true),
     undefined,
   );
+
+  // a variable named `of` after the loop's own `of` divides
+  assert.equal(
+    openBlock('for (const n of of / total(\n  1)\n) {}\n', 1, 1, true),
+    3,
+  );
 });
 
 test('a range past its end closes where its block does, though another opens on that line', () => {
@@ -104,6 +110,27 @@ test('a method reads yield by the star before its own name', () => {
     ),
     4,
   );
+
+  // a method's body can start on the next line, in an object literal or a class
+  assert.equal(
+    openBlock(
+      'function* g() {\n  const o = {\n    ratio(yield)\n    {\n      return yield / total(\n        1);\n    },\n  };\n}\n',
+      5,
+      5,
+      true,
+    ),
+    6,
+  );
+
+  assert.equal(
+    openBlock(
+      'class A {\n  m(yield)\n  {\n    return yield / f(\n      1);\n  }\n}\n',
+      4,
+      4,
+      true,
+    ),
+    5,
+  );
 });
 
 test("a generator's return type keeps its header through parentheses, type arguments and type operators", () => {
@@ -135,12 +162,46 @@ test('a for-await loop and a block after a call keep the generator they sit in',
 
   assert.equal(
     openBlock(
+      'async function* g(xs) {\n  for/**/await (const x of xs) {\n    yield /[({]/.test(x);\n  }\n}\n',
+      2,
+      3,
+      true,
+    ),
+    4,
+  );
+
+  assert.equal(
+    openBlock(
       'function* g() {\n  f()\n  {\n    yield /[{]/;\n  }\n}\n',
       3,
       4,
       true,
     ),
     5,
+  );
+});
+
+test("a call's ternary colon is no return type", () => {
+  assert.equal(
+    openBlock(
+      'function* g(c) {\n  const v = c ? f() : 0\n  {\n    yield /[{]/;\n  }\n}\n',
+      3,
+      4,
+      true,
+    ),
+    5,
+  );
+});
+
+test("a method's return type in a generator's class doesn't take the generator's blocks", () => {
+  assert.equal(
+    openBlock(
+      'function* g() {\n  class A {\n    m(): { a: 1 } {\n      return 1;\n    }\n  }\n  if (x) {\n    yield /[{]/;\n  }\n}\n',
+      7,
+      8,
+      false,
+    ),
+    9,
   );
 });
 
@@ -186,6 +247,11 @@ test("a JSX element name can start with an underscore, and a type parameter's ex
       2,
       true,
     ),
+    3,
+  );
+
+  assert.equal(
+    openBlock('const e = <Box extends> ( </Box>;\nf(\n  1);\n', 1, 2, true),
     3,
   );
 });

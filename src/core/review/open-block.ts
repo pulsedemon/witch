@@ -46,6 +46,10 @@ export function openBlock(
   // `yield` names a variable only outside generators, so it divides only outside every function or in a function or
   // method body without a `*`; a body whose head isn't read, such as a computed method name's, may be a generator's
   const bodies: { braces: number; generator: boolean }[] = [];
+  // each open `{`: whether it opens a class body or object literal, where a word before `(` names a method rather than
+  // a call; `classy` holds from a `class` keyword to its body
+  const members: boolean[] = [];
+  let classy = false;
 
   // each open `(`: whether it follows a control keyword or `for`, whether a generator's parameters follow it, and
   // whether it follows a plain word, which may be a call rather than a method
@@ -64,7 +68,6 @@ export function openBlock(
     | {
         parens: number;
         braces: number;
-        line: number;
         call: boolean;
         generator?: boolean;
         typed: boolean;
@@ -98,7 +101,8 @@ export function openBlock(
     // in JSX a `<` can start a closing tag
     (!jsx && previous === '<') ||
     keyword.test(word) ||
-    (word === 'of' && groups.at(-1)?.loop === true) ||
+    // the `of` after a loop's binding, not a variable named `of` after it
+    (word === 'of' && former !== 'of' && groups.at(-1)?.loop === true) ||
     (word === 'yield' && bodies.at(-1)?.generator === true);
 
   const settled = () =>
@@ -230,6 +234,7 @@ export function openBlock(
 
     if (char === '/' && next === '*') {
       state = 'block';
+      gap = true;
       index++;
 
       continue;
@@ -283,6 +288,15 @@ export function openBlock(
 
     if (word === 'function' && (gap || !part)) signature = 'function';
 
+    if (word === 'class' && (gap || !part)) classy = true;
+
+    const member =
+      char === '{' &&
+      (classy ||
+        (previous !== '' && '(,=:[?'.includes(previous)) ||
+        word === 'return' ||
+        word === 'yield');
+
     if (char === '*' && signature === 'function') signature = 'generator';
     else if (char === '(') {
       const method = /^[$_#\p{ID_Start}]/u.test(word);
@@ -308,7 +322,12 @@ export function openBlock(
             : method && !control
               ? lead === '*'
               : undefined,
-        call: signature === undefined && method && !control && lead !== '*',
+        call:
+          signature === undefined &&
+          method &&
+          !control &&
+          lead !== '*' &&
+          !members.at(-1),
       });
 
       signature = undefined;
@@ -331,12 +350,12 @@ export function openBlock(
             typeOperator.test(word))
         )
       ) {
-        // a block on a later line than a call's `)` is a statement, not a method body
-        if (!header.call || header.typed || header.line === line)
+        // a block after a call is a statement, not a method body
+        if (!header.call)
           bodies.push({ braces, generator: header.generator !== false });
 
         header = undefined;
-      } else if (char === ':') header.typed = true;
+      } else if (char === ':' && !header.call) header.typed = true;
       else if (header.typed && char === '<') header.angles++;
       else if (header.typed && char === '>' && previous !== '=')
         header.angles = Math.max(0, header.angles - 1);
@@ -360,9 +379,13 @@ export function openBlock(
     gap = false;
     previous = char;
 
-    if (char === '{') braces++;
-    else if (char === '}') {
+    if (char === '{') {
+      braces++;
+      members.push(member);
+      classy = false;
+    } else if (char === '}') {
       braces--;
+      members.pop();
 
       if (bodies.at(-1)?.braces === braces) bodies.pop();
     } else if (char === ')') {
@@ -375,7 +398,6 @@ export function openBlock(
         header = {
           parens: groups.length,
           braces,
-          line,
           call: group.call,
           generator: group.generator,
           typed: false,
@@ -403,7 +425,7 @@ export function openBlock(
 
 /** a tag opening an element or fragment, unlike a `<T,>`, `<T = U>` or `<T extends U>` type parameter list. */
 const element =
-  /<(?:>|[\p{ID_Start}_$](?![\p{ID_Continue}$]*(?:\s*[,=]|\s+extends(?![\p{ID_Continue}$]|\s*=))))/uy;
+  /<(?:>|[\p{ID_Start}_$](?![\p{ID_Continue}$]*(?:\s*[,=]|\s+extends(?![\p{ID_Continue}$]|\s*[=>/]))))/uy;
 
 /** a character of a JavaScript identifier or private name. */
 const identifier = /[$#\p{ID_Continue}\uD800-\uDFFF]/u;
