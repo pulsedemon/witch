@@ -1,11 +1,12 @@
-// preloads the CLI with a file request held in libuv's threadpool, chosen by `WITCH_TEST_BLOCKED_EXIT`; reads no stdio getter
+// preloads the CLI for the mode in `WITCH_TEST_BLOCKED_EXIT`, which holds a file request in libuv's threadpool except in `none`; reads no stdio getter before the CLI records its inherited flags
 import { appendFileSync } from 'node:fs';
 import files, { open, readFile } from 'node:fs/promises';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
+import { controlWindow } from '../../src/persistence/control-window.ts';
 import { descriptorPath } from './descriptor-path.ts';
 
 // importing node:process would read the stdio getters, which make piped stdio nonblocking
-const { process, URL } = globalThis;
+const { process, setImmediate, URL } = globalThis;
 
 const { log, fifo, mode, write, small } = JSON.parse(
   process.env.WITCH_TEST_BLOCKED_EXIT,
@@ -19,9 +20,13 @@ record({ flags: [0, 1, 2].map((fd) => fcntlSync(fd, 3)) });
 process.on('beforeExit', () => record({ event: 'beforeExit' }));
 process.on('exit', () => record({ event: 'exit' }));
 
-// a FIFO with no writer blocks the open in a threadpool thread until the test or this fixture writes
+// a FIFO with no writer blocks the open in a threadpool thread until `release` mode opens it for writing
 const blockedRead = () =>
   void readFile(fifo).then(() => record({ read: true }));
+
+/** a request or reply file, or its temporary, directly in the named mailbox directory. */
+const inMailbox = (directory) =>
+  new RegExp(`/${directory}/[^/]+\\.json(\\.[^/]+\\.tmp)?$`);
 
 const resources = process.getActiveResourcesInfo;
 let checks = 0;
@@ -108,7 +113,7 @@ else if (mode === 'release') {
   const rm = files.rm;
 
   files.rm = (path, ...rest) => {
-    if (!String(path).includes(`/${mode}/`)) return rm(path, ...rest);
+    if (!inMailbox(mode).test(String(path))) return rm(path, ...rest);
 
     record({ stalled: String(path) });
 
@@ -116,8 +121,41 @@ else if (mode === 'release') {
   };
 } else if (mode === 'publish' || mode === 'answer') {
   // a request's write or its reply's read; the CLI's `json.ts` imports `open` by name, which only a sync reaches
-  const part = mode === 'publish' ? '/inbox/' : '/replies/';
+  const part = inMailbox(mode === 'publish' ? 'inbox' : 'replies');
   const hold = files.readFile;
+  // the control deadlines run on a clock that moves only when this preload advances it
+  const start = Date.now();
+  let now = start;
+  const timers = new Set();
+  const { clearTimeout } = globalThis;
+  Date.now = () => now;
+
+  globalThis.setTimeout = (callback, delay) => {
+    const timer = { due: now + delay, callback };
+    timers.add(timer);
+
+    return timer;
+  };
+
+  globalThis.clearTimeout = (timer) =>
+    void (timers.delete(timer) || clearTimeout(timer));
+
+  /** fires due timers in order. */
+  const advance = (to) => {
+    for (;;) {
+      const [next] = [...timers]
+        .filter(({ due }) => due <= to)
+        .sort((a, b) => a.due - b.due);
+
+      if (!next) break;
+
+      timers.delete(next);
+      now = next.due;
+      next.callback();
+    }
+
+    now = to;
+  };
 
   for (const name of ['open', 'readFile']) {
     const original = files[name];
@@ -125,9 +163,37 @@ else if (mode === 'release') {
     files[name] = (path, ...rest) => {
       const named = descriptorPath(String(path));
 
-      if (!named.includes(part)) return original(path, ...rest);
+      if (!inMailbox('(inbox|replies)').test(named))
+        return original(path, ...rest);
+
+      // a cutoff armed with a delay calculated from a stale clock reading then comes due after the last limit
+      advance(now + 1);
+
+      if (!part.test(named)) return original(path, ...rest);
 
       record({ stalled: named });
+      // the CLI already recorded the inherited flags it restores, so reading the getter now is safe
+      const { stderr } = process;
+      const report = stderr.write;
+
+      stderr.write = (...chunks) => {
+        stderr.write = report;
+        record({ reported: now - start });
+
+        return report.apply(stderr, chunks);
+      };
+
+      // after the step's cutoff is armed, even when the hold engaged synchronously inside `writeJson`
+      // each step yields a turn, so a cutoff that fires in it reports before the clock moves on
+      setImmediate(() => {
+        advance(start + controlWindow);
+        record({ clock: 'request deadline' });
+
+        setImmediate(() => {
+          advance(start + 2 * controlWindow - 1);
+          setImmediate(() => advance(start + 2 * controlWindow));
+        });
+      });
 
       return hold(fifo).then(() => original(path, ...rest));
     };

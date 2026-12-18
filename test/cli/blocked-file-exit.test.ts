@@ -22,7 +22,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { fcntlSync } from 'fs-ext';
 import { test } from 'vitest';
 import type { TestContext } from 'vitest';
+import { boundMarker } from '../../src/agents/familiar-report.js';
 import { controlPrefix } from '../../src/cli/cli-control.js';
+import { controlWindow } from '../../src/persistence/control-window.js';
 import { ControlHost } from '../../src/persistence/control.js';
 import type {
   ControlBinding,
@@ -30,10 +32,6 @@ import type {
   ControlRequest,
 } from '../../src/persistence/control.js';
 import { quote } from '../../src/shell.js';
-import {
-  cliDeadlineHook,
-  shortControlWindow,
-} from '../fixtures/cli-deadline.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
 import { unlessAborted, until } from '../fixtures/within.js';
@@ -152,6 +150,10 @@ async function launch(command: string, options: Launch) {
     cwd: options.cwd ?? root,
     env: {
       ...process.env,
+      // the fixture host takes version 1 requests; the deadline cases select version 2
+      WITCH_CONTROL_PROTOCOL: undefined,
+      // with one inherited thread, the held FIFO open would block every other file request
+      UV_THREADPOOL_SIZE: '4',
       WITCH_TEST_IMPORT: `--import ${pathToFileURL(fixture('blocked-exit.mjs')).href}`,
       WITCH_TEST_BLOCKED_EXIT: JSON.stringify({
         log,
@@ -162,13 +164,24 @@ async function launch(command: string, options: Launch) {
       }),
       ...options.env,
     },
-    stdio: ['ignore', 'ignore', 'ignore', ...shared],
+    stdio: ['ignore', 'ignore', 'pipe', ...shared],
     // its own group, so a timeout can stop the CLI under `sh` too
     detached: true,
   });
 
   const exited = new Promise<number | null>((resolve) =>
     child.once('exit', (code) => resolve(code)),
+  );
+
+  // the shell's own stderr, where its steps around the command report their failures
+  let shellError = '';
+
+  child
+    .stderr!.setEncoding('utf8')
+    .on('data', (chunk: string) => (shellError += chunk));
+
+  const shellErrorClosed = new Promise<void>((resolve) =>
+    child.stderr!.once('close', () => resolve()),
   );
 
   // libuv's spawn clears O_NONBLOCK on every descriptor it hands over, so the flags are set after it
@@ -181,7 +194,6 @@ async function launch(command: string, options: Launch) {
   );
 
   await writeFile(gate, 'go\n');
-  const started = performance.now();
 
   if (options.stalledStdout) {
     let ended = false;
@@ -213,33 +225,62 @@ async function launch(command: string, options: Launch) {
     );
 
   signal.addEventListener('abort', hung, { once: true });
+  let closed = false;
+
+  const closeWriters = () => {
+    if (closed) return;
+
+    closed = true;
+
+    for (const fd of shared) closeSync(fd);
+  };
 
   try {
     const status = await unlessAborted(exited, signal);
     signal.removeEventListener('abort', hung);
-    const elapsed = performance.now() - started;
 
-    const after = [
-      Number(await readFile(stdinAfter, 'utf8')),
-      ...shared.map(watchedFlags),
-    ];
+    // a shell that failed before recording stdin's flags, leaving the file absent or empty, reports through its status and stderr
+    const stdinFlags = await readFile(stdinAfter, 'utf8').catch(
+      (error: unknown) => {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
 
-    for (const fd of shared) closeSync(fd);
+        return '';
+      },
+    );
+
+    if (!stdinFlags) {
+      await unlessAborted(shellErrorClosed, signal);
+
+      throw new Error(
+        `the shell exited with ${status} before recording stdin's flags\n${shellError}`,
+      );
+    }
+
+    const after = [Number(stdinFlags), ...shared.map(watchedFlags)];
+    closeWriters();
 
     await unlessAborted(
       Promise.all(output.map((stream) => stream.ended)),
       signal,
     );
 
-    const entries = (await readFile(log, 'utf8'))
+    // a preload that failed before logging leaves the command's status and stderr as the report
+    const logged = await readFile(log, 'utf8').catch((error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+
+      throw new Error(
+        `the command exited with ${status} before its preload logged anything\n${output[1]!.text()}`,
+        { cause: error },
+      );
+    });
+
+    const entries = logged
       .trim()
       .split('\n')
       .map((line) => JSON.parse(line) as Record<string, unknown>);
 
     return {
-      root,
       status,
-      elapsed,
       stdout: output[0]!.text(),
       stderr: output[1]!.text(),
       initial,
@@ -253,6 +294,8 @@ async function launch(command: string, options: Launch) {
   } finally {
     if (child.exitCode === null && child.signalCode === null)
       process.kill(-child.pid!, 'SIGKILL');
+
+    closeWriters();
 
     for (const { cat } of output) {
       cat?.kill('SIGCONT');
@@ -304,6 +347,10 @@ function bound(binding: ControlBinding, entry: string) {
     .map(quote)
     .join(' ');
 }
+
+/** a request or reply file, or its temporary, directly in the named mailbox directory. */
+const inMailbox = (directory: string) =>
+  new RegExp(`/${directory}/[^/]+\\.json(\\.[^/]+\\.tmp)?$`);
 
 const releaseCall = () => `--release ${randomUUID()}`;
 
@@ -369,6 +416,7 @@ test('a familiar blocked on a file request exits with its status and complete re
 
   for (const mode of ['read', 'none'] as const) {
     await rm(reportFile, { force: true });
+    await rm(join(root, 'launched.json'), { force: true });
 
     const run = await launch(
       `${bound(binding, await compiledCli())} --familiar-claude probe --report-file ${quote(reportFile)} -- --model requested-alias --effort high --permission-prompts none`,
@@ -389,14 +437,19 @@ test('a familiar blocked on a file request exits with its status and complete re
     assert.equal(run.stderr, 'native stderr\n');
     const tail = `${report}\n\nSaved report: ${reportFile}\n`;
     assert.ok(run.stdout.endsWith(tail), run.stdout.slice(0, 200));
+    const markers = run.stdout.slice(0, -tail.length);
+    assert.ok(markers.endsWith('\n'), markers);
 
-    for (const line of run.stdout
-      .slice(0, -tail.length)
-      .split('\n')
-      .slice(0, -1))
-      assert.match(line, /^WITCH_FAMILIAR \{/);
+    for (const line of markers.slice(0, -1).split('\n'))
+      assert.ok(boundMarker(line, binding), line);
 
     assert.equal(await readFile(reportFile, 'utf8'), report);
+
+    assert.equal(
+      JSON.parse(await readFile(join(root, 'launched.json'), 'utf8')).prompt,
+      'Read the supplied plan.',
+    );
+
     assert.equal(exitedNaturally(run.events), mode === 'none');
     assertInherited(run);
   }
@@ -447,8 +500,8 @@ for (const mailbox of ['inbox', 'replies'] as const)
   });
 
 for (const [mode, step, part] of [
-  ['publish', 'request write', '/inbox/'],
-  ['answer', 'reply read', '/replies/'],
+  ['publish', 'request write', 'inbox'],
+  ['answer', 'reply read', 'replies'],
 ] as const)
   test(`a version 2 control command whose ${step} never settles reports the deadline failure at its last limit and exits`, async (t) => {
     // no host, so nothing answers before the last limit
@@ -466,10 +519,7 @@ for (const [mode, step, part] of [
       {
         mode,
         context: t,
-        env: {
-          WITCH_CONTROL_PROTOCOL: '2',
-          WITCH_TEST_IMPORT: `--import ${pathToFileURL(fixture('blocked-exit.mjs')).href} --import ${cliDeadlineHook('control-window')}`,
-        },
+        env: { WITCH_CONTROL_PROTOCOL: '2' },
       },
     );
 
@@ -482,13 +532,18 @@ for (const [mode, step, part] of [
     );
 
     assert.ok(
-      run.entries.some((entry) => String(entry.stalled).includes(part)),
+      run.entries.some((entry) => inMailbox(part).test(String(entry.stalled))),
       'the hold engaged',
     );
 
     assert.deepEqual(run.events, []);
-    // not before the request deadline plus the further window
-    assert.ok(run.elapsed >= 2 * shortControlWindow, `took ${run.elapsed} ms`);
+
+    // the wait on the held request outlasts the request deadline; the cutoff ends it one window later and the CLI reports while the request stays blocked
+    assert.deepEqual(
+      run.entries.filter((entry) => 'clock' in entry || 'reported' in entry),
+      [{ clock: 'request deadline' }, { reported: 2 * controlWindow }],
+    );
+
     assertInherited(run);
   });
 
