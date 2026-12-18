@@ -22,6 +22,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { fcntlSync } from 'fs-ext';
 import { test } from 'vitest';
 import type { TestContext } from 'vitest';
+import { boundMarker } from '../../src/agents/familiar-report.js';
 import { controlPrefix } from '../../src/cli/cli-control.js';
 import { controlWindow } from '../../src/persistence/control-window.js';
 import { ControlHost } from '../../src/persistence/control.js';
@@ -149,6 +150,10 @@ async function launch(command: string, options: Launch) {
     cwd: options.cwd ?? root,
     env: {
       ...process.env,
+      // the fixture host takes version 1 requests; the deadline cases select version 2
+      WITCH_CONTROL_PROTOCOL: undefined,
+      // with one inherited thread, the held FIFO open would block every other file request
+      UV_THREADPOOL_SIZE: '4',
       WITCH_TEST_IMPORT: `--import ${pathToFileURL(fixture('blocked-exit.mjs')).href}`,
       WITCH_TEST_BLOCKED_EXIT: JSON.stringify({
         log,
@@ -209,6 +214,15 @@ async function launch(command: string, options: Launch) {
     );
 
   signal.addEventListener('abort', hung, { once: true });
+  let closed = false;
+
+  const closeWriters = () => {
+    if (closed) return;
+
+    closed = true;
+
+    for (const fd of shared) closeSync(fd);
+  };
 
   try {
     const status = await unlessAborted(exited, signal);
@@ -219,7 +233,7 @@ async function launch(command: string, options: Launch) {
       ...shared.map(watchedFlags),
     ];
 
-    for (const fd of shared) closeSync(fd);
+    closeWriters();
 
     await unlessAborted(
       Promise.all(output.map((stream) => stream.ended)),
@@ -232,7 +246,6 @@ async function launch(command: string, options: Launch) {
       .map((line) => JSON.parse(line) as Record<string, unknown>);
 
     return {
-      root,
       status,
       stdout: output[0]!.text(),
       stderr: output[1]!.text(),
@@ -247,6 +260,8 @@ async function launch(command: string, options: Launch) {
   } finally {
     if (child.exitCode === null && child.signalCode === null)
       process.kill(-child.pid!, 'SIGKILL');
+
+    closeWriters();
 
     for (const { cat } of output) {
       cat?.kill('SIGCONT');
@@ -299,6 +314,8 @@ function bound(binding: ControlBinding, entry: string) {
     .join(' ');
 }
 
+/** a file directly in the named mailbox directory. */
+const inMailbox = (directory: string) => new RegExp(`/${directory}/[^/]+$`);
 const releaseCall = () => `--release ${randomUUID()}`;
 
 /** whether Node's natural exit ran, which a replaced process skips. */
@@ -363,6 +380,7 @@ test('a familiar blocked on a file request exits with its status and complete re
 
   for (const mode of ['read', 'none'] as const) {
     await rm(reportFile, { force: true });
+    await rm(join(root, 'launched.json'), { force: true });
 
     const run = await launch(
       `${bound(binding, await compiledCli())} --familiar-claude probe --report-file ${quote(reportFile)} -- --model requested-alias --effort high --permission-prompts none`,
@@ -383,14 +401,19 @@ test('a familiar blocked on a file request exits with its status and complete re
     assert.equal(run.stderr, 'native stderr\n');
     const tail = `${report}\n\nSaved report: ${reportFile}\n`;
     assert.ok(run.stdout.endsWith(tail), run.stdout.slice(0, 200));
+    const markers = run.stdout.slice(0, -tail.length);
+    assert.ok(markers.endsWith('\n'), markers);
 
-    for (const line of run.stdout
-      .slice(0, -tail.length)
-      .split('\n')
-      .slice(0, -1))
-      assert.match(line, /^WITCH_FAMILIAR \{/);
+    for (const line of markers.slice(0, -1).split('\n'))
+      assert.ok(boundMarker(line, binding), line);
 
     assert.equal(await readFile(reportFile, 'utf8'), report);
+
+    assert.equal(
+      JSON.parse(await readFile(join(root, 'launched.json'), 'utf8')).prompt,
+      'Read the supplied plan.',
+    );
+
     assert.equal(exitedNaturally(run.events), mode === 'none');
     assertInherited(run);
   }
@@ -441,8 +464,8 @@ for (const mailbox of ['inbox', 'replies'] as const)
   });
 
 for (const [mode, step, part] of [
-  ['publish', 'request write', '/inbox/'],
-  ['answer', 'reply read', '/replies/'],
+  ['publish', 'request write', 'inbox'],
+  ['answer', 'reply read', 'replies'],
 ] as const)
   test(`a version 2 control command whose ${step} never settles reports the deadline failure at its last limit and exits`, async (t) => {
     // no host, so nothing answers before the last limit
@@ -473,22 +496,16 @@ for (const [mode, step, part] of [
     );
 
     assert.ok(
-      run.entries.some((entry) => String(entry.stalled).includes(part)),
+      run.entries.some((entry) => inMailbox(part).test(String(entry.stalled))),
       'the hold engaged',
     );
 
     assert.deepEqual(run.events, []);
 
-    // nothing ends the held step at the request deadline; its cutoff does at the further window, before the report
+    // the wait on the held request outlasts the request deadline; the cutoff ends it one window later and the CLI reports while the request stays blocked
     assert.deepEqual(
-      run.entries.filter(
-        (entry) => 'clock' in entry || 'fired' in entry || 'reported' in entry,
-      ),
-      [
-        { clock: 'request deadline' },
-        { fired: 2 * controlWindow },
-        { reported: true },
-      ],
+      run.entries.filter((entry) => 'clock' in entry || 'reported' in entry),
+      [{ clock: 'request deadline' }, { reported: 2 * controlWindow }],
     );
 
     assertInherited(run);

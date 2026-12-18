@@ -1,4 +1,4 @@
-// preloads the CLI with a file request held in libuv's threadpool, chosen by `WITCH_TEST_BLOCKED_EXIT`; reads no stdio getter before the CLI records its inherited flags
+// preloads the CLI for the mode in `WITCH_TEST_BLOCKED_EXIT`, which holds a file request in libuv's threadpool except in `none`; reads no stdio getter before the CLI records its inherited flags
 import { appendFileSync } from 'node:fs';
 import files, { open, readFile } from 'node:fs/promises';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
@@ -20,10 +20,12 @@ record({ flags: [0, 1, 2].map((fd) => fcntlSync(fd, 3)) });
 process.on('beforeExit', () => record({ event: 'beforeExit' }));
 process.on('exit', () => record({ event: 'exit' }));
 
-// a FIFO with no writer blocks the open in a threadpool thread until the test or this fixture writes
+// a FIFO with no writer blocks the open in a threadpool thread until the test or this fixture opens it for writing
 const blockedRead = () =>
   void readFile(fifo).then(() => record({ read: true }));
 
+/** a file directly in the named mailbox directory. */
+const inMailbox = (directory) => new RegExp(`/${directory}/[^/]+$`);
 const resources = process.getActiveResourcesInfo;
 let checks = 0;
 let seen;
@@ -109,7 +111,7 @@ else if (mode === 'release') {
   const rm = files.rm;
 
   files.rm = (path, ...rest) => {
-    if (!String(path).includes(`/${mode}/`)) return rm(path, ...rest);
+    if (!inMailbox(mode).test(String(path))) return rm(path, ...rest);
 
     record({ stalled: String(path) });
 
@@ -117,7 +119,7 @@ else if (mode === 'release') {
   };
 } else if (mode === 'publish' || mode === 'answer') {
   // a request's write or its reply's read; the CLI's `json.ts` imports `open` by name, which only a sync reaches
-  const part = mode === 'publish' ? '/inbox/' : '/replies/';
+  const part = inMailbox(mode === 'publish' ? 'inbox' : 'replies');
   const hold = files.readFile;
   // the control deadlines run on a clock that moves only when this preload advances it
   const start = Date.now();
@@ -136,7 +138,7 @@ else if (mode === 'release') {
   globalThis.clearTimeout = (timer) =>
     void (timers.delete(timer) || clearTimeout(timer));
 
-  /** fires due timers in order; each records its due time from the start. */
+  /** fires due timers in order. */
   const advance = (to) => {
     for (;;) {
       const [next] = [...timers]
@@ -147,7 +149,6 @@ else if (mode === 'release') {
 
       timers.delete(next);
       now = next.due;
-      record({ fired: next.due - start });
       next.callback();
     }
 
@@ -160,21 +161,22 @@ else if (mode === 'release') {
     files[name] = (path, ...rest) => {
       const named = descriptorPath(String(path));
 
-      if (!/\/(inbox|replies)\//.test(named)) return original(path, ...rest);
+      if (!inMailbox('(inbox|replies)').test(named))
+        return original(path, ...rest);
 
       // a cutoff armed after this access reads a later time than the request write did
       advance(now + 1);
 
-      if (!named.includes(part)) return original(path, ...rest);
+      if (!part.test(named)) return original(path, ...rest);
 
       record({ stalled: named });
-      // the CLI recorded its inherited flags at startup, so reading the getter now changes nothing
+      // the CLI already recorded the inherited flags it restores, so reading the getter now is safe
       const { stderr } = process;
       const report = stderr.write;
 
       stderr.write = (...chunks) => {
         stderr.write = report;
-        record({ reported: true });
+        record({ reported: now - start });
 
         return report.apply(stderr, chunks);
       };
