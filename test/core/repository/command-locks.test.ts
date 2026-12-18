@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { constants } from 'node:fs';
-import { appendFile, readFile, writeFile } from 'node:fs/promises';
+import { appendFile, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -201,19 +201,22 @@ test('a released command leaves its lock with the guard until a member ignoring 
 test('the guard repeats the stop after the caller is released', async ({
   signal,
 }) => {
-  const command = await guarded(signal, (log) => memberScript(log));
+  const command = await guarded(signal, (log) => memberScript(log), {
+    probe: true,
+  });
+
   const member = await command.member();
   command.close.abort(new NativeStop({ deadline: performance.now() }));
   command.stop.abort();
   await assert.rejects(command.run, NativeStopTimeout);
   await appendFile(command.log, 'caller released\n');
 
-  // the stop through stdin can arrive after the marker too, so only a second SIGTERM shows the guard repeated it
+  // the guard logs each send before making it, so a send logged after the marker came after the release
   await command.seen((lines) => {
-    const terms = lines.filter((line) => line === 'term').length;
+    const sends = lines.filter((line) => line === 'stop').length;
 
     return (
-      terms >= 2 && lines.indexOf('caller released') < lines.lastIndexOf('term')
+      sends >= 2 && lines.indexOf('caller released') < lines.lastIndexOf('stop')
     );
   });
 
@@ -356,7 +359,8 @@ test('a command that cannot start fails and frees its lock', async ({
     command: './missing',
   });
 
-  await assert.rejects(command.run, /Command failed/);
+  // the guard reports 127 when it can't spawn the command, unlike a guard that fails to start itself
+  await assert.rejects(command.run, { message: /Command failed/, code: 127 });
   await command.lock.close();
   assert.equal(await command.free(), true);
   await command.exited();
@@ -463,11 +467,19 @@ test('a command holding locks refuses a stop signal its guard cannot catch', asy
 
 test('a release ends the wait for a command run without a stop signal', async () => {
   const cwd = await scratch('witch-command-release-');
+  // the command runs until the test removes its gate, so only the release can end the wait first
+  const gate = join(cwd, 'gate');
+  await writeFile(gate, '');
+  onTestFinished(() => rm(gate, { force: true }));
   const release = new AbortController();
   release.abort(new NativeStop({ deadline: performance.now() }));
 
   await assert.rejects(
-    runCommand('sleep', ['1'], { cwd, timeout: 0, release: release.signal }),
+    runCommand(
+      'sh',
+      ['-c', `while [ -e ${quote(gate)} ]; do sleep 0.05; done`],
+      { cwd, timeout: 0, release: release.signal },
+    ),
     NativeStopTimeout,
   );
 });
@@ -483,6 +495,7 @@ for (const supplied of [true, false])
 
     // a missing preload would stop a guard that started with it
     const options = `--require ${join(cwd, 'missing.cjs')}`;
+    const envelope = `--require ${join(cwd, 'missing-envelope.cjs')}`;
     const env = { ...process.env };
     delete env.NODE_OPTIONS;
 
@@ -497,13 +510,13 @@ for (const supplied of [true, false])
           locks: [lock],
           env: {
             ...env,
-            WITCH_GUARD_ENV: options,
+            WITCH_GUARD_ENV: envelope,
             ...(supplied ? { NODE_OPTIONS: options } : {}),
           },
         },
       );
 
-      assert.equal(stdout, `${supplied ? options : 'unset'}/${options}`);
+      assert.equal(stdout, `${supplied ? options : 'unset'}/${envelope}`);
     } finally {
       await lock.close();
     }
