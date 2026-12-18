@@ -3,16 +3,19 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { test } from 'vitest';
 import type { FamiliarAction } from '../../src/agents/familiar-report.js';
+import type { ProcessIdentity } from '../../src/core/state.js';
 import type {
   ControlOutcome,
   ControlRequest,
 } from '../../src/persistence/control.js';
 import { controlWindow } from '../../src/persistence/control-window.js';
+import { identifyProcess } from '../../src/persistence/process.js';
 import { claudeFamiliar } from '../fixtures/claude-familiar.js';
 import {
   cliDeadlineHook,
   shortControlWindow,
 } from '../fixtures/cli-deadline.js';
+import { killRecorded } from '../fixtures/processes.js';
 import { scratch } from '../fixtures/scratch.js';
 import { unlessAborted, within, written } from '../fixtures/within.js';
 
@@ -50,18 +53,20 @@ const nativePid = async (root: string) =>
 /**
  * a wrapper preload that appends, in the order the wrapper sees them, each `familiarTrace` event, a `stdin` entry for every
  * chunk written to the native child's input, whichever call site writes it, and `exited` once that child exits; `extra` adds
- * hook source with `trace` in scope and can replace `familiarTrace` to annotate events.
+ * hook source with `trace` in scope and can replace `familiarTrace` to annotate events. `nativeChild` identifies the child the
+ * wrapper actually spawned, not the pid it reports.
  */
 async function traced(extra = '') {
   const root = await scratch('witch-process-trace-');
   const log = join(root, 'trace');
+  const native = join(root, 'native');
   const hook = join(root, 'trace.mjs');
   // `written` watches the file, so it exists before the wrapper starts
   await writeFile(log, '');
 
   await writeFile(
     hook,
-    `import { appendFileSync } from 'node:fs';
+    `import { appendFileSync, writeFileSync } from 'node:fs';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 const trace = (event) => appendFileSync(${JSON.stringify(log)}, event + '\\n');
@@ -71,6 +76,7 @@ childProcess.spawn = (...args) => {
   const child = spawn(...args);
   const { stdin } = child;
   if (stdin && String(args[0]).endsWith('/claude')) {
+    writeFileSync(${JSON.stringify(native)}, String(child.pid));
     child.once('exit', () => globalThis.familiarTrace('exited'));
     const write = stdin.write.bind(stdin);
     const end = stdin.end.bind(stdin);
@@ -92,7 +98,10 @@ ${extra}`,
   const events = async () =>
     (await readFile(log, 'utf8')).split('\n').filter(Boolean);
 
-  return { preload: ['--import', hook], log, events };
+  const nativeChild = async () =>
+    identifyProcess(Number(await readFile(native, 'utf8')));
+
+  return { preload: ['--import', hook], log, events, nativeChild };
 }
 
 /** whether every input to the native child followed the `accepting`th validated reply, which must be the last. */
@@ -446,6 +455,8 @@ globalThis.familiarTrace = (event) =>
 `);
 
   let polls = 0;
+  // identified while it runs, so a child the wrapper leaves behind is still cleaned up
+  let native: ProcessIdentity | undefined;
   // the unanswered request's mailbox deadline, past which the wrapper would give up without its window
   const unanswered = Promise.withResolvers<number>();
   const answer = Promise.withResolvers<void>();
@@ -454,7 +465,11 @@ globalThis.familiarTrace = (event) =>
     // stays alive without its input, so only the wrapper's stop ends it
     'claude-closed-input',
     offering(async ({ deadline }) => {
-      if (++polls === 1) return { kind: 'familiar-pending' };
+      if (++polls === 1) {
+        native = await trace.nativeChild();
+
+        return { kind: 'familiar-pending' };
+      }
 
       unanswered.resolve(deadline);
       // the host answers one request at a time, so the test holds this reply until the wrapper has given up
@@ -546,17 +561,21 @@ globalThis.familiarTrace = (event) =>
   } finally {
     watching.abort();
     answer.resolve();
+    await killRecorded(native);
     await f.close();
   }
 });
 
 test('a refused process report fails the familiar, stops its native child and never sends the prompt', async () => {
   const trace = await traced();
+  let native: ProcessIdentity | undefined;
 
   const f = await claudeFamiliar(
     // stays alive without its input, so only the wrapper's stop ends it
     'claude-closed-input',
-    offering(() => {
+    offering(async () => {
+      native = await trace.nativeChild();
+
       throw new Error(
         'The reported native process is not the wrapper’s child.',
       );
@@ -578,6 +597,7 @@ test('a refused process report fails the familiar, stops its native child and ne
 
     assert.deepEqual(await trace.events(), ['exited']);
   } finally {
+    await killRecorded(native);
     await f.close();
   }
 });
@@ -586,11 +606,16 @@ test('a wrapper stopped while its process report is still pending settles stoppe
   signal,
 }) => {
   const trace = await traced();
+  let native: ProcessIdentity | undefined;
 
   const f = await claudeFamiliar(
     // stays alive without its input, so only the wrapper's stop ends it
     'claude-closed-input',
-    offering(() => ({ kind: 'familiar-pending' })),
+    offering(async () => {
+      native ??= await trace.nativeChild();
+
+      return { kind: 'familiar-pending' };
+    }),
     undefined,
     [],
     {
@@ -619,6 +644,7 @@ test('a wrapper stopped while its process report is still pending settles stoppe
     assert.deepEqual(await trace.events(), ['exited']);
   } finally {
     watching.abort();
+    await killRecorded(native);
     await f.close();
   }
 });
