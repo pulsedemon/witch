@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { once } from 'node:events';
 import { constants } from 'node:fs';
 import { appendFile, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -67,7 +66,8 @@ const setInterval = (callback, ...rest) => {
   return globalThis.setInterval(callback, ...rest);
 };
 const setTimeout = (callback, delay, ...rest) => {
-  if (probeDeadline && delay === probeDelay) {
+  // the guard schedules its deadline before it starts repeating stops, so later timers of the same delay stay real
+  if (probeDeadline && !probeRepeat && delay === probeDelay) {
     const watcher = probe.watch('deadline', () => {
       watcher.close();
       probeRepeat?.();
@@ -123,7 +123,6 @@ async function guarded(
     locks: [lock, guard.writer],
   });
 
-  run.catch(() => {});
   const done = settled(run);
 
   onTestFinished(async () => {
@@ -378,17 +377,19 @@ for (const mode of ['exit', 'execve'])
         (await lines()).find((line) => line.startsWith('member '))!.slice(7),
       );
 
-      // a helper that closes its output without a line fails the wait instead of leaving it pending
-      const outcome =
-        mode === 'exit'
-          ? once(child, 'exit')
-          : new Promise<string[]>((resolve, reject) =>
-              createInterface({ input: child.stdout })
-                .once('line', (line) => resolve([line]))
-                .once('close', () =>
-                  reject(new Error('the helper closed its output')),
-                ),
+      // a helper that fails or closes its output without a line fails the wait instead of leaving it pending
+      const outcome = new Promise<unknown[]>((resolve, reject) => {
+        child.stdin.on('error', reject);
+
+        if (mode === 'exit') child.once('exit', (...result) => resolve(result));
+        else
+          createInterface({ input: child.stdout })
+            .once('line', (line) => resolve([line]))
+            .once('error', reject)
+            .once('close', () =>
+              reject(new Error('the helper closed its output')),
             );
+      });
 
       child.stdin.write('go\n');
 
@@ -398,7 +399,9 @@ for (const mode of ['exit', 'execve'])
       );
 
       const lock = join(cwd, 'lock');
-      assert.equal(await tryOpenLocked(lock, constants.O_RDONLY), undefined);
+      const held = await tryOpenLocked(lock, constants.O_RDONLY);
+      await held?.close();
+      assert.equal(held, undefined);
       process.kill(member, 'SIGKILL');
       await guard.exited();
       const free = await tryOpenLocked(lock, constants.O_RDONLY);
