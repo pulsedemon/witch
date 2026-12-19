@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { basename, dirname, join } from 'node:path';
+import { basename, join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { beforeEach, onTestFinished, test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
@@ -13,8 +13,7 @@ import type { Pause } from '../../../src/core/coordination/pauses.js';
 import { SessionCoordination } from '../../../src/core/coordination/coordination.js';
 import { watchMerges } from '../../../src/core/repository/merge-watch.js';
 import { CoordinationStore } from '../../../src/persistence/coordination.js';
-import { callControl, ControlHost } from '../../../src/persistence/control.js';
-import * as json from '../../../src/persistence/json.js';
+import { callControl } from '../../../src/persistence/control.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import {
@@ -22,6 +21,8 @@ import {
   unitCoordinationFixture,
   legacyLock,
   pauseDiscovery,
+  refreshRequests,
+  serveControlRequests,
 } from '../../fixtures/coordination.js';
 import { holdSettlement, notices, when } from '../../fixtures/coordinator.js';
 import { pullRequest, repositoryRead } from '../../fixtures/repository.js';
@@ -45,30 +46,10 @@ function onPauseWrite(notify: () => void) {
   return () => pauseWrites.delete(notify);
 }
 
-// directory notifications can arrive seconds late on a busy Mac
 beforeEach(() => {
-  const hosts = new Map<string, ControlHost>();
-  const open = ControlHost.open;
-  const write = json.writeJson;
-
-  vi.spyOn(ControlHost, 'open').mockImplementation(async (...args) => {
-    const host = await open(...args);
-    hosts.set(join(host.directory, 'inbox'), host);
-
-    return host;
-  });
-
-  vi.spyOn(json, 'writeJson').mockImplementation(async (...args) => {
-    await write(...args);
-
-    if (basename(args[0]) === 'pauses.json')
+  serveControlRequests((file) => {
+    if (basename(file) === 'pauses.json')
       for (const notify of pauseWrites) notify();
-
-    const host = hosts.get(dirname(args[0]));
-
-    if (!host) return;
-
-    host['poll']('change');
   });
 });
 
@@ -376,7 +357,7 @@ test('a resume whose write failed is stored when the session restarts', async (t
   await refreshed(restarted);
   const claim = await claimed(restarted, 'after-restart');
   await control(i, { kind: 'ask', claim: claim.id, message: 'Back?' });
-  await refreshed(restarted);
+  await refreshRequests(restarted.coordination);
   await when(restarted.coordinator, () => answerTurns(restarted).length === 1);
 });
 

@@ -5,7 +5,7 @@ import { constants } from 'node:fs';
 import { promises as files } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
 import timers from 'node:timers/promises';
 import { onTestFinished, vi } from 'vitest';
@@ -17,7 +17,8 @@ import { SessionCoordination } from '../../src/core/coordination/coordination.js
 import type { TransferField } from '../../src/core/coordination/coordination-state.js';
 import type { MemoryScope } from '../../src/memory/memory.js';
 import { CoordinationStore } from '../../src/persistence/coordination.js';
-import { callControl } from '../../src/persistence/control.js';
+import { callControl, ControlHost } from '../../src/persistence/control.js';
+import * as json from '../../src/persistence/json.js';
 import * as locks from '../../src/persistence/lock.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { FixtureAgent } from './agent.js';
@@ -33,6 +34,37 @@ export const git = (...args: string[]) => execute('git', args);
 // a local origin costs every project read three more git processes to follow its repository
 const origin = 'https://example.com/witch/origin.git';
 const entry = fileURLToPath(new URL('../../src/cli.ts', import.meta.url));
+
+/** for sequential exchanges, finish the reply before the client starts polling. */
+export function serveControlRequests(written?: (file: string) => void) {
+  const hosts = new Map<string, ControlHost>();
+  const open = ControlHost.open;
+  const write = json.writeJson;
+
+  vi.spyOn(ControlHost, 'open').mockImplementation(async (...args) => {
+    const host = await open(...args);
+    hosts.set(join(host.directory, 'inbox'), host);
+
+    return host;
+  });
+
+  vi.spyOn(json, 'writeJson').mockImplementation(async (...args) => {
+    await write(...args);
+    written?.(args[0]);
+    const host = hosts.get(dirname(args[0]));
+
+    if (!host) return;
+
+    host['poll']('change');
+    await host.drain();
+  });
+}
+
+/** a full refresh would race answer admission for the ledger lock. */
+export async function refreshRequests(coordination: SessionCoordination) {
+  await coordination.events.pending;
+  await coordination['refreshEvents']();
+}
 
 /** keeps mailbox polling live while tests control periodic session discovery. */
 export function pauseDiscovery(spyOn: typeof vi.spyOn) {
