@@ -584,24 +584,24 @@ test("activation bounds its probes of a claim this process left by the activatio
   ledger.claims[0]!.owner.conversation = 'departed';
   await writeFile(file, JSON.stringify(ledger));
   const open = StateStore.prototype.openConversations;
-  const now = Date.now;
+  // the clock stands still except for a second after each probe, so a later probe given a fresh budget lands late
+  const frozen = Date.now();
   let skew = 0;
-  // when each named probe would be killed; session discovery, which names none, runs on its own budget
+  // when each of the claim loop's probes would be killed; the loop ends with the departed conversation's
   const kills: (number | undefined)[] = [];
   let departed = false;
-  // a second passes after the claim read's probe, so a fresh budget for a later probe lands a second late
-  const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + skew);
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => frozen + skew);
 
   const probe = vi
     .spyOn(StateStore.prototype, 'openConversations')
     .mockImplementation(function (this: StateStore, ...args) {
       const [ids, options] = args;
 
-      if (ids) {
+      if (ids && !departed) {
         const { timeout } = options ?? {};
         kills.push(timeout === undefined ? undefined : Date.now() + timeout);
-        departed ||= ids.includes('departed');
-        skew = 1000;
+        departed = ids.includes('departed');
+        skew += 1000;
       }
 
       return open.apply(this, args);
@@ -615,14 +615,11 @@ test("activation bounds its probes of a claim this process left by the activatio
   }
 
   assert.ok(departed, 'activation probed the departed conversation');
-  const [first] = kills;
-  assert.ok(first !== undefined, 'the claim read had a deadline');
 
-  for (const kill of kills)
-    assert.ok(
-      kill !== undefined && kill - first < 1000,
-      `lock probe killed ${kill === undefined ? 'never' : `${kill - first} ms after the first`}`,
-    );
+  assert.deepEqual(
+    kills,
+    kills.map(() => frozen + 10_000),
+  );
 
   assert.deepEqual(await f.registry.claims(), []);
 });
