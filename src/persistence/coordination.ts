@@ -191,7 +191,7 @@ export function probeFailure(error: unknown, deadline?: number): unknown {
     : error;
 }
 
-/** `work`'s result, or DeadlineExpired once the deadline passes first, so a request that is never answered can't hold its caller. */
+/** `work`'s result, or DeadlineExpired when the deadline's timer fires first, or at once for a deadline already past, so a request that is never answered can't hold its caller; work that settles before an overdue timer runs, or a native promise already settled at the call, still wins. */
 export async function beforeDeadline<T>(
   work: Promise<T>,
   deadline: number,
@@ -509,7 +509,8 @@ export class CoordinationStore {
       if (!saved) continue;
 
       files.push(file);
-      writes.push(...saved);
+
+      for (const write of saved) writes.push(write);
     }
 
     for (const file of files) await rm(file, { force: true });
@@ -661,7 +662,7 @@ export class CoordinationStore {
     return resumed;
   }
 
-  /** `update` returns a pause's new recipients, or undefined to leave it. */
+  /** `update` returns a pause's recipients, keeping each unchanged entry, or undefined to leave it. */
   private async stampPauses(
     deadline: number,
     update: (pause: Pause) => PauseRecipient[] | undefined,
@@ -672,7 +673,11 @@ export class CoordinationStore {
       const next = issued.map((pause) => {
         const recipients = update(pause);
 
-        if (!recipients) return pause;
+        if (
+          !recipients ||
+          recipients.every((recipient, i) => recipient === pause.recipients[i])
+        )
+          return pause;
 
         changed = true;
 
@@ -752,8 +757,23 @@ export class CoordinationStore {
     }
   }
 
-  async claims(): Promise<TaskClaim[]> {
-    return (await this.state()).claims;
+  /** whether `owner`'s conversation lock is held, with the probe killed at `deadline`. */
+  async conversationOpen(
+    { conversation }: ClaimOwner,
+    deadline: number,
+  ): Promise<boolean> {
+    const opened = await this.store
+      .openConversations([conversation], { timeout: checkDeadline(deadline) })
+      .catch((error: unknown) => {
+        throw probeFailure(error, deadline);
+      });
+
+    return opened.has(conversation);
+  }
+
+  /** reads without the ledger lock; a `deadline` kills the reconciling probes at it. */
+  async claims(deadline?: number): Promise<TaskClaim[]> {
+    return (await this.reconcile(await this.read(), deadline)).claims;
   }
 
   /** bind legacy ownership before restart opens a gap in its conversation lock. */
@@ -1381,7 +1401,7 @@ export class CoordinationStore {
 
       if (lock) return lock;
 
-      await delay(Math.min(25, Math.max(0, deadline - Date.now())));
+      await delay(Math.min(25, checkDeadline(deadline)));
     }
   }
 }

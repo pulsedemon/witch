@@ -27,10 +27,12 @@ import type { RegisterCleanup } from '../../fixtures/cleanup.js';
 import {
   holdLedgerUntilDeadline,
   pauseDiscovery,
+  refreshRequests,
+  serveControlRequests,
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { until, within } from '../../fixtures/within.js';
+import { onChange, until, within } from '../../fixtures/within.js';
 import { pullRequest, repositoryRead } from '../../fixtures/repository.js';
 import type { Client } from '../../fixtures/coordinator-peer-requests.js';
 import {
@@ -501,6 +503,7 @@ test('a queued answer whose last write fails at close fails the close', async (t
 });
 
 test('a queued answer still held by a busy ledger at close is recorded by the next Witch to start', async (t) => {
+  serveControlRequests();
   const { a, b, claim, f } = await owners(t.onTestFinished);
   const write = b.coordination.answerPeers.bind(b.coordination);
   let release: (() => Promise<void>) | undefined;
@@ -521,8 +524,14 @@ test('a queued answer still held by a busy ledger at close is recorded by the ne
   const request = await ask(a, claim, 'Which port?');
 
   try {
-    await refreshed(b);
-    await until('answer turn', () => answerTurns(b).length === 1 && settled(b));
+    await refreshRequests(b.coordination);
+
+    await onChange(
+      b.coordinator.subscribe,
+      () => answerTurns(b).length === 1 && settled(b),
+      t.signal,
+    );
+
     // the claim release also waits on the held ledger
     await assert.rejects(b.coordinator.close(), DeadlineExpired);
     assert.equal((await stored(f, request)).answer, undefined);
@@ -530,12 +539,9 @@ test('a queued answer still held by a busy ledger at close is recorded by the ne
     await release?.();
   }
 
-  await f.start('C');
-
-  await until(
-    'answer recorded',
-    async () => (await stored(f, request)).answer?.message === 'Port 4000',
-  );
+  const c = await f.start('C');
+  await c.coordination['writes']['flushing'];
+  assert.equal((await stored(f, request)).answer?.message, 'Port 4000');
 });
 
 test('a queued answer whose write fails during /clear is recorded on a later tick', async (t) => {

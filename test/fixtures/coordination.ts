@@ -17,7 +17,7 @@ import { SessionCoordination } from '../../src/core/coordination/coordination.js
 import type { TransferField } from '../../src/core/coordination/coordination-state.js';
 import type { MemoryScope } from '../../src/memory/memory.js';
 import { CoordinationStore } from '../../src/persistence/coordination.js';
-import { callControl } from '../../src/persistence/control.js';
+import { callControl, ControlHost } from '../../src/persistence/control.js';
 import * as json from '../../src/persistence/json.js';
 import * as locks from '../../src/persistence/lock.js';
 import { StateStore } from '../../src/persistence/store.js';
@@ -34,6 +34,32 @@ export const git = (...args: string[]) => execute('git', args);
 // a local origin costs every project read three more git processes to follow its repository
 const origin = 'https://example.com/witch/origin.git';
 const entry = fileURLToPath(new URL('../../src/cli.ts', import.meta.url));
+
+/** wakes the host on each request write instead of waiting for its directory notification, which can arrive seconds late on a busy Mac. */
+export function serveControlRequests(written?: (file: string) => void) {
+  const hosts = new Map<string, ControlHost>();
+  const open = ControlHost.open;
+  const write = json.writeJson;
+
+  vi.spyOn(ControlHost, 'open').mockImplementation(async (...args) => {
+    const host = await open(...args);
+    hosts.set(join(host.directory, 'inbox'), host);
+
+    return host;
+  });
+
+  vi.spyOn(json, 'writeJson').mockImplementation(async (...args) => {
+    await write(...args);
+    written?.(args[0]);
+    hosts.get(dirname(args[0]))?.['poll']('change');
+  });
+}
+
+/** a full refresh would race answer admission for the ledger lock. */
+export async function refreshRequests(coordination: SessionCoordination) {
+  await coordination.events.pending;
+  await coordination['refreshEvents']();
+}
 
 /** wake in-process hosts at the completed rename, even if macOS loses the directory notification. */
 export function signalControlWrites(...sessions: SessionCoordination[]) {
@@ -86,10 +112,10 @@ export async function measureControl<T>(
   const opening = spyOn(
     StateStore.prototype,
     'openConversations',
-  ).mockImplementation(function (this: StateStore, ids?: readonly string[]) {
-    if (ids === undefined) discoveries++;
+  ).mockImplementation(function (this: StateStore, ...args) {
+    if (args[0] === undefined) discoveries++;
 
-    return open.call(this, ids);
+    return open.apply(this, args);
   });
 
   const read = files.readFile;
@@ -191,7 +217,12 @@ export async function coordinationFixture(
   let started = 0;
 
   register(async () => {
-    for (const coordinator of clients) await coordinator.close();
+    const errors: unknown[] = [];
+
+    for (const coordinator of clients)
+      await coordinator.close().catch((error: unknown) => errors.push(error));
+
+    if (errors.length) throw new AggregateError(errors, 'fixture close failed');
   });
 
   const start = async (
@@ -251,9 +282,8 @@ export async function coordinationFixture(
 
     const query = async () => {
       const result = await callControl(await binding(), { kind: 'peers' });
-      assert.equal(result.kind, 'peers', JSON.stringify(result));
 
-      if (result.kind !== 'peers') assert.fail('expected a peer snapshot');
+      if (result.kind !== 'peers') assert.fail(JSON.stringify(result));
 
       return result.snapshot;
     };
@@ -314,13 +344,13 @@ export function fixedProjectScopes(
   const read = memory.scopePaths.bind(memory);
 
   vi.spyOn(memory, 'scopePaths').mockImplementation(
-    async (directory, signal) => {
+    async (directory, signal, trackGit) => {
       signal?.throwIfAborted();
       const known = paths.get(directory);
 
       if (known) return known;
 
-      const scope = await read(directory, signal);
+      const scope = await read(directory, signal, trackGit);
 
       if (paths.has(directory)) paths.set(directory, scope);
 
@@ -332,7 +362,8 @@ export function fixedProjectScopes(
 /**
  * advances just the in-process transfer polls, and after one poll at real time, optionally to the request's recorded expiry.
  * a poll waits while another ledger lock is wanted: rereading under the lock at once starves the owner's 25 ms retries.
- * it resumes at once after another session's ledger access or a clock jump, and otherwise at that 25 ms pace.
+ * it resumes at once after another session's ledger access or a clock jump, and otherwise after a 25 ms pause that an
+ * access during the pause doesn't cut short.
  */
 export async function driveTransfer<T>(
   run: () => Promise<T>,
@@ -434,8 +465,16 @@ export async function driveTransfer<T>(
 
       // the first poll reads the still-pending request before any jump to its expiry
       const first = !polled;
-      const expiry = restoreClock || first ? undefined : await expires?.();
+
+      const expiry =
+        restoreClock || first || !expires
+          ? undefined
+          : await unlessAborted(expires(), finished.signal);
+
       polled = true;
+
+      // a lock wanted during the expiry read would lose its deadline to the jump
+      if (contenders) continue;
 
       if (expiry !== undefined) {
         const offset = Math.max(0, expiry - now());
@@ -488,7 +527,7 @@ export async function holdLedger(
   return () => lock.close();
 }
 
-/** advances each wait only after its real lock attempt finds the ledger held; `budget` caps each attempt's deadline, since the jump would hide an oversized one. */
+/** holds each wait's clock before its deadline until its real lock attempt finds the ledger held, then advances it to the deadline; `budget` caps each attempt's deadline, since the jump would hide an oversized one. */
 export async function holdLedgerUntilDeadline(
   registry: CoordinationStore,
   budget?: number,
@@ -506,7 +545,11 @@ export async function holdLedgerUntilDeadline(
   const clock = vi.spyOn(Date, 'now').mockImplementation(() => {
     const wait = attempt.getStore();
 
-    return wait?.blocked ? Math.max(now(), wait.deadline) : now();
+    if (!wait) return now();
+
+    return wait.blocked
+      ? Math.max(now(), wait.deadline)
+      : Math.min(now(), wait.deadline - 1);
   });
 
   const locking = vi.spyOn(store, 'lock').mockImplementation(function (
@@ -565,10 +608,16 @@ export async function holdLedgerPast(
   let held = true;
   let releasing: Promise<void> | undefined;
 
-  const release = () =>
-    (releasing ??= unlock().then(() => {
+  const release = () => {
+    releasing ??= unlock().then(() => {
       held = false;
-    }));
+    });
+
+    // the scheduled release has no awaiter until cleanup, which reports its rejection
+    releasing.catch(() => {});
+
+    return releasing;
+  };
 
   const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + offset);
 
@@ -586,9 +635,12 @@ export async function holdLedgerPast(
   });
 
   return async () => {
-    await release();
-    locking.mockRestore();
-    clock.mockRestore();
+    try {
+      await release();
+    } finally {
+      locking.mockRestore();
+      clock.mockRestore();
+    }
   };
 }
 
@@ -614,6 +666,15 @@ export function expireAfterLock(): void {
 /** waits for the debounced presence write to land, so a read after it sees everything published so far. */
 export async function presenceWritten(coordination: SessionCoordination) {
   const presence = coordination['presence'];
-  await until('presence write started', () => !presence['scheduled']);
-  await presence.idle();
+  let writing: Promise<void>;
+
+  // an update scheduled while an earlier write drains lands in a later write
+  do {
+    await until('presence write started', () => !presence['scheduled']);
+    writing = presence['writing'];
+    await writing;
+  } while (presence['scheduled'] || presence['writing'] !== writing);
+
+  const failure = coordination['failures'].get('presence');
+  assert.equal(failure, undefined, failure?.message);
 }

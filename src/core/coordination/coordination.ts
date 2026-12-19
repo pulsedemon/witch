@@ -331,7 +331,6 @@ export class SessionCoordination {
     if (!identity) throw new Error('Witch process identity is unavailable.');
 
     const registry = await CoordinationStore.open(store);
-    const saved = await registry.takeQueuedWrites();
 
     const coordination = new SessionCoordination(
       store,
@@ -376,13 +375,16 @@ export class SessionCoordination {
         () => coordination.recover('familiar-control'),
         { concurrent: familiarConcurrency, slow: slow('familiar') },
       );
+
+      const saved = await registry.takeQueuedWrites();
+      saved.forEach((write) => coordination.writes.push(write));
     } catch (error) {
-      await coordination.host.close();
+      const { host, familiarHost } = coordination;
+      await Promise.allSettled([host.close(), familiarHost?.close()]);
 
       throw error;
     }
 
-    coordination.writes.push(...saved);
     void coordination.writes.flush();
     coordination.timer = setInterval(() => coordination.tick(), 2000);
     coordination.timer.unref();
@@ -468,7 +470,7 @@ export class SessionCoordination {
       const deadline = Date.now() + activationBudget;
       const state: RequestState = { deadline };
 
-      for (const claim of await this.registry.claims()) {
+      for (const claim of await this.registry.claims(deadline)) {
         if (claim.owner.conversation === conversation.id && !claim.process)
           await this.registry.adoptClaim(
             claim.owner,
@@ -484,7 +486,7 @@ export class SessionCoordination {
         if (
           claim.owner.conversation !== conversation.id &&
           sameProcess(claim.process, this.process) &&
-          !(await this.store.isOpen(claim.owner.conversation))
+          !(await this.registry.conversationOpen(claim.owner, deadline))
         )
           this.claimReleases.add(claim.owner.conversation);
       }
