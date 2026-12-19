@@ -16,6 +16,7 @@ import {
 } from '../fixtures/cli-deadline.js';
 import { coordinationFixture } from '../fixtures/coordination.js';
 import { selectionTurn } from '../fixtures/task-selection.js';
+import { within } from '../fixtures/within.js';
 import { orderedCleanup } from '../fixtures/cleanup.js';
 import type { RegisterCleanup } from '../fixtures/cleanup.js';
 
@@ -367,7 +368,7 @@ test('SIGTERM cancels the waiting helper ticket with one final result', async (t
   const waiting = selector(cleanup, f.root, b.coordination['host'], second);
   await waiting.received('waiting');
   waiting.child.kill('SIGTERM');
-  const result = await waiting.result;
+  const result = await within(waiting.result, 5000, 'helper termination');
   assert.equal(result.code, 130);
   assert.equal(result.outcome.kind, 'selection-cancelled');
   assert.equal(result.stdout.trim().split('\n').length, 1);
