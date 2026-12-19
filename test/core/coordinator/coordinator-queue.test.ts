@@ -12,7 +12,7 @@ import { TurnGate } from '../../fixtures/agent.js';
 import { fixture, unitFixture, turns } from '../../fixtures/coordinator.js';
 import { idleClaude } from '../../fixtures/idle-claude.js';
 import { png } from '../../fixtures/png.js';
-import { within } from '../../fixtures/within.js';
+import { unlessAborted, within } from '../../fixtures/within.js';
 import { hangingSips } from '../../fixtures/sips.js';
 
 const review = { name: 'review', description: 'Review changes' };
@@ -639,7 +639,16 @@ test('compaction while saving an image restores memory on the image turn', async
   const held = holdImages();
   t.onTestFinished(held.restore);
   const sending = coordinator.send(prompt);
-  await held.entered;
+
+  // a turn that ends before saving its image fails here instead of waiting out the test
+  await unlessAborted(
+    Promise.race([
+      held.entered,
+      sending.then(() => assert.fail('the turn ended before saving its image')),
+    ]),
+    t.signal,
+  );
+
   a.sessions.at(-1)!.options.onEvent({ type: 'compacted' });
   held.release();
   await sending;

@@ -672,13 +672,14 @@ async function automatic(
     ticks[index]!();
   };
 
+  // a claim that ends without a request reports its result; the unanswered wait ends with the test
   const attempt = () =>
-    driveTransfer(() =>
-      Promise.all([
-        requester.claim('task:shared', 'Different requester summary'),
-        answer(),
-      ]),
-    ).then(([result]) => result);
+    driveTransfer(async () => {
+      const claim = requester.claim('task:shared', 'Requester summary');
+      await Promise.race([claim, answer()]);
+
+      return claim;
+    });
 
   return {
     ...f,
