@@ -4,6 +4,7 @@ import {
   appendFileSync,
   existsSync,
   readFileSync,
+  watch,
   writeFileSync,
 } from 'node:fs';
 import { Buffer } from 'node:buffer';
@@ -28,13 +29,7 @@ const reads = existsSync('opencode-reads.json')
 
 writeFileSync(
   'opencode-launch.json',
-  JSON.stringify({
-    pid: process.pid,
-    argv: process.argv.slice(3),
-    env: process.env,
-    cwd: process.cwd(),
-    reads,
-  }),
+  JSON.stringify({ pid: process.pid, env: process.env, reads }),
 );
 
 process.once('SIGTERM', () => {
@@ -83,6 +78,17 @@ const failures = {
 };
 
 let prompts = 0;
+
+/** close the event stream while the selected request still awaits its response. */
+function stall(stage) {
+  if (mode !== `stall-${stage}`) return false;
+
+  for (const stream of streams) stream.end();
+
+  writeFileSync('event-stream-ended', stage);
+
+  return true;
+}
 
 function run() {
   // a second prompt asks the reviewer to resend its findings
@@ -155,13 +161,13 @@ const server = createServer((request, response) => {
     return;
   }
 
-  // unlogged: callers read the request log by position
+  // keep startup events separate from the session requests callers read by position
   if (request.method === 'GET' && request.url === '/api/location') {
+    appendFileSync('opencode-startup', 'location\n');
+
     const scripted = existsSync('opencode-location.json')
       ? JSON.parse(readFileSync('opencode-location.json', 'utf8'))
       : {};
-
-    writeFileSync('opencode-location-asked', '');
 
     if (scripted.pending) return;
 
@@ -182,14 +188,23 @@ const server = createServer((request, response) => {
   request.on('data', (chunk) => (text += chunk));
 
   request.on('end', () => {
-    const body = text ? JSON.parse(text) : undefined;
+    const post = request.method === 'POST';
+    const body = post && text ? JSON.parse(text) : undefined;
 
     appendFileSync(
       'opencode-requests.jsonl',
       `${JSON.stringify({ path: request.url, body })}\n`,
     );
 
+    if (!post) {
+      response.writeHead(405).end();
+
+      return;
+    }
+
     if (request.url === '/api/session') {
+      if (stall('session')) return;
+
       response
         .writeHead(200, { 'content-type': 'application/json' })
         .end(JSON.stringify({ data: { id: session } }));
@@ -198,6 +213,8 @@ const server = createServer((request, response) => {
     }
 
     if (request.url === `/api/session/${session}/model`) {
+      if (stall('model')) return;
+
       emit('session.model.selected', {
         model:
           mode === 'other-model'
@@ -211,15 +228,31 @@ const server = createServer((request, response) => {
     }
 
     if (request.url === `/api/session/${session}/prompt`) {
+      if (stall(prompts === 0 ? 'prompt' : 'resend')) return;
+
       prompts++;
 
-      // a run can end before the prompt request returns
-      if (mode === 'instant') run();
-      else response.once('finish', run);
+      const accept = () =>
+        response
+          .writeHead(200, { 'content-type': 'application/json' })
+          .end(JSON.stringify({ data: { type: 'user' } }));
 
-      response
-        .writeHead(200, { 'content-type': 'application/json' })
-        .end(JSON.stringify({ data: { type: 'user' } }));
+      if (mode === 'instant') {
+        // the event stream and prompt use separate connections, so write order alone cannot order receipt
+        writeFileSync('completion-received', '');
+
+        const gate = watch('completion-received', () => {
+          if (readFileSync('completion-received', 'utf8') !== 'yes') return;
+
+          gate.close();
+          accept();
+        });
+
+        run();
+      } else {
+        response.once('finish', run);
+        accept();
+      }
 
       return;
     }
@@ -230,7 +263,7 @@ const server = createServer((request, response) => {
 
 server.listen(0, '127.0.0.1', () => {
   if (mode === 'silent') {
-    writeFileSync('startup-stalled', '');
+    writeFileSync('startup-stalled', 'ready');
 
     return;
   }

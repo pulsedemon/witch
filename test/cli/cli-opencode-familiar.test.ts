@@ -2,37 +2,40 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import type { ChildProcessByStdio } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
-import { chmod, mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  copyFile,
+  mkdir,
+  readFile,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { join, parse } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { promisify } from 'node:util';
-import { test } from 'vitest';
+import { onTestFinished, test } from 'vitest';
 import type { FamiliarAction } from '../../src/agents/familiar-report.js';
+import { stopDeadline, terminateChild } from '../../src/agents/shutdown.js';
 import { parseCommand } from '../../src/cli/cli-control.js';
 import { startupDeadlineMs } from '../../src/cli/familiar-run.js';
-import { ControlHost } from '../../src/persistence/control.js';
 import type { ControlRequest } from '../../src/persistence/control.js';
-import { unlessGone } from '../../src/persistence/json.js';
+import { ps } from '../../src/persistence/process.js';
 import { quote } from '../../src/shell.js';
+import { orderedCleanup } from '../fixtures/cleanup.js';
+import { cliDeadlineHook } from '../fixtures/cli-deadline.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
+import { notifyOnPost, openFamiliarHost } from '../fixtures/familiar-host.js';
 import { scratch } from '../fixtures/scratch.js';
+import { killFixtureGroup } from '../fixtures/shell-gate.js';
 import {
   gone,
   hostLossBound,
   hostPollHook,
   standInHost,
 } from '../fixtures/stand-in-host.js';
-import { eventually, exists, within } from '../fixtures/within.js';
+import { exists, within, written } from '../fixtures/within.js';
 
 const model = 'z-ai/glm-5.3-flash';
-
-const pendingResponse = {
-  session: "request.url === '/api/session'",
-  model: "request.url.endsWith('/model')",
-  prompt: "request.url.endsWith('/prompt') && prompts === 0",
-  resend: "request.url.endsWith('/prompt') && prompts === 1",
-};
 
 /** the runner's environment less the variables a Git hook sets, which would point Git at the runner's repository. */
 const withoutGit = Object.fromEntries(
@@ -44,8 +47,6 @@ async function fixture(
   options: {
     mode?: string;
     processReport?: boolean;
-    startupDeadline?: boolean;
-    stallResponse?: keyof typeof pendingResponse;
     /** runs the familiar from the directory holding Witch's control directory. */
     inControl?: boolean;
     /** registers it as a Witch-launched file reviewer of these targets. */
@@ -64,61 +65,103 @@ async function fixture(
     holdTerminal?: boolean;
   } = {},
 ) {
+  // Vitest can finish a timed-out test while setup still awaits the control host
+  const cleanup = orderedCleanup(onTestFinished);
+  const finished = new AbortController();
+  cleanup(() => finished.abort());
   const root = await scratch('opencode-familiar-');
   const work = join(root, 'work');
+  const log = join(work, 'opencode-requests.jsonl');
+  const startup = join(work, 'opencode-startup');
   await mkdir(work);
+  await writeFile(log, '');
+  await writeFile(startup, '');
   await writeFile(join(work, 'notes.txt'), 'the probe word is ember\n');
 
   for (const [name, text] of Object.entries(options.files ?? {}))
     await writeFile(join(work, name), text);
 
   await options.prepare?.(root, work);
-
-  const script = await readFile(
-    new URL('../fixtures/opencode.mjs', import.meta.url),
-    'utf8',
-  );
-
-  const server = options.stallResponse
-    ? script.replace(
-        "    if (request.url === '/api/session') {",
-        `    if (${pendingResponse[options.stallResponse]}) {
-      for (const stream of streams) stream.end();
-      return;
-    }
-
-    if (request.url === '/api/session') {`,
-      )
-    : script;
-
-  if (options.stallResponse) assert.notEqual(server, script);
-
-  await writeFile(join(root, 'opencode.mjs'), server);
+  const server = join(root, 'opencode.mjs');
+  await copyFile(new URL('../fixtures/opencode.mjs', import.meta.url), server);
   const executable = join(root, 'opencode');
 
   await writeFile(
     executable,
-    `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(join(root, 'opencode.mjs'))} ${options.mode ?? 'success'} "$@"\n`,
+    `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(server)} ${quote(options.mode ?? 'success')} "$@"\n`,
   );
 
   await chmod(executable, 0o700);
   const preload: string[] = options.witch ? [...hostPollHook] : [];
 
-  if (options.startupDeadline) {
-    const hook = join(root, 'startup-deadline.mjs');
+  if (options.processReport) {
+    const hook = join(root, 'process-report.mjs');
 
     await writeFile(
       hook,
-      `import { existsSync } from 'node:fs';
+      `import { appendFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+const { OpencodeClient } = await import(new URL('./agents/opencode/client.js', pathToFileURL(process.argv[1])));
+globalThis.familiarTrace = (event) => appendFileSync('opencode-startup', event + '\\n');
+const { location } = OpencodeClient.prototype;
+OpencodeClient.prototype.location = function (signal) {
+  globalThis.familiarTrace('request');
+  return location.call(this, signal);
+};
+`,
+    );
+
+    preload.push(
+      '--import',
+      cliDeadlineHook('reply-validated'),
+      '--import',
+      hook,
+    );
+  }
+
+  if (options.mode === 'silent') {
+    const hook = join(root, 'startup-deadline.mjs');
+    await writeFile(join(work, 'startup-stalled'), '');
+
+    await writeFile(
+      hook,
+      `import { watch } from 'node:fs';
 const timeout = globalThis.setTimeout;
+const cancel = globalThis.clearTimeout;
 globalThis.setTimeout = (callback, milliseconds, ...rest) => {
   if (milliseconds !== ${startupDeadlineMs}) return timeout(callback, milliseconds, ...rest);
-  const gate = setInterval(() => {
-    if (!existsSync('startup-stalled')) return;
-    clearInterval(gate);
+  globalThis.setTimeout = timeout;
+  const gate = watch('startup-stalled', { persistent: false }, () => {
+    gate.close();
     callback(...rest);
-  }, 20);
+  });
+  globalThis.clearTimeout = (handle) => {
+    if (handle !== gate) return cancel(handle);
+    gate.close();
+    globalThis.clearTimeout = cancel;
+  };
   return gate;
+};
+`,
+    );
+
+    preload.push('--import', hook);
+  }
+
+  if (options.mode === 'instant') {
+    const hook = join(root, 'early-completion.mjs');
+
+    await writeFile(
+      hook,
+      `import { appendFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+const { OpencodeClient } = await import(new URL('./agents/opencode/client.js', pathToFileURL(process.argv[1])));
+const { listen } = OpencodeClient.prototype;
+OpencodeClient.prototype.listen = function (receive, signal) {
+  return listen.call(this, (event) => {
+    receive(event);
+    if (event.type === 'session.execution.succeeded') appendFileSync('completion-received', 'yes');
+  }, signal);
 };
 `,
     );
@@ -138,16 +181,13 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => {
 
   const requests: ControlRequest[] = [];
   const errors: unknown[] = [];
-  const locationAsked = join(work, 'opencode-location-asked');
-  let askedBeforeReport: boolean | undefined;
+  const cli = await compiledCli();
+  finished.signal.throwIfAborted();
 
-  const host = await ControlHost.open(
+  const host = await openFamiliarHost(
     binding.directory,
     async (request) => {
       requests.push(request);
-
-      if (request.action.kind === 'familiar-process')
-        askedBeforeReport = await exists(locationAsked);
 
       await options.witch?.answer(
         request,
@@ -175,6 +215,9 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => {
     (error) => errors.push(error),
   );
 
+  if (finished.signal.aborted) await host.close();
+
+  finished.signal.throwIfAborted();
   const cwd = options.inControl ? join(root, 'control') : work;
 
   const child = spawn(
@@ -183,8 +226,10 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => {
       ...(options.sandboxed
         ? ['-p', '(version 1)(allow default)', process.execPath]
         : []),
+      '--import',
+      cliDeadlineHook('inbox-posted'),
       ...preload,
-      await compiledCli(),
+      cli,
       '--control-dir',
       binding.directory,
       '--control-conversation',
@@ -203,17 +248,21 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => {
     ],
     {
       cwd,
+      // the server inherits this group, even if the wrapper dies before reporting its pid
+      detached: true,
       env: {
         ...withoutGit,
+        TMPDIR: root,
         WITCH_OPENCODE_EXECUTABLE: executable,
         OPENCODE_CONFIG: decoy,
         ...options.env,
       },
-      stdio: ['pipe', 'pipe', 'pipe'],
+      stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
     },
   ) as ChildProcessByStdio<Writable, Readable, Readable>;
 
   let output = '';
+  notifyOnPost(child, host);
 
   for (const stream of [child.stdout, child.stderr])
     stream.on('data', (chunk: Buffer) => (output += chunk.toString()));
@@ -222,7 +271,33 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => {
     child.once('close', resolve),
   );
 
+  const stop = async () => {
+    try {
+      await terminateChild(
+        child,
+        closed.then(() => undefined),
+        stopDeadline(),
+      );
+    } finally {
+      await killFixtureGroup(child);
+    }
+  };
+
+  cleanup(async () => {
+    // the control host waits for held replies, even after the wrapper exits
+    options.witch?.release();
+    await stop().finally(() => host.close());
+    assert.deepEqual(errors, []);
+  });
+
   child.stdin.end('Find the probe word.');
+
+  /** the stand-in ends each record with a newline, and a read can land before one is whole. */
+  const served = async () =>
+    (await readFile(log, 'utf8'))
+      .split('\n')
+      .slice(0, -1)
+      .map((line) => JSON.parse(line) as { path: string; body: unknown });
 
   const actions = <K extends FamiliarAction['kind']>(kind: K) =>
     requests.flatMap((request) =>
@@ -236,18 +311,19 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => {
     work,
     report,
     child,
+    closed,
     actions,
-    locationAsked,
-    /** whether the server had been asked its location when Witch received its process report. */
-    askedBeforeReport: () => askedBeforeReport,
+    served,
+    startup,
+    afterTeardown: cleanup,
     output: () => output,
-    exit: async () => {
-      const code = await closed;
-      await host.close();
-      assert.deepEqual(errors, []);
-
-      return code;
-    },
+    prompted: (signal: AbortSignal) =>
+      written(
+        log,
+        async () =>
+          (await served()).some(({ path }) => path.endsWith('/prompt')),
+        signal,
+      ),
     launch: async () =>
       JSON.parse(
         await readFile(join(work, 'opencode-launch.json'), 'utf8'),
@@ -256,22 +332,12 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => {
         env: Record<string, string>;
         reads: string[];
       },
-    /** the complete records so far; the stand-in ends each with a newline, and a read can land before one is whole. */
-    served: async () =>
-      (
-        (await unlessGone(
-          readFile(join(work, 'opencode-requests.jsonl'), 'utf8'),
-        )) ?? ''
-      )
-        .split('\n')
-        .slice(0, -1)
-        .map((line) => JSON.parse(line) as { path: string; body: unknown }),
   };
 }
 
 test('an opencode familiar runs its prompt on a read-only agent at the routed model and variant and saves the final answer', async () => {
   const f = await fixture();
-  assert.equal(await f.exit(), 0, f.output());
+  assert.equal(await f.closed, 0, f.output());
   assert.equal(await readFile(f.report, 'utf8'), 'The probe word is ember.');
   assert.equal(f.actions('familiar-register')[0]!.runtime, 'opencode');
 
@@ -353,7 +419,7 @@ test('an opencode file reviewer that drifts from the finding keys saves valid fi
     },
   });
 
-  assert.equal(await f.exit(), 0, f.output());
+  assert.equal(await f.closed, 0, f.output());
   assert.equal(await readFile(f.report, 'utf8'), valid);
 
   const [, request, ...more] = (await f.served())
@@ -389,7 +455,7 @@ test('an opencode verifier resends when its report has findings but omits verdic
     },
   });
 
-  assert.equal(await f.exit(), 0, f.output());
+  assert.equal(await f.closed, 0, f.output());
   assert.equal(await readFile(f.report, 'utf8'), valid);
 
   const [, request, ...more] = (await f.served())
@@ -406,7 +472,7 @@ test('an opencode verifier resends when its report has findings but omits verdic
 
 test("a failed opencode run fails the familiar with opencode's error", async () => {
   const f = await fixture({ mode: 'failed' });
-  assert.equal(await f.exit(), 1);
+  assert.equal(await f.closed, 1);
   assert.match(f.output(), /Rate limited by the provider/);
   const { progress } = f.actions('familiar-update').at(-1)!;
   assert.equal(progress.status, 'failed');
@@ -420,43 +486,50 @@ test.for([
   ['resend', '/prompt', 2],
 ] as const)(
   'a pending %s response fails when opencode closes its event stream',
-  async ([stallResponse, endpoint, prompts]) => {
+  async ([stallResponse, endpoint, prompts], { signal }) => {
     const f = await fixture({
+      mode: `stall-${stallResponse}`,
       reviewTargets: ['plan.md'],
-      files: { 'review-reply.txt': 'no findings block' },
-      stallResponse,
+      files: {
+        'review-reply.txt': 'no findings block',
+        'event-stream-ended': '',
+      },
     });
 
-    const exited = f.exit();
+    // measure the response to EOF without charging wrapper startup against it
+    const ended = join(f.work, 'event-stream-ended');
 
-    try {
-      assert.equal(await within(exited, 5000, 'the familiar exit'), 1);
+    await written(
+      ended,
+      async () => (await readFile(ended, 'utf8')) === stallResponse,
+      signal,
+    );
 
-      assert.match(
-        await readFile(f.report, 'utf8'),
-        /opencode closed its event stream during the run/,
-      );
+    assert.equal(
+      await within(f.closed, 5000, 'the familiar exit'),
+      1,
+      f.output(),
+    );
 
-      const requests = await f.served();
-      assert.ok(requests.at(-1)?.path.endsWith(endpoint));
+    assert.match(
+      await readFile(f.report, 'utf8'),
+      /opencode closed its event stream during the run/,
+    );
 
-      assert.equal(
-        requests.filter(({ path }) => path.endsWith('/prompt')).length,
-        prompts,
-      );
-    } finally {
-      if (f.child.exitCode === null && f.child.signalCode === null)
-        f.child.kill('SIGTERM');
+    const requests = await f.served();
+    assert.ok(requests.at(-1)?.path.endsWith(endpoint));
 
-      await exited;
-    }
+    assert.equal(
+      requests.filter(({ path }) => path.endsWith('/prompt')).length,
+      prompts,
+    );
   },
 );
 
 test('out of credits marks all of opencode until the reset opencode gave', async () => {
   const before = Date.now();
   const f = await fixture({ mode: 'quota-reset' });
-  assert.equal(await f.exit(), 1);
+  assert.equal(await f.closed, 1);
   const after = Date.now();
   const { progress } = f.actions('familiar-update').at(-1)!;
   assert.equal(progress.status, 'failed');
@@ -468,16 +541,17 @@ test('out of credits marks all of opencode until the reset opencode gave', async
 
 test('out of credits without a retry time marks opencode with no reset', async () => {
   const f = await fixture({ mode: 'quota' });
-  assert.equal(await f.exit(), 1);
+  assert.equal(await f.closed, 1);
   const { progress } = f.actions('familiar-update').at(-1)!;
   assert.deepEqual(progress.exhausted, {});
 });
 
 test('an upstream quota answer relayed as 429 marks nothing', async () => {
   const f = await fixture({ mode: 'quota-429' });
-  assert.equal(await f.exit(), 1);
+  assert.equal(await f.closed, 1);
   const { progress } = f.actions('familiar-update').at(-1)!;
   assert.equal(progress.status, 'failed');
+  assert.equal(progress.report, 'Quota exceeded');
   assert.equal(progress.exhausted, undefined);
 });
 
@@ -489,13 +563,13 @@ test('a run that ends before its prompt request returns saves the answer verbati
     files: { 'review-reply.txt': reply },
   });
 
-  assert.equal(await f.exit(), 0, f.output());
+  assert.equal(await f.closed, 0, f.output());
   assert.equal(await readFile(f.report, 'utf8'), reply);
 });
 
 test("a run whose last message holds only reasoning fails without taking an earlier message's text as its answer", async () => {
   const f = await fixture({ mode: 'reasoning-only' });
-  assert.equal(await f.exit(), 1);
+  assert.equal(await f.closed, 1);
   const { progress } = f.actions('familiar-update').at(-1)!;
   assert.equal(progress.status, 'failed');
 
@@ -513,7 +587,7 @@ test.for(['', ' \t\n'])(
       files: { 'review-reply.txt': text },
     });
 
-    assert.equal(await f.exit(), 1, f.output());
+    assert.equal(await f.closed, 1, f.output());
 
     assert.equal(
       await readFile(f.report, 'utf8'),
@@ -527,22 +601,43 @@ test.for(['', ' \t\n'])(
   },
 );
 
-test('stopping an opencode familiar stops its server', async ({ signal }) => {
+test('teardown stops a running opencode familiar and its server', async ({
+  signal,
+}) => {
   const f = await fixture({ mode: 'hang' });
-  let code: number | null;
+  await f.prompted(signal);
 
-  try {
-    await eventually(signal, 'the prompt', async () =>
-      (await f.served()).some(({ path }) => path.endsWith('/prompt')),
+  f.afterTeardown(async () => {
+    assert.equal(f.child.exitCode, 130, f.output());
+    assert.ok(await exists(join(f.work, 'opencode-stopped')));
+    assert.ok(gone((await f.launch()).pid));
+
+    assert.equal(
+      f.actions('familiar-update').at(-1)!.progress.status,
+      'stopped',
     );
-  } finally {
-    f.child.kill('SIGTERM');
-    code = await f.exit();
-  }
+  });
+});
 
-  assert.equal(code, 130);
-  assert.ok(await exists(join(f.work, 'opencode-stopped')));
-  assert.equal(f.actions('familiar-update').at(-1)!.progress.status, 'stopped');
+test('teardown stops an orphaned server when the wrapper dies first', async ({
+  signal,
+}) => {
+  const f = await fixture({ mode: 'hang' });
+  await f.prompted(signal);
+  const { pid } = await f.launch();
+
+  // a Linux container's pid 1 can leave an exited orphan in the process table
+  const live = async () =>
+    (await ps('stat=', [pid])).some((state) => !state.trim().startsWith('Z'));
+
+  assert.ok(f.child.kill('SIGKILL'));
+  await f.closed;
+  assert.equal(f.child.signalCode, 'SIGKILL');
+  assert.ok(await live());
+
+  f.afterTeardown(async () => {
+    assert.equal(await live(), false);
+  });
 });
 
 test('an opencode familiar whose Witch exits stops its server and exits with the reason, though its report goes unanswered', async ({
@@ -550,32 +645,19 @@ test('an opencode familiar whose Witch exits stops its server and exits with the
 }) => {
   const witch = await standInHost();
   const f = await fixture({ mode: 'hang', witch });
-  // exit also closes the control host, which waits on the held handlers
-  const closed = once(f.child, 'close');
+  await f.prompted(signal);
+  await witch.held('familiar-update', signal);
+  const { pid } = await f.launch();
+  await witch.kill();
+  f.child.kill('SIGUSR2');
+  assert.equal(await within(f.closed, hostLossBound, 'wrapper exit'), 1);
 
-  try {
-    await eventually(signal, 'the prompt', async () =>
-      (await f.served()).some(({ path }) => path.endsWith('/prompt')),
-    );
+  assert.equal(
+    (await readFile(f.report, 'utf8')).match(/Witch exited/g)?.length,
+    1,
+  );
 
-    await witch.held('familiar-update', signal);
-    const { pid } = await f.launch();
-    await witch.kill();
-    f.child.kill('SIGUSR2');
-    const [code] = await within(closed, hostLossBound, 'wrapper exit');
-    assert.equal(code, 1);
-
-    assert.equal(
-      (await readFile(f.report, 'utf8')).match(/Witch exited/g)?.length,
-      1,
-    );
-
-    assert.ok(gone(pid));
-  } finally {
-    witch.release();
-    f.child.kill('SIGTERM');
-    await f.exit();
-  }
+  assert.ok(gone(pid));
 });
 
 test('an opencode familiar stopped while its terminal report waits on a Witch that then exits records the stop', async ({
@@ -583,40 +665,30 @@ test('an opencode familiar stopped while its terminal report waits on a Witch th
 }) => {
   const witch = await standInHost();
   const f = await fixture({ witch, holdTerminal: true });
-  const closed = once(f.child, 'close');
+  await witch.held('familiar-update', signal);
 
-  try {
-    // only the terminal update is held, so this is the wrapper waiting on its terminal report
-    await witch.held('familiar-update', signal);
+  assert.equal(
+    f.actions('familiar-update').at(-1)!.progress.status,
+    'completed',
+  );
 
-    assert.equal(
-      f.actions('familiar-update').at(-1)!.progress.status,
-      'completed',
-    );
-
-    f.child.kill('SIGTERM');
-    await witch.kill();
-    f.child.kill('SIGUSR2');
-    const [code] = await within(closed, hostLossBound, 'wrapper exit');
-    assert.equal(code, 130);
-    assert.match(await readFile(f.report, 'utf8'), /Witch exited/);
-  } finally {
-    witch.release();
-    f.child.kill('SIGTERM');
-    await f.exit();
-  }
+  f.child.kill('SIGTERM');
+  await witch.kill();
+  f.child.kill('SIGUSR2');
+  assert.equal(await within(f.closed, hostLossBound, 'wrapper exit'), 130);
+  assert.match(await readFile(f.report, 'utf8'), /Witch exited/);
 });
 
-test('a server that never listens fails the familiar at the startup deadline and is stopped', async () => {
-  const f = await fixture({ mode: 'silent', startupDeadline: true });
-  assert.equal(await f.exit(), 1);
+test('a server that never announces its address fails the familiar at the startup deadline and is stopped', async () => {
+  const f = await fixture({ mode: 'silent' });
+  assert.equal(await f.closed, 1);
   assert.match(f.output(), /initial prompt request did not complete within/);
   assert.ok(await exists(join(f.work, 'opencode-stopped')));
 });
 
 test("a familiar whose working directory holds Witch's control directory is refused before opencode starts", async () => {
   const f = await fixture({ inControl: true });
-  assert.equal(await f.exit(), 1);
+  assert.equal(await f.closed, 1);
 
   assert.match(
     f.output(),
@@ -635,7 +707,7 @@ async function refusedBeforeLaunch(
   f: Awaited<ReturnType<typeof fixture>>,
   message: RegExp,
 ) {
-  assert.equal(await f.exit(), 1);
+  assert.equal(await f.closed, 1);
   assert.match(f.output(), message);
   assert.equal(await exists(join(f.work, 'opencode-launch.json')), false);
 }
@@ -676,7 +748,7 @@ test("a familiar whose opencode project holds Witch's control directory is refus
       ),
   });
 
-  assert.equal(await f.exit(), 1);
+  assert.equal(await f.closed, 1);
   assert.match(f.output(), overlapRefusal);
   assert.deepEqual(await f.served(), []);
 });
@@ -686,12 +758,10 @@ const onMac = process.platform === 'darwin';
 test.runIf(onMac)(
   "a familiar's server can't read Witch's control directory through a symlink in its working directory",
   async () => {
-    let direct = '';
-
     const f = await fixture({
       prepare: async (root, work) => {
         const control = join(root, 'control');
-        direct = join(control, 'token');
+        const direct = join(control, 'token');
         await mkdir(control);
         await writeFile(direct, 'held by Witch\n');
         await symlink(control, join(work, 'alias'));
@@ -703,7 +773,7 @@ test.runIf(onMac)(
       },
     });
 
-    assert.equal(await f.exit(), 0);
+    assert.equal(await f.closed, 0);
 
     assert.deepEqual((await f.launch()).reads, [
       'EPERM',
@@ -730,12 +800,12 @@ test('a familiar whose opencode refuses to report its location fails before it h
     files: { 'opencode-location.json': JSON.stringify({ status: 500 }) },
   });
 
-  assert.equal(await f.exit(), 1);
+  assert.equal(await f.closed, 1);
   assert.match(f.output(), /opencode answered \/api\/location with 500/);
   assert.deepEqual(await f.served(), []);
 });
 
-test('the server is reported as the native child before its location is read', async ({
+test('the wrapper validates the process report reply before requesting the server location', async ({
   signal,
 }) => {
   const f = await fixture({
@@ -743,28 +813,34 @@ test('the server is reported as the native child before its location is read', a
     files: { 'opencode-location.json': JSON.stringify({ pending: true }) },
   });
 
-  try {
-    await eventually(signal, 'the location read', () =>
-      exists(f.locationAsked),
-    );
-  } finally {
-    f.child.kill('SIGTERM');
-    await f.exit();
-  }
+  const startup = () => readFile(f.startup, 'utf8');
 
-  assert.equal(f.askedBeforeReport(), false);
+  await written(
+    f.startup,
+    async () => (await startup()).includes('location\n'),
+    signal,
+  );
+
+  assert.equal(await startup(), 'validated\nrequest\nlocation\n');
 });
 
-for (const [field, location] of [
-  ['working directory', { directory: '' }],
-  ['project directory', { project: 'relative/project' }],
+for (const [field, location, path] of [
+  ['working directory', { directory: '' }, ['directory']],
+  [
+    'project directory',
+    { project: 'relative/project' },
+    ['project', 'directory'],
+  ],
 ] as const)
   test(`a familiar whose opencode reports a ${field} that is no absolute path fails before it has a session`, async () => {
     const f = await fixture({
       files: { 'opencode-location.json': JSON.stringify(location) },
     });
 
-    assert.equal(await f.exit(), 1);
+    assert.equal(await f.closed, 1);
+    const [issue] = JSON.parse(await readFile(f.report, 'utf8'));
+    assert.equal(issue.code, 'custom');
+    assert.deepEqual(issue.path, path);
     assert.deepEqual(await f.served(), []);
   });
 
@@ -777,7 +853,7 @@ test('a familiar in a repository with no working tree still launches', async () 
     },
   });
 
-  assert.equal(await f.exit(), 0, f.output());
+  assert.equal(await f.closed, 0, f.output());
 });
 
 test("a familiar whose broken .git names Git's outside-a-repository answer after a line break is still refused", async () => {
@@ -804,17 +880,17 @@ test('a familiar whose opencode project is the filesystem root still runs', asyn
       ),
   });
 
-  assert.equal(await f.exit(), 0, f.output());
+  assert.equal(await f.closed, 0, f.output());
 });
 
 test('a familiar that inherits a GIT_DIR opencode never sees still launches outside a repository', async () => {
   const f = await fixture({ env: { GIT_DIR: 'no-such-repository' } });
-  assert.equal(await f.exit(), 0, f.output());
+  assert.equal(await f.closed, 0, f.output());
 });
 
 test('opencode selecting the model on a provider other than OpenRouter fails the familiar', async () => {
   const f = await fixture({ mode: 'other-model' });
-  assert.equal(await f.exit(), 1);
+  assert.equal(await f.closed, 1);
 
   assert.ok(
     f
@@ -826,7 +902,7 @@ test('opencode selecting the model on a provider other than OpenRouter fails the
 
 test('the server is reported as the native child when Witch offers a process report', async () => {
   const f = await fixture({ processReport: true });
-  assert.equal(await f.exit(), 0, f.output());
+  assert.equal(await f.closed, 0, f.output());
   const [reported] = f.actions('familiar-process');
   assert.equal(reported!.child, (await f.launch()).pid);
   assert.equal(reported!.wrapper, f.child.pid);

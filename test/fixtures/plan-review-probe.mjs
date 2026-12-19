@@ -14,7 +14,10 @@ import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { setImmediate, setInterval } from 'node:timers';
 import timers from 'node:timers/promises';
-import { marker as nativeMarker } from './native-markers.mjs';
+import {
+  marker as nativeMarker,
+  watchMarkerWrites,
+} from './native-markers.mjs';
 
 const { fault, root, draftFile, checkout } = JSON.parse(
   process.env.WITCH_TEST_PLAN_REVIEW,
@@ -68,16 +71,30 @@ globalThis.setTimeout = (callback, ms, ...args) => {
     return after(stalled.promise, () => callback(...args));
 
   if (ms === 120_000 && fault === 'unacknowledged-start')
-    return after(nativeMarker('prompt.json'), () => callback(...args));
+    return after(stalled.promise, () => callback(...args));
 
   return schedule(callback, ms, ...args);
 };
 
-if (fault === 'send-deadline') {
+if (fault === 'unacknowledged-start') {
+  // Codex appends to this inode before renaming prompt.json, whose directory event can be lost.
+  const prompts = join(checkout, 'prompts.jsonl');
+  writeFileSync(prompts, '');
+
+  const received = watch(prompts, { persistent: false }, () => {
+    if (!readFileSync(prompts, 'utf8').endsWith('\n')) return;
+
+    received.close();
+    stalled.resolve();
+  });
+} else if (fault === 'send-deadline') {
+  watchMarkerWrites();
+
   globalThis.sendDeadline = (callback) =>
     after(nativeMarker('launched.json'), () => {
       callback();
       writeFileSync('send-deadline-fired', 'yes');
+      writeFileSync('release', 'yes', { flag: 'r+' });
     });
 } else if (fault.startsWith('stalled-')) {
   process.on('exit', () => writeFileSync(join(root, 'exit-ran'), 'yes'));
@@ -228,6 +245,49 @@ if (fault === 'send-deadline') {
 
     syncBuiltinESMExports();
   }
+} else if (fault === 'held-receipt-handle') {
+  const opening = files.open;
+  const pending = new Promise(() => {});
+  let writer;
+  let verifying;
+
+  files.open = async (path, ...args) => {
+    const file = await opening(path, ...args);
+
+    if (!String(path).endsWith('/attempt.json')) return file;
+
+    const { close, stat, sync } = file;
+
+    file.sync = async () => {
+      await sync.call(file);
+      writer = file;
+    };
+
+    file.stat = (options) => {
+      if (!writer || !options?.bigint) return stat.call(file, options);
+
+      verifying = file;
+      // a pending native request keeps the process alive
+      setInterval(() => {}, 1000);
+      stalled.resolve();
+
+      return pending;
+    };
+
+    // Node installs close on each handle. only the handle with the stalled stat must wait.
+    file.close = async () => {
+      if (file === verifying) await pending;
+
+      await close.call(file);
+
+      if (file === writer && verifying)
+        writeFileSync(join(root, 'receipt-writer-closed'), 'yes');
+    };
+
+    return file;
+  };
+
+  syncBuiltinESMExports();
 } else if (fault === 'stop-at-check' || fault === 'stop-at-publication') {
   process.on('SIGTERM', () =>
     setImmediate(() => writeFileSync(join(root, 'stop-observed'), 'yes')),
@@ -254,37 +314,6 @@ if (fault === 'send-deadline') {
       await appendFile(draftFile, 'X');
 
       return read.apply(this, args);
-    };
-  } else if (fault === 'held-receipt-handle') {
-    const { close, stat, sync } = prototype;
-    const pending = new WeakMap();
-    let held = false;
-
-    prototype.sync = async function () {
-      await sync.call(this);
-
-      held ||= (
-        await readFile(join(root, 'attempt.json'), 'utf8').catch(() => '')
-      ).includes('"status":"completed"');
-    };
-
-    // a stat holds its handle until it settles, and close waits for it, as Node's binding does
-    prototype.stat = function (options) {
-      if (!held || !options?.bigint) return stat.call(this, options);
-
-      // the pending native request keeps the process alive
-      setInterval(() => {}, 1000);
-      const blocked = new Promise(() => {});
-      pending.set(this, blocked);
-      stalled.resolve();
-
-      return blocked;
-    };
-
-    prototype.close = async function () {
-      await pending.get(this);
-
-      return close.call(this);
     };
   } else if (
     fault === 'claude-retry-save' ||
