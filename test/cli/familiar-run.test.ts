@@ -127,11 +127,6 @@ test('Claude prints both failures when saving the report stalls and Witch reject
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { mock } from 'node:test';
-const rename = files.rename;
-files.rename = async (...args) => {
-  await rename(...args);
-  process.stderr.write('posted\\n');
-};
 const open = files.open;
 files.open = async (...args) => {
   const file = await open(...args);
@@ -149,8 +144,6 @@ files.open = async (...args) => {
 syncBuiltinESMExports();
 `,
   );
-
-  const opened = vi.spyOn(ControlHost, 'open');
 
   const f = await claudeFamiliar(
     'success',
@@ -172,10 +165,6 @@ syncBuiltinESMExports();
   );
 
   onTestFinished(f.close);
-  // wake the host after publication even when macOS missed the directory event.
-  const host = await opened.mock.results[0]!.value;
-  f.child.stderr.on('data', () => host['poll']('change'));
-  host['poll']('change');
   assert.equal(await f.closed, 1, f.output().stderr);
   const { stdout } = f.output();
 
