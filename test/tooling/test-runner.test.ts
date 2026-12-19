@@ -177,11 +177,20 @@ test('the test command executes each file once and discovers newly added nested 
       const nested = join(f.root, 'test/core/nested');
       await mkdir(nested, { recursive: true });
       await writeFile(join(nested, 'added.test.ts'), suite('added'));
+      const shutdown = join(f.root, 'test/cli/cli-shutdown.test.ts');
+      await mkdir(dirname(shutdown), { recursive: true });
+      await writeFile(shutdown, suite('shutdown'));
     }
 
     const result = await f.run(signal, ['pnpm', 'test']);
     assert.equal(result.code, 0, result.output);
-    const labels = added ? [...suiteFiles, 'added'] : suiteFiles;
+    const labels = added ? [...suiteFiles, 'added', 'shutdown'] : suiteFiles;
+
+    if (added && process.platform === 'darwin')
+      assert.deepEqual(result.markers.slice(-2), [
+        'shutdown:start',
+        'shutdown:end',
+      ]);
 
     assert.deepEqual(
       result.markers.sort(),
