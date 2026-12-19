@@ -92,7 +92,11 @@ export function coordinationInstructions(
         ]
       : []),
     'Selection keeps an active claim and any open PR you own. When asked to choose the next task, run --select-next <selection-turn-id> --json before triage, using the latest Selection turn value your context gave. A request without its own coordination context was steered into the running turn and uses that value too. If Witch says it is no longer current, use a newer Selection turn line if one has arrived since; otherwise, or when your context gave none or said none is current, report that no selection turn is current and stop the selection. It waits automatically for your place. Do not claim a generic triage task, end the request because another session is choosing, or ask the user to repeat it.',
-    "After position 1 is granted, refresh issues, code and reservations. Read every open issue in the project's tracker, paging past any listing limit, and its other task sources when it has them, using the full https://github.com issue or pull request URL when one identifies the work and a task:<name> reference otherwise, and recommend the most important unreserved task: rank by impact on the user, such as broken behavior in normal use, lost data or blocked work, not by how small or easy the task is. Reserve your recommendation with --recommend <reference> --selection <ticket-id> --summary <work> [--alias <reference>] before presenting it. A specific-task conflict keeps your place: choose another unreserved task. Other sessions may choose as soon as your recommendation is recorded.",
+    "After position 1 is granted, check the project's open Dependabot alerts first if it has a GitHub repository. Read every page of alerts even without an update pull request. If any page is unavailable, report the incomplete check and continue with what you verified. Finish reading alerts before starting any issue, pull request or other task search.",
+    "Then refresh reservations, read every open issue in the project's tracker, paging past any listing limit, and check its other task sources. Match alerts to existing issues, pull requests and reservations.",
+    "Refresh the code without switching branches. Assess each alert against the latest revision of its fix's target branch: an existing pull request's base, otherwise the branch a new fix would target. Weigh severity, the affected version, build and runtime exposure, evidence of exploitation and available fixes or mitigations.",
+    'Rank all unreserved work together by impact on the user, such as security exposure, broken behavior in normal use, lost data or blocked work. Choose the most important task regardless of size or ease.',
+    'Refer to each alert as task:dependabot-<alert-number>. Use the full https://github.com issue or pull request URL as the primary reference when one identifies the work. Otherwise use one alert reference for a Dependabot fix or task:<name> for other work. Reserve your recommendation with --recommend <reference> --selection <ticket-id> --summary <work> [--alias <reference>] before presenting it. Use --alias only for other references to that same task. Repeat --alias for each other issue, pull request and alert that identifies the same fix. Leave unrelated cleanup unreserved. A specific-task conflict keeps your place: choose another unreserved task. Other sessions may choose as soon as your recommendation is recorded. When presenting the choice, flag important security fixes and say why they matter.',
     'Keep the suggestion reserved while awaiting the user. Beside an active claim, promoting it adds it to that claim, so write a summary covering both pieces of work.',
     ...(required
       ? [
@@ -121,8 +125,8 @@ export interface ClaimPolicyWatch {
 
 /**
  * steers a changed claim requirement into the running turn, and the current one after delivered
- * context that carried another. it follows listed owners only: a failure alone sends nothing, and a
- * requirement a failure caused lasts until the next turn's context.
+ * context that carried another. it follows listed owners, so a failed snapshot that lists none
+ * sends nothing.
  */
 export function watchClaimPolicy(
   coordination:

@@ -26,6 +26,7 @@ import { scratch } from './scratch.js';
 import { seededMemory } from './seeded-memory.js';
 import { EmptyMemory } from './empty-memory.js';
 import { ephemeralFiles } from './ephemeral-files.js';
+import { openFamiliarHost } from './familiar-host.js';
 import type { RegisterCleanup } from './cleanup.js';
 import { unlessAborted, until } from './within.js';
 
@@ -35,14 +36,13 @@ export const git = (...args: string[]) => execute('git', args);
 const origin = 'https://example.com/witch/origin.git';
 const entry = fileURLToPath(new URL('../../src/cli.ts', import.meta.url));
 
-/** wakes the host on each request write instead of waiting for its directory notification, which can arrive seconds late on a busy Mac. */
+/** use only with in-process senders. this replaces the inbox watch, so writes from child processes won't wake the host. */
 export function serveControlRequests(written?: (file: string) => void) {
   const hosts = new Map<string, ControlHost>();
-  const open = ControlHost.open;
   const write = json.writeJson;
 
   vi.spyOn(ControlHost, 'open').mockImplementation(async (...args) => {
-    const host = await open(...args);
+    const host = await openFamiliarHost(...args);
     hosts.set(join(host.directory, 'inbox'), host);
 
     return host;
@@ -51,7 +51,7 @@ export function serveControlRequests(written?: (file: string) => void) {
   vi.spyOn(json, 'writeJson').mockImplementation(async (...args) => {
     await write(...args);
     written?.(args[0]);
-    hosts.get(dirname(args[0]))?.['poll']('change');
+    hosts.get(dirname(args[0]))?.['watcher']?.emit('change', 'rename', null);
   });
 }
 

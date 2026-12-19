@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test, vi } from 'vitest';
+import { beforeEach, test, vi } from 'vitest';
 import {
   coordinationInstructions,
   watchClaimPolicy,
@@ -16,11 +16,14 @@ import {
   git,
   legacyLock,
   pauseDiscovery,
+  serveControlRequests,
 } from '../../fixtures/coordination.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { record } from '../../fixtures/store.js';
 import { selectionTurn } from '../../fixtures/task-selection.js';
 import { until } from '../../fixtures/within.js';
+
+beforeEach(() => serveControlRequests());
 
 test('solo context retains PR claims and selection without requiring other task claims', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
@@ -90,6 +93,41 @@ test('the control instructions put the merge collision check before every base m
       text,
       /When the check lists a file or fails, stop before merging, leave those files where they are and report them\. Otherwise merge the commit you checked; don't git pull a base/,
     );
+  }
+});
+
+test('task selection checks Dependabot before issue triage with or without peers', () => {
+  for (const snapshot of [solo, joined]) {
+    const instructions = coordinationInstructions(snapshot, 'control');
+    let previous = -1;
+
+    for (const step of [
+      '--select-next <selection-turn-id> --json before triage',
+      'After position 1 is granted',
+      'open Dependabot alerts first',
+      'Read every page of alerts even without an update pull request',
+      'If any page is unavailable, report the incomplete check and continue',
+      'before starting any issue, pull request or other task search',
+      'read every open issue',
+      'paging past any listing limit',
+      'Match alerts to existing issues, pull requests and reservations',
+      'Refresh the code without switching branches',
+      "latest revision of its fix's target branch: an existing pull request's base",
+      'Weigh severity, the affected version',
+      'build and runtime exposure',
+      'Rank all unreserved work together by impact on the user',
+      'each alert as task:dependabot-<alert-number>',
+      'issue or pull request URL as the primary reference',
+      'Otherwise use one alert reference for a Dependabot fix',
+      '--recommend <reference>',
+      'before presenting it',
+      'Use --alias only for other references to that same task',
+      'Repeat --alias for each other issue, pull request and alert that identifies the same fix',
+    ]) {
+      const position = instructions.indexOf(step);
+      assert.ok(position > previous, step);
+      previous = position;
+    }
   }
 });
 

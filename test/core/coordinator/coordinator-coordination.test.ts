@@ -6,7 +6,7 @@ import { once } from 'node:events';
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setImmediate as nextTick } from 'node:timers/promises';
-import { test, vi } from 'vitest';
+import { beforeEach, test, vi } from 'vitest';
 import { writeJson } from '../../../src/persistence/json.js';
 import { fileURLToPath } from 'node:url';
 import { ClaudeAdapter } from '../../../src/agents/claude/adapter.js';
@@ -26,12 +26,15 @@ import {
 import {
   driveTransfer,
   coordinationFixture,
+  serveControlRequests,
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { record } from '../../fixtures/store.js';
 import { harness } from '../../fixtures/review-harness.js';
 import { appears, until, within } from '../../fixtures/within.js';
+
+beforeEach(() => serveControlRequests());
 
 test('a peer joining and leaving updates ongoing work without adding user input', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
