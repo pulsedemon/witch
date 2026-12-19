@@ -217,7 +217,7 @@ function fixture(
   };
 }
 
-test("the watch cleans up after each merged commit once, only while the checkout is on the pull request's branch, clean and idle", async (t) => {
+test("the watch cleans up after each merged commit once, only while the checkout is on the active pull request's branch, clean and idle", async (t) => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
   const { calls, publishRepository, publish, settle, stop } = fixture(
@@ -358,7 +358,7 @@ test('a cleanup that finds a change the status line missed retries on a timer th
 });
 
 for (const outcome of ['changed', false, 'retry'] as const)
-  test(`a ${outcome} cleanup whose wait a repository update ended during its run says nothing and runs again at once`, async (t) => {
+  test(`a ${outcome} cleanup whose wait a repository update ended during its run stays quiet and runs again at once, and says why when the next attempt confirms it`, async (t) => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
     const { calls, notices, progress, publishRepository, settle } = fixture(
@@ -407,6 +407,36 @@ for (const outcome of ['changed', false, 'retry'] as const)
 
     await settle(true);
   });
+
+test("an overtaken cleanup's unsaid reason lapses when the next attempt defers for another", async (t) => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const locked = 'another Witch is updating this checkout';
+
+  const { calls, notices, progress, publishRepository, settle } = fixture(
+    t.onTestFinished,
+  );
+
+  await publishRepository(status(pr('MERGED', 'c1')));
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await settle('changed');
+    await publishRepository();
+  }
+
+  // overtaken at the threshold, so the changed state goes unsaid
+  await publishRepository();
+  await settle('changed');
+  assert.deepEqual(notices, []);
+  progress.at(-1)!.deferred = locked;
+  await settle(false);
+  assert.deepEqual(notices, [waits(locked)]);
+  await advance(5000);
+  assert.equal(calls.length, 5);
+  await publishRepository();
+  await settle('changed');
+  assert.deepEqual(notices, [waits(locked)], 'the changed state unconfirmed');
+  await settle(true);
+});
 
 for (const pending of ['deferred', 'retry', 'cleanup', 'interrupted'] as const)
   test(`stopping the watch with a pending ${pending} prevents later cleanup`, async (t) => {

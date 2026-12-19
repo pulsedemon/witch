@@ -31,7 +31,7 @@ interface Merge {
   deferrals?: number;
   /** consecutive attempts that found the checkout changed */
   changes?: number;
-  /** a reason an overtaken deferral left unsaid, said if the next attempt defers for it again */
+  /** a reason an overtaken deferral left unsaid, said only if the very next attempt defers for it again */
   unconfirmed?: string;
   /** reasons already posted */
   told?: Set<string>;
@@ -236,7 +236,6 @@ export function watchMerges(
     const ended = () => {
       merge.running = false;
       merge.deferrals = undefined;
-      merge.unconfirmed = undefined;
     };
 
     const settle = () => {
@@ -250,6 +249,8 @@ export function watchMerges(
       (acted) => {
         // a repository update during the run already ended this wait, so the next attempt can start at once
         const overtaken = !merge.waiting;
+        const unconfirmed = merge.unconfirmed;
+        merge.unconfirmed = undefined;
 
         const deferred = (why: string | undefined) => {
           merge.running = false;
@@ -261,7 +262,7 @@ export function watchMerges(
           if (merge.deferrals < 3) return;
 
           // updates that keep arriving during attempts can't silence a blocker the status line never shows
-          if (overtaken && merge.unconfirmed !== why) merge.unconfirmed = why;
+          if (overtaken && unconfirmed !== why) merge.unconfirmed = why;
           else tell(merge, pullRequest, why);
         };
 
