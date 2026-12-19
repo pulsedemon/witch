@@ -298,10 +298,12 @@ export async function runClaudeFamiliar(
     stderr.pipe(process.stderr, { end: false });
 
     // a closed stderr reader unpipes Claude's stderr, which would then fill and block Claude
-    process.stderr.on('unpipe', (source) => {
+    const resumeStderr = (source: unknown) => {
       if (source === stderr) stderr.resume();
-    });
+    };
 
+    process.stderr.on('unpipe', resumeStderr);
+    stderr.once('close', () => process.stderr.off('unpipe', resumeStderr));
     const childPid = processReport ? child.pid : undefined;
 
     // progress waits for Witch to accept the process report, so a stalled send can't hold the wrapper past it

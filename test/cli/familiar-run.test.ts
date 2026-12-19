@@ -64,48 +64,50 @@ test('held progress waits for release, and a terminal report still goes out whil
   }
 });
 
-test('a reporting failure first met at settlement is named in the saved report even when the answer quotes it', async () => {
-  const root = await scratch('witch-familiar-settlement-');
-  const directory = join(root, 'control');
+for (const failure of [undefined, 'opencode failed.'])
+  test(`a reporting failure the wrapper didn't record is named in the saved report even when the answer quotes it, with ${failure ? 'an earlier' : 'no'} native failure`, async () => {
+    const root = await scratch('witch-familiar-settlement-');
+    const directory = join(root, 'control');
 
-  const host = await ControlHost.open(
-    directory,
-    async () => ({ kind: 'error', message: 'refused' }),
-    () => {},
-  );
-
-  const reportFile = join(root, 'report.txt');
-  const file = await open(reportFile, 'w');
-  const answer = 'The log ends: Familiar reporting failed: refused';
-  const printed = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
-
-  try {
-    const code = await finishFamiliar({
-      file,
-      review: undefined,
-      reportFile,
-      terminal: { status: 'completed', tools: 1, report: answer },
-      answer,
-      stopped: () => false,
-      reports: new FamiliarReports(
-        { directory, conversation: 'conversation', activation: randomUUID() },
-        randomUUID(),
-        () => {},
-      ),
-    });
-
-    assert.equal(code, 1);
-
-    assert.equal(
-      await readFile(reportFile, 'utf8'),
-      `${answer}\n\nFamiliar reporting failed: refused`,
+    const host = await ControlHost.open(
+      directory,
+      async () => ({ kind: 'error', message: 'refused' }),
+      () => {},
     );
-  } finally {
-    printed.mockRestore();
-    await file.close();
-    await host.close();
-  }
-});
+
+    const reportFile = join(root, 'report.txt');
+    const file = await open(reportFile, 'w');
+    const answer = 'The log ends: Familiar reporting failed: refused';
+    const printed = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+
+    try {
+      const code = await finishFamiliar({
+        file,
+        review: undefined,
+        reportFile,
+        terminal: { status: 'completed', tools: 1, report: answer },
+        answer,
+        stopped: () => false,
+        failure,
+        reports: new FamiliarReports(
+          { directory, conversation: 'conversation', activation: randomUUID() },
+          randomUUID(),
+          () => {},
+        ),
+      });
+
+      assert.equal(code, 1);
+
+      assert.equal(
+        await readFile(reportFile, 'utf8'),
+        `${answer}\n\nFamiliar reporting failed: refused`,
+      );
+    } finally {
+      printed.mockRestore();
+      await file.close();
+      await host.close();
+    }
+  });
 
 test('a terminal report Witch acknowledged stands when Witch exits during the mailbox cleanup after its reply', async () => {
   const directory = join(await scratch('witch-familiar-reports-'), 'control');

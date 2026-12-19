@@ -557,6 +557,7 @@ export async function runCodexFamiliar(
       terminal,
       answer,
       stopped: () => stopped,
+      failure,
       reports: registered ? reports : undefined,
     });
   } finally {

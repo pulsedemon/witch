@@ -638,10 +638,9 @@ async function reportOrdinaryResult(
   result: FamiliarProgress,
   answer: string,
   stopped: () => boolean,
+  failure: string | undefined,
   reports?: FamiliarReports,
 ) {
-  // a reporting failure known before settlement is already in the terminal report, unless an earlier failure took its place
-  const known = reports?.error;
   await saveFinalReport(file, result, answer);
 
   try {
@@ -653,7 +652,7 @@ async function reportOrdinaryResult(
       ...result,
       status: stopped() ? 'stopped' : 'failed',
       report:
-        known && error === known && result.report?.includes(known.message)
+        errorMessage(error) === failure
           ? result.report
           : [result.report, errorMessage(error)].filter(Boolean).join('\n\n'),
     };
@@ -672,6 +671,7 @@ export async function finishFamiliar({
   terminal,
   answer,
   stopped,
+  failure,
   reports,
 }: {
   file: FileHandle | undefined;
@@ -680,12 +680,21 @@ export async function finishFamiliar({
   terminal: FamiliarProgress;
   answer: string;
   stopped: () => boolean;
+  /** the failure the wrapper's terminal report names, so a reporting failure it already recorded isn't added twice. */
+  failure: string | undefined;
   /** absent when the familiar never registered. */
   reports: FamiliarReports | undefined;
 }): Promise<number> {
   const result = review
     ? await settlePlanReview(file, review, terminal, answer, stopped, reports)
-    : await reportOrdinaryResult(file!, terminal, answer, stopped, reports);
+    : await reportOrdinaryResult(
+        file!,
+        terminal,
+        answer,
+        stopped,
+        failure,
+        reports,
+      );
 
   const savedPath =
     !review || ('receiptAvailable' in result && result.receiptAvailable)

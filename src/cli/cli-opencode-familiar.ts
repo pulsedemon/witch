@@ -424,6 +424,7 @@ export async function runOpencodeFamiliar(
       terminal,
       answer: text,
       stopped: () => stopped,
+      failure,
       reports: registered ? reports : undefined,
     });
   } finally {
