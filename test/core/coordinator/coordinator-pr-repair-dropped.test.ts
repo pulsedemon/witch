@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import { test, vi } from 'vitest';
 import * as checkoutGit from '../../../src/core/repository/checkout-git.js';
 import { watchConflicts } from '../../../src/core/repository/pr-repair.js';
 import { RepositoryWatch } from '../../../src/core/repository/repository.js';
 import type { Repository } from '../../../src/core/repository/repository.js';
 import type { PullRequest } from '../../../src/core/repository/pull-requests.js';
+import { pullRequest } from '../../fixtures/repository.js';
 import { until } from '../../fixtures/within.js';
 import {
   blockedPrefix,
@@ -15,6 +17,93 @@ import {
 } from '../../fixtures/pr-repair.js';
 
 const follow = 'Continue the task that requested /review';
+
+test('a dropped read can end a blocked period but cannot report a new block or clear one from checks alone', async (t) => {
+  const s = await setup(t);
+  const snapshot = { ...s.blockedRead(), commit: head(2) };
+  const blocked = snapshot.pullRequest!;
+  const { changed, stop } = s.watch(snapshot);
+  t.onTestFinished(stop);
+
+  const publish = (kept?: PullRequest, dropped?: PullRequest) => {
+    snapshot.pullRequest = kept;
+    snapshot.pullRequestDropped = dropped;
+    changed();
+  };
+
+  const notices = () =>
+    s.notices().filter((text) => text.startsWith('Merge blocked on'));
+
+  for (const dropped of [
+    pullRequest({ state: 'CLOSED', commit: head(1) }),
+    { ...blocked, number: 8, url: 'https://github.com/o/r/pull/8' },
+    { ...blocked, commit: head(3) },
+    { ...blocked, base: 'release' },
+  ]) {
+    publish(blocked);
+    publish(undefined, dropped);
+    await setImmediate();
+    assert.deepEqual(notices(), []);
+  }
+
+  publish(undefined, blocked);
+  await setImmediate();
+  assert.deepEqual(notices(), []);
+  publish(blocked);
+
+  publish(undefined, {
+    ...blocked,
+    checks: 'failing',
+    failed: [{ name: 'verify' }],
+    blocked: false,
+  });
+
+  await setImmediate();
+  assert.equal(notices().length, 1);
+});
+
+test('a successful dropped or absent read lets the same failure report again', async (t) => {
+  const s = await setup(t);
+  const snapshot = { ...s.read(), commit: head(2) };
+  const dropped = snapshot.pullRequest!;
+  const { changed, stop } = s.watch(snapshot);
+  t.onTestFinished(stop);
+
+  const failures = () =>
+    s.notices().filter((text) => text.endsWith('spawn gh EMFILE')).length;
+
+  await setImmediate();
+  assert.ok(s.c.conflict);
+  snapshot.pullRequest = undefined;
+  snapshot.pullRequestFailure = 'spawn gh EMFILE';
+  changed();
+  await setImmediate();
+  assert.equal(failures(), 1);
+  assert.ok(s.c.conflict);
+  snapshot.pullRequestDropped = dropped;
+  changed();
+  await setImmediate();
+  assert.equal(failures(), 1, 'a dropped answer with a failed base lookup');
+  snapshot.pullRequestFailure = undefined;
+  changed();
+  snapshot.pullRequestDropped = undefined;
+  snapshot.pullRequestFailure = 'spawn gh EMFILE';
+  changed();
+  await setImmediate();
+  assert.equal(failures(), 2, 'a dropped answer between deferred checks');
+  snapshot.pullRequestFailure = undefined;
+  snapshot.pullRequestAbsent = true;
+  snapshot.conflict = undefined;
+  changed();
+  await setImmediate();
+  assert.equal(s.c.conflict, undefined);
+  snapshot.pullRequestAbsent = undefined;
+  snapshot.pullRequestFailure = 'spawn gh EMFILE';
+  changed();
+  await setImmediate();
+  assert.equal(s.c.conflict, undefined);
+  assert.equal(failures(), 3, 'a confirmed absence');
+});
 
 test("a repair's review and its continuation run on the real watcher's view of a read a commit moved under, with no new query", async (t) => {
   const s = await setup(t);
@@ -213,7 +302,7 @@ async function dropping(
       ...read,
       commit: head(2),
       pullRequest: undefined,
-      pullRequestDropped: { ...read.pullRequest!, ...answer },
+      pullRequestDropped: pullRequest({ commit: head(1), ...answer }),
     });
   };
 
@@ -225,13 +314,32 @@ async function dropping(
 }
 
 test.for([
-  ['another pull request', { url: 'https://github.com/o/r/pull/99' }],
+  [
+    'another pull request',
+    { number: 99, url: 'https://github.com/o/r/pull/99' },
+  ],
+  ['a closed pull request', { state: 'CLOSED' }],
   ['a merged pull request', { state: 'MERGED' }],
   ['another base', { base: 'release' }],
 ] as [string, Partial<PullRequest>][])(
   'a dropped read that answered %s revokes a repair whose review waits',
   async ([, answer], t) => {
-    assert.equal(await dropping(await setup(t), answer, true), 1);
+    const s = await setup(t);
+    assert.equal(await dropping(s, answer, true), 1);
+
+    if (answer.state) {
+      const notices = s.notices().join('\n');
+
+      assert.match(
+        notices,
+        /Conflict repair stopped because the pull request is no longer open/,
+      );
+
+      assert.match(
+        notices,
+        /Witch did not run \/review plan\.md: the pull request is no longer open/,
+      );
+    }
   },
 );
 

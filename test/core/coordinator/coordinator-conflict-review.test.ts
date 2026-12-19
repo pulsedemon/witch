@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, rename, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi, type TestContext } from 'vitest';
+import {
+  repairContinuation,
+  repairInstruction,
+} from '../../../src/core/repository/pr-repair.js';
 import * as expanded from '../../../src/core/review/expanded-review.js';
 import type { FileReview, Finding } from '../../../src/core/review/review.js';
 import { callControl } from '../../../src/persistence/control.js';
@@ -17,6 +22,7 @@ import {
   resolved,
   reviewedDigests,
 } from '../../fixtures/review-harness.js';
+import { pullRequest } from '../../fixtures/repository.js';
 import { scratch } from '../../fixtures/scratch.js';
 
 const file = 'ratio.js';
@@ -423,6 +429,143 @@ test('a repair whose checkout target differs from its screened commit gets no sp
   assert.deepEqual(rounds, []);
   assert.match(result, /reviewed bytes do not match the prepared commit/);
   assert.doesNotMatch(prompt, /could not stage/);
+});
+
+test('both conflict turns merge the exact upstream base and guard the push to the head repository', () => {
+  const binding = {
+    owner: 'o',
+    claim: 'c',
+    pullRequest: pullRequest({
+      branch: "feat/$USER's",
+      base: 'release',
+      mergeable: 'CONFLICTING',
+    }),
+  };
+
+  const continuation = repairContinuation(binding);
+  assert.match(continuation, /merge only when release has advanced again/);
+  assert.doesNotMatch(continuation, /Proceed only on CONFLICTING/);
+
+  for (const prompt of [repairInstruction(binding), continuation]) {
+    assert.match(
+      prompt,
+      /store it in the shell variable source\. For each fetch, set ref to refs\/witch\/repair\/<fresh UUID> and verify that git ls-remote --get-url -- "\$source" names the repository of https:\/\/github\.com\/o\/r\/pull\/7\. Use that argument unchanged in git fetch --no-tags --no-write-fetch-head --refmap= -- "\$source" 'refs\/heads\/release:'"\$ref"\. Store the full commit ID in id with git show-ref --verify --hash "\$ref"\. Remove only that temporary ref with git update-ref --no-deref -d "\$ref" "\$id"\. Stop if any step fails and report any remaining temporary ref\./,
+    );
+
+    assert.match(
+      prompt,
+      /Before each merge of release, run the control command with --merge-collisions "\$id" from the checkout\. When it lists a file or fails, stop before merging, .* Merge that same commit ID into the pull request branch without rebasing\./,
+    );
+
+    assert.match(
+      prompt,
+      /Use the fetch above for every base fetch and freshness check in place of main from origin\. Replace every base merge in that procedure with the collision check and merge above, using the same fetched commit ID for both\. Whenever the base advances, repeat those steps with the new commit ID and refresh the affected checks\./,
+    );
+
+    assert.match(
+      prompt,
+      /After the checks pass, verify that the outgoing history for the exact tip contains only this repair and its base merges\. Review any new resolutions .* Repeat for every new tip\./,
+    );
+
+    assert.match(
+      prompt,
+      /store it in the shell variable remote\. Immediately before pushing, verify that gh pr view https:\/\/github\.com\/o\/r\/pull\/7 --json state,baseRefName,headRepositoryOwner,headRepository,headRefName,headRefOid shows the pull request open into release with head feat\/\$USER's at a1b2c3 and that "\$remote" has exactly one effective push URL pointing to that head repository\. Prove a1b2c3 is an ancestor .*git --no-replace-objects merge-base --is-ancestor\. Stop if either check fails\. Pass "\$remote" unchanged, even if Git rewrites its URL\./,
+    );
+
+    const args =
+      /Push only this repair's verified tip once using git push (.+?)\. Replace the leading <verified-commit-id> inside the quotes with its full SHA\./.exec(
+        prompt,
+      )?.[1];
+
+    assert.ok(args);
+    const tip = 'b'.repeat(40);
+
+    const parsed = execFileSync(
+      'sh',
+      [
+        '-c',
+        `remote=fork; printf '%s\\n' ${args.replace('<verified-commit-id>', tip)}`,
+      ],
+      { encoding: 'utf8' },
+    );
+
+    assert.deepEqual(parsed.trimEnd().split('\n'), [
+      '--no-follow-tags',
+      '--no-recurse-submodules',
+      "--force-with-lease=refs/heads/feat/$USER's:a1b2c3",
+      '--',
+      'fork',
+      `${tip}:refs/heads/feat/$USER's`,
+    ]);
+
+    assert.match(prompt, /If the lease fails, leave the repair unpushed/);
+  }
+});
+
+test("a concurrent fetch cannot replace the repair's base commit", async () => {
+  const cwd = await scratch('witch-repair-fetch-');
+  const at = (...args: string[]) => git('-C', cwd, ...identity, ...args);
+  await at('init', '-q', '-b', 'release');
+  await at('commit', '-q', '--allow-empty', '-m', 'other');
+  await at('branch', 'other');
+  await at('commit', '-q', '--allow-empty', '-m', 'base');
+  const base = (await at('rev-parse', 'HEAD')).stdout.trim();
+
+  const prompt = repairInstruction({
+    owner: 'o',
+    claim: 'c',
+    pullRequest: pullRequest({ base: 'release', mergeable: 'CONFLICTING' }),
+  });
+
+  const commands =
+    /(git fetch [^.]+)\. Store the full commit ID in id with (git show-ref [^.]+)\. Remove only that temporary ref with (git update-ref [^.]+)\./.exec(
+      prompt,
+    );
+
+  assert.ok(commands);
+
+  const id = execFileSync(
+    'sh',
+    [
+      '-ec',
+      `source=.
+ref=refs/witch/repair/test
+${commands[1]}
+git fetch --no-tags . refs/heads/other
+id=$(${commands[2]})
+${commands[3]}
+echo "$id"`,
+    ],
+    { cwd, encoding: 'utf8', stdio: 'pipe' },
+  );
+
+  assert.equal(id.trim(), base);
+  assert.notEqual((await at('rev-parse', 'FETCH_HEAD')).stdout.trim(), base);
+  assert.equal((await at('for-each-ref', 'refs/witch/repair')).stdout, '');
+});
+
+test('a native run after the conflict repair settles cannot request its review', async (t) => {
+  const { s, published, tip, outgoingPatch, repairContext } = await merge(t);
+  const binding = await s.x.binding();
+  s.observe(s.read({ commit: published }));
+  await s.afterAutomatic(() => s.repairs().length === 1);
+  const emit = s.x.a.sessions.at(-1)!.options.onEvent;
+  emit({ type: 'running', running: true });
+
+  try {
+    const result = await callControl(binding, {
+      kind: 'review-repair',
+      files: file,
+      repairHead: tip,
+      outgoingPatch,
+      repairContext,
+    });
+
+    assert.equal(result.kind, 'error');
+    assert.match(result.message, /Only a conflict repair/);
+  } finally {
+    emit({ type: 'running', running: false, run: 'completed' });
+  }
 });
 
 test('only an active conflict repair can supply a screened head and it cannot omit it', async (t) => {
