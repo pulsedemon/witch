@@ -1,47 +1,95 @@
-import { execFile } from 'node:child_process';
-import { open, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import assert from 'node:assert/strict';
+import { execFile, type ChildProcess } from 'node:child_process';
+import { subscribe, unsubscribe } from 'node:diagnostics_channel';
+import { rm } from 'node:fs/promises';
 import { promisify } from 'node:util';
+import { running } from '../../src/agents/shutdown.js';
+import { lockGuard } from '../../src/core/repository/lock-guard.js';
 import { quote } from '../../src/shell.js';
+import { killFixtureGroup } from './shell-gate.js';
 
-const execute = promisify(execFile);
+/** EOF on an inherited pipe can precede the lock's final close. watch the guard itself, even after a release. */
+export function watchGuard(cwd: string) {
+  let guard: ChildProcess | undefined;
+  const exit = Promise.withResolvers<void>();
 
-/**
- * a FIFO whose write end, passed among a guarded command's locks, the guard inherits. `exited` resolves at end of file,
- * once the guard and anything that inherited the end from it have exited, so a test awaits the guard without polling.
- */
-export async function guardExit(cwd: string) {
-  const path = join(cwd, 'guard.fifo');
-  await execute('mkfifo', [path]);
+  const observe = (message: unknown) => {
+    const { process: child, options } = message as {
+      process: ChildProcess;
+      options: { cwd?: string };
+    };
 
-  // each open of a FIFO blocks until the other end opens
-  const [reader, writer] = await Promise.all([
-    open(path, 'r'),
-    open(path, 'w'),
-  ]);
+    if (options.cwd !== cwd || child.spawnargs[2] !== lockGuard) return;
 
-  // a blocking read returns at end of file, once no writer remains
-  const ended = reader.readFile().finally(() => reader.close());
+    unsubscribe('tracing:child_process.spawn:start', observe);
+    guard = child;
+    // a descendant outside the group can keep the output pipes open after the guard exits.
+    child.once('exit', () => exit.resolve());
+  };
+
+  subscribe('tracing:child_process.spawn:start', observe);
+
+  const child = () => {
+    assert.ok(guard?.pid, 'the command did not start a lock guard');
+
+    return guard;
+  };
+
+  const exited = () => {
+    // releasing the caller unrefs the guard. keep the test alive through its exit.
+    child().ref();
+
+    return exit.promise;
+  };
 
   return {
-    writer,
-    /** call once the guard has started, so only its copy keeps the FIFO open. */
-    exited: async () => {
-      await writer.close();
-      await ended;
+    child,
+    exited,
+    async close() {
+      unsubscribe('tracing:child_process.spawn:start', observe);
+
+      if (!guard?.pid) return;
+
+      if (running(guard)) await killFixtureGroup(guard);
+
+      await exited();
+      guard.stdout?.destroy();
+      guard.stderr?.destroy();
     },
   };
 }
 
+/** the helper has exited or called execve. wait for its guard under the test's own deadline. */
+export async function waitForOrphanGuard(pid: number, signal: AbortSignal) {
+  const wait = `
+import os, select, sys
+pid = int(sys.argv[1])
+try:
+    if os.getpgid(pid) != pid:
+        sys.exit(0)
+    if sys.platform == "darwin":
+        event = select.kevent(pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT)
+        select.kqueue().control([event], 1)
+    else:
+        select.select([os.pidfd_open(pid)], [], [])
+except ProcessLookupError:
+    pass
+`;
+
+  await promisify(execFile)('python3', ['-I', '-c', wait, String(pid)], {
+    signal,
+    killSignal: 'SIGKILL',
+  });
+}
+
 /**
  * a shell script whose background member logs `member <pid>` and each SIGTERM as `term` to `log`. the member ignores
- * SIGTERM, or exits at its `exitOn`th, and exits once `log` is gone; the script waits for it unless `leave` lets the
- * leader exit first. `quiet` sends the member's output to /dev/null; `chatty` has it write to stdout until a write
- * fails.
+ * SIGTERM or exits at its `exitOn`th. SIGUSR2 triggers a write to stdout. removing `log` ends the member.
+ * the script waits for it unless `leave` lets the leader exit first. `quiet` sends output to /dev/null.
  */
 export function memberScript(
   log: string,
-  { exitOn = Infinity, leave = false, quiet = false, chatty = false } = {},
+  { exitOn = Infinity, leave = false, quiet = false } = {},
 ) {
   const member = String.raw`
 const fs = require('node:fs');
@@ -62,11 +110,24 @@ process.on('SIGTERM', () => {
   if (++terms >= ${exitOn}) process.exit(0);
 });
 
+process.once('SIGUSR2', () => {
+  try {
+    fs.writeSync(1, '.');
+  } catch (error) {
+    append(error.code);
+    process.exit(0);
+  }
+});
+
+try {
+  fs.watch(log, () => {
+    if (!fs.existsSync(log)) process.exit(0);
+  });
+} catch (error) {
+  if (error.code === 'ENOENT') process.exit(0);
+  throw error;
+}
 append('member ' + process.pid);
-setInterval(() => {
-  if (!fs.existsSync(log)) process.exit(0);
-  if (${chatty}) process.stdout.write('.');
-}, 100);
 `;
 
   return `${quote(process.execPath)} -e ${quote(member)} -- ${quote(log)}${quiet ? ' >/dev/null 2>&1' : ''} &${leave ? '' : ' wait'}`;
