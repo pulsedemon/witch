@@ -387,7 +387,16 @@ async function suggested(t: TestContext, alias = issueB) {
     };
 
     await s.deliver(url);
-    await s.afterAutomatic(() => s.turns().length === turns + 1);
+
+    await onChange(
+      s.c.subscribe,
+      () =>
+        s.c.snapshot.phase === 'idle' &&
+        !s.c.snapshot.automatic &&
+        s.turns().length === turns + 1,
+      t.signal,
+    );
+
     assert.ok(listed);
 
     return { url, listed: listed.toSorted() };

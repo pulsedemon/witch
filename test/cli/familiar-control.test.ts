@@ -121,7 +121,12 @@ test('familiar reports bypass a blocked task mailbox and preserve active-session
       progress: { status: 'running', model: 'observed-model', tools: 7 },
     };
 
-    assert.equal((await callControl(binding, action)).kind, 'familiar-updated');
+    assert.equal(
+      (await within(callControl(binding, action), 3000, 'independent report'))
+        .kind,
+      'familiar-updated',
+    );
+
     assert.equal(client.coordinator.snapshot.subagents[0]!.tools, 7);
 
     const review = await callControl(binding, {
@@ -151,8 +156,9 @@ test('familiar reports bypass a blocked task mailbox and preserve active-session
     assert.equal(wrongMailbox.kind, 'error');
   } finally {
     release.resolve();
-    assert.equal((await claiming).kind, 'claimed');
   }
+
+  assert.equal((await claiming).kind, 'claimed');
 });
 
 test('a stalled checkout lookup during plan-review registration leaves the familiar mailbox answering', async (t) => {
