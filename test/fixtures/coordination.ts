@@ -5,7 +5,7 @@ import { constants } from 'node:fs';
 import { promises as files } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
 import timers from 'node:timers/promises';
 import { onTestFinished, vi } from 'vitest';
@@ -35,7 +35,7 @@ export const git = (...args: string[]) => execute('git', args);
 const origin = 'https://example.com/witch/origin.git';
 const entry = fileURLToPath(new URL('../../src/cli.ts', import.meta.url));
 
-/** for sequential exchanges, finish the reply before the client starts polling. */
+/** finishes a request's own reply before the client starts polling; a request a busy serial group defers falls back to polling. */
 export function serveControlRequests(written?: (file: string) => void) {
   const hosts = new Map<string, ControlHost>();
   const open = ControlHost.open;
@@ -55,8 +55,12 @@ export function serveControlRequests(written?: (file: string) => void) {
 
     if (!host) return;
 
+    const id = basename(args[0], '.json');
     host['poll']('change');
-    await host.drain();
+
+    while (host['reading'] && !host['handling'].has(id)) await host['reading'];
+
+    await host['handling'].get(id);
   });
 }
 
@@ -428,7 +432,7 @@ export async function holdLedger(
   return () => lock.close();
 }
 
-/** advances each wait only after its real lock attempt finds the ledger held; `budget` caps each attempt's deadline, since the jump would hide an oversized one. */
+/** holds each wait's clock before its deadline until its real lock attempt finds the ledger held, then advances it to the deadline; `budget` caps each attempt's deadline, since the jump would hide an oversized one. */
 export async function holdLedgerUntilDeadline(
   registry: CoordinationStore,
   budget?: number,
@@ -446,7 +450,11 @@ export async function holdLedgerUntilDeadline(
   const clock = vi.spyOn(Date, 'now').mockImplementation(() => {
     const wait = attempt.getStore();
 
-    return wait?.blocked ? Math.max(now(), wait.deadline) : now();
+    if (!wait) return now();
+
+    return wait.blocked
+      ? Math.max(now(), wait.deadline)
+      : Math.min(now(), wait.deadline - 1);
   });
 
   const locking = vi.spyOn(store, 'lock').mockImplementation(function (

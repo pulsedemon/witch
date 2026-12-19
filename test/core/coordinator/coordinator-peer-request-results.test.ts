@@ -31,9 +31,8 @@ import {
   serveControlRequests,
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
-import { when } from '../../fixtures/coordinator.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { until, within } from '../../fixtures/within.js';
+import { onChange, until, within } from '../../fixtures/within.js';
 import { pullRequest, repositoryRead } from '../../fixtures/repository.js';
 import type { Client } from '../../fixtures/coordinator-peer-requests.js';
 import {
@@ -526,7 +525,13 @@ test('a queued answer still held by a busy ledger at close is recorded by the ne
 
   try {
     await refreshRequests(b.coordination);
-    await when(b.coordinator, () => answerTurns(b).length === 1 && settled(b));
+
+    await onChange(
+      b.coordinator.subscribe,
+      () => answerTurns(b).length === 1 && settled(b),
+      t.signal,
+    );
+
     // the claim release also waits on the held ledger
     await assert.rejects(b.coordinator.close(), DeadlineExpired);
     assert.equal((await stored(f, request)).answer, undefined);

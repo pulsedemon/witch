@@ -306,14 +306,10 @@ test('a pause holds across switching conversations and a restart, until a prompt
   await holdsAutomatic(i, restarted, 'a-restarted');
   const stored = await f.registry.pause(id(i), issued.id);
 
-  assert.deepEqual(stored.recipients, [
-    ...issued.recipients.map((recipient) => ({
-      ...recipient,
-      ...stored.recipients.find(
-        ({ conversation }) => conversation === recipient.conversation,
-      ),
-    })),
-  ]);
+  const owners = ({ recipients }: Pause) =>
+    recipients.map(({ conversation, project }) => ({ conversation, project }));
+
+  assert.deepEqual(owners(stored), owners(issued));
 
   assert.deepEqual(pauseStatuses(stored), {
     [conversation]: 'paused',
@@ -329,7 +325,7 @@ test('a pause holds across switching conversations and a restart, until a prompt
   await waitForStatus(t.signal, f, issued, conversation, 'resumed');
 });
 
-test('a resume whose write failed is stored when the session restarts', async (t) => {
+test('a resume whose write failed is stored when the session closes for a restart', async (t) => {
   const { f } = await arrange(t);
   await f.checkout('I');
   const i = await f.start('I');
