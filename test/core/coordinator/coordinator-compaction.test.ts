@@ -86,8 +86,18 @@ for (const moved of [false, true])
       t.onTestFinished(() => coordinator.close());
       await coordinator.send('seed');
       const { options } = a.sessions.at(-1)!;
+      const memory = coordinator['turns']['memory'];
+      const snapshot = memory.snapshot.bind(memory);
       let compacted = false;
+      let changed = false;
       let refusal: string | undefined;
+
+      // the checkout moves only while the rebuilt context reads memory
+      vi.spyOn(memory, 'snapshot').mockImplementation(async (...args) => {
+        if (compacted && moved) changed = true;
+
+        return snapshot(...args);
+      });
 
       await coordinator['turns'].continueReview(
         {
@@ -100,7 +110,7 @@ for (const moved of [false, true])
           inputWaiting: () => false,
           refused: (reason) => (refusal = reason),
           checkTip: async () => {
-            if (compacted) return moved ? 'checkout changed' : undefined;
+            if (compacted) return changed ? 'checkout changed' : undefined;
 
             compacted = true;
             options.onEvent({ type: 'compacted' });
