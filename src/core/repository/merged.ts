@@ -6,6 +6,7 @@ import { runs } from '../../persistence/process.js';
 import type { StateStore } from '../../persistence/store.js';
 import { branchInOperation, operationIn } from './branch-operations.js';
 import {
+  advanceBase,
   branchHeld,
   branchPresent,
   changed,
@@ -24,7 +25,6 @@ import {
   refHead,
   symbolicTarget,
   topLevel,
-  advanceBase,
 } from './checkout-git.js';
 import type { CheckoutProgress, Git } from './checkout-git.js';
 import { refreshInstall } from './install-refresh.js';
