@@ -329,7 +329,10 @@ export function fixedProjectScopes(
   );
 }
 
-/** advances just the in-process transfer polls, and after one poll at real time, optionally to the request's recorded expiry. */
+/**
+ * advances just the in-process transfer polls, and after one poll at real time, optionally to the request's recorded expiry.
+ * a poll waits while another ledger lock is wanted: rereading under the lock at once starves the owner's 25 ms retries.
+ */
 export async function driveTransfer<T>(
   run: () => Promise<T>,
   expires?: () => Promise<number | undefined>,
@@ -337,6 +340,7 @@ export async function driveTransfer<T>(
   const delay = timers.setTimeout;
   const polls = new Set<() => void>();
   let next = Promise.withResolvers<void>();
+  let contenders = 0;
 
   const resumePolls = () => {
     for (const resume of polls) resume();
@@ -351,6 +355,48 @@ export async function driveTransfer<T>(
       polls.add(resume);
       next.resolve();
     });
+  });
+
+  const ledgers = CoordinationStore.prototype as unknown as Record<
+    'lock',
+    (...args: unknown[]) => Promise<FileHandle>
+  >;
+
+  const lock = ledgers.lock;
+
+  const locking = vi.spyOn(ledgers, 'lock').mockImplementation(async function (
+    this: unknown,
+    ...args
+  ) {
+    contenders++;
+    let held = true;
+
+    const release = () => {
+      if (!held) return;
+
+      held = false;
+      contenders--;
+      next.resolve();
+    };
+
+    try {
+      const handle = await lock.apply(this, args);
+      const close = handle.close.bind(handle);
+
+      handle.close = async () => {
+        try {
+          await close();
+        } finally {
+          release();
+        }
+      };
+
+      return handle;
+    } catch (error) {
+      release();
+
+      throw error;
+    }
   });
 
   syncBuiltinESMExports();
@@ -378,6 +424,9 @@ export async function driveTransfer<T>(
       if (done) break;
 
       next = Promise.withResolvers<void>();
+
+      if (!polls.size || contenders) continue;
+
       // the first poll reads the still-pending request before any jump to its expiry
       const expiry = restoreClock || !polled ? undefined : await expires?.();
       polled = true;
@@ -398,6 +447,7 @@ export async function driveTransfer<T>(
     return await result;
   } finally {
     restoreClock?.();
+    locking.mockRestore();
     sleep.mockRestore();
     syncBuiltinESMExports();
     resumePolls();
