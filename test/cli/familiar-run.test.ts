@@ -11,6 +11,7 @@ import {
 import type { PlanReview } from '../../src/cli/plan-review.js';
 import { callControl, ControlHost } from '../../src/persistence/control.js';
 import { scratch } from '../fixtures/scratch.js';
+import { standInHost } from '../fixtures/stand-in-host.js';
 import { until } from '../fixtures/within.js';
 
 vi.mock('../../src/persistence/control.js', { spy: true });
@@ -49,6 +50,52 @@ test('held progress waits for release, and a terminal report still goes out whil
     await reports.finish({ status: 'completed', tools: 2, report: 'Done.' });
     assert.deepEqual(statuses, ['running', 'completed']);
   } finally {
+    await host.close();
+  }
+});
+
+test("a lost host fails reporting once, and its error outlasts the abandoned update's own failure", async ({
+  signal,
+}) => {
+  const directory = join(await scratch('witch-familiar-reports-'), 'control');
+  const witch = await standInHost();
+
+  const host = await ControlHost.open(
+    directory,
+    async (request) => {
+      await witch.answer(request, true);
+
+      return { kind: 'familiar-updated' };
+    },
+    () => {},
+  );
+
+  const failures: Error[] = [];
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+
+  try {
+    const reports = new FamiliarReports(
+      { directory, conversation: 'conversation', activation: randomUUID() },
+      randomUUID(),
+      (error) => failures.push(error),
+    );
+
+    reports.watch(witch.pid);
+    reports.push({ status: 'running', tools: 1 });
+    await witch.held('familiar-update', signal);
+    await witch.kill();
+    vi.advanceTimersByTime(1000);
+
+    await assert.rejects(
+      reports.finish({ status: 'completed', tools: 1, report: 'Done.' }),
+      /Witch exited/,
+    );
+
+    assert.deepEqual(failures, [reports.error]);
+    assert.match(reports.error!.message, /Witch exited/);
+  } finally {
+    vi.useRealTimers();
+    witch.release();
     await host.close();
   }
 });

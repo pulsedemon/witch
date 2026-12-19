@@ -41,6 +41,11 @@ import {
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
 import {
+  hostLossBound,
+  hostPollHook,
+  standInHost,
+} from '../fixtures/stand-in-host.js';
+import {
   exists,
   onChange,
   unlessAborted,
@@ -67,6 +72,9 @@ async function fixture(
     config?: Record<string, unknown>;
     frames?: unknown[];
     tools?: unknown[];
+    /** registers it with this stand-in Witch, whose mailbox holds `held` requests. */
+    witch?: Awaited<ReturnType<typeof standInHost>>;
+    held?: ControlRequest['action']['kind'];
   } = {},
   beforeReply?: (request: ControlRequest) => Promise<void>,
 ) {
@@ -92,7 +100,11 @@ async function fixture(
 
   await chmod(join(bin, 'codex'), 0o700);
   const report = join(root, 'report.txt');
-  const preload = [...(options.preload ?? [])];
+
+  const preload = [
+    ...(options.preload ?? []),
+    ...(options.witch ? hostPollHook : []),
+  ];
 
   if (options.manualHeartbeat) {
     const hook = join(root, 'heartbeat.mjs');
@@ -218,6 +230,11 @@ syncBuiltinESMExports();
       changes.emit('change');
       await beforeReply?.(request);
 
+      await options.witch?.answer(
+        request,
+        request.action.kind === options.held,
+      );
+
       switch (request.action.kind) {
         case 'familiar-register':
           return options.reject
@@ -226,6 +243,7 @@ syncBuiltinESMExports();
                 kind: options.pending
                   ? 'familiar-pending'
                   : 'familiar-registered',
+                ...(options.witch && { host: options.witch.pid }),
               };
 
         case 'familiar-request':
@@ -752,6 +770,34 @@ for (const cause of ['cancel', 'signal', 'native-exit'] as const)
         code: 'ENOENT',
       });
     } finally {
+      await f.close();
+    }
+  });
+
+for (const held of ['familiar-request', 'familiar-request-poll'] as const)
+  test(`a Codex familiar whose Witch exits during an unanswered ${held} stops Codex and exits with the reason`, async ({
+    signal,
+  }) => {
+    const witch = await standInHost();
+
+    const f = await fixture({
+      mode: 'question-after',
+      waitForResponse: true,
+      witch,
+      held,
+    });
+
+    try {
+      await witch.held(held, signal);
+      const { pid } = await f.launch();
+      await witch.kill();
+      f.child.kill('SIGUSR2');
+      assert.equal(await within(f.closed, hostLossBound, 'wrapper exit'), 1);
+      assert.match(await readFile(f.report, 'utf8'), /Witch exited/);
+      assert.equal(await identifyProcess(pid), undefined);
+    } finally {
+      witch.release();
+      await witch.kill();
       await f.close();
     }
   });

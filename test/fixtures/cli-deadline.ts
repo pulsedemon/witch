@@ -1,3 +1,4 @@
+import { writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { extname } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -109,6 +110,12 @@ const patches = {
       replacement: 'MARK unsent ??= setTimeout(',
     },
   },
+  // a SIGUSR2 runs the host watch's check at once, so a test needn't wait out its poll; the handler is in place from launch
+  'host-poll': {
+    file: 'cli/familiar-run',
+    match: /setInterval\(check, hostPollMs\)/,
+    replacement: 'globalThis.hostPoll(check, hostPollMs)',
+  },
   // marks only: the wrapper reaches its terminal report call here, which queues the snapshot unless reporting already failed
   'terminal-report': {
     file: 'cli/cli-familiar',
@@ -132,6 +139,21 @@ export function cliDeadlineHook(deadline: Deadline, marker?: string): string {
 const [deadline, markerPath] = new URL(import.meta.url).hash
   .slice(1)
   .split(':') as [Deadline | '', string?];
+
+if (deadline === 'host-poll') {
+  const checks = new Set<() => void>();
+  process.on('SIGUSR2', () => checks.forEach((check) => check()));
+
+  Object.assign(globalThis, {
+    hostPoll: (check: () => void, milliseconds: number) => {
+      checks.add(check);
+      // in the wrapper's working directory, so a test can signal only once the check is in place
+      writeFileSync('host-watched', '');
+
+      return setInterval(check, milliseconds);
+    },
+  });
+}
 
 if (deadline) {
   const patch = patches[deadline];

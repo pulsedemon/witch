@@ -16,6 +16,8 @@ const { runClaudeFamiliar } = await import('./cli/cli-familiar.js');
 const { runCodexFamiliar } = await import('./cli/cli-codex-familiar.js');
 const { runOpencodeFamiliar } = await import('./cli/cli-opencode-familiar.js');
 const { createPlanReview } = await import('./cli/plan-review.js');
+const { hostExited } = await import('./cli/familiar-run.js');
+const { beforeDeadline, stopDeadline } = await import('./agents/shutdown.js');
 const defaultState = join(homedir(), '.witch');
 
 const usage = `Usage: witch [options] [prompt...]
@@ -168,10 +170,12 @@ if (familiar) {
     process.exitCode = 1;
   }
 
-  await finishCommand();
+  if (hostExited())
+    await beforeDeadline(finishCommand(), stopDeadline()).catch(() => {});
+  else await finishCommand();
 
-  // an abandoned review step can hold the event loop without a native file request
-  if (familiar.review) process.exit();
+  // an abandoned review step, or an exchange abandoned when the host exited, can hold the event loop without a native file request
+  if (familiar.review || hostExited()) process.exit();
 } else if (control) {
   process.exitCode = await runControl(control);
   await finishCommand();

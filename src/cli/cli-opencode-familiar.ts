@@ -113,7 +113,12 @@ export async function runOpencodeFamiliar(
     abort.abort();
   };
 
-  const reports = new FamiliarReports(binding, run, fail);
+  // unerrored, since a plan review never reads stdin and an error with no reader would end the wrapper
+  const reports = new FamiliarReports(binding, run, (error) => {
+    process.stdin.destroy();
+    fail(error);
+  });
+
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
   const suspension = watchSuspension();
@@ -129,6 +134,7 @@ export async function runOpencodeFamiliar(
     );
 
     registered = true;
+    reports.watch(registration.host);
 
     const resendFindings =
       registration.reviewTargets &&
@@ -162,7 +168,12 @@ export async function runOpencodeFamiliar(
     const prepared = await attempt?.prepare();
 
     const prompt =
-      prepared?.prompt ?? (await stdinPrompt('opencode', () => stopped));
+      prepared?.prompt ??
+      (await stdinPrompt(
+        'opencode',
+        () => stopped,
+        () => reports.error,
+      ));
 
     const control = await controlRoot(binding, abort.signal);
     const executable = nativeExecutable('opencode');
