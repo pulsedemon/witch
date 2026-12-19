@@ -217,7 +217,12 @@ export async function coordinationFixture(
   let started = 0;
 
   register(async () => {
-    for (const coordinator of clients) await coordinator.close();
+    const errors: unknown[] = [];
+
+    for (const coordinator of clients)
+      await coordinator.close().catch((error: unknown) => errors.push(error));
+
+    if (errors.length) throw new AggregateError(errors, 'fixture close failed');
   });
 
   const start = async (
@@ -277,9 +282,8 @@ export async function coordinationFixture(
 
     const query = async () => {
       const result = await callControl(await binding(), { kind: 'peers' });
-      assert.equal(result.kind, 'peers', JSON.stringify(result));
 
-      if (result.kind !== 'peers') assert.fail('expected a peer snapshot');
+      if (result.kind !== 'peers') assert.fail(JSON.stringify(result));
 
       return result.snapshot;
     };
@@ -340,13 +344,13 @@ export function fixedProjectScopes(
   const read = memory.scopePaths.bind(memory);
 
   vi.spyOn(memory, 'scopePaths').mockImplementation(
-    async (directory, signal) => {
+    async (directory, signal, trackGit) => {
       signal?.throwIfAborted();
       const known = paths.get(directory);
 
       if (known) return known;
 
-      const scope = await read(directory, signal);
+      const scope = await read(directory, signal, trackGit);
 
       if (paths.has(directory)) paths.set(directory, scope);
 
@@ -358,7 +362,8 @@ export function fixedProjectScopes(
 /**
  * advances just the in-process transfer polls, and after one poll at real time, optionally to the request's recorded expiry.
  * a poll waits while another ledger lock is wanted: rereading under the lock at once starves the owner's 25 ms retries.
- * it resumes at once after another session's ledger access or a clock jump, and otherwise at that 25 ms pace.
+ * it resumes at once after another session's ledger access or a clock jump, and otherwise after a 25 ms pause that an
+ * access during the pause doesn't cut short.
  */
 export async function driveTransfer<T>(
   run: () => Promise<T>,
@@ -462,6 +467,9 @@ export async function driveTransfer<T>(
       const first = !polled;
       const expiry = restoreClock || first ? undefined : await expires?.();
       polled = true;
+
+      // a lock wanted during the expiry read would lose its deadline to the jump
+      if (contenders) continue;
 
       if (expiry !== undefined) {
         const offset = Math.max(0, expiry - now());
@@ -646,4 +654,6 @@ export async function presenceWritten(coordination: SessionCoordination) {
   const presence = coordination['presence'];
   await until('presence write started', () => !presence['scheduled']);
   await presence.idle();
+  const failure = coordination['failures'].get('presence');
+  assert.equal(failure, undefined, failure?.message);
 }
