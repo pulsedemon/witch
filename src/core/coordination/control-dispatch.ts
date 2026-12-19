@@ -42,7 +42,7 @@ import {
   type TransferTarget,
 } from './coordination-state.js';
 import { projectDiscovery, type Discovery } from './discovery.js';
-import { checkAnswering, isPeerAction, peerOutcome } from './peer-requests.js';
+import { isPeerAction, peerOutcome } from './peer-requests.js';
 import {
   isPauseAction,
   pauseRecipients,
@@ -172,7 +172,6 @@ async function answerPeers(
   request: ControlRequest,
 ): Promise<ControlOutcome> {
   const active = admitUnserialized(host, request);
-  checkAnswering(host.state()?.answering, { kind: 'peers' });
   const { deadline } = request;
   const state: RequestState = { deadline };
 
@@ -300,8 +299,6 @@ export async function dispatchControl(
       isReviewAction(action)
     )
       throw new Error('This action is answered before dispatch.');
-
-    checkAnswering(host.state()?.answering, action);
 
     if (action.kind === 'peers') {
       const snapshot = await host.requestSnapshot(active, state);

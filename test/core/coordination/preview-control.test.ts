@@ -86,7 +86,7 @@ test('bound previews survive a turn, reject stale authority and clear on /clear,
   assert.equal(a.coordination.preview.snapshot, undefined);
 });
 
-test('automatic peer answers can inspect a preview but cannot replace or close it', async (t) => {
+test('the owner can replace and close a preview while an automatic answer runs', async (t) => {
   const { start } = await unitCoordinationFixture(
     orderedCleanup(t.onTestFinished),
   );
@@ -94,22 +94,18 @@ test('automatic peer answers can inspect a preview but cannot replace or close i
   const a = await start();
   const binding = await a.binding();
   const shown = await callControl(binding, { kind: 'preview', document });
-  assert.equal(shown.kind, 'preview');
-
-  if (shown.kind !== 'preview') return;
-
+  assert.equal(shown.kind, 'preview', JSON.stringify(shown));
   a.coordination.update({ ...a.coordinator.snapshot, answering: true });
+  const replaced = await callControl(binding, { kind: 'preview', document });
+  assert.equal(replaced.kind, 'preview', JSON.stringify(replaced));
 
-  for (const action of [
-    { kind: 'preview' as const, document },
-    { kind: 'preview-close' as const, preview: shown.preview!.id },
-  ])
-    assert.equal((await callControl(binding, action)).kind, 'error');
+  if (replaced.kind !== 'preview') return;
 
-  const status = await callControl(binding, { kind: 'preview-status' });
-  assert.equal(status.kind, 'preview');
+  const closed = await callControl(binding, {
+    kind: 'preview-close',
+    preview: replaced.preview!.id,
+  });
 
-  if (status.kind !== 'preview') return;
-
-  assert.equal(status.preview?.id, shown.preview?.id);
+  assert.equal(closed.kind, 'preview', JSON.stringify(closed));
+  assert.equal(a.coordination.preview.snapshot, undefined);
 });
