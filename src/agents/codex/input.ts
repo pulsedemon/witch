@@ -237,7 +237,7 @@ export async function steerTurn(
   let attempted = false;
 
   try {
-    await rpc.request(
+    const reply = await rpc.request(
       'turn/steer',
       {
         threadId,
@@ -256,6 +256,14 @@ export async function steerTurn(
         },
       },
     );
+
+    if (
+      !reply ||
+      typeof reply !== 'object' ||
+      !('turnId' in reply) ||
+      reply.turnId !== expectedTurnId
+    )
+      throw new Error('Codex did not confirm the expected turn ID.');
 
     return 'consumed';
   } catch (error) {

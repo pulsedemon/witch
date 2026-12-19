@@ -3,6 +3,7 @@ import {
   codedFailures,
   dispatchReply,
   exitFamiliar,
+  refreshOnExit,
   scriptedQuestion,
   firstTurnReroute,
   reviewAnswer,
@@ -319,15 +320,7 @@ const finishQuestion = () => {
     },
   });
 
-  notify('turn/completed', {
-    threadId: 'native-thread',
-    turn: {
-      id: `turn-${questionTurn}`,
-      status: 'completed',
-      error: null,
-      items: [],
-    },
-  });
+  finish('completed', null, `turn-${questionTurn}`);
 };
 
 const reportedTerminals = new Set();
@@ -372,8 +365,7 @@ const scriptedFrames = [
   'initial-account',
 ].includes(mode);
 
-if (scriptedFrames || process.channel || familiar === 'nested-markers')
-  watchMarkerWrites();
+if (scriptedFrames || process.channel || familiar) watchMarkerWrites();
 
 if (scriptedFrames)
   void (async () => {
@@ -1084,7 +1076,9 @@ for await (const line of lines) {
           },
         });
 
-        if (familiar !== 'question-during') finish('completed');
+        if (familiar === 'question-pipe')
+          refreshOnExit(context, () => finish('completed'));
+        else if (!familiar.startsWith('question-during')) finish('completed');
 
         if (familiar === 'question-exit')
           void waitFor('exit-question').then(() =>
@@ -1431,6 +1425,11 @@ for await (const line of lines) {
       record('question-answer.json', request);
       reply({ turnId: expectedTurnId });
       finishQuestion();
+    } else if (familiar?.startsWith('question-during-')) {
+      if (familiar.endsWith('-unconfirmed')) reject(-32603, 'ambiguous reply');
+      else reply(familiar.endsWith('-wrong') ? { turnId: 'wrong-turn' } : {});
+
+      finish('completed');
     } else if (text === 'deferred report') deferReply('steer', 1, request);
     else {
       record('steer.json', request);

@@ -30,6 +30,7 @@ import {
   initializeRpc,
   JsonRpc,
   RpcResponseError,
+  type FamiliarShutdown,
   type RpcMessage,
 } from './json-rpc.js';
 import {
@@ -159,10 +160,13 @@ export class CodexAdapter implements AgentAdapter {
     }
   }
 
-  async connect(options: SessionOptions): Promise<AgentSession> {
+  async connect(
+    options: SessionOptions,
+    familiar?: FamiliarShutdown,
+  ): Promise<CodexSession> {
     options = await answerOptions(options);
     const child = this.start(options.executable, options.cwd, options.signal);
-    const rpc = new JsonRpc(child, !!options.reviewControlDirectory);
+    const rpc = new JsonRpc(child, !!options.reviewControlDirectory, familiar);
 
     const session = new CodexSession(
       rpc,
@@ -186,7 +190,7 @@ export class CodexAdapter implements AgentAdapter {
   }
 }
 
-class CodexSession implements AgentSession {
+export class CodexSession implements AgentSession {
   readonly checkoutStopped: Promise<void>;
   private readonly answers: AnswerTurn;
   readonly answerUsage?: AnswerUsage;
@@ -507,6 +511,7 @@ class CodexSession implements AgentSession {
     );
 
     this.turn = turn;
+    this.rpc.drainOnBrokenPipe = false;
     // read before any choice this turn, so `takesModel` never has to wait on it
     void this.settings.readStepSwitching();
 
@@ -737,7 +742,7 @@ class CodexSession implements AgentSession {
     return outcome !== 'unread';
   }
 
-  private async steerInput(input: SteeringInput): Promise<ReportDelivery> {
+  async steerInput(input: SteeringInput): Promise<ReportDelivery> {
     const turn = this.turn;
 
     if (
@@ -1446,6 +1451,8 @@ class CodexSession implements AgentSession {
       status = 'failed';
       error = 'Codex ended compaction without confirming history replacement';
     }
+
+    if (turn) this.rpc.drainOnBrokenPipe = status === 'completed';
 
     this.turn = undefined;
     turn?.placement.stop();

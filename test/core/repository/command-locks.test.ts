@@ -10,13 +10,14 @@ import { onTestFinished, test, vi } from 'vitest';
 import { NativeStop, NativeStopTimeout } from '../../../src/agents/shutdown.js';
 import { runCommand } from '../../../src/core/repository/command.js';
 import { openLocked, tryOpenLocked } from '../../../src/persistence/lock.js';
+import { quote } from '../../../src/shell.js';
 import {
-  guardExit,
   endMembers,
   memberScript,
+  waitForOrphanGuard,
+  watchGuard,
 } from '../../fixtures/lock-guard.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { quote } from '../../../src/shell.js';
 import { settled, unlessAborted, written } from '../../fixtures/within.js';
 
 /**
@@ -91,10 +92,7 @@ const setTimeout = (callback, delay, ...rest) => {
   return { lockGuard: probe + lockGuard };
 });
 
-/**
- * runs `script` under `sh`, or `command`, with a held lock and a FIFO that reports the guard's exit; `free` says whether
- * the lock can be taken. `probe` turns on the guard probe, and with a timeout `deadline` fires the guard's.
- */
+/** `probe` enables guard notifications. with a timeout, `deadline` fires the guard's timer. */
 async function guarded(
   signal: AbortSignal,
   script: (log: string) => string,
@@ -113,7 +111,9 @@ async function guarded(
   const path = join(cwd, 'lock');
   const lock = await openLocked(path, constants.O_RDWR | constants.O_CREAT);
   onTestFinished(() => lock.close().catch(() => {}));
-  const guard = await guardExit(cwd);
+  const guard = watchGuard(cwd);
+  onTestFinished(guard.close);
+  onTestFinished(() => endMembers(log));
   const stop = new AbortController();
   const close = new AbortController();
 
@@ -123,16 +123,10 @@ async function guarded(
     signal: stop.signal,
     release: close.signal,
     killSignal: 'SIGTERM',
-    locks: [lock, guard.writer],
+    locks: [lock],
   });
 
   const done = settled(run);
-
-  onTestFinished(async () => {
-    await endMembers(log);
-    await guard.writer.close().catch(() => {});
-  });
-
   const lines = async () => (await readFile(log, 'utf8')).split('\n');
 
   const logged = async (match: (line: string) => boolean) => {
@@ -169,6 +163,7 @@ async function guarded(
     close,
     lock,
     exited: guard.exited,
+    output: guard.child().stdout!,
     log,
     logged,
     seen,
@@ -185,7 +180,7 @@ async function guarded(
 test('a released command leaves its lock with the guard until a member ignoring SIGTERM exits', async ({
   signal,
 }) => {
-  const command = await guarded(signal, (log) => memberScript(log));
+  const command = await guarded(signal, memberScript);
   const member = await command.member();
   command.stop.abort();
   await command.logged((line) => line === 'term');
@@ -202,10 +197,7 @@ test('a released command leaves its lock with the guard until a member ignoring 
 test('the guard repeats the stop after the caller is released', async ({
   signal,
 }) => {
-  const command = await guarded(signal, (log) => memberScript(log), {
-    probe: true,
-  });
-
+  const command = await guarded(signal, memberScript, { probe: true });
   const member = await command.member();
   command.close.abort(new NativeStop({ deadline: performance.now() }));
   command.stop.abort();
@@ -240,16 +232,25 @@ test('the guard stops its command at its timeout after a release without a stop'
   );
 
   await command.member();
+  const caller = vi.spyOn(process, 'kill');
   command.close.abort(new NativeStop({ deadline: performance.now() }));
   await assert.rejects(command.run, NativeStopTimeout);
   await command.logged((line) => line === 'released');
+
+  // the member can handle an early signal after the guard logs its deadline.
+  assert.deepEqual(
+    caller.mock.calls.filter(([, sent]) => sent !== 0),
+    [],
+    'the caller sent a signal on release',
+  );
+
   await command.deadline();
   await command.logged((line) => line === 'term');
   const lines = await command.lines();
   const reached = lines.indexOf(`deadline ${timeout}`);
   assert.notEqual(reached, -1, 'the guard reached its deadline');
 
-  // the caller's own release path signals the group without a guard `stop`, so the member's receipt must follow too
+  // an early `term` also catches signals sent outside the guard's probe.
   assert.equal(
     lines.slice(0, reached).some((line) => line === 'stop' || line === 'term'),
     false,
@@ -322,36 +323,51 @@ test('a guard outlives the command it leads while a member the command left live
 test('a stopped command lets go of its output once its leader exits, so a member that exits on a broken pipe ends', async ({
   signal,
 }) => {
-  const command = await guarded(signal, (log) =>
-    memberScript(log, { chatty: true }),
-  );
-
-  await command.member();
+  const command = await guarded(signal, memberScript);
+  const member = await command.member();
+  const closed = once(command.output, 'close', { signal });
   command.stop.abort();
+  await closed;
+  process.kill(member, 'SIGUSR2');
 
   await assert.rejects(unlessAborted(command.run, signal), {
     name: 'AbortError',
   });
 
+  assert.ok((await command.lines()).includes('EPIPE'));
   await command.lock.close();
-  await command.exited();
   assert.equal(await command.free(), true);
 });
 
 test('a member left unreaped by a parent outside the group does not hold the lock', async ({
   signal,
 }) => {
+  const script = String.raw`
+use Fcntl qw(O_WRONLY O_APPEND);
+my $child = fork;
+exit 0 unless $child;
+setpgrp(0, 0);
+sysopen(my $log, $ARGV[0], O_WRONLY | O_APPEND) or do {
+  exit 0 if $!{ENOENT};
+  die "Cannot open log: $!";
+};
+print $log "parent $$\n";
+close $log;
+sleep 1 while -e $ARGV[0];
+`;
+
   const command = await guarded(
     signal,
-    (log) =>
-      `perl -e 'my $c = fork; exit 0 unless $c; setpgrp(0, 0); open my $l, ">>", $ARGV[0]; print $l "parent $$\\n"; close $l; sleep 1 while -e $ARGV[0]' ${quote(log)} >/dev/null 2>&1 &`,
+    (log) => `perl -e ${quote(script)} ${quote(log)} &`,
   );
 
-  await command.logged((line) => line.startsWith('parent '));
-  await command.run;
+  const parent = await command.logged((line) => /^parent [1-9]\d*$/.test(line));
+  await command.exited();
+  assert.equal(command.settled(), false, 'the parent still holds the pipes');
   await command.lock.close();
   assert.equal(await command.free(), true);
-  await command.exited();
+  process.kill(Number(parent.slice(7)), 'SIGTERM');
+  await command.run;
 });
 
 test('a command that cannot start fails and frees its lock', async ({
@@ -365,7 +381,6 @@ test('a command that cannot start fails and frees its lock', async ({
   await assert.rejects(command.run, { message: /Command failed/, code: 127 });
   await command.lock.close();
   assert.equal(await command.free(), true);
-  await command.exited();
 });
 
 for (const mode of ['exit', 'execve'])
@@ -375,7 +390,6 @@ for (const mode of ['exit', 'execve'])
     const cwd = await scratch('witch-command-locks-exit-');
     const log = join(cwd, 'log');
     await writeFile(log, '');
-    const guard = await guardExit(cwd);
 
     const child = spawn(
       process.execPath,
@@ -434,18 +448,19 @@ for (const mode of ['exit', 'execve'])
       );
 
       const lock = join(cwd, 'lock');
+      const guard = /^guard (\d+)$/m.exec(await readFile(log, 'utf8'));
+      assert.ok(guard, 'the helper did not record its guard');
       const held = await tryOpenLocked(lock, constants.O_RDONLY);
       await held?.close();
       assert.equal(held, undefined);
       process.kill(member, 'SIGKILL');
-      await guard.exited();
+      await waitForOrphanGuard(Number(guard[1]), signal);
       const free = await tryOpenLocked(lock, constants.O_RDONLY);
       assert.notEqual(free, undefined);
       await free!.close();
     } finally {
       child.kill('SIGKILL');
       await endMembers(log);
-      await guard.writer.close().catch(() => {});
     }
   });
 
@@ -528,6 +543,8 @@ test("a guarded command's environment cannot break the guard's membership listin
   signal,
 }) => {
   const cwd = await scratch('witch-command-locks-env-');
+  const guard = watchGuard(cwd);
+  onTestFinished(guard.close);
 
   const lock = await openLocked(
     join(cwd, 'lock'),

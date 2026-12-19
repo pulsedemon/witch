@@ -301,11 +301,24 @@ export function reviewerFindings(
   let reason: string;
 
   if (result.status !== 'completed') {
-    const lastLine = result.report.trim().split('\n').at(-1);
+    const report = result.report.trim();
+
+    // a multiline stderr tail can hide the exit. ignore examples before the review's closing fence.
+    const exit =
+      result.status === 'failed' && route.runtime === 'codex'
+        ? report
+            .slice(report.lastIndexOf('\n```') + 1)
+            .match(
+              /^(?:Codex|Agent process) exited \((?:SIG[A-Z0-9]+|\d+|unknown)\)(?=: [^\n]*\n)/gm,
+            )
+            ?.at(-1)
+        : undefined;
+
+    const detail = exit ?? report.split('\n').at(-1);
 
     reason = [
       result.status ? `ended ${result.status}` : 'ended without registering',
-      !lastLine?.startsWith('```') && lastLine?.slice(0, 500),
+      !detail?.startsWith('```') && detail?.slice(0, 500),
     ]
       .filter(Boolean)
       .join(' · ');

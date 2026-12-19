@@ -54,6 +54,41 @@ test('a synchronous write error rejects its request and clears the deadline', as
   }
 });
 
+test('a familiar still checks stdout after a completed turn loses stdin', async () => {
+  const child = server();
+  const kill = vi.spyOn(child, 'kill');
+  const failure = vi.fn();
+  const inputClosed = vi.fn();
+
+  const rpc = new JsonRpc(child, true, {
+    onSignal: vi.fn(),
+    onFailure: failure,
+    onInputClosed: inputClosed,
+  });
+
+  const protocol = vi.fn();
+  rpc.onProtocolError = protocol;
+
+  try {
+    rpc.drainOnBrokenPipe = true;
+    const pending = assert.rejects(rpc.request('hold', {}), /write EPIPE/);
+    const error = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
+    child.stdin.emit('error', error);
+    await pending;
+    assert.equal(inputClosed.mock.calls.length, 1);
+    await assert.rejects(rpc.request('hold', {}), error);
+    child.stdout.emit('data', '{"id":1,"result":{}}\n');
+    assert.equal(kill.mock.calls.length, 0);
+    assert.equal(failure.mock.calls.length, 0);
+    child.stdout.emit('data', 'invalid JSON\n');
+    assert.equal(protocol.mock.calls.length, 1);
+    assert.ok(protocol.mock.calls[0]![0] instanceof SyntaxError);
+    assert.deepEqual(failure.mock.calls, protocol.mock.calls);
+  } finally {
+    await rpc.close();
+  }
+});
+
 test('a fatal frame suppresses later notifications in the same chunk', async () => {
   const child = server();
   const rpc = new JsonRpc(child, true);
@@ -445,15 +480,61 @@ test('RPC close escalates an unresponsive child and rejects pending requests onc
   try {
     await write(child, rpc, Buffer.from('{"method":"ready"}\n'));
     const rejected = assert.rejects(rpc.request('hold', {}), /exited/);
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const kill = vi.spyOn(child, 'kill');
     const started = performance.now();
     const first = rpc.close({ deadline: started + 1200 });
     const second = rpc.close({ deadline: started + 4000 });
+    await vi.advanceTimersByTimeAsync(199);
+    assert.deepEqual(kill.mock.calls, [['SIGTERM']]);
+    await vi.advanceTimersByTimeAsync(1);
+    assert.deepEqual(kill.mock.calls, [['SIGTERM'], ['SIGKILL']]);
     assert.deepEqual(await Promise.all([first, second]), [true, true]);
     await rejected;
-    assert.ok(performance.now() - started < 1200);
     assert.equal(child.signalCode, 'SIGKILL');
     assert.equal(exits, 1);
   } finally {
+    vi.useRealTimers();
+
+    if (child.exitCode === null && child.signalCode === null)
+      child.kill('SIGKILL');
+
+    await rpc.close();
+  }
+});
+
+test('RPC close waits for exit but reports no escalation when SIGKILL was not delivered', async () => {
+  const child = server(true);
+  const sent: NodeJS.Signals[] = [];
+
+  const rpc = new JsonRpc(child, true, {
+    onSignal: (signal) => sent.push(signal),
+    onFailure: assert.fail,
+    onInputClosed: assert.fail,
+  });
+
+  try {
+    await write(child, rpc, Buffer.from('{"method":"ready"}\n'));
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const kill = child.kill.bind(child);
+
+    vi.spyOn(child, 'kill').mockImplementation((signal) => {
+      if (signal !== 'SIGKILL') return kill(signal);
+
+      // the process exits before the wrapper can signal it, but Node hasn't delivered close yet.
+      process.kill(child.pid!, 'SIGKILL');
+
+      return false;
+    });
+
+    const closing = rpc.close({ deadline: performance.now() + 1200 });
+    await vi.advanceTimersByTimeAsync(200);
+    assert.equal(await closing, false);
+    assert.deepEqual(sent, ['SIGTERM']);
+    assert.equal(child.signalCode, 'SIGKILL');
+  } finally {
+    vi.useRealTimers();
+
     if (child.exitCode === null && child.signalCode === null)
       child.kill('SIGKILL');
 

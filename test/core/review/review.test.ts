@@ -23,6 +23,7 @@ import {
   parseRepairCorrection,
   readCompletedReceipt,
   reviewerCommand,
+  reviewerFindings,
   reviewDiff,
 } from '../../../src/core/review/review.js';
 import type { Finding } from '../../../src/core/review/review.js';
@@ -43,6 +44,41 @@ const finding = (
 });
 
 const json = (value: unknown) => `\`\`\`json\n${JSON.stringify(value)}\n\`\`\``;
+
+test('the failed Codex reviewer summary keeps the exit signal ahead of multiline stderr', () => {
+  const report = [
+    json({ findings: [] }),
+    '',
+    'Codex exited (SIGKILL): config warnings',
+    'ignored setting',
+  ].join('\n');
+
+  const result = { code: 1, status: 'failed' as const, report };
+  const route = { runtime: 'codex', model: 'model-a', reason: 'test' };
+
+  assert.deepEqual(reviewerFindings(result, route, '/w', ['file.ts']), {
+    failure: 'ended failed · Codex exited (SIGKILL)',
+  });
+
+  assert.equal(result.report, report);
+
+  for (const diagnostic of [
+    'Codex exited (7): unknown option',
+    'Familiar reporting failed: refused',
+  ]) {
+    const example = `Codex exited (SIGKILL): example\nwarning\n${json({ findings: [] })}`;
+
+    assert.deepEqual(
+      reviewerFindings(
+        { ...result, report: `${example}\n\n${diagnostic}` },
+        route,
+        '/w',
+        ['file.ts'],
+      ),
+      { failure: `ended failed · ${diagnostic}` },
+    );
+  }
+});
 
 test('anchorOthers with lines keeps a target finding within its lines and moves any other onto the target', () => {
   const anchored = (file: string, line = 3) =>

@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { open } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
-import { CodexAdapter } from '../agents/codex/adapter.js';
+import { CodexAdapter, type CodexSession } from '../agents/codex/adapter.js';
 import { matchingEffort, withEffort } from '../agents/familiar-requests.js';
 import { nativeExecutable } from '../agents/executable.js';
 import { nativeLaunch } from '../agents/native-launch.js';
@@ -18,7 +18,7 @@ import {
 } from '../agents/familiar-report.js';
 import { errorMessage } from '../errors.js';
 import { watchChild, withTail } from '../agents/stderr.js';
-import type { AgentEvent, AgentSession, UserRequest } from '../agents/types.js';
+import type { AgentEvent, UserRequest } from '../agents/types.js';
 import {
   callFamiliar,
   closeReport,
@@ -26,7 +26,7 @@ import {
   FamiliarReports,
   finishFamiliar,
   registerFamiliar,
-  saveReport,
+  saveCheckpoint,
   startupDeadlineMs,
   watchSuspension,
 } from './familiar-run.js';
@@ -35,6 +35,7 @@ import type { ControlBinding } from '../persistence/control.js';
 import { elapsed } from '../ui/status/elapsed.js';
 import type { PlanReview } from './plan-review.js';
 import { findingsResend } from '../core/review/review.js';
+import { interruptibleRead } from '../core/review/review-files.js';
 
 /** the wrapper owns transport and input; native configuration remains Codex's. */
 export function codexArguments(args: readonly string[]): string[] {
@@ -80,8 +81,8 @@ export async function runCodexFamiliar(
   let file = review ? undefined : await open(reportFile, 'wx', 0o600);
   const run = randomUUID();
   const abort = new AbortController();
-  const cancelDirectoryCheck = Promise.withResolvers<void>();
-  let session: AgentSession | undefined;
+  const shutdown = new AbortController();
+  let session: CodexSession | undefined;
   let closing: Promise<void> | undefined;
   let stopped = false;
   let readOnlyReview = !!review;
@@ -89,8 +90,14 @@ export async function runCodexFamiliar(
   let failure: string | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let startup: ReturnType<typeof setTimeout> | undefined;
-  let waiting = review ? 'the plan draft and brief' : 'the prompt on stdin';
+
+  let waiting = review
+    ? 'the plan review to open its receipt file'
+    : 'the prompt on stdin';
+
   let stalled = false;
+  const stopSignals = new Set<NodeJS.Signals>();
+  let rpcFailure: Error | undefined;
 
   let childExit:
     | { code: number | null; signal: NodeJS.Signals | null; tail: string }
@@ -103,11 +110,16 @@ export async function runCodexFamiliar(
 
   const requests = new Map<
     string,
-    { input: UserRequest; resolved: boolean; work: Promise<void> }
+    {
+      input: UserRequest;
+      acknowledged: boolean;
+      resolved: boolean;
+      work: Promise<void>;
+    }
   >();
 
   const close = () => {
-    cancelDirectoryCheck.resolve();
+    shutdown.abort();
     process.stdin.destroy();
 
     if (session) {
@@ -130,11 +142,47 @@ export async function runCodexFamiliar(
   };
 
   const reports = new FamiliarReports(binding, run, fail);
+  let questionFailure: string | undefined;
+
+  const inputClosed = (reason: string) => {
+    questionFailure = reason;
+
+    if (
+      !closing &&
+      [...requests.values()].some(
+        (pending) =>
+          pending.input.replyAsPrompt &&
+          !pending.acknowledged &&
+          !pending.resolved,
+      )
+    )
+      fail(questionFailure);
+  };
+
+  const resolveRequest = async (id: string) => {
+    await reports.whileHostRuns((validated) =>
+      callFamiliar(
+        binding,
+        { kind: 'familiar-request-resolved', run, id },
+        { validated },
+      ),
+    );
+  };
 
   const request = (input: UserRequest) => {
-    if (requests.has(input.id)) return;
+    const { signal } = shutdown;
 
-    const pending = { input, resolved: false, work: Promise.resolve() };
+    if (signal.aborted || requests.has(input.id)) return;
+
+    if (input.replyAsPrompt && questionFailure) return fail(questionFailure);
+
+    const pending = {
+      input,
+      acknowledged: false,
+      resolved: false,
+      work: Promise.resolve(),
+    };
+
     requests.set(input.id, pending);
 
     pending.work = (async () => {
@@ -144,29 +192,32 @@ export async function runCodexFamiliar(
         request: input,
       };
 
-      while (!pending.resolved && !ending && !stopped && !failure) {
-        const outcome = await reports.whileHostRuns((validated) =>
-          callFamiliar(binding, action, { validated }),
+      while (!pending.resolved && !signal.aborted) {
+        const outcome = await interruptibleRead(
+          () =>
+            reports.whileHostRuns((validated) =>
+              callFamiliar(binding, action, { validated, signal }),
+            ),
+          signal,
         );
 
-        if (pending.resolved || ending) return;
+        if (pending.resolved || signal.aborted) return;
 
         if (outcome.kind === 'familiar-response') {
           if (input.replyAsPrompt) {
             if (outcome.response.decision === 'accept' && input.questions) {
               const prompt = questionReply(input.questions, outcome.response);
+              const delivery = await session!.steerInput({ text: prompt });
+              pending.acknowledged = delivery === 'consumed';
 
-              if (!(await session!.steer(prompt))) prompts.push(prompt);
+              if (delivery === 'unread') prompts.push(prompt);
+              else if (delivery === 'unconfirmed')
+                fail(
+                  new Error('Codex did not acknowledge the question response.'),
+                );
             } else if (outcome.response.decision === 'cancel') stop();
 
-            await reports.whileHostRuns((validated) =>
-              callFamiliar(
-                binding,
-                { kind: 'familiar-request-resolved', run, id: input.id },
-                { validated },
-              ),
-            );
-
+            await resolveRequest(input.id);
             pending.resolved = true;
           } else session!.respond(input.id, outcome.response);
 
@@ -177,10 +228,10 @@ export async function runCodexFamiliar(
           throw new Error(`Unexpected familiar request reply: ${outcome.kind}`);
 
         action = { kind: 'familiar-request-poll', run, id: input.id };
-        await delay(100);
+        await delay(100, undefined, { signal });
       }
     })().catch((error: unknown) => {
-      if (!pending.resolved && !ending && !stopped) fail(error);
+      if (!pending.resolved && !signal.aborted) fail(error);
     });
   };
 
@@ -195,7 +246,8 @@ export async function runCodexFamiliar(
     }
 
     if (event.command && !event.append) {
-      commandOutput.set(event.id, { partial: '', discarding: false });
+      if (!commandOutput.has(event.id))
+        commandOutput.set(event.id, { partial: '', discarding: false });
 
       return;
     }
@@ -261,15 +313,7 @@ export async function runCodexFamiliar(
         pending.resolved = true;
 
         pending.work = pending.work
-          .then(async () => {
-            await reports.whileHostRuns((validated) =>
-              callFamiliar(
-                binding,
-                { kind: 'familiar-request-resolved', run, id: event.id },
-                { validated },
-              ),
-            );
-          })
+          .then(() => resolveRequest(event.id))
           .catch((error: unknown) => {
             if (!ending) fail(error);
           });
@@ -284,14 +328,14 @@ export async function runCodexFamiliar(
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
   let report = '';
-  /** the last turn's final message: a follow-up turn only carries the reply to the familiar's own question. */
+  /** the latest turn's final message, separate from the accumulated report. */
   let answer = '';
   let answerModel: string | undefined;
   let status: FamiliarProgress['status'] = 'failed';
   let exhausted = false;
   let nativeErrorCode: string | undefined;
   let registered = false;
-  const save = () => saveReport(file!, report);
+  const stoppedBeforeTurn = 'Codex familiar stopped before its turn.';
   const suspension = watchSuspension();
 
   try {
@@ -338,7 +382,10 @@ export async function runCodexFamiliar(
         )
       : undefined;
 
-    if (attempt) file = attempt.file;
+    if (attempt) {
+      file = attempt.file;
+      waiting = 'the plan draft and brief';
+    }
 
     reports.push(progress);
     heartbeat = setInterval(() => reports.push(progress), 2000);
@@ -352,7 +399,6 @@ export async function runCodexFamiliar(
     }
 
     abort.signal.throwIfAborted();
-    waiting = 'Codex to start';
     const codex = nativeExecutable('codex');
 
     if (!codex) throw new Error('Native executable not found: codex');
@@ -367,69 +413,77 @@ export async function runCodexFamiliar(
         }),
       );
 
-      // the app-server's log lines stay out of the calling agent's output; failures carry their tail
+      // only failures include the app-server's log tail.
       const output = watchChild(child);
 
       child.once('close', (code, signal) => {
         childExit = { code, signal, tail: output.tail() };
 
-        if (
-          !closing &&
-          [...requests.values()].some(
-            (pending) => pending.input.replyAsPrompt && !pending.resolved,
-          )
-        )
-          fail(
-            new Error(
-              withTail(
-                'Codex exited while awaiting a question response',
-                childExit.tail,
-              ),
-            ),
-          );
+        inputClosed(
+          withTail(
+            'Codex exited while awaiting a question response',
+            childExit.tail,
+          ),
+        );
       });
 
       return child;
     });
 
-    const reviewControlDirectory = readOnlyReview
-      ? await controlRoot(binding, abort.signal)
-      : undefined;
+    let reviewControlDirectory: string | undefined;
+
+    if (readOnlyReview) {
+      waiting = 'the Witch mailbox';
+      reviewControlDirectory = await controlRoot(binding, abort.signal);
+    }
 
     const verifyDirectory = async () => {
-      if (prepared)
-        await Promise.race([
-          prepared.verifyDirectory(),
-          cancelDirectoryCheck.promise,
-        ]);
+      if (prepared) {
+        waiting = 'the admitted checkout';
 
-      if (stopped || failure)
-        throw new Error(failure ?? 'Codex familiar stopped before its turn.');
+        await interruptibleRead(
+          prepared.verifyDirectory,
+          shutdown.signal,
+        ).catch((error: unknown) => {
+          if (!shutdown.signal.aborted || error !== shutdown.signal.reason)
+            throw error;
+        });
+      }
+
+      if (stopped || failure) throw new Error(failure ?? stoppedBeforeTurn);
     };
 
     await verifyDirectory();
+    waiting = 'Codex to start';
 
-    session = await adapter.connect({
-      executable: codex,
-      cwd: prepared?.cwd ?? process.cwd(),
-      memoryDirectories: [],
-      lean,
-      reviewControlDirectory,
-      signal: abort.signal,
-      onEvent: receive,
-      onProcess: async () => {},
-    });
+    session = await adapter.connect(
+      {
+        executable: codex,
+        cwd: prepared?.cwd ?? process.cwd(),
+        memoryDirectories: [],
+        lean,
+        reviewControlDirectory,
+        signal: abort.signal,
+        onEvent: receive,
+        onProcess: async () => {},
+      },
+      {
+        onSignal: (signal) => stopSignals.add(signal),
+        onInputClosed: () =>
+          inputClosed('Codex closed stdin while awaiting a question response.'),
+        onFailure: (error) => {
+          rpcFailure = error;
+        },
+      },
+    );
 
-    if (stopped || failure)
-      throw new Error(failure ?? 'Codex familiar stopped before its turn.');
+    if (stopped || failure) throw new Error(failure ?? stoppedBeforeTurn);
 
     if (!readOnlyReview) {
       waiting = 'the spell listing';
       // only to recognize the spells it casts, so a failed listing costs only that
       await session.skills().catch(() => {});
     }
-
-    if (prepared) waiting = 'the admitted checkout';
 
     await verifyDirectory();
     clearTimeout(startup);
@@ -468,8 +522,7 @@ export async function runCodexFamiliar(
       }
 
       answer = result.final ?? '';
-      // a checkpoint: the familiar can still await a question's reply or run another turn
-      await save();
+      await saveCheckpoint(file!, report, shutdown.signal);
 
       if (result.status !== 'completed') break;
 
@@ -488,7 +541,12 @@ export async function runCodexFamiliar(
       prompt = prompts.splice(0).join('\n');
     }
   } catch (error) {
-    failure ??= errorMessage(error);
+    // destroying stdin to stop a pending prompt rejects the stream iterator.
+    if (
+      !stopped ||
+      (error as NodeJS.ErrnoException)?.code !== 'ERR_STREAM_PREMATURE_CLOSE'
+    )
+      failure ??= errorMessage(error);
   } finally {
     clearTimeout(startup);
     close();
@@ -499,9 +557,6 @@ export async function runCodexFamiliar(
 
     ending = true;
     clearInterval(heartbeat);
-
-    for (const pending of requests.values()) pending.resolved = true;
-
     await Promise.all([...requests.values()].map((pending) => pending.work));
 
     if (!review) {
@@ -514,15 +569,29 @@ export async function runCodexFamiliar(
     // the stall fails before cleanup, and only cleanup's close captures the app-server's stderr
     if (stalled && failure) failure = withTail(failure, childExit?.tail ?? '');
 
+    const matchesStop = childExit?.signal && stopSignals.has(childExit.signal);
+
+    if (status === 'completed' && rpcFailure)
+      failure ??= withTail(rpcFailure.message, childExit?.tail ?? '');
+
     if (stopped) status = 'stopped';
     else if (failure) status = 'failed';
-    else if (status === 'completed' && childExit?.code !== 0) {
+    else if (status === 'completed' && childExit?.code !== 0 && !matchesStop) {
       status = 'failed';
 
       failure = withTail(
         `Codex exited (${childExit?.signal ?? childExit?.code ?? 'unknown'})`,
         childExit?.tail ?? '',
       );
+    } else if (status === 'completed' && childExit?.signal === 'SIGKILL') {
+      const warning = 'Codex did not exit within its stop grace.';
+
+      if (review)
+        progress = {
+          ...progress,
+          notices: [...(progress.notices ?? []), warning],
+        };
+      else report = [report, warning].filter(Boolean).join('\n\n');
     }
 
     report = [
@@ -531,7 +600,7 @@ export async function runCodexFamiliar(
         nativeErrorCode &&
         `Codex error code: ${nativeErrorCode}`,
       failure,
-      stopped && 'Codex familiar stopped.',
+      stopped && failure !== stoppedBeforeTurn && 'Codex familiar stopped.',
       suspension(),
     ]
       .filter(Boolean)

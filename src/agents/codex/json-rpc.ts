@@ -66,6 +66,15 @@ export async function* pages<T>(
   }
 }
 
+/** a familiar must distinguish a transport failure from a signal sent by normal shutdown. */
+export interface FamiliarShutdown {
+  onFailure(error: Error): void;
+
+  onInputClosed(): void;
+
+  onSignal(signal: NodeJS.Signals): void;
+}
+
 export class JsonRpc {
   onMessage: (message: RpcMessage) => void = () => {};
   onExit: (error: Error) => void = () => {};
@@ -74,16 +83,29 @@ export class JsonRpc {
   private pending = new Map<number, PendingRequest>();
   private readonly lateOptionalReplies = new Set<number>();
   private failure?: Error;
+  private inputError?: Error;
+  drainOnBrokenPipe = false;
   private readonly child: ChildExit;
   private closing?: Promise<boolean>;
 
   constructor(
     private readonly process: ChildProcessWithoutNullStreams,
     private readonly strict = false,
+    private readonly familiar?: FamiliarShutdown,
   ) {
     this.child = watchChild(process);
     readLines(process.stdout, (line) => this.receive(line));
-    process.stdin.on('error', (error) => this.fail(error));
+
+    process.stdin.on('error', (error: NodeJS.ErrnoException) => {
+      if (!this.familiar || !this.drainOnBrokenPipe || error.code !== 'EPIPE')
+        return this.fail(error);
+
+      // Codex can close stdin during a final spell refresh. stdout still carries authoritative review frames.
+      this.inputError = error;
+      this.rejectPending(error);
+      this.familiar.onInputClosed();
+    });
+
     process.on('error', (error) => this.fail(error));
 
     process.on('close', (code, signal) => {
@@ -94,13 +116,15 @@ export class JsonRpc {
             this.child.tail(),
           ),
         ),
+        true,
       );
     });
   }
 
   /**
    * `accept` reads the reply as its line arrives, before later lines in the same chunk.
-   * after a deadline, strict connections reject late replies unless the request marked its reply optional.
+   * strict connections ignore one late reply per request rejected by an `optionalReply` timeout
+   * or by `EPIPE` on stdin after a familiar's turn completes.
    */
   request(
     method: string,
@@ -176,6 +200,7 @@ export class JsonRpc {
         this.process,
         this.child.closed,
         stopDeadline(options.deadline),
+        this.familiar?.onSignal,
       );
 
     // killing in the tick after a failed spawn signals the caller's whole process group
@@ -188,6 +213,7 @@ export class JsonRpc {
 
   private write(message: RpcMessage, onWrite?: () => void): void {
     if (this.failure) throw this.failure;
+    if (this.inputError) throw this.inputError;
 
     const line = `${JSON.stringify(message)}\n`;
     onWrite?.();
@@ -249,22 +275,30 @@ export class JsonRpc {
     }
   }
 
-  private fail(error: Error): void {
+  private fail(error: Error, exited = false): void {
     if (this.failure) return;
 
     this.failure = error;
+
+    if (!exited) this.familiar?.onFailure(error);
 
     // a failed spawn has already set exitCode
     if (this.process.exitCode === null && this.process.signalCode === null)
       this.process.kill();
 
-    for (const request of this.pending.values()) {
+    this.rejectPending(error);
+    this.onExit(error);
+  }
+
+  private rejectPending(error: Error): void {
+    for (const [id, request] of this.pending) {
+      if (!this.failure && this.strict) this.lateOptionalReplies.add(id);
+
       clearTimeout(request.timer);
       request.result.reject(error);
     }
 
     this.pending.clear();
-    this.onExit(error);
   }
 }
 

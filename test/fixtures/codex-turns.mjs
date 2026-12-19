@@ -1,5 +1,5 @@
 import process from 'node:process';
-import { existsSync, readFileSync } from 'node:fs';
+import { closeSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { marker } from './native-markers.mjs';
 import { setInterval } from 'node:timers';
 
@@ -262,7 +262,7 @@ export function reviewAnswer(context) {
     item: {
       type: 'agentMessage',
       id: 'review-report',
-      text: text,
+      text,
       phase: mode.startsWith('legacy-')
         ? null
         : mode === 'partial-only'
@@ -279,6 +279,18 @@ export function reviewAnswer(context) {
   if (mode === 'settings-after-answer')
     for (const frame of JSON.parse(readFileSync(file('frames.json'), 'utf8')))
       notify(frame.method, frame.params);
+
+  const kill = process.env.WITCH_TEST_CODEX_KILL;
+
+  if (kill === 'before completion')
+    return process.stdout.write('', () => process.kill(process.pid, 'SIGKILL'));
+
+  if (kill === 'after completion') {
+    process.removeAllListeners('SIGTERM');
+    process.on('SIGTERM', () => writeFileSync(file('term'), 'received'));
+    // keep the process alive after stdin closes so the wrapper has to escalate.
+    setInterval(() => {}, 1000);
+  }
 
   if (mode === 'model-after-answer')
     firstTurnReroute(notify, 'model-a', 'later-model');
@@ -388,6 +400,68 @@ function exitWhenIdle(context) {
   const { finish, process } = context;
   finish('completed');
   process.stdout.write('', () => process.exit(1));
+}
+
+export function refreshOnExit(context, complete) {
+  process.removeAllListeners('SIGTERM');
+  process.stdin.pause();
+  closeSync(0);
+  setInterval(() => {}, 1000);
+  // deliver both frames before the wrapper can start closing the session.
+  process.stdout.cork();
+  complete();
+  context.notify('skills/changed', {});
+  process.stdout.uncork();
+}
+
+function exitAfterAnswer({ notify, finish }, request, prompt) {
+  process.removeAllListeners('SIGTERM');
+
+  if (prompt === 'self kill on stop')
+    process.on('SIGTERM', () => process.kill(process.pid, 'SIGKILL'));
+  else if (prompt === 'ignore SIGTERM') process.on('SIGTERM', () => {});
+
+  setInterval(() => {}, 1000);
+
+  notify('item/completed', {
+    item: { type: 'agentMessage', id: 'message-1', text: 'Stopped late.' },
+  });
+
+  if (prompt === 'RPC failure after completion') {
+    // send the bad frame with the completion before the wrapper can shut down the fixture.
+    process.stdout.cork();
+    finish('completed');
+    process.stdout.write('invalid JSON\n');
+    process.stdout.uncork();
+  } else finish('completed');
+}
+
+function repeatedCommand({ notify, finish, file }) {
+  const line = readFileSync(file('marker'), 'utf8');
+  const turn = { threadId: 'native-thread', turnId: 'turn-1' };
+
+  const item = {
+    type: 'commandExecution',
+    id: 'nested',
+    command: 'nested wrapper',
+    cwd: process.cwd(),
+    processId: null,
+    source: 'unifiedExecStartup',
+    status: 'inProgress',
+    commandActions: [],
+  };
+
+  for (const delta of [line.slice(0, 19), line.slice(19)]) {
+    notify('item/started', { ...turn, item });
+
+    notify('item/commandExecution/outputDelta', {
+      ...turn,
+      itemId: item.id,
+      delta,
+    });
+  }
+
+  finish('completed');
 }
 
 function addSkill(context) {
@@ -1073,6 +1147,13 @@ export const turns = {
   'scripted frames': scriptedFrames,
   'effort changes': effortChanges,
   'exit when idle': exitWhenIdle,
+  'refresh on exit': (context) =>
+    refreshOnExit(context, () => turnText(context)),
+  'self kill on stop': exitAfterAnswer,
+  'RPC failure after completion': exitAfterAnswer,
+  'exit on SIGTERM': exitAfterAnswer,
+  'ignore SIGTERM': exitAfterAnswer,
+  'repeated command': repeatedCommand,
   'add skill': addSkill,
   usage,
   'familiar-work': familiarWork,

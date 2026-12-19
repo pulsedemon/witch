@@ -11,10 +11,11 @@ import {
 } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
+import timers from 'node:timers/promises';
 import { onTestFinished, test, vi } from 'vitest';
 import { NativeStop } from '../../../src/agents/shutdown.js';
 import { runCommand } from '../../../src/core/repository/command.js';
-import { tryOpenLocked } from '../../../src/persistence/lock.js';
+import * as locks from '../../../src/persistence/lock.js';
 import { quote } from '../../../src/shell.js';
 import {
   type InstallProgress,
@@ -28,11 +29,11 @@ import { merged } from '../../fixtures/merged.js';
 import { git } from '../../fixtures/git.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
 import {
-  guardExit,
   endMembers,
   memberScript,
+  watchGuard,
 } from '../../fixtures/lock-guard.js';
-import { within, written } from '../../fixtures/within.js';
+import { unlessAborted, within, written } from '../../fixtures/within.js';
 
 configureGitEnvironment();
 
@@ -236,6 +237,24 @@ test('each base keeps its own record, and a build clears only the base it built'
   assert.equal(await retryDue(install), 'main');
 });
 
+/** wake a waiting refresh when the builder publishes, without waiting out its poll interval. */
+function pollAfterPublication(builder: Promise<string>) {
+  const delay = timers.setTimeout;
+
+  const poll = vi
+    .spyOn(timers, 'setTimeout')
+    .mockImplementation((ms, value, options) =>
+      ms === 100 ? builder.then(() => value) : delay(ms, value, options),
+    );
+
+  syncBuiltinESMExports();
+
+  onTestFinished(() => {
+    poll.mockRestore();
+    syncBuiltinESMExports();
+  });
+}
+
 test("a refresh that joins another base's rebuild keeps its own base recorded", async () => {
   const { install, recorded, rebuilt } = await installed();
   const entered = Promise.withResolvers<void>();
@@ -249,6 +268,7 @@ test("a refresh that joins another base's rebuild keeps its own base recorded", 
   });
 
   await entered.promise;
+  pollAfterPublication(building);
   const waiting = Promise.withResolvers<void>();
 
   const joining = refreshInstall(
@@ -258,8 +278,19 @@ test("a refresh that joins another base's rebuild keeps its own base recorded", 
     { notice: () => waiting.resolve() },
   );
 
-  await within(waiting.promise, 5000, "the joiner's waiting notice");
-  release.resolve();
+  try {
+    const first = await within(
+      Promise.race([waiting.promise, joining]),
+      5000,
+      "the joiner's waiting notice",
+    );
+
+    assert.equal(first, undefined, 'the joiner finished without waiting');
+  } finally {
+    release.resolve();
+    await Promise.allSettled([building, joining]);
+  }
+
   assert.equal(await building, await rebuilt());
   assert.equal(await joining, await rebuilt());
   assert.deepEqual(await recorded(), ['release']);
@@ -670,14 +701,16 @@ test('resuming after the fast-forward cannot consume a request for a later merge
   assert.deepEqual(await recorded(), []);
 });
 
-test('a fresh request waiting for a previous build to publish stays recorded if its own attempt skips', async () => {
+test('a fresh request waiting for a previous build to publish stays recorded if its own attempt skips', async ({
+  signal,
+}) => {
   const { install, run, calls, recorded } = await installed();
   const cleared = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<void>();
   const { rm } = files;
   const directory = join(install, '.git');
   const pending = join(directory, 'witch-refresh-pending.');
-  let locked = false;
+  const admission = join(directory, 'witch-rebuild.lock');
 
   const clearing = vi
     .spyOn(files, 'rm')
@@ -685,13 +718,6 @@ test('a fresh request waiting for a previous build to publish stays recorded if 
       await rm(file, options);
 
       if (String(file).startsWith(pending)) {
-        const lock = await tryOpenLocked(
-          join(directory, 'witch-rebuild.lock'),
-          constants.O_RDWR,
-        );
-
-        locked = !lock;
-        await lock?.close();
         cleared.resolve();
         await resume.promise;
       }
@@ -703,16 +729,28 @@ test('a fresh request waiting for a previous build to publish stays recorded if 
 
   try {
     await within(cleared.promise, 5000, 'the previous record being cleared');
-
-    assert.equal(
-      locked,
-      true,
-      'no caller can join after the record is cleared',
-    );
-
     assert.deepEqual(await recorded(), []);
     await git(install, 'switch', '-c', 'elsewhere');
+    const attempted = Promise.withResolvers<boolean>();
+    const open = locks.tryOpenLocked;
+
+    vi.spyOn(locks, 'tryOpenLocked').mockImplementation(async (...args) => {
+      const lock = await open(...args);
+
+      if (args[0] === admission) attempted.resolve(!lock);
+
+      return lock;
+    });
+
+    pollAfterPublication(leader);
     next = refreshInstall(install, 'main', run);
+
+    assert.equal(
+      await unlessAborted(Promise.race([attempted.promise, next]), signal),
+      true,
+      'the new request must find admission locked after the record is cleared',
+    );
+
     resume.resolve();
     await leader;
     assert.equal(await next, skipped(install));
@@ -740,13 +778,9 @@ test("a close during the build returns at its deadline, stays recorded, and leav
   const cwd = await scratch('witch-refresh-member-');
   const log = join(cwd, 'log');
   await writeFile(log, '');
-  const guard = await guardExit(cwd);
-
-  onTestFinished(async () => {
-    await endMembers(log);
-    await guard.writer.close().catch(() => {});
-  });
-
+  const guard = watchGuard(install);
+  onTestFinished(guard.close);
+  onTestFinished(() => endMembers(log));
   const stop = new AbortController();
   const close = new AbortController();
   const posted: string[] = [];
@@ -760,24 +794,35 @@ test("a close during the build returns at its deadline, stays recorded, and leav
       closing: close.signal,
       run: async (_, args, options) =>
         args[0] === 'build'
-          ? runCommand('sh', ['-c', memberScript(log)], {
-              ...options,
-              locks: [...options.locks!, guard.writer],
-            })
+          ? runCommand('sh', ['-c', memberScript(log)], options)
           : { stdout: '' },
     },
   );
 
-  const lines = async () => (await readFile(log, 'utf8')).split('\n');
+  const waiting = new AbortController();
+  let member = 0;
 
-  await written(
-    log,
-    async () => (await lines()).some((line) => line.startsWith('member ')),
-    signal,
-  );
+  const ready = await Promise.race([
+    written(
+      log,
+      async () => {
+        const match = /^member ([1-9]\d*)$/m.exec(await readFile(log, 'utf8'));
 
-  const member = Number(
-    (await lines()).find((line) => line.startsWith('member '))!.slice(7),
+        if (!match) return false;
+
+        member = Number(match[1]);
+
+        return true;
+      },
+      AbortSignal.any([signal, waiting.signal]),
+    ),
+    retry,
+  ]).finally(() => waiting.abort());
+
+  assert.equal(
+    ready,
+    true,
+    `retry ended before its build member started: ${ready}`,
   );
 
   close.abort(new NativeStop({ deadline: performance.now() }));
@@ -786,16 +831,25 @@ test("a close during the build returns at its deadline, stays recorded, and leav
   assert.deepEqual(posted, []);
   assert.deepEqual(await recorded(), ['main']);
 
-  const checkout = await tryOpenLocked(
-    join(install, '.git'),
-    constants.O_RDONLY,
-  );
+  const checkLocks = async (held: boolean) => {
+    for (const path of [join(install, '.git'), install]) {
+      const probe = await locks.tryOpenLocked(path, constants.O_RDONLY, {
+        shared: held && path === install,
+      });
 
-  assert.equal(checkout, undefined, 'the guard still holds the checkout');
+      await probe?.close();
+
+      assert.equal(
+        !probe,
+        held,
+        `expected ${path} to be ${held ? 'locked' : 'free'}`,
+      );
+    }
+  };
+
+  await checkLocks(true);
   process.kill(member, 'SIGKILL');
   await guard.exited();
+  await checkLocks(false);
   assert.equal(await retryDue(install), 'main');
-  const free = await tryOpenLocked(join(install, '.git'), constants.O_RDONLY);
-  assert.notEqual(free, undefined);
-  await free!.close();
 });
