@@ -293,12 +293,10 @@ export function frameWriter(
 
     try {
       // the directory watcher can miss the rename on macOS, so the marker file and IPC wake the child too.
-      // it reads each frame file once.
+      // it reads each frame file once, so a wake that fails after the watcher delivered the file is not an error.
       if (child.connected)
-        await new Promise<void>((resolve, reject) => {
-          child.send('frame-written', (error) =>
-            error ? reject(error) : resolve(),
-          );
+        await new Promise<void>((resolve) => {
+          child.send('frame-written', () => resolve());
         });
 
       await onChange(
