@@ -672,11 +672,12 @@ async function automatic(
     ticks[index]!();
   };
 
-  // a claim that ends without a request reports its result; the unanswered wait ends with the test
+  // a claim that ends before its answer fails with its result; the unanswered wait ends with the test
   const attempt = () =>
     driveTransfer(async () => {
       const claim = requester.claim('task:shared', 'Requester summary');
-      await Promise.race([claim, answer()]);
+      const early = claim.then((result) => assert.fail(JSON.stringify(result)));
+      await Promise.race([early, answer()]);
 
       return claim;
     });
@@ -1079,17 +1080,10 @@ for (const change of ['report', 'reset'] as const)
     });
 
     const original = CoordinationStore.prototype.handOver;
+    let verified = false;
 
     vi.spyOn(CoordinationStore.prototype, 'handOver').mockImplementation(
-      function (
-        this: CoordinationStore,
-        owner,
-        id,
-        deadline,
-        verify,
-        refusal,
-        field,
-      ) {
+      function (this: CoordinationStore, owner, id, deadline, verify, ...rest) {
         return original.call(
           this,
           owner,
@@ -1097,6 +1091,7 @@ for (const change of ['report', 'reset'] as const)
           deadline,
           async (ledger) => {
             await verify(ledger);
+            verified = true;
 
             if (change === 'report')
               f.emit({
@@ -1111,13 +1106,13 @@ for (const change of ['report', 'reset'] as const)
               });
             else vi.spyOn(Date, 'now').mockReturnValue(resetsAt * 1000);
           },
-          refusal,
-          field,
+          ...rest,
         );
       },
     );
 
     assert.equal((await f.attempt()).kind, 'conflict');
+    assert.ok(verified, 'the owner verified the request');
     assert.deepEqual(await f.registry.claims(), [f.original]);
   });
 
