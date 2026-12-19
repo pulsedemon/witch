@@ -55,7 +55,8 @@ const patches = {
   },
   'registration-retry': {
     file: 'cli/familiar-run',
-    match: /await delay\((100)\);/,
+    match:
+      /await delay\((Math\.min\(100, remaining\)), undefined, \{ signal \}\);/,
     // even a reply available on the first read must expose a renewed registration deadline
     replacement: '{ const now = Date.now; Date.now = () => now() + $1; }',
   },

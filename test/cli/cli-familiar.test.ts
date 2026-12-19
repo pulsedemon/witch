@@ -213,13 +213,21 @@ test("the wrapper retries a lost marker, preserves native inputs and saves the l
     { preload: ['--import', cliDeadlineHook('registration-retry')] },
   );
 
+  const waiting = new AbortController();
+
   try {
-    await f.received(
+    const progress = f.received(
       ({ action }) =>
         action.kind === 'familiar-update' &&
         action.progress.status === 'running' &&
         action.progress.tools === 2,
-      t.signal,
+      AbortSignal.any([t.signal, waiting.signal]),
+    );
+
+    assert.equal(
+      await Promise.race([progress, f.closed]),
+      true,
+      f.output().stderr,
     );
 
     assert.equal(await readFile(join(f.root, 'report.txt'), 'utf8'), '');
@@ -316,6 +324,7 @@ test("the wrapper retries a lost marker, preserves native inputs and saves the l
     assert.equal(f.output().stderr, 'native stderr\n');
     assert.equal(await identifyProcess(launch.pid), undefined);
   } finally {
+    waiting.abort();
     await f.close();
   }
 });
