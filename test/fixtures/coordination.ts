@@ -35,15 +35,34 @@ export const git = (...args: string[]) => execute('git', args);
 const origin = 'https://example.com/witch/origin.git';
 const entry = fileURLToPath(new URL('../../src/cli.ts', import.meta.url));
 
-/** finishes a request's own reply before the client starts polling; a request a busy serial group defers falls back to polling. */
+/** returns once a request's reply is synced, so the client's first read finds it; a request the host never answers falls back to polling once the host drains. */
 export function serveControlRequests(written?: (file: string) => void) {
-  const hosts = new Map<string, ControlHost>();
+  const hosts = new Map<
+    string,
+    { host: ControlHost; replied: (id: string) => Promise<void> }
+  >();
+
   const open = ControlHost.open;
   const write = json.writeJson;
 
   vi.spyOn(ControlHost, 'open').mockImplementation(async (...args) => {
     const host = await open(...args);
-    hosts.set(join(host.directory, 'inbox'), host);
+    const replies = new Map<string, PromiseWithResolvers<void>>();
+    const reply = host['reply'].bind(host);
+
+    const waiting = (id: string) =>
+      replies.get(id) ??
+      replies.set(id, Promise.withResolvers<void>()).get(id)!;
+
+    host['reply'] = async (id, ...rest) => {
+      await reply(id, ...rest);
+      waiting(id).resolve();
+    };
+
+    hosts.set(join(host.directory, 'inbox'), {
+      host,
+      replied: (id) => waiting(id).promise,
+    });
 
     return host;
   });
@@ -51,16 +70,16 @@ export function serveControlRequests(written?: (file: string) => void) {
   vi.spyOn(json, 'writeJson').mockImplementation(async (...args) => {
     await write(...args);
     written?.(args[0]);
-    const host = hosts.get(dirname(args[0]));
+    const served = hosts.get(dirname(args[0]));
 
-    if (!host) return;
+    if (!served) return;
 
-    const id = basename(args[0], '.json');
-    host['poll']('change');
+    served.host['poll']('change');
 
-    while (host['reading'] && !host['handling'].has(id)) await host['reading'];
-
-    await host['handling'].get(id);
+    await Promise.race([
+      served.replied(basename(args[0], '.json')),
+      served.host.drain(),
+    ]);
   });
 }
 

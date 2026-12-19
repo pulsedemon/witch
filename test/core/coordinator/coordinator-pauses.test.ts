@@ -575,7 +575,7 @@ test('a pause that cannot reach every intended recipient records nothing', async
   );
 
   await nothing();
-  // B closes after admission captured it, inside the locked check
+  // B closes after admission captured it and before the locked recheck
   const issue = CoordinationStore.prototype.issuePause;
 
   const spy = vi
