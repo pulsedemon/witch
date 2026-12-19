@@ -19,6 +19,7 @@ import {
   type FamiliarRuntime,
 } from '../agents/familiar-runtime.js';
 import { reviewerArguments } from '../core/review/review.js';
+import { gitHubCommit } from '../core/review/github-reviews.js';
 import { interruptibleRead, readBytes } from '../core/review/review-files.js';
 import { controlWindow } from '../persistence/control-window.js';
 import {
@@ -92,6 +93,14 @@ const reviewOptions = [
   'review-brief',
   'review-model',
   'review-effort',
+] as const;
+
+const reviewEvidence = [
+  'declined',
+  'outgoing',
+  'expanded-base',
+  'repair-head',
+  'repair-context',
 ] as const;
 
 /** each runtime's check of the native arguments after `--`. */
@@ -372,10 +381,7 @@ export function parseCommand(args = process.argv.slice(2)) {
   const controls = [
     ...bindingOptions,
     ...actionOptions,
-    'declined',
-    'outgoing',
-    'repair-head',
-    'repair-context',
+    ...reviewEvidence,
     'summary',
     'alias',
     'opened-pr',
@@ -402,12 +408,7 @@ export function parseCommand(args = process.argv.slice(2)) {
 
   const flags = actionOptions.map((name) => `--${name}`);
 
-  for (const option of [
-    'declined',
-    'outgoing',
-    'repair-head',
-    'repair-context',
-  ] as const)
+  for (const option of reviewEvidence)
     if (values[option] !== undefined && values.review === undefined)
       throw new Error(`--${option} requires --review.`);
 
@@ -416,6 +417,12 @@ export function parseCommand(args = process.argv.slice(2)) {
     values['repair-head'] === undefined
   )
     throw new Error('--repair-context requires --repair-head.');
+
+  if (
+    values['expanded-base'] !== undefined &&
+    values['repair-head'] !== undefined
+  )
+    throw new Error('--expanded-base cannot accompany --repair-head.');
 
   if (values.reference && values.release === undefined)
     throw new Error('--reference requires --release.');
@@ -509,6 +516,12 @@ export function parseCommand(args = process.argv.slice(2)) {
             files: values.review!,
             declined: values.declined,
             outgoing: values.outgoing,
+            expandedBase: gitHubCommit
+              .optional()
+              .parse(values['expanded-base'], {
+                error: () =>
+                  '--expanded-base requires a full GitHub commit ID.',
+              }),
             head: repairHead.optional().parse(values['repair-head']),
             context: values['repair-context'],
           }
@@ -850,7 +863,7 @@ export async function runControl(
         document: JSON.parse(bytes.toString('utf8')),
       };
     } else if (call.action.kind === 'review-files') {
-      const { files, outgoing, head, context } = call.action;
+      const { files, outgoing, head, context, expandedBase } = call.action;
       const outgoingPatch = await readPatch(outgoing, '--outgoing');
 
       const declined =
@@ -862,36 +875,47 @@ export async function runControl(
               '--declined',
             );
 
-      action =
-        head !== undefined
-          ? {
-              kind: 'review-repair' as const,
-              files,
-              outgoingPatch,
-              declined,
-              repairHead: head,
-              repairContext: await readPatch(context, '--repair-context'),
-            }
-          : declined === undefined
-            ? { kind: 'review' as const, files, outgoingPatch }
-            : {
-                kind: 'review-declined' as const,
-                files,
-                outgoingPatch,
-                declined,
-              };
+      if (expandedBase !== undefined)
+        action = {
+          kind: 'review-expanded' as const,
+          files,
+          expandedBase,
+          declined,
+        };
+      else if (head !== undefined)
+        action = {
+          kind: 'review-repair' as const,
+          files,
+          outgoingPatch,
+          declined,
+          repairHead: head,
+          repairContext: await readPatch(context, '--repair-context'),
+        };
+      else if (declined !== undefined)
+        action = {
+          kind: 'review-declined' as const,
+          files,
+          outgoingPatch,
+          declined,
+        };
+      else action = { kind: 'review' as const, files, outgoingPatch };
     } else action = call.action;
 
     let outcome: ControlOutcome = await send(action);
 
     if (
-      (action.kind === 'review-declined' || action.kind === 'review-repair') &&
+      (action.kind === 'review-declined' ||
+        action.kind === 'review-repair' ||
+        action.kind === 'review-expanded') &&
       outcome.kind === 'error' &&
       refusedActionKind(outcome.message)
     )
       outcome = {
         ...outcome,
-        message: `This Witch predates ${action.kind === 'review-repair' ? '--repair-head' : '--declined'}. Ask your user to run /restart, then request the review again.`,
+        message:
+          action.kind === 'review-expanded'
+            ? 'This Witch predates --expanded-base. Ask your user to run /restart and resume feedback. Wait for a fresh expansion request before using --expanded-base.'
+            : `This Witch predates ${action.kind === 'review-repair' ? '--repair-head' : '--declined'}. Ask your user to run /restart, then request the review again.`,
       };
 
     let position: number | undefined;

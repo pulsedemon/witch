@@ -585,7 +585,6 @@ test('feedback discovery sends the suggestion with a blocker that needs more tar
       },
       tip,
       handOff: (expansion) => (expanded = expansion.tip),
-      verifiedBase: assert.fail,
     },
   });
 

@@ -1,8 +1,16 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, rename, symlink, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { join } from 'node:path';
 import { PassThrough, Readable, Writable } from 'node:stream';
+import { quote } from '../../../src/shell.js';
 import { NativeStopTimeout } from '../../../src/agents/shutdown.js';
 import { test, vi } from 'vitest';
 import {
@@ -454,6 +462,65 @@ test('a commit during the published ref check invalidates the continuation', asy
   );
 });
 
+test('expanded merge coverage compares committed entries without invoking a merge driver', async (t) => {
+  const { cwd, source } = await setup(t);
+  const run = (...args: string[]) => git(cwd, ...args);
+
+  const write = (path: string, value: string) =>
+    writeFile(join(cwd, path), value);
+
+  const commit = async (message: string) => {
+    await run('add', '.');
+    await run('commit', '-m', message);
+
+    return run('rev-parse', 'HEAD');
+  };
+
+  await write('.gitattributes', 'value.txt merge=probe\n');
+  await write('value.txt', 'original\n');
+  const initial = await commit('initial');
+  await write('value.txt', 'proposed\n');
+  const proposed = await commit('proposed');
+  await run('switch', '-c', 'upstream', initial);
+  await write('value.txt', 'upstream\n');
+  source.baseCommit = await commit('upstream');
+  source.pullRequest.commit = initial;
+  await run('switch', 'feat/reviews');
+  await write('value.txt', 'resolved\n');
+  await run('add', 'value.txt');
+  const tree = await run('write-tree');
+
+  const merge = await run(
+    'commit-tree',
+    tree,
+    '-p',
+    proposed,
+    '-p',
+    source.baseCommit,
+    '-m',
+    'resolved',
+  );
+
+  await run('update-ref', 'HEAD', merge);
+  const marker = join(cwd, 'driver-ran');
+  await run('config', 'merge.probe.driver', `touch ${quote(marker)}`);
+
+  const target = await expandedTargets(
+    cwd,
+    source.pullRequest,
+    { tip: proposed, base: source.baseCommit },
+    merge,
+    ['value.txt'],
+    new AbortController().signal,
+  );
+
+  assert.deepEqual(await target.checkTexts({ 'value.txt': 'resolved\n' }), {
+    'value.txt': 'resolved\n',
+  });
+
+  await assert.rejects(readFile(marker), { code: 'ENOENT' });
+});
+
 test('a merge dropping a published addition supplies its deletion patch', async (t) => {
   const { cwd, source } = await setup(t);
   const at = (...args: string[]) => git(cwd, ...args);
@@ -487,7 +554,7 @@ test('a merge dropping a published addition supplies its deletion patch', async 
   const coverage = await expandedTargets(
     cwd,
     source.pullRequest,
-    published,
+    { tip: published, base: source.baseCommit },
     tip,
     ['mode.sh'],
     new AbortController().signal,
@@ -553,7 +620,7 @@ test('expanded verification shows removed text from a deletion on the published 
   const expanded = await expandedTargets(
     cwd,
     source.pullRequest,
-    prepared,
+    { tip: prepared, base: source.baseCommit },
     await head(),
     [],
     new AbortController().signal,
@@ -617,7 +684,7 @@ test.for(['shutdown', 'byte limit'] as const)(
         expandedTargets(
           cwd,
           source.pullRequest,
-          prepared,
+          { tip: prepared, base: published },
           await at('rev-parse', 'HEAD'),
           [],
           new AbortController().signal,
@@ -654,7 +721,7 @@ test('expanded verification preserves reverted text and executable mode changes 
   const result = await expandedTargets(
     cwd,
     source.pullRequest,
-    prepared,
+    { tip: prepared, base: source.baseCommit },
     await head(),
     ['mode.txt'],
     new AbortController().signal,

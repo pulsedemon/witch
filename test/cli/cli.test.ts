@@ -789,7 +789,7 @@ test('--review sends its file argument through the bound mailbox and prints the 
   };
 
   const seen: unknown[] = [];
-  // the coordination action kinds of a host from before `review-declined`, which fails the request at its envelope
+  // older hosts reject unknown action kinds at the request envelope
   let older: [string, ...string[]] | undefined;
   // a current host's refusal, which quotes the pending request's file argument
   let waiting: string | undefined;
@@ -840,6 +840,8 @@ test('--review sends its file argument through the bound mailbox and prints the 
     const outgoing = `${prefix} --review c.md --outgoing`;
     const repairHead = 'a4'.repeat(20);
     const repair = `${prefix} --review c.md --repair-head ${repairHead}`;
+    const expandedBase = 'b7'.repeat(20);
+    const expanded = `${prefix} --review '' --expanded-base ${expandedBase}`;
     const context = join(directory, 'repair.diff');
 
     const repairContext =
@@ -853,6 +855,7 @@ test('--review sends its file argument through the bound mailbox and prints the 
       `${declined} ${quote(declines)} --outgoing ${quote(patch)}`,
       repair,
       `${repair} --repair-context ${quote(context)} --outgoing ${quote(patch)} --declined ${quote(declines)}`,
+      `${expanded} --declined ${quote(declines)}`,
     ]) {
       const carried = await run(`${command} --json`);
       assert.equal(carried.code, 0, carried.stderr);
@@ -879,8 +882,15 @@ test('--review sends its file argument through the bound mailbox and prints the 
         outgoingPatch,
         declined: declinedText,
       },
+      {
+        kind: 'review-expanded',
+        files: '',
+        expandedBase,
+        declined: declinedText,
+      },
     ]);
 
+    const admitted = seen.length;
     const blank = join(directory, 'blank.md');
     await writeFile(blank, ' \n');
     const binary = join(directory, 'binary.md');
@@ -910,6 +920,13 @@ test('--review sends its file argument through the bound mailbox and prints the 
         /--repair-head requires --review/,
       ],
       [`${prefix} --review c.md --repair-head f00`, /full commit ID/],
+      [`${prefix} --expanded-base ${expandedBase}`, /requires --review/],
+      [`${prefix} --review c.md --expanded-base 123`, /full GitHub commit ID/],
+      [`${expanded}${'a'.repeat(24)}`, /full GitHub commit ID/],
+      [
+        `${repair} --expanded-base ${expandedBase}`,
+        /cannot accompany --repair-head/,
+      ],
       [
         `${prefix} --review c.md --repair-context ${quote(context)}`,
         /requires --repair-head/,
@@ -943,7 +960,7 @@ test('--review sends its file argument through the bound mailbox and prints the 
       assert.match(refused.stdout + refused.stderr, reason);
     }
 
-    assert.equal(seen.length, 7);
+    assert.equal(seen.length, admitted);
 
     // the second host predates `--review` too
     for (const kinds of [['review'], ['preview-status']] as const) {
@@ -966,6 +983,15 @@ test('--review sends its file argument through the bound mailbox and prints the 
       /predates --repair-head.*\/restart/,
     );
 
+    older.push('review-repair');
+    const refusedExpansion = await run(expanded);
+    assert.equal(refusedExpansion.code, 1);
+
+    assert.match(
+      refusedExpansion.stdout + refusedExpansion.stderr,
+      /predates --expanded-base.*\/restart.*fresh expansion/,
+    );
+
     older = undefined;
 
     waiting =
@@ -975,7 +1001,7 @@ test('--review sends its file argument through the bound mailbox and prints the 
     assert.equal(pending.code, 1);
     assert.match(pending.stdout + pending.stderr, /That request stands/);
     assert.doesNotMatch(pending.stdout + pending.stderr, /restart/);
-    assert.equal(seen.length, 7);
+    assert.equal(seen.length, admitted);
   } finally {
     await host.close();
   }

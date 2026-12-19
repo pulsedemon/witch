@@ -133,7 +133,7 @@ export function captureRead<T>(
   };
 }
 
-export async function checkPublishedHead(
+async function checkPublishedHead(
   pr: PullRequest,
   cwd: string,
   signal: AbortSignal,
@@ -1229,7 +1229,7 @@ const rawNames = [
 export async function expandedTargets(
   root: string,
   pr: PullRequest,
-  originalTip: string,
+  { tip: originalTip, base: screenedBase }: { tip: string; base: string },
   tip: string,
   files: readonly string[],
   signal: AbortSignal,
@@ -1278,6 +1278,11 @@ export async function expandedTargets(
   if (!publishedBase)
     throw new ExpandedReviewRefusal(
       'GitHub did not report the published base commit.',
+    );
+
+  if (publishedBase !== screenedBase)
+    throw new ExpandedReviewRefusal(
+      'The published base changed after screening.',
     );
 
   const base = await unlessExit1(
@@ -1483,7 +1488,6 @@ export async function expandedTargets(
   }
 
   return {
-    base,
     deleted,
     history: [history, ...comparisons].filter(Boolean).join('\n\n'),
     removals: [...removals]
