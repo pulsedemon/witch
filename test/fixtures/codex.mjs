@@ -469,8 +469,6 @@ for await (const line of lines) {
     request.method === 'turn/interrupt' &&
     existsSync(file('hold-interrupt'))
   ) {
-    record('interrupt.json', request);
-
     if (existsSync(file('late-interrupt'))) {
       // stdin can close before SIGTERM reaches the late-response handler.
       const waiting = setInterval(() => {}, 1000);
@@ -484,6 +482,9 @@ for await (const line of lines) {
         process.stdout.end(() => process.exit(0));
       });
     }
+
+    // published after the handler, since an unhandled SIGTERM kills the process even mid-block.
+    record('interrupt.json', request);
 
     continue;
   }
