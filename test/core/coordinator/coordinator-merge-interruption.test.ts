@@ -584,7 +584,14 @@ for (const branch of ['feat/y', 'main'])
     }
   });
 
-for (const changed of ['edit', 'branch', 'commit', 'recreated branch'])
+for (const changed of [
+  'edit',
+  'branch',
+  'branch with an edit',
+  'unborn branch',
+  'commit',
+  'recreated branch',
+])
   test(`a ${changed} after cancellation prevents unsafe cleanup continuation`, async (t) => {
     const { coordinator, project, tip, entered, stopped, commands } =
       await interruptedCleanup('install', t.onTestFinished);
@@ -602,8 +609,15 @@ for (const changed of ['edit', 'branch', 'commit', 'recreated branch'])
     if (changed === 'edit') {
       await writeFile(join(project, 'added.txt'), 'keep this');
       await git(project, 'add', 'added.txt');
-    } else if (changed === 'branch')
+    } else if (changed.startsWith('branch')) {
       await git(project, 'switch', '-c', 'feat/new');
+
+      if (changed === 'branch with an edit') {
+        await writeFile(join(project, 'added.txt'), 'keep this');
+        await git(project, 'add', 'added.txt');
+      }
+    } else if (changed === 'unborn branch')
+      await git(project, 'switch', '--orphan', 'feat/new');
     else if (changed === 'commit')
       await git(project, 'commit', '--allow-empty', '-m', 'new work');
     else await git(project, 'branch', 'feat/x');
@@ -612,7 +626,7 @@ for (const changed of ['edit', 'branch', 'commit', 'recreated branch'])
 
     assert.equal(
       await coordinator.cleanUpMerge(request, project, progress),
-      'changed',
+      changed === 'edit' ? 'edited' : 'changed',
     );
 
     assert.equal(

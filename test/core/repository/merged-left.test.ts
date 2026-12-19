@@ -520,7 +520,7 @@ test('a modified tracked file on the base stops the cleanup before it deletes an
   await git(checkout, 'switch', 'main');
   await write(join(plans(checkout), 'x.md'), plan);
   await write(join(checkout, 'a.txt'), 'changed\n');
-  assert.equal(await cleanUpMerge(checkout, pullRequest(tip), idle), 'changed');
+  assert.equal(await cleanUpMerge(checkout, pullRequest(tip), idle), 'edited');
   assert.deepEqual(await branches(checkout), ['feat/x', 'main']);
   assert.ok(await exists(join(plans(checkout), 'x.md')));
 });

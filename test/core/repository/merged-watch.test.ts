@@ -135,7 +135,6 @@ function fixture(
 
       return () => listeners.coordinator.delete(listener);
     },
-    // as operate does, the cleanup holds the phase until it settles
     cleanUpMerge: (
       merged: PullRequest,
       install?: string,
@@ -146,6 +145,8 @@ function fixture(
 
       if (operate) return operate(merged, install, remaining);
 
+      // as runMergeCleanup does, each attempt starts without the last one's reason and holds the phase until it settles
+      delete remaining.deferred;
       publishCoordinator({ phase: 'cleaning' });
       pending = Promise.withResolvers<Result>();
 
@@ -214,7 +215,7 @@ function fixture(
   };
 }
 
-test('the watch cleans up after each merged commit once, only on its branch, clean and idle', async (t) => {
+test("the watch cleans up after each merged commit once, only while the checkout is on the active pull request's branch, clean and idle", async (t) => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
   const { calls, publishRepository, publish, settle, stop } = fixture(
@@ -344,6 +345,124 @@ test('a cleanup that finds a change the status line missed waits for its next up
   assert.equal(calls.length, 1);
   await publishRepository();
   assert.equal(calls.length, 2);
+  await settle(true);
+});
+
+test('a cleanup that finds an edit the status line missed retries on a timer that backs off to 5 minutes, and says why on its third attempt', async (t) => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+  const { calls, notices, publishRepository, settle } = fixture(
+    t.onTestFinished,
+  );
+
+  await publishRepository(status(pr('MERGED', 'c1')));
+
+  const retriesAfter = async (outcome: false | 'edited', ms: number) => {
+    await settle(outcome);
+    const before = calls.length;
+    await advance(ms - 1);
+    assert.equal(calls.length, before, `not before ${ms} ms`);
+    await advance(1);
+    assert.equal(calls.length, before + 1, `after ${ms} ms`);
+  };
+
+  await retriesAfter('edited', 5000);
+  await retriesAfter('edited', 10_000);
+  assert.deepEqual(notices, []);
+  await settle('edited');
+  assert.deepEqual(notices, [waits(edited)], 'on the third deferral');
+  await advance(20_000);
+  assert.equal(calls.length, 4);
+
+  for (const ms of [40_000, 80_000, 160_000, 300_000, 300_000])
+    await retriesAfter('edited', ms);
+
+  assert.deepEqual(notices, [waits(edited)], 'said once');
+  // another result starts the backoff again
+  await retriesAfter(false, 5000);
+  await retriesAfter('edited', 5000);
+  await settle(true);
+});
+
+for (const outcome of ['changed', 'edited', false, 'retry'] as const)
+  test(`a ${outcome} cleanup whose wait a repository update ended during its run stays quiet and runs again at once, and says why when the next attempt confirms it`, async (t) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const locked = 'another Witch is updating this checkout';
+
+    const { calls, notices, progress, publishRepository, settle } = fixture(
+      t.onTestFinished,
+    );
+
+    const defer = async () => {
+      if (outcome === false || outcome === 'retry')
+        progress.at(-1)!.deferred = locked;
+
+      await settle(outcome);
+    };
+
+    await publishRepository(status(pr('MERGED', 'c1')));
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await defer();
+      await publishRepository();
+    }
+
+    assert.equal(calls.length, 3);
+    // the third attempt is running when this update arrives
+    await publishRepository();
+    assert.equal(calls.length, 3);
+    await defer();
+    assert.deepEqual(notices, []);
+    assert.equal(calls.length, 4);
+
+    assert.equal(
+      vi.getTimerCount(),
+      0,
+      'no retry or hold timer for the overtaken wait',
+    );
+
+    // a fourth attempt overtaken for the same reason confirms it
+    await publishRepository();
+    await defer();
+
+    const reason =
+      outcome === 'changed'
+        ? elsewhere
+        : outcome === 'edited'
+          ? edited
+          : locked;
+
+    assert.deepEqual(notices, [waits(reason)]);
+    await settle(true);
+  });
+
+test("an overtaken cleanup's unsaid reason lapses when the next attempt defers for another", async (t) => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const locked = 'another Witch is updating this checkout';
+
+  const { calls, notices, progress, publishRepository, settle } = fixture(
+    t.onTestFinished,
+  );
+
+  await publishRepository(status(pr('MERGED', 'c1')));
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await settle('changed');
+    await publishRepository();
+  }
+
+  // overtaken at the threshold, so the changed state goes unsaid
+  await publishRepository();
+  await settle('changed');
+  assert.deepEqual(notices, []);
+  progress.at(-1)!.deferred = locked;
+  await settle(false);
+  assert.deepEqual(notices, [waits(locked)]);
+  await advance(5000);
+  assert.equal(calls.length, 5);
+  await publishRepository();
+  await settle('changed');
+  assert.deepEqual(notices, [waits(locked)], 'the changed state unconfirmed');
   await settle(true);
 });
 
@@ -702,7 +821,11 @@ test('a merge that lands with the checkout on the base is cleaned up through the
     Promise.withResolvers<Awaited<ReturnType<typeof cleanUpMerge>>>();
 
   const coordinator = {
-    snapshot: { phase: 'running', queue: [] } as unknown as Snapshot,
+    snapshot: {
+      phase: 'running',
+      queue: [],
+      conversation: { id: 'c', cwd: checkout },
+    } as unknown as Snapshot,
     publish: () => {},
   };
 
@@ -894,6 +1017,8 @@ const running = "the conversation's phase is running";
 
 const elsewhere =
   "the checkout isn't in the state the cleanup needs, so it waits for a repository update";
+
+const edited = 'the checkout has uncommitted changes';
 
 const advance = async (ms: number) => {
   vi.advanceTimersByTime(ms);

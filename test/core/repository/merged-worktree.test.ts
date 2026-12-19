@@ -327,7 +327,7 @@ for (const change of ['branch', 'edit'])
 
     assert.equal(
       await cleanUpMerge(checkout, pullRequest(tip), idle),
-      'changed',
+      change === 'edit' ? 'edited' : 'changed',
     );
 
     assert.ok((await branches(checkout)).includes('feat/x'));

@@ -121,7 +121,10 @@ export const topLevel = (git: Git) => git('rev-parse', '--show-toplevel');
  * the rest of a path with a line break in it.
  */
 export function fatalLine(error: unknown): string | undefined {
-  const { code, stderr } = error as { code?: unknown; stderr?: unknown };
+  const { code, stderr } = (error ?? {}) as {
+    code?: unknown;
+    stderr?: unknown;
+  };
 
   return code === 128 && typeof stderr === 'string'
     ? /^fatal: .*/m.exec(stderr)?.[0]
@@ -218,6 +221,30 @@ export const symbolicTarget = (git: Git, branch: string) =>
     git('symbolic-ref', '--quiet', `refs/heads/${branch}`),
     undefined,
   );
+
+/** switching to the stale base would check out files the merge stopped tracking over their ignored replacements. */
+export async function advanceBase(git: Git, base: string, commonDir: string) {
+  const upstream = await upstreamCommit(git, base);
+  const local = await refHead(git, base);
+
+  if (!local || !upstream || local === upstream) return;
+
+  if (!(await isAncestor(git, local, upstream))) return;
+
+  if (
+    (await symbolicTarget(git, base)) ||
+    (await git(
+      'for-each-ref',
+      '--format=%(worktreepath)',
+      `refs/heads/${base}`,
+    )) ||
+    (await branchInOperation(commonDir, base))
+  )
+    return;
+
+  // a base made symbolic after the checks is overwritten, never followed into a branch they didn't cover
+  await git('update-ref', '--no-deref', `refs/heads/${base}`, upstream, local);
+}
 
 /** serialize cleanup in the git directory. only exclude readers of the work tree once the operation needs to write. */
 export async function lockCheckout(git: Git) {
