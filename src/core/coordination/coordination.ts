@@ -331,7 +331,6 @@ export class SessionCoordination {
     if (!identity) throw new Error('Witch process identity is unavailable.');
 
     const registry = await CoordinationStore.open(store);
-    const saved = await registry.takeQueuedWrites();
 
     const coordination = new SessionCoordination(
       store,
@@ -376,13 +375,16 @@ export class SessionCoordination {
         () => coordination.recover('familiar-control'),
         { concurrent: familiarConcurrency, slow: slow('familiar') },
       );
+
+      const saved = await registry.takeQueuedWrites();
+      coordination.writes.push(...saved);
     } catch (error) {
-      await coordination.host.close();
+      const { host, familiarHost } = coordination;
+      await Promise.allSettled([host.close(), familiarHost?.close()]);
 
       throw error;
     }
 
-    coordination.writes.push(...saved);
     void coordination.writes.flush();
     coordination.timer = setInterval(() => coordination.tick(), 2000);
     coordination.timer.unref();
