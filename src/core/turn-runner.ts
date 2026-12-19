@@ -892,7 +892,7 @@ export class TurnRunner {
         ? undefined
         : this.pendingContext.get(conversation.id);
 
-      // a resend refreshes claim policy. only the original prompt refers to the preceding shell output.
+      // a resend refreshes claim policy. only the first context refers to the preceding shell output.
       const context = async (resent?: { coordination: typeof initial }) => {
         const generation = this.link.generation;
         const hadSummary = pendingHandoff?.contextSession === session.info.id;
