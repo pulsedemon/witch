@@ -5,7 +5,7 @@ import { constants } from 'node:fs';
 import { promises as files } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
 import timers from 'node:timers/promises';
 import { onTestFinished, vi } from 'vitest';
@@ -34,49 +34,16 @@ export const git = (...args: string[]) => execute('git', args);
 // a local origin costs every project read three more git processes to follow its repository
 const origin = 'https://example.com/witch/origin.git';
 const entry = fileURLToPath(new URL('../../src/cli.ts', import.meta.url));
-// taken at import, before a test fakes timers, so a faked clock can't hold a request write past its deadline
-const { setTimeout: realTimeout, clearTimeout: realClear } = globalThis;
 
-/** returns once a request's reply is synced, so the client's first read finds it; otherwise at once for a request the host's scan leaves unstarted and at the request's deadline at the latest, leaving those to the client's own polling and deadline. */
+/** wakes the host on each request write instead of waiting for its directory notification, which can arrive seconds late on a busy Mac. */
 export function serveControlRequests(written?: (file: string) => void) {
-  const hosts = new Map<
-    string,
-    {
-      host: ControlHost;
-      started: Set<string>;
-      replied: (id: string) => Promise<void>;
-    }
-  >();
-
+  const hosts = new Map<string, ControlHost>();
   const open = ControlHost.open;
   const write = json.writeJson;
 
   vi.spyOn(ControlHost, 'open').mockImplementation(async (...args) => {
     const host = await open(...args);
-    const started = new Set<string>();
-    const replies = new Map<string, PromiseWithResolvers<void>>();
-    const start = host['start'].bind(host);
-    const reply = host['reply'].bind(host);
-
-    const waiting = (id: string) =>
-      replies.get(id) ??
-      replies.set(id, Promise.withResolvers<void>()).get(id)!;
-
-    host['start'] = (id, ...rest) => {
-      started.add(id);
-      start(id, ...rest);
-    };
-
-    host['reply'] = async (id, ...rest) => {
-      await reply(id, ...rest);
-      waiting(id).resolve();
-    };
-
-    hosts.set(join(host.directory, 'inbox'), {
-      host,
-      started,
-      replied: (id) => waiting(id).promise,
-    });
+    hosts.set(join(host.directory, 'inbox'), host);
 
     return host;
   });
@@ -84,31 +51,7 @@ export function serveControlRequests(written?: (file: string) => void) {
   vi.spyOn(json, 'writeJson').mockImplementation(async (...args) => {
     await write(...args);
     written?.(args[0]);
-    const served = hosts.get(dirname(args[0]));
-
-    if (!served) return;
-
-    const { host, started, replied } = served;
-    const id = basename(args[0], '.json');
-    const { deadline } = args[1] as { deadline: number };
-    host['poll']('change');
-    let timer: NodeJS.Timeout | undefined;
-
-    const expired = new Promise<void>((resolve) => {
-      timer = realTimeout(resolve, Math.max(0, deadline - Date.now()));
-    });
-
-    const unstarted = (async () => {
-      while (host['reading'] && !started.has(id)) await host['reading'];
-
-      if (started.has(id)) await expired;
-    })();
-
-    try {
-      await Promise.race([replied(id), unstarted, expired]);
-    } finally {
-      realClear(timer);
-    }
+    hosts.get(dirname(args[0]))?.['poll']('change');
   });
 }
 
