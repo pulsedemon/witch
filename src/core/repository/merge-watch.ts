@@ -8,7 +8,7 @@ import type { PullRequest } from './pull-requests.js';
 
 const changedState = "the checkout isn't in the state the cleanup needs";
 
-/** a changed checkout's cleanup fetches on each attempt, so its retries back off from 5 s to 5 minutes. */
+/** cleanup can fetch before it finds the checkout changed, so its retries back off from 5 s to 5 minutes. */
 const changedRetry = (changes: number) =>
   Math.min(5000 * 2 ** (changes - 1), 300_000);
 
@@ -31,6 +31,8 @@ interface Merge {
   deferrals?: number;
   /** consecutive attempts that found the checkout changed */
   changes?: number;
+  /** a reason an overtaken deferral left unsaid, said if the next attempt defers for it again */
+  unconfirmed?: string;
   /** reasons already posted */
   told?: Set<string>;
   /** cleanup progress retained across retry or interruption */
@@ -234,7 +236,7 @@ export function watchMerges(
     const ended = () => {
       merge.running = false;
       merge.deferrals = undefined;
-      release(merge);
+      merge.unconfirmed = undefined;
     };
 
     const settle = () => {
@@ -256,7 +258,11 @@ export function watchMerges(
 
           merge.deferrals = (merge.deferrals ?? 0) + 1;
 
-          if (merge.deferrals >= 3 && !overtaken) tell(merge, pullRequest, why);
+          if (merge.deferrals < 3) return;
+
+          // updates that keep arriving during attempts can't silence a blocker the status line never shows
+          if (overtaken && merge.unconfirmed !== why) merge.unconfirmed = why;
+          else tell(merge, pullRequest, why);
         };
 
         merge.changes =
@@ -310,10 +316,8 @@ export function watchMerges(
   };
 
   const retry = () => {
+    // ends each wait for this update. a gate's hold keeps its timer, so updates during one long turn don't postpone it
     for (const merge of merges.values()) {
-      // ends a wait for this update. a gate's hold keeps its timer, so updates during one long turn don't postpone it
-      if (merge.waiting && !merge.running) release(merge);
-
       clearTimeout(merge.timer);
       merge.timer = undefined;
       merge.waiting = false;

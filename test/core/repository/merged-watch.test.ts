@@ -177,8 +177,11 @@ function fixture(
     await tick();
   };
 
-  const settle = async (value: Result | Error) => {
-    publishCoordinator({ phase: 'idle' });
+  const settle = async (
+    value: Result | Error,
+    phase: Snapshot['phase'] = 'idle',
+  ) => {
+    publishCoordinator({ phase });
 
     if (value instanceof Error) pending!.reject(value);
     else pending!.resolve(value);
@@ -214,7 +217,7 @@ function fixture(
   };
 }
 
-test('the watch cleans up after each merged commit once, only on its branch, clean and idle', async (t) => {
+test("the watch cleans up after each merged commit once, only while the checkout is on the pull request's branch, clean and idle", async (t) => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
   const { calls, publishRepository, publish, settle, stop } = fixture(
@@ -389,6 +392,18 @@ for (const outcome of ['changed', false, 'retry'] as const)
       0,
       'no retry timer for the overtaken wait',
     );
+
+    // a fourth attempt overtaken for the same reason confirms it
+    await publishRepository();
+    await defer();
+
+    assert.deepEqual(notices, [
+      waits(
+        outcome === 'changed'
+          ? elsewhere
+          : 'another Witch is updating this checkout',
+      ),
+    ]);
 
     await settle(true);
   });
@@ -633,9 +648,13 @@ test('each merged pull request keeps its own wait, retry and progress', async (t
     await settle(false);
     await advance(5000);
     assert.deepEqual(urls(calls), ['7', '8', '7', '8', '8']);
-    await settle(true);
-    await advance(5000);
+    // deferring B again leaves no settlement publish to start A early
+    await settle(false);
+    await advance(4999);
+    assert.deepEqual(urls(calls), ['7', '8', '7', '8', '8']);
+    await advance(1);
     assert.deepEqual(urls(calls), ['7', '8', '7', '8', '8', '7']);
+    await settle(true);
     await settle(true);
   }
 
@@ -742,7 +761,11 @@ test('a merge that lands with the checkout on the base is cleaned up through the
     Promise.withResolvers<Awaited<ReturnType<typeof cleanUpMerge>>>();
 
   const coordinator = {
-    snapshot: { phase: 'running', queue: [] } as unknown as Snapshot,
+    snapshot: {
+      phase: 'running',
+      queue: [],
+      conversation: { id: 'c', cwd: checkout },
+    } as unknown as Snapshot,
     publish: () => {},
   };
 
@@ -1181,7 +1204,12 @@ test('a cleanup that keeps finding the checkout in another state says so on its 
       await publishRepository();
     }
 
-    assert.deepEqual(notices, [], 'updates less than 15 s apart');
+    assert.deepEqual(
+      notices,
+      [],
+      "updates between attempts don't reset the count",
+    );
+
     await settle('changed');
     assert.deepEqual(notices, [waits(elsewhere)]);
   }
@@ -1237,7 +1265,7 @@ test('no hold is reported while a conversation opens or closes, for a conversati
     assert.deepEqual(notices, []);
   }
 
-  // a changed checkout's wait posts nothing through closing
+  // a third changed attempt that ends while the conversation closes posts nothing
   {
     const { notices, publishRepository, publish, settle } = fixture(
       t.onTestFinished,
@@ -1245,7 +1273,11 @@ test('no hold is reported while a conversation opens or closes, for a conversati
 
     await publishRepository(status(pr('MERGED', 'c1')));
     await settle('changed');
+    await advance(5000);
+    await settle('changed');
+    await advance(10_000);
     await publish({ phase: 'closing' });
+    await settle('changed', 'closing');
     await advance(60_000);
     assert.deepEqual(notices, []);
   }
