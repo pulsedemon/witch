@@ -99,8 +99,14 @@ export async function runOpencodeFamiliar(
   let outcome: string | undefined;
   /** set when opencode reported the account out of credits. */
   let refusal: ExhaustedLimit | undefined;
-  /** the texts of the latest assistant message, which carries the final answer once the run ends. */
+  /** a reasoning-only message supersedes earlier text but contributes no text of its own. */
   let answer: { message?: string; texts: string[] } = { texts: [] };
+
+  const answerText = () => {
+    const text = answer.texts.join('\n\n');
+
+    return text.trim() ? text : '';
+  };
 
   const fail = (error: unknown) => {
     failure ??= errorMessage(error);
@@ -149,7 +155,7 @@ export async function runOpencodeFamiliar(
       () =>
         fail(
           new Error(
-            `opencode familiar did not send its prompt within ${elapsed(startupDeadlineMs)}.`,
+            `opencode's initial prompt request did not complete within ${elapsed(startupDeadlineMs)}.`,
           ),
         ),
       startupDeadlineMs,
@@ -288,14 +294,14 @@ export async function runOpencodeFamiliar(
 
           break;
 
+        case 'session.reasoning.ended':
+
         case 'session.text.ended':
-          answer =
-            answer.message === event.data.assistantMessageID
-              ? { ...answer, texts: [...answer.texts, event.data.text] }
-              : {
-                  message: event.data.assistantMessageID,
-                  texts: [event.data.text],
-                };
+          if (answer.message !== event.data.assistantMessageID)
+            answer = { message: event.data.assistantMessageID, texts: [] };
+
+          if (event.type === 'session.text.ended')
+            answer.texts.push(event.data.text);
 
           return;
 
@@ -368,7 +374,7 @@ export async function runOpencodeFamiliar(
     clearTimeout(startup);
     reports.push(progress);
     await duringRun(ended.promise);
-    const text = answer.texts.join('\n\n');
+    const text = answerText();
 
     const resend =
       status === 'completed' &&
@@ -395,10 +401,17 @@ export async function runOpencodeFamiliar(
   }
 
   try {
-    const text = answer.texts.join('\n\n');
+    const text = answerText();
 
-    if (status === 'completed' && !text)
-      failure ??= 'opencode completed without a final answer.';
+    if (status === 'completed' && !text) {
+      const reason = answer.texts.length
+        ? "the text of the model's last message was blank"
+        : answer.message
+          ? "the model's last message held only reasoning"
+          : 'it sent no message text';
+
+      failure ??= `opencode completed without a final answer: ${reason}.`;
+    }
 
     status = stopped ? 'stopped' : failure ? 'failed' : status;
 

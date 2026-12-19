@@ -31,6 +31,7 @@ const eventSchema = z.discriminatedUnion('type', [
     assistantMessageID: z.string(),
     text: z.string(),
   }),
+  sessionEvent('session.reasoning.ended', { assistantMessageID: z.string() }),
   sessionEvent('session.execution.succeeded', {}),
   sessionEvent('session.execution.failed', {
     error: z.object({

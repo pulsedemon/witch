@@ -481,11 +481,51 @@ test('an upstream quota answer relayed as 429 marks nothing', async () => {
   assert.equal(progress.exhausted, undefined);
 });
 
-test('a run that ends before its prompt request returns still completes', async () => {
-  const f = await fixture({ mode: 'instant' });
+test('a run that ends before its prompt request returns saves the answer verbatim', async () => {
+  const reply = '  The probe word is ember.\n';
+
+  const f = await fixture({
+    mode: 'instant',
+    files: { 'review-reply.txt': reply },
+  });
+
   assert.equal(await f.exit(), 0, f.output());
-  assert.equal(await readFile(f.report, 'utf8'), 'The probe word is ember.');
+  assert.equal(await readFile(f.report, 'utf8'), reply);
 });
+
+test("a run whose last message holds only reasoning fails without taking an earlier message's text as its answer", async () => {
+  const f = await fixture({ mode: 'reasoning-only' });
+  assert.equal(await f.exit(), 1);
+  const { progress } = f.actions('familiar-update').at(-1)!;
+  assert.equal(progress.status, 'failed');
+
+  assert.equal(
+    progress.report,
+    "opencode completed without a final answer: the model's last message held only reasoning.",
+  );
+});
+
+test.for(['', ' \t\n'])(
+  'a review with blank final text %j fails without requesting a resend',
+  async (text) => {
+    const f = await fixture({
+      reviewTargets: ['plan.md'],
+      files: { 'review-reply.txt': text },
+    });
+
+    assert.equal(await f.exit(), 1, f.output());
+
+    assert.equal(
+      await readFile(f.report, 'utf8'),
+      "opencode completed without a final answer: the text of the model's last message was blank.",
+    );
+
+    assert.equal(
+      (await f.served()).filter(({ path }) => path.endsWith('/prompt')).length,
+      1,
+    );
+  },
+);
 
 test('stopping an opencode familiar stops its server', async ({ signal }) => {
   const f = await fixture({ mode: 'hang' });
@@ -570,7 +610,7 @@ test('an opencode familiar stopped while its terminal report waits on a Witch th
 test('a server that never listens fails the familiar at the startup deadline and is stopped', async () => {
   const f = await fixture({ mode: 'silent', startupDeadline: true });
   assert.equal(await f.exit(), 1);
-  assert.match(f.output(), /did not send its prompt within/);
+  assert.match(f.output(), /initial prompt request did not complete within/);
   assert.ok(await exists(join(f.work, 'opencode-stopped')));
 });
 
