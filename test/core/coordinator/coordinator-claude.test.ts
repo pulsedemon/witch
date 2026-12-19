@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentSession, TurnResult } from '../../../src/agents/types.js';
 import { Coordinator } from '../../../src/core/coordinator.js';
@@ -624,6 +624,12 @@ test('a Claude model choice made as a familiar-held turn settles applies once', 
   try {
     await coordinator.initialize(cwd);
     settlement = holdSettlement(session!);
+
+    const { query } = session as unknown as {
+      query: { setModel(model?: string): Promise<void> };
+    };
+
+    const setModel = vi.spyOn(query, 'setModel');
     const turn = coordinator.send('reporting familiar');
 
     await onChange(
@@ -655,6 +661,12 @@ test('a Claude model choice made as a familiar-held turn settles applies once', 
     await reached(choice);
     await reached(turn);
     assert.equal(session!.info.model, 'claude-c');
+
+    assert.deepEqual(
+      setModel.mock.calls.map(([model]) => model),
+      ['claude-b', 'claude-c'],
+    );
+
     const record = await readRecord(cwd, coordinator.snapshot.conversation!.id);
     assert.equal(record.sessions.claude!.model, 'claude-c');
   } finally {
