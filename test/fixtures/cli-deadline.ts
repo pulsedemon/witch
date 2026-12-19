@@ -7,6 +7,12 @@ export const shortControlWindow = 4000;
 export const shortStopWindow = 4000;
 
 const patches = {
+  // macOS can lose directory events. notify the test host after publication without waiting for its reply.
+  'inbox-posted': {
+    file: 'persistence/control',
+    match: /const wrote = Date\.now\(\) - writing;/,
+    replacement: "$& process.send('posted');",
+  },
   'progress-report': {
     file: 'cli/familiar-run',
     match: /deadline = Date\.now\(\) \+ controlWindow/,
@@ -42,11 +48,21 @@ const patches = {
     match: /nativeStopTimeoutMs = 8_?000/,
     replacement: `nativeStopTimeoutMs = ${shortStopWindow}`,
   },
-  // for children that ignore SIGTERM, whose stop always runs the whole grace before the kill
   'kill-escalation': {
-    file: 'agents/shutdown',
-    match: /terminateGraceMs = 2_?000/,
-    replacement: 'terminateGraceMs = 500',
+    file: 'cli/cli-familiar',
+    match: /escalation \?\?= setTimeout\(/,
+    replacement: 'escalation ??= globalThis.killDeadline(',
+  },
+  'registration-retry': {
+    file: 'cli/familiar-run',
+    match: /await delay\((100)\);/,
+    // even a reply available on the first read must expose a renewed registration deadline
+    replacement: '{ const now = Date.now; Date.now = () => now() + $1; }',
+  },
+  'output-drain': {
+    file: 'cli/cli-familiar',
+    match: /drain = setTimeout\(/,
+    replacement: 'drain = setImmediate(',
   },
   'receipt-check': {
     file: 'cli/familiar-run',
@@ -102,6 +118,10 @@ const patches = {
     match: /unsent \?\?= setTimeout\(/,
     // a timer, not an immediate, so the wrapper's `clearTimeout` still cancels it
     replacement: 'unsent ??= ((expire) => setTimeout(expire, 0))(',
+    marker: {
+      match: /setTimeout\(expire, 0\)/,
+      replacement: 'setTimeout(() => { expire(); MARK }, 0)',
+    },
   },
   'broken-pipe': {
     file: 'cli/cli-familiar',
@@ -140,6 +160,27 @@ const [deadline, markerPath] = new URL(import.meta.url).hash
   .slice(1)
   .split(':') as [Deadline | '', string?];
 
+if (deadline === 'kill-escalation') {
+  // arm only after the wrapper sends SIGTERM. a prior SIGUSR2 can drive the prompt deadline.
+  Object.assign(globalThis, {
+    killDeadline: (expire: () => void) => {
+      const cancel = globalThis.clearTimeout;
+      const timer = {};
+      process.once('SIGUSR2', expire);
+      writeFileSync('kill-armed', 'ready');
+
+      globalThis.clearTimeout = (handle) => {
+        if (handle !== timer) return cancel(handle);
+
+        process.off('SIGUSR2', expire);
+        globalThis.clearTimeout = cancel;
+      };
+
+      return timer;
+    },
+  });
+}
+
 if (deadline === 'host-poll') {
   const checks = new Set<() => void>();
   process.on('SIGUSR2', () => checks.forEach((check) => check()));
@@ -148,7 +189,7 @@ if (deadline === 'host-poll') {
     hostPoll: (check: () => void, milliseconds: number) => {
       checks.add(check);
       // in the wrapper's working directory, so a test can signal only once the check is in place
-      writeFileSync('host-watched', '');
+      writeFileSync('host-watched', 'ready');
 
       return setInterval(check, milliseconds);
     },

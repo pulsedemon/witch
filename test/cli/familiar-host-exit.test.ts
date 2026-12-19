@@ -2,29 +2,36 @@ import assert from 'node:assert/strict';
 import { chmod, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
+import type { ProcessIdentity } from '../../src/core/state.js';
 import type {
   ControlOutcome,
   ControlRequest,
 } from '../../src/persistence/control.js';
+import { identifyProcess, runs } from '../../src/persistence/process.js';
 import { quote } from '../../src/shell.js';
 import { claudeFamiliar } from '../fixtures/claude-familiar.js';
 import { launch } from '../fixtures/plan-review-launch.js';
+import { killRecorded } from '../fixtures/processes.js';
 import {
-  gone,
   hostLossBound,
   hostPollHook,
   standInHost,
 } from '../fixtures/stand-in-host.js';
-import { eventually, exists, within } from '../fixtures/within.js';
+import { exists, within, written } from '../fixtures/within.js';
 
-/** a Claude familiar registered with a stand-in host whose mailbox holds every progress update unanswered. */
-async function heldClaude(mode: string, openStdin = false) {
+/** the prompt stays open on stdin, or the host holds the selected update unanswered. */
+async function heldClaude(hold: 'prompt' | 'running' | 'stopped') {
   const host = await standInHost();
+  const openStdin = hold === 'prompt';
 
   const f = await claudeFamiliar(
-    mode,
+    openStdin ? 'success' : 'gated',
     async (request: ControlRequest): Promise<ControlOutcome> => {
-      await host.answer(request, request.action.kind === 'familiar-update');
+      await host.answer(
+        request,
+        request.action.kind === 'familiar-update' &&
+          request.action.progress.status === hold,
+      );
 
       return request.action.kind === 'familiar-register'
         ? { kind: 'familiar-registered', host: host.pid }
@@ -35,21 +42,20 @@ async function heldClaude(mode: string, openStdin = false) {
     { preload: hostPollHook, openStdin },
   );
 
-  let claude: number | undefined;
+  let claude: ProcessIdentity | undefined;
 
   return {
     host,
     f,
     report: () => readFile(join(f.root, 'report.txt'), 'utf8'),
-    /** Claude's pid once it runs gated, its first progress update unanswered. */
-    running: async (signal: AbortSignal) => {
+    running: async () => {
       await f.ready();
-      claude = (await f.launch()).pid;
-      await host.held('familiar-update', signal);
+      claude = await identifyProcess((await f.launch()).pid);
+      assert.ok(claude);
 
       return claude;
     },
-    /** kills the host and runs the wrapper's host check, then the wrapper's exit code. */
+    /** kills the host, triggers the wrapper's host check and returns the wrapper's exit code. */
     lose: async () => {
       await host.kill();
       f.child.kill('SIGUSR2');
@@ -58,11 +64,7 @@ async function heldClaude(mode: string, openStdin = false) {
     },
     close: async () => {
       host.release();
-
-      if (claude !== undefined && !gone(claude))
-        process.kill(claude, 'SIGKILL');
-
-      await f.close();
+      await killRecorded(claude).finally(() => f.close());
     },
   };
 }
@@ -70,13 +72,14 @@ async function heldClaude(mode: string, openStdin = false) {
 test('a Claude familiar whose Witch exits stops Claude and exits with the reason, though its report goes unanswered', async ({
   signal,
 }) => {
-  const run = await heldClaude('gated');
+  const run = await heldClaude('running');
 
   try {
-    const claude = await run.running(signal);
+    const claude = await run.running();
+    await run.host.held('familiar-update', signal);
     assert.equal(await run.lose(), 1);
     assert.match(await run.report(), /Witch exited/);
-    assert.ok(gone(claude));
+    assert.equal(await runs(claude), false);
   } finally {
     await run.close();
   }
@@ -85,12 +88,14 @@ test('a Claude familiar whose Witch exits stops Claude and exits with the reason
 test('a stopped Claude familiar whose stop report waits on a mailbox exits once its Witch is gone', async ({
   signal,
 }) => {
-  const run = await heldClaude('gated');
+  const run = await heldClaude('stopped');
 
   try {
-    const claude = await run.running(signal);
+    const claude = await run.running();
     run.f.child.kill('SIGTERM');
-    await eventually(signal, 'Claude stopped', () => gone(claude));
+    await run.host.held('familiar-update', signal);
+    assert.equal(run.f.updates().at(-1)!.progress.status, 'stopped');
+    assert.equal(await runs(claude), false);
     assert.equal(await run.lose(), 130);
   } finally {
     await run.close();
@@ -100,11 +105,16 @@ test('a stopped Claude familiar whose stop report waits on a mailbox exits once 
 test('a Claude familiar whose Witch exits while it reads its prompt stops reading and exits with the reason', async ({
   signal,
 }) => {
-  const run = await heldClaude('success', true);
+  const run = await heldClaude('prompt');
 
   try {
-    await eventually(signal, 'the host watch', () =>
-      exists(join(run.f.root, 'host-watched')),
+    const watched = join(run.f.root, 'host-watched');
+    await writeFile(watched, '', { flag: 'a' });
+
+    await written(
+      watched,
+      async () => (await readFile(watched, 'utf8')) === 'ready',
+      signal,
     );
 
     assert.equal(await run.lose(), 1);
@@ -148,7 +158,7 @@ test("a watched Claude familiar whose stderr reader closes keeps draining Claude
 });
 
 for (const runtime of ['claude', 'opencode'] as const)
-  test(`a ${runtime} plan reviewer whose Witch exits stops its native run and records the reason`, async (t) => {
+  test(`the ${runtime} plan reviewer stops its native run and reports that Witch exited`, async (t) => {
     const review = await launch(t, runtime, 'host-lost');
     const witch = review.witch!;
 
@@ -157,14 +167,17 @@ for (const runtime of ['claude', 'opencode'] as const)
       runtime === 'claude' ? 'started' : 'opencode-launch.json',
     );
 
-    await eventually(t.signal, 'the native run', () => exists(started));
+    // both stand-ins write their pid before emitting the first progress update
     await witch.held('familiar-update', t.signal);
     const text = await readFile(started, 'utf8');
 
-    const native =
+    const pid =
       runtime === 'claude'
         ? Number(text)
         : (JSON.parse(text) as { pid: number }).pid;
+
+    const native = await identifyProcess(pid);
+    assert.ok(native);
 
     try {
       await witch.kill();
@@ -178,8 +191,8 @@ for (const runtime of ['claude', 'opencode'] as const)
 
       assert.equal(receipt.status, 'failed');
       assert.match(receipt.reason, /Witch exited/);
-      assert.ok(gone(native));
+      assert.equal(await runs(native), false);
     } finally {
-      if (!gone(native)) process.kill(native, 'SIGKILL');
+      await killRecorded(native);
     }
   });

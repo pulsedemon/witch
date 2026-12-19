@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { mock } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { signalGroup } from '../../src/agents/shutdown.js';
+import { running, signalGroup } from '../../src/agents/shutdown.js';
 import { processRunning } from '../../src/persistence/instance.js';
 import { processTable } from '../../src/persistence/process.js';
 import { unlessAborted, within } from './within.js';
@@ -56,6 +56,18 @@ export async function waitForExit(groups: ReadonlySet<number>) {
       },
     );
   }
+}
+
+/** the detached wrapper's group can still hold a child after the wrapper exits. */
+export async function killFixtureGroup(wrapper: ChildProcess) {
+  // cancel queued writes before closing the reader to avoid EPIPE in the test worker
+  wrapper.stdin?.destroy();
+  const group = wrapper.pid;
+
+  // a new process can reuse a reaped leader's pid
+  if (!group || (!running(wrapper) && processRunning(group))) return;
+
+  if (signalGroup(group, 'SIGKILL')) await waitForExit(new Set([group]));
 }
 
 export async function shellGate(cwd: string) {
