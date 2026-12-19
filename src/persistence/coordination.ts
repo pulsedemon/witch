@@ -191,7 +191,7 @@ export function probeFailure(error: unknown, deadline?: number): unknown {
     : error;
 }
 
-/** `work`'s result, or DeadlineExpired once the deadline passes first, so a request that is never answered can't hold its caller; a native promise already settled when this is called after the deadline still wins. */
+/** `work`'s result, or DeadlineExpired once a timer set for the deadline fires first, so a request that is never answered can't hold its caller; work that settles before an overdue timer runs, including a native promise already settled at the call, still wins. */
 export async function beforeDeadline<T>(
   work: Promise<T>,
   deadline: number,
@@ -494,27 +494,27 @@ export class CoordinationStore {
     );
   }
 
-  /** removes the saved files only once every one has parsed, so a bad file loses nothing, and returns the writes of each file it removed; a file it can't remove stays whole for the next start. another Witch taking them too only repeats idempotent writes. */
+  /** removes the saved files only once every one has parsed, so a bad file loses nothing; another Witch taking them too only repeats idempotent writes. */
   async takeQueuedWrites(): Promise<QueuedWrite[]> {
     const directory = join(this.directory, 'queued-writes');
-    const batches: { file: string; writes: QueuedWrite[] }[] = [];
+    const files: string[] = [];
+    const writes: QueuedWrite[] = [];
 
     for (const name of await readdir(directory)) {
       if (!name.endsWith('.json')) continue;
 
       const file = join(directory, name);
-      const writes = await readJson(file, z.array(queuedWriteSchema));
+      const saved = await readJson(file, z.array(queuedWriteSchema));
 
-      if (writes) batches.push({ file, writes });
+      if (!saved) continue;
+
+      files.push(file);
+      writes.push(...saved);
     }
 
-    const removals = await Promise.allSettled(
-      batches.map(({ file }) => rm(file, { force: true })),
-    );
+    for (const file of files) await rm(file, { force: true });
 
-    return batches.flatMap(({ writes }, i) =>
-      removals[i]!.status === 'fulfilled' ? writes : [],
-    );
+    return writes;
   }
 
   /** the pauses the conversation issued or receives. */

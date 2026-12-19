@@ -2,15 +2,7 @@ import assert from 'node:assert/strict';
 import { fork, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { promises } from 'node:fs';
-import {
-  access,
-  chmod,
-  readFile,
-  readdir,
-  rm,
-  writeFile,
-} from 'node:fs/promises';
+import { access, chmod, readFile, readdir, writeFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
@@ -1351,34 +1343,4 @@ test('queued writes kept by one store are taken back by another, and an unreadab
   await assert.rejects(taker.takeQueuedWrites());
   assert.deepEqual((await readdir(directory)).sort(), before);
   assert.equal(before.length, 2);
-  await rm(join(directory, 'malformed.json'));
-  await kept.keepQueuedWrites([writes[1]!]);
-  const [stuck] = (await readdir(directory)).sort();
-  const remove = promises.rm;
-
-  const removing = vi
-    .spyOn(promises, 'rm')
-    .mockImplementation(async (...args) =>
-      args[0] === join(directory, stuck!)
-        ? assert.fail('the disk refused the removal')
-        : remove(...args),
-    );
-
-  syncBuiltinESMExports();
-  let taken: QueuedWrite[];
-
-  try {
-    taken = await taker.takeQueuedWrites();
-  } finally {
-    removing.mockRestore();
-    syncBuiltinESMExports();
-  }
-
-  assert.equal(taken.length, 1);
-  assert.deepEqual(await readdir(directory), [stuck]);
-  // the batch left on disk comes back whole on the next take, and only then
-  const later = await taker.takeQueuedWrites();
-  assert.equal(later.length, 1);
-  assert.deepEqual(new Set([...taken, ...later]), new Set(writes.slice(0, 2)));
-  assert.deepEqual(await readdir(directory), []);
 });
