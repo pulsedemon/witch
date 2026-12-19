@@ -37,11 +37,8 @@ import {
   runRequestedReview,
   type ReviewContinuation,
 } from './review/review-continuation.js';
-import type {
-  FileReviews,
-  RetainedReview,
-  ReviewRequest,
-} from './review/review-run.js';
+import type { RetainedReview } from './review/retained-review.js';
+import type { FileReviews, ReviewRequest } from './review/review-run.js';
 import { ReviewStreak } from './review/review-streak.js';
 import type { MergeContinuation } from './repository/merge-continuation.js';
 import type { PullRequestRepair } from './repository/pr-repair.js';
@@ -446,7 +443,8 @@ export class PromptDelivery {
     if (continuing)
       this.turns.retainReport(record.id, reviewReport(continuing));
 
-    if (priorOutcome) this.turns.retainReport(record.id, priorOutcome);
+    if (priorOutcome)
+      this.turns.retainReport(record.id, { text: priorOutcome });
 
     this.turns.retain(
       record.id,
@@ -651,7 +649,7 @@ export class PromptDelivery {
       const successor = review && pending?.batch === review;
 
       if (successor) {
-        pending.priorOutcome = reviewReport(continuation);
+        pending.priorOutcome = reviewReport(continuation).text;
         await this.endReview(undefined, !!pending.expansion);
 
         if (

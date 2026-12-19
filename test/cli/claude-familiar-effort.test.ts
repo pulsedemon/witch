@@ -80,14 +80,16 @@ test('an empty later result leaves the saved answer attributed to its original m
   }
 });
 
-/** waits for the turn's tool calls, checks they showed no effort before the hook reported, then releases the hook's report. */
-async function reportEffort(f: Awaited<ReturnType<typeof claudeFamiliar>>) {
+async function reportEffort(
+  f: Awaited<ReturnType<typeof claudeFamiliar>>,
+  signal: AbortSignal,
+) {
   await f.received(
     ({ action }) =>
       action.kind === 'familiar-update' &&
       action.progress.status === 'running' &&
       action.progress.tools === 2,
-    'the running turn before its hook report',
+    signal,
   );
 
   assert.equal(
@@ -102,68 +104,57 @@ async function reportEffort(f: Awaited<ReturnType<typeof claudeFamiliar>>) {
       action.kind === 'familiar-update' &&
       action.progress.status === 'running' &&
       action.progress.effort === 'medium',
-    "a running update with the hook's effort",
+    signal,
   );
 }
 
-test('a Claude familiar shows the effort its hook reports for the turn, not a launch or requested one', async () => {
+test('a Claude familiar shows only the effort its hook reports for the turn', async ({
+  signal,
+  onTestFinished,
+}) => {
   const f = await claudeFamiliar('claude-effort-gated');
+  onTestFinished(f.close);
+  await reportEffort(f, signal);
+  await releaseClaude(f.root, 'release');
+  assert.equal(await f.closed, 0, f.output().stderr);
+  assert.equal(f.updates().at(-1)!.progress.status, 'completed');
+  assert.equal('effort' in f.updates().at(-1)!.progress, false);
 
-  try {
-    await reportEffort(f);
-    await releaseClaude(f.root, 'release');
-    assert.equal(await f.closed, 0, f.output().stderr);
-    assert.equal(f.updates().at(-1)!.progress.status, 'completed');
-    // a hook report describes only a running turn
-    assert.equal('effort' in f.updates().at(-1)!.progress, false);
-
-    // the fixture launches with --effort high and answers a launch settings request with xhigh
-    assert.ok(
-      f
-        .updates()
-        .every(({ progress }) =>
-          [undefined, 'medium'].includes(progress.effort),
-        ),
-    );
-  } finally {
-    await f.close();
-  }
+  // the fixture launches with --effort high and answers a launch settings request with xhigh
+  assert.ok(
+    f
+      .updates()
+      .every(({ progress }) => [undefined, 'medium'].includes(progress.effort)),
+  );
 });
 
-test("a non-lean read-only Claude review keeps its effort hooks and ends without the turn's effort", async () => {
-  const f = await claudeFamiliar('claude-effort-gated', async (request) => ({
-    ...(request.action.kind === 'familiar-register'
-      ? { kind: 'familiar-registered', readOnlyReview: true }
-      : { kind: 'familiar-updated' }),
-  }));
+const readOnly: Parameters<typeof claudeFamiliar>[1] = async ({ action }) =>
+  action.kind === 'familiar-register'
+    ? { kind: 'familiar-registered', readOnlyReview: true }
+    : { kind: 'familiar-updated' };
 
-  try {
-    await reportEffort(f);
-    // a review rebuilds its settings to keep the control directory unreadable
-    assertEffortHooks(launchedSettings((await f.launch()).argv).hooks);
-    await releaseClaude(f.root, 'release');
-    assert.equal(await f.closed, 0, f.output().stderr);
-    assert.equal(f.updates().at(-1)!.progress.status, 'completed');
-    assert.equal(f.updates().at(-1)!.progress.model, 'claude-observed');
-    assert.equal('effort' in f.updates().at(-1)!.progress, false);
-  } finally {
-    await f.close();
-  }
+test("a non-lean read-only Claude review keeps its effort hooks and ends without the turn's effort", async ({
+  signal,
+  onTestFinished,
+}) => {
+  const f = await claudeFamiliar('claude-effort-gated', readOnly);
+  onTestFinished(f.close);
+  await reportEffort(f, signal);
+  // a review rebuilds its settings to keep the control directory unreadable
+  assertEffortHooks(launchedSettings((await f.launch()).argv).hooks);
+  await releaseClaude(f.root, 'release');
+  assert.equal(await f.closed, 0, f.output().stderr);
+  assert.equal(f.updates().at(-1)!.progress.status, 'completed');
+  assert.equal(f.updates().at(-1)!.progress.model, 'claude-observed');
+  assert.equal('effort' in f.updates().at(-1)!.progress, false);
 });
 
 test("a lean read-only Claude review's final update keeps the effort Claude applied to its answer's model", async ({
   signal,
 }) => {
-  const f = await claudeFamiliar(
-    'claude-effort-gated',
-    async (request) => ({
-      ...(request.action.kind === 'familiar-register'
-        ? { kind: 'familiar-registered', readOnlyReview: true }
-        : { kind: 'familiar-updated' }),
-    }),
-    undefined,
-    ['--lean'],
-  );
+  const f = await claudeFamiliar('claude-effort-gated', readOnly, undefined, [
+    '--lean',
+  ]);
 
   try {
     await f.received(
@@ -185,11 +176,7 @@ test("a lean read-only Claude review's final update keeps the effort Claude appl
 test("a read-only Claude review whose empty last answer has no model ends without the earlier answer's effort", async () => {
   const f = await claudeFamiliar(
     'review-effort-later-model',
-    async (request) => ({
-      ...(request.action.kind === 'familiar-register'
-        ? { kind: 'familiar-registered', readOnlyReview: true }
-        : { kind: 'familiar-updated' }),
-    }),
+    readOnly,
     undefined,
     ['--lean'],
   );
@@ -208,11 +195,7 @@ test("a read-only Claude review whose empty last answer has no model ends withou
 test("a failed Claude review's report keeps its failed effort lookup", async () => {
   const f = await claudeFamiliar(
     'review-later-model-settings-error',
-    async (request) => ({
-      ...(request.action.kind === 'familiar-register'
-        ? { kind: 'familiar-registered', readOnlyReview: true }
-        : { kind: 'familiar-updated' }),
-    }),
+    readOnly,
     undefined,
     ['--lean'],
   );
@@ -228,16 +211,9 @@ test("a failed Claude review's report keeps its failed effort lookup", async () 
 });
 
 test("a read-only Claude review's failed effort lookup reaches stderr", async () => {
-  const f = await claudeFamiliar(
-    'claude-settings-error',
-    async (request) => ({
-      ...(request.action.kind === 'familiar-register'
-        ? { kind: 'familiar-registered', readOnlyReview: true }
-        : { kind: 'familiar-updated' }),
-    }),
-    undefined,
-    ['--lean'],
-  );
+  const f = await claudeFamiliar('claude-settings-error', readOnly, undefined, [
+    '--lean',
+  ]);
 
   try {
     await f.closed;

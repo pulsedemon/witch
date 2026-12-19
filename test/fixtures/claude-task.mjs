@@ -6,7 +6,6 @@ import {
   writeFileSync,
   existsSync,
   openSync,
-  watch,
 } from 'node:fs';
 import { once } from 'node:events';
 import { Socket } from 'node:net';
@@ -15,20 +14,6 @@ import process from 'node:process';
 import { createInterface } from 'node:readline';
 import { setInterval } from 'node:timers';
 import { execFileSync, spawn } from 'node:child_process';
-
-function marker(file) {
-  return new Promise((resolve) => {
-    const check = () => {
-      if (!existsSync(file)) return;
-
-      watcher.close();
-      resolve();
-    };
-
-    const watcher = watch('.', check);
-    check();
-  });
-}
 
 /** open both ends before the wrapper can release the pipe, even if the child hasn't started reading. */
 function gate(file) {
@@ -44,34 +29,28 @@ function gate(file) {
 }
 
 const mode = process.env.WITCH_FAMILIAR_FIXTURE;
-// written before reading input, so a test can tell the wrapper never started Claude
+
+const closedInput =
+  mode === 'claude-closed-input' || mode === 'claude-closed-input-ignore-term';
+
+if (mode === 'claude-closes-input-on-stop')
+  process.once('SIGTERM', () => closeSync(0));
+
+if (
+  mode === 'claude-closes-input-on-stop' ||
+  mode === 'claude-closed-input-ignore-term' ||
+  mode === 'ignore-term'
+)
+  process.on('SIGTERM', () => appendFileSync('terminated', 'x'));
+
+// the test can stop the child as soon as it reads the pid
 writeFileSync('started', String(process.pid));
 
-// the task input cannot arrive, and the native process stays up without output
-if (
-  mode === 'claude-closed-input' ||
-  mode === 'claude-closed-input-ignore-term'
-) {
-  // the marker lets a test act only after the wrapper's SIGTERM arrived
-  if (mode === 'claude-closed-input-ignore-term')
-    process.on('SIGTERM', () => writeFileSync('terminated', ''));
+// destroying process.stdin leaves file descriptor 0 open
+if (closedInput) closeSync(0);
 
-  // destroying process.stdin leaves file descriptor 0 open
-  closeSync(0);
-  setInterval(() => {}, 1000);
-  await new Promise(() => {});
-}
-
-// the first SIGTERM closes the unsent input, every one is counted in `terminated`, and only the kill escalation ends the native process
-if (mode === 'claude-closes-input-on-stop') {
-  process.on('SIGTERM', () => {
-    if (!existsSync('terminated')) closeSync(0);
-
-    appendFileSync('terminated', 'x');
-  });
-
-  writeFileSync('trapped', '');
-  setInterval(() => {}, 1000);
+if (closedInput || mode === 'claude-closes-input-on-stop') {
+  setInterval(() => {}, 1 << 30);
   await new Promise(() => {});
 }
 
@@ -150,12 +129,14 @@ const launch = {
 };
 
 const effort = mode === 'claude-effort-gated';
+const sendDeadline = mode === 'send-deadline';
 const report = effort && hooks && gate('report');
-const release = effort && gate('release');
+const release = (effort || sendDeadline) && gate('release');
 
 const exit =
   [
     'gated',
+    'held-pipe',
     'ignore-term',
     'later-turn',
     'repeat-turn',
@@ -164,7 +145,7 @@ const exit =
 
 writeFileSync('launched.json', JSON.stringify(launch) + '\n');
 
-if (mode === 'ignore-term') process.on('SIGTERM', () => {});
+if (sendDeadline) appendFileSync('marker-writes', '\n');
 
 const init = `${JSON.stringify({ type: 'system', subtype: 'init', session_id, model: 'claude-observed' })}\r\n`;
 process.stdout.write(init.slice(0, 37));
@@ -210,8 +191,9 @@ const read = (id) =>
 
 read('read-a');
 read('read-a');
+const confirmResult = mode === 'later-turn' || mode === 'held-pipe';
 
-if (mode !== 'later-turn') read('read-b');
+if (!confirmResult) read('read-b');
 
 process.stderr.write('native stderr\n');
 const answer = '{"verdict":"final"}';
@@ -322,13 +304,10 @@ if (report) {
 
 if (release) await release;
 
-// a plan review's send deadline fires while its result is still pending
-if (mode === 'send-deadline') await marker('send-deadline-fired');
-
 emit(result);
 
 // the second tool's progress tells the test that the wrapper consumed the first result.
-if (mode === 'later-turn') read('read-b');
+if (confirmResult) read('read-b');
 
 if (mode === 'claude-denied-then-result')
   emit({ ...result, permission_denials: [] });
@@ -394,6 +373,8 @@ if (
 
 if (mode === 'nonzero') process.exitCode = 2;
 else if (mode === 'held-pipe') {
+  await exit;
+
   const child = spawn(process.execPath, ['-e', 'setTimeout(()=>{},600_000)'], {
     stdio: ['ignore', 'inherit', 'inherit'],
   });
@@ -416,11 +397,18 @@ else if (mode === 'held-pipe') {
   });
 }
 
-// a plan review's resend request gets review-resend.txt, or the first reply again
-const resend = await nextFrame();
+// the wrapper ends stdin with the resend. drain it so a duplicate request stays visible.
+for (;;) {
+  const resend = await nextFrame();
 
-if (resend?.type === 'user') {
-  writeFileSync('resend.json', JSON.stringify(resend.message.content));
+  if (!resend) break;
+
+  if (resend.type !== 'user') continue;
+
+  appendFileSync(
+    'resends.jsonl',
+    JSON.stringify(resend.message.content) + '\n',
+  );
 
   const text = existsSync('review-resend.txt')
     ? readFileSync('review-resend.txt', 'utf8')

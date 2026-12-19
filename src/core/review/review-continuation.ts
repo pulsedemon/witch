@@ -4,6 +4,7 @@ import {
   type ReviewExpansion,
   type ReviewVerification,
 } from './expanded-review.js';
+import type { TurnResult } from '../../agents/types.js';
 import type { ReviewCarried } from '../coordination/coordination-state.js';
 import { repairContinuation, type Repair } from '../repository/pr-repair.js';
 import { reviewInstruction, type ReviewBatch } from './feedback-receipts.js';
@@ -26,12 +27,32 @@ export interface ReviewContinuation {
     | { kind: 'successor'; tip?: string };
   /** this review's blocker stop reached the limit. */
   limit?: true;
+  /** discovery sent only blockers for correction and the review did not settle. */
+  deferred?: true;
   stagingFailed?: true;
 }
 
-/** the outcome quotes reviewer output, so it reaches the agent only as an untrusted report. */
-export const reviewReport = ({ argument, outcome }: ReviewContinuation) =>
-  [`Outcome of /review ${argument}:`, ...outcome].join('\n');
+export interface ReviewReport {
+  /** untrusted review text sent through the familiar-report channel. */
+  text: string;
+  /** recheck the checkout at dispatch before sending a retry or successor's report. */
+  handoff?: boolean;
+  /** the native result once a bound turn sends the report. */
+  receipt?: TurnResult;
+  deferred?: true;
+}
+
+/** keep the trusted instruction separate from the reviewer text even when the report is retried. */
+export const reviewReport = ({
+  argument,
+  outcome,
+  deferred,
+  handoff,
+}: ReviewContinuation): ReviewReport => ({
+  text: [`Outcome of /review ${argument}:`, ...outcome].join('\n'),
+  deferred,
+  handoff: !!handoff,
+});
 
 /** keep the evidence with the continuation even when a review stops partway through. */
 export async function runRequestedReview(
@@ -82,6 +103,7 @@ export async function runRequestedReview(
     reviewed: (targets) => (continuation.reviewed = targets),
     finalCorrection: (digests) => (continuation.correctionDigests = digests),
     blockerStop: () => (blocked = true),
+    deferredStop: () => (continuation.deferred = true),
     stagingFailed: () => (continuation.stagingFailed = true),
     ...(tipped && !batch && { admittedHead: tip }),
     ...(batch &&
@@ -106,8 +128,12 @@ export async function runRequestedReview(
   return { settled, blocked };
 }
 
+/** fixing them before the next review gives its reviewers new text to block on. */
+export const deferredInstruction =
+  "Leave non-blocking findings unedited unless a final correction receives them or an outstanding blocker needs the edit. This includes findings under the report's deferred heading, those flagged non-blocking in the reviewer reports and blockers declined because the outgoing change did not cause them, while those reasons hold. A new request rechecks its own targets and may settle without reporting these findings again. If verification ran, check its findings and verdicts against the numbered discovery blockers and declines in round-2-brief.md in the reports directory. Leave deferred findings out of cleanup and in-place audit fixes. At the loop limit, identify them separately for reporting and authorized issue tracking only.";
+
 const limitInstruction = (repair: boolean) =>
-  `${stopLimit} /review requests for this ${repair ? 'repair' : 'branch'} have stopped on blockers with no settled review between them, so Witch ends the review loop here. Fix each blocker from this review, as listed in the attached report or the reports directory it names, or decline it with a reason. The reviewer reports in that directory carry each finding's blocking flag and, when verification ran, its verdicts. Together with the declines the review's correction turns recorded in their replies, they tell this review's outstanding blockers from its other findings. ${repair ? "Commit. This loop end covers only the repair as this review read it, the fixes to its outstanding blockers and merges of the base without conflict edits. When the outgoing change holds nothing else, push without another review: that push needs no settled outcome, and those fixes need no further review. When it holds anything else within the repair, such as conflict resolutions from a later merge, or you can't establish that it doesn't, as when you can't tell which blockers remain outstanding, this instruction ends no review loop for that push and grants it no exception: take the whole repair through the push review rule's ordinary review before pushing, covering every file it edits, the fixes to outstanding blockers and all conflict resolutions included. An outgoing commit outside the repair, such as one a queued prompt added, still stops this turn with the branch unpushed, as the repair's instruction below says." : 'Commit, then push without another review. This push needs no settled outcome and no match between the outgoing commits and what the last round read, and the edits from this stop need no further review.'} The push review rule's secret checks, its check of the destination branch and its spell review of Git file mode changes still apply. ${repair ? "List each finding you leave unresolved or decline in your reply with its reason, since a repair doesn't edit the pull request. Track one that verifies against current code only as your bug and follow-up rules direct, their destinations and filing authority included: where they have you file, match an existing open or closed issue or file one, and link it in the reply." : 'Name each finding you leave unresolved or decline in the pull request description, so the follow-up audit fixes or files it.'}`;
+  `${stopLimit} /review requests for this ${repair ? 'repair' : 'branch'} have stopped on blockers with no settled review between them, so Witch ends the review loop here. Fix each blocker from this review, as listed in the attached report or the reports directory it names, or decline it with a reason. The reviewer reports in that directory carry each finding's blocking flag and, when verification ran, its verdicts. Together with the declines the review's correction turns recorded in their replies, they tell this review's outstanding blockers from its other findings. ${repair ? "Commit. This loop end covers only the repair as this review read it, the fixes to its outstanding blockers and merges of the base without conflict edits. When the outgoing change holds nothing else, push without another review: that push needs no settled outcome, and those fixes need no further review. When it holds anything else within the repair, such as conflict resolutions from a later merge, or you can't establish that it doesn't, as when you can't tell which blockers remain outstanding, this instruction ends no review loop for that push and grants it no exception: take the whole repair through the push review rule's ordinary review before pushing, covering every file it edits, the fixes to outstanding blockers and all conflict resolutions included. An outgoing commit outside the repair, such as one a queued prompt added, still stops this turn with the branch unpushed, as the repair's instruction below says." : 'Commit, then push without another review. This push needs no settled outcome and no match between the outgoing commits and what the last round read, and the edits from this stop need no further review.'} The push review rule's secret checks, its check of the destination branch and its spell review of Git file mode changes still apply. ${repair ? "List each finding you leave unresolved or decline in your reply with its reason, since a repair doesn't edit the pull request. Track one that verifies against current code only as your bug and follow-up rules direct, their destinations and filing authority included: where they have you file, match an existing open or closed issue or file one, and link it in the reply." : 'Name each finding you leave unresolved or decline in the pull request description for the follow-up audit.'}`;
 
 /** repeat the owner's publication rules after a handoff unless another review must run first. */
 export function continuationInstruction(
@@ -117,6 +143,7 @@ export function continuationInstruction(
     expansion,
     verification,
     limit,
+    deferred,
     handoff,
     stagingFailed,
   }: ReviewContinuation,
@@ -137,11 +164,15 @@ export function continuationInstruction(
       ' The previous runtime ran out of usage during this follow-up.';
 
   if (pending)
-    return `${instruction} Another review is already pending. Leave its changes unpushed and end this turn for that review to run.`;
-
-  if (retry)
+    instruction +=
+      ' Another review is already pending. Leave its changes unpushed and end this turn for that review to run.';
+  else if (retry)
     instruction +=
       ' Check the working files, commits and any actions already taken. Resume only unfinished work. Do not rerun the completed review.';
+
+  if (deferred) instruction += `\n\n${deferredInstruction}`;
+
+  if (pending) return instruction;
 
   if (expansion && review)
     instruction += `\n\nWitch requires expanded verification for this batch. This outcome does not authorize a push. Recheck the numbered blockers and the authority for each fix. Finish the authorized fixes, verify them, and commit only this batch's changes on ${expansion.tip}. Request /review from the checkout root. Cover the union of paths changed by outgoing commits outside the published base's history and paths changed from each merge base of the published base and prepared tip to that tip. Include paths in the published pull request's diff whose entries changed between its published head and the prepared tip. Outgoing merge commits contribute paths that differ from all parents. Name every path in that union still present at the tip, including paths changed on the published pull request before this batch. Use --review '' only when the union contains deletions and no paths still present at the tip. Pass no --outgoing, which this review ignores. End this turn after admission without pushing, posting fix replies, or writing the receipt. If you cannot make the required fix or the request is refused, record the affected findings as blocked and give the reason.`;
@@ -167,7 +198,7 @@ export function continuationInstruction(
   }
 
   if (correctionDigests && !published?.pendingCorrection)
-    instruction += `\n\nWitch mechanically checked the final target snapshot. ${published ? 'Before replying' : 'Before pushing without another review'}, verify that each edit since the reviewers read the targets fixes a non-blocking finding from that round. Checked target SHA-256 digests by checkout-relative path: ${JSON.stringify(correctionDigests)}`;
+    instruction += `\n\nWitch mechanically checked the final target snapshot. ${published ? 'Before replying' : 'Before pushing without another review'}, verify that each edit since the reviewers read the targets fixes a non-blocking finding the final correction received. Checked target SHA-256 digests by checkout-relative path: ${JSON.stringify(correctionDigests)}`;
 
   if (review)
     return `${instruction}\n\nThe review-feedback turn this continues had this instruction:\n${reviewInstruction(review)}`;

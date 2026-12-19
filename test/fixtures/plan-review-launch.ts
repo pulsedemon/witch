@@ -1,4 +1,3 @@
-import { quote } from '../../src/shell.js';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -15,19 +14,22 @@ import {
 import { dirname, join } from 'node:path';
 import { PassThrough, type Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { vi } from 'vitest';
 import type { FamiliarProgress } from '../../src/agents/familiar-report.js';
 import { FamiliarRun } from '../../src/agents/familiar-requests.js';
-import { reviewDirectory } from '../../src/core/review/review-files.js';
-import { ControlHost } from '../../src/persistence/control.js';
 import { parseCommand } from '../../src/cli/cli-control.js';
 import { runCodexFamiliar } from '../../src/cli/cli-codex-familiar.js';
 import { runClaudeFamiliar } from '../../src/cli/cli-familiar.js';
 import { runOpencodeFamiliar } from '../../src/cli/cli-opencode-familiar.js';
 import { createPlanReview } from '../../src/cli/plan-review.js';
+import { reviewDirectory } from '../../src/core/review/review-files.js';
 import { errorMessage } from '../../src/errors.js';
+import * as json from '../../src/persistence/json.js';
+import { quote } from '../../src/shell.js';
 import { cliDeadlineHook } from './cli-deadline.js';
 import { compiledCli } from './compiled-cli.js';
 import { reroute, settings } from './codex-native.js';
+import { notifyOnPost, openFamiliarHost } from './familiar-host.js';
 import { reviewArgs } from './plan-review-args.js';
 import type { Fault } from './plan-review-faults.js';
 import { scratch } from './scratch.js';
@@ -53,7 +55,10 @@ export const model = {
 };
 
 /** the prompts each runtime's stand-in received after the review prompt. */
-export async function followUps(runtime: Runtime, checkout: string) {
+export async function followUps(
+  runtime: Runtime,
+  checkout: string,
+): Promise<string[]> {
   const lines = (name: string) =>
     readFile(join(checkout, name), 'utf8').then((text) =>
       text
@@ -63,14 +68,11 @@ export async function followUps(runtime: Runtime, checkout: string) {
     );
 
   if (runtime === 'claude')
-    return readFile(join(checkout, 'resend.json'), 'utf8').then(
-      (text) => [JSON.parse(text) as string],
-      (error: NodeJS.ErrnoException) => {
-        if (error.code === 'ENOENT') return [];
+    return lines('resends.jsonl').catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return [];
 
-        throw error;
-      },
-    );
+      throw error;
+    });
 
   if (runtime === 'codex')
     return (await lines('prompts.jsonl'))
@@ -302,7 +304,7 @@ export async function launch(
     ['```json', JSON.stringify({ findings }), '```'].join('\n');
 
   const replyText =
-    fault === 'malformed'
+    fault === 'malformed' || fault === 'send-deadline'
       ? 'No structured findings.'
       : fault === 'empty-reply'
         ? ''
@@ -340,7 +342,7 @@ export async function launch(
               '```',
             ].join('\n');
 
-  if (fault === 'drifted-keys')
+  if (fault === 'drifted-keys' || fault === 'send-deadline')
     await writeFile(join(checkout, 'review-resend.txt'), block([finding]));
 
   if (fault === 'trailing-failure')
@@ -373,7 +375,7 @@ export async function launch(
   // its mailbox holds every update unanswered until the test kills it
   const witch = fault === 'host-lost' ? await standInHost() : undefined;
 
-  const host = await ControlHost.open(
+  const host = await openFamiliarHost(
     control,
     async (request) => {
       const { action } = request;
@@ -519,9 +521,11 @@ export async function launch(
   const child: Wrapper =
     fault && !probe && !deadline && fault !== 'stopped' && fault !== 'host-lost'
       ? reviewInProcess(args, cwd, env)
-      : spawn(
+      : (spawn(
           process.execPath,
           [
+            '--import',
+            cliDeadlineHook('inbox-posted'),
             ...(probe ? ['--import', fixture('plan-review-probe.mjs')] : []),
             ...(deadline ? ['--import', cliDeadlineHook(deadline)] : []),
             ...(witch ? hostPollHook : []),
@@ -531,13 +535,14 @@ export async function launch(
           {
             cwd,
             env: { ...process.env, ...env },
-            stdio: ['ignore', 'pipe', 'pipe'],
+            stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
           },
-        );
+        ) as Wrapper);
 
   let log = '';
   let stdout = '';
   let stderr = '';
+  notifyOnPost(child, host);
 
   for (const stream of [child.stdout, child.stderr])
     stream.on('data', (chunk: Buffer) => (log += chunk.toString()));
@@ -671,14 +676,30 @@ function reviewInProcess(
       opencode: runOpencodeFamiliar,
     };
 
-    return runners[runtime](
-      binding,
-      name,
-      reportFile,
-      native,
-      lean,
-      review && createPlanReview(runtime, review, binding.directory),
-    );
+    // only the compiled CLI loads the inbox-posted hook
+    const inbox = join(binding.directory, 'inbox');
+    const write = json.writeJson;
+
+    const publish = vi
+      .spyOn(json, 'writeJson')
+      .mockImplementation(async (...args) => {
+        await write(...args);
+
+        if (dirname(args[0]) === inbox) wrapper.emit('message', 'posted');
+      });
+
+    try {
+      return await runners[runtime](
+        binding,
+        name,
+        reportFile,
+        native,
+        lean,
+        review && createPlanReview(runtime, review, binding.directory),
+      );
+    } finally {
+      publish.mockRestore();
+    }
   };
 
   void run()
