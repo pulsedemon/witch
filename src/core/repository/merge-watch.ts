@@ -105,8 +105,7 @@ export function watchMerges(
 
     if (queue.length) return 'a prompt is queued';
 
-    if (status && changed(status))
-      return 'the checkout has uncommitted changes';
+    if (status && changed(status)) return editedState;
 
     return undefined;
   };

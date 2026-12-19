@@ -121,7 +121,10 @@ export const topLevel = (git: Git) => git('rev-parse', '--show-toplevel');
  * the rest of a path with a line break in it.
  */
 export function fatalLine(error: unknown): string | undefined {
-  const { code, stderr } = error as { code?: unknown; stderr?: unknown };
+  const { code, stderr } = (error ?? {}) as {
+    code?: unknown;
+    stderr?: unknown;
+  };
 
   return code === 128 && typeof stderr === 'string'
     ? /^fatal: .*/m.exec(stderr)?.[0]

@@ -369,11 +369,13 @@ test('a cleanup that finds an edit the status line missed retries on a timer tha
   await retriesAfter('edited', 5000);
   await retriesAfter('edited', 10_000);
   assert.deepEqual(notices, []);
+  await retriesAfter('edited', 20_000);
+  assert.deepEqual(notices, [waits(edited)]);
 
-  for (const ms of [20_000, 40_000, 80_000, 160_000, 300_000, 300_000])
+  for (const ms of [40_000, 80_000, 160_000, 300_000, 300_000])
     await retriesAfter('edited', ms);
 
-  assert.deepEqual(notices, [waits(edited)]);
+  assert.deepEqual(notices, [waits(edited)], 'said once');
   // another result starts the backoff again
   await retriesAfter(false, 5000);
   await retriesAfter('edited', 5000);
@@ -420,7 +422,14 @@ for (const outcome of ['changed', 'edited', false, 'retry'] as const)
     // a fourth attempt overtaken for the same reason confirms it
     await publishRepository();
     await defer();
-    const reason = { changed: elsewhere, edited }[String(outcome)] ?? locked;
+
+    const reason =
+      outcome === 'changed'
+        ? elsewhere
+        : outcome === 'edited'
+          ? edited
+          : locked;
+
     assert.deepEqual(notices, [waits(reason)]);
     await settle(true);
   });

@@ -289,9 +289,9 @@ const arrived = (
  * branches with gone upstreams. when the repository retains its own merged heads, it also prunes branches at their own
  * upstream tip on the head's remote, excluding the base and default branch. a checkout that left the branch stays where
  * it is: it loses the branch with its config and plans, and on the base it is fast-forwarded. returns a sentence saying
- * what it did, and whether it deleted the merged branch or moved the checkout or the base, `'edited'` when the checkout
- * has tracked changes, `'changed'` when it moved during the cleanup, went back onto the branch or left its recorded
- * switch, or nothing when another Witch is updating it or `blocked` says one is working in it.
+ * what it did, and whether it deleted the merged branch or moved the checkout or the base, `'edited'` when a status read
+ * between its steps finds tracked changes, `'changed'` when the checkout moved during the cleanup, went back onto the
+ * branch or left its recorded switch, or nothing when another Witch is updating it or `blocked` says one is working in it.
  */
 export async function cleanUpMerge(
   cwd: string,
@@ -1180,7 +1180,7 @@ async function cleanLeft(
 
       if (await branchInOperation(common, branch).catch(stopped)) return held;
 
-      // last of the reads that spawn, so the window before the deletion is one spawn wide
+      // tells this checkout, which went back onto the branch, from another worktree holding it
       const line = await git(
         'for-each-ref',
         '--format=%(refname)%09%(worktreepath)',
