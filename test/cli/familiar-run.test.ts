@@ -12,11 +12,13 @@ import type { PlanReview } from '../../src/cli/plan-review.js';
 import { callControl, ControlHost } from '../../src/persistence/control.js';
 import { scratch } from '../fixtures/scratch.js';
 import { standInHost } from '../fixtures/stand-in-host.js';
-import { until } from '../fixtures/within.js';
+import { eventually } from '../fixtures/within.js';
 
 vi.mock('../../src/persistence/control.js', { spy: true });
 
-test('held progress waits for release, and a terminal report still goes out while held', async () => {
+test('held progress waits for release, and a terminal report still goes out while held', async ({
+  signal,
+}) => {
   const directory = join(await scratch('witch-familiar-reports-'), 'control');
   const statuses: string[] = [];
 
@@ -44,12 +46,68 @@ test('held progress waits for release, and a terminal report still goes out whil
     assert.equal(vi.mocked(callControl).mock.calls.length, 0);
     assert.deepEqual(statuses, []);
     reports.release();
-    await until('the released progress', () => statuses.length === 1);
+
+    await eventually(
+      signal,
+      'the released progress',
+      () => statuses.length === 1,
+    );
+
     reports.hold();
     reports.push({ status: 'running', tools: 2 });
     await reports.finish({ status: 'completed', tools: 2, report: 'Done.' });
     assert.deepEqual(statuses, ['running', 'completed']);
   } finally {
+    await host.close();
+  }
+});
+
+test('a terminal report Witch acknowledged stands when Witch exits during the mailbox cleanup after its reply', async () => {
+  const directory = join(await scratch('witch-familiar-reports-'), 'control');
+  const witch = await standInHost();
+  await witch.kill();
+
+  const host = await ControlHost.open(
+    directory,
+    async () => ({ kind: 'familiar-updated' }),
+    () => {},
+  );
+
+  const failures: Error[] = [];
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+
+  const { callControl: actual } = await vi.importActual<{
+    callControl: typeof callControl;
+  }>('../../src/persistence/control.js');
+
+  // the host check runs once the reply passes validation, before the cleanup that precedes callControl's return
+  vi.mocked(callControl).mockImplementationOnce(
+    (binding, action, deadline, signal, arbitrated, validated) =>
+      actual(binding, action, deadline, signal, arbitrated, () => {
+        validated?.();
+        vi.advanceTimersByTime(1000);
+      }),
+  );
+
+  try {
+    const reports = new FamiliarReports(
+      { directory, conversation: 'conversation', activation: randomUUID() },
+      randomUUID(),
+      (error) => failures.push(error),
+    );
+
+    reports.watch(witch.pid);
+    await reports.finish({ status: 'completed', tools: 1, report: 'Done.' });
+    assert.deepEqual(failures, []);
+    assert.equal(reports.error, undefined);
+
+    // the host loss did register, failing the next exchange
+    await assert.rejects(
+      reports.whileHostRuns(() => new Promise(() => {})),
+      /Witch exited/,
+    );
+  } finally {
+    vi.useRealTimers();
     await host.close();
   }
 });

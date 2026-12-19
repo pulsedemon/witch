@@ -521,7 +521,12 @@ test('an opencode familiar whose Witch exits stops its server and exits with the
     f.child.kill('SIGUSR2');
     const [code] = await within(closed, hostLossBound, 'wrapper exit');
     assert.equal(code, 1);
-    assert.match(await readFile(f.report, 'utf8'), /Witch exited/);
+
+    assert.equal(
+      (await readFile(f.report, 'utf8')).match(/Witch exited/g)?.length,
+      1,
+    );
+
     assert.ok(gone(pid));
   } finally {
     witch.release();

@@ -145,8 +145,8 @@ export async function runCodexFamiliar(
       };
 
       while (!pending.resolved && !ending && !stopped && !failure) {
-        const outcome = await reports.whileHostRuns(
-          callFamiliar(binding, action),
+        const outcome = await reports.whileHostRuns((validated) =>
+          callFamiliar(binding, action, { validated }),
         );
 
         if (pending.resolved || ending) return;
@@ -159,12 +159,12 @@ export async function runCodexFamiliar(
               if (!(await session!.steer(prompt))) prompts.push(prompt);
             } else if (outcome.response.decision === 'cancel') stop();
 
-            await reports.whileHostRuns(
-              callFamiliar(binding, {
-                kind: 'familiar-request-resolved',
-                run,
-                id: input.id,
-              }),
+            await reports.whileHostRuns((validated) =>
+              callFamiliar(
+                binding,
+                { kind: 'familiar-request-resolved', run, id: input.id },
+                { validated },
+              ),
             );
 
             pending.resolved = true;
@@ -262,12 +262,12 @@ export async function runCodexFamiliar(
 
         pending.work = pending.work
           .then(async () => {
-            await reports.whileHostRuns(
-              callFamiliar(binding, {
-                kind: 'familiar-request-resolved',
-                run,
-                id: event.id,
-              }),
+            await reports.whileHostRuns((validated) =>
+              callFamiliar(
+                binding,
+                { kind: 'familiar-request-resolved', run, id: event.id },
+                { validated },
+              ),
             );
           })
           .catch((error: unknown) => {

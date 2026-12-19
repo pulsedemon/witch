@@ -44,6 +44,8 @@ export class FamiliarReports {
   private held = false;
   /** aborted with the host-lost error once the Witch hosting the mailbox has exited. */
   private readonly host = new AbortController();
+  /** Witch validated its reply to the terminal report, so losing the host afterwards fails nothing. */
+  private acknowledged = false;
   error?: Error;
 
   constructor(
@@ -77,21 +79,26 @@ export class FamiliarReports {
     timer.unref();
   }
 
-  /** settles as `call` does unless the host is lost first, which rejects at once; no signal reaches the mailbox, so a live host's replies are read as before. */
-  whileHostRuns<T>(call: Promise<T>): Promise<T> {
+  /**
+   * settles as `call` does unless the host is lost before `call` reports through `validated` that Witch's reply passed
+   * validation, which rejects at once; no signal reaches the mailbox, so a live host's replies are read as before.
+   */
+  whileHostRuns<T>(call: (validated: () => void) => Promise<T>): Promise<T> {
     const { signal } = this.host;
 
-    if (signal.aborted) {
-      call.catch(() => {});
+    if (signal.aborted) return Promise.reject(signal.reason as Error);
 
-      return Promise.reject(signal.reason as Error);
-    }
+    let answered = false;
+    const exchange = call(() => (answered = true));
 
     return new Promise<T>((resolve, reject) => {
-      const lost = () => reject(signal.reason as Error);
+      const lost = () => {
+        if (!answered) reject(signal.reason as Error);
+      };
+
       signal.addEventListener('abort', lost, { once: true });
 
-      call.then(resolve, reject).finally(() => {
+      exchange.then(resolve, reject).finally(() => {
         signal.removeEventListener('abort', lost);
       });
     });
@@ -99,14 +106,10 @@ export class FamiliarReports {
 
   private lose(): void {
     hostGone = true;
-
-    const error = new Error(
-      'Witch exited, so nothing can read this report. The familiar stopped its native run.',
-    );
-
+    const error = new Error('Witch exited, so reporting to it ended.');
     this.host.abort(error);
 
-    if (this.error) return;
+    if (this.error || this.acknowledged) return;
 
     this.error = error;
     this.failed(error);
@@ -162,20 +165,22 @@ export class FamiliarReports {
       let outcome: ControlResult;
 
       try {
-        outcome = await this.whileHostRuns(
+        const sequence = this.sequence++;
+
+        outcome = await this.whileHostRuns((validated) =>
           callFamiliar(
             this.binding,
+            { kind: 'familiar-update', run: this.run, sequence, progress },
             {
-              kind: 'familiar-update',
-              run: this.run,
-              sequence: this.sequence++,
-              progress,
+              ...(progress.status === 'completed' && {
+                deadline: Date.now() + completedReportWindows * controlWindow,
+              }),
+              validated: () => {
+                validated();
+
+                if (progress.status !== 'running') this.acknowledged = true;
+              },
             },
-            progress.status === 'completed'
-              ? {
-                  deadline: Date.now() + completedReportWindows * controlWindow,
-                }
-              : {},
           ),
         );
       } catch (error) {
@@ -642,10 +647,15 @@ async function reportOrdinaryResult(
 
     return result;
   } catch (error) {
+    const reason = errorMessage(error);
+
     const failed: FamiliarProgress = {
       ...result,
       status: stopped() ? 'stopped' : 'failed',
-      report: [result.report, errorMessage(error)].filter(Boolean).join('\n\n'),
+      // a wrapper whose reporting failure already ended its run names that failure in its terminal report
+      report: result.report?.includes(reason)
+        ? result.report
+        : [result.report, reason].filter(Boolean).join('\n\n'),
     };
 
     await saveFinalReport(file, failed, answer);

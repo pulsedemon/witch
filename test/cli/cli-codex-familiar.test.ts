@@ -793,7 +793,12 @@ for (const held of ['familiar-request', 'familiar-request-poll'] as const)
       await witch.kill();
       f.child.kill('SIGUSR2');
       assert.equal(await within(f.closed, hostLossBound, 'wrapper exit'), 1);
-      assert.match(await readFile(f.report, 'utf8'), /Witch exited/);
+
+      assert.equal(
+        (await readFile(f.report, 'utf8')).match(/Witch exited/g)?.length,
+        1,
+      );
+
       assert.equal(await identifyProcess(pid), undefined);
     } finally {
       witch.release();
