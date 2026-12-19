@@ -23,9 +23,12 @@ import type { ConflictReview } from '../repository/pr-repair.js';
 import type { PullRequest } from '../repository/pull-requests.js';
 import type { ReviewBatch } from './feedback-receipts.js';
 import type { ReviewContinuation } from './review-continuation.js';
-import type { ReviewCorrectionDigests } from './review-run.js';
 import { readPublishedRefs } from './github-reviews.js';
-import { interruptibleRead, snapshotTargets } from './review-files.js';
+import {
+  interruptibleRead,
+  snapshotTargets,
+  type TargetDigests,
+} from './review-files.js';
 import type { DiscoveryBlockers, Texts } from './review.js';
 
 export interface ReviewExpansion {
@@ -220,7 +223,7 @@ class CommittedTextMismatch extends ExpandedReviewRefusal {}
 
 async function checkedCorrectionTexts(
   root: string,
-  digests: ReviewCorrectionDigests,
+  digests: TargetDigests,
   signal: AbortSignal,
   control?: string,
 ) {
@@ -249,7 +252,7 @@ async function checkCorrection(
   cwd: string,
   original: string,
   checkout: ExpandedCheckout,
-  digests: ReviewCorrectionDigests,
+  digests: TargetDigests,
   signal: AbortSignal,
   control?: string,
 ) {
@@ -352,7 +355,7 @@ export function checkExpandedReviewBinding(
     control?: string;
   },
   stop: AbortSignal,
-  dispatchDigests?: ReviewCorrectionDigests,
+  dispatchDigests?: TargetDigests,
 ): Promise<string | undefined> {
   return checkCheckout(stop, 'expanded review binding', async (signal) => {
     const tip = await reviewTip(cwd, signal);
@@ -746,14 +749,17 @@ function contextBudget() {
   };
 }
 
-/** an unconfirmed Git exit must never authorize an alternate review. */
-export function stagingFailure(error: unknown, signal: AbortSignal): never {
-  if (
-    signal.aborted ||
-    error instanceof NativeStopTimeout ||
-    error instanceof ExpandedReviewRefusal
-  )
-    throw error;
+/** an unconfirmed Git exit must never authorize an alternate review, so `refused` hears only of refusals. */
+export function stagingFailure(
+  error: unknown,
+  signal: AbortSignal,
+  refused?: () => void,
+): never {
+  if (signal.aborted || error instanceof NativeStopTimeout) throw error;
+
+  refused?.();
+
+  if (error instanceof ExpandedReviewRefusal) throw error;
 
   throw new ExpandedReviewRefusal(
     `The committed review context could not be staged: ${errorMessage(error)}`,
@@ -766,6 +772,7 @@ export async function checkRepairTree(
   tip: string,
   texts: Texts,
   signal: AbortSignal,
+  refused?: () => void,
 ) {
   const entries = new Map<string, Entry>();
   const directories = new Set<string>();
@@ -786,10 +793,14 @@ export async function checkRepairTree(
 
     await checkTexts(root, entries, texts, signal);
   } catch (error) {
-    stagingFailure(error, signal);
+    // changed target bytes need a fresh review, not the spell fallback
+    if (error instanceof CommittedTextMismatch) throw error;
+
+    stagingFailure(error, signal, refused);
   }
 
-  return () => {
+  // a check passes `failed` only before its pass's reviewers launch, so later read failures grant no spell fallback
+  return (failed?: () => void) => {
     const account = contextBudget();
 
     return async (path: string, content: boolean) => {
@@ -810,7 +821,7 @@ export async function checkRepairTree(
         account(size);
 
         return (await buffer(bytes)).toString('utf8');
-      }).catch((error: unknown) => stagingFailure(error, signal));
+      }).catch((error: unknown) => stagingFailure(error, signal, failed));
     };
   };
 }
@@ -1015,7 +1026,7 @@ async function correctionPaths(
   root: string,
   original: string,
   tip: string,
-  digests: ReviewCorrectionDigests,
+  digests: TargetDigests,
   signal: AbortSignal,
 ) {
   const history = [

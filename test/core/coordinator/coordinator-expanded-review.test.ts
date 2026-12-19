@@ -33,7 +33,7 @@ import {
   reply,
   setup,
 } from '../../fixtures/feedback-reviews.js';
-import { claudeRoute } from '../../fixtures/review-harness.js';
+import { claudeRoute, reviewedDigests } from '../../fixtures/review-harness.js';
 import { scratch } from '../../fixtures/scratch.js';
 
 const followUp = 'Continue the task that requested /review,';
@@ -820,6 +820,8 @@ async function expanding(
       assert.equal(phase, 2);
       assert.match(prompt, new RegExp(prepared));
 
+      if (deletions) assert.doesNotMatch(prompt, /Reviewed target SHA-256/);
+
       if (subdirectory) {
         assert.match(
           x.a.a.inputs.at(-1)?.familiarReports?.join('\n') ?? '',
@@ -1042,20 +1044,18 @@ test.for([false, true])(
     assert.equal(run.receipt, run.prepared);
     assert.equal(await run.published(), run.prepared);
 
-    assert.equal(
-      (await git('--git-dir', run.remote, 'show', ref + ':src/behavior.ts'))
-        .stdout,
-      'export const limit = 2;\n',
-    );
+    const show = async (path: string) =>
+      (await git('--git-dir', run.remote, 'show', ref + ':' + path)).stdout;
+
+    assert.equal(await show('src/behavior.ts'), 'export const limit = 2;\n');
 
     assert.equal(
-      (await git('--git-dir', run.remote, 'show', ref + ':test/check.ts'))
-        .stdout,
+      await show('test/check.ts'),
       'export const expectedLimit = 2;\n',
     );
 
     assert.equal(
-      (await git('--git-dir', run.remote, 'show', ref + ':guide.md')).stdout,
+      await show('guide.md'),
       editGuide
         ? '[guide](absent.md)\nUse the inspector.\n'
         : '[guide](absent.md)\n',
@@ -1272,23 +1272,15 @@ test('committed discovery uses the prepared context and reports mechanical failu
   const x = await setup(t, 'src');
   const root = join(x.cwd, '..');
   const context = join(root, 'dependency.ts');
+  const plan = 'src/plan.md';
   const staging = join(x.f.root, 'staging-0');
   const canonical = await scratch('canonical-review-staging-');
   await files.rmdir(staging);
   await files.symlink(canonical, staging);
-  await writeFile(join(root, '.gitattributes'), 'src/plan.md text eol=crlf\n');
+  await writeFile(join(root, '.gitattributes'), `${plan} text eol=crlf\n`);
   await writeFile(context, 'committed\n');
   await writeFile(join(x.cwd, 'plan.md'), '[missing](absent.md)\n');
-
-  await git(
-    '-C',
-    root,
-    'add',
-    '.gitattributes',
-    'dependency.ts',
-    'src/plan.md',
-  );
-
+  await git('-C', root, 'add', '.gitattributes', 'dependency.ts', plan);
   await git('-C', root, 'commit', '-m', 'prepare feedback');
   await writeFile(join(x.cwd, 'plan.md'), '[missing](absent.md)\r\n');
 
@@ -1360,6 +1352,11 @@ test('committed discovery uses the prepared context and reports mechanical failu
       await x.a.coordination.requestReview!('plan.md');
       await writeFile(context, 'working tree only\n');
     } else if (prompt.startsWith(followUp)) {
+      assert.deepEqual(reviewedDigests(prompt, 'commit'), {
+        'src/plan.md':
+          '6e8ebdd4b7b5bd2926b7a5db92e0ed5ad983ec64f386cc3729d3a9b47ddbee2b',
+      });
+
       assert.match(
         x.a.a.inputs.at(-1)?.familiarReports?.join('\n') ?? '',
         /plan\.md:1: link target absent\.md does not exist/,

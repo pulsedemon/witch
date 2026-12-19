@@ -39,6 +39,9 @@ const rows = (h: Awaited<ReturnType<typeof harness>>, text: string) =>
     (item) => item.kind === 'user' && item.text === text,
   );
 
+// only the follow-up turn loses its added instructions, so text appended to a user prompt still fails
+const continuation = /^(Continue the task.*)\n[^]*/;
+
 test('a request runs after its turn and the queued prompt, as the /review operation, and one Witch follow-up turn carries the outcome', async (t) => {
   const { h, gate, reply } = await requesting(t, 'plan.md');
   const outcome = reply();
@@ -64,7 +67,7 @@ test('a request runs after its turn and the queued prompt, as the /review operat
   assert.equal(rows(h, '/review plan.md').length, 1);
 
   assert.deepEqual(
-    h.claude.inputs.map(({ prompt }) => prompt),
+    h.claude.inputs.map(({ prompt }) => prompt.replace(continuation, '$1')),
     ['Work', 'queued', `${follow}, using its outcome in the attached report.`],
   );
 
@@ -426,6 +429,7 @@ test.for([
     assert.equal(h.rounds.length, 0);
     assert.match(reported(h), /^Witch could not complete \/review plan\.md: /m);
     assert.match(reported(h), reason);
+    assert.match(followUps(h)[0]!.prompt, /could not stage .* spell review/);
   },
 );
 
@@ -727,7 +731,7 @@ test('a prompt queued during the requested review runs before its follow-up turn
   await settled(h);
 
   assert.deepEqual(
-    h.claude.inputs.map(({ prompt }) => prompt),
+    h.claude.inputs.map(({ prompt }) => prompt.replace(continuation, '$1')),
     ['Work', 'during', `${follow}, using its outcome in the attached report.`],
   );
 });

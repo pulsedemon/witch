@@ -30,6 +30,9 @@ import {
   reviewDirectory,
   reviewTargets,
   snapshotTargets,
+  targetDigests,
+  type ReviewedTargets,
+  type TargetDigests,
 } from './review-files.js';
 import {
   brief,
@@ -62,8 +65,6 @@ import { agentLabel, type Snapshot } from '../snapshot.js';
 import { untitled } from '../state.js';
 import type { ConversationRecord, DisplayUpdate } from '../state.js';
 
-export type ReviewCorrectionDigests = Readonly<Record<string, string>>;
-
 export interface ReviewRequest {
   declined?: string;
   outgoingPatch?: string;
@@ -74,10 +75,13 @@ export interface ReviewRequest {
   /** keeps context for the agent's next turn. */
   retain(text: string): void;
 
-  finalCorrection(digests: ReviewCorrectionDigests): void;
+  reviewed?(targets: ReviewedTargets): void;
+
+  finalCorrection(digests: TargetDigests): void;
 
   /** the review ended unsettled with blockers its reviewers reported. */
   blockerStop?(): void;
+  stagingFailed?: () => void;
 
   feedback?: {
     batch: ReviewBatch;
@@ -292,7 +296,8 @@ interface ReviewOutcome {
   /** the mechanical failures at the last check. */
   remaining: number;
   directory: string;
-  correctionDigests?: ReviewCorrectionDigests;
+  reviewed?: ReviewedTargets;
+  correctionDigests?: TargetDigests;
   expansion?: ReviewExpansion;
   verifiedBase?: string;
 }
@@ -340,6 +345,8 @@ async function runReviewCommand(
   host.notice(
     `Review finished: ${stop}${declined ? ` · ${counted(declined, 'blocker')} declined` : ''} · ${counted(nonBlocking, 'non-blocking finding')} sent · ${counted(remaining, 'mechanical failure')} remain${remaining === 1 ? 's' : ''} · reports in ${directory}`,
   );
+
+  if (outcome.reviewed) host.reviewed?.(outcome.reviewed);
 
   if (outcome.correctionDigests)
     host.finalCorrection?.(outcome.correctionDigests);
@@ -731,6 +738,7 @@ async function runReview(
   const check = async (
     snapshot: Awaited<ReturnType<typeof read>>,
     commit?: string,
+    staging?: () => void,
   ) => {
     await verifyDirectories();
 
@@ -739,7 +747,7 @@ async function runReview(
       signal,
       control,
       commit,
-      repair: repairReferences?.(),
+      repair: repairReferences?.(staging),
     });
 
     await verifyDirectories();
@@ -805,17 +813,12 @@ async function runReview(
   let blockers = 0;
   let nonBlocking = 0;
 
-  const outcome = (
-    stop: string,
-    ok: boolean,
-    remaining = known.length,
-    correctionDigests?: ReviewCorrectionDigests,
-  ): ReviewOutcome => {
+  const outcome = (stop: string, ok: boolean): ReviewOutcome => {
     host.summary(
-      `Witch ran /review ${argument}: ${stop} · ${counted(rounds, 'round')} · ${counted(blockers, 'blocker')} sent for correction · ${verification?.declined.length ?? 0} declined · ${counted(nonBlocking, 'non-blocking finding')} sent · ${counted(remaining, 'mechanical failure')} ${ok ? (remaining === 1 ? 'remains' : 'remain') : 'at the last completed check'} · reports in ${directory}`,
+      `Witch ran /review ${argument}: ${stop} · ${counted(rounds, 'round')} · ${counted(blockers, 'blocker')} sent for correction · ${verification?.declined.length ?? 0} declined · ${counted(nonBlocking, 'non-blocking finding')} sent · ${counted(known.length, 'mechanical failure')} ${ok ? (known.length === 1 ? 'remains' : 'remain') : 'at the last completed check'} · reports in ${directory}`,
     );
 
-    // the continuation compares this with the commit it pushes
+    // a stopped review can still report which commit supplied its context
     if (pushed && rounds)
       host.retain(
         `Reviewers read repository context outside the targets from commit ${pushed}.`,
@@ -834,9 +837,8 @@ async function runReview(
       ok,
       declined: verification?.declined.length ?? 0,
       nonBlocking,
-      remaining,
+      remaining: known.length,
       directory,
-      ...(correctionDigests && { correctionDigests }),
       ...(prepared && { verifiedBase: prepared.base }),
     };
   };
@@ -920,6 +922,7 @@ async function runReview(
         conflict.head,
         checkoutTexts(root, cwd, snapshot.texts),
         signal,
+        host.stagingFailed,
       );
 
     const beforeChecks =
@@ -927,7 +930,7 @@ async function runReview(
         ? snapshot.texts
         : undefined;
 
-    let failures = await check(snapshot, committed);
+    let failures = await check(snapshot, committed, host.stagingFailed);
     // before each correction, so one that doesn't settle still reports what the check found
     known = failures;
 
@@ -1142,7 +1145,7 @@ async function runReview(
           ).catch((error: unknown) => {
             if (committed) throw error;
 
-            stagingFailure(error, signal);
+            stagingFailure(error, signal, host.stagingFailed);
           });
 
         try {
@@ -1384,7 +1387,19 @@ async function runReview(
       // a changed final snapshot holds corrections the prepared commit lacks
       if (committed && unchanged) committedFailures = final;
 
-      if (unchanged) return outcome(settled, true, final.length);
+      const finish = (reason: string): ReviewOutcome => ({
+        ...outcome(reason, true),
+        ...(host.reviewed &&
+          files.length > 0 && {
+            reviewed: {
+              source: committed ? 'commit' : 'checkout',
+              digests: targetDigests(root, cwd, texts),
+              stagedCommit: pushed,
+            },
+          }),
+      });
+
+      if (unchanged) return finish(settled);
 
       const stop = `${settled} · final targets differ from the snapshot reviewers checked`;
       const previous = countsFor(identities(before, texts));
@@ -1410,16 +1425,12 @@ async function runReview(
       }
 
       if (conflict || !host.finalCorrection || introduced !== -1)
-        return outcome(stop, true, final.length);
+        return finish(stop);
 
-      const digests = Object.fromEntries(
-        Object.entries(corrected.texts).map(([name, text]) => [
-          relative(root, resolve(cwd, name)),
-          createHash('sha256').update(text).digest('hex'),
-        ]),
-      );
-
-      return outcome(stop, true, final.length, digests);
+      return {
+        ...finish(stop),
+        correctionDigests: targetDigests(root, cwd, corrected.texts),
+      };
     }
 
     if (conflict)
@@ -1464,7 +1475,7 @@ async function runReview(
       };
 
       return {
-        ...outcome(stop, false, failures.length),
+        ...outcome(stop, false),
         expansion: {
           root,
           tip: feedback!.tip,

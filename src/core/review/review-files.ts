@@ -1,4 +1,5 @@
 import { isUtf8 } from 'node:buffer';
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { mkdtemp, realpath, rm, stat } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
@@ -250,6 +251,28 @@ export async function reviewTargets(
 export interface TargetSnapshot {
   texts: Readonly<Record<string, string>>;
   canonical: Readonly<Record<string, string>>;
+}
+
+export type TargetDigests = Readonly<Record<string, string>>;
+
+export interface ReviewedTargets {
+  source: 'checkout' | 'commit';
+  digests: TargetDigests;
+  /** ordinary patch reviews and conflict repairs stage context even when the brief uses checkout text. */
+  stagedCommit?: string;
+}
+
+export function targetDigests(
+  root: string,
+  cwd: string,
+  texts: TargetSnapshot['texts'],
+): TargetDigests {
+  return Object.fromEntries(
+    Object.entries(texts).map(([name, text]) => [
+      relative(root, resolve(cwd, name)),
+      createHash('sha256').update(text).digest('hex'),
+    ]),
+  );
 }
 
 export async function snapshotTargets(
