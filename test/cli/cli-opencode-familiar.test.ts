@@ -59,8 +59,9 @@ async function fixture(
     env?: Record<string, string>;
     /** runs the wrapper inside a seatbelt sandbox that allows everything, as a native sandbox would hold it. */
     sandboxed?: boolean;
-    /** registers it with this stand-in Witch, whose mailbox holds every progress update. */
+    /** registers it with this stand-in Witch, whose mailbox holds every progress update, or only the terminal one with `holdTerminal`. */
     witch?: Awaited<ReturnType<typeof standInHost>>;
+    holdTerminal?: boolean;
   } = {},
 ) {
   const root = await scratch('opencode-familiar-');
@@ -150,7 +151,9 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => {
 
       await options.witch?.answer(
         request,
-        request.action.kind === 'familiar-update',
+        request.action.kind === 'familiar-update' &&
+          (!options.holdTerminal ||
+            request.action.progress.status !== 'running'),
       );
 
       return request.action.kind === 'familiar-register'
@@ -539,16 +542,16 @@ test('an opencode familiar stopped while its terminal report waits on a Witch th
   signal,
 }) => {
   const witch = await standInHost();
-  const f = await fixture({ witch });
+  const f = await fixture({ witch, holdTerminal: true });
   const closed = once(f.child, 'close');
 
   try {
-    await eventually(
-      signal,
-      'the saved answer',
-      async () =>
-        (await exists(f.report)) &&
-        (await readFile(f.report, 'utf8')) === 'The probe word is ember.',
+    // only the terminal update is held, so this is the wrapper waiting on its terminal report
+    await witch.held('familiar-update', signal);
+
+    assert.equal(
+      f.actions('familiar-update').at(-1)!.progress.status,
+      'completed',
     );
 
     f.child.kill('SIGTERM');

@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { chmod, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
 import type {
   ControlOutcome,
   ControlRequest,
 } from '../../src/persistence/control.js';
+import { quote } from '../../src/shell.js';
 import { claudeFamiliar } from '../fixtures/claude-familiar.js';
 import { launch } from '../fixtures/plan-review-launch.js';
 import {
@@ -111,6 +112,38 @@ test('a Claude familiar whose Witch exits while it reads its prompt stops readin
     assert.equal(await exists(join(run.f.root, 'started')), false);
   } finally {
     await run.close();
+  }
+});
+
+test("a watched Claude familiar whose stderr reader closes keeps draining Claude's stderr, so Claude finishes", async () => {
+  const f = await claudeFamiliar(
+    'success',
+    async (request) =>
+      request.action.kind === 'familiar-register'
+        ? { kind: 'familiar-registered', host: process.pid }
+        : { kind: 'familiar-updated' },
+    undefined,
+    [],
+    { openStdin: true },
+  );
+
+  try {
+    // the wrapper launches Claude only once stdin ends, so this stand-in floods a full pipe buffer to stderr first
+    const claude = join(f.root, 'bin/claude');
+    const task = join(f.root, 'bin/claude-task.mjs');
+    await rename(claude, task);
+
+    await writeFile(
+      claude,
+      `#!/bin/sh\nhead -c 262144 /dev/zero >&2\nexec ${quote(process.execPath)} ${quote(task)} "$@"\n`,
+    );
+
+    await chmod(claude, 0o700);
+    f.child.stderr.destroy();
+    f.child.stdin.end();
+    assert.equal(await within(f.closed, 20_000, 'wrapper exit'), 0);
+  } finally {
+    await f.close();
   }
 });
 
