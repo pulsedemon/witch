@@ -261,7 +261,7 @@ export function watchMerges(
 
           if (merge.deferrals < 3) return;
 
-          // updates that keep arriving during attempts can't silence a blocker the status line never shows
+          // a reason a repository update overtook is said if the very next attempt defers for it again
           if (overtaken && unconfirmed !== why) merge.unconfirmed = why;
           else tell(merge, pullRequest, why);
         };
@@ -283,9 +283,12 @@ export function watchMerges(
           deferred(changedState);
         } else deferred(work.progress.deferred);
 
+        // a recorded switch that no longer matches the checkout changes only with the checkout, so it waits for an update
         const delay =
           acted === 'changed'
-            ? changedRetry(merge.changes!)
+            ? work.progress.switchHead
+              ? undefined
+              : changedRetry(merge.changes!)
             : acted === false || acted === 'retry'
               ? 5000
               : undefined;

@@ -135,7 +135,6 @@ function fixture(
 
       return () => listeners.coordinator.delete(listener);
     },
-    // as operate does, the cleanup holds the phase until it settles
     cleanUpMerge: (
       merged: PullRequest,
       install?: string,
@@ -146,6 +145,8 @@ function fixture(
 
       if (operate) return operate(merged, install, remaining);
 
+      // as runMergeCleanup does, each attempt starts without the last one's reason and holds the phase until it settles
+      delete remaining.deferred;
       publishCoordinator({ phase: 'cleaning' });
       pending = Promise.withResolvers<Result>();
 
@@ -354,6 +355,26 @@ test('a cleanup that finds a change the status line missed retries on a timer th
   // another result starts the backoff again
   await retriesAfter(false, 5000);
   await retriesAfter('changed', 5000);
+  await settle(true);
+});
+
+test('a cleanup whose recorded switch no longer matches the checkout waits for a repository update, not a timer', async (t) => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+  const { calls, progress, publishRepository, settle } = fixture(
+    t.onTestFinished,
+  );
+
+  await publishRepository(status(pr('MERGED', 'c1')));
+  progress[0]!.switchHead = 'c0';
+  await settle('interrupted');
+  assert.equal(calls.length, 2);
+  await settle('changed');
+  await advance(300_000);
+  assert.equal(calls.length, 2);
+  await publishRepository();
+  assert.equal(calls.length, 3);
+  assert.equal(progress[2], progress[0]);
   await settle(true);
 });
 
