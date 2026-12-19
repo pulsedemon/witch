@@ -9,7 +9,6 @@ import {
 import { Buffer } from 'node:buffer';
 import { createServer } from 'node:http';
 import process from 'node:process';
-import { setTimeout } from 'node:timers';
 
 const [mode] = process.argv.slice(2);
 const authorization = `Basic ${Buffer.from(`opencode:${process.env.OPENCODE_PASSWORD}`).toString('base64')}`;
@@ -86,7 +85,7 @@ const failures = {
 let prompts = 0;
 
 function run() {
-  // a plan review's resend request gets review-resend.txt, or the first reply again
+  // a second prompt asks the reviewer to resend its findings
   if (prompts > 1) {
     emit('session.execution.started');
 
@@ -123,7 +122,16 @@ function run() {
     text: 'Reading notes.',
   });
 
-  emit('session.text.ended', { assistantMessageID: 'msg_2', text: answer() });
+  // the model can end its turn on a message that holds only reasoning
+  if (mode === 'reasoning-only')
+    emit('session.reasoning.ended', {
+      assistantMessageID: 'msg_2',
+      ordinal: 0,
+      text: answer(),
+    });
+  else
+    emit('session.text.ended', { assistantMessageID: 'msg_2', text: answer() });
+
   emit('session.execution.succeeded');
 }
 
@@ -207,12 +215,11 @@ const server = createServer((request, response) => {
 
       // a run can end before the prompt request returns
       if (mode === 'instant') run();
+      else response.once('finish', run);
 
       response
         .writeHead(200, { 'content-type': 'application/json' })
         .end(JSON.stringify({ data: { type: 'user' } }));
-
-      if (mode !== 'instant') setTimeout(run, 20);
 
       return;
     }
