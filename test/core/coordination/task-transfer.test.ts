@@ -23,13 +23,14 @@ import {
   driveTransfer,
   fixedProjectScopes,
   git,
+  signalControlWrites,
   transferExpiry,
   unitCoordinationFixture,
   pauseDiscovery,
 } from '../../fixtures/coordination.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { selectionTurn } from '../../fixtures/task-selection.js';
-import { until, within } from '../../fixtures/within.js';
+import { onChange, until, within } from '../../fixtures/within.js';
 import { pullRequest, repositoryRead } from '../../fixtures/repository.js';
 
 async function transfer(
@@ -617,6 +618,8 @@ async function automatic(
     { adapter: nativeRequester, executable: nativeRequester.id },
   ]);
 
+  signalControlWrites(owner.coordination, requester.coordination);
+
   const granted = await callControl(await owner.binding(), {
     kind: 'claim',
     input: {
@@ -653,29 +656,29 @@ async function automatic(
     },
   });
 
-  const requested = (field: TransferField = 'automaticTransfer') =>
-    until('automatic request', async () =>
-      (await f.registry.claims()).some((claim) => claim[field]),
+  const requested = (field: TransferField = 'automaticTransfer', index = 0) =>
+    onChange(
+      (index ? owner : requester).coordination.subscribe,
+      async () => (await f.registry.claims()).some((claim) => claim[field]),
+      t.signal,
     );
 
-  const answer = async (
-    field: TransferField = 'automaticTransfer',
-    index = 0,
-  ) => {
-    await requested(field);
+  const answer = async (field?: TransferField, index = 0) => {
+    await requested(field, index);
+    const c = (index ? requester : owner).coordination;
+    // a tick during an earlier handover or its refresh skips the new request.
+    await c['transfers']['handing'];
+    await Promise.all([c['refreshing']?.promise, c.events.pending]);
     ticks[index]!();
   };
 
-  const attempt = async () => {
-    const [result] = await driveTransfer(() =>
+  const attempt = () =>
+    driveTransfer(() =>
       Promise.all([
         requester.claim('task:shared', 'Different requester summary'),
         answer(),
       ]),
-    );
-
-    return result;
-  };
+    ).then(([result]) => result);
 
   return {
     ...f,

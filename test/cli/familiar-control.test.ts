@@ -23,6 +23,7 @@ import { stdoutRedirected } from '../../src/persistence/process.js';
 import {
   coordinationFixture,
   pauseDiscovery,
+  signalControlWrites,
 } from '../fixtures/coordination.js';
 import { orderedCleanup } from '../fixtures/cleanup.js';
 import { nativeTree } from '../fixtures/processes.js';
@@ -78,6 +79,7 @@ test('familiar reports bypass a blocked task mailbox and preserve active-session
   });
 
   const client = await f.start();
+  signalControlWrites(client.coordination);
 
   client.a.sessions[0]!.session.familiar = {
     report: async (action, _deadline, reviewScope) => {
@@ -103,7 +105,7 @@ test('familiar reports bypass a blocked task mailbox and preserve active-session
   const claiming = client.claim('https://github.com/acme/widget/issues/42');
 
   try {
-    await within(entered.promise, 5000, 'claim assignment');
+    await entered.promise;
 
     const action: FamiliarAction = {
       kind: 'familiar-update',
@@ -112,12 +114,7 @@ test('familiar reports bypass a blocked task mailbox and preserve active-session
       progress: { status: 'running', model: 'observed-model', tools: 7 },
     };
 
-    assert.equal(
-      (await within(callControl(binding, action), 3000, 'independent report'))
-        .kind,
-      'familiar-updated',
-    );
-
+    assert.equal((await callControl(binding, action)).kind, 'familiar-updated');
     assert.equal(client.coordinator.snapshot.subagents[0]!.tools, 7);
 
     const review = await callControl(binding, {

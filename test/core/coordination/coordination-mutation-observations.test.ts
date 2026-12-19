@@ -12,6 +12,7 @@ import { callControl } from '../../../src/persistence/control.js';
 import { StateStore } from '../../../src/persistence/store.js';
 import {
   pauseDiscovery,
+  signalControlWrites,
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
 import { until, within } from '../../fixtures/within.js';
@@ -526,36 +527,31 @@ test('a refresh started during verification retains peer claims after mutation c
       return state(...args);
     });
 
+  signalControlWrites(a.coordination, b.coordination);
   const claiming = a.claim('task:chosen', 'Own work');
   let refreshing: Promise<void> | undefined;
 
   try {
-    await within(entered.promise, 5000, 'mutation verification');
+    await entered.promise;
     background = true;
     refreshes[0]!();
     refreshing = a.coordination['refreshing']!.promise;
-    await within(readEntered.promise, 5000, 'background read started');
+    await readEntered.promise;
     proceed.resolve();
-    const own = await within(committed.promise, 5000, 'own claim committed');
+    const own = await committed.promise;
     const peerResult = await b.claim('task:peer', 'Later peer work');
 
     if (peerResult.kind !== 'claimed') assert.fail(JSON.stringify(peerResult));
 
     const peer = peerResult.claim;
     finishRead.resolve();
-
-    assert.deepEqual(
-      (await within(readCompleted.promise, 5000, 'newer background ledger'))
-        .claims,
-      [own, peer],
-    );
-
+    assert.deepEqual((await readCompleted.promise).claims, [own, peer]);
     finishMutation.resolve();
-    await within(assignmentEntered.promise, 5000, 'mutation completion');
+    await assignmentEntered.promise;
     finishRefresh.resolve();
-    await within(refreshing, 5000, 'refresh completes after mutation');
+    await refreshing;
     finishAssignment.resolve();
-    const result = await within(claiming, 5000, 'claim finalized');
+    const result = await claiming;
     assert.equal(result.kind, 'claimed');
     assert.deepEqual(a.coordination.snapshot.ownClaim, own);
     assert.deepEqual(a.coordination.snapshot.peers[0]?.claim, peer);

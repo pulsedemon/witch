@@ -7,7 +7,10 @@ import type { ReadOwnership } from '../../../src/core/coordination/github-owners
 import { callControl, NotHandled } from '../../../src/persistence/control.js';
 import { DeadlineExpired } from '../../../src/persistence/coordination.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
-import { unitCoordinationFixture } from '../../fixtures/coordination.js';
+import {
+  signalControlWrites,
+  unitCoordinationFixture,
+} from '../../fixtures/coordination.js';
 import { within } from '../../fixtures/within.js';
 
 const prefix = [
@@ -62,6 +65,7 @@ test("the host reads the repository in the session's checkout before the request
   );
 
   const f = await start('A');
+  signalControlWrites(f.coordination);
   const deadline = Date.now() + 10_000;
 
   const member = await callControl(

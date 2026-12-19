@@ -14,7 +14,11 @@ import type {
 } from '../../src/core/review/feedback-receipts.js';
 import { conversationRecordSchema } from '../../src/core/state.js';
 import { orderedCleanup } from './cleanup.js';
-import { unitCoordinationFixture, git } from './coordination.js';
+import {
+  unitCoordinationFixture,
+  git,
+  signalControlWrites,
+} from './coordination.js';
 import { renderReply, reviewSource } from './github-reviews.js';
 import { scratch } from './scratch.js';
 import { when } from './coordinator.js';
@@ -75,6 +79,7 @@ export async function setup(t: TestContext, subdirectory = '') {
   if (subdirectory) await mkdir(join(f.root, 'A', subdirectory));
 
   const a = await f.start(join('A', subdirectory));
+  signalControlWrites(a.coordination);
   const c = a.coordinator;
   const cwd = c.snapshot.conversation!.cwd;
   await git('-C', cwd, 'config', '--local', 'user.name', 'fixture');
@@ -99,7 +104,8 @@ export async function setup(t: TestContext, subdirectory = '') {
 
   a.coordination.updateRepository(repository);
   c.feedback.updateRepository(repository);
-  await a.claim(source.closingIssues[0]!);
+  const claimed = await a.claim(source.closingIssues[0]!);
+  assert.equal(claimed.kind, 'claimed', JSON.stringify(claimed));
   const observe = () => c.feedback.observe(structuredClone(source));
   const reviews = () => a.a.inputs.filter(({ author }) => author === 'witch');
 

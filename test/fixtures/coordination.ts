@@ -5,7 +5,7 @@ import { constants } from 'node:fs';
 import { promises as files } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
 import timers from 'node:timers/promises';
 import { onTestFinished, vi } from 'vitest';
@@ -18,6 +18,7 @@ import type { TransferField } from '../../src/core/coordination/coordination-sta
 import type { MemoryScope } from '../../src/memory/memory.js';
 import { CoordinationStore } from '../../src/persistence/coordination.js';
 import { callControl } from '../../src/persistence/control.js';
+import * as json from '../../src/persistence/json.js';
 import * as locks from '../../src/persistence/lock.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { FixtureAgent } from './agent.js';
@@ -26,13 +27,31 @@ import { seededMemory } from './seeded-memory.js';
 import { EmptyMemory } from './empty-memory.js';
 import { ephemeralFiles } from './ephemeral-files.js';
 import type { RegisterCleanup } from './cleanup.js';
-import { eventually, settled, until } from './within.js';
+import { unlessAborted, until } from './within.js';
 
 const execute = promisify(execFile);
 export const git = (...args: string[]) => execute('git', args);
 // a local origin costs every project read three more git processes to follow its repository
 const origin = 'https://example.com/witch/origin.git';
 const entry = fileURLToPath(new URL('../../src/cli.ts', import.meta.url));
+
+/** wake in-process hosts at the completed rename, even if macOS loses the directory notification. */
+export function signalControlWrites(...sessions: SessionCoordination[]) {
+  const inboxes = new Map<string, SessionCoordination['host']>();
+
+  for (const session of sessions) {
+    const familiar = session['familiarHost'];
+    inboxes.set(join(session['directory'], 'inbox'), session['host']);
+    inboxes.set(join(familiar.directory, 'inbox'), familiar);
+  }
+
+  const write = json.writeJson;
+
+  vi.spyOn(json, 'writeJson').mockImplementation(async (...args) => {
+    await write(...args);
+    inboxes.get(dirname(args[0]))?.['poll']('change');
+  });
+}
 
 /** keeps mailbox polling live while tests control periodic session discovery. */
 export function pauseDiscovery(spyOn: typeof vi.spyOn) {
@@ -317,6 +336,7 @@ export async function driveTransfer<T>(
 ): Promise<T> {
   const delay = timers.setTimeout;
   const polls = new Set<() => void>();
+  let next = Promise.withResolvers<void>();
 
   const resumePolls = () => {
     for (const resume of polls) resume();
@@ -327,7 +347,10 @@ export async function driveTransfer<T>(
   const sleep = vi.spyOn(timers, 'setTimeout').mockImplementation((...args) => {
     if (args.length !== 1 || args[0] !== 250) return delay(...args);
 
-    return new Promise<void>((resume) => polls.add(resume));
+    return new Promise<void>((resume) => {
+      polls.add(resume);
+      next.resolve();
+    });
   });
 
   syncBuiltinESMExports();
@@ -340,13 +363,21 @@ export async function driveTransfer<T>(
 
   try {
     const result = run();
-    const done = settled(result);
+    let done = false;
 
-    await eventually(finished.signal, 'transfer result', async () => {
-      if (done()) return true;
+    const complete = () => {
+      done = true;
+      next.resolve();
+    };
 
-      if (!polls.size) return false;
+    void result.then(complete, complete);
 
+    while (!done) {
+      await unlessAborted(next.promise, finished.signal);
+
+      if (done) break;
+
+      next = Promise.withResolvers<void>();
       // the first poll reads the still-pending request before any jump to its expiry
       const expiry = restoreClock || !polled ? undefined : await expires?.();
       polled = true;
@@ -362,9 +393,7 @@ export async function driveTransfer<T>(
       }
 
       resumePolls();
-
-      return false;
-    });
+    }
 
     return await result;
   } finally {

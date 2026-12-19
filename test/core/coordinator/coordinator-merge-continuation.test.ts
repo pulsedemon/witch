@@ -4,7 +4,8 @@ import { watchConflicts } from '../../../src/core/repository/pr-repair.js';
 import type { Repository } from '../../../src/core/repository/repository.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { TurnGate } from '../../fixtures/agent.js';
-import { until, within } from '../../fixtures/within.js';
+import { onChange, until, within } from '../../fixtures/within.js';
+import { signalControlWrites } from '../../fixtures/coordination.js';
 import { repositoryRead } from '../../fixtures/repository.js';
 import { head, setup } from '../../fixtures/pr-repair.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
@@ -64,13 +65,15 @@ async function merging(
 
   const deliver = async (url?: string) => {
     s.x.coordination.updateRepository(merged(url));
+    const mergedUrl = url ?? s.pullRequest().url;
 
-    await until('merge delivered', () =>
-      s.x.coordination.events
-        .mergeEvents(s.c.snapshot.conversation!.id)
-        .some(
-          ({ pullRequest }) => pullRequest.url === (url ?? s.pullRequest().url),
-        ),
+    await onChange(
+      s.x.coordination.subscribe,
+      () =>
+        s.x.coordination.events
+          .mergeEvents(s.c.snapshot.conversation!.id)
+          .some(({ pullRequest }) => pullRequest.url === mergedUrl),
+      t.signal,
     );
   };
 
@@ -325,6 +328,7 @@ const issueB = 'https://github.com/o/r/issues/12';
 /** `merging` holding a suggestion of issue A with `alias`, as `--recommend A --alias <alias>` leaves it, in place of its claim. */
 async function suggested(t: TestContext, alias = issueB) {
   const s = await merging(t, []);
+  signalControlWrites(s.x.coordination);
   const binding = await s.x.binding();
 
   const released = await callControl(binding, {
@@ -383,8 +387,7 @@ async function suggested(t: TestContext, alias = issueB) {
     };
 
     await s.deliver(url);
-    await until('release turn', () => s.turns().length === turns + 1);
-    await s.idle();
+    await s.afterAutomatic(() => s.turns().length === turns + 1);
     assert.ok(listed);
 
     return { url, listed: listed.toSorted() };
