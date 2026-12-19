@@ -24,7 +24,7 @@ interface Merge {
     due?: boolean;
     timer: NodeJS.Timeout;
   };
-  /** consecutive deferred attempts that gave a reason, whatever the reasons */
+  /** deferred attempts that gave a reason since the attempt last ended. a deferral without one doesn't reset it */
   deferrals?: number;
   /** reasons already posted */
   told?: Set<string>;
