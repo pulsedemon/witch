@@ -27,6 +27,7 @@ import type { QueuedWrite } from '../../src/persistence/coordination.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { entry, pauseStatuses } from '../../src/core/coordination/pauses.js';
 import { identifyProcess } from '../../src/persistence/process.js';
+import * as json from '../../src/persistence/json.js';
 import { lockedFiles } from '../../src/persistence/lock.js';
 import { holdLedgerUntilDeadline } from '../fixtures/coordination.js';
 import { record } from '../fixtures/store.js';
@@ -1148,7 +1149,9 @@ test('pause records track each recipient and replay only their own retry', async
   const confirmed = entry(await store.pause('a', pause.id), 'a')!.confirmedAt;
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.advanceTimersByTime(5);
+  const write = vi.spyOn(json, 'writeJson');
   await store.confirmPause('a', pause.id, deadline());
+  assert.equal(write.mock.calls.length, 0);
 
   assert.equal(
     entry(await store.pause('a', pause.id), 'a')!.confirmedAt,
@@ -1157,6 +1160,10 @@ test('pause records track each recipient and replay only their own retry', async
 
   assert.deepEqual(await status(pause.id), { a: 'paused', b: 'pending' });
   await store.resumeByUser('a', [pause.id], deadline());
+  assert.equal(write.mock.calls.length, 1);
+  await store.resumeByUser('a', [pause.id], deadline());
+  assert.equal(write.mock.calls.length, 1);
+  write.mockRestore();
   assert.deepEqual(await status(pause.id), { a: 'resumed', b: 'pending' });
   // a timed-out --pause rerun in the same turn gets the recorded pause back, even after a resume
   const refused = async () => assert.fail('a retry reverifies');

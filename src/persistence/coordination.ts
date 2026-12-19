@@ -661,7 +661,7 @@ export class CoordinationStore {
     return resumed;
   }
 
-  /** `update` returns a pause's new recipients, or undefined to leave it. */
+  /** `update` returns a pause's recipients, keeping each unchanged entry, or undefined to leave it. */
   private async stampPauses(
     deadline: number,
     update: (pause: Pause) => PauseRecipient[] | undefined,
@@ -672,7 +672,11 @@ export class CoordinationStore {
       const next = issued.map((pause) => {
         const recipients = update(pause);
 
-        if (!recipients) return pause;
+        if (
+          !recipients ||
+          recipients.every((recipient, i) => recipient === pause.recipients[i])
+        )
+          return pause;
 
         changed = true;
 
