@@ -23,7 +23,12 @@ import {
 import { seededMemory } from '../../fixtures/seeded-memory.js';
 import { writeMarker } from '../../fixtures/codex-markers.js';
 import { shellGate } from '../../fixtures/shell-gate.js';
-import { onChange, within, written } from '../../fixtures/within.js';
+import {
+  onChange,
+  unlessAborted,
+  within,
+  written,
+} from '../../fixtures/within.js';
 
 async function claudeCoordinator(mode: string) {
   const launched = await launcher(mode);
@@ -604,7 +609,7 @@ for (const mode of [
   );
 }
 
-test('a Claude model choice made as a familiar-held turn settles applies once', async () => {
+test('a Claude model choice made as a familiar-held turn settles applies once', async (t) => {
   const { coordinator, adapter, cwd } = await claudeCoordinator(
     'coordinator-reporting',
   );
@@ -613,31 +618,42 @@ test('a Claude model choice made as a familiar-held turn settles applies once', 
   let session: AgentSession | undefined;
   adapter.connect = async (options) => (session = await connect(options));
   let settlement: ReturnType<typeof holdSettlement> | undefined;
+  // bounded waits reach the finally block, which restores the save mock
+  const reached = <T>(pending: Promise<T>) => unlessAborted(pending, t.signal);
 
   try {
     await coordinator.initialize(cwd);
     settlement = holdSettlement(session!);
     const turn = coordinator.send('reporting familiar');
-    await when(coordinator, () => session?.replied === true);
+
+    await onChange(
+      coordinator.subscribe,
+      () => session?.replied === true,
+      t.signal,
+    );
+
     assert.equal(await coordinator.refreshModels(), true);
     await writeMarker(cwd, 'allow-report');
 
-    await when(coordinator, () =>
-      coordinator.snapshot.subagents.some(
-        ({ status }) => status === 'completed',
-      ),
+    await onChange(
+      coordinator.subscribe,
+      () =>
+        coordinator.snapshot.subagents.some(
+          ({ status }) => status === 'completed',
+        ),
+      t.signal,
     );
 
     await coordinator.selectModel({ agent: 'claude', id: 'claude-b' });
     assert.equal(session!.info.model, 'claude-b');
     await writeMarker(cwd, 'allow-idle');
-    await settlement.entered;
+    await reached(settlement.entered);
     assert.equal(coordinator.snapshot.phase, 'running');
     assert.equal(session!.replied, false);
     const choice = coordinator.selectModel({ agent: 'claude', id: 'claude-c' });
     settlement.release();
-    await choice;
-    await turn;
+    await reached(choice);
+    await reached(turn);
     assert.equal(session!.info.model, 'claude-c');
     const record = await readRecord(cwd, coordinator.snapshot.conversation!.id);
     assert.equal(record.sessions.claude!.model, 'claude-c');

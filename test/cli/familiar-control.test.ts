@@ -28,7 +28,7 @@ import {
 import { orderedCleanup } from '../fixtures/cleanup.js';
 import { nativeTree } from '../fixtures/processes.js';
 import { scratch } from '../fixtures/scratch.js';
-import { within } from '../fixtures/within.js';
+import { unlessAborted, within } from '../fixtures/within.js';
 
 vi.mock('../../src/persistence/process.js', { spy: true });
 
@@ -105,7 +105,14 @@ test('familiar reports bypass a blocked task mailbox and preserve active-session
   const claiming = client.claim('https://github.com/acme/widget/issues/42');
 
   try {
-    await entered.promise;
+    // an early claim result or a timeout reaches the finally block, which releases a late assignment
+    await unlessAborted(
+      Promise.race([
+        entered.promise,
+        claiming.then((result) => assert.fail(JSON.stringify(result))),
+      ]),
+      t.signal,
+    );
 
     const action: FamiliarAction = {
       kind: 'familiar-update',

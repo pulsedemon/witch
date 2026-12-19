@@ -15,7 +15,7 @@ import {
   signalControlWrites,
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
-import { until, within } from '../../fixtures/within.js';
+import { unlessAborted, until, within } from '../../fixtures/within.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { resume } from '../../fixtures/coordination-request-races.js';
 
@@ -532,26 +532,29 @@ test('a refresh started during verification retains peer claims after mutation c
   let refreshing: Promise<void> | undefined;
 
   try {
-    await entered.promise;
+    // reject on timeout so finally releases the held refresh that close waits on
+    const reached = <T>(gate: Promise<T>) => unlessAborted(gate, t.signal);
+    await reached(entered.promise);
     background = true;
     refreshes[0]!();
     refreshing = a.coordination['refreshing']!.promise;
-    await readEntered.promise;
+    await reached(readEntered.promise);
     proceed.resolve();
-    const own = await committed.promise;
+    const own = await reached(committed.promise);
     const peerResult = await b.claim('task:peer', 'Later peer work');
 
     if (peerResult.kind !== 'claimed') assert.fail(JSON.stringify(peerResult));
 
     const peer = peerResult.claim;
     finishRead.resolve();
-    assert.deepEqual((await readCompleted.promise).claims, [own, peer]);
+    const ledger = await reached(readCompleted.promise);
+    assert.deepEqual(ledger.claims, [own, peer]);
     finishMutation.resolve();
-    await assignmentEntered.promise;
+    await reached(assignmentEntered.promise);
     finishRefresh.resolve();
-    await refreshing;
+    await reached(refreshing);
     finishAssignment.resolve();
-    const result = await claiming;
+    const result = await reached(claiming);
     assert.equal(result.kind, 'claimed');
     assert.deepEqual(a.coordination.snapshot.ownClaim, own);
     assert.deepEqual(a.coordination.snapshot.peers[0]?.claim, peer);

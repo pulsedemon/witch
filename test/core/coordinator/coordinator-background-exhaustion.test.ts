@@ -11,7 +11,6 @@ import {
   StateStore,
 } from '../../../src/persistence/store.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
-import { when } from '../../fixtures/coordinator.js';
 import {
   coordinationFixture,
   unitCoordinationFixture,
@@ -25,7 +24,12 @@ import {
 } from '../../fixtures/claude-adapter.js';
 import { seededMemory } from '../../fixtures/seeded-memory.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { until, within } from '../../fixtures/within.js';
+import {
+  onChange,
+  unlessAborted,
+  until,
+  within,
+} from '../../fixtures/within.js';
 
 // `waiting` sends during the run, which holds it; `late` and `exit` send before the run starts, so Claude has it
 for (const timing of ['queued', 'waiting', 'late', 'exit'] as const)
@@ -89,9 +93,10 @@ for (const timing of ['queued', 'waiting', 'late', 'exit'] as const)
 
       const initial = coordinator.send('Review the database change');
 
-      await when(
-        coordinator,
+      await onChange(
+        coordinator.subscribe,
         () => coordinator.snapshot.skills[0]?.name === 'result-1',
+        t.signal,
       );
 
       await emit({
@@ -100,7 +105,7 @@ for (const timing of ['queued', 'waiting', 'late', 'exit'] as const)
         state: 'idle',
       });
 
-      await initial;
+      await unlessAborted(initial, t.signal);
 
       if (!written)
         await emit({
@@ -114,8 +119,10 @@ for (const timing of ['queued', 'waiting', 'late', 'exit'] as const)
       if (written) await source.children[0]!.inputs(4);
 
       if (timing === 'waiting') {
-        await when(coordinator, () =>
-          coordinator.snapshot.queue.includes('Queued follow-up'),
+        await onChange(
+          coordinator.subscribe,
+          () => coordinator.snapshot.queue.includes('Queued follow-up'),
+          t.signal,
         );
 
         assert.equal(coordinator.snapshot.queueOwned, true);
@@ -151,7 +158,7 @@ for (const timing of ['queued', 'waiting', 'late', 'exit'] as const)
 
       if (timing === 'exit') {
         source.children[0]!.kill();
-        await sent!;
+        await unlessAborted(sent!, t.signal);
         assert.equal(codex.inputs.length, 0);
 
         assert.ok(
@@ -179,14 +186,15 @@ for (const timing of ['queued', 'waiting', 'late', 'exit'] as const)
         });
       }
 
-      if (sent) await sent;
+      if (sent) await unlessAborted(sent, t.signal);
 
-      await when(
-        coordinator,
+      await onChange(
+        coordinator.subscribe,
         () =>
           coordinator.snapshot.conversation!.agent === 'codex' &&
           coordinator.snapshot.phase === 'idle' &&
           codex.inputs.length === 2,
+        t.signal,
       );
 
       assert.equal(
