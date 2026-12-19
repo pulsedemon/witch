@@ -554,6 +554,7 @@ test('an opencode familiar stopped while its terminal report waits on a Witch th
     assert.match(await readFile(f.report, 'utf8'), /Witch exited/);
   } finally {
     witch.release();
+    f.child.kill('SIGTERM');
     await f.exit();
   }
 });
