@@ -160,6 +160,8 @@ function selector(
     ...preloads,
   );
 
+  // a poll written after the helper exits fails with EPIPE; the awaited result reports that exit instead
+  child.stdin!.on('error', () => {});
   const stderr = createInterface({ input: child.stderr! });
   const lines = stderr[Symbol.asyncIterator]();
 
