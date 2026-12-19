@@ -80,7 +80,6 @@ export interface MergeCleanup {
   deferred?: string;
 }
 
-/** `'edited'` is a tracked change the status line can miss, such as one inside a submodule, so the watch retries on a timer. */
 export type CleanupResult =
   boolean | 'changed' | 'edited' | 'interrupted' | 'retry';
 
@@ -838,11 +837,14 @@ async function resumeCheck(
 
   if (progress.switchHead) {
     const status = await read(git);
+
+    // an unborn branch has no HEAD to read, and is never the recorded switch
+    if (!status.commit) return 'changed';
+
     const head = await git('rev-parse', 'HEAD');
+    const here = arrived(progress, base, status, head);
 
-    if (changed(status)) return 'edited';
-
-    if (arrived(progress, base, status, head)) {
+    if (here) {
       const installed =
         progress.install?.root === progress.plans?.root
           ? progress.install?.checkout
@@ -859,12 +861,15 @@ async function resumeCheck(
         (progress.pull?.done || head !== progress.pull?.target)
       )
         return 'changed';
-
-      progress.moved = true;
-
-      if (progress.pull) reconcilePull(progress.pull, head);
     } else if (progress.moved || status.branch !== branch || head !== commit)
       return 'changed';
+
+    // only a checkout still at the recorded switch can resume once its edit is gone
+    if (changed(status)) return 'edited';
+
+    if (here) progress.moved = true;
+
+    if (here && progress.pull) reconcilePull(progress.pull, head);
 
     if (
       progress.deleted?.includes(branch) &&
