@@ -24,7 +24,7 @@ interface Merge {
     due?: boolean;
     timer: NodeJS.Timeout;
   };
-  /** deferred attempts that gave a reason since the attempt last ended. a deferral without one doesn't reset it */
+  /** deferred attempts that gave a reason, reset when cleanup is interrupted or settles. a deferral without one doesn't reset it */
   deferrals?: number;
   /** reasons already posted */
   told?: Set<string>;
@@ -239,7 +239,6 @@ export function watchMerges(
       repository.unfollow(pullRequest.url);
     };
 
-    /** a deferred attempt says why from the third in a row on. */
     const deferred = (why: string | undefined) => {
       merge.running = false;
 
