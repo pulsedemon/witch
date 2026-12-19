@@ -7,7 +7,7 @@
     "witch": "dist/cli.js"
   },
   "engines": {
-    "node": ">=24"
+    "node": "^24.0.0 || >=26.0.0"
   },
   "packageManager": "pnpm@10.34.7",
   "scripts": {
