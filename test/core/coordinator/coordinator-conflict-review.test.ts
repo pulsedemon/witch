@@ -15,6 +15,7 @@ import {
   codexRoute,
   follow,
   resolved,
+  reviewedDigests,
 } from '../../fixtures/review-harness.js';
 import { scratch } from '../../fixtures/scratch.js';
 
@@ -220,7 +221,7 @@ async function review(
 
     return json({
       declined: [],
-      screened: { [file]: createHash('sha256').update(correct).digest('hex') },
+      screened: { [files]: createHash('sha256').update(correct).digest('hex') },
     });
   };
 
@@ -245,7 +246,7 @@ async function review(
 
       if (drift) await write(file, drift);
     } else if (prompt.startsWith('Witch review:') && correct !== undefined) {
-      await write(file, correct);
+      await write(files, correct);
     } else if (prompt.startsWith(follow)) await write('helper.js', helper);
   };
 
@@ -332,7 +333,7 @@ test.for(['HEAD^{tree}', 'HEAD:plan.md', 'HEAD:guide.md'])(
     );
 
     // without comparisons, the first read of the missing object belongs to staging
-    const { rounds, corrections, result } = await review(
+    const { rounds, corrections, result, prompt } = await review(
       m,
       () => ({ findings: [] }),
       {
@@ -345,6 +346,7 @@ test.for(['HEAD^{tree}', 'HEAD:plan.md', 'HEAD:guide.md'])(
 
     assert.deepEqual(rounds, []);
     assert.deepEqual(corrections, []);
+    assert.match(prompt, /could not stage .* spell review/);
 
     assert.match(
       result,
@@ -352,6 +354,76 @@ test.for(['HEAD^{tree}', 'HEAD:plan.md', 'HEAD:guide.md'])(
     );
   },
 );
+
+test('a context object lost after reviewers launch stops a repair without a spell fallback', async (t) => {
+  const m = await merge(t);
+  await m.write('plan.md', '[Guide](guide.md#guide)\n');
+  await m.write('guide.md', '# Guide\n');
+  const repairHead = await m.commit('add linked guide');
+  const oid = (await m.at('rev-parse', 'HEAD:guide.md')).trim();
+  const object = join(m.s.cwd, '.git/objects', oid.slice(0, 2), oid.slice(2));
+
+  const { rounds, result, prompt } = await review(
+    m,
+    async () => {
+      await rename(object, join(m.s.cwd, 'parked-object'));
+
+      return { findings: [] };
+    },
+    { files: 'plan.md', repairHead, repairContext: null, outgoingPatch: null },
+  );
+
+  assert.equal(rounds.length, 1);
+  assert.match(result, /committed review context could not read guide\.md/);
+  assert.doesNotMatch(prompt, /could not stage/);
+});
+
+test('a context object lost before verification launches stops it with the spell fallback', async (t) => {
+  const m = await merge(t);
+  await m.write('plan.md', '[Guide](guide.md#guide)\n');
+  await m.write('guide.md', '# Guide\n');
+  const repairHead = await m.commit('add linked guide');
+  const oid = (await m.at('rev-parse', 'HEAD:guide.md')).trim();
+  const object = join(m.s.cwd, '.git/objects', oid.slice(0, 2), oid.slice(2));
+
+  const { rounds, result, prompt } = await review(
+    m,
+    async () => {
+      await rename(object, join(m.s.cwd, 'parked-object'));
+
+      return { findings: [{ ...label, file: 'plan.md', blocking: true }] };
+    },
+    {
+      files: 'plan.md',
+      repairHead,
+      repairContext: null,
+      outgoingPatch: null,
+      correct: '[Guide](guide.md#guide) again\n',
+    },
+  );
+
+  assert.equal(rounds.length, 1);
+  assert.match(result, /committed review context could not read guide\.md/);
+  assert.match(prompt, /could not stage .* spell review/);
+});
+
+test('a repair whose checkout target differs from its screened commit gets no spell fallback', async (t) => {
+  const m = await merge(t);
+  await m.write('plan.md', '# Plan\n');
+  const repairHead = await m.commit('add plan');
+  await m.write('plan.md', '# Edited after screening\n');
+
+  const { rounds, result, prompt } = await review(m, () => ({ findings: [] }), {
+    files: 'plan.md',
+    repairHead,
+    repairContext: null,
+    outgoingPatch: null,
+  });
+
+  assert.deepEqual(rounds, []);
+  assert.match(result, /reviewed bytes do not match the prepared commit/);
+  assert.doesNotMatch(prompt, /could not stage/);
+});
 
 test('only an active conflict repair can supply a screened head and it cannot omit it', async (t) => {
   const s = await setup(t);
@@ -428,17 +500,17 @@ test('a conflict review separates a base defect and publishes exactly the review
 
     assert.match(
       instruction,
-      /For a settled Witch review, verify the staged commit named in the outcome/,
+      /For a settled Witch review, verify the staged commit in Witch's continuation instruction/,
     );
 
     assert.match(
       instruction,
-      /If staging failed .*verify the exact outgoing commit and its contents against what that spell reviewed/,
+      /If Witch's continuation instruction says staging failed .*verify the exact outgoing commit and its contents against what that spell reviewed/,
     );
   }
 
   const staged = /outside the targets from commit ([a-f0-9]+)\./.exec(
-    result,
+    prompt,
   )![1]!;
 
   assert.equal(staged, m.tip);
@@ -835,6 +907,10 @@ test('verification accepts a discovery fix and reports inherited and new minor f
   assert.equal(corrections.length, 1);
   assert.match(result, /settled: round 2/);
   assert.match(result, /Inherited from the merged base: .*division by zero/);
+
+  assert.deepEqual(reviewedDigests(prompt, 'checkout'), {
+    [file]: createHash('sha256').update(correct).digest('hex'),
+  });
 
   assert.match(
     result,

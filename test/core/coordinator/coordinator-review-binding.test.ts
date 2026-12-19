@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test, vi } from 'vitest';
@@ -18,6 +19,7 @@ import {
   harness,
   names,
   reported,
+  reviewedDigests,
   settled,
 } from '../../fixtures/review-harness.js';
 import { scratch } from '../../fixtures/scratch.js';
@@ -75,6 +77,68 @@ const noticed = (h: Harness, start: string) =>
   );
 
 const left = 'the checkout left ';
+
+test('restoring the outgoing blob after reviewers saw a queued edit requires fresh review', async (t) => {
+  const h = await committed(t);
+  const file = join(h.cwd, 'plan.md');
+  await writeFile(file, 'for publication\n');
+  await run(h, 'commit', '--quiet', '-am', 'prepare change');
+  const tip = await run(h, 'rev-parse', 'HEAD');
+  const outgoing = (await git('-C', h.cwd, 'diff', 'other', tip)).stdout;
+
+  const blob = (await git('-C', h.cwd, 'cat-file', 'blob', tip + ':plan.md'))
+    .stdout;
+
+  const digest = createHash('sha256').update(blob).digest('hex');
+  const edit = 'seen only in the review\r\n';
+
+  const gate = await request(
+    h,
+    { edit: () => writeFile(file, edit), restore: () => writeFile(file, blob) },
+    outgoing,
+  );
+
+  await h.coordinator.send('edit');
+
+  h.state.during = async () => {
+    void h.coordinator.send('restore');
+  };
+
+  gate.open();
+  await when(h.coordinator, () => followUps(h).length === 1);
+  await settled(h);
+  assert.equal(await readFile(file, 'utf8'), blob);
+  assert.ok(h.rounds[0]!.brief.includes(edit));
+  const { prompt, author } = followUps(h)[0]!;
+  assert.equal(author, 'witch');
+  assert.match(prompt, /verify the outgoing Git blobs/);
+
+  assert.match(
+    prompt,
+    /Missing or mismatched evidence requires a fresh review/,
+  );
+
+  assert.ok(prompt.includes(`outside the targets from commit ${tip}.`));
+  const reviewed = reviewedDigests(prompt, 'checkout');
+
+  assert.equal(
+    reviewed['plan.md'],
+    createHash('sha256').update(edit).digest('hex'),
+  );
+
+  assert.notEqual(reviewed['plan.md'], digest);
+  assert.doesNotMatch(reported(h), /SHA-256/);
+  h.state.during = undefined;
+  const fresh = await request(h, {}, outgoing);
+  fresh.open();
+  await when(h.coordinator, () => followUps(h).length === 2);
+  await settled(h);
+  assert.ok(h.rounds[1]!.brief.includes(blob));
+
+  assert.deepEqual(reviewedDigests(followUps(h)[1]!.prompt, 'checkout'), {
+    'plan.md': digest,
+  });
+});
 
 test.for([
   ['an ordinary request', undefined],
