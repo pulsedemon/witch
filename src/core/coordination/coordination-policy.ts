@@ -199,7 +199,7 @@ export function watchClaimPolicy(
     },
     delivered: (snapshot) => {
       if (running) {
-        overlapped = true;
+        overlapped ||= requiresClaim(snapshot) !== attempted;
 
         return;
       }

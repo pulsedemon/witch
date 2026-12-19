@@ -529,6 +529,16 @@ test('context delivered during a refused steer is followed by the current policy
     );
 });
 
+test('context delivered during a steer with the same policy sends nothing more', async () => {
+  const steer = heldSteer();
+  const turn = watched(solo, steer.reply);
+  await turn.publish(joined);
+  await turn.delivered(joined);
+  await steer.settle(true);
+  turn.stop();
+  assert.equal(turn.steers.length, 1);
+});
+
 test('context delivered during an accepted steer is followed by the current policy', async () => {
   const steer = heldSteer();
   const turn = watched(joined, steer.reply);
