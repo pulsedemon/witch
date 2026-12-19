@@ -42,8 +42,9 @@ function invoke(
 
   const child = operation.child;
 
+  // close also fires after a spawn error, which never emits exit
   const ended = new Promise<void>((resolve) =>
-    child.once('exit', () => resolve()),
+    child.once('close', () => resolve()),
   );
 
   register(async () => {
@@ -270,12 +271,13 @@ test(
 
     assert.equal(recommendation.outcome.kind, 'claimed');
     await first.finish();
-    waiting.poll();
-    const ready = await granted(waiting.result);
-    assert.equal(ready.selection.ticket.id, queuedSecond!.id);
+    // the tail polls first, so a grant to whichever helper polls next would fail here
     last.poll();
     await last.received('waiting');
     assert.equal(c.coordination.snapshot.ownSelection?.position, 2);
+    waiting.poll();
+    const ready = await granted(waiting.result);
+    assert.equal(ready.selection.ticket.id, queuedSecond!.id);
 
     assert.deepEqual(
       ready.snapshot.peers.find((peer) => peer.claim)?.claim?.references,
@@ -308,17 +310,22 @@ test(
 test('a waiting helper can cancel without ending its native turn and rejoin at the tail', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
   const f = await coordinationFixture(cleanup);
+  await f.checkout('D');
 
   const a = await f.start(),
-    b = await f.start('B');
+    b = await f.start('B'),
+    c = await f.start('D');
 
   const first = await selectionTurn(cleanup, a),
-    second = await selectionTurn(cleanup, b);
+    second = await selectionTurn(cleanup, b),
+    third = await selectionTurn(cleanup, c);
 
   const head = await first.select();
   const waiting = selector(cleanup, f.root, b.coordination['host'], second);
   await waiting.received('waiting');
   const ticket = (await f.registry.state()).selections[1]!;
+  const behind = await third.select();
+  assert.equal(behind.position, 3);
 
   const cancel = await invoke(
     cleanup,
@@ -335,12 +342,12 @@ test('a waiting helper can cancel without ending its native turn and rejoin at t
   assert.match(cancelled.stderr, new RegExp(`${ticket.id}: queued #2`));
   assert.equal(b.coordinator.snapshot.phase, 'running');
   const rejoined = await second.select();
-  assert.equal(rejoined.position, 2);
+  assert.equal(rejoined.position, 3);
   assert.notEqual(rejoined.ticket.id, ticket.id);
 
   assert.deepEqual(
     (await f.registry.state()).selections.map((ticket) => ticket.id),
-    [head.ticket.id, rejoined.ticket.id],
+    [head.ticket.id, behind.ticket.id, rejoined.ticket.id],
   );
 });
 
