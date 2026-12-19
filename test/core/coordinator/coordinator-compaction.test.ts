@@ -9,6 +9,7 @@ import {
   unitFixture,
 } from '../../fixtures/coordinator.js';
 import { TurnGate } from '../../fixtures/agent.js';
+import { setup as balancing } from '../../fixtures/coordinator-balancing.js';
 import { within } from '../../fixtures/within.js';
 import type { TurnResult } from '../../../src/agents/types.js';
 
@@ -73,6 +74,93 @@ test('manual compaction preserves the conversation and makes persisted resume re
   } finally {
     await c.close();
   }
+});
+
+for (const moved of [false, true])
+  test(
+    moved
+      ? 'a checkout change during a compaction rebuild prevents review dispatch'
+      : 'compaction during the final review check restores memory before dispatch',
+    async (t) => {
+      const { coordinator, a, project } = await unitFixture();
+      t.onTestFinished(() => coordinator.close());
+      await coordinator.send('seed');
+      const { options } = a.sessions.at(-1)!;
+      let compacted = false;
+      let refusal: string | undefined;
+
+      await coordinator['turns'].continueReview(
+        {
+          argument: 'file.ts',
+          outcome: ['checked'],
+          binding: { cwd: project },
+        },
+        {
+          pending: () => false,
+          inputWaiting: () => false,
+          refused: (reason) => (refusal = reason),
+          checkTip: async () => {
+            if (compacted) return moved ? 'checkout changed' : undefined;
+
+            compacted = true;
+            options.onEvent({ type: 'compacted' });
+          },
+        },
+      );
+
+      if (moved) {
+        assert.equal(refusal, 'checkout changed');
+        assert.equal(a.inputs.length, 1);
+      } else {
+        assert.equal(a.inputs.length, 2);
+        assert.equal(a.inputs[1]!.purpose, 'review-continuation');
+        assert.match(a.inputs[1]!.context!, /Fixture memory snapshot/);
+      }
+    },
+  );
+
+test('an unread handoff summary rebuilt after compaction travels with the next prompt', async (t) => {
+  const { coordinator, codex } = await balancing(t);
+  await coordinator.send('First');
+  codex.failNext = true;
+  await coordinator.send('Moved');
+  const { session, options } = codex.sessions.at(-1)!;
+  const move = coordinator.snapshot.conversation!.handoff!;
+  assert.equal(move.contextSession, session.info.id);
+  const shell = session.shell.bind(session);
+
+  session.shell = async (...args) => {
+    const result = await shell(...args);
+    options.onEvent({ type: 'compacted' });
+
+    return result;
+  };
+
+  let rebuilt: string | undefined;
+
+  vi.spyOn(session, 'send').mockImplementationOnce(async (_, input) => {
+    assert.ok(await input!.canStart!());
+    input!.onWrite!('context');
+    rebuilt = input!.context;
+
+    return {
+      status: 'interrupted',
+      text: '',
+      inputUnsent: true,
+      contextUnread: true,
+    };
+  });
+
+  await coordinator.send('!pwd');
+  assert.match(rebuilt!, /Pending task context from claude/);
+  await coordinator.send('Resume');
+  assert.deepEqual(codex.shells, ['pwd']);
+  assert.equal(codex.inputs.at(-1)!.prompt, 'Resume');
+
+  assert.match(
+    codex.inputs.at(-1)!.context!,
+    /Pending task context from claude/,
+  );
 });
 
 test('automatic native replacement cannot be undone by successful ordinary-turn finalization', async () => {
