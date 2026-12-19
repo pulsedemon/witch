@@ -999,6 +999,10 @@ export class Coordinator {
     });
   }
 
+  get peerPaused(): boolean {
+    return this.pauses.held;
+  }
+
   cleaning<T>(work: CleanupWork<T>) {
     let result: T;
 

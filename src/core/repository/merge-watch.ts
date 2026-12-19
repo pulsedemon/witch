@@ -15,7 +15,7 @@ interface Merge {
   /** its cleanup runs now, or waits for a repository change or its retry timer */
   waiting?: boolean;
   timer?: NodeJS.Timeout;
-  /** an attempt is in flight; `waiting` alone doesn't say so, since a repository publish clears it mid-attempt */
+  /** a repository update clears `waiting` even while an attempt is running */
   running?: boolean;
   /** why this merge is held and for whom. `due` once it has been held 15 s */
   held?: {
@@ -37,13 +37,9 @@ interface Merge {
 }
 
 /**
- * cleans up a merged branch while its checkout is clean and the conversation is idle without errors or queued prompts:
- * the checked-out branch's own pull request, and those the repository watch follows for branches the checkout left,
- * each with its own wait, retry and progress. a cleanup that found the checkout changed waits for a repository change,
- * other deferred cleanups retry after five seconds or a repository change. interrupted and retryable work keeps its
- * progress across checkout changes; completed work, ordinary failures and interrupted work whose progress couldn't be
- * confirmed aren't retried or followed. a merge held back for 15 s, or deferred three times running, says why in the
- * transcript, once per reason.
+ * each merged head keeps its own progress and retry schedule after the checkout leaves its branch.
+ * cleanup waits for an idle, unpaused conversation and a clean checkout. recorded install retries use the same
+ * conversation checks but assess the install checkout independently.
  */
 export function watchMerges(
   repository: Pick<RepositoryWatch, 'snapshot' | 'subscribe' | 'unfollow'>,
@@ -51,6 +47,8 @@ export function watchMerges(
     Coordinator,
     | 'snapshot'
     | 'subscribe'
+    | 'coordination'
+    | 'peerPaused'
     | 'cleanUpMerge'
     | 'cleaning'
     | 'notice'
@@ -59,6 +57,7 @@ export function watchMerges(
   install?: string,
   due: typeof retryDue = retryDue,
 ): () => void {
+  const { coordination } = coordinator;
   const merges = new Map<string, Merge>();
   let pending: NodeJS.Immediate | undefined;
   let stopped = false;
@@ -71,9 +70,9 @@ export function watchMerges(
     return !conversation || phase === 'starting' || phase === 'closing';
   };
 
-  /** what keeps a merged pull request's cleanup from starting now, or nothing. */
   const gate = (status: Repository | undefined) => {
-    const { phase, error, nativeRunning, queue } = coordinator.snapshot;
+    const { phase, error, conversation, nativeRunning, sourceReserved, queue } =
+      coordinator.snapshot;
 
     // the notice ends every reason with its own period
     if (error)
@@ -81,10 +80,18 @@ export function watchMerges(
 
     if (phase !== 'idle') return `the conversation's phase is ${phase}`;
 
+    if (coordinator.peerPaused) return 'a peer paused this conversation';
+
+    if (
+      coordination &&
+      conversation &&
+      !coordination.events.pauses(conversation.id)
+    )
+      return "Witch hasn't read this conversation's pauses yet";
+
     if (nativeRunning) return 'the native agent is still running';
 
-    if (coordinator.snapshot.sourceReserved)
-      return 'the source still owns a steered prompt';
+    if (sourceReserved) return 'the source still owns a steered prompt';
 
     if (queue.length) return 'a prompt is queued';
 
@@ -275,7 +282,7 @@ export function watchMerges(
         // another pull request may be due, and a repository change during the run already ended this one's wait
         schedule();
       },
-      // a failed cleanup shows its error; operate can't refuse, since the phase was checked this tick
+      // operate checks the phase in the same tick, so a rejection is a reported cleanup failure
       () => {
         settle();
         schedule();
@@ -283,7 +290,7 @@ export function watchMerges(
     );
   };
 
-  // after the publish that called it: a turn's end settles its queue and error after publishing idle
+  // a turn settles its queue and error after publishing idle
   const schedule = () => {
     if (!stopped) pending ??= setImmediate(check);
   };
@@ -344,7 +351,12 @@ export function watchMerges(
     ? setInterval(() => void refresh().catch(() => undefined), 30_000).unref()
     : undefined;
 
-  const stops = [repository.subscribe(retry), coordinator.subscribe(schedule)];
+  const stops = [
+    repository.subscribe(retry),
+    coordinator.subscribe(schedule),
+    ...(coordination ? [coordination.subscribe(schedule)] : []),
+  ];
+
   schedule();
 
   return () => {
