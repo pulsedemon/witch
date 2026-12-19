@@ -135,6 +135,7 @@ Check these native interfaces when upgrading a runtime. Some are experimental or
 | Codex    | `debug models`, `thread/unsubscribe`                                         | Resolve compaction capacity and reload idle sessions when its limit changes. |
 | Codex    | `thread/backgroundTerminals/list`, `thread/backgroundTerminals/terminate`    | Background command identity and cleanup.                                     |
 | Codex    | `runtimeWorkspaceRoots` on `thread/start`, `thread/resume` and `thread/fork` | Conversation and memory directory access.                                    |
+| Codex    | `approvalPolicy` and `approvalsReviewer`                                     | Show Codex's approval mode. The live check sets the reviewer to `user`.      |
 | Codex    | `permissions` and `activePermissionProfile`                                  | Select and verify read-only profiles for reviews and automatic peer answers. |
 | Codex    | `additionalContext` on `turn/start` and `turn/steer`                         | Deliver familiar reports separately from user input.                         |
 | Claude   | `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS`                                      | Native idle and turn completion.                                             |
