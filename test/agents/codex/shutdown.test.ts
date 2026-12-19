@@ -3,14 +3,19 @@ import { readFile, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeMarker } from '../../fixtures/codex-markers.js';
 import { test, vi } from 'vitest';
-import { fixture, close } from '../../fixtures/codex-adapter.js';
-import { settled, within } from '../../fixtures/within.js';
+import { fixture, close, replyTo } from '../../fixtures/codex-adapter.js';
+import { settled, unlessAborted, within } from '../../fixtures/within.js';
 
 for (const phase of ['start', 'response', 'completion', 'late response'])
   test(`Codex interruption closes a session stuck waiting for turn ${phase}`, async ({
     signal,
   }) => {
-    const { session, cwd, child, written, events } = await fixture();
+    const reply = replyTo('turn/interrupt');
+
+    const { session, cwd, child, written, events } = await fixture(
+      undefined,
+      reply,
+    );
 
     try {
       if (phase !== 'completion')
@@ -34,15 +39,21 @@ for (const phase of ['start', 'response', 'completion', 'late response'])
       const started = performance.now();
       const interruption = session.interrupt({ deadline: started + 3200 });
 
-      if (phase === 'completion') await written('replied', signal);
+      if (phase === 'completion') await unlessAborted(reply.replied, signal);
       else if (phase !== 'start') await written('interrupt.json', signal);
 
       if (phase === 'late response') child.stdin.end();
 
       await vi.advanceTimersByTimeAsync(200);
       vi.useRealTimers();
-      await within(interruption, 2500, 'bounded interrupt');
-      assert.equal((await turn).status, 'interrupted');
+
+      const [, result] = await within(
+        Promise.all([interruption, turn]),
+        2500,
+        'bounded interrupt',
+      );
+
+      assert.equal(result.status, 'interrupted');
 
       if (phase === 'late response')
         assert.deepEqual(
@@ -97,6 +108,7 @@ test('Codex restart does not acquire the interrupt escalation deadline', async (
     await within(interrupting, 2000, 'released restart interrupt');
     assert.equal((await turn).status, 'interrupted');
   } finally {
+    vi.useRealTimers();
     await close(session, cwd);
   }
 });
@@ -119,12 +131,17 @@ test('a successful Codex interruption leaves a fresh budget for the next turn', 
     });
 
     await writeMarker(cwd, 'release');
-    await interrupting;
+    await unlessAborted(interrupting, signal);
     assert.equal((await first).status, 'interrupted');
     await unlink(join(cwd, 'release'));
     await vi.advanceTimersByTimeAsync(250);
     const second = session.send('hold');
-    assert.equal(await session.steer('second turn'), true);
+
+    assert.equal(
+      await unlessAborted(session.steer('second turn'), signal),
+      true,
+    );
+
     const stopping = session.interrupt({ deadline: performance.now() + 3200 });
     await vi.advanceTimersByTimeAsync(50);
     vi.useRealTimers();
@@ -135,6 +152,7 @@ test('a successful Codex interruption leaves a fresh budget for the next turn', 
     assert.equal((await second).status, 'interrupted');
     assert.equal(session.closed, false);
   } finally {
+    vi.useRealTimers();
     await close(session, cwd);
   }
 });

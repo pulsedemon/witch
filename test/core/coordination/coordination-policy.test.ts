@@ -199,7 +199,7 @@ test('a reservation retains claim instructions without a same-project peer', asy
   assert.equal(input.snapshot.error, undefined);
   assert.deepEqual(input.snapshot.peers, []);
   assert.equal(input.snapshot.reservations.length, 1);
-  assert.match(input.instructions, /--claim/);
+  assert.match(input.instructions, /Before starting a new task/);
   assert.match(input.context, /Claim any unclaimed task already underway/);
   assert.equal((await a.claim('task:reserved')).kind, 'conflict');
 });
@@ -221,7 +221,7 @@ test('an unregistered owner retains claim instructions', async (t) => {
     [legacy.id],
   );
 
-  assert.match(input.instructions, /--claim/);
+  assert.match(input.instructions, /Before starting a new task/);
   assert.match(input.context, /Claim coordination is required/);
 });
 
@@ -247,7 +247,7 @@ test('failed discovery never grants solo policy', async (t) => {
   assert.deepEqual(input.snapshot.peers, []);
   assert.deepEqual(input.snapshot.reservations, []);
   assert.ok(input.snapshot.error);
-  assert.match(input.instructions, /--claim/);
+  assert.match(input.instructions, /Before starting a new task/);
   assert.match(input.context, /Coordination is unavailable/);
   assert.match(input.context, /Claim coordination is required/);
   assert.doesNotMatch(input.context, /New work needs no claim/);
@@ -398,7 +398,11 @@ function heldSteer() {
 }
 
 test('a turn that starts on a failure gets no update when it recovers alone', async () => {
-  const turn = watched({ ...solo, error: 'Coordination request expired.' });
+  const turn = watched({
+    ...solo,
+    error: 'Coordination discovery failed: EACCES: permission denied.',
+  });
+
   await turn.publish(solo);
   turn.stop();
   assert.deepEqual(turn.steers, []);
@@ -406,7 +410,12 @@ test('a turn that starts on a failure gets no update when it recovers alone', as
 
 test('owners that vanish during a failure are released only once it clears', async () => {
   const turn = watched({ ...solo, peers: [peer] });
-  await turn.publish({ ...solo, error: 'Coordination request expired.' });
+
+  await turn.publish({
+    ...solo,
+    error: 'Coordination discovery failed: EACCES: permission denied.',
+  });
+
   assert.deepEqual(turn.steers, []);
   await turn.publish(solo);
   turn.stop();
@@ -439,7 +448,7 @@ test('an owner listed beside a failure enables claims at once and is named', asy
         agent: 'codex',
       },
     ],
-    error: 'Coordination request expired.',
+    error: 'Coordination discovery failed: EACCES: permission denied.',
   });
 
   turn.stop();
@@ -447,6 +456,12 @@ test('an owner listed beside a failure enables claims at once and is named', asy
   const [header, status, owners] = turn.steers[0]!.split('\n');
   assert.equal(header, 'Witch coordination update:');
   assert.match(status!, /^Claim coordination is required/);
+
+  assert.match(
+    status!,
+    /Start new claimed work only after a --peers --json query succeeds/,
+  );
+
   assert.match(owners!, /peer-session/);
   assert.match(owners!, /task:projects\/p:reserved/);
   assert.match(owners!, /legacy-session/);
