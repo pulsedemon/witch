@@ -1365,15 +1365,20 @@ test('queued writes kept by one store are taken back by another, and an unreadab
     );
 
   syncBuiltinESMExports();
+  let taken: QueuedWrite[];
 
   try {
-    const taken = await taker.takeQueuedWrites();
-    assert.equal(taken.length, 2);
-    assert.deepEqual(new Set(taken), new Set([writes[0], writes[1]]));
+    taken = await taker.takeQueuedWrites();
   } finally {
     removing.mockRestore();
     syncBuiltinESMExports();
   }
 
+  assert.equal(taken.length, 1);
   assert.deepEqual(await readdir(directory), [stuck]);
+  // the batch left on disk comes back whole on the next take, and only then
+  const later = await taker.takeQueuedWrites();
+  assert.equal(later.length, 1);
+  assert.deepEqual(new Set([...taken, ...later]), new Set(writes.slice(0, 2)));
+  assert.deepEqual(await readdir(directory), []);
 });

@@ -494,27 +494,27 @@ export class CoordinationStore {
     );
   }
 
-  /** removes the saved files only once every one has parsed, so a bad file loses nothing; a file whose removal fails stays for the next start, and replaying it, like another Witch taking it too, only repeats idempotent writes. */
+  /** removes the saved files only once every one has parsed, so a bad file loses nothing, and returns the writes of each file it removed; a file it can't remove stays whole for the next start. another Witch taking them too only repeats idempotent writes. */
   async takeQueuedWrites(): Promise<QueuedWrite[]> {
     const directory = join(this.directory, 'queued-writes');
-    const files: string[] = [];
-    const writes: QueuedWrite[] = [];
+    const batches: { file: string; writes: QueuedWrite[] }[] = [];
 
     for (const name of await readdir(directory)) {
       if (!name.endsWith('.json')) continue;
 
       const file = join(directory, name);
-      const saved = await readJson(file, z.array(queuedWriteSchema));
+      const writes = await readJson(file, z.array(queuedWriteSchema));
 
-      if (!saved) continue;
-
-      files.push(file);
-      writes.push(...saved);
+      if (writes) batches.push({ file, writes });
     }
 
-    await Promise.allSettled(files.map((file) => rm(file, { force: true })));
+    const removals = await Promise.allSettled(
+      batches.map(({ file }) => rm(file, { force: true })),
+    );
 
-    return writes;
+    return batches.flatMap(({ writes }, i) =>
+      removals[i]!.status === 'fulfilled' ? writes : [],
+    );
   }
 
   /** the pauses the conversation issued or receives. */
