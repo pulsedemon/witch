@@ -433,54 +433,54 @@ test.for([
   },
 );
 
-test('a blocker on untouched text settles after a based review declines it on cause', async (t) => {
+test('a patch review sends a decline confirmed on cause alone to the final correction', async (t) => {
   const h = await outgoingReview(t);
-
-  const reason =
-    'Line 5 is unchanged from the base and the edit to line 15 does not affect it.';
+  const reason = 'The edit to line 15 does not affect line 5.';
+  const evidence = 'Line 5 is unchanged and independent of line 15.';
 
   h.state.outcome = (round, { runtime }) =>
     round === 1
       ? runtime === 'claude'
         ? { findings: [{ line: 5, blocking: true }] }
         : {}
-      : { verdicts: [{ blocker: 1, verdict: 'declined', evidence: reason }] };
+      : {
+          verdicts: [
+            { blocker: 1, verdict: 'declined', evidence, causeOnly: true },
+          ],
+        };
+
+  const decline = { declined: [{ blocker: 1, reason, cause: true }] };
 
   h.claude.reply = (prompt) =>
-    prompt.startsWith('Witch review:')
-      ? `\`\`\`json\n${JSON.stringify({ declined: [{ blocker: 1, reason }] })}\n\`\`\``
+    prompt.startsWith('Witch review: this round')
+      ? `\`\`\`json\n${JSON.stringify(decline)}\n\`\`\``
       : undefined;
 
   await requestAndContinue(h, suppliedPatch);
   assert.equal(h.rounds.length, 2);
-
-  for (const { brief } of h.rounds)
-    assert.ok(brief.includes(suppliedPatchSection));
-
-  assert.equal(h.correctionPrompts().length, 1);
-  const correction = h.correctionPrompts()[0]!;
-  assert.ok(h.correctionReports()[0]!.includes(suppliedPatchSection));
-
-  assert.match(
-    correction,
-    /with evidence that neither the outgoing change nor an edit made during this review introduced the defect or made it worse/,
-  );
+  const { brief } = h.rounds[1]!;
+  assert.ok(h.rounds[0]!.brief.includes(suppliedPatchSection));
+  assert.ok(brief.includes(suppliedPatchSection));
+  const [discovery, final] = h.correctionPrompts();
+  const [first, last] = h.correctionReports();
+  assert.ok(first!.includes(suppliedPatchSection));
 
   assert.match(
-    correction,
-    /Handle each one you decline on that ground as non-blocking/,
+    discovery!,
+    /neither the outgoing change nor an edit made during this review introduced the defect or made it worse\. Add "cause": true only when this is the sole ground for the decline/,
   );
 
-  assert.match(
-    correction,
-    /Fix each other one whose change is small[^\n]* search open and closed issues/,
-  );
-
-  assert.ok(h.rounds[1]!.brief.includes(`Declined: ${reason}`));
+  assert.doesNotMatch(discovery!, /Fix each other one whose change is small/);
+  assert.match(discovery!, /Leave the finding unedited for verification/);
+  assert.match(final!, /Fix each other one whose change is small/);
+  const label = 'Declined as not caused by the outgoing change';
+  assert.ok(last!.includes(`${label}: ${reason}`));
+  assert.ok(brief.includes(`Declined (claimed cause only): ${reason}`));
+  assert.match(brief, /Add "causeOnly": true to its declined verdict only if/);
 
   assert.match(
     reported(h),
-    /settled: round 2 found no blockers in a verification pass · 2 rounds · 1 blocker sent for correction · 1 declined/,
+    /settled: round 2 found no blockers in a verification pass · 2 rounds · 1 blocker sent for correction · 1 declined · 1 non-blocking finding sent/,
   );
 });
 

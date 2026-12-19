@@ -13,7 +13,8 @@ import { PromptDelivery } from '../../src/core/prompt-delivery.js';
 import type { MergeContinuation } from '../../src/core/repository/merge-continuation.js';
 import type { PullRequestRepair } from '../../src/core/repository/pr-repair.js';
 import type { FeedbackController } from '../../src/core/review/feedback-controller.js';
-import type { RetainedReview } from '../../src/core/review/review-run.js';
+import type { RetainedReview } from '../../src/core/review/retained-review.js';
+import { deferredInstruction } from '../../src/core/review/review-continuation.js';
 import type { RuntimeSwitch } from '../../src/core/runtime-switch.js';
 import type { AccountUsage } from '../../src/core/runtime/usage.js';
 import type { SessionLink } from '../../src/core/session-link.js';
@@ -27,6 +28,7 @@ import { TurnRunner } from '../../src/core/turn-runner.js';
 import type { Memory } from '../../src/memory/memory.js';
 import type { Workspace } from '../../src/memory/workspace.js';
 import type { ConversationStore } from '../../src/persistence/store.js';
+import { TurnGate } from '../fixtures/agent.js';
 import { when } from '../fixtures/coordinator.js';
 import { claudeRoute, harness, settled } from '../fixtures/review-harness.js';
 import { record } from '../fixtures/store.js';
@@ -277,6 +279,130 @@ test('a completed report turn leaves the interrupted user turn a handoff continu
   assert.deepEqual(f.conversation.lastTurn, userTurn);
   assert.equal(f.snapshot().completedTurn, '2');
 });
+
+function deferredTag(options: SendOptions) {
+  const { context } = options;
+  assert.ok(context);
+  assert.ok(context.includes(deferredInstruction));
+  assert.ok(!context.includes(report));
+
+  const scope =
+    /only to review outcomes enclosed in <(deferred-review-[0-9a-f-]+)> and <\/\1>/.exec(
+      context,
+    );
+
+  assert.ok(scope);
+
+  return scope[1]!;
+}
+
+test('only deferred outcomes in a mixed batch carry the tag named in trusted context', async () => {
+  const f = fixture(async () => completed);
+  const { id } = f.conversation;
+  f.delivery.automaticHeld = true;
+  const first = 'Outcome of /review a.ts:\nfirst deferred';
+  const ordinary = 'Outcome of /review a.ts:\nordinary';
+  const second = 'Outcome of /review b.ts:\nsecond deferred';
+  await f.report(async () => 'has stale targets', 'stale');
+  f.turns.retainReport(id, { text: first, deferred: true });
+  await f.report();
+  f.turns.retainReport(id, { text: ordinary });
+  f.turns.retainReport(id, { text: second, deferred: true });
+  await f.delivery.send('Read current reports.');
+  const options = f.inputs[0]!.options!;
+  const tag = deferredTag(options);
+
+  assert.doesNotMatch(
+    options.context!,
+    /Outcome of \/review|first deferred|second deferred/,
+  );
+
+  assert.deepEqual(options.familiarReports, [
+    `<${tag}>\n${first}\n</${tag}>`,
+    attributed,
+    ordinary,
+    `<${tag}>\n${second}\n</${tag}>`,
+  ]);
+});
+
+test('the compaction hook and fallback steer restore the tag on the dispatched review outcome', async (t) => {
+  const { coordinator, claude } = await harness(t);
+  const turns = coordinator['turns'];
+  const gate = new TurnGate();
+  claude.gate = gate;
+
+  turns.retainReport(coordinator.snapshot.conversation!.id, {
+    text: report,
+    deferred: true,
+  });
+
+  const turn = coordinator.send('Read the review.');
+
+  try {
+    await gate.entered;
+    const input = claude.inputs.at(-1)!;
+    const tag = deferredTag(input);
+    assert.deepEqual(input.familiarReports, [`<${tag}>\n${report}\n</${tag}>`]);
+    const { options } = claude.sessions.at(-1)!;
+    const restored = await claude.compactionReaders.at(-1)!();
+    assert.equal(deferredTag({ context: restored }), tag);
+    options.onEvent({ type: 'compacted' });
+    assert.equal(claude.contextSteers.length, 0);
+    options.onEvent({ type: 'compacted' });
+    await turns.contextResent;
+    assert.equal(claude.contextSteers.length, 1);
+    assert.equal(deferredTag({ context: claude.contextSteers[0] }), tag);
+  } finally {
+    gate.open();
+    await turn;
+  }
+});
+
+test.for(['setup', 'unread'] as const)(
+  'a deferred outcome keeps its instruction on every retry after an interrupted continuation (%s)',
+  async (stage) => {
+    const unread: TurnResult = {
+      ...interrupted,
+      familiarReportDelivery: 'unread',
+    };
+
+    const results = [unread, completed, completed];
+
+    if (stage === 'unread') results.unshift(unread);
+
+    const f = fixture(async () => results.shift()!);
+
+    const running = f.turns.continueReview(
+      { argument: 'a.ts', outcome: [report], deferred: true },
+      { pending: () => false, inputWaiting: () => false, refused: assert.fail },
+    );
+
+    if (stage === 'setup') f.pause();
+
+    await running;
+    const sent = f.inputs.length;
+    assert.equal(sent, stage === 'setup' ? 0 : 1);
+    await f.delivery.send('Retry.');
+    await f.delivery.drained;
+    await f.delivery.send('After receipt.');
+    const outcome = `Outcome of /review a.ts:\n${report}`;
+    const attempts = f.inputs.slice(sent);
+    assert.equal(attempts.length, 3);
+
+    for (const { options } of attempts.slice(0, 2)) {
+      const tag = deferredTag(options!);
+
+      assert.deepEqual(options!.familiarReports, [
+        `<${tag}>\n${outcome}\n</${tag}>`,
+      ]);
+    }
+
+    const after = attempts[2]!.options!;
+    assert.equal(after.familiarReports, undefined);
+    assert.ok(!after.context?.includes(deferredInstruction));
+    assert.ok(!after.context?.includes(report));
+  },
+);
 
 test('a failed report turn holds the user queue and retries the unread report with the next submission', async () => {
   const started = Promise.withResolvers<void>();

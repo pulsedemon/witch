@@ -1,8 +1,6 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import type { BigIntStats } from 'node:fs';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
-import { setImmediate as yieldToEvents } from 'node:timers/promises';
 import { opencodeConnected } from '../../agents/opencode/connection.js';
 import { joinStops, NativeStop, stopDeadline } from '../../agents/shutdown.js';
 import type { AgentStopOptions, ReviewHold } from '../../agents/types.js';
@@ -26,7 +24,6 @@ import type { ReviewBatch } from './feedback-receipts.js';
 import {
   interruptibleDirectory,
   interruptibleRead,
-  openReviewFile,
   reviewDirectory,
   reviewTargets,
   snapshotTargets,
@@ -36,14 +33,18 @@ import {
 } from './review-files.js';
 import {
   brief,
+  carriedCount,
   correctionPrompt,
+  describeCarried,
   describeCheckFailure,
   describeDiscoveryBlockers,
   describeFinding,
+  discoveryCarry,
   lineCount,
   parseDeclines,
   parseExpansion,
   parseRepairCorrection,
+  repeatsDecline,
   reviewerFindings,
   reviewerProblem,
   reviewNames,
@@ -52,11 +53,18 @@ import {
   reviewerCommand,
   type Correction,
   type DiscoveryBlockers,
+  type DiscoveryCarry,
+  type Finding,
   type FileReview,
   type Texts,
 } from './review.js';
 import { checkTargets, reviewRoot } from './review-checks.js';
 import type { CheckFailure } from './review-checks.js';
+import {
+  retainedTargetCheck,
+  verifyReviewDirectories,
+  type RetainedReview,
+} from './retained-review.js';
 import type { Reviewer, ReviewerResult, Reviewers } from './reviewers.js';
 import { routingView } from '../runtime/familiar-only.js';
 import { modelName, type ModelChoice } from '../runtime/models.js';
@@ -81,6 +89,9 @@ export interface ReviewRequest {
 
   /** the review ended unsettled with blockers its reviewers reported. */
   blockerStop?(): void;
+
+  /** a review that defers non-blocking fixes to its final correction ended unsettled. */
+  deferredStop?(): void;
   stagingFailed?: () => void;
 
   feedback?: {
@@ -98,6 +109,13 @@ interface ReviewHost extends Omit<ReviewRequest, 'finalCorrection'> {
 
   /** the agent asked for it, so a run that never started tells the agent why. */
   requested: boolean;
+  /** present from the blockers-only correction until this request settles. */
+  deferred?: {
+    suggestions: readonly Finding[];
+    discovery: DiscoveryBlockers;
+    verified?: DiscoveryCarry;
+    reportedBlockers?: boolean;
+  };
   coordination:
     | Pick<
         SessionCoordination,
@@ -245,27 +263,32 @@ export class FileReviews {
 
   async run(
     argument: string,
-    host: Omit<ReviewHost, 'lifetime' | 'failed' | 'summary'>,
+    host: Omit<ReviewHost, 'lifetime' | 'failed' | 'summary' | 'deferred'>,
   ): Promise<boolean> {
     const lifetime = new ReviewLifetime();
     this.current ??= lifetime;
     const reasons: string[] = [];
     let summarized = false;
+    let settled = false;
+
+    const review: ReviewHost = {
+      ...host,
+      lifetime,
+      failed: this.failed,
+      notice: (text) => {
+        reasons.push(text);
+        host.notice(text);
+      },
+      summary: (text) => {
+        summarized = true;
+        host.retain(text);
+      },
+    };
 
     try {
-      return await runReviewCommand(argument, {
-        ...host,
-        lifetime,
-        failed: this.failed,
-        notice: (text) => {
-          reasons.push(text);
-          host.notice(text);
-        },
-        summary: (text) => {
-          summarized = true;
-          host.retain(text);
-        },
-      });
+      settled = await runReviewCommand(argument, review);
+
+      return settled;
     } catch (error) {
       if (!host.requested) throw error;
 
@@ -281,6 +304,17 @@ export class FileReviews {
         host.retain(
           `Witch could not complete /review ${argument}: ${lifetime.signal.aborted ? 'it was stopped' : (reasons.at(-1) ?? 'it did not start')}`,
         );
+
+      if (!settled && review.deferred) {
+        host.deferredStop?.();
+        const { suggestions, discovery, verified } = review.deferred;
+        const carry = verified ?? discoveryCarry(suggestions, discovery);
+
+        if (!review.deferred.reportedBlockers && discovery.declined.length)
+          host.retain(describeDiscoveryBlockers(discovery));
+
+        if (carriedCount(carry)) host.retain(describeCarried(carry));
+      }
     }
   }
 }
@@ -352,138 +386,6 @@ async function runReviewCommand(
     host.finalCorrection?.(outcome.correctionDigests);
 
   return true;
-}
-
-export interface RetainedReview {
-  reportFile: string;
-  checkTargets(
-    signal: AbortSignal,
-  ): Promise<string | undefined | (() => Promise<string | undefined>)>;
-}
-
-type ReviewDirectory = Awaited<ReturnType<typeof reviewDirectory>>;
-
-async function verifyReviewDirectories(
-  directory: ReviewDirectory,
-  checkout: ReviewDirectory,
-) {
-  await directory.verify();
-
-  if (directory.path !== checkout.path) await checkout.verify();
-}
-
-/** keep one digest per target for later delivery attempts. */
-async function retainedTargetCheck(
-  directory: ReviewDirectory,
-  checkout: ReviewDirectory,
-  control: string,
-  texts: Texts,
-  workers: AbortSignal,
-): Promise<RetainedReview['checkTargets']> {
-  const targets: { path: string; size: number; digest: string }[] = [];
-
-  for (const [name, text] of Object.entries(texts)) {
-    const hash = createHash('sha256');
-    let size = 0;
-
-    // keep the UI responsive when a completed report outlives a large review.
-    for (const [chunk] of text.matchAll(/.{1,16384}/gsu)) {
-      await yieldToEvents();
-      workers.throwIfAborted();
-      hash.update(chunk);
-      size += Buffer.byteLength(chunk);
-    }
-
-    targets.push({
-      path: resolve(directory.path, name),
-      size,
-      digest: hash.digest('hex'),
-    });
-  }
-
-  return (signal) =>
-    interruptibleRead(async () => {
-      await verifyReviewDirectories(directory, checkout);
-      const buffer = Buffer.allocUnsafe(64 * 1024);
-      const changed = 'has a report from before the targets changed';
-      const verified: { path: string; before: BigIntStats }[] = [];
-
-      for (const target of targets) {
-        signal.throwIfAborted();
-
-        const { file, size } = await openReviewFile(
-          target.path,
-          [checkout.path],
-          control,
-        );
-
-        try {
-          if (size !== target.size) return changed;
-
-          const before = await file.stat({ bigint: true });
-          const hash = createHash('sha256');
-          let remaining = size;
-
-          for (;;) {
-            signal.throwIfAborted();
-
-            const { bytesRead } = await file.read(
-              buffer,
-              0,
-              Math.min(buffer.length, remaining + 1),
-            );
-
-            if (!bytesRead) break;
-
-            if (bytesRead > remaining) return changed;
-
-            hash.update(buffer.subarray(0, bytesRead));
-            remaining -= bytesRead;
-          }
-
-          if (remaining || hash.digest('hex') !== target.digest) return changed;
-
-          verified.push({ path: target.path, before });
-        } finally {
-          await file.close();
-        }
-      }
-
-      // recheck names after every review in the outgoing batch has finished hashing.
-      return () =>
-        interruptibleRead(async () => {
-          for (const { path, before } of verified) {
-            signal.throwIfAborted();
-
-            const { file } = await openReviewFile(
-              path,
-              [checkout.path],
-              control,
-            );
-
-            try {
-              const after = await file.stat({ bigint: true });
-
-              if (
-                after.dev !== before.dev ||
-                after.ino !== before.ino ||
-                after.ctimeNs !== before.ctimeNs
-              )
-                return changed;
-            } finally {
-              await file.close();
-            }
-          }
-
-          await verifyReviewDirectories(directory, checkout);
-        }, signal).catch((error: unknown) => {
-          if (!signal.aborted)
-            return `could not verify the targets: ${errorMessage(error)}`;
-        });
-    }, signal).catch((error: unknown) => {
-      if (!signal.aborted)
-        return `could not verify the targets: ${errorMessage(error)}`;
-    });
 }
 
 async function deliverRetainedReview(
@@ -615,6 +517,7 @@ async function runReview(
   const { cwd: requestedDirectory } = conversation;
   const expansion = feedback?.expansion;
   const outgoingPatch = expansion ? undefined : host.outgoingPatch;
+  const defers = host.requested && !conflict && !feedback;
   const router = coordination?.router;
 
   if (!coordination || !router) {
@@ -1090,6 +993,7 @@ async function runReview(
         const text = brief({
           texts,
           known: reported,
+          defers,
           conflict,
           declined: host.declined,
           outgoingPatch,
@@ -1246,8 +1150,11 @@ async function runReview(
 
       for (const finding of findings) host.retain(describeFinding(finding));
 
-      if (incomplete || outstanding.length)
+      if (incomplete || outstanding.length) {
         host.retain(describeDiscoveryBlockers(discovery));
+
+        if (host.deferred) host.deferred.reportedBlockers = true;
+      }
 
       for (const { blocker, verdict, evidence } of outstanding) {
         const detail =
@@ -1307,6 +1214,15 @@ async function runReview(
     if (conflict)
       findings = repairCorrections(findings, !!verification, host.retain);
 
+    const deferred = host.deferred;
+
+    if (deferred)
+      deferred.verified = discoveryCarry(
+        deferred.suggestions,
+        deferred.discovery,
+        reviews,
+      );
+
     if (verification && (sentBlockers.length || outstanding.length)) {
       const reason = 'verification found unresolved or new blockers';
       const outcome = stopped(reason, `${reason} · reports in ${directory}`);
@@ -1316,19 +1232,39 @@ async function runReview(
       return outcome;
     }
 
+    // fixing untouched text before verification can turn a suggestion into a blocker.
+    const withholds = defers && !verification && sentBlockers.length > 0;
+    const carried = deferred?.verified;
+
+    if (deferred)
+      findings = findings.filter(
+        (finding) => !repeatsDecline(finding, deferred.discovery.declined),
+      );
+
+    const correcting = withholds ? sentBlockers : findings;
+    const count = carried ? carriedCount(carried) : 0;
+    const corrects = correcting.length + count > 0;
     let received = false;
 
-    const answer = findings.length
+    if (withholds)
+      host.deferred = {
+        suggestions: findings.filter(({ blocking }) => !blocking),
+        discovery: { blockers: sentBlockers, declined: [] },
+      };
+
+    const answer = corrects
       ? await host.turn(
           correctionPrompt({
             targets: files,
             conflict,
-            findings,
+            findings: correcting,
             declined: host.declined,
             outgoingPatch,
             mechanicalDiff,
             allowExpansion: allowExpansion && !verification,
             checkoutRoot: !!prepared,
+            defers,
+            carried,
           }),
           () => (received = true),
         )
@@ -1337,25 +1273,37 @@ async function runReview(
     // findings the agent received count as sent even when its turn then doesn't settle
     if (received) {
       blockers += sentBlockers.length;
-      nonBlocking += findings.length - sentBlockers.length;
+      nonBlocking += correcting.length - sentBlockers.length + count;
     }
 
     if (answer === undefined) return stopped(incomplete);
 
-    // without a correction, settle only the bytes just compared so a later edit can't pass unreviewed.
-    const corrected = findings.length ? await read(checkedOut) : afterReviewers;
-    const unchanged = same(corrected.texts, checkedOut);
-    const repairCorrection = conflict && findings.length > 0;
-
-    const declined = repairCorrection
-      ? parseRepairCorrection(answer, sentBlockers, checkedOut, corrected.texts)
-      : sentBlockers.length
-        ? parseDeclines(answer, sentBlockers)
+    let declined =
+      !conflict && sentBlockers.length
+        ? parseDeclines(
+            answer,
+            sentBlockers,
+            withholds && outgoingPatch !== undefined,
+          )
         : [];
 
-    if ('invalid' in declined) return stopped(declined.invalid);
+    if (withholds) host.deferred!.discovery.declined = declined;
 
-    if (repairCorrection) {
+    // without a correction, settle only the bytes just compared so a later edit can't pass unreviewed.
+    const corrected = corrects ? await read(checkedOut) : afterReviewers;
+    const unchanged = same(corrected.texts, checkedOut);
+
+    if (conflict && corrects) {
+      const repair = parseRepairCorrection(
+        answer,
+        sentBlockers,
+        checkedOut,
+        corrected.texts,
+      );
+
+      if ('invalid' in repair) return stopped(repair.invalid);
+
+      declined = repair;
       screenedCorrection = corrected;
 
       if (!sentBlockers.length && !unchanged) {
@@ -1492,7 +1440,8 @@ async function runReview(
       const outcome = stopped('the blockers were not applied');
       host.blockerStop?.();
 
-      if (host.requested) host.retain(describeDiscoveryBlockers(verification));
+      if (host.requested && !host.deferred?.discovery.declined.length)
+        host.retain(describeDiscoveryBlockers(verification));
 
       return outcome;
     }

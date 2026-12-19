@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { callControl } from '../../../src/persistence/control.js';
+import { deferredInstruction } from '../../../src/core/review/review-continuation.js';
 import { when } from '../../fixtures/coordinator.js';
 import { reply, setup } from '../../fixtures/feedback-reviews.js';
 import {
@@ -11,6 +14,7 @@ import {
   setup as repairSetup,
 } from '../../fixtures/pr-repair.js';
 import {
+  claudeRoute,
   follow,
   followUps,
   requesting,
@@ -96,7 +100,7 @@ test("the third blocker stop in a row carries the push instruction in Witch's ow
 
   assert.equal(
     first!.prompt,
-    `${follow}, using its outcome in the attached report.`,
+    `${follow}, using its outcome in the attached report.\n\n${deferredInstruction}`,
   );
 
   assert.match(
@@ -113,7 +117,12 @@ test("the third blocker stop in a row carries the push instruction in Witch's ow
 
   assert.match(
     third!.prompt,
-    / still apply\. Name each finding you leave unresolved or decline in the pull request description, so the follow-up audit fixes or files it\.$/,
+    / still apply\. Name each finding you leave unresolved or decline in the pull request description for the follow-up audit\.$/,
+  );
+
+  assert.match(
+    third!.prompt,
+    /Leave deferred findings out of cleanup and in-place audit fixes\. At the loop limit, identify them separately for reporting and authorized issue tracking only\./,
   );
 
   assert.doesNotMatch(third!.familiarReports!.join('\n'), limit);
@@ -188,19 +197,49 @@ test('blocker stops of reviews in a feedback batch are not counted', async (t) =
   );
 });
 
+async function checkReviewWithSuggestion(
+  s: Awaited<ReturnType<typeof repairSetup>>,
+) {
+  await writeFile(join(s.cwd, 'plan.md'), 'one\ntwo\n');
+
+  s.x.coordination.router = async () => ({
+    kind: 'route',
+    routes: [claudeRoute],
+  });
+
+  const findings = [true, false].map((blocking, index) => ({
+    file: 'plan.md',
+    line: index + 1,
+    blocking,
+    summary: `issue on line ${index + 1}`,
+    correction: `fix line ${index + 1}`,
+  }));
+
+  s.c.reviewers.run = async () => [
+    {
+      code: 0,
+      status: 'completed',
+      model: claudeRoute.model,
+      report: `\`\`\`json\n${JSON.stringify({ findings })}\n\`\`\``,
+    },
+  ];
+}
+
 test.for(['conflict', 'check'] as const)(
   "the third blocker stop of a %s repair's reviews ends its review loop with a push and a report in the reply",
   async (kind, t) => {
     const s = await repairSetup(t);
     const continuations: string[] = [];
 
-    vi.spyOn(s.x.coordinator, 'review').mockImplementation(
-      (_argument, request) => {
-        request?.blockerStop?.();
+    if (kind === 'check') await checkReviewWithSuggestion(s);
+    else
+      vi.spyOn(s.x.coordinator, 'review').mockImplementation(
+        (_argument, request) => {
+          request?.blockerStop?.();
 
-        return Promise.resolve(false);
-      },
-    );
+          return Promise.resolve(false);
+        },
+      );
 
     s.x.a.onSend = async (prompt) => {
       if (prompt.startsWith(follow)) continuations.push(prompt);
@@ -238,6 +277,18 @@ test.for(['conflict', 'check'] as const)(
       assert.match(third, guard);
 
     assert.doesNotMatch(third, /pull request description/);
+    assert.equal(third.includes(deferredInstruction), kind === 'check');
+
+    if (kind === 'check') {
+      const outcome = s.x.a.inputs.find(({ prompt }) => prompt === third);
+
+      assert.match(
+        outcome!.familiarReports!.join('\n'),
+        /Deferred from discovery[^\n]*\n- plan\.md:2: issue on line 2/,
+      );
+
+      assert.match(third, /reporting and authorized issue tracking only/);
+    }
 
     assert.doesNotMatch(
       third,
