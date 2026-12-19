@@ -126,7 +126,7 @@ To add another installed agent, pin its package in [package.json](package.json) 
 
 `pnpm native:check --runtime <runtime> --out <new directory>` ([check-native-runtime.ts](scripts/check-native-runtime.ts)) checks the pinned binary, or the one `--executable` or a [`WITCH_<RUNTIME>_EXECUTABLE` override](docs/rules.md#native-runtime-versions) names. Without `--allow-account-usage` it checks startup and discovery only. Full qualification also requires `--previous-root <checkout>`, whose pinned binary creates an isolated old-version conversation, and spends native account usage. `--model` selects an available model; failed and incomplete checks retain diagnostics in the output directory.
 
-Witch uses these experimental or undeclared native interfaces:
+Check these native interfaces when upgrading a runtime. Some are experimental or missing from the SDK types.
 
 | Runtime  | Interface                                                                    | Use                                                                          |
 | -------- | ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
@@ -135,6 +135,8 @@ Witch uses these experimental or undeclared native interfaces:
 | Codex    | `debug models`, `thread/unsubscribe`                                         | Resolve compaction capacity and reload idle sessions when its limit changes. |
 | Codex    | `thread/backgroundTerminals/list`, `thread/backgroundTerminals/terminate`    | Background command identity and cleanup.                                     |
 | Codex    | `runtimeWorkspaceRoots` on `thread/start`, `thread/resume` and `thread/fork` | Conversation and memory directory access.                                    |
+| Codex    | `permissions` and `activePermissionProfile`                                  | Select and verify read-only profiles for reviews and automatic peer answers. |
+| Codex    | `additionalContext` on `turn/start` and `turn/steer`                         | Deliver familiar reports separately from user input.                         |
 | Claude   | `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS`                                      | Native idle and turn completion.                                             |
 | Claude   | `usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET`                  | Session and account usage.                                                   |
 | Claude   | `command_lifecycle`                                                          | Input consumption acknowledgements, outside the SDK message union.           |
