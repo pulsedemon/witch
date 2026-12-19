@@ -34,8 +34,10 @@ export const git = (...args: string[]) => execute('git', args);
 // a local origin costs every project read three more git processes to follow its repository
 const origin = 'https://example.com/witch/origin.git';
 const entry = fileURLToPath(new URL('../../src/cli.ts', import.meta.url));
+// taken at import, before a test fakes timers, so a faked clock can't hold a request write past its deadline
+const { setTimeout: realTimeout, clearTimeout: realClear } = globalThis;
 
-/** returns once a request's reply is synced, so the client's first read finds it. a request the host's scan leaves unstarted returns at once, and a stalled handler at the request's deadline, so the client's own polling and deadline still decide those. */
+/** returns once a request's reply is synced, so the client's first read finds it; otherwise at once for a request the host's scan leaves unstarted and at the request's deadline at the latest, leaving those to the client's own polling and deadline. */
 export function serveControlRequests(written?: (file: string) => void) {
   const hosts = new Map<
     string,
@@ -93,19 +95,19 @@ export function serveControlRequests(written?: (file: string) => void) {
     let timer: NodeJS.Timeout | undefined;
 
     const expired = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
+      timer = realTimeout(resolve, Math.max(0, deadline - Date.now()));
     });
 
-    const unanswered = (async () => {
+    const unstarted = (async () => {
       while (host['reading'] && !started.has(id)) await host['reading'];
 
       if (started.has(id)) await expired;
     })();
 
     try {
-      await Promise.race([replied(id), unanswered]);
+      await Promise.race([replied(id), unstarted, expired]);
     } finally {
-      clearTimeout(timer);
+      realClear(timer);
     }
   });
 }
