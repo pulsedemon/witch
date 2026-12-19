@@ -25,7 +25,7 @@ import { URL } from 'node:url';
 const mode = process.argv[2] ?? '';
 const sessionState = !process.argv.includes('--no-session-state');
 
-if (process.channel) watchMarkerWrites();
+if (process.channel || mode === 'background') watchMarkerWrites();
 
 if (mode === 'ignore-term') {
   process.on('SIGTERM', () => {});

@@ -11,6 +11,7 @@ import {
   StateStore,
 } from '../../../src/persistence/store.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
+import { when } from '../../fixtures/coordinator.js';
 import {
   coordinationFixture,
   unitCoordinationFixture,
@@ -28,7 +29,7 @@ import { until, within } from '../../fixtures/within.js';
 
 // `waiting` sends during the run, which holds it; `late` and `exit` send before the run starts, so Claude has it
 for (const timing of ['queued', 'waiting', 'late', 'exit'] as const)
-  test(`native background exhaustion preserves input with ${timing} delivery`, async () => {
+  test(`native background exhaustion preserves input with ${timing} delivery`, async (t) => {
     const waiting = timing !== 'queued';
     const written = timing === 'late' || timing === 'exit';
     const root = await scratch('witch-background-exhaustion-');
@@ -83,15 +84,14 @@ for (const timing of ['queued', 'waiting', 'late', 'exit'] as const)
               event.type === 'skills' && event.skills[0]?.name === name,
           ),
         source.children[0]!,
+        t.signal,
       );
 
       const initial = coordinator.send('Review the database change');
 
-      await until('initial native result', () =>
-        events.some(
-          (event) =>
-            event.type === 'skills' && event.skills[0]?.name === 'result-1',
-        ),
+      await when(
+        coordinator,
+        () => coordinator.snapshot.skills[0]?.name === 'result-1',
       );
 
       await emit({
@@ -111,15 +111,10 @@ for (const timing of ['queued', 'waiting', 'late', 'exit'] as const)
 
       const sent = waiting ? coordinator.send('Queued follow-up') : undefined;
 
-      if (written)
-        await until(
-          'input waiting behind native work',
-          async () =>
-            (await jsonLines(join(source.cwd, 'inputs.jsonl'))).length === 4,
-        );
+      if (written) await source.children[0]!.inputs(4);
 
       if (timing === 'waiting') {
-        await until('held follow-up', () =>
+        await when(coordinator, () =>
           coordinator.snapshot.queue.includes('Queued follow-up'),
         );
 
@@ -156,7 +151,7 @@ for (const timing of ['queued', 'waiting', 'late', 'exit'] as const)
 
       if (timing === 'exit') {
         source.children[0]!.kill();
-        await within(sent!, 5000, 'native exit with uncertain input');
+        await sent!;
         assert.equal(codex.inputs.length, 0);
 
         assert.ok(
@@ -184,10 +179,10 @@ for (const timing of ['queued', 'waiting', 'late', 'exit'] as const)
         });
       }
 
-      if (sent) await within(sent, 5000, 'waiting send recovery');
+      if (sent) await sent;
 
-      await until(
-        'native background continuation',
+      await when(
+        coordinator,
         () =>
           coordinator.snapshot.conversation!.agent === 'codex' &&
           coordinator.snapshot.phase === 'idle' &&

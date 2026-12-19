@@ -21,6 +21,7 @@ import {
   when,
 } from '../../fixtures/coordinator.js';
 import { seededMemory } from '../../fixtures/seeded-memory.js';
+import { writeMarker } from '../../fixtures/codex-markers.js';
 import { shellGate } from '../../fixtures/shell-gate.js';
 import { onChange, within, written } from '../../fixtures/within.js';
 
@@ -522,7 +523,7 @@ for (const mode of [
             async () => (await readFile(executions, 'utf8')) === 'once\n',
           );
 
-          await writeFile(join(cwd, 'allow-report'), '');
+          await writeMarker(cwd, 'allow-report');
 
           await when(coordinator, () =>
             coordinator.snapshot.subagents.some(
@@ -594,7 +595,10 @@ for (const mode of [
           gate?.close();
         }
 
-        assert.ok(children.every((child) => child.exitCode === 0));
+        await Promise.all(children.map((child) => child.finished));
+
+        for (const child of children)
+          assert.equal(child.exitCode, 0, child.signalCode ?? undefined);
       }
     },
   );
@@ -616,7 +620,7 @@ test('a Claude model choice made as a familiar-held turn settles applies once', 
     const turn = coordinator.send('reporting familiar');
     await when(coordinator, () => session?.replied === true);
     assert.equal(await coordinator.refreshModels(), true);
-    await writeFile(join(cwd, 'allow-report'), '');
+    await writeMarker(cwd, 'allow-report');
 
     await when(coordinator, () =>
       coordinator.snapshot.subagents.some(
@@ -626,14 +630,14 @@ test('a Claude model choice made as a familiar-held turn settles applies once', 
 
     await coordinator.selectModel({ agent: 'claude', id: 'claude-b' });
     assert.equal(session!.info.model, 'claude-b');
-    await writeFile(join(cwd, 'allow-idle'), '');
-    await within(settlement.entered, 5000, 'the post-turn save');
+    await writeMarker(cwd, 'allow-idle');
+    await settlement.entered;
     assert.equal(coordinator.snapshot.phase, 'running');
     assert.equal(session!.replied, false);
     const choice = coordinator.selectModel({ agent: 'claude', id: 'claude-c' });
     settlement.release();
-    await within(choice, 5000, 'the model choice');
-    await within(turn, 5000, 'the turn');
+    await choice;
+    await turn;
     assert.equal(session!.info.model, 'claude-c');
     const record = await readRecord(cwd, coordinator.snapshot.conversation!.id);
     assert.equal(record.sessions.claude!.model, 'claude-c');
