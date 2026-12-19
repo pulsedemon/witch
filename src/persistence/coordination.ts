@@ -494,7 +494,7 @@ export class CoordinationStore {
     );
   }
 
-  /** removes the saved files only once every one has parsed, so a bad file loses nothing; another Witch taking them too only repeats idempotent writes. */
+  /** removes the saved files only once every one has parsed, so a bad file loses nothing; a file whose removal fails stays for the next start, and replaying it, like another Witch taking it too, only repeats idempotent writes. */
   async takeQueuedWrites(): Promise<QueuedWrite[]> {
     const directory = join(this.directory, 'queued-writes');
     const files: string[] = [];
@@ -512,7 +512,7 @@ export class CoordinationStore {
       writes.push(...saved);
     }
 
-    for (const file of files) await rm(file, { force: true });
+    await Promise.allSettled(files.map((file) => rm(file, { force: true })));
 
     return writes;
   }
