@@ -6,11 +6,14 @@ import type { MergeCleanup } from './merged.js';
 import type { Repository, RepositoryWatch } from './repository.js';
 import type { PullRequest } from './pull-requests.js';
 
-const changedState = "the checkout isn't in the state the cleanup needs";
+const changedState =
+  "the checkout isn't in the state the cleanup needs, so it waits for a repository update";
 
-/** cleanup can fetch before it finds the checkout changed, so its retries back off from 5 s to 5 minutes. */
-const changedRetry = (changes: number) =>
-  Math.min(5000 * 2 ** (changes - 1), 300_000);
+const editedState = 'the checkout has uncommitted changes';
+
+/** cleanup can fetch before it finds an edit, so the retries for one the status line misses back off from 5 s to 5 minutes. */
+const editedRetry = (edits: number) =>
+  Math.min(5000 * 2 ** (edits - 1), 300_000);
 
 /** what the watch holds for one merged pull request at one head commit. */
 interface Merge {
@@ -29,9 +32,9 @@ interface Merge {
   };
   /** deferred attempts that gave a reason, reset when cleanup is interrupted or settles. a deferral without one doesn't reset it */
   deferrals?: number;
-  /** consecutive attempts that found the checkout changed */
-  changes?: number;
-  /** a reason an overtaken deferral left unsaid, said only if the very next attempt defers for it again */
+  /** consecutive attempts that found tracked changes */
+  edits?: number;
+  /** a reason a repository update overtook, said only if the very next attempt defers for it again */
   unconfirmed?: string;
   /** reasons already posted */
   told?: Set<string>;
@@ -236,6 +239,7 @@ export function watchMerges(
     const ended = () => {
       merge.running = false;
       merge.deferrals = undefined;
+      release(merge);
     };
 
     const settle = () => {
@@ -251,6 +255,7 @@ export function watchMerges(
         const overtaken = !merge.waiting;
         const unconfirmed = merge.unconfirmed;
         merge.unconfirmed = undefined;
+        merge.edits = acted === 'edited' ? (merge.edits ?? 0) + 1 : undefined;
 
         const deferred = (why: string | undefined) => {
           merge.running = false;
@@ -261,13 +266,9 @@ export function watchMerges(
 
           if (merge.deferrals < 3) return;
 
-          // a reason a repository update overtook is said if the very next attempt defers for it again
           if (overtaken && unconfirmed !== why) merge.unconfirmed = why;
           else tell(merge, pullRequest, why);
         };
-
-        merge.changes =
-          acted === 'changed' ? (merge.changes ?? 0) + 1 : undefined;
 
         if (acted === 'interrupted') {
           ended();
@@ -277,18 +278,18 @@ export function watchMerges(
           merge.continuation = work;
           deferred(work.progress.deferred);
         } else if (acted === true) settle();
-        else if (acted === 'changed') {
+        else if (acted === 'changed' || acted === 'edited') {
           if (work.progress.baseTracking) merge.continuation = work;
 
-          deferred(changedState);
+          deferred(acted === 'edited' ? editedState : changedState);
+
+          // a moved checkout shows on the status line, so it waits for the next update
+          if (acted === 'changed' && !overtaken) hold(merge, changedState);
         } else deferred(work.progress.deferred);
 
-        // a recorded switch that no longer matches the checkout changes only with the checkout, so it waits for an update
         const delay =
-          acted === 'changed'
-            ? work.progress.switchHead
-              ? undefined
-              : changedRetry(merge.changes!)
+          acted === 'edited'
+            ? editedRetry(merge.edits!)
             : acted === false || acted === 'retry'
               ? 5000
               : undefined;
@@ -320,8 +321,10 @@ export function watchMerges(
   };
 
   const retry = () => {
-    // ends each wait for this update. a gate's hold keeps its timer, so updates during one long turn don't postpone it
     for (const merge of merges.values()) {
+      // ends a wait for this update. a gate's hold keeps its timer, so updates during one long turn don't postpone it
+      if (merge.waiting && !merge.running) release(merge);
+
       clearTimeout(merge.timer);
       merge.timer = undefined;
       merge.waiting = false;

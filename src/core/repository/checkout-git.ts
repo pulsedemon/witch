@@ -219,6 +219,30 @@ export const symbolicTarget = (git: Git, branch: string) =>
     undefined,
   );
 
+/** switching to the stale base would check out files the merge stopped tracking over their ignored replacements. */
+export async function advanceBase(git: Git, base: string, commonDir: string) {
+  const upstream = await upstreamCommit(git, base);
+  const local = await refHead(git, base);
+
+  if (!local || !upstream || local === upstream) return;
+
+  if (!(await isAncestor(git, local, upstream))) return;
+
+  if (
+    (await symbolicTarget(git, base)) ||
+    (await git(
+      'for-each-ref',
+      '--format=%(worktreepath)',
+      `refs/heads/${base}`,
+    )) ||
+    (await branchInOperation(commonDir, base))
+  )
+    return;
+
+  // a base made symbolic after the checks is overwritten, never followed into a branch they didn't cover
+  await git('update-ref', '--no-deref', `refs/heads/${base}`, upstream, local);
+}
+
 /** serialize cleanup in the git directory. only exclude readers of the work tree once the operation needs to write. */
 export async function lockCheckout(git: Git) {
   // separate reads keep newlines in either path from becoming separators

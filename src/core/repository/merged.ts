@@ -16,7 +16,6 @@ import {
   fetchRemote,
   gitIn,
   hasBranchConfig,
-  isAncestor,
   isFetchRefConflict,
   lockCheckout,
   mergedBranches,
@@ -25,7 +24,7 @@ import {
   refHead,
   symbolicTarget,
   topLevel,
-  upstreamCommit,
+  advanceBase,
 } from './checkout-git.js';
 import type { CheckoutProgress, Git } from './checkout-git.js';
 import { refreshInstall } from './install-refresh.js';
@@ -81,7 +80,9 @@ export interface MergeCleanup {
   deferred?: string;
 }
 
-export type CleanupResult = boolean | 'changed' | 'interrupted' | 'retry';
+/** `'edited'` is a tracked change the status line can miss, such as one inside a submodule, so the watch retries on a timer. */
+export type CleanupResult =
+  boolean | 'changed' | 'edited' | 'interrupted' | 'retry';
 
 /** keep cancellation out of the error state so queued turns can run before cleanup resumes. */
 export async function runMergeCleanup(
@@ -288,9 +289,9 @@ const arrived = (
  * branches with gone upstreams. when the repository retains its own merged heads, it also prunes branches at their own
  * upstream tip on the head's remote, excluding the base and default branch. a checkout that left the branch stays where
  * it is: it loses the branch with its config and plans, and on the base it is fast-forwarded. returns a sentence saying
- * what it did, and whether it deleted the merged branch or moved the checkout or the base, `'changed'` when the checkout
- * changed, moved during the cleanup or went back onto the branch, or nothing when another Witch is updating it or
- * `blocked` says one is working in it.
+ * what it did, and whether it deleted the merged branch or moved the checkout or the base, `'edited'` when the checkout
+ * has tracked changes, `'changed'` when it moved during the cleanup, went back onto the branch or left its recorded
+ * switch, or nothing when another Witch is updating it or `blocked` says one is working in it.
  */
 export async function cleanUpMerge(
   cwd: string,
@@ -301,7 +302,11 @@ export async function cleanUpMerge(
     progress = {},
   }: { signal?: AbortSignal; progress?: MergeCleanup } = {},
 ): Promise<
-  { text: string; cleaned: boolean } | 'changed' | 'retry' | undefined
+  | { text: string; cleaned: boolean }
+  | 'changed'
+  | 'edited'
+  | 'retry'
+  | undefined
 > {
   signal?.throwIfAborted();
 
@@ -680,13 +685,16 @@ async function clean(
   pullRequest: PullRequest,
   blocked: () => Promise<boolean>,
   progress: MergeCleanup,
-): Promise<{ text: string; cleaned: boolean } | 'changed' | undefined> {
+): Promise<
+  { text: string; cleaned: boolean } | 'changed' | 'edited' | undefined
+> {
   const { cwd, signal } = git;
   const { number, branch, base } = pullRequest;
   let retention: ReturnType<typeof headRetention> | undefined;
   const policy = () => (retention ??= headRetention(pullRequest, cwd, signal));
+  const resumed = await resumeCheck(git, pullRequest, progress);
 
-  if (await resumeCheck(git, pullRequest, progress)) return 'changed';
+  if (resumed) return resumed;
 
   if (progress.result) return progress.result;
 
@@ -731,8 +739,11 @@ async function clean(
       if (await blocked()) return;
     }
 
-    if (await resumeCheck(git, pullRequest, progress).catch(stopped))
-      return 'changed';
+    const resumed = await resumeCheck(git, pullRequest, progress).catch(
+      stopped,
+    );
+
+    if (resumed) return resumed;
 
     if (await branchHeld(git, branch).catch(stopped))
       return keepBranch(
@@ -822,14 +833,14 @@ async function resumeCheck(
   git: Git,
   pullRequest: PullRequest,
   progress: MergeCleanup,
-): Promise<'changed' | undefined> {
+): Promise<'changed' | 'edited' | undefined> {
   const { branch, commit, base } = pullRequest;
 
   if (progress.switchHead) {
     const status = await read(git);
     const head = await git('rev-parse', 'HEAD');
 
-    if (changed(status)) return 'changed';
+    if (changed(status)) return 'edited';
 
     if (arrived(progress, base, status, head)) {
       const installed =
@@ -863,30 +874,6 @@ async function resumeCheck(
   }
 }
 
-/** switching to the stale base would check out files the merge stopped tracking over their ignored replacements. */
-async function advanceBase(git: Git, base: string, commonDir: string) {
-  const upstream = await upstreamCommit(git, base);
-  const local = await refHead(git, base);
-
-  if (!local || !upstream || local === upstream) return;
-
-  if (!(await isAncestor(git, local, upstream))) return;
-
-  if (
-    (await symbolicTarget(git, base)) ||
-    (await git(
-      'for-each-ref',
-      '--format=%(worktreepath)',
-      `refs/heads/${base}`,
-    )) ||
-    (await branchInOperation(commonDir, base))
-  )
-    return;
-
-  // a base made symbolic after the checks is overwritten, never followed into a branch they didn't cover
-  await git('update-ref', '--no-deref', `refs/heads/${base}`, upstream, local);
-}
-
 async function leaveBranch(
   git: Git,
   { gitDir, top }: CheckoutLock,
@@ -896,7 +883,11 @@ async function leaveBranch(
   policy: () => ReturnType<typeof headRetention>,
   signal?: AbortSignal,
 ): Promise<
-  { text: string; cleaned: false } | 'changed' | 'blocked' | undefined
+  | { text: string; cleaned: false }
+  | 'changed'
+  | 'edited'
+  | 'blocked'
+  | undefined
 > {
   const { branch, commit, base } = pullRequest;
   const stopped = stopping(pullRequest, signal);
@@ -986,7 +977,9 @@ async function leaveBranch(
   // after the fetch, which can be slow: the watch's status is seconds old, and a newer commit would go with the branch
   const status = await read(git).catch(stopped);
 
-  if (status.branch !== branch || changed(status)) return 'changed';
+  if (changed(status)) return 'edited';
+
+  if (status.branch !== branch) return 'changed';
 
   const stays = staying(
     pullRequest,
@@ -1097,7 +1090,7 @@ async function cleanLeft(
 
   let status = await look();
 
-  if (changed(status)) return 'changed';
+  if (changed(status)) return 'edited';
 
   // a finished cleanup is here again for its install refresh. one interrupted in this very checkout waits for it to be
   // back on the base, where a refresh elsewhere resumes at once
@@ -1178,7 +1171,9 @@ async function cleanLeft(
 
       status = await look();
 
-      if (changed(status) || status.branch === branch) return 'changed';
+      if (changed(status)) return 'edited';
+
+      if (status.branch === branch) return 'changed';
 
       // again: one this checkout started during the fetch is its own to finish, not a worktree's hold
       if (await operationIn(gitDir, branch).catch(stopped)) return 'changed';

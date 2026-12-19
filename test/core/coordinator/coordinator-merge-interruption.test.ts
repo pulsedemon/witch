@@ -612,7 +612,7 @@ for (const changed of ['edit', 'branch', 'commit', 'recreated branch'])
 
     assert.equal(
       await coordinator.cleanUpMerge(request, project, progress),
-      'changed',
+      changed === 'edit' ? 'edited' : 'changed',
     );
 
     assert.equal(
