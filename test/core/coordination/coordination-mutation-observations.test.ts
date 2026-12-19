@@ -373,11 +373,14 @@ for (const stage of ['waiting', 'verifying'] as const)
       });
 
     const discovering = holdDiscovery(observed, finishDiscovery.promise);
+    signalControlWrites(a.coordination, b.coordination);
+    // reject on timeout so finally releases the held gates that close waits on
+    const reached = <T>(gate: Promise<T>) => unlessAborted(gate, t.signal);
     const claiming = a.claim('task:chosen');
     let unsubscribe = () => {};
 
     try {
-      await within(entered.promise, 5000, 'mutation entered');
+      await reached(entered.promise);
 
       const peer = (await registry.presences()).find(
         (entry) => entry.id === peerId,
@@ -388,22 +391,12 @@ for (const stage of ['waiting', 'verifying'] as const)
       discovering.arm();
       refreshes[0]!();
       const refreshing = a.coordination['refreshing']!.promise;
+      await reached(Promise.all([readEntered.promise, observed.promise]));
 
-      await within(
-        Promise.all([readEntered.promise, observed.promise]),
-        5000,
-        'refresh started',
-      );
-
-      if (stage === 'waiting')
-        await within(
-          readCompleted.promise,
-          5000,
-          'pre-verification ledger read',
-        );
+      if (stage === 'waiting') await reached(readCompleted.promise);
 
       proceed.resolve();
-      const own = await within(committed.promise, 5000, 'claim committed');
+      const own = await reached(committed.promise);
       assert.deepEqual((await state.call(registry)).claims, [own]);
       const publications: (string | undefined)[] = [];
 
@@ -412,7 +405,7 @@ for (const stage of ['waiting', 'verifying'] as const)
       });
 
       finishDiscovery.resolve();
-      await within(refreshing, 5000, 'post-commit refresh');
+      await reached(refreshing);
 
       if (stage === 'waiting') assert.deepEqual(publications, []);
       else {
@@ -421,7 +414,7 @@ for (const stage of ['waiting', 'verifying'] as const)
       }
 
       finishMutation.resolve();
-      const result = await claiming;
+      const result = await reached(claiming);
 
       if (result.kind !== 'claimed') assert.fail(JSON.stringify(result));
 
@@ -541,7 +534,7 @@ test('a refresh started during verification retains peer claims after mutation c
     await reached(readEntered.promise);
     proceed.resolve();
     const own = await reached(committed.promise);
-    const peerResult = await b.claim('task:peer', 'Later peer work');
+    const peerResult = await reached(b.claim('task:peer', 'Later peer work'));
 
     if (peerResult.kind !== 'claimed') assert.fail(JSON.stringify(peerResult));
 
@@ -618,23 +611,23 @@ for (const readFails of [false, true])
         return state.apply(this, args);
       });
 
+    signalControlWrites(a.coordination, b.coordination);
+    // reject on timeout so finally releases the held gates that close waits on
+    const reached = <T>(gate: Promise<T>) => unlessAborted(gate, t.signal);
     const claiming = a.claim('task:chosen');
     let unsubscribe = () => {};
 
     try {
-      const own = await within(committed.promise, 5000, 'own claim committed');
-      const peer = await b.claim('task:peer', 'Peer work after commit');
+      const own = await reached(committed.promise);
+
+      const peer = await reached(
+        b.claim('task:peer', 'Peer work after commit'),
+      );
 
       if (peer.kind !== 'claimed') assert.fail(JSON.stringify(peer));
 
       refreshes[0]!();
-
-      await within(
-        a.coordination['refreshing']!.promise,
-        5000,
-        'overlapping refresh',
-      );
-
+      await reached(a.coordination['refreshing']!.promise);
       assert.deepEqual(a.coordination.snapshot.ownClaim, own);
       assert.deepEqual(a.coordination.snapshot.peers[0]?.claim, peer.claim);
       const observed: (string | undefined)[][] = [];
@@ -651,16 +644,11 @@ for (const readFails of [false, true])
       if (readFails) {
         // nothing changed since the last tick, so the gated tick would start no refresh
         void a.coordination['refresh']();
-
-        await within(
-          a.coordination['refreshing']!.promise,
-          5000,
-          'later ledger read fails',
-        );
+        await reached(a.coordination['refreshing']!.promise);
       }
 
       finishMutation.resolve();
-      const result = await within(claiming, 5000, 'claim finalized');
+      const result = await reached(claiming);
 
       if (result.kind !== 'claimed') assert.fail(JSON.stringify(result));
 
