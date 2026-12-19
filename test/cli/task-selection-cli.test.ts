@@ -430,6 +430,8 @@ for (const [failure, signal] of [
 
     await waiting.received('waiting');
     waiting.poll();
+    // the helper records the status request as posted before it can be the one the signal leaves pending
+    await waiting.received('posted');
     const early = await Promise.race([entered.promise, waiting.result]);
 
     assert.equal(
@@ -441,6 +443,8 @@ for (const [failure, signal] of [
     const ticket = (await f.registry.state()).selections[1]!;
     waiting.child.kill(signal);
     await waiting.received('stopped');
+    // the helper still polls the unanswered status request after the signal
+    await waiting.received('renotified');
     release.resolve();
     const result = await waiting.result;
     assert.equal(result.code, 130);

@@ -11,11 +11,29 @@ const inbox = join(
 );
 
 const rename = files.rename;
+const lutimes = files.lutimes;
+let posted;
+// the request still awaiting its reply when the signal arrived
+let pending;
 
 files.rename = async (from, to) => {
   await rename(from, to);
 
-  if (dirname(to) === inbox) process.stderr.write('posted\n');
+  if (dirname(to) !== inbox) return;
+
+  posted = to;
+  process.stderr.write('posted\n');
+};
+
+files.lutimes = async (path, ...times) => {
+  // a touch already under way when the signal arrived doesn't count
+  const renotifies = path === pending;
+  await lutimes(path, ...times);
+
+  if (!renotifies) return;
+
+  pending = undefined;
+  process.stderr.write('renotified\n');
 };
 
 // hold only the selection loop's pause. the host and each waiting helper advance past the first request together.
@@ -31,7 +49,11 @@ timers.setTimeout = async (ms, value, options) => {
 
   if (!observed) {
     observed = true;
-    signal.addEventListener('abort', () => process.stderr.write('stopped\n'));
+
+    signal.addEventListener('abort', () => {
+      pending = posted;
+      process.stderr.write('stopped\n');
+    });
   }
 
   const next = once(process.stdin, 'data', { signal });
