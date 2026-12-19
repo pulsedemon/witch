@@ -114,6 +114,7 @@ function fixture(
   };
 
   const coordinator = {
+    peerPaused: false,
     installNotice: installNotices((text) => coordinator.notice(text)),
     snapshot: {
       phase: 'idle',
@@ -200,6 +201,7 @@ function fixture(
   register(stop);
 
   return {
+    coordinator,
     retry,
     calls,
     notices,
@@ -714,6 +716,7 @@ test('a merge that lands with the checkout on the base is cleaned up through the
   );
 
   const stop = watchMerges(watch, {
+    peerPaused: false,
     get snapshot() {
       return coordinator.snapshot;
     },
@@ -1304,6 +1307,20 @@ test('only the 30 s timer starts a recorded refresh, when one is due and nothing
   assert.equal(retry.signal?.aborted, true, "the stop ends a probe's command");
   await refreshTick();
   assert.deepEqual([retry.probes, retry.runs], [4, 3], 'after the stop');
+});
+
+test('a peer pause arriving during a refresh probe holds the retry', async (t) => {
+  refreshTimers();
+  const { coordinator, retry } = fixture(t.onTestFinished);
+  retry.base = 'main';
+  vi.advanceTimersByTime(30_000);
+  assert.equal(retry.probes, 1);
+  coordinator.peerPaused = true;
+  await tick();
+  assert.equal(retry.runs, 0);
+  coordinator.peerPaused = false;
+  await refreshTick();
+  assert.equal(retry.runs, 1);
 });
 
 test('each base reports a repeated failure once even across skipped retries', async (t) => {
