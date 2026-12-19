@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { test } from 'vitest';
 import type { TestContext } from 'vitest';
-import { writeJson } from '../../src/persistence/json.js';
+import { writeMarker } from '../fixtures/codex-markers.js';
 import { fileURLToPath } from 'node:url';
 import { killRecorded } from '../fixtures/processes.js';
 import { scratch } from '../fixtures/scratch.js';
@@ -162,7 +162,10 @@ async function check(
       stripVTControlCharacters(output.slice(start)).includes(text),
     );
 
+    const submitted = performance.now();
     child.stdin.write('\r');
+
+    return submitted;
   };
 
   const input = async (text: string) => {
@@ -213,10 +216,10 @@ async function check(
 
   if (action === 'restart') await writeFile(staged, 'report');
 
-  const start = performance.now();
+  const start =
+    action === 'escape' ? performance.now() : await submit(`/${action}`);
 
   if (action === 'escape') child.stdin.write('\x1b');
-  else await submit(`/${action}`);
 
   if (action === 'exit') {
     await within(closed, 11000, 'CLI exit');
@@ -277,8 +280,9 @@ async function check(
     await submit(next);
     await wait('next native input', () => input(next));
 
-    await writeJson(
-      join(project, 'events-1.json'),
+    await writeMarker(
+      project,
+      'events-1.json',
       runtime === 'codex'
         ? [
             {

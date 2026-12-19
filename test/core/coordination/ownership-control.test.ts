@@ -7,7 +7,10 @@ import type { ReadOwnership } from '../../../src/core/coordination/github-owners
 import { callControl, NotHandled } from '../../../src/persistence/control.js';
 import { DeadlineExpired } from '../../../src/persistence/coordination.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
-import { unitCoordinationFixture } from '../../fixtures/coordination.js';
+import {
+  signalControlWrites,
+  unitCoordinationFixture,
+} from '../../fixtures/coordination.js';
 import { within } from '../../fixtures/within.js';
 
 const prefix = [
@@ -62,24 +65,27 @@ test("the host reads the repository in the session's checkout before the request
   );
 
   const f = await start('A');
-  const deadline = Date.now() + 10_000;
+  signalControlWrites(f.coordination);
+  const now = Date.now();
+  // distinct deadlines show each lookup gets its own request's deadline
+  const deadlines = [now + 10_000, now + 11_000, now + 12_000];
 
   const member = await callControl(
     await f.binding(),
     { kind: 'ownership', repository: 'acme/widget' },
-    deadline,
+    deadlines[0],
   );
 
   const unconfirmed = await callControl(
     await f.binding(),
     { kind: 'ownership', repository: 'acme/other' },
-    deadline,
+    deadlines[1],
   );
 
   const outside = await callControl(
     await f.binding(),
     { kind: 'ownership', repository: 'acme/fork' },
-    deadline,
+    deadlines[2],
   );
 
   assert.deepEqual(
@@ -115,9 +121,9 @@ test("the host reads the repository in the session's checkout before the request
   );
 
   assert.deepEqual(reads, [
-    ['acme/widget', join(root, 'A'), deadline - 2000],
-    ['acme/other', join(root, 'A'), deadline - 2000],
-    ['acme/fork', join(root, 'A'), deadline - 2000],
+    ['acme/widget', join(root, 'A'), deadlines[0]! - 2000],
+    ['acme/other', join(root, 'A'), deadlines[1]! - 2000],
+    ['acme/fork', join(root, 'A'), deadlines[2]! - 2000],
   ]);
 });
 

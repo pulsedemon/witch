@@ -27,7 +27,7 @@ import { seededMemory } from './seeded-memory.js';
 import { EmptyMemory } from './empty-memory.js';
 import { ephemeralFiles } from './ephemeral-files.js';
 import type { RegisterCleanup } from './cleanup.js';
-import { eventually, settled, until } from './within.js';
+import { unlessAborted, until } from './within.js';
 
 const execute = promisify(execFile);
 export const git = (...args: string[]) => execute('git', args);
@@ -59,6 +59,24 @@ export function serveControlRequests(written?: (file: string) => void) {
 export async function refreshRequests(coordination: SessionCoordination) {
   await coordination.events.pending;
   await coordination['refreshEvents']();
+}
+
+/** wake in-process hosts at the completed rename, even if macOS loses the directory notification. */
+export function signalControlWrites(...sessions: SessionCoordination[]) {
+  const inboxes = new Map<string, SessionCoordination['host']>();
+
+  for (const session of sessions) {
+    const familiar = session['familiarHost'];
+    inboxes.set(join(session['directory'], 'inbox'), session['host']);
+    inboxes.set(join(familiar.directory, 'inbox'), familiar);
+  }
+
+  const write = json.writeJson;
+
+  vi.spyOn(json, 'writeJson').mockImplementation(async (...args) => {
+    await write(...args);
+    inboxes.get(dirname(args[0]))?.['poll']('change');
+  });
 }
 
 /** keeps mailbox polling live while tests control periodic session discovery. */
@@ -337,13 +355,22 @@ export function fixedProjectScopes(
   );
 }
 
-/** advances just the in-process transfer polls, and after one poll at real time, optionally to the request's recorded expiry. */
+/**
+ * advances just the in-process transfer polls, and after one poll at real time, optionally to the request's recorded expiry.
+ * a poll waits while another ledger lock is wanted: rereading under the lock at once starves the owner's 25 ms retries.
+ * it resumes at once after another session's ledger access or a clock jump, and otherwise at that 25 ms pace.
+ */
 export async function driveTransfer<T>(
   run: () => Promise<T>,
   expires?: () => Promise<number | undefined>,
 ): Promise<T> {
   const delay = timers.setTimeout;
   const polls = new Set<() => void>();
+  let next = Promise.withResolvers<void>();
+  let contenders = 0;
+  let releases = 0;
+  let baseline = 0;
+  let resumed = 0;
 
   const resumePolls = () => {
     for (const resume of polls) resume();
@@ -354,7 +381,53 @@ export async function driveTransfer<T>(
   const sleep = vi.spyOn(timers, 'setTimeout').mockImplementation((...args) => {
     if (args.length !== 1 || args[0] !== 250) return delay(...args);
 
-    return new Promise<void>((resume) => polls.add(resume));
+    return new Promise<void>((resume) => {
+      polls.add(resume);
+      next.resolve();
+    });
+  });
+
+  const ledgers = CoordinationStore.prototype as unknown as Record<
+    'lock',
+    (...args: unknown[]) => Promise<FileHandle>
+  >;
+
+  const lock = ledgers.lock;
+
+  const locking = vi.spyOn(ledgers, 'lock').mockImplementation(async function (
+    this: unknown,
+    ...args
+  ) {
+    contenders++;
+    let held = true;
+
+    const release = () => {
+      if (!held) return;
+
+      held = false;
+      contenders--;
+      releases++;
+      next.resolve();
+    };
+
+    try {
+      const handle = await lock.apply(this, args);
+      const close = handle.close.bind(handle);
+
+      handle.close = async () => {
+        try {
+          await close();
+        } finally {
+          release();
+        }
+      };
+
+      return handle;
+    } catch (error) {
+      release();
+
+      throw error;
+    }
   });
 
   syncBuiltinESMExports();
@@ -367,15 +440,27 @@ export async function driveTransfer<T>(
 
   try {
     const result = run();
-    const done = settled(result);
+    let done = false;
 
-    await eventually(finished.signal, 'transfer result', async () => {
-      if (done()) return true;
+    const complete = () => {
+      done = true;
+      next.resolve();
+    };
 
-      if (!polls.size) return false;
+    void result.then(complete, complete);
+
+    while (!done) {
+      await unlessAborted(next.promise, finished.signal);
+
+      if (done) break;
+
+      next = Promise.withResolvers<void>();
+
+      if (!polls.size || contenders) continue;
 
       // the first poll reads the still-pending request before any jump to its expiry
-      const expiry = restoreClock || !polled ? undefined : await expires?.();
+      const first = !polled;
+      const expiry = restoreClock || first ? undefined : await expires?.();
       polled = true;
 
       if (expiry !== undefined) {
@@ -386,16 +471,22 @@ export async function driveTransfer<T>(
           .mockImplementation(() => now() + offset);
 
         restoreClock = () => clock.mockRestore();
+      } else if (!first && !restoreClock && releases - baseline <= resumed) {
+        // each resumed poll's own read releases the lock once
+        await delay(25);
+
+        if (contenders) continue;
       }
 
+      baseline = releases;
+      resumed = polls.size;
       resumePolls();
-
-      return false;
-    });
+    }
 
     return await result;
   } finally {
     restoreClock?.();
+    locking.mockRestore();
     sleep.mockRestore();
     syncBuiltinESMExports();
     resumePolls();

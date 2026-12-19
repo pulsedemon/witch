@@ -23,13 +23,14 @@ import {
   driveTransfer,
   fixedProjectScopes,
   git,
+  signalControlWrites,
   transferExpiry,
   unitCoordinationFixture,
   pauseDiscovery,
 } from '../../fixtures/coordination.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { selectionTurn } from '../../fixtures/task-selection.js';
-import { until, within } from '../../fixtures/within.js';
+import { onChange, until, within } from '../../fixtures/within.js';
 import { pullRequest, repositoryRead } from '../../fixtures/repository.js';
 
 async function transfer(
@@ -617,6 +618,8 @@ async function automatic(
     { adapter: nativeRequester, executable: nativeRequester.id },
   ]);
 
+  signalControlWrites(owner.coordination, requester.coordination);
+
   const granted = await callControl(await owner.binding(), {
     kind: 'claim',
     input: {
@@ -653,29 +656,31 @@ async function automatic(
     },
   });
 
-  const requested = (field: TransferField = 'automaticTransfer') =>
-    until('automatic request', async () =>
-      (await f.registry.claims()).some((claim) => claim[field]),
+  const requested = (field: TransferField = 'automaticTransfer', index = 0) =>
+    onChange(
+      (index ? owner : requester).coordination.subscribe,
+      async () => (await f.registry.claims()).some((claim) => claim[field]),
+      t.signal,
     );
 
-  const answer = async (
-    field: TransferField = 'automaticTransfer',
-    index = 0,
-  ) => {
-    await requested(field);
+  const answer = async (field?: TransferField, index = 0) => {
+    await requested(field, index);
+    const c = (index ? requester : owner).coordination;
+    // a tick during an earlier handover or its refresh skips the new request.
+    await c['transfers']['handing'];
+    await Promise.all([c['refreshing']?.promise, c.events.pending]);
     ticks[index]!();
   };
 
-  const attempt = async () => {
-    const [result] = await driveTransfer(() =>
-      Promise.all([
-        requester.claim('task:shared', 'Different requester summary'),
-        answer(),
-      ]),
-    );
+  // a claim that ends before its answer fails with its result; the unanswered wait ends with the test
+  const attempt = () =>
+    driveTransfer(async () => {
+      const claim = requester.claim('task:shared', 'Requester summary');
+      const early = claim.then((result) => assert.fail(JSON.stringify(result)));
+      await Promise.race([early, answer()]);
 
-    return result;
-  };
+      return claim;
+    });
 
   return {
     ...f,
@@ -1075,17 +1080,10 @@ for (const change of ['report', 'reset'] as const)
     });
 
     const original = CoordinationStore.prototype.handOver;
+    let verified = false;
 
     vi.spyOn(CoordinationStore.prototype, 'handOver').mockImplementation(
-      function (
-        this: CoordinationStore,
-        owner,
-        id,
-        deadline,
-        verify,
-        refusal,
-        field,
-      ) {
+      function (this: CoordinationStore, owner, id, deadline, verify, ...rest) {
         return original.call(
           this,
           owner,
@@ -1093,6 +1091,7 @@ for (const change of ['report', 'reset'] as const)
           deadline,
           async (ledger) => {
             await verify(ledger);
+            verified = true;
 
             if (change === 'report')
               f.emit({
@@ -1107,13 +1106,13 @@ for (const change of ['report', 'reset'] as const)
               });
             else vi.spyOn(Date, 'now').mockReturnValue(resetsAt * 1000);
           },
-          refusal,
-          field,
+          ...rest,
         );
       },
     );
 
     assert.equal((await f.attempt()).kind, 'conflict');
+    assert.ok(verified, 'the owner verified the request');
     assert.deepEqual(await f.registry.claims(), [f.original]);
   });
 

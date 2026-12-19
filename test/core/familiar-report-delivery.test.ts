@@ -339,7 +339,7 @@ test.each([
     warn: true,
   },
 ] satisfies { result: TurnResult; retry: boolean; warn: boolean }[])(
-  'a queued report follows its receipt when the input fails ($result.familiarReportDelivery, unread $result.inputUnread)',
+  'a queued report follows its receipt ($result.status, delivery $result.familiarReportDelivery, unread $result.inputUnread)',
   async ({ result, retry, warn }) => {
     let first = true;
 

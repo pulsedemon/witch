@@ -323,6 +323,18 @@ export const followUps = (h: Awaited<ReturnType<typeof harness>>) =>
 export const reported = (h: Awaited<ReturnType<typeof harness>>) =>
   followUps(h)[0]!.familiarReports!.join('\n');
 
+export function reviewedDigests(prompt: string, source: 'checkout' | 'commit') {
+  const evidence =
+    /Reviewed target SHA-256 digests by checkout-relative path \((checkout|commit)\): (\{[^\n]+\})/.exec(
+      prompt,
+    );
+
+  assert.ok(evidence, prompt);
+  assert.equal(evidence[1], source);
+
+  return JSON.parse(evidence[2]!) as Record<string, string>;
+}
+
 /** a `Work` turn whose agent issues the request, held open so the test controls when it ends. */
 export async function requesting(
   t: Parameters<typeof harness>[0],
