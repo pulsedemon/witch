@@ -6,8 +6,7 @@ import { once } from 'node:events';
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setImmediate as nextTick } from 'node:timers/promises';
-import { test, vi } from 'vitest';
-import { writeJson } from '../../../src/persistence/json.js';
+import { beforeEach, test, vi } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import { ClaudeAdapter } from '../../../src/agents/claude/adapter.js';
 import type { TurnResult } from '../../../src/agents/types.js';
@@ -26,12 +25,16 @@ import {
 import {
   driveTransfer,
   coordinationFixture,
+  serveControlRequests,
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
+import { writeMarker } from '../../fixtures/codex-markers.js';
 import { record } from '../../fixtures/store.js';
 import { harness } from '../../fixtures/review-harness.js';
 import { appears, until, within } from '../../fixtures/within.js';
+
+beforeEach(() => serveControlRequests());
 
 test('a peer joining and leaving updates ongoing work without adding user input', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
@@ -882,7 +885,7 @@ for (const name of ['claude', 'codex'] as const) {
         } else {
           await appears(join(cwd, 'turn-1.json'), 'Codex turn');
 
-          await writeJson(join(cwd, 'events-1.json'), [
+          await writeMarker(cwd, 'events-1.json', [
             {
               method: 'turn/started',
               params: {

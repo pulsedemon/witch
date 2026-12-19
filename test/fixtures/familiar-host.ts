@@ -5,7 +5,10 @@ import { join } from 'node:path';
 import { vi } from 'vitest';
 import { ControlHost } from '../../src/persistence/control.js';
 
-/** compiled wrappers signal publication over IPC. on macOS even closing the inbox directory watch can stall the worker. */
+// the coordination fixture intercepts ControlHost.open to register each inbox.
+const openHost = ControlHost.open;
+
+/** signal inbox writes directly. on macOS even closing the directory watch can stall the worker. */
 export async function openFamiliarHost(
   ...args: Parameters<typeof ControlHost.open>
 ) {
@@ -30,7 +33,7 @@ export async function openFamiliarHost(
   syncBuiltinESMExports();
 
   try {
-    const host = await ControlHost.open(...args);
+    const host = await openHost(...args);
 
     if (!Object.is(host['watcher'], watcher)) {
       await host.close();

@@ -8,9 +8,9 @@ import { setImmediate as tick } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { vi } from 'vitest';
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
-import { writeJson } from '../../src/persistence/json.js';
 import { ClaudeAdapter } from '../../src/agents/claude/adapter.js';
 import type { AgentEvent, SessionOptions } from '../../src/agents/types.js';
+import { writeMarker } from './codex-markers.js';
 import { scratch } from './scratch.js';
 import { eventLog, onChange, written } from './within.js';
 
@@ -288,11 +288,12 @@ export function frameWriter(
 
   return async (...frames: object[]) => {
     const index = ++sequence;
-    await writeJson(join(cwd, `events-${index}.json`), frames);
+    await writeMarker(cwd, `events-${index}.json`, frames);
     const started = performance.now();
 
     try {
-      // the directory watcher can miss the rename on macOS. both signals consume the same marker once.
+      // the directory watcher can miss the rename on macOS, so the marker file and IPC wake the child too.
+      // it reads each frame file once.
       if (child.connected)
         await new Promise<void>((resolve, reject) => {
           child.send('frame-written', (error) =>
