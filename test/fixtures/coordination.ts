@@ -465,7 +465,12 @@ export async function driveTransfer<T>(
 
       // the first poll reads the still-pending request before any jump to its expiry
       const first = !polled;
-      const expiry = restoreClock || first ? undefined : await expires?.();
+
+      const expiry =
+        restoreClock || first || !expires
+          ? undefined
+          : await unlessAborted(expires(), finished.signal);
+
       polled = true;
 
       // a lock wanted during the expiry read would lose its deadline to the jump
@@ -603,10 +608,16 @@ export async function holdLedgerPast(
   let held = true;
   let releasing: Promise<void> | undefined;
 
-  const release = () =>
-    (releasing ??= unlock().then(() => {
+  const release = () => {
+    releasing ??= unlock().then(() => {
       held = false;
-    }));
+    });
+
+    // the scheduled release has no awaiter until cleanup, which reports its rejection
+    releasing.catch(() => {});
+
+    return releasing;
+  };
 
   const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + offset);
 
@@ -624,9 +635,12 @@ export async function holdLedgerPast(
   });
 
   return async () => {
-    await release();
-    locking.mockRestore();
-    clock.mockRestore();
+    try {
+      await release();
+    } finally {
+      locking.mockRestore();
+      clock.mockRestore();
+    }
   };
 }
 
@@ -652,8 +666,15 @@ export function expireAfterLock(): void {
 /** waits for the debounced presence write to land, so a read after it sees everything published so far. */
 export async function presenceWritten(coordination: SessionCoordination) {
   const presence = coordination['presence'];
-  await until('presence write started', () => !presence['scheduled']);
-  await presence.idle();
+  let writing: Promise<void>;
+
+  // an update scheduled while an earlier write drains lands in a later write
+  do {
+    await until('presence write started', () => !presence['scheduled']);
+    writing = presence['writing'];
+    await writing;
+  } while (presence['scheduled'] || presence['writing'] !== writing);
+
   const failure = coordination['failures'].get('presence');
   assert.equal(failure, undefined, failure?.message);
 }
