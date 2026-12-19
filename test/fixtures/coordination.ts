@@ -35,11 +35,15 @@ export const git = (...args: string[]) => execute('git', args);
 const origin = 'https://example.com/witch/origin.git';
 const entry = fileURLToPath(new URL('../../src/cli.ts', import.meta.url));
 
-/** returns once a request's reply is synced, so the client's first read finds it; a request the host never answers falls back to polling once the host drains. */
+/** returns once a request's reply is synced, so the client's first read finds it. a request the host's scan leaves unstarted returns at once, and a stalled handler at the request's deadline, so the client's own polling and deadline still decide those. */
 export function serveControlRequests(written?: (file: string) => void) {
   const hosts = new Map<
     string,
-    { host: ControlHost; replied: (id: string) => Promise<void> }
+    {
+      host: ControlHost;
+      started: Set<string>;
+      replied: (id: string) => Promise<void>;
+    }
   >();
 
   const open = ControlHost.open;
@@ -47,12 +51,19 @@ export function serveControlRequests(written?: (file: string) => void) {
 
   vi.spyOn(ControlHost, 'open').mockImplementation(async (...args) => {
     const host = await open(...args);
+    const started = new Set<string>();
     const replies = new Map<string, PromiseWithResolvers<void>>();
+    const start = host['start'].bind(host);
     const reply = host['reply'].bind(host);
 
     const waiting = (id: string) =>
       replies.get(id) ??
       replies.set(id, Promise.withResolvers<void>()).get(id)!;
+
+    host['start'] = (id, ...rest) => {
+      started.add(id);
+      start(id, ...rest);
+    };
 
     host['reply'] = async (id, ...rest) => {
       await reply(id, ...rest);
@@ -61,6 +72,7 @@ export function serveControlRequests(written?: (file: string) => void) {
 
     hosts.set(join(host.directory, 'inbox'), {
       host,
+      started,
       replied: (id) => waiting(id).promise,
     });
 
@@ -74,12 +86,27 @@ export function serveControlRequests(written?: (file: string) => void) {
 
     if (!served) return;
 
-    served.host['poll']('change');
+    const { host, started, replied } = served;
+    const id = basename(args[0], '.json');
+    const { deadline } = args[1] as { deadline: number };
+    host['poll']('change');
+    let timer: NodeJS.Timeout | undefined;
 
-    await Promise.race([
-      served.replied(basename(args[0], '.json')),
-      served.host.drain(),
-    ]);
+    const expired = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
+    });
+
+    const unanswered = (async () => {
+      while (host['reading'] && !started.has(id)) await host['reading'];
+
+      if (started.has(id)) await expired;
+    })();
+
+    try {
+      await Promise.race([replied(id), unanswered]);
+    } finally {
+      clearTimeout(timer);
+    }
   });
 }
 
@@ -122,10 +149,10 @@ export async function measureControl<T>(
   const opening = spyOn(
     StateStore.prototype,
     'openConversations',
-  ).mockImplementation(function (this: StateStore, ids?: readonly string[]) {
-    if (ids === undefined) discoveries++;
+  ).mockImplementation(function (this: StateStore, ...args) {
+    if (args[0] === undefined) discoveries++;
 
-    return open.call(this, ids);
+    return open.apply(this, args);
   });
 
   const read = files.readFile;

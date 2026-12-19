@@ -24,7 +24,12 @@ import {
   refreshRequests,
   serveControlRequests,
 } from '../../fixtures/coordination.js';
-import { holdSettlement, notices, when } from '../../fixtures/coordinator.js';
+import {
+  holdSettlement,
+  notices,
+  quiescent,
+  when,
+} from '../../fixtures/coordinator.js';
 import { pullRequest, repositoryRead } from '../../fixtures/repository.js';
 import { record } from '../../fixtures/store.js';
 import { onChange } from '../../fixtures/within.js';
@@ -395,6 +400,9 @@ test('a failed resume write retries on the tick while the prompt is delivered on
     () => !a.coordination.snapshot.error,
     t.signal,
   );
+
+  assert.ok(await quiescent(a.coordinator));
+  assert.deepEqual(prompts(a), ['a resumes', 'still running']);
 });
 
 test('a recipient confirms only after its stopped turn settles, and retries a failed stop', async (t) => {
