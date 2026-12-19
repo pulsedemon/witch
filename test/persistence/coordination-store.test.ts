@@ -1321,7 +1321,7 @@ test('a ledger read keeps the failure of a probe that exited by itself as its ti
   );
 });
 
-test('queued writes kept by one store are taken back by another, and an unreadable file keeps them all', async () => {
+test('queued writes kept by one store are taken back by another, and a schema-invalid file keeps them all', async () => {
   const root = await scratch('witch-queued-writes-');
   const kept = await CoordinationStore.open(await StateStore.open(root));
   const answer = { id: randomUUID(), message: 'Port 4000' };

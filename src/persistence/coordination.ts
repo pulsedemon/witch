@@ -191,7 +191,7 @@ export function probeFailure(error: unknown, deadline?: number): unknown {
     : error;
 }
 
-/** `work`'s result, or DeadlineExpired once a timer set for the deadline fires first, so a request that is never answered can't hold its caller; work that settles before an overdue timer runs, including a native promise already settled at the call, still wins. */
+/** `work`'s result, or DeadlineExpired when the deadline's timer fires first, or at once for a deadline already past, so a request that is never answered can't hold its caller; work that settles before an overdue timer runs, or a native promise already settled at the call, still wins. */
 export async function beforeDeadline<T>(
   work: Promise<T>,
   deadline: number,
@@ -509,7 +509,8 @@ export class CoordinationStore {
       if (!saved) continue;
 
       files.push(file);
-      writes.push(...saved);
+
+      for (const write of saved) writes.push(write);
     }
 
     for (const file of files) await rm(file, { force: true });

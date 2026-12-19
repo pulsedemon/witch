@@ -9,6 +9,7 @@ import { ControlHost } from '../../../src/persistence/control.js';
 import { CoordinationStore } from '../../../src/persistence/coordination.js';
 import type { QueuedWrite } from '../../../src/persistence/coordination.js';
 import { StateStore } from '../../../src/persistence/store.js';
+import { holdLedgerUntilDeadline } from '../../fixtures/coordination.js';
 import { EmptyMemory } from '../../fixtures/empty-memory.js';
 import { scratch } from '../../fixtures/scratch.js';
 
@@ -79,4 +80,28 @@ test('a failed queue read closes both mailboxes before startup rejects', async (
   await writeFile(join(queue, 'malformed.json'), '{');
   await assert.rejects(start(), SyntaxError);
   assert.deepEqual(closed, new Set([directory, join(directory, 'familiars')]));
+});
+
+test('a saved batch too large to spread into one call is queued whole', async () => {
+  const { registry, start } = await startup();
+  const answers = [{ id: randomUUID(), message: 'Port 4321' }];
+
+  const writes = Array.from({ length: 200_000 }, (_, i): QueuedWrite => ({
+    conversation: `c${i}`,
+    kind: 'answer',
+    answers,
+  }));
+
+  await registry.keepQueuedWrites(writes);
+  // the held ledger stops the first replay, so the queue keeps every write
+  const release = await holdLedgerUntilDeadline(registry);
+
+  try {
+    const coordination = await start();
+    onTestFinished(() => coordination.close());
+    await coordination['writes']['flushing'];
+    assert.equal(coordination['writes']['queued'].length, writes.length);
+  } finally {
+    await release();
+  }
 });
