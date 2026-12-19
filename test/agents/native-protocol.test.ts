@@ -26,7 +26,7 @@ import type {
   UserRequest,
   UserResponse,
 } from '../../src/agents/types.js';
-import { appears, until, within } from '../fixtures/within.js';
+import { eventLog, within } from '../fixtures/within.js';
 import { untimed } from '../fixtures/limits.js';
 import {
   peerAnswerOutputSchema,
@@ -52,7 +52,31 @@ const manifest = JSON.parse(
   ),
 );
 
-const requests: RpcMessage[] = [];
+type Capture = (signal: AbortSignal) => Promise<RpcMessage[]>;
+
+const captures: Capture[] = [];
+
+/** a filtered contract check can run its own cases. a full run captures each case only once. */
+function wireCase(
+  name: string,
+  exercise: (requests: RpcMessage[], signal: AbortSignal) => Promise<void>,
+) {
+  let evidence: Promise<RpcMessage[]> | undefined;
+
+  const capture = (signal: AbortSignal) => {
+    const requests: RpcMessage[] = [];
+
+    return (evidence ??= exercise(requests, signal).then(() => requests));
+  };
+
+  captures.push(capture);
+
+  test(name, async ({ signal }) => {
+    await capture(signal);
+  });
+
+  return capture;
+}
 
 type Wire = ReturnType<typeof observeWire>;
 
@@ -72,18 +96,39 @@ for (const runtime of ['codex', 'claude'] as const) {
   );
 
   for (const { scenario, late } of cases) {
-    test(`${runtime} replays native ${scenario}${late ? ' with late approval requests' : ''} through its production adapter`, async () => {
+    const name = `${runtime} replays native ${scenario}${late ? ' with late approval requests' : ''} through its production adapter`;
+
+    const exercise = async (requests: RpcMessage[], signal: AbortSignal) => {
       const cwd = await scratch('witch-native-protocol-');
       const files: string[] = manifest[runtime].scenarios[scenario].files;
 
-      const replay = replayWire(
-        files.map((file) =>
-          fileURLToPath(
-            new URL(`../fixtures/native/${runtime}/${file}`, import.meta.url),
-          ),
+      const paths = files.map((file) =>
+        fileURLToPath(
+          new URL(`../fixtures/native/${runtime}/${file}`, import.meta.url),
         ),
-        cwd,
       );
+
+      const approvals = late
+        ? readFileSync(paths[0]!, 'utf8')
+            .trim()
+            .split('\n')
+            .flatMap((line, index) =>
+              JSON.parse(line).message?.request?.subtype === 'can_use_tool'
+                ? [index]
+                : [],
+            )
+        : [];
+
+      if (late) assert.equal(approvals.length, 2);
+
+      const replay = replayWire(paths, cwd, { gates: [approvals] });
+      const starts = approvals.map(() => Promise.withResolvers<void>());
+      let answered = 0;
+
+      const releases = approvals.map(async (frame, index) => {
+        await Promise.all([replay.paused(0, frame), starts[index]!.promise]);
+        replay.release(0);
+      });
 
       const captures: Wire[] = [];
 
@@ -102,20 +147,6 @@ for (const runtime of ['codex', 'claude'] as const) {
       if (adapter instanceof ClaudeAdapter)
         requireReloadReplyOnConnect(adapter, captures);
 
-      if (late) {
-        const connect = adapter.connect.bind(adapter);
-
-        adapter.connect = (options) =>
-          connect({
-            ...options,
-            onEvent: (event) => {
-              if (event.type === 'request')
-                setTimeout(() => options.onEvent(event), 200);
-              else options.onEvent(event);
-            },
-          });
-      }
-
       const events = await nativeScenario(
         adapter,
         {
@@ -124,11 +155,20 @@ for (const runtime of ['codex', 'claude'] as const) {
           model: manifest[runtime].model,
           effort: 'low',
           memoryDirectories: [],
+          signal,
         },
         scenario,
+        (event) => {
+          if (event.type === 'tool' && !event.done) starts[answered]?.resolve();
+
+          if (event.type === 'request') answered++;
+        },
       );
 
       await replay.finished();
+      await Promise.all(releases);
+
+      if (late) assert.equal(answered, approvals.length);
 
       if (scenario === 'basic') {
         const limits = events
@@ -214,7 +254,10 @@ for (const runtime of ['codex', 'claude'] as const) {
           }
         }
       }
-    });
+    };
+
+    if (runtime === 'codex') wireCase(name, exercise);
+    else test(name, ({ signal }) => exercise([], signal));
   }
 }
 
@@ -316,51 +359,52 @@ test('Codex wire validation rejects unknown methods and validates approval answe
   );
 });
 
-test('selected skills and child reads send native-shaped requests and consume their replies', async () => {
-  const events: AgentEvent[] = [];
-  const contract = new CodexSchema(schema);
+const skillRequests = wireCase(
+  'selected skills and child reads send native-shaped requests and consume their replies',
+  async (requests, signal) => {
+    const contract = new CodexSchema(schema);
 
-  const f = await fixture((event) => events.push(event), {
-    onClient(message) {
-      if (message.method) {
-        contract.client(message);
-        requests.push(message);
-      }
-    },
-  });
+    const f = await fixture(undefined, {
+      onClient(message) {
+        if (message.method) {
+          contract.client(message);
+          requests.push(message);
+        }
+      },
+    });
 
-  try {
-    await f.session.skills();
+    try {
+      await f.session.skills();
 
-    assert.equal(
-      (
-        await f.session.send('familiars', {
-          skill: { name: 'review', args: '' },
-        })
-      ).text,
-      'Parent text.',
-    );
+      assert.equal(
+        (
+          await f.session.send('familiars', {
+            skill: { name: 'review', args: '' },
+          })
+        ).text,
+        'Parent text.',
+      );
 
-    await until('child metadata', () =>
-      events.some(
+      await f.received(
         (event) =>
           event.type === 'subagent' && event.subagent.name === 'inspect config',
-      ),
-    );
+        signal,
+      );
 
-    const selected = requests
-      .filter(({ method }) => method === 'turn/start')
-      .at(-1)!;
+      const selected = requests
+        .filter(({ method }) => method === 'turn/start')
+        .at(-1)!;
 
-    assert.deepEqual((selected.params as { input: unknown[] }).input[1], {
-      type: 'skill',
-      name: 'review',
-      path: '/skills/review/SKILL.md',
-    });
-  } finally {
-    await close(f.session, f.cwd);
-  }
-});
+      assert.deepEqual((selected.params as { input: unknown[] }).input[1], {
+        type: 'skill',
+        name: 'review',
+        path: '/skills/review/SKILL.md',
+      });
+    } finally {
+      await close(f.session, f.cwd);
+    }
+  },
+);
 
 test('images go to Codex as native localImage items after the text and selected skill of turn/start, and after the text of turn/steer', async () => {
   const contract = new CodexSchema(schema);
@@ -390,7 +434,7 @@ test('images go to Codex as native localImage items after the text and selected 
       images: ['/images/a.png', '/images/b.jpg'],
     });
 
-    await until('the turn', () => input('turn/start') !== undefined);
+    await f.written('prompt.json');
 
     assert.equal(
       await f.session.steer('also this', { images: ['/images/c.jpg'] }),
@@ -432,13 +476,13 @@ for (const [prompt, method, response] of [
   ],
 ] satisfies [string, string, UserResponse][]) {
   test(`the adapter's ${method} response satisfies the generated native contract`, async () => {
-    let pending: UserRequest | undefined;
+    const pending = Promise.withResolvers<UserRequest>();
     const contract = new CodexSchema(schema);
     const replies: unknown[] = [];
 
     const f = await fixture(
       (event) => {
-        if (event.type === 'request') pending = event.request;
+        if (event.type === 'request') pending.resolve(event.request);
       },
       {
         onClient(message) {
@@ -453,8 +497,8 @@ for (const [prompt, method, response] of [
 
     try {
       const sending = f.session.send(prompt);
-      await until('native request', () => pending !== undefined);
-      f.session.respond(pending!.id, response);
+      const request = await pending.promise;
+      f.session.respond(request.id, response);
       assert.equal((await sending).status, 'completed');
       assert.equal(replies.length, 1);
     } finally {
@@ -463,134 +507,154 @@ for (const [prompt, method, response] of [
   });
 }
 
-test('a restricted Codex fork and its structured reply use the generated native contract', async () => {
-  const contract = new CodexSchema(schema);
+wireCase(
+  'a restricted Codex fork and its structured reply use the generated native contract',
+  async (requests) => {
+    const contract = new CodexSchema(schema);
 
-  const f = await fixture(undefined, {
-    resume: 'native-thread',
-    // a Codex answer denies the control directory its owner's binding names
-    familiarBinding: {
-      directory: join(await scratch('witch-control-'), 'familiars'),
-      conversation: 'owner',
-      activation: randomUUID(),
-    },
-    onClient(message) {
-      if (message.method) {
-        contract.client(message);
-        requests.push(message);
-      }
-    },
-  });
-
-  try {
-    const request = {
-      id: randomUUID(),
-      claim: randomUUID(),
-      project: 'project',
-      from: 'asker',
-      to: 'owner',
-      reference: 'task:contract',
-      message: 'Private contract question',
-      askedAt: '2026-10-30T00:00:00Z',
-    };
-
-    const batch = await preparePeerAnswers([request], f.cwd);
-
-    const result = await f.session.send(answerInstruction, {
-      context: requestContext(batch),
-      purpose: 'peer-answer',
-      answer: { outputSchema: peerAnswerOutputSchema, requestFile: batch.file },
+    const f = await fixture(undefined, {
+      resume: 'native-thread',
+      // a Codex answer denies the control directory its owner's binding names
+      familiarBinding: {
+        directory: join(await scratch('witch-control-'), 'familiars'),
+        conversation: 'owner',
+        activation: randomUUID(),
+      },
+      onClient(message) {
+        if (message.method) {
+          contract.client(message);
+          requests.push(message);
+        }
+      },
     });
 
-    assert.equal(result.status, 'completed');
+    try {
+      const request = {
+        id: randomUUID(),
+        claim: randomUUID(),
+        project: 'project',
+        from: 'asker',
+        to: 'owner',
+        reference: 'task:contract',
+        message: 'Private contract question',
+        askedAt: '2026-10-30T00:00:00Z',
+      };
 
-    assert.deepEqual(parsePeerAnswers(result.text, [request]), [
-      { id: request.id, message: 'Read: Private contract question' },
-    ]);
-  } finally {
-    await close(f.session, f.cwd);
-  }
-});
+      const batch = await preparePeerAnswers([request], f.cwd);
 
-test('a compaction window change unsubscribes and resumes through the generated native contract', async () => {
-  const contract = new CodexSchema(schema);
-  const sent: string[] = [];
-
-  const f = await fixture(undefined, {
-    model: 'model-a',
-    resume: 'native-thread',
-    automaticCompaction: true,
-    configuration: { model_context_window: 1_000_000 },
-    contextCatalog: async () => ({
-      models: [
-        {
-          slug: 'model-a',
-          context_window: 500_000,
-          max_context_window: 1_000_000,
-          effective_context_window_percent: 100,
+      const result = await f.session.send(answerInstruction, {
+        context: requestContext(batch),
+        purpose: 'peer-answer',
+        answer: {
+          outputSchema: peerAnswerOutputSchema,
+          requestFile: batch.file,
         },
-      ],
-    }),
-    onClient(message) {
-      if (!message.method) return;
+      });
 
-      contract.client(message);
-      requests.push(message);
-      sent.push(message.method);
-    },
-  });
+      assert.equal(result.status, 'completed');
 
-  try {
-    sent.length = 0;
-    await f.session.selectModel('model-b');
+      assert.deepEqual(parsePeerAnswers(result.text, [request]), [
+        { id: request.id, message: 'Read: Private contract question' },
+      ]);
+    } finally {
+      await close(f.session, f.cwd);
+    }
+  },
+);
 
-    assert.deepEqual(sent, [
-      'thread/settings/update',
-      'thread/unsubscribe',
-      'thread/resume',
-    ]);
-  } finally {
-    await close(f.session, f.cwd);
-  }
-});
+wireCase(
+  'a compaction window change unsubscribes and resumes through the generated native contract',
+  async (requests) => {
+    const contract = new CodexSchema(schema);
+    const sent: string[] = [];
 
-test('a choice during a Codex turn reads the feature and updates the turn through the generated native contract', async () => {
-  const contract = new CodexSchema(schema);
-  const sent: string[] = [];
+    const f = await fixture(undefined, {
+      model: 'model-a',
+      resume: 'native-thread',
+      automaticCompaction: true,
+      configuration: { model_context_window: 1_000_000 },
+      contextCatalog: async () => ({
+        models: [
+          {
+            slug: 'model-a',
+            context_window: 500_000,
+            max_context_window: 1_000_000,
+            effective_context_window_percent: 100,
+          },
+        ],
+      }),
+      onClient(message) {
+        if (!message.method) return;
 
-  const f = await fixture(undefined, {
-    mode: 'brews',
-    onClient(message) {
-      if (!message.method) return;
+        contract.client(message);
+        requests.push(message);
+        sent.push(message.method);
+      },
+    });
 
-      contract.client(message);
-      requests.push(message);
-      sent.push(message.method);
-    },
-  });
+    try {
+      sent.length = 0;
+      await f.session.selectModel('model-b');
 
-  try {
-    await writeFile(join(f.cwd, 'step-switching'), 'yes');
-    void f.session.send('turn');
-    await appears(join(f.cwd, 'turn-1.json'));
-    await until('the feature read', () => f.session.takesModel);
-    sent.length = 0;
-    await f.session.selectModel('model-b', 'high');
-    assert.deepEqual(sent, ['turn/settings/update', 'thread/settings/update']);
-  } finally {
-    await close(f.session, f.cwd);
-  }
-});
+      assert.deepEqual(sent, [
+        'thread/settings/update',
+        'thread/unsubscribe',
+        'thread/resume',
+      ]);
+    } finally {
+      await close(f.session, f.cwd);
+    }
+  },
+);
 
-test('every Codex request method in production is covered by the native schema and an exercised call', () => {
+wireCase(
+  'a choice during a Codex turn reads the feature and updates the turn through the generated native contract',
+  async (requests, signal) => {
+    const contract = new CodexSchema(schema);
+    const sent: string[] = [];
+
+    const f = await fixture(undefined, {
+      mode: 'brews',
+      onClient(message) {
+        if (!message.method) return;
+
+        contract.client(message);
+        requests.push(message);
+        sent.push(message.method);
+      },
+    });
+
+    try {
+      await writeFile(join(f.cwd, 'step-switching'), 'yes');
+      void f.session.send('turn');
+      await f.written('turn-1.json', signal);
+      await f.emit();
+      assert.equal(f.session.takesModel, true);
+      sent.length = 0;
+      await f.session.selectModel('model-b', 'high');
+
+      assert.deepEqual(sent, [
+        'turn/settings/update',
+        'thread/settings/update',
+      ]);
+    } finally {
+      await close(f.session, f.cwd);
+    }
+  },
+);
+
+test('every Codex request method in production is covered by the native schema and an exercised call', async ({
+  signal,
+}) => {
   const methods = new CodexSchema(schema).methods();
-  const exercised = new Set(requests.map(({ method }) => method));
-  const agents = new URL('../../src/agents/codex/', import.meta.url);
+  const exercised = new Set<string>();
 
-  // the transport forwards method names; adapter files own the concrete calls
-  const files = readdirSync(agents).filter(
-    (name) => name.endsWith('.ts') && name !== 'json-rpc.ts',
-  );
+  for (const capture of captures)
+    for (const { method } of await capture(signal))
+      if (method) exercised.add(method);
+
+  const agents = new URL('../../src/agents/codex/', import.meta.url);
+  const files = readdirSync(agents).filter((name) => name.endsWith('.ts'));
 
   assert.ok(
     files.length > 0,
@@ -627,7 +691,20 @@ test('every Codex request method in production is covered by the native schema a
             ? node.arguments[1]
             : undefined;
 
-      if (method) {
+      // only the forwarding call in pages takes its method from the caller.
+      if (
+        method &&
+        !(
+          file === 'json-rpc.ts' &&
+          ts.isIdentifier(method) &&
+          method.text === 'method' &&
+          ts.findAncestor(
+            method,
+            (node) =>
+              ts.isFunctionDeclaration(node) && node.name?.text === 'pages',
+          )
+        )
+      ) {
         for (const name of names(method)) {
           assert.ok(methods.has(name), `Schema lacks ${name}`);
 
@@ -645,7 +722,10 @@ test('every Codex request method in production is covered by the native schema a
   }
 });
 
-test('removing an optional native field rejects the production request that sends it', () => {
+test('removing an optional native field rejects the production request that sends it', async ({
+  signal,
+}) => {
+  const requests = await skillRequests(signal);
   const changed = structuredClone(schema);
 
   delete changed.definitions.v2.ThreadStartParams.properties
@@ -699,10 +779,22 @@ test('a recorded Claude result stays pending until its recorded native idle arri
   assert.ok(idle > 0);
   const replay = replayWire(files, cwd, { gates: [[idle]], fragmentBytes: 7 });
   const captures: Wire[] = [];
+  const result = Promise.withResolvers<void>();
 
   const adapter = new ClaudeAdapter((options) => {
     const child = replay.launch(options.args);
-    captures.push(observeWire(child));
+    const session = captures.length === 0;
+
+    captures.push(
+      observeWire(child, ({ direction, message }) => {
+        if (
+          session &&
+          direction === 'server' &&
+          (message as { type?: string }).type === 'result'
+        )
+          result.resolve();
+      }),
+    );
 
     return child;
   });
@@ -733,7 +825,7 @@ test('a recorded Claude result stays pending until its recorded native idle arri
     return session;
   };
 
-  const events: AgentEvent[] = [];
+  const events = eventLog<AgentEvent>();
 
   const running = nativeScenario(
     adapter,
@@ -745,28 +837,19 @@ test('a recorded Claude result stays pending until its recorded native idle arri
       memoryDirectories: [],
     },
     'basic',
-    (event) => events.push(event),
+    events.record,
   );
 
   void running.catch(() => {});
 
   try {
     await within(replay.paused(0, idle), 5000, 'recorded idle gate');
+    await within(result.promise, 3000, 'recorded result at the SDK transport');
 
-    await until('recorded result at the SDK transport', () =>
-      // the first launch is the session; its skill reload launches after it
-      captures[0]!.frames.some(
-        ({ direction, message }) =>
-          direction === 'server' &&
-          (message as { type?: string }).type === 'result',
-      ),
-    );
-
-    await until('recorded reply text', () =>
-      events.some(
-        (event) =>
-          event.type === 'text' && event.text.includes('WITCH_CONTEXT_309'),
-      ),
+    await events.received(
+      (event) =>
+        event.type === 'text' && event.text.includes('WITCH_CONTEXT_309'),
+      'recorded reply text',
     );
 
     assert.ok(first);

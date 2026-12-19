@@ -459,14 +459,18 @@ test('a stalled initial checkout lookup fails at the Codex startup deadline', as
 
 for (const fault of ['stalled-mailbox', 'stalled-receipt-open'] as const)
   test(`a ${fault} fails at the Codex startup deadline`, async (t) => {
-    const { root, errors } = await launch(t, 'codex', fault);
+    const { root, checkout, errors } = await launch(t, 'codex', fault);
 
     assert.match(
       await errors(1),
-      /did not send its turn .*waiting for the plan draft and brief/,
+      /did not send its turn .*waiting for the plan review to open its receipt file/,
     );
 
     await access(join(root, 'directory-check-stalled'));
+
+    await assert.rejects(access(join(checkout, 'launched.json')), {
+      code: 'ENOENT',
+    });
   });
 
 test('stopping a Claude review releases a stalled mailbox lookup', async (t) => {

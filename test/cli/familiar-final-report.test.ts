@@ -7,6 +7,7 @@ import type { FamiliarProgress } from '../../src/agents/familiar-report.js';
 import { FamiliarReports } from '../../src/cli/familiar-run.js';
 import { ControlHost } from '../../src/persistence/control.js';
 import { controlWindow } from '../../src/persistence/control-window.js';
+import { serveControlRequests } from '../fixtures/coordination.js';
 import { scratch } from '../fixtures/scratch.js';
 
 const start = 1_000_000;
@@ -14,12 +15,16 @@ const start = 1_000_000;
 const failure =
   /Familiar reporting failed: .*did not reply before the deadline/;
 
-/**
- * a host that holds the terminal update until `answer`, on a `Date` frozen at `start`, the only clock either side reads for
- * a deadline. step it only once `entered` settles, so the host's own deadline check sees an unexpired request.
- */
+/** step the deadline only after the host enters the handler, so it sees an unexpired request. */
 async function reporting() {
-  vi.useFakeTimers({ toFake: ['Date'], now: start });
+  serveControlRequests();
+
+  // the last millisecond belongs to the fake clock, including the timer on the mailbox read.
+  vi.useFakeTimers({
+    toFake: ['Date', 'setTimeout', 'clearTimeout'],
+    now: start,
+  });
+
   const directory = join(await scratch('witch-final-report-'), 'control');
   const statuses: string[] = [];
   const entered = Promise.withResolvers<void>();
