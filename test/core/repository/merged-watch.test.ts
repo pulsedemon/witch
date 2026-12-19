@@ -329,23 +329,69 @@ test('a repository update replaces the pending retry', async (t) => {
   await settle(true);
 });
 
-test('a cleanup that finds a change the status line missed waits for its next update, not the timer', async (t) => {
+test('a cleanup that finds a change the status line missed retries on a timer that backs off to 5 minutes', async (t) => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-
-  const { calls, publishRepository, publish, settle } = fixture(
-    t.onTestFinished,
-  );
-
+  const { calls, publishRepository, settle } = fixture(t.onTestFinished);
   await publishRepository(status(pr('MERGED', 'c1')));
-  await settle('changed');
-  await publish();
-  vi.advanceTimersByTime(10_000);
-  await tick();
-  assert.equal(calls.length, 1);
-  await publishRepository();
-  assert.equal(calls.length, 2);
+
+  const retriesAfter = async (outcome: false | 'changed', ms: number) => {
+    await settle(outcome);
+    const before = calls.length;
+    await advance(ms - 1);
+    assert.equal(calls.length, before, `not before ${ms} ms`);
+    await advance(1);
+    assert.equal(calls.length, before + 1, `after ${ms} ms`);
+  };
+
+  for (const ms of [
+    5000, 10_000, 20_000, 40_000, 80_000, 160_000, 300_000, 300_000,
+  ])
+    await retriesAfter('changed', ms);
+
+  // another result starts the backoff again
+  await retriesAfter(false, 5000);
+  await retriesAfter('changed', 5000);
   await settle(true);
 });
+
+for (const outcome of ['changed', false, 'retry'] as const)
+  test(`a ${outcome} cleanup whose wait a repository update ended during its run says nothing and runs again at once`, async (t) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+    const { calls, notices, progress, publishRepository, settle } = fixture(
+      t.onTestFinished,
+    );
+
+    const defer = async () => {
+      if (outcome !== 'changed')
+        progress.at(-1)!.deferred = 'another Witch is updating this checkout';
+
+      await settle(outcome);
+    };
+
+    await publishRepository(status(pr('MERGED', 'c1')));
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await defer();
+      await publishRepository();
+    }
+
+    assert.equal(calls.length, 3);
+    // the third attempt is running when this update arrives
+    await publishRepository();
+    assert.equal(calls.length, 3);
+    await defer();
+    assert.deepEqual(notices, []);
+    assert.equal(calls.length, 4);
+
+    assert.equal(
+      vi.getTimerCount(),
+      0,
+      'no retry timer for the overtaken wait',
+    );
+
+    await settle(true);
+  });
 
 for (const pending of ['deferred', 'retry', 'cleanup', 'interrupted'] as const)
   test(`stopping the watch with a pending ${pending} prevents later cleanup`, async (t) => {
@@ -579,23 +625,17 @@ test('each merged pull request keeps its own wait, retry and progress', async (t
     await publishRepository(following(left('c1'), left('c2', 8)));
     await settle('changed');
     await settle(false);
-    vi.advanceTimersByTime(5000);
-    await tick();
-    assert.deepEqual(urls(calls), ['7', '8', '8'], "A 'changed', B false");
-    await settle(false);
-    await publishRepository();
-    assert.deepEqual(urls(calls), ['7', '8', '8', '7']);
-    await settle(true);
-  }
-
-  {
-    const { calls, publishRepository, settle } = fixture(t.onTestFinished);
-    await publishRepository(following(left('c1'), left('c2', 8)));
-    await settle(false);
+    await advance(5000);
+    assert.deepEqual(urls(calls), ['7', '8', '7'], "A 'changed', B false");
+    // A's second change backs off to 10 s, while B keeps its 5 s
     await settle('changed');
-    vi.advanceTimersByTime(5000);
-    await tick();
-    assert.deepEqual(urls(calls), ['7', '8', '7'], "A false, B 'changed'");
+    assert.deepEqual(urls(calls), ['7', '8', '7', '8']);
+    await settle(false);
+    await advance(5000);
+    assert.deepEqual(urls(calls), ['7', '8', '7', '8', '8']);
+    await settle(true);
+    await advance(5000);
+    assert.deepEqual(urls(calls), ['7', '8', '7', '8', '8', '7']);
     await settle(true);
   }
 
@@ -891,9 +931,7 @@ const waits = (reason: string, number = 7) =>
   `#${number} merged, but its cleanup is waiting: ${reason}.`;
 
 const running = "the conversation's phase is running";
-
-const elsewhere =
-  "the checkout isn't in the state the cleanup needs, so it waits for a repository update";
+const elsewhere = "the checkout isn't in the state the cleanup needs";
 
 const advance = async (ms: number) => {
   vi.advanceTimersByTime(ms);
@@ -1110,7 +1148,7 @@ test('a cleanup deferred three times running says why, whatever the reasons, onc
   }
 });
 
-test('a cleanup that found the checkout in another state says so after 15 s and runs again at the next repository update', async (t) => {
+test('a cleanup that keeps finding the checkout in another state says so on its third attempt, across timed retries and repository updates', async (t) => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
   {
@@ -1120,12 +1158,14 @@ test('a cleanup that found the checkout in another state says so after 15 s and 
 
     await publishRepository(status(pr('MERGED', 'c1')));
     await settle('changed');
-    await advance(14_999);
+    await advance(5000);
+    await settle('changed');
+    await advance(10_000);
     assert.deepEqual(notices, []);
-    await advance(1);
+    await settle('changed');
     assert.deepEqual(notices, [waits(elsewhere)]);
     await publishRepository();
-    assert.equal(calls.length, 2);
+    assert.equal(calls.length, 4);
     await settle(true);
     await advance(60_000);
     assert.equal(notices.length, 1);
@@ -1137,7 +1177,7 @@ test('a cleanup that found the checkout in another state says so after 15 s and 
 
     for (let attempt = 0; attempt < 2; attempt++) {
       await settle('changed');
-      await advance(5000);
+      await advance(1000);
       await publishRepository();
     }
 
@@ -1197,7 +1237,7 @@ test('no hold is reported while a conversation opens or closes, for a conversati
     assert.deepEqual(notices, []);
   }
 
-  // a wait for a repository update keeps its hold through closing, and still posts nothing
+  // a changed checkout's wait posts nothing through closing
   {
     const { notices, publishRepository, publish, settle } = fixture(
       t.onTestFinished,
@@ -1211,18 +1251,15 @@ test('no hold is reported while a conversation opens or closes, for a conversati
   }
 
   {
-    const { notices, publishRepository, publish, settle } = fixture(
-      t.onTestFinished,
-    );
-
+    const { notices, publishRepository, publish } = fixture(t.onTestFinished);
+    await publish({ phase: 'running' });
     await publishRepository(status(pr('MERGED', 'c1')));
-    await settle('changed');
     await advance(10_000);
     await publish({ conversation: conversation('other') });
     await advance(14_999);
     assert.deepEqual(notices, [], "the new conversation's own 15 s");
     await advance(1);
-    assert.deepEqual(notices, [waits(elsewhere)]);
+    assert.deepEqual(notices, [waits(running)]);
   }
 
   // the state changes in the turn the timer expires, before the watch's next check

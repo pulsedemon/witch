@@ -6,8 +6,11 @@ import type { MergeCleanup } from './merged.js';
 import type { Repository, RepositoryWatch } from './repository.js';
 import type { PullRequest } from './pull-requests.js';
 
-const changedState =
-  "the checkout isn't in the state the cleanup needs, so it waits for a repository update";
+const changedState = "the checkout isn't in the state the cleanup needs";
+
+/** a changed checkout's cleanup fetches on each attempt, so its retries back off from 5 s to 5 minutes. */
+const changedRetry = (changes: number) =>
+  Math.min(5000 * 2 ** (changes - 1), 300_000);
 
 /** what the watch holds for one merged pull request at one head commit. */
 interface Merge {
@@ -26,6 +29,8 @@ interface Merge {
   };
   /** deferred attempts that gave a reason, reset when cleanup is interrupted or settles. a deferral without one doesn't reset it */
   deferrals?: number;
+  /** consecutive attempts that found the checkout changed */
+  changes?: number;
   /** reasons already posted */
   told?: Set<string>;
   /** cleanup progress retained across retry or interruption */
@@ -239,18 +244,24 @@ export function watchMerges(
       repository.unfollow(pullRequest.url);
     };
 
-    const deferred = (why: string | undefined) => {
-      merge.running = false;
-
-      if (!why) return;
-
-      merge.deferrals = (merge.deferrals ?? 0) + 1;
-
-      if (merge.deferrals >= 3) tell(merge, pullRequest, why);
-    };
-
     void coordinator.cleanUpMerge(pullRequest, install, work.progress).then(
       (acted) => {
+        // a repository update during the run already ended this wait, so the next attempt can start at once
+        const overtaken = !merge.waiting;
+
+        const deferred = (why: string | undefined) => {
+          merge.running = false;
+
+          if (!why) return;
+
+          merge.deferrals = (merge.deferrals ?? 0) + 1;
+
+          if (merge.deferrals >= 3 && !overtaken) tell(merge, pullRequest, why);
+        };
+
+        merge.changes =
+          acted === 'changed' ? (merge.changes ?? 0) + 1 : undefined;
+
         if (acted === 'interrupted') {
           ended();
           merge.continuation = work;
@@ -263,17 +274,21 @@ export function watchMerges(
           if (work.progress.baseTracking) merge.continuation = work;
 
           deferred(changedState);
-          hold(merge, changedState);
         } else deferred(work.progress.deferred);
 
-        if ((acted === false || acted === 'retry') && !stopped) {
-          // only for a deferred cleanup. a changed checkout waits for the status line's next change, since a timer would
-          // fetch every 5 s while the two reads disagree
+        const delay =
+          acted === 'changed'
+            ? changedRetry(merge.changes!)
+            : acted === false || acted === 'retry'
+              ? 5000
+              : undefined;
+
+        if (delay && !overtaken && !stopped) {
           merge.timer = setTimeout(() => {
             merge.timer = undefined;
             merge.waiting = false;
             schedule();
-          }, 5000);
+          }, delay);
 
           merge.timer.unref();
         }
