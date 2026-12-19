@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { fork, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { constants } from 'node:fs';
 import { access, chmod, readFile, readdir, writeFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
+import timers from 'node:timers/promises';
 import { test, vi } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import type {
@@ -26,7 +27,8 @@ import type { QueuedWrite } from '../../src/persistence/coordination.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { entry, pauseStatuses } from '../../src/core/coordination/pauses.js';
 import { identifyProcess } from '../../src/persistence/process.js';
-import { openLocked, lockedFiles } from '../../src/persistence/lock.js';
+import { lockedFiles } from '../../src/persistence/lock.js';
+import { holdLedgerUntilDeadline } from '../fixtures/coordination.js';
 import { record } from '../fixtures/store.js';
 import { scratch } from '../fixtures/scratch.js';
 import { countProbes } from '../fixtures/probes.js';
@@ -531,18 +533,18 @@ for (const variant of [
 test('bounded ledger reads wait for the reservation lock and release it', async () => {
   const root = await scratch('witch-coordination-read-lock-');
   const store = await CoordinationStore.open(await StateStore.open(root));
-
-  const lock = await openLocked(
-    join(root, 'coordination', 'lock'),
-    constants.O_CREAT | constants.O_RDWR | constants.O_NONBLOCK,
-    { mode: 0o600 },
-  );
+  const release = await holdLedgerUntilDeadline(store);
+  const delay = vi.spyOn(timers, 'setTimeout');
+  syncBuiltinESMExports();
 
   try {
-    await assert.rejects(store.state(Date.now() + 50), /expired/);
+    await assert.rejects(store.state(Date.now() + 50), DeadlineExpired);
+    assert.equal(delay.mock.calls.length, 0);
     assert.deepEqual(await store.claims(), []);
   } finally {
-    await lock.close();
+    delay.mockRestore();
+    syncBuiltinESMExports();
+    await release();
   }
 
   assert.deepEqual(await store.state(Date.now() + 1000), {

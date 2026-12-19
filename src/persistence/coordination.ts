@@ -1381,7 +1381,7 @@ export class CoordinationStore {
 
       if (lock) return lock;
 
-      await delay(Math.min(25, Math.max(0, deadline - Date.now())));
+      await delay(Math.min(25, checkDeadline(deadline)));
     }
   }
 }
