@@ -570,3 +570,43 @@ test('activation waits out a ledger lock held past 1 s and adopts a claim stored
     f.coordination['process'],
   );
 });
+
+test("activation bounds its probes of a claim this process left by the activation's budget", async (t) => {
+  const f = await session(orderedCleanup(t.onTestFinished));
+  assert.equal((await f.claim()).kind, 'claimed');
+  await f.coordination.deactivate();
+  const file = join(f.store.root, 'coordination', 'claims.json');
+
+  const ledger = JSON.parse(await readFile(file, 'utf8')) as {
+    claims: TaskClaim[];
+  };
+
+  ledger.claims[0]!.owner.conversation = 'departed';
+  await writeFile(file, JSON.stringify(ledger));
+  const probe = vi.spyOn(StateStore.prototype, 'openConversations');
+  let timeouts: (number | undefined)[];
+  let departed: boolean;
+
+  try {
+    await f.coordination.activate(f.conversation, f.project);
+
+    // session discovery, which lists every conversation, runs on its own budget
+    timeouts = probe.mock.calls.flatMap(([ids, options]) =>
+      ids ? [options?.timeout] : [],
+    );
+
+    departed = probe.mock.calls.some(([ids]) => ids?.includes('departed'));
+  } finally {
+    probe.mockRestore();
+  }
+
+  assert.ok(departed, 'activation probed the departed conversation');
+
+  for (const timeout of timeouts)
+    assert.ok(
+      timeout !== undefined && timeout > 0 && timeout <= 10_000,
+      `lock probe timeout ${timeout}`,
+    );
+
+  assert.deepEqual(await f.registry.claims(), []);
+});

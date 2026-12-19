@@ -470,7 +470,7 @@ export class SessionCoordination {
       const deadline = Date.now() + activationBudget;
       const state: RequestState = { deadline };
 
-      for (const claim of await this.registry.claims()) {
+      for (const claim of await this.registry.claims(deadline)) {
         if (claim.owner.conversation === conversation.id && !claim.process)
           await this.registry.adoptClaim(
             claim.owner,
@@ -486,7 +486,7 @@ export class SessionCoordination {
         if (
           claim.owner.conversation !== conversation.id &&
           sameProcess(claim.process, this.process) &&
-          !(await this.store.isOpen(claim.owner.conversation))
+          !(await this.registry.conversationOpen(claim.owner, deadline))
         )
           this.claimReleases.add(claim.owner.conversation);
       }
