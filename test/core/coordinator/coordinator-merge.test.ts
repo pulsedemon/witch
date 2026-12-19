@@ -394,7 +394,7 @@ test('a merge cleanup leaves a checkout that changed alone, and says nothing', a
 
     assert.equal(
       await coordinator.cleanUpMerge(pullRequest('0'.repeat(40))),
-      'changed',
+      'edited',
     );
 
     assert.deepEqual(notices(coordinator), []);

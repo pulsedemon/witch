@@ -636,7 +636,7 @@ test('a checkout that changed since the watch looked is left alone', async () =>
   await merge(other, 'feat/x');
   await write(join(plans(checkout), 'x.md'), '`git switch -c feat/x`.\n');
   await writeFile(join(checkout, 'x.txt'), 'changed\n');
-  assert.equal(await cleanUpMerge(checkout, pullRequest(tip), idle), 'changed');
+  assert.equal(await cleanUpMerge(checkout, pullRequest(tip), idle), 'edited');
   assert.equal(await git(checkout, 'branch', '--show-current'), 'feat/x');
   assert.equal(await readFile(join(checkout, 'x.txt'), 'utf8'), 'changed\n');
   assert.deepEqual(await branches(checkout), ['feat/x', 'main']);
@@ -670,7 +670,7 @@ test('a checkout with a staged or conflicted change is left alone, and one with 
 
     assert.equal(
       await cleanUpMerge(checkout, pullRequest(tip), idle),
-      'changed',
+      'edited',
       change,
     );
 
