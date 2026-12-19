@@ -167,17 +167,18 @@ async function fixture(
   };
 }
 
-test('the test command executes each file once and discovers newly added nested files', async ({
+test('the test command discovers new nested files and runs each file once in its group', async ({
   signal,
+  onTestFinished,
 }) => {
   const f = await fixture();
+  const shutdown = join(f.root, 'test/cli/cli-shutdown.test.ts');
 
   for (const added of [false, true]) {
     if (added) {
       const nested = join(f.root, 'test/core/nested');
       await mkdir(nested, { recursive: true });
       await writeFile(join(nested, 'added.test.ts'), suite('added'));
-      const shutdown = join(f.root, 'test/cli/cli-shutdown.test.ts');
       await mkdir(dirname(shutdown), { recursive: true });
       await writeFile(shutdown, suite('shutdown'));
     }
@@ -186,11 +187,31 @@ test('the test command executes each file once and discovers newly added nested 
     assert.equal(result.code, 0, result.output);
     const labels = added ? [...suiteFiles, 'added', 'shutdown'] : suiteFiles;
 
-    if (added && process.platform === 'darwin')
+    if (added && process.platform === 'darwin') {
+      // concurrent workers can also finish in this order by chance.
+      const { createVitest } = await import('vitest/node');
+      const runner = await createVitest({ root: f.root, run: true });
+      onTestFinished(() => runner.close());
+      const files = await runner.globTestSpecifications();
+      const last = files.find((file) => file.moduleId === shutdown);
+      assert.ok(last);
+      assert.equal(files.length, labels.length);
+
+      for (const file of files) {
+        if (file === last) continue;
+
+        assert.ok(
+          file.project.config.sequence.groupOrder <
+            last.project.config.sequence.groupOrder,
+          file.moduleId,
+        );
+      }
+
       assert.deepEqual(result.markers.slice(-2), [
         'shutdown:start',
         'shutdown:end',
       ]);
+    }
 
     assert.deepEqual(
       result.markers.sort(),
