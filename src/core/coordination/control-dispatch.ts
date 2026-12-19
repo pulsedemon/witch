@@ -436,6 +436,21 @@ async function releaseOutcome(
     project: claim?.owner.project ?? active.project,
   };
 
+  // the live marker changes before its save, so a failed save has still applied it
+  const preventRebinding = async (
+    current: TaskClaim,
+    references: readonly string[],
+  ) => {
+    try {
+      if (await host.work.preventRebinding(current, references))
+        state.applied = true;
+    } catch (error) {
+      state.applied = true;
+
+      throw error;
+    }
+  };
+
   const outcome = await host.change(
     state,
     applying(state, async (verify): Promise<ControlOutcome> => {
@@ -448,11 +463,7 @@ async function releaseOutcome(
             action.references,
             request.deadline,
             verify,
-            claim &&
-              (async (references) => {
-                if (await host.work.preventRebinding(claim, references))
-                  state.applied = true;
-              }),
+            claim && ((references) => preventRebinding(claim, references)),
           )),
         };
 
@@ -461,10 +472,7 @@ async function releaseOutcome(
         action.claim,
         request.deadline,
         verify,
-        async (current) => {
-          if (await host.work.preventRebinding(current, current.references))
-            state.applied = true;
-        },
+        (current) => preventRebinding(current, current.references),
       );
 
       return { kind: 'released' };
@@ -680,16 +688,19 @@ async function claimOutcome(
           request.deadline,
           check,
           async (current) => {
-            await host.work.claimed(
-              current,
-              action.input,
-              opened,
-              action.prWork,
-              action.withClaim !== undefined,
-              previous,
-            );
-
-            state.applied = true;
+            // the live bookkeeping changes before its save, so a failed save has still applied it
+            try {
+              await host.work.claimed(
+                current,
+                action.input,
+                opened,
+                action.prWork,
+                action.withClaim !== undefined,
+                previous,
+              );
+            } finally {
+              state.applied = true;
+            }
           },
           action.withClaim !== undefined,
         ),
