@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { writeMarker } from '../fixtures/codex-markers.js';
 import { setImmediate } from 'node:timers/promises';
 import type { SDKControlGetContextUsageResponse } from '@anthropic-ai/claude-agent-sdk';
 import { test, vi } from 'vitest';
@@ -9,13 +10,8 @@ import type { ClaudeCompactionControl } from '../../src/agents/claude/context.js
 import type { AgentEvent } from '../../src/agents/types.js';
 import { JsonRpc } from '../../src/agents/codex/json-rpc.js';
 import type { RpcMessage } from '../../src/agents/codex/json-rpc.js';
-import {
-  close,
-  fixture,
-  frameWriter,
-  commandFrame,
-} from '../fixtures/codex-adapter.js';
-import { settled, until, within } from '../fixtures/within.js';
+import { close, fixture, commandFrame } from '../fixtures/codex-adapter.js';
+import { settled, within } from '../fixtures/within.js';
 import {
   launcher,
   jsonLines,
@@ -172,6 +168,7 @@ test("a usage publish that throws in Claude's background context read leaves no 
   const unhandled: unknown[] = [];
   const record = (reason: unknown) => unhandled.push(reason);
   process.on('unhandledRejection', record);
+  const failed = Promise.withResolvers<void>();
   let thrown = false;
   const f = await launcher();
 
@@ -182,13 +179,14 @@ test("a usage publish that throws in Claude's background context read leaves no 
         return;
 
       thrown = true;
+      failed.resolve();
 
       throw new Error('publish failed');
     },
   });
 
   try {
-    await until('the failed publish', () => thrown);
+    await within(failed.promise, 3000, 'the failed publish');
     // Node reports a rejection nothing handles as the tick it happened in ends, so one more turn has seen it
     await setImmediate();
     assert.deepEqual(unhandled, []);
@@ -199,13 +197,14 @@ test("a usage publish that throws in Claude's background context read leaves no 
   }
 });
 
-test('Claude compact hooks retain the current context reader when an older turn releases its reader', async () => {
+test('Claude compact hooks read the newest held reader, and a released reader hands back to the one under it', async () => {
   const policy = new ClaudeContext(() => ({
     getContextUsage: async () => context(1_000_000, 967_000),
     getSettings: async () => ({ sources: [] }),
     applyFlagSettings: async () => {},
   }));
 
+  const idle = policy.bind(async () => 'idle context');
   const old = policy.bind(async () => 'old context');
   const current = policy.bind(async () => 'current accepted context');
   old();
@@ -229,7 +228,51 @@ test('Claude compact hooks retain the current context reader when an older turn 
   });
 
   current();
+
+  assert.deepEqual(await hook(input, undefined, options), {
+    hookSpecificOutput: {
+      hookEventName: 'SessionStart',
+      additionalContext: 'idle context',
+    },
+  });
+
+  idle();
   assert.deepEqual(await hook(input, undefined, options), {});
+});
+
+test("releasing a callback's earlier binding leaves its newer binding answering above a different reader", async () => {
+  const policy = new ClaudeContext(() => ({
+    getContextUsage: async () => context(1_000_000, 967_000),
+    getSettings: async () => ({ sources: [] }),
+    applyFlagSettings: async () => {},
+  }));
+
+  const shared = async () => 'shared context';
+  const first = policy.bind(shared);
+  policy.bind(async () => 'middle context');
+  policy.bind(shared);
+  first();
+  const hook = policy.hooks!.SessionStart![0]!.hooks[0]!;
+
+  assert.deepEqual(
+    await hook(
+      {
+        hook_event_name: 'SessionStart',
+        source: 'compact',
+        session_id: 'session',
+        transcript_path: '/transcript',
+        cwd: '/project',
+      },
+      undefined,
+      { signal: new AbortController().signal },
+    ),
+    {
+      hookSpecificOutput: {
+        hookEventName: 'SessionStart',
+        additionalContext: 'shared context',
+      },
+    },
+  );
 });
 
 const catalog = async () => ({
@@ -250,10 +293,9 @@ const catalog = async () => ({
 });
 
 async function codex(mode?: string) {
-  const calls: RpcMessage[] = [],
-    events: AgentEvent[] = [];
+  const calls: RpcMessage[] = [];
 
-  const f = await fixture((event) => events.push(event), {
+  const f = await fixture(undefined, {
     model: 'model-a',
     resume: 'native-thread',
     automaticCompaction: true,
@@ -263,7 +305,7 @@ async function codex(mode?: string) {
     mode,
   });
 
-  return { ...f, calls, events };
+  return { ...f, calls };
 }
 
 test('Codex applies the resolved window limit on resume and reloads a smaller model without losing effort', async () => {
@@ -370,11 +412,7 @@ test('Codex refuses a window change while a command is active without changing t
   const f = await codex('compaction');
 
   try {
-    const emit = frameWriter(f.cwd, (text) =>
-      f.events.some((e) => e.type === 'notice' && e.text === text),
-    );
-
-    await emit(commandFrame('still-running'));
+    await f.emit(commandFrame('still-running'));
     assert.equal(f.session.backgroundActive, true);
     assert.equal(f.session.canSelectModel('model-b'), false);
     assert.equal(f.session.canSelectModel('model-a'), true);
@@ -394,7 +432,7 @@ test('Codex refuses a window change while a command is active without changing t
     assert.equal(f.session.info.model, 'model-a');
     assert.deepEqual(f.calls, []);
   } finally {
-    await writeFile(join(f.cwd, 'exit'), '');
+    await writeMarker(f.cwd, 'exit');
     await close(f.session, f.cwd);
   }
 });
@@ -425,8 +463,9 @@ test('a failed Codex reload leaves the prompt unsent and retries the policy befo
     f.calls.length = 0;
     const pending = f.session.send('keep this prompt');
 
-    await until('retried prompt approval', () =>
-      f.events.some((event) => event.type === 'request'),
+    await f.received(
+      (event) => event.type === 'request',
+      'retried prompt approval',
     );
 
     const request = f.events.find((event) => event.type === 'request');
@@ -473,15 +512,7 @@ for (const rejected of [false, true]) {
       } else {
         ready.resolve();
         assert.equal(await steering, true);
-        let inputs: { message: { content: string } }[] = [];
-
-        await until('initial input followed by steered input', async () => {
-          inputs = (await jsonLines(
-            join(f.cwd, 'inputs.jsonl'),
-          )) as typeof inputs;
-
-          return inputs.length === 2;
-        });
+        const inputs = await f.children[0]!.inputs(2);
 
         assert.deepEqual(
           inputs.map((input) => input.message.content),
@@ -588,9 +619,7 @@ for (const action of ['compact', 'shell'] as const) {
       const method =
         action === 'compact' ? 'thread/compact/start' : 'thread/shellCommand';
 
-      await until('native operation after reload', () =>
-        f.calls.some((call) => call.method === method),
-      );
+      await f.written(action === 'compact' ? 'compact.json' : 'shell.json');
 
       // every turn start also reads the step switching feature, which a reload doesn't order
       const reload = f.calls
@@ -604,11 +633,7 @@ for (const action of ['compact', 'shell'] as const) {
       ]);
 
       if (action === 'compact') {
-        const emit = frameWriter(f.cwd, (text) =>
-          f.events.some((e) => e.type === 'notice' && e.text === text),
-        );
-
-        await emit(
+        await f.emit(
           {
             method: 'turn/started',
             params: {
@@ -651,17 +676,16 @@ for (const action of ['compact', 'shell'] as const) {
         'completed',
       );
     } finally {
-      await writeFile(join(f.cwd, 'exit'), '');
+      await writeMarker(f.cwd, 'exit');
       await close(f.session, f.cwd);
     }
   });
 }
 
 test('a fresh Codex model change starts a replacement thread and sends the first prompt to it', async () => {
-  const calls: RpcMessage[] = [],
-    events: AgentEvent[] = [];
+  const calls: RpcMessage[] = [];
 
-  const f = await fixture((event) => events.push(event), {
+  const f = await fixture(undefined, {
     model: 'model-a',
     automaticCompaction: true,
     contextCatalog: catalog,
@@ -692,11 +716,12 @@ test('a fresh Codex model change starts a replacement thread and sends the first
     assert.equal(f.session.info.nativeEffort, 'high');
     const sending = f.session.send('first prompt on replacement');
 
-    await until('replacement prompt approval', () =>
-      events.some((event) => event.type === 'request'),
+    await f.received(
+      (event) => event.type === 'request',
+      'replacement prompt approval',
     );
 
-    const request = events.find((event) => event.type === 'request');
+    const request = f.events.find((event) => event.type === 'request');
     assert.ok(request?.type === 'request');
     await f.session.respond(request.request.id, { decision: 'accept' });
     const result = await within(sending, 2000, 'replacement prompt');
@@ -785,14 +810,8 @@ test('Claude ignores a foreign completion while preparing the initial input', as
     );
 
     ready.resolve();
-    let inputs: { uuid: string; message: { content: string } }[] = [];
-
-    await until('initial input after foreign completion', async () => {
-      inputs = (await jsonLines(join(f.cwd, 'inputs.jsonl'))) as typeof inputs;
-
-      return inputs.length === 1;
-    });
-
+    const inputs = await f.children[0]!.inputs(1);
+    assert.ok(typeof inputs[0]!.message.content === 'string');
     assert.match(inputs[0]!.message.content, /owned request/);
     assert.match(inputs[0]!.message.content, /accepted context marker/);
 
@@ -992,7 +1011,7 @@ for (const action of ['send', 'compact', 'shell'] as const) {
     } finally {
       ready.resolve();
       interception?.mockRestore();
-      await writeFile(join(f.cwd, 'exit'), '');
+      await writeMarker(f.cwd, 'exit');
       await close(f.session, f.cwd);
     }
   });
@@ -1030,8 +1049,9 @@ test('Codex repairs a failed reload before selecting a model with the previous l
     assert.equal(last.config.model_auto_compact_token_limit, 400000);
     const sending = f.session.send('continue on the original model');
 
-    await until('recovered model prompt approval', () =>
-      f.events.some((event) => event.type === 'request'),
+    await f.received(
+      (event) => event.type === 'request',
+      'recovered model prompt approval',
     );
 
     const event = f.events.find((event) => event.type === 'request');
@@ -1065,12 +1085,8 @@ test('Claude respects disabled native auto-compaction without applying an overri
 test('Codex refuses a window-changing selection until a running familiar completes', async () => {
   const f = await codex('compaction');
 
-  const emit = frameWriter(f.cwd, (text) =>
-    f.events.some((event) => event.type === 'notice' && event.text === text),
-  );
-
   try {
-    await emit({
+    await f.emit({
       method: 'turn/started',
       params: {
         threadId: 'child-thread',
@@ -1094,7 +1110,7 @@ test('Codex refuses a window-changing selection until a running familiar complet
       false,
     );
 
-    await emit({
+    await f.emit({
       method: 'turn/completed',
       params: {
         threadId: 'child-thread',
@@ -1106,7 +1122,7 @@ test('Codex refuses a window-changing selection until a running familiar complet
     await f.session.selectModel('model-b');
     assert.equal(f.session.info.model, 'model-b');
   } finally {
-    await writeFile(join(f.cwd, 'exit'), '');
+    await writeMarker(f.cwd, 'exit');
     await close(f.session, f.cwd);
   }
 });
@@ -1202,9 +1218,7 @@ test('Codex reloads a changed window even when both compaction thresholds are ca
 });
 
 test('Codex keeps the applied capacity when resume replays an older turn usage', async () => {
-  const events: AgentEvent[] = [];
-
-  const f = await fixture((event) => events.push(event), {
+  const f = await fixture(undefined, {
     model: 'model-a',
     resume: 'native-thread',
     automaticCompaction: true,
@@ -1222,14 +1236,10 @@ test('Codex keeps the applied capacity when resume replays an older turn usage',
     }),
   });
 
-  const emit = frameWriter(f.cwd, (text) =>
-    events.some((event) => event.type === 'notice' && event.text === text),
-  );
-
   try {
     await f.session.selectModel('model-a', undefined, 'maximum');
 
-    await emit({
+    await f.emit({
       method: 'thread/tokenUsage/updated',
       params: {
         threadId: 'native-thread',
@@ -1245,15 +1255,13 @@ test('Codex keeps the applied capacity when resume replays an older turn usage',
     assert.ok(Math.abs(f.session.usage.context! - 2.476780185758514) < 1e-10);
     assert.equal(f.session.info.contextWindow, 'maximum');
   } finally {
-    await writeFile(join(f.cwd, 'exit'), '');
+    await writeMarker(f.cwd, 'exit');
     await close(f.session, f.cwd);
   }
 });
 
 test('Codex retains native usage when the active model has no catalog capacity', async () => {
-  const events: AgentEvent[] = [];
-
-  const f = await fixture((event) => events.push(event), {
+  const f = await fixture(undefined, {
     model: 'model-a',
     automaticCompaction: true,
     mode: 'compaction',
@@ -1269,12 +1277,8 @@ test('Codex retains native usage when the active model has no catalog capacity',
     }),
   });
 
-  const emit = frameWriter(f.cwd, (text) =>
-    events.some((event) => event.type === 'notice' && event.text === text),
-  );
-
   try {
-    await emit({
+    await f.emit({
       method: 'thread/tokenUsage/updated',
       params: {
         threadId: 'native-thread',
@@ -1292,7 +1296,7 @@ test('Codex retains native usage when the active model has no catalog capacity',
     assert.equal(f.session.usage.context, 80);
     assert.equal(f.session.usage.contextWindow, 100_000);
   } finally {
-    await writeFile(join(f.cwd, 'exit'), '');
+    await writeMarker(f.cwd, 'exit');
     await close(f.session, f.cwd);
   }
 });

@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { readFile, realpath } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { render } from 'ink';
@@ -11,6 +11,7 @@ import {
 } from './agents/executable.js';
 import { readOpencodeAccount } from './agents/opencode/account.js';
 import { checkOpencodeConnection } from './agents/opencode/connection.js';
+import { launchRefusal } from './agents/opencode/launch-directory.js';
 import { errorMessage } from './errors.js';
 import { controlPrefix } from './cli/cli-control.js';
 import type { parseCommand } from './cli/cli-control.js';
@@ -30,6 +31,7 @@ import { instanceDirectory } from './persistence/instance.js';
 import { writeJson } from './persistence/json.js';
 import { SharedUsageStore } from './persistence/account-usage.js';
 import { DelegationStore } from './persistence/delegation.js';
+import type { LaunchCheck } from './core/runtime/familiar-only.js';
 import { router } from './core/runtime/router.js';
 import { NotificationSchedule } from './persistence/notifications.js';
 import { ScratchSpace } from './persistence/scratch.js';
@@ -151,11 +153,12 @@ export async function runWitch(
   timing.mark('directories');
   process.env.TMPDIR = scratch.directory;
   const memory = new Memory(memoryRepository(store.root));
+  const controlDirectory = join(scratch.directory, 'control');
 
   const coordination = await SessionCoordination.open(
     store,
     memory,
-    join(scratch.directory, 'control'),
+    controlDirectory,
     (binding, arbitrated) => controlPrefix(binding, cli, arbitrated),
   );
 
@@ -202,11 +205,17 @@ export async function runWitch(
   const policy = await DelegationStore.open(join(store.root, 'delegation'));
   timing.mark('delegation');
 
+  // resolved as the wrapper resolves it, so both compare the same path
+  const checkLaunch: LaunchCheck = async (directory, signal) =>
+    launchRefusal(directory, await realpath(controlDirectory), signal);
+
   coordination.router = router(
     coordinator,
     policy,
     (deadline) => coordination.routingDemand(deadline),
     checkOpencodeConnection,
+    undefined,
+    checkLaunch,
   );
 
   coordination.ownFamiliars = coordinator.reviewers;
@@ -318,6 +327,7 @@ export async function runWitch(
       jobs={jobs}
       store={store}
       policy={policy}
+      checkLaunch={checkLaunch}
       onExit={shutdown}
       onRestart={restart}
       initialPrompt={prompt || undefined}
@@ -335,6 +345,7 @@ export async function runWitch(
     {
       stdin: stdin as unknown as NodeJS.ReadStream,
       stdout: recorded(process.stdout, screen),
+      onRender: stdin.onRender,
       alternateScreen: true,
       exitOnCtrlC: false,
       kittyKeyboard: {

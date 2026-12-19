@@ -1,9 +1,11 @@
-import { readFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { open, readFile } from 'node:fs/promises';
 import { isUtf8 } from 'node:buffer';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { cliOptions, bindingOptions } from '../cli-options.js';
 import { parseArgs } from 'node:util';
+import { z } from 'zod';
 import { setTimeout as delay } from 'node:timers/promises';
 import { previewBytes } from '../core/preview.js';
 import { aborted, errorMessage } from '../errors.js';
@@ -17,8 +19,13 @@ import {
   type FamiliarRuntime,
 } from '../agents/familiar-runtime.js';
 import { reviewerArguments } from '../core/review/review.js';
+import { interruptibleRead, readBytes } from '../core/review/review-files.js';
+import { controlWindow } from '../persistence/control-window.js';
 import {
   coordinationActionSchema,
+  outgoingPatchBytes,
+  repairHead,
+  reviewDeclinesBytes,
   selectionStatus,
 } from '../core/coordination/coordination-state.js';
 import {
@@ -173,7 +180,7 @@ function familiarMode(
 }
 
 function controlAction(
-  name: Exclude<(typeof actionOptions)[number], 'preview'>,
+  name: Exclude<(typeof actionOptions)[number], 'preview' | 'review'>,
   values: CommandValues,
 ): unknown {
   switch (name) {
@@ -182,9 +189,6 @@ function controlAction(
 
     case 'preview-close':
       return { kind: 'preview-close', preview: values['preview-close'] };
-
-    case 'review':
-      return { kind: 'review', files: values.review };
 
     case 'peers':
       return { kind: 'peers' };
@@ -307,19 +311,47 @@ export function parseCommand(args = process.argv.slice(2)) {
     };
   }
 
-  // the tabs start Witch on the default state directory, so nothing else applies
+  // the tabs start Witch on its default state directory and take only the prompt
   if (values.spawn !== undefined) {
-    if (!/^[1-9]\d*$/.test(values.spawn))
+    if (
+      !/^[1-9]\d*$/.test(values.spawn) ||
+      !Number.isSafeInteger(Number(values.spawn))
+    )
       throw new Error('--spawn needs a positive number of worktrees.');
 
-    if (positionals.length || Object.keys(values).length > 1)
-      throw new Error('--spawn cannot include prompts or other options.');
+    if (Object.keys(values).length > 1)
+      throw new Error('--spawn cannot include other options.');
 
     return {
       ...parsed,
       control: undefined,
       familiar: undefined,
       spawn: Number(values.spawn),
+    };
+  }
+
+  // answered from Git in the working directory, so the control prefix an agent appends it to goes unused
+  if (values['merge-collisions'] !== undefined) {
+    const allowed: readonly string[] = [
+      'merge-collisions',
+      'json',
+      ...bindingOptions,
+    ];
+
+    if (
+      !values['merge-collisions'] ||
+      positionals.length ||
+      Object.keys(values).some((name) => !allowed.includes(name))
+    )
+      throw new Error(
+        '--merge-collisions needs a commit and takes only --json and the control prefix.',
+      );
+
+    return {
+      ...parsed,
+      control: undefined,
+      familiar: undefined,
+      spawn: undefined,
     };
   }
 
@@ -340,6 +372,10 @@ export function parseCommand(args = process.argv.slice(2)) {
   const controls = [
     ...bindingOptions,
     ...actionOptions,
+    'declined',
+    'outgoing',
+    'repair-head',
+    'repair-context',
     'summary',
     'alias',
     'opened-pr',
@@ -365,6 +401,21 @@ export function parseCommand(args = process.argv.slice(2)) {
     };
 
   const flags = actionOptions.map((name) => `--${name}`);
+
+  for (const option of [
+    'declined',
+    'outgoing',
+    'repair-head',
+    'repair-context',
+  ] as const)
+    if (values[option] !== undefined && values.review === undefined)
+      throw new Error(`--${option} requires --review.`);
+
+  if (
+    values['repair-context'] !== undefined &&
+    values['repair-head'] === undefined
+  )
+    throw new Error('--repair-context requires --repair-head.');
 
   if (values.reference && values.release === undefined)
     throw new Error('--reference requires --release.');
@@ -452,7 +503,16 @@ export function parseCommand(args = process.argv.slice(2)) {
   const action =
     name === 'preview'
       ? { kind: 'preview-file' as const, file: resolve(values.preview!) }
-      : coordinationActionSchema.parse(controlAction(name, values));
+      : name === 'review'
+        ? {
+            kind: 'review-files' as const,
+            files: values.review!,
+            declined: values.declined,
+            outgoing: values.outgoing,
+            head: repairHead.optional().parse(values['repair-head']),
+            context: values['repair-context'],
+          }
+        : coordinationActionSchema.parse(controlAction(name, values));
 
   return {
     ...parsed,
@@ -499,6 +559,33 @@ export function controlPrefix(
   ]
     .map(quote)
     .join(' ');
+}
+
+const actionIssue = z.object({
+  code: z.literal('invalid_union'),
+  path: z.tuple([z.literal('action')]),
+  errors: z.array(z.array(z.object({ discriminator: z.string().optional() }))),
+});
+
+/** whether a host's error is its request schema refusing the action's kind, which it reports as zod's JSON issue list. */
+function refusedActionKind(message: string): boolean {
+  let issues: unknown;
+
+  try {
+    issues = JSON.parse(message);
+  } catch {
+    return false;
+  }
+
+  return (
+    Array.isArray(issues) &&
+    issues.some((issue) =>
+      actionIssue
+        .safeParse(issue)
+        .data?.errors.flat()
+        .some(({ discriminator }) => discriminator === 'kind'),
+    )
+  );
 }
 
 function describe(outcome: ControlOutcome): string {
@@ -649,6 +736,67 @@ function describe(outcome: ControlOutcome): string {
   }
 }
 
+/** the file's text, refused when it is not a regular file, over `limit`, not UTF-8 or blank. a stalled filesystem can hold any step, close included, so `expired` releases the command and leaves the request to settle. */
+export async function readReviewText(
+  path: string,
+  limit: number,
+  option: string,
+  expired = AbortSignal.timeout(controlWindow),
+  openFile = open,
+): Promise<string> {
+  const label = `The ${option} file`;
+  let bytes: Buffer | undefined;
+
+  try {
+    bytes = await interruptibleRead(async () => {
+      // one nonblocking open, so a fifo or a file that grows can't stall or outgrow the read
+      const file = await openFile(
+        resolve(path),
+        constants.O_RDONLY | constants.O_NONBLOCK,
+      );
+
+      try {
+        if (!(await file.stat()).isFile()) return undefined;
+
+        return await readBytes(file, limit + 1);
+      } finally {
+        await file.close();
+      }
+    }, expired);
+  } catch (error) {
+    if (error !== expired.reason) throw error;
+
+    throw new Error(
+      `${label} could not be read within ${controlWindow / 1000} seconds.`,
+      { cause: error },
+    );
+  }
+
+  if (!bytes) throw new Error(`${label} must be a regular file.`);
+
+  if (bytes.length > limit)
+    throw new Error(`${label} must fit within ${limit / 1024} KiB.`);
+
+  if (!isUtf8(bytes)) throw new Error(`${label} must use UTF-8.`);
+
+  const text = bytes.toString('utf8');
+
+  if (!text.trim()) throw new Error(`${label} is blank.`);
+
+  return text;
+}
+
+async function readPatch(path: string | undefined, option: string) {
+  if (path === undefined) return;
+
+  const text = await readReviewText(path, outgoingPatchBytes, option);
+
+  if (text.includes('\0'))
+    throw new Error(`The ${option} file contains a NUL byte.`);
+
+  return text;
+}
+
 export function writeControl(outcome: ControlOutcome, json: boolean): number {
   const code =
     outcome.kind === 'conflict' ? 2 : outcome.kind === 'error' ? 1 : 0;
@@ -701,9 +849,51 @@ export async function runControl(
         kind: 'preview' as const,
         document: JSON.parse(bytes.toString('utf8')),
       };
+    } else if (call.action.kind === 'review-files') {
+      const { files, outgoing, head, context } = call.action;
+      const outgoingPatch = await readPatch(outgoing, '--outgoing');
+
+      const declined =
+        call.action.declined === undefined
+          ? undefined
+          : await readReviewText(
+              call.action.declined,
+              reviewDeclinesBytes,
+              '--declined',
+            );
+
+      action =
+        head !== undefined
+          ? {
+              kind: 'review-repair' as const,
+              files,
+              outgoingPatch,
+              declined,
+              repairHead: head,
+              repairContext: await readPatch(context, '--repair-context'),
+            }
+          : declined === undefined
+            ? { kind: 'review' as const, files, outgoingPatch }
+            : {
+                kind: 'review-declined' as const,
+                files,
+                outgoingPatch,
+                declined,
+              };
     } else action = call.action;
 
     let outcome: ControlOutcome = await send(action);
+
+    if (
+      (action.kind === 'review-declined' || action.kind === 'review-repair') &&
+      outcome.kind === 'error' &&
+      refusedActionKind(outcome.message)
+    )
+      outcome = {
+        ...outcome,
+        message: `This Witch predates ${action.kind === 'review-repair' ? '--repair-head' : '--declined'}. Ask your user to run /restart, then request the review again.`,
+      };
+
     let position: number | undefined;
     let selection: string | undefined;
 

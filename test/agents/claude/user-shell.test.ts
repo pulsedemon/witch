@@ -1,36 +1,31 @@
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
-import { realpath, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { readFile, realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
-import { setImmediate } from 'node:timers/promises';
-import { promisify } from 'node:util';
+import { onTestFinished, test, vi } from 'vitest';
 import { bashRecord, runShell } from '../../../src/agents/claude/user-shell.js';
+import { running } from '../../../src/agents/shutdown.js';
+import { readLines } from '../../../src/agents/stderr.js';
+import { processTable } from '../../../src/persistence/process.js';
+import { tableRow } from '../../fixtures/processes.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { appears, until, within } from '../../fixtures/within.js';
+import {
+  drainShell,
+  shellGate,
+  waitForExit,
+} from '../../fixtures/shell-gate.js';
+import { within, written } from '../../fixtures/within.js';
 
-const execute = promisify(execFile);
+vi.mock('../../../src/persistence/process.js', { spy: true });
 
-/** pgrep exits 1 when nothing matches. */
-const running = (pattern: string) =>
-  execute('pgrep', ['-f', pattern]).then(
-    () => true,
-    () => false,
-  );
-
-const stop = (pattern: string) =>
-  execute('pkill', ['-f', pattern]).catch(() => {});
-
-function run(
-  command: string,
-  cwd: string,
-  signal = new AbortController().signal,
-) {
+function run(command: string, cwd: string, onSpawn?: (pid: number) => void) {
   const chunks: string[] = [];
 
   const result = runShell(command, {
     cwd,
-    signal,
+    signal: new AbortController().signal,
+    onSpawn,
     onOutput: (text) => chunks.push(text),
   });
 
@@ -63,20 +58,41 @@ test("a command runs in its directory through the user's shell without a login o
   assert.equal(shell.interrupted, false);
 });
 
-test("an abort kills the command's whole process group and reports it interrupted", async () => {
-  const cwd = await scratch('witch-shell-');
+for (const [when, command, attempts] of [
+  [
+    'with a live descendant',
+    "/bin/sh -c 'echo started; read -r answer' <go; echo after",
+    1,
+  ],
+  // a child can fork as the first kill lands, so repeat to exercise the second kill.
+  [
+    'during a fork',
+    'exec 3<go; echo started; cat <&3 & cat <&3; echo after',
+    5,
+  ],
+] as const)
+  test(`an abort ${when} kills the whole process group and reports the command interrupted`, async () => {
+    const cwd = await scratch('witch-shell-');
+    const gate = await shellGate(cwd);
+    onTestFinished(gate.close);
+    const groups = new Set<number>();
 
-  try {
-    // a child forked as the first kill lands is missed now and then, so five runs catch a runner without the second
-    for (let attempt = 0; attempt < 5; attempt++) {
+    for (let attempt = 0; attempt < attempts; attempt++) {
       const controller = new AbortController();
+      let output = '';
 
       const shell = await within(
-        runShell('echo started; sleep 60.137 & sleep 60.138; echo after', {
+        runShell(command, {
           cwd,
           signal: controller.signal,
+          onSpawn(pid) {
+            gate.onSpawn(pid);
+            groups.add(pid);
+          },
           onOutput: (text) => {
-            if (text.includes('started')) controller.abort();
+            output += text;
+
+            if (output.includes('started')) controller.abort();
           },
         }),
         3000,
@@ -87,36 +103,90 @@ test("an abort kills the command's whole process group and reports it interrupte
       assert.doesNotMatch(shell.output, /after/);
     }
 
-    await until(
-      'the sleeps end',
-      async () => !(await running('sleep 60.13[78]')),
-    );
+    assert.equal(groups.size, attempts);
+    await gate.waitForPipes();
+    await waitForExit(groups);
+  });
+
+test('closing the gate immediately after spawn stops the shell even before it reads', async () => {
+  const cwd = await scratch('witch-shell-');
+  const gate = await shellGate(cwd);
+
+  const { result } = run(
+    'read -r answer <go; echo released',
+    cwd,
+    gate.onSpawn,
+  );
+
+  const groups = gate.groups;
+  gate.close();
+  const shell = await within(result, 3000, 'the stopped reader');
+  assert.equal(shell.code, null);
+  assert.doesNotMatch(shell.output, /released/);
+  assert.equal(groups.size, 1);
+  await waitForExit(groups);
+});
+
+test('an orphan that exits between the group snapshot and the exit watch can remain a zombie', async () => {
+  const child = spawn('/usr/bin/true', [], { detached: true });
+  await once(child, 'close');
+
+  const reader = tableRow({
+    pid: child.pid!,
+    started: 'Thu Jan  1 00:00:00 1970',
+  });
+
+  const table = vi.mocked(processTable).mockClear();
+
+  try {
+    table.mockResolvedValueOnce([reader]);
+    table.mockResolvedValueOnce([{ ...reader, zombie: true }]);
+    await waitForExit(new Set([reader.pgid]));
+    assert.equal(table.mock.calls.length, 2);
   } finally {
-    await stop('sleep 60.13[78]');
+    table.mockReset();
   }
+});
+
+test('a shell that settles before exit preserves its failure or reports early settlement', async () => {
+  const failure = new Error('shell failed');
+  const exited = Promise.withResolvers<void>();
+
+  await assert.rejects(
+    drainShell(Promise.reject(failure), exited.promise, 2000),
+    (error) => error === failure,
+  );
+
+  await assert.rejects(
+    drainShell(Promise.resolve(), exited.promise, 2000),
+    /settled before the pipe deadline/,
+  );
 });
 
 test('a command whose background child holds its output ends when the shell exits and forwards nothing after', async () => {
   const cwd = await scratch('witch-shell-');
+  const gate = await shellGate(cwd);
+  onTestFinished(gate.close);
+  const done = join(cwd, 'done');
+  await writeFile(done, '');
 
   const { chunks, result } = run(
-    'echo parent; (until [ -e go ]; do sleep 0.05; done; echo late; touch done) &',
+    'exec 3<go; echo parent; (read -r answer <&3; echo late; echo done >done) &',
     cwd,
+    gate.onSpawn,
   );
 
-  try {
-    const shell = await within(result, 2000, 'the command');
-    assert.match(shell.output, /parent\n$/);
-    assert.equal(shell.code, 0);
-    await writeFile(join(cwd, 'go'), '');
-    await appears(join(cwd, 'done'));
-    // the pipe held `late` before `done` existed, so a read of it runs by the second turn
-    await setImmediate();
-    await setImmediate();
-    assert.doesNotMatch(chunks.join(''), /late/);
-  } finally {
-    await writeFile(join(cwd, 'go'), '');
-  }
+  const groups = gate.groups;
+  const shell = await drainShell(result, gate.exited, 2000);
+  assert.match(shell.output, /parent\n$/);
+  assert.equal(shell.code, 0);
+  assert.equal(groups.size, 1);
+  assert.deepEqual(gate.groups, groups);
+  gate.release();
+  await written(done, async () => (await readFile(done, 'utf8')) === 'done\n');
+  await gate.waitForPipes();
+  assert.doesNotMatch(chunks.join(''), /late/);
+  await waitForExit(groups);
 });
 
 test("a background child holding a command's output doesn't keep the process alive", async () => {
@@ -126,41 +196,62 @@ test("a background child holding a command's output doesn't keep the process ali
   await writeFile(
     script,
     `import { runShell } from ${JSON.stringify(new URL('../../../src/agents/claude/user-shell.ts', import.meta.url).href)};
-await runShell('echo parent; (sleep 2.517; echo late) &', { cwd: process.cwd(), signal: new AbortController().signal, onOutput() {} });
+import { drainShell, shellGate } from ${JSON.stringify(new URL('../../fixtures/shell-gate.ts', import.meta.url).href)};
+const cwd = process.cwd();
+const gate = await shellGate(cwd);
+process.once('exit', gate.close);
+process.once('SIGTERM', () => process.exit(1));
+const result = runShell('exec 3<go; echo parent; (read -r answer <&3; echo late) &', {
+  cwd, signal: new AbortController().signal, onOutput() {},
+  onSpawn(pid) {
+    gate.onSpawn(pid);
+    console.log('group', pid);
+  },
+});
+await drainShell(result, gate.exited, 2000);
 console.log('settled');
 `,
   );
 
-  try {
-    const child = spawn(
-      process.execPath,
-      ['--import', import.meta.resolve('tsx'), script],
-      {
-        cwd,
-        env: { ...process.env, NODE_TEST_CONTEXT: undefined },
-        stdio: ['ignore', 'pipe', 'inherit'],
-      },
-    );
+  const child = spawn(
+    process.execPath,
+    ['--import', import.meta.resolve('tsx'), script],
+    {
+      cwd,
+      env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    },
+  );
 
-    const exited = new Promise<number | null>((resolve) =>
-      child.once('exit', resolve),
-    );
+  const groups = new Set<number>();
+  const settled = Promise.withResolvers<void>();
+  child.once('error', settled.reject);
 
-    // timed from the run settling, so the loader's startup under a loaded runner doesn't count
-    await within(
-      new Promise<void>((resolve) =>
-        child.stdout.on('data', (data: Buffer) => {
-          if (data.toString().includes('settled')) resolve();
-        }),
-      ),
-      10000,
-      'the run settling',
-    );
+  const closed = new Promise<number | null>((resolve) =>
+    child.once('close', (code) => {
+      settled.reject(new Error(`wrapper exited before settlement (${code})`));
+      resolve(code);
+    }),
+  );
 
-    assert.equal(await within(exited, 1500, 'the process exiting'), 0);
-  } finally {
-    await stop('sleep 2.517');
-  }
+  onTestFinished(async () => {
+    if (running(child)) child.kill('SIGTERM');
+
+    await within(closed, 1500, 'wrapper cleanup');
+    await waitForExit(groups);
+  });
+
+  readLines(child.stdout, (line) => {
+    const group = /^group ([1-9]\d*)$/.exec(line);
+
+    if (group) groups.add(Number(group[1]));
+
+    if (line === 'settled') settled.resolve();
+  });
+
+  await within(settled.promise, 10000, 'the run settling');
+  assert.equal(await within(closed, 1500, 'the process exiting'), 0);
+  assert.equal(groups.size, 1);
 });
 
 test('output past 1 MiB is cut once with a note, and the command still runs to its end', async () => {

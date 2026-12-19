@@ -1,0 +1,418 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { symlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
+import { test, vi } from 'vitest';
+import { ClaudeCommands } from '../../../src/agents/claude/commands.js';
+import {
+  ownsCalls,
+  reviewHold,
+} from '../../../src/agents/claude/review-hold.js';
+import {
+  acknowledgeInput,
+  createTurn,
+} from '../../../src/agents/claude/turn.js';
+import { familiarMarker } from '../../../src/agents/familiar-report.js';
+import type { ReviewHold } from '../../../src/agents/types.js';
+import { hookSession } from '../../fixtures/claude-hooks.js';
+import { scratch } from '../../fixtures/scratch.js';
+
+interface Decision {
+  hookSpecificOutput?: {
+    permissionDecision?: string;
+    permissionDecisionReason?: string;
+  };
+}
+
+/** a checkout with `plan.md`, reviewed under the name `alias.md` that links to it. */
+async function reviewed(lookup?: (path: string) => Promise<string>) {
+  const cwd = await scratch('witch-review-hold-');
+  const plan = join(cwd, 'plan.md');
+  await writeFile(plan, 'plan\n');
+  await symlink(plan, join(cwd, 'alias.md'));
+  const state: { hold?: ReviewHold; turnOpen: boolean } = { turnOpen: false };
+  state.hold = { names: ['alias.md'], paths: [plan] };
+  const warned: unknown[] = [];
+
+  const hooks = reviewHold(
+    () => state.hold,
+    () => state.turnOpen,
+    (input) => {
+      warned.push(input);
+
+      return Promise.resolve({});
+    },
+    lookup,
+  );
+
+  const decide = async (
+    hook: 'tool' | 'skillShell',
+    tool_name: string,
+    tool_input: object,
+    directory = cwd,
+    signal = new AbortController().signal,
+  ) =>
+    (
+      (await hooks[hook](
+        {
+          hook_event_name:
+            hook === 'tool' ? 'PreToolUse' : 'PreSkillShellCommand',
+          cwd: directory,
+          tool_name,
+          tool_input,
+        } as never,
+        undefined,
+        { signal },
+      )) as Decision
+    ).hookSpecificOutput;
+
+  const call = (name: string, input: object, directory?: string) =>
+    decide('tool', name, input, directory);
+
+  return { cwd, plan, state, warned, call, decide };
+}
+
+const refused = (decision: Decision['hookSpecificOutput']) => {
+  assert.equal(decision?.permissionDecision, 'deny');
+
+  assert.match(
+    decision.permissionDecisionReason!,
+    /\/review is reading (alias|plan)\.md\./,
+  );
+};
+
+test('outside a turn an edit to a held file is refused under every spelling and on its retry, and other edits run', async () => {
+  const r = await reviewed();
+  const edit = { file_path: r.plan, old_string: 'a', new_string: 'b' };
+  refused(await r.call('Edit', edit));
+  refused(await r.call('Edit', edit));
+  refused(await r.call('Write', { file_path: 'alias.md', content: 'x' }));
+  refused(await r.call('MultiEdit', { file_path: 'plan.md' }, r.cwd));
+
+  refused(
+    await r.call(
+      'NotebookEdit',
+      { notebook_path: '../plan.md' },
+      join(r.cwd, 'x'),
+    ),
+  );
+
+  assert.deepEqual(r.warned, []);
+  assert.equal(await r.call('Write', { file_path: 'new.md' }), undefined);
+  assert.equal(await r.call('Read', { file_path: r.plan }), undefined);
+  assert.equal(r.warned.length, 2);
+});
+
+test('outside a turn every shell command is refused, its retry included, and a WebSocket monitor runs', async () => {
+  const r = await reviewed();
+
+  for (const name of ['Bash', 'PowerShell', 'Monitor']) {
+    refused(await r.call(name, { command: 'true' }));
+    refused(await r.call(name, { command: 'true' }));
+  }
+
+  refused(await r.decide('skillShell', 'Bash', { command: 'true' }));
+  assert.deepEqual(r.warned, []);
+
+  assert.equal(
+    await r.call('Monitor', { ws: { url: 'ws://localhost' } }),
+    undefined,
+  );
+});
+
+test("the review's own turn edits and runs foreground commands, and a command that would outlive it is refused", async () => {
+  const r = await reviewed();
+  r.state.turnOpen = true;
+  assert.equal(await r.call('Edit', { file_path: r.plan }), undefined);
+  assert.equal(await r.call('Bash', { command: 'true' }), undefined);
+
+  assert.equal(
+    await r.decide('skillShell', 'Bash', { command: 'true' }),
+    undefined,
+  );
+
+  for (const [name, input] of [
+    ['Bash', { command: 'true', run_in_background: true }],
+    ['Monitor', { command: 'true' }],
+  ] as const) {
+    const decision = await r.call(name, input);
+    assert.equal(decision?.permissionDecision, 'deny');
+    assert.match(decision.permissionDecisionReason!, /in the foreground/);
+  }
+});
+
+test('a turn owns the calls from its input being taken until its result, or from sending it where input goes unacknowledged', () => {
+  const turn = createTurn();
+  assert.equal(ownsCalls(undefined, true), false);
+  // open, with its input not sent yet
+  assert.equal(ownsCalls(turn, true), false);
+  assert.equal(ownsCalls(turn, false), false);
+  turn.initialInput = 'input';
+  turn.inputs.set('input', { pending: true });
+  assert.equal(ownsCalls(turn, true), false);
+  assert.equal(ownsCalls(turn, false), true);
+  turn.inputs.get('input')!.pending = false;
+  assert.equal(ownsCalls(turn, true), true);
+  turn.result = { status: 'completed', text: '' };
+  assert.equal(ownsCalls(turn, true), false);
+  assert.equal(ownsCalls(turn, false), false);
+});
+
+test('a turn whose input Claude Code refused or that was interrupted does not own the calls', () => {
+  const refusedTurn = createTurn();
+  refusedTurn.initialInput = 'input';
+  refusedTurn.inputs.set('input', { pending: false });
+  refusedTurn.inputError = 'Claude discarded a prompt';
+  assert.equal(ownsCalls(refusedTurn, true), false);
+  const interrupted = createTurn();
+  interrupted.initialInput = 'input';
+  interrupted.inputs.set('input', { pending: false });
+  interrupted.interrupted = true;
+  assert.equal(ownsCalls(interrupted, true), false);
+  assert.equal(ownsCalls(interrupted, false), false);
+});
+
+test('with no hold an edit is let through without resolving its path', async () => {
+  const r = await reviewed();
+  r.state.hold = undefined;
+  let settled = false;
+
+  const call = r
+    .call('Edit', { file_path: r.plan })
+    .then(() => (settled = true));
+
+  // a path lookup needs the event loop, which microtasks alone never reach
+  for (let tick = 0; tick < 20; tick++) await Promise.resolve();
+
+  assert.equal(settled, true);
+  await call;
+});
+
+test('an edit is judged by the hold in force once its path has resolved', async () => {
+  const r = await reviewed();
+  const pending = r.call('Edit', { file_path: r.plan });
+  r.state.hold = undefined;
+  assert.equal(await pending, undefined);
+});
+
+test('an edit whose path lookup stalls runs once the hold is released', async () => {
+  vi.useFakeTimers();
+
+  try {
+    const r = await reviewed(() => new Promise(() => {}));
+    const pending = r.call('Edit', { file_path: 'other.md' });
+    r.state.hold = undefined;
+    await vi.advanceTimersByTimeAsync(50);
+    assert.equal(await pending, undefined);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('a cancelled edit stays refused whether or not its path lookup ends, and spends no memory warning', async () => {
+  let resolved!: (path: string) => void;
+  const r = await reviewed(() => new Promise((done) => (resolved = done)));
+  const cancel = new AbortController();
+
+  const edit = (signal?: AbortSignal) =>
+    r.decide('tool', 'Edit', { file_path: 'other.md' }, r.cwd, signal);
+
+  const pending = edit(cancel.signal);
+  cancel.abort();
+  resolved(join(r.cwd, 'other.md'));
+  refused(await pending);
+  refused(await edit(cancel.signal));
+  assert.deepEqual(r.warned, []);
+  const live = edit();
+  resolved(join(r.cwd, 'other.md'));
+  assert.equal(await live, undefined);
+  assert.equal(r.warned.length, 1);
+});
+
+test('a call cancelled before the hold lets it through spends no memory warning', async () => {
+  const r = await reviewed();
+  r.state.turnOpen = true;
+  const cancel = new AbortController();
+  cancel.abort();
+
+  assert.equal(
+    await r.decide('tool', 'Bash', { command: 'true' }, r.cwd, cancel.signal),
+    undefined,
+  );
+
+  assert.deepEqual(r.warned, []);
+});
+
+test('an edit whose path resolves under a later hold answers to that hold', async () => {
+  let resolved!: (path: string) => void;
+  const r = await reviewed(() => new Promise((done) => (resolved = done)));
+  const pending = r.call('Edit', { file_path: 'other.md' });
+  const other = join(r.cwd, 'other.md');
+  r.state.hold = { names: ['other.md'], paths: [other] };
+  resolved(other);
+  const decision = await pending;
+  assert.equal(decision?.permissionDecision, 'deny');
+  assert.match(decision.permissionDecisionReason!, /reading other\.md\./);
+});
+
+test('a context-only update taken after the result does not give the turn its calls back, and a prompt does', () => {
+  const turn = createTurn();
+  const run = { acknowledge() {} } as never;
+  turn.initialInput = 'input';
+  turn.inputs.set('input', { pending: false });
+  turn.result = { status: 'completed', text: '' };
+  turn.inputs.set('policy', { pending: true, contextOnly: true });
+  acknowledgeInput(turn, 'policy', 'started', run);
+  assert.equal(turn.result, undefined);
+  assert.equal(ownsCalls(turn, true), false);
+  assert.equal(ownsCalls(turn, false), false);
+  turn.inputs.set('again', { pending: true, contextOnly: true });
+  acknowledgeInput(turn, 'again', 'started', run);
+  assert.equal(ownsCalls(turn, true), false);
+  turn.inputs.set('steer', { pending: true });
+  acknowledgeInput(turn, 'steer', 'started', run);
+  assert.equal(ownsCalls(turn, true), true);
+});
+
+/** a command registry with one running command whose output carries a familiar's marker; `read` runs during each output read. */
+function familiarCommand(background: boolean, read: () => void) {
+  const binding = {
+    directory: '/control',
+    conversation: 'owner',
+    activation: randomUUID(),
+  };
+
+  const run = randomUUID();
+  const state: { hold?: ReviewHold } = {};
+  const backgrounded: string[] = [];
+
+  const owner = new ClaudeCommands(
+    {
+      getTaskOutput: () => {
+        read();
+
+        return Promise.resolve({
+          output: `${familiarMarker({ version: 1, ...binding, run })}\n`,
+        });
+      },
+      backgroundTasks: (toolUse) => {
+        backgrounded.push(toolUse);
+
+        return Promise.resolve(true);
+      },
+      stopTask: () => Promise.resolve(),
+    },
+    binding,
+    () => 'session',
+    () => false,
+    () => {},
+    { held: () => state.hold },
+  );
+
+  owner.receive({
+    type: 'system',
+    session_id: 'session',
+    uuid: randomUUID(),
+    subtype: 'task_started',
+    task_id: 'review',
+    run_id: '2',
+    task_type: 'local_bash',
+    tool_use_id: 'toolu_review',
+    description: 'review',
+    is_backgrounded: background,
+  } as SDKMessage);
+
+  const register = () =>
+    owner.report(
+      { kind: 'familiar-register', run, name: 'review', runtime: 'codex' },
+      Date.now() + 5000,
+    );
+
+  return { state, backgrounded, register };
+}
+
+const held = { names: ['plan.md'], paths: ['/repo/plan.md'] };
+const launchRefused = /\/review is reading plan\.md\. Launch this familiar/;
+
+test('a hold that begins while a registration reads its command refuses the familiar before it is admitted', async () => {
+  const f = familiarCommand(true, () => (f.state.hold = held));
+  await assert.rejects(f.register(), launchRefused);
+  f.state.hold = undefined;
+  assert.equal((await f.register()).kind, 'familiar-registered');
+});
+
+test('a hold that begins while a registration reads its command keeps a foreground command from moving to the background', async () => {
+  const f = familiarCommand(false, () => (f.state.hold = held));
+  await assert.rejects(f.register(), launchRefused);
+  assert.deepEqual(f.backgrounded, []);
+});
+
+test('a familiar registered before a hold keeps its registration under it', async () => {
+  const f = familiarCommand(true, () => {});
+  assert.equal((await f.register()).kind, 'familiar-registered');
+  f.state.hold = held;
+  assert.equal((await f.register()).kind, 'familiar-registered');
+});
+
+test('with no hold every call runs and reaches the memory warnings', async () => {
+  const r = await reviewed();
+  r.state.hold = undefined;
+  assert.equal(await r.call('Edit', { file_path: r.plan }), undefined);
+  assert.equal(await r.call('Bash', { command: 'true' }), undefined);
+
+  assert.equal(
+    await r.decide('skillShell', 'Bash', { command: 'true' }),
+    undefined,
+  );
+
+  assert.equal(r.warned.length, 2);
+});
+
+test('a session given a hold refuses through its registered hooks without spending a memory warning', async () => {
+  const memory = await scratch('witch-review-hold-memory-');
+
+  await writeFile(
+    join(memory, 'plan.md'),
+    '---\nwarn-path: **/plan.md\n---\nkeep the plan short\n',
+  );
+
+  let hold: ReviewHold | undefined;
+
+  const s = await hookSession({
+    memoryDirectories: [memory],
+    reviewHold: () => hold,
+  });
+
+  try {
+    const plan = join(s.cwd, 'plan.md');
+    await writeFile(plan, 'plan\n');
+    hold = { names: ['plan.md'], paths: [plan] };
+
+    const write = {
+      tool_name: 'Write',
+      tool_input: { file_path: plan, content: 'x' },
+    };
+
+    refused(((await s.preToolUse(1, write)) as Decision).hookSpecificOutput);
+
+    refused(
+      (
+        (await s.hook('PreSkillShellCommand', 0, {
+          tool_name: 'Bash',
+          tool_input: { command: 'true' },
+        })) as Decision
+      ).hookSpecificOutput,
+    );
+
+    hold = undefined;
+
+    assert.match(
+      ((await s.preToolUse(1, write)) as Decision).hookSpecificOutput!
+        .permissionDecisionReason!,
+      /keep the plan short/,
+    );
+  } finally {
+    await s.agent.close();
+  }
+});

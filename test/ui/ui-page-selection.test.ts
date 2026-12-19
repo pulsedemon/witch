@@ -1,20 +1,38 @@
 import assert from 'node:assert/strict';
-import { setImmediate } from 'node:timers/promises';
 import { createElement } from 'react';
 import stripAnsi from 'strip-ansi';
-import { test, vi } from 'vitest';
+import { beforeEach, test, vi } from 'vitest';
 import { App } from '../../src/ui/App.js';
 import type { Snapshot } from '../../src/core/snapshot.js';
 import { CMD_C } from '../fixtures/ui-transcript.js';
-import { DOWN, ENTER, fake, left, openCommand, show } from '../fixtures/ui.js';
-import { until } from '../fixtures/within.js';
+import { DOWN, ENTER, fake, left } from '../fixtures/ui.js';
+import {
+  advance,
+  change,
+  mount as render,
+  openCommand,
+  write,
+} from '../fixtures/ui-act.js';
 
-function mount(snapshot: Partial<Snapshot>, columns = 60, rows = 24) {
+beforeEach(() => {
+  vi.useFakeTimers({
+    toFake: [
+      'performance',
+      'Date',
+      'setTimeout',
+      'clearTimeout',
+      'setInterval',
+      'clearInterval',
+    ],
+  });
+});
+
+async function mount(snapshot: Partial<Snapshot>, columns = 60, rows = 24) {
   const state = fake(snapshot);
   const copied: string[] = [];
   const confirmations: (() => void)[] = [];
 
-  const ui = show(
+  const ui = await render(
     createElement(App, {
       coordinator: state.app,
       onExit() {},
@@ -30,7 +48,7 @@ function mount(snapshot: Partial<Snapshot>, columns = 60, rows = 24) {
   return { ...state, ui, copied, confirmations };
 }
 
-type Mounted = ReturnType<typeof mount>;
+type Mounted = Awaited<ReturnType<typeof mount>>;
 
 function cell(ui: Mounted['ui'], text: string): [number, number] {
   const rows = ui.text().split('\n');
@@ -43,14 +61,10 @@ function cell(ui: Mounted['ui'], text: string): [number, number] {
 const click = (column: number, row: number) =>
   left('press', column, row) + left('release', column, row);
 
-async function drawn() {
-  for (let turn = 0; turn < 5; turn++) await setImmediate();
-}
-
 async function copy(mounted: Mounted, reports: string, expected: string) {
   const count = mounted.copied.length;
-  mounted.ui.stdin.write(reports + CMD_C);
-  await until('selected text copied', () => mounted.copied.length > count);
+  await write(mounted.ui, reports + CMD_C);
+  assert.equal(mounted.copied.length, count + 1);
   assert.equal(mounted.copied.at(-1), expected);
 }
 
@@ -66,7 +80,7 @@ function dragText(ui: Mounted['ui'], text: string) {
 
 for (const surface of ['help', 'approval', 'pending', 'conflict'] as const) {
   test(`${surface} body supports same-read drag, word and line copy without acting on its controls`, async () => {
-    const mounted = mount(
+    const mounted = await mount(
       surface === 'help'
         ? {}
         : surface === 'approval'
@@ -99,14 +113,15 @@ for (const surface of ['help', 'approval', 'pending', 'conflict'] as const) {
 
     try {
       if (surface === 'help') await openCommand(ui, '/help', '/new  New');
-      else await until('the body', () => ui.text().includes(line));
+      else assert.ok(ui.text().includes(line), 'the body');
 
       await copy(mounted, dragText(ui, word), word);
       assert.ok(!ui.text().split('\n')[0]!.includes('COPIED'));
-      confirmations[0]!();
+      await change(confirmations[0]!);
 
-      await until('clipboard confirmation', () =>
+      assert.ok(
         ui.text().split('\n')[0]!.includes('COPIED'),
+        'clipboard confirmation',
       );
 
       const [x, y] = cell(ui, word);
@@ -115,38 +130,36 @@ for (const surface of ['help', 'approval', 'pending', 'conflict'] as const) {
       assert.ok(ui.frame().includes('\u001b[7m'));
       assert.deepEqual(calls, []);
       const count = copied.length;
-      ui.stdin.write(click(0, 0) + CMD_C);
-      await drawn();
+      await write(ui, click(0, 0) + CMD_C);
       assert.equal(copied.length, count);
 
-      ui.stdin.write(
+      await write(
+        ui,
         left('press', 0, y) +
           left('drag', x + 2, y) +
           left('release', x + 2, y) +
           CMD_C,
       );
 
-      await drawn();
       assert.equal(copied.length, count);
       await copy(mounted, dragText(ui, word), word);
-      ui.resize(80);
+      await change(() => ui.resize(80));
 
-      await until(
+      assert.ok(
+        !ui.frame().includes('\u001b[7m'),
         'selection invalidated by resize',
-        () => !ui.frame().includes('\u001b[7m'),
       );
 
-      ui.stdin.write(CMD_C);
-      await drawn();
+      await write(ui, CMD_C);
       assert.equal(copied.length, count + 1);
     } finally {
-      ui.unmount();
+      await change(ui.unmount);
     }
   });
 }
 
 test('a wrapped note copies source spaces across rows while recovery diff rows stay separate', async () => {
-  const note = mount({}, 18, 40);
+  const note = await mount({}, 18, 40);
 
   Object.assign(note.coordinator, {
     memoryView: async () => ({
@@ -164,8 +177,8 @@ test('a wrapped note copies source spaces across rows while recovery diff rows s
 
   try {
     await openCommand(note.ui, '/memory', 'note.md');
-    note.ui.stdin.write('note.md' + ENTER);
-    await until('the note', () => note.ui.text().includes('alpha beta'));
+    await write(note.ui, 'note.md' + ENTER);
+    assert.ok(note.ui.text().includes('alpha beta'), 'the note');
     const [x, y] = cell(note.ui, 'alpha');
     const [end, last] = cell(note.ui, 'zeta');
 
@@ -191,10 +204,10 @@ test('a wrapped note copies source spaces across rows while recovery diff rows s
       'guide (https://example.com/docs)',
     );
   } finally {
-    note.ui.unmount();
+    await change(note.ui.unmount);
   }
 
-  const diff = mount(
+  const diff = await mount(
     {
       phase: 'recovery',
       recovery: { kind: 'pending', root: '/work', paths: [], diff: '+abcdef' },
@@ -204,10 +217,7 @@ test('a wrapped note copies source spaces across rows while recovery diff rows s
   );
 
   try {
-    await until('wrapped recovery diff', () =>
-      diff.ui.text().includes('+abcd'),
-    );
-
+    assert.ok(diff.ui.text().includes('+abcd'), 'wrapped recovery diff');
     const [x, y] = cell(diff.ui, '+abcd');
     const [end, last] = cell(diff.ui, 'ef');
 
@@ -221,7 +231,7 @@ test('a wrapped note copies source spaces across rows while recovery diff rows s
 
     await copy(diff, click(0, 0) + click(end, last).repeat(3), 'ef');
   } finally {
-    diff.ui.unmount();
+    await change(diff.ui.unmount);
   }
 });
 
@@ -230,7 +240,7 @@ for (const [presses, expected] of [
   [3, 'alpha beta gamma\none two three'],
 ] as const) {
   test(`a page drag extends its ${presses === 2 ? 'word' : 'line'} selection by whole units`, async () => {
-    const mounted = mount({
+    const mounted = await mount({
       requests: [
         {
           id: 'r',
@@ -242,10 +252,7 @@ for (const [presses, expected] of [
     });
 
     try {
-      await until('two body lines', () =>
-        mounted.ui.text().includes('one two three'),
-      );
-
+      assert.ok(mounted.ui.text().includes('one two three'), 'two body lines');
       const [x, y] = cell(mounted.ui, 'beta');
       const [end, last] = cell(mounted.ui, 'two');
 
@@ -260,15 +267,13 @@ for (const [presses, expected] of [
 
       assert.deepEqual(mounted.calls, []);
     } finally {
-      mounted.ui.unmount();
+      await change(mounted.ui.unmount);
     }
   });
 }
 
 test('Enter and copy in one read cannot copy the previous question or change the next answer', async () => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-
-  const mounted = mount({
+  const mounted = await mount({
     requests: [
       {
         id: 'q',
@@ -290,27 +295,17 @@ test('Enter and copy in one read cannot copy the previous question or change the
   const { ui, calls, copied } = mounted;
 
   try {
-    await until('first question', () => ui.text().includes('alpha beta gamma'));
-    await vi.advanceTimersByTimeAsync(500);
-    await drawn();
+    assert.ok(ui.text().includes('alpha beta gamma'), 'first question');
+    await advance(500);
     await copy(mounted, dragText(ui, 'beta'), 'beta');
-    ui.stdin.write(ENTER + CMD_C);
-
-    await until('second question', () =>
-      ui.text().includes('delta epsilon zeta'),
-    );
-
+    await write(ui, ENTER + CMD_C);
+    assert.ok(ui.text().includes('delta epsilon zeta'), 'second question');
     assert.deepEqual(copied, ['beta']);
     assert.deepEqual(calls, []);
-    ui.stdin.write('custom');
-
-    await until('the existing answer draft', () =>
-      ui.text().includes('custom'),
-    );
-
+    await write(ui, 'custom');
+    assert.ok(ui.text().includes('custom'), 'the existing answer draft');
     await copy(mounted, dragText(ui, 'epsilon'), 'epsilon');
-    ui.stdin.write(DOWN + ENTER);
-    await until('question response', () => calls.length > 0);
+    await write(ui, DOWN + ENTER);
 
     assert.deepEqual(calls, [
       [
@@ -320,14 +315,12 @@ test('Enter and copy in one read cannot copy the previous question or change the
       ],
     ]);
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 });
 
 test('request arrows and Escape retain their actions while request text is selected', async () => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-
-  const mounted = mount({
+  const mounted = await mount({
     requests: [
       {
         id: 'r',
@@ -339,28 +332,23 @@ test('request arrows and Escape retain their actions while request text is selec
   });
 
   try {
-    await until('approval detail', () =>
+    assert.ok(
       mounted.ui.text().includes('alpha beta gamma'),
+      'approval detail',
     );
 
-    await vi.advanceTimersByTimeAsync(500);
-    await drawn();
+    await advance(500);
     await copy(mounted, dragText(mounted.ui, 'beta'), 'beta');
-    mounted.ui.stdin.write(DOWN);
-
-    await until('decline selected', () =>
-      mounted.ui.text().includes('› Decline'),
-    );
-
+    await write(mounted.ui, DOWN);
+    assert.ok(mounted.ui.text().includes('› Decline'), 'decline selected');
     assert.deepEqual(mounted.calls, []);
-    mounted.ui.stdin.write('\u001b[27u');
-    await until('declined', () => mounted.calls.length > 0);
+    await write(mounted.ui, '\u001b[27u');
 
     assert.deepEqual(mounted.calls, [
       ['respond', 'r', { decision: 'decline' }],
     ]);
   } finally {
-    mounted.ui.unmount();
+    await change(mounted.ui.unmount);
   }
 });
 
@@ -369,13 +357,13 @@ const long = Array.from({ length: 80 }, (_, row) => `row ${row + 1}`).join(
 );
 
 test('wheel, drag and copy in one read use the latest page scroll position', async () => {
-  const mounted = mount({
+  const mounted = await mount({
     phase: 'recovery',
     recovery: { kind: 'pending', root: '/work', paths: [], diff: long },
   });
 
   try {
-    await until('first page', () => mounted.ui.text().includes('row 1\n'));
+    assert.ok(mounted.ui.text().includes('row 1\n'), 'first page');
     const [x, y] = cell(mounted.ui, 'row 1');
 
     await copy(
@@ -387,23 +375,22 @@ test('wheel, drag and copy in one read use the latest page scroll position', asy
       'row 1\nrow 2\nrow 3',
     );
   } finally {
-    mounted.ui.unmount();
+    await change(mounted.ui.unmount);
   }
 });
 
 test('a batched replacement recovery cannot retain a matching range, click run or edge drag', async () => {
-  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   const a = { kind: 'pending' as const, root: '/work', paths: [], diff: long };
-  const mounted = mount({ phase: 'recovery', recovery: a });
+  const mounted = await mount({ phase: 'recovery', recovery: a });
   const { ui, coordinator, copied } = mounted;
 
   try {
-    await until('recovery A', () => ui.text().includes('row 1\n'));
+    assert.ok(ui.text().includes('row 1\n'), 'recovery A');
     const baseline = vi.getTimerCount();
     const visibleRows = [...ui.text().matchAll(/row \d+/g)].length;
     const [x, y] = cell(ui, 'row 1');
-    ui.stdin.write(left('press', x, y) + left('drag', x + 8, 23));
-    await until('held edge scroll', () => vi.getTimerCount() === baseline + 1);
+    await write(ui, left('press', x, y) + left('drag', x + 8, 23));
+    assert.equal(vi.getTimerCount(), baseline + 1, 'held edge scroll');
 
     await copy(
       mounted,
@@ -419,8 +406,9 @@ test('a batched replacement recovery cannot retain a matching range, click run o
     const b = { ...a, diff: long.replace('row 3\n', 'middle B\n') };
     coordinator.publish({ phase: 'editing' });
     coordinator.publish({ phase: 'recovery', recovery: b });
-    ui.stdin.write(CMD_C);
-    await until('recovery B', () => ui.text().includes('middle B'));
+    await write(ui, CMD_C);
+    await advance(40);
+    assert.ok(ui.text().includes('middle B'), 'recovery B');
 
     assert.ok(
       ui
@@ -434,25 +422,21 @@ test('a batched replacement recovery cannot retain a matching range, click run o
     assert.equal(copied.length, before);
     assert.equal(vi.getTimerCount(), baseline);
     assert.ok(!ui.frame().includes('\u001b[7m'));
-    ui.stdin.write(left('drag', x + 4, y + 1) + CMD_C);
-    vi.advanceTimersByTime(150);
-    await drawn();
+    await write(ui, left('drag', x + 4, y + 1) + CMD_C);
+    await advance(150);
     assert.equal(copied.length, before);
     const [nextX, nextY] = cell(ui, 'middle B');
-    ui.stdin.write(click(nextX, nextY) + CMD_C);
-    await drawn();
+    await write(ui, click(nextX, nextY) + CMD_C);
     assert.equal(copied.length, before);
     await copy(mounted, click(nextX, nextY), 'middle');
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 });
 
 for (const edge of ['top', 'bottom'] as const) {
   test(`a held page ${edge} scroll advances on ticks and ends on release, lost motion or unmount`, async () => {
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
-
-    const mounted = mount({
+    const mounted = await mount({
       phase: 'recovery',
       recovery: { kind: 'pending', root: '/work', paths: [], diff: long },
     });
@@ -462,61 +446,54 @@ for (const edge of ['top', 'bottom'] as const) {
     const outside = edge === 'top' ? 0 : 23;
 
     try {
-      await until('first page', () => first() === 1);
+      assert.equal(first(), 1, 'first page');
 
       if (edge === 'top') {
-        ui.stdin.write('\u001b[<65;2;5M'.repeat(5));
-        await until('five rows down', () => first() === 6);
+        await write(ui, '\u001b[<65;2;5M'.repeat(5));
+        assert.equal(first(), 6, 'five rows down');
       }
 
       const baseline = vi.getTimerCount();
       const [x, y] = cell(ui, `row ${first()}`);
-      ui.stdin.write(left('press', x, y) + left('drag', x, outside));
-      await until('one edge step', () => first() === (edge === 'top' ? 5 : 2));
+      await write(ui, left('press', x, y) + left('drag', x, outside));
+      assert.equal(first(), edge === 'top' ? 5 : 2, 'one edge step');
       assert.equal(vi.getTimerCount(), baseline + 1);
-      vi.advanceTimersByTime(150);
-      await drawn();
+      await advance(150);
       assert.equal(first(), edge === 'top' ? 2 : 5, ui.text());
-      ui.stdin.write(left('release', x, outside));
+      await write(ui, left('release', x, outside));
       assert.equal(vi.getTimerCount(), baseline);
       const [nextX, nextY] = cell(ui, `row ${first()}`);
 
-      ui.stdin.write(
+      await write(
+        ui,
         left('press', nextX, nextY) + left('drag', nextX, outside),
       );
 
-      await until(
-        'second edge timer',
-        () => vi.getTimerCount() === baseline + 1,
-      );
-
-      ui.stdin.write('\u001b[<35;1;1M');
+      assert.equal(vi.getTimerCount(), baseline + 1, 'second edge timer');
+      await write(ui, '\u001b[<35;1;1M');
       assert.equal(vi.getTimerCount(), baseline);
       const stopped = first();
-      vi.advanceTimersByTime(150);
-      ui.stdin.write(left('drag', nextX, outside));
-      await drawn();
+      await advance(150);
+      await write(ui, left('drag', nextX, outside));
       assert.equal(first(), stopped);
       assert.equal(vi.getTimerCount(), baseline);
       const [lastX, lastY] = cell(ui, `row ${first()}`);
 
-      ui.stdin.write(
+      await write(
+        ui,
         left('press', lastX, lastY) + left('drag', lastX, outside),
       );
 
-      await until(
-        'timer before unmount',
-        () => vi.getTimerCount() === baseline + 1,
-      );
+      assert.equal(vi.getTimerCount(), baseline + 1, 'timer before unmount');
     } finally {
-      ui.unmount();
+      await change(ui.unmount);
       assert.equal(vi.getTimerCount(), 0);
     }
   });
 }
 
 test('narrow page selection keeps wide characters whole and an empty viewport starts no drag', async () => {
-  const mounted = mount(
+  const mounted = await mount(
     {
       requests: [
         { id: 'r', kind: 'approval', title: 'Read', detail: '日本語 alpha' },
@@ -527,14 +504,14 @@ test('narrow page selection keeps wide characters whole and an empty viewport st
   );
 
   try {
-    await until('wide text', () => mounted.ui.text().includes('日本語'));
+    assert.ok(mounted.ui.text().includes('日本語'), 'wide text');
     const [x, y] = cell(mounted.ui, '日本語');
     await copy(mounted, click(x + 1, y).repeat(2), '日本語');
   } finally {
-    mounted.ui.unmount();
+    await change(mounted.ui.unmount);
   }
 
-  const empty = mount(
+  const empty = await mount(
     {
       requests: [
         { id: 'r', kind: 'approval', title: 'Read', detail: 'hidden text' },
@@ -545,18 +522,16 @@ test('narrow page selection keeps wide characters whole and an empty viewport st
   );
 
   try {
-    await drawn();
-    empty.ui.stdin.write(left('press', 0, 0) + left('drag', 0, 2) + CMD_C);
-    await drawn();
+    await write(empty.ui, left('press', 0, 0) + left('drag', 0, 2) + CMD_C);
     assert.deepEqual(empty.copied, []);
     assert.deepEqual(empty.calls, []);
   } finally {
-    empty.ui.unmount();
+    await change(empty.ui.unmount);
   }
 });
 
 test('page highlighting excludes rows outside the copied range', async () => {
-  const mounted = mount({
+  const mounted = await mount({
     requests: [
       {
         id: 'r',
@@ -568,11 +543,12 @@ test('page highlighting excludes rows outside the copied range', async () => {
   });
 
   try {
-    await until('the body', () => mounted.ui.text().includes('untouched text'));
+    assert.ok(mounted.ui.text().includes('untouched text'), 'the body');
     await copy(mounted, dragText(mounted.ui, 'beta'), 'beta');
 
-    await until('the selected word drawn', () =>
+    assert.ok(
       mounted.ui.frame().includes('\u001b[7mbeta'),
+      'the selected word drawn',
     );
 
     const untouched = mounted.ui
@@ -583,12 +559,12 @@ test('page highlighting excludes rows outside the copied range', async () => {
     assert.ok(!untouched.includes('\u001b[7m'), untouched);
     assert.deepEqual(mounted.copied, ['beta']);
   } finally {
-    mounted.ui.unmount();
+    await change(mounted.ui.unmount);
   }
 });
 
 test('wheel then Ctrl+O in one read copies the displayed approval title after the scroll reset', async () => {
-  const mounted = mount({
+  const mounted = await mount({
     requests: [
       {
         id: 'r',
@@ -616,14 +592,16 @@ test('wheel then Ctrl+O in one read copies the displayed approval title after th
   });
 
   try {
-    await until('the approval title', () =>
+    assert.ok(
       mounted.ui.text().includes('Approval title'),
+      'the approval title',
     );
 
-    mounted.ui.stdin.write('\u001b[<65;3;4M\u001b[111;5u');
+    await write(mounted.ui, '\u001b[<65;3;4M\u001b[111;5u');
 
-    await until('expanded approval', () =>
+    assert.ok(
       mounted.ui.text().includes('CTRL+O SHOW PREVIEW'),
+      'expanded approval',
     );
 
     await copy(
@@ -634,13 +612,13 @@ test('wheel then Ctrl+O in one read copies the displayed approval title after th
 
     assert.deepEqual(mounted.calls, []);
   } finally {
-    mounted.ui.unmount();
+    await change(mounted.ui.unmount);
   }
 });
 
 for (const wheels of [2, 100]) {
   test(`Ctrl+O then a wheel step starts at the reset after ${wheels} scroll steps`, async () => {
-    const mounted = mount({
+    const mounted = await mount({
       requests: [
         {
           id: 'r',
@@ -670,45 +648,37 @@ for (const wheels of [2, 100]) {
     const { ui } = mounted;
 
     try {
-      await until('the approval title', () =>
-        ui.text().includes('Approval title'),
-      );
-
+      assert.ok(ui.text().includes('Approval title'), 'the approval title');
       const [, top] = cell(ui, 'Approval title');
-      ui.stdin.write('\u001b[<65;3;4M'.repeat(wheels));
+      await write(ui, '\u001b[<65;3;4M'.repeat(wheels));
+      assert.ok(!ui.text().includes('Approval title'), 'the scrolled approval');
+      await write(ui, '\u001b[111;5u\u001b[<65;3;4M');
 
-      await until(
-        'the scrolled approval',
-        () => !ui.text().includes('Approval title'),
-      );
-
-      ui.stdin.write('\u001b[111;5u\u001b[<65;3;4M');
-
-      await until('the expanded approval', () =>
-        ui.text().includes('CTRL+O SHOW PREVIEW'),
-      );
-
-      assert.deepEqual(
+      const rows = () =>
         ui
           .text()
           .split('\n')
           .slice(top, top + 3)
-          .map((row) => row.trim()),
-        ['', '', 'Create ./a +45'],
+          .map((row) => row.trim());
+
+      // the expanded view renders before the wheel step that follows it in the same write
+      assert.ok(
+        ui.text().includes('CTRL+O SHOW PREVIEW') &&
+          rows()[0] !== 'Approval title',
+        'the expanded approval one step down',
       );
 
+      assert.deepEqual(rows(), ['', '', 'Create ./a +45']);
       await copy(mounted, dragText(ui, 'line 1'), 'line 1');
       assert.deepEqual(mounted.calls, []);
     } finally {
-      ui.unmount();
+      await change(ui.unmount);
     }
   });
 }
 
 test('rewriting a page selection endpoint ends its held drag until a fresh press', async () => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-
-  const mounted = mount({
+  const mounted = await mount({
     requests: [
       {
         id: 'q',
@@ -725,32 +695,26 @@ test('rewriting a page selection endpoint ends its held drag until a fresh press
   const { ui, copied } = mounted;
 
   try {
-    await until('the question', () => ui.text().includes('Question title'));
-    await vi.advanceTimersByTimeAsync(500);
-    await drawn();
+    assert.ok(ui.text().includes('Question title'), 'the question');
+    await advance(500);
     const [x, y] = cell(ui, 'Question title');
     const [end, last] = cell(ui, '› 1. alpha');
-    ui.stdin.write(left('press', x, y) + left('drag', end + 9, last));
-    await until('the held selection', () => ui.frame().includes('\u001b[7m'));
-    ui.stdin.write(DOWN);
-
-    await until('the rewritten endpoint', () =>
-      ui.text().includes('› 2. beta'),
-    );
-
-    ui.stdin.write(left('drag', x + 5, y) + CMD_C);
-    await drawn();
+    await write(ui, left('press', x, y) + left('drag', end + 9, last));
+    assert.ok(ui.frame().includes('\u001b[7m'), 'the held selection');
+    await write(ui, DOWN);
+    assert.ok(ui.text().includes('› 2. beta'), 'the rewritten endpoint');
+    await write(ui, left('drag', x + 5, y) + CMD_C);
     assert.deepEqual(copied, []);
     assert.ok(!ui.frame().includes('\u001b[7m'));
     await copy(mounted, dragText(ui, 'beta'), 'beta');
     assert.deepEqual(mounted.calls, []);
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 });
 
 test('an MCP request covering a page owns copying before and after both view transitions', async () => {
-  const mounted = mount({});
+  const mounted = await mount({});
   const { ui, coordinator, copied } = mounted;
 
   try {
@@ -769,22 +733,19 @@ test('an MCP request covering a page owns copying before and after both view tra
       ],
     });
 
-    ui.stdin.write(CMD_C);
-
-    await until('the covering request', () =>
-      ui.text().includes('MCP payload value'),
-    );
-
+    await write(ui, CMD_C);
+    await advance(40);
+    assert.ok(ui.text().includes('MCP payload value'), 'the covering request');
     assert.deepEqual(copied, ['/new']);
     await copy(mounted, dragText(ui, 'payload'), 'payload');
     coordinator.publish({ requests: [] });
-    ui.stdin.write(CMD_C);
-    await until('the restored page', () => ui.text().includes('Keyboard help'));
-    ui.stdin.write(CMD_C);
-    await drawn();
+    await write(ui, CMD_C);
+    await advance(40);
+    assert.ok(ui.text().includes('Keyboard help'), 'the restored page');
+    await write(ui, CMD_C);
     assert.deepEqual(copied, ['/new', 'payload']);
     assert.deepEqual(mounted.calls, []);
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 });

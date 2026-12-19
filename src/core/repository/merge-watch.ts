@@ -1,5 +1,7 @@
 import type { Coordinator } from '../coordinator.js';
 import { changed } from './checkout-git.js';
+import { retryDue, retryRefresh } from './install-refresh.js';
+import { peerTurnIn } from './merged.js';
 import type { MergeCleanup } from './merged.js';
 import type { Repository, RepositoryWatch } from './repository.js';
 import type { PullRequest } from './pull-requests.js';
@@ -7,13 +9,19 @@ import type { PullRequest } from './pull-requests.js';
 const changedState =
   "the checkout isn't in the state the cleanup needs, so it waits for a repository update";
 
+const editedState = 'the checkout has uncommitted changes';
+
+/** cleanup can fetch before it finds an edit, so the retries for one the status line misses back off from 5 s to 5 minutes. */
+const editedRetry = (edits: number) =>
+  Math.min(5000 * 2 ** (edits - 1), 300_000);
+
 /** what the watch holds for one merged pull request at one head commit. */
 interface Merge {
   settled?: boolean;
   /** its cleanup runs now, or waits for a repository change or its retry timer */
   waiting?: boolean;
   timer?: NodeJS.Timeout;
-  /** an attempt is in flight; `waiting` alone doesn't say so, since a repository publish clears it mid-attempt */
+  /** a repository update clears `waiting` even while an attempt is running */
   running?: boolean;
   /** why this merge is held and for whom. `due` once it has been held 15 s */
   held?: {
@@ -22,8 +30,12 @@ interface Merge {
     due?: boolean;
     timer: NodeJS.Timeout;
   };
-  /** consecutive deferred attempts that gave a reason, whatever the reasons */
+  /** deferred attempts that gave a reason, reset when cleanup is interrupted or settles. a deferral without one doesn't reset it */
   deferrals?: number;
+  /** consecutive attempts that found tracked changes */
+  edits?: number;
+  /** a reason a repository update overtook, said only if the very next attempt defers for it again */
+  unconfirmed?: string;
   /** reasons already posted */
   told?: Set<string>;
   /** cleanup progress retained across retry or interruption */
@@ -35,22 +47,27 @@ interface Merge {
 }
 
 /**
- * cleans up a merged branch while its checkout is clean and the conversation is idle without errors or queued prompts:
- * the checked-out branch's own pull request, and those the repository watch follows for branches the checkout left,
- * each with its own wait, retry and progress. a cleanup that found the checkout changed waits for a repository change,
- * other deferred cleanups retry after five seconds or a repository change. interrupted and retryable work keeps its
- * progress across checkout changes; completed work, ordinary failures and interrupted work whose progress couldn't be
- * confirmed aren't retried or followed. a merge held back for 15 s, or deferred three times running, says why in the
- * transcript, once per reason.
+ * each merged head keeps its own progress and retry schedule after the checkout leaves its branch.
+ * cleanup waits for an idle, unpaused conversation and a checkout without staged changes, tracked modifications or
+ * conflicts. recorded install retries use the same conversation checks but assess the install checkout independently.
  */
 export function watchMerges(
   repository: Pick<RepositoryWatch, 'snapshot' | 'subscribe' | 'unfollow'>,
   coordinator: Pick<
     Coordinator,
-    'snapshot' | 'subscribe' | 'cleanUpMerge' | 'notice'
+    | 'snapshot'
+    | 'subscribe'
+    | 'coordination'
+    | 'peerPaused'
+    | 'cleanUpMerge'
+    | 'cleaning'
+    | 'notice'
+    | 'installNotice'
   >,
   install?: string,
+  due: typeof retryDue = retryDue,
 ): () => void {
+  const { coordination } = coordinator;
   const merges = new Map<string, Merge>();
   let pending: NodeJS.Immediate | undefined;
   let stopped = false;
@@ -63,9 +80,9 @@ export function watchMerges(
     return !conversation || phase === 'starting' || phase === 'closing';
   };
 
-  /** what keeps a merged pull request's cleanup from starting now, or nothing. */
   const gate = (status: Repository | undefined) => {
-    const { phase, error, nativeRunning, queue } = coordinator.snapshot;
+    const { phase, error, conversation, nativeRunning, sourceReserved, queue } =
+      coordinator.snapshot;
 
     // the notice ends every reason with its own period
     if (error)
@@ -73,15 +90,22 @@ export function watchMerges(
 
     if (phase !== 'idle') return `the conversation's phase is ${phase}`;
 
+    if (coordinator.peerPaused) return 'a peer paused this conversation';
+
+    if (
+      coordination &&
+      conversation &&
+      !coordination.events.pauses(conversation.id)
+    )
+      return "Witch hasn't read this conversation's pauses yet";
+
     if (nativeRunning) return 'the native agent is still running';
 
-    if (coordinator.snapshot.sourceReserved)
-      return 'the source still owns a steered prompt';
+    if (sourceReserved) return 'the source still owns a steered prompt';
 
     if (queue.length) return 'a prompt is queued';
 
-    if (status && changed(status))
-      return 'the checkout has uncommitted changes';
+    if (status && changed(status)) return editedState;
 
     return undefined;
   };
@@ -224,19 +248,27 @@ export function watchMerges(
       repository.unfollow(pullRequest.url);
     };
 
-    /** a deferred attempt says why from the third in a row on. */
-    const deferred = (why: string | undefined) => {
-      merge.running = false;
-
-      if (!why) return;
-
-      merge.deferrals = (merge.deferrals ?? 0) + 1;
-
-      if (merge.deferrals >= 3) tell(merge, pullRequest, why);
-    };
-
     void coordinator.cleanUpMerge(pullRequest, install, work.progress).then(
       (acted) => {
+        // a repository update during the run already ended this wait, so the next attempt can start at once
+        const overtaken = !merge.waiting;
+        const unconfirmed = merge.unconfirmed;
+        merge.unconfirmed = undefined;
+        merge.edits = acted === 'edited' ? (merge.edits ?? 0) + 1 : undefined;
+
+        const deferred = (why: string | undefined) => {
+          merge.running = false;
+
+          if (!why) return;
+
+          merge.deferrals = (merge.deferrals ?? 0) + 1;
+
+          if (merge.deferrals < 3) return;
+
+          if (overtaken && unconfirmed !== why) merge.unconfirmed = why;
+          else tell(merge, pullRequest, why);
+        };
+
         if (acted === 'interrupted') {
           ended();
           merge.continuation = work;
@@ -245,21 +277,28 @@ export function watchMerges(
           merge.continuation = work;
           deferred(work.progress.deferred);
         } else if (acted === true) settle();
-        else if (acted === 'changed') {
+        else if (acted === 'changed' || acted === 'edited') {
           if (work.progress.baseTracking) merge.continuation = work;
 
-          deferred(changedState);
-          hold(merge, changedState);
+          deferred(acted === 'edited' ? editedState : changedState);
+
+          // a moved checkout shows on the status line, so it waits for the next update
+          if (acted === 'changed' && !overtaken) hold(merge, changedState);
         } else deferred(work.progress.deferred);
 
-        if ((acted === false || acted === 'retry') && !stopped) {
-          // only for a deferred cleanup. a changed checkout waits for the status line's next change, since a timer would
-          // fetch every 5 s while the two reads disagree
+        const delay =
+          acted === 'edited'
+            ? editedRetry(merge.edits!)
+            : acted === false || acted === 'retry'
+              ? 5000
+              : undefined;
+
+        if (delay && !overtaken && !stopped) {
           merge.timer = setTimeout(() => {
             merge.timer = undefined;
             merge.waiting = false;
             schedule();
-          }, 5000);
+          }, delay);
 
           merge.timer.unref();
         }
@@ -267,7 +306,7 @@ export function watchMerges(
         // another pull request may be due, and a repository change during the run already ended this one's wait
         schedule();
       },
-      // a failed cleanup shows its error; operate can't refuse, since the phase was checked this tick
+      // operate checks the phase in the same tick, so a rejection is a reported cleanup failure
       () => {
         settle();
         schedule();
@@ -275,7 +314,7 @@ export function watchMerges(
     );
   };
 
-  // after the publish that called it: a turn's end settles its queue and error after publishing idle
+  // a turn settles its queue and error after publishing idle
   const schedule = () => {
     if (!stopped) pending ??= setImmediate(check);
   };
@@ -293,12 +332,62 @@ export function watchMerges(
     schedule();
   };
 
-  const stops = [repository.subscribe(retry), coordinator.subscribe(schedule)];
+  let refreshing = false;
+  const probing = new AbortController();
+
+  /**
+   * retries a recorded refresh of the checkout Witch runs from. only this timer starts one, so a retry's own publishes
+   * can't schedule the next, and a tick that finds none due leaves the conversation alone.
+   */
+  const refresh = async () => {
+    // the session checkout's own changes say nothing about the install checkout
+    if (!install || refreshing || gate(undefined) || unsaveable()) return;
+
+    refreshing = true;
+
+    try {
+      const base = await due(install, probing.signal).catch(() => undefined);
+      const { conversation } = coordinator.snapshot;
+
+      if (!base || !conversation || stopped || gate(undefined)) return;
+
+      const failure = await coordinator.cleaning((signal, store, closing) =>
+        retryRefresh(
+          install,
+          base,
+          signal,
+          (text) => coordinator.installNotice(base, text, 'built'),
+          {
+            held: () => peerTurnIn(store, conversation.id, install, signal),
+            closing,
+          },
+        ),
+      );
+
+      if (failure && !stopped && !unsaveable())
+        coordinator.installNotice(base, failure, 'failed');
+    } finally {
+      refreshing = false;
+    }
+  };
+
+  const refreshes = install
+    ? setInterval(() => void refresh().catch(() => undefined), 30_000).unref()
+    : undefined;
+
+  const stops = [
+    repository.subscribe(retry),
+    coordinator.subscribe(schedule),
+    ...(coordination ? [coordination.subscribe(schedule)] : []),
+  ];
+
   schedule();
 
   return () => {
     stopped = true;
     clearImmediate(pending);
+    clearInterval(refreshes);
+    probing.abort();
 
     for (const { timer, held } of merges.values()) {
       clearTimeout(timer);

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   closeSync,
@@ -7,6 +8,7 @@ import {
   existsSync,
   openSync,
   readFileSync,
+  writeSync,
 } from 'node:fs';
 import {
   chmod,
@@ -17,12 +19,16 @@ import {
   rm,
   writeFile,
 } from 'node:fs/promises';
+import { once } from 'node:events';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { fcntlSync } from 'fs-ext';
 import { test } from 'vitest';
 import type { TestContext } from 'vitest';
+import { boundMarker } from '../../src/agents/familiar-report.js';
 import { controlPrefix } from '../../src/cli/cli-control.js';
+import { controlWindow } from '../../src/persistence/control-window.js';
 import { ControlHost } from '../../src/persistence/control.js';
 import type {
   ControlBinding,
@@ -30,13 +36,9 @@ import type {
   ControlRequest,
 } from '../../src/persistence/control.js';
 import { quote } from '../../src/shell.js';
-import {
-  cliDeadlineHook,
-  shortControlWindow,
-} from '../fixtures/cli-deadline.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
-import { unlessAborted, until } from '../fixtures/within.js';
+import { unlessAborted } from '../fixtures/within.js';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const fixture = (name: string) => join(repository, 'test/fixtures', name);
@@ -52,6 +54,14 @@ const distinct = [
 ] as const;
 
 const refused: ControlOutcome = { kind: 'error', message: 'refused' };
+// the preload samples the production window, so the expected deadline must be independent
+const expectedSettleWindow = 1000;
+
+const throughWindow = [
+  { settle: expectedSettleWindow - 1 },
+  { poll: 10 },
+  { settle: expectedSettleWindow },
+];
 
 type Mode =
   | 'read'
@@ -72,23 +82,34 @@ interface Launch {
   env?: NodeJS.ProcessEnv;
   /** closes the stderr pipe's reader before launch. */
   unreadStderr?: boolean;
-  /** stops the stdout reader until after the settle window, so the preload can queue a write below the high-water mark. */
+  /** stops the stdout reader until the drain after the settle window, so the preload can queue a write below the high-water mark. */
   stalledStdout?: boolean;
   cwd?: string;
   /** the running test, whose signal aborts at its timeout so a hung command is stopped and its log reported. */
   context: TestContext;
 }
 
-/** a FIFO's two open descriptions; the test keeps the writer to read the flags it shares with the CLI. */
-function fifo(path: string) {
+/**
+ * a FIFO's two open descriptions, opened without blocking and added to `held` as each opens.
+ * the test keeps the writer to read the flags it shares with the CLI, or to fill the gate.
+ */
+function fifo(path: string, held: Set<number>) {
   execFileSync('mkfifo', [path]);
   const reader = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  held.add(reader);
   const writer = openSync(path, constants.O_WRONLY);
+  held.add(writer);
 
   return { reader, writer };
 }
 
 const watchedFlags = (fd: number) => fcntlSync(fd, getFlags) & watched;
+
+/** resolves once the child runs; a failed spawn, such as on a missing working directory, can emit `error` without `exit`. */
+const started = (child: ChildProcess) =>
+  new Promise<void>((resolve, reject) =>
+    child.once('spawn', resolve).once('error', reject),
+  );
 
 /**
  * runs a shell command with stdout and stderr on FIFOs this test shares and stdin on a pipe from `sh`,
@@ -98,148 +119,183 @@ async function launch(command: string, options: Launch) {
   const root = await scratch('witch-blocked-exit-');
   const log = join(root, 'log');
   const blocked = join(root, 'blocked');
-  const gate = join(root, 'gate');
   const input = join(root, 'input');
   const stdinAfter = join(root, 'stdin-after');
   execFileSync('mkfifo', [blocked]);
-  execFileSync('mkfifo', [gate]);
   await writeFile(input, options.stdin ?? '');
-  const pipes = ['stdout', 'stderr'].map((name) => fifo(join(root, name)));
-  const shared = pipes.map((pipe) => pipe.writer);
   const initial = options.initial ?? [0, 0, 0];
-
-  // a Node stream on a FIFO misses its end of file on macOS, so `cat` reads each one
-  const output = pipes.map(({ reader }, index) => {
-    if (index === 1 && options.unreadStderr) {
-      closeSync(reader);
-
-      return { ended: Promise.resolve(), text: () => '' };
-    }
-
-    // a stopped or blocked cat left by a timed-out test would hold an inherited stderr, and Vitest waits on it
-    const cat = spawn('cat', [], { stdio: [reader, 'pipe', 'ignore'] });
-    closeSync(reader);
-
-    if (index === 0 && options.stalledStdout) cat.kill('SIGSTOP');
-
-    let text = '';
-
-    cat
-      .stdout!.setEncoding('utf8')
-      .on('data', (chunk: string) => (text += chunk));
-
-    const ended = new Promise<void>((resolve) =>
-      cat.once('close', () => resolve()),
-    );
-
-    return { ended, text: () => text, cat };
-  });
-
-  const flags = `${quote(process.execPath)} ${quote(fixture('stdin-flags.mjs'))}`;
-
-  const script = [
-    `read -r _ < ${quote(gate)} || exit 90`,
-    `cat ${quote(input)} 3>&- 4>&- | {`,
-    `  ${flags} ${initial[0]} > /dev/null || exit 91`,
-    `  NODE_OPTIONS="$WITCH_TEST_IMPORT" ${command} >&3 2>&4 3>&- 4>&-`,
-    '  status=$?',
-    `  ${flags} > ${quote(stdinAfter)} 3>&- 4>&- || exit 92`,
-    '  exit $status',
-    '}',
-  ].join('\n');
-
-  const child = spawn('/bin/sh', ['-c', script], {
-    cwd: options.cwd ?? root,
-    env: {
-      ...process.env,
-      WITCH_TEST_IMPORT: `--import ${pathToFileURL(fixture('blocked-exit.mjs')).href}`,
-      WITCH_TEST_BLOCKED_EXIT: JSON.stringify({
-        log,
-        fifo: blocked,
-        mode: options.mode,
-        write: options.write,
-        small: options.stalledStdout,
-      }),
-      ...options.env,
-    },
-    stdio: ['ignore', 'ignore', 'ignore', ...shared],
-    // its own group, so a timeout can stop the CLI under `sh` too
-    detached: true,
-  });
-
-  const exited = new Promise<number | null>((resolve) =>
-    child.once('exit', (code) => resolve(code)),
-  );
-
-  // libuv's spawn clears O_NONBLOCK on every descriptor it hands over, so the flags are set after it
-  shared.forEach((fd, index) =>
-    fcntlSync(
-      fd,
-      setFlags,
-      (fcntlSync(fd, getFlags) & ~watched) | initial[index + 1]!,
-    ),
-  );
-
-  await writeFile(gate, 'go\n');
-  const started = performance.now();
-
-  if (options.stalledStdout) {
-    let ended = false;
-    void exited.then(() => (ended = true));
-    const logged = () => readFile(log, 'utf8').catch(() => '');
-
-    void until(
-      'a queued small write',
-      async () => ended || (await logged()).includes('"queued"'),
-      Infinity,
-    ).then(async () => {
-      // a finishing step that misses the queued write replaces itself as its settle window ends, instead of draining
-      await until(
-        'the drain after the settle window',
-        async () => ended || (await logged()).includes('"drain"'),
-        Infinity,
-      );
-
-      output[0]!.cat?.kill('SIGCONT');
-    });
-  }
-
   const { signal } = options.context;
+  const held = new Set<number>();
+
+  const close = (fd: number) => {
+    if (held.delete(fd)) closeSync(fd);
+  };
+
+  const output: {
+    ended: Promise<void>;
+    text: () => string;
+    cat?: ChildProcess;
+  }[] = [];
+
+  let child: ChildProcess | undefined;
 
   // the timeout's failure reports only itself, so a hung command's log goes on the test as an annotation
   const hung = () =>
     void options.context.annotate(
-      `the command never exited\n${existsSync(log) ? readFileSync(log, 'utf8') : ''}${output[1]!.text()}`,
+      `the command never exited\n${existsSync(log) ? readFileSync(log, 'utf8') : ''}${output[1]?.text() ?? ''}`,
     );
 
   signal.addEventListener('abort', hung, { once: true });
 
   try {
+    const pipes = ['stdout', 'stderr'].map((name) =>
+      fifo(join(root, name), held),
+    );
+
+    const shared = pipes.map(({ writer }) => writer);
+    const gatePath = join(root, 'gate');
+    const gate = fifo(gatePath, held);
+
+    // a Node stream on a FIFO misses its end of file on macOS, so `cat` reads each one
+    for (const [index, { reader }] of pipes.entries()) {
+      if (index === 1 && options.unreadStderr) {
+        close(reader);
+        output.push({ ended: Promise.resolve(), text: () => '' });
+
+        continue;
+      }
+
+      const cat = spawn('cat', [], { stdio: [reader, 'pipe', 'ignore'] });
+      close(reader);
+      let text = '';
+
+      const ended = new Promise<void>((resolve) =>
+        cat.once('close', () => resolve()),
+      );
+
+      output.push({ ended, text: () => text, cat });
+      await started(cat);
+
+      if (index === 0 && options.stalledStdout) cat.kill('SIGSTOP');
+
+      cat
+        .stdout!.setEncoding('utf8')
+        .on('data', (chunk: string) => (text += chunk));
+    }
+
+    const flags = `${quote(process.execPath)} ${quote(fixture('stdin-flags.mjs'))}`;
+
+    const script = [
+      `read -r _ < ${quote(gatePath)} || exit 90`,
+      `cat ${quote(input)} 3>&- 4>&- | {`,
+      `  ${flags} ${initial[0]} > /dev/null || exit 91`,
+      `  NODE_OPTIONS="$WITCH_TEST_IMPORT" ${command} >&3 2>&4 3>&- 4>&-`,
+      '  status=$?',
+      `  ${flags} > ${quote(stdinAfter)} 3>&- 4>&- || exit 92`,
+      '  exit $status',
+      '}',
+    ].join('\n');
+
+    const shell = spawn('/bin/sh', ['-c', script], {
+      cwd: options.cwd ?? root,
+      env: {
+        ...process.env,
+        // the fixture host takes version 1 requests; the deadline cases select version 2
+        WITCH_CONTROL_PROTOCOL: undefined,
+        // with one inherited thread, the held FIFO open would block every other file request
+        UV_THREADPOOL_SIZE: '4',
+        WITCH_TEST_IMPORT: `--import ${pathToFileURL(fixture('blocked-exit.mjs')).href}`,
+        WITCH_TEST_BLOCKED_EXIT: JSON.stringify({
+          log,
+          fifo: blocked,
+          mode: options.mode,
+          write: options.write,
+          stalled: options.stalledStdout ? output[0]!.cat!.pid : undefined,
+        }),
+        ...options.env,
+      },
+      stdio: ['ignore', 'ignore', 'pipe', ...shared],
+      // its own group, so a timeout can stop the CLI under `sh` too
+      detached: true,
+    });
+
+    child = shell;
+
+    const exited = new Promise<number | null>((resolve) =>
+      shell.once('exit', (code) => resolve(code)),
+    );
+
+    await started(shell);
+    // the shell's own stderr, where its steps around the command report their failures
+    let shellError = '';
+
+    shell
+      .stderr!.setEncoding('utf8')
+      .on('data', (chunk: string) => (shellError += chunk));
+
+    const shellErrorClosed = new Promise<void>((resolve) =>
+      shell.stderr!.once('close', () => resolve()),
+    );
+
+    // libuv's spawn clears O_NONBLOCK on every descriptor it hands over, so the flags are set after it
+    shared.forEach((fd, index) =>
+      fcntlSync(
+        fd,
+        setFlags,
+        (fcntlSync(fd, getFlags) & ~watched) | initial[index + 1]!,
+      ),
+    );
+
+    // the gate's own read end lets the test open its writer and queue the start signal before the shell opens the FIFO
+    writeSync(gate.writer, 'go\n');
     const status = await unlessAborted(exited, signal);
     signal.removeEventListener('abort', hung);
-    const elapsed = performance.now() - started;
 
-    const after = [
-      Number(await readFile(stdinAfter, 'utf8')),
-      ...shared.map(watchedFlags),
-    ];
+    // the preload resumes a stalled reader at the drain after the settle window; a step that skips the drain leaves it to this
+    for (const { cat } of output) cat?.kill('SIGCONT');
 
-    for (const fd of shared) closeSync(fd);
+    // a shell that failed before recording stdin's flags, leaving the file absent or empty, reports through its status and stderr
+    const stdinFlags = await readFile(stdinAfter, 'utf8').catch(
+      (error: unknown) => {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+
+        return '';
+      },
+    );
+
+    if (!stdinFlags) {
+      await unlessAborted(shellErrorClosed, signal);
+
+      throw new Error(
+        `the shell exited with ${status} before recording stdin's flags\n${shellError}`,
+      );
+    }
+
+    const after = [Number(stdinFlags), ...shared.map(watchedFlags)];
+    shared.forEach(close);
 
     await unlessAborted(
       Promise.all(output.map((stream) => stream.ended)),
       signal,
     );
 
-    const entries = (await readFile(log, 'utf8'))
+    // a preload that failed before logging leaves the command's status and stderr as the report
+    const logged = await readFile(log, 'utf8').catch((error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+
+      throw new Error(
+        `the command exited with ${status} before its preload logged anything\n${output[1]!.text()}`,
+        { cause: error },
+      );
+    });
+
+    const entries = logged
       .trim()
       .split('\n')
       .map((line) => JSON.parse(line) as Record<string, unknown>);
 
     return {
-      root,
       status,
-      elapsed,
       stdout: output[0]!.text(),
       stderr: output[1]!.text(),
       initial,
@@ -247,13 +303,27 @@ async function launch(command: string, options: Launch) {
       after,
       entries,
       events: entries.flatMap((entry) => entry.event ?? []),
+      settle: entries.filter((entry) => 'settle' in entry || 'poll' in entry),
       resources: entries.findLast((entry) => entry.resources)?.resources as
         string[] | undefined,
     };
   } finally {
-    if (child.exitCode === null && child.signalCode === null)
-      process.kill(-child.pid!, 'SIGKILL');
+    signal.removeEventListener('abort', hung);
 
+    if (
+      child?.pid !== undefined &&
+      child.exitCode === null &&
+      child.signalCode === null
+    )
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch {
+        // a group that ends after the check fails the signal with ESRCH, or EPERM on macOS
+      }
+
+    for (const fd of held) closeSync(fd);
+
+    // a stopped or blocked cat keeps its stdout pipe open after a timeout
     for (const { cat } of output) {
       cat?.kill('SIGCONT');
       cat?.kill();
@@ -305,6 +375,10 @@ function bound(binding: ControlBinding, entry: string) {
     .join(' ');
 }
 
+/** a request or reply file, or its temporary, directly in the named mailbox directory. */
+const inMailbox = (directory: string) =>
+  new RegExp(`/${directory}/[^/]+\\.json(\\.[^/]+\\.tmp)?$`);
+
 const releaseCall = () => `--release ${randomUUID()}`;
 
 /** whether Node's natural exit ran, which a replaced process skips. */
@@ -329,6 +403,7 @@ test('a control command blocked on a file request exits with its status, complet
     assert.equal(run.stderr, `refused\n${'e'.repeat(write)}`);
     assert.ok(run.resources?.includes('FSReqPromise'), String(run.resources));
     assert.deepEqual(run.events, []);
+    assert.deepEqual(run.settle, throughWindow);
     assertInherited(run);
   }
 });
@@ -343,12 +418,22 @@ test('a small write queued behind a stalled reader reaches stdout before the pro
     stalledStdout: true,
   });
 
-  const queued = run.entries.find((entry) => 'queued' in entry)!;
   assert.equal(run.status, 1, run.stderr);
+  const queued = run.entries.find((entry) => 'queued' in entry);
+  assert.ok(queued, JSON.stringify(run.entries));
   assert.ok(Number(queued.queued) > 0, JSON.stringify(queued));
   assert.equal(queued.needDrain, false);
   assert.equal(run.stdout, 's'.repeat(Number(queued.written)));
   assert.deepEqual(run.events, []);
+  assert.deepEqual(run.settle, throughWindow);
+
+  // the drain that delivers the queued write runs once the window is over, not inside it
+  assert.ok(
+    run.entries.findIndex((entry) => entry.drain) >
+      run.entries.findIndex((entry) => entry.settle === expectedSettleWindow),
+    JSON.stringify(run.entries),
+  );
+
   assertInherited(run);
 });
 
@@ -369,6 +454,7 @@ test('a familiar blocked on a file request exits with its status and complete re
 
   for (const mode of ['read', 'none'] as const) {
     await rm(reportFile, { force: true });
+    await rm(join(root, 'launched.json'), { force: true });
 
     const run = await launch(
       `${bound(binding, await compiledCli())} --familiar-claude probe --report-file ${quote(reportFile)} -- --model requested-alias --effort high --permission-prompts none`,
@@ -389,16 +475,68 @@ test('a familiar blocked on a file request exits with its status and complete re
     assert.equal(run.stderr, 'native stderr\n');
     const tail = `${report}\n\nSaved report: ${reportFile}\n`;
     assert.ok(run.stdout.endsWith(tail), run.stdout.slice(0, 200));
+    const markers = run.stdout.slice(0, -tail.length);
+    assert.ok(markers.endsWith('\n'), markers);
 
-    for (const line of run.stdout
-      .slice(0, -tail.length)
-      .split('\n')
-      .slice(0, -1))
-      assert.match(line, /^WITCH_FAMILIAR \{/);
+    for (const line of markers.slice(0, -1).split('\n'))
+      assert.ok(boundMarker(line, binding), line);
 
     assert.equal(await readFile(reportFile, 'utf8'), report);
+
+    assert.equal(
+      JSON.parse(await readFile(join(root, 'launched.json'), 'utf8')).prompt,
+      'Read the supplied plan.',
+    );
+
     assert.equal(exitedNaturally(run.events), mode === 'none');
+    assert.deepEqual(run.settle, mode === 'none' ? [] : throughWindow);
     assertInherited(run);
+  }
+});
+
+test('a file close awaited just before the finishing step is not taken for a pending request', async (t) => {
+  const { stdout } = await promisify(execFile)(
+    process.execPath,
+    [fixture('finish-after-close.mjs')],
+    { encoding: 'utf8', signal: t.signal },
+  );
+
+  const checks = JSON.parse(stdout) as string[][];
+  assert.ok(checks.length > 0, stdout);
+
+  for (const requests of checks) assert.deepEqual(requests, [], stdout);
+});
+
+test('an abandoned command whose output never drains still replaces a process a file request holds', async (t) => {
+  const root = await scratch('witch-abandoned-finish-');
+  const held = new Set<number>();
+  const blocked = join(root, 'blocked');
+  execFileSync('mkfifo', [blocked]);
+
+  try {
+    // the reader end stays open and unread, so the pipe fills and stays full
+    const { writer } = fifo(join(root, 'stdout'), held);
+
+    const child = spawn(
+      process.execPath,
+      [fixture('finish-abandoned.mjs'), blocked],
+      { stdio: ['ignore', writer, 'pipe'], signal: t.signal },
+    );
+
+    let stderr = '';
+    child.stderr!.setEncoding('utf8').on('data', (chunk) => (stderr += chunk));
+
+    const [code, signal] = (await once(child, 'exit')) as [
+      number | null,
+      NodeJS.Signals | null,
+    ];
+
+    assert.deepEqual(
+      { code, signal, stderr },
+      { code: 3, signal: null, stderr: '' },
+    );
+  } finally {
+    for (const fd of held) closeSync(fd);
   }
 });
 
@@ -417,6 +555,7 @@ test('a control command launched through the source prefix from outside the chec
   assert.equal(run.stdout, '');
   assert.equal(run.stderr, 'refused\n');
   assert.deepEqual(run.events, []);
+  assert.deepEqual(run.settle, throughWindow);
   assertInherited(run);
 });
 
@@ -432,6 +571,14 @@ for (const mailbox of ['inbox', 'replies'] as const)
     assert.equal(run.status, 1, run.stderr);
     assert.equal(run.stderr, 'refused\n');
     assert.ok(run.entries.some((entry) => entry.stalled));
+
+    // one shared window for both removals
+    assert.deepEqual(
+      run.entries.filter((entry) => 'removal' in entry),
+      [{ removal: 1000 }],
+    );
+
+    assert.deepEqual(run.settle, throughWindow);
     assertInherited(run);
 
     // the inbox removal comes first, so a stalled one leaves both files
@@ -447,8 +594,8 @@ for (const mailbox of ['inbox', 'replies'] as const)
   });
 
 for (const [mode, step, part] of [
-  ['publish', 'request write', '/inbox/'],
-  ['answer', 'reply read', '/replies/'],
+  ['publish', 'request write', 'inbox'],
+  ['answer', 'reply read', 'replies'],
 ] as const)
   test(`a version 2 control command whose ${step} never settles reports the deadline failure at its last limit and exits`, async (t) => {
     // no host, so nothing answers before the last limit
@@ -466,10 +613,7 @@ for (const [mode, step, part] of [
       {
         mode,
         context: t,
-        env: {
-          WITCH_CONTROL_PROTOCOL: '2',
-          WITCH_TEST_IMPORT: `--import ${pathToFileURL(fixture('blocked-exit.mjs')).href} --import ${cliDeadlineHook('control-window')}`,
-        },
+        env: { WITCH_CONTROL_PROTOCOL: '2' },
       },
     );
 
@@ -482,13 +626,19 @@ for (const [mode, step, part] of [
     );
 
     assert.ok(
-      run.entries.some((entry) => String(entry.stalled).includes(part)),
+      run.entries.some((entry) => inMailbox(part).test(String(entry.stalled))),
       'the hold engaged',
     );
 
     assert.deepEqual(run.events, []);
-    // not before the request deadline plus the further window
-    assert.ok(run.elapsed >= 2 * shortControlWindow, `took ${run.elapsed} ms`);
+    assert.deepEqual(run.settle, throughWindow);
+
+    // the wait on the held request outlasts the request deadline; the cutoff ends it one window later and the CLI reports while the request stays blocked
+    assert.deepEqual(
+      run.entries.filter((entry) => 'clock' in entry || 'reported' in entry),
+      [{ clock: 'request deadline' }, { reported: 2 * controlWindow }],
+    );
+
     assertInherited(run);
   });
 
@@ -515,6 +665,7 @@ test('a blocked file close with no other file request pending exits the same way
   );
 
   assert.deepEqual(run.events, []);
+  assert.deepEqual(run.settle, throughWindow);
   assertInherited(run);
 });
 

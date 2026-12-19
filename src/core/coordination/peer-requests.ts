@@ -74,29 +74,6 @@ export function peerRequestStatus(
     : 'undeliverable';
 }
 
-const refusedWhileAnswering = new Set<CoordinationAction['kind']>([
-  'ask',
-  'preview',
-  'preview-close',
-  'review',
-  'claim',
-  'release',
-  'release-references',
-  'pause',
-  'resume',
-]);
-
-/** an answer turn only answers. */
-export function checkAnswering(
-  answering: boolean | undefined,
-  action: CoordinationAction,
-): void {
-  if (answering && refusedWhileAnswering.has(action.kind))
-    throw new Error(
-      'Answer the current peer requests without asking or pausing other sessions, changing claims, changing previews or requesting reviews.',
-    );
-}
-
 type Peer = {
   claim?: { id: string };
   suggestion?: { id: string };

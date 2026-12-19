@@ -34,6 +34,7 @@ import { nativeProcessKeys, stopLeftProcesses } from './process.js';
 import { lockedFiles, tryOpenLocked } from './lock.js';
 
 const promptSchema = z.object({ cwd: z.string(), text: z.string() });
+const promptsFile = 'prompts.jsonl';
 
 export function conversationsPath(root: string): string {
   return join(root, 'conversations');
@@ -246,7 +247,8 @@ export class StateStore {
    */
   async prompts(cwd: string): Promise<string[]> {
     const content =
-      (await unlessGone(readFile(this.promptsPath()))) ?? Buffer.alloc(0);
+      (await unlessGone(readFile(join(this.root, promptsFile)))) ??
+      Buffer.alloc(0);
 
     // an unreadable ledger leaves exact matching
     const ledger = await readLedger(this.root).catch(() => undefined);
@@ -305,24 +307,10 @@ export class StateStore {
     return prompts.reverse();
   }
 
-  /**
-   * waits for the prompts added before it, so the file keeps their order, and starts with the line break, so a line a
-   * crash cut short ends before it.
-   */
+  /** serialize appends so the file keeps submission order even after a failed write. */
   addPrompt(cwd: string, text: string): Promise<void> {
     const line = { cwd, text: unnumbered(text) };
-
-    const added = this.adding.then(async () => {
-      const file = await open(this.promptsPath(), 'a', 0o600);
-
-      try {
-        // one write call, which other instances' appends never split; appendFile writes 512 KiB at a time
-        await file.write(Buffer.from(`\n${JSON.stringify(line)}`));
-      } finally {
-        await file.close();
-      }
-    });
-
+    const added = this.adding.then(() => this.append(promptsFile, [line]));
     this.adding = added.catch(() => {});
 
     return added;
@@ -510,13 +498,9 @@ export class StateStore {
     return join(conversationsPath(this.root), id);
   }
 
-  private promptsPath(): string {
-    return join(this.root, 'prompts.jsonl');
-  }
-
   /** the size of `prompts.jsonl`, 0 while it doesn't exist. */
   async promptsSize(): Promise<number> {
-    return (await unlessGone(stat(this.promptsPath())))?.size ?? 0;
+    return (await unlessGone(stat(join(this.root, promptsFile))))?.size ?? 0;
   }
 }
 
@@ -569,10 +553,25 @@ export class ConversationStore {
   }
 
   save(record: ConversationRecord): Promise<void> {
+    return this.enqueueRecord(record);
+  }
+
+  /** a cancelled turn can finish staging late. keep its receipt writes ahead of the next save. */
+  stageSubmission(stage: () => Promise<void>): Promise<void> {
+    return this.enqueueRecord(this.record, stage);
+  }
+
+  private enqueueRecord(
+    record: ConversationRecord,
+    stage?: () => Promise<void>,
+  ): Promise<void> {
     const captured = JSON.parse(JSON.stringify(record)) as ConversationRecord;
     this.drainHistory();
 
-    return this.enqueue(() => writeJson(recordPath(this.directory), captured));
+    return this.enqueue(async () => {
+      await writeJson(recordPath(this.directory), captured);
+      await stage?.();
+    });
   }
 
   append(update: DisplayUpdate): Promise<void> {

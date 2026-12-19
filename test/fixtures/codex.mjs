@@ -3,6 +3,7 @@ import {
   codedFailures,
   dispatchReply,
   exitFamiliar,
+  refreshOnExit,
   scriptedQuestion,
   firstTurnReroute,
   reviewAnswer,
@@ -12,6 +13,7 @@ import {
   exitWithScratch,
 } from './codex-turns.mjs';
 import { peerAnswer } from './peer-answer.mjs';
+import { marker, watchMarkerWrites } from './native-markers.mjs';
 import { clearInterval, setInterval, setTimeout } from 'node:timers';
 import process from 'node:process';
 import readline from 'node:readline';
@@ -25,7 +27,6 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 
 if (process.argv.includes('debug') && process.argv.includes('models')) {
   process.stdout.write('{"models":[]}\n');
@@ -78,6 +79,14 @@ const readOnlyReview =
 const turnSummaries = new Map();
 
 const notify = (method, params) => {
+  if (params.threadId === 'native-thread')
+    params = {
+      ...params,
+      threadId: answering ? 'answer-thread' : mainThreadId,
+    };
+  else if (answering && params.threadId)
+    params = { ...params, threadId: 'answer-thread' };
+
   const key = `${params.threadId}/${params.turnId ?? params.turn?.id}`;
   const { item, turn } = params;
 
@@ -97,21 +106,14 @@ const notify = (method, params) => {
       summary &&
       (reviewMode || readOnlyReview) &&
       turn.status === 'completed' &&
+      Array.isArray(turn.items) &&
       !turn.items.length &&
       reviewMode !== 'empty-summary'
     )
       params = { ...params, turn: { ...turn, items: [summary] } };
   }
 
-  send({
-    method,
-    params:
-      params.threadId === 'native-thread'
-        ? { ...params, threadId: answering ? 'answer-thread' : mainThreadId }
-        : answering && params.threadId
-          ? { ...params, threadId: 'answer-thread' }
-          : params,
-  });
+  send({ method, params });
 };
 
 const file = (name) => join(process.cwd(), name);
@@ -121,10 +123,11 @@ const configuration = () =>
     ? JSON.parse(readFileSync(file('config.json'), 'utf8'))
     : {};
 
-// whole, through a rename, since a test polling for a record would read one half written
+// publish atomically so the reader always sees a complete record
 const record = (name, value) => {
   writeFileSync(file(`${name}.next`), JSON.stringify(value));
   renameSync(file(`${name}.next`), file(name));
+  process.send?.(name);
 };
 
 const session = () => ({
@@ -163,16 +166,16 @@ const session = () => ({
       : {}),
 });
 
-const finish = (status, error = null) =>
+const finish = (status, error = null, id = 'turn-1') =>
   notify('turn/completed', {
     threadId: 'native-thread',
-    turn: { id: 'turn-1', status, error, items: [] },
+    turn: { id, status, error, items: [] },
   });
 
 const held = async () => {
   writeFileSync(file('replied'), 'yes');
-
-  while (!existsSync(file('release'))) await delay(5);
+  process.send?.('replied');
+  await marker(file('release'));
 };
 
 // `spell-reads` lists one spell, `a`, which its turns cast by reading its SKILL.md
@@ -250,7 +253,7 @@ const spellTurn = (prompt, input, turnId) => {
     // a thread that never started a turn here is no familiar
     readSpell('stray-thread', 'stray-turn', 'stray-read');
   } else {
-    // a familiar's own read, and its nested child's, sent twice
+    // a familiar reads once and its nested child twice
     readSpell('native-thread', turnId, 'read-1');
 
     notify('turn/started', {
@@ -287,12 +290,6 @@ const shellItem = (method, command, fields) =>
     },
   });
 
-const finishShell = (status) =>
-  notify('turn/completed', {
-    threadId: 'native-thread',
-    turn: { id: 'turn-shell', status, error: null },
-  });
-
 const window = (usedPercent, windowDurationMins, resetsAt) => ({
   usedPercent,
   windowDurationMins,
@@ -323,66 +320,62 @@ const finishQuestion = () => {
     },
   });
 
-  notify('turn/completed', {
-    threadId: 'native-thread',
-    turn: {
-      id: `turn-${questionTurn}`,
-      status: 'completed',
-      error: null,
-      items: [],
-    },
-  });
+  finish('completed', null, `turn-${questionTurn}`);
 };
 
 const reportedTerminals = new Set();
 
-const waitFor = async (name) => {
-  while (!existsSync(file(name))) {
-    if (existsSync(file('exit'))) process.exit(1);
+const reportTerminal = (threadId, item) => {
+  if (item?.processId) reportedTerminals.add(`${threadId}/${item.processId}`);
+};
 
-    await delay(5);
-  }
+const waitFor = async (name) => {
+  if ((await marker(file(name), file('exit'))) === file('exit'))
+    process.exit(1);
+};
+
+const scripted = async (name) => {
+  await waitFor(name);
+
+  return JSON.parse(readFileSync(file(name), 'utf8'));
 };
 
 const deferReply = (kind, index, request) => {
   record(`${kind}-${index}.json`, request);
 
   void (async () => {
-    await waitFor(`${kind}-reply-${index}.json`);
+    const response = await scripted(`${kind}-reply-${index}.json`);
 
-    send({
-      id: request.id,
-      ...JSON.parse(readFileSync(file(`${kind}-reply-${index}.json`), 'utf8')),
-    });
+    if (kind === 'list' && Array.isArray(response.result?.data))
+      for (const item of response.result.data)
+        reportTerminal(request.params.threadId, item);
 
-    writeFileSync(file(`${kind}-replied-${index}`), '');
+    send({ id: request.id, ...response });
+    const replied = `${kind}-replied-${index}`;
+    writeFileSync(file(replied), '');
+    process.send?.(replied);
   })();
 };
 
-if (
-  [
-    'brews',
-    'identity',
-    'file-approvals',
-    'compaction',
-    'initial-account',
-  ].includes(mode)
-)
+const scriptedFrames = [
+  'brews',
+  'identity',
+  'file-approvals',
+  'compaction',
+  'initial-account',
+].includes(mode);
+
+if (scriptedFrames || process.channel || familiar) watchMarkerWrites();
+
+if (scriptedFrames)
   void (async () => {
     for (let index = 1; ; index++) {
-      await waitFor(`events-${index}.json`);
-
-      for (const message of JSON.parse(
-        readFileSync(file(`events-${index}.json`), 'utf8'),
-      )) {
+      for (const message of await scripted(`events-${index}.json`)) {
         if (
           message.method === 'item/started' &&
-          message.params.item?.type === 'commandExecution' &&
-          message.params.item.processId
+          message.params.item?.type === 'commandExecution'
         )
-          reportedTerminals.add(
-            `${message.params.threadId}/${message.params.item.processId}`,
-          );
+          reportTerminal(message.params.threadId, message.params.item);
 
         send(message);
       }
@@ -463,8 +456,6 @@ for await (const line of lines) {
     request.method === 'turn/interrupt' &&
     existsSync(file('hold-interrupt'))
   ) {
-    record('interrupt.json', request);
-
     if (existsSync(file('late-interrupt'))) {
       // stdin can close before SIGTERM reaches the late-response handler.
       const waiting = setInterval(() => {}, 1000);
@@ -478,6 +469,9 @@ for await (const line of lines) {
         process.stdout.end(() => process.exit(0));
       });
     }
+
+    // published after the handler, since an unhandled SIGTERM kills the process even mid-block.
+    record('interrupt.json', request);
 
     continue;
   }
@@ -565,10 +559,9 @@ for await (const line of lines) {
   }
 
   if (request.method === 'thread/backgroundTerminals/terminate') {
-    appendFileSync(
-      file('terminated.jsonl'),
-      `${JSON.stringify(request.params)}\n`,
-    );
+    const name = 'terminated.jsonl';
+    appendFileSync(file(name), `${JSON.stringify(request.params)}\n`);
+    process.send?.(name);
 
     if (existsSync(file('hold-termination')))
       await waitFor('release-termination');
@@ -733,11 +726,13 @@ for await (const line of lines) {
   }
 
   if (request.method === 'account/rateLimits/read') {
-    if (mode === 'no-limits' || reviewMode === 'bad-rpc-error')
+    if (reviewMode === 'bad-rpc-error')
       send({
         id: request.id,
         error: { message: 'rate limits need a ChatGPT login' },
       });
+    else if (mode === 'no-limits')
+      reject(-32600, 'rate limits need a ChatGPT login');
     else if (mode === 'initial-account' || existsSync(file('hold-account')))
       deferReply('account', ++accountReads, request);
     else if (existsSync(file('account-usage.json')))
@@ -772,12 +767,7 @@ for await (const line of lines) {
     request.method === 'thread/resume' &&
     request.params.threadId !== mainThreadId
   )
-    send({
-      id: request.id,
-      error: {
-        message: `no rollout found for thread id ${request.params.threadId}`,
-      },
-    });
+    reject(-32600, `no rollout found for thread id ${request.params.threadId}`);
 
   if (
     request.method === 'thread/start' ||
@@ -929,7 +919,7 @@ for await (const line of lines) {
 
       notify('turn/started', {
         threadId: 'native-thread',
-        turn: { id: 'turn-shell', status: 'inProgress' },
+        turn: { id: 'turn-shell', status: 'inProgress', items: [] },
       });
 
       shellItem('item/started', command, { status: 'inProgress' });
@@ -940,7 +930,7 @@ for await (const line of lines) {
         aggregatedOutput: 'finished before refusal',
       });
 
-      finishShell('completed');
+      finish('completed', null, 'turn-shell');
 
       notify('error', {
         error: { message: 'shell refusal barrier' },
@@ -964,7 +954,7 @@ for await (const line of lines) {
 
     notify('turn/started', {
       threadId: 'native-thread',
-      turn: { id: 'turn-shell', status: 'inProgress' },
+      turn: { id: 'turn-shell', status: 'inProgress', items: [] },
     });
 
     shellItem('item/started', command, { status: 'inProgress' });
@@ -972,12 +962,12 @@ for await (const line of lines) {
     if (command === 'hold') {
       shellHeld = true;
 
-      // without a turn/started handler, close would wait on the interrupt forever, so the release ends the turn
+      // the release ends the turn, so cleanup finishes before the shutdown deadline
       void held().then(() => {
         if (!shellHeld) return;
 
         shellHeld = false;
-        finishShell('interrupted');
+        finish('interrupted', null, 'turn-shell');
       });
 
       continue;
@@ -996,12 +986,20 @@ for await (const line of lines) {
       aggregatedOutput: 'hi\n',
     });
 
-    finishShell('completed');
+    finish('completed', null, 'turn-shell');
 
     continue;
   }
 
   if (request.method === 'turn/interrupt' && shellHeld) {
+    const { threadId, turnId } = request.params;
+
+    if (threadId !== mainThreadId || turnId !== 'turn-shell') {
+      reject(-32600, 'no active turn to interrupt');
+
+      continue;
+    }
+
     shellHeld = false;
     record('interrupt.json', request);
     reply({});
@@ -1012,7 +1010,7 @@ for await (const line of lines) {
       aggregatedOutput: 'command aborted by user',
     });
 
-    finishShell('interrupted');
+    finish('interrupted', null, 'turn-shell');
 
     continue;
   }
@@ -1078,7 +1076,9 @@ for await (const line of lines) {
           },
         });
 
-        if (familiar !== 'question-during') finish('completed');
+        if (familiar === 'question-pipe')
+          refreshOnExit(context, () => finish('completed'));
+        else if (!familiar.startsWith('question-during')) finish('completed');
 
         if (familiar === 'question-exit')
           void waitFor('exit-question').then(() =>
@@ -1113,7 +1113,7 @@ for await (const line of lines) {
         phase: 'final_answer',
       };
 
-      // one write, so the reader dispatches every frame before an awaiting continuation runs
+      // the frames are written together; a pipe can still split them between reads
       const frames = [
         { id: request.id, result: dispatchReply(reviewMode) },
         {
@@ -1425,6 +1425,11 @@ for await (const line of lines) {
       record('question-answer.json', request);
       reply({ turnId: expectedTurnId });
       finishQuestion();
+    } else if (familiar?.startsWith('question-during-')) {
+      if (familiar.endsWith('-unconfirmed')) reject(-32603, 'ambiguous reply');
+      else reply(familiar.endsWith('-wrong') ? { turnId: 'wrong-turn' } : {});
+
+      finish('completed');
     } else if (text === 'deferred report') deferReply('steer', 1, request);
     else {
       record('steer.json', request);
@@ -1441,30 +1446,23 @@ for await (const line of lines) {
   }
 
   if (request.method === 'turn/interrupt') {
-    if (familiar) {
-      reply({});
-      finish('interrupted');
-
-      continue;
-    }
+    const { turnId } = request.params;
 
     if (mode === 'brews') {
       record('interrupt.json', request);
 
       void (async () => {
-        while (
-          !existsSync(file('allow-interrupt')) &&
-          !existsSync(file('release'))
-        )
-          await delay(5);
-
+        await marker(file('allow-interrupt'), file('release'));
         reply({});
-
-        notify('turn/completed', {
-          threadId: 'native-thread',
-          turn: { id: `turn-${brewTurn}`, status: 'interrupted', error: null },
-        });
+        finish('interrupted', null, turnId);
       })();
+
+      continue;
+    }
+
+    if (familiar || readOnlyReview) {
+      reply({});
+      finish('interrupted', null, turnId);
 
       continue;
     }
@@ -1472,7 +1470,7 @@ for await (const line of lines) {
     if (lastPrompt === 'die on interrupt') process.exit(1);
 
     if (lastPrompt === 'complete before interrupt') {
-      finish('completed');
+      finish('completed', null, turnId);
       reject(-32600, 'no active turn to interrupt');
 
       continue;
@@ -1481,7 +1479,7 @@ for await (const line of lines) {
     if (lastPrompt === 'refuse interrupt') {
       reject(-32600, 'no active turn to interrupt');
       await held();
-      finish('completed');
+      finish('completed', null, turnId);
 
       continue;
     }
@@ -1495,6 +1493,6 @@ for await (const line of lines) {
     }
 
     await held();
-    finish('interrupted');
+    finish('interrupted', null, turnId);
   }
 }

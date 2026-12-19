@@ -30,6 +30,7 @@ import {
   checkTaskRelease,
   checkTaskTake,
   conversationSummarySchema,
+  isReviewAction,
   sessionList,
   taskReference,
   unregisteredList,
@@ -41,7 +42,7 @@ import {
   type TransferTarget,
 } from './coordination-state.js';
 import { projectDiscovery, type Discovery } from './discovery.js';
-import { checkAnswering, isPeerAction, peerOutcome } from './peer-requests.js';
+import { isPeerAction, peerOutcome } from './peer-requests.js';
 import {
   isPauseAction,
   pauseRecipients,
@@ -171,7 +172,6 @@ async function answerPeers(
   request: ControlRequest,
 ): Promise<ControlOutcome> {
   const active = admitUnserialized(host, request);
-  checkAnswering(host.state()?.answering, { kind: 'peers' });
   const { deadline } = request;
   const state: RequestState = { deadline };
 
@@ -296,11 +296,9 @@ export async function dispatchControl(
       action.kind === 'preview' ||
       action.kind === 'preview-status' ||
       action.kind === 'preview-close' ||
-      action.kind === 'review'
+      isReviewAction(action)
     )
       throw new Error('This action is answered before dispatch.');
-
-    checkAnswering(host.state()?.answering, action);
 
     if (action.kind === 'peers') {
       const snapshot = await host.requestSnapshot(active, state);
@@ -438,6 +436,21 @@ async function releaseOutcome(
     project: claim?.owner.project ?? active.project,
   };
 
+  // the live marker changes before its save, so a failed save has still applied it
+  const preventRebinding = async (
+    current: TaskClaim,
+    references: readonly string[],
+  ) => {
+    try {
+      if (await host.work.preventRebinding(current, references))
+        state.applied = true;
+    } catch (error) {
+      state.applied = true;
+
+      throw error;
+    }
+  };
+
   const outcome = await host.change(
     state,
     applying(state, async (verify): Promise<ControlOutcome> => {
@@ -450,11 +463,7 @@ async function releaseOutcome(
             action.references,
             request.deadline,
             verify,
-            claim &&
-              (async (references) => {
-                if (await host.work.preventRebinding(claim, references))
-                  state.applied = true;
-              }),
+            claim && ((references) => preventRebinding(claim, references)),
           )),
         };
 
@@ -463,10 +472,7 @@ async function releaseOutcome(
         action.claim,
         request.deadline,
         verify,
-        async (current) => {
-          if (await host.work.preventRebinding(current, current.references))
-            state.applied = true;
-        },
+        (current) => preventRebinding(current, current.references),
       );
 
       return { kind: 'released' };
@@ -682,16 +688,19 @@ async function claimOutcome(
           request.deadline,
           check,
           async (current) => {
-            await host.work.claimed(
-              current,
-              action.input,
-              opened,
-              action.prWork,
-              action.withClaim !== undefined,
-              previous,
-            );
-
-            state.applied = true;
+            // the live bookkeeping changes before its save, so a failed save has still applied it
+            try {
+              await host.work.claimed(
+                current,
+                action.input,
+                opened,
+                action.prWork,
+                action.withClaim !== undefined,
+                previous,
+              );
+            } finally {
+              state.applied = true;
+            }
           },
           action.withClaim !== undefined,
         ),

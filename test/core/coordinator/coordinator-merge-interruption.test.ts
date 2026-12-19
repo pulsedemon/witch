@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { constants } from 'node:fs';
+import { constants, watch } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
@@ -11,7 +11,7 @@ import type { MergeCleanup } from '../../../src/core/repository/merged.js';
 import { openLocked } from '../../../src/persistence/lock.js';
 import { quote } from '../../../src/shell.js';
 import { fixture, notices } from '../../fixtures/coordinator.js';
-import { eventually, exists, until, within } from '../../fixtures/within.js';
+import { within } from '../../fixtures/within.js';
 import type { RegisterCleanup } from '../../fixtures/cleanup.js';
 import { git } from '../../fixtures/git.js';
 import { psEach } from '../../fixtures/processes.js';
@@ -74,6 +74,24 @@ async function interruptedCleanup(
   const hook = join(bin, 'intercept.cjs');
   await mkdir(bin);
 
+  const marker = async (name: string) => {
+    const path = join(root, name);
+    await writeFile(path, '');
+    const signalled = Promise.withResolvers<void>();
+
+    const watcher = watch(path, () => signalled.resolve()).on(
+      'error',
+      signalled.reject,
+    );
+
+    register(() => watcher.close());
+
+    return { path, ready: signalled.promise };
+  };
+
+  const command = await marker('command-started');
+  const reconcile = await marker('reconcile-started');
+
   await writeFile(
     hook,
     `const { spawn } = require('node:child_process');
@@ -81,14 +99,16 @@ const { writeFileSync } = require('node:fs');
 const action = process.argv[2];
 if (action === 'reconcile') {
   writeFileSync(${JSON.stringify(reconciling)}, String(process.pid));
+  writeFileSync(${JSON.stringify(reconcile.path)}, '1');
   setInterval(() => {}, 1000);
   return;
 }
 // the build and ref transaction receive SIGTERM so they can release their locks
 ${stage === 'build' || stage === 'delete' || stage === 'prune' ? '' : "process.on('SIGTERM', () => {});"}
-if (action === 'child')
+if (action === 'child') {
   writeFileSync(${JSON.stringify(ready)}, JSON.stringify([process.ppid, process.pid]));
-else
+  writeFileSync(${JSON.stringify(command.path)}, '1');
+} else
   spawn(process.execPath, [__filename, 'child'], { stdio: 'ignore' });
 setInterval(() => {}, 1000);
 `,
@@ -196,19 +216,18 @@ exec "$real_git" "$@"
   });
 
   const entered = async () => {
-    await until(
-      `the ${stage} command`,
-      async () => {
-        if (coordinator.snapshot.error) assert.fail(coordinator.snapshot.error);
+    const failure = Promise.withResolvers<never>();
 
-        pids = await readFile(ready, 'utf8')
-          .then((text) => JSON.parse(text) as number[])
-          .catch(() => []);
+    const check = () => {
+      if (coordinator.snapshot.error)
+        failure.reject(new Error(coordinator.snapshot.error));
+    };
 
-        return pids.length > 0;
-      },
-      1500,
-    );
+    const off = coordinator.subscribe(check);
+    check();
+    await Promise.race([command.ready, failure.promise]).finally(off);
+    pids = JSON.parse(await readFile(ready, 'utf8')) as number[];
+    assert.ok(pids.length);
   };
 
   return {
@@ -224,7 +243,7 @@ exec "$real_git" "$@"
       const interrupting = coordinator.interrupt();
       // observed now, so a failed wait below reports that failure alone
       void interrupting.catch(() => {});
-      await until('the held reconcile', () => exists(reconciling), 1500);
+      await reconcile.ready;
       const heldDeadline = deadlines.at(-1);
       assert.ok(heldDeadline, 'the held reconcile requested no 1 s deadline');
       heldDeadline.abort(new DOMException('timed out', 'TimeoutError'));
@@ -262,6 +281,7 @@ test('a busy continuation after interrupted revision reporting waits without cac
   const { coordinator, install, tip, expectedHead, entered, commands } =
     await interruptedCleanup('report', t.onTestFinished, true);
 
+  await git(install, 'config', 'core.abbrev', '12');
   const progress: MergeCleanup = {};
   const cleanup = coordinator.cleanUpMerge(pullRequest(tip), install, progress);
   void cleanup.catch(() => {});
@@ -299,7 +319,7 @@ test('a busy continuation after interrupted revision reporting waits without cac
 
   assert.equal(
     notices(coordinator).at(-1),
-    `Rebuilt Witch at ${expectedHead.slice(0, 7)}, for its next start.`,
+    `Rebuilt Witch at ${await git(install, 'rev-parse', '--short', expectedHead)}, for its next start.`,
   );
 
   assert.deepEqual(
@@ -460,15 +480,7 @@ for (const stage of ['delete', 'install'])
     const { coordinator, install, tip, entered, interrupt, stopped, commands } =
       await interruptedCleanup(stage, t.onTestFinished, false, true);
 
-    const results: Awaited<ReturnType<Coordinator['cleanUpMerge']>>[] = [];
-    const cleanup = coordinator.cleanUpMerge.bind(coordinator);
-
-    coordinator.cleanUpMerge = async (...args) => {
-      const result = await cleanup(...args);
-      results.push(result);
-
-      return result;
-    };
+    const cleanup = vi.spyOn(coordinator, 'cleanUpMerge');
 
     const stop = watchMerges(
       {
@@ -483,9 +495,9 @@ for (const stage of ['delete', 'install'])
     try {
       await entered();
       await interrupt();
-      await eventually(t.signal, 'cleanup settles', () => results.length > 0);
+      assert.equal(await cleanup.mock.results[0]!.value, true);
       await stopped();
-      assert.deepEqual(results, [true]);
+      assert.equal(cleanup.mock.calls.length, 1);
       assert.equal(coordinator.snapshot.error, undefined);
       assert.equal(coordinator.snapshot.phase, 'idle');
 
@@ -499,7 +511,8 @@ for (const stage of ['delete', 'install'])
           : [
               '#7 merged: switched to main and pulled, deleted branches feat/x and feat/y.',
               'Merge cleanup interrupted.',
-              "Witch couldn't confirm how far merge cleanup got, so it won't resume. Left to check: updating and rebuilding Witch's checkout.",
+              // the rebuild stays recorded for a running Witch to retry, so it isn't left to check
+              "Witch couldn't confirm how far merge cleanup got, so it won't resume.",
             ],
       );
 
@@ -529,15 +542,7 @@ for (const branch of ['feat/y', 'main'])
     } = await interruptedCleanup('delete', t.onTestFinished, false, true);
 
     await git(project, 'switch', branch);
-    const results: Awaited<ReturnType<Coordinator['cleanUpMerge']>>[] = [];
-    const cleanup = coordinator.cleanUpMerge.bind(coordinator);
-
-    coordinator.cleanUpMerge = async (...args) => {
-      const result = await cleanup(...args);
-      results.push(result);
-
-      return result;
-    };
+    const cleanup = vi.spyOn(coordinator, 'cleanUpMerge');
 
     const stop = watchMerges(
       {
@@ -556,9 +561,9 @@ for (const branch of ['feat/y', 'main'])
     try {
       await entered();
       await interrupt();
-      await eventually(t.signal, 'cleanup settles', () => results.length > 0);
+      assert.equal(await cleanup.mock.results[0]!.value, true);
       await stopped();
-      assert.deepEqual(results, [true]);
+      assert.equal(cleanup.mock.calls.length, 1);
       assert.equal(coordinator.snapshot.error, undefined);
 
       assert.deepEqual(notices(coordinator), [
@@ -579,7 +584,14 @@ for (const branch of ['feat/y', 'main'])
     }
   });
 
-for (const changed of ['edit', 'branch', 'commit', 'recreated branch'])
+for (const changed of [
+  'edit',
+  'branch',
+  'branch with an edit',
+  'unborn branch',
+  'commit',
+  'recreated branch',
+])
   test(`a ${changed} after cancellation prevents unsafe cleanup continuation`, async (t) => {
     const { coordinator, project, tip, entered, stopped, commands } =
       await interruptedCleanup('install', t.onTestFinished);
@@ -597,8 +609,15 @@ for (const changed of ['edit', 'branch', 'commit', 'recreated branch'])
     if (changed === 'edit') {
       await writeFile(join(project, 'added.txt'), 'keep this');
       await git(project, 'add', 'added.txt');
-    } else if (changed === 'branch')
+    } else if (changed.startsWith('branch')) {
       await git(project, 'switch', '-c', 'feat/new');
+
+      if (changed === 'branch with an edit') {
+        await writeFile(join(project, 'added.txt'), 'keep this');
+        await git(project, 'add', 'added.txt');
+      }
+    } else if (changed === 'unborn branch')
+      await git(project, 'switch', '--orphan', 'feat/new');
     else if (changed === 'commit')
       await git(project, 'commit', '--allow-empty', '-m', 'new work');
     else await git(project, 'branch', 'feat/x');
@@ -607,7 +626,7 @@ for (const changed of ['edit', 'branch', 'commit', 'recreated branch'])
 
     assert.equal(
       await coordinator.cleanUpMerge(request, project, progress),
-      'changed',
+      changed === 'edit' ? 'edited' : 'changed',
     );
 
     assert.equal(

@@ -14,6 +14,8 @@ const session = z.object({
   model: z.string(),
   modelBeforeFallback: z.string().optional(),
   requestedModel: z.string().optional(),
+  /** a newer /model can apply while the previous choice's turn is settling. */
+  nextTurnChoice: z.string().optional(),
   hasHistory: z.boolean(),
   effort: z.string().optional(),
   contextWindow: contextWindowChoiceSchema.optional(),
@@ -25,6 +27,11 @@ const session = z.object({
 });
 
 const handoffState = z.object({
+  balanced: z.literal(true).optional(),
+  /** context and compaction can commit the session before it receives the request. */
+  awaitingInput: z.literal(true).optional(),
+  questionIncluded: z.literal(true).optional(),
+  contextSession: z.string().optional(),
   from: z.string(),
   to: z.string(),
   summary: z.string().optional(),
@@ -53,7 +60,23 @@ export const conversationSchema = z.object({
   sessions: z.record(z.string(), session),
   createdAt: z.string(),
   handoff: handoffState
-    .extend({ previous: handoffState.optional() })
+    .extend({
+      previous: handoffState.optional(),
+      /** a balancing move can reopen before its first native write, even after the prompt has a row. */
+      previousSession: session.optional(),
+      unsubmitted: z
+        .object({ row: z.string(), prompts: z.array(z.string()) })
+        .optional(),
+      submission: z
+        .object({
+          id: z.string(),
+          session: z.string(),
+          steer: z
+            .object({ row: z.string(), index: z.number().int().nonnegative() })
+            .optional(),
+        })
+        .optional(),
+    })
     .optional(),
 });
 
@@ -107,6 +130,10 @@ export const conversationRecordSchema = conversationSchema.extend({
   conflictRepairs: z
     .array(pullRequestSchema.pick({ url: true, commit: true, base: true }))
     .optional(),
+  // each pull request and base an automatic blocked-merge repair was started for
+  blockedRepairs: z
+    .array(pullRequestSchema.pick({ url: true, base: true }))
+    .optional(),
   // each pull request head and failed check an automatic check repair was started for. one saved without a source or
   // workflow predates that field and covers every check of its name the missing field would distinguish
   checkRepairs: z
@@ -131,6 +158,8 @@ export const conversationRecordSchema = conversationSchema.extend({
     .optional(),
   // sent prompts the transcript doesn't show yet, oldest first, which come back queued after a restart or crash
   queue: z.array(z.string()).optional(),
+  /** unanswered approvals queued behind a shell command outlive the handoff that detected them. */
+  heldAnswers: z.number().int().positive().optional(),
   // the composer's text, which comes back with the conversation
   draft: z.string().optional(),
   // a prompt Claude took back unread, kept apart from the draft until the composer takes it
@@ -258,6 +287,7 @@ export function clearConversationContext(
       id: '',
       model,
       requestedModel: previous?.requestedModel ?? (model || undefined),
+      nextTurnChoice: previous?.nextTurnChoice,
       effort: previous?.effort ?? sessionEffort(info, model),
       contextWindow: previous?.contextWindow ?? info?.contextWindow,
       hasHistory: false,
@@ -320,7 +350,12 @@ export function recordSession(
   info: SessionInfo,
 ): void {
   const pending = conversation.handoff;
-  const staging = pending && !pending.activated && pending.to === agent;
+
+  const staging =
+    pending &&
+    !pending.activated &&
+    pending.to === agent &&
+    conversation.agent !== agent;
 
   const previous =
     (staging && stagedSessions.get(pending)) || conversation.sessions[agent];
@@ -330,7 +365,15 @@ export function recordSession(
     id: info.id,
     model: info.model,
     modelBeforeFallback: info.modelBeforeFallback,
-    hasHistory: info.hasHistory,
+    hasHistory:
+      info.hasHistory ||
+      !!(
+        pending?.balanced &&
+        pending.activated &&
+        pending.to === agent &&
+        previous?.id === info.id &&
+        previous.hasHistory
+      ),
     ...(info.contextWindow && { contextWindow: info.contextWindow }),
   };
 
@@ -358,7 +401,18 @@ export function recordDelivery(
     ];
 }
 
-/** a native session that compacted or was replaced has seen neither the memory snapshot, the fixed instructions nor the delivered events. */
+export function recordCompaction(
+  conversation: ConversationRecord,
+  agent: string,
+): void {
+  const reference = conversation.sessions[agent];
+
+  if (reference) clearDelivery(reference);
+
+  if (conversation.handoff?.to === agent)
+    delete conversation.handoff.contextSession;
+}
+
 export function clearDelivery(reference: NativeSession): void {
   delete reference.deliveredRevision;
   delete reference.deliveredInstructionsRevision;

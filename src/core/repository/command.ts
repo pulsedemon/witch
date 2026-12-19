@@ -11,7 +11,8 @@ import {
   stopDeadline,
   stopOptions,
 } from '../../agents/shutdown.js';
-import { processTable } from '../../persistence/process.js';
+import { membershipQuery, processTable } from '../../persistence/process.js';
+import { lockGuard } from './lock-guard.js';
 import type { Run } from './repository.js';
 
 const execute = promisify(execFile);
@@ -24,7 +25,7 @@ export async function runCommand(
   options: Parameters<Run>[2],
   input?: CommandInput,
 ): ReturnType<Run> {
-  if (options.signal || input)
+  if (options.signal || input || options.locks || options.release)
     return cancellable(
       command,
       args,
@@ -180,7 +181,6 @@ export function streamCommand(
   };
 }
 
-/** execFile cannot create a process group; cancellation must stop children before checkout changes resume. */
 function cancellableProcess(
   command: string,
   args: string[],
@@ -189,19 +189,65 @@ function cancellableProcess(
   mode: 'buffered' | 'input' | 'streaming',
 ) {
   signal.throwIfAborted();
+  // the guard alone signals and watches its group, and its exit confirms the group has stopped
+  const guarded = mode === 'buffered' && !!options.locks?.length;
+  const stopSignal = options.killSignal ?? 'SIGKILL';
 
-  const child = spawn(command, args, {
-    cwd: options.cwd,
-    env: options.env,
-    detached: true,
-    stdio: [mode === 'buffered' ? 'ignore' : 'pipe', 'pipe', 'pipe'],
-  });
+  // the guard is a member of the group it signals, so it must survive the stop
+  if (guarded && (stopSignal === 'SIGKILL' || stopSignal === 'SIGSTOP'))
+    throw new Error(`A command holding locks can't stop with ${stopSignal}.`);
+
+  // the command's preloads must not run in the guard, which would read its JSON argument as a script path. the guard
+  // restores NODE_OPTIONS, and any variable named like its envelope, from WITCH_GUARD_ENV, off its command line
+  const { NODE_OPTIONS, WITCH_GUARD_ENV, ...rest } = options.env ?? process.env;
+
+  const guardEnv = {
+    ...rest,
+    WITCH_GUARD_ENV: JSON.stringify({ NODE_OPTIONS, WITCH_GUARD_ENV }),
+  };
+
+  const child = guarded
+    ? spawn(
+        process.execPath,
+        [
+          '-e',
+          lockGuard,
+          JSON.stringify([
+            membershipQuery,
+            command,
+            args,
+            options.locks!.length + 1,
+            options.timeout,
+            stopSignal,
+          ]),
+        ],
+        {
+          cwd: options.cwd,
+          env: guardEnv,
+          detached: true,
+          // the fourth pipe reports the command's own exit and the guard's timeout
+          stdio: [
+            'pipe',
+            'pipe',
+            'pipe',
+            'pipe',
+            ...options.locks!.map(({ fd }) => fd),
+          ],
+        },
+      )
+    : spawn(command, args, {
+        cwd: options.cwd,
+        env: options.env,
+        detached: true,
+        stdio: [mode === 'buffered' ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+      });
 
   let error: Error | undefined;
   let stopped = false;
+  let leaderExited = false;
   let timedOut = false;
   /** the command's group, until a signal finds it without a member, since an empty group's id can be reused. */
-  let group = child.pid;
+  let group = guarded ? undefined : child.pid;
   let watch: ReturnType<typeof setInterval> | undefined;
   let escalate: ReturnType<typeof setTimeout> | undefined;
 
@@ -214,17 +260,17 @@ function cancellableProcess(
 
   /** stops reading once a stopped command has exited, since a descendant outside the group can hold the pipes open. */
   const release = () => {
-    if (!stopped || running(child)) return;
+    if (!stopped || (!leaderExited && running(child))) return;
 
     child.stdout?.destroy();
     child.stderr?.destroy();
   };
 
-  const stopSignal = options.killSignal ?? 'SIGKILL';
-
   const interrupt = () => {
     stopped = true;
     signalOwned(stopSignal);
+
+    if (guarded && child.stdin!.writable) child.stdin!.end(`${stopSignal}\n`);
 
     if (mode === 'input' && group !== undefined)
       escalate ??= setTimeout(() => signalOwned('SIGKILL'), 250);
@@ -256,6 +302,27 @@ function cancellableProcess(
   };
 
   child.once('exit', exited);
+
+  if (guarded) {
+    child.stdin!.on('error', () => {});
+
+    (child.stdio[3] as Readable)
+      .on('error', () => {})
+      .setEncoding('utf8')
+      .on('data', (text: string) => {
+        // the guard's own timer can stop the command before this one fires
+        if (text.includes('timed out')) {
+          timedOut = true;
+          interrupt();
+        }
+
+        if (text.includes('exited')) {
+          leaderExited = true;
+          release();
+        }
+      });
+  }
+
   const overdue = Promise.withResolvers<never>();
   let overdueTimer: ReturnType<typeof setTimeout> | undefined;
   // a stop that carries a deadline gets the command's cleanup result or a timeout by then
@@ -269,10 +336,13 @@ function cancellableProcess(
 
     overdueTimer = setTimeout(
       () => {
-        if (mode === 'streaming') {
-          child.stdin?.destroy();
-          child.stdout?.destroy();
-          child.stderr?.destroy();
+        if (mode === 'streaming' || guarded)
+          for (const pipe of child.stdio) pipe?.destroy();
+
+        // the guard holds the locks and enforces the timeout from here, so nothing of the command may keep Witch running
+        if (guarded) {
+          clearTimeout(timer);
+          child.unref();
         }
 
         overdue.reject(new NativeStopTimeout());
@@ -290,6 +360,15 @@ function cancellableProcess(
   };
 
   signal.addEventListener('abort', stop, { once: true });
+
+  const released = () => {
+    const deadline = stopOptions(options.release)?.deadline;
+
+    if (deadline !== undefined) expire(deadline);
+  };
+
+  if (options.release?.aborted) released();
+  else options.release?.addEventListener('abort', released, { once: true });
 
   const settling = (async () => {
     const closed = await new Promise<{
@@ -357,6 +436,7 @@ function cancellableProcess(
     .finally(() => {
       clearTimeout(overdueTimer);
       signal.removeEventListener('abort', stop);
+      options.release?.removeEventListener('abort', released);
     });
 
   return {

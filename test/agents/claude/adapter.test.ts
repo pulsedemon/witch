@@ -3,8 +3,8 @@ import { once } from 'node:events';
 import { access, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { setImmediate } from 'node:timers/promises';
-import { test } from 'vitest';
+import { setImmediate, setTimeout as delay } from 'node:timers/promises';
+import { test, vi } from 'vitest';
 import { AbortError } from '@anthropic-ai/claude-agent-sdk';
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { skillCall } from '../../../src/core/prompts.js';
@@ -21,8 +21,11 @@ import {
   launcher,
   working,
 } from '../../fixtures/claude-adapter.js';
-import { until, within } from '../../fixtures/within.js';
+import { eventLog, settled, within, written } from '../../fixtures/within.js';
 import { untimed } from '../../fixtures/limits.js';
+import { writeMarker } from '../../fixtures/codex-markers.js';
+
+vi.mock('node:timers/promises', { spy: true });
 
 test('a stored effort reaches Claude Code on connect and shows before any model change', async () => {
   const { args, connect } = await launcher();
@@ -140,12 +143,8 @@ test('skills preserve built-in precedence, aliases and text routing before and a
 });
 
 test("a built-in the turn's init lists as a skill is marked bundled through a native change", async () => {
-  const events: AgentEvent[] = [];
-
-  const { session } = await fixture(
-    (event) => events.push(event),
-    'init-skills',
-  );
+  const { events, record, received } = eventLog<AgentEvent>();
+  const { session } = await fixture(record, 'init-skills');
 
   const named = (skills: Skill[], name: string) =>
     skills.find((skill) => skill.name === name);
@@ -159,8 +158,9 @@ test("a built-in the turn's init lists as a skill is marked bundled through a na
       undefined,
     );
 
-    assert.equal((await session.send('hello')).status, 'completed');
-    await until('the bundled skills', () => listed().length > 0);
+    // prompts matching Object.prototype names still select the default skill list.
+    assert.equal((await session.send('__proto__')).status, 'completed');
+    await received((event) => event.type === 'skills' && listed().length > 0);
 
     assert.deepEqual(named(listed()[0]!, 'autocompact'), {
       name: 'autocompact',
@@ -172,21 +172,22 @@ test("a built-in the turn's init lists as a skill is marked bundled through a na
     assert.equal(named(listed()[0]!, 'compact')?.bundled, undefined);
     // the second init names the same skills, so only the native change relists them
     assert.equal((await session.send('add skill')).status, 'completed');
-    await until('the native change', () => listed().length > 1);
+    await received((event) => event.type === 'skills' && listed().length > 1);
     assert.equal(listed().length, 2);
     assert.ok(named(listed()[1]!, 'later'));
     assert.equal(named(listed()[1]!, 'autocompact')?.bundled, true);
     // as many names as before, but different ones
     assert.equal((await session.send('swap skills')).status, 'completed');
-    await until('the swapped skills', () => listed().length > 2);
+    await received((event) => event.type === 'skills' && listed().length > 2);
     assert.equal(named(listed()[2]!, 'advisor')?.bundled, true);
     assert.equal(named(listed()[2]!, 'autocompact')?.builtin, true);
     assert.equal(named(listed()[2]!, 'autocompact')?.bundled, undefined);
     // a repeated name doesn't make the same set look new
     assert.equal((await session.send('repeat skills')).status, 'completed');
-    assert.equal((await session.send('hello')).status, 'completed');
-    await until('the restored skills', () => listed().length > 3);
+    assert.equal((await session.send('toString')).status, 'completed');
+    await received((event) => event.type === 'skills' && listed().length > 3);
     assert.equal(listed().length, 4);
+    assert.equal(named(listed()[3]!, 'autocompact')?.bundled, true);
   } finally {
     await session.close();
   }
@@ -256,7 +257,8 @@ test('initial slash prompts go as text unless a native command was selected', as
 });
 
 test('discovered aliases use native routing while text aliases stay text on initial and steered input', async () => {
-  const { session, cwd } = await fixture();
+  const { record, received } = eventLog<AgentEvent>();
+  const { session, cwd, child } = await fixture(record);
   const skills = await session.skills();
   const prompts = ['/squash 42', '/settings x', '/name audit', '/reset'];
 
@@ -273,7 +275,8 @@ test('discovered aliases use native routing while text aliases stay text on init
       );
 
     const held = session.send('reporting familiar');
-    await until('the reply', () => session.replied);
+    await received((event) => event.type === 'skills' && session.replied);
+    assert.equal(session.replied, true);
 
     for (const prompt of prompts)
       assert.equal(
@@ -281,14 +284,7 @@ test('discovered aliases use native routing while text aliases stay text on init
         true,
       );
 
-    await until(
-      'serialized alias inputs',
-      async () => (await jsonLines(join(cwd, 'inputs.jsonl'))).length === 9,
-    );
-
-    const inputs = (await jsonLines(
-      join(cwd, 'inputs.jsonl'),
-    )) as SDKUserMessage[];
+    const inputs = await child.inputs(9);
 
     assert.deepEqual(inputs[0]!.message.content, [
       { type: 'text', text: 'Witch context\n\nUser request:\n/squash 42' },
@@ -314,7 +310,7 @@ test('discovered aliases use native routing while text aliases stay text on init
     );
 
     for (const name of ['allow-report', 'allow-idle'])
-      await writeFile(join(cwd, name), 'yes');
+      await writeMarker(cwd, name);
 
     assert.equal(
       (await within(held, 2000, 'the held turn')).status,
@@ -445,12 +441,12 @@ test(
       });
 
       for (const [state, observed] of progress) {
-        await writeFile(join(cwd, `allow-${state}`), 'yes');
+        await writeMarker(cwd, `allow-${state}`);
         await observed.promise;
         assert.equal(completed, false, `turn completed at ${state}`);
       }
 
-      await writeFile(join(cwd, 'allow-idle'), 'yes');
+      await writeMarker(cwd, 'allow-idle');
       assert.deepEqual(await turn, { status: 'completed', text: 'Finished.' });
     } finally {
       await session.close();
@@ -661,12 +657,12 @@ test('a prompt steered into a turn reaches Claude Code, and none is taken with n
     ]);
 
     const waiting = session.send('wait for idle');
-    await writeFile(join(cwd, 'allow-running'), 'yes');
+    await writeMarker(cwd, 'allow-running');
     await within(awaitingIdle.promise, 2000, 'the result');
     assert.equal(await session.steer('too late'), false);
 
     for (const state of ['requires_action', 'idle'])
-      await writeFile(join(cwd, `allow-${state}`), 'yes');
+      await writeMarker(cwd, `allow-${state}`);
 
     await within(waiting, 2000, 'idle');
   } finally {
@@ -676,7 +672,13 @@ test('a prompt steered into a turn reaches Claude Code, and none is taken with n
 
 test('without message lifecycle a command steer is refused until the turn has replied', async () => {
   const { seen, onEvent } = working();
-  const { session, cwd } = await fixture(onEvent);
+  const { record, received } = eventLog<AgentEvent>();
+
+  const { session, cwd } = await fixture((event) => {
+    onEvent(event);
+    record(event);
+  });
+
   const steered = join(cwd, 'steered.jsonl');
   const skill = { name: 'review', args: 'now' };
 
@@ -689,16 +691,17 @@ test('without message lifecycle a command steer is refused until the turn has re
     assert.equal((await within(first, 2000, 'turn')).status, 'completed');
     assert.deepEqual(await jsonLines(steered), ['plain', 'wrap up']);
     const second = session.send('reporting familiar');
-    await until('the reply', () => session.replied);
+    await received((event) => event.type === 'skills' && session.replied);
+    assert.equal(session.replied, true);
     assert.equal(await session.steer('/review now', { skill }), true);
 
-    await until(
-      'the steered command',
+    await written(
+      steered,
       async () => (await jsonLines(steered)).at(-1) === '/review now',
     );
 
     for (const file of ['allow-report', 'allow-idle'])
-      await writeFile(join(cwd, file), 'yes');
+      await writeMarker(cwd, file);
 
     assert.equal((await within(second, 2000, 'turn')).status, 'completed');
   } finally {
@@ -706,109 +709,89 @@ test('without message lifecycle a command steer is refused until the turn has re
   }
 });
 
-test("a prompt sent after the turn's result while a familiar runs in the background reaches Claude Code in that turn, and none is taken once the familiar reports", async () => {
-  const texts: string[] = [];
-  const skills: string[] = [];
+for (const [kind, reply, report] of [
+  ['familiar', 'result-2', 'result-4'],
+  ['workflow', 'result-1', 'result-3'],
+] as const)
+  test(`a background ${kind} admits a steer after the reply until it reports`, async () => {
+    const { events, record, received } = eventLog<AgentEvent>();
+    const { session, cwd } = await fixture(record);
 
-  const { session, cwd } = await fixture((event) => {
-    if (event.type === 'text') texts.push(event.text);
+    const reported = (name: string) =>
+      received(
+        (event) =>
+          event.type === 'skills' &&
+          event.skills.some((skill) => skill.name === name),
+        name,
+      );
 
-    if (event.type === 'skills')
-      skills.push(...event.skills.map(({ name }) => name));
+    try {
+      // completed familiars from an earlier turn must not hold the new one open
+      if (kind === 'familiar')
+        assert.equal((await session.send('familiars')).status, 'completed');
+
+      const turn = session.send(`background ${kind}`);
+      const finished = settled(turn);
+      await reported(reply);
+      assert.equal(await session.steer('meanwhile'), true);
+
+      await received(
+        (event) => event.type === 'text' && event.text === 'Answered.',
+      );
+
+      assert.equal(
+        await readFile(join(cwd, 'steered.jsonl'), 'utf8'),
+        '"meanwhile"\n',
+      );
+
+      await reported(report);
+      assert.equal(finished(), false);
+      assert.equal(await session.steer('after the report'), false);
+      await writeMarker(cwd, 'allow-idle');
+      assert.equal((await within(turn, 2000, 'turn')).status, 'completed');
+
+      if (kind === 'workflow')
+        assert.ok(!events.some((event) => event.type === 'subagent'));
+    } finally {
+      await session.close();
+    }
   });
-
-  try {
-    // familiars that finished in an earlier turn stay in the session
-    assert.equal((await session.send('familiars')).status, 'completed');
-    let finished = false;
-
-    const turn = session.send('background familiar').then((result) => {
-      finished = true;
-
-      return result;
-    });
-
-    await until('the result', () => skills.includes('result-2'));
-    assert.equal(await session.steer('meanwhile'), true);
-    await until('the answer', () => texts.includes('Answered.'));
-
-    assert.equal(
-      await readFile(join(cwd, 'steered.jsonl'), 'utf8'),
-      '"meanwhile"\n',
-    );
-
-    await until('the report', () => skills.includes('result-4'));
-    assert.equal(finished, false);
-    assert.equal(await session.steer('after the report'), false);
-    await writeFile(join(cwd, 'allow-idle'), 'yes');
-    assert.equal((await within(turn, 2000, 'turn')).status, 'completed');
-  } finally {
-    await session.close();
-  }
-});
-
-test("a background workflow holds the turn open for a prompt as a familiar does, until it reports, and isn't a familiar", async () => {
-  const texts: string[] = [];
-  const skills: string[] = [];
-  const subagents: string[] = [];
-
-  const { session, cwd } = await fixture((event) => {
-    if (event.type === 'text') texts.push(event.text);
-
-    if (event.type === 'skills')
-      skills.push(...event.skills.map(({ name }) => name));
-
-    if (event.type === 'subagent') subagents.push(event.subagent.id);
-  });
-
-  try {
-    const turn = session.send('background workflow');
-    await until('the result', () => skills.includes('result-1'));
-    assert.equal(await session.steer('meanwhile'), true);
-    await until('the answer', () => texts.includes('Answered.'));
-
-    assert.equal(
-      await readFile(join(cwd, 'steered.jsonl'), 'utf8'),
-      '"meanwhile"\n',
-    );
-
-    await until('the report', () => skills.includes('result-3'));
-    assert.equal(await session.steer('after the report'), false);
-    await writeFile(join(cwd, 'allow-idle'), 'yes');
-    assert.equal((await within(turn, 2000, 'turn')).status, 'completed');
-    assert.deepEqual(subagents, []);
-  } finally {
-    await session.close();
-  }
-});
 
 test('a background familiar, workflow or brew that leaves the live set with no notification ends stopped, and the turn no longer holds open for the familiar or workflow, while a foreground familiar the live set never listed keeps running', async () => {
   const subagents: [string, string][] = [];
   const commands: [string, string][] = [];
-  const skills: string[] = [];
+  const { record, received } = eventLog<AgentEvent>();
 
   const { session, cwd } = await fixture((event) => {
+    record(event);
+
     if (event.type === 'subagent')
       subagents.push([event.subagent.id, event.subagent.status]);
 
     if (event.type === 'command')
       commands.push([event.command.id, event.command.status]);
-
-    if (event.type === 'skills')
-      skills.push(...event.skills.map(({ name }) => name));
   });
 
   try {
     const turn = session.send('dropped tasks');
-    await until('the result', () => skills.includes('result-1'));
-    await writeFile(join(cwd, 'allow-drop'), 'yes');
 
-    await until('the drop', () =>
-      subagents.some(([id, status]) => id === 'helper' && status === 'stopped'),
+    await received(
+      (event) =>
+        event.type === 'skills' &&
+        event.skills.some((skill) => skill.name === 'result-1'),
+    );
+
+    await writeMarker(cwd, 'allow-drop');
+
+    await received(
+      (event) =>
+        event.type === 'subagent' &&
+        event.subagent.id === 'helper' &&
+        event.subagent.status === 'stopped',
     );
 
     assert.equal(await session.steer('after the drop'), false);
-    await writeFile(join(cwd, 'allow-idle'), 'yes');
+    await writeMarker(cwd, 'allow-idle');
     assert.equal((await within(turn, 2000, 'turn')).status, 'completed');
 
     assert.deepEqual(subagents, [
@@ -864,13 +847,8 @@ test('an interrupt that leaves steered prompts queued closes the session and rep
       true,
     );
 
-    await until('the CLI to hold both', () =>
-      readFile(join(cwd, 'steered.jsonl'), 'utf8').then(
-        (text) => text.trim().split('\n').length === 2,
-        () => false,
-      ),
-    );
-
+    await child.reached('both-steered');
+    assert.equal((await jsonLines(join(cwd, 'steered.jsonl'))).length, 2);
     await within(session.interrupt(), 2000, 'interrupt');
     assert.equal(session.closed, true);
 
@@ -926,19 +904,31 @@ test('prompts steered behind input a dead CLI never wrote come back unread', asy
 test('a CLI that exits mid-turn ends the turn only once its stderr is complete, and posts no notice', async () => {
   const { seen, onEvent } = working();
   const notices: AgentEvent[] = [];
-  let closures = 0;
+  const closures = eventLog<AgentEvent>();
 
   const { session, child } = await fixture((event) => {
     onEvent(event);
 
     if (event.type === 'notice') notices.push(event);
 
-    if (event.type === 'closed') closures++;
+    if (event.type === 'closed') closures.record(event);
   });
 
   try {
     const exited = once(child, 'exit');
     let finished = false;
+    // observe admission closing before the final closed event, which waits for stderr
+    const marked = Promise.withResolvers<void>();
+    let closed = session.closed;
+
+    Object.defineProperty(session, 'closed', {
+      get: () => closed,
+      set(value: boolean) {
+        closed = value;
+
+        if (value) marked.resolve();
+      },
+    });
 
     const turn = session.send('crash').then((result) => {
       finished = true;
@@ -948,13 +938,8 @@ test('a CLI that exits mid-turn ends the turn only once its stderr is complete, 
 
     await within(seen, 2000, 'first output');
     await within(exited, 2000, 'CLI exit');
-    const deadline = Date.now() + 1000;
-
-    while (!session.closed) {
-      assert.ok(Date.now() < deadline, 'the session never closed');
-      await setImmediate();
-    }
-
+    await marked.promise;
+    assert.ok(session.closed);
     assert.equal(finished, false);
     await assert.rejects(session.send('again'), /closed/);
     await within(session.interrupt(), 2000, 'interrupt');
@@ -963,12 +948,12 @@ test('a CLI that exits mid-turn ends the turn only once its stderr is complete, 
     assert.match(result.error ?? '', /fixture stderr text/);
     assert.match(result.error ?? '', /grandchild line/);
     assert.deepEqual(notices, []);
-    await until('closure notification', () => closures === 1);
+    await closures.received(() => true, 'closure notification');
   } finally {
     await session.close();
   }
 
-  assert.equal(closures, 1);
+  assert.equal(closures.events.length, 1);
 });
 
 test('an interrupt after the CLI died resolves and the turn ends', async () => {
@@ -1005,10 +990,10 @@ for (const [prompt, expected] of [
   });
 
 test('a CLI that exits cleanly before idle fails the turn with its stderr', async () => {
-  let closures = 0;
+  const closures = eventLog<AgentEvent>();
 
   const { session } = await fixture((event) => {
-    if (event.type === 'closed') closures++;
+    if (event.type === 'closed') closures.record(event);
   });
 
   try {
@@ -1021,22 +1006,22 @@ test('a CLI that exits cleanly before idle fails the turn with its stderr', asyn
     assert.equal(result.status, 'failed');
     assert.match(result.error ?? '', /exited before reporting idle/);
     assert.match(result.error ?? '', /quitting early/);
-    await until('closure notification', () => closures === 1);
+    await closures.received(() => true, 'closure notification');
   } finally {
     await session.close();
   }
 
-  assert.equal(closures, 1);
+  assert.equal(closures.events.length, 1);
 });
 
 test('a CLI that dies while idle posts its stderr as a notice', async () => {
   const notice = Promise.withResolvers<string>();
-  let closures = 0;
+  const closures = eventLog<AgentEvent>();
 
   const { session } = await fixture((event) => {
     if (event.type === 'notice') notice.resolve(event.text);
 
-    if (event.type === 'closed') closures++;
+    if (event.type === 'closed') closures.record(event);
   }, 'exit-when-idle');
 
   try {
@@ -1047,19 +1032,19 @@ test('a CLI that dies while idle posts its stderr as a notice', async () => {
       /grandchild line/,
     );
 
-    await until('closure notification', () => closures === 1);
+    await closures.received(() => true, 'closure notification');
   } finally {
     await session.close();
   }
 
-  assert.equal(closures, 1);
+  assert.equal(closures.events.length, 1);
 });
 
 test('a clean idle EOF reports closure once', async () => {
-  let closures = 0;
+  const closures = eventLog<AgentEvent>();
 
   const { session, child } = await fixture((event) => {
-    if (event.type === 'closed') closures++;
+    if (event.type === 'closed') closures.record(event);
   });
 
   try {
@@ -1067,14 +1052,14 @@ test('a clean idle EOF reports closure once', async () => {
     const closed = once(child, 'close');
     child.stdin.end();
     await within(closed, 2000, 'clean idle exit');
-    await until('closure notification', () => closures === 1);
+    await closures.received(() => true, 'closure notification');
     assert.equal(child.exitCode, 0);
     assert.equal(session.closed, true);
   } finally {
     await session.close();
   }
 
-  assert.equal(closures, 1);
+  assert.equal(closures.events.length, 1);
 });
 
 test('a failed Claude result keeps accumulated text in message order', async () => {
@@ -1383,12 +1368,27 @@ test('an aborted connect rejects', async () => {
 
 test('a failed initialize reports the CLI stderr even while the CLI lives', async () => {
   const { children, connect } = await launcher('init-error');
+  const collecting = Promise.withResolvers<void>();
+  const expire = Promise.withResolvers<void>();
+
+  vi.mocked(delay).mockImplementationOnce(async (ms) => {
+    assert.equal(ms, 1000);
+    collecting.resolve();
+    await expire.promise;
+  });
 
   try {
-    await assert.rejects(within(connect(), 3000, 'connect'), {
+    const failure = assert.rejects(connect(), {
       name: 'Error',
       message: /init failed text/,
     });
+
+    const child = children[0]!;
+    await Promise.all([collecting.promise, once(child.stderr, 'data')]);
+    assert.equal(child.exitCode, null);
+    assert.equal(child.signalCode, null);
+    expire.resolve();
+    await failure;
   } finally {
     for (const child of children) child.kill('SIGKILL');
   }
@@ -1420,20 +1420,17 @@ test('a process report that rejects fails the connect without an unhandled rejec
 });
 
 test('reports context, the 5H and 7D limits and lines once the session is idle', async () => {
-  const reported: Usage[] = [];
+  const { events: reported, record, received } = eventLog<Usage>();
 
   const { session } = await fixture((event) => {
-    if (event.type === 'usage') reported.push(event.usage);
+    if (event.type === 'usage') record(event.usage);
   });
 
   try {
-    await until('the usage at connect', () => !!session.usage.account?.limits);
+    await session.initialUsage;
+    assert.ok(session.usage.account?.limits);
     assert.equal((await session.send('hello')).status, 'completed');
-
-    await until(
-      'the usage after the turn',
-      () => session.usage.lines?.added === 4,
-    );
+    await received((usage) => usage.lines?.added === 4);
 
     assert.deepEqual(
       {
@@ -1456,11 +1453,7 @@ test('reports context, the 5H and 7D limits and lines once the session is idle',
 
     assert.deepEqual(reported.at(-1), session.usage);
     assert.equal((await session.send('again')).status, 'completed');
-
-    await until(
-      'the usage after the second turn',
-      () => session.usage.lines?.added === 8,
-    );
+    await received((usage) => usage.lines?.added === 8);
   } finally {
     await session.close();
   }

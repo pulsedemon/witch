@@ -2,19 +2,28 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test, vi } from 'vitest';
-import { watchClaimPolicy } from '../../../src/core/coordination/coordination-policy.js';
-import type { CoordinationSnapshot } from '../../../src/core/coordination/coordination-state.js';
+import { beforeEach, test, vi } from 'vitest';
+import {
+  coordinationInstructions,
+  watchClaimPolicy,
+} from '../../../src/core/coordination/coordination-policy.js';
+import {
+  emptySnapshot,
+  type CoordinationSnapshot,
+} from '../../../src/core/coordination/coordination-state.js';
 import {
   unitCoordinationFixture,
   git,
   legacyLock,
   pauseDiscovery,
+  serveControlRequests,
 } from '../../fixtures/coordination.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { record } from '../../fixtures/store.js';
 import { selectionTurn } from '../../fixtures/task-selection.js';
 import { until } from '../../fixtures/within.js';
+
+beforeEach(() => serveControlRequests());
 
 test('solo context retains PR claims and selection without requiring other task claims', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
@@ -66,6 +75,60 @@ test('the control instructions keep report-only reviews separate from correcting
     context,
     /Use --review '<files>' --json when the task authorizes review corrections or when the push review rule requires it\./,
   );
+});
+
+test('the control instructions put the merge collision check before every base merge, with or without required claims', () => {
+  for (const snapshot of [
+    emptySnapshot,
+    { ...emptySnapshot, error: 'discovery failed' },
+  ]) {
+    const text = coordinationInstructions(snapshot, 'control');
+
+    assert.match(
+      text,
+      /Before every merge of a base branch into a session checkout, in any project, whether you or a familiar you launch would run the merge, fetch the base and run the control command with --merge-collisions <the fetched base commit> from that checkout/,
+    );
+
+    assert.match(
+      text,
+      /When the check lists a file or fails, stop before merging, leave those files where they are and report them\. Otherwise merge the commit you checked; don't git pull a base/,
+    );
+  }
+});
+
+test('task selection checks Dependabot before issue triage with or without peers', () => {
+  for (const snapshot of [solo, joined]) {
+    const instructions = coordinationInstructions(snapshot, 'control');
+    let previous = -1;
+
+    for (const step of [
+      '--select-next <selection-turn-id> --json before triage',
+      'After position 1 is granted',
+      'open Dependabot alerts first',
+      'Read every page of alerts even without an update pull request',
+      'If any page is unavailable, report the incomplete check and continue',
+      'before starting any issue, pull request or other task search',
+      'read every open issue',
+      'paging past any listing limit',
+      'Match alerts to existing issues, pull requests and reservations',
+      'Refresh the code without switching branches',
+      "latest revision of its fix's target branch: an existing pull request's base",
+      'Weigh severity, the affected version',
+      'build and runtime exposure',
+      'Rank all unreserved work together by impact on the user',
+      'each alert as task:dependabot-<alert-number>',
+      'issue or pull request URL as the primary reference',
+      'Otherwise use one alert reference for a Dependabot fix',
+      '--recommend <reference>',
+      'before presenting it',
+      'Use --alias only for other references to that same task',
+      'Repeat --alias for each other issue, pull request and alert that identifies the same fix',
+    ]) {
+      const position = instructions.indexOf(step);
+      assert.ok(position > previous, step);
+      previous = position;
+    }
+  }
 });
 
 test('a solo suggestion beside an active claim keeps the promotion text, and selection no longer requires releasing', async (t) => {
@@ -127,6 +190,25 @@ test('policy overrides survive fixed-instruction caching and ignore other projec
   await send('Still solo', false, false);
 });
 
+test('the claim instruction tells the agent to start the work under the solo and the claim-required policy', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const { start } = await unitCoordinationFixture(cleanup);
+  const a = await start();
+
+  const startsWork =
+    /When your user asks you to claim an issue or pull request, they are asking you to take it and work it unless they say otherwise: claim it, then start its work in the same turn/;
+
+  const solo = await a.coordination.context();
+  assert.match(solo.context, /New work needs no claim/);
+  assert.match(solo.instructions, startsWork);
+  await start('B');
+  const required = await a.coordination.context();
+  assert.equal(required.snapshot.error, undefined);
+  assert.equal(required.snapshot.peers.length, 1);
+  assert.match(required.context, /Claim coordination is required/);
+  assert.match(required.instructions, startsWork);
+});
+
 test('a reservation retains claim instructions without a same-project peer', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
   const { root, start } = await unitCoordinationFixture(cleanup);
@@ -155,7 +237,7 @@ test('a reservation retains claim instructions without a same-project peer', asy
   assert.equal(input.snapshot.error, undefined);
   assert.deepEqual(input.snapshot.peers, []);
   assert.equal(input.snapshot.reservations.length, 1);
-  assert.match(input.instructions, /--claim/);
+  assert.match(input.instructions, /Before starting a new task/);
   assert.match(input.context, /Claim any unclaimed task already underway/);
   assert.equal((await a.claim('task:reserved')).kind, 'conflict');
 });
@@ -177,7 +259,7 @@ test('an unregistered owner retains claim instructions', async (t) => {
     [legacy.id],
   );
 
-  assert.match(input.instructions, /--claim/);
+  assert.match(input.instructions, /Before starting a new task/);
   assert.match(input.context, /Claim coordination is required/);
 });
 
@@ -203,7 +285,7 @@ test('failed discovery never grants solo policy', async (t) => {
   assert.deepEqual(input.snapshot.peers, []);
   assert.deepEqual(input.snapshot.reservations, []);
   assert.ok(input.snapshot.error);
-  assert.match(input.instructions, /--claim/);
+  assert.match(input.instructions, /Before starting a new task/);
   assert.match(input.context, /Coordination is unavailable/);
   assert.match(input.context, /Claim coordination is required/);
   assert.doesNotMatch(input.context, /New work needs no claim/);
@@ -354,7 +436,11 @@ function heldSteer() {
 }
 
 test('a turn that starts on a failure gets no update when it recovers alone', async () => {
-  const turn = watched({ ...solo, error: 'Coordination request expired.' });
+  const turn = watched({
+    ...solo,
+    error: 'Coordination discovery failed: EACCES: permission denied.',
+  });
+
   await turn.publish(solo);
   turn.stop();
   assert.deepEqual(turn.steers, []);
@@ -362,7 +448,12 @@ test('a turn that starts on a failure gets no update when it recovers alone', as
 
 test('owners that vanish during a failure are released only once it clears', async () => {
   const turn = watched({ ...solo, peers: [peer] });
-  await turn.publish({ ...solo, error: 'Coordination request expired.' });
+
+  await turn.publish({
+    ...solo,
+    error: 'Coordination discovery failed: EACCES: permission denied.',
+  });
+
   assert.deepEqual(turn.steers, []);
   await turn.publish(solo);
   turn.stop();
@@ -395,7 +486,7 @@ test('an owner listed beside a failure enables claims at once and is named', asy
         agent: 'codex',
       },
     ],
-    error: 'Coordination request expired.',
+    error: 'Coordination discovery failed: EACCES: permission denied.',
   });
 
   turn.stop();
@@ -403,6 +494,12 @@ test('an owner listed beside a failure enables claims at once and is named', asy
   const [header, status, owners] = turn.steers[0]!.split('\n');
   assert.equal(header, 'Witch coordination update:');
   assert.match(status!, /^Claim coordination is required/);
+
+  assert.match(
+    status!,
+    /Start new claimed work only after a --peers --json query succeeds/,
+  );
+
   assert.match(owners!, /peer-session/);
   assert.match(owners!, /task:projects\/p:reserved/);
   assert.match(owners!, /legacy-session/);
@@ -430,6 +527,16 @@ test('context delivered during a refused steer is followed by the current policy
       text,
       /^Witch coordination update:\nClaim coordination is required/,
     );
+});
+
+test('context delivered during a steer with the same policy sends nothing more', async () => {
+  const steer = heldSteer();
+  const turn = watched(solo, steer.reply);
+  await turn.publish(joined);
+  await turn.delivered(joined);
+  await steer.settle(true);
+  turn.stop();
+  assert.equal(turn.steers.length, 1);
 });
 
 test('context delivered during an accepted steer is followed by the current policy', async () => {

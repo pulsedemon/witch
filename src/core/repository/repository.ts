@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { realpathSync, watch } from 'node:fs';
 import type { FSWatcher } from 'node:fs';
 import { stat } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
@@ -32,6 +33,11 @@ export interface Repository {
   /** the branch's last read answered that it has no pull request, or `HEAD` is detached. unset while a read is pending or failed. */
   pullRequestAbsent?: true;
   pullRequestProject?: string;
+  /**
+   * what the branch's last read answered when a commit that moved during it took the answer out of `pullRequest`. it
+   * still names the pull request, its state, base and the head GitHub reported; its checks and mergeability admit nothing.
+   */
+  pullRequestDropped?: PullRequest;
   /** why the branch's last pull request read, or its checks or base tip read, failed unexpectedly; unset once they work or while `gh` has no answer. */
   pullRequestFailure?: string;
   /** the branch's pull request as last read conflicting, with its base's tip when that read looked it up. */
@@ -52,16 +58,27 @@ export interface Conflict {
   baseTip?: string;
 }
 
+/** a read dropped after the commit moved can still identify a pull request already being tracked. */
+export const confirmed = (
+  repository: Repository | undefined,
+  bound: boolean,
+): PullRequest | undefined =>
+  repository?.pullRequest ??
+  (bound ? repository?.pullRequestDropped : undefined);
+
 /** a cached conflict or an inconclusive branch read keeps the followed PR out of view. */
 export function pullRequestForStatus(
   repository?: Repository,
   project?: string,
+  bound = false,
 ): PullRequest | undefined {
   if (!repository) return;
 
-  if (repository.pullRequest)
+  const read = confirmed(repository, bound);
+
+  if (read)
     return project === undefined || repository.pullRequestProject === project
-      ? repository.pullRequest
+      ? read
       : undefined;
 
   if (
@@ -90,11 +107,21 @@ export async function statusEnv(
   run: Run,
   cwd: string,
 ): Promise<NodeJS.ProcessEnv> {
+  return (await statusSettings(run, cwd)).env;
+}
+
+/** without a local clean filter, a working copy that matches the index after filtering can look modified. */
+export async function statusSettings(run: Run, cwd: string) {
+  const overrides = await filterless(run, cwd);
+
   return {
-    ...((await filterless(run, cwd)) ?? process.env),
-    GIT_NO_LAZY_FETCH: '1',
-    // older Git ignores GIT_NO_LAZY_FETCH, so transports stay disabled too
-    GIT_ALLOW_PROTOCOL: '',
+    filtersDisabled: !!overrides,
+    env: {
+      ...(overrides ?? process.env),
+      GIT_NO_LAZY_FETCH: '1',
+      // older Git ignores GIT_NO_LAZY_FETCH, so transports stay disabled too
+      GIT_ALLOW_PROTOCOL: '',
+    },
   };
 }
 
@@ -196,6 +223,13 @@ export type Run = (
     maxBuffer?: number;
     /** what stops the command on abort, timeout or overflow; SIGKILL unless given. */
     killSignal?: NodeJS.Signals;
+    /**
+     * held by a guard leading the command's group until no member lives, even after Witch exits; buffered commands only.
+     * the guard is in the group it stops, so `killSignal` must be one it can catch.
+     */
+    locks?: FileHandle[];
+    /** a `NativeStop` here releases the caller at its deadline, even after an earlier stop without one. */
+    release?: AbortSignal;
   },
 ) => Promise<{ stdout: string; stderr?: string }>;
 
@@ -285,7 +319,11 @@ export class RepositoryWatch {
     at: number;
     /** when the read began, so a merge recorded while it ran counts as after it */
     started: number;
+    /** which of the watcher's reads this was, so a caller can tell one begun after it asked. */
+    read: number;
     value?: PullRequest;
+    /** the answer a commit that moved during the read took out of `value`. */
+    dropped?: PullRequest;
     absent: boolean;
     project?: string;
     failure?: string;
@@ -316,6 +354,7 @@ export class RepositoryWatch {
   private recallFailure?: string;
   private following?: Promise<void>;
   private requested = false;
+  private reads = 0;
   private fetching?: Promise<void>;
   private refreshing?: Promise<void>;
   private closed = false;
@@ -404,6 +443,7 @@ export class RepositoryWatch {
 
   /** an admission needs a read started after its request, including when an older read is still running. */
   async readPullRequest(): Promise<void> {
+    const asked = this.reads;
     await this.refreshing;
     await this.refresh();
     await this.fetching;
@@ -411,7 +451,19 @@ export class RepositoryWatch {
 
     if (this.closed || !branch || branch === 'HEAD') return;
 
-    await this.fetchPullRequest(branch);
+    const known = this.pullRequest;
+
+    // the status read above already started one, and a second could fail over its answer. a refresh asked for during
+    // the query is still owed
+    const settled =
+      known &&
+      !this.requested &&
+      known.read > asked &&
+      known.branch === branch &&
+      (known.value || known.absent);
+
+    if (!settled) await this.fetchPullRequest(branch);
+
     await this.refreshing;
     await this.refresh();
   }
@@ -504,14 +556,14 @@ export class RepositoryWatch {
     this.changed();
   }
 
-  private refresh(): Promise<void> {
+  private refresh(confirmingAbsence = false): Promise<void> {
     // a status read can outlast the interval, and a slower, older read would publish over a newer one
     if (this.closed) return Promise.resolve();
 
-    return (this.refreshing ??= this.readStatus());
+    return (this.refreshing ??= this.readStatus(confirmingAbsence));
   }
 
-  private async readStatus(): Promise<void> {
+  private async readStatus(confirmingAbsence: boolean): Promise<void> {
     this.stale = false;
     // this read covers a change still waiting for its own, such as when the minute timer starts it first
     clearTimeout(this.scheduled);
@@ -555,7 +607,9 @@ export class RepositoryWatch {
     )
       this.refreshPullRequest();
 
-    if (repository) this.arrive(repository.branch);
+    // confirming the same checkout must not retry a failed lookup of the previous branch before the next tick.
+    if (repository && (!confirmingAbsence || repository.branch !== this.branch))
+      this.arrive(repository.branch);
 
     const known = this.pullRequest;
 
@@ -563,6 +617,8 @@ export class RepositoryWatch {
 
     if (repository && known?.branch === repository.branch) {
       repository.pullRequest = known.value;
+
+      if (known.dropped) repository.pullRequestDropped = known.dropped;
 
       if (known.absent) repository.pullRequestAbsent = true;
 
@@ -599,8 +655,10 @@ export class RepositoryWatch {
   private async fetch(branch: string): Promise<void> {
     this.requested = false;
     const started = Date.now();
+    const ordinal = ++this.reads;
     const commit = this.snapshot?.commit;
     let value: PullRequest | undefined;
+    let dropped: PullRequest | undefined;
     /** the value before a checkout that moved meanwhile drops it */
     let read: PullRequest | undefined;
     let absent = false;
@@ -628,12 +686,13 @@ export class RepositoryWatch {
       // a lone transient project answer at either end discards the read rather than emptying what's followed
       const settle = async () => {
         if (
-          !this.project ||
-          (project === (await this.project()) &&
-            config === (await this.configStamp()))
+          (this.project &&
+            (project !== (await this.project()) ||
+              config !== (await this.configStamp()))) ||
+          (absent && this.snapshot?.branch !== branch)
         )
-          this.adopt(project);
-        else discard();
+          discard();
+        else this.adopt(project);
       };
 
       const view = await this.view().catch((error: unknown) => {
@@ -642,8 +701,12 @@ export class RepositoryWatch {
         absent = missing(error);
       });
 
-      if (absent) await settle();
-      else if (view) {
+      if (absent) {
+        // gh looked up the current branch, which could have changed before the first config stamp.
+        await this.refreshing;
+        await this.refresh(true);
+        await settle();
+      } else if (view) {
         value = await this.withChecks(view, report);
         const conflict = await this.conflicted(branch, value, report);
         await settle();
@@ -654,6 +717,8 @@ export class RepositoryWatch {
           this.snapshot?.branch !== branch ||
           this.snapshot.commit !== commit
         ) {
+          if (!this.closed && this.snapshot?.branch === branch) dropped = value;
+
           value = undefined;
           this.refreshPullRequest();
         }
@@ -662,6 +727,8 @@ export class RepositoryWatch {
       }
     } catch (error) {
       value = undefined;
+      // the project check after a no-pull-request answer threw, so the absence isn't confirmed
+      absent = false;
       failures.add(failureText(error));
     } finally {
       this.fetching = undefined;
@@ -693,11 +760,15 @@ export class RepositoryWatch {
       }
     }
 
+    if (absent && this.conflict?.branch === branch) this.conflict = undefined;
+
     this.pullRequest = {
       branch,
       at: Date.now(),
       started,
+      read: ordinal,
       value,
+      dropped,
       absent,
       project,
       failure,
@@ -709,6 +780,9 @@ export class RepositoryWatch {
 
     if (project === undefined) delete repository.pullRequestProject;
     else repository.pullRequestProject = project;
+
+    if (dropped) repository.pullRequestDropped = dropped;
+    else delete repository.pullRequestDropped;
 
     if (absent) repository.pullRequestAbsent = true;
     else delete repository.pullRequestAbsent;
@@ -731,7 +805,7 @@ export class RepositoryWatch {
         'view',
         ...(selector === undefined ? [] : [selector]),
         '--json',
-        'number,state,statusCheckRollup,url,headRefName,headRefOid,baseRefName,mergeable,mergedAt',
+        'number,state,statusCheckRollup,url,headRefName,headRefOid,baseRefName,mergeable,mergeStateStatus,reviewDecision,isDraft,mergedAt',
       ],
       { cwd: this.cwd, timeout: 30_000, signal },
     );
@@ -777,14 +851,9 @@ export class RepositoryWatch {
       ? push.slice(tracking.length)
       : name;
 
-    const url =
-      (await git([
-        'config',
-        '--default',
-        '',
-        '--get',
-        `remote.${remote}.pushurl`,
-      ])) || (await git(['ls-remote', '--get-url', remote]));
+    if (remote === '.') return { branch, selector: branch };
+
+    const url = await git(['remote', 'get-url', '--push', '--', remote]);
 
     // a local path names no repository gh can read
     if (!/^(?!file:)[^/:]+:/.test(url)) return { branch, selector: branch };
@@ -1265,7 +1334,7 @@ export class RepositoryWatch {
     this.publish(this.snapshot);
   }
 
-  /** an `UNKNOWN` read of the same pull request keeps the conflict, even at a pushed head or a new base, until GitHub confirms mergeability. */
+  /** an `UNKNOWN` read of the same pull request keeps the conflict, even at a pushed head or a new base. */
   private async conflicted(
     branch: string,
     value: PullRequest,

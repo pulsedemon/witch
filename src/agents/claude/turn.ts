@@ -10,6 +10,7 @@ import type {
 import { errorMessage } from '../../errors.js';
 import type { InputQueue } from '../input-queue.js';
 import { TurnText } from '../turn-text.js';
+import { Placement } from '../placement.js';
 import type {
   AgentEvent,
   ExhaustedLimit,
@@ -18,6 +19,7 @@ import type {
 } from '../types.js';
 
 export interface Turn {
+  placement: Placement;
   started: ReturnType<typeof Promise.withResolvers<boolean>>;
   finished: ReturnType<typeof Promise.withResolvers<TurnResult>>;
   result?: TurnResult;
@@ -26,12 +28,14 @@ export interface Turn {
   /** pending until acknowledged, so a result from Claude Code's own run can't settle the turn; generated context never returns unread. */
   inputs: Map<
     string,
-    { prompt?: string; pending: boolean; contextOnly?: true }
+    { prompt?: string; pending: boolean; contextOnly?: true; unread?: true }
   >;
   inputError?: string;
+  /** a result arrived and only context-only input has started since, so the run that took it is Claude Code's own. */
+  spent?: boolean;
   commandRecords: Map<string, { records: string[]; writeAttempted: boolean }>;
   initialInput?: string;
-  /** the Witch context message sent ahead of a typed `initialInput`; its result isn't the turn's answer. */
+  /** Witch context precedes typed input and shares the initial input for automatic turns. */
   context?: string;
   initialReportDelivery?: ReportDelivery;
   /** keep native idle from settling the turn before the steered command's reply is queued. */
@@ -197,6 +201,7 @@ export class NativeRun {
 
 export function createTurn(): Turn {
   return {
+    placement: new Placement(),
     started: Promise.withResolvers<boolean>(),
     finished: Promise.withResolvers<TurnResult>(),
     interrupted: false,
@@ -241,30 +246,65 @@ export function claudeResult(
   };
 }
 
+/** an interrupt receipt can repeat a lifecycle refusal. keep each frame's records once, in submission order. */
+function unreadRecords(
+  turn: Turn,
+  include?: (uuid: string, written: boolean) => boolean,
+) {
+  const unreadContext = [...turn.commandRecords].flatMap(
+    ([uuid, { records, writeAttempted }]) =>
+      turn.inputs.get(uuid)?.unread || include?.(uuid, writeAttempted)
+        ? records
+        : [],
+  );
+
+  return unreadContext.length ? { unreadContext } : {};
+}
+
 export function unreadInput(
   turn: Turn,
   queued: readonly string[],
-): Pick<TurnResult, 'unread' | 'unreadContext' | 'inputUnread'> {
-  const unreadContext = queued.flatMap(
-    (uuid) => turn.commandRecords.get(uuid)?.records ?? [],
-  );
-
+): Pick<
+  TurnResult,
+  'unread' | 'unreadContext' | 'inputUnread' | 'contextUnread'
+> {
   if (queued.includes(reportInput(turn)!)) reportsUnread(turn);
 
   return {
     unread: queued.flatMap((uuid) => turn.inputs.get(uuid)?.prompt ?? []),
+    ...(turn.context && queued.includes(turn.context)
+      ? { contextUnread: true }
+      : {}),
     ...(queued.includes(turn.initialInput!) ? { inputUnread: true } : {}),
-    ...(unreadContext.length ? { unreadContext } : {}),
+    ...unreadRecords(turn, (uuid) => queued.includes(uuid)),
+  };
+}
+
+/** the native interrupt still owns the context receipt when only the typed prompt was stopped. */
+export function awaitingContextReceipt(turn: Turn): boolean {
+  return (
+    turn.interrupted &&
+    !!turn.context &&
+    turn.commandRecords.get(turn.context)?.writeAttempted === true &&
+    turn.commandRecords.get(turn.initialInput!)?.writeAttempted === false
+  );
+}
+
+export function interruptResult(
+  turn: Turn,
+  queued: readonly string[],
+): TurnResult {
+  return {
+    status: 'interrupted',
+    text: turn.messages.text,
+    ...unreadInput(turn, queued),
+    ...(awaitingContextReceipt(turn) && unwrittenInput(turn)),
   };
 }
 
 export function unwrittenInput(
   turn: Turn,
 ): Pick<TurnResult, 'unread' | 'unreadContext' | 'inputUnsent'> {
-  const unreadContext = [...turn.commandRecords.values()].flatMap(
-    ({ records, writeAttempted }) => (writeAttempted ? [] : records),
-  );
-
   const inputUnsent =
     turn.initialInput !== undefined &&
     turn.commandRecords.get(turn.initialInput)?.writeAttempted === false;
@@ -281,7 +321,7 @@ export function unwrittenInput(
 
   return {
     ...(unread.length ? { unread } : {}),
-    ...(unreadContext.length ? { unreadContext } : {}),
+    ...unreadRecords(turn, (_, written) => !written),
     ...(inputUnsent ? { inputUnsent } : {}),
   };
 }
@@ -373,7 +413,12 @@ export function recordResult(
         turn.inputError ??= result.error;
     }
 
-  if (turn.context && uuids.every((uuid) => uuid === turn.context)) return;
+  if (
+    turn.context &&
+    turn.context !== turn.initialInput &&
+    uuids.every((uuid) => uuid === turn.context)
+  )
+    return;
 
   // Claude Code answers an interrupt with an error result whose text is its own diagnostic
   turn.result =
@@ -437,6 +482,8 @@ export function acknowledgeInput(
   run.acknowledge(turn, uuid, state);
   const delivery = reportDisposition(state);
 
+  if (delivery === 'unread' && input.pending) input.unread = true;
+
   if (
     uuid === reportInput(turn) &&
     turn.initialReportDelivery &&
@@ -444,7 +491,12 @@ export function acknowledgeInput(
   )
     turn.initialReportDelivery = delivery;
 
-  if (state === 'started' && input.pending) turn.result = undefined;
+  if (state === 'started' && input.pending) {
+    turn.spent =
+      input.contextOnly === true && (turn.spent === true || !!turn.result);
+
+    turn.result = undefined;
+  }
 
   input.pending = false;
 
@@ -461,9 +513,13 @@ export function resolveTurn(
   sessionLifecycle: boolean,
 ): void {
   const delivery = turn.initialReportDelivery;
+  turn.placement.stop();
 
   turn.finished.resolve({
     ...result,
+    ...(!result.unreadContext && unreadRecords(turn)),
+    ...(turn.inputs.get(turn.initialInput!)?.unread && { inputUnread: true }),
+    ...(turn.inputs.get(turn.context!)?.unread && { contextUnread: true }),
     ...(turn.interrupted && { status: 'interrupted' }),
     ...(result.exhausted &&
       (turn.mixedMemory || !sessionLifecycle) && { mixedMemory: true }),

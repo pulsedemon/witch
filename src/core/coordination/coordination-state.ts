@@ -68,11 +68,64 @@ const choiceSchema = z.object({
   model: z.string().min(1),
 });
 
+export const reviewDeclinesBytes = 64 * 1024;
+export const outgoingPatchBytes = 512 * 1024;
+
+const patch = (label: string) =>
+  z
+    .string()
+    .refine(
+      (text) => Buffer.byteLength(text) <= outgoingPatchBytes,
+      `The ${label} must fit within ${outgoingPatchBytes / 1024} KiB.`,
+    )
+    .refine(
+      (text) => text.isWellFormed() && !text.includes('\0'),
+      `The ${label} must use UTF-8 without NUL bytes.`,
+    )
+    .refine((text) => text.trim() !== '', `The ${label} is blank.`)
+    .optional();
+
+const outgoingPatch = patch('outgoing patch');
+
+const declined = z
+  .string()
+  .refine(
+    (text) => Buffer.byteLength(text) <= reviewDeclinesBytes,
+    `Declines must fit within ${reviewDeclinesBytes / 1024} KiB.`,
+  )
+  .refine((text) => text.trim() !== '', 'Declines are blank.');
+
+export const repairHead = z
+  .string()
+  .regex(
+    /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/,
+    '--repair-head requires a full commit ID.',
+  );
+
 export const coordinationActionSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('preview'), document: previewDocumentSchema }),
   z.object({ kind: z.literal('preview-status') }),
   z.object({ kind: z.literal('preview-close'), preview: z.string().uuid() }),
-  z.object({ kind: z.literal('review'), files: z.string() }),
+  z.object({
+    kind: z.literal('review'),
+    files: z.string(),
+    outgoingPatch,
+  }),
+  // older hosts must refuse these requests instead of silently dropping the evidence
+  z.object({
+    kind: z.literal('review-declined'),
+    files: z.string(),
+    outgoingPatch,
+    declined,
+  }),
+  z.object({
+    kind: z.literal('review-repair'),
+    files: z.string(),
+    outgoingPatch,
+    declined: declined.optional(),
+    repairHead,
+    repairContext: patch('repair context'),
+  }),
   z.object({ kind: z.literal('peers') }),
   z.object({
     kind: z.literal('claim'),
@@ -217,6 +270,26 @@ export type SelectionState = z.infer<typeof selectionStateSchema>;
 export type CoordinationAction = z.infer<typeof coordinationActionSchema>;
 
 export type RouteAction = Extract<CoordinationAction, { kind: 'route' }>;
+
+export const isReviewAction = (action: CoordinationAction) =>
+  action.kind === 'review' ||
+  action.kind === 'review-declined' ||
+  action.kind === 'review-repair';
+
+/** the evidence for a single review request. */
+export interface ReviewCarried {
+  declined?: string;
+  outgoingPatch?: string;
+  repairHead?: string;
+  repairContext?: string;
+}
+
+/** records an agent's `--review` request, or throws the reason it can't run. */
+export type RequestReview = (
+  files: string,
+  deadline?: number,
+  carried?: ReviewCarried,
+) => void | Promise<void>;
 
 export type SessionPresence = z.infer<typeof sessionPresenceSchema>;
 

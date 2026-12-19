@@ -30,7 +30,7 @@ import {
 import { git, pauseDiscovery } from '../../fixtures/coordination.js';
 import { when } from '../../fixtures/coordinator.js';
 import { renderReply, reviewSource } from '../../fixtures/github-reviews.js';
-import { unlessAborted, until } from '../../fixtures/within.js';
+import { onChange, unlessAborted, until } from '../../fixtures/within.js';
 import type { TurnRunner } from '../../../src/core/turn-runner.js';
 import type { PromptDelivery } from '../../../src/core/prompt-delivery.js';
 
@@ -50,7 +50,6 @@ interface Script {
   other(prompt: string): Promise<void>;
 }
 
-/** a feedback batch whose turn requests its pre-push /review; the review itself is scripted, and each native prompt runs its handler. */
 async function requesting(t: TestContext) {
   const x = await setup(t);
   const reviewed: string[] = [];
@@ -86,13 +85,14 @@ async function requesting(t: TestContext) {
   const saved = async () => (await record(x.f, x.a)).copilotReviews![0]!;
 
   const settled = (status: 'handled' | 'blocked') =>
-    until(
-      `${status} findings`,
+    onChange(
+      x.c.subscribe,
       async () =>
         x.c.snapshot.phase === 'idle' &&
         !x.c.snapshot.automatic &&
         !x.c.snapshot.reviewing &&
         (await saved()).items.every((item) => item.status === status),
+      t.signal,
     );
 
   const noticed = (text: string) =>
@@ -397,7 +397,7 @@ test('a branch switched before the awaited review stops it and its continuation'
 
   assert.ok(
     r.noticed(
-      "Witch did not run /review plan.md: its pull request no longer holds this checkout's branch or task",
+      "Witch did not run /review plan.md: the checkout is on another branch than its pull request's",
     ),
   );
 
@@ -688,7 +688,7 @@ test('losing the claim while the continuation is parked stops only the continuat
 
   assert.ok(
     r.noticed(
-      'Witch stopped /review plan.md before its continuation: its pull request no longer holds',
+      "Witch stopped /review plan.md before its continuation: this conversation has no active claim in this checkout's project",
     ),
   );
 });

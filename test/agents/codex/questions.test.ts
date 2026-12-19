@@ -1,21 +1,19 @@
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
 import { test } from 'vitest';
-import { writeJson } from '../../../src/persistence/json.js';
-import type { AgentEvent } from '../../../src/agents/types.js';
-import { fixture, close } from '../../fixtures/codex-adapter.js';
-import { within } from '../../fixtures/within.js';
+import { fixture, close, turnFrame } from '../../fixtures/codex-adapter.js';
+import { writeMarker } from '../../fixtures/codex-markers.js';
 
-test('native async question messages produce one shared request with choices and free-text questions', async () => {
-  const events: AgentEvent[] = [];
-
-  const { session, cwd } = await fixture((event) => events.push(event), {
+test('native async question messages produce one shared request with choices and free-text questions', async ({
+  signal,
+}) => {
+  const { session, cwd, events, written } = await fixture(undefined, {
     mode: 'file-approvals',
+    signal,
   });
 
   try {
     const sending = session.send('hold');
-    await session.skills();
+    await written('prompt.json', signal);
 
     const item = {
       type: 'agentMessage',
@@ -32,7 +30,7 @@ test('native async question messages produce one shared request with choices and
 
     const params = { threadId: 'native-thread', turnId: 'turn-1', item };
 
-    const frames = [
+    await writeMarker(cwd, 'events-1.json', [
       { method: 'item/started', params },
       { method: 'item/completed', params },
       {
@@ -42,21 +40,10 @@ test('native async question messages produce one shared request with choices and
           item: { ...item, id: 'empty', text: 'Continuing.', questions: [] },
         },
       },
-      {
-        method: 'turn/completed',
-        params: {
-          threadId: 'native-thread',
-          turn: { id: 'turn-1', status: 'completed', error: null },
-        },
-      },
-    ];
+      turnFrame(),
+    ]);
 
-    await writeJson(join(cwd, 'events-1.json'), frames);
-
-    assert.equal(
-      (await within(sending, 3000, 'the question turn')).status,
-      'completed',
-    );
+    assert.equal((await sending).status, 'completed');
 
     assert.deepEqual(
       events.filter((event) => event.type === 'request'),

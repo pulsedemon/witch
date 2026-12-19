@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
-import { onTestFinished, test, vi } from 'vitest';
+import { basename, join } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
+import { beforeEach, onTestFinished, test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
 import type {
   CoordinationAction,
@@ -10,6 +11,7 @@ import type {
 import { pauseStatuses } from '../../../src/core/coordination/pauses.js';
 import type { Pause } from '../../../src/core/coordination/pauses.js';
 import { SessionCoordination } from '../../../src/core/coordination/coordination.js';
+import { watchMerges } from '../../../src/core/repository/merge-watch.js';
 import { CoordinationStore } from '../../../src/persistence/coordination.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { TurnGate } from '../../fixtures/agent.js';
@@ -19,10 +21,18 @@ import {
   unitCoordinationFixture,
   legacyLock,
   pauseDiscovery,
+  refreshRequests,
+  serveControlRequests,
 } from '../../fixtures/coordination.js';
-import { holdSettlement } from '../../fixtures/coordinator.js';
+import {
+  holdSettlement,
+  notices,
+  quiescent,
+  when,
+} from '../../fixtures/coordinator.js';
+import { pullRequest, repositoryRead } from '../../fixtures/repository.js';
 import { record } from '../../fixtures/store.js';
-import { until } from '../../fixtures/within.js';
+import { onChange } from '../../fixtures/within.js';
 import type {
   Fixture,
   Client,
@@ -32,6 +42,21 @@ import {
   refreshed,
   answerTurns,
 } from '../../fixtures/coordinator-peer-requests.js';
+
+const pauseWrites = new Set<() => void>();
+
+function onPauseWrite(notify: () => void) {
+  pauseWrites.add(notify);
+
+  return () => pauseWrites.delete(notify);
+}
+
+beforeEach(() => {
+  serveControlRequests((file) => {
+    if (basename(file) === 'pauses.json')
+      for (const notify of pauseWrites) notify();
+  });
+});
 
 const id = (client: Client) => client.coordinator.snapshot.conversation!.id;
 
@@ -81,14 +106,29 @@ async function statuses(f: Fixture, issued: Pause) {
   return pauseStatuses(await f.registry.pause(issued.from, issued.id));
 }
 
-/** the recipient reads the pause, stops and confirms. */
-async function confirmed(f: Fixture, client: Client, issued: Pause) {
-  await refreshed(client);
-
-  await until(
-    'pause confirmed',
-    async () => (await statuses(f, issued))[id(client)] === 'paused',
+/** bounded by the test's `signal`, since a fake clock would hold a fixed timeout and leave the listener subscribed. */
+function waitForStatus(
+  signal: AbortSignal,
+  f: Fixture,
+  issued: Pause,
+  conversation: string,
+  status: 'paused' | 'resumed',
+) {
+  return onChange(
+    onPauseWrite,
+    async () => (await statuses(f, issued))[conversation] === status,
+    signal,
   );
+}
+
+async function confirmed(
+  signal: AbortSignal,
+  f: Fixture,
+  client: Client,
+  issued: Pause,
+) {
+  await refreshed(client);
+  await waitForStatus(signal, f, issued, id(client), 'paused');
 }
 
 /** a peer request reaches the client, which starts no answer turn for it. */
@@ -144,7 +184,11 @@ test('a pause stops and holds the sessions live when issued, and no session open
     sends.push(client.coordinator.send(`${name} working`));
     await client.a.gate.entered;
     sends.push(client.coordinator.send(`${name} queued`));
-    await until('queued', () => client.coordinator.snapshot.queue.length === 1);
+
+    await when(
+      client.coordinator,
+      () => client.coordinator.snapshot.queue.length === 1,
+    );
   }
 
   const issued = await pause(i);
@@ -159,8 +203,8 @@ test('a pause stops and holds the sessions live when issued, and no session open
     [id(b)]: 'pending',
   });
 
-  await confirmed(f, a, issued);
-  await confirmed(f, b, issued);
+  await confirmed(t.signal, f, a, issued);
+  await confirmed(t.signal, f, b, issued);
 
   for (const [name, client] of [
     ['a', a],
@@ -188,25 +232,19 @@ test('a pause stops and holds the sessions live when issued, and no session open
     [id(a), id(b)].sort(),
   );
 
-  // the user's prompt lifts A's pause and runs right after what A queued
   await a.coordinator.send('a resumes');
-  await until('a resumed', () => prompts(a).length === 3);
+  await when(a.coordinator, () => prompts(a).length === 3);
   assert.deepEqual(prompts(a), ['a working', 'a queued', 'a resumes']);
-
-  await until(
-    'a stored as resumed',
-    async () => (await statuses(f, issued))[id(a)] === 'resumed',
-  );
-
+  await waitForStatus(t.signal, f, issued, id(a), 'resumed');
   await refreshed(b);
   assert.deepEqual(prompts(b), ['b working']);
   assert.equal((await statuses(f, issued))[id(b)], 'paused');
   const lifted = await control(i, { kind: 'resume', pause: issued.id });
   assert.equal(lifted.kind, 'pause', JSON.stringify(lifted));
   await refreshed(b);
-  await until('b released', () => prompts(b).length === 2);
+  await when(b.coordinator, () => prompts(b).length === 2);
   assert.equal(prompts(b)[1], 'b queued');
-  await until('b answers', () => answerTurns(b).length === 1);
+  await when(b.coordinator, () => answerTurns(b).length === 1);
   assert.ok(shown(b, `pause-lifted/${issued.id}`));
   const stored = await f.registry.pause(id(i), issued.id);
 
@@ -230,18 +268,17 @@ test('a pause holds across switching conversations and a restart, until a prompt
   const a = await f.start('A');
   const b = await f.start('B');
   const issued = await pause(i);
-  await confirmed(f, a, issued);
-  await confirmed(f, b, issued);
+  await confirmed(t.signal, f, a, issued);
+  await confirmed(t.signal, f, b, issued);
   const conversation = id(a);
   const other = id(b);
-  // the other conversation isn't held: it answers a peer request on its own
   await a.coordinator.newConversation();
   const elsewhere = await claimed(a, 'elsewhere');
   await control(i, { kind: 'ask', claim: elsewhere.id, message: 'Free?' });
   await refreshed(a);
 
-  await until(
-    'answered elsewhere',
+  await when(
+    a.coordinator,
     () =>
       answerTurns(a).length === 1 &&
       a.coordinator.snapshot.phase === 'idle' &&
@@ -251,20 +288,15 @@ test('a pause holds across switching conversations and a restart, until a prompt
   await a.coordinator.selectConversation(conversation);
   await refreshed(a);
   await holdsAutomatic(i, a, 'a-switched');
-  // B's Witch closes; A's opens B's paused conversation straight from its own, and a prompt there resumes only B
   await b.coordinator.close();
   await a.coordinator.selectConversation(other);
   await refreshed(a);
   await holdsAutomatic(i, a, 'b-in-a');
   await a.coordinator.send('b resumes');
+  await waitForStatus(t.signal, f, issued, other, 'resumed');
 
-  await until(
-    'b resumed',
-    async () => (await statuses(f, issued))[other] === 'resumed',
-  );
-
-  await until(
-    'b settled',
+  await when(
+    a.coordinator,
     () =>
       a.coordinator.snapshot.phase === 'idle' &&
       !a.coordinator.snapshot.answering,
@@ -279,14 +311,10 @@ test('a pause holds across switching conversations and a restart, until a prompt
   await holdsAutomatic(i, restarted, 'a-restarted');
   const stored = await f.registry.pause(id(i), issued.id);
 
-  assert.deepEqual(stored.recipients, [
-    ...issued.recipients.map((recipient) => ({
-      ...recipient,
-      ...stored.recipients.find(
-        ({ conversation }) => conversation === recipient.conversation,
-      ),
-    })),
-  ]);
+  const owners = ({ recipients }: Pause) =>
+    recipients.map(({ conversation, project }) => ({ conversation, project }));
+
+  assert.deepEqual(owners(stored), owners(issued));
 
   assert.deepEqual(pauseStatuses(stored), {
     [conversation]: 'paused',
@@ -294,21 +322,21 @@ test('a pause holds across switching conversations and a restart, until a prompt
   });
 
   await restarted.coordinator.send('a resumes');
-  await until('a resumed', () => prompts(restarted).includes('a resumes'));
 
-  await until(
-    'a stored as resumed',
-    async () => (await statuses(f, issued))[conversation] === 'resumed',
+  await when(restarted.coordinator, () =>
+    prompts(restarted).includes('a resumes'),
   );
+
+  await waitForStatus(t.signal, f, issued, conversation, 'resumed');
 });
 
-test('a resume whose write failed is stored when the session restarts', async (t) => {
+test('a resume whose write failed is stored when the session closes for a restart', async (t) => {
   const { f } = await arrange(t);
   await f.checkout('I');
   const i = await f.start('I');
   const a = await f.start('A');
   const issued = await pause(i);
-  await confirmed(f, a, issued);
+  await confirmed(t.signal, f, a, issued);
   const conversation = id(a);
 
   vi.spyOn(CoordinationStore.prototype, 'resumeByUser').mockRejectedValueOnce(
@@ -317,8 +345,10 @@ test('a resume whose write failed is stored when the session restarts', async (t
 
   await a.coordinator.send('a resumes');
 
-  await until('write failed', () =>
-    (a.coordination.snapshot.error ?? '').includes('disk full'),
+  await onChange(
+    a.coordination.subscribe,
+    () => (a.coordination.snapshot.error ?? '').includes('disk full'),
+    t.signal,
   );
 
   // no tick runs before the restart, so closing stores it
@@ -328,8 +358,8 @@ test('a resume whose write failed is stored when the session restarts', async (t
   await refreshed(restarted);
   const claim = await claimed(restarted, 'after-restart');
   await control(i, { kind: 'ask', claim: claim.id, message: 'Back?' });
-  await refreshed(restarted);
-  await until('answer turn', () => answerTurns(restarted).length === 1);
+  await refreshRequests(restarted.coordination);
+  await when(restarted.coordinator, () => answerTurns(restarted).length === 1);
 });
 
 test('a failed resume write retries on the tick while the prompt is delivered once', async (t) => {
@@ -338,7 +368,7 @@ test('a failed resume write retries on the tick while the prompt is delivered on
   const i = await f.start('I');
   const a = await f.start('A');
   const issued = await pause(i);
-  await confirmed(f, a, issued);
+  await confirmed(t.signal, f, a, issued);
   const resume = CoordinationStore.prototype.resumeByUser;
 
   vi.spyOn(CoordinationStore.prototype, 'resumeByUser')
@@ -350,8 +380,10 @@ test('a failed resume write retries on the tick while the prompt is delivered on
   await a.coordinator.send('a resumes');
   assert.deepEqual(prompts(a), ['a resumes']);
 
-  await until('write failed', () =>
-    (a.coordination.snapshot.error ?? '').includes('disk full'),
+  await onChange(
+    a.coordination.subscribe,
+    () => (a.coordination.snapshot.error ?? '').includes('disk full'),
+    t.signal,
   );
 
   assert.equal((await statuses(f, issued))[id(a)], 'paused');
@@ -361,12 +393,16 @@ test('a failed resume write retries on the tick while the prompt is delivered on
 
   for (const tick of ticks) tick();
 
-  await until(
-    'write retried',
-    async () => (await statuses(f, issued))[id(a)] === 'resumed',
+  await waitForStatus(t.signal, f, issued, id(a), 'resumed');
+
+  await onChange(
+    a.coordination.subscribe,
+    () => !a.coordination.snapshot.error,
+    t.signal,
   );
 
-  await until('error cleared', () => !a.coordination.snapshot.error);
+  assert.ok(await quiescent(a.coordinator));
+  assert.deepEqual(prompts(a), ['a resumes', 'still running']);
 });
 
 test('a recipient confirms only after its stopped turn settles, and retries a failed stop', async (t) => {
@@ -385,7 +421,7 @@ test('a recipient confirms only after its stopped turn settles, and retries a fa
   const issued = await pause(i);
   await refreshed(a);
 
-  await until('stop failed', () =>
+  await when(a.coordinator, () =>
     a.coordinator.snapshot.items.some(({ text }) =>
       text.startsWith('Witch could not stop this conversation for its pause'),
     ),
@@ -399,11 +435,7 @@ test('a recipient confirms only after its stopped turn settles, and retries a fa
   assert.equal((await statuses(f, issued))[id(a)], 'pending');
   settlement.release();
   await working;
-
-  await until(
-    'confirmed after settlement',
-    async () => (await statuses(f, issued))[id(a)] === 'paused',
-  );
+  await waitForStatus(t.signal, f, issued, id(a), 'paused');
 });
 
 test('a recipient that Claude Code runs on its own confirms once that run ends', async (t) => {
@@ -420,11 +452,7 @@ test('a recipient that Claude Code runs on its own confirms once that run ends',
   await a.coordination['writes'].flush();
   assert.equal((await statuses(f, issued))[id(a)], 'pending');
   emit({ type: 'running', running: false });
-
-  await until(
-    'confirmed after the native run',
-    async () => (await statuses(f, issued))[id(a)] === 'paused',
-  );
+  await waitForStatus(t.signal, f, issued, id(a), 'paused');
 });
 
 test('a quiet source with reserved input confirms a peer pause only after release', async (t) => {
@@ -435,15 +463,11 @@ test('a quiet source with reserved input confirms a peer pause only after releas
   const release = a.coordinator.reserveSource();
   const issued = await pause(i);
   await refreshed(a);
-  await until('recipient interrupted', () => interrupts(a) > 0);
+  await when(a.coordinator, () => interrupts(a) > 0);
   await refreshed(a);
   assert.equal((await statuses(f, issued))[id(a)], 'pending');
   release();
-
-  await until(
-    'recipient paused',
-    async () => (await statuses(f, issued))[id(a)] === 'paused',
-  );
+  await waitForStatus(t.signal, f, issued, id(a), 'paused');
 });
 
 test('an answer asked for while Claude Code runs on its own waits for that run to end', async (t) => {
@@ -456,7 +480,7 @@ test('an answer asked for while Claude Code runs on its own waits for that run t
   await holdsAutomatic(i, a, 'a-running');
   const before = answerTurns(a).length;
   emit({ type: 'running', running: false });
-  await until('answered after the run', () => answerTurns(a).length > before);
+  await when(a.coordinator, () => answerTurns(a).length > before);
 });
 
 test('a resume cancels a scheduled stop retry, which never interrupts the next turn', async (t) => {
@@ -473,7 +497,7 @@ test('a resume cancels a scheduled stop retry, which never interrupts the next t
   await pause(i);
   await refreshed(a);
 
-  await until('stop failed', () =>
+  await when(a.coordinator, () =>
     a.coordinator.snapshot.items.some(({ text }) =>
       text.startsWith('Witch could not stop this conversation for its pause'),
     ),
@@ -509,7 +533,7 @@ test('--to pauses only the named sessions, in any project', async (t) => {
     [id(c)],
   );
 
-  await confirmed(f, c, issued);
+  await confirmed(t.signal, f, c, issued);
   await refreshed(b);
   assert.equal(interrupts(b), 0);
   assert.equal(interrupts(c), 1);
@@ -559,7 +583,7 @@ test('a pause that cannot reach every intended recipient records nothing', async
   );
 
   await nothing();
-  // B closes after admission captured it, inside the locked check
+  // B closes after admission captured it and before the locked recheck
   const issue = CoordinationStore.prototype.issuePause;
 
   const spy = vi
@@ -644,11 +668,13 @@ test('a failed pause read is retried on the next tick without another write', as
 
   const issued = await pause(i);
 
-  // the pause's write is what the first tick sees; the second sees no new write
+  // only the first tick sees a new write
   for (const tick of ticks) tick();
 
-  await until('read failed', () =>
-    (a.coordination.snapshot.error ?? '').includes('pauses unreadable'),
+  await onChange(
+    a.coordination.subscribe,
+    () => (a.coordination.snapshot.error ?? '').includes('pauses unreadable'),
+    t.signal,
   );
 
   // a tick that finds a refresh still running leaves the next one to decide
@@ -662,10 +688,7 @@ test('a failed pause read is retried on the next tick without another write', as
 
   for (const tick of ticks) tick();
 
-  await until(
-    'confirmed after reread',
-    async () => (await statuses(f, issued))[id(a)] === 'paused',
-  );
+  await waitForStatus(t.signal, f, issued, id(a), 'paused');
 });
 
 test('an issuer resume while a stopped, undelivered turn settles still runs the held queue', async (t) => {
@@ -674,7 +697,7 @@ test('an issuer resume while a stopped, undelivered turn settles still runs the 
   const i = await f.start('I');
   const a = await f.start('A');
   const session = a.a.sessions[0]!.session;
-  // the pause lands before the runtime took the input, so the drain requeues it and ends
+  // the pause lands before the runtime takes the input, so the drain requeues it
   const send = session.send.bind(session);
   let first = true;
 
@@ -695,7 +718,7 @@ test('an issuer resume while a stopped, undelivered turn settles still runs the 
   const working = a.coordinator.send('working');
   await a.a.gate.entered;
   const queued = a.coordinator.send('queued');
-  await until('queued', () => a.coordinator.snapshot.queue.length === 1);
+  await when(a.coordinator, () => a.coordinator.snapshot.queue.length === 1);
   const issued = await pause(i);
   await refreshed(a);
   await settlement.entered;
@@ -705,7 +728,7 @@ test('an issuer resume while a stopped, undelivered turn settles still runs the 
   await refreshed(a);
   settlement.release();
   await Promise.all([working, queued]);
-  await until('queue ran', () => prompts(a).length === 2);
+  await when(a.coordinator, () => prompts(a).length === 2);
   assert.deepEqual(prompts(a), ['working', 'working\nqueued']);
 });
 
@@ -716,13 +739,13 @@ test("an issuer resume leaves the user's own Escape hold in place", async (t) =>
   const a = await f.start('A');
   await a.coordinator.interrupt();
   const issued = await pause(i);
-  await confirmed(f, a, issued);
+  await confirmed(t.signal, f, a, issued);
   const lifted = await control(i, { kind: 'resume', pause: issued.id });
   assert.equal(lifted.kind, 'pause', JSON.stringify(lifted));
   await refreshed(a);
   await holdsAutomatic(i, a, 'escaped');
   await a.coordinator.send('back');
-  await until('answer turn', () => answerTurns(a).length === 1);
+  await when(a.coordinator, () => answerTurns(a).length === 1);
 });
 
 test('a pause arriving during an operation started while held stops it before confirming', async (t) => {
@@ -730,7 +753,7 @@ test('a pause arriving during an operation started while held stops it before co
   await f.checkout('I');
   const i = await f.start('I');
   const a = await f.start('A');
-  await confirmed(f, a, await pause(i));
+  await confirmed(t.signal, f, a, await pause(i));
   a.a.gate = new TurnGate();
   let compacted = false;
 
@@ -740,9 +763,92 @@ test('a pause arriving during an operation started while held stops it before co
 
   await a.a.gate.entered;
   const second = await pause(i);
-  await confirmed(f, a, second);
+  await confirmed(t.signal, f, a, second);
   assert.equal(compacted, true);
   await compacting.catch(() => {});
+});
+
+function watchMerge({ coordinator }: Client) {
+  vi.useFakeTimers({
+    toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+  });
+
+  // restore the discovery spy before the suite restores all mocks
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
+
+  const merged = pullRequest({ state: 'MERGED' });
+  const cleanup = vi.spyOn(coordinator, 'cleanUpMerge').mockResolvedValue(true);
+  const retry = vi.spyOn(coordinator, 'cleaning').mockResolvedValue(undefined);
+  const due = vi.fn(async () => 'main');
+
+  onTestFinished(
+    watchMerges(
+      {
+        snapshot: repositoryRead({ pullRequest: merged }),
+        subscribe: () => () => {},
+        unfollow: () => {},
+      },
+      coordinator,
+      '/install',
+      due,
+    ),
+  );
+
+  return { merged, cleanup, retry, due };
+}
+
+test('a peer pause holds idle merge cleanup until release and a rebuild until its next tick', async (t) => {
+  const { f } = await arrange(t);
+  const a = await f.start('A');
+  const issuer = await f.start('B');
+  const issued = await pause(issuer);
+  await refreshed(a);
+  const { merged, cleanup, retry, due } = watchMerge(a);
+  await setImmediate();
+  vi.advanceTimersByTime(30_000);
+  await setImmediate();
+  assert.equal(a.coordinator.snapshot.phase, 'idle');
+  assert.equal(cleanup.mock.calls.length, 0);
+  assert.equal(due.mock.calls.length, 0);
+  assert.equal(retry.mock.calls.length, 0);
+
+  assert.ok(
+    notices(a.coordinator).includes(
+      '#7 merged, but its cleanup is waiting: a peer paused this conversation.',
+    ),
+  );
+
+  const lifted = await control(issuer, { kind: 'resume', pause: issued.id });
+  assert.equal(lifted.kind, 'pause', JSON.stringify(lifted));
+  await refreshed(a);
+  await setImmediate();
+  assert.deepEqual(cleanup.mock.calls, [[merged, '/install', {}]]);
+  assert.equal(retry.mock.calls.length, 0);
+  vi.advanceTimersByTime(30_000);
+  await setImmediate();
+  assert.equal(retry.mock.calls.length, 1);
+});
+
+test('the first successful pause read wakes merge cleanup without a repository update', async (t) => {
+  const { f } = await arrange(t);
+
+  const read = vi
+    .spyOn(CoordinationStore.prototype, 'pauses')
+    .mockRejectedValue(new Error('pauses unreadable'));
+
+  const a = await f.start('A');
+  const { cleanup, due } = watchMerge(a);
+  await setImmediate();
+  vi.advanceTimersByTime(30_000);
+  await setImmediate();
+  assert.equal(cleanup.mock.calls.length, 0);
+  assert.equal(due.mock.calls.length, 0);
+  read.mockRestore();
+  await refreshed(a);
+  await setImmediate();
+  assert.equal(cleanup.mock.calls.length, 1);
 });
 
 test('automatic work waits for a restarted recipient to read its pauses', async (t) => {
@@ -751,7 +857,7 @@ test('automatic work waits for a restarted recipient to read its pauses', async 
   const i = await f.start('I');
   const a = await f.start('A');
   const claim = await claimed(a, 'restarting');
-  await confirmed(f, a, await pause(i));
+  await confirmed(t.signal, f, a, await pause(i));
   const conversation = id(a);
   await a.coordinator.close({ restart: true });
   const read = CoordinationStore.prototype.pauses;
@@ -785,7 +891,7 @@ test("a failed pause read after switching away drops the previous conversation's
   await f.checkout('I');
   const i = await f.start('I');
   const a = await f.start('A');
-  await confirmed(f, a, await pause(i));
+  await confirmed(t.signal, f, a, await pause(i));
   const conversation = id(a);
   const read = CoordinationStore.prototype.pauses;
   let failing = true;
@@ -815,11 +921,11 @@ test('a prompt that resumes a pause runs before automatic work its release wakes
   const i = await f.start('I');
   const a = await f.start('A');
   const claim = await claimed(a, 'waiting');
-  await confirmed(f, a, await pause(i));
+  await confirmed(t.signal, f, a, await pause(i));
   await control(i, { kind: 'ask', claim: claim.id, message: 'Later?' });
   await refreshed(a);
   await a.coordinator.send('resume');
-  await until('answer turn', () => answerTurns(a).length === 1);
+  await when(a.coordinator, () => answerTurns(a).length === 1);
 
   assert.deepEqual(
     a.a.inputs.map(({ prompt, author }) => (author ? 'answer' : prompt)),
@@ -833,7 +939,7 @@ test('a prompt sent before a failed pause read resumes the pauses issued before 
   const i = await f.start('I');
   const a = await f.start('A');
   const issued = await pause(i);
-  await confirmed(f, a, issued);
+  await confirmed(t.signal, f, a, issued);
   const conversation = id(a);
   await a.coordinator.close({ restart: true });
   const read = CoordinationStore.prototype.pauses;
@@ -855,20 +961,10 @@ test('a prompt sent before a failed pause read resumes the pauses issued before 
   failing = false;
   const later = await pause(i);
   await refreshed(restarted);
-
-  await until(
-    'resumed by the earlier prompt',
-    async () => (await statuses(f, issued))[conversation] === 'resumed',
-  );
-
-  // a pause issued after the prompt still holds
-  await until(
-    'later pause confirmed',
-    async () => (await statuses(f, later))[conversation] === 'paused',
-  );
-
+  await waitForStatus(t.signal, f, issued, conversation, 'resumed');
+  await waitForStatus(t.signal, f, later, conversation, 'paused');
   await restarted.coordinator.send('after the later pause');
-  await until('delivered', () => prompts(restarted).length === 2);
+  await when(restarted.coordinator, () => prompts(restarted).length === 2);
 });
 
 test('a pause arriving during an in-flight stop gets its own stop before confirming', async (t) => {
@@ -905,11 +1001,12 @@ test('a pause arriving during an in-flight stop gets its own stop before confirm
   await a.a.gate.entered;
   held.resolve();
 
-  await until(
-    'both confirmed',
+  await onChange(
+    onPauseWrite,
     async () =>
       (await statuses(f, issued))[id(a)] === 'paused' &&
       (await statuses(f, second))[id(a)] === 'paused',
+    t.signal,
   );
 
   assert.equal(compacted, true);
@@ -922,7 +1019,7 @@ test('a prompt sent while /clear reconnects coordination still stores its resume
   const i = await f.start('I');
   const a = await f.start('A');
   const issued = await pause(i);
-  await confirmed(f, a, issued);
+  await confirmed(t.signal, f, a, issued);
   const activate = SessionCoordination.prototype.activate;
   let sending: Promise<void> | undefined;
 
@@ -937,11 +1034,7 @@ test('a prompt sent while /clear reconnects coordination still stores its resume
 
   await a.coordinator.clear();
   await sending;
-
-  await until(
-    'resume stored',
-    async () => (await statuses(f, issued))[id(a)] === 'resumed',
-  );
+  await waitForStatus(t.signal, f, issued, id(a), 'resumed');
 });
 
 test('automatic work after /clear waits for the new activation to read its pauses', async (t) => {
@@ -985,7 +1078,7 @@ test('a pause drops the /review its stopped turn requested, so the resume runs n
   await gate.entered;
   const requested = await control(a, { kind: 'review', files: 'plan.md' });
   assert.equal(requested.kind === 'review' && requested.admitted, true);
-  await confirmed(f, a, await pause(i));
+  await confirmed(t.signal, f, a, await pause(i));
   await working;
 
   assert.ok(
@@ -998,8 +1091,8 @@ test('a pause drops the /review its stopped turn requested, so the resume runs n
   a.a.gate = undefined;
   await a.coordinator.send('resume');
 
-  await until(
-    'resumed',
+  await when(
+    a.coordinator,
     () =>
       prompts(a).includes('resume') &&
       a.coordinator.snapshot.phase === 'idle' &&

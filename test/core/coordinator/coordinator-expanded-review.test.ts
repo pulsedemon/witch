@@ -33,7 +33,7 @@ import {
   reply,
   setup,
 } from '../../fixtures/feedback-reviews.js';
-import { claudeRoute } from '../../fixtures/review-harness.js';
+import { claudeRoute, reviewedDigests } from '../../fixtures/review-harness.js';
 import { scratch } from '../../fixtures/scratch.js';
 
 const followUp = 'Continue the task that requested /review,';
@@ -51,6 +51,7 @@ type Fault =
   | 'missing initial commit'
   | 'working edit before discovery'
   | 'unchanged discovery checkout'
+  | 'declined on a CRLF checkout'
   | 'commit before discovery'
   | 'commit before verification'
   | 'working edit before verification'
@@ -101,6 +102,7 @@ async function expanding(
   const x = await setup(t, subdirectory);
   const root = join(x.f.root, 'A');
   const behavior = join(subdirectory, 'behavior.ts');
+  const outgoingPatch = `diff --git a/${behavior} b/${behavior}\n@@ -1 +1 @@\n-export const limit = 1;\n+export const limit = 2;\n`;
   const remote = await scratch('expanded-remote-');
   await git('init', '--bare', remote);
   const at = (...args: string[]) => git('-C', root, ...args);
@@ -129,7 +131,9 @@ async function expanding(
   const save = () =>
     record(x.f, x.a).then((state) => state.copilotReviews![0]!);
 
-  const request = (paths: string) => x.a.coordination.requestReview!(paths);
+  const request = (paths: string) =>
+    x.a.coordination.requestReview!(paths, undefined, { outgoingPatch });
+
   await mkdir(join(root, 'test'));
   await write(behavior, 'export const limit = 1;\n');
   await write('test/check.ts', 'export const expected = 1;\n');
@@ -147,8 +151,11 @@ async function expanding(
 
   const correctedCheck = 'export const expectedLimit = 2;\n';
 
-  if (fault === 'unchanged discovery checkout')
-    await write('.gitattributes', 'behavior.ts text eol=crlf\n');
+  const crlf =
+    fault === 'unchanged discovery checkout' ||
+    fault === 'declined on a CRLF checkout';
+
+  if (crlf) await write('.gitattributes', 'behavior.ts text eol=crlf\n');
 
   if (subdirectory) {
     await write('.gitattributes', 'guide.md text eol=crlf\n');
@@ -162,7 +169,7 @@ async function expanding(
     ...(deletions ? ['constructor'] : []),
     ...(fault === 'restored base deletion omitted' ? ['legacy.ts'] : []),
     ...(subdirectory ? ['.gitattributes', 'upstream.ts'] : []),
-    ...(fault === 'unchanged discovery checkout' ? ['.gitattributes'] : []),
+    ...(crlf ? ['.gitattributes'] : []),
   );
 
   await at('push', remote, initial + ':' + ref);
@@ -291,6 +298,13 @@ async function expanding(
     routes: [claudeRoute],
   });
 
+  const completed = (report: object | string) => ({
+    code: 0,
+    status: 'completed' as const,
+    model: claudeRoute.model,
+    report: typeof report === 'string' ? report : fenced(report),
+  });
+
   x.c.reviewers.run = async (input) => {
     const { cwd, reviewers, targets, verificationBlockers } = input;
     const first = ++phase === 1;
@@ -308,25 +322,27 @@ async function expanding(
 
     if (first) {
       assert.deepEqual(targets, ['behavior.ts']);
+      assert.ok(brief.includes(outgoingPatch));
 
-      return [
-        {
-          code: 0,
-          status: 'completed',
-          model: claudeRoute.model,
-          report: fenced({
-            findings: [
-              {
-                file: 'behavior.ts',
-                line: 1,
-                blocking: true,
-                summary: 'the old behavior and its checker disagree',
-                correction: 'update the checker together with the behavior',
-              },
-            ],
-          }),
-        },
-      ];
+      const finding = {
+        file: 'behavior.ts',
+        line: 1,
+        blocking: true,
+        summary: 'the old behavior and its checker disagree',
+        correction: 'update the checker together with the behavior',
+      };
+
+      return [completed({ findings: [finding] })];
+    }
+
+    if (fault === 'declined on a CRLF checkout') {
+      // discovery read the committed LF blob, and the checkout holds the same text as CRLF
+      assert.match(brief, /The targets are unchanged\./);
+      // unexpanded verification in a feedback batch reads the checkout, not the prepared commit
+      assert.equal(cwd, await files.realpath(x.cwd));
+      const verdict = { blocker: 1, verdict: 'blocking', evidence: 'unfixed' };
+
+      return [completed({ findings: [], verdicts: [verdict] })];
     }
 
     assert.deepEqual(
@@ -342,6 +358,12 @@ async function expanding(
 
     assert.equal(verificationBlockers, 1);
     assert.match(brief, /update the checker together with the behavior/);
+    assert.ok(!brief.includes(outgoingPatch));
+
+    assert.match(
+      brief,
+      /Mark a finding blocking only when the text would mislead or act wrongly\./,
+    );
 
     const result = fenced({
       findings: subdirectory
@@ -379,13 +401,7 @@ async function expanding(
     });
 
     if (fault === 'stale retained review') {
-      const outcome = {
-        code: 0,
-        status: 'completed' as const,
-        model: claudeRoute.model,
-        report: result,
-      };
-
+      const outcome = completed(result);
       vi.spyOn(x.c.reviewers, 'retain').mockReturnValueOnce(true);
       verificationStarted.resolve();
       await releaseVerification.promise;
@@ -401,6 +417,7 @@ async function expanding(
       return [{ code: 1, status: 'failed', report: 'reviewer refused' }];
 
     if (deletions) {
+      assert.equal(x.a.a.sessions.at(-1)!.options.reviewHold!(), undefined);
       assert.match(brief, /deleted by the outgoing commits/);
       assert.match(brief, /^-export const limit = 2;/m);
       assert.match(brief, /^-export const expected = 1;/m);
@@ -523,14 +540,7 @@ async function expanding(
       t.onTestFinished(unsubscribe);
     }
 
-    return [
-      {
-        code: 0,
-        status: 'completed',
-        model: claudeRoute.model,
-        report: result,
-      },
-    ];
+    return [completed(result)];
   };
 
   const writeBlocked = blockedWriter(save);
@@ -541,6 +551,9 @@ async function expanding(
 
     if (fault === 'unchanged discovery checkout')
       return fenced({ declined: [] });
+
+    if (fault === 'declined on a CRLF checkout')
+      return fenced({ declined: [{ blocker: 1, reason: 'declined' }] });
 
     return fault === 'conflicting reply'
       ? fenced({
@@ -557,8 +570,7 @@ async function expanding(
       await write(behavior, 'export const limit = 2;\n');
       prepared = await commit('feedback fix', behavior);
 
-      if (fault === 'unchanged discovery checkout')
-        await write(behavior, 'export const limit = 2;\r\n');
+      if (crlf) await write(behavior, 'export const limit = 2;\r\n');
 
       if (fault === 'replacement tip') {
         await write(behavior, 'export const limit = 3;\n');
@@ -808,6 +820,8 @@ async function expanding(
       assert.equal(phase, 2);
       assert.match(prompt, new RegExp(prepared));
 
+      if (deletions) assert.doesNotMatch(prompt, /Reviewed target SHA-256/);
+
       if (subdirectory) {
         assert.match(
           x.a.a.inputs.at(-1)?.familiarReports?.join('\n') ?? '',
@@ -1030,20 +1044,18 @@ test.for([false, true])(
     assert.equal(run.receipt, run.prepared);
     assert.equal(await run.published(), run.prepared);
 
-    assert.equal(
-      (await git('--git-dir', run.remote, 'show', ref + ':src/behavior.ts'))
-        .stdout,
-      'export const limit = 2;\n',
-    );
+    const show = async (path: string) =>
+      (await git('--git-dir', run.remote, 'show', ref + ':' + path)).stdout;
+
+    assert.equal(await show('src/behavior.ts'), 'export const limit = 2;\n');
 
     assert.equal(
-      (await git('--git-dir', run.remote, 'show', ref + ':test/check.ts'))
-        .stdout,
+      await show('test/check.ts'),
       'export const expectedLimit = 2;\n',
     );
 
     assert.equal(
-      (await git('--git-dir', run.remote, 'show', ref + ':guide.md')).stdout,
+      await show('guide.md'),
       editGuide
         ? '[guide](absent.md)\nUse the inspector.\n'
         : '[guide](absent.md)\n',
@@ -1104,33 +1116,19 @@ test.for([
   },
 );
 
-test('a HEAD capture timeout preserves the expansion turn receipt and retry flag', async (t) => {
-  const run = await expanding(t, { fault: 'HEAD capture timed out' });
-  assert.equal(run.phase, 1);
-
-  assert.ok(
-    run.state.items.every(
-      (item) =>
-        retryable(item) &&
-        item.reason === 'the HEAD capture timed out and can be retried',
-    ),
-  );
-
-  assert.equal(await run.published(), run.initial);
-});
-
-test('a failed successor HEAD lookup refuses admission and preserves the receipt', async (t) => {
-  const run = await expanding(t, { fault: 'successor HEAD unavailable' });
-  assert.equal(run.phase, 1);
-
-  assert.ok(
-    run.state.items.every(
-      (item) => retryable(item) && item.reason === 'successor HEAD unavailable',
-    ),
-  );
-
-  assert.equal(await run.published(), run.initial);
-});
+test.for([
+  ['HEAD capture timed out', 'the HEAD capture timed out and can be retried'],
+  ['successor HEAD unavailable', 'successor HEAD unavailable'],
+] as const)(
+  '%s refuses admission and preserves the receipt and retry flag',
+  async ([fault, reason], t) => {
+    const run = await expanding(t, { fault });
+    const { items } = run.state;
+    assert.equal(run.phase, 1);
+    assert.ok(items.every((item) => retryable(item) && item.reason === reason));
+    assert.equal(await run.published(), run.initial);
+  },
+);
 
 test('a feedback review with an expired control deadline never queues', async (t) => {
   const x = await setup(t);
@@ -1159,6 +1157,7 @@ test.for([
   ['missing initial commit', 0, /could not capture the prepared commit/],
   ['working edit before discovery', 0, /reviewed bytes do not match/],
   ['unchanged discovery checkout', 1, /blockers were not applied/],
+  ['declined on a CRLF checkout', 2, /unresolved or new blockers/],
   ['replacement tip', 0, /reviewed bytes do not match/],
   ['commit before discovery', 0, /prepared review commit changed/],
   ['commit before verification', 1, /prepared review commit changed/],
@@ -1273,23 +1272,15 @@ test('committed discovery uses the prepared context and reports mechanical failu
   const x = await setup(t, 'src');
   const root = join(x.cwd, '..');
   const context = join(root, 'dependency.ts');
+  const plan = 'src/plan.md';
   const staging = join(x.f.root, 'staging-0');
   const canonical = await scratch('canonical-review-staging-');
   await files.rmdir(staging);
   await files.symlink(canonical, staging);
-  await writeFile(join(root, '.gitattributes'), 'src/plan.md text eol=crlf\n');
+  await writeFile(join(root, '.gitattributes'), `${plan} text eol=crlf\n`);
   await writeFile(context, 'committed\n');
   await writeFile(join(x.cwd, 'plan.md'), '[missing](absent.md)\n');
-
-  await git(
-    '-C',
-    root,
-    'add',
-    '.gitattributes',
-    'dependency.ts',
-    'src/plan.md',
-  );
-
+  await git('-C', root, 'add', '.gitattributes', 'dependency.ts', plan);
   await git('-C', root, 'commit', '-m', 'prepare feedback');
   await writeFile(join(x.cwd, 'plan.md'), '[missing](absent.md)\r\n');
 
@@ -1361,6 +1352,11 @@ test('committed discovery uses the prepared context and reports mechanical failu
       await x.a.coordination.requestReview!('plan.md');
       await writeFile(context, 'working tree only\n');
     } else if (prompt.startsWith(followUp)) {
+      assert.deepEqual(reviewedDigests(prompt, 'commit'), {
+        'src/plan.md':
+          '6e8ebdd4b7b5bd2926b7a5db92e0ed5ad983ec64f386cc3729d3a9b47ddbee2b',
+      });
+
       assert.match(
         x.a.a.inputs.at(-1)?.familiarReports?.join('\n') ?? '',
         /plan\.md:1: link target absent\.md does not exist/,
@@ -1476,6 +1472,7 @@ test('committed context streams a tree larger than the command buffer and preser
 
   const entries = Buffer.from(
     `100644 blob ${oid}\tbinary\0` +
+      `100755 blob ${oid}\trun\0` +
       Array.from(
         { length: 5500 },
         (_, index) => `120000 blob ${oid}\t${'link-'.repeat(30)}${index}\0`,
@@ -1494,6 +1491,7 @@ test('committed context streams a tree larger than the command buffer and preser
     new AbortController().signal,
   );
 
-  assert.deepEqual(await files.readdir(stage), ['binary']);
+  assert.deepEqual(await files.readdir(stage), ['binary', 'run']);
   assert.deepEqual(await readFile(join(stage, 'binary')), binary);
+  assert.equal((await files.stat(join(stage, 'run'))).mode & 0o777, 0o500);
 });

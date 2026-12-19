@@ -27,6 +27,11 @@ export const pullRequestSchema = z.object({
     .optional(),
   /** an open pull request's mergeability as GitHub last computed it, `UNKNOWN` while it computes. */
   mergeable: z.enum(['MERGEABLE', 'CONFLICTING', 'UNKNOWN']).optional(),
+  /**
+   * whether GitHub blocks the merge though the checks it reported for the head pass, with no conflict, draft, awaited
+   * review or requested changes. unset while what GitHub has computed neither confirms that nor rules it out.
+   */
+  blocked: z.boolean().optional(),
   /** a merged pull request's merge time, as GitHub's ISO 8601 timestamp. */
   mergedAt: z.string().optional(),
 });
@@ -78,6 +83,9 @@ export function gitHubRepository(
 
 const pullRequestView = gitHubPullRequestFields.extend({
   mergeable: pullRequestSchema.shape.mergeable.unwrap(),
+  mergeStateStatus: z.string().nullish(),
+  reviewDecision: z.string().nullish(),
+  isDraft: z.boolean().nullish(),
   mergedAt: z.string().nullish(),
   statusCheckRollup: z
     .array(
@@ -102,7 +110,10 @@ const pullRequestView = gitHubPullRequestFields.extend({
     .nullish(),
 });
 
-/** reads `gh pr view --json number,state,statusCheckRollup,url,headRefName,headRefOid,baseRefName,mergeable,mergedAt`. */
+/**
+ * reads the `gh pr view` fields number, state, statusCheckRollup, url, headRefName, headRefOid, baseRefName, mergeable,
+ * mergeStateStatus, reviewDecision, isDraft and mergedAt.
+ */
 export function parsePullRequest(json: string): PullRequest {
   const view = pullRequestView.parse(JSON.parse(json));
   const { state, mergeable, mergedAt, statusCheckRollup } = view;
@@ -162,17 +173,41 @@ export function parsePullRequest(json: string): PullRequest {
       );
   }
 
+  const checkState = !checks.length
+    ? 'none'
+    : failed.length || missingConclusion
+      ? 'failing'
+      : pending
+        ? 'pending'
+        : 'passing';
+
+  const { mergeStateStatus, reviewDecision, isDraft } = view;
+  const reviewed = reviewDecision === '' || reviewDecision === 'APPROVED';
+
+  // false as soon as one field rules it out, so a read GitHub hasn't finished computing can still end a blocked period
+  const ruledOut =
+    checkState !== 'passing' ||
+    mergeable === 'CONFLICTING' ||
+    isDraft === true ||
+    (typeof reviewDecision === 'string' && !reviewed) ||
+    (typeof mergeStateStatus === 'string' &&
+      !['BLOCKED', 'UNKNOWN'].includes(mergeStateStatus));
+
+  const blocked = ruledOut
+    ? false
+    : mergeable === 'MERGEABLE' &&
+        mergeStateStatus === 'BLOCKED' &&
+        isDraft === false &&
+        reviewed
+      ? true
+      : undefined;
+
   return {
     ...pullRequest,
-    checks: !checks.length
-      ? 'none'
-      : failed.length || missingConclusion
-        ? 'failing'
-        : pending
-          ? 'pending'
-          : 'passing',
+    checks: checkState,
     ...(failed.length ? { failed } : {}),
     ...(staleChecks.length ? { staleChecks } : {}),
+    ...(blocked === undefined ? {} : { blocked }),
     mergeable,
   };
 }

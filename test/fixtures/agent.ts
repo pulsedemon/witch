@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { readFile, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pendingReportReceipt } from '../../src/agents/familiar-report.js';
+import { Placement } from '../../src/agents/placement.js';
 import type {
   AgentAdapter,
   AgentSession,
@@ -179,6 +181,8 @@ export class FixtureAgent implements AgentAdapter {
   modelsSkills?: Skill[];
   /** what a completed turn reports as its session's usage. */
   turnUsage?: Usage;
+  /** the compact-hook readers its sessions hold, newest last, which Claude's hook reads from the end. */
+  readonly compactionReaders: (() => Promise<string | undefined>)[] = [];
   /** runs before a connect does anything else. */
   beforeConnect?: (options: SessionOptions) => Promise<void>;
   /** runs before checkModel decides. */
@@ -251,12 +255,31 @@ export class FixtureAgent implements AgentAdapter {
       ? spawn('/bin/sleep', ['30'], { stdio: 'ignore' })
       : undefined;
 
+    const checkoutStopped = sleeper
+      ? new Promise<void>((resolve) => sleeper.once('close', () => resolve()))
+      : Promise.resolve();
+
     if (sleeper) {
       sleeper.unref();
       await options.onProcess(sleeper.pid);
     }
 
     let closed = false;
+    let placement: Placement | undefined;
+
+    // placement can be interrupted before a turn is available for steering.
+    const beginPlacement = () => {
+      if (closed) throw new Error('Session closed');
+
+      return (placement = new Placement());
+    };
+
+    const unsent = {
+      status: 'interrupted',
+      text: '',
+      inputUnsent: true,
+    } as const;
+
     let turn: PromiseWithResolvers<TurnResult> | undefined;
     // apart from `turn`, so steering is refused while a command runs, as the real agents refuse it
     let shell: PromiseWithResolvers<TurnResult> | undefined;
@@ -277,7 +300,21 @@ export class FixtureAgent implements AgentAdapter {
     const takesModel = () =>
       !closed && !!turn && !shell && (this.takesModel || replied());
 
+    const readers = this.compactionReaders;
+
     const session: AgentSession = {
+      checkoutStopped,
+      restoreCompactionContext: (read) => {
+        // a wrapper per registration, as Claude's handler keeps, so a remover takes out only its own binding
+        const entry = () => read();
+        readers.push(entry);
+
+        return () => {
+          const index = readers.indexOf(entry);
+
+          if (index >= 0) readers.splice(index, 1);
+        };
+      },
       get info() {
         return info;
       },
@@ -299,9 +336,13 @@ export class FixtureAgent implements AgentAdapter {
         !shell &&
         (!turn || ((this.takesModel || replied()) && !this.reloads.has(model))),
       contextUsage: async () => usage.context,
-      compact: async () => {
-        if (closed) throw new Error('Session closed');
+      compact: async (canStart, onWrite) => {
+        const attempt = beginPlacement();
 
+        if ((canStart && !(await attempt.wait(canStart))) || attempt.stopped)
+          return unsent;
+
+        onWrite?.('compact');
         this.compactions.push(info.id);
         turn = Promise.withResolvers<TurnResult>();
         const held = this.gate ? await this.gate.hold(turn.promise) : undefined;
@@ -377,9 +418,10 @@ export class FixtureAgent implements AgentAdapter {
       respond: (id, response) => {
         this.responses.push([id, response]);
       },
-      shell: async (command): Promise<TurnResult> => {
+      shell: async (command, onWrite): Promise<TurnResult> => {
         if (closed) throw new Error('Session closed');
 
+        onWrite?.();
         this.shells.push(command);
         shellRow(command);
         shell = Promise.withResolvers<TurnResult>();
@@ -402,7 +444,7 @@ export class FixtureAgent implements AgentAdapter {
       },
       steer: async (
         prompt,
-        { command, skill, contextOnly, images = [], typed } = {},
+        { command, skill, contextOnly, images = [], typed, onWrite } = {},
       ) => {
         if (
           !turn ||
@@ -411,6 +453,8 @@ export class FixtureAgent implements AgentAdapter {
           (skill && this.refuseSkillSteer)
         )
           return false;
+
+        onWrite?.();
 
         if (contextOnly) this.contextSteers.push(prompt);
         else {
@@ -436,6 +480,8 @@ export class FixtureAgent implements AgentAdapter {
 
         if (this.failInterrupt) throw new Error('Interrupt failed');
 
+        placement?.stop();
+
         shell?.resolve({
           status: this.finishShellOnInterrupt ? 'completed' : 'interrupted',
           text: '',
@@ -450,6 +496,7 @@ export class FixtureAgent implements AgentAdapter {
       close: async (stop) => {
         this.stops.push({ operation: 'close', options: stop });
         closed = true;
+        placement?.stop();
         turn?.resolve({ status: 'failed', text: '', error: 'Session closed' });
 
         try {
@@ -471,22 +518,43 @@ export class FixtureAgent implements AgentAdapter {
           answer,
           images = [],
           typed,
+          canStart,
+          onWrite,
+          canDispatch,
         } = {},
       ): Promise<TurnResult> => {
-        if (closed) throw new Error('Session closed');
+        const attempt = beginPlacement();
+        const beforeReports = this.id === 'codex' && context !== undefined;
+
+        const refused = () => ({
+          ...unsent,
+          ...pendingReportReceipt(pendingReports),
+        });
+
+        if (beforeReports) {
+          if ((canStart && !(await attempt.wait(canStart))) || attempt.stopped)
+            return refused();
+
+          onWrite?.('context');
+        }
 
         const familiarReports =
           typeof pendingReports === 'function'
             ? await pendingReports()
             : pendingReports;
 
-        if (familiarReports === false)
-          return {
-            status: 'interrupted',
-            text: '',
-            inputUnsent: true,
-            familiarReportDelivery: 'unread',
-          };
+        if (
+          familiarReports === false ||
+          (!beforeReports && canStart && !(await attempt.wait(canStart))) ||
+          attempt.stopped ||
+          canDispatch?.() === false
+        )
+          return refused();
+
+        if (!beforeReports && typed && context !== undefined)
+          onWrite?.('context');
+
+        onWrite?.('input');
 
         this.inputs.push({
           session: info.id,

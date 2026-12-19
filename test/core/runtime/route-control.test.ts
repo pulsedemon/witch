@@ -15,6 +15,8 @@ import { until } from '../../fixtures/within.js';
 const policy: Policy = {
   ...defaultPolicy,
   families: { a: 'model', b: 'model' },
+  // keeps both review seats on the fixture runtimes, which the pinned opencode would otherwise take one of
+  work: { review: 'both' },
 };
 
 const labels: Record<string, string> = {
@@ -109,6 +111,7 @@ test('a route answers during a running turn with no selection turn, and shows it
 test("a review with no rule answers a route for each runtime with its policy effort, and shows each in the transcript and the command's text", async (t) => {
   const f = await start(t.onTestFinished, {
     ...policy,
+    work: {},
     efforts: { a: 'low', b: 'medium' },
   });
 
@@ -549,7 +552,7 @@ test('a route right after opencode ran out of credits reads its balance again, a
         funding: {
           kind: 'credits',
           unlimited: false,
-          available: true,
+          available: Number(source.balance) > 0,
           observedAt,
         },
         creditBalance: { amount: source.balance, observedAt },
@@ -628,6 +631,129 @@ test('a route that gives up on a slow connection check says it is still running,
 
   if (second.kind === 'route')
     assert.equal(second.routes[0]!.runtime, 'opencode');
+});
+
+const overlap = "opencode can't start in this directory";
+
+test('a route whose launch directory the check refuses leaves opencode out with the reason, judging the directory its caller names', async (t) => {
+  vi.stubEnv('WITCH_OPENCODE_EXECUTABLE', process.execPath);
+
+  t.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const f = await start(t.onTestFinished);
+  const { cwd } = f.coordinator.snapshot.conversation!;
+  const checked: string[] = [];
+
+  const route = router(
+    f.coordinator,
+    { read: async () => policy },
+    (deadline) => f.coordination.routingDemand(deadline),
+    async () => true,
+    undefined,
+    async (directory) => {
+      checked.push(directory);
+
+      return directory === cwd ? overlap : undefined;
+    },
+  );
+
+  const action = {
+    kind: 'route' as const,
+    work: 'review' as const,
+    named: { runtime: 'opencode', model: 'glm' },
+  };
+
+  assert.partialDeepStrictEqual(await route(action), {
+    kind: 'error',
+    message: overlap,
+  });
+
+  const elsewhere = await route(action, undefined, '/staged');
+  assert.equal(elsewhere.kind, 'route');
+
+  if (elsewhere.kind === 'route')
+    assert.equal(elsewhere.routes[0]!.runtime, 'opencode');
+
+  assert.deepEqual(checked, [cwd, '/staged']);
+});
+
+test('a launch check that fails leaves opencode out with its error and still routes other work', async (t) => {
+  vi.stubEnv('WITCH_OPENCODE_EXECUTABLE', process.execPath);
+
+  t.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const f = await start(t.onTestFinished);
+
+  const route = router(
+    f.coordinator,
+    { read: async () => policy },
+    (deadline) => f.coordination.routingDemand(deadline),
+    async () => true,
+    undefined,
+    async () => {
+      throw new Error('no such directory');
+    },
+  );
+
+  assert.partialDeepStrictEqual(
+    await route({
+      kind: 'route',
+      work: 'review',
+      named: { runtime: 'opencode', model: 'glm' },
+    }),
+    { kind: 'error', message: 'no such directory' },
+  );
+
+  const other = await route({ kind: 'route', work: 'investigation' });
+  assert.equal(other.kind, 'route');
+});
+
+test('a route that gives up on a slow launch check stops it and says it has not finished', async (t) => {
+  vi.stubEnv('WITCH_OPENCODE_EXECUTABLE', process.execPath);
+
+  t.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const f = await start(t.onTestFinished);
+  const asked = Promise.withResolvers<AbortSignal>();
+  const expired = Promise.withResolvers<void>();
+
+  const route = router(
+    f.coordinator,
+    { read: async () => policy },
+    (deadline) => f.coordination.routingDemand(deadline),
+    async () => true,
+    () => expired.promise,
+    (_directory, signal) => {
+      asked.resolve(signal);
+
+      return new Promise<never>((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason as Error));
+      });
+    },
+  );
+
+  const first = route({
+    kind: 'route',
+    work: 'review',
+    named: { runtime: 'opencode', model: 'glm' },
+  });
+
+  const signal = await asked.promise;
+  expired.resolve();
+
+  assert.partialDeepStrictEqual(await first, {
+    kind: 'error',
+    message:
+      "the check of the launch directory against Witch's control directory has not finished; route again shortly",
+  });
+
+  assert.ok(signal.aborted);
 });
 
 test('--route takes the kind of work, the producer, a named model and a tier', () => {

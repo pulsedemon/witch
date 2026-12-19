@@ -570,3 +570,56 @@ test('activation waits out a ledger lock held past 1 s and adopts a claim stored
     f.coordination['process'],
   );
 });
+
+test("activation bounds its probes of a claim this process left by the activation's budget", async (t) => {
+  const f = await session(orderedCleanup(t.onTestFinished));
+  assert.equal((await f.claim()).kind, 'claimed');
+  await f.coordination.deactivate();
+  const file = join(f.store.root, 'coordination', 'claims.json');
+
+  const ledger = JSON.parse(await readFile(file, 'utf8')) as {
+    claims: TaskClaim[];
+  };
+
+  ledger.claims[0]!.owner.conversation = 'departed';
+  await writeFile(file, JSON.stringify(ledger));
+  const open = StateStore.prototype.openConversations;
+  // the clock stands still except for a second after each probe, so a later probe given a fresh budget lands late
+  const frozen = Date.now();
+  let skew = 0;
+  // when each of the claim loop's probes would be killed; the loop ends with the departed conversation's
+  const kills: (number | undefined)[] = [];
+  let departed = false;
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => frozen + skew);
+
+  const probe = vi
+    .spyOn(StateStore.prototype, 'openConversations')
+    .mockImplementation(function (this: StateStore, ...args) {
+      const [ids, options] = args;
+
+      if (ids && !departed) {
+        const { timeout } = options ?? {};
+        kills.push(timeout === undefined ? undefined : Date.now() + timeout);
+        departed = ids.includes('departed');
+        skew += 1000;
+      }
+
+      return open.apply(this, args);
+    });
+
+  try {
+    await f.coordination.activate(f.conversation, f.project);
+  } finally {
+    probe.mockRestore();
+    clock.mockRestore();
+  }
+
+  assert.ok(departed, 'activation probed the departed conversation');
+
+  assert.deepEqual(
+    kills,
+    kills.map(() => frozen + 10_000),
+  );
+
+  assert.deepEqual(await f.registry.claims(), []);
+});

@@ -1,4 +1,5 @@
 import childProcess from 'node:child_process';
+import { errorMonitor } from 'node:events';
 import { syncBuiltinESMExports } from 'node:module';
 import process from 'node:process';
 import { promisify } from 'node:util';
@@ -17,8 +18,11 @@ Object.defineProperties(process.stdout, {
 });
 
 let failure;
+let expireCopy;
 
 process.on('message', (message) => {
+  if (message === 'expire-copy') return expireCopy();
+
   failure = message.failure;
   process.send({ configured: failure });
 });
@@ -39,6 +43,23 @@ Coordinator.prototype.memoryDirectories = function () {
 };
 
 const execute = childProcess.execFile;
+
+/** hold only the copy indicator's timer. Ink needs its own clock to draw the indicator. */
+function copied(callback, stdout, stderr) {
+  const schedule = globalThis.setTimeout;
+
+  globalThis.setTimeout = (run, ms, ...args) => {
+    if (ms !== 1000) return schedule(run, ms, ...args);
+
+    expireCopy = () => run(...args);
+  };
+
+  try {
+    callback(null, stdout, stderr);
+  } finally {
+    globalThis.setTimeout = schedule;
+  }
+}
 
 childProcess.execFile = (file, ...args) => {
   if (file !== '/usr/bin/open' && file !== '/usr/bin/pbcopy')
@@ -69,7 +90,10 @@ childProcess.execFile = (file, ...args) => {
         failed: Boolean(error),
       });
 
-      callback(error && new Error(`fixture ${file} failed`), stdout, stderr);
+      if (!error && file === '/usr/bin/pbcopy')
+        copied(callback, stdout, stderr);
+      else
+        callback(error && new Error(`fixture ${file} failed`), stdout, stderr);
     },
   );
 
@@ -105,7 +129,7 @@ subscribe('child_process', ({ process: child }) => {
     diagnostic({ event: 'spawn', pid: child.pid, args: child.spawnargs }),
   );
 
-  child.once('error', (error) =>
+  child.once(errorMonitor, (error) =>
     diagnostic({ event: 'error', pid: child.pid, message: error.message }),
   );
 

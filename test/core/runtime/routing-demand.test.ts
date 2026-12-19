@@ -622,7 +622,7 @@ test('explicit rules retain placement until protection is needed and shift off a
       route({ ...base, policy: { ...defaultPolicy, work: { review } } }),
       {
         refused:
-          'auto is for planning, implementation and investigation; use both for review',
+          'auto is for planning, implementation and investigation; use /delegation review clear for default review coverage, or both to skip its seat handover',
       },
     );
 });

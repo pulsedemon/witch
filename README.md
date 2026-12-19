@@ -4,13 +4,17 @@ A personal terminal app for Codex and Claude Code, with Git-backed shared memory
 
 ## Status
 
-Witch is my personal tool, published as is. You are welcome to use it, read it and send changes. I make no promises: no support, no roadmap, and no guarantee that an issue or pull request gets a reply.
+Witch is my personal tool, published as is. You are welcome to use it, read it and send changes, within [its license](#license). I make no promises: no support, no roadmap, and no guarantee that an issue or pull request gets a reply.
 
-Witch drives the Codex and Claude Code versions it pins, signed in under your own accounts and each vendor's terms, and runs read-only familiars on the opencode version it pins, on zero-retention OpenRouter models billed to your OpenRouter credits. It relies on experimental native interfaces, listed under [Development](#development), so it moves to a new native release only through a checked version bump.
+Witch drives the Codex and Claude Code versions it pins, signed in under your own accounts and each vendor's terms, and runs read-only familiars on the opencode version it pins, through OpenRouter with its Zero Data Retention routing requested, billed to your OpenRouter credits. It relies on experimental native interfaces, listed under [Development](#development), so it moves to a new native release only through a checked version bump.
 
 ## Install
 
-Install Node.js (the version in `package.json` `engines`), pnpm and Git 2.43 or newer. `pnpm install` brings the pinned Claude Code, Codex and opencode. Sign in once with `pnpm exec codex login` and `node_modules/@anthropic-ai/claude-agent-sdk/../claude-agent-sdk-<platform>/claude auth login`, where `<platform>` is like `darwin-arm64`. Native installs share these logins. Connect OpenRouter for opencode with `pnpm exec opencode auth login` and choose "ZDR only" in OpenRouter's privacy settings; Witch offers opencode once it is connected. VS Code handles file links other than images and memory editing, and a signed-in `gh` adds the branch's pull request to the status line, or one whose branch the checkout left while the checked-out branch has none, and lets Witch clean up after it merges.
+Install Node.js (the version in `package.json` `engines`), pnpm and Git 2.43 or newer. `pnpm install` brings the pinned Claude Code, Codex and opencode. Sign in once with `pnpm exec codex login` and `node_modules/@anthropic-ai/claude-agent-sdk/../claude-agent-sdk-<platform>/claude auth login`, where `<platform>` is like `darwin-arm64`. Native installs share these logins.
+
+Connecting OpenRouter authorizes Witch to send task context for every familiar it routes there, including plan and code reviews, without asking again for each launch. Choose "ZDR only" for "All other models" in OpenRouter's privacy settings and connect with `pnpm exec opencode auth login`. Witch then offers opencode for familiar launches that meet [its launch requirements](docs/rules.md#witch-commands-and-compaction).
+
+VS Code handles file links other than images and memory editing, which needs it at `/Applications/Visual Studio Code.app`, and a signed-in `gh` adds the branch's pull request to the status line, or one whose branch the checkout left, when HEAD is detached or Witch confirms the checked-out branch has none, and no conflict is cached, and lets Witch clean up after it merges.
 
 Lock observation requires macOS's `/usr/bin/perl` with its core `Fcntl` module. Installing the native dependency requires Python 3 and Xcode Command Line Tools.
 
@@ -18,9 +22,9 @@ Lock observation requires macOS's `/usr/bin/perl` with its core `Fcntl` module. 
 pnpm install && pnpm build && pnpm install:cli
 ```
 
-Rerun `pnpm build` after changes, and `/restart` loads the new build into a running Witch's conversation. A built Witch shows `UPDATE AVAILABLE` at the right of its top row once its checkout holds a build with different output or a different lockfile. When a built Witch finishes cleaning up after a merge into Witch's own repository, it also pulls and rebuilds this checkout, if this one sits on the base branch with nothing staged, modified or conflicted. If another Witch is rebuilding this checkout, the conversation waits for and reports that rebuild's result. Other checkout work skips the refresh with a notice.
+`pnpm install:cli` writes the launcher to `~/.local/bin/witch` unless given another path; put its directory on `PATH`. Rerun `pnpm build` after changes, and `/restart` loads the new build into a running Witch's conversation. A built Witch shows `UPDATE AVAILABLE` at the right of its top row, when that row has room, once its checkout holds a build with different output or a different lockfile. When a built Witch finishes cleaning up after a merge into Witch's own repository, it also pulls and rebuilds this checkout, if this one sits on the base branch with nothing staged, modified or conflicted and the branch already contains its upstream or can fast-forward to it. If another Witch is rebuilding this checkout, the conversation waits for and reports that rebuild's result. Other checkout work skips the refresh with a notice.
 
-On macOS the installed launcher follows the Witch checkout when it moves on the same volume. After a copy to another volume, or a remount that renumbers the volume, it names its missing target; run `pnpm build && pnpm install:cli` from the new checkout to repair it. A launcher installed before this behavior keeps following only its recorded path until `pnpm install:cli` runs once.
+On macOS the installed launcher follows the Witch checkout when it moves on the same volume. A copy to another volume leaves the launcher on the original checkout; run `pnpm build && pnpm install:cli` from the copy to switch to it. Once the original's compiled entry is gone, or after a remount that renumbers the volume, the launcher names its missing target, and the same command from the new checkout repairs it. A launcher installed before this behavior keeps following only its recorded path until `pnpm install:cli` runs once. In each case, pass `pnpm install:cli` the launcher's path when it isn't the default, since it replaces only the path it writes.
 
 ## Usage
 
@@ -36,11 +40,13 @@ Other Witch sessions and exclusive task claims are described under [session coor
 
 Agents delegate work through the [familiar reporting path](docs/rules.md#native-adapters-and-execution) on Claude, Codex or opencode, with native identity, activity and a saved report. `/delegation` configures work placement, model families, review familiars' effort and the coordinator reserve threshold.
 
-Using Witch means accepting that its agents fix small flaws they find in the same pull request, even outside the request's scope. [nativePrompt](src/core/prompts.ts) owns that rule and the precedence of Witch's rules over conflicting ones.
+When you authorize edits, Witch's agents fix small flaws they find in the same pull request, even outside the request's scope. They respect explicit requests for a narrow change, leave code claimed by another session to its owner and make no edits for review-only requests. [nativePrompt](src/core/prompts.ts) owns that rule and the precedence of Witch's rules over conflicting user-global rules, project instructions and spell instructions. Native system and developer instructions and permission requirements still come first.
 
-Witch repairs a directory moved on the same volume on its own the next time it starts there or anywhere else: its conversations, prompt history, spawned worktrees' Git links and shared-memory paths. For a move it can't prove, such as a copy to another volume, its startup notice gives the `--recover-directory` command to run from the new location.
+Witch automatically repairs conversations, prompt history, spawned worktrees' Git links and shared-memory paths the next time it starts after a directory moves on the same volume. If Witch can't verify the move, such as after a copy to another volume, run the startup notice's `--recover-directory` command from the new location to preview the repair. Check the proposed changes, then repeat the command with `--apply` to make them.
 
-Witch names each tab by its current task and repeats notifications while a request, memory recovery or fatal error waits for you. A successful settled turn gets a notification, and so does a successful run the agent starts on its own, such as after a familiar or brew reports, when it ends with no background command, a familiar's included, workflow or native subagent still running, no Witch turn other than a peer answer admitted when it ended and no stop asked while it ran. That alert waits for the session to settle and shares a turn's alert that hasn't shown yet. [Terminal attention](src/ui/terminal/terminal.ts) owns eligibility and title selection. [Desktop scheduling](src/persistence/notifications.ts) spaces alerts across sessions sharing a state directory; bursts can wait, and stale alerts cancel. Titles and bells keep their timing, except that a run's alert, bell included, waits while an alert just shown is still being saved.
+Witch names each tab by its current task and repeats notifications while a request, memory recovery or fatal error waits for you. Once a successful turn settles, Witch sends a completion notification if the turn handled your prompt, delivered a familiar report, resumed work after a handoff or accepted a steer from you.
+
+A successful run the agent starts on its own, such as after a familiar or brew reports, qualifies if no stop was requested while it ran and it ends with no background command (including a familiar's), workflow or native subagent still running and no Witch turn other than a peer answer in progress. That alert waits for the session to settle and shares a turn's alert that hasn't shown yet. [Terminal attention](src/ui/terminal/terminal.ts) owns eligibility and title selection. [Desktop scheduling](src/persistence/notifications.ts) spaces alerts across sessions sharing a state directory. Bursts can wait, and stale alerts cancel. Titles and bells keep their timing, except that a run's alert, bell included, waits while an alert just shown is still being saved.
 
 Ghostty controls banners, sound and dock attention. It suppresses notifications for its focused tab in the active window; macOS notification permission and Focus settings also apply. Other state directories and unrelated programs can still collide with Witch's sends. Terminal buffering or a crash between output and schedule persistence can also defeat spacing. Manual tab titles can override Witch's title, and notification forwarding through tmux is not guaranteed.
 
@@ -52,7 +58,7 @@ The lifecycle, recovery rules and scope are defined in the [rules](docs/rules.md
 
 Checks run on macOS or Ubuntu 24.04 ARM without a native agent login. Witch remains a macOS application. Use the Node version in [.nvmrc](.nvmrc); [package.json](package.json) pins pnpm and owns the development scripts. On macOS, install the [native build prerequisites](#install). On Ubuntu, install `build-essential`, `python3`, `git`, `perl`, `procps`, `zsh` and `lsof`.
 
-Run checks as an ordinary user so permission assertions remain effective. Linux needs `/proc` mounted in the same PID namespace as the test processes. Give Linux containers an init process, such as Docker's `--init`, to reap orphaned test children. With nvm, run from the repository root:
+Run checks as an ordinary user so permission assertions remain effective. On macOS, run them outside a native sandbox, since the opencode familiar tests apply a seatbelt profile of their own. Linux needs `/proc` mounted in the same PID namespace as the test processes. Give Linux containers an init process, such as Docker's `--init`, to reap orphaned test children. With nvm, run from the repository root:
 
 ```sh
 nvm install
@@ -61,7 +67,7 @@ pnpm install --frozen-lockfile
 pnpm check
 ```
 
-Installing dependencies enables the [pre-commit hook](.husky/pre-commit), which runs ESLint, Prettier and the React Compiler check on the staged files. Fix reported errors, or run `pnpm format` for formatting, and retry the commit. The [ci workflow](.github/workflows/ci.yml) runs the complete `pnpm check` on Linux.
+Installing dependencies enables the [pre-commit hook](.husky/pre-commit). It selects staged paths and runs the applicable ESLint, Prettier and React Compiler checks on their working-tree contents. Fix reported errors, using `pnpm format` for formatting, then stage your fixes before retrying the commit. The [ci workflow](.github/workflows/ci.yml) runs the complete `pnpm check` on Linux.
 
 `pnpm check` also builds `dist`. Agents validating a checkout installed as `witch` must use a disposable copy unless an installed rebuild is authorized. Keep `TMPDIR` outside that copy so fixtures that model non-repositories do not inherit its Git identity. Running the app and native checks requires the [installation prerequisites](#install).
 
@@ -69,7 +75,7 @@ The CLI tests, the [desktop CLI test](test/cli/cli-desktop.test.ts) included, sh
 
 `pnpm test` runs the suite with Vitest. [vitest.config.ts](vitest.config.ts) owns discovery, worker policy, global setup and the React compiler transform.
 
-A one-shot run that selects more files than its worker pool waits, and says so, while another such run of yours is running from any checkout that includes [the gate](test/fixtures/suite-gate.ts), since overlapping suites oversubscribe the machine and fail timing-sensitive tests. Focused and watch runs never wait.
+An independent one-shot run that selects more files than its worker pool waits, and says so, while another such run of yours is running from any checkout that includes [the gate](test/fixtures/suite-gate.ts), since overlapping suites oversubscribe the machine and fail timing-sensitive tests. Watch runs, one-shot runs that select no more files than the worker pool and runs started by a test of a run holding the gate never wait.
 
 Run a file or one of its named tests with Vitest:
 
@@ -92,7 +98,7 @@ Confirm before running `pnpm test:integration`: it runs real turns with your nat
 
 `pnpm test:integration:codex-brews` checks native child brews with the pinned Codex and a localhost model fixture, without account usage, and retains its evidence under `TMPDIR`.
 
-`pnpm test:integration:background-exhaustion` runs the real background-exhaustion acceptance check for [#882](https://github.com/pulsedemon/witch/issues/882). Confirm its account usage before running it with `--allow-account-usage`. Supply explicit concrete model IDs: setup needs a healthy Claude model, a separately refusable Claude model, and an eligible Codex destination. Native setup determines whether the source can run; its catalog and usage meter do not establish that. The command does not change account settings or exhaust healthy allowance. A native permission request or refused model change blocks staging.
+`pnpm test:integration:background-exhaustion` runs the real background-exhaustion acceptance check for [#882](https://github.com/pulsedemon/witch/issues/882). Confirm its account usage before running it with `--allow-account-usage`. Supply two concrete Claude model IDs, a healthy source and a separately refusable one; the check picks the Codex destination comparable to the refusal model. Preflight needs that Codex model to exist with a current reading below 100 percent for every window that applies to it, or verified usable credits; the handoff checks Codex's permission to use included allowance separately. Preflight also needs a current Claude limit that applies to the refusal model at or above 100 percent, and it cannot verify whether Claude will continue on paid extra usage. Native setup determines whether the source can run; its catalog and usage meter do not establish that. The command does not change account settings or exhaust healthy allowance. A native permission request or refused model change blocks staging.
 
 ```sh
 capture_root=$(mktemp -d -p "$TMPDIR" background-exhaustion-XXXXXX)
@@ -105,7 +111,7 @@ pnpm test:integration:background-exhaustion \
 
 Without the flag, the command records a blocked result before starting a native process. It refuses an existing output directory. Exit 0 means both native cases passed with verified cleanup; exit 2 means staging was blocked; exit 1 means failed or incomplete verification. The first case that cannot pass stops the run and names the unrun case. `result.json` contains the sanitized verdict and metadata, and each case retains a correlated private `events.jsonl` plus normalized wire captures. Those captures still need inspection before publication. Blocked output and offline regression tests do not establish [#435's live acceptance](https://github.com/pulsedemon/witch/issues/435).
 
-For native macOS verification, run `pnpm check` locally to exercise Darwin locks, boot/process identity and real `sips` conversion. Linux uses a fixture at the `sips` command boundary. The desktop CLI test uses command fixtures for link opening and clipboard writes on both platforms; actual desktop operations remain manual checks.
+For native macOS verification, run `pnpm check` locally to exercise Darwin locks, boot/process identity, the seatbelt read denial on an opencode familiar's server and real `sips` conversion. Linux uses a fixture at the `sips` command boundary. The desktop CLI test uses command fixtures for link opening and clipboard writes on both platforms; actual desktop operations remain manual checks.
 
 Then run both scratch-lifetime checks below. They use fixture agents and private tmux sessions with no account usage, and verify scratch retention, reclamation and uncertainty after exit and repeated `/restart`. They require Python 3, tmux and a writable `TMPDIR` short enough for a tmux socket, and wait through a maintenance interval. Use `--case` to select a scenario. Evidence is retained under `TMPDIR`; inspect it and the recorded processes before removing it.
 
@@ -114,11 +120,11 @@ python3 scripts/check-scratch-lifetime.py "$PWD/src/cli.ts"
 python3 scripts/check-scratch-lifetime.py "$PWD/dist/cli.js"
 ```
 
-To add another installed agent, implement [AgentAdapter](src/agents/types.ts), register it in [registry.ts](src/agents/registry.ts), pin its package in [nativeExecutable](src/agents/executable.ts), and add protocol tests that prove its observable turn, approval, cancellation and resume behavior. The coordinator and UI consume the existing contract. What an adapter owns is in the [rules](docs/rules.md).
+To add another installed agent, pin its package in [package.json](package.json) and add its binary resolver to the [`pinned` map used by `nativeExecutable`](src/agents/executable.ts). Implement [AgentAdapter](src/agents/types.ts), register it in [registry.ts](src/agents/registry.ts) and add protocol tests that prove its observable turn, approval, cancellation and resume behavior. The coordinator and UI consume the existing contract. What an adapter owns is in the [rules](docs/rules.md).
 
 [package.json](package.json) pins the Claude Code (through `@anthropic-ai/claude-agent-sdk`), Codex and opencode (through `@opencode/cli`) versions Witch runs, and its lockfile owns the rest. The [native protocol manifest](test/fixtures/native/manifest.json) records the CLI version, model and launch arguments each capture used. A scenario recaptured on a later pin carries its own `version`, and `sdk` for Claude, over its runtime's.
 
-`pnpm native:check --runtime <runtime> --out <new directory>` ([check-native-runtime.ts](scripts/check-native-runtime.ts)) checks the pinned binary, or `--executable`. Without `--allow-account-usage` it checks startup and discovery only. Full qualification also requires `--previous-root <checkout>`, whose pinned binary creates an isolated old-version conversation, and spends native account usage. `--model` selects an available model; failed and incomplete checks retain diagnostics in the output directory.
+`pnpm native:check --runtime <runtime> --out <new directory>` ([check-native-runtime.ts](scripts/check-native-runtime.ts)) checks the pinned binary, or the one `--executable` or a [`WITCH_<RUNTIME>_EXECUTABLE` override](docs/rules.md#native-runtime-versions) names. Without `--allow-account-usage` it checks startup and discovery only. Full qualification also requires `--previous-root <checkout>`, whose pinned binary creates an isolated old-version conversation, and spends native account usage. `--model` selects an available model; failed and incomplete checks retain diagnostics in the output directory.
 
 Witch uses these experimental or undeclared native interfaces:
 
@@ -141,6 +147,7 @@ Witch uses these experimental or undeclared native interfaces:
 | opencode | `OPENCODE_CONFIG_CONTENT` `agents.title.model`, `providers.openrouter.body`  | Titles on the routed model, and OpenRouter's zero-retention request.         |
 | opencode | `auth list --format json --standalone`                                       | Whether OpenRouter is connected.                                             |
 | opencode | `auth export --standalone`, OpenRouter's `/api/v1/credits` and `/api/v1/key` | The account balance, and whether the stored key may spend.                   |
+| opencode | `GET /api/location`                                                          | The project directory a familiar's file tools reach.                         |
 | opencode | `POST /api/session`, `/api/session/:id/model`, `/api/session/:id/prompt`     | A familiar's session, model, variant and prompt.                             |
 | opencode | `GET /api/event` `session.*` events                                          | A familiar's progress, answer and end.                                       |
 | opencode | `session.execution.failed` error `type`, `status` and `retryAfterMs`         | An out-of-credits refusal and its reset.                                     |
@@ -153,12 +160,12 @@ The Claude recording verifies that a result waits for native idle. Its result al
 
 Dependabot opens one weekly pull request that bumps the Claude and Codex pins, and a separate one for `@opencode/cli`, which `native:check` doesn't cover: take that one after a live opencode familiar passes on it. To take the native-runtimes pull request:
 
-1. ci runs typecheck, the replays and the schema guard in [native-pins.test.ts](test/agents/native-pins.test.ts). When the guard fails, `pnpm native:schema` writes the pinned Codex's experimental schema over `codex/protocol.schema.json`; compare the diff with the interface table above.
-2. From a checkout of the bump branch, run `pnpm native:check --runtime <runtime> --previous-root <a checkout on main> --out "$(mktemp -d -p "$TMPDIR")/check" --allow-account-usage` for each runtime. The two checkouts must differ, or both sides resolve to the same binary.
+1. ci runs typecheck, the replays and the schema guard in [native-pins.test.ts](test/agents/native-pins.test.ts). When the guard fails, `pnpm native:schema`, run with `WITCH_CODEX_EXECUTABLE` unset, writes the pinned Codex's experimental schema over `test/fixtures/native/codex/protocol.schema.json`; compare the diff with the interface table above.
+2. Install dependencies in both the bump branch checkout and a separate checkout of `main`. Set `main_checkout` to the path of the `main` checkout. From the bump branch, run `pnpm native:check --runtime "$runtime" --previous-root "$main_checkout" --out "$(mktemp -d -p "$TMPDIR")/check" --allow-account-usage` once with `runtime=claude` and once with `runtime=codex`.
 3. Recapture fixtures only when a replay or live check fails, as below.
 4. After merging, run `/restart` in each open Witch session; [native runtime versions](docs/rules.md#native-runtime-versions) says what a session that hasn't restarted can lose.
 
-Before capturing new evidence, confirm the account usage. Create a task directory under Witch scratch with `mktemp -d -p "$TMPDIR"`. Generate both schema variants into new directories there with the pinned Codex:
+Before capturing new evidence, confirm the account usage. Create a task directory under Witch scratch with `mktemp -d -p "$TMPDIR"`. Generate both schema variants into new directories there with the pinned Codex, with `WITCH_CODEX_EXECUTABLE` unset:
 
 ```sh
 capture_root=$(mktemp -d -p "$TMPDIR" witch-native-XXXXXX)
@@ -167,16 +174,16 @@ codex=$(node --import tsx --input-type=module -e "const { nativeExecutable } = a
 "$codex" app-server generate-json-schema --out "$capture_root/stable"
 ```
 
-Capture `basic`, `control`, `background` and `spell` separately for each runtime, and `idle-run` for Claude, using explicit available models and a new output directory each time:
+Replay uses one model per runtime. For a partial recapture, pass that runtime's model from the [manifest](test/fixtures/native/manifest.json). To switch to another available model, recapture every scenario for that runtime. Record `basic`, `control`, `background` and `spell` separately, plus `idle-run` for Claude. Use a new output directory each time.
 
 ```sh
 pnpm test:record-native --runtime codex --model "$codex_model" --scenario basic --out "$capture_root/codex-basic"
 pnpm test:record-native --runtime claude --model "$claude_model" --scenario basic --out "$capture_root/claude-basic"
 ```
 
-The recorder launches the pinned binary unless `--executable` names another. It creates synthetic projects, requests only their named command approvals, checks file effects and native cleanup replies, and retains raw traffic locally. Codex uses `on-request` approvals with user review and a read-only sandbox. Claude uses project settings, strict MCP configuration and default approvals. These per-process capture settings do not change the user's native configuration. The output's `normalized` directory replaces personal paths, account, machine and installation identity and the login's credential expiry while preserving other protocol fields, values and ID relationships.
+The recorder launches the pinned binary unless `--executable` or a [`WITCH_<RUNTIME>_EXECUTABLE` override](docs/rules.md#native-runtime-versions) names another, and `native:check` resolves its candidate the same way; unset the override when capturing or qualifying a package pin. Give the recorder an absolute executable path, since it reads `capture.json`'s version from the name as given, which a bare filename resolves on `PATH`. It creates synthetic projects, requests only their named command approvals, checks file effects and native cleanup replies, and retains raw traffic locally. Codex uses `on-request` approvals with user review and a read-only sandbox. Claude uses project settings, strict MCP configuration and default approvals. These per-process capture settings do not change the user's native configuration. The output's `normalized` directory replaces personal paths, account, machine and installation identity, the login's credential expiry and Claude account spend, cap and utilization in `extra_usage` and `spend` while preserving other protocol fields, values and ID relationships.
 
-Inspect every normalized stream before copying it into `test/fixtures/native/<runtime>/`. Update the manifest from the successful `capture.json` records, including the SDK version, model, launch arguments and capture date. Copy only the complete generated experimental `codex_app_server_protocol.schemas.json` to `codex/protocol.schema.json`, byte for byte. Compare the stable and experimental definitions against the adapter's consumed interfaces to refresh the inventory above. Review schema and trace diffs before changing expected results; never fill missing native events by hand. Rerun the focused tests and the normal verification below. Keep raw captures out of Git and remove owned scratch after checking its processes and open files.
+Inspect every normalized stream before copying it into `test/fixtures/native/<runtime>/`. Update the manifest from the successful `capture.json` records, including the model and launch arguments, and add the SDK version from the installed package and the date of the capture. Copy only the complete generated experimental `codex_app_server_protocol.schemas.json` to `test/fixtures/native/codex/protocol.schema.json`, byte for byte. Compare the stable and experimental definitions against the adapter's consumed interfaces to refresh the inventory above. Review schema and trace diffs before changing expected results; never fill missing native events by hand. Rerun the focused tests and the normal verification below. Keep raw captures out of Git and remove owned scratch after checking its processes and open files.
 
 For changes to [automatic peer-answer isolation](docs/rules.md#session-coordination), run disposable owner/asker conversations with each real runtime. Retain native input and tool output, attempt a local marker write and a fake connected-tool mutation, verify no prompt or target change, and confirm the answer is stored. Check a subsequent normal owner write, interruption during answer startup, and cleanup of the separate process. A model declining an action without invoking a tool does not establish native enforcement; use the native tool result or verified absence of the mutation capability. Keep synthetic targets and captures under Witch scratch, and never use real connected-service writes for this check.
 
@@ -191,15 +198,17 @@ Before a planned push, verify against a freshly fetched main. Keep this work loc
      test -z "$verification_status" &&
      git fetch origin main &&
      verification_base=$(git rev-parse FETCH_HEAD) &&
+     verification_collisions=$(witch --merge-collisions "$verification_base" --json) &&
+     test "$verification_collisions" = '{"kind":"merge-collisions","paths":[]}' &&
      git merge --no-edit "$verification_base" &&
      git merge-base --is-ancestor "$verification_base" HEAD &&
      verification_head=$(git rev-parse HEAD) &&
      git rev-parse "$verification_head" "$verification_base" "${verification_head}^{tree}"
    ```
 
-   Stop on failure. Resolve merge conflicts before continuing, then repeat the gate. The three printed IDs identify the head, included base and tree to check. Use the disposable-copy rule above when checking an installed checkout.
+   Stop on failure. When the gate stops at the [merge collision check](docs/rules.md#ownership), `$verification_collisions` lists the untracked and ignored files the merge would replace: leave them where they are and report them. An agent in a Witch session runs the same check through its control command. Resolve merge conflicts before continuing, then repeat the gate. The three printed IDs identify the head, included base and tree to check. Use the disposable-copy rule above when checking an installed checkout.
 
-2. Run the checks required by the change, reusing only qualifying results below. Record those IDs alongside each completed command, exit status and log location in the local, untracked task record. Include dependency installation state, actual Node/pnpm versions, platform and relevant environment or permission settings. Keep records outside the checks' input files; inspect untracked or ignored inputs separately because the tree ID covers only tracked files. Confirm the checked files did not change during the run.
+2. Run the checks required by the change, reusing only qualifying results below. Record those IDs alongside each completed command, exit status and log location in a local task record kept outside the checkout or in an ignored path, so the clean-checkout check below still passes. Include dependency installation state, actual Node/pnpm versions, platform and relevant environment or permission settings. Keep records outside the checks' input files; inspect untracked or ignored inputs separately because the tree ID covers only tracked files. Confirm the checked files did not change during the run.
 
    Reuse a successful result only when that check's complete inputs and environment match. Compare the recorded revision with the candidate, including source, tests, child fixtures, configuration, dependencies and tool versions. Follow the input scope owned by [package.json](package.json), [TypeScript](tsconfig.json), [ESLint](eslint.config.js), [Vitest](vitest.config.ts) and [the build](scripts/build.mjs). Preserve build outputs when the claim depends on them. A different commit with the same tree can reuse results under the same conditions; a docs-only change needs formatting, not another suite run, when the suite's inputs are unchanged. Rerun affected checks when an input changes or a new concern appears; run the full check when the affected scope is uncertain. Failed, interrupted or partial runs cannot establish a successful full check.
 
@@ -217,4 +226,6 @@ Before a planned push, verify against a freshly fetched main. Keep this work loc
 
 ## License
 
-[MIT](LICENSE). `test/fixtures/native/codex/protocol.schema.json` is generated by the Codex CLI, which OpenAI licenses under Apache-2.0.
+Witch's own code and documentation are under [PolyForm Noncommercial 1.0.0](LICENSE.md). A commercial use that needs the copyright holder's permission and that those terms don't grant needs a paid license; open an issue to ask for one. Versions published before this license remain under MIT.
+
+Third-party material keeps its own license: `test/fixtures/native/codex/protocol.schema.json` is the experimental schema generated by the pinned Codex CLI, which OpenAI licenses under [Apache-2.0](third-party/codex/LICENSE) with this [notice](third-party/codex/NOTICE), and `patches/ink@8.0.0.patch` reproduces code from Ink, which is under [MIT](third-party/ink/LICENSE).

@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
 import { constants } from 'node:fs';
-import { chmod, readFile, symlink, writeFile } from 'node:fs/promises';
+import { chmod, readFile, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import { quote } from '../../../src/shell.js';
-import { runCommand } from '../../../src/core/repository/command.js';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import { refreshInstall } from '../../../src/core/repository/install-refresh.js';
 import type { Run } from '../../../src/core/repository/repository.js';
@@ -27,23 +26,33 @@ test('the install pulls, installs and builds when clean on the base, and stays p
   await git(root, 'clone', origin, install);
   await git(other, 'commit', '--allow-empty', '-m', 'ahead');
   await git(other, 'push');
-  const calls: [string, string[], { cwd: string; timeout: number }][] = [];
+  const calls: Parameters<Run>[] = [];
+  // the inodes of the lock descriptors each build holds, while they are open
+  const held: number[][] = [];
 
-  const run = async (
-    command: string,
-    args: string[],
-    options: { cwd: string; timeout: number },
-  ) => {
-    calls.push([command, args, options]);
+  const run: Run = async (command, args, options) => {
+    const { locks, ...rest } = options;
+    calls.push([command, args, rest]);
+
+    if (locks)
+      held.push(
+        await Promise.all(locks.map(async (lock) => (await lock.stat()).ino)),
+      );
 
     return { stdout: '' };
   };
 
+  const checkout = [
+    (await stat(join(install, '.git'))).ino,
+    (await stat(install)).ino,
+  ];
+
   const head = await git(origin, 'rev-parse', 'main');
+  const short = await git(origin, 'rev-parse', '--short', head);
 
   assert.equal(
     await refreshInstall(install, 'main', run),
-    `Rebuilt Witch at ${head.slice(0, 7)}, for its next start.`,
+    `Rebuilt Witch at ${short}, for its next start.`,
   );
 
   assert.equal(await git(install, 'rev-parse', 'HEAD'), head);
@@ -61,19 +70,20 @@ test('the install pulls, installs and builds when clean on the base, and stays p
     ],
   ]);
 
-  const kept = `Witch's checkout at ${install} isn't clean on main, so it wasn't rebuilt.`;
+  const kept = `Witch's checkout at ${install} isn't clean on main, so it wasn't rebuilt. Witch rebuilds it once it is clean on main.`;
   await writeFile(join(install, 'a.txt'), 'changed\n');
   assert.equal(await refreshInstall(install, 'main', run), kept);
   await git(install, 'checkout', '--', 'a.txt');
   await git(install, 'switch', '-c', 'elsewhere');
   assert.equal(await refreshInstall(install, 'main', run), kept);
   assert.equal(calls.length, 2);
+  assert.deepEqual(held, [checkout]);
   assert.equal(await git(install, 'rev-parse', 'HEAD'), head);
   await git(install, 'switch', 'main');
 
   assert.equal(
     await refreshInstall(install, 'main', run),
-    `Rebuilt Witch at ${head.slice(0, 7)}, for its next start.`,
+    `Rebuilt Witch at ${short}, for its next start.`,
   );
 
   assert.deepEqual(calls.slice(2), [
@@ -88,6 +98,8 @@ test('the install pulls, installs and builds when clean on the base, and stays p
       { cwd: install, timeout: 300_000, killSignal: 'SIGTERM' },
     ],
   ]);
+
+  assert.deepEqual(held, [checkout, checkout]);
 });
 
 test('a busy install is skipped before fetching', async () => {
@@ -144,7 +156,8 @@ test('an install stays locked through install and build, aliases share it, and a
   await git(root, 'clone', origin, independent);
   await symlink(install, alias);
   const head = await git(origin, 'rev-parse', 'main');
-  const rebuilt = `Rebuilt Witch at ${head.slice(0, 7)}, for its next start.`;
+  const short = await git(install, 'rev-parse', '--short', head);
+  const rebuilt = `Rebuilt Witch at ${short}, for its next start.`;
   const request = { ...pullRequest(head), branch: 'main' };
 
   const gates = {
@@ -406,36 +419,34 @@ test("a failed rebuild names the install and keeps tsc's errors", async () => {
     message: `Witch's checkout at ${install} wasn't rebuilt: Command failed: pnpm build\nsrc/a.ts(1,7): error TS2322: Type 'number' is not assignable to type 'string'.`,
   });
 
-  await assert.rejects(
-    refreshInstall(install, 'main', (_, args, options) =>
-      args[0] === 'build'
-        ? runCommand(
-            process.execPath,
-            [
-              '-e',
-              "process.stdout.write('build stdout'); process.stderr.write('build stderr'); setTimeout(() => process.exit(29), 10000)",
-            ],
-            { ...options, timeout: 1500 },
-          )
-        : Promise.resolve({ stdout: '' }),
+  const timeout = Object.assign(
+    new Error(
+      'Timed out after 1500 ms: Command failed: pnpm build\nbuild stderr\n',
     ),
+    { stdout: 'build stdout', killed: true },
+  );
+
+  await assert.rejects(
+    refreshInstall(install, 'main', async (_, args) => {
+      if (args[0] === 'build') throw timeout;
+
+      return { stdout: '' };
+    }),
     (error: unknown) => {
       assert.ok(error instanceof Error);
 
-      assert.ok(
-        error.message.startsWith(
-          `Witch's checkout at ${install} wasn't rebuilt: Timed out after 1500 ms: Command failed:`,
-        ),
+      assert.equal(
+        error.message,
+        `Witch's checkout at ${install} wasn't rebuilt: Timed out after 1500 ms: Command failed: pnpm build\nbuild stderr\nbuild stdout`,
       );
 
-      assert.match(error.message, /build stderr\nbuild stdout$/);
-      assert.equal((error.cause as { killed: boolean }).killed, true);
+      assert.equal(error.cause, timeout);
 
       return true;
     },
   );
 
-  const head = await git(origin, 'rev-parse', 'main');
+  const short = await git(install, 'rev-parse', '--short', 'HEAD');
   const calls: string[][] = [];
 
   assert.equal(
@@ -444,7 +455,7 @@ test("a failed rebuild names the install and keeps tsc's errors", async () => {
 
       return { stdout: '' };
     }),
-    `Rebuilt Witch at ${head.slice(0, 7)}, for its next start.`,
+    `Rebuilt Witch at ${short}, for its next start.`,
   );
 
   assert.deepEqual(calls, [['install', '--frozen-lockfile'], ['build']]);
@@ -477,7 +488,7 @@ test("an edit made during the install's fetch keeps it from being pulled and bui
 
   assert.equal(
     await refreshInstall(install, 'main', run),
-    `Witch's checkout at ${install} isn't clean on main, so it wasn't rebuilt.`,
+    `Witch's checkout at ${install} isn't clean on main, so it wasn't rebuilt. Witch rebuilds it once it is clean on main.`,
   );
 
   assert.deepEqual(calls, []);
@@ -515,7 +526,7 @@ test('a branch switched to during the install fetch is left as it was and skips 
 
   assert.equal(
     result,
-    `Witch's checkout at ${install} isn't clean on main, so it wasn't rebuilt.`,
+    `Witch's checkout at ${install} isn't clean on main, so it wasn't rebuilt. Witch rebuilds it once it is clean on main.`,
   );
 
   assert.deepEqual(calls, []);

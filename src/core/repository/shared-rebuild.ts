@@ -13,17 +13,28 @@ import {
   writeJson,
 } from '../../persistence/json.js';
 import { openLocked, tryOpenLocked } from '../../persistence/lock.js';
+import { FetchRefConflict, isFetchRefConflict } from './checkout-git.js';
 
 const attemptSchema = z.object({
   id: z.uuid(),
 });
 
-const resultSchema = z.object({ text: z.string(), built: z.boolean() });
+const resultSchema = z.object({
+  text: z.string(),
+  built: z.boolean(),
+  retrying: z.boolean().optional(),
+});
 
 const receiptSchema = z.union([
   z.object({ result: resultSchema }),
-  z.object({ error: z.string() }),
+  z.object({
+    error: z.string(),
+    fetchRefConflict: z.literal(true).optional(),
+    interrupted: z.literal(true).optional(),
+  }),
 ]);
+
+export class InterruptedRebuild extends Error {}
 
 export type RebuildResult = z.infer<typeof resultSchema>;
 
@@ -93,7 +104,12 @@ async function waitForResult(
     if (text.endsWith('\n')) {
       const outcome = receiptSchema.parse(JSON.parse(text));
 
-      if ('error' in outcome) throw new Error(outcome.error);
+      if ('error' in outcome) {
+        if (outcome.interrupted) throw new InterruptedRebuild(outcome.error);
+        if (outcome.fetchRefConflict) throw new FetchRefConflict(outcome.error);
+
+        throw new Error(outcome.error);
+      }
 
       return outcome.result;
     }
@@ -114,13 +130,23 @@ export async function sharedRebuild(
   rebuild: () => Promise<RebuildResult>,
   {
     signal,
+    closing,
     waiting,
     failure,
+    record,
+    settle,
   }: {
     signal?: AbortSignal;
+    /** Witch's close, after which an interrupted attempt publishes its receipt without waiting for admission. */
+    closing?: AbortSignal;
     waiting(): void;
 
     failure(error: unknown): Error;
+
+    /** recording and settling share the admission lock so a newer write cannot race a removal. */
+    record?(): Promise<void>;
+
+    settle?(): Promise<void>;
   },
 ): Promise<RebuildResult> {
   const state = join(directory, 'witch-rebuild.json');
@@ -158,11 +184,15 @@ export async function sharedRebuild(
     let attempt: Attempt;
     let joined = false;
 
-    lock = await admission(directory, signal).catch((error: unknown) => {
-      throw failure(error);
-    });
-
     try {
+      // a stopped caller still has to record its request before it leaves
+      lock = await admission(
+        directory,
+        record ? AbortSignal.timeout(5000) : signal,
+      );
+
+      await record?.();
+      signal?.throwIfAborted();
       const active = await readJson(state, attemptSchema);
 
       if (active) receipt = await unlessGone(open(pathFor(active.id), 'r'));
@@ -207,17 +237,31 @@ export async function sharedRebuild(
     } catch (cause) {
       error = cause === signal?.reason ? cause : failure(cause);
 
-      outcome = {
-        error:
-          cause === signal?.reason
-            ? "Another Witch's rebuild was interrupted."
-            : errorMessage(error),
-      };
+      outcome =
+        cause === signal?.reason
+          ? {
+              error: "Another Witch's rebuild was interrupted.",
+              interrupted: true,
+            }
+          : {
+              error: errorMessage(error),
+              ...(isFetchRefConflict(cause) && { fetchRefConflict: true }),
+            };
     }
 
     try {
-      lock = await admission(directory);
-      // the final newline publishes a complete receipt; already-open readers survive its unlink.
+      // a close can't wait for another Witch's admission, so an interrupted attempt publishes without it
+      const closed = 'interrupted' in outcome ? closing : undefined;
+
+      lock = await admission(directory, closed).catch((cause: unknown) => {
+        if (closed?.aborted) return undefined;
+
+        throw cause;
+      });
+
+      if (lock) await settle?.();
+
+      // the final newline publishes a complete receipt. already-open readers survive its unlink.
       await receipt.writeFile(`${JSON.stringify(outcome)}\n`);
     } catch (cause) {
       throw 'error' in outcome ? error : cause;

@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { access, readFile } from 'node:fs/promises';
@@ -28,10 +27,12 @@ import type { RegisterCleanup } from '../../fixtures/cleanup.js';
 import {
   holdLedgerUntilDeadline,
   pauseDiscovery,
+  refreshRequests,
+  serveControlRequests,
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { until, within } from '../../fixtures/within.js';
+import { onChange, until, within } from '../../fixtures/within.js';
 import { pullRequest, repositoryRead } from '../../fixtures/repository.js';
 import type { Client } from '../../fixtures/coordinator-peer-requests.js';
 import {
@@ -151,9 +152,8 @@ test('answer turns keep pending context, handoffs, merges and answers, and the c
   assert.equal(b.b.compactions.length, 1);
 });
 
-test('control requests stay scoped while an automatic answer is in flight', async (t) => {
+test("the owner's control requests are admitted while an automatic answer is in flight", async (t) => {
   const { f, a, b, claim } = await owners(t.onTestFinished);
-  const other = await claimed(a, 'a-work');
 
   b.a.peerReply = (requests) =>
     JSON.stringify({
@@ -182,39 +182,24 @@ test('control requests stay scoped while an automatic answer is in flight', asyn
   assert.equal(read.kind, 'peer-request', JSON.stringify(read));
   await answer(b, request, 'Mid-turn');
   assert.equal((await stored(f, request)).answer?.message, 'Mid-turn');
-  const before = await f.registry.claims();
 
-  const refusal =
-    'Answer the current peer requests without asking or pausing other sessions, changing claims, changing previews or requesting reviews.';
-
-  for (const action of [
-    { kind: 'ask', claim: other.id, message: 'Back to you?' },
-    { kind: 'claim', input: { reference: 'task:other', summary: 'Other' } },
-    { kind: 'release', claim: claim.id },
-    {
-      kind: 'release-references',
-      claim: claim.id,
-      references: ['task:b-work'] as string[],
+  const opened = await callControl(binding, {
+    kind: 'claim',
+    openedPr: true,
+    withClaim: claim.references[0],
+    input: {
+      reference: 'https://github.com/pulsedemon/witch/pull/1',
+      summary: 'Opened',
     },
-    { kind: 'pause' },
-    { kind: 'resume', pause: randomUUID() },
-    { kind: 'review', files: 'plan.md' },
-  ] as const) {
-    const result = await callControl(binding, action);
+  });
 
-    assert.deepEqual(result, {
-      kind: 'error',
-      message:
-        action.kind === 'claim' ||
-        action.kind === 'release' ||
-        action.kind === 'release-references'
-          ? `${refusal} Nothing was applied, so the command can be run again once its cause is fixed.`
-          : refusal,
-      id: result.id,
-    });
+  assert.equal(opened.kind, 'claimed', JSON.stringify(opened));
 
-    assert.deepEqual(await f.registry.claims(), before);
-  }
+  assert.ok(
+    (await f.registry.claims())
+      .find(({ id }) => id === claim.id)
+      ?.references.includes('github:pulsedemon/witch#1'),
+  );
 
   gate.open();
   await until('owner settled', () => settled(b));
@@ -518,6 +503,7 @@ test('a queued answer whose last write fails at close fails the close', async (t
 });
 
 test('a queued answer still held by a busy ledger at close is recorded by the next Witch to start', async (t) => {
+  serveControlRequests();
   const { a, b, claim, f } = await owners(t.onTestFinished);
   const write = b.coordination.answerPeers.bind(b.coordination);
   let release: (() => Promise<void>) | undefined;
@@ -538,8 +524,14 @@ test('a queued answer still held by a busy ledger at close is recorded by the ne
   const request = await ask(a, claim, 'Which port?');
 
   try {
-    await refreshed(b);
-    await until('answer turn', () => answerTurns(b).length === 1 && settled(b));
+    await refreshRequests(b.coordination);
+
+    await onChange(
+      b.coordinator.subscribe,
+      () => answerTurns(b).length === 1 && settled(b),
+      t.signal,
+    );
+
     // the claim release also waits on the held ledger
     await assert.rejects(b.coordinator.close(), DeadlineExpired);
     assert.equal((await stored(f, request)).answer, undefined);
@@ -547,12 +539,9 @@ test('a queued answer still held by a busy ledger at close is recorded by the ne
     await release?.();
   }
 
-  await f.start('C');
-
-  await until(
-    'answer recorded',
-    async () => (await stored(f, request)).answer?.message === 'Port 4000',
-  );
+  const c = await f.start('C');
+  await c.coordination['writes']['flushing'];
+  assert.equal((await stored(f, request)).answer?.message, 'Port 4000');
 });
 
 test('a queued answer whose write fails during /clear is recorded on a later tick', async (t) => {

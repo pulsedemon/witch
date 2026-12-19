@@ -29,9 +29,9 @@ export function mergeInstruction({
 
   const work = release?.only
     ? 'This turn only releases finished work.'
-    : 'Continue only work the user already authorized that your claim still holds, such as the next step of an approved plan, including that work’s own commits, pushes and pull requests.';
+    : 'Continue only work the user already authorized that your claim still holds, such as the next step of an approved plan, including that work’s own commits, pushes and pull requests. When that work continues with an open pull request, read its mergeStateStatus with gh pr view <its URL> --json mergeStateStatus and, when it belongs to the repository of this checkout, put this checkout on its branch when safe; for a pull request in another repository, use its own checkout when authorized. Before reporting any pull request as ready, read its mergeStateStatus. Report it ready only when the read succeeds and shows CLEAN or HAS_HOOKS. Treat every other state, including BLOCKED, BEHIND, DIRTY and UNKNOWN, and a failed read as unready.';
 
-  return `Witch started this turn because your claimed pull request ${url} ${event}. This is not a new user request. First check this turn's peer snapshot and stop if this session no longer claims ${url}. Then confirm the ${state === 'CLOSED' ? 'closure' : 'merge'} with gh pr view. ${work} ${finish} Don't merge pull requests. Stop and report anything that needs new authorization, within native permissions. When no authorized work remains, report that and stop.`;
+  return `Witch started this turn because your claimed pull request ${url} ${event}. This is not a new user request. First check this turn's peer snapshot and stop if this session no longer claims ${url}. Then confirm the ${state === 'CLOSED' ? 'closure' : 'merge'} with gh pr view ${url} --json state. ${work} ${finish} Don't merge pull requests. Stop and report anything that needs new authorization, within native permissions. When no authorized work remains, report that and stop.`;
 }
 
 interface MergeHost {
@@ -54,10 +54,11 @@ interface MergeHost {
 }
 
 /**
- * one Witch-started turn per merge of a pull request this session claims, once its claim is known to hold other work
- * than that pull request and the issues it closes. those issues come from one read per merge, kept for the process;
- * a failed read declines the merge until the user's next prompt or another conversation. attempted merges are saved on
- * the record, so a turn is never repeated.
+ * one Witch-started turn per merge of a claimed pull request whose claim holds other work than it and the issues it
+ * closes; attempts are saved on the record, so that turn is never repeated. a failed read of those issues declines the
+ * merge until the user's next prompt or another conversation. a merged or closed pull request this session opened gets
+ * a turn that releases its finished references, retried after each status poll; only the first turn after a merge can
+ * also continue other claimed work.
  */
 export class MergeContinuation {
   private read?: (url: string) => Promise<string[]>;

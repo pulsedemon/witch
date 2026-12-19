@@ -1,16 +1,18 @@
 import { randomUUID } from 'node:crypto';
-import { errorMessage } from '../errors.js';
+import { errorMessage, Refusal } from '../errors.js';
 import { FamiliarCleanup } from '../agents/familiar-process.js';
+import { NativeStopTimeout } from '../agents/shutdown.js';
 import type {
   AgentEvent,
   AgentSession,
   AgentStopOptions,
   AnswerTokens,
   ExhaustedLimit,
+  ReviewHold,
 } from '../agents/types.js';
 import type { MemoryScope } from '../memory/memory.js';
 import type { Workspace } from '../memory/workspace.js';
-import { processReports } from '../persistence/process.js';
+import { nativeProcessKeys, processReports } from '../persistence/process.js';
 import type { ConversationStore, StateStore } from '../persistence/store.js';
 import { stoppedActivity } from './background-activity.js';
 import { interruptedFamiliarContext } from './handoff.js';
@@ -27,13 +29,15 @@ import type { Snapshot } from './snapshot.js';
 import { castRow } from './spells.js';
 import {
   agentDisplay,
-  clearDelivery,
   clearConversationContext,
+  recordCompaction,
   recordSession,
   type ConversationRecord,
-  type DisplayUpdate,
 } from './state.js';
+import type { ConversationOutput } from './conversation-output.js';
 import type { AccountUsage } from './runtime/usage.js';
+import { idleCompactionContext } from './compaction.js';
+import { CheckoutUse } from './repository/checkout-git.js';
 import type { WorkTreeChanges } from './repository/work-tree-changes.js';
 
 export type LinkJobs = Pick<
@@ -43,8 +47,12 @@ export type LinkJobs = Pick<
 
 type ToolEvent = Extract<AgentEvent, { type: 'tool' }>;
 
+type ConnectionAdmission = 'opening' | (() => boolean);
+
 interface LinkHost {
   conversation(): ConversationRecord;
+
+  reviewHold(): ReviewHold | undefined;
 
   record(): ConversationRecord | undefined;
 
@@ -72,14 +80,9 @@ interface LinkHost {
 
   publish(update: Partial<Snapshot>): void;
 
-  display(update: DisplayUpdate): void;
+  output: Pick<ConversationOutput, 'display' | 'background'>;
 
   notice: Coordinator['notice'];
-
-  background(
-    event: Extract<AgentEvent, { type: 'subagent' | 'command' }>,
-    cwd?: string,
-  ): void;
 
   save(): Promise<void>;
 
@@ -94,11 +97,36 @@ interface LinkHost {
 /** the open conversation's native session: connecting it, closing it and taking in its events. */
 export class SessionLink {
   private connected?: AgentSession;
+  private unconfirmed?: Error;
   private connection?: object;
+  private disconnecting = false;
+  private stopWatchingBackground?: () => void;
+  private stopRestoring?: () => void;
   private aborter?: AbortController;
   private compactions = 0;
   private independentWrites = 0;
   private pendingTurnOwnership?: () => boolean;
+
+  get shutdownError(): Error | undefined {
+    return this.unconfirmed;
+  }
+
+  private shutdownFailed(error: unknown): void {
+    const record = this.host.record();
+
+    const timedOut = (failure: unknown): boolean =>
+      failure instanceof NativeStopTimeout ||
+      (failure instanceof AggregateError && failure.errors.some(timedOut));
+
+    if (!timedOut(error) && !nativeProcessKeys.some((key) => record?.[key]))
+      return;
+
+    this.unconfirmed ??= new Error(`Restart Witch: ${errorMessage(error)}`, {
+      cause: error,
+    });
+
+    this.host.publish({ phase: 'error', error: this.unconfirmed.message });
+  }
 
   /** tracks independent writes through staging; later worktree edits cannot change the captured tree. */
   memoryOwner(): () => boolean {
@@ -139,6 +167,39 @@ export class SessionLink {
   private readonly changeFailures = new WeakMap<ConversationStore, string>();
   /** watches accepted Claude familiars' native children past each session's close. */
   readonly familiarCleanup = new FamiliarCleanup(() => this.postCleanups());
+  readonly checkout = new CheckoutUse((text) => this.host.notice(text));
+
+  /** Codex can finish its turn before it lists a background command. the adapter already knows it is running. */
+  observeCheckout(state = this.host.snapshot()): void {
+    if (this.disconnecting) return;
+
+    const session = this.connected;
+
+    const active =
+      state.nativeRunning ||
+      state.backgroundCommands.length ||
+      (session &&
+        !session.closed &&
+        (session.commandActive || session.backgroundActive));
+
+    this.checkout.observe(active ? state.conversation?.cwd : undefined);
+  }
+
+  releaseCheckout() {
+    this.observeCheckout();
+
+    return this.checkout.release();
+  }
+
+  trackWorker(
+    group: number,
+    stopped: (signal: NodeJS.Signals) => void,
+    exit: Promise<unknown>,
+  ) {
+    this.checkout.retainUntil(exit);
+
+    return this.jobs?.track(group, stopped);
+  }
 
   constructor(
     private readonly host: LinkHost,
@@ -181,7 +242,7 @@ export class SessionLink {
     this.host.publish({ completedTurn: undefined, completedRun: undefined });
     await this.host.save();
 
-    this.host.display({
+    this.host.output.display({
       id: randomUUID(),
       kind: 'notice',
       text: 'Context cleared. The agent cannot see anything above this line.',
@@ -194,9 +255,9 @@ export class SessionLink {
     if (this.host.cancelled()) return;
 
     const stored = conversation.sessions[conversation.agent]!;
-    const session = await this.connect(undefined, scope);
+    const session = await this.open(scope);
 
-    if (this.host.cancelled() || session.closed) return;
+    if (!session || this.host.cancelled() || session.closed) return;
 
     if (stored.model) {
       // restore the resolved model without changing the saved alias
@@ -289,26 +350,21 @@ export class SessionLink {
       : undefined;
   }
 
+  /** the conversation already published its activation. stopping startup must leave it live. */
+  open(scope: MemoryScope): Promise<AgentSession | undefined> {
+    return this.connect(undefined, scope, undefined, 'opening');
+  }
+
   /** reuses the live session unless `scope` names project memory it was never granted. */
-  connect(
-    agent?: string,
-    scope?: MemoryScope,
-    selection?: ModelSelection,
-  ): Promise<AgentSession>;
-  connect(
-    agent: string | undefined,
-    scope: MemoryScope | undefined,
-    selection: ModelSelection | undefined,
-    ready: () => boolean,
-    pendingMemory?: () => void,
-  ): Promise<AgentSession | undefined>;
   async connect(
     agent = this.host.conversation().agent,
-    scope?: MemoryScope,
-    selection?: ModelSelection,
-    ready?: () => boolean,
+    scope: MemoryScope | undefined,
+    selection: ModelSelection | undefined,
+    admission: ConnectionAdmission,
     pendingMemory?: () => void,
   ): Promise<AgentSession | undefined> {
+    if (this.unconfirmed) throw this.unconfirmed;
+
     const live = this.live(agent);
 
     if (live && (!scope || scope.project === this.sessionProject)) return live;
@@ -325,17 +381,21 @@ export class SessionLink {
     if (scope) await workspace.prepare(scope);
     else scope = await workspace.scope(conversation.cwd);
 
-    if (ready && !ready()) return;
+    let restoreAdmission;
 
-    const restoreAdmission =
-      ready && this.coordination
-        ? await this.coordination.quiesce()
-        : undefined;
+    if (admission === 'opening') {
+      if (this.host.cancelled()) return;
+    } else {
+      if (!admission()) return;
 
-    if (ready && !ready()) {
-      restoreAdmission?.();
+      if (this.coordination)
+        restoreAdmission = await this.coordination.quiesce();
 
-      return;
+      if (!admission()) {
+        restoreAdmission?.();
+
+        return;
+      }
     }
 
     // an initial connect keeps the activation published when its conversation opened; a runtime switch drops questions once it activates
@@ -368,7 +428,7 @@ export class SessionLink {
 
     if (await workspace.alignSettledRefusal()) await workspace.prepare(scope);
 
-    if (ready && this.host.cancelled()) return;
+    if (this.host.cancelled()) return;
 
     const connection = (this.connection = {});
     this.aborter = new AbortController();
@@ -408,6 +468,9 @@ export class SessionLink {
             ) ?? undefined)
           : stored?.effort,
         memoryDirectories: workspace.directories(scope),
+        reviewHold: () => this.host.reviewHold(),
+        checkoutReady: () =>
+          this.connection === connection && this.checkout.ready(),
         automaticCompaction: true,
         signal: this.aborter.signal,
         onEvent: (event) => {
@@ -475,6 +538,24 @@ export class SessionLink {
       });
 
       this.connected = session;
+
+      this.stopWatchingBackground = session.onBackgroundSettled?.(() => {
+        this.observeCheckout();
+      });
+
+      const granted = scope;
+
+      this.stopRestoring = session.restoreCompactionContext?.(async () =>
+        this.connected === session
+          ? idleCompactionContext(
+              session,
+              workspace.root,
+              granted,
+              this.coordination,
+            )
+          : undefined,
+      );
+
       this.sessionProject = scope.project;
       recordSession(conversation, agent, session.info);
       await this.host.save();
@@ -504,6 +585,10 @@ export class SessionLink {
       this.usage.connected(session, conversation.cwd);
 
       return session;
+    } catch (error) {
+      if (!this.connected) this.shutdownFailed(error);
+
+      throw error;
     } finally {
       this.aborter = undefined;
     }
@@ -521,7 +606,15 @@ export class SessionLink {
     const starting = !this.live(selection.agent);
 
     try {
-      const session = await this.connect(selection.agent, undefined, selection);
+      const session = await this.connect(
+        selection.agent,
+        undefined,
+        selection,
+        'opening',
+      );
+
+      if (!session) throw new Refusal('Model change canceled', true);
+
       conversation.sessions[selection.agent] = await apply(session);
 
       try {
@@ -577,6 +670,14 @@ export class SessionLink {
         .map(({ id }) => id),
     );
 
+    // close can reject before the process exits. the UI stops listing its tools even earlier.
+    if (session) this.checkout.retainUntil(session.checkoutStopped);
+
+    this.disconnecting = true;
+    this.stopWatchingBackground?.();
+    this.stopWatchingBackground = undefined;
+    this.stopRestoring?.();
+    this.stopRestoring = undefined;
     this.connected = undefined;
     const keep = (id: string) => this.ownsFamiliar(id) || reviews.has(id);
     const ended = this.ended(keep);
@@ -592,7 +693,16 @@ export class SessionLink {
     });
 
     try {
-      await session?.close(stop);
+      if (!session) return;
+
+      try {
+        await session.close(stop);
+      } catch (error) {
+        this.shutdownFailed(error);
+
+        throw error;
+      }
+
       const record = this.host.record();
 
       if (!record) return;
@@ -600,6 +710,8 @@ export class SessionLink {
       delete record.process;
       await this.host.save();
     } finally {
+      this.disconnecting = false;
+      this.checkout.observe(undefined);
       this.connection = undefined;
       await Promise.all(this.answerUsage);
 
@@ -663,7 +775,7 @@ export class SessionLink {
           .join('\n\n');
     }
 
-    for (const event of events) this.host.background(event);
+    for (const event of events) this.host.output.background(event);
 
     return {
       native: undefined,
@@ -692,10 +804,7 @@ export class SessionLink {
         host.publish({ native: event.info, conversation });
     } else if (event.type === 'compacted') {
       this.compactions++;
-      const reference = conversation.sessions[agent];
-
-      if (reference) clearDelivery(reference);
-
+      recordCompaction(conversation, agent);
       host.persist(host.save());
       host.notice('Conversation compacted');
 
@@ -705,6 +814,9 @@ export class SessionLink {
 
       host.publish({ requests: [...host.snapshot().requests, event.request] });
     } else if (event.type === 'closed') {
+      if (this.connected)
+        this.checkout.retainUntil(this.connected.checkoutStopped);
+
       const ended = this.ended();
 
       host.publish({
@@ -741,11 +853,11 @@ export class SessionLink {
             ));
 
       if (this.live(agent) || finishing)
-        host.background(event, conversation.cwd);
+        host.output.background(event, conversation.cwd);
     } else if (event.type === 'command') {
       if (event.command.status === 'running') this.independentWrites++;
 
-      if (this.live(agent)) host.background(event, conversation.cwd);
+      if (this.live(agent)) host.output.background(event, conversation.cwd);
     } else if (event.type === 'running') {
       const live = this.live(agent);
 
@@ -775,7 +887,7 @@ export class SessionLink {
     } else if (event.type === 'reasoned') {
       if (this.live(agent)) host.publish({ reasonedAt: Date.now() });
     } else if (event.type === 'spell') {
-      host.display(castRow(event.cast, conversation.cwd));
+      host.output.display(castRow(event.cast, conversation.cwd));
     } else if (event.type === 'retracted') {
       for (const id of event.ids) {
         // found by suffix: a row can belong to an earlier activity, and a message streamed across a turn's start has one in each.
@@ -788,7 +900,7 @@ export class SessionLink {
           );
 
         for (const row of rows)
-          host.display({
+          host.output.display({
             id: row.id,
             kind: row.kind,
             text: '',
@@ -808,7 +920,7 @@ export class SessionLink {
         else tools.set(event.id, id);
       }
 
-      host.display(agentDisplay(event, id, agent, conversation.cwd));
+      host.output.display(agentDisplay(event, id, agent, conversation.cwd));
 
       if (event.type === 'tool')
         this.observe(event, id, conversation.cwd, commands, files);
@@ -864,7 +976,7 @@ export class SessionLink {
             this.host.snapshot().items.some((item) => item.id === id);
 
           if ((diff.length || text) && !files.closed && shown())
-            this.host.display({
+            this.host.output.display({
               id,
               kind: 'tool',
               title: '',

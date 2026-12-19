@@ -1,12 +1,14 @@
 import {
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
 } from 'react';
 import { Box, Text, measureElement, useInput, useWindowSize } from 'ink';
-import type { DOMElement } from 'ink';
+import type { DOMElement, ElementMetrics } from 'ink';
+import stringWidth from 'string-width';
 import type { Coordinator } from '../core/coordinator.js';
 import type { Snapshot } from '../core/snapshot.js';
 import type { JobWatch } from '../core/jobs/jobs.js';
@@ -48,7 +50,12 @@ import { useLiveState } from './useLiveState.js';
 import { useDrafts } from './input/useDrafts.js';
 import { usePromptHistory } from './input/usePromptHistory.js';
 import { useCompletion } from './input/useCompletion.js';
-import { useClick, usePointer, useWheel } from './terminal/mouse.js';
+import {
+  sameBounds,
+  useClick,
+  useFrame,
+  usePointer,
+} from './terminal/mouse.js';
 import type { Cell } from './terminal/mouse.js';
 import { transcriptViewport } from './transcript/viewport.js';
 import { visibleRows } from './transcript/visible-rows.js';
@@ -71,6 +78,25 @@ import { accent, colors, potion } from './theme.js';
 import { wrapSourceLines } from './wrap.js';
 
 const unwatched = () => () => {};
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+const queueRowLimit = 4096;
+
+/** bound the text Ink measures on every redraw. Ink clips the marker and prompt together. */
+function queuedPrompt(prompt: string, width: number) {
+  const text = oneLine(prompt);
+
+  for (const { segment, index } of graphemes.segment(text)) {
+    // a single cell can contain an unbounded number of combining marks.
+    if (text.length > queueRowLimit && index + segment.length >= queueRowLimit)
+      return text.slice(0, index) + '…';
+
+    width -= stringWidth(segment);
+
+    if (width < 0) return text.slice(0, index + segment.length);
+  }
+
+  return text;
+}
 
 function queueMerges(
   snapshot: Pick<
@@ -98,6 +124,7 @@ export function App({
   store,
   policy,
   checkConnection,
+  checkLaunch,
   copy,
 }: {
   coordinator: Coordinator;
@@ -115,6 +142,8 @@ export function App({
   policy?: Parameters<typeof delegation>[1];
   /** whether opencode's provider is connected, which /delegation asks the pinned opencode without it. */
   checkConnection?: Parameters<typeof delegation>[3];
+  /** why an opencode familiar can't start in a directory; without it, /delegation offers opencode whatever the conversation's directory. */
+  checkLaunch?: Parameters<typeof delegation>[4];
   onExit(): void;
 
   /** replaces Witch with a fresh one on this conversation; /restart does nothing without it. */
@@ -147,6 +176,7 @@ export function App({
   );
 
   const state = useSyncExternalStore(subscription, () => coordinator.snapshot);
+  const held = state.heldAnswer;
   const native = state.native;
   const model = native?.model;
 
@@ -213,6 +243,7 @@ export function App({
     jobs,
     policy,
     checkConnection,
+    checkLaunch,
     onExit,
     onRestart,
     toEnd: () => setTop(null),
@@ -235,8 +266,11 @@ export function App({
   const composer = useRef<InputHandle>(null);
   const previewHandle = useRef<PreviewHandle>(null);
 
-  const run = (operation: Promise<unknown>) => {
-    void operation.catch((error: unknown) => coordinator.report(error));
+  const run = (operation: Promise<unknown>, failed?: () => void) => {
+    void operation.catch((error: unknown) => {
+      failed?.();
+      coordinator.report(error);
+    });
   };
 
   const { browsing, recall, recalled, recalledLive, remember, browse, reset } =
@@ -283,7 +317,13 @@ export function App({
   const casting = useCasting(state.items);
   const transcriptBox = useRef<DOMElement>(null);
   const newMessagesBox = useRef<DOMElement>(null);
-  const pressedNewMessages = useRef(false);
+
+  const drawnNewMessages = useRef<{
+    node: DOMElement;
+    bounds: ElementMetrics;
+  }>(undefined);
+
+  const pressedNewMessages = useRef<Cell>(undefined);
   const liveAgent = state.native?.agent ?? state.conversation?.agent;
 
   /** a draft belongs to its conversation, so typing waits for the load or a switch to open one. */
@@ -299,7 +339,7 @@ export function App({
   const agent = agentActivity(state);
 
   const completion = useCompletion({
-    open: view.kind === 'chat' && composerPhase,
+    open: view.kind === 'chat' && composerPhase && held === undefined,
     focused: toolFocus.focused,
     focusedRef: toolFocus.focusedRef,
     liveAgent,
@@ -331,6 +371,16 @@ export function App({
 
   const chat = view.kind === 'chat' && !request && !recovering;
   const toolHint = toolFocus.focused ? toolHintLines(bodyWidth, diffHint) : [];
+
+  useFrame(() => {
+    if (!chat && !request) previewHandle.current = null;
+
+    const node = newMessagesBox.current;
+
+    drawnNewMessages.current = node
+      ? { node, bounds: measureElement(node) }
+      : undefined;
+  });
 
   const controls = {
     anchored: top !== null && seen.conversation === state.conversation?.id,
@@ -422,16 +472,16 @@ export function App({
       minimumTranscriptRows,
       Math.ceil((previewHeight - state.queue.length) / 2),
     ) + state.queue.length,
-    chat ? preview?.status : undefined,
+    bodyWidth,
+    chat ? preview : undefined,
   );
 
   const freeRows = previewSpace.body;
   const listFirst = Math.max(0, listSelected - listRows + 1);
 
-  // each shows one row, so a long paste is cleaned once and cut to it rather than on every render
   const queued = useMemo(
-    () => state.queue.map((prompt) => oneLine(prompt).slice(0, width)),
-    [state.queue, width],
+    () => state.queue.map((prompt) => queuedPrompt(prompt, bodyWidth)),
+    [state.queue, bodyWidth],
   );
 
   const boundary = state.items[contextStart(state.items) - 1];
@@ -461,18 +511,52 @@ export function App({
   const scrollTo = (row: number | null) =>
     setTop(row === null ? null : (transcript.anchorAt(row) ?? null));
 
-  // after the render that drew the focus hints, which can cover the row the selected tool was on
   const focusedStart = toolFocus.focused
     ? selectedTool && transcript.starts.get(selectedTool.id)
     : undefined;
 
-  useEffect(() => {
-    if (
+  const previousFocus = useRef<{
+    focused: boolean;
+    minimized?: string;
+    visibleTool?(): string | undefined;
+  }>({ focused: false });
+
+  // Tab and Restore can both cost transcript rows. Restore must respect a
+  // deliberate scroll away from the focused tool.
+  useLayoutEffect(() => {
+    const before = previousFocus.current;
+
+    const visible = (top: number, height: number) =>
       focusedStart !== undefined &&
-      (focusedStart < scrollTop || focusedStart >= scrollTop + transcriptHeight)
+      focusedStart >= top &&
+      focusedStart < top + height;
+
+    previousFocus.current = {
+      focused: toolFocus.focused,
+      minimized: chat && preview?.minimized ? preview.status.id : undefined,
+      visibleTool() {
+        // a wheel report can move the anchor in the same read as Restore.
+        const current = viewport(topRef.current, seenRef.current);
+
+        return visible(current.top, current.height)
+          ? selectedTool?.id
+          : undefined;
+      },
+    };
+
+    if (focusedStart === undefined || visible(scrollTop, transcriptHeight))
+      return;
+
+    if (
+      !before.focused ||
+      (chat &&
+        preview &&
+        !preview.minimized &&
+        before.minimized === preview.status.id &&
+        before.visibleTool?.() === selectedTool?.id)
     )
       scrollTo(focusedStart);
-  }, [toolFocus.focused]);
+  });
 
   /** scrolls from the latest position, so two page keys in one read move two pages. */
   const scrollBy = (rows: number, page = false) => {
@@ -490,19 +574,30 @@ export function App({
     return next !== top;
   };
 
-  /** records whether a press at `cell` is on the new-messages notice, which then takes the press, and returns it. */
-  const pressedOnNewMessages = ({ column, row }: Cell) => {
-    if (newMessagesBox.current) {
-      const box = measureElement(newMessagesBox.current);
+  const currentConversation = () =>
+    coordinator.snapshot.conversation?.id === state.conversation?.id;
 
-      pressedNewMessages.current =
-        column >= box.x &&
-        column < box.x + box.width &&
-        row >= box.y &&
-        row < box.y + box.height;
-    }
+  const chatShown = () =>
+    currentConversation() &&
+    viewRef.current.kind === 'chat' &&
+    (viewRef.current.coversRequest || !coordinator.snapshot.requests.length) &&
+    coordinator.snapshot.phase !== 'recovery';
 
-    return pressedNewMessages.current;
+  const onNewMessages = ({ column, row }: Cell) => {
+    const drawn = drawnNewMessages.current;
+
+    if (!drawn || drawn.node !== newMessagesBox.current || !chatShown())
+      return false;
+
+    const { x, y, width, height } = drawn.bounds;
+
+    return (
+      column >= x &&
+      column < x + width &&
+      row >= y &&
+      row < y + height &&
+      sameBounds(drawn.bounds, measureElement(drawn.node))
+    );
   };
 
   const markerAt = (anchor: ScrollAnchor, column: number) => {
@@ -514,9 +609,6 @@ export function App({
       ? item
       : undefined;
   };
-
-  const currentConversation = () =>
-    coordinator.snapshot.conversation?.id === state.conversation?.id;
 
   const copySelection = (text: string) => copy?.(text, showCopied);
 
@@ -535,12 +627,8 @@ export function App({
     width,
     bodyWidth,
     box: transcriptBox,
-    shown: () =>
-      currentConversation() &&
-      viewRef.current.kind === 'chat' &&
-      (viewRef.current.coversRequest ||
-        !coordinator.snapshot.requests.length) &&
-      coordinator.snapshot.phase !== 'recovery',
+    top: scrollTop,
+    shown: chatShown,
     viewport: () => {
       const current = viewport(topRef.current, seenRef.current);
 
@@ -550,7 +638,8 @@ export function App({
       };
     },
     scrollBy,
-    covers: pressedOnNewMessages,
+    covers: () => !!pressedNewMessages.current,
+    previewHandle,
     copy: copySelection,
     markerAt: (anchor, column) => !!markerAt(anchor, column),
   });
@@ -633,6 +722,7 @@ export function App({
     const text = snapshot.takenBack;
 
     if (
+      snapshot.heldAnswer !== undefined ||
       text === undefined ||
       (snapshot.phase !== 'error' &&
         !queueMerges({ ...snapshot, queue: [text] }, draftToAppend()))
@@ -643,6 +733,12 @@ export function App({
   };
 
   const changeComposer = (value: string, cursor: number) => {
+    if (held !== undefined) {
+      setBuffer({ value, cursor });
+
+      return;
+    }
+
     const previous = bufferRef.current;
     const next = { value, cursor };
     setDraft(shownConversation, value);
@@ -667,6 +763,29 @@ export function App({
   const submitComposer = (text: string) => {
     // the Enter that follows a picker choice in one read was typed before the chosen command's view could open
     if (commandViews.chosenInRead.current) return false;
+
+    if (held !== undefined) {
+      if (parseCommands(text, coordinator.snapshot.skills)) return false;
+
+      const original = state.queue[held]!;
+
+      if (
+        coordinator.composer.resolve(shownConversation, held, original, text)
+      ) {
+        reset();
+
+        // withdrawing the first of two identical answers leaves the same editor mounted.
+        if (
+          coordinator.snapshot.heldAnswer === held &&
+          coordinator.snapshot.queue[held] === original
+        )
+          composer.current?.set({ value: original, cursor: original.length });
+      }
+
+      return false;
+    }
+
+    if (coordinator.snapshot.heldAnswer !== undefined) return false;
 
     const open = shownList(bufferRef.current);
 
@@ -721,7 +840,7 @@ export function App({
   useEffect(() => {
     if (
       (state.phase === 'error' ||
-        (state.phase === 'idle' && !state.queueOwned)) &&
+        (state.phase === 'idle' && !state.queueOwned && held === undefined)) &&
       state.queue.length
     )
       unqueue();
@@ -755,8 +874,9 @@ export function App({
   }, [recovery, conflict, cwd, bodyWidth]);
 
   usePointer((pointer, cell, presses) => {
-    if (pointer === 'press' || pointer === 'release')
-      pressedNewMessages.current = false;
+    if (pointer === 'press')
+      pressedNewMessages.current = onNewMessages(cell) ? cell : undefined;
+    else if (pointer === 'release') pressedNewMessages.current = undefined;
 
     selection.point(pointer, cell, presses);
   });
@@ -764,10 +884,10 @@ export function App({
   useClick(() => {
     if (
       pressedNewMessages.current &&
-      newMessagesBox.current &&
+      onNewMessages(pressedNewMessages.current) &&
       viewport(topRef.current, seenRef.current).newMessages
     ) {
-      pressedNewMessages.current = false;
+      pressedNewMessages.current = undefined;
       setTop(null);
     }
 
@@ -777,19 +897,18 @@ export function App({
     if (tool) toolFocus.toggle(tool, transcript.members(tool.id));
   });
 
-  useWheel((rows, cell) => {
-    if (chat && !previewHandle.current?.wheel(rows, cell)) {
-      if (scrollBy(rows)) selection.point('wheel', cell);
-    }
-  });
-
   useInput((input, key) => {
     if (key.eventType === 'release') return;
 
     if (key.ctrl && input === 'c') {
       // a second Ctrl+C while closing quits without waiting for the agent; a request can outlive its turn into recovery
       if (state.phase === 'closing' || state.phase === 'recovery') onExit();
-      else if (busy || state.requests.length || batches.pending) {
+      else if (
+        busy ||
+        state.requests.length ||
+        batches.pending ||
+        coordinator.snapshot.waitingForUsage
+      ) {
         run(coordinator.interrupt());
         batches.cancel();
         dismissPicker(false);
@@ -819,7 +938,9 @@ export function App({
       if (
         key.escape &&
         !modified &&
-        (state.pendingModel || coordinator.switchAwaitingRecovery)
+        (state.pendingModel ||
+          coordinator.switchAwaitingRecovery ||
+          coordinator.reviewFollowUpActive)
       ) {
         run(coordinator.interrupt());
         batches.cancel();
@@ -866,6 +987,8 @@ export function App({
       else if (
         busy ||
         batches.pending ||
+        coordinator.snapshot.waitingForUsage ||
+        coordinator.reviewFollowUpActive ||
         state.phase === 'cleaning' ||
         coordinator.snapshot.sourceReserved ||
         // a memory edit can start or leave its pending row for editing before the next render
@@ -914,11 +1037,14 @@ export function App({
           currentConversation() &&
           coordinator.snapshot.requests[0]?.id === request.id
         }
-        preview={coordinator.coordination?.preview}
+        preview={preview}
+        previewHandle={previewHandle}
         width={bodyWidth}
         height={bodyHeight}
         cwd={cwd}
-        respond={(response) => run(coordinator.respond(request.id, response))}
+        respond={(response, failed) =>
+          run(coordinator.respond(request.id, response), failed)
+        }
       />
     );
   else if (state.phase === 'recovery') {
@@ -963,9 +1089,7 @@ export function App({
       height: transcriptHeight,
       casting,
       starts: transcript.starts,
-      selectedRow: toolFocus.focused
-        ? transcript.starts.get(selectedTool?.id ?? '')
-        : undefined,
+      selectedRow: focusedStart,
       ends: selection.ends,
       width: bodyWidth,
     });
@@ -988,9 +1112,9 @@ export function App({
         </Box>
         <Preview
           ref={previewHandle}
-          owner={coordinator.coordination?.preview}
+          pane={preview}
           width={bodyWidth}
-          height={previewSpace.preview}
+          layout={previewSpace}
         />
         <Box height={fitted.message} overflow="hidden" flexShrink={0}>
           {agent?.message && (
@@ -1021,7 +1145,9 @@ export function App({
           <Box height={queueRows} flexDirection="column" overflow="hidden">
             {queued.slice(0, queueRows).map((prompt, index) => (
               <Text key={index} dimColor wrap="truncate-end">
-                {`❯ ${prompt}`}
+                {index === held
+                  ? `Edit reply without its question ❯ ${prompt}`
+                  : `❯ ${prompt}`}
               </Text>
             ))}
           </Box>
@@ -1033,7 +1159,7 @@ export function App({
           flexShrink={0}
           justifyContent="center"
         >
-          {newMessages && (
+          {newMessages && fitted.gap > 0 && (
             <Box ref={newMessagesBox}>
               <Text color={accent} inverse>
                 {' ↓ New messages '}
@@ -1068,23 +1194,35 @@ export function App({
           flexShrink={0}
         >
           <Input
-            key={state.conversation?.id ?? 'initial'}
+            key={
+              held === undefined
+                ? shownConversation
+                : JSON.stringify([shownConversation, held, state.queue[held]])
+            }
             width={composerWidth}
             height={composerRows}
-            shell
+            shell={held === undefined}
             active={!toolFocus.focused && composerPhase}
             ref={composer}
-            initialValue={draftOf(drafts, state) ?? ''}
+            initialValue={
+              held === undefined
+                ? (draftOf(drafts, state) ?? '')
+                : state.queue[held]
+            }
             placeholder={
-              state.queue.length
-                ? queueMerges(state, draft)
-                  ? 'Press ↑ to edit queued messages'
-                  : 'Messages remain queued'
-                : undefined
+              held !== undefined
+                ? 'Press Enter to remove this reply'
+                : state.waitingForUsage
+                  ? 'Waiting for included usage. Esc stops delivery.'
+                  : state.queue.length
+                    ? queueMerges(state, draft)
+                      ? 'Press ↑ to edit queued messages'
+                      : 'Messages remain queued'
+                    : undefined
             }
             onChange={changeComposer}
             onSubmit={submitComposer}
-            onArrow={arrow}
+            onArrow={held === undefined ? arrow : undefined}
             shiftArrows={selection.active}
             onPaste={coordinator.paste}
           />

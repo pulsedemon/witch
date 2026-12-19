@@ -26,9 +26,11 @@ import {
   checkTaskRelease,
   checkTaskTake,
   emptySnapshot,
+  isReviewAction,
   type ClaimOwner,
   type CoordinationAction,
   type CoordinationSnapshot,
+  type RequestReview,
   type SelectionScope,
 } from './coordination-state.js';
 import type { Reviewers } from '../review/reviewers.js';
@@ -66,7 +68,7 @@ import {
 } from './control-dispatch.js';
 import { PresencePublisher } from './presence.js';
 import { QueuedWrites } from './queued-writes.js';
-import { checkAnswering, type PeerRequest } from './peer-requests.js';
+import type { PeerRequest } from './peer-requests.js';
 import { Preview } from '../preview.js';
 import type { PeerAnswer } from './peer-answers.js';
 import type { Conversation, ProcessIdentity } from '../state.js';
@@ -161,8 +163,7 @@ export class SessionCoordination {
   private host!: ControlHost;
   private familiarHost!: ControlHost;
   private live?: () => AgentSession | undefined;
-  /** records an agent's `--review` request, or throws the reason it can't run. */
-  requestReview?: (files: string, deadline?: number) => void | Promise<void>;
+  requestReview?: RequestReview;
   /** answers `--route` outside the serialized claim queue, so background claim work doesn't delay it. */
   router?: ReturnType<typeof router>;
   ownFamiliars?: Pick<Reviewers, 'report' | 'update'>;
@@ -330,7 +331,6 @@ export class SessionCoordination {
     if (!identity) throw new Error('Witch process identity is unavailable.');
 
     const registry = await CoordinationStore.open(store);
-    const saved = await registry.takeQueuedWrites();
 
     const coordination = new SessionCoordination(
       store,
@@ -375,13 +375,16 @@ export class SessionCoordination {
         () => coordination.recover('familiar-control'),
         { concurrent: familiarConcurrency, slow: slow('familiar') },
       );
+
+      const saved = await registry.takeQueuedWrites();
+      saved.forEach((write) => coordination.writes.push(write));
     } catch (error) {
-      await coordination.host.close();
+      const { host, familiarHost } = coordination;
+      await Promise.allSettled([host.close(), familiarHost?.close()]);
 
       throw error;
     }
 
-    coordination.writes.push(...saved);
     void coordination.writes.flush();
     coordination.timer = setInterval(() => coordination.tick(), 2000);
     coordination.timer.unref();
@@ -467,7 +470,7 @@ export class SessionCoordination {
       const deadline = Date.now() + activationBudget;
       const state: RequestState = { deadline };
 
-      for (const claim of await this.registry.claims()) {
+      for (const claim of await this.registry.claims(deadline)) {
         if (claim.owner.conversation === conversation.id && !claim.process)
           await this.registry.adoptClaim(
             claim.owner,
@@ -483,7 +486,7 @@ export class SessionCoordination {
         if (
           claim.owner.conversation !== conversation.id &&
           sameProcess(claim.process, this.process) &&
-          !(await this.store.isOpen(claim.owner.conversation))
+          !(await this.registry.conversationOpen(claim.owner, deadline))
         )
           this.claimReleases.add(claim.owner.conversation);
       }
@@ -586,8 +589,8 @@ export class SessionCoordination {
     this.presence.schedule();
   }
 
-  observedPullRequest(project: string) {
-    return pullRequestForStatus(this.repository, project);
+  observedPullRequest(project: string, bound = false) {
+    return pullRequestForStatus(this.repository, project, bound);
   }
 
   updateRepository(repository: Repository | undefined): void {
@@ -1154,20 +1157,18 @@ export class SessionCoordination {
       action.kind === 'preview-close'
     ) {
       this.admit(request);
-      checkAnswering(this.state?.answering, action);
 
       return Promise.resolve(this.preview.answer(action));
     }
 
-    if (action.kind === 'review') {
+    if (isReviewAction(action)) {
       this.admit(request);
-      checkAnswering(this.state?.answering, action);
 
       if (!this.requestReview)
         throw new Error('This Witch cannot run reviews.');
 
       return Promise.resolve(
-        this.requestReview(action.files, request.deadline),
+        this.requestReview(action.files, request.deadline, action),
       ).then(() => ({ kind: 'review', admitted: true }));
     }
 
@@ -1179,11 +1180,10 @@ export class SessionCoordination {
       return this.router(request.action);
     }
 
-    const answered = answerUnserialized(this.control, request);
-
-    if (answered) return answered;
-
-    return this.serialize(() => dispatchControl(this.control, request, false));
+    return (
+      answerUnserialized(this.control, request) ??
+      this.serialize(() => dispatchControl(this.control, request, false))
+    );
   }
 
   private refreshProject(active: Activation, deadline?: number): Promise<void> {

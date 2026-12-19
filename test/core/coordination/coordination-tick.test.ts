@@ -8,7 +8,7 @@ import { test, vi } from 'vitest';
 import type { SessionCoordination } from '../../../src/core/coordination/coordination.js';
 import type { SessionPresence } from '../../../src/core/coordination/coordination-state.js';
 import type { PullRequest } from '../../../src/core/repository/pull-requests.js';
-import { callControl } from '../../../src/persistence/control.js';
+import { controlWindow } from '../../../src/persistence/control-window.js';
 import {
   CoordinationStore,
   DeadlineExpired,
@@ -86,7 +86,7 @@ async function idle(register: RegisterCleanup, signal: AbortSignal) {
   return { ...fixture, a, own };
 }
 
-/** a peer in project A's project whose process is a child that can be ended. */
+/** a peer in A's project whose child process the test can stop. */
 async function livePeer(
   register: RegisterCleanup,
   f: Awaited<ReturnType<typeof idle>>,
@@ -126,6 +126,28 @@ async function livePeer(
 
 const peers = (coordination: SessionCoordination) =>
   coordination.snapshot.peers.map(({ presence }) => presence.id);
+
+/** the tick clock freezes the mailbox's retry clock. exercise the same serialized peers handler directly. */
+async function holdPeers(
+  { a, own }: Awaited<ReturnType<typeof idle>>,
+  ready: Promise<unknown>,
+) {
+  const answer = a.coordination['handle']({
+    version: 1,
+    id: randomUUID(),
+    conversation: own.id,
+    activation: own.activation,
+    deadline: Date.now() + controlWindow,
+    action: { kind: 'peers' },
+  });
+
+  await Promise.race([
+    ready,
+    answer.then(() => assert.fail('peers answered before the held read')),
+  ]);
+
+  return { answer };
+}
 
 const ledgerFailure = (coordination: SessionCoordination) =>
   coordination['failures'].get('ledger')?.message;
@@ -317,6 +339,7 @@ test('a refresh that publishes nothing is retried on the next unchanged tick', a
   );
 
   t.onTestFinished(() => {
+    held.resolve();
     vi.restoreAllMocks();
   });
 
@@ -404,6 +427,7 @@ test('a standing project failure retries one project read at a time', async (t) 
   });
 
   t.onTestFinished(() => {
+    held.resolve();
     vi.restoreAllMocks();
   });
 
@@ -465,6 +489,7 @@ test('project reads land in the order they started', async (t) => {
   });
 
   t.onTestFinished(() => {
+    first.resolve();
     vi.restoreAllMocks();
   });
 
@@ -597,8 +622,7 @@ test("a peers request whose ledger read outlasts a tick's bounded read still ans
     vi.restoreAllMocks();
   });
 
-  const answer = callControl(await f.a.binding(), { kind: 'peers' });
-  await holding.promise;
+  const { answer } = await holdPeers(f, holding.promise);
   await f.registry.publish(otherPresence(f.own));
   await tick(f.a.coordination);
   assert.match(ledgerFailure(f.a.coordination) ?? '', /expired/);
@@ -663,8 +687,11 @@ test("a peers request still answers when a tick's later read has its probe kille
     vi.restoreAllMocks();
   });
 
-  const answer = callControl(await f.a.binding(), { kind: 'peers' });
-  await Promise.all([holding.promise, read.promise]);
+  const { answer } = await holdPeers(
+    f,
+    Promise.all([holding.promise, read.promise]),
+  );
+
   await f.registry.publish(otherPresence(f.own));
   await tick(f.a.coordination);
   assert.ok(killed, "the tick's read got the ledger");

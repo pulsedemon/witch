@@ -8,7 +8,7 @@ import { CodexAdapter } from '../../../src/agents/codex/adapter.js';
 import type { RpcMessage } from '../../../src/agents/codex/json-rpc.js';
 import { Coordinator } from '../../../src/core/coordinator.js';
 import { StateStore } from '../../../src/persistence/store.js';
-import { frameWriter, turnFrame } from '../../fixtures/codex-adapter.js';
+import { coordinatorFrames, turnFrame } from '../../fixtures/codex-adapter.js';
 import { unitFixture } from '../../fixtures/coordinator.js';
 import { EmptyMemory } from '../../fixtures/empty-memory.js';
 import { scratch } from '../../fixtures/scratch.js';
@@ -72,10 +72,7 @@ async function codexCoordinator() {
   );
 
   await coordinator.initialize(cwd);
-
-  const emit = frameWriter(cwd, (text) =>
-    coordinator.snapshot.items.some((item) => item.text === text),
-  );
+  const emit = coordinatorFrames(cwd, coordinator);
 
   return { coordinator, calls, emit };
 }

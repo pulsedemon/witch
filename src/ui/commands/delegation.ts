@@ -1,4 +1,7 @@
-import { checkOpencodeConnection } from '../../agents/opencode/connection.js';
+import {
+  checkOpencodeConnection,
+  opencodeConnected,
+} from '../../agents/opencode/connection.js';
 import type { AccountReading } from '../../agents/types.js';
 import { refreshWait } from '../../core/runtime/router.js';
 import {
@@ -6,11 +9,17 @@ import {
   family,
   missing,
   readOnlyRefusal,
+  reviewSeatAt,
   resolve,
   ruleFor,
   work,
 } from '../../core/runtime/routing.js';
-import { routingView } from '../../core/runtime/familiar-only.js';
+import {
+  familiarOnlyInstalled,
+  launchReason,
+  routingView,
+} from '../../core/runtime/familiar-only.js';
+import type { LaunchCheck } from '../../core/runtime/familiar-only.js';
 import { modelName } from '../../core/runtime/models.js';
 import type { Catalog, Policy } from '../../core/runtime/routing.js';
 import type { Coordinator } from '../../core/coordinator.js';
@@ -19,6 +28,10 @@ import type { DelegationStore } from '../../persistence/delegation.js';
 
 const delegationUsage =
   '/delegation <kind> <auto|same|other|both|runtime[:model or family]|clear>, /delegation family <runtime> <family>, /delegation effort <runtime> <effort> or /delegation shift <1-100|off>';
+
+/** why a runtime isn't offered, as a sentence; a launch refusal already ends in a period. */
+const absent = (runtime: string, catalog: Catalog) =>
+  missing(runtime, catalog).replace(/\.?$/, '.');
 
 /** the policy with one change from `/delegation`'s argument, or what is wrong with it. */
 export function changeDelegation(
@@ -42,7 +55,7 @@ export function changeDelegation(
   }
 
   if (first === 'family' && second && third) {
-    if (!installed.includes(second)) return `${missing(second, catalog)}.`;
+    if (!installed.includes(second)) return absent(second, catalog);
 
     const resolved = family(second, third, catalog);
 
@@ -52,7 +65,7 @@ export function changeDelegation(
   }
 
   if (first === 'effort' && second && third) {
-    if (!installed.includes(second)) return `${missing(second, catalog)}.`;
+    if (!installed.includes(second)) return absent(second, catalog);
 
     return catalog.models.some(
       ({ agent, efforts }) => agent === second && efforts.includes(third),
@@ -66,7 +79,7 @@ export function changeDelegation(
   if (!kind.success || !second || third) return `Use ${delegationUsage}.`;
 
   if (kind.data === 'review' && second === 'auto')
-    return 'Use both for automatic review coverage; auto is for planning, implementation and investigation.';
+    return 'Use /delegation review clear for default review coverage; both skips its seat handover, and auto is for planning, implementation and investigation.';
 
   const rules = { ...policy.work };
 
@@ -81,7 +94,7 @@ export function changeDelegation(
 
     if (!runtime || model === '') return `Use ${delegationUsage}.`;
 
-    if (!installed.includes(runtime)) return `${missing(runtime, catalog)}.`;
+    if (!installed.includes(runtime)) return absent(runtime, catalog);
 
     if (
       kind.data === 'implementation' &&
@@ -125,10 +138,16 @@ export function delegationPage(
       `${runtime} no reading`,
   );
 
+  const familiarOnly = catalog.familiarOnly?.join(' or ');
+
   return [
-    'With no rule, review requests a familiar on every runtime; other work balances remaining allowance, reset timing and active workload. Explicit rules set the intended placement.',
+    `With no rule, review requests a familiar on every runtime that drives conversations; other work ${policy.shiftAt === null ? 'is not moved for capacity' : 'balances remaining allowance, reset timing and active workload where their readings are known'}. Explicit rules set the intended placement.`,
     '',
-    ...work.options.map((kind) => `${kind.padEnd(16)}${ruleFor(policy, kind)}`),
+    // an unset review rule isn't the explicit `both`, which skips the seat handover
+    ...work.options.map(
+      (kind) =>
+        `${kind.padEnd(16)}${ruleFor(policy, kind)}${kind === 'review' && policy.work.review === undefined ? ' (default)' : ''}`,
+    ),
     '',
     'Families, each at its newest model',
     ...families,
@@ -136,9 +155,21 @@ export function delegationPage(
       ([runtime, reason]) => `${runtime}  ${reason}`,
     ),
     '',
-    policy.shiftAt === null
-      ? 'Automatic movement is off; auto keeps work on the runtime asking.'
-      : `At ${policy.shiftAt}% usage, protect the remaining allowance for active coordinators. Unknown activity keeps that protection. Usable credits keep a runtime's own work; shifted model rules use a comparable model.${catalog.familiarOnly?.length ? ` Work other than implementation moves to ${catalog.familiarOnly.join(' or ')} before credits or protected allowance when no runtime has unprotected allowance.` : ''}`,
+    [
+      policy.shiftAt === null
+        ? 'Capacity shifts are off: work stays where its rule places it, and a runtime that ran out refuses it.'
+        : `At ${policy.shiftAt}% usage, protect the remaining allowance for active coordinators. Unknown activity keeps that protection. Usable credits keep a runtime's own work; shifted model rules use a comparable model.${familiarOnly ? ` When no eligible runtime has verified unreserved included usage, work other than implementation can move to ${familiarOnly} ahead of another runtime's credits or protected allowance; an unpinned request at a tier ${familiarOnly} has no family for takes those credits first.` : ''}`,
+      ...(familiarOnly
+        ? [
+            `Automatic planning and investigation at the cheap tier start on ${familiarOnly} unless it ran out or a current reading shows it can't spend.`,
+            ...(policy.shiftAt === null || policy.work.review !== undefined
+              ? []
+              : [
+                  `A review with no rule gives ${familiarOnly} the seat of the conversational runtime with the highest usage at or over ${reviewSeatAt}% in the current windows that apply to the model its own review seat runs, counting one that ran out of usage or allows no included usage as full whatever its percentage, when the request sits out neither a conversational runtime nor ${familiarOnly}, another seat stays on a conversational runtime and ${familiarOnly} has a model at the request's tier, the standard tier when it names none, that runs the review effort, even from a runtime whose usable credits would keep its work, unless ${familiarOnly} ran out of usage or a current reading shows it can't spend; /delegation review both turns this off, and capacity shifts still apply.`,
+                ]),
+          ]
+        : []),
+    ].join(' '),
     '',
     "Review effort preferences, in place of each runtime's own setting; a listed model that lacks one gets a lower listed effort or a refusal",
     ...installed.map(
@@ -160,17 +191,32 @@ export async function delegation(
   checkConnection: (
     signal: AbortSignal,
   ) => Promise<boolean | undefined> = checkOpencodeConnection,
+  checkLaunch?: LaunchCheck,
 ): Promise<string | undefined> {
-  const { snapshot } = coordinator;
+  const deadline = AbortSignal.timeout(refreshWait);
+  const cwd = coordinator.snapshot.conversation?.cwd;
 
-  const { installed, catalog } = routingView(
-    snapshot,
-    await checkConnection(AbortSignal.timeout(refreshWait)),
-  );
+  const [connected, refusal] = await Promise.all([
+    checkConnection(deadline),
+    checkLaunch && cwd && familiarOnlyInstalled()
+      ? launchReason(checkLaunch, cwd, deadline)
+      : undefined,
+  ]);
 
+  /** built at each use: the snapshot can change, and the shared check can succeed, during the file reads and writes. */
+  const view = () =>
+    routingView(
+      coordinator.snapshot,
+      opencodeConnected() || connected,
+      undefined,
+      refusal,
+    );
+
+  // read after the connection wait, so a change another Witch saves during it isn't written back
   let current = (await policy?.read()) ?? defaultPolicy;
 
   if (argument) {
+    const { catalog, installed } = view();
     const changed = changeDelegation(argument, current, catalog, installed);
 
     if (typeof changed === 'string' || !policy) {
@@ -188,10 +234,12 @@ export async function delegation(
     current = changed;
   }
 
+  const { catalog, installed } = view();
+
   return delegationPage(
     current,
     catalog,
-    snapshot.accounts,
+    coordinator.snapshot.accounts,
     installed,
     Date.now(),
   );

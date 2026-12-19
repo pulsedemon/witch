@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { watch } from 'node:fs';
 import { access } from 'node:fs/promises';
 import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 
@@ -60,17 +61,21 @@ export const eventually = (
   );
 
 /** `promise`, or a rejection with the signal's reason once it aborts, such as a test's `signal` at its timeout. */
-export function unlessAborted<T>(promise: Promise<T>, signal: AbortSignal) {
-  return Promise.race([
-    promise,
-    new Promise<never>((_, reject) => {
-      signal.throwIfAborted();
+export async function unlessAborted<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+) {
+  const aborted = Promise.withResolvers<never>();
+  const stop = () => aborted.reject(signal.reason);
+  signal.addEventListener('abort', stop, { once: true });
 
-      signal.addEventListener('abort', () => reject(signal.reason), {
-        once: true,
-      });
-    }),
-  ]);
+  try {
+    if (signal.aborted) stop();
+
+    return await Promise.race([aborted.promise, promise]);
+  } finally {
+    signal.removeEventListener('abort', stop);
+  }
 }
 
 export const exists = (path: string) =>
@@ -78,6 +83,81 @@ export const exists = (path: string) =>
     () => true,
     () => false,
   );
+
+/** subscribe before the first read, including changes racing an asynchronous read. */
+export async function onChange(
+  subscribe: (notify: () => void) => () => void,
+  ready: () => boolean | Promise<boolean>,
+  limit: string | AbortSignal,
+): Promise<true> {
+  if (typeof limit !== 'string') limit.throwIfAborted();
+
+  let next = Promise.withResolvers<void>();
+  const off = subscribe(() => next.resolve());
+  let waiting = true;
+
+  const wait = async (): Promise<true> => {
+    while (waiting && !(await ready())) {
+      await next.promise;
+      next = Promise.withResolvers<void>();
+    }
+
+    return true;
+  };
+
+  try {
+    return await (typeof limit === 'string'
+      ? within(wait(), 3000, limit)
+      : unlessAborted(wait(), limit));
+  } finally {
+    waiting = false;
+    next.resolve();
+    off();
+  }
+}
+
+/** the file must already exist and be written in place. a rename replaces the watched inode. */
+export const written = (
+  file: string,
+  ready: () => Promise<boolean>,
+  signal?: AbortSignal,
+) =>
+  onChange(
+    (notify) => {
+      const watcher = watch(file, { persistent: false }, notify);
+
+      return () => watcher.close();
+    },
+    ready,
+    signal ?? file,
+  );
+
+export function eventLog<T>() {
+  const events: T[] = [];
+  const listeners = new Set<() => void>();
+
+  return {
+    events,
+    record(event: T) {
+      events.push(event);
+
+      for (const notify of listeners) notify();
+    },
+    received: (
+      match: (event: T) => boolean,
+      limit: string | AbortSignal = 'Fixture event',
+    ) =>
+      onChange(
+        (notify) => {
+          listeners.add(notify);
+
+          return () => listeners.delete(notify);
+        },
+        () => events.some(match),
+        limit,
+      ),
+  };
+}
 
 export async function appears(path: string, what = path) {
   await until(what, () => exists(path));
