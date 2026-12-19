@@ -78,6 +78,14 @@ const readOnlyReview =
 const turnSummaries = new Map();
 
 const notify = (method, params) => {
+  if (params.threadId === 'native-thread')
+    params = {
+      ...params,
+      threadId: answering ? 'answer-thread' : mainThreadId,
+    };
+  else if (answering && params.threadId)
+    params = { ...params, threadId: 'answer-thread' };
+
   const key = `${params.threadId}/${params.turnId ?? params.turn?.id}`;
   const { item, turn } = params;
 
@@ -97,21 +105,14 @@ const notify = (method, params) => {
       summary &&
       (reviewMode || readOnlyReview) &&
       turn.status === 'completed' &&
+      Array.isArray(turn.items) &&
       !turn.items.length &&
       reviewMode !== 'empty-summary'
     )
       params = { ...params, turn: { ...turn, items: [summary] } };
   }
 
-  send({
-    method,
-    params:
-      params.threadId === 'native-thread'
-        ? { ...params, threadId: answering ? 'answer-thread' : mainThreadId }
-        : answering && params.threadId
-          ? { ...params, threadId: 'answer-thread' }
-          : params,
-  });
+  send({ method, params });
 };
 
 const file = (name) => join(process.cwd(), name);
@@ -251,7 +252,7 @@ const spellTurn = (prompt, input, turnId) => {
     // a thread that never started a turn here is no familiar
     readSpell('stray-thread', 'stray-turn', 'stray-read');
   } else {
-    // a familiar's own read, and its nested child's, sent twice
+    // a familiar reads once and its nested child twice
     readSpell('native-thread', turnId, 'read-1');
 
     notify('turn/started', {
@@ -286,12 +287,6 @@ const shellItem = (method, command, fields) =>
       cwd: process.cwd(),
       ...fields,
     },
-  });
-
-const finishShell = (status) =>
-  notify('turn/completed', {
-    threadId: 'native-thread',
-    turn: { id: 'turn-shell', status, error: null },
   });
 
 const window = (usedPercent, windowDurationMins, resetsAt) => ({
@@ -739,11 +734,13 @@ for await (const line of lines) {
   }
 
   if (request.method === 'account/rateLimits/read') {
-    if (mode === 'no-limits' || reviewMode === 'bad-rpc-error')
+    if (reviewMode === 'bad-rpc-error')
       send({
         id: request.id,
         error: { message: 'rate limits need a ChatGPT login' },
       });
+    else if (mode === 'no-limits')
+      reject(-32600, 'rate limits need a ChatGPT login');
     else if (mode === 'initial-account' || existsSync(file('hold-account')))
       deferReply('account', ++accountReads, request);
     else if (existsSync(file('account-usage.json')))
@@ -778,12 +775,7 @@ for await (const line of lines) {
     request.method === 'thread/resume' &&
     request.params.threadId !== mainThreadId
   )
-    send({
-      id: request.id,
-      error: {
-        message: `no rollout found for thread id ${request.params.threadId}`,
-      },
-    });
+    reject(-32600, `no rollout found for thread id ${request.params.threadId}`);
 
   if (
     request.method === 'thread/start' ||
@@ -935,7 +927,7 @@ for await (const line of lines) {
 
       notify('turn/started', {
         threadId: 'native-thread',
-        turn: { id: 'turn-shell', status: 'inProgress' },
+        turn: { id: 'turn-shell', status: 'inProgress', items: [] },
       });
 
       shellItem('item/started', command, { status: 'inProgress' });
@@ -946,7 +938,7 @@ for await (const line of lines) {
         aggregatedOutput: 'finished before refusal',
       });
 
-      finishShell('completed');
+      finish('completed', null, 'turn-shell');
 
       notify('error', {
         error: { message: 'shell refusal barrier' },
@@ -970,7 +962,7 @@ for await (const line of lines) {
 
     notify('turn/started', {
       threadId: 'native-thread',
-      turn: { id: 'turn-shell', status: 'inProgress' },
+      turn: { id: 'turn-shell', status: 'inProgress', items: [] },
     });
 
     shellItem('item/started', command, { status: 'inProgress' });
@@ -978,12 +970,12 @@ for await (const line of lines) {
     if (command === 'hold') {
       shellHeld = true;
 
-      // without a turn/started handler, close would wait on the interrupt forever, so the release ends the turn
+      // the release ends the turn, so cleanup finishes before the shutdown deadline
       void held().then(() => {
         if (!shellHeld) return;
 
         shellHeld = false;
-        finishShell('interrupted');
+        finish('interrupted', null, 'turn-shell');
       });
 
       continue;
@@ -1002,12 +994,20 @@ for await (const line of lines) {
       aggregatedOutput: 'hi\n',
     });
 
-    finishShell('completed');
+    finish('completed', null, 'turn-shell');
 
     continue;
   }
 
   if (request.method === 'turn/interrupt' && shellHeld) {
+    const { threadId, turnId } = request.params;
+
+    if (threadId !== mainThreadId || turnId !== 'turn-shell') {
+      reject(-32600, 'no active turn to interrupt');
+
+      continue;
+    }
+
     shellHeld = false;
     record('interrupt.json', request);
     reply({});
@@ -1018,7 +1018,7 @@ for await (const line of lines) {
       aggregatedOutput: 'command aborted by user',
     });
 
-    finishShell('interrupted');
+    finish('interrupted', null, 'turn-shell');
 
     continue;
   }
@@ -1119,7 +1119,7 @@ for await (const line of lines) {
         phase: 'final_answer',
       };
 
-      // one write, so the reader dispatches every frame before an awaiting continuation runs
+      // the frames are written together; a pipe can still split them between reads
       const frames = [
         { id: request.id, result: dispatchReply(reviewMode) },
         {
