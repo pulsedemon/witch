@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { open, readFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import {
   closeReport,
   FamiliarReports,
+  finishFamiliar,
   settlePlanReview,
 } from '../../src/cli/familiar-run.js';
 import type { PlanReview } from '../../src/cli/plan-review.js';
@@ -58,6 +60,49 @@ test('held progress waits for release, and a terminal report still goes out whil
     await reports.finish({ status: 'completed', tools: 2, report: 'Done.' });
     assert.deepEqual(statuses, ['running', 'completed']);
   } finally {
+    await host.close();
+  }
+});
+
+test('a reporting failure first met at settlement is named in the saved report even when the answer quotes it', async () => {
+  const root = await scratch('witch-familiar-settlement-');
+  const directory = join(root, 'control');
+
+  const host = await ControlHost.open(
+    directory,
+    async () => ({ kind: 'error', message: 'refused' }),
+    () => {},
+  );
+
+  const reportFile = join(root, 'report.txt');
+  const file = await open(reportFile, 'w');
+  const answer = 'The log ends: Familiar reporting failed: refused';
+  const printed = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+
+  try {
+    const code = await finishFamiliar({
+      file,
+      review: undefined,
+      reportFile,
+      terminal: { status: 'completed', tools: 1, report: answer },
+      answer,
+      stopped: () => false,
+      reports: new FamiliarReports(
+        { directory, conversation: 'conversation', activation: randomUUID() },
+        randomUUID(),
+        () => {},
+      ),
+    });
+
+    assert.equal(code, 1);
+
+    assert.equal(
+      await readFile(reportFile, 'utf8'),
+      `${answer}\n\nFamiliar reporting failed: refused`,
+    );
+  } finally {
+    printed.mockRestore();
+    await file.close();
     await host.close();
   }
 });

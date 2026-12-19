@@ -5,14 +5,14 @@ import timerPromises from 'node:timers/promises';
 // importing node:process would read the stdio getters before the inherited flags are recorded
 const { performance, process } = globalThis;
 let now = 0;
-let abandonedAt;
+let began;
 performance.now = () => now;
 
 timerPromises.setTimeout = (delay, ...args) => {
   now += delay;
 
-  // well past any drain bound, so a drain that ignores abandonment fails at once instead of at the test's timeout
-  if (abandonedAt !== undefined && now - abandonedAt > 60_000) {
+  // well past any drain bound, so a drain that ignores abandonment, or never asks about it, fails at once instead of at the test's timeout
+  if (began !== undefined && now - began > 60_000) {
     process.stderr.write('the drain outlasted its abandonment\n');
     process.kill(process.pid, 'SIGKILL');
   }
@@ -34,15 +34,8 @@ while (process.stdout.writableLength === 0)
 
 process.exitCode = 3;
 let checks = 0;
-
-await finishCommand(() => {
-  if (++checks < 5) return false;
-
-  abandonedAt ??= now;
-
-  return true;
-});
-
+began = now;
+await finishCommand(() => ++checks >= 5);
 // the held read keeps both exits open, so a finish that returns instead of replacing the process ends it here
 process.stderr.write('finished without replacing the process\n');
 process.kill(process.pid, 'SIGKILL');

@@ -640,6 +640,8 @@ async function reportOrdinaryResult(
   stopped: () => boolean,
   reports?: FamiliarReports,
 ) {
+  // a reporting failure known before settlement is already in the terminal report, unless an earlier failure took its place
+  const known = reports?.error;
   await saveFinalReport(file, result, answer);
 
   try {
@@ -647,15 +649,13 @@ async function reportOrdinaryResult(
 
     return result;
   } catch (error) {
-    const reason = errorMessage(error);
-
     const failed: FamiliarProgress = {
       ...result,
       status: stopped() ? 'stopped' : 'failed',
-      // a wrapper whose reporting failure already ended its run names that failure in its terminal report
-      report: result.report?.includes(reason)
-        ? result.report
-        : [result.report, reason].filter(Boolean).join('\n\n'),
+      report:
+        known && error === known && result.report?.includes(known.message)
+          ? result.report
+          : [result.report, errorMessage(error)].filter(Boolean).join('\n\n'),
     };
 
     await saveFinalReport(file, failed, answer);
