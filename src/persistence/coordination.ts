@@ -191,7 +191,7 @@ export function probeFailure(error: unknown, deadline?: number): unknown {
     : error;
 }
 
-/** `work`'s result, or DeadlineExpired once the deadline passes first, so a request that is never answered can't hold its caller; work already settled when this is called after the deadline still wins. */
+/** `work`'s result, or DeadlineExpired once the deadline passes first, so a request that is never answered can't hold its caller; a native promise already settled when this is called after the deadline still wins. */
 export async function beforeDeadline<T>(
   work: Promise<T>,
   deadline: number,

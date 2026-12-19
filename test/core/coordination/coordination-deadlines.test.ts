@@ -583,29 +583,45 @@ test("activation bounds its probes of a claim this process left by the activatio
 
   ledger.claims[0]!.owner.conversation = 'departed';
   await writeFile(file, JSON.stringify(ledger));
-  const probe = vi.spyOn(StateStore.prototype, 'openConversations');
-  let timeouts: (number | undefined)[];
-  let departed: boolean;
+  const open = StateStore.prototype.openConversations;
+  const now = Date.now;
+  let skew = 0;
+  // when each named probe would be killed; session discovery, which names none, runs on its own budget
+  const kills: (number | undefined)[] = [];
+  let departed = false;
+  // a second passes after the claim read's probe, so a fresh budget for a later probe lands a second late
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + skew);
+
+  const probe = vi
+    .spyOn(StateStore.prototype, 'openConversations')
+    .mockImplementation(function (this: StateStore, ...args) {
+      const [ids, options] = args;
+
+      if (ids) {
+        const { timeout } = options ?? {};
+        kills.push(timeout === undefined ? undefined : Date.now() + timeout);
+        departed ||= ids.includes('departed');
+        skew = 1000;
+      }
+
+      return open.apply(this, args);
+    });
 
   try {
     await f.coordination.activate(f.conversation, f.project);
-
-    // session discovery, which lists every conversation, runs on its own budget
-    timeouts = probe.mock.calls.flatMap(([ids, options]) =>
-      ids ? [options?.timeout] : [],
-    );
-
-    departed = probe.mock.calls.some(([ids]) => ids?.includes('departed'));
   } finally {
     probe.mockRestore();
+    clock.mockRestore();
   }
 
   assert.ok(departed, 'activation probed the departed conversation');
+  const [first] = kills;
+  assert.ok(first !== undefined, 'the claim read had a deadline');
 
-  for (const timeout of timeouts)
+  for (const kill of kills)
     assert.ok(
-      timeout !== undefined && timeout > 0 && timeout <= 10_000,
-      `lock probe timeout ${timeout}`,
+      kill !== undefined && kill - first < 1000,
+      `lock probe killed ${kill === undefined ? 'never' : `${kill - first} ms after the first`}`,
     );
 
   assert.deepEqual(await f.registry.claims(), []);
