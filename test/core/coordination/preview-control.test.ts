@@ -94,12 +94,19 @@ test('the owner can replace and close a preview while an automatic answer runs',
   const a = await start();
   const binding = await a.binding();
   const shown = await callControl(binding, { kind: 'preview', document });
-  assert.equal(shown.kind, 'preview', JSON.stringify(shown));
   a.coordination.update({ ...a.coordinator.snapshot, answering: true });
-  const replaced = await callControl(binding, { kind: 'preview', document });
-  assert.equal(replaced.kind, 'preview', JSON.stringify(replaced));
+  const replacement = { title: 'Replacement', frames: [['third']] };
 
-  if (replaced.kind !== 'preview') return;
+  const replaced = await callControl(binding, {
+    kind: 'preview',
+    document: replacement,
+  });
+
+  if (replaced.kind !== 'preview' || shown.kind !== 'preview')
+    assert.fail(JSON.stringify({ shown, replaced }));
+
+  assert.notEqual(replaced.preview!.id, shown.preview!.id);
+  assert.deepEqual(a.coordination.preview.snapshot?.document, replacement);
 
   const closed = await callControl(binding, {
     kind: 'preview-close',
