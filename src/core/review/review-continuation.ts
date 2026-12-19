@@ -8,7 +8,8 @@ import type { ReviewCarried } from '../coordination/coordination-state.js';
 import { repairContinuation, type Repair } from '../repository/pr-repair.js';
 import { reviewInstruction, type ReviewBatch } from './feedback-receipts.js';
 import type { PendingCapture, RequestBinding } from './request-binding.js';
-import type { ReviewCorrectionDigests, ReviewRequest } from './review-run.js';
+import type { ReviewedTargets, TargetDigests } from './review-files.js';
+import type { ReviewRequest } from './review-run.js';
 import { stopLimit } from './review-streak.js';
 
 /** a finished review whose continuation waits for delivery to reopen. it holds the outcome, which goes with that turn. */
@@ -16,7 +17,8 @@ export interface ReviewContinuation {
   argument: string;
   outcome: string[];
   binding?: RequestBinding;
-  correctionDigests?: ReviewCorrectionDigests;
+  reviewed?: ReviewedTargets;
+  correctionDigests?: TargetDigests;
   expansion?: ReviewExpansion;
   verification?: ReviewVerification;
   handoff?:
@@ -24,6 +26,7 @@ export interface ReviewContinuation {
     | { kind: 'successor'; tip?: string };
   /** this review's blocker stop reached the limit. */
   limit?: true;
+  stagingFailed?: true;
 }
 
 /** the outcome quotes reviewer output, so it reaches the agent only as an untrusted report. */
@@ -76,8 +79,10 @@ export async function runRequestedReview(
     outgoingPatch,
     conflict,
     retain: (text) => outcome.push(text),
+    reviewed: (targets) => (continuation.reviewed = targets),
     finalCorrection: (digests) => (continuation.correctionDigests = digests),
     blockerStop: () => (blocked = true),
+    stagingFailed: () => (continuation.stagingFailed = true),
     ...(tipped && !batch && { admittedHead: tip }),
     ...(batch &&
       tip && {
@@ -107,11 +112,13 @@ const limitInstruction = (repair: boolean) =>
 /** repeat the owner's publication rules after a handoff unless another review must run first. */
 export function continuationInstruction(
   {
+    reviewed,
     correctionDigests,
     expansion,
     verification,
     limit,
     handoff,
+    stagingFailed,
   }: ReviewContinuation,
   {
     review,
@@ -146,6 +153,18 @@ export function continuationInstruction(
     instruction += `\n\n${verificationInstruction(verification)}`;
 
   if (limit) instruction += `\n\n${limitInstruction(!!repair)}`;
+
+  if (stagingFailed)
+    instruction +=
+      "\n\nWitch could not stage the reviewed commit's tree, so this review stopped before the affected pass's reviewers launched. Under the push review rule's staging exception, an exact-change spell review of the outgoing change can replace it for this push.";
+
+  if (reviewed && !published) {
+    const { source, digests, stagedCommit } = reviewed;
+    instruction += `\n\nBefore pushing under this review, verify the outgoing Git blobs against the applicable digests under the push review rule. Missing or mismatched evidence requires a fresh review. Reviewed target SHA-256 digests by checkout-relative path (${source}): ${JSON.stringify(digests)}`;
+
+    if (stagedCommit)
+      instruction += `\nReviewers read repository context outside the targets from commit ${stagedCommit}.`;
+  }
 
   if (correctionDigests && !published?.pendingCorrection)
     instruction += `\n\nWitch mechanically checked the final target snapshot. ${published ? 'Before replying' : 'Before pushing without another review'}, verify that each edit since the reviewers read the targets fixes a non-blocking finding from that round. Checked target SHA-256 digests by checkout-relative path: ${JSON.stringify(correctionDigests)}`;
