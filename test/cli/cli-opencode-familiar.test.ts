@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import type { ChildProcessByStdio } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { chmod, mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { join, parse } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
@@ -16,6 +17,12 @@ import { unlessGone } from '../../src/persistence/json.js';
 import { quote } from '../../src/shell.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
+import {
+  gone,
+  hostLossBound,
+  hostPollHook,
+  standInHost,
+} from '../fixtures/stand-in-host.js';
 import { eventually, exists, within } from '../fixtures/within.js';
 
 const model = 'z-ai/glm-5.3-flash';
@@ -52,6 +59,9 @@ async function fixture(
     env?: Record<string, string>;
     /** runs the wrapper inside a seatbelt sandbox that allows everything, as a native sandbox would hold it. */
     sandboxed?: boolean;
+    /** registers it with this stand-in Witch, whose mailbox holds every progress update, or only the terminal one with `holdTerminal`. */
+    witch?: Awaited<ReturnType<typeof standInHost>>;
+    holdTerminal?: boolean;
   } = {},
 ) {
   const root = await scratch('opencode-familiar-');
@@ -92,7 +102,7 @@ async function fixture(
   );
 
   await chmod(executable, 0o700);
-  const preload: string[] = [];
+  const preload: string[] = options.witch ? [...hostPollHook] : [];
 
   if (options.startupDeadline) {
     const hook = join(root, 'startup-deadline.mjs');
@@ -139,9 +149,17 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => {
       if (request.action.kind === 'familiar-process')
         askedBeforeReport = await exists(locationAsked);
 
+      await options.witch?.answer(
+        request,
+        request.action.kind === 'familiar-update' &&
+          (!options.holdTerminal ||
+            request.action.progress.status !== 'running'),
+      );
+
       return request.action.kind === 'familiar-register'
         ? {
             kind: 'familiar-registered',
+            ...(options.witch && { host: options.witch.pid }),
             ...(options.processReport && { processReport: true as const }),
             ...(options.reviewTargets && {
               readOnlyReview: true as const,
@@ -485,6 +503,68 @@ test('stopping an opencode familiar stops its server', async ({ signal }) => {
   assert.equal(code, 130);
   assert.ok(await exists(join(f.work, 'opencode-stopped')));
   assert.equal(f.actions('familiar-update').at(-1)!.progress.status, 'stopped');
+});
+
+test('an opencode familiar whose Witch exits stops its server and exits with the reason, though its report goes unanswered', async ({
+  signal,
+}) => {
+  const witch = await standInHost();
+  const f = await fixture({ mode: 'hang', witch });
+  // exit also closes the control host, which waits on the held handlers
+  const closed = once(f.child, 'close');
+
+  try {
+    await eventually(signal, 'the prompt', async () =>
+      (await f.served()).some(({ path }) => path.endsWith('/prompt')),
+    );
+
+    await witch.held('familiar-update', signal);
+    const { pid } = await f.launch();
+    await witch.kill();
+    f.child.kill('SIGUSR2');
+    const [code] = await within(closed, hostLossBound, 'wrapper exit');
+    assert.equal(code, 1);
+
+    assert.equal(
+      (await readFile(f.report, 'utf8')).match(/Witch exited/g)?.length,
+      1,
+    );
+
+    assert.ok(gone(pid));
+  } finally {
+    witch.release();
+    f.child.kill('SIGTERM');
+    await f.exit();
+  }
+});
+
+test('an opencode familiar stopped while its terminal report waits on a Witch that then exits records the stop', async ({
+  signal,
+}) => {
+  const witch = await standInHost();
+  const f = await fixture({ witch, holdTerminal: true });
+  const closed = once(f.child, 'close');
+
+  try {
+    // only the terminal update is held, so this is the wrapper waiting on its terminal report
+    await witch.held('familiar-update', signal);
+
+    assert.equal(
+      f.actions('familiar-update').at(-1)!.progress.status,
+      'completed',
+    );
+
+    f.child.kill('SIGTERM');
+    await witch.kill();
+    f.child.kill('SIGUSR2');
+    const [code] = await within(closed, hostLossBound, 'wrapper exit');
+    assert.equal(code, 130);
+    assert.match(await readFile(f.report, 'utf8'), /Witch exited/);
+  } finally {
+    witch.release();
+    f.child.kill('SIGTERM');
+    await f.exit();
+  }
 });
 
 test('a server that never listens fails the familiar at the startup deadline and is stopped', async () => {

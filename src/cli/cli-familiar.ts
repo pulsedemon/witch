@@ -185,6 +185,9 @@ export async function runClaudeFamiliar(
 
   const reports = new FamiliarReports(binding, run, (error) => {
     activeTask?.failed(error.message);
+    preparation.abort(error);
+    // unerrored, since a plan review never reads stdin and an error with no reader would end the wrapper
+    process.stdin.destroy();
     terminate('SIGTERM');
   });
 
@@ -197,6 +200,7 @@ export async function runClaudeFamiliar(
       reviewModel,
       verificationBlockers,
       processReport,
+      host,
     } = await registerFamiliar(
       binding,
       run,
@@ -207,6 +211,7 @@ export async function runClaudeFamiliar(
     );
 
     registered = true;
+    reports.watch(host);
     const reviewing = !!review || readOnlyReview === true;
 
     const resendFindings =
@@ -247,7 +252,12 @@ export async function runClaudeFamiliar(
     if (stopped) throw new Error('Familiar stopped before launch.');
 
     const input = taskInput(
-      prepared?.prompt ?? (await stdinPrompt('Claude', () => !!stopped)),
+      prepared?.prompt ??
+        (await stdinPrompt(
+          'Claude',
+          () => !!stopped,
+          () => reports.error,
+        )),
       lean,
     );
 
@@ -284,7 +294,16 @@ export async function runClaudeFamiliar(
       }),
     );
 
-    child.stderr!.pipe(process.stderr, { end: false });
+    const stderr = child.stderr!;
+    stderr.pipe(process.stderr, { end: false });
+
+    // a closed stderr reader unpipes Claude's stderr, which would then fill and block Claude
+    const resumeStderr = (source: unknown) => {
+      if (source === stderr) stderr.resume();
+    };
+
+    process.stderr.on('unpipe', resumeStderr);
+    stderr.once('close', () => process.stderr.off('unpipe', resumeStderr));
     const childPid = processReport ? child.pid : undefined;
 
     // progress waits for Witch to accept the process report, so a stalled send can't hold the wrapper past it

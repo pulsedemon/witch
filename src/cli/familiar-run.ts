@@ -28,6 +28,13 @@ import type { ControlBinding, ControlResult } from '../persistence/control.js';
 import { elapsed } from '../ui/status/elapsed.js';
 import type { PlanReview } from './plan-review.js';
 
+let hostGone = false;
+
+/** whether a reporter saw its Witch host exit, leaving an abandoned exchange that can hold the event loop until its deadline and output a dead host's reader may never drain. */
+export function hostExited(): boolean {
+  return hostGone;
+}
+
 /** one in-flight snapshot preserves ordering while tool bursts replace only unsent progress. */
 export class FamiliarReports {
   private sequence = 0;
@@ -35,6 +42,10 @@ export class FamiliarReports {
   private sending?: Promise<void>;
   /** progress waits while Witch has yet to accept the wrapper's process report; the terminal report releases it. */
   private held = false;
+  /** aborted with the host-lost error once the Witch hosting the mailbox has exited. */
+  private readonly host = new AbortController();
+  /** Witch validated its reply to the terminal report, so losing the host afterwards fails nothing. */
+  private acknowledged = false;
   error?: Error;
 
   constructor(
@@ -42,6 +53,67 @@ export class FamiliarReports {
     private readonly run: string,
     private readonly failed: (error: Error) => void,
   ) {}
+
+  /** fails reporting once the `host` pid is gone, so the wrapper stops its native child instead of reporting to nobody. */
+  watch(host: number | undefined): void {
+    if (host === undefined) return;
+
+    // a dead host's readers close too, and an unhandled EPIPE would end the wrapper before it stops its child
+    for (const stream of [process.stdout, process.stderr])
+      stream.on('error', (error: NodeJS.ErrnoException) => {
+        if (error.code !== 'EPIPE') throw error;
+      });
+
+    const check = () => {
+      try {
+        process.kill(host, 0);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return;
+
+        clearInterval(timer);
+        this.lose();
+      }
+    };
+
+    const timer = setInterval(check, hostPollMs);
+    timer.unref();
+  }
+
+  /**
+   * settles as `call` does unless the host is lost before `call` reports through `validated` that Witch's reply passed
+   * validation, which rejects at once; no signal reaches the mailbox, so a live host's replies are read as before.
+   */
+  whileHostRuns<T>(call: (validated: () => void) => Promise<T>): Promise<T> {
+    const { signal } = this.host;
+
+    if (signal.aborted) return Promise.reject(signal.reason as Error);
+
+    let answered = false;
+    const exchange = call(() => (answered = true));
+
+    return new Promise<T>((resolve, reject) => {
+      const lost = () => {
+        if (!answered) reject(signal.reason as Error);
+      };
+
+      signal.addEventListener('abort', lost, { once: true });
+
+      exchange.then(resolve, reject).finally(() => {
+        signal.removeEventListener('abort', lost);
+      });
+    });
+  }
+
+  private lose(): void {
+    hostGone = true;
+    const error = new Error('Witch exited, so reporting to it ended.');
+    this.host.abort(error);
+
+    if (this.error || this.acknowledged) return;
+
+    this.error = error;
+    this.failed(error);
+  }
 
   hold(): void {
     this.held = true;
@@ -62,6 +134,8 @@ export class FamiliarReports {
 
     this.sending ??= this.send()
       .catch((error: unknown) => {
+        if (this.error) return;
+
         this.error = new Error(
           `Familiar reporting failed: ${errorMessage(error)}`,
         );
@@ -91,17 +165,23 @@ export class FamiliarReports {
       let outcome: ControlResult;
 
       try {
-        outcome = await callFamiliar(
-          this.binding,
-          {
-            kind: 'familiar-update',
-            run: this.run,
-            sequence: this.sequence++,
-            progress,
-          },
-          progress.status === 'completed'
-            ? { deadline: Date.now() + completedReportWindows * controlWindow }
-            : {},
+        const sequence = this.sequence++;
+
+        outcome = await this.whileHostRuns((validated) =>
+          callFamiliar(
+            this.binding,
+            { kind: 'familiar-update', run: this.run, sequence, progress },
+            {
+              ...(progress.status === 'completed' && {
+                deadline: Date.now() + completedReportWindows * controlWindow,
+              }),
+              validated: () => {
+                validated();
+
+                if (progress.status !== 'running') this.acknowledged = true;
+              },
+            },
+          ),
         );
       } catch (error) {
         if (
@@ -207,6 +287,7 @@ export async function saveFinalReport(
   );
 }
 
+const hostPollMs = 1000;
 /** a completed report carries finished work, and a loaded familiar mailbox has answered past one window while still answering; a host that is gone still fails it. */
 const completedReportWindows = 3;
 /** how long a Claude familiar has to read its stdin prompt and then deliver it to Claude, an admitted Claude plan review to prepare its inputs, and an admitted Codex familiar to reach turn dispatch; each phase gets the full allowance. */
@@ -500,10 +581,11 @@ export function watchSuspension(): () => string | undefined {
   };
 }
 
-/** the prompt piped to a familiar on stdin; a terminal, an empty prompt or a pipe left open past the startup deadline is refused. */
+/** the prompt piped to a familiar on stdin; a terminal, an empty prompt or a pipe left open past the startup deadline is refused. a read the wrapper ends after a `failure` throws that failure. */
 export async function stdinPrompt(
   label: string,
   stopped: () => boolean,
+  failure?: () => Error | undefined,
 ): Promise<string> {
   const missing = `Supply the ${label} familiar prompt on stdin.`;
 
@@ -531,7 +613,7 @@ export async function stdinPrompt(
     if (stopped())
       throw new Error('Familiar stopped before launch.', { cause: error });
 
-    throw error;
+    throw failure?.() ?? error;
   } finally {
     clearTimeout(deadline);
   }
@@ -555,7 +637,8 @@ async function reportOrdinaryResult(
   file: FileHandle,
   result: FamiliarProgress,
   answer: string,
-  stopped: boolean,
+  stopped: () => boolean,
+  failure: string | undefined,
   reports?: FamiliarReports,
 ) {
   await saveFinalReport(file, result, answer);
@@ -567,8 +650,11 @@ async function reportOrdinaryResult(
   } catch (error) {
     const failed: FamiliarProgress = {
       ...result,
-      status: stopped ? 'stopped' : 'failed',
-      report: [result.report, errorMessage(error)].filter(Boolean).join('\n\n'),
+      status: stopped() ? 'stopped' : 'failed',
+      report:
+        errorMessage(error) === failure
+          ? result.report
+          : [result.report, errorMessage(error)].filter(Boolean).join('\n\n'),
     };
 
     await saveFinalReport(file, failed, answer);
@@ -585,6 +671,7 @@ export async function finishFamiliar({
   terminal,
   answer,
   stopped,
+  failure,
   reports,
 }: {
   file: FileHandle | undefined;
@@ -593,12 +680,21 @@ export async function finishFamiliar({
   terminal: FamiliarProgress;
   answer: string;
   stopped: () => boolean;
+  /** the failure the wrapper's terminal report names, so a reporting failure it already recorded isn't added twice. */
+  failure: string | undefined;
   /** absent when the familiar never registered. */
   reports: FamiliarReports | undefined;
 }): Promise<number> {
   const result = review
     ? await settlePlanReview(file, review, terminal, answer, stopped, reports)
-    : await reportOrdinaryResult(file!, terminal, answer, stopped(), reports);
+    : await reportOrdinaryResult(
+        file!,
+        terminal,
+        answer,
+        stopped,
+        failure,
+        reports,
+      );
 
   const savedPath =
     !review || ('receiptAvailable' in result && result.receiptAvailable)

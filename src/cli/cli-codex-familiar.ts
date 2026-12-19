@@ -145,7 +145,9 @@ export async function runCodexFamiliar(
       };
 
       while (!pending.resolved && !ending && !stopped && !failure) {
-        const outcome = await callFamiliar(binding, action);
+        const outcome = await reports.whileHostRuns((validated) =>
+          callFamiliar(binding, action, { validated }),
+        );
 
         if (pending.resolved || ending) return;
 
@@ -157,11 +159,13 @@ export async function runCodexFamiliar(
               if (!(await session!.steer(prompt))) prompts.push(prompt);
             } else if (outcome.response.decision === 'cancel') stop();
 
-            await callFamiliar(binding, {
-              kind: 'familiar-request-resolved',
-              run,
-              id: input.id,
-            });
+            await reports.whileHostRuns((validated) =>
+              callFamiliar(
+                binding,
+                { kind: 'familiar-request-resolved', run, id: input.id },
+                { validated },
+              ),
+            );
 
             pending.resolved = true;
           } else session!.respond(input.id, outcome.response);
@@ -258,11 +262,13 @@ export async function runCodexFamiliar(
 
         pending.work = pending.work
           .then(async () => {
-            await callFamiliar(binding, {
-              kind: 'familiar-request-resolved',
-              run,
-              id: event.id,
-            });
+            await reports.whileHostRuns((validated) =>
+              callFamiliar(
+                binding,
+                { kind: 'familiar-request-resolved', run, id: event.id },
+                { validated },
+              ),
+            );
           })
           .catch((error: unknown) => {
             if (!ending) fail(error);
@@ -299,6 +305,7 @@ export async function runCodexFamiliar(
     );
 
     registered = true;
+    reports.watch(registration.host);
     readOnlyReview ||= registration.readOnlyReview === true;
 
     const resendFindings =
@@ -550,6 +557,7 @@ export async function runCodexFamiliar(
       terminal,
       answer,
       stopped: () => stopped,
+      failure,
       reports: registered ? reports : undefined,
     });
   } finally {

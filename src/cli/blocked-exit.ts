@@ -9,6 +9,8 @@ const getFlags = 3;
 const setFlags = 4;
 /** how long abandoned file requests get to settle before the process is replaced. */
 export const settleWindow = 1000;
+/** how long output gets to drain once the command is abandoned, such as a familiar whose Witch exited, whose reader may never read it. */
+const abandonedDrainWindow = 8000;
 const poll = 10;
 
 type Fcntl = (fd: number, command: number, flags?: number) => number;
@@ -55,13 +57,26 @@ async function record() {
 }
 
 /**
- * finishes a command that has its status once stdout and stderr are drained.
+ * finishes a command that has its status once stdout and stderr are drained, waiting at most `abandonedDrainWindow` for
+ * them from the first check that finds `abandoned` holding.
  * a file request still blocked in libuv's threadpool would hold `process.exit()` and the natural exit open,
  * so one still pending after the settle window gets the process replaced by a shell that exits with the status, after the
  * inherited flags are restored. without recorded flags or `process.execve`, the command keeps Node's own exit.
  */
-export async function finishCommand(): Promise<void> {
-  await drained();
+export async function finishCommand(
+  abandoned: () => boolean = () => false,
+): Promise<void> {
+  let deadline: number | undefined;
+
+  const givenUp = () => {
+    if (!abandoned()) return false;
+
+    deadline ??= performance.now() + abandonedDrainWindow;
+
+    return performance.now() >= deadline;
+  };
+
+  await drained(givenUp);
 
   if (!snapshot || !process.execve) return;
 
@@ -72,16 +87,17 @@ export async function finishCommand(): Promise<void> {
   while (filesPending() && performance.now() - start < settleWindow)
     await delay(poll);
 
-  await drained();
+  await drained(givenUp);
 
   if (filesPending()) replace(snapshot);
 }
 
 /** waits without writing, since a write to a pipe whose reader closed raises `EPIPE`. */
-async function drained() {
+async function drained(givenUp: () => boolean) {
   const streams = [process.stdout, process.stderr];
 
   while (
+    !givenUp() &&
     streams.some(
       (stream) =>
         !stream.destroyed && !stream.errored && stream.writableLength > 0,

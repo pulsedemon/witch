@@ -31,6 +31,7 @@ import { reroute, settings } from './codex-native.js';
 import { reviewArgs } from './plan-review-args.js';
 import type { Fault } from './plan-review-faults.js';
 import { scratch } from './scratch.js';
+import { hostPollHook, standInHost } from './stand-in-host.js';
 
 export const draft = '# Review probe\n\nCheck exact bytes.\n';
 
@@ -219,7 +220,7 @@ export async function launch(
 
     await writeFile(
       native,
-      `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(join(root, 'opencode.mjs'))} success "$@"\n`,
+      `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(join(root, 'opencode.mjs'))} ${fault === 'host-lost' ? 'hang' : 'success'} "$@"\n`,
     );
   } else {
     await copyFile(fixture('claude-task.mjs'), native);
@@ -369,10 +370,14 @@ export async function launch(
   const forwarded: string[] = [];
   const updates: FamiliarProgress[] = [];
   let familiar: FamiliarRun | undefined;
+  // its mailbox holds every update unanswered until the test kills it
+  const witch = fault === 'host-lost' ? await standInHost() : undefined;
 
   const host = await ControlHost.open(
     control,
-    async ({ action }) => {
+    async (request) => {
+      const { action } = request;
+
       if (action.kind === 'familiar-register') {
         if (fault === 'stale')
           return { kind: 'error', message: 'Stale activation' };
@@ -389,15 +394,19 @@ export async function launch(
         };
 
         familiar = new FamiliarRun(action, () => {}, undefined, reviewScope);
+        const named = witch && { host: witch.pid };
 
         if (!action.planReview || fault === 'no-scope')
-          return { kind: 'familiar-registered' };
+          return { kind: 'familiar-registered', ...named };
 
         return {
           kind: 'familiar-registered',
           reviewScope,
+          ...named,
         };
       }
+
+      await witch?.answer(request, true);
 
       if (action.kind !== 'familiar-update') {
         forwarded.push(action.kind);
@@ -451,6 +460,7 @@ export async function launch(
   t.onTestFinished(() => {
     release.resolve();
     dropReply.resolve();
+    witch?.release();
 
     return host.close();
   });
@@ -465,7 +475,7 @@ export async function launch(
   const claudeMode =
     fault === 'claude-empty-turn'
       ? 'review-empty-turn'
-      : fault === 'edited' || fault === 'stopped'
+      : fault === 'edited' || fault === 'stopped' || fault === 'host-lost'
         ? 'gated'
         : (fault ?? 'success');
 
@@ -507,13 +517,14 @@ export async function launch(
 
   // run the default case end to end. preloads and stop signals also need a separate CLI process.
   const child: Wrapper =
-    fault && !probe && !deadline && fault !== 'stopped'
+    fault && !probe && !deadline && fault !== 'stopped' && fault !== 'host-lost'
       ? reviewInProcess(args, cwd, env)
       : spawn(
           process.execPath,
           [
             ...(probe ? ['--import', fixture('plan-review-probe.mjs')] : []),
             ...(deadline ? ['--import', cliDeadlineHook(deadline)] : []),
+            ...(witch ? hostPollHook : []),
             await compiledCli(),
             ...args,
           ],
@@ -591,6 +602,7 @@ export async function launch(
     status: () => familiar?.subagent.status,
     pending: pending.promise,
     release: release.resolve,
+    witch,
   };
 }
 

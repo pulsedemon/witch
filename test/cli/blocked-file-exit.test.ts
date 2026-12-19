@@ -19,6 +19,7 @@ import {
   rm,
   writeFile,
 } from 'node:fs/promises';
+import { once } from 'node:events';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -504,6 +505,39 @@ test('a file close awaited just before the finishing step is not taken for a pen
   assert.ok(checks.length > 0, stdout);
 
   for (const requests of checks) assert.deepEqual(requests, [], stdout);
+});
+
+test('an abandoned command whose output never drains still replaces a process a file request holds', async (t) => {
+  const root = await scratch('witch-abandoned-finish-');
+  const held = new Set<number>();
+  const blocked = join(root, 'blocked');
+  execFileSync('mkfifo', [blocked]);
+
+  try {
+    // the reader end stays open and unread, so the pipe fills and stays full
+    const { writer } = fifo(join(root, 'stdout'), held);
+
+    const child = spawn(
+      process.execPath,
+      [fixture('finish-abandoned.mjs'), blocked],
+      { stdio: ['ignore', writer, 'pipe'], signal: t.signal },
+    );
+
+    let stderr = '';
+    child.stderr!.setEncoding('utf8').on('data', (chunk) => (stderr += chunk));
+
+    const [code, signal] = (await once(child, 'exit')) as [
+      number | null,
+      NodeJS.Signals | null,
+    ];
+
+    assert.deepEqual(
+      { code, signal, stderr },
+      { code: 3, signal: null, stderr: '' },
+    );
+  } finally {
+    for (const fd of held) closeSync(fd);
+  }
 });
 
 test('a control command launched through the source prefix from outside the checkout restores its inherited flags', async (t) => {

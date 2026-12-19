@@ -1,5 +1,6 @@
 import {
   isFamiliarAction,
+  type FamiliarOutcome,
   type ReviewScope,
 } from '../../agents/familiar-report.js';
 import type { AgentSession } from '../../agents/types.js';
@@ -154,6 +155,13 @@ export function familiarConcurrency({
   );
 }
 
+/** a registered wrapper watches this pid, so it can end its native child once the Witch hosting its mailbox exits. */
+function hosted(outcome: FamiliarOutcome): FamiliarOutcome {
+  return outcome.kind === 'familiar-registered'
+    ? { ...outcome, host: process.pid }
+    : outcome;
+}
+
 /** each pending registration's stdout check by run, so its repeated polls start only one. */
 const redirects = new Map<string, { redirected?: boolean }>();
 
@@ -184,7 +192,7 @@ export async function dispatchFamiliar(
 
   const owned = ownedReviewers?.report(action, request);
 
-  if (owned) return owned;
+  if (owned) return hosted(owned);
 
   const familiar = live()?.familiar;
 
@@ -211,7 +219,7 @@ export async function dispatchFamiliar(
   if (outcome.kind !== 'familiar-pending') {
     redirects.delete(action.run);
 
-    return outcome;
+    return hosted(outcome);
   }
 
   const native = active.conversation.process?.pid;
