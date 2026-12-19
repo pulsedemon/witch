@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { access, readFile } from 'node:fs/promises';
@@ -151,9 +150,8 @@ test('answer turns keep pending context, handoffs, merges and answers, and the c
   assert.equal(b.b.compactions.length, 1);
 });
 
-test('control requests stay scoped while an automatic answer is in flight', async (t) => {
+test("the owner's control requests are admitted while an automatic answer is in flight", async (t) => {
   const { f, a, b, claim } = await owners(t.onTestFinished);
-  const other = await claimed(a, 'a-work');
 
   b.a.peerReply = (requests) =>
     JSON.stringify({
@@ -182,39 +180,24 @@ test('control requests stay scoped while an automatic answer is in flight', asyn
   assert.equal(read.kind, 'peer-request', JSON.stringify(read));
   await answer(b, request, 'Mid-turn');
   assert.equal((await stored(f, request)).answer?.message, 'Mid-turn');
-  const before = await f.registry.claims();
 
-  const refusal =
-    'Answer the current peer requests without asking or pausing other sessions, changing claims, changing previews or requesting reviews.';
-
-  for (const action of [
-    { kind: 'ask', claim: other.id, message: 'Back to you?' },
-    { kind: 'claim', input: { reference: 'task:other', summary: 'Other' } },
-    { kind: 'release', claim: claim.id },
-    {
-      kind: 'release-references',
-      claim: claim.id,
-      references: ['task:b-work'] as string[],
+  const opened = await callControl(binding, {
+    kind: 'claim',
+    openedPr: true,
+    withClaim: claim.references[0],
+    input: {
+      reference: 'https://github.com/pulsedemon/witch/pull/1',
+      summary: 'Opened',
     },
-    { kind: 'pause' },
-    { kind: 'resume', pause: randomUUID() },
-    { kind: 'review', files: 'plan.md' },
-  ] as const) {
-    const result = await callControl(binding, action);
+  });
 
-    assert.deepEqual(result, {
-      kind: 'error',
-      message:
-        action.kind === 'claim' ||
-        action.kind === 'release' ||
-        action.kind === 'release-references'
-          ? `${refusal} Nothing was applied, so the command can be run again once its cause is fixed.`
-          : refusal,
-      id: result.id,
-    });
+  assert.equal(opened.kind, 'claimed', JSON.stringify(opened));
 
-    assert.deepEqual(await f.registry.claims(), before);
-  }
+  assert.ok(
+    (await f.registry.claims())
+      .find(({ id }) => id === claim.id)
+      ?.references.includes('github:pulsedemon/witch#1'),
+  );
 
   gate.open();
   await until('owner settled', () => settled(b));

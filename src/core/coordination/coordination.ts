@@ -68,7 +68,7 @@ import {
 } from './control-dispatch.js';
 import { PresencePublisher } from './presence.js';
 import { QueuedWrites } from './queued-writes.js';
-import { checkAnswering, type PeerRequest } from './peer-requests.js';
+import type { PeerRequest } from './peer-requests.js';
 import { Preview } from '../preview.js';
 import type { PeerAnswer } from './peer-answers.js';
 import type { Conversation, ProcessIdentity } from '../state.js';
@@ -1155,14 +1155,12 @@ export class SessionCoordination {
       action.kind === 'preview-close'
     ) {
       this.admit(request);
-      checkAnswering(this.state?.answering, action);
 
       return Promise.resolve(this.preview.answer(action));
     }
 
     if (isReviewAction(action)) {
       this.admit(request);
-      checkAnswering(this.state?.answering, action);
 
       if (!this.requestReview)
         throw new Error('This Witch cannot run reviews.');
