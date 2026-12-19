@@ -23,10 +23,12 @@ import {
 import type { FeedbackController } from './review/feedback-controller.js';
 import {
   continuationInstruction,
+  deferredInstruction,
   reviewReport,
   type ReviewContinuation,
+  type ReviewReport,
 } from './review/review-continuation.js';
-import type { RetainedReview } from './review/review-run.js';
+import type { RetainedReview } from './review/retained-review.js';
 import type { Correction } from './review/review.js';
 import {
   reviewInstruction,
@@ -108,22 +110,14 @@ interface TurnOptions extends TurnNotice {
    */
   refused?: (error: string, moved?: boolean) => void;
   checkTip?: () => Promise<string | undefined>;
-  /** untrusted review text sent through the familiar-report channel. */
-  report?: {
-    text: string;
-    /** the native result once a bound turn sends the report, used to settle or retain it. */
-    receipt?: TurnResult;
-    /** recheck the checkout at dispatch before sending a retry or successor's report. */
-    handoff?: boolean;
-  };
+  report?: ReviewReport;
   /** saved images the turn sends as they are, as a handoff's continuation resends its unfinished turn's. */
   images?: readonly string[];
 }
 
 type CompactOptions = Pick<TurnOptions, 'queued' | 'bound' | 'placement'>;
 
-interface FamiliarReport {
-  text: string;
+interface FamiliarReport extends Pick<ReviewReport, 'text' | 'deferred'> {
   review?: RetainedReview;
   name: string;
 }
@@ -347,6 +341,11 @@ export class TurnRunner {
     let batch = inbox.pending.splice(0);
     let prepared = false;
 
+    // context can arrive before stale reports drop out, so positions cannot identify the deferred outcomes.
+    const tag = batch.some(({ deferred }) => deferred)
+      ? `deferred-review-${randomUUID()}`
+      : undefined;
+
     const refresh = async () => {
       if (signal.aborted || blocked()) return false;
 
@@ -358,6 +357,9 @@ export class TurnRunner {
     };
 
     return {
+      instruction:
+        tag &&
+        `Apply this rule only to review outcomes enclosed in <${tag}> and </${tag}> in the attached reports. ${deferredInstruction}`,
       // Codex injects context before asking for reports. Claude has already prepared them.
       beforeContext: reportsOnly ? () => prepared || refresh() : undefined,
       prepare: async (): Promise<readonly string[] | false> => {
@@ -365,7 +367,9 @@ export class TurnRunner {
 
         prepared = true;
 
-        return batch.map(({ text }) => text);
+        return batch.map(({ text, deferred }) =>
+          deferred ? `<${tag}>\n${text}\n</${tag}>` : text,
+        );
       },
       settle: (result: TurnResult) => {
         try {
@@ -509,13 +513,7 @@ export class TurnRunner {
     const pending = owner.pending();
     let recompose = false;
     let yieldedToInput = false;
-
-    // the outcome quotes reviewer output, so it goes as an untrusted report beside Witch's own instruction
-    const report: NonNullable<TurnOptions['report']> = {
-      text: reviewReport(continuation),
-      handoff: !!continuation.handoff,
-    };
-
+    const report = reviewReport(continuation);
     let result: TurnResult | undefined;
     let parked = false;
     let feedbackFinished = false;
@@ -560,6 +558,7 @@ export class TurnRunner {
           (await this.feedback.hasResult(owner.review, stop))
         ) {
           feedbackFinished = true;
+          report.receipt = undefined;
           this.host.failed(true);
         }
       });
@@ -593,30 +592,21 @@ export class TurnRunner {
       return { result };
     } finally {
       // the parked review owns the report until its instruction is current and can run.
-      if (!parked) {
-        if (report.receipt && !feedbackFinished)
-          this.settleReport(conversation, report.text, report.receipt);
-        else this.retainReport(conversation, report.text);
-      }
+      if (!parked) this.retainReport(conversation, report);
     }
   }
 
-  /** settled as inbox reports are: unread waits for a later turn, unconfirmed shows in a notice. */
-  private settleReport(id: string, text: string, result: TurnResult): void {
+  /** unsent and unread outcomes stay in the inbox with their deferral rule. */
+  retainReport(id: string, { text, deferred, receipt }: ReviewReport): void {
     const inbox = this.beginReport(id);
+    const entry = { text, deferred, name: '/review' };
 
     try {
-      this.settleFamiliarReports(inbox, [{ text, name: '/review' }], result);
+      if (receipt) this.settleFamiliarReports(inbox, [entry], receipt);
+      else inbox.pending.push(entry);
     } finally {
       this.endReport(inbox);
     }
-  }
-
-  /** untrusted text, such as a /review outcome, that waits in the report inbox for a later turn. */
-  retainReport(id: string, text: string): void {
-    const inbox = this.beginReport(id);
-    inbox.pending.push({ text, name: '/review' });
-    this.endReport(inbox);
   }
 
   /** a steer into the steerable turn in flight; the first one taken clears an earlier turn's completion, as a user turn's start does. */
@@ -1110,6 +1100,11 @@ export class TurnRunner {
             sentContext = pendingContext;
             let watch: ClaimPolicyWatch | undefined;
 
+            const withReportInstruction = (text?: string) =>
+              reports?.instruction
+                ? [text, reports.instruction].filter(Boolean).join('\n\n')
+                : text;
+
             const stopResend = answer // an answer runs in its own process, leaving the owner's idle restorer
               ? undefined
               : resendAfterCompaction(
@@ -1122,9 +1117,10 @@ export class TurnRunner {
                   },
                   async () => {
                     const current = await readCoordination();
+                    const restored = await context({ coordination: current });
 
                     return {
-                      text: (await context({ coordination: current })).context,
+                      text: withReportInstruction(restored.context),
                       policy: current?.snapshot,
                     };
                   },
@@ -1139,6 +1135,8 @@ export class TurnRunner {
                   () => over() || blocked(),
                   silent === 'reports',
                 );
+
+              const turnContext = withReportInstruction(input.context);
 
               const dispatch = () => {
                 if (over() || blocked() || (bound && checking.aborted))
@@ -1162,7 +1160,7 @@ export class TurnRunner {
                       session,
                       placement,
                       dispatch,
-                      input.context === undefined ? 'input' : 'context',
+                      turnContext === undefined ? 'input' : 'context',
                       {
                         submitted: join,
                         choice,
@@ -1174,7 +1172,7 @@ export class TurnRunner {
               const sending = session.send(input.prompt, {
                 ...submission,
                 skill: skillCall(prompt, this.host.snapshot().skills),
-                context: input.context,
+                context: turnContext,
                 ...(report?.handoff && { canInjectContext: checked }),
                 ...((placement || canDispatch || typed) && {
                   canDispatch: dispatch,

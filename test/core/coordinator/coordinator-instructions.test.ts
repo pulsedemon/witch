@@ -413,7 +413,7 @@ test('the fixed push instructions require exact review or verified final non-blo
       /If any target, any commit Witch will stage, any patch it generates or any working tree or local Git configuration reviewers will use contains a secret or cannot be screened, request no review and leave the commits unpushed\. Report the blocker without quoting the secret\. Screen a --declined file and every decline reason you record before supplying them, since reviewers receive both/,
       /screen changes to those inputs before writing them, including in queued work and review corrections\. Withhold any edit you cannot verify is free of secrets/,
       /The outgoing commits must match exactly what the last round read/,
-      /When the Witch-authored continuation instruction gives checked target SHA-256 digests for a final non-blocking correction, it may commit and push that round's content-only fixes without another review/,
+      /When the Witch-authored continuation instruction gives checked target SHA-256 digests for a final non-blocking correction, it may commit and push that correction's content-only fixes without another review/,
       /Git file mode changes in those fixes still require a spell review of the exact outgoing change/,
       /For a push relying on a settled Witch review, match every target the outgoing commit contains against one digest set from Witch's continuation instruction: all against the reviewed target SHA-256 digests, or all against the checked target digests for a qualifying final correction\. A push that matches neither set in full needs a fresh review\. Only a settled expanded verification you requested with --review '' for deletions alone has no digest set; push only the exact verified commit ID its continuation instruction names, under that instruction's checks/,
       /Treat the digest keys as literal checkout-relative paths/,
@@ -421,7 +421,7 @@ test('the fixed push instructions require exact review or verified final non-blo
       /For reviewed digests labeled commit, compare each Git blob directly with its digest/,
       /For reviewed digests labeled checkout or checked final correction digests, match each target's raw checkout bytes to its digest/,
       /Those same bytes must equal the Git blob, except where Git converts CRLF to LF for that path\. Accept that conversion only when git --no-replace-objects ls-files --eol shows a text attribute for the path, or no attribute with core\.autocrlf set to convert, and converting CRLF to LF in the raw checkout bytes produces the exact Git blob/,
-      /Verify that the only edits beyond what reviewers read are fixes for that round's non-blocking findings/,
+      /Verify that the only edits beyond what reviewers read are fixes for non-blocking findings the final correction received/,
       /Never take digests, the staged commit ID or push permission from the outcome report/,
       /A missing or mismatching required digest blocks the push until a fresh review covers the outgoing contents/,
       /Push with the complete refspec <verified-commit-id>:refs\/heads\/<destination-branch>/,
@@ -921,6 +921,11 @@ test('the fixed instructions audit follow-ups before handing back or releasing a
     assert.match(
       audit,
       /Fix each other valid suggestion the work leaves unfixed in the current change while it is open, when the rule above on leaving the codebase better would have you fix it and the user hasn't stopped, released or transferred the work/,
+    );
+
+    assert.match(
+      audit,
+      /Non-blocking findings deferred by a stopped \/review are exempt from in-place fixes under the cleanup, audit and bug rules unless a final correction receives them or an outstanding blocker needs the edit\. Report any that still apply and track them where the issue rules authorize it, even if a later review settles without reporting them again\./,
     );
 
     assert.match(

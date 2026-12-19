@@ -333,7 +333,7 @@ test('a requested verification pass settles with the final correction digests in
 
   assert.match(
     prompt,
-    /verify that each edit since the reviewers read the targets fixes a non-blocking finding from that round/,
+    /verify that each edit since the reviewers read the targets fixes a non-blocking finding the final correction received/,
   );
 
   const evidence =
