@@ -525,8 +525,35 @@ test('an opencode familiar whose Witch exits stops its server and exits with the
     assert.ok(gone(pid));
   } finally {
     witch.release();
-    await witch.kill();
     f.child.kill('SIGTERM');
+    await f.exit();
+  }
+});
+
+test('an opencode familiar stopped while its terminal report waits on a Witch that then exits records the stop', async ({
+  signal,
+}) => {
+  const witch = await standInHost();
+  const f = await fixture({ witch });
+  const closed = once(f.child, 'close');
+
+  try {
+    await eventually(
+      signal,
+      'the saved answer',
+      async () =>
+        (await exists(f.report)) &&
+        (await readFile(f.report, 'utf8')) === 'The probe word is ember.',
+    );
+
+    f.child.kill('SIGTERM');
+    await witch.kill();
+    f.child.kill('SIGUSR2');
+    const [code] = await within(closed, hostLossBound, 'wrapper exit');
+    assert.equal(code, 130);
+    assert.match(await readFile(f.report, 'utf8'), /Witch exited/);
+  } finally {
+    witch.release();
     await f.exit();
   }
 });

@@ -632,7 +632,7 @@ async function reportOrdinaryResult(
   file: FileHandle,
   result: FamiliarProgress,
   answer: string,
-  stopped: boolean,
+  stopped: () => boolean,
   reports?: FamiliarReports,
 ) {
   await saveFinalReport(file, result, answer);
@@ -644,7 +644,7 @@ async function reportOrdinaryResult(
   } catch (error) {
     const failed: FamiliarProgress = {
       ...result,
-      status: stopped ? 'stopped' : 'failed',
+      status: stopped() ? 'stopped' : 'failed',
       report: [result.report, errorMessage(error)].filter(Boolean).join('\n\n'),
     };
 
@@ -675,7 +675,7 @@ export async function finishFamiliar({
 }): Promise<number> {
   const result = review
     ? await settlePlanReview(file, review, terminal, answer, stopped, reports)
-    : await reportOrdinaryResult(file!, terminal, answer, stopped(), reports);
+    : await reportOrdinaryResult(file!, terminal, answer, stopped, reports);
 
   const savedPath =
     !review || ('receiptAvailable' in result && result.receiptAvailable)

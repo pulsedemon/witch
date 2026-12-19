@@ -457,11 +457,10 @@ export async function launch(
     () => {},
   );
 
-  t.onTestFinished(async () => {
+  t.onTestFinished(() => {
     release.resolve();
     dropReply.resolve();
     witch?.release();
-    await witch?.kill();
 
     return host.close();
   });

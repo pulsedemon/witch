@@ -57,7 +57,6 @@ async function heldClaude(mode: string, openStdin = false) {
     },
     close: async () => {
       host.release();
-      await host.kill();
 
       if (claude !== undefined && !gone(claude))
         process.kill(claude, 'SIGKILL');

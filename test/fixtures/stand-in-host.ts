@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { onTestFinished } from 'vitest';
 import type { ControlRequest } from '../../src/persistence/control.js';
 import { cliDeadlineHook } from './cli-deadline.js';
 import { eventLog } from './within.js';
@@ -23,7 +24,7 @@ export function gone(pid: number): boolean {
 /**
  * a process the test kills in place of the Witch hosting a familiar's mailbox. a held request stays unanswered, and once the
  * host is killed every request is held, as a crashed host's mailbox answers nothing. `release` lets the handlers settle so the
- * control host can close.
+ * control host can close; the test's end releases and kills it too.
  */
 export async function standInHost() {
   const child = spawn(
@@ -32,11 +33,26 @@ export async function standInHost() {
     { stdio: 'ignore' },
   );
 
-  await once(child, 'spawn');
   const exited = once(child, 'exit');
   const unanswered = Promise.withResolvers<void>();
-  const { record, received } = eventLog<ControlRequest>();
   let dead = false;
+
+  const kill = async () => {
+    dead = true;
+    child.kill('SIGKILL');
+    await exited;
+  };
+
+  const release = () => unanswered.resolve();
+
+  onTestFinished(() => {
+    release();
+
+    return kill();
+  });
+
+  await once(child, 'spawn');
+  const { record, received } = eventLog<ControlRequest>();
 
   return {
     pid: child.pid!,
@@ -49,11 +65,7 @@ export async function standInHost() {
     },
     held: (kind: ControlRequest['action']['kind'], signal: AbortSignal) =>
       received(({ action }) => action.kind === kind, signal),
-    async kill() {
-      dead = true;
-      child.kill('SIGKILL');
-      await exited;
-    },
-    release: () => unanswered.resolve(),
+    kill,
+    release,
   };
 }

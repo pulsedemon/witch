@@ -797,7 +797,6 @@ for (const held of ['familiar-request', 'familiar-request-poll'] as const)
       assert.equal(await identifyProcess(pid), undefined);
     } finally {
       witch.release();
-      await witch.kill();
       await f.close();
     }
   });
