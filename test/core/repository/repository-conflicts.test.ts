@@ -4,6 +4,7 @@ import { setImmediate } from 'node:timers/promises';
 import {
   RepositoryWatch,
   parseStatus,
+  pullRequestForStatus,
 } from '../../../src/core/repository/repository.js';
 import type { Run } from '../../../src/core/repository/repository.js';
 import {
@@ -12,7 +13,7 @@ import {
   firstRead,
   view,
 } from '../../fixtures/repository.js';
-import { until } from '../../fixtures/within.js';
+import { onChange, until } from '../../fixtures/within.js';
 
 /** a watch on `main` whose pull request reads answer with `answer`, recording each tip lookup's arguments. */
 function conflictWatch(options: {
@@ -61,7 +62,7 @@ function conflictWatch(options: {
   return { watch, reads };
 }
 
-test("a conflicting read records its base's tip, and only a mergeable or closed read clears it", async () => {
+test('an inconclusive read preserves the conflict and its base tip, and a mergeable or closed read clears them', async () => {
   vi.useFakeTimers({
     toFake: ['setInterval', 'clearInterval', 'Date'],
     now: 0,
@@ -126,6 +127,95 @@ test("a conflicting read records its base's tip, and only a mergeable or closed 
   } finally {
     watch.close();
   }
+});
+
+test('confirmed absence clears the branch conflict and reveals the followed pull request', async (t) => {
+  let branch = 'feat/x';
+
+  let answer: object | Error = {
+    mergeStateStatus: 'BLOCKED',
+    reviewDecision: '',
+    isDraft: false,
+    statusCheckRollup: [
+      { __typename: 'StatusContext', context: 'ci', state: 'SUCCESS' },
+    ],
+  };
+
+  const { watch } = conflictWatch({
+    branch: () => branch,
+    answer: () => answer,
+  });
+
+  t.onTestFinished(() => watch.close());
+  await watch.readPullRequest();
+  const previous = watch.snapshot?.pullRequest;
+  assert.ok(previous?.blocked);
+  branch = 'feat/y';
+
+  const current = {
+    number: 5,
+    url: 'https://github.com/o/r/pull/5',
+    headRefName: branch,
+  };
+
+  answer = { ...current, mergeable: 'CONFLICTING' };
+  await watch.readPullRequest();
+  assert.equal(watch.snapshot?.conflict?.pullRequest.number, 5);
+  answer = new Error('no pull requests found for branch "feat/y"');
+  await watch.readPullRequest();
+  assert.equal(watch.snapshot?.pullRequestAbsent, true);
+  assert.equal(watch.snapshot?.conflict, undefined);
+  assert.deepEqual(pullRequestForStatus(watch.snapshot), previous);
+  answer = { ...current, mergeable: 'UNKNOWN' };
+  await watch.readPullRequest();
+  assert.equal(watch.snapshot?.conflict, undefined);
+});
+
+test("a branch switch before gh looks up the pull request cannot clear the original branch's conflict", async (t) => {
+  let branch = 'feat/x';
+  let leave = false;
+  let mergeable = 'CONFLICTING';
+
+  const { watch } = conflictWatch({
+    branch: () => branch,
+    project: async () => {
+      if (leave) branch = 'feat/y';
+
+      return 'project';
+    },
+    answer: () =>
+      branch === 'feat/y'
+        ? new Error('no pull requests found for branch "feat/y"')
+        : { mergeable },
+  });
+
+  t.onTestFinished(() => watch.close());
+  const absent: string[] = [];
+
+  t.onTestFinished(
+    watch.subscribe(() => {
+      if (watch.snapshot?.pullRequestAbsent) absent.push(watch.snapshot.branch);
+    }),
+  );
+
+  await watch.readPullRequest();
+  const conflict = watch.snapshot?.conflict;
+  assert.ok(conflict);
+  leave = true;
+  await watch.readPullRequest();
+
+  await onChange(
+    watch.subscribe,
+    () => !!watch.snapshot?.pullRequestAbsent,
+    t.signal,
+  );
+
+  assert.deepEqual(absent, ['feat/y']);
+  leave = false;
+  branch = 'feat/x';
+  mergeable = 'UNKNOWN';
+  await watch.readPullRequest();
+  assert.deepEqual(watch.snapshot?.conflict, conflict);
 });
 
 test('an uncomputed mergeability is read again after 10 seconds, while a status read in between keeps a conflict', async () => {

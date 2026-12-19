@@ -92,20 +92,23 @@ test('a turn names the blocked pull request the checkout left', async (t) => {
   );
 });
 
-test("only a repair that merges the base names the merge collision check, in its continuation's later merges too", () => {
+test('check repairs skip merges and only conflict repairs require foreground checks and review in the same turn', () => {
   const binding = { owner: 'o', claim: 'c', pullRequest: openPullRequest() };
-  const failed = [{ name: 'verify' }];
+  const failed = { ...binding, failed: [{ name: 'verify' }] };
 
-  assert.match(
-    repairContinuation(binding),
-    /Whenever main has advanced again, merge it [^.]*\. Before each merge of main, run the control command with --merge-collisions /,
-  );
+  for (const prompt of [repairInstruction, repairContinuation]) {
+    assert.doesNotMatch(prompt(failed), /merge-collisions|in the foreground/);
 
-  for (const text of [
-    repairInstruction({ ...binding, failed }),
-    repairContinuation({ ...binding, failed }),
-  ])
-    assert.doesNotMatch(text, /merge-collisions/);
+    assert.doesNotMatch(
+      prompt({ ...binding, blocked: true }),
+      /in the foreground/,
+    );
+
+    assert.match(
+      prompt(binding),
+      /Finish the repair's checks in the foreground and request any required \/review before this turn ends\. Don't leave either step to a later run/,
+    );
+  }
 });
 
 test('only a conflict or check repair says what follows a blocker stop that leaves the review loop open', () => {
@@ -137,7 +140,9 @@ test('a conflict on the claimed pull request starts one repair turn per head and
 
   assert.match(
     repair!.prompt,
-    /fetch main\. Before each merge of main, run the control command with --merge-collisions <the fetched main commit> from the checkout\. When it lists a file or fails, stop before merging, .* Then merge main into the pull request branch without rebasing\./,
+    new RegExp(
+      `gh pr view https://github\\.com/o/r/pull/7 --json state,headRefOid,baseRefName,mergeable\\. Stop on any failed read, a pull request no longer open at head ${head(1)} into main, or MERGEABLE\\. For UNKNOWN, recheck in the foreground every 10 seconds for up to one minute\\. Proceed only on CONFLICTING with the local branch at ${head(1)}\\. Otherwise report the blocker and stop without merging\\.`,
+    ),
   );
 
   assert.match(repair!.prompt, /Don't merge or edit the pull request/);
@@ -882,6 +887,19 @@ test('ordinary turns warn about the visible stale check only for its observed pr
   }
 });
 
+test('a rerun during admission sends the latest job URL for the same failed check', async (t) => {
+  const s = await setup(t);
+  const gate = gateOwnership(s);
+  s.observe(failing(s));
+  await gate.entered;
+  s.observe(failing(s, { failed: [{ name: 'verify', url: job(2) }] }));
+  gate.release();
+  await s.afterAutomatic(() => checkRepairs(s).length === 1);
+  const { prompt } = checkRepairs(s)[0]!;
+  assert.ok(prompt.includes(`verify (${job(2)})`));
+  assert.ok(!prompt.includes(job(1)));
+});
+
 test('failed checks on the claimed pull request start one repair turn per head and check, and pending or passing checks start none', async (t) => {
   const s = await setup(t);
   s.observe(s.read({ mergeable: 'MERGEABLE', checks: 'pending' }));
@@ -1378,7 +1396,9 @@ test.for([
       `stop if the pull request is no longer open, its head commit is no longer ${head(1)} or its base branch is no longer main.`,
       "Push only the repair: when an outgoing commit isn't part of it, such as one a queued prompt added, stop and leave the branch unpushed.",
       "When the outcome is a refused review, or one left incomplete by anything but its blockers, report it and leave the repair unpushed, unless the review stopped because Witch can't stage the commit's tree, which the push review rule sends to a spell review of the exact outgoing change;",
-      'push without force',
+      kind === 'check'
+        ? 'push without force'
+        : 'merge only when main has advanced again',
       rule,
     ])
       assert.ok(continuation.includes(expected), expected);
