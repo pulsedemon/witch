@@ -332,6 +332,7 @@ export function fixedProjectScopes(
 /**
  * advances just the in-process transfer polls, and after one poll at real time, optionally to the request's recorded expiry.
  * a poll waits while another ledger lock is wanted: rereading under the lock at once starves the owner's 25 ms retries.
+ * it resumes at once after another session's ledger access or a clock jump, and otherwise at that 25 ms pace.
  */
 export async function driveTransfer<T>(
   run: () => Promise<T>,
@@ -341,6 +342,9 @@ export async function driveTransfer<T>(
   const polls = new Set<() => void>();
   let next = Promise.withResolvers<void>();
   let contenders = 0;
+  let releases = 0;
+  let baseline = 0;
+  let resumed = 0;
 
   const resumePolls = () => {
     for (const resume of polls) resume();
@@ -376,6 +380,7 @@ export async function driveTransfer<T>(
 
       held = false;
       contenders--;
+      releases++;
       next.resolve();
     };
 
@@ -428,7 +433,8 @@ export async function driveTransfer<T>(
       if (!polls.size || contenders) continue;
 
       // the first poll reads the still-pending request before any jump to its expiry
-      const expiry = restoreClock || !polled ? undefined : await expires?.();
+      const first = !polled;
+      const expiry = restoreClock || first ? undefined : await expires?.();
       polled = true;
 
       if (expiry !== undefined) {
@@ -439,8 +445,15 @@ export async function driveTransfer<T>(
           .mockImplementation(() => now() + offset);
 
         restoreClock = () => clock.mockRestore();
+      } else if (!first && !restoreClock && releases - baseline <= resumed) {
+        // each resumed poll's own read releases the lock once
+        await delay(25);
+
+        if (contenders) continue;
       }
 
+      baseline = releases;
+      resumed = polls.size;
       resumePolls();
     }
 
