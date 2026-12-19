@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentSession, TurnResult } from '../../../src/agents/types.js';
 import { Coordinator } from '../../../src/core/coordinator.js';
@@ -21,8 +21,14 @@ import {
   when,
 } from '../../fixtures/coordinator.js';
 import { seededMemory } from '../../fixtures/seeded-memory.js';
+import { writeMarker } from '../../fixtures/codex-markers.js';
 import { shellGate } from '../../fixtures/shell-gate.js';
-import { onChange, within, written } from '../../fixtures/within.js';
+import {
+  onChange,
+  unlessAborted,
+  within,
+  written,
+} from '../../fixtures/within.js';
 
 async function claudeCoordinator(mode: string) {
   const launched = await launcher(mode);
@@ -522,7 +528,7 @@ for (const mode of [
             async () => (await readFile(executions, 'utf8')) === 'once\n',
           );
 
-          await writeFile(join(cwd, 'allow-report'), '');
+          await writeMarker(cwd, 'allow-report');
 
           await when(coordinator, () =>
             coordinator.snapshot.subagents.some(
@@ -594,13 +600,16 @@ for (const mode of [
           gate?.close();
         }
 
-        assert.ok(children.every((child) => child.exitCode === 0));
+        await Promise.all(children.map((child) => child.finished));
+
+        for (const child of children)
+          assert.equal(child.exitCode, 0, child.signalCode ?? undefined);
       }
     },
   );
 }
 
-test('a Claude model choice made as a familiar-held turn settles applies once', async () => {
+test('a Claude model choice made as a familiar-held turn settles applies once', async (t) => {
   const { coordinator, adapter, cwd } = await claudeCoordinator(
     'coordinator-reporting',
   );
@@ -609,32 +618,55 @@ test('a Claude model choice made as a familiar-held turn settles applies once', 
   let session: AgentSession | undefined;
   adapter.connect = async (options) => (session = await connect(options));
   let settlement: ReturnType<typeof holdSettlement> | undefined;
+  // bounded waits reach the finally block, which restores the save mock
+  const reached = <T>(pending: Promise<T>) => unlessAborted(pending, t.signal);
 
   try {
     await coordinator.initialize(cwd);
     settlement = holdSettlement(session!);
-    const turn = coordinator.send('reporting familiar');
-    await when(coordinator, () => session?.replied === true);
-    assert.equal(await coordinator.refreshModels(), true);
-    await writeFile(join(cwd, 'allow-report'), '');
 
-    await when(coordinator, () =>
-      coordinator.snapshot.subagents.some(
-        ({ status }) => status === 'completed',
-      ),
+    const { query } = session as unknown as {
+      query: { setModel(model?: string): Promise<void> };
+    };
+
+    const setModel = vi.spyOn(query, 'setModel');
+    const turn = coordinator.send('reporting familiar');
+
+    await onChange(
+      coordinator.subscribe,
+      () => session?.replied === true,
+      t.signal,
+    );
+
+    assert.equal(await coordinator.refreshModels(), true);
+    await writeMarker(cwd, 'allow-report');
+
+    await onChange(
+      coordinator.subscribe,
+      () =>
+        coordinator.snapshot.subagents.some(
+          ({ status }) => status === 'completed',
+        ),
+      t.signal,
     );
 
     await coordinator.selectModel({ agent: 'claude', id: 'claude-b' });
     assert.equal(session!.info.model, 'claude-b');
-    await writeFile(join(cwd, 'allow-idle'), '');
-    await within(settlement.entered, 5000, 'the post-turn save');
+    await writeMarker(cwd, 'allow-idle');
+    await reached(settlement.entered);
     assert.equal(coordinator.snapshot.phase, 'running');
     assert.equal(session!.replied, false);
     const choice = coordinator.selectModel({ agent: 'claude', id: 'claude-c' });
     settlement.release();
-    await within(choice, 5000, 'the model choice');
-    await within(turn, 5000, 'the turn');
+    await reached(choice);
+    await reached(turn);
     assert.equal(session!.info.model, 'claude-c');
+
+    assert.deepEqual(
+      setModel.mock.calls.map(([model]) => model),
+      ['claude-b', 'claude-c'],
+    );
+
     const record = await readRecord(cwd, coordinator.snapshot.conversation!.id);
     assert.equal(record.sessions.claude!.model, 'claude-c');
   } finally {

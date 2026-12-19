@@ -12,7 +12,7 @@ import { TurnGate } from '../../fixtures/agent.js';
 import { fixture, unitFixture, turns } from '../../fixtures/coordinator.js';
 import { idleClaude } from '../../fixtures/idle-claude.js';
 import { png } from '../../fixtures/png.js';
-import { within } from '../../fixtures/within.js';
+import { unlessAborted, within } from '../../fixtures/within.js';
 import { hangingSips } from '../../fixtures/sips.js';
 
 const review = { name: 'review', description: 'Review changes' };
@@ -627,6 +627,49 @@ test('a steered image prompt an interrupt leaves unread goes next with its image
     gate.open();
     await f.coordinator.close();
   }
+});
+
+test('compaction while saving an image restores memory on the image turn', async (t) => {
+  const f = await unitFixture();
+  const { coordinator, a } = f;
+  t.onTestFinished(() => coordinator.close());
+  await coordinator.send('seed');
+  const { marker, data } = await paste(f, 'shot');
+  const prompt = `look ${marker}`;
+  const held = holdImages();
+  t.onTestFinished(held.restore);
+  const sending = coordinator.send(prompt);
+
+  // a turn that ends before saving its image fails here instead of waiting out the test
+  await unlessAborted(
+    Promise.race([
+      held.entered,
+      sending.then(() => assert.fail('the turn ended before saving its image')),
+    ]),
+    t.signal,
+  );
+
+  a.sessions.at(-1)!.options.onEvent({ type: 'compacted' });
+  held.release();
+  await sending;
+  const input = a.inputs.at(-1)!;
+  assert.equal(input.prompt, prompt);
+  assert.match(input.context!, /Fixture memory snapshot/);
+  assert.match(input.context!, /You are running inside Witch/);
+
+  assert.deepEqual(
+    await Promise.all(input.images!.map((path) => readFile(path))),
+    [data],
+  );
+
+  await coordinator.send('next');
+
+  assert.deepEqual(
+    a.inputs.map((turn) => turn.prompt),
+    ['seed', prompt, 'next'],
+  );
+
+  assert.equal(a.inputs.at(-1)!.context, undefined);
 });
 
 test('an interrupt while a turn saves its images sends nothing and leaves the prompt queued', async () => {

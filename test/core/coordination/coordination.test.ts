@@ -456,21 +456,20 @@ test('a successful familiar mailbox read leaves a failing task mailbox read show
   const cleanup = orderedCleanup(t.onTestFinished);
   const { start } = await unitCoordinationFixture(cleanup);
   const a = await start();
-  const familiars = join(a.directory, 'familiars');
-  const task = join(await files.realpath(a.directory), 'inbox');
-  const familiar = join(await files.realpath(familiars), 'inbox');
-  await watching(a.directory);
-  await watching(familiars);
+  const task = a.coordination['host'];
+  const familiar = a.coordination['familiarHost'];
+  await Promise.all([task.drain(), familiar.drain()]);
   const readdir = files.readdir;
   let familiarReads = 0;
 
   const reading = vi
     .spyOn(files, 'readdir')
     .mockImplementation(async (...args: Parameters<typeof readdir>) => {
-      if (String(args[0]) === task)
+      if (String(args[0]) === join(task.directory, 'inbox'))
         throw new Error('Persistent mailbox read failure');
 
-      if (String(args[0]) === familiar) familiarReads++;
+      if (String(args[0]) === join(familiar.directory, 'inbox'))
+        familiarReads++;
 
       return readdir(...args);
     });
@@ -490,19 +489,14 @@ test('a successful familiar mailbox read leaves a failing task mailbox read show
     reading.mockRestore();
   });
 
-  await files.writeFile(join(task, 'probe'), '');
-  await eventually(t.signal, 'the task mailbox read failure', () => failed);
+  task['poll']('change');
+  await task.drain();
+  assert.ok(failed);
   const cleared = clears;
   const before = familiarReads;
-  await files.writeFile(join(familiar, 'probe'), '');
-
-  await eventually(
-    t.signal,
-    'a familiar mailbox read',
-    () => familiarReads > before,
-  );
-
-  await a.coordination['familiarHost']!.drain();
+  familiar['poll']('change');
+  await familiar.drain();
+  assert.ok(familiarReads > before);
   assert.equal(clears, cleared);
   assert.match(a.coordination.snapshot.error ?? '', /Persistent mailbox/);
 });

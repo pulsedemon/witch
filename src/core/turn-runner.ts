@@ -486,10 +486,7 @@ export class TurnRunner {
     return result;
   }
 
-  /**
-   * the turn after an agent-requested /review. a repair's or review-feedback batch's continuation runs as that work's
-   * turn, so its binding is rechecked before native input.
-   */
+  /** recheck the originating repair or feedback batch's binding before sending its /review continuation. */
   async continueReview(
     continuation: ReviewContinuation,
     owner: {
@@ -888,16 +885,19 @@ export class TurnRunner {
       const pendingHandoff =
         !answer && handoff?.to === conversation.agent ? handoff : undefined;
 
-      const summarySent = pendingHandoff?.contextSession === session.info.id;
-      const coordination = await this.coordination?.context(scope.project);
+      const readCoordination = () => this.coordination?.context(scope.project);
+      const initial = await readCoordination();
 
       const pendingContext = automatic
         ? undefined
         : this.pendingContext.get(conversation.id);
 
-      // a resend inside the turn carries its own read of the claim policy and omits the parts that describe output above its prompt
-      const context = async (resent?: { coordination: typeof coordination }) =>
-        nativePrompt({
+      // a resend refreshes claim policy. only the first context refers to the preceding shell output.
+      const context = async (resent?: { coordination: typeof initial }) => {
+        const generation = this.link.generation;
+        const hadSummary = pendingHandoff?.contextSession === session.info.id;
+
+        const input = await nativePrompt({
           prompt,
           memory: this.memory,
           workspace: this.host.workspace(),
@@ -905,11 +905,8 @@ export class TurnRunner {
           revision: activity.baseRevision,
           reference: conversation.sessions[conversation.agent]!,
           forceContext: !!resent,
-          pendingHandoff:
-            !resent && summarySent && pendingHandoff?.contextSession
-              ? undefined
-              : pendingHandoff,
-          coordination: resent ? resent.coordination : coordination,
+          pendingHandoff: !resent && hadSummary ? undefined : pendingHandoff,
+          coordination: resent ? resent.coordination : initial,
           pendingContext: resent ? undefined : pendingContext,
           command: resent ? undefined : command,
           familiarCommand: familiarCommand(session, this.coordination),
@@ -932,6 +929,9 @@ export class TurnRunner {
           reviewWatch: this.feedback.context(bound && !!review),
           pullRequest: this.coordination?.observedPullRequest(scope.project),
         });
+
+        return { ...input, generation, hadSummary };
+      };
 
       let input = await context();
       const owned = review ?? repair;
@@ -976,9 +976,8 @@ export class TurnRunner {
         }
       }
 
-      // from `prompt`, since handoff text in the input can quote old markers.
-      // a stop aborts a conversion, and the check below reports it as the stop it is; a stop already made would have
-      // aborted an earlier controller, so a cancelled turn starts none
+      // only the prompt owns image markers. a handoff can quote old ones.
+      // a prior stop aborted the previous controller, so don't start a new conversion after it.
       const images = options.images
         ? [...options.images]
         : typed && !over()
@@ -989,7 +988,6 @@ export class TurnRunner {
             })
           : [];
 
-      // a stop during an awaited check must prevent native input.
       if (over()) return interrupted();
 
       if (held()) return unsentInput();
@@ -1024,7 +1022,6 @@ export class TurnRunner {
 
       let result: TurnResult;
       let steering: Promise<void> | undefined;
-      let generation = this.link.generation;
       let sentContext: readonly string[] | undefined;
       let inputSent = false;
 
@@ -1049,18 +1046,9 @@ export class TurnRunner {
 
         if (ran && ran.status !== 'completed') result = ran;
         else {
-          if (generation !== this.link.generation) input = await context();
-
-          // a listener can stop the turn as its row publishes; the review's batch then stays retryable.
-          // a command that ran is already delivered, so a hold taken meanwhile doesn't stop its reply
+          // a hold can't stop the reply to a command that already ran
           const blocked = () => command === undefined && held();
-          const inbox = this.familiarReports.get(conversation.id);
           const checking = this.reportSignal;
-
-          const eligible =
-            kind === 'turn' && !!inbox?.pending.length && !checking.aborted;
-
-          if (silent === 'reports' && !eligible) return unsentInput();
 
           // a read published during an awaited check can have replaced the one that confirmed the pull request
           const lost = () =>
@@ -1093,11 +1081,25 @@ export class TurnRunner {
             return refusal === undefined && !over() && !checking.aborted;
           };
 
-          if (
-            over() ||
-            blocked() ||
-            ((options.checkTip || (bound && owned)) && !(await checked()))
-          )
+          const needsCheck = options.checkTip || (bound && owned);
+          let ready: boolean;
+
+          for (;;) {
+            ready = !over() && !blocked() && (!needsCheck || (await checked()));
+
+            if (!ready || input.generation === this.link.generation) break;
+
+            input = await context();
+          }
+
+          const inbox = this.familiarReports.get(conversation.id);
+
+          const eligible =
+            kind === 'turn' && !!inbox?.pending.length && !checking.aborted;
+
+          if (silent === 'reports' && !eligible) return unsentInput();
+
+          if (!ready)
             result =
               review || blocked() || eligible
                 ? unsentInput()
@@ -1106,8 +1108,7 @@ export class TurnRunner {
             if (!automatic) this.pendingContext.delete(conversation.id);
 
             sentContext = pendingContext;
-            generation = this.link.generation;
-            let watch: ClaimPolicyWatch | undefined = undefined;
+            let watch: ClaimPolicyWatch | undefined;
 
             const stopResend = answer // an answer runs in its own process, leaving the owner's idle restorer
               ? undefined
@@ -1120,9 +1121,7 @@ export class TurnRunner {
                     resends: this.resends,
                   },
                   async () => {
-                    const current = await this.coordination?.context(
-                      scope.project,
-                    );
+                    const current = await readCoordination();
 
                     return {
                       text: (await context({ coordination: current })).context,
@@ -1202,7 +1201,7 @@ export class TurnRunner {
               watch = watchClaimPolicy(
                 this.coordination,
                 kind === 'turn' || kind === 'correction' || steerable
-                  ? coordination?.snapshot
+                  ? initial?.snapshot
                   : undefined,
                 (text) =>
                   !this.host.cancelled() && this.link.session === session
@@ -1226,7 +1225,7 @@ export class TurnRunner {
         result = { status: 'failed', text: '', error: errorMessage(error) };
       }
 
-      if (pendingHandoff && result.contextUnread && !summarySent)
+      if (pendingHandoff && result.contextUnread && !input.hadSummary)
         delete pendingHandoff.contextSession;
 
       if (pendingHandoff?.submission && !pendingHandoff.submission.steer)
@@ -1333,7 +1332,7 @@ export class TurnRunner {
         );
 
       if (result.status === 'completed' && !answer && !back) {
-        if (generation === this.link.generation) {
+        if (input.generation === this.link.generation) {
           const reference = conversation.sessions[activity.agent]!;
           reference.deliveredRevision = activity.baseRevision;
           reference.deliveredInstructionsRevision = input.instructionsRevision;

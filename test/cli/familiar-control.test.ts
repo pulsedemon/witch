@@ -23,11 +23,12 @@ import { stdoutRedirected } from '../../src/persistence/process.js';
 import {
   coordinationFixture,
   pauseDiscovery,
+  signalControlWrites,
 } from '../fixtures/coordination.js';
 import { orderedCleanup } from '../fixtures/cleanup.js';
 import { nativeTree } from '../fixtures/processes.js';
 import { scratch } from '../fixtures/scratch.js';
-import { within } from '../fixtures/within.js';
+import { unlessAborted, within } from '../fixtures/within.js';
 
 vi.mock('../../src/persistence/process.js', { spy: true });
 
@@ -78,6 +79,7 @@ test('familiar reports bypass a blocked task mailbox and preserve active-session
   });
 
   const client = await f.start();
+  signalControlWrites(client.coordination);
 
   client.a.sessions[0]!.session.familiar = {
     report: async (action, _deadline, reviewScope) => {
@@ -103,7 +105,14 @@ test('familiar reports bypass a blocked task mailbox and preserve active-session
   const claiming = client.claim('https://github.com/acme/widget/issues/42');
 
   try {
-    await within(entered.promise, 5000, 'claim assignment');
+    // an early claim result or a timeout reaches the finally block, which releases a late assignment
+    await unlessAborted(
+      Promise.race([
+        entered.promise,
+        claiming.then((result) => assert.fail(JSON.stringify(result))),
+      ]),
+      t.signal,
+    );
 
     const action: FamiliarAction = {
       kind: 'familiar-update',
@@ -147,8 +156,9 @@ test('familiar reports bypass a blocked task mailbox and preserve active-session
     assert.equal(wrongMailbox.kind, 'error');
   } finally {
     release.resolve();
-    assert.equal((await claiming).kind, 'claimed');
   }
+
+  assert.equal((await claiming).kind, 'claimed');
 });
 
 test('a stalled checkout lookup during plan-review registration leaves the familiar mailbox answering', async (t) => {
