@@ -38,8 +38,8 @@ interface Merge {
 
 /**
  * each merged head keeps its own progress and retry schedule after the checkout leaves its branch.
- * cleanup waits for an idle, unpaused conversation and a clean checkout. recorded install retries use the same
- * conversation checks but assess the install checkout independently.
+ * cleanup waits for an idle, unpaused conversation and a checkout without staged changes, tracked modifications or
+ * conflicts. recorded install retries use the same conversation checks but assess the install checkout independently.
  */
 export function watchMerges(
   repository: Pick<RepositoryWatch, 'snapshot' | 'subscribe' | 'unfollow'>,
