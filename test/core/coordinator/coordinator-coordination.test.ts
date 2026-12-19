@@ -7,7 +7,6 @@ import { readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setImmediate as nextTick } from 'node:timers/promises';
 import { beforeEach, test, vi } from 'vitest';
-import { writeJson } from '../../../src/persistence/json.js';
 import { fileURLToPath } from 'node:url';
 import { ClaudeAdapter } from '../../../src/agents/claude/adapter.js';
 import type { TurnResult } from '../../../src/agents/types.js';
@@ -30,6 +29,7 @@ import {
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
+import { writeMarker } from '../../fixtures/codex-markers.js';
 import { record } from '../../fixtures/store.js';
 import { harness } from '../../fixtures/review-harness.js';
 import { appears, until, within } from '../../fixtures/within.js';
@@ -885,7 +885,7 @@ for (const name of ['claude', 'codex'] as const) {
         } else {
           await appears(join(cwd, 'turn-1.json'), 'Codex turn');
 
-          await writeJson(join(cwd, 'events-1.json'), [
+          await writeMarker(cwd, 'events-1.json', [
             {
               method: 'turn/started',
               params: {
