@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, rename, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { applyPatch, parsePatch, reversePatch } from 'diff';
 import { test, vi, type TestContext } from 'vitest';
 import {
   repairContinuation,
@@ -14,7 +15,13 @@ import { callControl } from '../../../src/persistence/control.js';
 import { git } from '../../fixtures/coordination.js';
 import { when } from '../../fixtures/coordinator.js';
 import { identity } from '../../fixtures/git.js';
-import { repairPrefix, setup } from '../../fixtures/pr-repair.js';
+import {
+  blockedPrefix,
+  checkPrefix,
+  failing,
+  repairPrefix,
+  setup,
+} from '../../fixtures/pr-repair.js';
 import {
   claudeRoute,
   codexRoute,
@@ -51,7 +58,7 @@ const label: Finding = {
   correction: 'use the combined label',
 };
 
-async function merge(t: TestContext, baseDivisor = '0 + 0', large = false) {
+async function branches(t: TestContext, baseText: string, large = false) {
   const s = await setup(t);
 
   const at = async (...args: string[]) =>
@@ -86,14 +93,10 @@ async function merge(t: TestContext, baseDivisor = '0 + 0', large = false) {
   await write(file, source('feature', '2'));
   const published = await commit('feature label');
   await at('switch', 'base');
-  await write(file, source('main', baseDivisor));
+  await write(file, baseText);
   await write('helper.js', padding + 'export const scale = 3;\n');
-  const base = await commit('change divisor and label on base');
+  const base = await commit('change divisor on base');
   await at('switch', 'feat/x');
-  await assert.rejects(at('merge', '--no-edit', 'base'), { code: 1 });
-  assert.equal(await at('diff', '--name-only', '--diff-filter=U'), file + '\n');
-  await write(file, merged);
-  const tip = await commit('resolve label');
 
   const patch = (from: string, to: string, ...options: string[]) =>
     at(
@@ -116,22 +119,51 @@ async function merge(t: TestContext, baseDivisor = '0 + 0', large = false) {
   const compare = async (role: string, from: string, to: string) =>
     `${role} ${from} ${to}\n${await patch(from, to, '--unified=0')}`;
 
-  const outgoingPatch = await patch(published, tip);
-  const repairContext = await compare('merged-base', base, tip);
+  return { s, at, write, head, commit, patch, compare, base, published };
+}
+
+async function merge(t: TestContext, baseDivisor = '0 + 0', large = false) {
+  const m = await branches(t, source('main', baseDivisor), large);
+  const { at, write, commit } = m;
+  await assert.rejects(at('merge', '--no-edit', 'base'), { code: 1 });
+  assert.equal(await at('diff', '--name-only', '--diff-filter=U'), file + '\n');
+  await write(file, merged);
+  const tip = await commit('resolve label');
 
   return {
-    s,
-    at,
-    write,
-    head,
-    commit,
-    patch,
-    compare,
-    base,
-    published,
+    ...m,
+    prefix: repairPrefix,
     tip,
-    outgoingPatch,
-    repairContext,
+    outgoingPatch: await m.patch(m.published, tip),
+    repairContext: await m.compare('merged-base', m.base, tip),
+  };
+}
+
+async function checkMerge(
+  t: TestContext,
+  baseDivisor: string,
+  fixed: string,
+  mergeFirst = true,
+) {
+  const m = await branches(t, source('original', baseDivisor));
+  const { at, write, head, commit, patch, compare, base, published } = m;
+
+  if (mergeFirst) await at('merge', '--no-ff', '--no-edit', base);
+
+  const parent = await head();
+  await write(file, fixed);
+  const tip = await commit('fix the check');
+
+  return {
+    ...m,
+    prefix: checkPrefix,
+    tip,
+    outgoingPatch: await patch(published, tip),
+    repairContext: mergeFirst
+      ? (await compare('merged-base', base, parent)) +
+        (await compare('first-parent', parent, tip)) +
+        (await compare('latest-base', base, tip))
+      : await compare('first-parent', published, tip),
   };
 }
 
@@ -170,6 +202,7 @@ async function review(
 
   const rounds: {
     brief: string;
+    prepared: string;
     helper: string;
     targets?: readonly string[];
     blockers?: number;
@@ -194,6 +227,7 @@ async function review(
 
     rounds.push({
       brief,
+      prepared: await readFile(join(cwd, file), 'utf8'),
       helper: await readFile(join(cwd, 'helper.js'), 'utf8'),
       targets,
       blockers: verificationBlockers,
@@ -237,7 +271,7 @@ async function review(
   const helper = await readFile(join(s.cwd, 'helper.js'), 'utf8');
 
   s.x.a.onSend = async (prompt) => {
-    if (prompt.startsWith(repairPrefix)) {
+    if (prompt.startsWith(m.prefix)) {
       const result = await callControl(binding, {
         kind: 'review-repair',
         files,
@@ -256,7 +290,8 @@ async function review(
     } else if (prompt.startsWith(follow)) await write('helper.js', helper);
   };
 
-  s.observe(s.read({ commit: m.published }));
+  const fields = { commit: m.published, base: 'base' };
+  s.observe(m.prefix === checkPrefix ? failing(s, fields) : s.read(fields));
 
   await when(
     s.c,
@@ -431,6 +466,51 @@ test('a repair whose checkout target differs from its screened commit gets no sp
   assert.doesNotMatch(prompt, /could not stage/);
 });
 
+test('both check repair turns guard base merges and select review by the first outgoing commit', () => {
+  const repair = {
+    owner: 'o',
+    claim: 'c',
+    pullRequest: pullRequest({ base: 'release' }),
+    failed: [{ name: 'verify' }],
+  };
+
+  const initial = repairInstruction(repair);
+  const continuation = repairContinuation(repair);
+
+  const mergeFirst =
+    /Make the first required merge of release before editing or committing any fix\. Commit fixes separately after it\./;
+
+  assert.match(initial, mergeFirst);
+  assert.doesNotMatch(continuation, mergeFirst);
+
+  for (const prompt of [initial, continuation]) {
+    const [beforeReview] = prompt.split('If it merges release,');
+    assert.doesNotMatch(beforeReview!, /Pass --repair-head|--repair-context/);
+    let previous = -1;
+
+    for (const step of [
+      /Finish the repair's checks in the foreground and request any required \/review before this turn ends\./,
+      /If reruns alone settle the checks, do not merge or push\. Merge release only when settling a check needs its changes or when the repair has a change to publish and the project's pre-publication procedure merges the base\./,
+      /If the repair neither needs nor contains a base merge, .*Skip the merge steps and continue with verification\./,
+      /git fetch --no-tags --no-write-fetch-head --refmap= -- "\$source" 'refs\/heads\/release:'"\$ref"/,
+      /require a clean checkout, stop and report them before merging\. Before each merge of release, run the control command with --merge-collisions "\$id"/,
+      /Then confirm that gh pr view https:\/\/github\.com\/o\/r\/pull\/7 --json state,headRefOid,baseRefName shows the pull request open at head a1b2c3 into release and that the checkout is on feat\/x with only this repair's commits on top of a1b2c3\. Stop if either check fails\. Merge that same commit ID into the pull request branch without rebasing\./,
+      /Use --no-ff even where Git could fast-forward\. If a merge conflicts, abort it, report the conflict and stop\. When that abort leaves earlier repair commits in the checkout, keep them unpushed and report that the conflict needs a prompt/,
+      /Use the fetch above for every base fetch and freshness check .*using the same fetched commit ID for both\. Whenever the base advances, repeat those steps with the new commit ID and refresh the affected checks\./,
+      /For every push, with or without a merge, pin the full commit ID that passed the checks\./,
+      /After the checks pass, verify that the outgoing history for the exact tip contains only this repair and its base merges\. Confirm that the checkout is still on feat\/x at that ID\. Stop and leave the branch unpushed if either check fails\./,
+      /Repeat the checks and verification for every new tip\. Use only the verified ID for review and push\. Only then apply the push review rule's exemptions\. No review is needed if the only changes are base merges without conflict edits, file deletions or both\./,
+      /For a tip without a base merge, follow the ordinary push review rule and push without force\. For a tip containing a base merge, use these push safeguards even when no review is required\. .*open into release with head feat\/x at a1b2c3 .*--force-with-lease=refs\/heads\/feat\/x:a1b2c3/,
+      /If review is required, choose its mode by the first outgoing commit\. If it does not merge release, request ordinary review without --repair-head\. If it merges release, review the files the repair's own commits edit .*Pass --repair-head <full screened commit ID> to --review\. Keep a1b2c3 as the published head .*--repair-context/,
+      /merge's differing intermediate version of a regular UTF-8 target\. Use the screened --repair-context .*Start with the prepared commit's exact Git blob for the target\. Reverse the first-parent diffs after the initial merge, newest first\. .*matches the merge blob byte for byte\. If those comparisons are missing or the match fails, use the exact-change spell for the whole push instead of \/review\./,
+    ]) {
+      const match = step.exec(prompt);
+      assert.ok(match && match.index > previous, step.source);
+      previous = match.index;
+    }
+  }
+});
+
 test('both conflict turns merge the exact upstream base and guard the push to the head repository', () => {
   const binding = {
     owner: 'o',
@@ -562,13 +642,13 @@ test('a native run after the conflict repair settles cannot request its review',
     });
 
     assert.equal(result.kind, 'error');
-    assert.match(result.message, /Only a conflict repair/);
+    assert.match(result.message, /Only a conflict or check repair/);
   } finally {
     emit({ type: 'running', running: false, run: 'completed' });
   }
 });
 
-test('only an active conflict repair can supply a screened head and it cannot omit it', async (t) => {
+test('an ordinary turn and a blocked-merge repair cannot supply a screened head, and a conflict repair cannot omit it', async (t) => {
   const s = await setup(t);
   const binding = await s.x.binding();
   const refusals: string[] = [];
@@ -587,8 +667,16 @@ test('only an active conflict repair can supply a screened head and it cannot om
   await s.c.send('ordinary work');
   s.observe(s.read());
   await s.afterAutomatic(() => s.repairs().length > 0);
-  assert.match(refusals[0]!, /Only a conflict repair/);
+  s.observe(s.blockedRead());
+
+  await s.afterAutomatic(() =>
+    s.x.a.inputs.some(({ prompt }) => prompt.startsWith(blockedPrefix)),
+  );
+
+  assert.equal(refusals.length, 3);
+  assert.match(refusals[0]!, /Only a conflict or check repair/);
   assert.match(refusals[1]!, /requires --repair-head/);
+  assert.match(refusals[2]!, /Only a conflict or check repair/);
 });
 
 test('a conflict review separates a base defect and publishes exactly the reviewed merge', async (t) => {
@@ -687,6 +775,96 @@ test('the same hunk with a safe base value blocks at an unchanged caller even wi
 
   assert.match(result, /the blockers were not applied/);
   assert.doesNotMatch(result, /Inherited from the merged base/);
+});
+
+function divisor(brief: string): Report {
+  const latest = brief.split(/^latest-base /m)[1];
+  assert.ok(latest);
+
+  return {
+    findings: [{ ...inherited, blocking: /^\+const divisor/m.test(latest) }],
+  };
+}
+
+test('a check repair reconstructs the merge from its staged blob and leaves the inherited defect unedited in a CRLF checkout', async (t) => {
+  const fixed = source('fixed', '0 + 0');
+  const m = await checkMerge(t, '0 + 0', fixed);
+  const checkout = fixed.replaceAll('\n', '\r\n');
+  await m.at('config', 'core.autocrlf', 'true');
+  await m.write(file, checkout);
+  assert.match(m.outgoingPatch, /^\+const divisor = 0 \+ 0;$/m);
+  const { rounds, corrections, result, prompt } = await review(m, divisor);
+  assert.equal(rounds.length, 1);
+  const { brief, prepared } = rounds[0]!;
+  assert.ok(brief.includes(m.outgoingPatch));
+  assert.ok(brief.includes(m.repairContext));
+  assert.ok(brief.includes(checkout));
+  assert.equal(prepared, fixed);
+
+  assert.match(
+    brief,
+    /For merge reconstruction only, read the exact blob from the staged file at the target path\./,
+  );
+
+  assert.match(
+    brief,
+    /Review the initial merge result even when a later check fix changes the same target\. Start with the prepared commit's exact Git blob for the target\. Reverse the first-parent diffs after the initial merge, newest first\./,
+  );
+
+  const fix = /^first-parent [^\n]+\n([\s\S]+?)^latest-base /m.exec(brief)?.[1];
+  assert.ok(fix);
+  const [patch] = parsePatch(fix);
+  assert.ok(patch);
+  const mergeText = await m.at('show', `${m.tip}^:${file}`);
+  assert.notEqual(mergeText, fixed);
+  assert.equal(applyPatch(prepared, reversePatch(patch)), mergeText);
+
+  assert.match(
+    brief,
+    /with the prepared repair and subsequent review edits\. Block misleading or wrong behavior introduced or worsened by the merge, conflict resolutions, check fixes, other repair edits or review corrections,/,
+  );
+
+  assert.equal(corrections.length, 0);
+  assert.match(result, /Inherited from the merged base: .*division by zero/);
+  assert.match(result, /settled: round 1 .*0 blockers sent/);
+  assert.equal(await readFile(join(m.s.cwd, file), 'utf8'), checkout);
+
+  assert.deepEqual(reviewedDigests(prompt, 'checkout'), {
+    [file]: createHash('sha256').update(checkout).digest('hex'),
+  });
+
+  assert.match(
+    prompt,
+    new RegExp(`outside the targets from commit ${m.tip}\\.`),
+  );
+});
+
+test("a defect a check repair's own fix introduces after its base merge blocks even with an inherited tag", async (t) => {
+  const m = await checkMerge(t, '1 + 1', source('feature', '1 - 1'));
+  const { corrections, result, prompt } = await review(m, divisor);
+  assert.equal(corrections.length, 1);
+  const report = corrections[0]!.familiarReports!.join('\n');
+  assert.match(report, /Blocking:\n1\. ratio\.js:7: division by zero/);
+  assert.doesNotMatch(report, /Inherited from the merged base/);
+  assert.match(result, /the blockers were not applied/);
+  assert.doesNotMatch(result, /Inherited from the merged base/);
+  assert.doesNotMatch(prompt, /Reviewed target SHA-256 digests/);
+});
+
+test('a check repair that supplies a screened head without merging the base first stops before reviewers launch', async (t) => {
+  const m = await checkMerge(t, '0 + 0', source('fixed', '2'), false);
+
+  const { rounds, corrections, result } = await review(m, () => ({
+    findings: [],
+  }));
+
+  assert.deepEqual(rounds, []);
+  assert.deepEqual(corrections, []);
+
+  assert.match(
+    result,
+    /The repair must start with a two-parent merge onto the published head\./,
+  );
 });
 
 test('without a large outgoing patch, both parents still distinguish inheritance from a cross-file regression', async (t) => {

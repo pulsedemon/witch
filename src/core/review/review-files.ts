@@ -280,7 +280,7 @@ export type TargetDigests = Readonly<Record<string, string>>;
 export interface ReviewedTargets {
   source: 'checkout' | 'commit';
   digests: TargetDigests;
-  /** ordinary patch reviews and conflict repairs stage context even when the brief uses checkout text. */
+  /** ordinary patch reviews and repair reviews stage context even when the brief uses checkout text. */
   stagedCommit?: string;
 }
 

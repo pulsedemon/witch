@@ -6,7 +6,11 @@ import {
 } from './expanded-review.js';
 import type { SendOptions, TurnResult } from '../../agents/types.js';
 import type { ReviewCarried } from '../coordination/coordination-state.js';
-import { repairContinuation, type Repair } from '../repository/pr-repair.js';
+import {
+  repairContinuation,
+  repairReview,
+  type Repair,
+} from '../repository/pr-repair.js';
 import { reviewInstruction, type ReviewBatch } from './feedback-receipts.js';
 import type { PendingCapture, RequestBinding } from './request-binding.js';
 import type { ReviewedTargets, TargetDigests } from './review-files.js';
@@ -96,7 +100,7 @@ export async function runRequestedReview(
   if (!continuation.binding || (tipped && !tip)) {
     outcome.push(
       tipped && !tip
-        ? `Witch could not capture the ${batch ? 'prepared commit for the feedback review' : conflict ? 'screened conflict repair commit' : 'checked-out commit for the patch review'}.`
+        ? `Witch could not capture the ${batch ? 'prepared commit for the feedback review' : conflict ? 'screened repair commit' : 'checked-out commit for the patch review'}.`
         : !captured
           ? 'Witch could not capture the screened working tree. Screen the inputs again and request a fresh review.'
           : "Witch could not read the requesting checkout's branch.",
@@ -122,7 +126,7 @@ export async function runRequestedReview(
 
   if (conflict && tip !== conflict.head) {
     outcome.push(
-      'The captured HEAD differs from the screened conflict repair commit. Request a fresh review.',
+      'The captured HEAD differs from the screened repair commit. Request a fresh review.',
     );
 
     return { settled: false, blocked: false };
@@ -172,7 +176,7 @@ export const deferredInstruction =
   "Leave non-blocking findings unedited unless a final correction receives them or an outstanding blocker needs the edit. This includes findings under the report's deferred heading, those flagged non-blocking in the reviewer reports and blockers declined because the outgoing change did not cause them, while those reasons hold. A new request rechecks its own targets and may settle without reporting these findings again. If verification ran, check its findings and verdicts against the numbered discovery blockers and declines in round-2-brief.md in the reports directory. Leave deferred findings out of cleanup and in-place audit fixes. At the loop limit, identify them separately for reporting and authorized issue tracking only.";
 
 const limitInstruction = (repair: boolean) =>
-  `${stopLimit} /review requests for this ${repair ? 'repair' : 'branch'} have stopped on blockers with no settled review between them, so Witch ends the review loop here. Fix each blocker from this review, as listed in the attached report or the reports directory it names, or decline it with a reason. The reviewer reports in that directory carry each finding's blocking flag and, when verification ran, its verdicts. Together with the declines the review's correction turns recorded in their replies, they tell this review's outstanding blockers from its other findings. ${repair ? "Commit. This loop end covers only the repair as this review read it, the fixes to its outstanding blockers and merges of the base without conflict edits. When the outgoing change holds nothing else, push without another review: that push needs no settled outcome, and those fixes need no further review. When it holds anything else within the repair, such as conflict resolutions from a later merge, or you can't establish that it doesn't, as when you can't tell which blockers remain outstanding, this instruction ends no review loop for that push and grants it no exception: take the whole repair through the push review rule's ordinary review before pushing, covering every file it edits, the fixes to outstanding blockers and all conflict resolutions included. An outgoing commit outside the repair, such as one a queued prompt added, still stops this turn with the branch unpushed, as the repair's instruction below says." : 'Commit, then push without another review. This push needs no settled outcome and no match between the outgoing commits and what the last round read, and the edits from this stop need no further review.'} The push review rule's secret checks, its check of the destination branch and its spell review of Git file mode changes still apply. ${repair ? "List each finding you leave unresolved or decline in your reply with its reason, since a repair doesn't edit the pull request. Track one that verifies against current code only as your bug and follow-up rules direct, their destinations and filing authority included: where they have you file, match an existing open or closed issue or file one, and link it in the reply." : 'Name each finding you leave unresolved or decline in the pull request description for the follow-up audit.'}`;
+  `${stopLimit} /review requests for this ${repair ? 'repair' : 'branch'} have stopped on blockers with no settled review between them, so Witch ends the review loop here. Fix each blocker from this review, as listed in the attached report or the reports directory it names, or decline it with a reason. The reviewer reports in that directory carry each finding's blocking flag and, when verification ran, its verdicts. Together with the declines the review's correction turns recorded in their replies, they tell this review's outstanding blockers from its other findings. ${repair ? `Commit. This loop end covers only the repair as this review read it, the fixes to its outstanding blockers and merges of the base without conflict edits. When the outgoing change holds nothing else, push without another review: that push needs no settled outcome, and those fixes need no further review. When it holds anything else within the repair, such as conflict resolutions from a later merge, or you can't establish that it doesn't, as when you can't tell which blockers remain outstanding, this instruction ends no review loop for that push and grants it no exception: request ${repairReview} before pushing, covering every file it edits, the fixes to outstanding blockers and all conflict resolutions included. An outgoing commit outside the repair, such as one a queued prompt added, still stops this turn with the branch unpushed, as the repair's instruction below says.` : 'Commit, then push without another review. This push needs no settled outcome and no match between the outgoing commits and what the last round read, and the edits from this stop need no further review.'} The push review rule's secret checks, its check of the destination branch and its spell review of Git file mode changes still apply. ${repair ? "List each finding you leave unresolved or decline in your reply with its reason, since a repair doesn't edit the pull request. Track one that verifies against current code only as your bug and follow-up rules direct, their destinations and filing authority included: where they have you file, match an existing open or closed issue or file one, and link it in the reply." : 'Name each finding you leave unresolved or decline in the pull request description for the follow-up audit.'}`;
 
 /** repeat the owner's publication rules after a handoff unless another review must run first. */
 export function continuationInstruction(

@@ -92,22 +92,21 @@ test('a turn names the blocked pull request the checkout left', async (t) => {
   );
 });
 
-test('check repairs skip merges and only conflict repairs require foreground checks and review in the same turn', () => {
+test('conflict and check repairs require foreground checks and review in the same turn', () => {
   const binding = { owner: 'o', claim: 'c', pullRequest: openPullRequest() };
   const failed = { ...binding, failed: [{ name: 'verify' }] };
 
   for (const prompt of [repairInstruction, repairContinuation]) {
-    assert.doesNotMatch(prompt(failed), /merge-collisions|in the foreground/);
-
     assert.doesNotMatch(
       prompt({ ...binding, blocked: true }),
       /in the foreground/,
     );
 
-    assert.match(
-      prompt(binding),
-      /Finish the repair's checks in the foreground and request any required \/review before this turn ends\. Don't leave either step to a later run/,
-    );
+    for (const repair of [binding, failed])
+      assert.match(
+        prompt(repair),
+        /Finish the repair's checks in the foreground and request any required \/review before this turn ends\. Don't leave either step to a later run/,
+      );
   }
 });
 
@@ -959,8 +958,8 @@ test('failed checks on the claimed pull request start one repair turn per head a
   );
 
   await s.afterAutomatic(() => checkRepairs(s).length === 2);
-  assert.match(checkRepairs(s)[1]!.prompt, new RegExp(`${head(1)}: lint \\(`));
-  assert.doesNotMatch(checkRepairs(s)[1]!.prompt, /verify/);
+  const next = checkRepairs(s)[1]!.prompt;
+  assert.ok(next.includes(`at head ${head(1)}: lint (${job(3)}).`));
   s.observe(failing(s, { commit: head(2) }));
   await s.afterAutomatic(() => checkRepairs(s).length === 3);
   assert.match(checkRepairs(s)[2]!.prompt, new RegExp(`at head ${head(2)}:`));
