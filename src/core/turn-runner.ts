@@ -917,6 +917,7 @@ export class TurnRunner {
           blockedRepair: repair?.blocked,
           usage: this.usage.context(this.host.snapshot().agents),
           reviewWatch: this.feedback.context(bound && !!review),
+          claimed: this.feedback.claimed?.context(),
           pullRequest: this.coordination?.observedPullRequest(scope.project),
         });
 

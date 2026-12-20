@@ -84,8 +84,17 @@ export class FeedbackController {
     unrequested: boolean;
   };
   private abort = new AbortController();
+  /** reports the claim's open pull requests whose branch isn't checked out, which this controller doesn't handle. */
+  claimed?: { context(): string[] };
 
   constructor(private readonly host: ReviewHost) {}
+
+  /** the saved feedback state of the pull request at `url`, read without changing it. */
+  saved(url: string): FeedbackState | undefined {
+    const record = this.host.record();
+
+    return record && this.state(record, url);
+  }
 
   activate(): void {
     this.abort.abort();
