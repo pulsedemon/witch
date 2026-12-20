@@ -67,9 +67,13 @@ export function reviewHold(
   otherwise: HookCallback | undefined,
   lookup = canonical,
   checkoutReady?: SessionOptions['checkoutReady'],
+  memorySettling?: SessionOptions['memorySettling'],
 ): { tool: HookCallback; skillShell: HookCallback } {
   const busy =
     'Witch is updating this checkout. Wait for it to finish before using tools.';
+
+  const saving =
+    'Witch is saving memory, which takes a moment. Retry this call.';
 
   const waiting = ({ names }: ReviewHold) =>
     `A /review is reading ${names.join(', ')}. Edits to those files and every shell command are refused until it ends. Leave the files and the checked-out commit as they are, and take this work up again on a later prompt.`;
@@ -125,6 +129,14 @@ export function reviewHold(
     },
   });
 
+  /** read after every wait a hook makes, since settlement can begin during one. */
+  const settling = () => !turnOpen() && !!memorySettling?.();
+
+  const refuses = (answer: HookJSONOutput) =>
+    'hookSpecificOutput' in answer &&
+    answer.hookSpecificOutput?.hookEventName === 'PreToolUse' &&
+    answer.hookSpecificOutput.permissionDecision === 'deny';
+
   return {
     tool: async (input, id, options) => {
       if (input.hook_event_name !== 'PreToolUse') return {};
@@ -144,7 +156,14 @@ export function reviewHold(
       // a cancelled call's answer is discarded, and a memory warning spent on it would be missing from the live retry
       if (options.signal.aborted) return {};
 
-      return (await otherwise?.(input, id, options)) ?? {};
+      if (settling()) return deny('PreToolUse', saving);
+
+      const answer = (await otherwise?.(input, id, options)) ?? {};
+
+      // settlement can begin while the warnings load. a refusal they spent a warning on stands
+      return settling() && !refuses(answer)
+        ? deny('PreToolUse', saving)
+        : answer;
     },
     skillShell: async (input) => {
       if (input.hook_event_name !== 'PreSkillShellCommand' || turnOpen())
@@ -153,6 +172,8 @@ export function reviewHold(
       if (checkoutReady && !(await checkoutReady()))
         return deny('PreSkillShellCommand', busy);
 
+      if (settling()) return deny('PreSkillShellCommand', saving);
+
       const hold = held();
 
       return hold ? deny('PreSkillShellCommand', waiting(hold)) : {};
@@ -160,11 +181,15 @@ export function reviewHold(
   };
 }
 
-/** checkout access and the review hold are checked before spending a memory warning. */
+/** memory settlement, checkout access and the review hold are checked before spending a memory warning. */
 export function toolGuards(
   options: Pick<
     SessionOptions,
-    'reviewHold' | 'checkoutReady' | 'memoryDirectories' | 'cwd'
+    | 'reviewHold'
+    | 'checkoutReady'
+    | 'memorySettling'
+    | 'memoryDirectories'
+    | 'cwd'
   >,
   turnOpen: () => boolean,
   first: HookCallbackMatcher[],
@@ -172,13 +197,14 @@ export function toolGuards(
   const warnings = memoryWarnings(options);
 
   const hold =
-    (options.reviewHold || options.checkoutReady) &&
+    (options.reviewHold || options.checkoutReady || options.memorySettling) &&
     reviewHold(
       options.reviewHold ?? (() => undefined),
       turnOpen,
       warnings,
       canonical,
       options.checkoutReady,
+      options.memorySettling,
     );
 
   const guard = hold?.tool ?? warnings;

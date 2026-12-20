@@ -19,7 +19,11 @@ import { passThrough } from '../../fixtures/git.js';
 import { png } from '../../fixtures/png.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { until, within } from '../../fixtures/within.js';
-import { notices, quiescent } from '../../fixtures/coordinator.js';
+import {
+  notices,
+  quiescent,
+  settlementWaited,
+} from '../../fixtures/coordinator.js';
 import {
   continuation,
   exhaustion,
@@ -1393,6 +1397,8 @@ for (const stage of [
         return result;
       });
 
+    const waited = settlementWaited(coordinator);
+
     try {
       emit({ type: 'running', running: true });
 
@@ -1402,9 +1408,10 @@ for (const stage of [
       await coordinator.send('Queued after report');
       emit({ type: 'running', running: false });
 
+      // a run that restarts before the operation's settlement holds it open until the run ends
       await until(
         'deferred background switch',
-        () => restarted && coordinator.snapshot.phase === 'idle',
+        () => restarted && (waited() || coordinator.snapshot.phase === 'idle'),
       );
 
       assert.equal(coordinator.snapshot.conversation!.agent, 'claude');

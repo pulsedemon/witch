@@ -420,11 +420,19 @@ export class TurnRunner {
     )
       return;
 
-    const { recovery, failure } = await settleMemory(this.host.workspace());
+    const settled = await this.link.settlement.run((beside) =>
+      settleMemory(this.host.workspace(), beside),
+    );
+
+    if (!settled) return;
+
+    const { recovery, failure } = settled;
 
     if (failure) this.host.notice(`Memory publication failed: ${failure}`);
 
-    if (!recovery && !failure) return done.final ?? done.text;
+    // an interrupt that released the wait, or an error reported during it, stops the review as one before it does
+    if (!recovery && !failure && !this.host.cancelled() && !this.host.halted())
+      return done.final ?? done.text;
   }
 
   /** a turn that never delivered its input returns its batch unsent, so the batch waits for a later attempt. */

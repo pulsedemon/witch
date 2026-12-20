@@ -274,6 +274,21 @@ export const when = (coordinator: Coordinator, ready: () => boolean) =>
     check();
   });
 
+/** whether a memory settlement has met an active native run since this call, which it waits out. */
+export function settlementWaited(coordinator: Coordinator): () => boolean {
+  const { settlement } = coordinator['link'];
+  const run = settlement.run.bind(settlement);
+  let waited = false;
+
+  settlement.run = (work) => {
+    waited ||= !!coordinator.snapshot.nativeRunning;
+
+    return run(work);
+  };
+
+  return () => waited;
+}
+
 export const notices = (coordinator: Coordinator) =>
   coordinator.snapshot.items
     .filter(({ kind }) => kind === 'notice')

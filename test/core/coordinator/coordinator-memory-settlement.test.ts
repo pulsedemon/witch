@@ -1,0 +1,776 @@
+import assert from 'node:assert/strict';
+import { writeFile } from 'node:fs/promises';
+import { join, relative } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
+import { test, vi } from 'vitest';
+import { main } from '../../../src/memory/names.js';
+import { Workspace } from '../../../src/memory/workspace.js';
+import { NativeStopTimeout } from '../../../src/agents/shutdown.js';
+import { settleMemory } from '../../../src/core/memory-settlement.js';
+import { lifecycle, result, state } from '../../fixtures/claude-background.js';
+import { fixture } from '../../fixtures/coordinator.js';
+import { failed, idleClaude } from '../../fixtures/idle-claude.js';
+import { harness } from '../../fixtures/review-harness.js';
+
+type Fixture = Awaited<ReturnType<typeof idleClaude>>;
+
+/** starts a run Claude Code begins on its own as the next settlement reaches its gate, and resolves once that settlement waits on it. */
+function overlapped(f: Fixture): Promise<void> {
+  const { settlement } = f.coordinator['link'];
+  const run = settlement.run.bind(settlement);
+  const waiting = Promise.withResolvers<void>();
+
+  vi.spyOn(settlement, 'run').mockImplementationOnce(async (work) => {
+    await f.emit(state('running'));
+    const settled = run(work);
+    waiting.resolve();
+
+    return settled;
+  });
+
+  return waiting.promise;
+}
+
+/** whether a native run was active at each read of the worktree's status, which every settlement starts with. */
+function statusReads(f: Fixture): boolean[] {
+  const status = f.workspace.status.bind(f.workspace);
+  const active: boolean[] = [];
+
+  vi.spyOn(f.workspace, 'status').mockImplementation(() => {
+    active.push(!!f.coordinator.snapshot.nativeRunning);
+
+    return status();
+  });
+
+  return active;
+}
+
+/** sends a prompt and has the scripted Claude end its turn with `outcome` after `during` ran. */
+async function turn(f: Fixture, outcome: object, during: () => Promise<void>) {
+  const sent = f.coordinator.send('Next');
+  await f.delivered(2, /Next/);
+  const uuid = ((await f.inputs())[1] as { uuid: string }).uuid;
+  await during();
+
+  await f.emit(
+    state('running'),
+    lifecycle(uuid, 'started'),
+    { ...outcome, user_message_uuids: [uuid] },
+    state('idle'),
+  );
+
+  return sent;
+}
+
+const note = (f: Fixture, name: string, text: string) =>
+  writeFile(join(f.notes, name), text);
+
+/** whether accepted memory holds the file at `path`, relative to a worktree's root. */
+const accepts = (memory: Fixture['memory'], path: string) =>
+  memory.git(memory.root, ['cat-file', '-e', `${main}:${path}`]).then(
+    () => true,
+    () => false,
+  );
+
+const onMain = (f: Fixture, name: string) =>
+  accepts(f.memory, relative(f.workspace.root, join(f.notes, name)));
+
+test("a completed turn's notes stay unread and off main while a run Claude Code started is active, and publish when it ends", async (context) => {
+  const f = await idleClaude(context);
+  const before = await f.published();
+  const waiting = overlapped(f);
+  const reads = statusReads(f);
+
+  const sent = turn(f, result('Next answer.'), () =>
+    note(f, 'turn.md', 'saved by the turn\n'),
+  );
+
+  await f.reached(() => waiting);
+  const settled = reads.length;
+  assert.equal(await f.published(), before);
+  assert.equal(f.coordinator.snapshot.phase, 'running');
+  await f.emit(result('Done.'), state('idle'));
+  await f.reached(() => sent);
+  assert.equal(f.coordinator.snapshot.phase, 'idle');
+  assert.equal(await onMain(f, 'turn.md'), true);
+  assert.equal(await f.dirty(), false);
+  assert.ok(reads.length > settled);
+  assert.equal(reads.includes(true), false);
+});
+
+test("a failed turn's notes reach recovery only once the active run ends, with what that run wrote, and are recovered as manual", async (context) => {
+  const f = await idleClaude(context);
+  const waiting = overlapped(f);
+  const reads = statusReads(f);
+
+  const sent = turn(f, failed, () =>
+    note(f, 'turn.md', 'written by the turn\n'),
+  );
+
+  await f.reached(() => waiting);
+  await note(f, 'run.md', 'written by the run\n');
+  assert.equal(await f.dirty(), true);
+  assert.notEqual(f.coordinator.snapshot.phase, 'recovery');
+  await f.emit(result('Done.'), state('idle'));
+  await f.reached(() => sent.catch(() => {}));
+  const { recovery } = f.coordinator.snapshot;
+  assert.equal(recovery?.kind, 'pending');
+  assert.match(recovery.diff, /written by the turn/);
+  assert.match(recovery.diff, /written by the run/);
+  assert.equal(reads.includes(true), false);
+  await f.coordinator.recoverMemory('accept');
+
+  assert.equal(
+    await f.recovered(),
+    'chore(memory): recover manual changes\n\nconversation: manual\nturn: manual',
+  );
+});
+
+test("a run's save that finds a newer run active publishes its commit once that run ends", async (context) => {
+  const f = await idleClaude(context);
+  const before = await f.published();
+  await f.run();
+  await note(f, 'brew.md', 'saved before another run\n');
+  const waiting = overlapped(f);
+  const reads = statusReads(f);
+  await f.emit(result('Saved.'), state('idle'));
+  await f.reached(() => waiting);
+  assert.equal(await f.published(), before);
+  assert.equal(await f.dirty(), false);
+  await f.emit(result('Done.'), state('idle'));
+  await f.eventually('settled', () => f.coordinator.snapshot.phase === 'idle');
+  assert.equal(await onMain(f, 'brew.md'), true);
+  assert.equal(reads.includes(true), false);
+});
+
+test("a run that starts while a save publishes is refused its tool calls until the save's outcome is recorded, and the commit reaches main", async (context) => {
+  const f = await idleClaude(context);
+  const publish = Workspace.prototype.publish;
+  const files = f.coordinator['files']!;
+  const save = files.save.bind(files);
+  const refused: boolean[] = [];
+  let publishing = false;
+  await f.run();
+  await note(f, 'brew.md', 'saved before another run\n');
+
+  vi.spyOn(f.workspace, 'publish').mockImplementationOnce(async function (
+    this: Workspace,
+    ...args: Parameters<Workspace['publish']>
+  ) {
+    await f.emit(state('running'));
+    refused.push(f.settling());
+    publishing = true;
+
+    return publish.apply(this, args);
+  });
+
+  vi.spyOn(files, 'save').mockImplementation((record) => {
+    if (publishing) refused.push(f.settling());
+
+    return save(record);
+  });
+
+  assert.equal(f.settling(), false);
+  await f.emit(result('Saved.'), state('idle'));
+
+  await f.eventually(
+    'settled',
+    () => publishing && f.coordinator.snapshot.phase === 'idle',
+  );
+
+  assert.deepEqual(refused, [true, true]);
+  assert.equal(f.settling(), false);
+  assert.equal(f.coordinator.snapshot.nativeRunning, true);
+  assert.equal(await onMain(f, 'brew.md'), true);
+});
+
+test("an interrupt while a settlement waits releases it under the run that is still active, and the turn's commit stays off main until a later publication", async (context) => {
+  const f = await idleClaude(context);
+  const waiting = overlapped(f);
+  const reads = statusReads(f);
+
+  const sent = turn(f, result('Next answer.'), () =>
+    note(f, 'turn.md', 'saved by the turn\n'),
+  );
+
+  await f.reached(() => waiting);
+  assert.equal(reads.includes(true), false);
+  await f.reached(() => f.coordinator.interrupt());
+  await f.reached(() => sent.catch(() => {}));
+  assert.equal(f.coordinator.snapshot.phase, 'idle');
+  assert.equal(f.coordinator.snapshot.nativeRunning, true);
+  assert.equal(await f.dirty(), false);
+  assert.equal(await onMain(f, 'turn.md'), false);
+  await f.reached(() => f.close());
+  assert.equal(await onMain(f, 'turn.md'), true);
+});
+
+test('a prompt queued while a settlement waits stays queued after the interrupt that released it, past the end of the run', async (context) => {
+  const f = await idleClaude(context);
+  const waiting = overlapped(f);
+  const sent = turn(f, result('Next answer.'), () => Promise.resolve());
+  await f.reached(() => waiting);
+  const queued = f.coordinator.send('Later');
+  await f.reached(() => f.coordinator.interrupt());
+  await f.reached(() => Promise.all([sent, queued]));
+  assert.equal(f.coordinator.snapshot.phase, 'idle');
+  await f.emit(result('Done.'), state('idle'));
+  await f.quiet();
+  assert.deepEqual(f.coordinator.snapshot.queue, ['Later']);
+  assert.equal((await f.inputs()).length, 2);
+});
+
+test('an interrupt before the settlement of an operation a run overlaps holds what was queued, even when the run ends first', async (context) => {
+  const f = await idleClaude(context);
+  const { settlement } = f.coordinator['link'];
+  const run = settlement.run.bind(settlement);
+  const reached = Promise.withResolvers<void>();
+  const enter = Promise.withResolvers<void>();
+  context.onTestFinished(() => enter.resolve());
+
+  vi.spyOn(settlement, 'run').mockImplementationOnce(async (work) => {
+    await f.emit(state('running'));
+    reached.resolve();
+    await enter.promise;
+
+    return run(work);
+  });
+
+  const sent = turn(f, result('Next answer.'), () => Promise.resolve());
+  await f.reached(() => reached.promise);
+  const queued = f.coordinator.send('Later');
+  await f.reached(() => f.coordinator.interrupt());
+  await f.emit(result('Done.'), state('idle'));
+  enter.resolve();
+  await f.reached(() => Promise.all([sent, queued]));
+  await f.quiet();
+  assert.deepEqual(f.coordinator.snapshot.queue, ['Later']);
+  assert.equal((await f.inputs()).length, 2);
+});
+
+test('an interrupt while a turn finishes under a run that started after its reply holds what was queued', async (context) => {
+  const f = await idleClaude(context);
+  const commit = Workspace.prototype.commit;
+  const finishing = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  context.onTestFinished(() => resume.resolve());
+
+  vi.spyOn(f.workspace, 'commit').mockImplementationOnce(async function (
+    this: Workspace,
+    ...args: Parameters<Workspace['commit']>
+  ) {
+    await f.emit(state('running'));
+    finishing.resolve();
+    await resume.promise;
+
+    return commit.apply(this, args);
+  });
+
+  const sent = turn(f, result('Next answer.'), () => Promise.resolve());
+  await f.reached(() => finishing.promise);
+  assert.equal(f.coordinator['turns'].turnOpen, true);
+  const queued = f.coordinator.send('Later');
+  await f.reached(() => f.coordinator.interrupt());
+  resume.resolve();
+  await f.reached(() => Promise.all([sent.catch(() => {}), queued]));
+  assert.equal(f.coordinator.snapshot.nativeRunning, true);
+  await f.emit(result('Done.'), state('idle'));
+  await f.quiet();
+  assert.deepEqual(f.coordinator.snapshot.queue, ['Later']);
+  assert.equal((await f.inputs()).length, 2);
+});
+
+test("the user's interrupt holds the queue only under a run no Witch turn's input started", async (t) => {
+  const { coordinator, a } = await fixture();
+  t.onTestFinished(() => coordinator.close());
+  const link = coordinator['link'];
+  const emit = a.sessions.at(-1)!.options.onEvent;
+  let owned = false;
+  emit({ type: 'running', running: true, turnOwned: true });
+  assert.equal(link.settlement.release(), false);
+  emit({ type: 'running', running: false });
+  assert.equal(link.settlement.release(), false);
+  emit({ type: 'running', running: true, pendingTurnOwnership: () => owned });
+  // a start beside pending input stays independent until its first init shows the input began it
+  assert.equal(link.settlement.release(), true);
+  owned = true;
+  assert.equal(link.settlement.release(), false);
+  emit({ type: 'running', running: false });
+  emit({ type: 'running', running: true });
+  assert.equal(link.settlement.release(), true);
+});
+
+test("the user's interrupt under a run a Witch turn started leaves a settlement waiting until that run ends", async (t) => {
+  const { coordinator, a } = await fixture();
+  t.onTestFinished(() => coordinator.close());
+  const { settlement } = coordinator['link'];
+  const emit = a.sessions.at(-1)!.options.onEvent;
+  const ran: boolean[] = [];
+  emit({ type: 'running', running: true, turnOwned: true });
+
+  const settled = settlement.run((beside, overlapped) => {
+    ran.push(beside, overlapped);
+
+    return Promise.resolve();
+  });
+
+  await coordinator.interrupt();
+  assert.deepEqual(ran, []);
+  emit({ type: 'running', running: false });
+  await settled;
+  assert.deepEqual(ran, [false, false]);
+});
+
+test("a turn's run that ends with its connection leaves the next connection's run independent", async (t) => {
+  const { coordinator, a } = await fixture();
+  t.onTestFinished(() => coordinator.close());
+  const link = coordinator['link'];
+
+  a.sessions
+    .at(-1)!
+    .options.onEvent({ type: 'running', running: true, turnOwned: true });
+
+  await link.disconnect();
+  await coordinator.send('Reconnect');
+  a.sessions.at(-1)!.options.onEvent({ type: 'running', running: true });
+  assert.equal(link.settlement.release(), true);
+});
+
+test('an interrupt a committed review handoff refuses leaves the settlement waiting for the run', async (context) => {
+  const f = await idleClaude(context);
+  const before = await f.published();
+  const waiting = overlapped(f);
+
+  const sent = turn(f, result('Next answer.'), () =>
+    note(f, 'turn.md', 'saved by the turn\n'),
+  );
+
+  await f.reached(() => waiting);
+
+  vi.spyOn(f.coordinator['runtimes'], 'cancelReviewChoice').mockReturnValue(
+    false,
+  );
+
+  await f.reached(() => f.coordinator.interrupt());
+  // a released settlement would hold its mark by now
+  assert.equal(f.settling(), false);
+  assert.equal(await f.published(), before);
+  assert.equal(f.coordinator.snapshot.phase, 'running');
+  await f.emit(result('Done.'), state('idle'));
+  await f.reached(() => sent);
+  assert.equal(await onMain(f, 'turn.md'), true);
+});
+
+test('a stop Witch asks itself while a settlement waits leaves it waiting until the run ends', async (context) => {
+  const f = await idleClaude(context);
+  const before = await f.published();
+  const waiting = overlapped(f);
+  const reads = statusReads(f);
+
+  const sent = turn(f, result('Next answer.'), () =>
+    note(f, 'turn.md', 'saved by the turn\n'),
+  );
+
+  await f.reached(() => waiting);
+  // a pause, a handoff and a review stop through this, without the user's interrupt
+  await f.reached(() => f.coordinator['stopCurrent']());
+  assert.equal(await f.published(), before);
+  assert.equal(f.coordinator.snapshot.phase, 'running');
+  await f.emit(result('Done.'), state('idle'));
+  await f.reached(() => sent.catch(() => {}));
+  assert.equal(await onMain(f, 'turn.md'), true);
+  assert.equal(reads.includes(true), false);
+});
+
+test("closing while a settlement waits returns and keeps the failed turn's notes attributed to its agent", async (context) => {
+  const f = await idleClaude(context);
+  const id = f.coordinator.snapshot.conversation!.id;
+  const waiting = overlapped(f);
+
+  const sent = turn(f, failed, () =>
+    note(f, 'turn.md', 'written by the turn\n'),
+  );
+
+  await f.reached(() => waiting);
+  await f.reached(() => f.close());
+  await sent.catch(() => {});
+  const reopened = await f.reopen();
+  assert.equal(reopened.snapshot.recovery?.kind, 'pending');
+  await reopened.recoverMemory('accept');
+
+  assert.match(
+    await f.recovered(),
+    new RegExp(
+      `^chore\\(memory\\): recover claude changes\\n\\nconversation: ${id}\\n`,
+    ),
+  );
+});
+
+/** a conversation holding a commit that settlement has yet to publish, with the session whose close the test controls. */
+async function accepted() {
+  const f = await fixture();
+  const workspace = f.workspace();
+  await workspace.ensureWorktree();
+  await writeFile(join(workspace.root, 'accepted.md'), 'accepted\n');
+  await workspace.commit('accepted notes');
+  const session = f.a.sessions.at(-1)!.session;
+  const close = session.close.bind(session);
+  const exit = Promise.withResolvers<void>();
+  // the scripted session reports its exit from the start; a real one does once its process has gone
+  Object.defineProperty(session, 'checkoutStopped', { value: exit.promise });
+
+  session.close = async (options) => {
+    await close(options);
+    exit.resolve();
+  };
+
+  return { ...f, before: await f.memory.resolve(main), session };
+}
+
+/** a conversation whose worktree holds a captured refusal that has yet to publish and a note written after it. */
+async function refusedThenEdited() {
+  const f = await fixture();
+  const workspace = f.workspace();
+  await workspace.ensureWorktree();
+  await writeFile(join(workspace.root, 'refused.md'), 'refused\n');
+
+  await workspace.commitCaptured(
+    (await workspace.capture())!,
+    'refused turn',
+    undefined,
+    true,
+  );
+
+  await writeFile(join(workspace.root, 'later.md'), 'later\n');
+
+  return { ...f, workspace };
+}
+
+test('beside an active run settlement leaves an ordinary commit for a later settlement, and still publishes a captured refusal', async (t) => {
+  const ordinary = await accepted();
+  t.onTestFinished(() => ordinary.coordinator.close());
+  const workspace = ordinary.workspace();
+
+  assert.deepEqual(await settleMemory(workspace, true), {
+    recovery: undefined,
+    failure: undefined,
+  });
+
+  assert.equal(await ordinary.memory.resolve(main), ordinary.before);
+  await settleMemory(workspace);
+  assert.equal(await accepts(ordinary.memory, 'accepted.md'), true);
+  const refused = await refusedThenEdited();
+  t.onTestFinished(() => refused.coordinator.close());
+  const settled = await settleMemory(refused.workspace, true);
+  assert.equal(settled.recovery?.kind, 'pending');
+  assert.equal(await accepts(refused.memory, 'refused.md'), true);
+  assert.equal(await accepts(refused.memory, 'later.md'), false);
+});
+
+test('close publishes a captured refusal and leaves the notes written after it unsaved', async () => {
+  const { coordinator, memory, workspace } = await refusedThenEdited();
+  await coordinator.close();
+  assert.equal(await accepts(memory, 'refused.md'), true);
+  assert.equal(await accepts(memory, 'later.md'), false);
+  assert.equal(await workspace.isDirty(), true);
+});
+
+test('close without a reserved source publishes accepted memory only after the native session has closed', async (t) => {
+  const { coordinator, memory, before, session } = await accepted();
+  t.onTestFinished(() => coordinator.close());
+  const close = session.close.bind(session);
+  const entered = Promise.withResolvers<void>();
+  const allow = Promise.withResolvers<void>();
+  const closed: boolean[] = [];
+  const status = Workspace.prototype.status;
+
+  vi.spyOn(Workspace.prototype, 'status').mockImplementation(function (
+    this: Workspace,
+  ) {
+    closed.push(session.closed);
+
+    return status.call(this);
+  });
+
+  session.close = async (options) => {
+    entered.resolve();
+    await allow.promise;
+    await close(options);
+  };
+
+  const closing = coordinator.close();
+
+  try {
+    await entered.promise;
+    assert.equal(await memory.resolve(main), before);
+    assert.deepEqual(closed, []);
+  } finally {
+    allow.resolve();
+    await closing;
+  }
+
+  assert.deepEqual(closed, [true]);
+  assert.notEqual(await memory.resolve(main), before);
+});
+
+test('close publishes accepted memory when cleanup fails after the native session closed, and reports that failure', async () => {
+  const { coordinator, memory, session } = await accepted();
+  const link = coordinator['link'];
+  const disconnect = link.disconnect.bind(link);
+
+  vi.spyOn(link, 'disconnect').mockImplementationOnce(async (options) => {
+    await disconnect(options);
+
+    throw new Error('presence cleanup failed');
+  });
+
+  await assert.rejects(coordinator.close(), /presence cleanup failed/);
+  assert.equal(session.closed, true);
+  assert.equal(await accepts(memory, 'accepted.md'), true);
+});
+
+test('close still ends the native session when publishing its disconnect fails, and publishes accepted memory only after', async () => {
+  const { coordinator, memory, session } = await accepted();
+  const host = coordinator['link']['host'];
+  const publish = host.publish.bind(host);
+  const status = Workspace.prototype.status;
+  const closed: boolean[] = [];
+  let failing = true;
+
+  vi.spyOn(host, 'publish').mockImplementation((update) => {
+    if (failing && 'skills' in update) {
+      failing = false;
+
+      throw new Error('a subscriber failed');
+    }
+
+    publish(update);
+  });
+
+  vi.spyOn(Workspace.prototype, 'status').mockImplementation(function (
+    this: Workspace,
+  ) {
+    closed.push(session.closed);
+
+    return status.call(this);
+  });
+
+  await assert.rejects(coordinator.close(), /a subscriber failed/);
+  assert.deepEqual(closed, [true]);
+  assert.equal(await accepts(memory, 'accepted.md'), true);
+});
+
+test('close publishes accepted memory when the native session reports a cleanup failure after its process exited', async () => {
+  const { coordinator, memory, session } = await accepted();
+  const close = session.close.bind(session);
+
+  session.close = async (options) => {
+    await close(options);
+
+    throw new Error('command cleanup failed');
+  };
+
+  await assert.rejects(coordinator.close(), /command cleanup failed/);
+  assert.equal(await accepts(memory, 'accepted.md'), true);
+});
+
+test('close publishes nothing when the native session fails to close and its process has not exited', async () => {
+  const { coordinator, memory, before, session } = await accepted();
+  session.close = () => Promise.reject(new Error('the child ignored the stop'));
+  await assert.rejects(coordinator.close(), /the child ignored the stop/);
+  assert.equal(await memory.resolve(main), before);
+});
+
+test('close publishes accepted memory once its second disconnect closes a session the first failed to reach, and reports the first failure', async () => {
+  const { coordinator, memory, session } = await accepted();
+  const status = Workspace.prototype.status;
+  const closed: boolean[] = [];
+
+  vi.spyOn(Workspace.prototype, 'status').mockImplementation(function (
+    this: Workspace,
+  ) {
+    closed.push(session.closed);
+
+    return status.call(this);
+  });
+
+  vi.spyOn(coordinator['link'], 'disconnect').mockImplementationOnce(() =>
+    Promise.reject(new Error('quiesce failed')),
+  );
+
+  await assert.rejects(coordinator.close(), /quiesce failed/);
+  assert.deepEqual(closed, [true]);
+  assert.equal(await accepts(memory, 'accepted.md'), true);
+});
+
+test('close reports both failures when the native cleanup and the publication after it fail', async () => {
+  const { coordinator, session } = await accepted();
+  const close = session.close.bind(session);
+  const publish = vi.spyOn(Workspace.prototype, 'publish');
+  publish.mockRejectedValue(new Error('main could not be updated'));
+
+  session.close = async (options) => {
+    await close(options);
+
+    throw new Error('command cleanup failed');
+  };
+
+  await assert.rejects(
+    coordinator.close(),
+    /command cleanup failed[^]*main could not be updated/,
+  );
+
+  assert.equal(publish.mock.calls.length, 1);
+});
+
+test('changing conversations reports accepted memory the old one leaves in conflict, and reopening it offers that conflict', async (t) => {
+  const f = await accepted();
+  t.onTestFinished(() => f.coordinator.close());
+  const id = f.coordinator.snapshot.conversation!.id;
+  const other = await f.outsider();
+  await writeFile(join(other.root, 'accepted.md'), 'accepted outside\n');
+  await other.commit('outside edit');
+  await other.publish();
+  await f.coordinator.newConversation();
+
+  assert.match(
+    f.coordinator.snapshot.error!,
+    /conflicts with accepted memory in accepted\.md\. Reopen it/,
+  );
+
+  assert.equal((await f.workspace(id).status()).ahead, 1);
+  await f.coordinator.selectConversation(id);
+  assert.equal(f.coordinator.snapshot.recovery?.kind, 'conflict');
+});
+
+test('changing conversations publishes the accepted memory the old one leaves, only after its native session has closed', async (t) => {
+  const { coordinator, memory, before, session } = await accepted();
+  t.onTestFinished(() => coordinator.close());
+  const status = Workspace.prototype.status;
+  const closed: boolean[] = [];
+
+  vi.spyOn(Workspace.prototype, 'status').mockImplementationOnce(function (
+    this: Workspace,
+  ) {
+    closed.push(session.closed);
+
+    return status.call(this);
+  });
+
+  await coordinator.newConversation();
+  assert.deepEqual(closed, [true]);
+  assert.notEqual(await memory.resolve(main), before);
+  assert.equal(await accepts(memory, 'accepted.md'), true);
+});
+
+test('close publishes accepted memory after an earlier disconnect timed out on cleanup once its process had exited, and keeps that error', async () => {
+  const { coordinator, memory, session } = await accepted();
+  const link = coordinator['link'];
+  const close = session.close.bind(session);
+
+  session.close = async (options) => {
+    await close(options);
+
+    throw new NativeStopTimeout();
+  };
+
+  await assert.rejects(link.disconnect(), /shutdown timed out/);
+  await coordinator.close().catch(() => {});
+  assert.match(link.shutdownError!.message, /shutdown timed out/);
+  assert.equal(await accepts(memory, 'accepted.md'), true);
+});
+
+test('close publishes nothing once a connect failed with a native process nothing watched exit', async () => {
+  const { coordinator, a, memory, before } = await accepted();
+  await coordinator['link'].disconnect();
+  a.beforeConnect = () => Promise.reject(new NativeStopTimeout());
+  await coordinator.send('Reconnect').catch(() => {});
+  assert.ok(coordinator['link'].shutdownError);
+  await coordinator.close().catch(() => {});
+  assert.equal(await memory.resolve(main), before);
+});
+
+/** a /review whose source Witch stops for a model choice on the other runtime, as a self-started run starts under the stopped review's settlement. */
+async function handoffUnderRun(t: Parameters<typeof harness>[0]) {
+  const h = await harness(t);
+  const held = Promise.withResolvers<void>();
+  const stopped = Promise.withResolvers<void>();
+  const dispatched = Promise.withResolvers<void>();
+  const runtimes = h.coordinator['runtimes'];
+  const { settlement } = h.coordinator['link'];
+  const handoff = runtimes.reviewHandoff.bind(runtimes);
+  const run = settlement.run.bind(settlement);
+
+  const running = (running: boolean) =>
+    h.claude.sessions.at(-1)!.options.onEvent({ type: 'running', running });
+
+  h.state.hold = held.promise;
+  h.state.during = () => Promise.resolve(dispatched.resolve());
+
+  // the handoff commits to its choice until these both settle
+  vi.spyOn(runtimes, 'reviewHandoff').mockImplementation((selection, hold) =>
+    handoff(selection, {
+      ...hold,
+      stop: async () => {
+        await Promise.all([hold.stop(), hold.settling]);
+        stopped.resolve();
+      },
+    }),
+  );
+
+  const reviewing = h.coordinator.review('plan.md');
+
+  t.onTestFinished(async () => {
+    running(false);
+    held.resolve();
+    await reviewing.catch(() => {});
+  });
+
+  await dispatched.promise;
+
+  vi.spyOn(settlement, 'run').mockImplementationOnce((work) => {
+    running(true);
+
+    return run(work);
+  });
+
+  const switching = h.coordinator
+    .selectModel({ agent: 'codex', id: 'codex-model' })
+    .catch(() => {});
+
+  await stopped.promise;
+  // the handoff's own wait on the same promises resumes after this one
+  await setImmediate();
+
+  return { h, running, switching, reviewing };
+}
+
+test('a model choice on another runtime can be cancelled once its stopped source waits for a self-started run, which keeps the wait until then', async (t) => {
+  const { h, switching } = await handoffUnderRun(t);
+  assert.notEqual(h.coordinator.snapshot.phase, 'idle');
+  assert.equal(h.coordinator.switchAwaitingRecovery, true);
+  await h.coordinator.interrupt();
+  assert.equal(h.coordinator.switchAwaitingRecovery, false);
+  await switching;
+  assert.equal(h.coordinator.snapshot.phase, 'idle');
+  assert.equal(h.coordinator.snapshot.conversation?.agent, 'claude');
+  assert.equal(h.coordinator.snapshot.pendingModel, undefined);
+  assert.equal(h.codex.sessions.length, 0);
+});
+
+test('a model choice on another runtime left alone hands off once the self-started run its source waited for ends', async (t) => {
+  const { h, running, switching } = await handoffUnderRun(t);
+  assert.equal(h.codex.sessions.length, 0);
+  running(false);
+  await switching;
+  assert.equal(h.coordinator.snapshot.conversation?.agent, 'codex');
+});
+
+test('close publishes nothing once an earlier disconnect left the native shutdown unconfirmed', async (t) => {
+  const { coordinator, memory, before, session } = await accepted();
+  t.onTestFinished(() => coordinator.close().catch(() => {}));
+  session.close = () => Promise.reject(new NativeStopTimeout());
+  await assert.rejects(coordinator['link'].disconnect(), /shutdown timed out/);
+  await coordinator.close().catch(() => {});
+  assert.equal(await memory.resolve(main), before);
+});

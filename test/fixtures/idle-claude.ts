@@ -52,9 +52,12 @@ export async function idleClaude(
   const skills = new Set<string>();
   const waiting = new Map<string, (received: boolean) => void>();
   const connect = source.adapter.connect.bind(source.adapter);
+  let memorySettling: (() => boolean) | undefined;
 
-  vi.spyOn(source.adapter, 'connect').mockImplementation((options) =>
-    connect({
+  vi.spyOn(source.adapter, 'connect').mockImplementation((options) => {
+    memorySettling = options.memorySettling;
+
+    return connect({
       ...options,
       onEvent: (event) => {
         options.onEvent(event);
@@ -65,8 +68,8 @@ export async function idleClaude(
           waiting.get(name)?.(true);
         }
       },
-    }),
-  );
+    });
+  });
 
   signal.throwIfAborted();
 
@@ -277,6 +280,8 @@ export async function idleClaude(
   return {
     coordinator,
     memory,
+    /** whether the latest Claude session is told to refuse the tool calls no turn owns while memory settles. */
+    settling: () => !!memorySettling?.(),
     emit,
     eventually,
     reached,
