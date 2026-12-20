@@ -15,6 +15,7 @@ import {
   frameWriter,
   jsonLines,
   launcher,
+  reportsMarker,
 } from '../../fixtures/claude-adapter.js';
 import type { ClaudeChild } from '../../fixtures/claude-adapter.js';
 import { writeMarker } from '../../fixtures/codex-markers.js';
@@ -60,14 +61,16 @@ async function background() {
   const f = await launcher('background');
   const session = await f.connect({ onEvent: record });
 
-  const reported = (name: string) =>
-    received((e) => e.type === 'skills' && e.skills[0]?.name === name, name);
+  const emit = frameWriter(
+    f.cwd,
+    (name) => events.some(reportsMarker(name)),
+    f.children[0]!,
+  );
 
-  const emit = frameWriter(f.cwd, reported, f.children[0]!);
   const turn = session.send('initial');
 
   try {
-    await reported('result-1');
+    await received(reportsMarker('result-1'), 'result-1');
   } catch (error) {
     await session.close();
 

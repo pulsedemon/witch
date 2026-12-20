@@ -77,7 +77,7 @@ function report(next = false): SDKControlGetUsageResponse {
 }
 
 function endpoint(child: ClaudeChild, cwd: string) {
-  const barriers = eventLog<string>();
+  const barriers = new Set<string>();
   const replies = eventLog<string>();
   const lines = createInterface({ input: child.stdout });
 
@@ -90,18 +90,13 @@ function endpoint(child: ClaudeChild, cwd: string) {
     };
 
     if (message.type === 'system' && message.subtype === 'commands_changed')
-      for (const command of message.commands ?? [])
-        barriers.record(command.name);
+      for (const command of message.commands ?? []) barriers.add(command.name);
 
     if (message.type === 'control_response')
       replies.record(message.response!.request_id);
   });
 
-  const emit = frameWriter(
-    cwd,
-    (name) => barriers.received((barrier) => barrier === name, name),
-    child,
-  );
+  const emit = frameWriter(cwd, (name) => barriers.has(name), child);
 
   return {
     child,

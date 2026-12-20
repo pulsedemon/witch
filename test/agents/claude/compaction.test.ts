@@ -98,31 +98,46 @@ test('scripted Claude accepts a frame delivered despite a failed IPC wake', asyn
   );
 });
 
-for (const check of ['negative', 'pending'] as const)
-  test(`scripted Claude reports the failed IPC wake on close with a ${check} barrier check`, async (t) => {
-    const f = await fixture();
-    t.onTestFinished(() => f.session.close());
-    failWake(f.child);
-    const waiting = Promise.withResolvers<void>();
+for (const check of ['snapshot', 'pending'] as const)
+  for (const delivered of [false, true]) {
+    const outcome = delivered
+      ? 'accepts the final barrier despite a failed IPC wake'
+      : 'reports the failed IPC wake when the barrier is missing';
 
-    const received = vi.fn(() => {
-      waiting.resolve();
+    test(`scripted Claude ${outcome} on close with a ${check} check`, async (t) => {
+      const f = await fixture();
+      t.onTestFinished(() => f.session.close());
+      const wake = failWake(f.child);
+      const waiting = Promise.withResolvers<void>();
+      const receipt = Promise.withResolvers<boolean>();
+      const acknowledged = settled(receipt.promise);
 
-      return check === 'pending' ? new Promise<boolean>(() => {}) : false;
+      if (delivered) void f.child.finished.then(() => receipt.resolve(true));
+
+      const received = vi.fn(() => {
+        waiting.resolve();
+
+        return check === 'pending' ? receipt.promise : acknowledged();
+      });
+
+      const emit = frameWriter(f.cwd, received, f.child, t.signal);
+      const sent = emit(idle);
+
+      await Promise.all([
+        delivered
+          ? sent
+          : assert.rejects(sent, {
+              message: /EPIPE/,
+              cause: new Error('scripted Claude closed before barrier-1'),
+            }),
+        waiting.promise.then(() => f.session.close()),
+      ]);
+
+      assert.equal(wake.mock.calls.length, 1);
+
+      if (check === 'pending') assert.equal(received.mock.calls.length, 1);
     });
-
-    const emit = frameWriter(f.cwd, received, f.child, t.signal);
-
-    await Promise.all([
-      assert.rejects(emit(idle), {
-        message: /EPIPE/,
-        cause: new Error('scripted Claude closed before barrier-1'),
-      }),
-      waiting.promise.then(() => f.session.close()),
-    ]);
-
-    if (check === 'pending') assert.equal(received.mock.calls.length, 1);
-  });
+  }
 
 const boundary = {
   type: 'system',

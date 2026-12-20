@@ -193,21 +193,20 @@ export async function fixture(
   return { session, cwd, child: children[0]! };
 }
 
+export const reportsMarker = (name: string) => (event: AgentEvent) =>
+  event.type === 'skills' && event.skills[0]?.name === name;
+
 export async function scriptedFixture(
   mode: 'background' | 'compaction' | 'hold-initial',
   sessionState = true,
 ) {
   const { events, record, received } = eventLog<AgentEvent>();
   const f = await fixture(record, mode, { sessionState });
-
-  const reports = (name: string) => (event: AgentEvent) =>
-    event.type === 'skills' && event.skills[0]?.name === name;
-
-  const reported = (name: string) => received(reports(name), name);
+  const reported = (name: string) => received(reportsMarker(name), name);
 
   const emit = frameWriter(
     f.cwd,
-    (name) => events.some(reports(name)),
+    (name) => events.some(reportsMarker(name)),
     f.child,
   );
 
