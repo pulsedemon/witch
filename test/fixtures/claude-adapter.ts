@@ -211,7 +211,7 @@ export async function scriptedFixture(
   return { ...f, events, received, reported, emit };
 }
 
-/** resolves on the first text event, so an interrupt can't land ahead of the queued prompt. */
+/** resolves on the fixture's `Working.` text, so an interrupt can't land ahead of the queued prompt. */
 export function working() {
   const seen = Promise.withResolvers<void>();
 
@@ -246,11 +246,10 @@ const textOf = (content: SDKUserMessage['message']['content']) =>
 
 /** the last typed message the fixture received, and the text of the Witch context message sent ahead of it. */
 export async function typedSend(cwd: string) {
-  const inputs = (await jsonLines(
-    join(cwd, 'inputs.jsonl'),
-  )) as SDKUserMessage[];
-
+  const log = join(cwd, 'inputs.jsonl');
+  const inputs = (await jsonLines(log)) as SDKUserMessage[];
   const index = inputs.findLastIndex(({ origin }) => origin?.kind === 'human');
+  assert.notEqual(index, -1, `${log} holds no human-origin input.`);
   const ahead = inputs[index - 1];
 
   return {
@@ -290,15 +289,17 @@ export function frameWriter(
     const index = ++sequence;
     await writeMarker(cwd, `events-${index}.json`, frames);
     const started = performance.now();
+    let wake = null as NodeJS.ErrnoException | null;
 
     try {
       // the directory watcher can miss the rename on macOS, so the marker file and IPC wake the child too.
-      // it reads each frame file once.
+      // it reads each frame file once, so a failed wake only matters when the barrier below fails too.
       if (child.connected)
-        await new Promise<void>((resolve, reject) => {
-          child.send('frame-written', (error) =>
-            error ? reject(error) : resolve(),
-          );
+        await new Promise<void>((resolve) => {
+          child.send('frame-written', (error) => {
+            wake = error;
+            resolve();
+          });
         });
 
       await onChange(
@@ -328,6 +329,7 @@ export function frameWriter(
               exitCode: child.exitCode,
               signalCode: child.signalCode,
             },
+            wake: wake && { code: wake.code, message: wake.message },
             stdout,
             stderr,
           },
