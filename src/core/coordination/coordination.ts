@@ -279,11 +279,7 @@ export class SessionCoordination {
     this.events = new ConversationEvents(
       registry,
       {
-        scope: () =>
-          this.active && {
-            conversation: this.active.conversation.id,
-            project: this.active.project,
-          },
+        scope: () => this.active && activationOwner(this.active),
         claims: () => this.ledger?.ledger.claims ?? [],
         fail: (source, error) => this.fail(source, error),
         read: (sources, notify) => {
@@ -605,15 +601,14 @@ export class SessionCoordination {
     this.events.observeRepository(active.conversation.id, repository);
   }
 
-  /** stamps the active conversation's answerable requests for one answer turn; a failure records itself and admits none. */
+  /** a committed attempt can't be retried, so report a lock close error and keep the batch if admission still holds. */
   async beginAnswer(): Promise<PeerRequest[]> {
     try {
       return await this.serialize(async () => {
         const active = this.admit();
         const scope = activationOwner(active);
-
-        const current = () =>
-          this.active === active && active.project === scope.project;
+        const current = () => this.current(active, scope.project);
+        const deadline = Date.now() + transactionBudget;
 
         const { attempted, requests } = await this.change(
           undefined,
@@ -621,10 +616,13 @@ export class SessionCoordination {
             this.registry.attemptPeerRequests(
               scope.project,
               scope.conversation,
-              Date.now() + transactionBudget,
+              deadline,
               verify,
+              (error) => this.fail('peer-admission', error),
             ),
           async () => {
+            this.admit();
+            await this.refreshProject(active, deadline);
             this.admit();
 
             if (!current())
@@ -634,7 +632,9 @@ export class SessionCoordination {
           },
         );
 
-        if (current()) this.events.recordRequests(scope, requests);
+        if (!active.accepting || !current()) return [];
+
+        this.events.recordRequests(scope, requests);
 
         return attempted;
       });
@@ -655,6 +655,7 @@ export class SessionCoordination {
           answers,
           Date.now() + transactionBudget,
           true,
+          (error) => this.fail('peer-requests', error),
         );
       } catch (error) {
         if (!(error instanceof DeadlineExpired)) throw error;
@@ -1403,12 +1404,10 @@ export class SessionCoordination {
 
     if (!active?.publishing || this.closed) return Promise.resolve();
 
-    const project = active.project;
+    const scope = activationOwner(active);
 
-    return this.events.refresh(
-      active,
-      { conversation: active.conversation.id, project },
-      () => this.current(active, project),
+    return this.events.refresh(active, scope, () =>
+      this.current(active, scope.project),
     );
   }
 
