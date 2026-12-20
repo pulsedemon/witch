@@ -19,7 +19,7 @@ const familiarCredentials: Credential[] = [
   ['cred_other', 'ainode', key('other-key'), null, 3],
 ];
 
-/** a disposable HOME with the credential columns opencode 2.4.6 reads. */
+/** a disposable HOME whose opencode database has the credential columns `storedKey` reads. */
 export async function opencodeHome(
   credentials: Credential[] = familiarCredentials,
 ): Promise<string> {

@@ -1,4 +1,4 @@
-// a scripted stand-in for `opencode serve`: the routes and events the familiar wrapper reads, as opencode 2.4.6 sends them.
+// a scripted stand-in for `opencode serve`: the routes the familiar wrapper calls, with abbreviated responses and events.
 // the first argument is the mode, which the launcher script supplies since the wrapper passes the server no Witch variables.
 import {
   appendFileSync,
@@ -46,11 +46,24 @@ function inheritsLockFile() {
   }
 }
 
+/** the variables whose values the tests read; the rest are recorded by name, so a leaked credential's value stays off disk. */
+const inspected = new Set([
+  'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME',
+  'OPENROUTER_API_KEY',
+  'OPENCODE_CONFIG_CONTENT',
+]);
+
 writeFileSync(
   'opencode-launch.json',
   JSON.stringify({
     pid: process.pid,
-    env: process.env,
+    env: Object.fromEntries(
+      Object.entries(process.env).map(([name, value]) => [
+        name,
+        inspected.has(name) ? value : '',
+      ]),
+    ),
     reads,
     home: existsSync(process.env.XDG_CONFIG_HOME),
     lockFile: inheritsLockFile(),
