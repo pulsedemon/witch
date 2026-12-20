@@ -22,6 +22,26 @@ export class Placement {
     }
   }
 
+  /** keep ordinary sends synchronous until their first write. only a deferred review check needs to wait for placement first. */
+  reports(
+    { familiarReports, canStart, reportsAfterPlacement }: SendOptions,
+    placed = false,
+  ): Pick<SendOptions, 'familiarReports' | 'canStart'> {
+    if (placed) return { familiarReports };
+
+    if (
+      !reportsAfterPlacement ||
+      !canStart ||
+      typeof familiarReports !== 'function'
+    )
+      return { familiarReports, canStart };
+
+    return {
+      familiarReports: async () =>
+        (await this.wait(canStart)) ? familiarReports() : false,
+    };
+  }
+
   /** a pending check precedes native input, so there is nothing to interrupt on the wire. */
   stop(): boolean {
     this.ended = true;

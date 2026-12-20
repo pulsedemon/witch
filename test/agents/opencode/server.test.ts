@@ -16,9 +16,19 @@ test.runIf(process.platform === 'darwin')(
     await writeFile(join(denied, 'token'), 'held\n');
     await writeFile(join(root, 'beside'), 'open\n');
     await symlink(denied, join(root, 'alias'));
+    const checkout = join(root, 'checkout');
+    const git = join(root, 'git');
+    await mkdir(checkout);
+    await mkdir(git);
+    await writeFile(join(checkout, 'target'), 'target');
+    await writeFile(join(git, 'HEAD'), 'commit');
 
     const cat = async (path: string) => {
-      const [command, ...leading] = withoutReads('/bin/cat', denied);
+      const [command, ...leading] = withoutReads('/bin/cat', [
+        denied,
+        checkout,
+        git,
+      ]);
 
       return promisify(execFile)(command, [...leading, path], {
         cwd: root,
@@ -30,6 +40,8 @@ test.runIf(process.platform === 'darwin')(
 
     assert.match(await cat('alias/token'), /Operation not permitted/);
     assert.match(await cat(join(denied, 'token')), /Operation not permitted/);
+    assert.match(await cat('checkout/target'), /Operation not permitted/);
+    assert.match(await cat('git/HEAD'), /Operation not permitted/);
     assert.equal(await cat('beside'), 'open\n');
   },
 );

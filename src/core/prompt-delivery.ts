@@ -86,7 +86,10 @@ interface DeliveryHost extends ComposerHost {
 
   operate(operation: () => Promise<void>): Promise<void>;
 
-  reviews: Pick<FileReviews, 'request' | 'requested' | 'takeRequest'>;
+  reviews: Pick<
+    FileReviews,
+    'request' | 'requested' | 'takeRequest' | 'active'
+  >;
 
   /** the requested review reports its outcome even when it never ran. */
   review(argument: string, request: ReviewRequest): Promise<boolean>;
@@ -328,12 +331,13 @@ export class PromptDelivery {
     if (Date.now() + replyMargin >= deadline)
       throw new Error('The control request ran out of time to capture HEAD.');
 
+    if (!batch && !origin.conflict && this.link.session?.shellRunning)
+      throw new Error(
+        'Wait for the running ! command to finish, screen the inputs again and request a fresh review.',
+      );
+
     this.host.reviews.request(argument, !!origin.expansion, evidence);
-
-    const tipped =
-      !!batch || !!origin.conflict || evidence.outgoingPatch !== undefined;
-
-    const admission = this.captureReview(origin, deadline, tipped);
+    const admission = this.captureReview(origin, deadline);
 
     // a stop during the hold's publication dropped the request, and its aborted capture refuses admission
     if (!this.pendingCapture) return admission;
@@ -346,14 +350,19 @@ export class PromptDelivery {
     return admission;
   }
 
-  private captureReview(from: ReviewOrigin, deadline: number, tipped: boolean) {
-    const { batch, expansion } = from;
+  private captureReview(from: ReviewOrigin, deadline: number) {
+    const { batch, expansion, conflict } = from;
+    const { argument, outgoingPatch } = this.host.reviews.requested!;
+    const tipped = !!batch || !!conflict || outgoingPatch !== undefined;
     const { cwd, id } = this.host.current();
     const stop = new AbortController();
 
-    const { timeout, signal, value, cleanup } = captureRequest(
+    const { timeout, signal, value, cleanup, timedOut } = captureRequest(
       { cwd, tipped, deadline },
       stop.signal,
+      batch || conflict
+        ? undefined
+        : { argument, control: this.reviewControl()! },
     );
 
     const inbox = this.turns.beginReport(id);
@@ -378,7 +387,7 @@ export class PromptDelivery {
     }, signal).catch((error: unknown) => {
       if (this.pendingCapture?.capture === stop) {
         if (!expansion && timeout.aborted && !stop.signal.aborted)
-          return undefined;
+          return timedOut();
 
         this.dropReviewRequest(
           `its prepared commit could not be bound: ${errorMessage(error)}`,
@@ -390,7 +399,7 @@ export class PromptDelivery {
 
     const captured = admitted.catch(() => undefined);
     this.pendingCapture = { ...from, capture: stop, read: captured };
-    // queued prompts wait for the capture, so none can move HEAD before it is read
+    // queued work must wait until the screen and HEAD are bound
     void captured.finally(this.holdPromptDelivery());
 
     return admitted.then(() => {});
@@ -542,7 +551,7 @@ export class PromptDelivery {
         continuation,
         request,
         reviewAtPublishedHead(pending),
-        captured?.tip,
+        captured,
         (options) => this.host.review(request.argument, options),
       );
 
@@ -1003,7 +1012,11 @@ export class PromptDelivery {
       if (moved()) return false;
     }
 
-    if (command !== undefined && !this.host.replied()) return false;
+    if (
+      command !== undefined &&
+      (this.host.reviews.active || !this.host.replied())
+    )
+      return false;
 
     const ids = command === undefined ? this.attachments.resolve(prompt) : [];
     let images: string[] | undefined;

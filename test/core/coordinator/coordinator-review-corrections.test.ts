@@ -247,11 +247,11 @@ test('shutdown still owns an in-flight report after its retained batch fails', a
 
 test('a copy of a sent mechanical failure that the correction adds above it reaches the next correction', async (t) => {
   const h = await harness(t, {
-    plan: `${['one', 'two — dash', ...target.slice(2)].join('\n')}\n`,
+    plan: `${['one', 'two \u2014 dash', ...target.slice(2)].join('\n')}\n`,
   });
 
   h.corrections.push(
-    () => h.setLines({ 1: 'two — dash' }),
+    () => h.setLines({ 1: 'two \u2014 dash' }),
     () => h.setLines({ 1: 'one', 2: 'two' }),
   );
 
@@ -270,13 +270,13 @@ test('a copy of a sent mechanical failure that the correction adds above it reac
 
 test('a copy of a sent mechanical failure that a later correction brings back is not listed as already reported', async (t) => {
   const plan = [...target];
-  plan[1] = 'two — dash';
-  plan[3] = 'two — dash';
+  plan[1] = 'two \u2014 dash';
+  plan[3] = 'two \u2014 dash';
   const h = await harness(t, { plan: `${plan.join('\n')}\n` });
 
   h.corrections.push(
     () => h.setLines({ 4: 'four', 6: 'six, see [x](missing.md)' }),
-    () => h.setLines({ 4: 'two — dash', 6: 'six' }),
+    () => h.setLines({ 4: 'two \u2014 dash', 6: 'six' }),
   );
 
   assert.equal(await h.coordinator.review('plan.md'), true);
@@ -285,8 +285,10 @@ test('a copy of a sent mechanical failure that a later correction brings back is
 });
 
 test('a requested verification pass settles with the final correction digests in the fixed instruction', async (t) => {
-  const { h, gate } = await requesting(t, 'plan.md "helper note.txt"');
-  await writeFile(join(h.cwd, 'helper note.txt'), 'second target\n');
+  const { h, gate } = await requesting(t, 'plan.md "helper note.txt"', {
+    beforeRequest: (cwd) =>
+      writeFile(join(cwd, 'helper note.txt'), 'second target\n'),
+  });
 
   h.state.outcome = (round, { runtime }) =>
     round === 1

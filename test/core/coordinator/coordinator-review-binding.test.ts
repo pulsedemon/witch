@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, rename, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test, vi } from 'vitest';
 import {
@@ -9,6 +9,8 @@ import {
 } from '../../../src/core/review/request-binding.js';
 import { router } from '../../../src/core/runtime/router.js';
 import { defaultPolicy } from '../../../src/core/runtime/routing.js';
+import * as files from '../../../src/persistence/open-file.js';
+import * as checks from '../../../src/core/review/review-checks.js';
 import { callControl } from '../../../src/persistence/control.js';
 import type { ControlOutcome } from '../../../src/persistence/control.js';
 import { TurnGate } from '../../fixtures/agent.js';
@@ -78,7 +80,98 @@ const noticed = (h: Harness, start: string) =>
 
 const left = 'the checkout left ';
 
-test('restoring the outgoing blob after reviewers saw a queued edit requires fresh review', async (t) => {
+test('a patch review reports an unreadable target even when HEAD was captured', async (t) => {
+  const h = await committed(t);
+  await writeFile(join(h.cwd, 'plan.md'), Buffer.of(0xff));
+  const gate = await request(h, {}, patch);
+  gate.open();
+  await when(h.coordinator, () => followUps(h).length === 1);
+  await settled(h);
+  assert.equal(h.rounds.length, 0);
+  assert.match(reported(h), /Review target must use UTF-8: plan\.md/);
+  assert.doesNotMatch(reported(h), /could not capture the checked-out commit/);
+});
+
+test('a stalled target open after HEAD reports the screening timeout', async (t) => {
+  const h = await committed(t);
+  const deadline = new AbortController();
+  const release = Promise.withResolvers<void>();
+
+  h.claude.onSend = async (prompt) => {
+    if (prompt !== 'Work') return;
+
+    vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal);
+
+    vi.spyOn(files, 'openWithoutSymlinks').mockImplementationOnce(
+      async (path) => {
+        assert.equal(path, join(h.cwd, 'plan.md'));
+        deadline.abort(new DOMException('deadline', 'TimeoutError'));
+        await release.promise;
+
+        throw new Error('late open');
+      },
+    );
+
+    try {
+      await h.coordination.requestReview!('plan.md', undefined, {
+        outgoingPatch: patch,
+      });
+    } finally {
+      release.resolve();
+    }
+  };
+
+  await h.coordinator.send('Work');
+  await when(h.coordinator, () => followUps(h).length === 1);
+  await settled(h);
+  assert.equal(h.rounds.length, 0);
+
+  assert.match(
+    reported(h),
+    /Screening the review inputs timed out.*fresh review/,
+  );
+
+  assert.doesNotMatch(reported(h), /could not capture the checked-out commit/);
+});
+
+test('a patch review checks which file each name resolves to before mechanical correction', async (t) => {
+  const h = await committed(t);
+  const plan = 'Read [guide](missing.md).\n';
+  const named = join(h.cwd, 'plan.md');
+  const other = join(h.cwd, 'other.md');
+  await rename(named, join(h.cwd, 'first.md'));
+  await writeFile(join(h.cwd, 'first.md'), plan);
+  await writeFile(join(h.cwd, 'second.md'), plan);
+  await symlink('first.md', named);
+  await symlink('second.md', other);
+  const check = checks.checkTargets;
+
+  vi.spyOn(checks, 'checkTargets').mockImplementationOnce(async (...args) => {
+    const failures = await check(...args);
+    const tmp = join(h.cwd, 'tmp');
+    await rename(named, tmp);
+    await rename(other, named);
+    await rename(tmp, other);
+
+    return failures;
+  });
+
+  h.claude.onSend = async (prompt) => {
+    if (prompt === 'Work')
+      await h.coordination.requestReview!('plan.md other.md', undefined, {
+        outgoingPatch: patch,
+      });
+  };
+
+  await h.coordinator.send('Work');
+  await when(h.coordinator, () => followUps(h).length === 1);
+  await settled(h);
+  assert.equal(h.correctionInputs().length, 0);
+  assert.equal(h.rounds.length, 0);
+  assert.match(reported(h), /working tree changed.*fresh review/);
+});
+
+test('restoring the outgoing blob after reviewers saw a working-tree edit requires fresh review', async (t) => {
   const h = await committed(t);
   const file = join(h.cwd, 'plan.md');
   await writeFile(file, 'for publication\n');
@@ -91,14 +184,13 @@ test('restoring the outgoing blob after reviewers saw a queued edit requires fre
 
   const digest = createHash('sha256').update(blob).digest('hex');
   const edit = 'seen only in the review\r\n';
+  await writeFile(file, edit);
 
   const gate = await request(
     h,
-    { edit: () => writeFile(file, edit), restore: () => writeFile(file, blob) },
+    { restore: () => writeFile(file, blob) },
     outgoing,
   );
-
-  await h.coordinator.send('edit');
 
   h.state.during = async () => {
     void h.coordinator.send('restore');
@@ -300,12 +392,13 @@ test("a request whose branch can't be read at admission does not run and says so
   );
 });
 
-test('a request with a patch routes for the staging directory its reviewers launch under, and an ordinary one for the checkout', async (t) => {
+test('patch and typed Git reviews route from the staging directory with the checkout denied', async (t) => {
   const h = await committed(t);
   const route = h.coordination.router!;
   const launched: (string | undefined)[] = [];
 
-  h.coordination.router = (action, signal, directory) => {
+  h.coordination.router = (action, signal, directory, denied) => {
+    assert.deepEqual(denied, [h.cwd, join(h.cwd, '.git')]);
     launched.push(directory);
 
     return route(action, signal);
@@ -317,8 +410,8 @@ test('a request with a patch routes for the staging directory its reviewers laun
   assert.notEqual(h.rounds[0]!.cwd, h.cwd);
   assert.deepEqual(launched, [dirname(h.rounds[0]!.cwd)]);
   assert.equal(await h.coordinator.review('plan.md'), true);
-  assert.equal(h.rounds[1]!.cwd, h.cwd);
-  assert.deepEqual(launched.slice(1), [h.cwd]);
+  assert.notEqual(h.rounds[1]!.cwd, h.cwd);
+  assert.deepEqual(launched.slice(1), [dirname(h.rounds[1]!.cwd)]);
 });
 
 test("a working-tree review from a directory where opencode can't launch keeps the seat opencode would take on its runtime", async (t) => {
@@ -360,7 +453,8 @@ test("a working-tree review from a directory where opencode can't launch keeps t
       (deadline) => h.coordination.routingDemand(deadline),
       async () => true,
       undefined,
-      async (directory) => {
+      async (directory, _signal, denied) => {
+        assert.deepEqual(denied, [h.cwd, join(h.cwd, '.git')]);
         checked.push(directory);
 
         return refusal;
@@ -374,5 +468,9 @@ test("a working-tree review from a directory where opencode can't launch keeps t
   assert.equal(await h.coordinator.review('plan.md'), true);
   assert.deepEqual(names(h.rounds[1]!), ['claude', 'codex']);
   assert.ok(h.notice(`Left opencode out of review: ${refused}`));
-  assert.deepEqual(checked, [h.cwd, h.cwd]);
+
+  assert.deepEqual(
+    checked,
+    h.rounds.map(({ cwd }) => dirname(cwd)),
+  );
 });

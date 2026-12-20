@@ -501,7 +501,7 @@ export function checkWriting(
   fail: (line: number, message: string) => void,
   line: number,
 ): void {
-  if (text.includes('—')) fail(line, 'em dash in prose');
+  if (text.includes('\u2014')) fail(line, 'em dash in prose');
 
   for (const match of text.matchAll(/(?<![\w-])(PRs?|CI|AI)(?![\w-])/g))
     fail(line, `uppercase ${match[1]} in prose`);
@@ -754,15 +754,25 @@ export async function reviewDiff(
 
   if (!edits.length) return '';
 
+  return reviewWorker<string>('diff', diffWorkerSource, edits, signal);
+}
+
+/** cancellation must stop the computation as well as release the waiting review. */
+export async function reviewWorker<T>(
+  task: string,
+  source: string,
+  workerData: unknown,
+  signal: AbortSignal,
+  execArgv: string[] = [],
+): Promise<T> {
+  signal.throwIfAborted();
+
   const worker = new Worker(
-    new URL(`data:text/javascript,${encodeURIComponent(diffWorkerSource)}`),
-    {
-      workerData: edits,
-      execArgv: [],
-    },
+    new URL(`data:text/javascript,${encodeURIComponent(source)}`),
+    { workerData, execArgv },
   );
 
-  const result = Promise.withResolvers<string>();
+  const result = Promise.withResolvers<T>();
   const abort = () => result.reject(signal.reason);
   signal.addEventListener('abort', abort, { once: true });
   worker.once('message', result.resolve);
@@ -770,7 +780,9 @@ export async function reviewDiff(
 
   worker.once('exit', (code) =>
     result.reject(
-      new Error(`Review diff worker exited without a result (code ${code}).`),
+      new Error(
+        `Review ${task} worker exited without a result (code ${code}).`,
+      ),
     ),
   );
 
@@ -790,6 +802,7 @@ function located({ file, line }: { file: string; line: number }): string {
 export interface Correction {
   instruction: string;
   report: string;
+  check?: () => Promise<boolean>;
 }
 
 export function describeFinding(finding: Finding, marker = '-') {
@@ -1211,6 +1224,7 @@ export function brief({
   outgoingPatch,
   mechanicalDiff,
   citationDirectory,
+  workingTree,
   verification,
   expanded,
   expandable,
@@ -1223,6 +1237,7 @@ export function brief({
   outgoingPatch?: string;
   mechanicalDiff?: string;
   citationDirectory?: string;
+  workingTree?: boolean;
   verification?: DiscoveryBlockers & { diff: string };
   expanded?: {
     added: readonly string[];
@@ -1264,7 +1279,9 @@ export function brief({
     ...(citationDirectory === undefined
       ? []
       : [
-          'The working directory contains only regular files from the prepared commit. Use only this directory for repository context. Symbolic links and submodules were not materialized.',
+          workingTree
+            ? 'The working directory is a copy of tracked and non-ignored untracked regular files in the working tree. Use only this directory for repository context. Git history, symbolic links, submodules and hard-linked files are absent.'
+            : 'The working directory contains only regular files from the prepared commit. Use only this directory for repository context. Symbolic links and submodules were not materialized.',
           ...(citationDirectory
             ? [
                 `The listed target paths are relative to ${JSON.stringify(citationDirectory)} within the working directory. In findings, use the listed paths without adding that directory.`,
@@ -1440,12 +1457,14 @@ export function reviewerCommand({
   name,
   reportFile,
   briefFile,
+  denied = [],
 }: {
   prefix: string;
   route: Routed;
   name: string;
   reportFile: string;
   briefFile: string;
+  denied?: readonly string[];
 }): string {
   const runtime = familiarRuntimeSchema.parse(route.runtime);
 
@@ -1456,6 +1475,7 @@ export function reviewerCommand({
     '--report-file',
     quote(reportFile),
     '--lean',
+    ...denied.flatMap((path) => ['--review-deny', quote(path)]),
     '--',
     ...reviewerArguments(runtime, route.model, route.effort).map(quote),
     '<',

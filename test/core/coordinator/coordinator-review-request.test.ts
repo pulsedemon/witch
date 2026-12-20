@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  readFile,
+  realpath,
+  stat,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { Refusal } from '../../../src/errors.js';
@@ -14,6 +21,7 @@ import {
   fixedProjectScopes,
   git,
   pauseDiscovery,
+  serveControlRequests,
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
 import { readRecord, when } from '../../fixtures/coordinator.js';
@@ -25,11 +33,12 @@ import {
   idle,
   reported,
   requesting,
+  requestAndContinue,
   resolved,
   settled,
   target,
 } from '../../fixtures/review-harness.js';
-import { until } from '../../fixtures/within.js';
+import { onChange } from '../../fixtures/within.js';
 
 const notRun = (h: Awaited<ReturnType<typeof harness>>, why: string) =>
   assert.ok(h.notices().includes(`Witch did not run /review plan.md: ${why}`));
@@ -256,36 +265,6 @@ async function uncommittedContext(h: Harness) {
 const fromCommit = { helper: 'committed\n', untracked: false };
 const fromCheckout = { helper: 'uncommitted\n', untracked: true };
 
-async function requestAndContinue(
-  h: Harness,
-  outgoingPatch?: string,
-  admitted?: () => Promise<unknown>,
-) {
-  const binding = await h.binding();
-  const count = followUps(h).length;
-  const onSend = h.claude.onSend;
-  let reply: ControlOutcome | undefined;
-
-  h.claude.onSend = async (prompt) => {
-    if (prompt !== 'Work') return onSend?.(prompt);
-
-    h.claude.onSend = onSend;
-
-    reply = await callControl(binding, {
-      kind: 'review',
-      files: 'plan.md',
-      outgoingPatch,
-    });
-
-    await admitted?.();
-  };
-
-  await h.coordinator.send('Work');
-  assert.equal(reply?.kind === 'review' && reply.admitted, true);
-  await when(h.coordinator, () => followUps(h).length > count);
-  await settled(h);
-}
-
 test("a review with a patch gives its reviewers the commit's files, not an uncommitted edit outside the targets", async (t) => {
   const h = await outgoingReview(t);
   const seen = await uncommittedContext(h);
@@ -330,13 +309,40 @@ test("verification of a review with a patch reads the commit's files beside the 
   assert.match(reported(h), /settled: round 2 found no blockers/);
 });
 
-test('a review without a patch gives its reviewers the checkout', async (t) => {
+test('a patchless review copies uncommitted edits and untracked files', async (t) => {
   const h = await outgoingReview(t);
   const seen = await uncommittedContext(h);
   await requestAndContinue(h);
   assert.deepEqual(seen, [fromCheckout]);
-  assert.equal(h.rounds[0]!.cwd, await realpath(h.cwd));
+  assert.notEqual(h.rounds[0]!.cwd, await realpath(h.cwd));
+  assert.equal(existsSync(h.rounds[0]!.cwd), false);
+  assert.match(h.rounds[0]!.brief, /copy of tracked and non-ignored/);
+
+  assert.doesNotMatch(
+    followUps(h)[0]!.prompt,
+    /outside the targets from commit/,
+  );
 });
+
+test.for([
+  [
+    'patch target',
+    (cwd: string) => writeFile(join(cwd, 'plan.md'), 'replaced'),
+    suppliedPatch,
+  ],
+  ['target mode', (cwd: string) => chmod(join(cwd, 'plan.md'), 0o755)],
+  ['tracked deletion', (cwd: string) => unlink(join(cwd, 'helper.ts'))],
+  ['new file', (cwd: string) => writeFile(join(cwd, 'new'), 'added')],
+] as const)(
+  'an intervening %s change stops the review before launch',
+  async ([, change, patch], t) => {
+    const h = await outgoingReview(t);
+    await requestAndContinue(h, patch, () => change(h.cwd));
+    assert.equal(h.rounds.length, 0);
+    assert.match(reported(h), /working tree changed.*request a fresh review/);
+    assert.doesNotMatch(followUps(h)[0]!.prompt, /spell review/);
+  },
+);
 
 test('a review with a patch stops when the commit being pushed cannot be read', async (t) => {
   const h = await harness(t);
@@ -539,22 +545,6 @@ test('a subsequent request without a patch gets the ordinary brief', async (t) =
   assert.equal(h.rounds.length, 2);
   assert.ok(!h.rounds[1]!.brief.includes(suppliedPatch));
   assert.ok(h.rounds[1]!.brief.includes(ordinaryBlocking));
-});
-
-test('settlement rechecks linked files after a round without findings', async (t) => {
-  const { h, gate } = await requesting(t, 'plan.md', {
-    plan: 'Open [the guide](guide.md).\n',
-  });
-
-  const guide = join(h.cwd, 'guide.md');
-  await writeFile(guide, 'A guide.\n');
-  h.state.during = () => unlink(guide);
-  gate.open();
-  await when(h.coordinator, () => followUps(h).length > 0);
-  await settled(h);
-  assert.equal(h.rounds.length, 1);
-  assert.equal(h.correctionReports().length, 0);
-  assert.match(reported(h), /1 mechanical failure remains/);
 });
 
 test('a request the review refuses at run time still starts the follow-up turn, with the reason', async (t) => {
@@ -1196,7 +1186,7 @@ test('a correction turn stopped before its prompt is sent counts no findings as 
 
 test('a mechanical correction that fails reports the failures its last check found', async (t) => {
   const h = await harness(t, {
-    plan: `${['one', 'two — dash', ...target.slice(2)].join('\n')}\n`,
+    plan: `${['one', 'two \u2014 dash', ...target.slice(2)].join('\n')}\n`,
   });
 
   h.corrections.push(() => {
@@ -1264,7 +1254,7 @@ test('a peer pause drops the /review a native run outside a turn requested, and 
   await refreshed(a);
   const dropped = 'Witch did not run /review plan.md: a peer paused the work';
 
-  await until('request dropped', () =>
+  await when(a.coordinator, () =>
     a.coordinator.snapshot.items.some(
       (item) => item.kind === 'notice' && item.text === dropped,
     ),
@@ -1280,6 +1270,11 @@ test('a peer pause drops the /review a native run outside a turn requested, and 
 
 test('a native run that starts after a peer resume can request a review', async (t) => {
   pauseDiscovery(vi.spyOn);
+  let written: (() => void) | undefined;
+
+  serveControlRequests((file) => {
+    if (file.endsWith('/pauses.json')) written?.();
+  });
 
   const f = await unitCoordinationFixture(
     orderedCleanup(t.onTestFinished),
@@ -1307,22 +1302,27 @@ test('a native run that starts after a peer resume can request a review', async 
   const recipient = a.coordinator.snapshot.conversation!.id;
   await refreshed(a);
 
-  await until(
-    'pause confirmed',
+  await onChange(
+    (notify) => {
+      written = notify;
+
+      return () => {
+        written = undefined;
+      };
+    },
     async () =>
       pauseStatuses(await f.registry.pause(pause.from, pause.id))[recipient] ===
       'paused',
+    t.signal,
   );
 
   const lifted = await control(i, { kind: 'resume', pause: pause.id });
   assert.equal(lifted.kind, 'pause', JSON.stringify(lifted));
   await refreshed(a);
 
-  await until(
-    'pause lifted',
-    async () =>
-      pauseStatuses(await f.registry.pause(pause.from, pause.id))[recipient] ===
-      'resumed',
+  assert.equal(
+    pauseStatuses(await f.registry.pause(pause.from, pause.id))[recipient],
+    'resumed',
   );
 
   a.a.sessions.at(-1)!.options.onEvent({ type: 'running', running: true });

@@ -14,18 +14,29 @@ import {
   checkRepairComparisons,
   checkRepairTree,
   checkoutTexts,
-  committedReviewContext,
   expandedTargets,
-  ExpandedReviewRefusal,
   reviewTip,
-  stagingFailure,
 } from './expanded-review.js';
+import {
+  checkCorrectionInputs,
+  checkScreen,
+  CheckoutChanged,
+  gitDirectories,
+  reviewContext,
+  type ScreenedReview,
+} from './review-context.js';
+import {
+  contextBudget,
+  ExpandedReviewRefusal,
+  type StagingKind,
+} from './review-staging.js';
 import type { ReviewExpansion } from './expanded-review.js';
 import type { ReviewBatch } from './feedback-receipts.js';
 import {
   interruptibleDirectory,
   interruptibleRead,
   reviewDirectory,
+  ReviewInputError,
   reviewTargets,
   snapshotTargets,
   targetDigests,
@@ -93,7 +104,8 @@ export interface ReviewRequest {
 
   /** a review that defers non-blocking fixes to its final correction ended unsettled. */
   deferredStop?(): void;
-  stagingFailed?: () => void;
+  screen?: ScreenedReview;
+  stagingFailed?: (kind?: StagingKind) => void;
 
   feedback?: {
     batch: ReviewBatch;
@@ -134,7 +146,7 @@ interface ReviewHost extends Omit<ReviewRequest, 'finalCorrection'> {
   lifetime: ReviewLifetime;
   notice(text: string): void;
 
-  contextCleanup(): (removing: Promise<void>) => Promise<void>;
+  contextCleanup(): (removal: Promise<void>, path: string) => Promise<void>;
 
   failed(error: unknown): void;
 
@@ -546,16 +558,19 @@ async function runReview(
   const root = checkout.path;
   const cwd = expansion ? root : directoryAtStart.path;
   const roots = [root];
+  const git = await gitDirectories(root, signal);
 
   const control = dirname(
     await bounded(() => realpath(coordination.familiarBinding().directory)),
   );
 
   const files = await bounded(() =>
-    reviewTargets(named, cwd, roots, signal, control, !!expansion),
+    reviewTargets(named, cwd, roots, signal, control, git, !!expansion),
   );
 
   if ('refused' in files) {
+    if (host.screen) throw new CheckoutChanged();
+
     host.notice(files.refused);
 
     return;
@@ -620,9 +635,14 @@ async function runReview(
   const read = async (beforeCorrection?: Texts) => {
     await verifyDirectories();
 
+    const budget =
+      host.screen || (git.length && !feedback && !conflict)
+        ? contextBudget()
+        : undefined;
+
     const snapshot = await bounded(() =>
       lifetime.reading(cwd, files, () =>
-        snapshotTargets(cwd, files, roots, signal, control),
+        snapshotTargets(cwd, files, roots, signal, control, git, budget),
       ),
     );
 
@@ -774,6 +794,8 @@ async function runReview(
       await checkRepairComparisons(root, conflict, outgoingPatch, signal);
   }
 
+  const inputs = { root, cwd, control, signal, screen: host.screen };
+
   for (const number of prepared ? [2] : [1, 2]) {
     const verificationBlockers = verification?.blockers.length || undefined;
     const incomplete = `round ${number} did not complete`;
@@ -783,10 +805,18 @@ async function runReview(
 
     const tip = committed ?? pushed;
 
-    // a directory per pass, so one that cleanup left behind can't refuse the next pass's staging
-    const context = tip
-      ? { directory: join(directory, `commit-${number}`), tip }
-      : undefined;
+    const context = reviewContext({
+      root,
+      git,
+      control,
+      directory,
+      number,
+      tip,
+      feedback: !!feedback,
+      signal,
+      listing: host.screen?.listing,
+      refused: host.stagingFailed,
+    });
 
     const reviewerCwd = context?.directory ?? cwd;
 
@@ -794,7 +824,18 @@ async function runReview(
       ? resolve(context.directory, relative(root, cwd))
       : cwd;
 
-    let snapshot = screenedCorrection ?? (await read());
+    let snapshot =
+      screenedCorrection ??
+      (await read().catch((error: unknown) => {
+        if (host.screen && number === 1 && error instanceof ReviewInputError)
+          throw new CheckoutChanged();
+
+        throw error;
+      }));
+
+    if (number === 1 && host.screen)
+      checkScreen(host.screen, root, cwd, git, snapshot);
+
     const committedCheckout = committed ? snapshot.texts : undefined;
 
     if (committed) {
@@ -836,16 +877,50 @@ async function runReview(
 
     if (committed) committedFailures = failures;
 
+    const beforeCorrection = async () => {
+      await context?.checkSources(snapshot.metadata, signal);
+
+      return checkCorrectionInputs(snapshot, read, inputs);
+    };
+
+    const correct: ReviewHost['turn'] = async (correction, delivered) => {
+      if (!context || tip) return host.turn(correction, delivered);
+
+      let refusal: { error: unknown } | undefined;
+
+      // a native veto leaves input unsent. propagate its reason through the review's own stop handling.
+      correction.check = async () => {
+        if (refusal) return false;
+
+        try {
+          await beforeCorrection();
+
+          return true;
+        } catch (error) {
+          refusal = { error };
+
+          return false;
+        }
+      };
+
+      const answer = await host.turn(correction, delivered);
+
+      if (refusal) throw refusal.error;
+
+      return answer;
+    };
+
     // a second pass sends failures the first correction introduced
     for (let pass = 0; !committed && !conflict && pass < 2; pass++) {
       const { counts, failures: fresh } = unsent(failures, snapshot.texts);
 
       if (!fresh.length) break;
 
+      await beforeCorrection();
       sent = counts;
 
       if (
-        (await host.turn(
+        (await correct(
           correctionPrompt({ targets: files, failures: fresh }),
         )) === undefined
       )
@@ -856,7 +931,7 @@ async function runReview(
       known = failures;
     }
 
-    const { texts } = snapshot;
+    const { texts, metadata } = snapshot;
 
     if (beforeChecks)
       mechanicalDiff = await reviewDiff(beforeChecks, texts, signal);
@@ -882,6 +957,7 @@ async function runReview(
         { kind: 'route', work: 'review', ...(author && { of: author }) },
         signal,
         context ? directory : cwd,
+        context?.denied,
       ),
       cancelled.promise,
     ]).finally(() => signal.removeEventListener('abort', cancel));
@@ -933,6 +1009,7 @@ async function runReview(
           name,
           reportFile,
           briefFile,
+          denied: context?.denied,
         }),
       };
     });
@@ -946,38 +1023,7 @@ async function runReview(
         control,
         checkedOut,
         workerSignal,
-      ).then((check) => async (checkSignal) => {
-        const headProblem = async () => {
-          if (!context) return;
-
-          try {
-            if (committed) await preparedHead(checkSignal);
-            else if ((await reviewTip(root, checkSignal)) !== context.tip)
-              return 'has a report whose staged commit is no longer checked out';
-          } catch (error) {
-            const { reason } = checkSignal;
-
-            // an expected stop gives no verdict, so the report stays for the next prompt. a Git cleanup failure still surfaces
-            if (checkSignal.aborted) {
-              if (error === reason || (error as Error).cause === reason) return;
-
-              throw error;
-            }
-
-            return `has a report whose prepared commit could not be verified: ${errorMessage(error)}`;
-          }
-        };
-
-        const problem = await headProblem();
-
-        if (problem) return problem;
-
-        const freshness = await check(checkSignal);
-
-        return context && typeof freshness === 'function'
-          ? async () => (await headProblem()) ?? freshness()
-          : freshness;
-      }));
+      ).then((check) => context?.retained(metadata, check) ?? check));
 
     const results = await collectReviewerBatch(
       host,
@@ -996,7 +1042,10 @@ async function runReview(
           outgoingPatch,
           mechanicalDiff,
           expandable: allowExpansion,
-          ...(context && { citationDirectory: relative(root, cwd) }),
+          ...(context && {
+            citationDirectory: relative(root, cwd),
+            workingTree: !tip,
+          }),
           ...(verification && {
             verification: {
               ...verification,
@@ -1035,19 +1084,9 @@ async function runReview(
         const processes: Promise<void>[] = [];
         const finishCleanup = context && host.contextCleanup();
 
-        const staging =
-          context &&
-          committedReviewContext(
-            root,
-            context.tip,
-            context.directory,
-            signal,
-            (finished) => processes.push(finished),
-          ).catch((error: unknown) => {
-            if (committed) throw error;
-
-            stagingFailure(error, signal, host.stagingFailed);
-          });
+        const staging = context?.stage(snapshot, (finished) =>
+          processes.push(finished),
+        );
 
         try {
           if (staging) await bounded(() => staging);
@@ -1083,8 +1122,9 @@ async function runReview(
             const remove = () =>
               rm(reviewerCwd, { force: true, recursive: true });
 
-            const removing = finishCleanup!(staging.then(remove, remove));
-            await bounded(() => removing).catch(() => {});
+            const removal = staging.then(remove, remove);
+            const cleanup = finishCleanup!(removal, reviewerCwd);
+            await bounded(() => cleanup).catch(() => {});
           }
         }
       },
@@ -1199,7 +1239,11 @@ async function runReview(
       return outcome;
     }
 
-    const afterReviewers = await read();
+    // verification can send a deferred suggestion even when the reviewers have no new findings.
+    const afterReviewers =
+      context && !tip && (findings.length || host.deferred)
+        ? await beforeCorrection()
+        : await read();
 
     if (!same(afterReviewers.texts, checkedOut))
       return stopped('the targets changed while reviewers read them');
@@ -1250,7 +1294,7 @@ async function runReview(
       };
 
     const answer = corrects
-      ? await host.turn(
+      ? await correct(
           correctionPrompt({
             targets: files,
             conflict,
@@ -1326,6 +1370,7 @@ async function runReview(
         };
 
       const final = await check(finalSnapshot, committed);
+      await context?.checkSources(metadata, signal);
       const before = known;
       known = final;
 

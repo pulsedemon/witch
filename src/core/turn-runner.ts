@@ -24,6 +24,7 @@ import type { FeedbackController } from './review/feedback-controller.js';
 import {
   continuationInstruction,
   deferredInstruction,
+  reviewInput,
   reviewReport,
   type ReviewContinuation,
   type ReviewReport,
@@ -262,12 +263,12 @@ export class TurnRunner {
   reviewContextCleanup(id: string) {
     const inbox = this.beginReport(id);
 
-    return (removing: Promise<void>) =>
+    return (removing: Promise<void>, directory: string) =>
       removing
         .catch((error: unknown) =>
           this.reportNotice(
             inbox,
-            `Could not remove the committed review context: ${errorMessage(error)}`,
+            `Could not remove the staged review directory ${directory}: ${errorMessage(error)}`,
           ),
         )
         .finally(() => this.endReport(inbox));
@@ -360,7 +361,8 @@ export class TurnRunner {
       instruction:
         tag &&
         `Apply this rule only to review outcomes enclosed in <${tag}> and </${tag}> in the attached reports. ${deferredInstruction}`,
-      // Codex injects context before asking for reports. Claude has already prepared them.
+      retained: batch.some(({ review }) => review),
+      // a report-only move can write context before it asks for reports.
       beforeContext: reportsOnly ? () => prepared || refresh() : undefined,
       prepare: async (): Promise<readonly string[] | false> => {
         if (!(await refresh())) return false;
@@ -416,7 +418,7 @@ export class TurnRunner {
 
   /** the turn's final answer once it and its memory publication settle. */
   async reviewCorrection(
-    { instruction, report }: Correction,
+    { instruction, report, check }: Correction,
     delivered?: () => void,
   ): Promise<string | undefined> {
     const conversation = this.host.conversation();
@@ -424,7 +426,7 @@ export class TurnRunner {
     const done = await this.run(instruction, 'correction', {
       silent: 'correction',
       delivered,
-      report: { text: report },
+      report: { text: report, check },
     });
 
     if (
@@ -1173,18 +1175,15 @@ export class TurnRunner {
                 ...submission,
                 skill: skillCall(prompt, this.host.snapshot().skills),
                 context: turnContext,
-                ...(report?.handoff && { canInjectContext: checked }),
                 ...((placement || canDispatch || typed) && {
                   canDispatch: dispatch,
                 }),
                 ...(reports
-                  ? { familiarReports: reports.prepare }
-                  : report && {
-                      familiarReports: report.handoff
-                        ? async () =>
-                            (await checked()) ? [report.text] : false
-                        : [report.text],
-                    }),
+                  ? {
+                      familiarReports: reports.prepare,
+                      reportsAfterPlacement: reports.retained,
+                    }
+                  : report && reviewInput(report, checked)),
                 purpose: purposes[kind],
                 answer: batch && {
                   outputSchema: peerAnswerOutputSchema,

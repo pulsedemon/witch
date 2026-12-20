@@ -73,6 +73,8 @@ export async function runCodexFamiliar(
   args: readonly string[],
   lean: boolean,
   review?: PlanReview,
+  _homes?: string,
+  denied: readonly string[] = [],
 ): Promise<number> {
   const argv = codexArguments(
     lean ? ['-c', 'skills.include_instructions=false', ...args] : args,
@@ -430,6 +432,11 @@ export async function runCodexFamiliar(
       return child;
     });
 
+    if (denied.length && !readOnlyReview)
+      throw new Error(
+        'Only a registered reviewer can request checkout isolation.',
+      );
+
     let reviewControlDirectory: string | undefined;
 
     if (readOnlyReview) {
@@ -463,6 +470,7 @@ export async function runCodexFamiliar(
         memoryDirectories: [],
         lean,
         reviewControlDirectory,
+        reviewDenied: denied,
         signal: abort.signal,
         onEvent: receive,
         onProcess: async () => {},

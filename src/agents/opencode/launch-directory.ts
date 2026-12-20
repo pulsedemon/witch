@@ -9,33 +9,36 @@ import { insideDirectory } from '../../core/review/review-files.js';
 import { errorMessage } from '../../errors.js';
 import { launchEnvironment } from './server.js';
 
-/** the refusal for the first of `roots` that holds, equals or sits inside `control`, the directory holding Witch's control directory. */
-export function controlOverlap(
+/** grep and glob can search anywhere under a project, including beneath a narrower denied path. */
+export function launchOverlap(
   roots: readonly (string | undefined)[],
   control: string,
+  denied: readonly string[],
 ): string | undefined {
-  const overlap = roots.find(
-    (root) =>
-      root &&
-      (root === control ||
-        insideDirectory(root, control) ||
-        insideDirectory(control, root)),
-  );
+  for (const path of [control, ...denied]) {
+    const overlap = roots.find(
+      (root) =>
+        root &&
+        (root === path ||
+          insideDirectory(root, path) ||
+          insideDirectory(path, root)),
+    );
 
-  return overlap === undefined
-    ? undefined
-    : `opencode can't keep grep and glob out of Witch's control directory: ${overlap} overlaps ${control}, the directory holding it. Launch the familiar where the working directory, its Git working tree and the project opencode finds for it are all apart from that directory.`;
+    if (!overlap) continue;
+
+    if (path !== control)
+      return `opencode can't keep grep and glob out of the reviewed checkout: ${overlap} overlaps ${path}.`;
+
+    return `opencode can't keep grep and glob out of Witch's control directory: ${overlap} overlaps ${control}, the directory holding it. Launch the familiar where the working directory, its Git working tree and the project opencode finds for it are all apart from that directory.`;
+  }
 }
 
-/**
- * why an opencode familiar can't start in `directory`, known before its server runs: the directory or Git's working tree
- * for it overlaps `control`, or either could not be read. routing asks this for the directory a route's familiar launches from,
- * so it offers no route the wrapper refuses here. rejects only once `signal` aborts.
- */
+/** routing and the wrapper check the launch directory and Git work tree before starting a server. */
 export async function launchRefusal(
   directory: string,
   control: string,
   signal: AbortSignal,
+  denied: readonly string[] = [],
 ): Promise<string | undefined> {
   try {
     // a launched familiar's working directory is the resolved path, which is what the wrapper compares
@@ -71,7 +74,7 @@ export async function launchRefusal(
       },
     );
 
-    return controlOverlap([cwd, repository], control);
+    return launchOverlap([cwd, repository], control, denied);
   } catch (error) {
     signal.throwIfAborted();
 

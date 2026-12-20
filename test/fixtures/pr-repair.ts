@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { vi, type TestContext } from 'vitest';
@@ -10,7 +11,6 @@ import { orderedCleanup } from './cleanup.js';
 import { notices, quiescent, when } from './coordinator.js';
 import { git, unitCoordinationFixture } from './coordination.js';
 import { identity } from './git.js';
-import { until } from './within.js';
 import { record as savedRecord } from './feedback-reviews.js';
 import {
   pullRequest as openPullRequest,
@@ -177,12 +177,15 @@ export async function setup(t: TestContext, name = 'A') {
   await x.claim(pullRequest().url, 'repair task');
   let repairHead: string | undefined;
 
-  /** even a stubbed review needs a real HEAD to capture at admission. */
+  /** admission reads the target before the review stub runs. only conflict repairs need a commit. */
   const requestReview = async (conflict = true) => {
+    const target = join(cwd, 'plan.md');
+
+    if (!existsSync(target)) await writeFile(target, 'Resolved.\n');
+
     if (!conflict) return x.coordination.requestReview!('plan.md');
 
     if (!repairHead) {
-      await writeFile(join(cwd, 'plan.md'), 'Resolved.\n');
       await git('-C', cwd, 'add', 'plan.md');
       await git('-C', cwd, ...identity, 'commit', '-m', 'resolve');
       repairHead = (await git('-C', cwd, 'rev-parse', 'HEAD')).stdout.trim();
@@ -194,9 +197,6 @@ export async function setup(t: TestContext, name = 'A') {
   const repairs = (agent = x.a) =>
     agent.inputs.filter(({ prompt }) => prompt.startsWith(repairPrefix));
 
-  const idle = (coordinator = c) =>
-    until('idle', () => coordinator.snapshot.phase === 'idle');
-
   const afterAutomatic = (ready = () => true, coordinator = c) =>
     when(
       coordinator,
@@ -207,8 +207,17 @@ export async function setup(t: TestContext, name = 'A') {
     );
 
   /** waits until the coordinator has acted on every event so far. */
-  const quiet = (coordinator = c) =>
-    until('the coordinator settles', () => quiescent(coordinator));
+  const quiet = async (coordinator = c) => {
+    const pending = coordinator as unknown as {
+      task?: Promise<unknown>;
+      delivery: { drained?: Promise<void> };
+    };
+
+    while (!(await quiescent(coordinator))) {
+      await pending.task;
+      await pending.delivery.drained;
+    }
+  };
 
   return {
     f,
@@ -224,7 +233,7 @@ export async function setup(t: TestContext, name = 'A') {
     losePullRequestBeforeInput,
     repairs,
     requestReview,
-    idle,
+    idle: (coordinator = c) => afterAutomatic(undefined, coordinator),
     afterAutomatic,
     quiet,
     record: (client = x) => savedRecord(f, client),

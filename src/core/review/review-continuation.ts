@@ -4,12 +4,13 @@ import {
   type ReviewExpansion,
   type ReviewVerification,
 } from './expanded-review.js';
-import type { TurnResult } from '../../agents/types.js';
+import type { SendOptions, TurnResult } from '../../agents/types.js';
 import type { ReviewCarried } from '../coordination/coordination-state.js';
 import { repairContinuation, type Repair } from '../repository/pr-repair.js';
 import { reviewInstruction, type ReviewBatch } from './feedback-receipts.js';
 import type { PendingCapture, RequestBinding } from './request-binding.js';
 import type { ReviewedTargets, TargetDigests } from './review-files.js';
+import type { StagingKind } from './review-staging.js';
 import type { ReviewRequest } from './review-run.js';
 import { stopLimit } from './review-streak.js';
 
@@ -29,17 +30,36 @@ export interface ReviewContinuation {
   limit?: true;
   /** discovery sent only blockers for correction and the review did not settle. */
   deferred?: true;
-  stagingFailed?: true;
+  stagingFailed?: StagingKind;
 }
 
 export interface ReviewReport {
   /** untrusted review text sent through the familiar-report channel. */
   text: string;
+  check?: () => Promise<boolean>;
   /** recheck the checkout at dispatch before sending a retry or successor's report. */
   handoff?: boolean;
   /** the native result once a bound turn sends the report. */
   receipt?: TurnResult;
   deferred?: true;
+}
+
+export function reviewInput(
+  { text, handoff, check }: ReviewReport,
+  checked: () => Promise<boolean>,
+): Pick<
+  SendOptions,
+  'familiarReports' | 'reportsAfterPlacement' | 'canInjectContext'
+> {
+  const ready = handoff ? checked : check;
+
+  return {
+    ...(ready && { canInjectContext: ready }),
+    ...(check && { reportsAfterPlacement: true }),
+    familiarReports: ready
+      ? async () => ((await ready()) ? [text] : false)
+      : [text],
+  };
 }
 
 /** keep the trusted instruction separate from the reviewer text even when the report is retried. */
@@ -59,9 +79,10 @@ export async function runRequestedReview(
   continuation: ReviewContinuation,
   { declined, outgoingPatch, expandedBase }: ReviewCarried,
   pending: PendingCapture | undefined,
-  tip: string | undefined,
+  captured: Awaited<PendingCapture['read']>,
   run: (options: ReviewRequest) => Promise<boolean>,
 ) {
+  const tip = captured?.tip;
   const batch = pending?.batch;
   const conflict = pending?.conflict;
   const tipped = !!batch || !!conflict || outgoingPatch !== undefined;
@@ -76,10 +97,25 @@ export async function runRequestedReview(
     outcome.push(
       tipped && !tip
         ? `Witch could not capture the ${batch ? 'prepared commit for the feedback review' : conflict ? 'screened conflict repair commit' : 'checked-out commit for the patch review'}.`
-        : "Witch could not read the requesting checkout's branch.",
+        : !captured
+          ? 'Witch could not capture the screened working tree. Screen the inputs again and request a fresh review.'
+          : "Witch could not read the requesting checkout's branch.",
     );
 
     if (batch) continuation.verification = { batch, tip: '' };
+
+    return { settled: false, blocked: false };
+  }
+
+  const screen = captured?.screen;
+
+  if (screen && 'refused' in screen) {
+    if ('stagingFailed' in screen)
+      continuation.stagingFailed = screen.stagingFailed;
+
+    outcome.push(
+      `Witch could not complete /review ${continuation.argument}: ${screen.refused}`,
+    );
 
     return { settled: false, blocked: false };
   }
@@ -103,7 +139,9 @@ export async function runRequestedReview(
     finalCorrection: (digests) => (continuation.correctionDigests = digests),
     blockerStop: () => (blocked = true),
     deferredStop: () => (continuation.deferred = true),
-    stagingFailed: () => (continuation.stagingFailed = true),
+    screen,
+    stagingFailed: (kind = 'committed review context') =>
+      (continuation.stagingFailed = kind),
     ...(tipped && !batch && { admittedHead: tip }),
     ...(batch &&
       tip && {
@@ -187,8 +225,7 @@ export function continuationInstruction(
   if (limit) instruction += `\n\n${limitInstruction(!!repair)}`;
 
   if (stagingFailed)
-    instruction +=
-      "\n\nWitch could not stage the reviewed commit's tree, so this review stopped before the affected pass's reviewers launched. Under the push review rule's staging exception, an exact-change spell review of the outgoing change can replace it for this push.";
+    instruction += `\n\nWitch could not stage the ${stagingFailed === 'working-tree copy' ? stagingFailed : "reviewed commit's tree"}, so this review stopped before the affected pass's reviewers launched. Use an exact-change spell review of the outgoing change only if the push review rule explicitly covers this staging failure. Otherwise report the refusal and leave the push blocked. Screen everything the spell would receive, including removed lines. Leave the push blocked if it would receive a secret or any input cannot be screened.`;
 
   if (reviewed && !published) {
     const { source, digests, stagedCommit } = reviewed;

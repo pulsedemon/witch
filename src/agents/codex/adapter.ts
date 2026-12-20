@@ -302,16 +302,10 @@ export class CodexSession implements AgentSession {
   async initialize(): Promise<void> {
     await initializeRpc(this.rpc);
     const { cwd, effort, memoryDirectories, model } = this.options;
-
-    const answer =
-      this.options.answer &&
-      (await answerConfiguration(this.rpc, cwd, this.options.answer));
-
+    const input = this.options.answer;
+    const answer = input && (await answerConfiguration(this.rpc, cwd, input));
     const isolated = !answer && this.options.lean;
-
-    const review = this.options.reviewControlDirectory
-      ? reviewPermissionSettings(this.options.reviewControlDirectory)
-      : undefined;
+    const review = reviewPermissionSettings(this.options);
 
     const base = {
       cwd,
@@ -614,6 +608,10 @@ export class CodexSession implements AgentSession {
 
   async contextUsage(): Promise<number | undefined> {
     return this.usage.context;
+  }
+
+  get shellRunning(): boolean {
+    return this.turn?.command !== undefined;
   }
 
   get backgroundActive(): boolean {

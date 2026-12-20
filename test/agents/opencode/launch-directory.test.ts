@@ -37,6 +37,11 @@ test("a launch directory is refused when it or its Git working tree overlaps the
   assert.equal(await ask(nested), undefined);
   await git('-C', checkout, 'init', '--quiet');
   assert.match((await ask(nested))!, overlaps(checkout, control));
+
+  assert.match(
+    (await launchRefusal(nested, apart, signal, [control]))!,
+    /out of the reviewed checkout/,
+  );
 });
 
 test('a launch directory that cannot be read is refused with the failure, and an aborted check rejects', async () => {

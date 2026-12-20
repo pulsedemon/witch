@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, writeFileSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { TestContext } from 'vitest';
@@ -21,7 +21,7 @@ import { orderedCleanup } from './cleanup.js';
 import { unitCoordinationFixture } from './coordination.js';
 import { when } from './coordinator.js';
 import { scratch } from './scratch.js';
-import { until } from './within.js';
+import { eventLog, written } from './within.js';
 
 type ReviewerRoute = Routed & { runtime: 'claude' | 'codex' };
 
@@ -339,10 +339,13 @@ export function reviewedDigests(prompt: string, source: 'checkout' | 'commit') {
 export async function requesting(
   t: Parameters<typeof harness>[0],
   files: string,
-  options: Parameters<typeof harness>[1] = {},
+  options: Parameters<typeof harness>[1] & {
+    beforeRequest?: (cwd: string) => Promise<void>;
+  } = {},
   declined?: string,
 ) {
   const h = await harness(t, options);
+  await options.beforeRequest?.(h.cwd);
   const binding = await h.binding();
   const gate = new TurnGate();
   h.claude.gate = gate;
@@ -367,10 +370,44 @@ export async function requesting(
   return { h, binding, gate, working, reply: () => reply };
 }
 
+export async function requestAndContinue(
+  h: Awaited<ReturnType<typeof harness>>,
+  outgoingPatch?: string,
+  admitted?: () => Promise<unknown>,
+) {
+  const binding = await h.binding();
+  const count = followUps(h).length;
+  const onSend = h.claude.onSend;
+  let reply: ControlOutcome | undefined;
+
+  h.claude.onSend = async (prompt) => {
+    if (prompt !== 'Work') return onSend?.(prompt);
+
+    h.claude.onSend = onSend;
+
+    reply = await callControl(binding, {
+      kind: 'review',
+      files: 'plan.md',
+      outgoingPatch,
+    });
+
+    await admitted?.();
+  };
+
+  await h.coordinator.send('Work');
+  assert.equal(reply?.kind === 'review' && reply.admitted, true);
+  await when(h.coordinator, () => followUps(h).length > count);
+  await settled(h);
+}
+
 /** each wrapper's terminal update and process exit can be released separately. */
 export async function gatedReview(t: TestContext, routes: ReviewerRoute[]) {
+  const launched = eventLog<number>();
+
   const h = await harness(t, {
     processCommand: ({ name }) => {
+      writeFileSync(join(h.rounds.at(-1)!.cwd, name + '.pid'), '');
+      launched.record(h.rounds.length);
       const gate = quote(name + '.exit');
 
       return `mkfifo ${gate} || exit
@@ -386,22 +423,25 @@ read -r _ <&3`;
   const reviewing = h.coordinator.review('plan.md');
 
   const registerRound = async (number: number) => {
-    await until('reviewer dispatch', () => !!h.rounds[number - 1]);
-    const { reviewers, brief } = h.rounds[number - 1]!;
+    await launched.received((round) => round === number, t.signal);
+    const { reviewers, brief, cwd } = h.rounds[number - 1]!;
 
     const workers = await Promise.all(
       reviewers.map(async ({ name, reportFile }, index) => {
         const { runtime, model } = routes[index]!;
         const run = randomUUID();
         let pid = 0;
+        const file = join(cwd, name + '.pid');
 
-        await until(`${name} started`, async () => {
-          pid = Number(
-            await readFile(join(h.cwd, name + '.pid'), 'utf8').catch(() => ''),
-          );
+        await written(
+          file,
+          async () => {
+            pid = Number(await readFile(file, 'utf8'));
 
-          return pid > 0;
-        });
+            return pid > 0;
+          },
+          t.signal,
+        );
 
         const registration = await callControl(binding, {
           kind: 'familiar-register',
@@ -435,7 +475,7 @@ read -r _ <&3`;
           reportFile,
           publish,
           exit: () =>
-            writeFile(join(h.cwd, name + '.exit'), '\n', {
+            writeFile(join(cwd, name + '.exit'), '\n', {
               flag: constants.O_WRONLY | constants.O_NONBLOCK,
             }),
         };
@@ -462,7 +502,7 @@ export function batches(h: Awaited<ReturnType<typeof harness>>) {
       return name === 'review' ? h.coordinator.review(argument) : true;
     });
 
-  const idle = () => until('the batches', () => !runner.pending, 500);
+  const idle = () => when(h.coordinator, () => !runner.pending);
 
   return { ran, submit, idle };
 }

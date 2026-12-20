@@ -175,6 +175,7 @@ if (familiar) {
       lean,
       planReview,
       opencodeHomes,
+      familiar.denied,
     );
   } catch (error) {
     process.stderr.write(`witch: ${errorMessage(error)}\n`);

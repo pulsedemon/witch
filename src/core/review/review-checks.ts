@@ -30,6 +30,7 @@ import {
   quotePrefix,
   lineCount,
   leadingSpaces,
+  reviewWorker,
 } from './review.js';
 
 export interface CheckFailure {
@@ -57,6 +58,88 @@ const citation = /^([^\s:`]+):(\d+)(?:-(\d+))?$/;
 
 type Fail = (line: number, message: string) => void;
 
+const markdownTargets = (snapshot: TargetSnapshot) =>
+  Object.entries(snapshot.texts).filter(
+    ([file]) => extname(file).toLowerCase() === '.md',
+  );
+
+function* linkTargets(links: Link[], from: string, repository: Repository) {
+  for (const link of links) {
+    const target = resolveLink(link.target, from, repository);
+
+    if (target) yield { link, target };
+  }
+}
+
+function* citationTargets(parts: Segment[], cwd: string) {
+  for (const [position, part] of parts.entries()) {
+    const cited = part.code ? citation.exec(part.text) : null;
+
+    if (cited) yield { position, cited, target: resolve(cwd, cited[1]!) };
+  }
+}
+
+const referenceWorkerSource = `
+  import { parentPort, workerData } from 'node:worker_threads';
+  import { referencePaths } from ${JSON.stringify(import.meta.url)};
+  parentPort.postMessage(referencePaths(workerData));
+`;
+
+interface ReferenceScan {
+  cwd: string;
+  root: string;
+  targets: ReturnType<typeof markdownTargets>;
+}
+
+/** the parser needs whole documents for multi-line code spans and reference definitions. */
+export async function localReferences(
+  cwd: string,
+  root: string,
+  snapshot: TargetSnapshot,
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+
+  // links start with an opening bracket and citations occur only inside code spans.
+  const targets = markdownTargets(snapshot).filter(
+    ([, text]) => text.includes('[') || text.includes('`'),
+  );
+
+  if (!targets.length) return new Set<string>();
+
+  return reviewWorker<Set<string>>(
+    'reference',
+    referenceWorkerSource,
+    { cwd, root, targets } satisfies ReferenceScan,
+    signal,
+    import.meta.filename.endsWith('.ts')
+      ? ['--import', import.meta.resolve('tsx')]
+      : [],
+  );
+}
+
+/** local checks can depend on ignored files and missing paths, neither of which Git has to list. */
+export function referencePaths({ cwd, root, targets }: ReferenceScan) {
+  const paths = new Set<string>();
+
+  const add = (path: string) => {
+    if (!path.includes('\0') && insideDirectory(root, path)) paths.add(path);
+  };
+
+  for (const [file, text] of targets) {
+    const from = resolve(cwd, file);
+
+    for (const { links, parts } of markdownLines(text, new Set())) {
+      for (const { target } of linkTargets(links, from, { root }))
+        if (!('revision' in target)) add(target.path);
+
+      for (const { target } of citationTargets(parts, cwd)) add(target);
+    }
+  }
+
+  return paths;
+}
+
 /** link anchors, cited ranges, quoted identifiers and the fixed writing rules in each markdown target, before any reviewer reads it. */
 export async function checkTargets(
   cwd: string,
@@ -70,11 +153,7 @@ export async function checkTargets(
   } = {},
 ): Promise<CheckFailure[]> {
   const { signal } = scope;
-
-  const targets = Object.entries(snapshot.texts).filter(
-    ([file]) => extname(file).toLowerCase() === '.md',
-  );
-
+  const targets = markdownTargets(snapshot);
   signal?.throwIfAborted();
 
   if (!targets.length) return [];
@@ -170,11 +249,8 @@ export async function checkTargets(
           checkIdentifier(name, shown, content, start, end, fail, number);
       };
 
-      for (const link of links) {
+      for (const { link, target } of linkTargets(links, path, repository)) {
         signal?.throwIfAborted();
-        const target = resolveLink(link.target, path, repository);
-
-        if (!target) continue;
 
         const shown =
           'revision' in target ? target.path : relative(cwd, target.path);
@@ -244,13 +320,8 @@ export async function checkTargets(
           fail(number, `no heading in ${shown} has the anchor #${anchor}`);
       }
 
-      for (const [position, part] of parts.entries()) {
+      for (const { position, cited, target } of citationTargets(parts, cwd)) {
         signal?.throwIfAborted();
-        const cited = part.code ? citation.exec(part.text) : null;
-
-        if (!cited) continue;
-
-        const target = resolve(cwd, cited[1]!);
         const path = await reference(target);
 
         if (!path) continue;

@@ -56,6 +56,7 @@ export const cliOptions = {
   'review-model': { type: 'string' },
   'review-effort': { type: 'string' },
   lean: { type: 'boolean' },
+  'review-deny': { type: 'string', multiple: true },
   spawn: { type: 'string' },
 } as const;
 

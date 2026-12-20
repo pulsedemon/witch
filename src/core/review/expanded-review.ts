@@ -1,14 +1,9 @@
 import { isUtf8 } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, realpath, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { lstat } from 'node:fs/promises';
+import { dirname, relative, resolve } from 'node:path';
 import { buffer } from 'node:stream/consumers';
-import {
-  joinStops,
-  NativeStop,
-  NativeStopTimeout,
-  stopDeadline,
-} from '../../agents/shutdown.js';
+import { joinStops, NativeStop, stopDeadline } from '../../agents/shutdown.js';
 import { aborted, errorMessage } from '../../errors.js';
 import { unlessGone } from '../../persistence/json.js';
 import {
@@ -29,6 +24,12 @@ import {
   snapshotTargets,
   type TargetDigests,
 } from './review-files.js';
+import {
+  contextBudget,
+  contextWriter,
+  ExpandedReviewRefusal,
+  stagingFailure,
+} from './review-staging.js';
 import type { DiscoveryBlockers, Texts } from './review.js';
 
 export interface ReviewExpansion {
@@ -37,8 +38,6 @@ export interface ReviewExpansion {
   corrected: Texts;
   discovery: DiscoveryBlockers & { texts: Texts };
 }
-
-export class ExpandedReviewRefusal extends Error {}
 
 const reviewGitEnv = () => ({
   ...process.env,
@@ -675,7 +674,7 @@ export async function checkRepairComparisons(
   }
 }
 
-async function* gitRecords(
+export async function* gitRecords(
   root: string,
   args: readonly string[],
   signal: AbortSignal,
@@ -691,9 +690,7 @@ async function* gitRecords(
       signal.throwIfAborted();
 
       if (!isUtf8(record))
-        throw new ExpandedReviewRefusal(
-          'A committed Git path is not valid UTF-8.',
-        );
+        throw new ExpandedReviewRefusal('A Git path is not valid UTF-8.');
 
       yield record.toString('utf8');
     }
@@ -734,37 +731,6 @@ async function* treeEntries(
 }
 
 const regular = (mode: string) => /^100(?:644|755)$/.test(mode);
-
-/** each check and each staged checkout has its own allowance. */
-function contextBudget() {
-  let remaining = 256 * 1024 * 1024;
-
-  return (size: number) => {
-    if (size > remaining)
-      throw new ExpandedReviewRefusal(
-        'The staged review tree exceeds the 256 MiB limit.',
-      );
-
-    remaining -= size;
-  };
-}
-
-/** an unconfirmed Git exit must never authorize an alternate review, so `refused` hears only of refusals. */
-export function stagingFailure(
-  error: unknown,
-  signal: AbortSignal,
-  refused?: () => void,
-): never {
-  if (signal.aborted || error instanceof NativeStopTimeout) throw error;
-
-  refused?.();
-
-  if (error instanceof ExpandedReviewRefusal) throw error;
-
-  throw new ExpandedReviewRefusal(
-    `The committed review context could not be staged: ${errorMessage(error)}`,
-  );
-}
 
 /** pin the original repair targets and the regular files visible beside them in both passes. */
 export async function checkRepairTree(
@@ -834,25 +800,11 @@ export async function committedReviewContext(
   signal: AbortSignal,
   track?: (finished: Promise<void>) => void,
 ) {
-  signal.throwIfAborted();
-
-  /** a filesystem failure such as a full disk stops the review with a reason its requester receives. Git stream errors keep their own path, which reports the process result. */
-  const unstaged = (error: unknown) =>
-    !signal.aborted &&
-    typeof (error as NodeJS.ErrnoException).syscall === 'string'
-      ? new ExpandedReviewRefusal(
-          `The committed review context could not be staged: ${errorMessage(error)}`,
-        )
-      : error;
-
-  const base = await mkdir(directory, { mode: 0o700 })
-    .then(() => realpath(directory))
-    .catch((error: unknown) => {
-      throw unstaged(error);
-    });
-
-  const directories = new Set<string>();
-  const account = contextBudget();
+  const write = await contextWriter(
+    directory,
+    'committed review context',
+    signal,
+  );
 
   await withGitBlobs(
     root,
@@ -866,55 +818,8 @@ export async function committedReviewContext(
       )) {
         if (!regular(mode)) continue;
 
-        if (
-          isAbsolute(path) ||
-          path
-            .split('/')
-            .some(
-              (part) =>
-                !part ||
-                part === '.' ||
-                part === '..' ||
-                part.toLowerCase() === '.git',
-            )
-        )
-          throw new ExpandedReviewRefusal(
-            `Invalid path in the committed review context: ${path}`,
-          );
-
         const { size, bytes } = await read(oid, path);
-        account(size);
-        const file = resolve(directory, path);
-        const parent = dirname(file);
-
-        const collision = new ExpandedReviewRefusal(
-          `The committed review context has paths this filesystem cannot keep apart: ${path}`,
-        );
-
-        try {
-          if (!directories.has(parent)) {
-            await mkdir(parent, { recursive: true });
-
-            // a case-insensitive filesystem resolves a differently spelled directory to the one already staged
-            if ((await realpath(parent)) !== resolve(base, dirname(path)))
-              throw collision;
-
-            directories.add(parent);
-          }
-
-          await writeFile(file, bytes, {
-            flag: 'wx',
-            // reviewers can still run a helper Git records as executable
-            mode: mode === '100755' ? 0o500 : 0o400,
-            signal,
-          });
-        } catch (error) {
-          const { code } = error as NodeJS.ErrnoException;
-
-          throw !signal.aborted && (code === 'EEXIST' || code === 'ENOTDIR')
-            ? collision
-            : unstaged(error);
-        }
+        await write(path, size, bytes, mode === '100755');
       }
     },
     track,

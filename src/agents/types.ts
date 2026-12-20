@@ -487,6 +487,8 @@ export interface SendOptions {
   /** read once after native setup. false cancels dispatch when a stop or an empty report-only batch overtakes it. */
   familiarReports?:
     readonly string[] | (() => Promise<readonly string[] | false>);
+  /** a working-tree check must still see changes made during the placement save. */
+  reportsAfterPlacement?: boolean;
   /** wait for durable placement before the first native write, including context injection. */
   canStart?: () => boolean | Promise<boolean>;
   /** synchronous at the native write attempt, after all asynchronous setup and final admission checks. */
@@ -530,6 +532,8 @@ export interface AgentSession {
   readonly checkoutStopped: Promise<unknown>;
   /** the turn in flight has replied and stays open only while familiars or workflows run, as Claude Code's does. it then takes a command. */
   readonly replied: boolean;
+  /** includes a user command steered into an open turn. */
+  readonly shellRunning?: boolean;
   /** the turn in flight takes a model change before it ends. */
   readonly takesModel: boolean;
   /** native work that a disconnect would discard, including commands not yet shown as brews. */
@@ -697,6 +701,7 @@ export interface SessionOptions {
   lean?: boolean;
   /** Codex only: require isolated review permissions and keep the control mailbox private. */
   reviewControlDirectory?: string;
+  reviewDenied?: readonly string[];
   signal?: AbortSignal;
   onEvent(event: AgentEvent): void;
 

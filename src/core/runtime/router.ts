@@ -38,6 +38,7 @@ export function router(
     action: RouteAction,
     signal?: AbortSignal,
     launchDirectory?: string,
+    denied?: readonly string[],
   ): Promise<ControlOutcome> => {
     const { snapshot } = coordinator;
     const cwd = snapshot.conversation?.cwd;
@@ -111,11 +112,14 @@ export function router(
           connected = value;
         }),
         launch &&
-          launchReason(launch, launchDirectory ?? cwd, checking.signal).then(
-            (value) => {
-              refusal = value;
-            },
-          ),
+          launchReason(
+            launch,
+            launchDirectory ?? cwd,
+            checking.signal,
+            denied,
+          ).then((value) => {
+            refusal = value;
+          }),
         readDemand(Date.now() + refreshWait)
           .then(
             (value) => {
