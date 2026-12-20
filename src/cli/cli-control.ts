@@ -310,6 +310,7 @@ export function parseCommand(args = process.argv.slice(2)) {
       (runtime) => values[familiarOption(runtime)] !== undefined,
     ) ||
     values['report-file'] !== undefined ||
+    values['opencode-homes'] !== undefined ||
     values.lean !== undefined ||
     reviewOptions.some((key) => values[key] !== undefined);
 

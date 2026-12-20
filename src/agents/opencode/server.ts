@@ -1,9 +1,17 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { join } from 'node:path';
 import { errorMessage } from '../../errors.js';
+import { processRunning } from '../../persistence/instance.js';
 import { nativeLaunch } from '../native-launch.js';
 import { stopDeadline, terminateChild } from '../shutdown.js';
 import { readLines, watchChild, withTail } from '../stderr.js';
@@ -69,19 +77,48 @@ export function launchEnvironment(configHome: string): NodeJS.ProcessEnv {
   };
 }
 
+/** names the server's pid inside its home. a home's own name starts with its wrapper's pid. */
+const serverFile = 'server';
+
+/**
+ * removes the homes whose wrapper and server are both gone: a wrapper killed before it could stop its server, or one
+ * whose stop wasn't confirmed, leaves its home. a failure leaves the rest for a later launch.
+ */
+async function removeAbandoned(homes: string): Promise<void> {
+  for (const name of await readdir(homes)) {
+    const wrapper = Number(/^(\d+)-/.exec(name)?.[1]);
+
+    if (!wrapper || processRunning(wrapper)) continue;
+
+    const home = join(homes, name);
+
+    const server = Number(
+      await readFile(join(home, serverFile), 'utf8').catch(() => ''),
+    );
+
+    if (!server || !processRunning(server))
+      await rm(home, { recursive: true, force: true });
+  }
+}
+
 /**
  * a fresh empty config home beneath `homes`, which keeps the user's global opencode config out. `homes` is Witch's, outside
  * session scratch: an agent that can write the home could plant config or a due automation before the server reads it.
  */
 async function emptyConfigHome(homes: string): Promise<string> {
   try {
-    return await mkdtemp(join(homes, 'home-'));
+    await mkdir(homes, { recursive: true, mode: 0o700 });
+    await removeAbandoned(homes).catch(() => {});
+
+    return await mkdtemp(join(homes, `${process.pid}-`));
   } catch (error) {
-    // a native sandbox that confines writes to the checkout and scratch refuses this before seatbelt refuses the server
+    const refused = ['EPERM', 'EACCES'].includes(
+      (error as NodeJS.ErrnoException).code ?? '',
+    );
+
     throw new Error(
-      ['EPERM', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')
-        ? `Witch couldn't create opencode's home in ${homes}, so opencode didn't start. Launch the familiar outside a native sandbox`
-        : `Witch couldn't create opencode's home in ${homes}: ${errorMessage(error)}. If the directory is gone, /restart Witch`,
+      // a native sandbox that confines writes to the checkout and scratch refuses this before seatbelt refuses the server
+      `Witch couldn't create opencode's home in ${homes}, so opencode didn't start: ${errorMessage(error)}.${refused ? ' If a native sandbox refused it, launch the familiar outside the sandbox' : ''}`,
       { cause: error },
     );
   }
@@ -111,7 +148,7 @@ export interface OpencodeServer {
   child: ChildProcess;
   exit: ChildExit;
   client: OpencodeClient;
-  /** stops the server and removes the config and data directories it was given. */
+  /** stops the server and, once its exit is confirmed, removes the config and data directories it was given. */
   stop(): Promise<void>;
 }
 
@@ -175,14 +212,15 @@ export async function startServer({
   const exit = watchChild(child);
 
   const stop = async () => {
-    try {
-      await terminateChild(child, exit.closed, stopDeadline());
-    } finally {
-      await rm(home, { recursive: true, force: true });
-    }
+    await terminateChild(child, exit.closed, stopDeadline());
+    // past a confirmed exit only: a server that outlived the stop still has its database here, and a later launch removes it
+    await rm(home, { recursive: true, force: true });
   };
 
   try {
+    if (child.pid !== undefined)
+      await writeFile(join(home, serverFile), String(child.pid));
+
     const url = await new Promise<string>((resolve, reject) => {
       const ready = (line: string) => {
         const match = /listening on (http:\/\/127\.0\.0\.1:\d+)/.exec(line);

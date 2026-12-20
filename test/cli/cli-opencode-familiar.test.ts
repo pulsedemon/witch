@@ -1,16 +1,17 @@
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import type { ChildProcessByStdio } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   chmod,
   copyFile,
   mkdir,
+  readdir,
   readFile,
   symlink,
   writeFile,
 } from 'node:fs/promises';
-import { dirname, join, parse } from 'node:path';
+import { basename, dirname, join, parse } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { promisify } from 'node:util';
 import { onTestFinished, test } from 'vitest';
@@ -66,6 +67,8 @@ async function fixture(
     holdTerminal?: boolean;
     /** launches with a familiar command from before Witch named a directory for the server's home. */
     withoutHomes?: boolean;
+    /** lays out earlier launches' homes in the directory Witch names. */
+    homes?: (homes: string) => Promise<void>;
   } = {},
 ) {
   // Vitest can finish a timed-out test while setup still awaits the control host
@@ -173,9 +176,9 @@ OpencodeClient.prototype.listen = function (receive, signal) {
     preload.push('--import', hook);
   }
 
-  // apart from the wrapper's TMPDIR, as Witch's state root is from session scratch
+  // apart from the wrapper's TMPDIR, as Witch's state root is from session scratch; the wrapper creates it
   const homes = join(await scratch('opencode-homes-'), 'opencode');
-  await mkdir(homes);
+  await options.homes?.(homes);
   const decoy = join(root, 'decoy.json');
   await writeFile(decoy, JSON.stringify({ mcp: {} }));
   const report = join(root, 'report.txt');
@@ -365,10 +368,13 @@ test('an opencode familiar runs its prompt on a read-only agent at the routed mo
     },
   ]);
 
-  const { env, home } = await f.launch();
+  const { env, home, pid } = await f.launch();
   // in the directory Witch named, which an agent that writes scratch can't reach, not under the wrapper's TMPDIR
   assert.equal(dirname(env.XDG_CONFIG_HOME!), f.homes);
   assert.equal(home, true);
+  // named for the wrapper, with the server's pid inside, for a later launch that finds it abandoned
+  assert.equal(basename(env.XDG_CONFIG_HOME!).split('-')[0], `${f.child.pid}`);
+  assert.notEqual(pid, f.child.pid);
 
   assert.deepEqual(
     Object.keys(env)
@@ -734,6 +740,33 @@ test('a familiar command that names no directory for the server home is refused 
   await refusedBeforeLaunch(
     await fixture({ withoutHomes: true }),
     /names no directory for opencode's server\. \/restart Witch/,
+  );
+});
+
+test('a launch removes the homes whose wrapper and server are gone and keeps the rest', async () => {
+  const gone = spawnSync(process.execPath, ['-e', '']).pid;
+
+  const f = await fixture({
+    homes: async (homes) => {
+      for (const [name, server] of [
+        [`${gone}-abandoned`, gone],
+        [`${gone}-unstarted`, undefined],
+        [`${gone}-serving`, process.pid],
+        [`${process.pid}-running`, gone],
+      ] as const) {
+        await mkdir(join(homes, name), { recursive: true });
+
+        if (server !== undefined)
+          await writeFile(join(homes, name, 'server'), `${server}`);
+      }
+    },
+  });
+
+  assert.equal(await f.closed, 0, f.output());
+
+  assert.deepEqual(
+    (await readdir(f.homes)).sort(),
+    [`${gone}-serving`, `${process.pid}-running`].sort(),
   );
 });
 

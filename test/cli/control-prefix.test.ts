@@ -60,3 +60,27 @@ test("the familiar prefix's opencode homes directory reaches the familiar comman
     !controlPrefix(binding, '/witch/dist/cli.js').includes('opencode-homes'),
   );
 });
+
+test('the opencode homes option is refused outside a familiar command', () => {
+  const bound = [
+    '--control-dir',
+    binding.directory,
+    '--control-conversation',
+    binding.conversation,
+    '--control-activation',
+    binding.activation,
+  ];
+
+  assert.throws(() => parseCommand(['--opencode-homes', '/state/opencode/41']));
+
+  assert.throws(() =>
+    parseCommand([
+      ...bound,
+      '--opencode-homes',
+      '/state/opencode/41',
+      '--peers',
+    ]),
+  );
+
+  assert.ok(parseCommand([...bound, '--peers']).control);
+});

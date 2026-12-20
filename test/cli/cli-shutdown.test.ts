@@ -210,13 +210,27 @@ async function check(
   const first = `shutdown-first-${randomUUID()}`;
   await submit(first);
   await wait('initial native input', () => input(first));
-  // an opencode familiar server's home sits there too, and the familiar prefix the agent was given names it
-  const homes = join(store.root, 'opencode', String(child.pid));
-  assert.ok(await exists(homes));
 
+  // the familiar prefix the agent was given puts an opencode server's home in the state directory too.
   // Codex takes that context apart from the turn its stand-in records
-  if (runtime === 'claude')
-    assert.ok(await input(`'--opencode-homes' ${quote(homes)}`));
+  if (runtime === 'claude') {
+    const texts = (value: unknown): string[] =>
+      typeof value === 'string'
+        ? [value]
+        : value && typeof value === 'object'
+          ? Object.values(value).flatMap(texts)
+          : [];
+
+    const prefix = `'--opencode-homes' ${quote(join(store.root, 'opencode'))}`;
+
+    assert.ok(
+      (await readFile(join(project, 'inputs.jsonl'), 'utf8'))
+        .split('\n')
+        .filter(Boolean)
+        .flatMap((line) => texts(JSON.parse(line)))
+        .some((text) => text.includes(prefix)),
+    );
+  }
 
   const native = (await record()).process!;
   // a saved review notice names its reports, so the replacement keeps this pid's staging
