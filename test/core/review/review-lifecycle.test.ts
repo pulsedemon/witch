@@ -14,7 +14,10 @@ import {
   stopDeadline,
 } from '../../../src/agents/shutdown.js';
 import type { AgentSession } from '../../../src/agents/types.js';
-import { openReviewFile } from '../../../src/core/review/review-files.js';
+import {
+  openReviewFile,
+  snapshotTargets,
+} from '../../../src/core/review/review-files.js';
 import { ReviewLifetime } from '../../../src/core/review/review-lifetime.js';
 import { Reviewers } from '../../../src/core/review/reviewers.js';
 import type { ReviewerResult } from '../../../src/core/review/reviewers.js';
@@ -145,8 +148,73 @@ test.for(['before', 'after'] as const)(
     ]);
 
     assert.equal(h.rounds.length, 1);
+
+    assert.ok(
+      h.codex.inputs.some(({ context }) =>
+        context?.includes(
+          `round 1 was stopped by a runtime switch before it settled the reports of ${sibling.name}, ${survivor.name}; verified reports from the round can arrive separately as file reviews`,
+        ),
+      ),
+    );
   },
 );
+
+test('an interrupted round names its reviewer, whose later report still arrives', async (t) => {
+  const { h, reviewing, workers } = await gatedReview(t, [claudeRoute]);
+  const worker = workers[0]!;
+  await h.coordinator.interrupt();
+  assert.equal(await reviewing, false);
+  await worker.publish('completed', fileReviewReport);
+  await worker.exit();
+
+  await until('report held after escape', () =>
+    h.notices().includes(`File review received from ${worker.name}`),
+  );
+
+  await h.coordinator.send('Read the held report.');
+  const [input] = h.claude.inputs;
+
+  assert.match(
+    input!.context!,
+    new RegExp(
+      `Witch ran /review plan\\.md: round 1 was stopped by an interruption before it settled the reports of ${worker.name}; verified reports from the round can arrive separately as file reviews · 0 rounds`,
+    ),
+  );
+
+  assert.deepEqual(input!.familiarReports, [
+    `File review from ${worker.name}:\n${fileReviewReport}`,
+  ]);
+});
+
+test('a stop while Witch rechecks the targets names the round and its reviewer', async (t) => {
+  const { h, reviewing, workers } = await gatedReview(t, [claudeRoute]);
+  const worker = workers[0]!;
+
+  vi.mocked(snapshotTargets).mockImplementationOnce(
+    async (_cwd, _files, _roots, signal) => {
+      assert.ok(signal);
+      const stopped = once(signal, 'abort');
+      void h.coordinator.interrupt();
+      await stopped;
+      signal.throwIfAborted();
+
+      throw new Error('the stop did not abort the read');
+    },
+  );
+
+  await worker.publish('completed', fileReviewReport);
+  await worker.exit();
+  assert.equal(await reviewing, false);
+  await h.coordinator.send('Continue.');
+
+  assert.match(
+    h.claude.inputs[0]!.context!,
+    new RegExp(
+      `Witch could not complete /review plan\\.md: round 1 was stopped by an interruption before it settled the reports of ${worker.name}$`,
+      'm',
+    ),
+  );
+});
 
 test('Escape after the last terminal update keeps the report through wrapper exit', async (t) => {
   const { h, reviewing, workers } = await gatedReview(t, [claudeRoute]);
