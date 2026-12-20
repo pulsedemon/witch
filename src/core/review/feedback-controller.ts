@@ -84,8 +84,23 @@ export class FeedbackController {
     unrequested: boolean;
   };
   private abort = new AbortController();
+  /** reports the claim's open pull requests whose branch isn't checked out, which this controller doesn't handle. */
+  claimed?: { context(): string[] };
 
   constructor(private readonly host: ReviewHost) {}
+
+  /** the saved feedback state of the pull request at `url`, an exact match first, read without changing it. */
+  saved(url: string): FeedbackState | undefined {
+    const history = this.host.record()?.copilotReviews;
+
+    return (
+      history?.find(({ pullRequest }) => pullRequest.url === url) ??
+      history?.find(
+        ({ pullRequest }) =>
+          pullRequest.url.toLowerCase() === url.toLowerCase(),
+      )
+    );
+  }
 
   activate(): void {
     this.abort.abort();
@@ -506,6 +521,14 @@ export class FeedbackController {
     // a closed or merged pull request has no feedback left to watch
     if (state && confirmed(this.repository, bound)?.state === 'OPEN')
       return { state, unrequested: this.unrequested(state) };
+  }
+
+  /** the review watch and the claimed pull requests' lines for a turn's context. */
+  prompt(bound = false): { reviewWatch?: ReviewWatch; claimed?: string[] } {
+    return {
+      reviewWatch: this.context(bound),
+      claimed: this.claimed?.context(),
+    };
   }
 
   private current(bound = false): FeedbackState | undefined {

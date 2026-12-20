@@ -4,7 +4,7 @@ import { settleMemory } from './memory-settlement.js';
 import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { aborted, errorMessage } from '../errors.js';
-import type { AgentSession, TurnPurpose, TurnResult } from '../agents/types.js';
+import type { AgentSession, TurnResult } from '../agents/types.js';
 import { unreadAfterBackgroundExhaustion } from '../agents/types.js';
 import type { Memory, MemoryScope } from '../memory/memory.js';
 import type { Workspace } from '../memory/workspace.js';
@@ -70,23 +70,8 @@ import {
   compactionThreshold,
   defaultCompactionPercent,
 } from './compaction-policy.js';
-
-const purposes = {
-  turn: 'user',
-  handoff: 'user',
-  answer: 'peer-answer',
-  review: 'pr-review',
-  repair: 'pr-repair',
-  merge: 'pr-merge',
-  continuation: 'review-continuation',
-  correction: 'review-correction',
-} as const satisfies Record<string, TurnPurpose>;
-
-type TurnKind = keyof typeof purposes;
-
-function unsentInput(): TurnResult {
-  return { status: 'interrupted', text: '', inputUnsent: true };
-}
+import { purposes, unsentInput, type TurnKind } from './turn-purposes.js';
+import { sameProject } from './answer-project.js';
 
 interface TurnOptions extends TurnNotice {
   placement?: TurnPlacement;
@@ -919,7 +904,7 @@ export class TurnRunner {
               : this.host.conflict(),
           blockedRepair: repair?.blocked,
           usage: this.usage.context(this.host.snapshot().agents),
-          reviewWatch: this.feedback.context(bound && !!review),
+          ...this.feedback.prompt(bound && !!review),
           pullRequest: this.coordination?.observedPullRequest(scope.project),
         });
 
@@ -1004,6 +989,7 @@ export class TurnRunner {
 
       if (provisional) saveRow();
 
+      // the project check can still refuse an answer before its input write.
       if (!silent && !answer) this.host.display(item);
 
       if (!provisional) saveRow();
@@ -1164,16 +1150,18 @@ export class TurnRunner {
               const sending = session.send(input.prompt, {
                 ...submission,
                 ...(answer && {
-                  canStart: async () => {
-                    const signal = AbortSignal.any([checking, answer.signal]);
-                    const live = await this.memory.scopePaths(cwd, signal);
-
-                    return live.project === scope.project;
-                  },
+                  canStart: () =>
+                    sameProject(
+                      this.memory,
+                      cwd,
+                      scope.project,
+                      AbortSignal.any([checking, answer.signal]),
+                    ),
                   onWrite: (part) => {
-                    announced = part === 'input';
+                    if (part !== 'input' || silent) return;
 
-                    if (announced) this.host.display(item);
+                    announced = true;
+                    this.host.display(item);
                   },
                 }),
                 skill: skillCall(prompt, this.host.snapshot().skills),

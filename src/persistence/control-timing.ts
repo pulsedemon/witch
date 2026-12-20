@@ -4,7 +4,7 @@ import type { EventLoopUtilization } from 'node:perf_hooks';
 /** an exchange whose reply lands this long after its request's write began is recorded: a third of a control window. */
 export const slowExchange = 10_000;
 
-/** a change in the inbox, a settled handler, or a timer: an answered request's expiry, a failed read's retry or the unwatched poll. */
+/** a change in the inbox, a settled handler, or a timer: an answered request's expiry, a failed read's retry, the watched fallback or the unwatched poll. */
 export type PassCause = 'change' | 'settled' | 'timer';
 
 export interface Pass {
@@ -99,6 +99,8 @@ export function controlTiming(
   outcome: ControlTiming['outcome'],
 ): ControlTiming {
   const { created, pass, previous } = exchange;
+  // a request can arrive after the listing starts, with another sample in between
+  const baseline = exchange.loop.at > pass.loop.at ? pass.loop : exchange.loop;
   // birth times carry fractions of a millisecond
   const since = (at: number) => Math.round(at - created);
 
@@ -129,11 +131,11 @@ export function controlTiming(
       active: Math.round(
         performance.eventLoopUtilization(
           pass.loop.utilization,
-          exchange.loop.utilization,
+          baseline.utilization,
         ).active,
       ),
-      window: pass.loop.at - exchange.loop.at,
-      age: Math.round(created - exchange.loop.at),
+      window: pass.loop.at - baseline.at,
+      age: Math.round(created - baseline.at),
     },
   };
 }

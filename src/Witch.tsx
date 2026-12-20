@@ -25,6 +25,7 @@ import { watchConflicts } from './core/repository/pr-repair.js';
 import { RepositoryWatch } from './core/repository/repository.js';
 import { WorkTreeChanges } from './core/repository/work-tree-changes.js';
 import { watchFeedback } from './core/review/feedback-watch.js';
+import { watchClaimed } from './core/repository/claimed-pull-requests.js';
 import { keepAwake } from './core/jobs/wake.js';
 import { Memory, memoryRepository } from './memory/memory.js';
 import { instanceDirectory } from './persistence/instance.js';
@@ -278,6 +279,7 @@ export async function runWitch(
 
   coordination.updateRepository(repository.snapshot);
   const stopFeedback = watchFeedback(repository, coordinator, process.cwd());
+  const stopClaimed = watchClaimed(repository, coordinator, process.cwd());
   const stopMerges = watchMerges(repository, coordinator, install);
   const stopConflicts = watchConflicts(repository, coordinator);
   coordinator.merges.setRead((url) => repository.closingIssues(url));
@@ -395,6 +397,7 @@ export async function runWitch(
   build?.close();
   stopConflicts();
   stopFeedback();
+  stopClaimed();
   stopCoordinationRepository();
   repository.close();
   changes.close();

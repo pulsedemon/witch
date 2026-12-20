@@ -147,7 +147,7 @@ function fixture(
   } as ConversationStore;
 
   const compaction = { pending: false } as Compaction;
-  const watch = { ready: no, resume: noop, context: none };
+  const watch = { ready: no, resume: noop, prompt: () => ({}) };
   const feedback = watch as unknown as FeedbackController;
   let activities = 0;
 

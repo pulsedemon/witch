@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants, promises as files, watch } from 'node:fs';
-import type { FSWatcher } from 'node:fs';
+import type { FSWatcher, Stats } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -62,6 +62,8 @@ const idSchema = z.string().uuid();
 const renotify = 100;
 /** how soon a failed read retries, and how often an inbox without a watch is read. */
 const interval = 250;
+/** how long after a pass a watched inbox is read anyway: a macOS directory watch has stayed silent for two minutes while clients touched their requests. */
+const fallback = 1000;
 /** a handler's GitHub work ends this long before the request's deadline, so the reply is written in time. */
 export const replyMargin = 2000;
 
@@ -177,31 +179,43 @@ export type ControlOutcome = z.infer<typeof controlOutcomeSchema>;
 
 export type ControlResult = z.infer<typeof controlResultSchema>;
 
-async function read(
+function missing(error: unknown): undefined {
+  if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+}
+
+// a FIFO with no writer must not block a thread past the caller's deadline
+const readFlags = constants.O_RDONLY | constants.O_NONBLOCK;
+
+const readText = (file: string | FileHandle) =>
+  files.readFile(file, { encoding: 'utf8', flag: readFlags });
+
+async function readProtected<T>(
   file: string,
-  protectedRead = false,
-): Promise<string | undefined> {
-  let handle: FileHandle | undefined;
+  consume: (handle: FileHandle) => Promise<T>,
+): Promise<T | undefined> {
+  const handle = await openWithoutSymlinks(file, readFlags).catch(missing);
+
+  if (!handle) return;
 
   try {
-    if (protectedRead)
-      handle = await openWithoutSymlinks(
-        file,
-        constants.O_RDONLY | constants.O_NONBLOCK,
-      );
-
-    // a FIFO at the path with no writer reads empty at once instead of blocking a thread past the caller's deadline
-    return await files.readFile(handle ?? file, {
-      encoding: 'utf8',
-      flag: constants.O_RDONLY | constants.O_NONBLOCK,
-    });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-
-    throw error;
+    return await consume(handle).catch(missing);
   } finally {
-    await handle?.close();
+    await handle.close();
   }
+}
+
+function read(file: string, protectedRead: boolean) {
+  return protectedRead
+    ? readProtected(file, readText)
+    : readText(file).catch(missing);
+}
+
+function sameFile(a: Stats, b: Stats | undefined): boolean {
+  return a.dev === b?.dev && a.ino === b.ino && a.birthtimeMs === b.birthtimeMs;
+}
+
+function observed(file: Stats) {
+  return { file, created: file.birthtimeMs || Date.now() };
 }
 
 export class ControlTimeoutError extends Error {}
@@ -431,9 +445,8 @@ function unknown(error: unknown) {
   );
 }
 
-/** reads its inbox on a change, when a handler settles, at an answered request's deadline, `interval` after a failed read, and every `interval` while unwatched. */
+/** reads its inbox on a change, when a handler settles, at an answered request's deadline, `interval` after a failed read, and after each completed pass, `fallback` later while watched and `interval` later while unwatched. */
 export class ControlHost {
-  /** unset while polling. */
   private watcher?: FSWatcher;
   private timer?: ReturnType<typeof setTimeout>;
   private reading?: Promise<void>;
@@ -443,10 +456,11 @@ export class ControlHost {
   private readonly expiring = new Map<string, Promise<void>>();
   /** each serial group takes one reply descriptor at a time. */
   private readonly busy = new Set<false | string>();
-  /** requests already parsed, so a read only opens new entries; under load, rereading each one held the queue for seconds. */
+  /** a corrected file can replace a rejection under the same ID between inbox scans. */
   private readonly known = new Map<
     string,
-    { request: ControlRequest; answered: boolean; exchange: Exchange }
+    | { request: ControlRequest; answered: boolean; exchange: Exchange }
+    | { rejected: Stats }
   >();
   /** the first unserved ask for a read pass. */
   private asked?: { cause: PassCause; at: number };
@@ -579,6 +593,9 @@ export class ControlHost {
       (wake) => {
         ended();
         this.reading = undefined;
+
+        if (this.backoff) return;
+
         this.recovered?.();
 
         if (this.stale) this.poll('change');
@@ -587,26 +604,24 @@ export class ControlHost {
       (error: unknown) => {
         ended();
         this.reading = undefined;
-        this.failed(error);
-        this.backoff = true;
-        this.schedule(Date.now() + interval);
+        this.backOff(error);
       },
     );
   }
 
-  /** a read still running at `close()` can arm one more timer, whose `poll()` returns at once. */
-  private schedule(at: number | undefined): void {
-    if (!this.watcher) at = Math.min(at ?? Infinity, Date.now() + interval);
+  private schedule(at = Infinity): void {
+    if (this.closed) return;
 
-    if (at === undefined) return;
+    const now = Date.now();
+    const next = now + (this.watcher ? fallback : interval);
 
     this.timer = setTimeout(
       () => {
         this.backoff = false;
         this.poll('timer');
       },
-      // Node warns on a negative delay and fires one past 2 ** 31 - 1 after 1 ms
-      Math.min(Math.max(0, at - Date.now()), 2 ** 31 - 1),
+      // Node warns on a negative delay
+      Math.max(0, Math.min(at, next) - now),
     );
 
     this.timer.unref();
@@ -728,64 +743,70 @@ export class ControlHost {
 
     let entry = this.known.get(id);
 
-    if (!entry) {
-      const [answered, created] = await Promise.all([
-        files.access(join(this.directory, 'replies', name)).then(
-          () => true,
-          (error: unknown) => {
-            if ((error as NodeJS.ErrnoException).code === 'ENOENT')
-              return false;
+    if (!entry || 'rejected' in entry) {
+      const path = join(this.directory, 'inbox', name);
 
-            throw error;
-          },
-        ),
+      const hasReply = () =>
+        files
+          .access(join(this.directory, 'replies', name))
+          .then(() => true, missing);
+
+      const [answered, listedFile] = await Promise.all([
+        hasReply(),
         // the client writes a temporary file and renames it here, so this is when its write began; 0 where the filesystem keeps none
-        files.lstat(join(this.directory, 'inbox', name)).then(
-          ({ birthtimeMs }) => birthtimeMs || Date.now(),
-          (error: unknown) => {
-            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
-
-            throw error;
-          },
-        ),
+        files.lstat(path).then(observed, missing),
       ]);
 
+      if (!listedFile) return;
+
+      // clients only rename a new file into place or touch its times, so identity alone tells a replacement
+      if (entry && answered && sameFile(entry.rejected, listedFile.file))
+        return;
+
       const checked = Date.now();
-      const text = await read(join(this.directory, 'inbox', name), true);
 
-      if (text === undefined || created === undefined) return;
+      const loaded = await this.envelope(
+        path,
+        id,
+        entry ? undefined : listedFile,
+      );
 
-      try {
-        const envelope = controlRequestSchema.parse(JSON.parse(text));
+      if (!loaded) return;
 
-        if (envelope.id !== id)
-          throw new Error('Request id does not match its file.');
+      // the old reply can disappear during the read and the open file can outlive its name
+      const replied = entry ? await hasReply() : answered;
 
-        if (envelope.version === 2 && !this.arbitrated)
-          throw new Error('This mailbox does not take version 2 requests.');
+      // act only on the file this read opened, which a rename may have replaced
+      if (
+        (entry || !('request' in loaded)) &&
+        !sameFile(loaded.file, await files.lstat(path).catch(missing))
+      )
+        return;
 
-        entry = {
-          request: envelope,
-          answered,
-          exchange: {
-            created,
-            pass,
-            ...(previous?.ended !== undefined &&
-              previous.ended > created && { previous }),
-            checked,
-            read: Date.now(),
-            loop: this.loop.before(created),
-          },
-        };
-      } catch (error) {
-        if (!answered)
-          await this.reply(id, {
-            kind: 'error',
-            message: errorMessage(error),
-          });
+      if (!('request' in loaded)) {
+        if (!replied)
+          await this.reply(id, { kind: 'error', message: loaded.message });
+
+        this.known.set(id, { rejected: loaded.file });
 
         return;
       }
+
+      const { created } = loaded;
+
+      entry = {
+        request: loaded.request,
+        answered: !!replied,
+        exchange: {
+          created,
+          pass,
+          ...(previous?.ended !== undefined &&
+            previous.ended > created && { previous }),
+          checked,
+          read: Date.now(),
+          loop: this.loop.before(created),
+        },
+      };
 
       this.known.set(id, entry);
     }
@@ -804,6 +825,31 @@ export class ControlHost {
     if (Date.now() < expiry(request)) return expiry(request);
 
     this.expireAnswered(id);
+  }
+
+  private envelope(
+    path: string,
+    id: string,
+    listed?: ReturnType<typeof observed>,
+  ) {
+    return readProtected(path, async (handle) => {
+      const text = await readText(handle);
+      let request: ControlRequest;
+
+      try {
+        request = controlRequestSchema.parse(JSON.parse(text));
+
+        if (request.id !== id)
+          throw new Error('Request id does not match its file.');
+
+        if (request.version === 2 && !this.arbitrated)
+          throw new Error('This mailbox does not take version 2 requests.');
+      } catch (error) {
+        return { message: errorMessage(error), file: await handle.stat() };
+      }
+
+      return { request, ...(listed ?? observed(await handle.stat())) };
+    });
   }
 
   /** a stalled cleanup holds only its own entry, which stays known until it settles; a failure backs off like a failed read. */
@@ -844,7 +890,7 @@ export class ControlHost {
       .finally(() => {
         const entry = this.known.get(id);
 
-        if (entry) entry.answered = true;
+        if (entry && 'answered' in entry) entry.answered = true;
 
         this.handling.delete(id);
 

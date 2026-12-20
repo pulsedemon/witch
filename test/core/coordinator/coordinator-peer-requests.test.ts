@@ -616,13 +616,13 @@ for (const timing of ['context usage', 'native setup'])
     const request = await ask(a, claim, 'Same project?');
     const answer = vi.spyOn(b.coordinator['turns'], 'answerPeers');
     const session = b.a.sessions.at(-1)!.session;
-    const start = `Witch started a turn to answer peer request ${request.id}.`;
+    const start = 'Witch started a turn to answer';
     let announced = false;
 
     t.onTestFinished(
       b.coordinator.subscribe(() => {
-        announced ||= b.coordinator.snapshot.items.some(
-          ({ text }) => text === start,
+        announced ||= b.coordinator.snapshot.items.some(({ text }) =>
+          text.startsWith(start),
         );
       }),
     );
@@ -654,15 +654,25 @@ for (const timing of ['context usage', 'native setup'])
     assert.deepEqual(b.a.inputs, []);
     assert.equal(announced, false);
     const history = await b.coordinator['files']!.history();
-    assert.ok(!history.some(({ text }) => text === start));
+    assert.ok(!history.some(({ text }) => text.startsWith(start)));
   });
 
-for (const stop of ['Escape', 'session close'])
+for (const stop of ['Escape', 'session close', 'budget expiry'])
   test(`${stop} terminates the Git lookup before peer answer dispatch`, async (t) => {
     const { a, b, claim, f } = await owners(t.onTestFinished);
     const request = await ask(a, claim, 'Ready?');
     const session = b.a.sessions.at(-1)!.session;
     const send = vi.spyOn(session, 'send');
+    const lookup = vi.spyOn(f.memory, 'scopePaths');
+    const budget = new AbortController();
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+
+    // a real deadline could end the lookup before Escape or session close.
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) =>
+      send.mock.calls.length && ms === transactionBudget
+        ? budget.signal
+        : timeout(ms),
+    );
 
     const probe = pauseProbe(
       (child) =>
@@ -674,13 +684,17 @@ for (const stop of ['Escape', 'session close'])
     t.onTestFinished(probe.close);
     await refreshRequests(b.coordination);
     const child = await probe.started;
+    const signal = lookup.mock.lastCall?.[1];
     const closed = new Promise((resolve) => child.once('close', resolve));
     assert.equal(send.mock.calls[0]![1]?.purpose, 'peer-answer');
+    assert.equal(signal?.aborted, false);
 
     if (stop === 'Escape') await b.coordinator.interrupt();
-    else await session.close();
+    else if (stop === 'session close') await session.close();
+    else budget.abort();
 
     await b.coordinator['delivery'].drained;
+    assert.equal(signal?.aborted, true);
     assert.ok(child.killed);
     await closed;
     assert.equal(child.signalCode, 'SIGKILL');
