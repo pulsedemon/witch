@@ -18,7 +18,10 @@ import {
   streamCommand,
 } from '../../../src/core/repository/command.js';
 import { checkTargets } from '../../../src/core/review/review-checks.js';
-import { readPublishedRefs } from '../../../src/core/review/github-reviews.js';
+import {
+  readGitHubReviews,
+  readPublishedRefs,
+} from '../../../src/core/review/github-reviews.js';
 import {
   checkExpandedReviewBinding,
   checkRepairTree,
@@ -26,6 +29,7 @@ import {
   expandedTargets,
 } from '../../../src/core/review/expanded-review.js';
 import { setup } from '../../fixtures/feedback-reviews.js';
+import { scriptedPr, scriptedReviews } from '../../fixtures/github-reviews.js';
 import {
   committedReference,
   parseExpansion,
@@ -425,6 +429,38 @@ test('an empty commit during the correction snapshot invalidates the expansion h
     ),
     'the prepared review commit changed',
   );
+});
+
+test('feedback polling reads rules for the full base branch including slashes and hashes', async () => {
+  const github = scriptedReviews();
+  github.first.baseRefName = 'release/x#2026';
+  github.final(github.first);
+
+  const parameters = {
+    review_on_push: false,
+    review_draft_pull_requests: true,
+  };
+
+  const reviews = await readGitHubReviews(
+    scriptedPr,
+    '/checkout',
+    new AbortController().signal,
+    async (command, args, options) => {
+      if (!args[3]?.includes('/rules/branches/'))
+        return github.run(command, args, options);
+
+      assert.equal(
+        args[3],
+        'repos/team/project/rules/branches/release%2Fx%232026?per_page=100',
+      );
+
+      return {
+        stdout: JSON.stringify([[{ type: 'copilot_code_review', parameters }]]),
+      };
+    },
+  );
+
+  assert.deepEqual(reviews.copilotRules, [parameters]);
 });
 
 test('a commit during the published ref check invalidates the continuation', async (t) => {

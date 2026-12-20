@@ -458,7 +458,7 @@ async function collect({
       '--slurp',
     ]),
     api([
-      `repos/${owner}/${name}/rules/branches/${found.baseRefName}?per_page=100`,
+      `repos/${owner}/${name}/rules/branches/${encodeURIComponent(found.baseRefName)}?per_page=100`,
       '--paginate',
       '--slurp',
     ]),
