@@ -88,7 +88,6 @@ type FailureSource =
   | 'project'
   | 'peer-admission'
   | 'queued-writes'
-  | 'queued-write-removal'
   | 'ledger'
   | 'handover'
   | 'discovery'
@@ -236,8 +235,6 @@ export class SessionCoordination {
       serialize: (work) => this.serialize(work),
       failed: (error) => this.fail('queued-writes', error),
       flushed: () => this.recover('queued-writes'),
-      removalFailed: (error) => this.fail('queued-write-removal', error),
-      removed: () => this.recover('queued-write-removal'),
     });
 
     this.transfers = new TransferResponder({
@@ -541,16 +538,16 @@ export class SessionCoordination {
 
     try {
       await quiescing;
-      await this.writes.flush();
+
+      const queued = await (this.ending
+        ? this.writes.last()
+        : this.writes.flush());
+
       await this.presence.idle();
-      const queued = this.failures.get('queued-writes');
+      const presence = this.failures.get('presence');
 
-      const error =
-        this.failures.get('presence') ??
-        // no tick follows while closing, so a last flush that failed for a reason other than time is reported
-        (this.ending && !queued?.expired ? queued : undefined);
-
-      if (error) failure = new Error(error.message);
+      if (presence) failure = new Error(presence.message);
+      else if (this.ending) failure = queued;
     } catch (error) {
       failure = error;
     }
@@ -925,6 +922,9 @@ export class SessionCoordination {
     try {
       try {
         await this.deactivate();
+        const queued = await this.writes.last();
+
+        if (queued) throw queued;
       } finally {
         try {
           await this.writes.keep();

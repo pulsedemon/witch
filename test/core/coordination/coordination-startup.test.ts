@@ -12,6 +12,7 @@ import { StateStore } from '../../../src/persistence/store.js';
 import { holdLedgerUntilDeadline } from '../../fixtures/coordination.js';
 import { EmptyMemory } from '../../fixtures/empty-memory.js';
 import { scratch } from '../../fixtures/scratch.js';
+import { record } from '../../fixtures/store.js';
 
 const savedWrites = async (registry: CoordinationStore) =>
   (await registry.savedQueuedWrites()).flatMap(({ writes }) => writes);
@@ -106,9 +107,10 @@ test('a saved batch too large to spread into one call is queued whole', async ()
 
   try {
     const coordination = await start();
-    onTestFinished(() => coordination.close());
     await coordination['writes']['flushing'];
     assert.equal(coordination['writes']['queued'].length, writes.length);
+    // closing while the ledger is still held keeps the fixture's unanswerable writes from reaching it
+    await coordination.close();
   } finally {
     await release();
   }
@@ -177,7 +179,7 @@ test('a saved batch is removed once its writes are recorded', async () => {
   assert.deepEqual(await registry.savedQueuedWrites(), []);
 });
 
-test('a stalled removal lets a later resume reach the ledger and the session close', async () => {
+test('a stalled removal lets a later resume reach the ledger and holds the close until it ends', async () => {
   const { registry, start } = await startup();
   const { id, saved, recorded } = await savedPauseWrites(registry);
   const entered = Promise.withResolvers<void>();
@@ -193,23 +195,28 @@ test('a stalled removal lets a later resume reach the ledger and the session clo
     });
 
   const coordination = await start();
-
-  onTestFinished(async () => {
-    release.resolve();
-    await coordination['writes']['removing'];
-  });
-
+  onTestFinished(() => release.resolve());
   await entered.promise;
   coordination.resumePauses('a', [id]);
   await coordination['writes']['flushing'];
-  await coordination.close();
 
   assert.deepEqual(await recorded(), [
     [true, true],
     [false, true],
   ]);
 
+  let closed = false;
+
+  const closing = coordination.close().then(() => {
+    closed = true;
+  });
+
+  await setImmediate();
+  assert.equal(closed, false);
   assert.deepEqual(await registry.savedQueuedWrites(), saved);
+  release.resolve();
+  await closing;
+  assert.deepEqual(await registry.savedQueuedWrites(), []);
   assert.equal(remove.mock.calls.length, 1);
 });
 
@@ -245,12 +252,7 @@ test('a failed removal keeps the recorded batch on disk without holding back lat
   onTestFinished(() => coordination.close());
   await waitForReplay(coordination);
   assert.deepEqual(await registry.savedQueuedWrites(), saved);
-
-  assert.equal(
-    coordination['failures'].get('queued-write-removal')?.message,
-    'removal failed',
-  );
-
+  assert.equal(coordination.snapshot.error, undefined);
   coordination.confirmPause('b', id);
   await waitForReplay(coordination);
 
@@ -264,7 +266,6 @@ test('a failed removal keeps the recorded batch on disk without holding back lat
   await coordination['writes'].flush();
   await coordination['writes']['removing'];
   assert.deepEqual(await registry.savedQueuedWrites(), []);
-  assert.equal(coordination['failures'].get('queued-write-removal'), undefined);
 });
 
 test('an empty saved batch is removed at the first flush', async () => {
@@ -277,41 +278,65 @@ test('an empty saved batch is removed at the first flush', async () => {
   assert.deepEqual(await registry.savedQueuedWrites(), []);
 });
 
-test('a failed batch removal leaves a close to succeed and a failed write to be reported as the queued-write failure', async () => {
-  const { registry, start } = await startup();
-  const { saved } = await savedPauseWrites(registry);
+/** a started coordination with an active conversation, so close runs deactivation's final flush. */
+async function active(f: Awaited<ReturnType<typeof startup>>) {
+  const conversation = record('c', f.store.root);
+  const held = await f.store.create(conversation);
+  onTestFinished(() => held.close());
+  const coordination = await f.start();
+  await coordination.activate(conversation, 'projects/p');
+
+  return coordination;
+}
+
+test('an active close succeeds while a recorded batch keeps failing to be removed', async () => {
+  const f = await startup();
+  const { saved } = await savedPauseWrites(f.registry);
 
   vi.spyOn(CoordinationStore.prototype, 'removeQueuedWrites').mockRejectedValue(
     new Error('removal failed'),
   );
 
-  const coordination = await start();
+  const coordination = await active(f);
+  await waitForReplay(coordination);
+  assert.equal(coordination.snapshot.error, undefined);
+  await coordination.close();
+  assert.deepEqual(await f.registry.savedQueuedWrites(), saved);
+});
+
+test('an active close rejects with the write error, not the removal error, when both keep failing', async () => {
+  const f = await startup();
+  await savedPauseWrites(f.registry);
+
+  vi.spyOn(CoordinationStore.prototype, 'removeQueuedWrites').mockRejectedValue(
+    new Error('removal failed'),
+  );
+
+  const coordination = await active(f);
   await waitForReplay(coordination);
 
-  vi.spyOn(CoordinationStore.prototype, 'resumeByUser').mockRejectedValueOnce(
+  vi.spyOn(CoordinationStore.prototype, 'resumeByUser').mockRejectedValue(
     new Error('resume failed'),
   );
 
   coordination['writes'].push({
-    conversation: 'a',
+    conversation: 'c',
     kind: 'resume',
     pauses: [],
   });
 
-  await coordination['writes'].flush();
+  await assert.rejects(coordination.close(), /resume failed/);
+});
 
-  assert.equal(
-    coordination['failures'].get('queued-writes')?.message,
-    'resume failed',
+test('a close before any conversation activates rejects with a startup replay failure and keeps the batch', async () => {
+  const { registry, start } = await startup();
+  const { saved } = await savedPauseWrites(registry);
+
+  vi.spyOn(CoordinationStore.prototype, 'confirmPause').mockRejectedValue(
+    new Error('confirm failed'),
   );
 
-  assert.equal(
-    coordination['failures'].get('queued-write-removal')?.message,
-    'removal failed',
-  );
-
-  await coordination.close();
-  const kept = (await registry.savedQueuedWrites()).map(({ file }) => file);
-  assert.equal(kept.length, 2);
-  assert.ok(kept.includes(saved[0]!.file));
+  const coordination = await start();
+  await assert.rejects(coordination.close(), /confirm failed/);
+  assert.deepEqual(await registry.savedQueuedWrites(), saved);
 });

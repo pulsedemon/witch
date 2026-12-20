@@ -1,4 +1,7 @@
-import { transactionBudget } from '../../persistence/coordination.js';
+import {
+  DeadlineExpired,
+  transactionBudget,
+} from '../../persistence/coordination.js';
 import type {
   CoordinationStore,
   QueuedWrite,
@@ -19,11 +22,6 @@ interface WriteHost {
   failed(error: unknown): void;
 
   flushed(): void;
-
-  /** a recorded batch's file stays on disk; the next start only repeats its idempotent writes, so this never fails a close. */
-  removalFailed(error: unknown): void;
-
-  removed(): void;
 }
 
 /** writes that must outlast a busy ledger; ticks retry them, deactivation tries once more, and a close saves the rest for the next Witch to start. */
@@ -34,6 +32,8 @@ export class QueuedWrites {
   private readonly applied = new Set<string>();
   private flushing?: Promise<void>;
   private removing?: Promise<void>;
+  private failure?: unknown;
+  private closing?: Promise<unknown>;
 
   constructor(private readonly host: WriteHost) {}
 
@@ -55,7 +55,7 @@ export class QueuedWrites {
     void this.flush();
   }
 
-  /** close waits for ledger writes. a stalled removal can safely finish after close or leave the batch for replay. */
+  /** runs while closing too, without admission, so a resume or answer made just before /restart gets one last attempt. */
   flush(): Promise<void> {
     if (this.flushing) return this.flushing;
 
@@ -82,8 +82,10 @@ export class QueuedWrites {
         if (file && this.queued[0]?.file !== file) this.applied.add(file);
       }
 
+      this.failure = undefined;
       this.host.flushed();
     } catch (error) {
+      this.failure = error;
       this.host.failed(error);
     } finally {
       this.flushing = undefined;
@@ -120,22 +122,27 @@ export class QueuedWrites {
     });
   }
 
+  /** a file that can't be removed is retried on the next flush and never reported as coordination failing, since the next start would only repeat its idempotent writes. */
   private async removeApplied(): Promise<void> {
-    let failure: { error: unknown } | undefined;
-
     for (const file of this.applied)
       try {
         await this.host.registry.removeQueuedWrites(file);
         this.applied.delete(file);
-      } catch (error) {
-        failure ??= { error };
+      } catch {
+        // retried by the next flush
       }
-
-    if (failure) this.host.removalFailed(failure.error);
-    else this.host.removed();
   }
 
-  /** the last flush ran when the conversation deactivated, so whatever a busy ledger still holds back goes to disk. */
+  /** a close's last flush, run once even when deactivation and the close both ask: no tick follows to retry it, so its failure is returned unless it ran out of time, which keep() saves for the next start. */
+  last(): Promise<unknown> {
+    this.closing ??= this.flush().then(() =>
+      this.failure instanceof DeadlineExpired ? undefined : this.failure,
+    );
+
+    return this.closing;
+  }
+
+  /** the last flush ran when the conversation deactivated, so whatever a busy ledger still holds back goes to disk. a removal still running holds the close, which a second interrupt can quit, rather than the exit after it. */
   async keep(): Promise<void> {
     await this.flushing;
 
@@ -144,5 +151,7 @@ export class QueuedWrites {
       .flatMap(({ write, file }) => (file ? [] : [write]));
 
     if (unsaved.length) await this.host.registry.keepQueuedWrites(unsaved);
+
+    await this.removing;
   }
 }
