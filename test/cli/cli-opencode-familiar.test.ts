@@ -42,6 +42,12 @@ import { exists, within, written } from '../fixtures/within.js';
 
 const model = 'z-ai/glm-5.3-flash';
 
+const clientSetup = `import { appendFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+const { OpencodeClient } = await import(new URL('./agents/opencode/client.js', pathToFileURL(process.argv[1])));
+const client = OpencodeClient.prototype;
+const trace = event => appendFileSync('opencode-startup', event + '\\n');`;
+
 /** the runner's environment less the variables a Git hook sets, which would point Git at the runner's repository. */
 const withoutGit = Object.fromEntries(
   Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')),
@@ -91,50 +97,61 @@ async function fixture(
     await writeFile(join(work, name), text);
 
   await options.prepare?.(root, work);
-  const home = await opencodeHome();
+  const home = await opencodeHome(options.mode === 'no-key' ? [] : undefined);
   const server = join(root, 'opencode.mjs');
   await copyFile(new URL('../fixtures/opencode.mjs', import.meta.url), server);
   const executable = join(root, 'opencode');
 
   await writeFile(
     executable,
-    `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(server)} ${quote(options.mode ?? 'success')} "$@"\n`,
+    `#!/bin/sh\n: > opencode-started\nexec ${quote(process.execPath)} ${quote(server)} ${quote(options.mode ?? 'success')} "$@"\n`,
   );
 
   await chmod(executable, 0o700);
   const preload: string[] = options.witch ? [...hostPollHook] : [];
 
-  if (options.processReport) {
-    const hook = join(root, 'process-report.mjs');
+  const addHook = async (name: string, source: string) => {
+    const hook = join(root, `${name}.mjs`);
+    await writeFile(hook, source);
+    preload.push('--import', hook);
+  };
 
-    await writeFile(
-      hook,
-      `import { appendFileSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
-const { OpencodeClient } = await import(new URL('./agents/opencode/client.js', pathToFileURL(process.argv[1])));
-globalThis.familiarTrace = (event) => appendFileSync('opencode-startup', event + '\\n');
-const { location } = OpencodeClient.prototype;
-OpencodeClient.prototype.location = function (signal) {
-  globalThis.familiarTrace('request');
+  if (options.processReport) {
+    preload.push('--import', cliDeadlineHook('reply-validated'));
+
+    await addHook(
+      'process-report',
+      `${clientSetup}
+globalThis.familiarTrace = trace;
+const { location } = client;
+client.location = function (signal) {
+  trace('request');
   return location.call(this, signal);
 };
 `,
     );
+  }
 
-    preload.push(
-      '--import',
-      cliDeadlineHook('reply-validated'),
-      '--import',
-      hook,
+  if (options.mode === 'spawn-error') {
+    await addHook(
+      'missing-cwd',
+      `import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const spawn = childProcess.spawn;
+childProcess.spawn = (command, args, options) => {
+  if (Array.isArray(args) && args.includes('serve')) options = { ...options, cwd: options.cwd + '/absent' };
+  return spawn(command, args, options);
+};
+syncBuiltinESMExports();
+`,
     );
   }
 
-  if (options.mode === 'silent') {
-    const hook = join(root, 'startup-deadline.mjs');
+  if (options.mode === 'silent' || options.mode === 'selection-session') {
     await writeFile(join(work, 'startup-stalled'), '');
 
-    await writeFile(
-      hook,
+    await addHook(
+      'startup-deadline',
       `import { watch } from 'node:fs';
 const timeout = globalThis.setTimeout;
 const cancel = globalThis.clearTimeout;
@@ -154,29 +171,61 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => {
 };
 `,
     );
-
-    preload.push('--import', hook);
   }
 
-  if (options.mode === 'instant') {
-    const hook = join(root, 'early-completion.mjs');
-
-    await writeFile(
-      hook,
-      `import { appendFileSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
-const { OpencodeClient } = await import(new URL('./agents/opencode/client.js', pathToFileURL(process.argv[1])));
-const { listen } = OpencodeClient.prototype;
-OpencodeClient.prototype.listen = function (receive, signal) {
-  return listen.call(this, (event) => {
-    receive(event);
-    if (event.type === 'session.execution.succeeded') appendFileSync('completion-received', 'yes');
+  if (options.mode?.startsWith('selection-')) {
+    // order delivery at the wrapper. writes to the two server connections can arrive in either order
+    await addHook(
+      'selection',
+      `${clientSetup}
+import { setImmediate as nextTurn } from 'node:timers/promises';
+const { listen, setModel, prompt } = client;
+const mode = ${JSON.stringify(options.mode)};
+const selection = Promise.withResolvers();
+client.listen = function (receive, signal) {
+  return listen.call(this, event => {
+    if (event.type !== 'session.model.selected') return receive(event);
+    selection.resolve(() => {
+      trace('selection');
+      receive(event);
+      if (mode === 'selection-session') setImmediate(() => appendFileSync('startup-stalled', 'ready'));
+    });
   }, signal);
+};
+client.setModel = async function (...args) {
+  await setModel.apply(this, args);
+  const deliver = await selection.promise;
+  if (mode === 'selection-first') {
+    deliver();
+    await nextTurn();
+  } else setImmediate(deliver);
+  trace('response');
+};
+client.prompt = function (...args) {
+  trace('prompt');
+  return prompt.apply(this, args);
 };
 `,
     );
+  }
 
-    preload.push('--import', hook);
+  if (options.mode === 'stop-timeout') {
+    // leave the server alive and expire each wait that terminateChild arms after signaling it
+    await addHook(
+      'stop-timeout',
+      `import { ChildProcess } from 'node:child_process';
+const { kill } = ChildProcess.prototype;
+ChildProcess.prototype.kill = function (signal) {
+  if (!this.spawnargs.includes('serve')) return kill.call(this, signal);
+  const timeout = globalThis.setTimeout;
+  globalThis.setTimeout = (callback, milliseconds, ...args) => {
+    globalThis.setTimeout = timeout;
+    return setImmediate(callback, ...args);
+  };
+  return true;
+};
+`,
+    );
   }
 
   // apart from the wrapper's TMPDIR, as Witch's state root is from session scratch; the wrapper creates it
@@ -359,6 +408,7 @@ test('an opencode familiar runs its prompt on a read-only agent at the routed mo
   const f = await fixture();
   assert.equal(await f.closed, 0, f.output());
   assert.equal(await readFile(f.report, 'utf8'), 'The probe word is ember.');
+  assert.ok(await exists(join(f.work, 'opencode-started')));
   assert.equal(f.actions('familiar-register')[0]!.runtime, 'opencode');
 
   assert.deepEqual(await f.served(), [
@@ -458,6 +508,37 @@ test('an opencode file reviewer that drifts from the finding keys saves valid fi
   assert.deepEqual(more, []);
   assert.match(request!, /findings\.0\.summary/);
 });
+
+test('a completed resend supplies the final answer while its POST response stays open', async () => {
+  const valid = '```json\n{"findings":[]}\n```';
+
+  const f = await fixture({
+    mode: 'pending-resend',
+    reviewTargets: ['plan.md'],
+    files: { 'review-resend.txt': valid },
+  });
+
+  assert.equal(await f.closed, 0, f.output());
+  assert.equal(await readFile(f.report, 'utf8'), valid);
+  assert.ok(await exists(join(f.work, 'opencode-stopped')));
+});
+
+test.for(['prompt', 'resend'])(
+  'a refused %s fails the review before any execution result',
+  async (stage) => {
+    const f = await fixture({
+      mode: `refused-${stage}`,
+      reviewTargets: ['plan.md'],
+    });
+
+    assert.equal(await f.closed, 1, f.output());
+
+    assert.ok(
+      (await readFile(f.report, 'utf8')).includes(`503: ${stage} refused`),
+      f.output(),
+    );
+  },
+);
 
 test('an opencode verifier resends when its report has findings but omits verdicts', async () => {
   const valid = [
@@ -584,11 +665,11 @@ test('an upstream quota answer relayed as 429 marks nothing', async () => {
   assert.equal(progress.exhausted, undefined);
 });
 
-test('a run that ends before its prompt request returns saves the answer verbatim', async () => {
+test('a completed run saves the answer verbatim while the first prompt response stays open', async () => {
   const reply = '  The probe word is ember.\n';
 
   const f = await fixture({
-    mode: 'instant',
+    mode: 'pending-prompt',
     files: { 'review-reply.txt': reply },
   });
 
@@ -648,39 +729,51 @@ test('teardown stops a running opencode familiar and its server', async ({
   });
 });
 
-test('teardown stops an orphaned server when the wrapper dies first', async ({
-  signal,
-}) => {
-  const f = await fixture({ mode: 'hang' });
-  await f.prompted(signal);
-  const { pid } = await f.launch();
+test.for(['hang', 'stop-timeout'])(
+  'the server retains its home when it outlives the wrapper (%s)',
+  async (mode, { signal }) => {
+    const f = await fixture({ mode });
+    await f.prompted(signal);
+    const { pid, env } = await f.launch();
 
-  // a Linux container's pid 1 can leave an exited orphan in the process table
-  const live = async () =>
-    (await ps('stat=', [pid])).some((state) => !state.trim().startsWith('Z'));
+    // a Linux container's pid 1 can leave an exited orphan in the process table
+    const live = async () =>
+      (await ps('stat=', [pid])).some((state) => !state.trim().startsWith('Z'));
 
-  assert.ok(f.child.kill('SIGKILL'));
-  await f.closed;
-  assert.equal(f.child.signalCode, 'SIGKILL');
-  assert.ok(await live());
+    if (mode === 'hang') {
+      assert.ok(f.child.kill('SIGKILL'));
+      await f.closed;
+      assert.equal(f.child.signalCode, 'SIGKILL');
+    } else {
+      assert.equal(await f.closed, 1, f.output());
 
-  // the server holds its home's lock on its own, so a later launch leaves the home until the server is gone too
-  const [file] = (await readdir(f.homes)).filter((name) =>
-    name.endsWith('.lock'),
-  );
+      assert.match(
+        await readFile(f.report, 'utf8'),
+        /Could not stop opencode: Native agent shutdown timed out/,
+      );
+    }
 
-  const unheld = () =>
-    tryOpenLocked(join(f.homes, file!), constants.O_RDWR).then((lock) =>
-      lock?.close().then(() => true),
+    assert.ok(await live());
+    assert.ok(await exists(env.XDG_CONFIG_HOME!));
+
+    // the server holds its home's lock on its own, so a later launch leaves the home until the server is gone too
+    const [file] = (await readdir(f.homes)).filter((name) =>
+      name.endsWith('.lock'),
     );
 
-  assert.equal(await unheld(), undefined);
+    const unheld = () =>
+      tryOpenLocked(join(f.homes, file!), constants.O_RDWR).then((lock) =>
+        lock?.close().then(() => true),
+      );
 
-  f.afterTeardown(async () => {
-    assert.equal(await live(), false);
-    assert.equal(await unheld(), true);
-  });
-});
+    assert.equal(await unheld(), undefined);
+
+    f.afterTeardown(async () => {
+      assert.equal(await live(), false);
+      assert.equal(await unheld(), true);
+    });
+  },
+);
 
 test('a server that announces its address on stderr as it starts still gets the prompt', async () => {
   const f = await fixture({ mode: 'stderr' });
@@ -727,10 +820,18 @@ test('an opencode familiar stopped while its terminal report waits on a Witch th
   assert.match(await readFile(f.report, 'utf8'), /Witch exited/);
 });
 
+test('a server spawn error reaches the failed report and releases the home and lock', async () => {
+  const f = await fixture({ mode: 'spawn-error' });
+  assert.equal(await f.closed, 1, f.output());
+  assert.match(await readFile(f.report, 'utf8'), /spawn .* ENOENT/);
+  assert.equal(f.actions('familiar-update').at(-1)?.progress.status, 'failed');
+  assert.deepEqual(await readdir(f.homes), []);
+});
+
 test('a server that never announces its address fails the familiar at the startup deadline and is stopped', async () => {
   const f = await fixture({ mode: 'silent' });
   assert.equal(await f.closed, 1);
-  assert.match(f.output(), /initial prompt request did not complete within/);
+  assert.match(f.output(), /opencode startup did not complete within/);
   assert.ok(await exists(join(f.work, 'opencode-stopped')));
 });
 
@@ -743,22 +844,32 @@ test("a familiar whose working directory holds Witch's control directory is refu
     /can't keep grep and glob out of Witch's control directory/,
   );
 
-  // the stand-in writes its launch marker into its cwd, which this fixture puts in the control directory
+  // the launcher writes its marker in its working directory, here the control directory
   assert.equal(
-    await exists(join(f.root, 'control', 'opencode-launch.json')),
+    await exists(join(f.root, 'control', 'opencode-started')),
     false,
   );
 });
 
-/** a refusal that came before the stand-in server could write its launch marker. */
+/** the launcher records entry before the stand-in checks the key. */
 async function refusedBeforeLaunch(
   f: Awaited<ReturnType<typeof fixture>>,
   message: RegExp,
 ) {
   assert.equal(await f.closed, 1);
   assert.match(f.output(), message);
-  assert.equal(await exists(join(f.work, 'opencode-launch.json')), false);
+  assert.equal(await exists(join(f.work, 'opencode-started')), false);
 }
+
+test('a missing OpenRouter key fails the familiar before the server starts', async () => {
+  const f = await fixture({ mode: 'no-key' });
+  await refusedBeforeLaunch(f, /OpenRouter has no stored key/);
+
+  assert.equal(
+    await readFile(f.report, 'utf8'),
+    'OpenRouter has no stored key',
+  );
+});
 
 test('a familiar command that names no directory for the server home is refused before opencode starts', async () => {
   await refusedBeforeLaunch(
@@ -973,17 +1084,54 @@ test('a familiar that inherits a GIT_DIR opencode never sees still launches outs
   assert.equal(await f.closed, 0, f.output());
 });
 
-test('opencode selecting the model on a provider other than OpenRouter fails the familiar', async () => {
-  const f = await fixture({ mode: 'other-model' });
-  assert.equal(await f.closed, 1);
+test.for([
+  ['selection-first', 'selection\nresponse'],
+  ['selection-last', 'response\nselection'],
+] as const)(
+  'the prompt waits for both the model response and selection (%s)',
+  async ([mode, order]) => {
+    const f = await fixture({ mode });
+    assert.equal(await f.closed, 0, f.output());
 
-  assert.ok(
-    f
-      .output()
-      .includes(`selected opencode/${model} in place of openrouter/${model}`),
-    f.output(),
-  );
-});
+    assert.equal(
+      await readFile(f.startup, 'utf8'),
+      `location\n${order}\nprompt\n`,
+    );
+
+    assert.equal(await readFile(f.report, 'utf8'), 'The probe word is ember.');
+  },
+);
+
+test.for([
+  [
+    'selection-provider',
+    `selected opencode/${model} in place of openrouter/${model}`,
+  ],
+  [
+    'selection-model',
+    `selected openrouter/other in place of openrouter/${model}`,
+  ],
+  ['selection-effort', 'selected low effort in place of high'],
+  ['selection-session', 'opencode startup did not complete within'],
+] as const)(
+  'a late selection with the wrong model, provider, effort or session cannot release the prompt (%s)',
+  async ([mode, reason]) => {
+    const f = await fixture({ mode });
+    assert.equal(await f.closed, 1, f.output());
+    assert.ok(f.output().includes(reason), f.output());
+    assert.ok((await readFile(f.report, 'utf8')).includes(reason), f.output());
+
+    assert.equal(
+      await readFile(f.startup, 'utf8'),
+      'location\nresponse\nselection\n',
+    );
+
+    assert.deepEqual(
+      (await f.served()).map(({ path }) => path),
+      ['/api/session', '/api/session/ses_fixture/model'],
+    );
+  },
+);
 
 test('the server is reported as the native child when Witch offers a process report', async () => {
   const f = await fixture({ processReport: true });

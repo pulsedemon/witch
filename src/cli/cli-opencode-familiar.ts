@@ -34,7 +34,7 @@ import {
 import type { PlanReview } from './plan-review.js';
 import { findingsResend } from '../core/review/review.js';
 
-/** the wrapper owns the server, agent and permissions; a familiar chooses only an allowlisted model and one of its variants. */
+/** the wrapper owns the server, agent and permissions. a familiar chooses only a model and its variant. */
 export function opencodeArguments(args: readonly string[]): {
   model: string;
   effort?: string;
@@ -121,8 +121,8 @@ export async function runOpencodeFamiliar(
     abort.abort();
   };
 
-  // unerrored, since a plan review never reads stdin and an error with no reader would end the wrapper
   const reports = new FamiliarReports(binding, run, (error) => {
+    // a plan review never reads stdin, so destroying it with an error would leave that error unhandled
     process.stdin.destroy();
     fail(error);
   });
@@ -157,7 +157,7 @@ export async function runOpencodeFamiliar(
       () =>
         fail(
           new Error(
-            `opencode's initial prompt request did not complete within ${elapsed(startupDeadlineMs)}.`,
+            `opencode startup did not complete within ${elapsed(startupDeadlineMs)}.`,
           ),
         ),
       startupDeadlineMs,
@@ -241,7 +241,7 @@ export async function runOpencodeFamiliar(
     // after the report, so Witch already watches the server if the wrapper dies during this read
     const location = await client.location(abort.signal);
 
-    // opencode's own Git lookup can fail where the one above succeeded, so both answers count; a project at the filesystem root grants its tools nothing
+    // opencode's Git lookup can differ from ours. a project at the filesystem root grants its tools nothing
     const overlap = controlOverlap(
       [
         location.directory,
@@ -256,6 +256,8 @@ export async function runOpencodeFamiliar(
 
     const names = new Map<string, string>();
     const connected = Promise.withResolvers<void>();
+    const selected = Promise.withResolvers<void>();
+    let session: string | null = null;
     let ended = Promise.withResolvers<void>();
 
     const receive = (event: OpencodeEvent) => {
@@ -267,7 +269,9 @@ export async function runOpencodeFamiliar(
 
       switch (event.type) {
         case 'session.model.selected': {
-          const { id, providerID } = event.data.model;
+          if (event.data.sessionID !== session) return;
+
+          const { id, providerID, variant } = event.data.model;
 
           // another provider's copy of the model would run without OpenRouter's zero-retention request
           if (id !== model || providerID !== opencodeProvider)
@@ -276,11 +280,15 @@ export async function runOpencodeFamiliar(
                 `opencode selected ${providerID}/${id} in place of ${opencodeProvider}/${model}.`,
               ),
             );
+          else if (effort && variant !== effort)
+            fail(
+              new Error(
+                `opencode selected ${variant ?? 'no'} effort in place of ${effort}.`,
+              ),
+            );
+          else selected.resolve();
 
-          progress = withEffort(
-            { ...progress, model: id },
-            event.data.model.variant,
-          );
+          progress = withEffort({ ...progress, model: id }, variant);
 
           break;
         }
@@ -324,7 +332,7 @@ export async function runOpencodeFamiliar(
           const { message, type, status, retryAfterMs } = event.data.error;
           outcome = message;
 
-          // OpenRouter answers 402 when credits run out; opencode also types an upstream 429 quota answer `provider.quota`
+          // opencode also types an upstream 429 quota answer `provider.quota`
           if (type === 'provider.quota' && status === 402)
             refusal =
               retryAfterMs === undefined
@@ -372,14 +380,22 @@ export async function runOpencodeFamiliar(
 
     void listening.catch(() => {});
 
-    const duringRun = <T>(work: Promise<T>) =>
-      Promise.race([work, listening, closed, aborted]);
+    const duringRun = <T>(...work: Promise<T>[]) =>
+      Promise.race([...work, listening, closed, aborted]);
 
-    // events from the prompt on arrive only on a stream connected before it; the server runs only this session
+    // subscribe before selecting the model. the event and the HTTP response can arrive in either order
     await duringRun(connected.promise);
-    const session = await duringRun(client.createSession(abort.signal));
+    session = await duringRun(client.createSession(abort.signal));
     await duringRun(client.setModel(session, model, effort, abort.signal));
-    await duringRun(client.prompt(session, prompt, abort.signal));
+    await duringRun(selected.promise);
+    abort.signal.throwIfAborted();
+
+    // a terminal event also confirms delivery when the prompt response stays open
+    await duringRun(
+      client.prompt(session, prompt, abort.signal),
+      ended.promise,
+    );
+
     clearTimeout(startup);
     reports.push(progress);
     await duringRun(ended.promise);
@@ -395,7 +411,8 @@ export async function runOpencodeFamiliar(
       status = 'failed';
       answer = { texts: [] };
       ended = Promise.withResolvers<void>();
-      await duringRun(client.prompt(session, resend, abort.signal));
+      // the stream can finish the resend before its POST returns. only an earlier failure should end the wait
+      void client.prompt(session, resend, abort.signal).catch(ended.reject);
       await duringRun(ended.promise);
     }
   } catch (error) {
