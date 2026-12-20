@@ -697,12 +697,7 @@ async function backgroundCoordinator() {
 
   const emit = frameWriter(
     cwd,
-    (name) =>
-      onChange(
-        coordinator.subscribe,
-        () => coordinator.snapshot.skills[0]?.name === name,
-        name,
-      ),
+    (name) => coordinator.snapshot.skills[0]?.name === name,
     children[0]!,
   );
 

@@ -6,7 +6,12 @@ import type {
   SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentEvent } from '../../src/agents/types.js';
-import { fixture, frameWriter, jsonLines } from './claude-adapter.js';
+import {
+  fixture,
+  frameWriter,
+  jsonLines,
+  reportsMarker,
+} from './claude-adapter.js';
 import { eventLog, written } from './within.js';
 
 export const state = (state: string) => ({
@@ -67,8 +72,7 @@ export async function background(sessionState = true) {
 
   const emit = frameWriter(
     f.cwd,
-    (name) =>
-      received((e) => e.type === 'skills' && e.skills[0]?.name === name),
+    (name) => events.some(reportsMarker(name)),
     f.child,
   );
 
@@ -80,10 +84,10 @@ export async function background(sessionState = true) {
     return outcome;
   });
 
-  await received((e) =>
+  await received(
     sessionState
-      ? e.type === 'skills' && e.skills[0]?.name === 'result-1'
-      : e.type === 'text' && e.text === 'Working.',
+      ? reportsMarker('result-1')
+      : (e) => e.type === 'text' && e.text === 'Working.',
   );
 
   const inputs = async () =>

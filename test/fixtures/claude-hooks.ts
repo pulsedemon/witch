@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { AgentEvent, SessionOptions } from '../../src/agents/types.js';
 import { frameWriter, jsonLines, launcher } from './claude-adapter.js';
-import { eventLog, written } from './within.js';
+import { written } from './within.js';
 
 interface Registration {
   hookCallbackIds: string[];
@@ -67,16 +67,16 @@ export async function hookDriver(
 
 /** a session whose test sends hook callbacks to it. */
 export async function hookSession(options: Partial<SessionOptions>) {
-  const { events, record, received } = eventLog<AgentEvent>();
+  const events: AgentEvent[] = [];
   const { cwd, children, connect } = await launcher('background');
 
   const agent = await connect({
     ...options,
-    onEvent: record,
+    onEvent: (event) => events.push(event),
   });
 
   const driver = await hookDriver(cwd, children[0]!, (name) =>
-    received(
+    events.some(
       (event) =>
         event.type === 'skills' &&
         event.skills.some((skill) => skill.name === name),

@@ -8,6 +8,9 @@ const configFile = fileURLToPath(new URL('./babel.config.js', import.meta.url));
 // leave headroom above the slowest cases under contention
 const timeout = 60_000;
 const workers = Math.min(8, availableParallelism());
+const macOS = process.platform === 'darwin';
+const include = ['test/**/*.test.ts'];
+const shutdown = ['test/cli/cli-shutdown.test.ts'];
 
 export default defineConfig({
   plugins: [
@@ -28,13 +31,27 @@ export default defineConfig({
     },
   ],
   test: {
-    include: ['test/**/*.test.ts'],
+    // the restart's execve can stall under the load of a parallel macOS run.
+    ...(macOS
+      ? {
+          projects: [
+            { test: { name: 'suite', include, exclude: shutdown } },
+            {
+              test: {
+                name: 'shutdown',
+                include: shutdown,
+                sequence: { groupOrder: 1 },
+              },
+            },
+          ],
+        }
+      : { include }),
     exclude: [...configDefaults.exclude, 'test/fixtures/**'],
     forceRerunTriggers: [
       ...configDefaults.forceRerunTriggers,
       '**/test/fixtures/**',
     ],
-    maxWorkers: process.platform === 'darwin' ? workers + 4 : workers,
+    maxWorkers: macOS ? workers + 4 : workers,
     environment: 'node',
     pool: 'forks',
     isolate: true,
