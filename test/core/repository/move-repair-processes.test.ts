@@ -6,7 +6,7 @@ import { test, vi } from 'vitest';
 import { identifyProcess } from '../../../src/persistence/process.js';
 import { setup } from '../../fixtures/move-repair.js';
 import { within } from '../../fixtures/within.js';
-import { seenExited } from '../../fixtures/processes.js';
+import { pollOnExit, seenExited } from '../../fixtures/processes.js';
 
 for (const race of ['source', 'parent', 'destination'])
   test(`a ${race} that changes while repair stops a leftover process keeps the conversation where it was`, async () => {
@@ -34,6 +34,7 @@ for (const race of ['source', 'parent', 'destination'])
       });
 
       await rename(f.at('w'), f.at('c'));
+      pollOnExit(once(child, 'exit'));
       const report = await f.repair('c/main');
       assert.equal((await f.saved('live')).raw.cwd, f.at(cwd));
 
@@ -68,6 +69,7 @@ test('a destination replaced between two conversations keeps the later one where
     }
 
     await rename(f.at('w'), f.at('c'));
+    pollOnExit(Promise.race(children.map((child) => once(child, 'exit'))));
     await f.repair('c/main');
 
     for (const index of [0, 1])
@@ -95,6 +97,7 @@ for (const field of ['process', 'usageProcess', 'answerProcess', 'shell'])
       await f.save('live', 'w/main', { [field]: identity });
       const before = (await f.saved('live')).mtimes;
       await rename(f.at('w'), f.at('c'));
+      pollOnExit(exited);
       const report = await f.repair('c/main');
       assert.deepEqual(report.blocked, []);
       await exited;
@@ -129,6 +132,7 @@ test('a left process that refuses to stop blocks repair only after the others st
     const exited = once(usage, 'exit');
     // the stop's own lookup, not just the exit, so Witch has counted it stopped before the step
     const seen = seenExited(usage.pid!, exited);
+    pollOnExit(exited);
 
     await f.save('stuck', 'w/main', {
       process: await identifyProcess(stubborn.pid!),
@@ -136,7 +140,7 @@ test('a left process that refuses to stop blocks repair only after the others st
     });
 
     await rename(f.at('w'), f.at('c'));
-    vi.useFakeTimers({ toFake: ['performance'], shouldAdvanceTime: true });
+    vi.useFakeTimers({ toFake: ['performance'] });
     const signalled = Promise.withResolvers<void>();
     const signal = process.kill.bind(process);
 
@@ -153,7 +157,6 @@ test('a left process that refuses to stop blocks repair only after the others st
     const repairing = f.repair('c/main');
     await within(seen, 10_000, 'the usage process stopping');
     await within(signalled.promise, 10_000, 'the stubborn process signalled');
-    // the usage process stopped in real time; only the stubborn one's 5 s wait is skipped
     vi.advanceTimersByTime(5000);
     const report = await repairing;
     assert.match(report.blocked[0]!.reason, /has not stopped/);

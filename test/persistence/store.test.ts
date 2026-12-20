@@ -8,10 +8,12 @@ import { syncBuiltinESMExports } from 'node:module';
 import { test, vi } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import { openLocked } from '../../src/persistence/lock.js';
-import { identifyProcess } from '../../src/persistence/process.js';
+import { identifyProcess, runs } from '../../src/persistence/process.js';
 import { LockedElsewhere, StateStore } from '../../src/persistence/store.js';
 import { scratch } from '../fixtures/scratch.js';
-import { appears, settled, until, within } from '../fixtures/within.js';
+import { pollOnExit } from '../fixtures/processes.js';
+import { waitForExit } from '../fixtures/shell-gate.js';
+import { settled, within, written } from '../fixtures/within.js';
 import { record } from '../fixtures/store.js';
 import { preloaded } from '../fixtures/perl.js';
 
@@ -197,17 +199,22 @@ test("a legacy holder stays unregistered during a current owner's failed claim",
 
 test('closing after a lock observation never turns a current owner into a legacy owner', async () => {
   const root = await scratch('witch-close-probe-');
+  const ready = join(root, 'ready');
+  await writeFile(ready, '');
   const store = await StateStore.open(root);
   const held = await store.create(record('current'));
 
   await writeFile(
     join(root, 'PauseLock.pm'),
     `package PauseLock;
+use Fcntl qw(LOCK_SH);
 BEGIN {
   my $pause = sub {
     open(my $ready, '>', "$ENV{WITCH_LOCK_PROBE}/ready") or die $!;
+    print {$ready} "ready" or die $!;
     close($ready) or die $!;
-    while (!-e "$ENV{WITCH_LOCK_PROBE}/continue") { select(undef, undef, undef, 0.001); }
+    open(my $gate, '<', "$ENV{WITCH_LOCK_PROBE}/conversations/current/coordinated") or die $!;
+    flock($gate, LOCK_SH) or die $!;
   };
   if ($^O eq 'linux') {
     *CORE::GLOBAL::close = sub (*) {
@@ -233,21 +240,18 @@ BEGIN {
       root,
       'PauseLock',
       async () => {
-        const observing = store.openConversations(['current']);
+        const [observed] = await Promise.all([
+          store.openConversations(['current']),
+          written(
+            ready,
+            async () => (await readFile(ready, 'utf8')) === 'ready',
+          ).finally(() => held.close()),
+        ]);
 
-        try {
-          await appears(join(root, 'ready'), 'lock observation');
-          await held.close();
-          await writeFile(join(root, 'continue'), '');
-
-          assert.deepEqual(
-            await observing,
-            new Map([['current', { coordinated: true }]]),
-          );
-        } finally {
-          await writeFile(join(root, 'continue'), '');
-          await observing;
-        }
+        assert.deepEqual(
+          observed,
+          new Map([['current', { coordinated: true }]]),
+        );
       },
       { WITCH_LOCK_PROBE: root },
     );
@@ -501,6 +505,7 @@ test('a claim that cannot stop the recorded process still kills the recorded she
   );
 
   const { child: shell } = await detachedShell('20.313');
+  const shellClosed = once(shell, 'close');
 
   try {
     await once(agent.stdout, 'data');
@@ -513,7 +518,8 @@ test('a claim that cannot stop the recorded process still kills the recorded she
     });
 
     await files.close();
-    vi.useFakeTimers({ toFake: ['performance'], shouldAdvanceTime: true });
+    vi.useFakeTimers({ toFake: ['performance'] });
+    pollOnExit(once(shell, 'exit'));
     const signal = process.kill.bind(process);
 
     // the agent ignores its SIGTERM, so the clock moves past the 5 s wait once the wait has started
@@ -526,8 +532,12 @@ test('a claim that cannot stop the recorded process still kills the recorded she
       return delivered;
     });
 
-    await assert.rejects(store.claim('orphan'), /has not stopped/);
-    assert.equal(shell.signalCode, 'SIGKILL');
+    await assert.rejects(
+      store.claim('orphan'),
+      /previous agent process .*has not stopped/,
+    );
+
+    assert.deepEqual(await shellClosed, [null, 'SIGKILL']);
     const agentExited = once(agent, 'exit');
     agent.kill('SIGKILL');
     await agentExited;
@@ -565,6 +575,7 @@ for (const field of ['usageProcess', 'answerProcess'] as const) {
 
         await files.close();
         const closed = children.map((child) => once(child, 'close'));
+        pollOnExit(Promise.race(closed));
         const recovered = await store.claim('usage');
         await Promise.all(closed);
         assert.equal(recovered.record.process, undefined);
@@ -638,6 +649,8 @@ test('a failed main stop retains the recovery lock until the usage helper stop s
 
     await files.close();
     const signalled = once(helper.stdout, 'data');
+    const closed = once(helper, 'close');
+    pollOnExit(closed);
 
     vi.spyOn(process, 'kill').mockImplementation(
       (pid: number, signal?: string | number) => {
@@ -653,7 +666,6 @@ test('a failed main stop retains the recovery lock until the usage helper stop s
     await signalled;
     assert.equal(await store.isOpen('usage-stop'), true);
     assert.equal(isSettled(), false);
-    const closed = once(helper, 'close');
     helper.stdin.write('finish');
     await recovering;
     await closed;
@@ -711,6 +723,7 @@ test('a claim stops the recorded process after a time zone and locale change', a
     process.env.TZ = 'America/New_York';
     delete process.env.LC_ALL;
     const exited = once(child, 'exit');
+    pollOnExit(exited);
     const claimed = await store.claim('moved');
     await within(exited, 2000, 'the recorded process to stop');
     assert.equal(claimed.record.process, undefined);
@@ -756,6 +769,7 @@ test("a claim leaves running a process that reuses the recorded process's pid, a
 test("a claim kills a recorded shell's whole group, a member its first signal missed included, and clears the record", async () => {
   const store = await StateStore.open(await scratch('witch-shell-claim-'));
   const { child, background } = await detachedShell('20.311');
+  const exited = once(child, 'exit');
   const kill = process.kill.bind(process);
 
   try {
@@ -767,16 +781,18 @@ test("a claim kills a recorded shell's whole group, a member its first signal mi
     });
 
     await files.close();
+    const sleeper = await identifyProcess(background);
+    assert.ok(sleeper);
+    pollOnExit(exited);
     let missed = false;
 
     vi.spyOn(process, 'kill').mockImplementation(
       (pid: number, signal?: string | number) => {
-        // the first group kill lands as the shell forks, so it reaches only the shell, which ps lists until it's reaped
+        // the first group kill lands as the shell forks, so it reaches only the shell
         if (!missed && pid === -child.pid! && signal === 'SIGKILL') {
           missed = true;
-          setTimeout(() => kill(child.pid!, 'SIGKILL'), 50);
 
-          return true;
+          return kill(child.pid!, 'SIGKILL');
         }
 
         return kill(pid, signal);
@@ -784,12 +800,9 @@ test("a claim kills a recorded shell's whole group, a member its first signal mi
     );
 
     const claimed = await store.claim('shell');
-
-    await until(
-      'the background sleep to exit',
-      async () => !(await identifyProcess(background)),
-    );
-
+    assert.ok(missed);
+    await waitForExit(new Set([child.pid!]));
+    assert.equal(await runs(sleeper), false);
     assert.equal(claimed.record.shell, undefined);
     await claimed.close();
 
