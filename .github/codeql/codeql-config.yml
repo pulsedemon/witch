@@ -1,0 +1,3 @@
+# tests pass a shell through runCommand, which makes CodeQL treat the git arguments production code passes it as shell commands
+paths-ignore:
+  - test
