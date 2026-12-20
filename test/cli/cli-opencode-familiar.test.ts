@@ -10,7 +10,7 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises';
-import { join, parse } from 'node:path';
+import { dirname, join, parse } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { promisify } from 'node:util';
 import { onTestFinished, test } from 'vitest';
@@ -64,6 +64,8 @@ async function fixture(
     /** registers it with this stand-in Witch, whose mailbox holds every progress update, or only the terminal one with `holdTerminal`. */
     witch?: Awaited<ReturnType<typeof standInHost>>;
     holdTerminal?: boolean;
+    /** launches with a familiar command from before Witch named a directory for the server's home. */
+    withoutHomes?: boolean;
   } = {},
 ) {
   // Vitest can finish a timed-out test while setup still awaits the control host
@@ -171,6 +173,9 @@ OpencodeClient.prototype.listen = function (receive, signal) {
     preload.push('--import', hook);
   }
 
+  // apart from the wrapper's TMPDIR, as Witch's state root is from session scratch
+  const homes = join(await scratch('opencode-homes-'), 'opencode');
+  await mkdir(homes);
   const decoy = join(root, 'decoy.json');
   await writeFile(decoy, JSON.stringify({ mcp: {} }));
   const report = join(root, 'report.txt');
@@ -238,6 +243,7 @@ OpencodeClient.prototype.listen = function (receive, signal) {
       binding.conversation,
       '--control-activation',
       binding.activation,
+      ...(options.withoutHomes ? [] : ['--opencode-homes', homes]),
       '--familiar-opencode',
       'investigation',
       '--report-file',
@@ -312,6 +318,7 @@ OpencodeClient.prototype.listen = function (receive, signal) {
   return {
     root,
     work,
+    homes,
     report,
     child,
     closed,
@@ -334,6 +341,8 @@ OpencodeClient.prototype.listen = function (receive, signal) {
         pid: number;
         env: Record<string, string>;
         reads: string[];
+        /** whether the config home existed as the server started. */
+        home: boolean;
       },
   };
 }
@@ -356,7 +365,10 @@ test('an opencode familiar runs its prompt on a read-only agent at the routed mo
     },
   ]);
 
-  const { env } = await f.launch();
+  const { env, home } = await f.launch();
+  // in the directory Witch named, which an agent that writes scratch can't reach, not under the wrapper's TMPDIR
+  assert.equal(dirname(env.XDG_CONFIG_HOME!), f.homes);
+  assert.equal(home, true);
 
   assert.deepEqual(
     Object.keys(env)
@@ -717,6 +729,13 @@ async function refusedBeforeLaunch(
   assert.match(f.output(), message);
   assert.equal(await exists(join(f.work, 'opencode-launch.json')), false);
 }
+
+test('a familiar command that names no directory for the server home is refused before opencode starts', async () => {
+  await refusedBeforeLaunch(
+    await fixture({ withoutHomes: true }),
+    /names no directory for opencode's server\. \/restart Witch/,
+  );
+});
 
 const overlapRefusal =
   /can't keep grep and glob out of Witch's control directory/;

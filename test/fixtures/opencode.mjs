@@ -34,7 +34,12 @@ if (process.env.OPENROUTER_API_KEY !== 'stored-key')
 
 writeFileSync(
   'opencode-launch.json',
-  JSON.stringify({ pid: process.pid, env: process.env, reads }),
+  JSON.stringify({
+    pid: process.pid,
+    env: process.env,
+    reads,
+    home: existsSync(process.env.XDG_CONFIG_HOME),
+  }),
 );
 
 process.once('SIGTERM', () => {

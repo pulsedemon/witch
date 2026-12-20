@@ -2,8 +2,8 @@ import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { errorMessage } from '../../errors.js';
 import { nativeLaunch } from '../native-launch.js';
 import { stopDeadline, terminateChild } from '../shutdown.js';
 import { readLines, watchChild, withTail } from '../stderr.js';
@@ -69,9 +69,22 @@ export function launchEnvironment(configHome: string): NodeJS.ProcessEnv {
   };
 }
 
-/** a fresh empty config home, which keeps the user's global opencode config out. */
-function emptyConfigHome(): Promise<string> {
-  return mkdtemp(join(tmpdir(), 'witch-opencode-'));
+/**
+ * a fresh empty config home beneath `homes`, which keeps the user's global opencode config out. `homes` is Witch's, outside
+ * session scratch: an agent that can write the home could plant config or a due automation before the server reads it.
+ */
+async function emptyConfigHome(homes: string): Promise<string> {
+  try {
+    return await mkdtemp(join(homes, 'home-'));
+  } catch (error) {
+    // a native sandbox that confines writes to the checkout and scratch refuses this before seatbelt refuses the server
+    throw new Error(
+      ['EPERM', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')
+        ? `Witch couldn't create opencode's home in ${homes}, so opencode didn't start. Launch the familiar outside a native sandbox`
+        : `Witch couldn't create opencode's home in ${homes}: ${errorMessage(error)}. If the directory is gone, /restart Witch`,
+      { cause: error },
+    );
+  }
 }
 
 const sandboxExec = '/usr/bin/sandbox-exec';
@@ -111,6 +124,7 @@ export interface OpencodeServer {
 export async function startServer({
   executable,
   cwd,
+  homes,
   model,
   key,
   denied,
@@ -118,12 +132,13 @@ export async function startServer({
 }: {
   executable: string;
   cwd: string;
+  homes: string;
   model: string;
   key: string;
   denied: string;
   signal: AbortSignal;
 }): Promise<OpencodeServer> {
-  const home = await emptyConfigHome();
+  const home = await emptyConfigHome(homes);
   const password = randomBytes(24).toString('base64url');
   let child: ChildProcess;
 
