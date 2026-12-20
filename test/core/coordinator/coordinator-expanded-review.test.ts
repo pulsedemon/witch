@@ -616,7 +616,7 @@ async function expanding(
     ) {
       assert.match(
         prompt,
-        /use that exact ID for coverage and secret screening.*--expanded-base/i,
+        /GitHub GraphQL.*bound pull request's baseRef\.target\.oid\. Use that exact ID for coverage and secret screening.*--expanded-base/,
       );
 
       assert.match(prompt, /paths changed from each merge base/);
