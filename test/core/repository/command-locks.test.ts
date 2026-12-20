@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { constants } from 'node:fs';
-import { appendFile, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -17,21 +17,20 @@ import {
   waitForOrphanGuard,
   watchGuard,
 } from '../../fixtures/lock-guard.js';
+import { pauseProbe } from '../../fixtures/processes.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { settled, unlessAborted, written } from '../../fixtures/within.js';
 
 /**
  * a guard whose cwd holds `probe` logs to `log` the end of its stdin (`released`), each signal it sends its group
  * before sending it (`stop`), its command's exit (`leader exited`) and its first wait after a membership check that followed that exit
- * (`stayed`). with a `deadline` file there too, its timeout fires when that file changes instead of after its delay,
- * after one more run of its repeating stop (`deadline <delay>`).
+ * (`stayed`). SIGUSR2 fires the guard's deadline after one more run of its repeating stop (`deadline <delay>`).
  */
 vi.mock('../../../src/core/repository/lock-guard.js', async (original) => {
   const probe = String.raw`
 const probe = require('node:fs');
 const probing = probe.existsSync('probe');
 const probeDelay = JSON.parse(process.argv[1])[4];
-const probeDeadline = probing && probe.existsSync('deadline');
 let probeRepeat;
 let probeChecked = false;
 let probeStayed = false;
@@ -70,15 +69,12 @@ const setInterval = (callback, ...rest) => {
 };
 const setTimeout = (callback, delay, ...rest) => {
   // the guard schedules its deadline before it starts repeating stops, so later timers of the same delay stay real
-  if (probeDeadline && !probeRepeat && delay === probeDelay) {
-    const watcher = probe.watch('deadline', () => {
-      watcher.close();
+  if (probing && !probeRepeat && delay === probeDelay)
+    return process.once('SIGUSR2', () => {
       probeRepeat?.();
       note('deadline ' + delay);
       callback();
     });
-    return watcher;
-  }
   if (probeChecked && !probeStayed) {
     probeStayed = true;
     note('stayed');
@@ -103,10 +99,6 @@ async function guarded(
   await writeFile(log, '');
 
   if (probe) await writeFile(join(cwd, 'probe'), '');
-
-  const deadline = join(cwd, 'deadline');
-
-  if (probe && timeout > 0) await writeFile(deadline, '');
 
   const path = join(cwd, 'lock');
   const lock = await openLocked(path, constants.O_RDWR | constants.O_CREAT);
@@ -158,7 +150,7 @@ async function guarded(
     run,
     settled: done,
     lines,
-    deadline: () => appendFile(deadline, 'x'),
+    deadline: () => assert.ok(guard.child().kill('SIGUSR2')),
     stop,
     close,
     lock,
@@ -244,7 +236,7 @@ test('the guard stops its command at its timeout after a release without a stop'
     'the caller sent a signal on release',
   );
 
-  await command.deadline();
+  command.deadline();
   await command.logged((line) => line === 'term');
   const lines = await command.lines();
   const reached = lines.indexOf(`deadline ${timeout}`);
@@ -271,15 +263,15 @@ test('a command the guard stops at its timeout fails even when it exits cleanly'
 
   const command = await guarded(
     signal,
-    (log) =>
-      `trap 'exit 0' TERM; echo ready >> ${quote(log)}; while [ -e ${quote(log)} ]; do sleep 0.05; done`,
+    () =>
+      `exec /usr/bin/perl -MPOSIX -e '$SIG{TERM} = sub { exit 0 }; $| = 1; print "ready"; POSIX::pause()'`,
     { timeout: 100, probe: true },
   );
 
   onTestFinished(() => command.stop.abort());
   // a command that fails to start settles the run instead of getting ready
-  await Promise.race([command.logged((line) => line === 'ready'), command.run]);
-  await command.deadline();
+  await Promise.race([once(command.output, 'data', { signal }), command.run]);
+  command.deadline();
 
   await assert.rejects(command.run, {
     message: /Timed out after 100 ms/,
@@ -484,21 +476,22 @@ test('a command holding locks refuses a stop signal its guard cannot catch', asy
 
 test('a release ends the wait for a command run without a stop signal', async () => {
   const cwd = await scratch('witch-command-release-');
-  // the command runs until the test removes its gate, so only the release can end the wait first
-  const gate = join(cwd, 'gate');
-  await writeFile(gate, '');
-  onTestFinished(() => rm(gate, { force: true }));
+  const paused = pauseProbe((child) => child.spawnfile === 'sh');
+  onTestFinished(paused.close);
   const release = new AbortController();
   release.abort(new NativeStop({ deadline: performance.now() }));
 
   await assert.rejects(
-    runCommand(
-      'sh',
-      ['-c', `while [ -e ${quote(gate)} ]; do sleep 0.05; done`],
-      { cwd, timeout: 0, release: release.signal },
-    ),
+    runCommand('sh', ['-c', 'true'], {
+      cwd,
+      timeout: 0,
+      release: release.signal,
+    }),
     NativeStopTimeout,
   );
+
+  await paused.started;
+  assert.equal(paused.ended, false);
 });
 
 for (const supplied of [true, false])
