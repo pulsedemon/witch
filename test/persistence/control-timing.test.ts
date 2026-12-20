@@ -186,6 +186,44 @@ test('a request written long before the host reads it is recorded with the wait 
   }
 });
 
+test('a request created during a fallback listing measures loop activity only up to the pass start', async () => {
+  clock();
+  const bound = await binding();
+  const born = births();
+  const { host, records } = await holdingHost(bound, new Map());
+  const gate = Promise.withResolvers<void>();
+
+  try {
+    await host.drain();
+    const list = files.readdir;
+
+    vi.spyOn(files, 'readdir').mockImplementationOnce(async (...args) => {
+      await gate.promise;
+
+      return list(...args);
+    });
+
+    vi.advanceTimersByTime(1000);
+    vi.advanceTimersByTime(2000);
+    host.sample();
+    vi.advanceTimersByTime(400);
+    const request = { ...envelope(bound), deadline: Date.now() + 30_000 };
+    born.set(request.id, Date.now());
+    await send(bound, request);
+    vi.advanceTimersByTime(10_500);
+    gate.resolve();
+    await host.drain();
+    assert.equal(records.length, 1);
+    const [record] = records;
+    assert.equal(record!.pass.cause, 'timer');
+    assert.equal(record!.pass.started, -2400);
+    assert.deepEqual(record!.loop, { active: 0, window: 0, age: 2400 });
+  } finally {
+    gate.resolve();
+    await host.close();
+  }
+});
+
 test('a loop blocked between a write and its read pass shows as active time from a sample just before the write', async () => {
   clock();
   let active = 0;
@@ -214,6 +252,8 @@ test('a loop blocked between a write and its read pass shows as active time from
     await host.drain();
     await watching(bound.directory);
     vi.advanceTimersByTime(2000);
+    // the fallback pass this starts must finish before the sample, so only the write's pass lists the request
+    await host.drain();
     // what the coordination tick takes every 2 s
     host.sample();
     const written = Date.now() + 500;

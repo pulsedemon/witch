@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import fs, { constants, promises as files } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { basename, join } from 'node:path';
+import timerPromises from 'node:timers/promises';
 import { onTestFinished, test, vi } from 'vitest';
 import { callControl, ControlHost } from '../../src/persistence/control.js';
 import type { ControlRequest } from '../../src/persistence/control.js';
@@ -11,6 +12,7 @@ import { StateStore } from '../../src/persistence/store.js';
 import { writeJson } from '../../src/persistence/json.js';
 import { openLocked } from '../../src/persistence/lock.js';
 import { scratch } from '../fixtures/scratch.js';
+import { openFamiliarHost } from '../fixtures/familiar-host.js';
 import { exists, until, within } from '../fixtures/within.js';
 import {
   binding,
@@ -246,6 +248,203 @@ test('invalid envelopes never reach the action handler', async () => {
   }
 });
 
+async function rejectedExchange() {
+  clock();
+  const spy = spyWatch();
+  spy.dropping = true;
+  const bound = await binding();
+  const { host, failures, calls } = await countingHost(bound);
+  onTestFinished(() => host.close());
+  await host.drain();
+  const request = envelope(bound);
+  const name = `${request.id}.json`;
+  const inbox = join(bound.directory, 'inbox', name);
+  const reply = join(bound.directory, 'replies', name);
+
+  const poll = async () => {
+    vi.advanceTimersByTime(1000);
+    await host.drain();
+  };
+
+  const replace = async () => {
+    await files.rm(inbox);
+    await files.rm(reply);
+    await writeJson(inbox, request);
+  };
+
+  await writeJson(inbox, { ...request, version: 0 });
+  await poll();
+  const error = await files.readFile(reply, 'utf8');
+  assert.equal(JSON.parse(error).kind, 'error');
+  assert.equal(calls(), 0);
+
+  const released = async () => {
+    assert.equal(calls(), 1);
+    assert.deepEqual(failures, []);
+
+    assert.deepEqual(JSON.parse(await files.readFile(reply, 'utf8')), {
+      id: request.id,
+      kind: 'released',
+    });
+  };
+
+  return {
+    host,
+    request,
+    inbox,
+    reply,
+    error,
+    poll,
+    replace,
+    released,
+    calls,
+    failures,
+  };
+}
+
+test('a rejection skips repeat reads but allows a replacement between scans', async () => {
+  const { poll, replace, released, calls } = await rejectedExchange();
+  const reads = vi.spyOn(files, 'readFile');
+  await poll();
+  assert.equal(reads.mock.calls.length, 0);
+  assert.equal(calls(), 0);
+  await replace();
+  await poll();
+  await released();
+});
+
+test('a valid replacement with the old error reply expires without dispatch', async () => {
+  const { host, request, inbox, reply, error, poll, calls, failures } =
+    await rejectedExchange();
+
+  await writeJson(inbox, { ...request, deadline: Date.now() + 1400 });
+  await poll();
+  vi.advanceTimersByTime(399);
+  await host.drain();
+  assert.ok(await exists(inbox));
+  assert.equal(await files.readFile(reply, 'utf8'), error);
+  vi.advanceTimersByTime(1);
+  await host.drain();
+  assert.equal(await exists(inbox), false);
+  assert.equal(await exists(reply), false);
+  assert.equal(calls(), 0);
+  assert.deepEqual(failures, []);
+});
+
+test('a reply removed before opening the replacement cannot suppress dispatch', async () => {
+  const { inbox, request, poll, replace, released } = await rejectedExchange();
+  await writeJson(inbox, { ...request, version: 3 });
+  const open = files.open;
+
+  vi.spyOn(files, 'open').mockImplementationOnce(async (...args) => {
+    await replace();
+
+    return open(...args);
+  });
+
+  await poll();
+  await released();
+});
+
+test('a rejection read before replacement cannot write a stale reply', async () => {
+  const { inbox, request, reply, poll, replace, released } =
+    await rejectedExchange();
+
+  await writeJson(inbox, { ...request, version: 3 });
+  const read = files.readFile;
+
+  vi.spyOn(files, 'readFile').mockImplementationOnce(async (...args) => {
+    const text = await read(...args);
+    await replace();
+
+    return text;
+  });
+
+  await poll();
+  assert.equal(await exists(reply), false);
+  await poll();
+  await released();
+});
+
+test('a client touching a rejected request during its read still gets the error', async () => {
+  const { inbox, request, reply, poll, calls } = await rejectedExchange();
+  await files.rm(inbox);
+  await files.rm(reply);
+  await writeJson(inbox, { ...request, version: 3 });
+  const read = files.readFile;
+
+  vi.spyOn(files, 'readFile').mockImplementationOnce(async (...args) => {
+    const text = await read(...args);
+    // the waiting client's renotify
+    await files.lutimes(inbox, new Date(), new Date(Date.now() + 60_000));
+
+    return text;
+  });
+
+  await poll();
+  assert.equal(JSON.parse(await files.readFile(reply, 'utf8')).kind, 'error');
+  assert.equal(calls(), 0);
+});
+
+test('a first-seen malformed request replaced after its read gets no stale error', async () => {
+  clock();
+  const spy = spyWatch();
+  spy.dropping = true;
+  const bound = await binding();
+  const { host, failures, calls } = await countingHost(bound);
+  onTestFinished(() => host.close());
+  await host.drain();
+  const request = envelope(bound);
+  const name = `${request.id}.json`;
+  const inbox = join(bound.directory, 'inbox', name);
+  const reply = join(bound.directory, 'replies', name);
+  await writeJson(inbox, { ...request, version: 3 });
+  const open = files.open;
+  let wrapped = false;
+
+  // the replacement lands after the stat that follows the read, which still describes the file read
+  vi.spyOn(files, 'open').mockImplementation(async (...args) => {
+    const handle = await open(...args);
+    const [path, flags] = args;
+
+    if (
+      !wrapped &&
+      basename(String(path)) === name &&
+      typeof flags === 'number' &&
+      (flags & constants.O_CREAT) === 0
+    ) {
+      wrapped = true;
+      const stat = handle.stat.bind(handle);
+
+      handle.stat = (async (...options: Parameters<typeof stat>) => {
+        const result = await stat(...options);
+        await files.rm(inbox);
+        await writeJson(inbox, request);
+
+        return result;
+      }) as typeof handle.stat;
+    }
+
+    return handle;
+  });
+
+  const poll = async () => {
+    vi.advanceTimersByTime(1000);
+    await host.drain();
+  };
+
+  await poll();
+  assert.equal(await exists(reply), false);
+  await poll();
+  assert.equal(calls(), 1);
+  assert.deepEqual(failures, []);
+
+  assert.deepEqual(JSON.parse(await files.readFile(reply, 'utf8')), {
+    id: request.id,
+    kind: 'released',
+  });
+});
+
 test('an unread successful reply expires without undoing its claim', async () => {
   clock();
   const spy = spyWatch();
@@ -282,7 +481,7 @@ test('an unread successful reply expires without undoing its claim', async () =>
 
     const request = {
       ...envelope(bound),
-      deadline: 2000,
+      deadline: 1500,
       action: {
         kind: 'claim',
         input: { reference: 'task:expiry', summary: 'Keep the claim' },
@@ -292,7 +491,7 @@ test('an unread successful reply expires without undoing its claim', async () =>
     const name = `${request.id}.json`;
     const inbox = join(bound.directory, 'inbox');
     const replies = join(bound.directory, 'replies');
-    // the answering read is the only read, so it alone has to set the expiry wake
+    // suppress later watch events so only the deadline timer can trigger expiry
     spy.only = request.id;
     await writeJson(join(inbox, name), request);
     await until('reply', () => exists(join(replies, name)));
@@ -302,7 +501,7 @@ test('an unread successful reply expires without undoing its claim', async () =>
     assert.deepEqual(claims[0]!.references, ['task:project-p:expiry']);
     assert.deepEqual(await files.readdir(inbox), [name]);
     assert.deepEqual(await files.readdir(replies), [name]);
-    vi.advanceTimersByTime(999);
+    vi.advanceTimersByTime(499);
     await host.drain();
     assert.deepEqual(await files.readdir(inbox), [name]);
     assert.deepEqual(await files.readdir(replies), [name]);
@@ -601,7 +800,62 @@ test('a failed expiry deletion leaves the request available for retry', async ()
   }
 });
 
-test('an idle host reads its inbox only after a change', async () => {
+test('a read finishing during backoff leaves only the retry timer', async () => {
+  clock();
+  const bound = await binding();
+  const inbox = join(bound.directory, 'inbox');
+  const first = envelope(bound);
+  const other = envelope(bound);
+  const reply = join(bound.directory, 'replies', `${first.id}.json`);
+  await files.mkdir(inbox);
+  await writeJson(join(inbox, `${first.id}.json`), first);
+  await writeJson(join(inbox, `${other.id}.json`), other);
+  const failed = Promise.withResolvers<void>();
+  const failures: unknown[] = [];
+  const access = files.access;
+
+  // keep the pass open until the first reply fails
+  vi.spyOn(files, 'access').mockImplementation(async (path, mode) => {
+    if (basename(String(path)) === `${other.id}.json`) await failed.promise;
+
+    return access(path, mode);
+  });
+
+  const failure = new Error('cannot open reply');
+
+  const host = await ControlHost.open(
+    bound.directory,
+    async ({ id }) => {
+      if (id === first.id && !failures.length)
+        vi.spyOn(files, 'open').mockRejectedValueOnce(failure);
+
+      return { kind: 'released' };
+    },
+    (error) => {
+      failures.push(error);
+      failed.resolve();
+    },
+  );
+
+  onTestFinished(() => {
+    failed.resolve();
+
+    return host.close();
+  });
+
+  await host.drain();
+  assert.deepEqual(failures, [failure]);
+  assert.equal(vi.getTimerCount(), 1);
+  vi.advanceTimersByTime(250);
+  await host.drain();
+
+  assert.deepEqual(JSON.parse(await files.readFile(reply, 'utf8')), {
+    id: first.id,
+    kind: 'released',
+  });
+});
+
+test('an idle watched host reads its inbox once a second', async () => {
   vi.useFakeTimers({ toFake: [...timers] });
   const bound = await binding();
 
@@ -614,9 +868,45 @@ test('an idle host reads its inbox only after a change', async () => {
   try {
     await host.drain();
     const readdir = vi.spyOn(files, 'readdir');
-    // synchronous, so only a timer could start a read here
-    vi.advanceTimersByTime(60_000);
-    assert.equal(readdir.mock.calls.length, 0);
+
+    for (const reads of [1, 2]) {
+      // synchronous, so only a timer could start a read here
+      vi.advanceTimersByTime(999);
+      assert.equal(readdir.mock.calls.length, reads - 1);
+      vi.advanceTimersByTime(1);
+      assert.equal(readdir.mock.calls.length, reads);
+      await host.drain();
+    }
+  } finally {
+    await host.close();
+  }
+});
+
+test('a host whose watch stays silent answers a request at its next timed read', async () => {
+  clock();
+  const spy = spyWatch();
+  const bound = await binding();
+  const failures: unknown[] = [];
+
+  const host = await ControlHost.open(
+    bound.directory,
+    async () => ({ kind: 'released' }),
+    (error) => failures.push(error),
+  );
+
+  try {
+    await host.drain();
+    spy.dropping = true;
+    const request = envelope(bound);
+    const name = `${request.id}.json`;
+    await writeJson(join(bound.directory, 'inbox', name), request);
+    vi.advanceTimersByTime(999);
+    await host.drain();
+    assert.equal(await exists(join(bound.directory, 'replies', name)), false);
+    vi.advanceTimersByTime(1);
+    await host.drain();
+    assert.ok(await exists(join(bound.directory, 'replies', name)));
+    assert.deepEqual(failures, []);
   } finally {
     await host.close();
   }
@@ -681,41 +971,68 @@ test('a request written during a read is answered after it', async () => {
 });
 
 test('a client re-notifies a request whose change event was lost', async () => {
-  const spy = spyWatch();
+  clock();
+
+  onTestFinished(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    syncBuiltinESMExports();
+  });
+
   const bound = await binding();
 
-  const host = await ControlHost.open(
+  const host = await openFamiliarHost(
     bound.directory,
     async () => ({ kind: 'released' }),
-    () => {},
+    (error) => assert.fail(String(error)),
   );
 
-  const touches: number[] = [];
+  // move the client's clocks by each poll delay without firing the host's fallback
+  vi.spyOn(performance, 'now').mockImplementation(() => Date.now());
+  const delay = timerPromises.setTimeout;
+
+  vi.spyOn(timerPromises, 'setTimeout').mockImplementation((...args) => {
+    if (args[2]?.ref === false) return delay(...args);
+
+    vi.setSystemTime(Date.now() + args[0]!);
+
+    return Promise.resolve(args[1]);
+  });
+
+  syncBuiltinESMExports();
+  const touches: [string, number][] = [];
   const lutimes = files.lutimes;
 
   vi.spyOn(files, 'lutimes').mockImplementation(
     async (...args: Parameters<typeof files.lutimes>) => {
-      touches.push(performance.now());
+      await lutimes(...args);
+      const file = String(args[0]);
+      touches.push([file, performance.now()]);
 
-      if (touches.length === 2) spy.dropping = false;
-
-      return lutimes(...args);
+      if (touches.length === 2) {
+        host['watcher']!.emit('change', 'change', basename(file));
+        await host.drain();
+      }
     },
   );
 
   try {
     await host.drain();
-    spy.dropping = true;
+    const start = Date.now();
 
     const result = await callControl(
       bound,
       { kind: 'release', claim: randomUUID() },
-      Date.now() + 2000,
+      start + 250,
     );
 
     assert.equal(result.kind, 'released');
-    // the cadence that keeps a lost event's pickup under 250 ms
-    assert.ok(touches[1]! - touches[0]! < 200);
+    const request = join(bound.directory, 'inbox', `${result.id}.json`);
+
+    assert.deepEqual(touches, [
+      [request, start + 100],
+      [request, start + 200],
+    ]);
   } finally {
     await host.close();
   }
@@ -775,8 +1092,8 @@ test('a request answered before the host reads it expires at its deadline', asyn
     const access = vi.spyOn(files, 'access');
     const inbox = join(bound.directory, 'inbox');
     const replies = join(bound.directory, 'replies');
-    const later = { ...envelope(bound), deadline: 3000 };
-    const earlier = { ...envelope(bound), deadline: 2000 };
+    const later = { ...envelope(bound), deadline: 1700 };
+    const earlier = { ...envelope(bound), deadline: 1400 };
 
     for (const request of [later, earlier]) {
       const name = `${request.id}.json`;
@@ -801,7 +1118,7 @@ test('a request answered before the host reads it expires at its deadline', asyn
     const names = (requests: ControlRequest[]) =>
       requests.map(({ id }) => `${id}.json`).toSorted();
 
-    vi.advanceTimersByTime(999);
+    vi.advanceTimersByTime(399);
     await host.drain();
 
     assert.deepEqual(
@@ -818,6 +1135,14 @@ test('a request answered before the host reads it expires at its deadline', asyn
   } finally {
     await host.close();
   }
+});
+
+test('closing during the initial inbox read leaves no timer', async () => {
+  clock();
+  const { host, failures } = await countingHost(await binding());
+  await host.close();
+  assert.equal(vi.getTimerCount(), 0);
+  assert.deepEqual(failures, []);
 });
 
 test('a closed host keeps no timer or watch', async () => {
@@ -886,7 +1211,7 @@ test('a far deadline sets no 1 ms timer', async () => {
     await host.drain();
     const readdir = vi.spyOn(files, 'readdir');
     // synchronous, so only a timer could start a read here
-    vi.advanceTimersByTime(60_000);
+    vi.advanceTimersByTime(999);
     assert.equal(readdir.mock.calls.length, 0);
   } finally {
     await host.close();
