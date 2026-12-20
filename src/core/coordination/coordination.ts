@@ -234,10 +234,7 @@ export class SessionCoordination {
       registry,
       serialize: (work) => this.serialize(work),
       failed: (error) => this.fail('queued-writes', error),
-      flushed: () => {
-        this.failures.delete('queued-writes');
-        this.publish(this.snapshot);
-      },
+      flushed: () => this.recover('queued-writes'),
     });
 
     this.transfers = new TransferResponder({
@@ -376,8 +373,8 @@ export class SessionCoordination {
         { concurrent: familiarConcurrency, slow: slow('familiar') },
       );
 
-      const saved = await registry.takeQueuedWrites();
-      saved.forEach((write) => coordination.writes.push(write));
+      const saved = await registry.savedQueuedWrites();
+      saved.forEach((batch) => coordination.writes.restore(batch));
     } catch (error) {
       const { host, familiarHost } = coordination;
       await Promise.allSettled([host.close(), familiarHost?.close()]);
@@ -541,16 +538,16 @@ export class SessionCoordination {
 
     try {
       await quiescing;
-      await this.writes.flush();
+
+      const queued = await (this.ending
+        ? this.writes.last()
+        : this.writes.flush());
+
       await this.presence.idle();
-      const queued = this.failures.get('queued-writes');
+      const presence = this.failures.get('presence');
 
-      const error =
-        this.failures.get('presence') ??
-        // no tick follows while closing, so a last flush that failed for a reason other than time is reported
-        (this.ending && !queued?.expired ? queued : undefined);
-
-      if (error) failure = new Error(error.message);
+      if (presence) failure = new Error(presence.message);
+      else if (this.ending) failure = queued;
     } catch (error) {
       failure = error;
     }
@@ -925,6 +922,9 @@ export class SessionCoordination {
     try {
       try {
         await this.deactivate();
+        const queued = await this.writes.last();
+
+        if (queued) throw queued;
       } finally {
         try {
           await this.writes.keep();
