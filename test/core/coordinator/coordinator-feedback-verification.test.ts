@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFile, realpath, writeFile } from 'node:fs/promises';
+import { readFile, realpath, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
+import { NativeStopTimeout } from '../../../src/agents/shutdown.js';
+import * as context from '../../../src/core/review/review-context.js';
 import * as files from '../../../src/persistence/open-file.js';
 import type { ReviewerResult } from '../../../src/core/review/reviewers.js';
 import { when } from '../../fixtures/coordinator.js';
@@ -221,31 +223,53 @@ test('a target that differs from the correction digests stops verification befor
   assert.match(run.notices, /edits do not match its screened digests/);
 });
 
-test('a target edited while verification stages its copy stops before launch', async (t) => {
-  const open = files.openWithoutSymlinks;
-  const rounds: Round[] = [];
-  let edited = false;
+test.for(['edited', 'removed'] as const)(
+  'a target %s while verification stages its copy stops before launch',
+  async (change, t) => {
+    const open = files.openWithoutSymlinks;
+    const rounds: Round[] = [];
+    let edited = false;
 
-  vi.spyOn(files, 'openWithoutSymlinks').mockImplementation(
-    async (path, ...rest) => {
-      // the verification copy opens non-target files only after discovery's reviewers ran
-      if (
-        !edited &&
-        rounds.length === 1 &&
-        String(path).endsWith('helper.md')
-      ) {
-        edited = true;
-        await writeFile(join(dirname(String(path)), 'plan.md'), 'edited\n');
-      }
+    vi.spyOn(files, 'openWithoutSymlinks').mockImplementation(
+      async (path, ...rest) => {
+        // the verification copy opens non-target files only after discovery's reviewers ran
+        if (
+          !edited &&
+          rounds.length === 1 &&
+          String(path).endsWith('helper.md')
+        ) {
+          edited = true;
+          const target = join(dirname(String(path)), 'plan.md');
 
-      return open(path, ...rest);
-    },
+          if (change === 'edited') await writeFile(target, 'edited\n');
+          else await unlink(target);
+        }
+
+        return open(path, ...rest);
+      },
+    );
+
+    const run = await verifying(t, { rounds });
+    assert.equal(edited, true);
+    assert.equal(run.rounds.length, 1);
+    assert.match(run.notices, /Review stopped: The working tree changed/);
+  },
+);
+
+test('a listing that fails before the discovery correction stops verification as a staging refusal', async (t) => {
+  vi.spyOn(context, 'checkoutListing').mockRejectedValueOnce(
+    Object.assign(new Error('EACCES: permission denied, scandir'), {
+      code: 'EACCES',
+    }),
   );
 
-  const run = await verifying(t, { rounds });
-  assert.equal(edited, true);
+  const run = await verifying(t);
   assert.equal(run.rounds.length, 1);
-  assert.match(run.notices, /Review stopped: The working tree changed/);
+
+  assert.match(
+    run.notices,
+    /Review stopped: The working-tree copy could not be staged: EACCES/,
+  );
 });
 
 test('verification sends mechanical failures to reviewers instead of a correction turn', async (t) => {
@@ -266,4 +290,55 @@ test('verification sends mechanical failures to reviewers instead of a correctio
     ),
     false,
   );
+});
+
+test('a listing that times out stopping Git ends the review before the discovery correction', async (t) => {
+  vi.spyOn(context, 'checkoutListing').mockRejectedValueOnce(
+    new NativeStopTimeout(),
+  );
+
+  const run = await verifying(t);
+  assert.equal(run.rounds.length, 1);
+  assert.match(run.notices, /The previous review outcome is uncertain/);
+
+  assert.equal(
+    run.inputs.some(({ prompt }) => prompt.includes('outside these targets')),
+    false,
+  );
+});
+
+test('an ignored reference that changes while verification stages its copy stops before launch', async (t) => {
+  const linked = `${corrected}\nRead [the guide](guide.md).\n`;
+  const open = files.openWithoutSymlinks;
+  const rounds: Round[] = [];
+  let edited = false;
+
+  vi.spyOn(files, 'openWithoutSymlinks').mockImplementation(
+    async (path, ...rest) => {
+      if (
+        !edited &&
+        rounds.length === 1 &&
+        String(path).endsWith('helper.md')
+      ) {
+        edited = true;
+        await writeFile(join(dirname(String(path)), 'guide.md'), '# Flags\n');
+      }
+
+      return open(path, ...rest);
+    },
+  );
+
+  const run = await verifying(t, {
+    before: async (root) => {
+      await writeFile(join(root, '.gitignore'), 'guide.md\n');
+      await writeFile(join(root, 'guide.md'), '# Guide\n');
+    },
+    correct: (root) => writeFile(join(root, 'plan.md'), linked),
+    screened: { 'plan.md': sha256(linked) },
+    rounds,
+  });
+
+  assert.equal(edited, true);
+  assert.equal(run.rounds.length, 1);
+  assert.match(run.notices, /Review stopped: The working tree changed/);
 });

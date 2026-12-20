@@ -147,6 +147,23 @@ function targetState(root: string, cwd: string, snapshot: Snapshot) {
   };
 }
 
+/** the local references mechanical checks read, which a working-tree copy can omit. */
+export async function checkedReferences(
+  cwd: string,
+  root: string,
+  control: string,
+  snapshot: Snapshot,
+  signal: AbortSignal,
+) {
+  return referenceState(
+    await localReferences(cwd, root, snapshot, signal),
+    root,
+    control,
+    snapshot,
+    signal,
+  );
+}
+
 /** references to targets use the target snapshot. other local links and citations may resolve to ignored files. */
 async function referenceState(
   paths: Iterable<string>,
@@ -182,11 +199,13 @@ async function referenceState(
   return inputs;
 }
 
+type References = Awaited<ReturnType<typeof referenceState>>;
+
 export interface ScreenedReview {
   root: string;
   git: string[];
   targets: ReturnType<typeof targetState>;
-  references?: Awaited<ReturnType<typeof referenceState>>;
+  references?: References;
   listing?: Listing;
 }
 
@@ -247,15 +266,14 @@ export async function captureScreen(
   const targets = targetState(root, cwd, snapshot);
   const screen: ScreenedReview = { root, git, targets, listing };
 
-  if (git.length) {
-    screen.references = await referenceState(
-      await localReferences(cwd, root, snapshot, signal),
+  if (git.length)
+    screen.references = await checkedReferences(
+      cwd,
       root,
       control,
       snapshot,
       signal,
     );
-  }
 
   return screen;
 }
@@ -284,26 +302,25 @@ export async function checkCorrectionInputs(
     cwd,
     control,
     signal,
-    screen,
+    references,
   }: {
     root: string;
     cwd: string;
     control: string;
     signal: AbortSignal;
-    screen?: ScreenedReview;
+    references?: References;
   },
 ) {
-  if (screen?.references) {
+  if (references) {
     const current = await referenceState(
-      screen.references.keys(),
+      references.keys(),
       root,
       control,
       snapshot,
       signal,
     );
 
-    if (!isDeepStrictEqual(screen.references, current))
-      throw new CheckoutChanged();
+    if (!isDeepStrictEqual(references, current)) throw new CheckoutChanged();
   }
 
   const live = await read().catch((error: unknown) => {

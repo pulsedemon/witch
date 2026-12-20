@@ -2,7 +2,12 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { opencodeConnected } from '../../agents/opencode/connection.js';
-import { joinStops, NativeStop, stopDeadline } from '../../agents/shutdown.js';
+import {
+  joinStops,
+  NativeStop,
+  NativeStopTimeout,
+  stopDeadline,
+} from '../../agents/shutdown.js';
 import type { AgentStopOptions, ReviewHold } from '../../agents/types.js';
 import { ReviewLifetime } from './review-lifetime.js';
 import { errorMessage } from '../../errors.js';
@@ -19,6 +24,7 @@ import {
 } from './expanded-review.js';
 import {
   checkCorrectionInputs,
+  checkedReferences,
   checkoutListing,
   checkScreen,
   CheckoutChanged,
@@ -29,6 +35,7 @@ import {
 import {
   contextBudget,
   ExpandedReviewRefusal,
+  stagingFailure,
   type StagingKind,
 } from './review-staging.js';
 import type { ReviewExpansion } from './expanded-review.js';
@@ -684,7 +691,13 @@ async function runReview(
       await checkRepairComparisons(root, conflict, outgoingPatch, signal);
   }
 
-  const inputs = { root, cwd, control, signal, screen: host.screen };
+  const inputs = {
+    root,
+    cwd,
+    control,
+    signal,
+    references: host.screen?.references,
+  };
 
   for (const number of prepared ? [2] : [1, 2]) {
     const verificationBlockers = verification?.blockers.length || undefined;
@@ -696,7 +709,12 @@ async function runReview(
     const tip = committed ?? pushed;
 
     if (correctionListing && 'error' in correctionListing)
-      throw correctionListing.error;
+      stagingFailure(
+        correctionListing.error,
+        signal,
+        undefined,
+        'working-tree copy',
+      );
 
     const context = reviewContext({
       root,
@@ -765,6 +783,12 @@ async function runReview(
     const beforeChecks =
       number === 1 && outgoingPatch !== undefined && !conflict
         ? snapshot.texts
+        : undefined;
+
+    // the copy can omit what these checks read, so reviewers must judge their findings against the same references
+    const references =
+      feedback && !tip && context
+        ? await checkedReferences(cwd, root, control, snapshot, signal)
         : undefined;
 
     let failures = await check(snapshot, committed, host.stagingFailed);
@@ -989,9 +1013,12 @@ async function runReview(
         try {
           if (staging) await bounded(() => staging);
 
-          // staging copies the checked target bytes, so a target edited before or during it would otherwise go unseen
-          if (feedback && !tip && !same((await read()).texts, checkedOut))
-            throw new CheckoutChanged();
+          // a target or checked reference replaced, removed or edited before or during staging would otherwise go unseen
+          if (feedback && !tip)
+            await checkCorrectionInputs(snapshot, read, {
+              ...inputs,
+              references,
+            });
 
           signal.throwIfAborted();
           const names = reviewers.map(({ name }) => name);
@@ -1206,7 +1233,7 @@ async function runReview(
       ).then(
         (listing) => ({ listing }),
         (error: unknown) => {
-          if (signal.aborted) throw error;
+          if (signal.aborted || error instanceof NativeStopTimeout) throw error;
 
           return { error };
         },
