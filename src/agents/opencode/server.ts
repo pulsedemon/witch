@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, readdir, rename, rm } from 'node:fs/promises';
+import { mkdir, readdir, rm } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { errorMessage } from '../../errors.js';
@@ -73,13 +73,17 @@ export function launchEnvironment(configHome: string): NodeJS.ProcessEnv {
   };
 }
 
-/** a home `<id>` has the lock file `<id>.lock` beside it, created first and held by the wrapper and, through an inherited descriptor, its server. */
+/**
+ * a home `<id>` has the lock file `<id>.lock` beside it, created first and held by the wrapper and, through an inherited
+ * descriptor, its server.
+ */
 const homeLock =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.lock$/;
 
 /**
  * removes the homes whose lock nothing holds: a wrapper killed before it could stop its server, or one whose stop
- * wasn't confirmed, leaves its home until both processes are gone. a failure leaves the rest for a later launch.
+ * wasn't confirmed, leaves its home until both processes are gone. a home that can't be removed keeps its lock file
+ * for a later launch.
  */
 async function removeAbandoned(homes: string): Promise<void> {
   for (const name of await readdir(homes)) {
@@ -101,6 +105,8 @@ async function removeAbandoned(homes: string): Promise<void> {
       });
 
       await rm(file, { force: true });
+    } catch {
+      // the others can still go
     } finally {
       await lock.close();
     }
@@ -122,38 +128,48 @@ interface Home {
 async function emptyConfigHome(homes: string): Promise<Home> {
   try {
     await mkdir(homes, { recursive: true, mode: 0o700 });
-    await removeAbandoned(homes).catch(() => {});
-    const directory = join(homes, randomUUID());
-    const file = `${directory}.lock`;
 
-    // locked under a name no launch removes, since Linux takes the lock after the open
-    const lock = await openLocked(
-      `${directory}.new`,
-      constants.O_RDWR | constants.O_CREAT | constants.O_EXCL,
-      { mode: 0o600 },
+    // serialize the sweep with creation: Linux takes a file's lock after the open, where a sweep could remove it first
+    const turn = await openLocked(
+      homes,
+      constants.O_RDONLY | constants.O_DIRECTORY,
     );
 
     try {
-      await rename(`${directory}.new`, file);
-      await mkdir(directory, { mode: 0o700 });
-    } catch (error) {
-      await lock.close();
+      await removeAbandoned(homes).catch(() => {});
+      const directory = join(homes, randomUUID());
+      const file = `${directory}.lock`;
 
-      throw error;
+      const lock = await openLocked(
+        file,
+        constants.O_RDWR | constants.O_CREAT | constants.O_EXCL,
+        { mode: 0o600 },
+      );
+
+      try {
+        await mkdir(directory, { mode: 0o700 });
+      } catch (error) {
+        await rm(file, { force: true }).catch(() => {});
+        await lock.close();
+
+        throw error;
+      }
+
+      return {
+        directory,
+        lock,
+        remove: async () => {
+          try {
+            await rm(directory, { recursive: true, force: true });
+            await rm(file, { force: true });
+          } finally {
+            await lock.close();
+          }
+        },
+      };
+    } finally {
+      await turn.close();
     }
-
-    return {
-      directory,
-      lock,
-      remove: async () => {
-        try {
-          await rm(directory, { recursive: true, force: true });
-          await rm(file, { force: true });
-        } finally {
-          await lock.close();
-        }
-      },
-    };
   } catch (error) {
     const refused = ['EPERM', 'EACCES'].includes(
       (error as NodeJS.ErrnoException).code ?? '',
@@ -226,10 +242,8 @@ export async function startServer({
     lock,
     remove,
   } = await interruptibleRead(() => created, signal).catch((error: unknown) => {
-    void created.then(
-      ({ remove }) => remove(),
-      () => {},
-    );
+    // a removal that fails leaves the lock file for a later launch
+    void created.then(({ remove }) => remove()).catch(() => {});
 
     throw error;
   });

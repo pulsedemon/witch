@@ -34,8 +34,8 @@ if (process.env.OPENROUTER_API_KEY !== 'stored-key')
     'Refusing to record a launch without the fixture OpenRouter key',
   );
 
-/** whether descriptor 3 is the lock file beside the config home, which the wrapper passes holding its lock. */
-function holdsLock() {
+/** whether descriptor 3 is the lock file beside the config home. this shows the descriptor arrived, not that it is locked. */
+function inheritsLockFile() {
   try {
     const held = fstatSync(3);
     const file = statSync(`${process.env.XDG_CONFIG_HOME}.lock`);
@@ -53,7 +53,7 @@ writeFileSync(
     env: process.env,
     reads,
     home: existsSync(process.env.XDG_CONFIG_HOME),
-    lock: holdsLock(),
+    lockFile: inheritsLockFile(),
   }),
 );
 

@@ -349,8 +349,8 @@ OpencodeClient.prototype.listen = function (receive, signal) {
         reads: string[];
         /** whether the config home existed as the server started. */
         home: boolean;
-        /** whether the server held the lock file beside its home. */
-        lock: boolean;
+        /** whether the server inherited a descriptor to the lock file beside its home. */
+        lockFile: boolean;
       },
   };
 }
@@ -373,12 +373,12 @@ test('an opencode familiar runs its prompt on a read-only agent at the routed mo
     },
   ]);
 
-  const { env, home, lock } = await f.launch();
+  const { env, home, lockFile } = await f.launch();
   // in the directory Witch named, which an agent that writes scratch can't reach, not under the wrapper's TMPDIR
   assert.equal(dirname(env.XDG_CONFIG_HOME!), f.homes);
   assert.equal(home, true);
-  // the server held the home's lock file, so a later launch leaves the home while the server lives
-  assert.equal(lock, true);
+  // the server inherited the lock file's descriptor; the orphaned server test shows the lock stays held
+  assert.equal(lockFile, true);
   assert.deepEqual(await readdir(f.homes), []);
 
   assert.deepEqual(
@@ -778,6 +778,8 @@ test('a launch removes the homes whose lock nothing holds and keeps the rest', a
         await mkdir(join(homes, name), { recursive: true });
 
       await writeFile(join(homes, `${abandoned}.lock`), '');
+      // a launch that died after creating its lock file and before its home
+      await writeFile(join(homes, `${randomUUID()}.lock`), '');
       await writeFile(join(homes, 'unrelated.lock'), '');
 
       holder = await openLocked(
