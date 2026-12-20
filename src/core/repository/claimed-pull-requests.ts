@@ -1,7 +1,11 @@
 import { errorMessage } from '../../errors.js';
 import { githubReference } from '../coordination/coordination-state.js';
 import type { TaskClaim } from '../coordination/coordination-state.js';
-import { observeReviews, open } from '../review/feedback-receipts.js';
+import {
+  observeReviews,
+  open,
+  retireResolved,
+} from '../review/feedback-receipts.js';
 import type { FeedbackState } from '../review/feedback-receipts.js';
 import { readGitHubReviews } from '../review/github-reviews.js';
 import type { GitHubReviews } from '../review/github-reviews.js';
@@ -14,7 +18,7 @@ import type { RepositoryWatch } from './repository.js';
 export interface ClaimedHost {
   claim(): TaskClaim | undefined;
 
-  /** the checked-out branch and the pull request the repository watch confirmed for it. */
+  /** the checked-out branch and what the repository watch confirmed about its pull request. */
   checkout(): Checkout;
 
   saved(url: string): FeedbackState | undefined;
@@ -49,6 +53,8 @@ interface Watched {
 interface Checkout {
   branch?: string;
   url?: string;
+  /** the repository watch confirmed the branch has no pull request. */
+  absent?: boolean;
 }
 
 /** how long a pull request read stands before the next, as for the repository watch's followed pull requests. */
@@ -67,15 +73,18 @@ const describe = (events: Event[]) => events.map(({ text }) => text).join('; ');
 const same = (a: string | undefined, b: string | undefined) =>
   a?.toLowerCase() === b?.toLowerCase();
 
-/** a confirmed checkout pull request identifies it; before that, its branch name does. */
+/** a confirmed checkout pull request identifies it; while its lookup is pending, its branch name does. */
 const checkedOut = (pr: PullRequest, checkout: Checkout) =>
-  checkout.url ? same(pr.url, checkout.url) : pr.branch === checkout.branch;
+  checkout.url
+    ? same(pr.url, checkout.url)
+    : !checkout.absent && pr.branch === checkout.branch;
 
 function feedbackEvents(
   saved: FeedbackState | undefined,
   source: GitHubReviews,
 ): Event[] {
-  const state = observeReviews(saved, source);
+  // the checked-out controller retires a failed batch whose findings all resolved, so it waits for nothing
+  const state = retireResolved(observeReviews(saved, source));
 
   const unhandled = state.items.filter(
     (item) => open(item) && item.status !== 'handled',
@@ -169,6 +178,12 @@ export class ClaimedPullRequests {
       for (const url of [...this.watched.keys()])
         if (!this.urls().includes(url)) this.watched.delete(url);
     } else if (!checkout) return;
+
+    const current = this.host.checkout();
+
+    // the checkout's own handlers take over its pull request, and leaving it needs a fresh read
+    for (const [url, watched] of [...this.watched])
+      if (checkedOut(watched.pullRequest, current)) this.watched.delete(url);
 
     // a poll in flight read the old membership or checkout
     this.generation++;
@@ -411,13 +426,13 @@ export function watchClaimed(
 ): () => void {
   const checkout = () => {
     const status = repository.snapshot;
+    // the watch attaches a pull request read only to the branch it was read for
+    const pullRequest = status?.pullRequest ?? status?.pullRequestDropped;
 
     return {
       branch: status?.branch,
-      url:
-        status?.branch === status?.pullRequest?.branch
-          ? status?.pullRequest?.url
-          : undefined,
+      url: pullRequest?.url,
+      absent: !!status?.pullRequestAbsent,
     };
   };
 

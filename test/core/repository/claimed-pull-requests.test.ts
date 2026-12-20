@@ -4,6 +4,7 @@ import { ClaimedPullRequests } from '../../../src/core/repository/claimed-pull-r
 import type { PullRequest } from '../../../src/core/repository/pull-requests.js';
 import type { TaskClaim } from '../../../src/core/coordination/coordination-state.js';
 import { observeReviews } from '../../../src/core/review/feedback-receipts.js';
+import { FeedbackController } from '../../../src/core/review/feedback-controller.js';
 import type { FeedbackState } from '../../../src/core/review/feedback-receipts.js';
 import type { GitHubReviews } from '../../../src/core/review/github-reviews.js';
 import { reviewSource } from '../../fixtures/github-reviews.js';
@@ -54,6 +55,7 @@ function harness(references: string[]) {
     checkout: { branch: 'feat/1', url: url(1) } as {
       branch?: string;
       url?: string;
+      absent?: boolean;
     },
   };
 
@@ -499,4 +501,86 @@ test('reporting feedback leaves the saved review state unchanged', async (t) => 
   await h.settle();
   assert.equal(h.notices.length, 1);
   assert.deepEqual(saved, before);
+});
+
+test('a failed batch whose findings all resolved waits for no retry', async (t) => {
+  const h = harness([ref(4)]);
+  t.onTestFinished(() => h.watch.close());
+  const pull = pr(4);
+  const source = reviews(pull);
+
+  source.threads = source.threads.map((thread) => ({
+    ...thread,
+    isResolved: true,
+  }));
+
+  h.pulls.set(url(4), pull);
+  h.sources.set(url(4), source);
+  const observed = observeReviews(undefined, source);
+  const thread = observed.items.find(({ kind }) => kind === 'thread')!;
+
+  h.saved.set(url(4), {
+    ...observed,
+    items: observed.items.map((item) =>
+      item === thread ? { ...item, status: 'blocked' } : item,
+    ),
+    batch: {
+      id: '00000000-0000-4000-8000-000000000002',
+      claim: '00000000-0000-4000-8000-000000000001',
+      owner: 'conversation',
+      pullRequest: pull,
+      items: [{ id: thread.id, version: thread.version }],
+      packet: 'packet.md',
+      result: 'result.json',
+      reason: 'push failed',
+    },
+  });
+
+  h.watch.update();
+  await h.settle();
+
+  assert.deepEqual(h.notices, [
+    `Claimed pull request #4 at 4444444 has 1 unhandled review finding. Its branch feat/4 isn't checked out, so Witch handles it only once it is.`,
+  ]);
+});
+
+test('a branch confirmed to have no pull request hides no claimed pull request of the same name', async (t) => {
+  const h = harness([ref(7)]);
+  t.onTestFinished(() => h.watch.close());
+  h.pulls.set(url(7), pr(7, { branch: 'feat/1', mergeable: 'CONFLICTING' }));
+  h.state.checkout = { branch: 'feat/1', absent: true };
+  h.watch.update();
+  await h.settle();
+  assert.equal(h.watch.context().length, 1);
+});
+
+test('a pull request the checkout took over needs a fresh read once the checkout leaves it', async (t) => {
+  const h = harness([ref(2)]);
+  t.onTestFinished(() => h.watch.close());
+  h.pulls.set(url(2), pr(2, { mergeable: 'CONFLICTING' }));
+  h.watch.update();
+  await h.settle();
+  assert.equal(h.watch.context().length, 1);
+  h.state.checkout = { branch: 'feat/2', url: url(2) };
+  h.watch.update(true);
+  await h.settle();
+  h.pulls.set(url(2), new Error('HTTP 502'));
+  h.state.checkout = { branch: 'feat/1', url: url(1) };
+  h.watch.update(true);
+  await h.settle();
+  assert.deepEqual(h.watch.context(), []);
+});
+
+test('the saved review state a watch reads is found whatever the case of its URL', () => {
+  const state = {
+    pullRequest: pr(4, { url: url(4, 'Team/Project') }),
+    items: [],
+  };
+
+  // saved() reads only the record, so the rest of the host stays out
+  const controller = new FeedbackController({
+    record: () => ({ copilotReviews: [state] }),
+  } as unknown as ConstructorParameters<typeof FeedbackController>[0]);
+
+  assert.equal(controller.saved(url(4)), state);
 });

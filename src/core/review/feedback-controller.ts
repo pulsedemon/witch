@@ -89,11 +89,14 @@ export class FeedbackController {
 
   constructor(private readonly host: ReviewHost) {}
 
-  /** the saved feedback state of the pull request at `url`, read without changing it. */
+  /** the saved feedback state of the pull request at `url`, in any case, read without changing it. */
   saved(url: string): FeedbackState | undefined {
-    const record = this.host.record();
-
-    return record && this.state(record, url);
+    return this.host
+      .record()
+      ?.copilotReviews?.find(
+        ({ pullRequest }) =>
+          pullRequest.url.toLowerCase() === url.toLowerCase(),
+      );
   }
 
   activate(): void {
