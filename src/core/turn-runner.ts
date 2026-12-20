@@ -69,11 +69,8 @@ import {
   compactionThreshold,
   defaultCompactionPercent,
 } from './compaction-policy.js';
-import { purposes, type TurnKind } from './turn-purposes.js';
-
-function unsentInput(): TurnResult {
-  return { status: 'interrupted', text: '', inputUnsent: true };
-}
+import { purposes, unsentInput, type TurnKind } from './turn-purposes.js';
+import { sameProject } from './answer-project.js';
 
 interface TurnOptions extends TurnNotice {
   placement?: TurnPlacement;
@@ -990,7 +987,7 @@ export class TurnRunner {
 
       if (provisional) saveRow();
 
-      // a refused answer never reaches its runtime, so its row waits for the input write
+      // an answer's row appears at its input write, after the project check that can still refuse it
       const show = () =>
         !silent &&
         this.host.display({
@@ -1007,6 +1004,7 @@ export class TurnRunner {
       let steering: Promise<void> | undefined;
       let sentContext: readonly string[] | undefined;
       let inputSent = false;
+      const ended = new AbortController();
 
       const choice =
         !answer && kind !== 'handoff'
@@ -1162,9 +1160,13 @@ export class TurnRunner {
               const sending = session.send(input.prompt, {
                 ...submission,
                 ...(answer && {
-                  canStart: async () =>
-                    (await this.memory.scopePaths(conversation.cwd)).project ===
-                    scope.project,
+                  canStart: () =>
+                    sameProject(
+                      this.memory,
+                      conversation.cwd,
+                      scope.project,
+                      ended.signal,
+                    ),
                   onWrite: (kind) => kind === 'input' && show(),
                 }),
                 skill: skillCall(prompt, this.host.snapshot().skills),
@@ -1212,6 +1214,7 @@ export class TurnRunner {
                 await recordPeerAnswers(result, requests, this.coordination!);
             } finally {
               stopResend?.();
+              ended.abort();
             }
           }
         }
