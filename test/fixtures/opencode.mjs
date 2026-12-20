@@ -1,4 +1,4 @@
-// a scripted stand-in for `opencode serve`: the routes and events the familiar wrapper reads, as opencode 2.4.6 sends them.
+// a scripted stand-in for `opencode serve`: the routes and events the familiar wrapper reads, as the pinned opencode sends them.
 // the first argument is the mode, which the launcher script supplies since the wrapper passes the server no Witch variables.
 import {
   appendFileSync,

@@ -40,7 +40,7 @@ test("the stored key is OpenRouter's credential that opencode lists first: flagg
     'flagged-key',
   );
 
-  // opencode 2.4.6's `auth export` marks this older credential active too
+  // the pinned opencode's `auth export` marks this older credential active too
   assert.equal(
     storedKey(
       await opencodeHome([
