@@ -651,9 +651,11 @@ export class TurnRunner {
     await this.host
       .operate(async () => {
         const requests = await this.coordination!.beginAnswer();
-        ran = requests.length > 0;
 
-        if (ran) await this.run(answerInstruction, 'answer', { requests });
+        if (!requests.length) return;
+
+        const turn = await this.run(answerInstruction, 'answer', { requests });
+        ran = !turn?.inputUnsent;
       })
       .finally(() => this.host.publish({ answering: false }));
 
@@ -693,6 +695,7 @@ export class TurnRunner {
     const scope = await this.memory.scopePaths(this.host.conversation().cwd);
 
     const held = () =>
+      options.requests?.some(({ project }) => project !== scope.project) ||
       options.placement?.canStart() === false ||
       (options.queued && this.host.deliveryHeld());
 

@@ -396,6 +396,7 @@ export class CoordinationStore {
     conversation: string,
     deadline: number,
     verify: Verify,
+    onCloseError?: (error: unknown) => void,
   ): Promise<{ attempted: PeerRequest[]; requests: PeerRequest[] }> {
     return this.transact(peerRequests, deadline, async (stored) => {
       const ledger = await this.reconcile(await this.read(), deadline);
@@ -431,6 +432,7 @@ export class CoordinationStore {
           requests: parties(requests, project, conversation),
         },
         next: requests,
+        onCloseError,
       };
     });
   }
@@ -1355,21 +1357,31 @@ export class CoordinationStore {
   private async transact<T, R>(
     stored: StoredList<T>,
     deadline: number,
-    change: (items: T[]) => Promise<{ result: R; next?: T[] }>,
+    change: (items: T[]) => Promise<{
+      result: R;
+      next?: T[];
+      onCloseError?: (error: unknown) => void;
+    }>,
   ): Promise<R> {
     const lock = await this.lock(deadline);
+    let onCloseError: ((error: unknown) => void) | undefined;
 
     try {
-      const { result, next } = await change(await this.list(stored));
+      const update = await change(await this.list(stored));
 
-      if (next) {
+      if (update.next) {
         checkDeadline(deadline);
-        await writeJson(join(this.directory, stored.file), next);
+        await writeJson(join(this.directory, stored.file), update.next);
+        onCloseError = update.onCloseError;
       }
 
-      return result;
+      return update.result;
     } finally {
-      await lock.close();
+      await lock.close().catch((error: unknown) => {
+        if (!onCloseError) throw error;
+
+        onCloseError(error);
+      });
     }
   }
 
