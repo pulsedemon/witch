@@ -128,6 +128,8 @@ export async function startServer({
   let child: ChildProcess;
 
   try {
+    signal.throwIfAborted();
+
     child = nativeLaunch(executable, (real) => {
       const [command, ...leading] = withoutReads(real, denied);
 

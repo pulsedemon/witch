@@ -17,7 +17,7 @@ const integrationsSchema = z.array(
 /** `opencode auth list --format json`'s output, which names each integration and how it connects but never its secret. */
 export type ListIntegrations = (signal: AbortSignal) => Promise<string>;
 
-/** runs a pinned `opencode auth` command in the environment its familiar servers get, so it sees exactly the credentials they will. */
+/** runs a pinned `opencode auth` command with its familiar servers' empty config home, on the data directory where opencode stores the user's credentials. */
 export async function opencodeAuth(
   args: readonly string[],
   signal: AbortSignal,
@@ -29,6 +29,8 @@ export async function opencodeAuth(
   const configHome = await emptyConfigHome();
 
   try {
+    // execFile spawns its child even when the signal has already aborted
+    signal.throwIfAborted();
     let output!: PromiseWithChild<{ stdout: string }>;
 
     nativeLaunch(executable, (command) => {

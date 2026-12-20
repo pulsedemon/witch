@@ -34,12 +34,20 @@ export async function openrouterKey(
   signal: AbortSignal,
   credentials: ExportCredentials = exportCredentials,
 ): Promise<string> {
-  const key = credentialsSchema
-    .parse(JSON.parse(await credentials(signal)))
-    .find(
-      ({ integrationID, active }) =>
-        integrationID === opencodeProvider && active,
-    )?.value.key;
+  let stored: z.infer<typeof credentialsSchema>;
+
+  try {
+    stored = credentialsSchema.parse(JSON.parse(await credentials(signal)));
+  } catch {
+    signal.throwIfAborted();
+
+    // the command's error carries its output and a parse error quotes its input, either of which can hold a key
+    throw new Error("Could not read opencode's stored credentials");
+  }
+
+  const key = stored.find(
+    ({ integrationID, active }) => integrationID === opencodeProvider && active,
+  )?.value.key;
 
   if (!key) throw new Error('OpenRouter has no active stored key');
 
