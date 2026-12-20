@@ -159,6 +159,30 @@ test.for(['before', 'after'] as const)(
   },
 );
 
+test.for([
+  { collected: true, clause: /can arrive separately as file reviews$/ },
+  { collected: false, clause: /the reports of reviewer$/ },
+])(
+  'a switch after every wrapper left promises a report only when one was collected ($collected)',
+  ({ collected, clause }) => {
+    const lifetime = new ReviewLifetime();
+    lifetime.beginReviewerLaunch(1, ['reviewer']);
+    void lifetime.track(Promise.withResolvers().promise);
+
+    if (collected) lifetime.reportCollected();
+
+    lifetime.stoppedBy('a runtime switch');
+    void lifetime.preserve(new Error('switch'), false);
+
+    assert.match(
+      lifetime.interruptedRound!,
+      /^round 1 was stopped by a runtime switch before it settled the reports of reviewer/,
+    );
+
+    assert.match(lifetime.interruptedRound!, clause);
+  },
+);
+
 test('an interrupted round names its reviewer, whose later report still arrives', async (t) => {
   const { h, reviewing, workers } = await gatedReview(t, [claudeRoute]);
   const worker = workers[0]!;

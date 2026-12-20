@@ -135,6 +135,8 @@ export class ReviewLifetime {
   private reviewersStarted = false;
   private isRetained = false;
   private cause?: string;
+  private reportsCanArrive = false;
+  private collected = false;
   private unsettled?: { round: number; reviewers: readonly string[] };
 
   /** the targets being read; a review with no live target holds none. */
@@ -179,24 +181,30 @@ export class ReviewLifetime {
   beginReviewerLaunch(round: number, reviewers: readonly string[]): void {
     this.reviewersStarted = true;
     this.unsettled = { round, reviewers };
+    this.collected = false;
+  }
+
+  /** a completed report is held for delivery, which outlasts its reviewer's registration. */
+  reportCollected(): void {
+    this.collected = true;
   }
 
   acceptReports(): void {
     this.unsettled = undefined;
   }
 
-  /** names a stop that is not a plain interruption. the first cause wins, since later stops only join it. */
+  /** the first cause wins, since later stops only join it. */
   stoppedBy(cause: string): void {
     this.cause ??= cause;
   }
 
   /** what a stop interrupted, for a round whose reviewers launched and whose reports Witch hadn't accepted. */
   get interruptedRound(): string | undefined {
-    if (!this.signal.aborted || !this.unsettled) return;
+    if (!this.signal.aborted || !this.unsettled || !this.cause) return;
 
     const { round, reviewers } = this.unsettled;
 
-    return `round ${round} was stopped by ${this.cause ?? 'an interruption'} before it settled the reports of ${reviewers.join(', ')}${this.isRetained ? '; verified reports from the round can arrive separately as file reviews' : ''}`;
+    return `round ${round} was stopped by ${this.cause} before it settled the reports of ${reviewers.join(', ')}${this.reportsCanArrive ? '; verified reports from the round can arrive separately as file reviews' : ''}`;
   }
 
   track<T>(batch: Promise<T>): Promise<T> {
@@ -210,16 +218,19 @@ export class ReviewLifetime {
     });
   }
 
-  preserve(reason: Error): Promise<unknown> | undefined {
+  /** `admitted` says a registered reviewer stays. it or a collected report lets the batch still deliver one. */
+  preserve(reason: Error, admitted: boolean): Promise<unknown> | undefined {
     if (!this.batch || !this.reviewersStarted || this.signal.aborted) return;
 
     this.isRetained = true;
+    this.reportsCanArrive = admitted || this.collected;
     this.loop.abort(reason);
 
     return this.batch;
   }
 
   async stop(reason: Error): Promise<void> {
+    this.stoppedBy('an interruption');
     this.workers.abort(reason);
     this.loop.abort(reason);
 
