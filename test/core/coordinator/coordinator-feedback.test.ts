@@ -1064,7 +1064,8 @@ test('a user prompt retries findings a failed step blocked', async (t) => {
       ),
   );
 
-  assert.ok(
+  // the notice is its own snapshot item, published after the record write
+  await until('the retry notice', () =>
     x.c.snapshot.items.some(
       ({ text }) =>
         text.startsWith('Watching reviews on #') &&

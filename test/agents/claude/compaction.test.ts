@@ -1,65 +1,143 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
-import type { AgentEvent } from '../../../src/agents/types.js';
-import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import { test, vi } from 'vitest';
 import {
-  fixture,
   content,
+  fixture,
   frameWriter,
-  jsonLines,
+  scriptedFixture,
 } from '../../fixtures/claude-adapter.js';
-import { settled, until, within } from '../../fixtures/within.js';
+import type { ClaudeChild } from '../../fixtures/claude-adapter.js';
+import { settled, within } from '../../fixtures/within.js';
 import { state } from '../../fixtures/claude-background.js';
 
 async function scripted(sessionState = true) {
-  const events: AgentEvent[] = [];
-
-  const f = await fixture((e) => events.push(e), 'compaction', {
-    sessionState,
-  });
-
+  const f = await scriptedFixture('compaction', sessionState);
   await f.session.send('seed');
-  events.length = 0;
-
-  const emit = frameWriter(
-    f.cwd,
-    (name) =>
-      events.some((e) => e.type === 'skills' && e.skills[0]?.name === name),
-    f.child,
-  );
+  f.events.length = 0;
 
   const compact = async () => {
     const result = f.session.compact();
     const isSettled = settled(result);
-    let uuid = '';
+    const [, input] = await f.child.inputs(2);
+    assert.equal(input!.message.content, '/compact');
 
-    await until('compact request', async () =>
-      readFile(join(f.cwd, 'compact.json'), 'utf8').then(
-        (s) => {
-          const message = JSON.parse(s) as {
-            uuid: string;
-            message: { content: string };
-          };
-
-          assert.equal(message.message.content, '/compact');
-          uuid = message.uuid;
-
-          return true;
-        },
-        () => false,
-      ),
-    );
-
-    return { result, uuid, settled: isSettled };
+    return { result, uuid: input!.uuid!, settled: isSettled };
   };
 
-  return { ...f, events, emit, compact };
+  return { ...f, compact };
 }
 
 const idle = state('idle');
+
+test('scripted Claude delivers each frame batch once without directory notifications', async (t) => {
+  const preload = `
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    fs.watch = () => ({ ref() {}, unref() {} });
+    syncBuiltinESMExports();
+  `;
+
+  vi.stubEnv(
+    'NODE_OPTIONS',
+    `${process.env.NODE_OPTIONS ?? ''} --import=data:text/javascript,${encodeURIComponent(preload)}`,
+  );
+
+  t.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const f = await scriptedFixture('compaction');
+  t.onTestFinished(() => f.session.close());
+
+  for (const name of ['first-frame', 'second-frame'])
+    await f.emit({
+      type: 'system',
+      subtype: 'commands_changed',
+      commands: [{ name, description: '', argumentHint: '' }],
+    });
+
+  assert.deepEqual(
+    f.events.flatMap((event) =>
+      event.type === 'skills'
+        ? event.skills
+            .map(({ name }) => name)
+            .filter(
+              (name) => name.endsWith('-frame') || name.startsWith('barrier-'),
+            )
+        : [],
+    ),
+    ['first-frame', 'barrier-1', 'second-frame', 'barrier-2'],
+  );
+});
+
+function failWake(child: ClaudeChild) {
+  return vi.spyOn(child, 'send').mockImplementationOnce((...args) => {
+    const callback = args.at(-1);
+    assert.ok(typeof callback === 'function');
+    callback(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+
+    return false;
+  });
+}
+
+test('scripted Claude accepts a frame delivered despite a failed IPC wake', async (t) => {
+  const f = await scriptedFixture('compaction');
+  t.onTestFinished(() => f.session.close());
+  const wake = failWake(f.child);
+  await f.emit(idle);
+  assert.equal(wake.mock.calls.length, 1);
+
+  assert.ok(
+    f.events.some(
+      (event) =>
+        event.type === 'skills' && event.skills[0]?.name === 'barrier-1',
+    ),
+  );
+});
+
+for (const check of ['snapshot', 'pending'] as const)
+  for (const delivered of [false, true]) {
+    const outcome = delivered
+      ? 'accepts the final barrier despite a failed IPC wake'
+      : 'reports the failed IPC wake when the barrier is missing';
+
+    test(`scripted Claude ${outcome} on close with a ${check} check`, async (t) => {
+      const f = await fixture();
+      t.onTestFinished(() => f.session.close());
+      const wake = failWake(f.child);
+      const waiting = Promise.withResolvers<void>();
+      const receipt = Promise.withResolvers<boolean>();
+      const acknowledged = settled(receipt.promise);
+
+      if (delivered) void f.child.finished.then(() => receipt.resolve(true));
+
+      const received = vi.fn(() => {
+        waiting.resolve();
+
+        return check === 'pending' ? receipt.promise : acknowledged();
+      });
+
+      const emit = frameWriter(f.cwd, received, f.child, t.signal);
+      const sent = emit(idle);
+
+      await Promise.all([
+        delivered
+          ? sent
+          : assert.rejects(sent, {
+              message: /EPIPE/,
+              cause: new Error('scripted Claude closed before barrier-1'),
+            }),
+        waiting.promise.then(() => f.session.close()),
+      ]);
+
+      assert.equal(wake.mock.calls.length, 1);
+
+      if (check === 'pending') assert.equal(received.mock.calls.length, 1);
+    });
+  }
 
 const boundary = {
   type: 'system',
@@ -80,22 +158,11 @@ const result = (uuid: string) => ({
 });
 
 async function busy() {
-  const events: AgentEvent[] = [];
-  const f = await fixture((event) => events.push(event), 'background');
-
-  const emit = frameWriter(
-    f.cwd,
-    (name) =>
-      events.some((e) => e.type === 'skills' && e.skills[0]?.name === name),
-    f.child,
-  );
-
+  const f = await scriptedFixture('background');
+  const { emit } = f;
   const parent = f.session.send('initial');
   const parentDone = settled(parent);
-
-  await until('ordinary result', () =>
-    events.some((e) => e.type === 'skills' && e.skills[0]?.name === 'result-1'),
-  );
+  await f.reported('result-1');
 
   await emit({
     type: 'system',
@@ -110,16 +177,8 @@ async function busy() {
     const promise = f.session.compactDuringTurn!();
     assert.ok(promise);
     const isSettled = settled(promise);
-    let input: SDKUserMessage | undefined;
-
-    await until('raw compact input', async () => {
-      input = (
-        (await jsonLines(join(f.cwd, 'inputs.jsonl'))) as SDKUserMessage[]
-      ).find((message) => message.message.content === '/compact');
-
-      return !!input;
-    });
-
+    const [, input] = await f.child.inputs(2);
+    assert.equal(input!.message.content, '/compact');
     assert.equal(Object.hasOwn(input!, 'client_composed'), false);
 
     return { promise, uuid: input!.uuid!, settled: isSettled };
@@ -140,8 +199,6 @@ async function busy() {
 
   return {
     ...f,
-    events,
-    emit,
     compact,
     release,
     parent,
@@ -193,7 +250,7 @@ test('busy Claude compaction finishes independently and preserves the ordinary r
 });
 
 for (const source of ['automatic', 'child', 'before-start'] as const) {
-  test(`busy compact cannot use a ${source} boundary as its replacement`, async () => {
+  test(`busy compact rejects the ${source} boundary as its replacement`, async () => {
     const f = await busy();
 
     try {
@@ -422,23 +479,6 @@ test('Claude reports automatic main-session replacement without admitting child 
   }
 });
 
-/** the id of the context read the fixture holds, once it differs from `previous`. */
-async function contextRequest(cwd: string, previous = ''): Promise<string> {
-  let id = '';
-
-  await until('context read', async () =>
-    jsonLines(join(cwd, 'context-request.json')).then(([message]) => {
-      if (!message) return false;
-
-      id = (message as { request_id: string }).request_id;
-
-      return id !== previous;
-    }),
-  );
-
-  return id;
-}
-
 function contextReply(
   f: Awaited<ReturnType<typeof scripted>>,
   request_id: string,
@@ -469,7 +509,14 @@ test('Claude reports the 1M form of a model that runs below 1M', async () => {
     await f.session.selectModel('claude-b');
     await writeFile(join(f.cwd, 'hold-context'), '');
     const selecting = f.session.selectModel('claude-c');
-    await contextReply(f, await contextRequest(f.cwd), 5, 1_000_000);
+
+    await contextReply(
+      f,
+      (await f.child.pending('get_context_usage')).request_id,
+      5,
+      1_000_000,
+    );
+
     await within(selecting, 2000, 'model change');
     assert.equal(f.session.usage.longContext, undefined);
   } finally {
@@ -499,13 +546,7 @@ test('Claude awaits a fresh context read without waiting for account usage and r
   try {
     await writeFile(join(f.cwd, 'hold-usage'), '');
     await f.session.send('start usage refresh');
-
-    await until('account read', () =>
-      readFile(join(f.cwd, 'usage-request.json')).then(
-        () => true,
-        () => false,
-      ),
-    );
+    await f.child.pending('get_usage');
 
     // drain the post-turn sample before the fixture can hold a different request.
     await within(
@@ -517,11 +558,14 @@ test('Claude awaits a fresh context read without waiting for account usage and r
     await writeFile(join(f.cwd, 'hold-context'), '');
     const stale = f.session.contextUsage();
     const isSettled = settled(stale);
-    const first = await contextRequest(f.cwd);
+    const first = (await f.child.pending('get_context_usage')).request_id;
     assert.equal(isSettled(), false);
     const selecting = f.session.selectModel('claude-b');
+
     // the new model's own read proves setModel resolved, so the held sample is obsolete
-    const second = await contextRequest(f.cwd, first);
+    const second = (await f.child.pending('get_context_usage', first))
+      .request_id;
+
     await contextReply(f, first, 71, 300000);
     assert.equal(await stale, undefined);
     assert.equal(f.session.usage.context, undefined);

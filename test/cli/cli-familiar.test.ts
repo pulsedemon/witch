@@ -2,10 +2,13 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { promises as files } from 'node:fs';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
+import timers from 'node:timers/promises';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
-import { test, vi } from 'vitest';
+import { onTestFinished, test, vi } from 'vitest';
 import { ClaudeCommands } from '../../src/agents/claude/commands.js';
+import { boundMarker } from '../../src/agents/familiar-report.js';
 import type { FamiliarAction } from '../../src/agents/familiar-report.js';
 import { parseCommand } from '../../src/cli/cli-control.js';
 import { repeatAnswerInstruction } from '../../src/cli/cli-familiar.js';
@@ -15,10 +18,11 @@ import {
   watchSuspension,
 } from '../../src/cli/familiar-run.js';
 import type { ProcessIdentity } from '../../src/core/state.js';
-import { identifyProcess, runs } from '../../src/persistence/process.js';
+import { identifyProcess, ps, runs } from '../../src/persistence/process.js';
 import {
   assertEffortHooks,
   claudeFamiliar,
+  releaseClaude,
   launchedSettings,
 } from '../fixtures/claude-familiar.js';
 import {
@@ -27,9 +31,56 @@ import {
 } from '../fixtures/cli-deadline.js';
 import { killRecorded } from '../fixtures/processes.js';
 import { scratch } from '../fixtures/scratch.js';
-import { eventually, exists, until, within } from '../fixtures/within.js';
+import { exists, within, written } from '../fixtures/within.js';
 
-const escalation = ['--import', cliDeadlineHook('kill-escalation')];
+const closedInput = ['--import', cliDeadlineHook('closed-input')];
+
+function stubbornClaude(
+  mode:
+    | 'claude-closed-input-ignore-term'
+    | 'claude-closes-input-on-stop'
+    | 'ignore-term',
+  preload: string[] = [],
+  handle?: Parameters<typeof claudeFamiliar>[1],
+) {
+  return claudeFamiliar(mode, handle, undefined, [], {
+    ...(mode !== 'ignore-term' && { prompt: 'x'.repeat(1 << 20) }),
+    preload,
+    manualEscalation: true,
+  });
+}
+
+async function acknowledged(file: string, signal: AbortSignal) {
+  await files.appendFile(file, '');
+  await written(file, async () => (await readFile(file)).length > 0, signal);
+}
+
+/** Claude can handle SIGTERM before the wrapper arms its escalation. */
+async function escalate(
+  f: Awaited<ReturnType<typeof claudeFamiliar>>,
+  signal: AbortSignal,
+) {
+  await acknowledged(join(f.root, 'kill-armed'), signal);
+  await acknowledged(join(f.root, 'terminated'), signal);
+  assert.ok(f.child.kill('SIGUSR2'));
+}
+
+test('a Claude familiar signals each published request without directory notifications', async ({
+  onTestFinished,
+}) => {
+  const f = await claudeFamiliar();
+  onTestFinished(f.close);
+  const messages: unknown[] = [];
+  f.child.on('message', (message) => messages.push(message));
+  assert.equal(await f.closed, 0, f.output().stderr);
+  assert.equal(f.requests[0]!.action.kind, 'familiar-register');
+  assert.equal(f.updates().at(-1)!.progress.status, 'completed');
+
+  assert.deepEqual(
+    messages,
+    f.requests.map(() => 'posted'),
+  );
+});
 
 test('a familiar launched from a foreground Claude command is backgrounded, registers and exits 0', async () => {
   let owner: ClaudeCommands | undefined;
@@ -127,7 +178,7 @@ test('a Claude familiar with discarded stdout fails on its first pending registr
 
   try {
     assert.equal(await f.closed, 1);
-    await assert.rejects(f.launch(), { code: 'ENOENT' });
+    await assert.rejects(readFile(join(f.root, 'started')), { code: 'ENOENT' });
     assert.equal(f.requests.length, 1);
     const message = /stdout is discarded\. Keep its stdout connected/;
     assert.match(f.output().stderr, message);
@@ -137,20 +188,49 @@ test('a Claude familiar with discarded stdout fails on its first pending registr
   }
 });
 
-test("the wrapper retries a lost marker, preserves native inputs and saves the latest turn's result only after child exit", async () => {
+test("the wrapper retries a lost marker, preserves native inputs and saves the latest turn's result only after child exit", async (t) => {
+  const tmp = await scratch('witch-native-tmp-');
+  vi.stubEnv('TMPDIR', tmp);
+
+  t.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
   let registrations = 0;
 
-  const f = await claudeFamiliar('later-turn', async (request) => ({
-    kind:
-      request.action.kind === 'familiar-register'
-        ? ++registrations === 1
-          ? 'familiar-pending'
-          : 'familiar-registered'
-        : 'familiar-updated',
-  }));
+  const f = await claudeFamiliar(
+    'later-turn',
+    async (request) => ({
+      kind:
+        request.action.kind === 'familiar-register'
+          ? ++registrations === 1
+            ? 'familiar-pending'
+            : 'familiar-registered'
+          : 'familiar-updated',
+    }),
+    undefined,
+    [],
+    { preload: ['--import', cliDeadlineHook('registration-retry')] },
+  );
+
+  const waiting = new AbortController();
 
   try {
-    await f.ready();
+    const progress = f.received(
+      ({ action }) =>
+        action.kind === 'familiar-update' &&
+        action.progress.status === 'running' &&
+        action.progress.tools === 2,
+      AbortSignal.any([t.signal, waiting.signal]),
+    );
+
+    assert.equal(
+      await Promise.race([progress, f.closed]),
+      true,
+      f.output().stderr,
+    );
+
+    assert.equal(await readFile(join(f.root, 'report.txt'), 'utf8'), '');
 
     assert.equal(
       f.updates().some((action) => action.progress.status !== 'running'),
@@ -202,19 +282,10 @@ test("the wrapper retries a lost marker, preserves native inputs and saves the l
     ]);
 
     assert.equal(launch.mark, 'kept');
-    assert.equal(launch.tmp, process.env.TMPDIR);
-    await writeFile(join(f.root, 'exit'), 'yes');
+    assert.equal(launch.tmp, tmp);
+    await releaseClaude(f.root, 'exit');
     assert.equal(await f.closed, 0, f.output().stderr);
     assert.equal(f.requests[0]!.deadline, f.requests[1]!.deadline);
-
-    assert.deepEqual(f.requests[0]!.action, {
-      kind: 'familiar-register',
-      run: (f.requests[0]!.action as { run: string }).run,
-      name: 'plan review',
-      runtime: 'claude',
-      pid: f.child.pid,
-    });
-
     assert.equal(f.updates().at(-1)!.progress.model, 'claude-response');
     assert.equal(f.updates().at(-1)!.progress.tools, 2);
     assert.equal(f.updates().at(-1)!.progress.status, 'completed');
@@ -231,6 +302,20 @@ test("the wrapper retries a lost marker, preserves native inputs and saves the l
     assert.equal(markers.length, 2);
     assert.equal(markers[0], markers[1]);
 
+    for (const [index, line] of markers.entries()) {
+      const request = f.requests[index]!;
+      const marker = boundMarker(line, request);
+      assert.ok(marker);
+
+      assert.deepEqual(request.action, {
+        kind: 'familiar-register',
+        run: marker.run,
+        name: 'plan review',
+        runtime: 'claude',
+        pid: f.child.pid,
+      });
+    }
+
     assert.equal(
       f.output().stdout,
       `${markers.join('\n')}\n${report}\n\nSaved report: ${join(f.root, 'report.txt')}\n`,
@@ -239,6 +324,7 @@ test("the wrapper retries a lost marker, preserves native inputs and saves the l
     assert.equal(f.output().stderr, 'native stderr\n');
     assert.equal(await identifyProcess(launch.pid), undefined);
   } finally {
+    waiting.abort();
     await f.close();
   }
 });
@@ -248,7 +334,7 @@ test('an answer the familiar repeats after a background turn is saved once', asy
 
   try {
     await f.ready();
-    await writeFile(join(f.root, 'exit'), 'yes');
+    await releaseClaude(f.root, 'exit');
     assert.equal(await f.closed, 0, f.output().stderr);
 
     assert.equal(
@@ -265,59 +351,75 @@ async function nativeChild(
   signal: AbortSignal,
   root: string,
 ): Promise<ProcessIdentity | undefined> {
+  const started = join(root, 'started');
+  await files.appendFile(started, '');
   let pid = 0;
 
-  await eventually(signal, 'the child', async () => {
-    pid = Number(await readFile(join(root, 'started'), 'utf8').catch(() => ''));
+  await written(
+    started,
+    async () => {
+      pid = Number(await readFile(started, 'utf8'));
 
-    return pid > 0;
-  });
+      return pid > 0;
+    },
+    signal,
+  );
 
   return identifyProcess(pid);
 }
 
+test('teardown cancels a queued prompt before killing the wrapper', async () => {
+  const f = await stubbornClaude('claude-closes-input-on-stop', [
+    '--import',
+    "data:text/javascript,process.kill(process.pid, 'SIGSTOP')",
+  ]);
+
+  const errors: Error[] = [];
+  f.child.stdin.on('error', (error) => errors.push(error));
+  assert.ok(f.child.stdin.writableLength > 0);
+
+  f.afterTeardown(() => {
+    assert.equal(f.child.signalCode, 'SIGKILL');
+    assert.deepEqual(errors, []);
+  });
+});
+
+test('teardown stops the wrapper and Claude without a recorded native pid', async ({
+  signal,
+}) => {
+  const f = await stubbornClaude(
+    'claude-closed-input-ignore-term',
+    closedInput,
+  );
+
+  await acknowledged(join(f.root, 'terminated'), signal);
+  await acknowledged(join(f.root, 'kill-armed'), signal);
+
+  f.afterTeardown(async () => {
+    const pid = Number(await readFile(join(f.root, 'started'), 'utf8'));
+    const states = await ps('stat=', [pid]);
+    assert.equal(f.child.signalCode, 'SIGKILL');
+    assert.ok(states.every((state) => state.trim().startsWith('Z')));
+  });
+});
+
 test('a Claude child killed by another process before the kill escalation reports a stop', async ({
   signal,
 }) => {
-  const root = await scratch('witch-held-escalation-');
-  const hook = join(root, 'held-escalation.mjs');
-
-  // holds the wrapper's kill escalation, so the external kill always comes first
-  await writeFile(
-    hook,
-    `const timeout = globalThis.setTimeout;
-globalThis.setTimeout = (callback, milliseconds, ...rest) => timeout(callback, milliseconds === 2000 ? 600_000 : milliseconds, ...rest);
-`,
-  );
-
-  const f = await claudeFamiliar(
+  const f = await stubbornClaude(
     'claude-closed-input-ignore-term',
-    undefined,
-    undefined,
-    [],
-    { prompt: 'x'.repeat(1 << 20), preload: ['--import', hook] },
+    closedInput,
   );
 
-  let child: ProcessIdentity | undefined;
-
-  try {
-    child = await nativeChild(signal, f.root);
-
-    // after the wrapper's SIGTERM for the failed send, before its kill escalation
-    await eventually(signal, 'the SIGTERM for the failed send', () =>
-      exists(join(f.root, 'terminated')),
-    );
-
-    process.kill(child!.pid, 'SIGKILL');
-    assert.equal(await f.closed, 130, f.output().stderr);
-    const { progress } = f.updates().at(-1)!;
-    assert.equal(progress.status, 'stopped');
-    assert.match(progress.report ?? '', /Could not send the prompt/);
-    assert.match(progress.report ?? '', /Claude task stopped \(SIGKILL\)/);
-  } finally {
-    await killRecorded(child);
-    await f.close();
-  }
+  const child = await nativeChild(signal, f.root);
+  assert.ok(child);
+  await acknowledged(join(f.root, 'terminated'), signal);
+  assert.ok(await killRecorded(child));
+  assert.equal(await f.closed, 130, f.output().stderr);
+  const { progress } = f.updates().at(-1)!;
+  assert.equal(progress.status, 'stopped');
+  assert.match(progress.report ?? '', /Could not send the prompt/);
+  assert.match(progress.report ?? '', /Claude task stopped \(SIGKILL\)/);
 });
 
 test('a Claude familiar whose stdin stays open fails at the startup deadline', async () => {
@@ -327,7 +429,8 @@ test('a Claude familiar whose stdin stays open fails at the startup deadline', a
   await writeFile(
     hook,
     `const timeout = globalThis.setTimeout;
-globalThis.setTimeout = (callback, milliseconds, ...rest) => timeout(callback, milliseconds === ${startupDeadlineMs} ? 500 : milliseconds, ...rest);
+globalThis.setTimeout = (callback, milliseconds, ...rest) =>
+  milliseconds === ${startupDeadlineMs} ? setImmediate(callback, ...rest) : timeout(callback, milliseconds, ...rest);
 `,
   );
 
@@ -354,74 +457,57 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) => timeout(callback, m
   }
 });
 
-/** holds each startup deadline until the test writes `go` in the wrapper's cwd, then runs it and writes `fired`. */
-async function deadlineHook(): Promise<string> {
+/** advance only the prompt write's deadline, even if the wrapper already cancelled it. */
+async function sendDeadline() {
   const hook = join(await scratch('witch-send-deadline-'), 'deadline.mjs');
 
   await writeFile(
     hook,
-    `import { existsSync, writeFileSync } from 'node:fs';
-const timeout = globalThis.setTimeout;
-globalThis.setTimeout = (callback, milliseconds, ...rest) => {
-  if (milliseconds !== ${startupDeadlineMs}) return timeout(callback, milliseconds, ...rest);
-  const gate = setInterval(() => {
-    if (!existsSync('go')) return;
-    clearInterval(gate);
-    callback(...rest);
-    writeFileSync('fired', '');
-  }, 20);
-  return gate;
+    `import { writeFileSync } from 'node:fs';
+const cancel = globalThis.clearTimeout;
+const deadline = new Promise((resolve) => process.once('SIGUSR2', resolve));
+globalThis.sendDeadline = (expire) => {
+  const timer = {};
+  globalThis.clearTimeout = (handle) => {
+    if (handle === timer) expire = undefined;
+    else cancel(handle);
+  };
+  deadline.then(() => {
+    expire?.();
+    writeFileSync('deadline-checked', 'yes');
+  });
+  return timer;
 };
 `,
   );
 
-  return hook;
+  return ['--import', hook, '--import', cliDeadlineHook('send-deadline')];
 }
 
 test('a Claude familiar whose prompt write never finishes fails at the startup deadline', async ({
   signal,
 }) => {
-  const f = await claudeFamiliar(
+  const f = await stubbornClaude(
     'claude-closes-input-on-stop',
-    undefined,
-    undefined,
-    [],
-    {
-      prompt: 'x'.repeat(1 << 20),
-      preload: ['--import', await deadlineHook()],
-    },
+    await sendDeadline(),
   );
 
-  let child: ProcessIdentity | undefined;
+  const child = await nativeChild(signal, f.root);
+  assert.ok(child);
+  assert.ok(f.child.kill('SIGUSR2'));
+  await escalate(f, signal);
+  assert.equal(await f.closed, 1, f.output().stderr);
+  const { progress } = f.updates().at(-1)!;
+  assert.equal(progress.status, 'failed');
 
-  try {
-    child = await nativeChild(signal, f.root);
-    assert.ok(child);
+  assert.match(
+    progress.report ?? '',
+    /Could not send the prompt: its write did not finish within/,
+  );
 
-    await eventually(signal, 'the stop trap', () =>
-      exists(join(f.root, 'trapped')),
-    );
-
-    await writeFile(join(f.root, 'go'), '');
-    assert.equal(await f.closed, 1, f.output().stderr);
-    const { progress } = f.updates().at(-1)!;
-    assert.equal(progress.status, 'failed');
-
-    assert.match(
-      progress.report ?? '',
-      /Could not send the prompt: its write did not finish within/,
-    );
-
-    // the child's close after the deadline's SIGTERM must not fail the send again
-    assert.equal(await readFile(join(f.root, 'terminated'), 'utf8'), 'x');
-    assert.equal(await runs(child), false);
-  } finally {
-    try {
-      await killRecorded(child);
-    } finally {
-      await f.close();
-    }
-  }
+  // the child's close after the deadline's SIGTERM must not fail the send again
+  assert.equal(await readFile(join(f.root, 'terminated'), 'utf8'), 'x');
+  assert.equal(await runs(child), false);
 });
 
 test('a Claude familiar whose prompt was sent keeps running past the startup deadline', async ({
@@ -433,29 +519,31 @@ test('a Claude familiar whose prompt was sent keeps running past the startup dea
     undefined,
     [],
     {
-      preload: ['--import', await deadlineHook()],
+      preload: await sendDeadline(),
     },
   );
 
   try {
-    await writeFile(join(f.root, 'report'), '');
-
-    await eventually(signal, 'a running update after the prompt was sent', () =>
-      f
-        .updates()
-        .some(
-          ({ progress }) =>
-            progress.status === 'running' && progress.tools === 2,
-        ),
+    await f.received(
+      ({ action }) =>
+        action.kind === 'familiar-update' &&
+        action.progress.status === 'running' &&
+        action.progress.tools === 2,
+      signal,
     );
 
-    await writeFile(join(f.root, 'go'), '');
+    await releaseClaude(f.root, 'report');
+    const checked = join(f.root, 'deadline-checked');
+    await writeFile(checked, '');
+    assert.ok(f.child.kill('SIGUSR2'));
 
-    await eventually(signal, 'the send deadline', () =>
-      exists(join(f.root, 'fired')),
+    await written(
+      checked,
+      async () => (await readFile(checked, 'utf8')) === 'yes',
+      signal,
     );
 
-    await writeFile(join(f.root, 'release'), 'yes');
+    await releaseClaude(f.root, 'release');
     assert.equal(await f.closed, 0, f.output().stderr);
     assert.equal(f.updates().at(-1)!.progress.status, 'completed');
   } finally {
@@ -527,7 +615,9 @@ test('a Claude familiar with an empty stdin prompt fails before launch, even bes
   }
 });
 
-test('a stop while a failure is being reported keeps the exit code on the reported failure', async () => {
+test('a stop while a failure is being reported keeps the exit code on the reported failure', async ({
+  signal,
+}) => {
   const root = await scratch('witch-stop-observed-');
   const observed = join(root, 'stop-observed');
   const hook = join(root, 'stop-observed.mjs');
@@ -549,14 +639,8 @@ process.on('SIGTERM', () => setImmediate(() => writeFileSync(${JSON.stringify(ob
         request.action.progress.status === 'failed'
       ) {
         wrapper.stop!();
-
         // the reply waits until the wrapper has handled the stop
-        await until('the wrapper handling the stop', () =>
-          readFile(observed).then(
-            () => true,
-            () => false,
-          ),
-        );
+        await acknowledged(observed, signal);
       }
 
       return {
@@ -593,6 +677,7 @@ test('a Claude familiar whose prompt cannot be sent fails rather than stopping',
     [],
     {
       prompt: 'x'.repeat(1 << 20),
+      preload: closedInput,
     },
   );
 
@@ -638,66 +723,60 @@ test('a Claude familiar whose child exits while its prompt is sent reports the e
 test('a Claude familiar whose prompt cannot be sent fails when its child needs the kill escalation', async ({
   signal,
 }) => {
-  const f = await claudeFamiliar(
+  const f = await stubbornClaude(
     'claude-closed-input-ignore-term',
-    undefined,
-    undefined,
-    [],
-    { prompt: 'x'.repeat(1 << 20), preload: escalation },
+    closedInput,
   );
 
-  let child: ProcessIdentity | undefined;
-
-  try {
-    child = await nativeChild(signal, f.root);
-    assert.equal(await f.closed, 1, f.output().stderr);
-    assert.equal(f.updates().at(-1)!.progress.status, 'failed');
-    // the escalation followed a SIGTERM rather than replacing it
-    await readFile(join(f.root, 'terminated'));
-
-    assert.notEqual(
-      (await identifyProcess(child!.pid))?.started,
-      child!.started,
-    );
-  } finally {
-    await killRecorded(child);
-    await f.close();
-  }
+  const child = await nativeChild(signal, f.root);
+  assert.ok(child);
+  await escalate(f, signal);
+  assert.equal(await f.closed, 1, f.output().stderr);
+  assert.equal(f.updates().at(-1)!.progress.status, 'failed');
+  assert.equal(await runs(child), false);
 });
 
 test('a Claude familiar stopped while its child closes the unsent prompt reports only the stop', async ({
   signal,
 }) => {
-  const f = await claudeFamiliar(
-    'claude-closes-input-on-stop',
-    undefined,
-    undefined,
-    [],
-    { prompt: 'x'.repeat(1 << 20) },
-  );
+  const checked = join(await scratch('witch-stopped-send-'), 'checked');
+  await writeFile(checked, 'pending');
 
-  let child: ProcessIdentity | undefined;
+  const f = await stubbornClaude('claude-closes-input-on-stop', [
+    '--import',
+    cliDeadlineHook('closed-input', checked),
+  ]);
 
-  try {
-    child = await nativeChild(signal, f.root);
-
-    await eventually(signal, 'the native child trapping its stop', () =>
-      exists(join(f.root, 'trapped')),
-    );
-
-    f.child.kill('SIGTERM');
-    assert.equal(await f.closed, 130, f.output().stderr);
-    const { progress } = f.updates().at(-1)!;
-    assert.equal(progress.status, 'stopped');
-    assert.doesNotMatch(progress.report ?? '', /Could not send/);
-  } finally {
-    await killRecorded(child);
-    await f.close();
-  }
+  await acknowledged(join(f.root, 'started'), signal);
+  assert.ok(f.child.kill('SIGTERM'));
+  await written(checked, async () => (await stat(checked)).size === 0, signal);
+  await escalate(f, signal);
+  assert.equal(await f.closed, 130, f.output().stderr);
+  const { progress } = f.updates().at(-1)!;
+  assert.equal(progress.status, 'stopped');
+  assert.doesNotMatch(progress.report ?? '', /Could not send/);
 });
 
 for (const readOnlyReview of [false, true])
-  test(`a Claude ${readOnlyReview ? 'review' : 'familiar'} whose child is stopped while its prompt is sent reports a stop`, async () => {
+  test(`a Claude ${readOnlyReview ? 'review' : 'familiar'} whose child is stopped while its prompt is sent reports a stop`, async ({
+    onTestFinished,
+    signal,
+  }) => {
+    const hook = join(await scratch('witch-child-stop-'), 'hold.mjs');
+
+    // the broken-pipe preload marks the failure timer just before scheduling it. only the child may send SIGTERM here.
+    await writeFile(
+      hook,
+      `import { existsSync, writeFileSync } from 'node:fs';
+const timeout = globalThis.setTimeout;
+globalThis.setTimeout = (callback, ms, ...args) => {
+  if (!existsSync('broken-pipe')) return timeout(callback, ms, ...args);
+  globalThis.setTimeout = timeout;
+  writeFileSync('stop', 'yes', { flag: 'r+' });
+};
+`,
+    );
+
     const f = await claudeFamiliar(
       'claude-signaled',
       async (request) =>
@@ -709,15 +788,24 @@ for (const readOnlyReview of [false, true])
           : { kind: 'familiar-updated' },
       undefined,
       [],
-      { prompt: 'x'.repeat(1 << 20) },
+      { prompt: 'x'.repeat(1 << 20), preload: ['--import', hook] },
     );
 
-    try {
-      assert.equal(await f.closed, 130, f.output().stderr);
-      assert.equal(f.updates().at(-1)!.progress.status, 'stopped');
-    } finally {
-      await f.close();
-    }
+    onTestFinished(f.close);
+    const child = await nativeChild(signal, f.root);
+
+    onTestFinished(async () => {
+      await killRecorded(child);
+    });
+
+    const code = await f.closed;
+    const { stdout, stderr } = f.output();
+    assert.equal(code, 130, stderr || stdout);
+    assert.ok(await exists(join(f.root, 'broken-pipe')));
+    const { progress } = f.updates().at(-1)!;
+    assert.equal(progress.status, 'stopped');
+    assert.match(progress.report ?? '', /Claude task stopped \(SIGTERM\)/);
+    assert.doesNotMatch(progress.report ?? '', /Could not send the prompt/);
   });
 
 test('a Claude familiar stopped while it reads its prompt from stdin exits', async ({
@@ -744,10 +832,7 @@ process.stdin.setEncoding = (encoding) => {
   });
 
   try {
-    await eventually(signal, 'the wrapper reading stdin', () =>
-      exists(reading),
-    );
-
+    await acknowledged(reading, signal);
     f.child.kill('SIGTERM');
     assert.equal(await f.closed, 130);
     const output = f.output().stdout + f.output().stderr;
@@ -767,6 +852,33 @@ process.stdin.setEncoding = (encoding) => {
   }
 });
 
+test('a hooked Claude reviewer with strict MCP config answers while stdin stays open for a resend', async ({
+  onTestFinished,
+}) => {
+  const f = await claudeFamiliar(
+    'success',
+    async ({ action }) =>
+      action.kind === 'familiar-register'
+        ? {
+            kind: 'familiar-registered',
+            readOnlyReview: true,
+            reviewTargets: ['plan.md'],
+          }
+        : { kind: 'familiar-updated' },
+    undefined,
+    [],
+    { positional: ['--strict-mcp-config'] },
+  );
+
+  onTestFinished(f.close);
+  assert.equal(await f.closed, 0, f.output().stderr);
+  const { argv, input } = await f.launch();
+  assert.ok(argv.includes('--strict-mcp-config'));
+  assertEffortHooks(launchedSettings(argv).hooks);
+  assert.equal(input.length, 1);
+  assert.equal(f.updates().at(-1)!.progress.status, 'completed');
+});
+
 test('a lean familiar starts Claude with hooks, MCP servers and slash commands off', async () => {
   const f = await claudeFamiliar('repeat-turn', undefined, undefined, [
     '--lean',
@@ -774,7 +886,7 @@ test('a lean familiar starts Claude with hooks, MCP servers and slash commands o
 
   try {
     await f.ready();
-    await writeFile(join(f.root, 'exit'), 'yes');
+    await releaseClaude(f.root, 'exit');
     assert.equal(await f.closed, 0, f.output().stderr);
 
     assert.deepEqual((await f.launch()).argv, [
@@ -850,13 +962,12 @@ test('a completed familiar saves only its answer while its denials stay in stdou
 });
 
 test('a slow accepted progress reply is not republished and the terminal snapshot follows it', async ({
-  onTestFinished,
   signal,
 }) => {
   let delayed = false;
   const answer = Promise.withResolvers<void>();
-  onTestFinished(() => answer.resolve());
   const pushed = join(await scratch('witch-terminal-report-'), 'marker');
+  await writeFile(pushed, 'pending');
 
   const f = await claudeFamiliar(
     'success',
@@ -877,8 +988,8 @@ test('a slow accepted progress reply is not republished and the terminal snapsho
   );
 
   try {
-    // the terminal snapshot is queued behind the held reply before the marker can be seen
-    await eventually(signal, 'the terminal snapshot', () => exists(pushed));
+    // after writing the marker, the wrapper queues the terminal snapshot in the same turn, before it can process the reply.
+    await written(pushed, async () => (await stat(pushed)).size === 0, signal);
     answer.resolve();
     assert.equal(await f.closed, 0, f.output().stderr);
     const updates = f.updates();
@@ -893,26 +1004,24 @@ test('a slow accepted progress reply is not republished and the terminal snapsho
     assert.equal(updates.at(-1)!.progress.status, 'completed');
     assert.equal(updates.at(-1)!.progress.tools, 2);
   } finally {
+    answer.resolve();
     await f.close();
   }
 });
 
-test('SIGTERM escalates for an unresponsive child and reports stopped without accepting its early success result', async () => {
-  const f = await claudeFamiliar('ignore-term', undefined, undefined, [], {
-    preload: escalation,
-  });
-
-  try {
-    await f.ready();
-    const launch = await f.launch();
-    f.child.kill('SIGTERM');
-    assert.equal(await within(f.closed, 4000, 'signal escalation'), 130);
-    assert.equal(f.updates().at(-1)!.progress.status, 'stopped');
-    assert.match(f.updates().at(-1)!.progress.report!, /stopped \(SIGTERM\)/);
-    assert.equal(await identifyProcess(launch.pid), undefined);
-  } finally {
-    await f.close();
-  }
+test('SIGTERM escalates for an unresponsive child and reports stopped without accepting its early success result', async ({
+  signal,
+}) => {
+  const f = await stubbornClaude('ignore-term');
+  const child = await nativeChild(signal, f.root);
+  assert.ok(child);
+  await f.ready();
+  assert.ok(f.child.kill('SIGTERM'));
+  await escalate(f, signal);
+  assert.equal(await within(f.closed, 4000, 'signal escalation'), 130);
+  assert.equal(f.updates().at(-1)!.progress.status, 'stopped');
+  assert.match(f.updates().at(-1)!.progress.report!, /stopped \(SIGTERM\)/);
+  assert.equal(await runs(child), false);
 });
 
 for (const kind of ['permission', 'malformed'] as const)
@@ -922,25 +1031,43 @@ for (const kind of ['permission', 'malformed'] as const)
     await mkdir(join(directory, 'replies'));
     const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
     const originalRead = files.readFile;
-    let advance: ReturnType<typeof setTimeout> | undefined;
-    t.onTestFinished(() => clearTimeout(advance));
+    const delay = timers.setTimeout;
 
-    vi.spyOn(files, 'readFile').mockImplementation(
-      async (...args: Parameters<typeof files.readFile>) => {
-        if (!String(args[0]).startsWith(join(directory, 'replies')))
-          return originalRead(...args);
+    const retry = vi
+      .spyOn(timers, 'setTimeout')
+      .mockImplementation((...args) => {
+        if (args[0] !== 100) return delay(...args);
 
-        now.mockReturnValue(30_950);
-        advance = setTimeout(() => now.mockReturnValue(31_001), 0);
+        now.mockReturnValue(31_001);
 
-        if (kind === 'permission')
-          throw Object.assign(new Error('EACCES: reply unreadable'), {
-            code: 'EACCES',
-          });
+        return Promise.resolve();
+      });
 
-        return '{\n';
-      },
-    );
+    const reply = vi
+      .spyOn(files, 'readFile')
+      .mockImplementation(
+        async (...args: Parameters<typeof files.readFile>) => {
+          if (!String(args[0]).startsWith(join(directory, 'replies')))
+            return originalRead(...args);
+
+          now.mockReturnValue(30_950);
+
+          if (kind === 'permission')
+            throw Object.assign(new Error('EACCES: reply unreadable'), {
+              code: 'EACCES',
+            });
+
+          return '{\n';
+        },
+      );
+
+    syncBuiltinESMExports();
+
+    t.onTestFinished(() => {
+      reply.mockRestore();
+      retry.mockRestore();
+      syncBuiltinESMExports();
+    });
 
     const failed = Promise.withResolvers<Error>();
 
@@ -968,41 +1095,35 @@ for (const kind of ['permission', 'malformed'] as const)
     assert.equal((await files.readdir(join(directory, 'inbox'))).length, 1);
   });
 
-test('an explicit reporting rejection stops its child and exits failed', async () => {
+test('an explicit reporting rejection stops its child and exits failed', async ({
+  signal,
+}) => {
   const reject = Promise.withResolvers<void>();
 
-  const f = await claudeFamiliar(
-    'ignore-term',
-    async (request) => {
-      if (request.action.kind === 'familiar-register')
-        return { kind: 'familiar-registered' };
+  const f = await stubbornClaude('ignore-term', [], async (request) => {
+    if (request.action.kind === 'familiar-register')
+      return { kind: 'familiar-registered' };
 
-      await reject.promise;
+    await reject.promise;
 
-      return { kind: 'error', message: 'This native session closed.' };
-    },
-    undefined,
-    [],
-    { preload: escalation },
+    return { kind: 'error', message: 'This native session closed.' };
+  });
+
+  onTestFinished(() => reject.resolve());
+  const child = await nativeChild(signal, f.root);
+  assert.ok(child);
+  await f.ready();
+  reject.resolve();
+  await escalate(f, signal);
+  assert.equal(await within(f.closed, 4000, 'rejected reporter cleanup'), 1);
+
+  assert.match(
+    await readFile(join(f.root, 'report.txt'), 'utf8'),
+    /Familiar reporting failed: This native session closed\./,
   );
 
-  try {
-    await f.ready();
-    const launch = await f.launch();
-    reject.resolve();
-    assert.equal(await within(f.closed, 4000, 'rejected reporter cleanup'), 1);
-
-    assert.match(
-      await readFile(join(f.root, 'report.txt'), 'utf8'),
-      /Familiar reporting failed: This native session closed\./,
-    );
-
-    assert.equal(await identifyProcess(launch.pid), undefined);
-    assert.equal(f.updates().length, 1);
-  } finally {
-    reject.resolve();
-    await f.close();
-  }
+  assert.equal(await runs(child), false);
+  assert.equal(f.updates().length, 1);
 });
 
 test('an error exit overrides a native success result', async () => {
@@ -1021,12 +1142,33 @@ test('an error exit overrides a native success result', async () => {
   }
 });
 
+/** skip one report window only once the host has the request and is withholding its reply. */
+async function reportDeadline(marker?: string) {
+  const hook = join(await scratch('witch-report-clock-'), 'clock.mjs');
+
+  await writeFile(
+    hook,
+    `const now = Date.now;
+process.once('SIGUSR2', () => {
+  Date.now = () => now() + ${shortControlWindow};
+});
+`,
+  );
+
+  return [
+    '--import',
+    hook,
+    '--import',
+    cliDeadlineHook(marker ? 'progress-report' : 'final-report', marker),
+  ];
+}
+
 test('an exhausted progress timeout leaves the child running and delivers its final report after recovery', async ({
   signal,
 }) => {
   const gate = Promise.withResolvers<void>();
-  const entered = Promise.withResolvers<void>();
   const timedOut = join(await scratch('witch-progress-timeout-'), 'marker');
+  await writeFile(timedOut, 'pending');
 
   const f = await claudeFamiliar(
     'gated',
@@ -1034,14 +1176,13 @@ test('an exhausted progress timeout leaves the child running and delivers its fi
       if (request.action.kind === 'familiar-register')
         return { kind: 'familiar-registered' };
 
-      entered.resolve();
       await gate.promise;
 
       return { kind: 'familiar-updated' };
     },
     undefined,
     [],
-    { preload: ['--import', cliDeadlineHook('progress-report', timedOut)] },
+    { preload: await reportDeadline(timedOut) },
   );
 
   try {
@@ -1049,17 +1190,32 @@ test('an exhausted progress timeout leaves the child running and delivers its fi
     const launch = await f.launch();
     const native = await identifyProcess(launch.pid);
     assert.ok(native);
-    await within(entered.promise, 3000, 'stalled progress');
-    await eventually(signal, 'the progress timeout', () => exists(timedOut));
+
+    await f.received(
+      ({ action }) =>
+        action.kind === 'familiar-update' &&
+        action.progress.status === 'running',
+      signal,
+    );
+
+    assert.ok(f.child.kill('SIGUSR2'));
+
+    await written(
+      timedOut,
+      async () => (await stat(timedOut)).size === 0,
+      signal,
+    );
+
     assert.equal(f.child.exitCode, null);
     assert.deepEqual(await identifyProcess(launch.pid), native);
-    await writeFile(join(f.root, 'exit'), 'yes');
+    await releaseClaude(f.root, 'exit');
     const expected = 'Full review.\n'.repeat(7000);
+    const report = join(f.root, 'report.txt');
 
-    await until(
-      'final report saved during the outage',
-      async () =>
-        (await readFile(join(f.root, 'report.txt'), 'utf8')) === expected,
+    await written(
+      report,
+      async () => (await readFile(report, 'utf8')) === expected,
+      signal,
     );
 
     gate.resolve();
@@ -1070,18 +1226,19 @@ test('an exhausted progress timeout leaves the child running and delivers its fi
       f.output().stderr,
     );
 
-    assert.equal(await readFile(join(f.root, 'report.txt'), 'utf8'), expected);
+    assert.equal(await readFile(report, 'utf8'), expected);
     assert.equal(f.updates().at(-1)!.progress.status, 'completed');
     assert.equal(f.updates().at(-1)!.progress.report, expected);
     assert.equal(await identifyProcess(launch.pid), undefined);
   } finally {
     gate.resolve();
-    await writeFile(join(f.root, 'exit'), 'yes');
     await f.close();
   }
 });
 
-test('an exhausted final report timeout retains the result and exits failed', async () => {
+test('an exhausted final report timeout retains the result and exits failed', async ({
+  signal,
+}) => {
   const gate = Promise.withResolvers<void>();
 
   const f = await claudeFamiliar(
@@ -1100,17 +1257,23 @@ test('an exhausted final report timeout retains the result and exits failed', as
     },
     undefined,
     [],
-    { preload: ['--import', cliDeadlineHook('final-report')] },
+    { preload: await reportDeadline() },
   );
 
   try {
+    await f.received(
+      ({ action }) =>
+        action.kind === 'familiar-update' &&
+        action.progress.status === 'completed',
+      signal,
+    );
+
+    assert.ok(f.child.kill('SIGUSR2'));
+
     assert.equal(
-      await within(
-        f.closed,
-        shortControlWindow + 6000,
-        'final delivery budget',
-      ),
+      await within(f.closed, 6000, 'final delivery budget'),
       1,
+      f.output().stderr,
     );
 
     const report = await readFile(join(f.root, 'report.txt'), 'utf8');
@@ -1138,8 +1301,11 @@ test('an exhausted final report timeout retains the result and exits failed', as
 
 test('a descendant retaining stdout cannot hold the wrapper open after the review child exits', async ({
   onTestFinished,
+  signal,
 }) => {
-  const f = await claudeFamiliar('held-pipe');
+  const f = await claudeFamiliar('held-pipe', undefined, undefined, [], {
+    preload: ['--import', cliDeadlineHook('output-drain')],
+  });
 
   const descendant = async () => {
     const pid = Number(
@@ -1155,7 +1321,14 @@ test('a descendant retaining stdout cannot hold the wrapper open after the revie
     await f.close();
   });
 
-  assert.equal(await f.closed, 0);
+  await f.received(
+    ({ action }) =>
+      action.kind === 'familiar-update' && action.progress.tools === 2,
+    signal,
+  );
+
+  await releaseClaude(f.root, 'exit');
+  assert.equal(await f.closed, 0, f.output().stderr);
 
   assert.ok(
     await descendant(),
@@ -1176,7 +1349,7 @@ for (const refusal of ['registration', 'existing report'] as const)
     try {
       assert.equal(await f.closed, 1);
 
-      await assert.rejects(readFile(join(f.root, 'launched.json')), {
+      await assert.rejects(readFile(join(f.root, 'started')), {
         code: 'ENOENT',
       });
 

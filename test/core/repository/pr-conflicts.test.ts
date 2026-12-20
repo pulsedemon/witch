@@ -11,7 +11,12 @@ import type {
 import type { Snapshot } from '../../../src/core/snapshot.js';
 import type { RegisterCleanup } from '../../fixtures/cleanup.js';
 import { until } from '../../fixtures/within.js';
-import { pullRequest, repositoryRead } from '../../fixtures/repository.js';
+import { parsePullRequest } from '../../../src/core/repository/pull-requests.js';
+import {
+  pullRequest,
+  repositoryRead,
+  view,
+} from '../../fixtures/repository.js';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const pr = pullRequest;
@@ -121,15 +126,19 @@ function stubRepository() {
     pullRequestReadAt: undefined as number | undefined,
   };
 
-  const publish = async (snapshot: Repository | undefined) => {
+  /** publishes a read without letting the watch's deferred check run. */
+  const deliver = (snapshot: Repository | undefined) => {
     repository.snapshot = snapshot;
 
     for (const listener of listeners) listener();
+  };
 
+  const publish = async (snapshot: Repository | undefined) => {
+    deliver(snapshot);
     await tick();
   };
 
-  return { repository, publish, refreshes: () => refreshes };
+  return { repository, deliver, publish, refreshes: () => refreshes };
 }
 
 test('a conflict reaches the coordinator with one unsaved notice per conversation, outlasts a failed status read and clears on a fresh one', async (t) => {
@@ -167,6 +176,118 @@ test('a conflict reaches the coordinator with one unsaved notice per conversatio
   await stub.publish(mergeable);
   assert.equal(coordinator.conflict, undefined);
   assert.equal(observed.at(-1), mergeable);
+});
+
+test('a blocked merge gets one unsaved notice per blocked period', async (t) => {
+  const stub = stubRepository();
+  const { notices } = fixture(t.onTestFinished, stub.repository);
+  const clean = pr({ mergeable: 'MERGEABLE', blocked: false });
+  await stub.publish(status({ pullRequest: clean }));
+  assert.deepEqual(notices, []);
+  const blocked = status({ pullRequest: { ...clean, blocked: true } });
+
+  const notice = {
+    text: 'Merge blocked on [#7](https://github.com/o/r/pull/7) at a1b2c3 into main.',
+    save: false,
+  };
+
+  const closed = parsePullRequest(
+    view({
+      number: clean.number,
+      url: clean.url,
+      state: 'CLOSED',
+      headRefName: clean.branch,
+      headRefOid: clean.commit,
+      baseRefName: 'release',
+    }),
+  );
+
+  const uncomputed = (fields: object) =>
+    status({
+      pullRequest: parsePullRequest(
+        view({
+          number: clean.number,
+          url: clean.url,
+          state: 'OPEN',
+          headRefName: clean.branch,
+          headRefOid: clean.commit,
+          baseRefName: clean.base,
+          mergeable: 'UNKNOWN',
+          mergeStateStatus: 'UNKNOWN',
+          reviewDecision: '',
+          isDraft: false,
+          statusCheckRollup: [
+            { __typename: 'StatusContext', context: 'ci', state: 'SUCCESS' },
+          ],
+          ...fields,
+        }),
+      ),
+    });
+
+  let expected = 0;
+
+  for (const [ends, between] of [
+    [false, blocked],
+    [false, status({ pullRequest: { ...clean, blocked: undefined } })],
+    [false, { ...blocked, pullRequest: undefined }],
+    [false, uncomputed({})],
+    [true, uncomputed({ isDraft: true })],
+    [true, uncomputed({ reviewDecision: 'REVIEW_REQUIRED' })],
+    [true, uncomputed({ reviewDecision: 'CHANGES_REQUESTED' })],
+    [true, status({ pullRequest: clean })],
+    [true, status({ pullRequest: closed })],
+    [true, status({ branch: 'main', pullRequestAbsent: true })],
+    [true, { ...blocked, pullRequest: undefined, pullRequestAbsent: true }],
+  ] as const) {
+    await stub.publish(blocked);
+    await stub.publish(between);
+    await stub.publish(blocked);
+    expected += ends ? 2 : 1;
+
+    assert.deepEqual(
+      notices,
+      Array.from({ length: expected }, () => notice),
+      JSON.stringify(between.pullRequest ?? between.branch),
+    );
+
+    // every case starts from a period the last one ended
+    await stub.publish(status({ pullRequest: clean }));
+  }
+
+  await stub.publish(blocked);
+  stub.deliver(status({ pullRequest: clean }));
+  await stub.publish(blocked);
+  expected += 2;
+
+  assert.deepEqual(
+    notices,
+    Array.from({ length: expected }, () => notice),
+    'an unblocked read published before the check ran',
+  );
+
+  await stub.publish(status({ pullRequest: clean }));
+  stub.deliver(blocked);
+  await stub.publish(uncomputed({}));
+  await stub.publish(status({ pullRequest: clean }));
+  expected += 1;
+
+  assert.deepEqual(
+    notices,
+    Array.from({ length: expected }, () => notice),
+    'an uncomputed read published before the check ran',
+  );
+
+  await stub.publish(blocked);
+  expected += 1;
+  const alias = { ...blocked, branch: 'fork-alias' };
+  await stub.publish(alias);
+  await stub.publish(alias);
+
+  assert.deepEqual(
+    notices,
+    Array.from({ length: expected + 1 }, () => notice),
+    'a local branch named differently from the head branch',
+  );
 });
 
 test('a pull request read that failed gets one unsaved notice per failure, again after a read that works and in a new transcript', async (t) => {

@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useRef } from 'react';
 import { measureElement } from 'ink';
-import type { DOMElement, Key } from 'ink';
+import type { DOMElement, ElementMetrics, Key } from 'ink';
 import type { RefObject } from 'react';
 import { useLiveState } from './useLiveState.js';
-import { useHover } from './terminal/mouse.js';
+import type { PreviewHandle } from './Preview.js';
+import { sameBounds, useFrame, useHover, useWheel } from './terminal/mouse.js';
 import type { Cell, Pointer } from './terminal/mouse.js';
 import {
   drawsIn,
@@ -32,6 +33,8 @@ interface SelectionOptions<Anchor> {
   bodyWidth: number;
   /** the selectable content box; unset while another view covers it. */
   box: RefObject<DOMElement | null>;
+  /** first source row rendered in the box. */
+  top: number;
   /** false when the source is no longer visible or current. */
   shown(): boolean;
 
@@ -42,6 +45,8 @@ interface SelectionOptions<Anchor> {
 
   /** reserves a press for controls outside the text. */
   covers(cell: Cell): boolean;
+
+  previewHandle?: RefObject<PreviewHandle | null>;
 
   markerAt?(anchor: Anchor, column: number): boolean;
 
@@ -56,10 +61,12 @@ export function useSelection<Anchor>({
   width,
   bodyWidth,
   box: contentBox,
+  top,
   shown,
   viewport,
   scrollBy,
   covers,
+  previewHandle,
   copy,
   markerAt,
 }: SelectionOptions<Anchor>) {
@@ -79,6 +86,33 @@ export function useSelection<Anchor>({
 
   /** the scrolling of a drag held past the content's top or bottom, and the cell it is held on. */
   const edgeScroll = useRef<{ timer: NodeJS.Timeout; cell: Cell }>(undefined);
+
+  const drawn = useRef<{
+    identity: unknown;
+    node: DOMElement;
+    bounds: ElementMetrics;
+    source: SelectionSource<Anchor>;
+    top: number;
+  }>(undefined);
+
+  useFrame(() => {
+    const node = contentBox.current;
+
+    // each layout retains its own rows, even when later output extends the transcript.
+    drawn.current = node
+      ? { identity, node, bounds: measureElement(node), source, top }
+      : undefined;
+  });
+
+  const drawnFrame = () => {
+    const frame = drawn.current;
+
+    return frame &&
+      frame.identity === identity &&
+      frame.node === contentBox.current
+      ? frame
+      : undefined;
+  };
 
   const pointOf = (end: SelectionEnd<Anchor>): Point | undefined => {
     if (end.identity !== identity) return undefined;
@@ -127,14 +161,10 @@ export function useSelection<Anchor>({
       if (!continueDragOnChange) endPress();
     }
 
-    if (pressedAt.current && !pointOf(pressedAt.current)) endPress();
+    // shown reads the live view through a ref, so its result can change without a new callback.
+    if (!shown() || (pressedAt.current && !pointOf(pressedAt.current)))
+      endPress();
   });
-
-  const visible = shown();
-
-  useEffect(() => {
-    if (!visible) endPress();
-  }, [visible]);
 
   useLayoutEffect(() => {
     setRange(undefined);
@@ -144,8 +174,10 @@ export function useSelection<Anchor>({
   }, [identity]);
 
   useEffect(() => stopEdgeScroll, []);
-  // any report but the left button's or a vertical wheel step ends the press: motion with no button held means its release went missing
-  useHover(endPress);
+
+  useHover((_cell, noButton) => {
+    if (noButton) endPress();
+  });
 
   const rangeEnd = ({
     row,
@@ -193,9 +225,10 @@ export function useSelection<Anchor>({
 
     if (pointer === 'press') {
       pressStreak.current = undefined;
-      setRange(undefined);
 
-      if (covers({ column, row })) return false;
+      if (previewHandle?.current?.controlAt({ column, row })) return false;
+
+      setRange(undefined);
     }
 
     if (!shown() || !contentBox.current || !source.lines.length) return false;
@@ -228,7 +261,27 @@ export function useSelection<Anchor>({
     const end = rangeEnd(at);
 
     if (pointer === 'press') {
-      if (offset < 0 || offset >= shownRows || column >= box.x + bodyWidth)
+      const frame = drawnFrame();
+
+      if (
+        !frame ||
+        !sameBounds(frame.bounds, box) ||
+        covers({ column, row }) ||
+        offset < 0 ||
+        offset >= shownRows ||
+        column >= box.x + bodyWidth ||
+        !end
+      )
+        return false;
+
+      const drawnRow = frame.top + row - box.y;
+      const anchor = frame.source.anchorAt(drawnRow);
+
+      if (
+        anchor === undefined ||
+        !source.sameAnchor(anchor, end.anchor) ||
+        frame.source.lines.at(drawnRow) !== end.text
+      )
         return false;
 
       pressedAt.current = end;
@@ -236,7 +289,6 @@ export function useSelection<Anchor>({
       // presses count by screen cell, and other text can come under it between them: an opened link's notice
       // moves the rows, and streamed output rewrites one
       const before =
-        end &&
         streak &&
         presses > 1 &&
         streak.end.identity === identity &&
@@ -246,12 +298,12 @@ export function useSelection<Anchor>({
           ? streak.before
           : presses - 1;
 
-      pressStreak.current = end && { end, before };
+      pressStreak.current = { end, before };
       const repeats = presses - before;
 
       // two clicks on a marker in one read toggle it back to the text it had, so the count alone would select it
       pressedUnit.current =
-        repeats < 2 || (end && markerAt?.(end.anchor, end.column))
+        repeats < 2 || markerAt?.(end.anchor, end.column)
           ? 'cell'
           : repeats === 2
             ? 'word'
@@ -336,6 +388,14 @@ export function useSelection<Anchor>({
     };
   };
 
+  useWheel((rows, cell) => {
+    // only the mounted body routes the shared preview, which can outlast a question.
+    if (!contentBox.current || previewHandle?.current?.wheel(rows, cell))
+      return;
+
+    if (drawnFrame() && shown() && scrollBy(rows)) onPointer('wheel', cell);
+  });
+
   /** true when the key was a selection key and is consumed. */
   const onKey = (input: string, key: Key) => {
     if (key.super && input === 'c') {
@@ -417,7 +477,7 @@ export function useSelection<Anchor>({
   return {
     /** the drawn range's ends in row order. */
     ends,
-    /** whether the current source has a visible selection. */
+    /** the shown source can keep a valid selection even when its range scrolls offscreen. */
     active: () => !!selection(),
     point: onPointer,
     pressed: () =>

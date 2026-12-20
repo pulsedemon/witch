@@ -84,7 +84,12 @@ const coordination = await SessionCoordination.open(
   (current, arbitrated) => {
     if (current.directory === controlDirectory) binding = current;
 
-    return controlPrefix(current, entry, arbitrated);
+    return controlPrefix(
+      current,
+      entry,
+      arbitrated,
+      arbitrated ? undefined : join(store.root, 'opencode'),
+    );
   },
 );
 

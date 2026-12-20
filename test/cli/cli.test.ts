@@ -2,28 +2,35 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, open, readFile, readdir, writeFile } from 'node:fs/promises';
+import { delimiter, join } from 'node:path';
 import { test } from 'vitest';
+import { z } from 'zod';
 import { fileURLToPath } from 'node:url';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
+import { checkout } from '../fixtures/spawn.js';
 import { Preview } from '../../src/core/preview.js';
 import { ControlHost } from '../../src/persistence/control.js';
 import { CoordinationStore } from '../../src/persistence/coordination.js';
 import { ClaimConflict } from '../../src/persistence/claim-ledger.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { identifyProcess } from '../../src/persistence/process.js';
-import { controlPrefix } from '../../src/cli/cli-control.js';
+import { controlPrefix, readReviewText } from '../../src/cli/cli-control.js';
+import { reviewDeclinesBytes } from '../../src/core/coordination/coordination-state.js';
 import { quote } from '../../src/shell.js';
 
 const identity = (await identifyProcess(process.pid))!;
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const sourceCli = join(repository, 'src/cli.ts');
 
-/** runs the CLI in an empty directory that is also its HOME, so a store opened at the default ~/.witch shows in `files`. */
-async function run(args: readonly string[] | string, entry?: string) {
-  const directory = await scratch('witch-cli-');
+/** uses a scratch HOME so writes to the default state directory show in `files`. */
+async function run(
+  args: readonly string[] | string,
+  entry?: string,
+  { cwd, path }: { cwd?: string; path?: string } = {},
+) {
+  const home = await scratch('witch-cli-');
 
   const child = spawn(
     typeof args === 'string' ? '/bin/zsh' : process.execPath,
@@ -37,8 +44,8 @@ async function run(args: readonly string[] | string, entry?: string) {
           ...args,
         ],
     {
-      cwd: directory,
-      env: { ...process.env, HOME: directory },
+      cwd: cwd ?? home,
+      env: { ...process.env, HOME: home, PATH: path ?? process.env.PATH },
       stdio: ['ignore', 'pipe', 'pipe'],
     },
   );
@@ -60,8 +67,10 @@ async function run(args: readonly string[] | string, entry?: string) {
     for (const marker of ['\u001b]2;', '\u001b]777;', '\u0007'])
       assert.equal(output.includes(marker), false);
 
-  return { code, stdout, stderr, files: await readdir(directory) };
+  return { code, stdout, stderr, files: await readdir(home) };
 }
+
+const spawnOptionsError = /--spawn cannot include other options\./;
 
 for (const [args, expected] of [
   [['--state-dir'], /--state-dir/],
@@ -74,10 +83,12 @@ for (const [args, expected] of [
   [['--recover-directory', '/old', 'prompt'], /cannot include/],
   [['--recover-directory', '/old'], /ENOENT/],
   [['hi'], /^witch: Witch needs an interactive terminal\.\n$/],
+  [['--', '--json'], /^witch: Witch needs an interactive terminal\.\n$/],
   [['--spawn', '0'], /--spawn needs a positive number/],
   [['--spawn', 'x'], /--spawn needs a positive number/],
-  [['--spawn', '2', '--state-dir', '/s'], /--spawn cannot include/],
-  [['--spawn', '2', '--peers'], /--spawn cannot include/],
+  [['--spawn', '9007199254740993'], /--spawn needs a positive number/],
+  [['--spawn', '2', '--state-dir', '/s'], spawnOptionsError],
+  [['--spawn', '2', '--peers'], spawnOptionsError],
 ] as const) {
   test(`witch ${JSON.stringify(args)} exits 1 with a one-line error before opening the store`, async () => {
     const { code, stderr, files } = await run(args);
@@ -98,12 +109,55 @@ test('witch --help with stdout piped prints the usage and exits 0 before opening
   }
 });
 
-test("witch --spawn outside a repository exits 1 with git's error, without a terminal", async () => {
-  const { code, stdout, stderr, files } = await run(['--spawn', '2']);
-  assert.equal(code, 1);
-  assert.equal(stdout, '');
-  assert.match(stderr, /^witch: [^\n]*not a git repository[^\n]*\n$/);
-  assert.deepEqual(files, []);
+for (const [description, prompt] of [
+  ['outside a repository', []],
+  ['with a prompt outside a repository', ['plan', 'the', 'next', 'task']],
+] as const) {
+  test(`witch --spawn ${description} exits 1 with git's error, without a terminal`, async () => {
+    const { code, stdout, stderr, files } = await run([
+      '--spawn',
+      '2',
+      ...prompt,
+    ]);
+
+    assert.equal(code, 1);
+    assert.equal(stdout, '');
+    assert.match(stderr, /^witch: [^\n]*not a git repository[^\n]*\n$/);
+    assert.deepEqual(files, []);
+  });
+}
+
+test('witch --spawn leaves the joined prompt for the tab it opens', async () => {
+  const { root, main } = await checkout('repo', false);
+  const shim = join(root, 'osascript');
+
+  await writeFile(shim, `#!/bin/sh\nprintf '%s\\n' "$3" > "$0.line"\n`, {
+    mode: 0o755,
+  });
+
+  const { code, stderr } = await run(
+    ['--spawn', '1', 'plan', 'the next', 'task'],
+    undefined,
+    { cwd: main, path: `${root}${delimiter}${process.env.PATH}` },
+  );
+
+  assert.equal(code, 0, stderr);
+  const line = (await readFile(`${shim}.line`, 'utf8')).trimEnd();
+  assert.match(line, /^env WITCH_SPAWNED=[0-9a-f-]{36} witch$/);
+  const token = line.slice('env WITCH_SPAWNED='.length, -' witch'.length);
+
+  const left = z
+    .object({ prompt: z.string() })
+    .parse(
+      JSON.parse(
+        await readFile(
+          join(main, `.git/worktrees/repo-1/witch-spawn-prompt.${token}`),
+          'utf8',
+        ),
+      ),
+    );
+
+  assert.equal(left.prompt, 'plan the next task');
 });
 
 test('witch --recover-directory previews, applies and reports a blocked record without loading the app or launching an agent', async () => {
@@ -735,10 +789,29 @@ test('--review sends its file argument through the bound mailbox and prints the 
   };
 
   const seen: unknown[] = [];
+  // older hosts reject unknown action kinds at the request envelope
+  let older: [string, ...string[]] | undefined;
+  // a current host's refusal, which quotes the pending request's file argument
+  let waiting: string | undefined;
+
+  const legacyRequest = (kinds: [string, ...string[]]) =>
+    z.object({
+      action: z.union([
+        z.discriminatedUnion('kind', [
+          z.object({ kind: z.enum(kinds) }),
+          z.object({ kind: z.literal('peers') }),
+        ]),
+        z.object({ kind: z.literal('report'), report: z.string() }),
+      ]),
+    });
 
   const host = await ControlHost.open(
     binding.directory,
     async (request) => {
+      if (older) legacyRequest(older).parse(request);
+
+      if (waiting) throw new Error(waiting);
+
       seen.push(request.action);
 
       return { kind: 'review', admitted: true };
@@ -757,12 +830,215 @@ test('--review sends its file argument through the bound mailbox and prints the 
     const text = await run(`${prefix} --review c.md`);
     assert.equal(text.code, 0, text.stderr);
     assert.match(text.stdout, /Review admitted/);
+    const declines = join(directory, 'declines.md');
+    const declinedText = 'c.md:3: stale link. Declined: tracked in #12.\n';
+    await writeFile(declines, declinedText);
+    const declined = `${prefix} --review c.md --declined`;
+    const patch = join(directory, 'outgoing change.diff');
+    const outgoingPatch = '@@ -1 +1 @@\r\n-before\r\n+café \t';
+    await writeFile(patch, outgoingPatch);
+    const outgoing = `${prefix} --review c.md --outgoing`;
+    const repairHead = 'a4'.repeat(20);
+    const repair = `${prefix} --review c.md --repair-head ${repairHead}`;
+    const expandedBase = 'b7'.repeat(20);
+    const expanded = `${prefix} --review '' --expanded-base ${expandedBase}`;
+    const missing = join(directory, 'missing.md');
+    const context = join(directory, 'repair.diff');
+
+    const repairContext =
+      'merged-base before after\n@@ -1 +1 @@\n-drop\n+keep\n';
+
+    await writeFile(context, repairContext);
+
+    for (const command of [
+      `${outgoing} ${quote(patch)}`,
+      `${declined} ${quote(declines)}`,
+      `${declined} ${quote(declines)} --outgoing ${quote(patch)}`,
+      repair,
+      `${repair} --repair-context ${quote(context)} --outgoing ${quote(patch)} --declined ${quote(declines)}`,
+      `${expanded} --declined ${quote(declines)} --outgoing ${quote(missing)}`,
+    ]) {
+      const carried = await run(`${command} --json`);
+      assert.equal(carried.code, 0, carried.stderr);
+      assert.equal(JSON.parse(carried.stdout).admitted, true);
+    }
 
     assert.deepEqual(seen, [
       { kind: 'review', files: 'a b.md c.md' },
       { kind: 'review', files: 'c.md' },
+      { kind: 'review', files: 'c.md', outgoingPatch },
+      { kind: 'review-declined', files: 'c.md', declined: declinedText },
+      {
+        kind: 'review-declined',
+        files: 'c.md',
+        declined: declinedText,
+        outgoingPatch,
+      },
+      { kind: 'review-repair', files: 'c.md', repairHead },
+      {
+        kind: 'review-repair',
+        files: 'c.md',
+        repairHead,
+        repairContext,
+        outgoingPatch,
+        declined: declinedText,
+      },
+      {
+        kind: 'review-expanded',
+        files: '',
+        expandedBase,
+        declined: declinedText,
+      },
     ]);
+
+    const admitted = seen.length;
+    const blank = join(directory, 'blank.md');
+    await writeFile(blank, ' \n');
+    const binary = join(directory, 'binary.md');
+    await writeFile(binary, Buffer.from([0xff]));
+    const large = join(directory, 'large.md');
+    await writeFile(large, 'a'.repeat(64 * 1024 + 1));
+    const largePatch = join(directory, 'large.diff');
+    await writeFile(largePatch, 'é'.repeat(256 * 1024 + 1));
+    const nul = join(directory, 'nul.diff');
+    await writeFile(nul, 'contains\0a NUL byte');
+    // nothing writes to it, so a blocking open would never return
+    const fifo = join(directory, 'fifo');
+    await once(spawn('mkfifo', [fifo]), 'exit');
+
+    for (const [command, reason] of [
+      [`${prefix} --outgoing ${quote(patch)}`, /--outgoing requires --review/],
+      [`${outgoing} ${quote(blank)}`, /--outgoing file is blank/],
+      [`${outgoing} ${quote(binary)}`, /--outgoing file must use UTF-8/],
+      [`${outgoing} ${quote(nul)}`, /--outgoing file contains a NUL byte/],
+      [`${outgoing} ${quote(largePatch)}`, /--outgoing file .*512 KiB/],
+      [`${outgoing} ${quote(directory)}`, /--outgoing file .*regular file/],
+      [`${outgoing} ${quote(fifo)}`, /--outgoing file .*regular file/],
+      [`${outgoing} ${quote(missing)}`, /ENOENT/],
+      [
+        `${prefix} --repair-head ${repairHead}`,
+        /--repair-head requires --review/,
+      ],
+      [`${prefix} --review c.md --repair-head f00`, /full commit ID/],
+      [`${prefix} --expanded-base ${expandedBase}`, /requires --review/],
+      [`${prefix} --review c.md --expanded-base 123`, /full GitHub commit ID/],
+      [`${expanded}${'a'.repeat(24)}`, /full GitHub commit ID/],
+      [
+        `${repair} --expanded-base ${expandedBase}`,
+        /cannot accompany --repair-head/,
+      ],
+      [
+        `${prefix} --review c.md --repair-context ${quote(context)}`,
+        /requires --repair-head/,
+      ],
+      [
+        `${repair} --repair-context ${quote(directory)}`,
+        /--repair-context file .*regular file/,
+      ],
+      [
+        `${repair} --repair-context ${quote(binary)}`,
+        /--repair-context file must use UTF-8/,
+      ],
+      [
+        `${repair} --repair-context ${quote(largePatch)}`,
+        /--repair-context file .*512 KiB/,
+      ],
+      [
+        `${repair} --repair-context ${quote(nul)}`,
+        /--repair-context file contains a NUL byte/,
+      ],
+      [`${declined} ${quote(blank)}`, /is blank/],
+      [`${declined} ${quote(binary)}`, /UTF-8/],
+      [`${declined} ${quote(large)}`, /64 KiB/],
+      [`${declined} ${quote(directory)}`, /regular file/],
+      [`${declined} ${quote(fifo)}`, /regular file/],
+      [`${declined} ${quote(missing)}`, /ENOENT/],
+      [`${prefix} --peers --declined ${quote(declines)}`, /requires --review/],
+    ] as const) {
+      const refused = await run(command);
+      assert.equal(refused.code, 1, command);
+      assert.match(refused.stdout + refused.stderr, reason);
+    }
+
+    assert.equal(seen.length, admitted);
+
+    // the second host predates `--review` too
+    for (const kinds of [['review'], ['preview-status']] as const) {
+      older = [...kinds];
+      const stale = await run(`${declined} ${quote(declines)}`);
+      assert.equal(stale.code, 1);
+
+      assert.match(
+        stale.stdout + stale.stderr,
+        /predates --declined.*\/restart/,
+      );
+    }
+
+    older = ['review', 'review-declined'];
+    const refusedRepair = await run(repair);
+    assert.equal(refusedRepair.code, 1);
+
+    assert.match(
+      refusedRepair.stdout + refusedRepair.stderr,
+      /predates --repair-head.*\/restart/,
+    );
+
+    older.push('review-repair');
+    const refusedExpansion = await run(expanded);
+    assert.equal(refusedExpansion.code, 1);
+
+    assert.match(
+      refusedExpansion.stdout + refusedExpansion.stderr,
+      /predates --expanded-base.*\/restart.*fresh expansion/,
+    );
+
+    older = undefined;
+
+    waiting =
+      'A /review of "Invalid discriminator value" is already waiting to run. That request stands.';
+
+    const pending = await run(`${declined} ${quote(declines)}`);
+    assert.equal(pending.code, 1);
+    assert.match(pending.stdout + pending.stderr, /That request stands/);
+    assert.doesNotMatch(pending.stdout + pending.stderr, /restart/);
+    assert.equal(seen.length, admitted);
   } finally {
     await host.close();
   }
+});
+
+test('a --declined file read that outlasts its deadline is refused', async () => {
+  const directory = await scratch('witch-cli-declined-');
+  const declines = join(directory, 'declines.md');
+  await writeFile(declines, 'a.md:1: declined\n');
+
+  assert.equal(
+    await readReviewText(declines, reviewDeclinesBytes, '--declined'),
+    'a.md:1: declined\n',
+  );
+
+  const deadline = new AbortController();
+  const started = Promise.withResolvers<void>();
+  const stalled = Promise.withResolvers<void>();
+  let settled = false;
+
+  const read = readReviewText(
+    declines,
+    reviewDeclinesBytes,
+    '--declined',
+    deadline.signal,
+    async (...args) => {
+      started.resolve();
+      await stalled.promise;
+      settled = true;
+
+      return open(...args);
+    },
+  );
+
+  await started.promise;
+  deadline.abort();
+  await assert.rejects(read, /could not be read within 30 seconds/);
+  assert.equal(settled, false);
+  stalled.resolve();
 });

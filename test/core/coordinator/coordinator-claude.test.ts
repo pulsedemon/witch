@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentSession, TurnResult } from '../../../src/agents/types.js';
 import { Coordinator } from '../../../src/core/coordinator.js';
@@ -18,9 +18,17 @@ import {
   holdSettlement,
   notices,
   readRecord,
+  when,
 } from '../../fixtures/coordinator.js';
 import { seededMemory } from '../../fixtures/seeded-memory.js';
-import { until, within } from '../../fixtures/within.js';
+import { writeMarker } from '../../fixtures/codex-markers.js';
+import { shellGate } from '../../fixtures/shell-gate.js';
+import {
+  onChange,
+  unlessAborted,
+  within,
+  written,
+} from '../../fixtures/within.js';
 
 async function claudeCoordinator(mode: string) {
   const launched = await launcher(mode);
@@ -44,8 +52,8 @@ async function finishedTurn(
   const before = coordinator.snapshot.completedTurn;
   await send();
 
-  await until(
-    'the turn to finish',
+  await when(
+    coordinator,
     () =>
       coordinator.snapshot.completedTurn !== undefined &&
       coordinator.snapshot.completedTurn !== before &&
@@ -57,21 +65,26 @@ test('a prompt Claude Code never read before an interrupt runs next, ahead of th
   const { coordinator, cwd, children } =
     await claudeCoordinator('hold-initial');
 
-  const held = () => readFile(join(cwd, 'held.json'), 'utf8').catch(() => '');
+  const file = join(cwd, 'held.json');
+  const held = () => readFile(file, 'utf8');
+  await writeFile(file, '');
 
   try {
     await coordinator.initialize(cwd);
     void coordinator.send('an ordinary prompt');
-    await until('the held prompt', async () => (await held()).length > 0);
+
+    await written(file, async () =>
+      (await held()).includes('an ordinary prompt'),
+    );
+
     await coordinator.send('a steer');
     await within(coordinator.interrupt(), 5000, 'interrupt');
 
-    await until(
-      'the rerun',
+    await written(
+      file,
       async () =>
         children.length === 2 &&
         (await held()).includes('an ordinary prompt\\na steer'),
-      200,
     );
 
     assert.deepEqual(
@@ -95,27 +108,19 @@ test('a held ! command interrupted before Claude Code read it runs once', async 
 
   try {
     await coordinator.initialize(cwd);
+    const file = join(cwd, 'held.json');
+    await writeFile(file, '');
     const turn = coordinator.send("!printf 'once\\n' >> executions");
 
-    await until('the held command reply', async () =>
-      (await readFile(join(cwd, 'held.json'), 'utf8').catch(() => '')).includes(
-        '<bash-input>',
-      ),
+    await written(file, async () =>
+      (await readFile(file, 'utf8')).includes('<bash-input>'),
     );
 
     await within(coordinator.interrupt(), 5000, 'interrupt');
     await within(turn, 5000, 'turn');
-
-    await until(
-      'the command run and delivery settled',
-      async () =>
-        coordinator.snapshot.phase === 'idle' &&
-        !coordinator.snapshot.commandsPending &&
-        !coordinator['delivery'].drained &&
-        (await readFile(join(cwd, 'executions'), 'utf8').catch(() => ''))
-          .length > 0,
-    );
-
+    await coordinator['delivery'].drained;
+    assert.equal(coordinator.snapshot.phase, 'idle');
+    assert.equal(coordinator.snapshot.commandsPending, false);
     assert.equal(await readFile(join(cwd, 'executions'), 'utf8'), 'once\n');
     assert.equal(children.length, 1);
     assert.deepEqual(coordinator.snapshot.queue, []);
@@ -123,7 +128,7 @@ test('a held ! command interrupted before Claude Code read it runs once', async 
     void coordinator.send('next prompt');
     let next = '';
 
-    await until('the next prompt', async () => {
+    await written(join(cwd, 'inputs.jsonl'), async () => {
       next = (await readFile(join(cwd, 'inputs.jsonl'), 'utf8'))
         .trimEnd()
         .split('\n')
@@ -212,8 +217,8 @@ for (const [entry, route, failures] of [
         if (entry === 'steered') {
           turn = coordinator.send('reporting familiar');
 
-          await until(
-            'the first reply',
+          await when(
+            coordinator,
             () => coordinator.snapshot.skills[0]?.name === 'result-1',
           );
 
@@ -347,7 +352,7 @@ for (const dispatch of [true, false])
         const turn = coordinator.send('reporting familiar');
 
         if (!dispatch) {
-          await until('replied turn', () => session?.replied === true);
+          await when(coordinator, () => session?.replied === true);
           await within(coordinator.interrupt(), 4000, 'interrupt');
         }
 
@@ -394,19 +399,16 @@ test('an unread shell result survives reconnect as context without rerunning its
     await coordinator.initialize(cwd);
     const turn = coordinator.send('reporting familiar');
 
-    await until(
-      'the first reply',
+    await when(
+      coordinator,
       () => coordinator.snapshot.skills[0]?.name === 'result-1',
     );
 
     const native = coordinator.snapshot.native!.id;
+    const steered = join(cwd, 'steered.jsonl');
+    await writeFile(steered, '');
     await coordinator.send(`!${command}`);
-
-    await until(
-      'the held command reply',
-      async () => (await jsonLines(join(cwd, 'steered.jsonl'))).length === 1,
-    );
-
+    await written(steered, async () => (await jsonLines(steered)).length === 1);
     const original = await content(cwd);
     await within(coordinator.interrupt(), 4000, 'interrupt');
     await within(turn, 4000, 'the interrupted turn');
@@ -490,12 +492,13 @@ for (const mode of [
 
       const held = mode === 'held reply' || mode === 'native reconnect';
       const interrupted = mode === 'interrupted shell';
+      const gate = held || interrupted ? await shellGate(cwd) : undefined;
 
       const command =
         'printf "once\\n" >> executions; ' +
-        (held ? 'while [ ! -f go ]; do sleep 0.01; done; ' : '') +
+        (held ? 'read -r answer < go; ' : '') +
         'printf "retained-output\\n"' +
-        (interrupted ? '; sleep 60.163' : '');
+        (interrupted ? '; read -r answer < go' : '');
 
       const record =
         `<bash-input>${command}</bash-input>\n` +
@@ -511,34 +514,31 @@ for (const mode of [
         if (held) {
           turn = coordinator.send('reporting familiar');
 
-          await until(
-            'the first reply',
+          await when(
+            coordinator,
             () => coordinator.snapshot.skills[0]?.name === 'result-1',
           );
 
+          const executions = join(cwd, 'executions');
+          await writeFile(executions, '');
           await coordinator.send(`!${command}`);
 
-          await until('the shell starts', async () => {
-            try {
-              return (
-                (await readFile(join(cwd, 'executions'), 'utf8')) === 'once\n'
-              );
-            } catch {
-              return false;
-            }
-          });
+          await written(
+            executions,
+            async () => (await readFile(executions, 'utf8')) === 'once\n',
+          );
 
-          await writeFile(join(cwd, 'allow-report'), '');
+          await writeMarker(cwd, 'allow-report');
 
-          await until('the familiar completes', () =>
+          await when(coordinator, () =>
             coordinator.snapshot.subagents.some(
               ({ status }) => status === 'completed',
             ),
           );
 
-          await writeFile(join(cwd, 'go'), '');
+          gate!.release();
 
-          await until('the shell completes', () =>
+          await when(coordinator, () =>
             coordinator.snapshot.items.some(
               (item) =>
                 item.kind === 'tool' && item.title === command && item.done,
@@ -552,7 +552,7 @@ for (const mode of [
           turn = coordinator.send(`!${command}`);
 
           if (interrupted) {
-            await until('the shell output', () =>
+            await when(coordinator, () =>
               coordinator.snapshot.items.some(
                 (item) =>
                   item.kind === 'tool' && item.text.includes('retained-output'),
@@ -592,15 +592,24 @@ for (const mode of [
         assert.equal((await typedSend(cwd)).context.includes(record), false);
         assert.equal(await readFile(join(cwd, 'executions'), 'utf8'), 'once\n');
       } finally {
-        await writeFile(join(cwd, 'go'), '');
-        await coordinator.close();
-        assert.ok(children.every((child) => child.exitCode === 0));
+        gate?.release();
+
+        try {
+          await coordinator.close();
+        } finally {
+          gate?.close();
+        }
+
+        await Promise.all(children.map((child) => child.finished));
+
+        for (const child of children)
+          assert.equal(child.exitCode, 0, child.signalCode ?? undefined);
       }
     },
   );
 }
 
-test('a Claude model choice made as a familiar-held turn settles applies once', async () => {
+test('a Claude model choice made as a familiar-held turn settles applies once', async (t) => {
   const { coordinator, adapter, cwd } = await claudeCoordinator(
     'coordinator-reporting',
   );
@@ -609,32 +618,55 @@ test('a Claude model choice made as a familiar-held turn settles applies once', 
   let session: AgentSession | undefined;
   adapter.connect = async (options) => (session = await connect(options));
   let settlement: ReturnType<typeof holdSettlement> | undefined;
+  // bounded waits reach the finally block, which restores the save mock
+  const reached = <T>(pending: Promise<T>) => unlessAborted(pending, t.signal);
 
   try {
     await coordinator.initialize(cwd);
     settlement = holdSettlement(session!);
-    const turn = coordinator.send('reporting familiar');
-    await until('replied turn', () => session?.replied === true);
-    assert.equal(await coordinator.refreshModels(), true);
-    await writeFile(join(cwd, 'allow-report'), '');
 
-    await until('the familiar completes', () =>
-      coordinator.snapshot.subagents.some(
-        ({ status }) => status === 'completed',
-      ),
+    const { query } = session as unknown as {
+      query: { setModel(model?: string): Promise<void> };
+    };
+
+    const setModel = vi.spyOn(query, 'setModel');
+    const turn = coordinator.send('reporting familiar');
+
+    await onChange(
+      coordinator.subscribe,
+      () => session?.replied === true,
+      t.signal,
+    );
+
+    assert.equal(await coordinator.refreshModels(), true);
+    await writeMarker(cwd, 'allow-report');
+
+    await onChange(
+      coordinator.subscribe,
+      () =>
+        coordinator.snapshot.subagents.some(
+          ({ status }) => status === 'completed',
+        ),
+      t.signal,
     );
 
     await coordinator.selectModel({ agent: 'claude', id: 'claude-b' });
     assert.equal(session!.info.model, 'claude-b');
-    await writeFile(join(cwd, 'allow-idle'), '');
-    await within(settlement.entered, 5000, 'the post-turn save');
+    await writeMarker(cwd, 'allow-idle');
+    await reached(settlement.entered);
     assert.equal(coordinator.snapshot.phase, 'running');
     assert.equal(session!.replied, false);
     const choice = coordinator.selectModel({ agent: 'claude', id: 'claude-c' });
     settlement.release();
-    await within(choice, 5000, 'the model choice');
-    await within(turn, 5000, 'the turn');
+    await reached(choice);
+    await reached(turn);
     assert.equal(session!.info.model, 'claude-c');
+
+    assert.deepEqual(
+      setModel.mock.calls.map(([model]) => model),
+      ['claude-b', 'claude-c'],
+    );
+
     const record = await readRecord(cwd, coordinator.snapshot.conversation!.id);
     assert.equal(record.sessions.claude!.model, 'claude-c');
   } finally {
@@ -658,8 +690,8 @@ async function backgroundCoordinator() {
 
   const turn = coordinator.send('initial');
 
-  await until(
-    'initial reply',
+  await when(
+    coordinator,
     () => coordinator.snapshot.skills[0]?.name === 'result-1',
   );
 
@@ -679,7 +711,7 @@ async function backgroundCoordinator() {
     await coordinator.send(prompt);
     let uuid = '';
 
-    await until('native follow-up', async () => {
+    await written(join(cwd, 'inputs.jsonl'), async () => {
       uuid =
         (await inputs()).find((input) => input.message.content === prompt)
           ?.uuid ?? '';

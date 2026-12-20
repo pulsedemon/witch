@@ -16,6 +16,7 @@ import {
   exitCode,
   FamiliarReports,
   registerFamiliar,
+  reportAvailable,
   reportNativeChild,
   saveFinalReport,
   settlePlanReview,
@@ -69,8 +70,7 @@ function settings(lean: boolean, control?: string, marker?: string) {
 export const repeatAnswerInstruction =
   'Your last reply is saved as your final answer. If a background task notification starts a turn after you have answered, end that turn by repeating your complete answer exactly, with nothing else.';
 
-/** stream-json input ignores a positional prompt, so the task prompt comes only from stdin. */
-/** the wrapper owns the stream protocol and model settings; the native model and permissions remain caller arguments. */
+/** the wrapper owns the stream protocol. stream-json ignores positional prompts, so the task comes only from stdin. */
 export function claudeArguments(
   args: readonly string[],
   lean = false,
@@ -185,6 +185,9 @@ export async function runClaudeFamiliar(
 
   const reports = new FamiliarReports(binding, run, (error) => {
     activeTask?.failed(error.message);
+    preparation.abort(error);
+    // unerrored, since a plan review never reads stdin and an error with no reader would end the wrapper
+    process.stdin.destroy();
     terminate('SIGTERM');
   });
 
@@ -197,6 +200,7 @@ export async function runClaudeFamiliar(
       reviewModel,
       verificationBlockers,
       processReport,
+      host,
     } = await registerFamiliar(
       binding,
       run,
@@ -207,6 +211,7 @@ export async function runClaudeFamiliar(
     );
 
     registered = true;
+    reports.watch(host);
     const reviewing = !!review || readOnlyReview === true;
 
     const resendFindings =
@@ -247,7 +252,12 @@ export async function runClaudeFamiliar(
     if (stopped) throw new Error('Familiar stopped before launch.');
 
     const input = taskInput(
-      prepared?.prompt ?? (await stdinPrompt('Claude', () => !!stopped)),
+      prepared?.prompt ??
+        (await stdinPrompt(
+          'Claude',
+          () => !!stopped,
+          () => reports.error,
+        )),
       lean,
     );
 
@@ -284,7 +294,16 @@ export async function runClaudeFamiliar(
       }),
     );
 
-    child.stderr!.pipe(process.stderr, { end: false });
+    const stderr = child.stderr!;
+    stderr.pipe(process.stderr, { end: false });
+
+    // a closed stderr reader unpipes Claude's stderr, which would then fill and block Claude
+    const resumeStderr = (source: unknown) => {
+      if (source === stderr) stderr.resume();
+    };
+
+    process.stderr.on('unpipe', resumeStderr);
+    stderr.once('close', () => process.stderr.off('unpipe', resumeStderr));
     const childPid = processReport ? child.pid : undefined;
 
     // progress waits for Witch to accept the process report, so a stalled send can't hold the wrapper past it
@@ -429,7 +448,7 @@ export async function runClaudeFamiliar(
       stopped ?? (reports.error || failedOut ? null : signal),
     );
 
-    let receiptAvailable = !!file;
+    let receiptAvailable: boolean;
     const result = reviewing ? task.latestAnswer : undefined;
     const answer = reviewing ? (result?.text ?? '') : task.answer;
 
@@ -469,15 +488,32 @@ export async function runClaudeFamiliar(
       terminal = settled;
       receiptAvailable = settled.receiptAvailable;
     } else {
-      await saveFinalReport(file!, terminal, answer);
+      terminal = await saveFinalReport(file!, terminal, answer);
 
       try {
         await reports.finish(terminal);
       } catch (error) {
-        task.failed(errorMessage(error));
-        terminal = closed(stopped ?? null);
-        await saveFinalReport(file!, terminal, answer);
+        if (reportAvailable(file)) {
+          task.failed(errorMessage(error));
+
+          terminal = await saveFinalReport(
+            file!,
+            closed(stopped ?? null),
+            answer,
+          );
+        } else {
+          // rebuilding from the native task would drop the failed save from the only remaining copy.
+          terminal = {
+            ...terminal,
+            status: stopped ? 'stopped' : 'failed',
+            report: [terminal.report, errorMessage(error)]
+              .filter(Boolean)
+              .join('\n\n'),
+          };
+        }
       }
+
+      receiptAvailable = reportAvailable(file);
     }
 
     const savedPath = receiptAvailable ? `\n\nSaved report: ${reportFile}` : '';
@@ -491,13 +527,13 @@ export async function runClaudeFamiliar(
         ? `${expired.message}\n${errorMessage(error)}`
         : errorMessage(error);
 
-    const progress: FamiliarProgress = {
+    let progress: FamiliarProgress = {
       status: stopped ? 'stopped' : 'failed',
       report: message,
     };
 
     let diagnostic = message;
-    let receiptAvailable = !!file;
+    let receiptAvailable: boolean;
 
     try {
       if (review) {
@@ -513,7 +549,9 @@ export async function runClaudeFamiliar(
         diagnostic = result.reason ?? message;
         receiptAvailable = result.receiptAvailable;
       } else {
-        await saveFinalReport(file!, progress, '');
+        progress = await saveFinalReport(file!, progress, '');
+        diagnostic = progress.report ?? message;
+        receiptAvailable = reportAvailable(file);
 
         // the end row shows the reason, such as a missing prompt, instead of a bare failure
         if (registered && !reports.error)

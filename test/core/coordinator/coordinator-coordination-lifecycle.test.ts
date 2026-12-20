@@ -5,6 +5,8 @@ import { test, vi } from 'vitest';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { ClaudeCommands } from '../../../src/agents/claude/commands.js';
 import { familiarMarker } from '../../../src/agents/familiar-report.js';
+import { Coordinator } from '../../../src/core/coordinator.js';
+import { Workspace } from '../../../src/memory/workspace.js';
 import { CoordinationStore } from '../../../src/persistence/coordination.js';
 import { callControl } from '../../../src/persistence/control.js';
 import {
@@ -20,9 +22,188 @@ import {
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
+import { when } from '../../fixtures/coordinator.js';
 import { record } from '../../fixtures/store.js';
 import { selectionTurn } from '../../fixtures/task-selection.js';
 import { until, within } from '../../fixtures/within.js';
+
+test('startup keeps the activation published before workspace preparation', async (t) => {
+  const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+  const remove = vi.spyOn(CoordinationStore.prototype, 'removePresence');
+  const prepare = Workspace.prototype.prepare;
+  let activation: string | undefined;
+
+  vi.spyOn(Workspace.prototype, 'prepare').mockImplementationOnce(
+    async function (this: Workspace, scope) {
+      activation = (await f.registry.presences())[0]?.activation;
+      await prepare.call(this, scope);
+    },
+  );
+
+  const { binding, a } = await f.start();
+  const current = await binding();
+  assert.ok(activation);
+  assert.equal(current.activation, activation);
+  assert.ok(!remove.mock.calls.some(([, id]) => id === activation));
+  assert.equal(a.sessions.length, 1);
+});
+
+test('Escape after memory preparation still prevents native startup', async (t) => {
+  const { store, memory, root } = await unitCoordinationFixture(
+    t.onTestFinished,
+  );
+
+  const adapter = new FixtureAgent('a');
+
+  const coordinator = new Coordinator(store, memory, [
+    { adapter, executable: adapter.id },
+  ]);
+
+  t.onTestFinished(() => coordinator.close());
+
+  vi.spyOn(Workspace.prototype, 'alignSettledRefusal').mockImplementationOnce(
+    async () => {
+      await coordinator.interrupt();
+
+      return false;
+    },
+  );
+
+  await coordinator.initialize(join(root, 'A'));
+  assert.equal(coordinator.snapshot.phase, 'idle');
+  assert.equal(adapter.sessions.length, 0);
+  await coordinator.send('Resume');
+  assert.equal(adapter.inputs[0]?.prompt, 'Resume');
+});
+
+test('Escape during same-runtime model preparation refuses the choice before native startup', async (t) => {
+  const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+  const { a, coordinator, binding } = await f.start();
+  await coordinator.selectModel({ agent: 'a', id: 'a-big' });
+  await a.sessions.at(-1)!.session.close();
+  const before = await binding();
+  const prepare = Workspace.prototype.prepare;
+
+  vi.spyOn(Workspace.prototype, 'prepare').mockImplementationOnce(
+    async function (this: Workspace, scope) {
+      await prepare.call(this, scope);
+      await coordinator.interrupt();
+    },
+  );
+
+  await assert.rejects(coordinator.selectModel({ agent: 'a', id: 'a-new' }), {
+    message: 'Model change canceled',
+  });
+
+  assert.equal(a.sessions.length, 1);
+  assert.equal(coordinator.snapshot.error, undefined);
+  assert.deepEqual(await binding(), before);
+  const saved = (await f.store.records()).records[0]!.sessions.a;
+  assert.equal(saved?.requestedModel, 'a-big');
+  await coordinator.send('Resume');
+  assert.equal(a.sessions.at(-1)!.options.model, 'a-big');
+  assert.equal(a.inputs.at(-1)?.prompt, 'Resume');
+});
+
+test.for(['prepare', 'alignSettledRefusal'] as const)(
+  'Escape during %s prevents an ordinary turn reconnect',
+  async (step, t) => {
+    const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+    const { a, coordinator } = await f.start();
+    await a.sessions.at(-1)!.session.close();
+    const connect = vi.spyOn(a, 'connect');
+
+    if (step === 'prepare') {
+      const prepare = Workspace.prototype.prepare;
+
+      vi.spyOn(Workspace.prototype, 'prepare').mockImplementationOnce(
+        async function (this: Workspace, scope) {
+          await coordinator.interrupt();
+          await prepare.call(this, scope);
+        },
+      );
+    } else {
+      vi.spyOn(
+        Workspace.prototype,
+        'alignSettledRefusal',
+      ).mockImplementationOnce(async () => {
+        await coordinator.interrupt();
+
+        return false;
+      });
+    }
+
+    await coordinator.send('Stopped');
+    assert.equal(connect.mock.calls.length, 0);
+    assert.equal(a.inputs.length, 0);
+    assert.equal(coordinator.snapshot.phase, 'idle');
+    assert.deepEqual(coordinator.snapshot.queue, ['Stopped']);
+    await coordinator.send('Resume');
+    assert.equal(a.sessions.length, 2);
+    assert.equal(a.inputs.at(-1)?.prompt, 'Stopped\nResume');
+  },
+);
+
+test.for(['new', 'select', 'clear', 'new with a queued prompt'] as const)(
+  'Escape during preparation preserves the selected activation (%s)',
+  async (operation, t) => {
+    const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+    const { coordinator, binding, a } = await f.start();
+    const first = await binding();
+
+    if (operation === 'select') await coordinator.newConversation();
+
+    const queued = operation === 'new with a queued prompt';
+    const before = a.sessions.length;
+    const prepare = Workspace.prototype.prepare;
+    let opened: Awaited<ReturnType<typeof binding>> | undefined;
+
+    vi.spyOn(Workspace.prototype, 'prepare').mockImplementationOnce(
+      async function (this: Workspace, scope) {
+        opened = await binding();
+
+        if (queued) await coordinator.send('Queued');
+
+        await coordinator.interrupt();
+        await prepare.call(this, scope);
+      },
+    );
+
+    const phases: string[] = [];
+
+    a.beforeConnect = async () => {
+      phases.push(coordinator.snapshot.phase);
+    };
+
+    if (operation === 'select')
+      await coordinator.selectConversation(first.conversation);
+    else if (operation === 'clear') await coordinator.clear();
+    else await coordinator.newConversation();
+
+    assert.ok(opened);
+    assert.deepEqual(await binding(), opened);
+
+    if (!queued) {
+      assert.equal(a.sessions.length, before);
+      await coordinator.send('Resume');
+    }
+
+    await when(
+      coordinator,
+      () => a.inputs.length > 0 && coordinator.snapshot.phase === 'idle',
+    );
+
+    assert.deepEqual(phases, ['running']);
+    assert.equal(a.sessions.length, before + 1);
+
+    assert.deepEqual(
+      a.inputs.map(({ prompt }) => prompt),
+      [queued ? 'Queued' : 'Resume'],
+    );
+
+    assert.deepEqual(await binding(), opened);
+  },
+);
 
 test('foreground exhaustion retains familiar outcomes without carrying old reporting authority', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);

@@ -28,7 +28,8 @@ const settings = z.object({
 export class ClaudeContext {
   private context?: z.infer<typeof context>;
   private applied?: string;
-  private restore?: () => Promise<string | undefined>;
+  /** the newest binding answers the hook, so a turn's binding covers the idle one until its remover runs. */
+  private readonly restores: { read: () => Promise<string | undefined> }[] = [];
 
   constructor(
     private readonly getQuery: () => Query | ClaudeCompactionControl,
@@ -40,10 +41,14 @@ export class ClaudeContext {
   }
 
   readonly bind = (read: () => Promise<string | undefined>): (() => void) => {
-    this.restore = read;
+    // each registration is its own entry, so a callback bound twice is removed only where its remover's binding sits
+    const entry = { read };
+    this.restores.push(entry);
 
     return () => {
-      if (this.restore === read) this.restore = undefined;
+      const index = this.restores.indexOf(entry);
+
+      if (index >= 0) this.restores.splice(index, 1);
     };
   };
 
@@ -53,7 +58,7 @@ export class ClaudeContext {
         matcher: 'compact',
         hooks: [
           async () => {
-            const text = await this.restore?.();
+            const text = await this.restores.at(-1)?.read();
 
             return text
               ? {

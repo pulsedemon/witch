@@ -1,11 +1,14 @@
 import { isUtf8 } from 'node:buffer';
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { mkdtemp, realpath, rm, stat } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
+import { errorMessage } from '../../errors.js';
 import { identify, sameIdentity } from '../../persistence/directories.js';
 import type { Identity } from '../../persistence/directories.js';
+import { gone } from '../../persistence/json.js';
 import { openWithoutSymlinks } from '../../persistence/open-file.js';
 
 export class ReviewInputError extends Error {}
@@ -198,9 +201,78 @@ export async function verifyReviewReceipt(
   }
 }
 
+export async function reviewTargets(
+  named: readonly string[],
+  cwd: string,
+  roots: readonly string[],
+  signal: AbortSignal,
+  control: string,
+  literal = false,
+): Promise<string[] | { refused: string }> {
+  const files: string[] = [];
+
+  for (const file of named) {
+    signal.throwIfAborted();
+    // file completion inserts `@path`
+    const path = resolve(cwd, literal ? file : file.replace(/^@/, ''));
+    const inside = relative(cwd, path);
+
+    if (!insideDirectory(cwd, path))
+      return { refused: `Review refused: ${file} is not a file in ${cwd}` };
+
+    // the brief and the correction prompt list targets one per line
+    if (/[\n\r]/.test(inside))
+      return {
+        refused: `Review refused: ${JSON.stringify(inside)} has a line break in its name`,
+      };
+
+    try {
+      const opened = await openReviewFile(path, roots, control);
+      await opened.file.close();
+    } catch (error) {
+      if (gone(error))
+        return {
+          refused: `Review refused: ${file} is not a file in ${cwd}. ${errorMessage(error)}`,
+        };
+
+      if (!(error instanceof ReviewInputError)) throw error;
+
+      return {
+        refused: `Review refused: ${file}. ${errorMessage(error)}`,
+      };
+    }
+
+    files.push(inside);
+  }
+
+  return files;
+}
+
 export interface TargetSnapshot {
   texts: Readonly<Record<string, string>>;
   canonical: Readonly<Record<string, string>>;
+}
+
+export type TargetDigests = Readonly<Record<string, string>>;
+
+export interface ReviewedTargets {
+  source: 'checkout' | 'commit';
+  digests: TargetDigests;
+  /** ordinary patch reviews and conflict repairs stage context even when the brief uses checkout text. */
+  stagedCommit?: string;
+}
+
+export function targetDigests(
+  root: string,
+  cwd: string,
+  texts: TargetSnapshot['texts'],
+): TargetDigests {
+  return Object.fromEntries(
+    Object.entries(texts).map(([name, text]) => [
+      relative(root, resolve(cwd, name)),
+      createHash('sha256').update(text).digest('hex'),
+    ]),
+  );
 }
 
 export async function snapshotTargets(

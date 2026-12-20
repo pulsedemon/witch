@@ -7,12 +7,46 @@ import { fileURLToPath } from 'node:url';
 import { test, vi } from 'vitest';
 import { CodexAdapter } from '../../../src/agents/codex/adapter.js';
 import { Coordinator } from '../../../src/core/coordinator.js';
-import { StateStore } from '../../../src/persistence/store.js';
+import {
+  ConversationStore,
+  StateStore,
+} from '../../../src/persistence/store.js';
 import { FixtureAgent, TurnGate } from '../../fixtures/agent.js';
-import { unitFixture } from '../../fixtures/coordinator.js';
+import { unitFixture, when } from '../../fixtures/coordinator.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { seededMemory } from '../../fixtures/seeded-memory.js';
 import { appears, settled, within } from '../../fixtures/within.js';
+
+test('a late history failure keeps closing visible to a second Ctrl+C', async (t) => {
+  const { coordinator, a } = await unitFixture();
+  const write = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const { session } = a.sessions.at(-1)!;
+  const interrupt = session.interrupt.bind(session);
+
+  vi.spyOn(session, 'interrupt').mockImplementationOnce(async (options) => {
+    await release.promise;
+    await interrupt(options);
+  });
+
+  vi.spyOn(ConversationStore.prototype, 'append').mockReturnValueOnce(
+    write.promise,
+  );
+
+  coordinator.notice('Pending notice');
+  const closing = coordinator.close();
+
+  t.onTestFinished(async () => {
+    release.resolve();
+    await closing;
+  });
+
+  assert.equal(coordinator.snapshot.phase, 'closing');
+  write.reject(new Error('history write failed'));
+  await when(coordinator, () => !!coordinator.snapshot.error);
+  assert.match(coordinator.snapshot.error!, /history write failed/);
+  assert.equal(coordinator.snapshot.phase, 'closing');
+});
 
 for (const restart of [false, true])
   for (const failInterrupt of [false, true])

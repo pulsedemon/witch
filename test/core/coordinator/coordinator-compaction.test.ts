@@ -9,7 +9,8 @@ import {
   unitFixture,
 } from '../../fixtures/coordinator.js';
 import { TurnGate } from '../../fixtures/agent.js';
-import { until, within } from '../../fixtures/within.js';
+import { setup as balancing } from '../../fixtures/coordinator-balancing.js';
+import { within } from '../../fixtures/within.js';
 import type { TurnResult } from '../../../src/agents/types.js';
 
 test('manual compaction preserves the conversation and makes persisted resume receive full accepted memory', async () => {
@@ -73,6 +74,103 @@ test('manual compaction preserves the conversation and makes persisted resume re
   } finally {
     await c.close();
   }
+});
+
+for (const moved of [false, true])
+  test(
+    moved
+      ? 'a checkout change during a compaction rebuild prevents review dispatch'
+      : 'compaction during the final review check restores memory before dispatch',
+    async (t) => {
+      const { coordinator, a, project } = await unitFixture();
+      t.onTestFinished(() => coordinator.close());
+      await coordinator.send('seed');
+      const { options } = a.sessions.at(-1)!;
+      const memory = coordinator['turns']['memory'];
+      const snapshot = memory.snapshot.bind(memory);
+      let compacted = false;
+      let changed = false;
+      let refusal: string | undefined;
+
+      // the checkout moves only while the rebuilt context reads memory
+      vi.spyOn(memory, 'snapshot').mockImplementation(async (...args) => {
+        if (compacted && moved) changed = true;
+
+        return snapshot(...args);
+      });
+
+      await coordinator['turns'].continueReview(
+        {
+          argument: 'file.ts',
+          outcome: ['checked'],
+          binding: { cwd: project },
+        },
+        {
+          pending: () => false,
+          inputWaiting: () => false,
+          refused: (reason) => (refusal = reason),
+          checkTip: async () => {
+            if (compacted) return changed ? 'checkout changed' : undefined;
+
+            compacted = true;
+            options.onEvent({ type: 'compacted' });
+          },
+        },
+      );
+
+      if (moved) {
+        assert.equal(refusal, 'checkout changed');
+        assert.equal(a.inputs.length, 1);
+      } else {
+        assert.equal(a.inputs.length, 2);
+        assert.equal(a.inputs[1]!.purpose, 'review-continuation');
+        assert.match(a.inputs[1]!.context!, /Fixture memory snapshot/);
+      }
+    },
+  );
+
+test('an unread handoff summary rebuilt after compaction travels with the next prompt', async (t) => {
+  const { coordinator, codex } = await balancing(t);
+  await coordinator.send('First');
+  codex.failNext = true;
+  await coordinator.send('Moved');
+  const { session, options } = codex.sessions.at(-1)!;
+  const move = coordinator.snapshot.conversation!.handoff!;
+  assert.equal(move.contextSession, session.info.id);
+  const shell = session.shell.bind(session);
+
+  session.shell = async (...args) => {
+    const result = await shell(...args);
+    options.onEvent({ type: 'compacted' });
+
+    return result;
+  };
+
+  let rebuilt: string | undefined;
+
+  vi.spyOn(session, 'send').mockImplementationOnce(async (_, input) => {
+    assert.ok(await input!.canStart!());
+    input!.onWrite!('context');
+    rebuilt = input!.context;
+
+    return {
+      status: 'interrupted',
+      text: '',
+      inputUnsent: true,
+      contextUnread: true,
+    };
+  });
+
+  await coordinator.send('!pwd');
+  assert.match(rebuilt!, /Pending task context from claude/);
+  await coordinator.send('Resume');
+  assert.deepEqual(codex.shells, ['pwd']);
+  assert.equal(codex.inputs.at(-1)!.prompt, 'Resume');
+
+  assert.match(
+    codex.inputs.at(-1)!.context!,
+    /Pending task context from claude/,
+  );
 });
 
 test('automatic native replacement cannot be undone by successful ordinary-turn finalization', async () => {
@@ -161,7 +259,8 @@ test('a compaction inside a turn steers memory and the fixed instructions back i
     await within(gate.entered, 3000, 'turn start');
     assert.equal(f.a.inputs.at(-1)!.context, undefined);
     f.a.sessions.at(-1)!.options.onEvent({ type: 'compacted' });
-    await until('resent context', () => f.a.contextSteers.length === 1);
+    await c['turns'].contextResent;
+    assert.equal(f.a.contextSteers.length, 1);
     const [resent] = f.a.contextSteers;
     assert.match(resent!, /^Witch context, sent again after/);
     assert.match(resent!, /You are running inside Witch/);
@@ -264,7 +363,8 @@ test('a turn that ends while the compaction resend builds its context releases t
 test('a compaction inside a turn resends once a refused steer is admitted after the compaction completes', async () => {
   const f = await fixture(),
     c = f.coordinator,
-    gate = new TurnGate();
+    gate = new TurnGate(),
+    completed = Promise.withResolvers<TurnResult>();
 
   try {
     await c.send('remember-port');
@@ -272,35 +372,36 @@ test('a compaction inside a turn resends once a refused steer is admitted after 
     const parent = c.send('parent result');
     await within(gate.entered, 3000, 'turn start');
     f.a.replied = true;
-
-    const native = f.a.sessions.at(-1)!,
-      completed = Promise.withResolvers<TurnResult>();
-
+    const native = f.a.sessions.at(-1)!;
+    const refused = Promise.withResolvers<void>();
     native.session.compactDuringTurn = () => completed.promise;
-    let refused = 0;
     const steer = native.session.steer.bind(native.session);
 
     native.session.steer = async (prompt, options) => {
-      if (f.a.refuseSteer && options?.contextOnly) refused++;
+      const accepted = await steer(prompt, options);
 
-      return steer(prompt, options);
+      if (!accepted && options?.contextOnly) refused.resolve();
+
+      return accepted;
     };
 
     // Claude refuses steering while its manual compaction runs
     f.a.refuseSteer = true;
     const compact = c.compact();
     native.options.onEvent({ type: 'compacted' });
-    await until('refused resend', () => refused === 1);
+    await within(refused.promise, 3000, 'refused context resend');
     assert.deepEqual(f.a.contextSteers, []);
     f.a.refuseSteer = false;
     completed.resolve({ status: 'completed', text: '' });
     assert.equal(await within(compact, 3000, 'busy compact'), true);
-    await until('resent context', () => f.a.contextSteers.length === 1);
+    await c['turns'].contextResent;
+    assert.equal(f.a.contextSteers.length, 1);
     assert.match(f.a.contextSteers[0]!, /You are running inside Witch/);
     assert.match(f.a.contextSteers[0]!, /Use port 4567/);
     gate.open();
     await parent;
   } finally {
+    completed.resolve({ status: 'interrupted', text: '' });
     gate.open();
     await c.close();
   }

@@ -28,6 +28,13 @@ import type { ControlBinding, ControlResult } from '../persistence/control.js';
 import { elapsed } from '../ui/status/elapsed.js';
 import type { PlanReview } from './plan-review.js';
 
+let hostGone = false;
+
+/** whether a reporter saw its Witch host exit, leaving an abandoned exchange that can hold the event loop until its deadline and output a dead host's reader may never drain. */
+export function hostExited(): boolean {
+  return hostGone;
+}
+
 /** one in-flight snapshot preserves ordering while tool bursts replace only unsent progress. */
 export class FamiliarReports {
   private sequence = 0;
@@ -35,6 +42,10 @@ export class FamiliarReports {
   private sending?: Promise<void>;
   /** progress waits while Witch has yet to accept the wrapper's process report; the terminal report releases it. */
   private held = false;
+  /** aborted with the host-lost error once the Witch hosting the mailbox has exited. */
+  private readonly host = new AbortController();
+  /** Witch validated its reply to the terminal report, so losing the host afterwards fails nothing. */
+  private acknowledged = false;
   error?: Error;
 
   constructor(
@@ -42,6 +53,67 @@ export class FamiliarReports {
     private readonly run: string,
     private readonly failed: (error: Error) => void,
   ) {}
+
+  /** fails reporting once the `host` pid is gone, so the wrapper stops its native child instead of reporting to nobody. */
+  watch(host: number | undefined): void {
+    if (host === undefined) return;
+
+    // a dead host's readers close too, and an unhandled EPIPE would end the wrapper before it stops its child
+    for (const stream of [process.stdout, process.stderr])
+      stream.on('error', (error: NodeJS.ErrnoException) => {
+        if (error.code !== 'EPIPE') throw error;
+      });
+
+    const check = () => {
+      try {
+        process.kill(host, 0);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return;
+
+        clearInterval(timer);
+        this.lose();
+      }
+    };
+
+    const timer = setInterval(check, hostPollMs);
+    timer.unref();
+  }
+
+  /**
+   * settles as `call` does unless the host is lost before `call` reports through `validated` that Witch's reply passed
+   * validation, which rejects at once; no signal reaches the mailbox, so a live host's replies are read as before.
+   */
+  whileHostRuns<T>(call: (validated: () => void) => Promise<T>): Promise<T> {
+    const { signal } = this.host;
+
+    if (signal.aborted) return Promise.reject(signal.reason as Error);
+
+    let answered = false;
+    const exchange = call(() => (answered = true));
+
+    return new Promise<T>((resolve, reject) => {
+      const lost = () => {
+        if (!answered) reject(signal.reason as Error);
+      };
+
+      signal.addEventListener('abort', lost, { once: true });
+
+      exchange.then(resolve, reject).finally(() => {
+        signal.removeEventListener('abort', lost);
+      });
+    });
+  }
+
+  private lose(): void {
+    hostGone = true;
+    const error = new Error('Witch exited, so reporting to it ended.');
+    this.host.abort(error);
+
+    if (this.error || this.acknowledged) return;
+
+    this.error = error;
+    this.failed(error);
+  }
 
   hold(): void {
     this.held = true;
@@ -62,6 +134,8 @@ export class FamiliarReports {
 
     this.sending ??= this.send()
       .catch((error: unknown) => {
+        if (this.error) return;
+
         this.error = new Error(
           `Familiar reporting failed: ${errorMessage(error)}`,
         );
@@ -91,17 +165,23 @@ export class FamiliarReports {
       let outcome: ControlResult;
 
       try {
-        outcome = await callFamiliar(
-          this.binding,
-          {
-            kind: 'familiar-update',
-            run: this.run,
-            sequence: this.sequence++,
-            progress,
-          },
-          progress.status === 'completed'
-            ? { deadline: Date.now() + completedReportWindows * controlWindow }
-            : {},
+        const sequence = this.sequence++;
+
+        outcome = await this.whileHostRuns((validated) =>
+          callFamiliar(
+            this.binding,
+            { kind: 'familiar-update', run: this.run, sequence, progress },
+            {
+              ...(progress.status === 'completed' && {
+                deadline: Date.now() + completedReportWindows * controlWindow,
+              }),
+              validated: () => {
+                validated();
+
+                if (progress.status !== 'running') this.acknowledged = true;
+              },
+            },
+          ),
         );
       } catch (error) {
         if (
@@ -120,9 +200,9 @@ export class FamiliarReports {
 }
 
 /**
- * polls one request until `controlWindow`, or the caller's `deadline`, publishing another only after a failure that isn't a
- * timeout, then throws the last failure. a stalled file operation can hold it past that cutoff; a `signal` abandons it
- * without further mailbox work besides cleanup.
+ * retries failed exchanges until the deadline. a timeout is final even if the wall clock moved back.
+ * shutdown waits for progress and request resolution, so their mailbox file operations share that deadline.
+ * a `signal` abandons further mailbox work besides cleanup.
  */
 export async function callFamiliar(
   binding: ControlBinding,
@@ -146,9 +226,13 @@ export async function callFamiliar(
         signal,
         false,
         validated,
+        action.kind === 'familiar-request-resolved' ||
+          action.kind === 'familiar-update',
       );
     } catch (error) {
       signal?.throwIfAborted();
+
+      if (error instanceof ControlTimeoutError) throw error;
 
       if (Date.now() < deadline)
         await delay(100, undefined, signal && { signal });
@@ -164,11 +248,46 @@ export async function callFamiliar(
   }
 }
 
-/** overwrites the report file in place, so the path stays the one the caller was told. */
-export async function saveReport(
+/** a timed-out write can still land. never interleave another write on that handle. */
+const stalledWrites = new WeakSet<FileHandle>();
+
+async function finishWrite(file: FileHandle, writing: Promise<void>) {
+  try {
+    await beforeDeadline(writing, stopDeadline());
+  } catch (error) {
+    if (error instanceof NativeStopTimeout) stalledWrites.add(file);
+
+    throw error;
+  }
+}
+
+/** ordinary checkpoints have no deadline until the wrapper starts shutting down. */
+export async function saveCheckpoint(
   file: FileHandle,
   report: string,
-): Promise<void> {
+  signal: AbortSignal,
+) {
+  if (signal.aborted) return;
+
+  const writing = saveReport(file, report);
+
+  try {
+    await interruptibleRead(() => writing, signal);
+  } catch (error) {
+    if (!signal.aborted || error !== signal.reason) throw error;
+
+    await finishWrite(file, writing).catch((error: unknown) => {
+      if (!(error instanceof NativeStopTimeout)) throw error;
+
+      throw new Error('The report checkpoint did not finish before shutdown.', {
+        cause: error,
+      });
+    });
+  }
+}
+
+/** overwrites the report file in place, so the path stays the one the caller was told. */
+async function saveReport(file: FileHandle, report: string): Promise<void> {
   const bytes = Buffer.from(report);
   let offset = 0;
 
@@ -196,23 +315,42 @@ export async function closeReport(file: FileHandle | undefined): Promise<void> {
   });
 }
 
+export function reportAvailable(file: FileHandle | undefined): boolean {
+  return !!file && !stalledWrites.has(file);
+}
+
 export async function saveFinalReport(
   file: FileHandle,
   progress: FamiliarProgress,
   answer: string,
-): Promise<void> {
-  await saveReport(
-    file,
-    progress.status === 'completed' ? answer : (progress.report ?? ''),
-  );
+): Promise<FamiliarProgress> {
+  if (stalledWrites.has(file)) return progress;
+
+  const text =
+    progress.status === 'completed' ? answer : (progress.report ?? '');
+
+  try {
+    await finishWrite(file, saveReport(file, text));
+
+    return progress;
+  } catch (error) {
+    if (!(error instanceof NativeStopTimeout)) throw error;
+
+    return {
+      ...progress,
+      status: progress.status === 'stopped' ? 'stopped' : 'failed',
+      report: [progress.report, 'Saving the final report timed out.']
+        .filter(Boolean)
+        .join('\n\n'),
+    };
+  }
 }
 
+const hostPollMs = 1000;
 /** a completed report carries finished work, and a loaded familiar mailbox has answered past one window while still answering; a host that is gone still fails it. */
 const completedReportWindows = 3;
 /** how long a Claude familiar has to read its stdin prompt and then deliver it to Claude, an admitted Claude plan review to prepare its inputs, and an admitted Codex familiar to reach turn dispatch; each phase gets the full allowance. */
 export const startupDeadlineMs = 180_000;
-/** a timed out write may still land, so a later write to the same receipt, even by a retried settlement, could interleave with it. */
-const stalledReceipts = new WeakSet<FileHandle>();
 
 export async function settlePlanReview(
   file: FileHandle | undefined,
@@ -299,19 +437,11 @@ export async function settlePlanReview(
   const save = async () => {
     if (!file) return;
 
-    if (stalledReceipts.has(file))
+    if (stalledWrites.has(file))
       throw new Error('An earlier receipt write is still pending.');
 
     const report = terminal.report;
-
-    await beforeDeadline(saveReport(file, report), stopDeadline()).catch(
-      (error: unknown) => {
-        if (error instanceof NativeStopTimeout) stalledReceipts.add(file);
-
-        throw error;
-      },
-    );
-
+    await finishWrite(file, saveReport(file, report));
     saved = report;
   };
 
@@ -412,48 +542,82 @@ export async function registerFamiliar(
 
   const deadline = Date.now() + controlWindow;
   const discarded = stdoutDiscarded();
+  const registration = new AbortController();
 
-  for (;;) {
-    if (stopped()) throw new Error('Familiar stopped before launch.');
+  const stop = () =>
+    registration.abort(new Error('Familiar stopped before launch.'));
 
-    if (Date.now() >= deadline)
-      throw new Error('Familiar registration timed out.');
+  const timeout = () =>
+    registration.abort(new Error('Familiar registration timed out.'));
 
-    process.stdout.write(marker);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // the wrapper's stop and the shared deadline must also release an in-flight mailbox operation.
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
 
-    const outcome = await callControl(
-      binding,
-      {
-        kind: 'familiar-register',
-        run,
-        name,
-        runtime,
-        pid: process.pid,
-        ...(planReview && { planReview: true as const }),
-      },
-      deadline,
-    );
+  try {
+    return await interruptibleRead(poll, registration.signal);
+  } finally {
+    clearTimeout(timer);
+    process.off('SIGINT', stop);
+    process.off('SIGTERM', stop);
+  }
 
-    if (outcome.kind === 'error') throw new Error(outcome.message);
+  async function poll() {
+    const { signal } = registration;
 
-    if (outcome.kind === 'familiar-registered') {
-      if (stopped()) throw new Error('Familiar stopped before launch.');
+    for (;;) {
+      if (stopped()) stop();
 
-      return outcome;
+      if (Date.now() >= deadline) timeout();
+
+      signal.throwIfAborted();
+      process.stdout.write(marker);
+      timer = setTimeout(timeout, Math.max(0, deadline - Date.now()));
+
+      const outcome = await callControl(
+        binding,
+        {
+          kind: 'familiar-register',
+          run,
+          name,
+          runtime,
+          pid: process.pid,
+          ...(planReview && { planReview: true as const }),
+        },
+        deadline,
+        signal,
+        false,
+        // validation settles this poll even if removing the reply outlasts the deadline.
+        () => clearTimeout(timer),
+      );
+
+      if (outcome.kind === 'error') throw new Error(outcome.message);
+
+      if (outcome.kind === 'familiar-registered') {
+        if (stopped()) throw new Error('Familiar stopped before launch.');
+
+        return outcome;
+      }
+
+      if (outcome.kind !== 'familiar-pending')
+        throw new Error(
+          `Unexpected familiar registration reply: ${outcome.kind}`,
+        );
+
+      // a marker on `/dev/null` never arrives, though Witch's own reviewers are admitted without one and never see pending
+      if (discarded)
+        throw new Error(
+          "Witch registers a familiar from the marker it writes to stdout, but this familiar's stdout is discarded. Keep its stdout connected to the background command's output.",
+        );
+
+      const remaining = deadline - Date.now();
+
+      if (remaining <= 0) timeout();
+
+      signal.throwIfAborted();
+      await delay(Math.min(100, remaining), undefined, { signal });
     }
-
-    if (outcome.kind !== 'familiar-pending')
-      throw new Error(
-        `Unexpected familiar registration reply: ${outcome.kind}`,
-      );
-
-    // a marker on `/dev/null` never arrives, though Witch's own reviewers are admitted without one and never see pending
-    if (discarded)
-      throw new Error(
-        "Witch registers a familiar from the marker it writes to stdout, but this familiar's stdout is discarded. Keep its stdout connected to the background command's output.",
-      );
-
-    await delay(100);
   }
 }
 
@@ -500,10 +664,11 @@ export function watchSuspension(): () => string | undefined {
   };
 }
 
-/** the prompt piped to a familiar on stdin; a terminal, an empty prompt or a pipe left open past the startup deadline is refused. */
+/** the prompt piped to a familiar on stdin; a terminal, an empty prompt or a pipe left open past the startup deadline is refused. a read the wrapper ends after a `failure` throws that failure. */
 export async function stdinPrompt(
   label: string,
   stopped: () => boolean,
+  failure?: () => Error | undefined,
 ): Promise<string> {
   const missing = `Supply the ${label} familiar prompt on stdin.`;
 
@@ -531,7 +696,7 @@ export async function stdinPrompt(
     if (stopped())
       throw new Error('Familiar stopped before launch.', { cause: error });
 
-    throw error;
+    throw failure?.() ?? error;
   } finally {
     clearTimeout(deadline);
   }
@@ -553,12 +718,13 @@ export async function controlRoot(
 
 async function reportOrdinaryResult(
   file: FileHandle,
-  result: FamiliarProgress,
+  progress: FamiliarProgress,
   answer: string,
-  stopped: boolean,
+  stopped: () => boolean,
+  failure: string | undefined,
   reports?: FamiliarReports,
 ) {
-  await saveFinalReport(file, result, answer);
+  const result = await saveFinalReport(file, progress, answer);
 
   try {
     await reports?.finish(result);
@@ -567,13 +733,14 @@ async function reportOrdinaryResult(
   } catch (error) {
     const failed: FamiliarProgress = {
       ...result,
-      status: stopped ? 'stopped' : 'failed',
-      report: [result.report, errorMessage(error)].filter(Boolean).join('\n\n'),
+      status: stopped() ? 'stopped' : 'failed',
+      report:
+        errorMessage(error) === failure
+          ? result.report
+          : [result.report, errorMessage(error)].filter(Boolean).join('\n\n'),
     };
 
-    await saveFinalReport(file, failed, answer);
-
-    return failed;
+    return saveFinalReport(file, failed, answer);
   }
 }
 
@@ -585,6 +752,7 @@ export async function finishFamiliar({
   terminal,
   answer,
   stopped,
+  failure,
   reports,
 }: {
   file: FileHandle | undefined;
@@ -593,15 +761,25 @@ export async function finishFamiliar({
   terminal: FamiliarProgress;
   answer: string;
   stopped: () => boolean;
+  /** the failure the wrapper's terminal report names, so a reporting failure it already recorded isn't added twice. */
+  failure: string | undefined;
   /** absent when the familiar never registered. */
   reports: FamiliarReports | undefined;
 }): Promise<number> {
   const result = review
     ? await settlePlanReview(file, review, terminal, answer, stopped, reports)
-    : await reportOrdinaryResult(file!, terminal, answer, stopped(), reports);
+    : await reportOrdinaryResult(
+        file!,
+        terminal,
+        answer,
+        stopped,
+        failure,
+        reports,
+      );
 
   const savedPath =
-    !review || ('receiptAvailable' in result && result.receiptAvailable)
+    (!review && reportAvailable(file)) ||
+    ('receiptAvailable' in result && result.receiptAvailable)
       ? `\n\nSaved report: ${reportFile}`
       : '';
 

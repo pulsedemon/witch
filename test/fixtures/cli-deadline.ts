@@ -1,12 +1,18 @@
+import { writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { extname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const shortControlWindow = 4000;
 export const shortStopWindow = 4000;
-const reviewCheckWindow = 1500;
 
 const patches = {
+  // macOS can lose directory events. notify the test host after publication without waiting for its reply.
+  'inbox-posted': {
+    file: 'persistence/control',
+    match: /const wrote = Date\.now\(\) - writing;/,
+    replacement: "$& process.send('posted');",
+  },
   'progress-report': {
     file: 'cli/familiar-run',
     match: /deadline = Date\.now\(\) \+ controlWindow/,
@@ -35,44 +41,103 @@ const patches = {
   'draft-check': {
     file: 'cli/familiar-run',
     match: /(review\.draftError\(\),\s*)stopDeadline\(\)/,
-    replacement: `$1stopDeadline(performance.now() + ${reviewCheckWindow})`,
+    replacement: '$1globalThis.reviewDeadline(stopDeadline())',
   },
   'stop-window': {
     file: 'agents/shutdown',
     match: /nativeStopTimeoutMs = 8_?000/,
     replacement: `nativeStopTimeoutMs = ${shortStopWindow}`,
   },
-  // for children that ignore SIGTERM, whose stop always runs the whole grace before the kill
   'kill-escalation': {
-    file: 'agents/shutdown',
-    match: /terminateGraceMs = 2_?000/,
-    replacement: 'terminateGraceMs = 500',
+    file: 'cli/cli-familiar',
+    match: /escalation \?\?= setTimeout\(/,
+    replacement: 'escalation ??= globalThis.killDeadline(',
+  },
+  'registration-retry': {
+    file: 'cli/familiar-run',
+    match:
+      /await delay\((Math\.min\(100, remaining\)), undefined, \{ signal \}\);/,
+    // even a reply available on the first read must expose a renewed registration deadline
+    replacement: '{ const now = Date.now; Date.now = () => now() + $1; }',
+  },
+  'output-drain': {
+    file: 'cli/cli-familiar',
+    match: /drain = setTimeout\(/,
+    replacement: 'drain = setImmediate(',
   },
   'receipt-check': {
     file: 'cli/familiar-run',
     match: /(review\.verifyReceipt\(expected\),\s*)stopDeadline\(\)/,
-    replacement: `$1stopDeadline(performance.now() + ${reviewCheckWindow})`,
+    replacement: '$1globalThis.reviewDeadline(stopDeadline())',
   },
-  // a process report's reply validates just before its cutoff, however long the host took
+  // the cutoff falls 1 ms after a process report's reply passes mailbox validation, and a held removal moves the clock a whole 1 s bound past
+  // it; set beside the capture, `reportValidated` and `reportTimer` tell that removal whether validation was timed and its window timer cleared
   'validated-cutoff': {
     file: 'cli/familiar-run',
     match: /validatedAt = performance\.now\(\);/,
-    replacement: 'validatedAt = performance.now(); cutoff = validatedAt + 1;',
-    // `_destroyed` is Node's own flag on a cleared timer; the mark shows validation cleared the window timer
-    marker: {
-      match:
-        /(const outcome = await Promise\.race\(\[call, abandoned, expired\]\);)/,
-      replacement: '$1 if (timer._destroyed) MARK',
-    },
+    replacement:
+      'validatedAt = performance.now(); cutoff = validatedAt + 1; globalThis.reportValidated = true; globalThis.reportTimer = timer;',
   },
-  // the send deadline fires once the native has read its input, then writes `send-deadline-fired` in the cwd
+  'pending-retry': {
+    file: 'cli/familiar-run',
+    match: /await Promise\.race\(\[delay\(100\), abandoned\]\);/,
+    replacement:
+      'await Promise.race([new Promise((resolve) => setImmediate(resolve)), abandoned]);',
+  },
+  // the preload's `windowRetry` decides how the wait between process report polls ends
+  'window-retry': {
+    file: 'cli/familiar-run',
+    match: /await Promise\.race\(\[delay\(100\), abandoned\]\);/,
+    replacement: 'await Promise.race([globalThis.windowRetry(), abandoned]);',
+  },
+  'process-window': {
+    file: 'cli/familiar-run',
+    match: /timer = setTimeout\(\(\) => reject\(late\(\)\), controlWindow\);/,
+    replacement:
+      'timer = globalThis.processWindow(() => reject(late()), controlWindow);',
+  },
+  // trace points for the preload's `familiarTrace`: a process report's reply read and validated, and its refusal
+  'reply-validated': {
+    file: 'cli/familiar-run',
+    match: /validatedAt = performance\.now\(\);/,
+    replacement:
+      "validatedAt = performance.now(); globalThis.familiarTrace('validated');",
+  },
+  'report-refused': {
+    file: 'cli/cli-familiar',
+    match: /task\.failed\(outcome\.refused\);/,
+    replacement:
+      "globalThis.familiarTrace('refused'); task.failed(outcome.refused);",
+  },
   'send-deadline': {
     file: 'cli/cli-familiar',
     match: /sending = setTimeout\(/,
-    replacement:
-      "sending = ((callback) => { const fs = process.getBuiltinModule('node:fs'); const gate = setInterval(() => { if (!fs.existsSync('launched.json')) return; clearInterval(gate); callback(); fs.writeFileSync('send-deadline-fired', ''); }, 10); return gate; })(",
+    replacement: 'sending = globalThis.sendDeadline(',
   },
-  // marks only: the terminal snapshot is pushed once this point is passed
+  'closed-input': {
+    file: 'cli/cli-familiar',
+    match: /unsent \?\?= setTimeout\(/,
+    // a timer, not an immediate, so the wrapper's `clearTimeout` still cancels it
+    replacement: 'unsent ??= ((expire) => setTimeout(expire, 0))(',
+    marker: {
+      match: /setTimeout\(expire, 0\)/,
+      replacement: 'setTimeout(() => { expire(); MARK }, 0)',
+    },
+  },
+  'broken-pipe': {
+    file: 'cli/cli-familiar',
+    marker: {
+      match: /unsent \?\?= setTimeout\(/,
+      replacement: 'MARK unsent ??= setTimeout(',
+    },
+  },
+  // a SIGUSR2 runs the host watch's check at once, so a test needn't wait out its poll; the handler is in place from launch
+  'host-poll': {
+    file: 'cli/familiar-run',
+    match: /setInterval\(check, hostPollMs\)/,
+    replacement: 'globalThis.hostPoll(check, hostPollMs)',
+  },
+  // marks only: the wrapper reaches its terminal report call here, which queues the snapshot unless reporting already failed
   'terminal-report': {
     file: 'cli/cli-familiar',
     marker: {
@@ -96,10 +161,51 @@ const [deadline, markerPath] = new URL(import.meta.url).hash
   .slice(1)
   .split(':') as [Deadline | '', string?];
 
+if (deadline === 'kill-escalation') {
+  // arm only after the wrapper sends SIGTERM. a prior SIGUSR2 can drive the prompt deadline.
+  Object.assign(globalThis, {
+    killDeadline: (expire: () => void) => {
+      const cancel = globalThis.clearTimeout;
+      const timer = {};
+      process.once('SIGUSR2', expire);
+      writeFileSync('kill-armed', 'ready');
+
+      globalThis.clearTimeout = (handle) => {
+        if (handle !== timer) return cancel(handle);
+
+        process.off('SIGUSR2', expire);
+        globalThis.clearTimeout = cancel;
+      };
+
+      return timer;
+    },
+  });
+}
+
+if (deadline === 'host-poll') {
+  const checks = new Set<() => void>();
+  process.on('SIGUSR2', () => checks.forEach((check) => check()));
+
+  Object.assign(globalThis, {
+    hostPoll: (check: () => void, milliseconds: number) => {
+      checks.add(check);
+      // in the wrapper's working directory, so a test can signal only once the check is in place
+      writeFileSync('host-watched', 'ready');
+
+      return setInterval(check, milliseconds);
+    },
+  });
+}
+
 if (deadline) {
   const patch = patches[deadline];
   const { file } = patch;
   const marker = 'marker' in patch ? patch.marker : undefined;
+
+  // a marker-only hook loaded without its path would leave the source unchanged
+  if (!('match' in patch) && !markerPath)
+    throw new Error(`${deadline} needs a marker path`);
+
   const cli = process.argv[1]!;
   const target = new URL(file + extname(cli), pathToFileURL(cli)).href;
 
@@ -126,9 +232,12 @@ if (deadline) {
         const mark = `process.getBuiltinModule('node:fs').writeFileSync(${JSON.stringify(decodeURIComponent(markerPath))}, '');`;
         const before = patched;
 
+        // `$` in the marker path would otherwise read as a replacement pattern
         patched = patched.replace(
           marker.match,
-          marker.replacement.replace('MARK', () => mark),
+          marker.replacement.replace('MARK', () =>
+            mark.replaceAll('$', '$$$$'),
+          ),
         );
 
         if (patched === before)

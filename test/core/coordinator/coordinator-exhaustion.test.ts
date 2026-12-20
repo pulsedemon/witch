@@ -3,11 +3,10 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import type { AccountReading } from '../../../src/agents/types.js';
-import { waitWhile } from '../../../src/core/snapshot.js';
 import { USAGE_CURRENT_MS } from '../../../src/core/runtime/usage.js';
 import { recoverConversations } from '../../../src/core/startup-recovery.js';
 import { sessionStatus } from '../../../src/core/coordination/coordination-state.js';
-import type { Coordinator } from '../../../src/core/coordinator.js';
+import { Coordinator } from '../../../src/core/coordinator.js';
 import { callControl } from '../../../src/persistence/control.js';
 import type { FixtureAgent } from '../../fixtures/agent.js';
 import { holdConnect, TurnGate } from '../../fixtures/agent.js';
@@ -19,32 +18,52 @@ import {
 import { passThrough } from '../../fixtures/git.js';
 import { png } from '../../fixtures/png.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { until, within } from '../../fixtures/within.js';
+import { onChange, within } from '../../fixtures/within.js';
 import { setup } from '../../fixtures/feedback-reviews.js';
 import { notices } from '../../fixtures/coordinator.js';
 import {
   continuation,
   exhaustion,
+  exhaustWithQueue,
   models,
   reading,
 } from '../../fixtures/coordinator-exhaustion.js';
 
-/** sends `First`, which runs out of usage, with `Queued` waiting behind it. */
-async function exhaustWithQueue(
-  coordinator: Coordinator,
-  claude: FixtureAgent,
-) {
-  const gate = new TurnGate();
-  claude.gate = gate;
-  claude.refuseSteer = true;
-  claude.exhaust = (prompt) => prompt.includes('First');
-  const sending = coordinator.send('First');
-  await within(gate.entered, 2000, 'the exhausted turn');
-  await coordinator.send('Queued');
-  assert.deepEqual(coordinator.snapshot.queue, ['Queued']);
+const continuedOnCodex =
+  'claude is out of usage. Continuing on codex · gpt-6.1-astra: codex 7D 40% has room';
 
-  return { gate, sending };
-}
+const prompts = (agent: FixtureAgent) =>
+  agent.inputs.map(({ prompt }) => prompt);
+
+test.each([false, true])(
+  'failed exhaustion setup closes the session and preserves the errors (failClose=%s)',
+  async (failClose) => {
+    const failure = new Error('model selection failed');
+
+    vi.spyOn(Coordinator.prototype, 'selectModel').mockRejectedValueOnce(
+      failure,
+    );
+
+    let agent!: FixtureAgent;
+
+    const setup = exhaustion((claude) => {
+      agent = claude;
+      claude.failClose = failClose;
+    });
+
+    await assert.rejects(setup, (error) => {
+      if (!failClose) return error === failure;
+
+      assert.ok(error instanceof AggregateError);
+      assert.equal(error.errors[0], failure);
+      assert.deepEqual(error.errors.slice(1), [new Error('Close failed')]);
+
+      return true;
+    });
+
+    assert.equal(agent.sessions.at(-1)!.session.closed, true);
+  },
+);
 
 test('an exhausted turn continues in the same drain step on the newest comparable model of a runtime with room', async () => {
   const { coordinator, claude, codex, store } = await exhaustion();
@@ -54,24 +73,13 @@ test('an exhausted turn continues in the same drain step on the newest comparabl
     claude.exhaust = (prompt) => prompt.includes('Migrate the store');
     await coordinator.send('Migrate the store');
     assert.equal(claude.inputs.length, 1);
-
-    assert.deepEqual(
-      codex.inputs.map(({ prompt }) => prompt),
-      [continuation],
-    );
-
+    assert.deepEqual(prompts(codex), [continuation]);
     assert.match(codex.inputs[0]!.context!, /could not summarize/);
     assert.match(codex.inputs[0]!.context!, /User: Migrate the store/);
     const conversation = coordinator.snapshot.conversation!;
     assert.equal(conversation.agent, 'codex');
     assert.equal(conversation.sessions.codex!.model, 'gpt-6.1-astra');
-
-    assert.ok(
-      notices(coordinator).includes(
-        'claude is out of usage. Continuing on codex · gpt-6.1-astra: codex 7D 40% has room',
-      ),
-    );
-
+    assert.ok(notices(coordinator).includes(continuedOnCodex));
     assert.equal(conversation.id, id);
     await assert.rejects(store.claim(id), /open in another Witch instance/);
   } finally {
@@ -99,12 +107,7 @@ test('a destination whose included-usage denial is no longer current keeps the r
     claude.exhaust = (prompt) => prompt.includes('Migrate the store');
     await coordinator.send('Migrate the store');
     assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
-
-    assert.ok(
-      notices(coordinator).includes(
-        'claude is out of usage. Continuing on codex · gpt-6.1-astra: codex 7D 40% has room',
-      ),
-    );
+    assert.ok(notices(coordinator).includes(continuedOnCodex));
   } finally {
     await coordinator.close();
   }
@@ -233,12 +236,7 @@ test('an exhausted turn whose source process died continues on another runtime',
 
     await coordinator.send('Migrate the store');
     assert.equal(claude.sessions.at(-1)!.session.closed, true);
-
-    assert.deepEqual(
-      codex.inputs.map(({ prompt }) => prompt),
-      [continuation],
-    );
-
+    assert.deepEqual(prompts(codex), [continuation]);
     assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
     assert.equal(coordinator.snapshot.error, undefined);
   } finally {
@@ -319,17 +317,13 @@ test('a prompt queued behind an exhausted turn runs on the destination after the
     ),
   );
 
-  const { gate, sending } = await exhaustWithQueue(coordinator, claude);
+  const gate = new TurnGate();
 
   try {
+    const { sending } = await exhaustWithQueue(coordinator, claude, gate);
     gate.open();
     await sending;
-
-    assert.deepEqual(
-      codex.inputs.map(({ prompt }) => prompt),
-      [continuation, 'Queued'],
-    );
-
+    assert.deepEqual(prompts(codex), [continuation, 'Queued']);
     assert.ok(samples.some(({ phase }) => phase === 'switching'));
 
     assert.deepEqual(
@@ -377,9 +371,10 @@ test('the status shows switching until the destination resumes the task, running
 
 test('a continuation that fails without exhaustion keeps the queued prompt held', async () => {
   const { coordinator, claude, codex } = await exhaustion();
-  const { gate, sending } = await exhaustWithQueue(coordinator, claude);
+  const gate = new TurnGate();
 
   try {
+    const { sending } = await exhaustWithQueue(coordinator, claude, gate);
     codex.failNext = true;
     gate.open();
     await sending;
@@ -401,18 +396,9 @@ test('a prompt whose pre-turn compaction runs out of usage continues on the dest
     claude.exhaustCompaction = true;
     await coordinator.send('Migrate the store');
     assert.equal(claude.compactions.length, 1);
-
-    assert.deepEqual(
-      claude.inputs.map(({ prompt }) => prompt),
-      ['Seed'],
-    );
-
+    assert.deepEqual(prompts(claude), ['Seed']);
     // Seed completed, so the handoff sends no continuation and the held prompt carries its context
-    assert.deepEqual(
-      codex.inputs.map(({ prompt }) => prompt),
-      ['Migrate the store'],
-    );
-
+    assert.deepEqual(prompts(codex), ['Migrate the store']);
     assert.match(codex.inputs[0]!.context!, /could not summarize/);
     assert.match(codex.inputs[0]!.context!, /User: Seed/);
     assert.doesNotMatch(codex.inputs[0]!.context!, /User: Migrate the store/);
@@ -420,12 +406,7 @@ test('a prompt whose pre-turn compaction runs out of usage continues on the dest
     assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
     assert.deepEqual(coordinator.snapshot.queue, []);
     assert.ok(notices(coordinator).includes('Usage limit reached'));
-
-    assert.ok(
-      notices(coordinator).includes(
-        'claude is out of usage. Continuing on codex · gpt-6.1-astra: codex 7D 40% has room',
-      ),
-    );
+    assert.ok(notices(coordinator).includes(continuedOnCodex));
   } finally {
     await coordinator.close();
   }
@@ -441,12 +422,7 @@ test('a pre-turn compaction that fails without exhaustion stays on the source an
     await coordinator.send('Migrate the store');
     assert.equal(coordinator.snapshot.conversation!.agent, 'claude');
     assert.deepEqual(codex.inputs, []);
-
-    assert.deepEqual(
-      claude.inputs.map(({ prompt }) => prompt),
-      ['Seed'],
-    );
-
+    assert.deepEqual(prompts(claude), ['Seed']);
     assert.deepEqual(coordinator.snapshot.queue, ['Migrate the store']);
   } finally {
     await coordinator.close();
@@ -475,11 +451,7 @@ test('a steered prompt the exhausted turn left unread reaches the destination on
     assert.deepEqual(claude.steers, ['Steered']);
     gate.open();
     await sending;
-
-    assert.deepEqual(
-      codex.inputs.map(({ prompt }) => prompt),
-      [continuation, 'Steered'],
-    );
+    assert.deepEqual(prompts(codex), [continuation, 'Steered']);
 
     const sent = codex.inputs
       .flatMap(({ prompt, context }) => [prompt, context ?? ''])
@@ -517,13 +489,9 @@ test('a /model switch whose summary fails leaves out a steered prompt the failed
     assert.deepEqual(coordinator.snapshot.queue, ['Steered']);
     claude.exhaust = (prompt) => prompt.includes('handoff summary');
     await coordinator.selectModel({ agent: 'codex', id: 'gpt-6.1-astra' });
-    await until('the steered prompt on codex', () => codex.inputs.length === 2);
-
-    assert.deepEqual(
-      codex.inputs.map(({ prompt }) => prompt),
-      [continuation, 'Steered'],
-    );
-
+    const receivedBoth = () => codex.inputs.length === 2;
+    await onChange(coordinator.subscribe, receivedBoth, 'the steer on Codex');
+    assert.deepEqual(prompts(codex), [continuation, 'Steered']);
     assert.match(codex.inputs[0]!.context!, /User: First/);
 
     const sent = codex.inputs
@@ -556,16 +524,13 @@ test('a /model switch whose summary fails leaves out a queued prompt whose input
     claude.exhaust = (prompt) => prompt.includes('handoff summary');
     await coordinator.selectModel({ agent: 'codex', id: 'gpt-6.1-astra' });
 
-    await waitWhile(
+    await onChange(
       coordinator.subscribe,
-      () => !codex.inputs.length || coordinator.snapshot.phase !== 'idle',
+      () => codex.inputs.length > 0 && coordinator.snapshot.phase === 'idle',
+      'the queued prompt completing on Codex',
     );
 
-    assert.deepEqual(
-      codex.inputs.map(({ prompt }) => prompt),
-      ['First'],
-    );
-
+    assert.deepEqual(prompts(codex), ['First']);
     assert.match(codex.inputs[0]!.context!, /User: Zero/);
     assert.doesNotMatch(codex.inputs[0]!.context!, /User: First/);
   } finally {
@@ -620,10 +585,7 @@ for (const [basis, reason] of [
         ),
       );
 
-      assert.deepEqual(
-        codex.inputs.map(({ prompt }) => prompt),
-        [continuation],
-      );
+      assert.deepEqual(prompts(codex), [continuation]);
     } finally {
       await coordinator.close();
     }
@@ -691,9 +653,10 @@ for (const [blocker, prepare, reason] of [
       prepare(codex),
     );
 
-    const { gate, sending } = await exhaustWithQueue(coordinator, claude);
+    const gate = new TurnGate();
 
     try {
+      const { sending } = await exhaustWithQueue(coordinator, claude, gate);
       gate.open();
       await sending;
 
@@ -812,15 +775,13 @@ test('with conflicting memory, the switch runs once recovery settles, and a prom
     gate.open();
     await recovering;
 
-    await until('the prompt sent during the switch', () =>
-      codex.inputs.some(({ prompt }) => prompt === 'During'),
+    await onChange(
+      coordinator.subscribe,
+      () => codex.inputs.some(({ prompt }) => prompt === 'During'),
+      'the prompt sent during the switch',
     );
 
-    assert.deepEqual(
-      codex.inputs.map(({ prompt }) => prompt),
-      [continuation, 'During'],
-    );
-
+    assert.deepEqual(prompts(codex), [continuation, 'During']);
     assert.deepEqual(codex.steers, []);
     assert.equal(claude.inputs.length, 1);
   } finally {
@@ -872,11 +833,7 @@ test('a recovery that fails and stays in recovery does not switch, and the next 
     assert.equal(codex.sessions.length, 0);
     await coordinator.recoverMemory('discard');
     assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
-
-    assert.deepEqual(
-      codex.inputs.map(({ prompt }) => prompt),
-      [continuation],
-    );
+    assert.deepEqual(prompts(codex), [continuation]);
   } finally {
     await coordinator.close();
   }
@@ -884,11 +841,11 @@ test('a recovery that fails and stays in recovery does not switch, and the next 
 
 test('Escape while recovery applies stops the switch it was holding', async () => {
   const { coordinator, codex, hook } = await conflictingRefusal();
+  const release = Promise.withResolvers<void>();
 
   try {
     await coordinator.send('remember:mine');
     const entered = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
 
     hook.current = async (_, run) => {
       hook.current = passThrough;
@@ -908,6 +865,7 @@ test('Escape while recovery applies stops the switch it was holding', async () =
     assert.equal(coordinator.snapshot.conversation!.agent, 'claude');
     assert.equal(codex.sessions.length, 0);
   } finally {
+    release.resolve();
     await coordinator.close();
   }
 });
@@ -981,9 +939,10 @@ test('a destination connect failure ends without activating, and the send resolv
     codex.failConnect = true;
   });
 
-  const { gate, sending } = await exhaustWithQueue(coordinator, claude);
+  const gate = new TurnGate();
 
   try {
+    const { sending } = await exhaustWithQueue(coordinator, claude, gate);
     gate.open();
     await sending;
     assert.equal(coordinator.snapshot.error, 'Destination unavailable');
@@ -1012,9 +971,10 @@ test('Escape during the forced refresh settles at once, returns the queue and do
     };
   });
 
-  const { gate, sending } = await exhaustWithQueue(coordinator, claude);
+  const gate = new TurnGate();
 
   try {
+    const { sending } = await exhaustWithQueue(coordinator, claude, gate);
     armed = true;
     gate.open();
     await within(entered.promise, 2000, 'the forced refresh');
@@ -1052,11 +1012,7 @@ test('after a restart before activation, the next exhausted prompt switches once
     assert.equal(codex.inputs.length, 0);
     await restarted.send('Second');
     assert.equal(restarted.snapshot.conversation!.agent, 'codex');
-
-    assert.deepEqual(
-      codex.inputs.map(({ prompt }) => prompt),
-      [continuation],
-    );
+    assert.deepEqual(prompts(codex), [continuation]);
 
     assert.equal(
       notices(restarted).filter((text) => text.includes('Continuing on'))
@@ -1143,12 +1099,13 @@ test('an exhausted answer turn does not switch', async (t) => {
 
   await owner.coordination.context();
 
-  await until(
-    'the answer turn',
+  await onChange(
+    owner.coordinator.subscribe,
     () =>
       owner.a.inputs.some(({ author }) => author === 'witch') &&
       owner.coordinator.snapshot.phase === 'idle' &&
       !owner.coordinator.snapshot.answering,
+    'the answer turn',
   );
 
   assert.deepEqual(outOfUsage(owner.coordinator), []);
@@ -1162,12 +1119,13 @@ test('an exhausted review-feedback turn does not switch', async (t) => {
   a.exhaust = () => true;
   await coordinator.feedback.observe(structuredClone(source));
 
-  await until(
-    'the review turn',
+  await onChange(
+    coordinator.subscribe,
     () =>
       a.inputs.some(({ author }) => author === 'witch') &&
       coordinator.snapshot.phase === 'idle' &&
       !coordinator.snapshot.reviewing,
+    'the review turn',
   );
 
   assert.deepEqual(outOfUsage(coordinator), []);
@@ -1465,11 +1423,7 @@ for (const moment of [
       assert.doesNotMatch(coordinator.snapshot.recovery!.diff, /Use port 4567/);
       assert.equal(codex.inputs.length, 0);
       await coordinator.recoverMemory('accept');
-
-      assert.deepEqual(
-        codex.inputs.map((input) => input.prompt),
-        [continuation],
-      );
+      assert.deepEqual(prompts(codex), [continuation]);
 
       if (moment === 'clean refusal disconnect') return;
 

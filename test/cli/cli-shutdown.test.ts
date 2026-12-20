@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { test } from 'vitest';
 import type { TestContext } from 'vitest';
-import { writeJson } from '../../src/persistence/json.js';
+import { writeMarker } from '../fixtures/codex-markers.js';
 import { fileURLToPath } from 'node:url';
 import { killRecorded } from '../fixtures/processes.js';
 import { scratch } from '../fixtures/scratch.js';
@@ -162,7 +162,10 @@ async function check(
       stripVTControlCharacters(output.slice(start)).includes(text),
     );
 
+    const submitted = performance.now();
     child.stdin.write('\r');
+
+    return submitted;
   };
 
   const input = async (text: string) => {
@@ -207,16 +210,38 @@ async function check(
   const first = `shutdown-first-${randomUUID()}`;
   await submit(first);
   await wait('initial native input', () => input(first));
+
+  // the familiar prefix the agent was given puts an opencode server's home in the state directory too.
+  // Codex takes that context apart from the turn its stand-in records
+  if (runtime === 'claude') {
+    const texts = (value: unknown): string[] =>
+      typeof value === 'string'
+        ? [value]
+        : value && typeof value === 'object'
+          ? Object.values(value).flatMap(texts)
+          : [];
+
+    const prefix = `'--opencode-homes' ${quote(join(store.root, 'opencode'))}`;
+
+    assert.ok(
+      (await readFile(join(project, 'inputs.jsonl'), 'utf8'))
+        .split('\n')
+        .filter(Boolean)
+        .flatMap((line) => texts(JSON.parse(line)))
+        .some((text) => text.includes(prefix)),
+    );
+  }
+
   const native = (await record()).process!;
   // a saved review notice names its reports, so the replacement keeps this pid's staging
   const staged = join(store.root, 'staging', String(child.pid), 'report.md');
 
   if (action === 'restart') await writeFile(staged, 'report');
 
-  const start = performance.now();
+  const start =
+    action === 'escape' ? performance.now() : await submit(`/${action}`);
 
   if (action === 'escape') child.stdin.write('\x1b');
-  else await submit(`/${action}`);
 
   if (action === 'exit') {
     await within(closed, 11000, 'CLI exit');
@@ -277,8 +302,9 @@ async function check(
     await submit(next);
     await wait('next native input', () => input(next));
 
-    await writeJson(
-      join(project, 'events-1.json'),
+    await writeMarker(
+      project,
+      'events-1.json',
       runtime === 'codex'
         ? [
             {

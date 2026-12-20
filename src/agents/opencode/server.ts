@@ -1,9 +1,13 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import { mkdir, readdir, rm } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
+import { errorMessage } from '../../errors.js';
+import { interruptibleRead } from '../../core/review/review-files.js';
+import { openLocked, tryOpenLocked } from '../../persistence/lock.js';
 import { nativeLaunch } from '../native-launch.js';
 import { stopDeadline, terminateChild } from '../shutdown.js';
 import { readLines, watchChild, withTail } from '../stderr.js';
@@ -17,8 +21,10 @@ const agent = 'witch';
 const inherited = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE'];
 
 /**
- * a read-only agent on `model`. denying everything else denies `external_directory`, which keeps out every path beyond
- * the working directory and its repository; grep and glob check only their pattern inside them.
+ * a read-only agent on `model`. denying everything else denies `external_directory`, which opencode asks for a path
+ * outside the working directory and the project directory it resolves, by path name. grep and glob check only their
+ * pattern inside those, so the wrapper refuses a launch where they overlap the directory holding Witch's control directory.
+ * a symlink inside them passes every one of these checks; the launch's read denial covers it.
  */
 export function familiarConfig(model: string) {
   const reference = `${opencodeProvider}/${model}`;
@@ -67,50 +73,211 @@ export function launchEnvironment(configHome: string): NodeJS.ProcessEnv {
   };
 }
 
-/** a fresh empty config home, which keeps the user's global opencode config out. */
-export function emptyConfigHome(): Promise<string> {
-  return mkdtemp(join(tmpdir(), 'witch-opencode-'));
+/**
+ * a home `<id>` has the lock file `<id>.lock` beside it, created first and held by the wrapper and, through an inherited
+ * descriptor, its server.
+ */
+const homeLock =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.lock$/;
+
+/**
+ * removes the homes whose lock nothing holds: a wrapper killed before it could stop its server, or one whose stop
+ * wasn't confirmed, leaves its home until both processes are gone. a home that can't be removed keeps its lock file
+ * for a later launch.
+ */
+async function removeAbandoned(homes: string): Promise<void> {
+  for (const name of await readdir(homes)) {
+    if (!homeLock.test(name)) continue;
+
+    const file = join(homes, name);
+
+    // one another launch is removing can be gone by now
+    const lock = await tryOpenLocked(file, constants.O_RDWR).catch(
+      () => undefined,
+    );
+
+    if (!lock) continue;
+
+    try {
+      await rm(file.slice(0, -'.lock'.length), {
+        recursive: true,
+        force: true,
+      });
+
+      await rm(file, { force: true });
+    } catch {
+      // the others can still go
+    } finally {
+      await lock.close();
+    }
+  }
+}
+
+interface Home {
+  directory: string;
+  lock: FileHandle;
+  /** releases the lock either way, and leaves the lock file for a later launch when the home can't be removed. */
+  remove(): Promise<void>;
+}
+
+/**
+ * a fresh empty config home beneath `homes`, which keeps the user's global opencode config out, with its held lock.
+ * `homes` is Witch's, outside session scratch: an agent that can write the home could plant config or a due automation
+ * before the server reads it.
+ */
+async function emptyConfigHome(homes: string): Promise<Home> {
+  try {
+    await mkdir(homes, { recursive: true, mode: 0o700 });
+
+    // serialize the sweep with creation: Linux takes a file's lock after the open, where a sweep could remove it first
+    const turn = await openLocked(
+      homes,
+      constants.O_RDONLY | constants.O_DIRECTORY,
+    );
+
+    try {
+      await removeAbandoned(homes).catch(() => {});
+      const directory = join(homes, randomUUID());
+      const file = `${directory}.lock`;
+
+      const lock = await openLocked(
+        file,
+        constants.O_RDWR | constants.O_CREAT | constants.O_EXCL,
+        { mode: 0o600 },
+      );
+
+      try {
+        await mkdir(directory, { mode: 0o700 });
+      } catch (error) {
+        await rm(file, { force: true }).catch(() => {});
+        await lock.close();
+
+        throw error;
+      }
+
+      return {
+        directory,
+        lock,
+        remove: async () => {
+          try {
+            await rm(directory, { recursive: true, force: true });
+            await rm(file, { force: true });
+          } finally {
+            await lock.close();
+          }
+        },
+      };
+    } finally {
+      await turn.close();
+    }
+  } catch (error) {
+    const refused = ['EPERM', 'EACCES'].includes(
+      (error as NodeJS.ErrnoException).code ?? '',
+    );
+
+    throw new Error(
+      // a native sandbox that confines writes to the checkout and scratch refuses this before seatbelt refuses the server
+      `Witch couldn't create opencode's home in ${homes}, so opencode didn't start: ${errorMessage(error)}.${refused ? ' If a native sandbox refused it, launch the familiar outside the sandbox' : ''}`,
+      { cause: error },
+    );
+  }
+}
+
+const sandboxExec = '/usr/bin/sandbox-exec';
+
+/** the kernel resolves symlinks before matching, which opencode's own path-name checks don't. */
+const readDenial =
+  '(version 1)(allow default)(deny file-read* (subpath (param "DENIED")))';
+
+/**
+ * the command and leading arguments that start `executable` unable to read beneath `denied`, by any path. macOS only;
+ * elsewhere the executable starts as it is.
+ */
+export function withoutReads(
+  executable: string,
+  denied: string,
+): [command: string, ...leading: string[]] {
+  return process.platform === 'darwin'
+    ? // a parameter, since a path spliced into the profile would need its quotes escaped
+      [sandboxExec, '-D', `DENIED=${denied}`, '-p', readDenial, executable]
+    : [executable];
 }
 
 export interface OpencodeServer {
   child: ChildProcess;
   exit: ChildExit;
   client: OpencodeClient;
-  /** stops the server and removes the config directory it was given. */
+  /** stops the server and, once its exit is confirmed, removes the config and data directories it was given. */
   stop(): Promise<void>;
 }
 
-/** starts `opencode serve` on a free local port behind a per-launch password, resolving once it is listening. */
+/**
+ * starts `opencode serve` on a free local port behind a per-launch password, resolving once it is listening. on macOS
+ * the server and its children can't read beneath `denied`, a real path, and a launch that can't apply that fails.
+ * the server runs the automations its data directory stores, shell commands included, so it gets a fresh one and
+ * OpenRouter's `key` in its environment.
+ */
 export async function startServer({
   executable,
   cwd,
+  homes,
   model,
+  key,
+  denied,
   signal,
 }: {
   executable: string;
   cwd: string;
+  homes: string;
   model: string;
+  key: string;
+  denied: string;
   signal: AbortSignal;
 }): Promise<OpencodeServer> {
-  const configHome = await emptyConfigHome();
+  const created = emptyConfigHome(homes);
+
+  // a stalled filesystem can hold this past the startup deadline, so a stop leaves it to settle and then removes it
+  const {
+    directory: home,
+    lock,
+    remove,
+  } = await interruptibleRead(() => created, signal).catch((error: unknown) => {
+    // a removal that fails leaves the lock file for a later launch
+    void created.then(({ remove }) => remove()).catch(() => {});
+
+    throw error;
+  });
+
   const password = randomBytes(24).toString('base64url');
   let child: ChildProcess;
 
   try {
-    child = nativeLaunch(executable, (command) =>
-      spawn(command, ['serve', '--hostname', '127.0.0.1', '--port', '0'], {
-        cwd,
-        env: {
-          ...launchEnvironment(configHome),
-          OPENCODE_PASSWORD: password,
-          OPENCODE_CONFIG_CONTENT: JSON.stringify(familiarConfig(model)),
+    signal.throwIfAborted();
+
+    child = nativeLaunch(executable, (real) => {
+      const [command, ...leading] = withoutReads(real, denied);
+
+      return spawn(
+        command,
+        [...leading, 'serve', '--hostname', '127.0.0.1', '--port', '0'],
+        {
+          cwd,
+          env: {
+            ...launchEnvironment(home),
+            // opencode reads its config from `opencode` beneath the home, so the data beside it stays out of it
+            XDG_DATA_HOME: join(home, 'data'),
+            OPENROUTER_API_KEY: key,
+            OPENCODE_PASSWORD: password,
+            OPENCODE_CONFIG_CONTENT: JSON.stringify(familiarConfig(model)),
+          },
+          // the server inherits the lock, so its home stays while it lives, whatever becomes of this wrapper
+          stdio: ['ignore', 'pipe', 'pipe', lock.fd],
+          detached: false,
         },
-        stdio: ['ignore', 'pipe', 'pipe'],
-        detached: false,
-      }),
-    );
+      );
+    });
   } catch (error) {
-    await rm(configHome, { recursive: true, force: true });
+    await remove();
 
     throw error;
   }
@@ -118,11 +285,9 @@ export async function startServer({
   const exit = watchChild(child);
 
   const stop = async () => {
-    try {
-      await terminateChild(child, exit.closed, stopDeadline());
-    } finally {
-      await rm(configHome, { recursive: true, force: true });
-    }
+    await terminateChild(child, exit.closed, stopDeadline());
+    // past a confirmed exit only: a server that outlived the stop still has its database here, and a later launch removes it
+    await remove();
   };
 
   try {
@@ -136,13 +301,21 @@ export async function startServer({
       readLines(child.stdout!, ready);
       readLines(child.stderr!, ready);
 
-      void exit.closed.then(() =>
+      void exit.closed.then(() => {
+        const tail = exit.tail();
+
         reject(
           new Error(
-            withTail('opencode exited before it listened', exit.tail()),
+            withTail(
+              // seatbelt refuses a second sandbox inside one that is already applied
+              tail.includes('sandbox_apply')
+                ? "Witch couldn't deny opencode reads of its control directory, so opencode didn't start. Launch the familiar outside a native sandbox"
+                : 'opencode exited before it listened',
+              tail,
+            ),
           ),
-        ),
-      );
+        );
+      });
 
       if (signal.aborted) reject(signal.reason);
 

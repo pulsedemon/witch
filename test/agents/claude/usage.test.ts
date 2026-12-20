@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { setTimeout as realTimeout } from 'node:timers';
 import { test, vi } from 'vitest';
 import type {
   Query,
@@ -27,8 +27,10 @@ import {
   launcher,
 } from '../../fixtures/claude-adapter.js';
 import { seededMemory } from '../../fixtures/seeded-memory.js';
-import { show } from '../../fixtures/ui.js';
-import { until, within } from '../../fixtures/within.js';
+import type { ClaudeChild, Control } from '../../fixtures/claude-adapter.js';
+import { when } from '../../fixtures/coordinator.js';
+import { settle, show } from '../../fixtures/ui.js';
+import { eventLog, within } from '../../fixtures/within.js';
 import { untimed } from '../../fixtures/limits.js';
 import type { RegisterCleanup } from '../../fixtures/cleanup.js';
 import { state } from '../../fixtures/claude-background.js';
@@ -74,15 +76,9 @@ function report(next = false): SDKControlGetUsageResponse {
   };
 }
 
-interface Control {
-  type: string;
-  request_id: string;
-  request: { subtype: string; skip_behaviors?: boolean };
-}
-
-function endpoint(child: ChildProcessWithoutNullStreams, cwd: string) {
+function endpoint(child: ClaudeChild, cwd: string) {
   const barriers = new Set<string>();
-  const replies = new Set<string>();
+  const replies = eventLog<string>();
   const lines = createInterface({ input: child.stdout });
 
   lines.on('line', (line) => {
@@ -97,7 +93,7 @@ function endpoint(child: ChildProcessWithoutNullStreams, cwd: string) {
       for (const command of message.commands ?? []) barriers.add(command.name);
 
     if (message.type === 'control_response')
-      replies.add(message.response!.request_id);
+      replies.record(message.response!.request_id);
   });
 
   const emit = frameWriter(cwd, (name) => barriers.has(name), child);
@@ -111,19 +107,7 @@ function endpoint(child: ChildProcessWithoutNullStreams, cwd: string) {
         (m) => m.type === 'control_request' && m.request.subtype === subtype,
       );
     },
-    async pending(previous = '') {
-      let request: Control | undefined;
-
-      await until('usage request', async () => {
-        [request] = (await jsonLines(
-          join(cwd, 'usage-request.json'),
-        )) as Control[];
-
-        return !!request && request.request_id !== previous;
-      });
-
-      return request!;
-    },
+    pending: (previous = '') => child.pending('get_usage', previous),
     async reply(value: unknown = report(), previous = '', error = false) {
       const request = await this.pending(previous);
       assert.equal(request.request.skip_behaviors, true);
@@ -152,7 +136,7 @@ function endpoint(child: ChildProcessWithoutNullStreams, cwd: string) {
         `${JSON.stringify({ type: 'control_request', request_id, request: { subtype: 'get_context_usage' } })}\n`,
       );
 
-      await until('control round trip', () => replies.has(request_id));
+      await replies.received((id) => id === request_id, 'control round trip');
     },
   };
 }
@@ -173,7 +157,8 @@ async function controlled(
     vi.useRealTimers();
 
     try {
-      await session?.close();
+      if (session)
+        await within(session.close(), timeout, 'Claude session cleanup');
     } finally {
       for (const child of [
         ...f.children,
@@ -188,19 +173,35 @@ async function controlled(
     }
   });
 
-  const helpers: Endpoint[] = [];
-  const events: AgentEvent[] = [];
-  const identities: (number | undefined)[] = [];
+  const { events, record, received } = eventLog<AgentEvent>();
+
+  const {
+    events: helpers,
+    record: started,
+    received: registered,
+  } = eventLog<Endpoint>();
+
+  const {
+    events: identities,
+    record: identified,
+    received: identity,
+  } = eventLog<number | undefined>();
+
+  const helperAt = async (index = 0) => {
+    await registered((helper) => helpers[index] === helper, 'usage helper');
+
+    return helpers[index]!;
+  };
 
   if (holdMain) await writeFile(join(f.cwd, 'hold-usage'), '');
 
   const prepare = async (pid: number | undefined) => {
-    identities.push(pid);
+    identified(pid);
 
     if (pid !== undefined) {
       const launched = f.sideChildren.find((entry) => entry.child.pid === pid)!;
       writeFileSync(join(launched.cwd, 'hold-usage'), '');
-      helpers.push(endpoint(launched.child, launched.cwd));
+      started(endpoint(launched.child, launched.cwd));
     }
 
     await options.onUsageProcess?.(pid);
@@ -210,26 +211,54 @@ async function controlled(
     ...options,
     onUsageProcess: prepare,
     onEvent: (event) => {
-      events.push(event);
+      record(event);
       options.onEvent?.(event);
     },
   });
 
   const main = endpoint(f.children[0]!, f.cwd);
 
-  return { ...f, session, main, helpers, events, identities, prepare };
+  const cleared = () =>
+    identity((pid) => pid === undefined, 'usage identity clear');
+
+  const result = () =>
+    received(
+      (event) =>
+        event.type === 'skills' && event.skills[0]?.name === 'result-1',
+      'turn result',
+    );
+
+  const totals = () =>
+    received(
+      (event) => event.type === 'usage' && event.usage.lines?.added === 4,
+      'main statistics',
+    );
+
+  return {
+    ...f,
+    session,
+    main,
+    helpers,
+    helperAt,
+    events,
+    received,
+    identities,
+    cleared,
+    result,
+    totals,
+  };
 }
 
 type Fixture = Awaited<ReturnType<typeof controlled>>;
 
 async function initial(f: Fixture) {
-  await until('initial usage', () => !!f.session.usage.account?.limits);
+  await f.session.initialUsage;
+  assert.ok(f.session.usage.account?.limits);
 }
 
 async function poll(f: Fixture, index = 0) {
   vi.advanceTimersByTime(60_000);
-  await until('usage helper', () => !!f.helpers[index]);
-  const helper = f.helpers[index]!;
+  const helper = await f.helperAt(index);
   await helper.pending();
 
   return helper;
@@ -237,38 +266,22 @@ async function poll(f: Fixture, index = 0) {
 
 async function complete(f: Fixture) {
   const turn = f.session.send('complete');
-
-  await until('turn result', () =>
-    f.events.some(
-      (event) =>
-        event.type === 'skills' && event.skills[0]?.name === 'result-1',
-    ),
-  );
-
+  await f.result();
   await f.main.emit(idle);
   await turn;
 }
 
 test('closing Claude uses the same stop budget for a usage helper that ignores SIGTERM', async (t) => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
   const f = await controlled(t.onTestFinished, {}, 'background', 'ignore-term');
   await initial(f);
-
-  // the fixture ignores SIGTERM once it has started
-  await until('the reload start', () =>
-    existsSync(join(f.sideChildren[0]?.cwd ?? '', 'initialize.json')),
-  );
-
+  await f.sideChildren[0]!.child.reached('initialized');
   const helper = await poll(f);
-  vi.useRealTimers();
   const started = performance.now();
-
-  await within(
-    f.session.close({ deadline: started + 3200 }),
-    3000,
-    'usage helper shutdown',
-  );
-
+  const closing = f.session.close({ deadline: started + 3200 });
+  await f.main.child.finished;
+  await vi.advanceTimersByTimeAsync(2200);
+  await closing;
   assert.ok(performance.now() - started < 3200);
   assert.equal(helper.child.signalCode, 'SIGKILL');
   assert.deepEqual(f.identities, [helper.child.pid, undefined]);
@@ -288,6 +301,7 @@ test('closing Claude uses the same stop budget for a usage helper that ignores S
     1,
   );
 
+  vi.useRealTimers();
   await within(f.session.close(), 1000, 'repeated close');
 });
 
@@ -347,11 +361,8 @@ for (const fails of [false, true]) {
       observeClose();
     }
 
-    await until(
-      'usage helper identity clear attempted',
-      () => f.identities.length === 2,
-    );
-
+    await f.cleared();
+    assert.equal(f.identities.length, 2);
     const replacement = await poll(f, 1);
     assert.deepEqual(f.identities, [pid, undefined, replacement.child.pid]);
 
@@ -384,11 +395,11 @@ for (const state of ['foreground', 'familiar', 'idle'] as const) {
             finished = true;
           });
 
-        await until('active turn', () =>
-          state === 'foreground'
-            ? f.events.some((e) => e.type === 'text')
-            : f.session.replied,
-        );
+        if (state === 'foreground') await f.received((e) => e.type === 'text');
+        else {
+          await f.result();
+          assert.equal(f.session.replied, true);
+        }
       }
 
       const writes = vi.spyOn(f.children[0]!.stdin, 'write');
@@ -396,8 +407,7 @@ for (const state of ['foreground', 'familiar', 'idle'] as const) {
       await f.main.barrier();
       assert.equal(f.helpers.length, 0);
       vi.advanceTimersByTime(1);
-      await until('first periodic helper', () => !!f.helpers[0]);
-      const helper = f.helpers[0]!;
+      const helper = await f.helperAt();
       const first = await helper.reply();
       assert.deepEqual(untimed(f.session.usage.account?.limits), firstLimits);
 
@@ -451,6 +461,9 @@ test(
     await f.main.barrier();
     assert.equal(f.helpers.length, 0);
     const id = await f.main.reply();
+    await f.main.pending(id);
+    await initial(f);
+    assert.deepEqual(untimed(f.session.usage.account?.limits), firstLimits);
     await f.main.reply(report(true), id);
     assert.equal((await f.main.requests()).length, 2);
     assert.deepEqual(untimed(f.session.usage.account?.limits), nextLimits);
@@ -470,21 +483,13 @@ test(
     const helper = await poll(f);
     await writeFile(join(f.cwd, 'hold-context'), '');
     await complete(f);
-    let context: Control | undefined;
-
-    await until('completion context request', async () => {
-      [context] = (await jsonLines(
-        join(f.cwd, 'context-request.json'),
-      )) as Control[];
-
-      return !!context;
-    });
+    const context = await f.main.child.pending('get_context_usage');
 
     await f.main.emit({
       type: 'control_response',
       response: {
         subtype: 'success',
-        request_id: context!.request_id,
+        request_id: context.request_id,
         response: { percentage: 82, maxTokens: 900000 },
       },
     });
@@ -624,7 +629,7 @@ test(
     const f = await controlled(t.onTestFinished, {}, 'compaction');
     await initial(f);
     await f.session.send('hello');
-    await until('main line totals', () => f.session.usage.lines?.added === 4);
+    await f.totals();
     const info = { ...f.session.info };
     const helper = await poll(f);
     const before = f.events.length;
@@ -675,15 +680,12 @@ test(
     const f = await controlled(t.onTestFinished, {}, 'compaction');
     await initial(f);
     const turn = f.session.send('steerable');
-
-    await until('foreground text', () =>
-      f.events.some((event) => event.type === 'text'),
-    );
-
+    await f.received((event) => event.type === 'text');
     const helper = await poll(f);
     assert.equal(await f.session.contextUsage(), 12.5);
     assert.equal(await f.session.steer('extra context'), true);
-    await f.main.barrier();
+    const [, steered] = await f.main.child.inputs(2);
+    assert.equal(steered!.message.content, 'extra context');
     await f.session.interrupt();
     assert.equal((await turn).status, 'interrupted');
     assert.equal((await helper.requests()).length, 1);
@@ -702,10 +704,13 @@ for (const phase of ['initialization', 'registration'] as const) {
       const f = await controlled(
         t.onTestFinished,
         {
-          onUsageProcess: (pid) =>
-            pid === undefined || phase !== 'registration'
-              ? Promise.resolve()
-              : registered.promise,
+          onUsageProcess: async (pid): Promise<void> => {
+            if (pid === undefined) return;
+
+            vi.spyOn(f.helpers[0]!.child.stdin, 'write');
+
+            if (phase === 'registration') await registered.promise;
+          },
         },
         'background',
         phase === 'initialization' ? 'hang-on-init' : 'background',
@@ -715,28 +720,25 @@ for (const phase of ['initialization', 'registration'] as const) {
         await initial(f);
         assert.equal(f.helpers.length, 0);
         vi.advanceTimersByTime(60_000);
-        await until('helper spawned', () => !!f.helpers[0]);
-        const helper = f.helpers[0]!;
-
-        await until(
-          'helper initialization',
-          async () =>
-            (await jsonLines(join(helper.cwd, 'initialize.json'))).length === 1,
-        );
-
+        const helper = await f.helperAt();
+        await helper.child.reached('initialized');
+        await helper.barrier();
         assert.equal(await f.session.contextUsage(), 12.5);
-        assert.equal((await helper.requests()).length, 0);
+
+        const writes = vi
+          .mocked(helper.child.stdin.write)
+          .mock.calls.map(([chunk]) => String(chunk))
+          .join('');
+
+        assert.match(writes, /"initialize"/);
+        assert.doesNotMatch(writes, /"get_usage"/);
         let closed = false;
 
         const closing = f.session.close().then(() => {
           closed = true;
         });
 
-        await until(
-          'helper stopped',
-          () =>
-            helper.child.exitCode !== null || helper.child.signalCode !== null,
-        );
+        await helper.child.finished;
 
         if (phase === 'registration') assert.equal(closed, false);
 
@@ -774,32 +776,22 @@ test(
     try {
       await initial(f);
       vi.advanceTimersByTime(60_000);
-      await until('helper spawned', () => !!f.helpers[0]);
-      const helper = f.helpers[0]!;
-
-      await until(
-        'pending initialization',
-        async () =>
-          (await jsonLines(join(helper.cwd, 'initialize.json'))).length === 1,
-      );
-
+      const helper = await f.helperAt();
+      await helper.child.reached('initialized');
       await complete(f);
+      await f.main.barrier();
       assert.equal((await f.main.requests()).length, 1);
       const closed = once(helper.child, 'close');
       registered.reject(new Error('Cannot register helper'));
       await closed;
-
-      await until(
-        'queued statistics',
-        () => f.session.usage.lines?.added === 4,
-      );
-
+      await f.totals();
       assert.equal(f.session.closed, false);
       vi.advanceTimersByTime(59_999);
       await f.main.barrier();
       assert.equal(f.helpers.length, 1);
       vi.advanceTimersByTime(1);
-      await until('replacement helper', () => f.helpers.length === 2);
+      await f.helperAt(1);
+      assert.equal(f.helpers.length, 2);
       assert.equal(await f.session.contextUsage(), 12.5);
       assert.equal(f.children.length, 1);
     } finally {
@@ -833,13 +825,9 @@ for (const failure of ['startup', 'registration'] as const) {
       const sessionId = f.session.info.id;
       vi.advanceTimersByTime(60_000);
 
-      await until(
-        'failed helper stopped',
-        () =>
-          !!f.helpers[0] &&
-          (f.helpers[0].child.exitCode !== null ||
-            f.helpers[0].child.signalCode !== null),
-      );
+      await (
+        await f.helperAt()
+      ).child.finished;
 
       await f.main.barrier();
       assert.deepEqual(f.session.usage, before);
@@ -848,7 +836,8 @@ for (const failure of ['startup', 'registration'] as const) {
       await f.main.barrier();
       assert.equal(f.helpers.length, 1);
       vi.advanceTimersByTime(1);
-      await until('replacement helper', () => f.helpers.length === 2);
+      await f.helperAt(1);
+      assert.equal(f.helpers.length, 2);
       await f.helpers[1]!.reply(report(true));
       assert.deepEqual(untimed(f.session.usage.account?.limits), nextLimits);
       assert.equal(f.children[0]!.pid, mainPid);
@@ -865,28 +854,16 @@ test(
     const f = await controlled(t.onTestFinished);
     await initial(f);
     const turn = f.session.send('held before helper exit');
-
-    await until('native session identity', () =>
-      f.events.some(
-        (event) =>
-          event.type === 'skills' && event.skills[0]?.name === 'result-1',
-      ),
-    );
-
+    await f.result();
     const helper = await poll(f);
     await helper.reply();
     const firstPid = helper.child.pid;
     const sessionId = f.session.info.id;
     helper.child.kill('SIGTERM');
-
-    await until(
-      'helper identity cleared',
-      () => f.identities.at(-1) === undefined,
-    );
-
+    await f.cleared();
     await f.main.emit(idle);
     await turn;
-    await f.main.barrier();
+    await f.totals();
     assert.equal(f.helpers.length, 1);
     assert.equal(f.session.closed, false);
     assert.equal(f.session.info.id, sessionId);
@@ -894,8 +871,8 @@ test(
     await f.main.barrier();
     assert.equal(f.helpers.length, 1);
     vi.advanceTimersByTime(1);
-    await until('second helper', () => !!f.helpers[1]);
-    await f.helpers[1]!.reply(report(true));
+    const second = await f.helperAt(1);
+    await second.reply(report(true));
 
     assert.deepEqual(f.identities, [
       firstPid,
@@ -915,7 +892,7 @@ for (const reason of [
   'unread interruption',
 ] as const) {
   test(
-    `helper shutdown joins both children and cancels the scheduled callback on ${reason}`,
+    `session shutdown joins the usage helper and cancels polling on ${reason}`,
     { timeout },
     async (t) => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -938,21 +915,25 @@ for (const reason of [
       );
 
       try {
-        const f = await controlled(t.onTestFinished);
+        const childrenClosed: string[] = [];
+        const atClosed = Promise.withResolvers<string[]>();
+
+        const f = await controlled(t.onTestFinished, {
+          onEvent(event) {
+            if (event.type === 'closed') atClosed.resolve([...childrenClosed]);
+          },
+        });
+
         await initial(f);
         const helper = await poll(f);
         await helper.reply();
+        f.main.child.once('close', () => childrenClosed.push('main'));
+        helper.child.once('close', () => childrenClosed.push('helper'));
         let turn: ReturnType<AgentSession['send']> | undefined;
 
         if (reason === 'active exit' || reason === 'unread interruption') {
           turn = f.session.send('held');
-
-          await until('held turn result', () =>
-            f.events.some(
-              (event) =>
-                event.type === 'skills' && event.skills[0]?.name === 'result-1',
-            ),
-          );
+          await f.result();
         }
 
         const callbacks = timers.map((timer) => timer.mock.calls.length);
@@ -960,39 +941,26 @@ for (const reason of [
         if (reason === 'close') await f.session.close();
         else if (reason === 'unread interruption') {
           assert.equal(await f.session.steer('queued input'), true);
-          let uuid: string | undefined;
-
-          await until('queued native input', async () => {
-            const frames = (await jsonLines(join(f.cwd, 'inputs.jsonl'))) as {
-              uuid: string;
-              message: { content: string };
-            }[];
-
-            uuid = frames.find(
-              (frame) => frame.message.content === 'queued input',
-            )?.uuid;
-
-            return !!uuid;
-          });
-
+          const [, queued] = await f.main.child.inputs(2);
+          assert.equal(queued!.message.content, 'queued input');
+          const uuid = queued!.uuid;
+          assert.ok(uuid);
           await writeFile(join(f.cwd, 'receipt.json'), JSON.stringify([uuid]));
           await f.session.interrupt();
           assert.deepEqual((await turn!).unread, ['queued input']);
         } else f.children[0]!.kill('SIGTERM');
 
-        await until(
-          'both processes closed',
-          () =>
-            f.session.closed &&
-            [f.children[0]!, helper.child].every(
-              (child) => child.exitCode !== null || child.signalCode !== null,
-            ),
-        );
+        const joined =
+          reason === 'close' ? childrenClosed : await atClosed.promise;
 
-        await until(
-          'usage registration cleared',
-          () => f.identities.at(-1) === undefined,
-        );
+        assert.ok(joined.includes('helper'));
+
+        // interrupt closes the SDK stream before the main process necessarily exits.
+        if (reason === 'unread interruption') await f.main.child.finished;
+        else assert.ok(joined.includes('main'));
+
+        assert.equal(f.session.closed, true);
+        await f.cleared();
 
         if (reason === 'active exit')
           assert.equal((await turn!).status, 'failed');
@@ -1012,18 +980,9 @@ for (const reason of [
   );
 }
 
-test('usage shutdown restores a live timeout for the following case', async () => {
-  let fired = false;
-
-  const timer = setTimeout(() => {
-    fired = true;
-  }, 0);
-
-  try {
-    await until('real timeout after usage shutdown', () => fired);
-  } finally {
-    clearTimeout(timer);
-  }
+test('usage shutdown restores the native timer for the following case', () => {
+  assert.equal(vi.isFakeTimers(), false);
+  assert.equal(setTimeout, realTimeout);
 });
 
 test(
@@ -1041,21 +1000,34 @@ test(
     };
 
     const delayed = Promise.withResolvers<SDKControlGetUsageResponse>();
+    const called = Promise.withResolvers<void>();
 
     const method = vi
       .spyOn(
         reader.helper.query,
         'usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET',
       )
-      .mockImplementation(() => delayed.promise);
+      .mockImplementation(() => {
+        called.resolve();
+
+        return delayed.promise;
+      });
 
     vi.advanceTimersByTime(60_000);
-    await until('deferred SDK request', () => method.mock.calls.length === 1);
+    await called.promise;
     await f.session.close();
     const events = f.events.length;
     const usage = structuredClone(f.session.usage);
-    delayed.resolve(report(true));
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    const scheduled = vi.spyOn(globalThis, 'setTimeout');
+
+    try {
+      delayed.resolve(report(true));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.ok(!scheduled.mock.calls.some(([, ms]) => ms === 60_000));
+    } finally {
+      scheduled.mockRestore();
+    }
+
     assert.equal(f.events.length, events);
     assert.deepEqual(f.session.usage, usage);
     vi.advanceTimersByTime(60_000);
@@ -1071,13 +1043,12 @@ test(
     vi.spyOn(Date, 'now').mockImplementation(() => 1_999_996_400_000);
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const f = await launcher('background');
-    const helpers: Endpoint[] = [];
+    const started = Promise.withResolvers<Endpoint>();
     let session: AgentSession | undefined;
 
     let reading:
       { matches: (usage: Usage) => boolean; resolve: () => void } | undefined;
 
-    // the render checks below poll real time, so each first awaits the coordinator's handling of the helper's reply
     const handled = (sevenDay: number | undefined) => {
       const { promise, resolve } = Promise.withResolvers<void>();
 
@@ -1110,7 +1081,7 @@ test(
             )!;
 
             writeFileSync(join(helper.cwd, 'hold-usage'), '');
-            helpers.push(endpoint(helper.child, helper.cwd));
+            started.resolve(endpoint(helper.child, helper.cwd));
           }
 
           await options.onUsageProcess?.(pid);
@@ -1128,17 +1099,27 @@ test(
 
     try {
       await coordinator.initialize(f.cwd);
-      await until('initial snapshot', () => !!session?.usage.account?.limits);
+      assert.ok(session);
+      await session.initialUsage;
+      assert.ok(session.usage.account?.limits);
       ui = show(createElement(App, { coordinator, onExit: () => {} }));
       const main = endpoint(f.children[0]!, f.cwd);
+
+      const rendered = async () => {
+        await vi.advanceTimersByTimeAsync(40);
+        await settle();
+
+        return ui!.text();
+      };
+
       let finished = false;
 
       const turn = coordinator.send('hold for refresh').then(() => {
         finished = true;
       });
 
-      await until(
-        'main result',
+      await when(
+        coordinator,
         () => coordinator.snapshot.skills[0]?.name === 'result-1',
       );
 
@@ -1152,29 +1133,16 @@ test(
       });
 
       vi.advanceTimersByTime(60_000);
-      await until('usage helper', () => !!helpers[0]);
-      const helper = helpers[0]!;
+      const helper = await started.promise;
       const first = handled(61);
       let id = await helper.reply();
       await first;
-
-      await until('first rendered limits', () => {
-        vi.advanceTimersByTime(40);
-
-        return /5H 24% 1h0m\s+7D 61% 1d1h/.test(ui!.text());
-      });
-
+      assert.match(await rendered(), /5H 24% 1h0m\s+7D 61% 1d1h/);
       vi.advanceTimersByTime(60_000);
       const held = handled(72);
       id = await helper.reply(report(true), id);
       await held;
-
-      await until('changed held limits', () => {
-        vi.advanceTimersByTime(40);
-
-        return /5H 0% 2h0m\s+7D 72% 2d1h/.test(ui!.text());
-      });
-
+      assert.match(await rendered(), /5H 0% 2h0m\s+7D 72% 2d1h/);
       assert.equal(coordinator.snapshot.phase, 'running');
       assert.equal(finished, false);
       const conversation = coordinator.snapshot.conversation!.id;
@@ -1209,8 +1177,8 @@ test(
 
       await turn;
 
-      await until(
-        'main completion statistics',
+      await when(
+        coordinator,
         () =>
           coordinator.snapshot.phase === 'idle' &&
           session?.usage.lines?.added === 4,
@@ -1223,13 +1191,7 @@ test(
       const idleLimits = handled(73);
       id = await helper.reply(idleReport, id);
       await idleLimits;
-
-      await until('changed idle limits', () => {
-        vi.advanceTimersByTime(40);
-
-        return /5H 0% 2h0m\s+7D 73% 2d1h/.test(ui!.text());
-      });
-
+      assert.match(await rendered(), /5H 0% 2h0m\s+7D 73% 2d1h/);
       assert.equal(coordinator.snapshot.phase, 'idle');
       const unavailable = report();
       unavailable.rate_limits_available = false;
@@ -1238,13 +1200,7 @@ test(
       const cleared = handled(undefined);
       await helper.reply(unavailable, id);
       await cleared;
-
-      await until('unavailable windows cleared', () => {
-        vi.advanceTimersByTime(40);
-
-        return !ui!.text().includes('5H ') && !ui!.text().includes('7D ');
-      });
-
+      assert.doesNotMatch(await rendered(), /5H |7D /);
       assert.deepEqual(session!.usage.account?.limits, []);
       assert.deepEqual(session!.usage.lines, { added: 4, removed: 1 });
     } finally {
@@ -1310,27 +1266,15 @@ test(
     try {
       await initial(f);
       vi.advanceTimersByTime(60_000);
-      await until('helper registration started', () => !!f.helpers[0]);
-      const helper = f.helpers[0]!;
+      const helper = await f.helperAt();
       await helper.barrier();
       await complete(f);
       await f.main.barrier();
       assert.equal((await f.main.requests()).length, 1);
       helper.child.kill('SIGTERM');
-
-      await until(
-        'helper exit',
-        () =>
-          helper.child.exitCode !== null || helper.child.signalCode !== null,
-      );
-
+      await helper.child.finished;
       registered.resolve();
-
-      await until(
-        'queued main statistics',
-        () => f.session.usage.lines?.added === 4,
-      );
-
+      await f.totals();
       assert.equal((await f.main.requests()).length, 2);
       assert.equal(f.session.closed, false);
     } finally {
@@ -1356,13 +1300,9 @@ test(
     // the connect-time skill reload is the first side process
     assert.equal(f.sideChildren.length, 1);
     const before = structuredClone(f.session.usage);
-    vi.advanceTimersByTime(60_000);
-
-    await until(
-      'failed spawn closed',
-      () => !!f.sideChildren[1] && f.sideChildren[1].child.exitCode !== null,
-    );
-
+    await vi.advanceTimersByTimeAsync(60_000);
+    await f.sideChildren[1]!.child.finished;
+    assert.notEqual(f.sideChildren[1]!.child.exitCode, null);
     await f.main.barrier();
     assert.deepEqual(f.identities, []);
     assert.deepEqual(f.session.usage, before);
@@ -1370,8 +1310,8 @@ test(
     vi.advanceTimersByTime(59_999);
     await f.main.barrier();
     assert.equal(f.sideChildren.length, 2);
-    vi.advanceTimersByTime(1);
-    await until('spawn retried', () => f.sideChildren.length === 3);
+    await vi.advanceTimersByTimeAsync(1);
+    assert.equal(f.sideChildren.length, 3);
     await f.session.close();
     assert.deepEqual(f.identities, []);
   },

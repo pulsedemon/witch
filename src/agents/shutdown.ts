@@ -122,13 +122,14 @@ export function signalGroup(
   }
 }
 
-/** returns whether SIGKILL was needed; a sent signal alone does not establish process exit. */
+/** returns whether SIGKILL was sent. only close establishes process exit. */
 export async function terminateChild(
   child: ChildProcess,
   closed: Promise<void>,
   deadline: number,
+  sent?: (signal: NodeJS.Signals) => void,
 ): Promise<boolean> {
-  if (running(child)) child.kill('SIGTERM');
+  if (running(child) && child.kill('SIGTERM')) sent?.('SIGTERM');
 
   try {
     await beforeDeadline(closed, graceDeadline(deadline));
@@ -138,9 +139,9 @@ export async function terminateChild(
     if (!(error instanceof NativeStopTimeout)) throw error;
   }
 
-  const escalated = running(child);
+  const escalated = running(child) && child.kill('SIGKILL');
 
-  if (escalated) child.kill('SIGKILL');
+  if (escalated) sent?.('SIGKILL');
 
   await beforeDeadline(closed, deadline);
 

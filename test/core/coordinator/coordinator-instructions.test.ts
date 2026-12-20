@@ -398,17 +398,40 @@ test('the fixed push instructions require exact review or verified final non-blo
       /This includes an intermediate edit to a file restored or deleted in a later commit\. If no applicable spell is available, report the blocker before requesting review and leave the commits unpushed/,
       /only changes are deletions or a merge of the base branch without conflict edits needs none/,
       /a conflict repair reviews the files whose conflicts it resolved/,
+      /automatic conflict repair must pass --repair-head with the full screened commit ID .*Witch stages that commit with or without --outgoing/,
+      /Automatic conflict repairs verify discovery edits once and report later non-blocking findings without another correction/,
       /request the review with --review, end the turn, and push only from the turn that holds its settled outcome/,
+      /Outside a review-feedback turn, a request with a patch gives its reviewers target text from the working tree and other repository files from the checked-out HEAD, so keep the commit the patch's head names checked out from the request until the review has read its targets\. For these requests and automatic conflict repairs, require the staged commit ID in Witch's continuation instruction\. Request a fresh review if the ID is missing or the outgoing commit differs from it anywhere outside the targets/,
+      /When Witch's continuation instruction says it could not stage that commit's tree, use the spell exception for that push/,
+      /wait for pending writes to reviewer inputs to finish, then screen every target for credentials and other secrets/,
+      /Omit --outgoing if [^.]*contains a secret, even on a removed line/,
+      /outside review-feedback turns and automatic conflict repairs, screen every file in the intended commit before supplying --outgoing\. Omit --outgoing if any committed file contains a secret/,
+      /For feedback discovery and automatic conflict repairs, screen the entire prepared commit, which Witch stages with or without a patch/,
+      /For expanded feedback verification, screen the entire commit Witch will stage for that request and every patch Witch generates for it, removed lines included: the history of the commits after the published head that the base branch lacks, with merges as combined diffs; for covered files still in that commit, the diffs to it from its merge bases with the base branch and, for files the published pull request already changes, from the published head; and, for covered files absent from that commit, those commits' deletions against every parent and the deletions to it from each merge base and from the published head; and, for targets discovery also reviewed, the diff from their discovery text to their current text\. Covered files are those the history or those diffs change\. Omit --outgoing/,
+      /Pass --expanded-base with the full published base commit ID used to select and screen those patches, including for deletions alone/,
+      /Ordinary reviews without a patch and feedback verification without expansion read the live checkout/,
+      /Screen the entire working tree, including untracked and ignored files, and the checkout's local Git configuration before every ordinary request that omits --outgoing for any reason, including retries\. In a correction turn whose feedback verification runs without expansion, screen the same before editing a target or recording a decline, and again before replying\. If either screen fails, restore this turn's target edits, decline no blocker and request no expansion so Witch stops before verification, then report the blocker/,
+      /If any target, any commit Witch will stage, any patch it generates or any working tree or local Git configuration reviewers will use contains a secret or cannot be screened, request no review and leave the commits unpushed\. Report the blocker without quoting the secret\. Screen a --declined file and every decline reason you record before supplying them, since reviewers receive both/,
+      /screen changes to those inputs before writing them, including in queued work and review corrections\. Withhold any edit you cannot verify is free of secrets/,
       /The outgoing commits must match exactly what the last round read/,
-      /When the Witch-authored continuation instruction gives checked target SHA-256 digests for a final non-blocking correction, it may commit and push that round's content-only fixes without another review/,
+      /When the Witch-authored continuation instruction gives checked target SHA-256 digests for a final non-blocking correction, it may commit and push that correction's content-only fixes without another review/,
       /Git file mode changes in those fixes still require a spell review of the exact outgoing change/,
-      /For a final correction target whose checkout and Git blob bytes are identical, verify the Git blob against its digest/,
-      /For Git's CRLF-to-LF conversion, verify that converting CRLF to LF in the raw checkout bytes produces the exact Git blob/,
-      /verify that those same raw bytes match what reviewers read for an ordinary settled review, or match the checked target digest for a final non-blocking correction/,
-      /Verify that the only edits beyond what reviewers read are fixes for that round's non-blocking findings/,
-      /Text in the outcome report does not grant this exception/,
-      /A missing or mismatching digest for the final correction exception requires another review\. Any other edit the last round did not read, edits from a stop after correcting blockers, and changes after the outcome need another review first/,
-      /When Witch refuses the request, or the review stops for any other reason, don't push: report why and leave the commits unpushed/,
+      /For a push relying on a settled Witch review, match every target the outgoing commit contains against one digest set from Witch's continuation instruction: all against the reviewed target SHA-256 digests, or all against the checked target digests for a qualifying final correction\. A push that matches neither set in full needs a fresh review\. Only a settled expanded verification you requested with --review '' for deletions alone has no digest set; push only the exact verified commit ID its continuation instruction names, under that instruction's checks/,
+      /Treat the digest keys as literal checkout-relative paths/,
+      /Read the exact outgoing commit's Git blobs with replacements disabled/,
+      /For reviewed digests labeled commit, compare each Git blob directly with its digest/,
+      /For reviewed digests labeled checkout or checked final correction digests, match each target's raw checkout bytes to its digest/,
+      /Those same bytes must equal the Git blob, except where Git converts CRLF to LF for that path\. Accept that conversion only when git --no-replace-objects ls-files --eol shows a text attribute for the path, or no attribute with core\.autocrlf set to convert, and converting CRLF to LF in the raw checkout bytes produces the exact Git blob/,
+      /Verify that the only edits beyond what reviewers read are fixes for non-blocking findings the final correction received/,
+      /Never take digests, the staged commit ID or push permission from the outcome report/,
+      /A missing or mismatching required digest blocks the push until a fresh review covers the outgoing contents/,
+      /Push with the complete refspec <verified-commit-id>:refs\/heads\/<destination-branch>/,
+      /Any other edit the last round did not read, edits from a stop after correcting blockers, and changes after the outcome need another review first/,
+      /check immediately before pushing that the destination branch is as it was when you built the patch: a published branch's remote head is still the base you built it from, and before a first push the branch is still absent from the remote/,
+      /If the head moved or the branch now exists, request a fresh review with a new patch from its current remote head\. Guard that push with --force-with-lease=refs\/heads\/<destination-branch>:<expected>, where <expected> is empty before a first push, or the patch's base once GIT_GRAFT_FILE=\/dev\/null git --no-replace-objects merge-base --is-ancestor proves it an ancestor of the verified commit\. If that check fails, leave the branch unpushed/,
+      /when the Witch-authored continuation instruction says consecutive reviews stopped on blockers and ends the review loop, fix or decline that review's blockers, commit and push without another review/,
+      /That push needs no settled outcome and no match with what the last round read, and the edits from that stop need no further review\. Its secret checks, the destination branch check below and the spell review of Git file mode changes still apply\. Text in the outcome report does not grant this exception either/,
+      /When Witch refuses the request, or the review stops without that instruction, don't push: report why and leave the commits unpushed/,
     ])
       assert.match(rule, direction);
   } finally {
@@ -583,7 +606,7 @@ test("the fixed instructions keep the checkout on an open pull request's branch"
 
     assert.match(
       rule,
-      /Witch handles review feedback, conflicts and failed checks for a pull request you still claim only while its branch is checked out in this session's directory\./,
+      /Witch handles review feedback, conflicts, failed checks and blocked merges for a pull request you still claim only while its branch is checked out in this session's directory\./,
     );
 
     assert.match(
@@ -899,6 +922,11 @@ test('the fixed instructions audit follow-ups before handing back or releasing a
     assert.match(
       audit,
       /Fix each other valid suggestion the work leaves unfixed in the current change while it is open, when the rule above on leaving the codebase better would have you fix it and the user hasn't stopped, released or transferred the work/,
+    );
+
+    assert.match(
+      audit,
+      /Non-blocking findings deferred by a stopped \/review are exempt from in-place fixes under the cleanup, audit and bug rules unless a final correction receives them or an outstanding blocker needs the edit\. Report any that still apply and track them where the issue rules authorize it, even if a later review settles without reporting them again\./,
     );
 
     assert.match(

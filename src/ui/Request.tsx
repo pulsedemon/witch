@@ -1,14 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { RefObject } from 'react';
 import { Box, Text, flushSync, useInput } from 'ink';
 import { z } from 'zod';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import { fullFormats } from 'ajv-formats/dist/formats.js';
-import type { UserRequest, UserResponse } from '../agents/types.js';
+import type { Question, UserRequest, UserResponse } from '../agents/types.js';
 import { errorMessage } from '../errors.js';
-import type { Preview as PreviewOwner } from '../core/preview.js';
 import { Preview } from './Preview.js';
 import type { PreviewHandle } from './Preview.js';
-import { usePreview } from './usePreview.js';
+import type { PreviewPane } from './usePreview.js';
 import { previewLayout } from './preview-layout.js';
 import { Input } from './input/Input.js';
 import { useKeysReady } from './input/useKeysReady.js';
@@ -27,7 +27,8 @@ import type { PagePosition } from './scroll-page-layout.js';
 
 interface Props {
   request: UserRequest;
-  preview?: PreviewOwner;
+  preview?: PreviewPane;
+  previewHandle?: RefObject<PreviewHandle | null>;
   active?: boolean;
   width: number;
   height: number;
@@ -36,7 +37,7 @@ interface Props {
 
   current?(): boolean;
 
-  respond(response: UserResponse): void;
+  respond(response: UserResponse, failed: () => void): void;
 }
 
 const approvals = [
@@ -45,13 +46,37 @@ const approvals = [
   { label: 'Cancel turn', decision: 'cancel' },
 ] as const;
 
+function approvalChoices(width: number, selection: number) {
+  const labels = approvals
+    .map(({ label }, index) => `${index === selection ? '› ' : '  '}${label}`)
+    .join('   ');
+
+  if (wrapLines(labels, width).length === 1) return labels;
+
+  const selected = approvals[selection]!.label;
+
+  return width < 4 ? wrapLines(selected, width)[0] : `› ${selected}`;
+}
+
+function questionHint({ multiple, options }: Question) {
+  if (multiple)
+    return options.length
+      ? 'Type answers or option numbers separated by commas.'
+      : 'Type answers separated by commas.';
+
+  return options.length
+    ? 'Type an answer or option number.'
+    : 'Type an answer.';
+}
+
 export function Request({
   request,
   preview,
+  previewHandle,
   width,
   height,
   cwd,
-  respond,
+  respond: onRespond,
   copy,
   current,
   active = true,
@@ -60,17 +85,18 @@ export function Request({
   const [questionIndex, questionIndexRef, setQuestionIndex] = useLiveState(0);
   // never rendered, so a ref alone carries answers between keys
   const answers = useRef<Record<string, string[]>>({});
+  const answered = useRef(false);
   const [scroll, setScroll] = useState<PagePosition>(pageStart);
   const followedSelection = useRef({ question: -1, option: -1 });
   const [error, setError] = useState('');
   const [full, setFull] = useState(false);
   const ready = useKeysReady(active);
-  const previewSnapshot = usePreview(preview);
-  const previewHandle = useRef<PreviewHandle>(null);
-  const question = request.questions?.[questionIndex];
-  const options = question?.options ?? approvals.map(({ label }) => label);
-  const expandable = !!request.diff && canExpandDiff(request.diff);
   const approval = request.kind === 'approval';
+  const form = !request.url || !!request.schema;
+  const questions = approval ? undefined : request.questions;
+  const question = questions?.[questionIndex];
+  const options = question?.options ?? [];
+  const expandable = !!request.diff && canExpandDiff(request.diff);
 
   const inputHeight = approval
     ? 0
@@ -97,12 +123,10 @@ export function Request({
           'CTRL+C STOP TURN',
         ])
       : question
-        ? question.multiple
-          ? 'Type an answer or option numbers separated by commas.'
-          : 'Type an answer or option number.'
-        : request.url
-          ? 'Click the URL, then press Enter when finished.'
-          : 'Enter a JSON object with the requested fields.',
+        ? questionHint(question)
+        : form
+          ? 'Enter a JSON object with the requested fields.'
+          : 'Click the URL, then press Enter when finished.',
     ...(!approval ? [piped(['ESC DECLINE', 'CTRL+C STOP TURN'])] : []),
   ].flatMap((line) => wrapLines(line, width));
 
@@ -115,17 +139,6 @@ export function Request({
     height - controlRows - headingRows - errorRows - hintRows,
     Math.max(2, height - 7 - Number(expandable)),
   );
-
-  const labels = options
-    .map((label, index) => `${index === selection ? '› ' : '  '}${label}`)
-    .join('   ');
-
-  const choices =
-    wrapLines(labels, width).length > 1
-      ? width < 4
-        ? wrapLines(options[selection] ?? '', width)[0]
-        : `› ${options[selection] ?? ''}`
-      : labels;
 
   const fields = `${request.detail}${request.schema ? `\n\nRequested fields:\n${JSON.stringify(request.schema, null, 2)}` : ''}`;
 
@@ -157,7 +170,8 @@ export function Request({
   const allocation = previewLayout(
     detailBudget,
     lines.reduce((count, line) => count + line.length, 0),
-    previewSnapshot?.status,
+    width,
+    preview,
   );
 
   const bodyHeight = allocation.body;
@@ -199,6 +213,17 @@ export function Request({
     });
   }, [selectedRow, bodyHeight, questionIndex, selection, lines]);
 
+  // the request can stay mounted through more keys in the same read.
+  const respond = (response: UserResponse) => {
+    if (answered.current) return;
+
+    answered.current = true;
+
+    onRespond(response, () => {
+      if (current?.() ?? true) answered.current = false;
+    });
+  };
+
   useInput((input, key) => {
     if (!active || key.eventType === 'release') return;
 
@@ -219,16 +244,18 @@ export function Request({
       return;
     }
 
-    const count = (
-      request.questions?.[questionIndexRef.current]?.options ?? approvals
-    ).length;
+    const count = approval
+      ? approvals.length
+      : questions?.[questionIndexRef.current]?.options.length;
+
+    if (!count) return;
 
     if (key.upArrow) setSelection(Math.max(0, selectionRef.current - 1));
 
     if (key.downArrow)
       setSelection(Math.min(count - 1, selectionRef.current + 1));
 
-    if (request.kind === 'approval') {
+    if (approval) {
       const unmodified = !key.ctrl && !key.meta && !key.super;
 
       if (unmodified && input === 'y') respond({ decision: 'accept' });
@@ -242,10 +269,11 @@ export function Request({
 
   const submit = (text: string): boolean => {
     const index = questionIndexRef.current;
-    const question = request.questions?.[index];
+    const question = questions?.[index];
 
     if (question) {
       const options = question.options;
+      const selected = options[selectionRef.current];
 
       const values = text.trim()
         ? (question.multiple ? text.split(',') : [text]).map((value) => {
@@ -257,15 +285,15 @@ export function Request({
               ? options[number - 1]!
               : value.trim();
           })
-        : options[selectionRef.current]
-          ? [options[selectionRef.current]!]
+        : selected !== undefined
+          ? [selected]
           : [];
 
       if (!values.length) return false;
 
       const next = { ...answers.current, [question.id]: values };
 
-      if (index + 1 === request.questions!.length)
+      if (index + 1 === questions?.length)
         respond({ decision: 'accept', answers: next });
       else {
         answers.current = next;
@@ -277,7 +305,6 @@ export function Request({
       return true;
     }
 
-    const form = !request.url || !!request.schema;
     const json = text.trim() || '{}';
     let content: UserResponse['content'];
 
@@ -329,16 +356,16 @@ export function Request({
       <Box height={headingRows} flexShrink={0} overflow="hidden">
         <Text bold color="yellow" wrap="truncate-end">
           {question
-            ? `Question ${questionIndex + 1}/${request.questions!.length}`
+            ? `Question ${questionIndex + 1}/${questions?.length}`
             : approval
               ? 'Approval required'
               : 'Input requested'}
         </Text>
       </Box>
       <Preview
-        owner={preview}
+        pane={preview}
         width={width}
-        height={allocation.preview}
+        layout={allocation}
         request={request.id}
         ref={previewHandle}
       />
@@ -354,14 +381,14 @@ export function Request({
         height={bodyHeight}
         scroll={scroll}
         setScroll={setScroll}
-        wheel={(rows, cell) => !!previewHandle.current?.wheel(rows, cell)}
+        previewHandle={previewHandle}
       />
       <Box height={hintRows} flexShrink={0} overflow="hidden">
         <Text dimColor>{hints.slice(0, hintRows).join('\n')}</Text>
       </Box>
       {approval ? (
         <Box height={1} flexShrink={0}>
-          <Text wrap="truncate-end">{choices}</Text>
+          <Text wrap="truncate-end">{approvalChoices(width, selection)}</Text>
         </Box>
       ) : (
         <Input

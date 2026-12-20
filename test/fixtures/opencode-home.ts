@@ -1,0 +1,46 @@
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { scratch } from './scratch.js';
+
+export type Credential = [
+  id: string,
+  integration: string,
+  value: string,
+  active: number | null,
+  created: number,
+];
+
+export const key = (text: string) => JSON.stringify({ type: 'key', key: text });
+
+const familiarCredentials: Credential[] = [
+  ['cred_old', 'openrouter', key('old-key'), null, 1],
+  ['cred_new', 'openrouter', key('stored-key'), null, 2],
+  ['cred_other', 'ainode', key('other-key'), null, 3],
+];
+
+/** a disposable HOME with the credential columns opencode 2.4.6 reads. */
+export async function opencodeHome(
+  credentials: Credential[] = familiarCredentials,
+): Promise<string> {
+  const home = await scratch('opencode-home-');
+  const data = join(home, '.local', 'share', 'opencode');
+  await mkdir(data, { recursive: true });
+  const database = new DatabaseSync(join(data, 'opencode.db'));
+
+  try {
+    database.exec(
+      'create table credential (id text primary key, integration_id text, value text not null, active integer, time_created integer not null)',
+    );
+
+    const insert = database.prepare(
+      'insert into credential values (?, ?, ?, ?, ?)',
+    );
+
+    for (const credential of credentials) insert.run(...credential);
+  } finally {
+    database.close();
+  }
+
+  return home;
+}

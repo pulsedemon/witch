@@ -1,4 +1,3 @@
-import { quote } from '../../src/shell.js';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -15,23 +14,27 @@ import {
 import { dirname, join } from 'node:path';
 import { PassThrough, type Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { vi } from 'vitest';
 import type { FamiliarProgress } from '../../src/agents/familiar-report.js';
 import { FamiliarRun } from '../../src/agents/familiar-requests.js';
-import { reviewDirectory } from '../../src/core/review/review-files.js';
-import { ControlHost } from '../../src/persistence/control.js';
 import { parseCommand } from '../../src/cli/cli-control.js';
 import { runCodexFamiliar } from '../../src/cli/cli-codex-familiar.js';
 import { runClaudeFamiliar } from '../../src/cli/cli-familiar.js';
 import { runOpencodeFamiliar } from '../../src/cli/cli-opencode-familiar.js';
 import { createPlanReview } from '../../src/cli/plan-review.js';
+import { reviewDirectory } from '../../src/core/review/review-files.js';
 import { errorMessage } from '../../src/errors.js';
+import * as json from '../../src/persistence/json.js';
+import { quote } from '../../src/shell.js';
 import { cliDeadlineHook } from './cli-deadline.js';
 import { compiledCli } from './compiled-cli.js';
 import { reroute, settings } from './codex-native.js';
+import { notifyOnPost, openFamiliarHost } from './familiar-host.js';
+import { opencodeHome } from './opencode-home.js';
 import { reviewArgs } from './plan-review-args.js';
 import type { Fault } from './plan-review-faults.js';
 import { scratch } from './scratch.js';
-import { until } from './within.js';
+import { hostPollHook, standInHost } from './stand-in-host.js';
 
 export const draft = '# Review probe\n\nCheck exact bytes.\n';
 
@@ -53,7 +56,10 @@ export const model = {
 };
 
 /** the prompts each runtime's stand-in received after the review prompt. */
-export async function followUps(runtime: Runtime, checkout: string) {
+export async function followUps(
+  runtime: Runtime,
+  checkout: string,
+): Promise<string[]> {
   const lines = (name: string) =>
     readFile(join(checkout, name), 'utf8').then((text) =>
       text
@@ -63,10 +69,11 @@ export async function followUps(runtime: Runtime, checkout: string) {
     );
 
   if (runtime === 'claude')
-    return readFile(join(checkout, 'resend.json'), 'utf8').then(
-      (text) => [JSON.parse(text) as string],
-      () => [],
-    );
+    return lines('resends.jsonl').catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return [];
+
+      throw error;
+    });
 
   if (runtime === 'codex')
     return (await lines('prompts.jsonl'))
@@ -130,6 +137,7 @@ async function stageInputs(
 
 const probeFaults = new Set<Fault>([
   'unacknowledged-start',
+  'send-deadline',
   'held-receipt-handle',
   'stop-at-check',
   'stop-at-publication',
@@ -162,6 +170,7 @@ export async function launch(
   runtime: Runtime,
   fault?: Fault,
 ) {
+  // exercise single-quote escaping in the generated shell scripts.
   const root = await scratch("witch-plan-review-'");
   const checkout = await scratch('witch-review-checkout-');
 
@@ -180,15 +189,16 @@ export async function launch(
     await mkdir(cwd);
   }
 
-  if (fault === 'stalled-checkout')
+  if (fault === 'stalled-checkout') {
+    const pid = join(root, 'git-started');
+    await writeFile(pid, '');
+
     await writeFile(
       join(root, 'git'),
-      // renamed into place, so a reader that sees the marker also sees the pid
-      `#!/bin/sh\nprintf '%s\\n' "$$" > ${quote(join(root, 'git-starting'))}\nmv ${quote(join(root, 'git-starting'))} ${quote(join(root, 'git-started'))}\nexec /bin/sleep 1000\n`,
-      {
-        mode: 0o700,
-      },
+      `#!/bin/sh\nprintf '%s\\n' "$$" > ${quote(pid)}\nexec /bin/sleep 1000\n`,
+      { mode: 0o700 },
     );
+  }
 
   const native = join(root, runtime);
 
@@ -196,7 +206,12 @@ export async function launch(
     fileURLToPath(new URL(`./${name}`, import.meta.url));
 
   if (runtime === 'codex') {
-    for (const name of ['codex.mjs', 'codex-turns.mjs', 'peer-answer.mjs'])
+    for (const name of [
+      'codex.mjs',
+      'codex-turns.mjs',
+      'peer-answer.mjs',
+      'native-markers.mjs',
+    ])
       await copyFile(fixture(name), join(root, name));
 
     await writeFile(
@@ -208,7 +223,7 @@ export async function launch(
 
     await writeFile(
       native,
-      `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(join(root, 'opencode.mjs'))} success "$@"\n`,
+      `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(join(root, 'opencode.mjs'))} ${fault === 'host-lost' ? 'hang' : 'success'} "$@"\n`,
     );
   } else {
     await copyFile(fixture('claude-task.mjs'), native);
@@ -243,13 +258,27 @@ export async function launch(
 
   const probe = fault && probeFaults.has(fault);
 
+  if (fault === 'stalled-mailbox-stop')
+    await writeFile(join(root, 'directory-check-stalled'), '');
+
+  if (fault === 'stalled-draft-check-unreplaced')
+    await writeFile(join(root, 'exit-ran'), '');
+
+  if (fault === 'stop-at-check' || fault === 'stop-at-publication')
+    await writeFile(join(root, 'stop-observed'), '');
+
+  if (fault === 'edited' || fault === 'stopped')
+    await writeFile(join(checkout, 'result-sent'), '');
+
   const deadline = fault?.startsWith('stalled-draft-check')
     ? 'draft-check'
     : fault === 'stalled-receipt-check' || fault === 'held-receipt-handle'
       ? 'receipt-check'
       : fault === 'send-deadline'
         ? 'send-deadline'
-        : undefined;
+        : fault === 'claude-closed-input'
+          ? 'closed-input'
+          : undefined;
 
   if (fault === 'aliased-receipt')
     await symlink(checkout, join(root, 'receipt-link'));
@@ -276,7 +305,7 @@ export async function launch(
     ['```json', JSON.stringify({ findings }), '```'].join('\n');
 
   const replyText =
-    fault === 'malformed'
+    fault === 'malformed' || fault === 'send-deadline'
       ? 'No structured findings.'
       : fault === 'empty-reply'
         ? ''
@@ -314,7 +343,7 @@ export async function launch(
               '```',
             ].join('\n');
 
-  if (fault === 'drifted-keys')
+  if (fault === 'drifted-keys' || fault === 'send-deadline')
     await writeFile(join(checkout, 'review-resend.txt'), block([finding]));
 
   if (fault === 'trailing-failure')
@@ -344,10 +373,14 @@ export async function launch(
   const forwarded: string[] = [];
   const updates: FamiliarProgress[] = [];
   let familiar: FamiliarRun | undefined;
+  // its mailbox holds every update unanswered until the test kills it
+  const witch = fault === 'host-lost' ? await standInHost() : undefined;
 
-  const host = await ControlHost.open(
+  const host = await openFamiliarHost(
     control,
-    async ({ action }) => {
+    async (request) => {
+      const { action } = request;
+
       if (action.kind === 'familiar-register') {
         if (fault === 'stale')
           return { kind: 'error', message: 'Stale activation' };
@@ -364,15 +397,19 @@ export async function launch(
         };
 
         familiar = new FamiliarRun(action, () => {}, undefined, reviewScope);
+        const named = witch && { host: witch.pid };
 
         if (!action.planReview || fault === 'no-scope')
-          return { kind: 'familiar-registered' };
+          return { kind: 'familiar-registered', ...named };
 
         return {
           kind: 'familiar-registered',
           reviewScope,
+          ...named,
         };
       }
+
+      await witch?.answer(request, true);
 
       if (action.kind !== 'familiar-update') {
         forwarded.push(action.kind);
@@ -426,6 +463,7 @@ export async function launch(
   t.onTestFinished(() => {
     release.resolve();
     dropReply.resolve();
+    witch?.release();
 
     return host.close();
   });
@@ -440,7 +478,7 @@ export async function launch(
   const claudeMode =
     fault === 'claude-empty-turn'
       ? 'review-empty-turn'
-      : fault === 'edited' || fault === 'stopped'
+      : fault === 'edited' || fault === 'stopped' || fault === 'host-lost'
         ? 'gated'
         : (fault ?? 'success');
 
@@ -451,6 +489,9 @@ export async function launch(
     'parent',
     '--control-activation',
     activation,
+    // the familiar prefix carries it for every runtime
+    '--opencode-homes',
+    await scratch('witch-opencode-homes-'),
     ...reviewArgs(runtime, requested).map((arg) =>
       arg === 'plan.md'
         ? draftFile
@@ -464,6 +505,7 @@ export async function launch(
 
   const env = {
     TMPDIR: fault === 'native-tmpdir' ? checkout : root,
+    ...(runtime === 'opencode' && { HOME: await opencodeHome() }),
     ...(fault === 'stalled-checkout' && {
       PATH: `${root}:${process.env.PATH ?? ''}`,
     }),
@@ -480,28 +522,32 @@ export async function launch(
     WITCH_FAMILIAR_FIXTURE: claudeMode,
   };
 
-  // the successful reviews stay on the compiled CLI end to end, as do cases that patch or signal its process
+  // run the default case end to end. preloads and stop signals also need a separate CLI process.
   const child: Wrapper =
-    fault && !probe && !deadline && fault !== 'stopped'
+    fault && !probe && !deadline && fault !== 'stopped' && fault !== 'host-lost'
       ? reviewInProcess(args, cwd, env)
-      : spawn(
+      : (spawn(
           process.execPath,
           [
+            '--import',
+            cliDeadlineHook('inbox-posted'),
             ...(probe ? ['--import', fixture('plan-review-probe.mjs')] : []),
             ...(deadline ? ['--import', cliDeadlineHook(deadline)] : []),
+            ...(witch ? hostPollHook : []),
             await compiledCli(),
             ...args,
           ],
           {
             cwd,
             env: { ...process.env, ...env },
-            stdio: ['ignore', 'pipe', 'pipe'],
+            stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
           },
-        );
+        ) as Wrapper);
 
   let log = '';
   let stdout = '';
   let stderr = '';
+  notifyOnPost(child, host);
 
   for (const stream of [child.stdout, child.stderr])
     stream.on('data', (chunk: Buffer) => (log += chunk.toString()));
@@ -509,23 +555,25 @@ export async function launch(
   child.stderr.on('data', (chunk: Buffer) => (stderr += chunk.toString()));
   child.stdout.on('data', (chunk: Buffer) => (stdout += chunk.toString()));
 
-  const end = (code: number | null) =>
+  const end = async (code: number | null) => {
     familiar?.end(
       code === 0 ? 'completed' : code === 130 ? 'stopped' : 'failed',
     );
+
+    await familiar?.pendingVerification;
+  };
 
   const closed = new Promise<number | null>((resolve, reject) => {
     child.once('close', (code) => {
       if (fault === 'hold-carrying-exit') return resolve(code);
 
-      end(code);
+      void end(code)
+        .then(() => {
+          if (code === 0) assert.equal(familiar?.subagent.status, 'completed');
 
-      if (code === 0)
-        void until(
-          'the published plan review',
-          () => familiar?.subagent.status === 'completed',
-        ).then(() => resolve(code), reject);
-      else resolve(code);
+          resolve(code);
+        })
+        .catch(reject);
     });
   });
 
@@ -564,6 +612,7 @@ export async function launch(
     status: () => familiar?.subagent.status,
     pending: pending.promise,
     release: release.resolve,
+    witch,
   };
 }
 
@@ -624,6 +673,7 @@ function reviewInProcess(
       args: native,
       lean,
       review,
+      opencodeHomes,
     } = parseCommand(args).familiar!;
 
     const runners = {
@@ -632,14 +682,31 @@ function reviewInProcess(
       opencode: runOpencodeFamiliar,
     };
 
-    return runners[runtime](
-      binding,
-      name,
-      reportFile,
-      native,
-      lean,
-      review && createPlanReview(runtime, review, binding.directory),
-    );
+    // only the compiled CLI loads the inbox-posted hook
+    const inbox = join(binding.directory, 'inbox');
+    const write = json.writeJson;
+
+    const publish = vi
+      .spyOn(json, 'writeJson')
+      .mockImplementation(async (...args) => {
+        await write(...args);
+
+        if (dirname(args[0]) === inbox) wrapper.emit('message', 'posted');
+      });
+
+    try {
+      return await runners[runtime](
+        binding,
+        name,
+        reportFile,
+        native,
+        lean,
+        review && createPlanReview(runtime, review, binding.directory),
+        opencodeHomes,
+      );
+    } finally {
+      publish.mockRestore();
+    }
   };
 
   void run()

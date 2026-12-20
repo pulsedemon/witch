@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createElement } from 'react';
-import { test } from 'vitest';
+import { beforeEach, test, vi } from 'vitest';
 import type { Snapshot } from '../../src/core/snapshot.js';
 import { applyDisplayUpdate } from '../../src/core/state.js';
 import type { DisplayUpdate } from '../../src/core/state.js';
@@ -10,14 +10,24 @@ import {
   ENTER,
   fake,
   left,
-  openCommand,
   SHIFT_ENTER,
-  show,
   sidebarTerminal,
   TAB,
 } from '../fixtures/ui.js';
-import { until } from '../fixtures/within.js';
+import {
+  advance,
+  change,
+  mount as render,
+  openCommand,
+  write,
+} from '../fixtures/ui-act.js';
+import type { Terminal } from '../fixtures/ui-act.js';
 import { wheelUp, first, CMD_C } from '../fixtures/ui-transcript.js';
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  vi.setSystemTime(100_000);
+});
 
 const label = '↓ New messages';
 const wheelDown = '\u001b[<65;10;10M';
@@ -31,30 +41,32 @@ const long = {
   text: Array.from({ length: 150 }, (_, i) => `row ${i + 1}`).join('\n'),
 };
 
-type UI = ReturnType<typeof show>;
-
-const rowOf = (ui: UI, text: string) =>
+const rowOf = (ui: Terminal, text: string) =>
   ui
     .text()
     .split('\n')
     .findIndex((line) => line.includes(text));
 
-function button(ui: UI): [number, number] {
+function button(ui: Terminal): [number, number] {
   const row = rowOf(ui, label);
   assert.ok(row >= 0, ui.text());
 
   return [ui.text().split('\n')[row]!.indexOf(label), row];
 }
 
-function click(ui: UI, cell = button(ui)) {
-  ui.stdin.write(left('press', ...cell) + left('release', ...cell));
+async function click(ui: Terminal, cell = button(ui)) {
+  await write(ui, left('press', ...cell) + left('release', ...cell));
 }
 
-function mount(snapshot: Partial<Snapshot> = {}, columns = 80, rows = 25) {
+async function mount(
+  snapshot: Partial<Snapshot> = {},
+  columns = 80,
+  rows = 25,
+) {
   const { app, coordinator, calls } = fake({ items: [long], ...snapshot });
   const copied: string[] = [];
 
-  const ui = show(
+  const ui = await render(
     createElement(App, {
       coordinator: app,
       onExit() {},
@@ -72,28 +84,30 @@ function mount(snapshot: Partial<Snapshot> = {}, columns = 80, rows = 25) {
   return { ui, coordinator, calls, copied, update };
 }
 
-async function readEarlier(ui: UI) {
-  await until('the transcript', () => first(ui) > 0);
+async function readEarlier(ui: Terminal) {
+  assert.ok(first(ui) > 0, 'the transcript');
   const before = first(ui);
-  ui.stdin.write(pageUp);
-  await until('earlier rows', () => first(ui) < before);
+  await write(ui, pageUp);
+  assert.ok(first(ui) < before, 'earlier rows');
 }
 
 for (const phase of ['idle', 'running'] as const) {
   test(`new output while reading shows a jump button and clicking resumes following while ${phase}`, async () => {
-    const { ui, update, calls } = mount({ phase });
+    const { ui, update, calls } = await mount({ phase });
 
     try {
-      await until('latest row', () => ui.text().includes('row 150'));
+      assert.ok(ui.text().includes('row 150'), 'latest row');
       update({ ...long, text: '\nalready followed' });
-      await until('live arrival', () => ui.text().includes('already followed'));
-      ui.stdin.write('retained draft');
+      await advance(40);
+      assert.ok(ui.text().includes('already followed'), 'live arrival');
+      await write(ui, 'retained draft');
       await readEarlier(ui);
       assert.ok(!ui.text().includes(label));
       const reading = first(ui);
       const prompt = rowOf(ui, 'retained draft');
       update({ id: 'new', kind: 'notice', cwd: '/work', text: 'new arrival' });
-      await until('new messages button', () => ui.text().includes(label));
+      await advance(40);
+      assert.ok(ui.text().includes(label), 'new messages button');
       assert.equal(first(ui), reading);
       assert.equal(rowOf(ui, 'retained draft'), prompt);
       assert.equal(rowOf(ui, label), prompt - (phase === 'running' ? 3 : 2));
@@ -101,11 +115,11 @@ for (const phase of ['idle', 'running'] as const) {
       if (phase === 'running')
         assert.equal(rowOf(ui, 'ESC TO INTERRUPT'), prompt - 2);
 
-      click(ui);
+      await click(ui);
 
-      await until(
+      assert.ok(
+        ui.text().includes('new arrival') && !ui.text().includes(label),
         'latest output',
-        () => ui.text().includes('new arrival') && !ui.text().includes(label),
       );
 
       assert.ok(!ui.text().includes('READING EARLIER OUTPUT'));
@@ -118,63 +132,54 @@ for (const phase of ['idle', 'running'] as const) {
         text: 'following arrival',
       });
 
-      await until('following output', () =>
-        ui.text().includes('following arrival'),
-      );
-
+      await advance(40);
+      assert.ok(ui.text().includes('following arrival'), 'following output');
       assert.ok(ui.text().includes('retained draft'));
       assert.deepEqual(calls, []);
     } finally {
-      ui.unmount();
+      await change(ui.unmount);
     }
   });
 }
 
 test('pending compaction and new messages preserve the reading line and composer together', async () => {
-  const { ui, update, coordinator } = mount({ phase: 'running' });
+  const { ui, update, coordinator } = await mount({ phase: 'running' });
 
   try {
     await readEarlier(ui);
-    ui.stdin.write('retained draft');
-    await until('draft', () => ui.text().includes('retained draft'));
+    await write(ui, 'retained draft');
+    assert.ok(ui.text().includes('retained draft'), 'draft');
     const reading = first(ui);
     const prompt = rowOf(ui, 'retained draft');
     coordinator.publish({ pendingCompaction: true });
-
-    await until('pending compaction', () =>
-      ui.text().includes('Pending: /compact'),
-    );
-
+    await advance(40);
+    assert.ok(ui.text().includes('Pending: /compact'), 'pending compaction');
     assert.equal(first(ui), reading);
     assert.equal(rowOf(ui, 'retained draft'), prompt);
     assert.ok(!ui.text().includes(label));
     update({ ...long, text: '\narrival during pending compact' });
-    await until('new messages', () => ui.text().includes(label));
+    await advance(40);
+    assert.ok(ui.text().includes(label), 'new messages');
     assert.equal(first(ui), reading);
     assert.equal(rowOf(ui, 'retained draft'), prompt);
     assert.ok(ui.text().includes('Pending: /compact'));
-    click(ui);
+    await click(ui);
 
-    await until(
-      'latest arrival',
-      () =>
-        ui.text().includes('arrival during pending compact') &&
+    assert.ok(
+      ui.text().includes('arrival during pending compact') &&
         !ui.text().includes(label),
+      'latest arrival',
     );
 
     assert.equal(rowOf(ui, 'retained draft'), prompt);
     assert.ok(ui.text().includes('Pending: /compact'));
     coordinator.publish({ pendingCompaction: false });
-
-    await until(
-      'compaction cleared',
-      () => !ui.text().includes('Pending: /compact'),
-    );
-
+    await advance(40);
+    assert.ok(!ui.text().includes('Pending: /compact'), 'compaction cleared');
     assert.equal(rowOf(ui, 'retained draft'), prompt);
     assert.ok(ui.text().includes('arrival during pending compact'));
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 });
 
@@ -189,7 +194,7 @@ test('updates to existing items notify without adding rows', async () => {
     done: false,
   };
 
-  const { ui, update, coordinator } = mount({
+  const { ui, update, coordinator } = await mount({
     items: [
       long,
       tool,
@@ -203,7 +208,7 @@ test('updates to existing items notify without adding rows', async () => {
   });
 
   try {
-    for (const change of [
+    for (const item of [
       { ...long, text: ' streamed suffix' },
       { ...tool, text: ' appended output' },
       { ...tool, text: '', done: true },
@@ -211,15 +216,16 @@ test('updates to existing items notify without adding rows', async () => {
       await readEarlier(ui);
       const reading = first(ui);
       const count = coordinator.snapshot.items.length;
-      update(change);
-      await until('updated item indication', () => ui.text().includes(label));
+      update(item);
+      await advance(40);
+      assert.ok(ui.text().includes(label), 'updated item indication');
       assert.equal(first(ui), reading);
       assert.equal(coordinator.snapshot.items.length, count);
-      click(ui);
+      await click(ui);
 
-      await until(
+      assert.ok(
+        ui.text().includes('tail marker') && !ui.text().includes(label),
         'updated content',
-        () => ui.text().includes('tail marker') && !ui.text().includes(label),
       );
     }
 
@@ -227,12 +233,12 @@ test('updates to existing items notify without adding rows', async () => {
     assert.match(ui.text(), /tool output appended output/);
     assert.match(ui.text(), /✓ command/);
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 });
 
 test('returning to live output clears the indication, including bottom then up in one read', async () => {
-  const { ui, update } = mount({
+  const { ui, update } = await mount({
     items: [
       long,
       {
@@ -254,100 +260,99 @@ test('returning to live output clears the indication, including bottom then up i
     ].entries()) {
       await readEarlier(ui);
       update({ ...long, text: '\nan arrival' });
-      await until('pending output', () => ui.text().includes(label));
-      ui.stdin.write(action);
-
-      await until(
-        'live output',
-        () => !ui.text().includes('READING EARLIER OUTPUT'),
-      );
-
+      await advance(40);
+      assert.ok(ui.text().includes(label), 'pending output');
+      await write(ui, action);
+      assert.ok(!ui.text().includes('READING EARLIER OUTPUT'), 'live output');
       assert.ok(!ui.text().includes(label));
 
-      if (action.includes(TAB)) ui.stdin.write(TAB);
+      if (action.includes(TAB)) await write(ui, TAB);
 
       update({ ...long, text: `\ncontinued output ${index}` });
+      await advance(40);
 
-      await until('continued output', () =>
+      assert.ok(
         ui.text().includes(`continued output ${index}`),
+        'continued output',
       );
 
       const bottom = first(ui);
-      ui.stdin.write(wheelUp);
-      await until('one row up', () => first(ui) === bottom - 1);
+      await write(ui, wheelUp);
+      assert.equal(first(ui), bottom - 1, 'one row up');
       assert.ok(!ui.text().includes(label));
       update({ ...long, text: '\nanother arrival' });
-      await until('another indication', () => ui.text().includes(label));
-      ui.stdin.write(wheelDown.repeat(250) + wheelUp);
+      await advance(40);
+      assert.ok(ui.text().includes(label), 'another indication');
+      await write(ui, wheelDown.repeat(250) + wheelUp);
 
-      await until(
-        'read after visiting bottom',
-        () =>
-          ui.text().includes('READING EARLIER OUTPUT') &&
+      assert.ok(
+        ui.text().includes('READING EARLIER OUTPUT') &&
           !ui.text().includes(label),
+        'read after visiting bottom',
       );
 
       const reading = first(ui);
-      ui.stdin.write(wheelDown);
+      await write(ui, wheelDown);
 
-      await until(
+      assert.ok(
+        !ui.text().includes('READING EARLIER OUTPUT'),
         'one step to bottom',
-        () => !ui.text().includes('READING EARLIER OUTPUT'),
       );
 
       assert.equal(first(ui), reading + 1);
     }
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 });
 
 test('only a click on the shown button jumps and transcript selection still copies', async () => {
-  const { ui, update, copied } = mount();
+  const { ui, update, copied } = await mount();
 
   try {
     await readEarlier(ui);
     update({ ...long, text: '\narrival for clicking' });
-    await until('button', () => ui.text().includes(label));
+    await advance(40);
+    assert.ok(ui.text().includes(label), 'button');
     const reading = first(ui);
     const [column, row] = button(ui);
-    click(ui, [column - 2, row]);
+    await click(ui, [column - 2, row]);
 
-    ui.stdin.write(
+    await write(
+      ui,
       left('press', column, row) +
         left('drag', column + 3, row) +
         left('release', column + 3, row),
     );
 
-    ui.stdin.write(
+    await write(
+      ui,
       left('press', column, row) + wheelUp + left('release', column, row),
     );
 
     // reads are handled in order, so the wheel landing one row up means the click and drag before it did not jump
-    await until('wheel only', () => first(ui) === reading - 1);
+    assert.equal(first(ui), reading - 1, 'wheel only');
     assert.ok(ui.text().includes(label));
 
-    ui.stdin.write(
+    await write(
+      ui,
       left('press', 1, 1) + left('drag', 3, 1) + left('release', 3, 1) + CMD_C,
     );
 
-    await until('copied transcript', () => copied.length > 0);
     assert.deepEqual(copied, ['row']);
-    click(ui);
+    await click(ui);
 
-    await until(
+    assert.ok(
+      ui.text().includes('arrival for clicking') && !ui.text().includes(label),
       'clicked latest',
-      () =>
-        ui.text().includes('arrival for clicking') &&
-        !ui.text().includes(label),
     );
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 });
 
 test('indications belong to their conversation and survive covered chat', async () => {
-  const { ui, update, coordinator } = mount();
+  const { ui, update, coordinator } = await mount();
 
   try {
     await readEarlier(ui);
@@ -355,20 +360,24 @@ test('indications belong to their conversation and survive covered chat', async 
     await openCommand(ui, '/help', '/new  New');
     update({ ...long, text: '\narrival behind help' });
     coordinator.publish({ usage: { context: 41 } });
-    await until('later status', () => ui.text().includes('CTX 41%'));
+    await advance(40);
+    assert.ok(ui.text().includes('CTX 41%'), 'later status');
     assert.ok(!ui.text().includes(label));
-    click(ui, [40, 20]);
-    ui.stdin.write('\u001b');
-    await until('returned to chat', () => ui.text().includes(label));
+    await click(ui, [40, 20]);
+    await write(ui, '\u001b');
+    await advance(40);
+    assert.ok(ui.text().includes(label), 'returned to chat');
     assert.equal(first(ui), reading);
     const cell = button(ui);
     coordinator.publish({ phase: 'running', requests: [approval] });
-    await until('approval', () => ui.text().includes('Approval required'));
+    await advance(40);
+    assert.ok(ui.text().includes('Approval required'), 'approval');
     assert.ok(!ui.text().includes(label));
     update({ ...long, text: '\narrival behind approval' });
-    click(ui, cell);
+    await click(ui, cell);
     coordinator.publish({ requests: [] });
-    await until('returned from approval', () => ui.text().includes(label));
+    await advance(40);
+    assert.ok(ui.text().includes(label), 'returned from approval');
     assert.equal(first(ui), reading);
     const original = coordinator.snapshot.conversation!;
 
@@ -383,33 +392,34 @@ test('indications belong to their conversation and survive covered chat', async 
       ],
     });
 
-    await until(
-      'second conversation',
-      () =>
-        ui.text().includes('second conversation') &&
+    await advance(40);
+
+    assert.ok(
+      ui.text().includes('second conversation') &&
         !ui.text().includes('READING EARLIER OUTPUT'),
+      'second conversation',
     );
 
     assert.ok(!ui.text().includes(label));
     await readEarlier(ui);
     assert.ok(!ui.text().includes(label));
     coordinator.publish({ conversation: original, items: [long] });
+    await advance(40);
 
-    await until(
-      'original conversation',
-      () =>
-        ui.text().includes('row 150') &&
+    assert.ok(
+      ui.text().includes('row 150') &&
         !ui.text().includes('READING EARLIER OUTPUT'),
+      'original conversation',
     );
 
     assert.ok(!ui.text().includes(label));
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 });
 
 test('layout and status changes do not announce messages', async () => {
-  const { ui, coordinator } = mount({
+  const { ui, coordinator } = await mount({
     phase: 'running',
     items: [
       {
@@ -426,31 +436,32 @@ test('layout and status changes do not announce messages', async () => {
 
   try {
     await readEarlier(ui);
-    ui.stdin.write('retained');
-    ui.stdin.write(SHIFT_ENTER);
-    ui.stdin.write('second line');
-    await until('draft', () => ui.text().includes('second line'));
-    ui.resize(45);
+    await write(ui, 'retained');
+    await write(ui, SHIFT_ENTER);
+    await write(ui, 'second line');
+    assert.ok(ui.text().includes('second line'), 'draft');
+    await change(() => ui.resize(45));
     coordinator.publish({ phase: 'compacting', usage: { context: 37 } });
+    await advance(40);
 
-    await until(
+    assert.ok(
+      ui.text().includes('COMPACTING') && ui.text().includes('CTX 37%'),
       'status change',
-      () => ui.text().includes('COMPACTING') && ui.text().includes('CTX 37%'),
     );
 
     assert.ok(!ui.text().includes(label));
-    ui.stdin.write(TAB + ENTER);
-    await until('expanded tool', () => ui.text().includes('expanded output'));
+    await write(ui, TAB + ENTER);
+    assert.ok(ui.text().includes('expanded output'), 'expanded tool');
     assert.ok(!ui.text().includes(label));
-    ui.stdin.write(TAB);
-    await until('composer', () => ui.text().includes('second line'));
+    await write(ui, TAB);
+    assert.ok(ui.text().includes('second line'), 'composer');
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 });
 
 test('cast animation frames do not announce new messages', async () => {
-  const { ui } = mount({
+  const { ui } = await mount({
     items: [
       {
         id: 'cast',
@@ -465,48 +476,46 @@ test('cast animation frames do not announce new messages', async () => {
   });
 
   try {
-    await until('transcript', () => first(ui) > 0);
-    ui.stdin.write(wheelUp.repeat(200));
-    await until('spell shown', () => ui.text().includes('Cast spell'));
+    assert.ok(first(ui) > 0, 'transcript');
+    await write(ui, wheelUp.repeat(200));
+    assert.ok(ui.text().includes('Cast spell'), 'spell shown');
     const frame = ui.frame();
-    await until('next animation frame', () => ui.frame() !== frame);
+    await advance(100);
+    assert.ok(ui.frame() !== frame, 'next animation frame');
     assert.ok(!ui.text().includes(label));
     assert.ok(ui.text().includes('READING EARLIER OUTPUT'));
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 });
 
 test('a completion list keeps the prompt and reading line fixed when new messages arrive', async () => {
-  const { ui, update } = mount({ phase: 'running' }, 30, 24);
+  const { ui, update } = await mount({ phase: 'running' }, 30, 24);
 
   try {
     await readEarlier(ui);
-    ui.stdin.write('/');
-    await until('completions', () => ui.text().includes('/sessions'));
+    await write(ui, '/');
+    assert.ok(ui.text().includes('/sessions'), 'completions');
     const reading = first(ui);
     const prompt = rowOf(ui, '┃ /');
     update({ ...long, text: ' newest suffix' });
-
-    await until('button beside a cramped composer', () =>
-      ui.text().includes(label),
-    );
-
+    await advance(40);
+    assert.ok(ui.text().includes(label), 'button beside a cramped composer');
     assert.equal(first(ui), reading);
     assert.equal(rowOf(ui, '┃ /'), prompt);
     assert.ok(ui.text().includes('/sessions'));
     assert.equal(ui.text().split('\n').length, 24);
-    click(ui);
+    await click(ui);
 
-    await until(
+    assert.ok(
+      ui.text().includes('newest suffix') && !ui.text().includes(label),
       'latest output with completions retained',
-      () => ui.text().includes('newest suffix') && !ui.text().includes(label),
     );
 
     assert.equal(rowOf(ui, '┃ /'), prompt);
     assert.ok(ui.text().includes('/sessions'));
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 });
 
@@ -515,7 +524,7 @@ for (const [columns, rows] of [
   [30, 24],
 ]) {
   test(`the button preserves the composer and reading line at ${columns} by ${rows}`, async () => {
-    const { ui, update } = mount(
+    const { ui, update } = await mount(
       {
         phase: 'running',
         queue: ['queued prompt'],
@@ -541,17 +550,17 @@ for (const [columns, rows] of [
     );
 
     try {
-      await until('latest output', () => ui.text().includes('latest output'));
-      ui.stdin.write(wheelUp.repeat(20));
-      await until('earlier numbered rows', () => first(ui) > 0);
-      ui.stdin.write('draft');
+      assert.ok(ui.text().includes('latest output'), 'latest output');
+      await write(ui, wheelUp.repeat(20));
+      assert.ok(first(ui) > 0, 'earlier numbered rows');
+      await write(ui, 'draft');
 
       if (rows! > 12) {
-        ui.stdin.write(SHIFT_ENTER);
-        ui.stdin.write('second draft line');
+        await write(ui, SHIFT_ENTER);
+        await write(ui, 'second draft line');
       }
 
-      await until('draft', () => ui.text().includes('draft'));
+      assert.ok(ui.text().includes('draft'), 'draft');
       const reading = first(ui);
       const prompt = rowOf(ui, '┃ draft');
       assert.match(ui.text(), /Earlier messages/);
@@ -563,10 +572,8 @@ for (const [columns, rows] of [
         text: '\nnewest output',
       });
 
-      await until('button with context reminder', () =>
-        ui.text().includes(label),
-      );
-
+      await advance(40);
+      assert.ok(ui.text().includes(label), 'button with context reminder');
       assert.equal(first(ui), reading);
       assert.equal(rowOf(ui, '┃ draft'), prompt);
       assert.equal(ui.text().split('\n').length, rows);
@@ -574,24 +581,24 @@ for (const [columns, rows] of [
       if (columns! > 30) {
         for (const width of [sidebarTerminal - 1, sidebarTerminal, 45]) {
           const before = ui.frame();
-          ui.resize(width);
-          await until('resized frame', () => ui.frame() !== before);
+          await change(() => ui.resize(width));
+          assert.ok(ui.frame() !== before, 'resized frame');
           assert.equal(first(ui), reading);
           assert.ok(ui.text().includes(label));
           assert.ok(ui.text().includes('second draft line'));
         }
       }
 
-      click(ui);
+      await click(ui);
 
-      await until(
+      assert.ok(
+        ui.text().includes('newest output') && !ui.text().includes(label),
         'latest after resize',
-        () => ui.text().includes('newest output') && !ui.text().includes(label),
       );
 
       assert.ok(ui.text().includes('draft'));
     } finally {
-      ui.unmount();
+      await change(ui.unmount);
     }
   });
 }

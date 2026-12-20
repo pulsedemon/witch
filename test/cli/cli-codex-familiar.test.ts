@@ -4,21 +4,19 @@ import { spawn } from 'node:child_process';
 import type { ChildProcessByStdio } from 'node:child_process';
 import type { Readable, Writable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
-import {
-  chmod,
-  copyFile,
-  mkdir,
-  readFile,
-  realpath,
-  writeFile,
-} from 'node:fs/promises';
+import { EventEmitter } from 'node:events';
+import { readFile, realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { writeMarker } from '../fixtures/codex-markers.js';
 import { fileURLToPath } from 'node:url';
-import { test } from 'vitest';
+import { onTestFinished, test, vi } from 'vitest';
+import { terminateGraceMs } from '../../src/agents/shutdown.js';
+import { finding, launch } from '../fixtures/plan-review-launch.js';
 import { codexArguments } from '../../src/cli/cli-codex-familiar.js';
 import { familiarMarker } from '../../src/agents/familiar-report.js';
 import { parseCommand } from '../../src/cli/cli-control.js';
 import { startupDeadlineMs } from '../../src/cli/familiar-run.js';
+import * as reviewFiles from '../../src/core/review/review-files.js';
 import type { UserResponse } from '../../src/agents/types.js';
 import { ControlHost } from '../../src/persistence/control.js';
 import type {
@@ -32,17 +30,31 @@ import {
   turnStarted,
 } from '../fixtures/codex-native.js';
 import { identifyProcess } from '../../src/persistence/process.js';
-import { cliDeadlineHook } from '../fixtures/cli-deadline.js';
+import {
+  cliDeadlineHook,
+  shortControlWindow,
+} from '../fixtures/cli-deadline.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
-import { eventually, exists, within } from '../fixtures/within.js';
+import {
+  hostLossBound,
+  hostPollHook,
+  standInHost,
+} from '../fixtures/stand-in-host.js';
+import {
+  exists,
+  onChange,
+  unlessAborted,
+  within,
+  written,
+} from '../fixtures/within.js';
 
 async function fixture(
   options: {
     mode?: string;
     prompt?: string;
     openStdin?: boolean;
-    pauseIntervals?: boolean;
+    manualHeartbeat?: boolean;
     preload?: string[];
     startupDeadline?: 'stalled';
     response?: UserResponse;
@@ -56,102 +68,57 @@ async function fixture(
     config?: Record<string, unknown>;
     frames?: unknown[];
     tools?: unknown[];
+    /** registers it with this stand-in Witch, whose mailbox holds `held` requests. */
+    witch?: Awaited<ReturnType<typeof standInHost>>;
+    held?: ControlRequest['action']['kind'];
   } = {},
   beforeReply?: (request: ControlRequest) => Promise<void>,
 ) {
   const root = await scratch('codex-familiar-');
-  const bin = join(root, 'bin');
-  await mkdir(bin);
+  const bin = join(root, 'codex');
 
-  for (const name of ['codex.mjs', 'codex-turns.mjs', 'peer-answer.mjs'])
-    await copyFile(
-      fileURLToPath(new URL(`../fixtures/${name}`, import.meta.url)),
-      join(root, name),
-    );
-
-  await writeFile(
-    join(bin, 'codex'),
-    `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(join(root, 'codex.mjs'))} "$@"\n`,
+  const script = fileURLToPath(
+    new URL('../fixtures/codex.mjs', import.meta.url),
   );
 
-  await chmod(join(bin, 'codex'), 0o700);
+  await writeFile(
+    bin,
+    `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(script)} "$@"\n`,
+    { mode: 0o700 },
+  );
+
   const report = join(root, 'report.txt');
-  const preload = [...(options.preload ?? [])];
 
-  if (options.pauseIntervals) {
-    const hook = join(root, 'pause-intervals.mjs');
+  const preload = [
+    ...(options.preload ?? []),
+    ...(options.witch ? hostPollHook : []),
+  ];
 
-    await writeFile(
-      hook,
-      `const interval = globalThis.setInterval;
-globalThis.setInterval = (_callback, milliseconds) => interval(() => {}, milliseconds);
-`,
-    );
+  const probe = new URL(
+    '../fixtures/codex-familiar-probe.mjs',
+    import.meta.url,
+  );
 
-    preload.push('--import', hook);
-  }
+  if (options.manualHeartbeat) probe.searchParams.set('heartbeat', '');
 
   if (options.startupDeadline) {
-    const hook = join(root, 'startup-deadline.mjs');
+    probe.searchParams.set('startup', String(startupDeadlineMs));
+    probe.searchParams.set('window', String(shortControlWindow));
 
-    const stalled = options.openStdin
-      ? "process.stdin.readableEncoding === 'utf8'"
-      : "existsSync('startup-stalled')";
-
-    await writeFile(
-      hook,
-      `import { existsSync, writeFileSync } from 'node:fs';
-const timeout = globalThis.setTimeout;
-globalThis.setTimeout = (callback, milliseconds, ...rest) => {
-  if (milliseconds !== ${startupDeadlineMs}) return timeout(callback, milliseconds, ...rest);
-  const gate = setInterval(() => {
-    if (!(${stalled})) return;
-    clearInterval(gate);
-    callback(...rest);
-    writeFileSync('startup-deadline-fired', '');
-  }, 20);
-  return gate;
-};
-`,
-    );
-
-    preload.push('--import', hook);
+    if (options.openStdin) probe.searchParams.set('stdin', '');
   }
 
-  if (options.mode === 'write-failure') {
-    const hook = join(root, 'fail-write.mjs');
-
-    await writeFile(
-      hook,
-      `import fs from 'node:fs/promises';
-import { syncBuiltinESMExports } from 'node:module';
-const open = fs.open;
-fs.open = async (...args) => {
-  const file = await open(...args);
-  if (args[0] === ${JSON.stringify(report)})
-    file.write = async () => { throw Object.assign(new Error('Report write failed: ENOSPC'), { code: 'ENOSPC' }); };
-  return file;
-};
-syncBuiltinESMExports();
-`,
-    );
-
-    preload.push('--import', hook);
-  }
+  preload.push('--import', probe.href);
 
   if (options.existing) await writeFile(report, 'Retain me');
 
-  if (options.config)
-    await writeFile(join(root, 'config.json'), JSON.stringify(options.config));
-
-  if (options.frames)
-    await writeFile(join(root, 'frames.json'), JSON.stringify(options.frames));
-
-  if (options.tools)
-    await writeFile(
-      join(root, 'answer-tools.json'),
-      JSON.stringify(options.tools),
-    );
+  for (const [name, value] of Object.entries({
+    config: options.config,
+    frames: options.frames,
+    'answer-tools': options.tools,
+  }))
+    if (value)
+      await writeFile(join(root, name + '.json'), JSON.stringify(value));
 
   const binding = {
     directory: join(root, 'control'),
@@ -160,6 +127,19 @@ syncBuiltinESMExports();
   };
 
   const requests: ControlRequest[] = [];
+  const changes = new EventEmitter();
+
+  const waitFor = (signal: AbortSignal, ready: () => boolean) =>
+    onChange(
+      (notify) => {
+        changes.on('change', notify);
+
+        return () => changes.off('change', notify);
+      },
+      ready,
+      signal,
+    );
+
   const errors: unknown[] = [];
   let rejectUpdates = false;
 
@@ -171,7 +151,13 @@ syncBuiltinESMExports();
     binding.directory,
     async (request): Promise<ControlOutcome> => {
       requests.push(request);
+      changes.emit('change');
       await beforeReply?.(request);
+
+      await options.witch?.answer(
+        request,
+        request.action.kind === options.held,
+      );
 
       switch (request.action.kind) {
         case 'familiar-register':
@@ -181,6 +167,10 @@ syncBuiltinESMExports();
                 kind: options.pending
                   ? 'familiar-pending'
                   : 'familiar-registered',
+                ...(options.witch && { host: options.witch.pid }),
+                ...(options.mode === 'stalled-control' && {
+                  readOnlyReview: true,
+                }),
               };
 
         case 'familiar-request':
@@ -230,19 +220,24 @@ syncBuiltinESMExports();
       cwd: root,
       env: {
         ...process.env,
-        WITCH_CODEX_EXECUTABLE: join(bin, 'codex'),
+        WITCH_CODEX_EXECUTABLE: bin,
         WITCH_CODEX_FAMILIAR_FIXTURE: options.mode ?? 'success',
         WITCH_JOBS: 'owned-mark',
       },
-      stdio: ['pipe', options.discardStdout ? 'ignore' : 'pipe', 'pipe'],
+      stdio: ['pipe', options.discardStdout ? 'ignore' : 'pipe', 'pipe', 'ipc'],
     },
   ) as ChildProcessByStdio<Writable, Readable | null, Readable>;
 
   let stdout = '',
     stderr = '';
 
+  child.on('message', (message) => {
+    if (message === 'posted') host['poll']('change');
+  });
+
   child.stdout?.on('data', (chunk: Buffer) => {
     stdout += chunk.toString();
+    changes.emit('change');
   });
 
   child.stderr.on('data', (chunk: Buffer) => {
@@ -264,18 +259,25 @@ syncBuiltinESMExports();
 
   return {
     root,
-    binding,
+    marker: (run: string = randomUUID()) => ({
+      version: 1 as const,
+      conversation: binding.conversation,
+      activation: binding.activation,
+      run,
+    }),
     report,
     child,
     closed,
     requests,
     updates,
+    waitFor,
     answer: (value: UserResponse) => {
       response = value;
     },
     output: () => ({ stdout, stderr }),
     rejectUpdates: () => {
       rejectUpdates = true;
+      assert.ok(child.kill('SIGUSR2'));
     },
     launch: async () =>
       JSON.parse(await readFile(join(root, 'launched.json'), 'utf8')) as {
@@ -283,13 +285,17 @@ syncBuiltinESMExports();
         argv: string[];
         mark: string;
       },
-    ready: (signal: AbortSignal) =>
-      eventually(
+    ready: async (signal: AbortSignal) => {
+      await waitFor(signal, () => updates().length > 0);
+      const prompts = join(root, 'prompts.jsonl');
+      await writeFile(prompts, '', { flag: 'a' });
+
+      await written(
+        prompts,
+        async () => (await readFile(prompts, 'utf8')).endsWith('\n'),
         signal,
-        'Codex turn and initial report',
-        async () =>
-          (await exists(join(root, 'prompt.json'))) && updates().length > 0,
-      ),
+      );
+    },
     close: async () => {
       if (child.exitCode === null && child.signalCode === null)
         child.kill('SIGTERM');
@@ -302,28 +308,33 @@ syncBuiltinESMExports();
   };
 }
 
+async function runToExit(options: Parameters<typeof fixture>[0], code: number) {
+  const f = await fixture(options);
+  onTestFinished(f.close);
+  assert.equal(await f.closed, code, f.output().stderr);
+
+  return f;
+}
+
 test('a Codex familiar reports progress before stdin ends without waiting for a heartbeat', async ({
   signal,
 }) => {
   const f = await fixture({
     prompt: 'implement ',
     openStdin: true,
-    pauseIntervals: true,
+    manualHeartbeat: true,
   });
 
   try {
-    await eventually(signal, 'progress while stdin remains open', () =>
+    await f.waitFor(signal, () =>
       f.updates().some((progress) => progress.status === 'running'),
     );
 
-    assert.equal(f.requests[0]!.action.kind, 'familiar-register');
-
-    assert.equal(
-      (f.requests[0]!.action as { runtime: string }).runtime,
-      'codex',
-    );
-
-    assert.match(f.output().stdout, /WITCH_FAMILIAR /);
+    const registration = f.requests[0]!.action;
+    assert.equal(registration.kind, 'familiar-register');
+    assert.equal(registration.runtime, 'codex');
+    const marker = familiarMarker(f.marker(registration.run));
+    await f.waitFor(signal, () => f.output().stdout.includes(marker));
     assert.deepEqual(f.updates()[0], { status: 'running', tools: 0 });
     await assert.rejects(f.launch(), { code: 'ENOENT' });
     f.child.stdin.end('this');
@@ -344,10 +355,10 @@ for (const cause of ['signal', 'connection'] as const)
   test(`a Codex familiar waiting for stdin closes after ${cause} and saves its report`, async ({
     signal,
   }) => {
-    const f = await fixture({ openStdin: true });
+    const f = await fixture({ openStdin: true, manualHeartbeat: true });
 
     try {
-      await eventually(signal, 'progress while stdin remains open', () =>
+      await f.waitFor(signal, () =>
         f.updates().some((progress) => progress.status === 'running'),
       );
 
@@ -360,6 +371,7 @@ for (const cause of ['signal', 'connection'] as const)
 
       if (cause === 'signal') {
         assert.equal(f.updates().at(-1)!.status, 'stopped');
+        assert.equal(report, 'Codex familiar stopped.');
         assert.equal(f.updates().at(-1)!.report, report);
       } else assert.match(report, /Native connection closed/);
 
@@ -372,96 +384,77 @@ for (const cause of ['signal', 'connection'] as const)
   });
 
 test('a Codex implementation task retains native configuration, approval and its full report', async () => {
-  const f = await fixture();
+  const f = await runToExit({}, 0);
 
-  try {
-    assert.equal(await f.closed, 0, f.output().stderr);
+  assert.equal(
+    await readFile(join(f.root, 'approved.txt'), 'utf8'),
+    'approved',
+  );
 
-    assert.equal(
-      await readFile(join(f.root, 'approved.txt'), 'utf8'),
-      'approved',
-    );
+  const launch = await f.launch();
 
-    const launch = await f.launch();
+  assert.deepEqual(launch.argv, [
+    'app-server',
+    '--stdio',
+    '-c',
+    'model="requested-alias"',
+    '-c',
+    'approval_policy="on-request"',
+  ]);
 
-    assert.deepEqual(launch.argv, [
-      'app-server',
-      '--stdio',
-      '-c',
-      'model="requested-alias"',
-      '-c',
-      'approval_policy="on-request"',
-    ]);
+  assert.equal(launch.mark, 'owned-mark');
+  assert.equal(await identifyProcess(launch.pid), undefined);
+  const final = f.updates().at(-1)!;
+  assert.equal(final.status, 'completed');
+  assert.equal(final.model, 'observed-codex');
+  assert.equal(final.tools, 2);
+  const expected = 'Completed implementation.\n'.repeat(5000);
+  assert.equal(await readFile(f.report, 'utf8'), expected);
+  assert.equal(final.report, expected);
+  assert.match(f.output().stdout, /Saved report:/);
 
-    assert.equal(launch.mark, 'owned-mark');
-    assert.equal(await identifyProcess(launch.pid), undefined);
-    const final = f.updates().at(-1)!;
-    assert.equal(final.status, 'completed');
-    assert.equal(final.model, 'observed-codex');
-    assert.equal(final.tools, 2);
-    const expected = 'Completed implementation.\n'.repeat(5000);
-    assert.equal(await readFile(f.report, 'utf8'), expected);
-    assert.equal(final.report, expected);
-    assert.match(f.output().stdout, /Saved report:/);
+  assert.equal(
+    f.requests.filter((r) => r.action.kind === 'familiar-request').length,
+    1,
+  );
 
-    assert.equal(
-      f.requests.filter((r) => r.action.kind === 'familiar-request').length,
-      1,
-    );
-
-    assert.equal(
-      f.requests.filter((r) => r.action.kind === 'familiar-request-resolved')
-        .length,
-      1,
-    );
-  } finally {
-    await f.close();
-  }
+  assert.equal(
+    f.requests.filter((r) => r.action.kind === 'familiar-request-resolved')
+      .length,
+    1,
+  );
 });
 
 test("a Codex familiar lists its spells before its turn and reports its own and its nested familiar's casts once each", async () => {
-  const f = await fixture({ mode: 'spell-reads' });
+  const f = await runToExit({ mode: 'spell-reads' }, 0);
 
-  try {
-    assert.equal(await f.closed, 0, f.output().stderr);
+  const methods = (await readFile(join(f.root, 'methods.jsonl'), 'utf8'))
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line) as string);
 
-    const methods = (await readFile(join(f.root, 'methods.jsonl'), 'utf8'))
-      .trim()
-      .split('\n')
-      .map((line) => JSON.parse(line) as string);
+  const listed = methods.indexOf('skills/list');
 
-    const listed = methods.indexOf('skills/list');
+  assert.ok(
+    listed >= 0 && listed < methods.indexOf('turn/start'),
+    methods.join(),
+  );
 
-    assert.ok(
-      listed >= 0 && listed < methods.indexOf('turn/start'),
-      methods.join(),
-    );
+  const path = await realpath(join(f.root, '.agents/skills/a/SKILL.md'));
+  const final = f.updates().at(-1)!;
+  assert.equal(final.status, 'completed');
 
-    const path = await realpath(join(f.root, '.agents/skills/a/SKILL.md'));
-    const final = f.updates().at(-1)!;
-    assert.equal(final.status, 'completed');
-
-    assert.deepEqual(final.spells, [
-      { id: `native-thread/turn-1/${path}`, name: 'a' },
-      { id: `child-thread/child-turn-1/${path}`, name: 'a' },
-    ]);
-  } finally {
-    await f.close();
-  }
+  assert.deepEqual(final.spells, [
+    { id: `native-thread/turn-1/${path}`, name: 'a' },
+    { id: `child-thread/child-turn-1/${path}`, name: 'a' },
+  ]);
 });
 
 test('a Codex familiar relays only live bound command markers', async ({
   signal,
 }) => {
   const f = await fixture({ mode: 'nested-markers', openStdin: true });
-
-  const marker = () => ({
-    version: 1 as const,
-    conversation: f.binding.conversation,
-    activation: f.binding.activation,
-    run: randomUUID(),
-  });
-
+  const { marker } = f;
   const first = marker();
   const second = marker();
   const valid = familiarMarker(first);
@@ -490,16 +483,12 @@ test('a Codex familiar relays only live bound command markers', async ({
     );
 
     f.child.stdin.end();
-
-    await eventually(signal, 'bound markers before command completion', () =>
-      f.output().stdout.includes(relayed[1]!),
-    );
-
+    await f.waitFor(signal, () => f.output().stdout.includes(relayed[1]!));
     assert.equal(f.output().stdout.split(relayed[0]!).length - 1, 1);
     assert.equal(f.child.exitCode, null);
     assert.equal(f.output().stdout.includes('Saved report:'), false);
     assert.equal(f.output().stdout.includes('ordinary command output'), false);
-    await writeFile(join(f.root, 'release'), 'finish');
+    await writeMarker(f.root, 'release');
     assert.equal(await f.closed, 0);
     const prefix = 'WITCH_FAMILIAR ';
 
@@ -527,94 +516,108 @@ test('a Codex familiar relays only live bound command markers', async ({
   }
 });
 
+test('a repeated command start preserves a split familiar marker', async () => {
+  const f = await fixture({ prompt: 'repeated command', openStdin: true });
+  onTestFinished(f.close);
+  const marker = f.marker();
+  await writeFile(join(f.root, 'marker'), familiarMarker(marker));
+  f.child.stdin.end();
+  assert.equal(await f.closed, 0);
+  const relayed = familiarMarker({ ...marker, relayed: true });
+  assert.equal(f.output().stdout.split(relayed).length, 2);
+});
+
 test('ordinary lean Codex familiars preserve a later native permission override', async () => {
-  const f = await fixture({
-    mode: 'ordinary-overrides',
-    lean: true,
-    nativeOverrides: ['sandbox_mode="read-only"', 'approval_policy="never"'],
-  });
+  const f = await runToExit(
+    {
+      mode: 'ordinary-overrides',
+      lean: true,
+      nativeOverrides: ['sandbox_mode="read-only"', 'approval_policy="never"'],
+    },
+    0,
+  );
 
-  try {
-    assert.equal(await f.closed, 0);
-    const { argv } = await f.launch();
+  const { argv } = await f.launch();
 
-    assert.deepEqual(
-      argv.filter((arg) => arg.startsWith('approval_policy=')),
-      ['approval_policy="never"', 'approval_policy="on-request"'],
-    );
+  assert.deepEqual(
+    argv.filter((arg) => arg.startsWith('approval_policy=')),
+    ['approval_policy="never"', 'approval_policy="on-request"'],
+  );
 
-    assert.match(
-      await readFile(join(f.root, 'prompt.json'), 'utf8'),
-      /implement/,
-    );
-  } finally {
-    await f.close();
-  }
+  assert.match(
+    await readFile(join(f.root, 'prompt.json'), 'utf8'),
+    /implement/,
+  );
 });
 
 test('a Codex familiar whose spell listing fails still runs its task', async () => {
-  const f = await fixture({ mode: 'skills-fail' });
-
-  try {
-    assert.equal(await f.closed, 0, f.output().stderr);
-    assert.equal(f.updates().at(-1)!.status, 'completed');
-  } finally {
-    await f.close();
-  }
+  const f = await runToExit({ mode: 'skills-fail' }, 0);
+  assert.equal(f.updates().at(-1)!.status, 'completed');
 });
 
 test('a lean Codex familiar whose spell listing fails exits before sending its turn', async () => {
-  const f = await fixture({ mode: 'skills-fail', lean: true });
+  const f = await runToExit({ mode: 'skills-fail', lean: true }, 1);
+  assert.match(f.updates().at(-1)!.report!, /skills unavailable/);
 
-  try {
-    assert.equal(await f.closed, 1);
-    assert.match(f.updates().at(-1)!.report!, /skills unavailable/);
-
-    await assert.rejects(readFile(join(f.root, 'prompt.json')), {
-      code: 'ENOENT',
-    });
-  } finally {
-    await f.close();
-  }
+  await assert.rejects(readFile(join(f.root, 'prompt.json')), {
+    code: 'ENOENT',
+  });
 });
 
 test('declining the native approval prevents the requested write', async () => {
-  const f = await fixture({ response: { decision: 'decline' } });
+  const f = await runToExit({ response: { decision: 'decline' } }, 0);
 
-  try {
-    assert.equal(await f.closed, 0);
+  await assert.rejects(readFile(join(f.root, 'approved.txt')), {
+    code: 'ENOENT',
+  });
 
-    await assert.rejects(readFile(join(f.root, 'approved.txt')), {
-      code: 'ENOENT',
-    });
+  assert.equal(f.updates().at(-1)!.status, 'completed');
+});
 
-    assert.equal(f.updates().at(-1)!.status, 'completed');
-  } finally {
-    await f.close();
-  }
+test('stopping abandons a stalled approval reply without granting it', async () => {
+  const f = await runToExit({ mode: 'stop-approval' }, 130);
+  assert.equal(f.updates().at(-1)!.status, 'stopped');
+  assert.equal(await exists(join(f.root, 'approved.txt')), false);
 });
 
 for (const when of ['after', 'during'] as const)
   test(`an async question answered ${when} the native turn reaches Codex before the familiar completes`, async ({
     signal,
   }) => {
-    const f = await fixture({
-      mode: `question-${when}`,
-      waitForResponse: true,
-    });
+    const f = await fixture(
+      { mode: `question-${when}`, waitForResponse: true },
+      async ({ action }) => {
+        if (when !== 'during' || action.kind !== 'familiar-request-resolved')
+          return;
+
+        // hold Witch's acknowledgement until Codex has accepted the steer, finished and exited.
+        await written(
+          f.report,
+          async () =>
+            (await readFile(f.report, 'utf8')).includes('Implemented preview.'),
+          signal,
+        );
+
+        process.kill((await f.launch()).pid, 'SIGTERM');
+
+        await f.waitFor(signal, () =>
+          f.output().stdout.includes('native closed'),
+        );
+      },
+    );
 
     try {
-      await eventually(signal, 'question forwarded', () =>
+      await f.waitFor(signal, () =>
         f.requests.some(
           (request) => request.action.kind === 'familiar-request',
         ),
       );
 
       if (when === 'after')
-        await eventually(
-          signal,
-          'first turn report saved',
+        await written(
+          f.report,
           async () => (await readFile(f.report, 'utf8')) === 'Which target?',
+          signal,
         );
 
       assert.equal(f.child.exitCode, null);
@@ -658,6 +661,41 @@ for (const when of ['after', 'during'] as const)
     }
   });
 
+test('closed stdin ends a pending question even with stdout open', async () => {
+  const f = await runToExit(
+    { mode: 'question-pipe', waitForResponse: true },
+    1,
+  );
+
+  assert.equal(f.updates().at(-1)!.status, 'failed');
+
+  assert.match(
+    await readFile(f.report, 'utf8'),
+    /closed stdin while awaiting a question/,
+  );
+});
+
+for (const reply of ['unconfirmed', 'missing', 'wrong'])
+  test(`the ${reply} steer reply prevents success without resending the answer`, async () => {
+    const f = await runToExit(
+      {
+        mode: `question-during-${reply}`,
+        response: { decision: 'accept', answers: { '0': ['preview'] } },
+      },
+      1,
+    );
+
+    assert.equal(f.updates().at(-1)!.status, 'failed');
+
+    assert.match(
+      await readFile(f.report, 'utf8'),
+      /did not acknowledge the question response/,
+    );
+
+    const prompts = await readFile(join(f.root, 'prompts.jsonl'), 'utf8');
+    assert.equal(prompts.trim().split('\n').length, 1);
+  });
+
 for (const cause of ['cancel', 'signal', 'native-exit'] as const)
   test(`an unanswered async question does not prevent ${cause} cleanup`, async ({
     signal,
@@ -670,17 +708,17 @@ for (const cause of ['cancel', 'signal', 'native-exit'] as const)
     try {
       await f.ready(signal);
 
-      await eventually(
-        signal,
-        'question turn ended',
+      await written(
+        f.report,
         async () => (await readFile(f.report, 'utf8')) === 'Which target?',
+        signal,
       );
 
       const launch = await f.launch();
 
       if (cause === 'cancel') f.answer({ decision: 'cancel' });
       else if (cause === 'signal') f.child.kill('SIGTERM');
-      else await writeFile(join(f.root, 'exit-question'), 'exit');
+      else await writeMarker(f.root, 'exit-question');
 
       assert.equal(await f.closed, cause === 'native-exit' ? 1 : 130);
       assert.equal(await identifyProcess(launch.pid), undefined);
@@ -704,47 +742,70 @@ for (const cause of ['cancel', 'signal', 'native-exit'] as const)
     }
   });
 
+for (const held of ['familiar-request', 'familiar-request-poll'] as const)
+  test(`a Codex familiar whose Witch exits during an unanswered ${held} stops Codex and exits with the reason`, async ({
+    signal,
+  }) => {
+    const witch = await standInHost();
+
+    const f = await fixture({
+      mode: 'question-after',
+      waitForResponse: true,
+      witch,
+      held,
+    });
+
+    try {
+      await witch.held(held, signal);
+      const { pid } = await f.launch();
+      await witch.kill();
+      f.child.kill('SIGUSR2');
+      assert.equal(await within(f.closed, hostLossBound, 'wrapper exit'), 1);
+
+      assert.equal(
+        (await readFile(f.report, 'utf8')).match(/Witch exited/g)?.length,
+        1,
+      );
+
+      assert.equal(await identifyProcess(pid), undefined);
+    } finally {
+      witch.release();
+      await f.close();
+    }
+  });
+
 test('rejected registration and an existing report both prevent Codex from launching', async () => {
   for (const options of [
     { reject: true, openStdin: true },
     { existing: true },
   ]) {
-    const f = await fixture(options);
+    const f = await runToExit(options, 1);
+    await assert.rejects(f.launch(), { code: 'ENOENT' });
 
-    try {
-      assert.equal(await f.closed, 1);
-      await assert.rejects(f.launch(), { code: 'ENOENT' });
-
-      if ('existing' in options)
-        assert.equal(await readFile(f.report, 'utf8'), 'Retain me');
-      else
-        assert.equal(await readFile(f.report, 'utf8'), 'No active connection');
-    } finally {
-      await f.close();
-    }
+    if ('existing' in options)
+      assert.equal(await readFile(f.report, 'utf8'), 'Retain me');
+    else assert.equal(await readFile(f.report, 'utf8'), 'No active connection');
   }
 });
 
 test('a Codex familiar with discarded stdout fails on its first pending registration', async () => {
-  const f = await fixture({
-    pending: true,
-    discardStdout: true,
-    // keeps a regression to the window's timeout inside the test timeout
-    preload: ['--import', cliDeadlineHook('control-window')],
-  });
+  const f = await runToExit(
+    {
+      pending: true,
+      discardStdout: true,
+      // keeps a regression to the window's timeout inside the test timeout
+      preload: ['--import', cliDeadlineHook('control-window')],
+    },
+    1,
+  );
 
-  try {
-    assert.equal(await f.closed, 1);
-    await assert.rejects(f.launch(), { code: 'ENOENT' });
-    assert.equal(f.requests.length, 1);
+  await assert.rejects(f.launch(), { code: 'ENOENT' });
+  assert.equal(f.requests.length, 1);
 
-    assert.match(
-      await readFile(f.report, 'utf8'),
-      /stdout is discarded\. Keep its stdout connected/,
-    );
-  } finally {
-    await f.close();
-  }
+  assert.match(
+    await readFile(f.report, 'utf8'),
+    /stdout is discarded\. Keep its stdout connected/,
+  );
 });
 
 test('a Codex familiar reports the effort Codex confirms for its thread, not the one it requested', async ({
@@ -757,7 +818,7 @@ test('a Codex familiar reports the effort Codex confirms for its thread, not the
   });
 
   try {
-    await eventually(signal, 'a running update with the confirmed effort', () =>
+    await f.waitFor(signal, () =>
       f
         .updates()
         .some(
@@ -789,18 +850,12 @@ test("a running Codex familiar follows its thread's effort changes, a cleared on
     f.updates().filter((progress) => progress.status === 'running');
 
   try {
-    await eventually(signal, 'a running update with the changed effort', () =>
+    await f.waitFor(signal, () =>
       running().some((progress) => progress.effort === 'high'),
     );
 
-    await writeFile(join(f.root, 'release'), 'yes');
-
-    await eventually(
-      signal,
-      'a running update after the effort clears',
-      () => !('effort' in running().at(-1)!),
-    );
-
+    await writeMarker(f.root, 'release');
+    await f.waitFor(signal, () => !('effort' in running().at(-1)!));
     f.child.kill('SIGTERM');
     assert.equal(await f.closed, 130);
   } finally {
@@ -833,9 +888,9 @@ test('a Codex familiar shows its effort only beside the model it was reported fo
   };
 
   const step = async (index: number, expected: (string | undefined)[]) => {
-    await writeFile(join(f.root, `go${index}`), 'yes');
+    await writeMarker(f.root, `go${index}`);
 
-    await eventually(signal, `running ${expected.join('/')}`, () => {
+    await f.waitFor(signal, () => {
       const [model, effort] = pair();
 
       return model === expected[0] && effort === expected[1];
@@ -843,12 +898,7 @@ test('a Codex familiar shows its effort only beside the model it was reported fo
   };
 
   // the fixture's own reroute to another model, before any settings; it can replace the thread's pair before that is sent
-  await eventually(
-    signal,
-    'the rerouted model',
-    () => f.updates().at(-1)?.model === 'observed-codex',
-  );
-
+  await f.waitFor(signal, () => f.updates().at(-1)?.model === 'observed-codex');
   assert.equal(pair()[1], undefined);
   await step(0, ['model-a', 'high']);
   // the reroute away from the configured model
@@ -858,7 +908,7 @@ test('a Codex familiar shows its effort only beside the model it was reported fo
   // back to the configured model, with no settings update between
   await step(4, ['rr-2', 'high']);
   await step(5, [undefined, undefined]);
-  await writeFile(join(f.root, 'go6'), 'yes');
+  await writeMarker(f.root, 'go6');
   assert.equal(await f.closed, 0);
 
   // the empty model and its effort are left out of the running and terminal updates alike
@@ -893,12 +943,12 @@ test("a native child's model and effort stay out of its wrapper's progress", asy
   const f = await fixture({ prompt: 'scripted frames', frames });
   onTestFinished(f.close);
 
-  await eventually(signal, 'the running turn', () =>
+  await f.waitFor(signal, () =>
     f.updates().some((progress) => progress.model === 'observed-codex'),
   );
 
   for (const index of [...frames.keys(), frames.length])
-    await writeFile(join(f.root, `go${index}`), 'yes');
+    await writeMarker(f.root, `go${index}`);
 
   assert.equal(await f.closed, 0);
 
@@ -921,17 +971,17 @@ test('a follow-up Codex turn keeps the rerouted model without its effort until a
 
   onTestFinished(f.close);
 
-  await eventually(signal, 'the rerouted model', () =>
+  await f.waitFor(signal, () =>
     f.updates().some((progress) => progress.model === 'rr-2'),
   );
 
-  await eventually(signal, 'the forwarded question', () =>
+  await f.waitFor(signal, () =>
     f.requests.some((request) => request.action.kind === 'familiar-request'),
   );
 
   f.answer({ decision: 'accept', answers: { '0': ['preview'] } });
 
-  await eventually(signal, 'the follow-up turn tool', () =>
+  await f.waitFor(signal, () =>
     f.updates().some((progress) => progress.tools === 1),
   );
 
@@ -951,7 +1001,7 @@ test('a silent Codex task stops on interruption or loss of its reporting connect
   onTestFinished,
 }) => {
   for (const cause of ['signal', 'connection'] as const) {
-    const f = await fixture({ prompt: 'hold' });
+    const f = await fixture({ prompt: 'hold', manualHeartbeat: true });
     onTestFinished(f.close);
     await f.ready(signal);
     const launch = await f.launch();
@@ -976,12 +1026,14 @@ test('a Codex familiar survives an exhausted progress timeout and delivers its p
 }) => {
   const gate = Promise.withResolvers<void>();
   const timedOut = join(await scratch('witch-progress-timeout-'), 'marker');
-  let entered = false;
+  const entered = Promise.withResolvers<void>();
+  await writeFile(timedOut, 'pending');
   let approvalResolved = false;
 
   const f = await fixture(
     {
       mode: 'gated-completion',
+      manualHeartbeat: true,
       startupDeadline: 'stalled',
       preload: ['--import', cliDeadlineHook('progress-report', timedOut)],
     },
@@ -994,7 +1046,7 @@ test('a Codex familiar survives an exhausted progress timeout and delivers its p
         request.action.kind === 'familiar-update' &&
         request.action.progress.status === 'running'
       ) {
-        entered = true;
+        entered.resolve();
         await gate.promise;
       }
     },
@@ -1002,27 +1054,42 @@ test('a Codex familiar survives an exhausted progress timeout and delivers its p
 
   onTestFinished(async () => {
     gate.resolve();
-    await writeFile(join(f.root, 'release'), 'yes');
+    await writeMarker(f.root, 'release');
     await f.close();
   });
 
-  await eventually(signal, 'stalled progress after approval', () => entered);
+  await f.waitFor(signal, () => approvalResolved);
+  assert.ok(f.child.kill('SIGUSR2'));
+  await unlessAborted(entered.promise, signal);
   // a startup deadline still armed mid-turn would fire on this marker and end the turn
-  await writeFile(join(f.root, 'startup-stalled'), '');
+  const stalled = join(f.root, 'startup-stalled');
+  await writeFile(stalled, '');
   const launch = await f.launch();
   const native = await identifyProcess(launch.pid);
   assert.ok(native);
-  await eventually(signal, 'the progress timeout', () => exists(timedOut));
+
+  await written(
+    timedOut,
+    async () => (await readFile(timedOut, 'utf8')) === '',
+    signal,
+  );
+
+  await written(
+    stalled,
+    async () => (await readFile(stalled, 'utf8')) === 'checked',
+    signal,
+  );
+
   assert.equal(await exists(join(f.root, 'startup-deadline-fired')), false);
   assert.equal(f.child.exitCode, null);
   assert.deepEqual(await identifyProcess(launch.pid), native);
-  await writeFile(join(f.root, 'release'), 'yes');
+  await writeMarker(f.root, 'release');
   const expected = 'Completed implementation.\n'.repeat(5000);
 
-  await eventually(
-    signal,
-    'final report saved during the outage',
+  await written(
+    f.report,
     async () => (await readFile(f.report, 'utf8')) === expected,
+    signal,
   );
 
   gate.resolve();
@@ -1033,18 +1100,132 @@ test('a Codex familiar survives an exhausted progress timeout and delivers its p
   assert.equal(await identifyProcess(launch.pid), undefined);
 });
 
-test('a nonzero native exit after a result prevents successful terminal reporting', async () => {
-  const f = await fixture({ mode: 'nonzero-close' });
-
-  try {
-    assert.equal(await f.closed, 1);
+for (const [mode, prompt, reason] of [
+  ['nonzero-close', undefined, /Codex exited \(2\): close exit text/],
+  [undefined, 'self kill on stop', /Codex exited \(SIGKILL\)/],
+  [undefined, 'RPC failure after completion', /invalid JSON|RPC failed/],
+] as const)
+  test(`a completed answer cannot hide ${prompt ?? mode}`, async () => {
+    const f = await runToExit({ mode, prompt }, 1);
     assert.equal(f.updates().at(-1)!.status, 'failed');
     const report = await readFile(f.report, 'utf8');
-    assert.match(report, /^Completed implementation\./);
-    assert.match(report, /Codex exited \(2\): close exit text/);
-  } finally {
-    await f.close();
-  }
+
+    assert.match(
+      report,
+      mode ? /^Completed implementation\./ : /^Stopped late\./,
+    );
+
+    assert.match(report, reason);
+  });
+
+test('a spell refresh after Codex closes stdin preserves the completed answer', async () => {
+  const f = await runToExit({ prompt: 'refresh on exit' }, 0);
+  const final = f.updates().at(-1)!;
+  assert.equal(final.status, 'completed');
+  assert.deepEqual(final.notices, ['write EPIPE']);
+  assert.equal(await readFile(f.report, 'utf8'), 'bravo tail');
+});
+
+test('a completed answer survives SIGTERM from the wrapper', async () => {
+  const f = await runToExit({ prompt: 'exit on SIGTERM' }, 0);
+  assert.equal(f.updates().at(-1)!.status, 'completed');
+  assert.equal(await readFile(f.report, 'utf8'), 'Stopped late.');
+});
+
+test('an ordinary familiar reports a forced stop once and saves only the answer', async () => {
+  const f = await runToExit(
+    { mode: 'ignore-term', prompt: 'ignore SIGTERM' },
+    0,
+  );
+
+  const final = f.updates().at(-1)!;
+  assert.equal(final.status, 'completed');
+
+  assert.equal(
+    final.report,
+    'Stopped late.\n\nCodex did not exit within its stop grace.',
+  );
+
+  assert.equal(final.notices, undefined);
+  assert.equal(await readFile(f.report, 'utf8'), 'Stopped late.');
+});
+
+test('a SIGKILL before turn completion fails the review even with a final answer', async (t) => {
+  vi.stubEnv('WITCH_TEST_CODEX_KILL', 'before completion');
+
+  t.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const run = await launch(t, 'codex', 'whole-plan');
+  const receipt = await run.outcome(1);
+  assert.equal(receipt.status, 'failed');
+  assert.match(receipt.reason, /findings[\s\S]*exited \(SIGKILL\)/);
+  assert.equal(run.updates.at(-1)!.status, 'failed');
+});
+
+test('the wrapper escalating to SIGKILL preserves the completed receipt and posts a notice', async (t) => {
+  vi.stubEnv('WITCH_TEST_CODEX_KILL', 'after completion');
+
+  t.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const run = await launch(t, 'codex', 'whole-plan');
+  const term = join(run.checkout, 'term');
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  await writeFile(term, '', { flag: 'a' });
+
+  await written(
+    term,
+    async () => (await readFile(term, 'utf8')) === 'received',
+    t.signal,
+  );
+
+  await vi.advanceTimersByTimeAsync(terminateGraceMs);
+  const receipt = await run.outcome(0);
+  vi.useRealTimers();
+  assert.equal(receipt.status, 'completed');
+  assert.deepEqual(receipt.findings, [{ ...finding, line: 0 }]);
+
+  assert.deepEqual(run.updates.at(-1)!.notices, [
+    'Codex did not exit within its stop grace.',
+  ]);
+});
+
+test('a stop during checkout verification reports why the turn never started', async (t) => {
+  const checking = Promise.withResolvers<void>();
+  const reviewDirectory = reviewFiles.reviewDirectory;
+
+  vi.spyOn(reviewFiles, 'reviewDirectory').mockImplementation(
+    async (...args) => ({
+      ...(await reviewDirectory(...args)),
+      verify: () => {
+        checking.resolve();
+
+        return new Promise<never>(() => {});
+      },
+    }),
+  );
+
+  const run = await launch(t, 'codex', 'whole-plan');
+  await unlessAborted(checking.promise, t.signal);
+  run.child.kill('SIGTERM');
+  const receipt = await run.outcome(130);
+  assert.equal(receipt.status, 'stopped');
+  assert.equal(receipt.reason, 'Codex familiar stopped before its turn.');
+  assert.equal(await exists(join(run.checkout, 'launched.json')), false);
+});
+
+test('the first checkout verification names the checkout before launching Codex', async (t) => {
+  const run = await launch(t, 'codex', 'stalled-verify');
+
+  assert.match(
+    (await run.outcome(1)).reason,
+    /waiting for the admitted checkout/,
+  );
+
+  assert.equal(await exists(join(run.checkout, 'launched.json')), false);
 });
 
 for (const [prompt, message, code, exhausted] of [
@@ -1054,12 +1235,8 @@ for (const [prompt, message, code, exhausted] of [
   ['disconnect', 'limit reached', 'responseStreamDisconnected', undefined],
   ['failed', 'native failure', undefined, undefined],
 ] as const)
-  test(`a failed Codex familiar reports its native diagnostic for ${prompt}`, async ({
-    onTestFinished,
-  }) => {
-    const f = await fixture({ prompt });
-    onTestFinished(f.close);
-    assert.equal(await f.closed, 1);
+  test(`a failed Codex familiar reports its native diagnostic for ${prompt}`, async () => {
+    const f = await runToExit({ prompt }, 1);
     const last = f.updates().at(-1)!;
     const expected = code ? `${message}\n\nCodex error code: ${code}` : message;
     assert.equal(await readFile(f.report, 'utf8'), expected);
@@ -1068,39 +1245,12 @@ for (const [prompt, message, code, exhausted] of [
     assert.deepEqual(last.exhausted, exhausted);
   });
 
-test('a stop during a coded failure checkpoint keeps the stopped report', async ({
-  onTestFinished,
-}) => {
-  const root = await scratch('stop-checkpoint-');
-  const hook = join(root, 'stop.mjs');
-
-  await writeFile(
-    hook,
-    `import fs from 'node:fs/promises';
-import { syncBuiltinESMExports } from 'node:module';
-const open = fs.open;
-fs.open = async (...args) => {
-  const file = await open(...args);
-  if (String(args[0]).endsWith('/report.txt')) {
-    const write = file.write.bind(file);
-    file.write = (...args) => {
-      file.write = write;
-      process.emit('SIGTERM', 'SIGTERM');
-      return write(...args);
-    };
-  }
-  return file;
-};
-syncBuiltinESMExports();`,
+test('a stop during a coded failure checkpoint keeps the stopped report', async () => {
+  const f = await runToExit(
+    { prompt: 'usage-limit', mode: 'stop-checkpoint' },
+    130,
   );
 
-  const f = await fixture({
-    prompt: 'usage-limit',
-    preload: ['--import', hook],
-  });
-
-  onTestFinished(f.close);
-  assert.equal(await f.closed, 130);
   const last = f.updates().at(-1)!;
   assert.equal(last.status, 'stopped');
   assert.equal(last.exhausted, undefined);
@@ -1112,40 +1262,29 @@ syncBuiltinESMExports();`,
 });
 
 test('a Codex familiar posts a failed MCP server as a notice and keeps app-server logs off its stderr', async () => {
-  const f = await fixture({ mode: 'mcp-failed' });
+  const f = await runToExit({ mode: 'mcp-failed' }, 0);
 
-  try {
-    assert.equal(await f.closed, 0, f.output().stderr);
+  assert.deepEqual(f.updates().at(-1)!.notices, [
+    'Codex could not start MCP server unreal: MCP client for `unreal` failed to start: handshake failed',
+    'Codex could not start MCP server auth.',
+  ]);
 
-    assert.deepEqual(f.updates().at(-1)!.notices, [
-      'Codex could not start MCP server unreal: MCP client for `unreal` failed to start: handshake failed',
-      'Codex could not start MCP server auth.',
-    ]);
-
-    assert.doesNotMatch(f.output().stderr, /rmcp::transport::worker/);
-  } finally {
-    await f.close();
-  }
+  assert.doesNotMatch(f.output().stderr, /rmcp::transport::worker/);
 });
 
 test('an app-server that exits during startup leaves its stderr tail in the report', async () => {
-  const f = await fixture({ mode: 'exit-on-init' });
-
-  try {
-    assert.equal(await f.closed, 1);
-    const final = f.updates().at(-1)!;
-    assert.equal(final.status, 'failed');
-    assert.match(final.report!, /init exit text/);
-    assert.match(await readFile(f.report, 'utf8'), /init exit text/);
-    assert.match(f.output().stdout, /init exit text/);
-    assert.doesNotMatch(f.output().stderr, /init exit text/);
-  } finally {
-    await f.close();
-  }
+  const f = await runToExit({ mode: 'exit-on-init' }, 1);
+  const final = f.updates().at(-1)!;
+  assert.equal(final.status, 'failed');
+  assert.match(final.report!, /init exit text/);
+  assert.match(await readFile(f.report, 'utf8'), /init exit text/);
+  assert.match(f.output().stdout, /init exit text/);
+  assert.doesNotMatch(f.output().stderr, /init exit text/);
 });
 
 for (const stall of [
   { step: 'the prompt on stdin', options: { openStdin: true } },
+  { step: 'the Witch mailbox', options: { mode: 'stalled-control' } },
   {
     step: 'Codex to start',
     options: { mode: 'hang-on-init' },
@@ -1153,18 +1292,13 @@ for (const stall of [
   },
   { step: 'the spell listing', options: { mode: 'hang-on-skills' } },
 ])
-  test(`a Codex familiar stalled waiting for ${stall.step} fails at its startup deadline and names the step`, async ({
-    signal,
-  }) => {
+  test(`a Codex familiar stalled waiting for ${stall.step} fails at its startup deadline and names the step`, async () => {
     const f = await fixture({ ...stall.options, startupDeadline: 'stalled' });
 
     try {
-      await eventually(signal, 'the startup deadline', () =>
-        exists(join(f.root, 'startup-deadline-fired')),
-      );
-
-      // the fixture exits on its own after 30 s
+      // finish before the native startup and spell-list fixtures exit on their own at 30 s.
       assert.equal(await within(f.closed, 20_000, 'startup cleanup'), 1);
+      assert.ok(await exists(join(f.root, 'startup-deadline-fired')));
       const report = await readFile(f.report, 'utf8');
 
       assert.match(
@@ -1183,10 +1317,11 @@ for (const stall of [
         f.output().stdout.endsWith(`${report}\n\nSaved report: ${f.report}\n`),
       );
 
-      if (stall.options.mode)
+      if (stall.options.mode === 'stalled-control')
+        await assert.rejects(f.launch(), { code: 'ENOENT' });
+      else if (stall.options.mode)
         assert.equal(await identifyProcess((await f.launch()).pid), undefined);
 
-      // a closed session refuses the turn after the swallowed listing failure
       if (stall.options.mode === 'hang-on-skills')
         await assert.rejects(readFile(join(f.root, 'prompt.json')), {
           code: 'ENOENT',
@@ -1348,18 +1483,12 @@ test('a lean Codex familiar disables every spell and MCP source, hides the spell
 });
 
 test('a failed report write cannot publish success', async () => {
-  const f = await fixture({ mode: 'write-failure' });
+  const f = await runToExit({ mode: 'write-failure' }, 1);
 
-  try {
-    assert.equal(await f.closed, 1);
+  assert.equal(
+    f.updates().some((progress) => progress.status === 'completed'),
+    false,
+  );
 
-    assert.equal(
-      f.updates().some((progress) => progress.status === 'completed'),
-      false,
-    );
-
-    assert.match(f.output().stderr, /Report write failed: ENOSPC/);
-  } finally {
-    await f.close();
-  }
+  assert.match(f.output().stderr, /Report write failed: ENOSPC/);
 });

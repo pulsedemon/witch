@@ -12,6 +12,7 @@ import {
 } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
+import * as json from '../../src/persistence/json.js';
 import {
   assertTerminalAnswer,
   draft,
@@ -21,8 +22,12 @@ import {
   model,
   planSha256,
 } from '../fixtures/plan-review-launch.js';
+import { releaseClaude } from '../fixtures/claude-familiar.js';
 import { scratch } from '../fixtures/scratch.js';
-import { appears, exists, until, within } from '../fixtures/within.js';
+import { exists, within, written } from '../fixtures/within.js';
+
+const signaled = (path: string, signal: AbortSignal) =>
+  written(path, async () => (await readFile(path)).length > 0, signal);
 
 for (const runtime of ['claude', 'codex', 'opencode'] as const) {
   test(`${runtime} reviews the frozen draft with read-only settings and reports validated findings`, async (t) => {
@@ -146,7 +151,8 @@ for (const runtime of ['claude', 'codex', 'opencode'] as const) {
 }
 
 for (const runtime of ['claude', 'codex', 'opencode'] as const) {
-  test(`a ${runtime} reviewer that drifts from the finding keys completes after one resend request`, async (t) => {
+  test(`the ${runtime} reviewer that drifts from the finding keys completes after one resend request`, async (t) => {
+    const write = json.writeJson;
     const { checkout, outcome } = await launch(t, runtime, 'drifted-keys');
 
     assert.deepEqual(await outcome(0), {
@@ -157,6 +163,7 @@ for (const runtime of ['claude', 'codex', 'opencode'] as const) {
       findings: [finding],
     });
 
+    assert.equal(json.writeJson, write);
     const [request, ...more] = await followUps(runtime, checkout);
     assert.deepEqual(more, []);
     assert.match(request!, /findings\.0\.summary/);
@@ -175,41 +182,47 @@ for (const runtime of ['claude', 'codex', 'opencode'] as const) {
       /^after one request to resend the findings block: the findings block must end the final answer$/,
     ],
   ] as const) {
-    test(`a ${runtime} ${fault} review whose resend is invalid too keeps each distinct answer in a failed receipt`, async (t) => {
+    test(`the ${runtime} ${fault} review keeps each distinct answer in a failed receipt when the resend is also invalid`, async (t) => {
+      const write = json.writeJson;
       const { checkout, outcome } = await launch(t, runtime, fault);
       const result = await outcome(1);
+      assert.equal(json.writeJson, write);
       assert.equal(result.planSha256, planSha256);
       assert.equal(result.status, 'failed');
       assert.equal(result.findings, undefined);
       assert.match(result.reason, reason);
       const reply = await readFile(join(checkout, 'review-reply.txt'), 'utf8');
 
-      // the trailing reviewer resends other text; the malformed one repeats its reply, which shows once
-      const resent = await readFile(
-        join(checkout, 'review-resend.txt'),
-        'utf8',
-      ).catch(() => reply);
+      if (fault === 'trailing-failure') {
+        const resent = await readFile(
+          join(checkout, 'review-resend.txt'),
+          'utf8',
+        );
 
-      assert.equal(
-        result.answer,
-        resent === reply ? reply : `${reply}\n\n${resent}`,
-      );
+        assert.notEqual(resent, reply);
+        assert.equal(result.answer, `${reply}\n\n${resent}`);
+      } else assert.equal(result.answer, reply);
 
       assert.equal((await followUps(runtime, checkout)).length, 1);
     });
   }
 
-  test(`a ${runtime} reviewer with an empty answer gets no resend request`, async (t) => {
+  test(`the ${runtime} reviewer gets no resend request for an empty answer`, async (t) => {
     const { checkout, outcome } = await launch(t, runtime, 'empty-reply');
     assert.equal((await outcome(1)).status, 'failed');
     assert.deepEqual(await followUps(runtime, checkout), []);
   });
 }
 
-test('a Claude plan review keeps its input open past the send deadline for its first result', async (t) => {
+test('a Claude plan review can request a resend after the send deadline', async (t) => {
   const { checkout, outcome } = await launch(t, 'claude', 'send-deadline');
-  assert.equal((await outcome(0)).status, 'completed');
+  const result = await outcome(0);
   await access(join(checkout, 'send-deadline-fired'));
+  const requests = await followUps('claude', checkout);
+  assert.equal(requests.length, 1);
+  assert.match(requests[0]!, /no closed json block/);
+  assert.equal(result.status, 'completed');
+  assert.deepEqual(result.findings, [finding]);
 });
 
 for (const [fault, reason] of [
@@ -367,8 +380,8 @@ for (const change of [
       await writeFile(receipt, original);
     } else await unlink(receipt);
 
-    end(0);
-    await until('the failed receipt verification', () => status() === 'failed');
+    await end(0);
+    assert.equal(status(), 'failed');
   });
 }
 
@@ -387,13 +400,8 @@ test('host receipt confirmation rejects a checkout replaced after the wrapper ex
   await mkdir(checkout);
 
   try {
-    end(0);
-
-    await until(
-      'host refusal of the replaced checkout',
-      () => status() === 'failed',
-    );
-
+    await end(0);
+    assert.equal(status(), 'failed');
     assert.equal(await readFile(receipt, 'utf8'), contents);
   } finally {
     await rename(checkout, `${previous}-replacement`);
@@ -460,19 +468,23 @@ test('a stalled initial checkout lookup fails at the Codex startup deadline', as
 
 for (const fault of ['stalled-mailbox', 'stalled-receipt-open'] as const)
   test(`a ${fault} fails at the Codex startup deadline`, async (t) => {
-    const { root, errors } = await launch(t, 'codex', fault);
+    const { root, checkout, errors } = await launch(t, 'codex', fault);
 
     assert.match(
       await errors(1),
-      /did not send its turn .*waiting for the plan draft and brief/,
+      /did not send its turn .*waiting for the plan review to open its receipt file/,
     );
 
     await access(join(root, 'directory-check-stalled'));
+
+    await assert.rejects(access(join(checkout, 'launched.json')), {
+      code: 'ENOENT',
+    });
   });
 
 test('stopping a Claude review releases a stalled mailbox lookup', async (t) => {
   const run = await launch(t, 'claude', 'stalled-mailbox-stop');
-  await appears(join(run.root, 'directory-check-stalled'));
+  await signaled(join(run.root, 'directory-check-stalled'), t.signal);
   run.child.kill('SIGTERM');
   await run.errors(130);
 });
@@ -488,15 +500,9 @@ for (const [fault, marker] of [
 ] as const)
   test(`a Claude ${fault} fails at the startup deadline without launching`, async (t) => {
     const run = await launch(t, 'claude', fault);
-    // a hang before the stall fails here rather than at the exit window
-    await appears(join(run.root, marker));
-
-    const git =
-      fault === 'stalled-checkout' &&
-      Number(await readFile(join(run.root, marker), 'utf8'));
-
     const stderr = await within(run.errors(1), 20_000, 'deadline exit');
     assert.match(stderr, startupDeadline);
+    await access(join(run.root, marker));
 
     // the settings lookup stalls before the receipt opens
     if (fault === 'stalled-mailbox')
@@ -507,7 +513,11 @@ for (const [fault, marker] of [
       assert.match(result.reason, startupDeadline);
     }
 
-    if (git) assert.throws(() => process.kill(git, 0), { code: 'ESRCH' });
+    if (fault === 'stalled-checkout') {
+      const git = Number(await readFile(join(run.root, marker), 'utf8'));
+      assert.ok(Number.isInteger(git) && git > 0);
+      assert.throws(() => process.kill(git, 0), { code: 'ESRCH' });
+    }
 
     for (const launched of [
       join(run.checkout, 'started'),
@@ -547,7 +557,7 @@ for (const fault of [
     t.onTestFinished(release);
 
     if (unreplaced) {
-      await until('the exit event', () => exists(exitRan), 1000);
+      await signaled(exitRan, t.signal);
       release();
     }
 
@@ -558,11 +568,17 @@ for (const fault of [
     assert.equal(await exists(exitRan), unreplaced);
   });
 
-test('a receipt verification timeout releases the report handle the wrapper closes', async (t) => {
-  const { outcome, status } = await launch(t, 'codex', 'held-receipt-handle');
+test('the report writer closes while receipt verification is still stalled', async (t) => {
+  const { root, outcome, status } = await launch(
+    t,
+    'codex',
+    'held-receipt-handle',
+  );
+
   const result = await outcome(1);
   assert.match(result.reason, /Verifying the plan review receipt timed out/);
   assert.equal(status(), 'failed');
+  await access(join(root, 'receipt-writer-closed'));
 });
 
 test('a stalled final directory check cannot hold the Codex startup deadline open', async (t) => {
@@ -641,7 +657,7 @@ for (const [fault, reason] of [
   ['large', /must fit within 2 MiB/],
   ['grow-on-read', /grew while being read/],
 ] as const) {
-  test(`a ${fault} input fails before the reviewer starts`, async (t) => {
+  test(`${fault} fails before the reviewer starts`, async (t) => {
     const { checkout, outcome } = await launch(t, 'codex', fault);
     const result = await outcome(1);
     assert.equal(result.status, 'failed');
@@ -749,7 +765,7 @@ for (const [runtime, fault] of [
   ['codex', 'outside-receipt'],
   ['claude', 'aliased-receipt'],
 ] as const) {
-  test(`${runtime} refuses a ${fault} path beyond session scratch`, async (t) => {
+  test(`${runtime} refuses the ${fault} path beyond session scratch`, async (t) => {
     const { output, receipt } = await launch(t, runtime, fault);
     assert.match(await output(1), /receipt must be in session scratch/);
     await assert.rejects(access(receipt), { code: 'ENOENT' });
@@ -873,11 +889,19 @@ for (const [fault, reason] of [
   ['late-retyped-answer', /changed a completed review message/],
 ] as const) {
   test(`a Codex plan review surfaces ${fault} without forwarding a request`, async (t) => {
-    const { outcome, forwarded } = await launch(t, 'codex', fault);
+    const { checkout, outcome, forwarded } = await launch(t, 'codex', fault);
     const result = await outcome(1);
     assert.equal(result.status, 'failed');
     assert.match(result.reason, reason);
     assert.deepEqual(forwarded, []);
+
+    if (fault === 'unacknowledged-start') {
+      const input = JSON.parse(
+        await readFile(join(checkout, 'prompts.jsonl'), 'utf8'),
+      );
+
+      assert.equal(input[0].text.split('Frozen plan draft:\n')[1], draft);
+    }
   });
 }
 
@@ -1149,9 +1173,9 @@ test('editing the draft during the staged reply prevents publication', async (t)
 
 test('editing the submitted draft invalidates its review', async (t) => {
   const { root, checkout, outcome } = await launch(t, 'claude', 'edited');
-  await appears(join(checkout, 'result-sent'));
+  await signaled(join(checkout, 'result-sent'), t.signal);
   await writeFile(join(root, 'plan.md'), 'Changed draft');
-  await writeFile(join(checkout, 'exit'), 'yes');
+  await releaseClaude(checkout, 'exit');
   const result = await outcome(1);
   assert.equal(result.planSha256, planSha256);
   assert.equal(result.status, 'failed');
@@ -1183,7 +1207,7 @@ for (const runtime of ['claude', 'codex'] as const) {
       await pending;
       assert.equal(status(), 'running');
       assert.ok(child.kill('SIGTERM'));
-      await appears(join(root, 'stop-observed'));
+      await signaled(join(root, 'stop-observed'), t.signal);
       release();
       const result = await outcome(130);
       assert.equal(result.status, 'stopped');
@@ -1195,7 +1219,7 @@ for (const runtime of ['claude', 'codex'] as const) {
 
 test('interrupting a reviewer with a draft answer leaves a stopped receipt', async (t) => {
   const { checkout, child, outcome } = await launch(t, 'claude', 'stopped');
-  await appears(join(checkout, 'result-sent'));
+  await signaled(join(checkout, 'result-sent'), t.signal);
   child.kill('SIGTERM');
   const result = await outcome(130);
   assert.equal(result.status, 'stopped');

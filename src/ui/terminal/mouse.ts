@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
-import { useEffect } from 'react';
-import { useStdin } from 'ink';
+import { useEffect, useInsertionEffect, useLayoutEffect, useRef } from 'react';
+import { useStdin, useStdout } from 'ink';
+import type { ElementMetrics } from 'ink';
 
 /** button reports and all motion, with SGR coordinates. Shift+drag still selects text natively. */
 export const captureMouse = '\u001b[?1003h\u001b[?1006h';
@@ -35,20 +36,21 @@ interface Source {
 }
 
 /**
- * the stdin Ink reads, with mouse reports taken out: the left button emits `pointer` with what it did and the cell,
- * and for a press how many presses in a row its cell has now had, each within 500 ms of the last, which clicked,
- * with no drag or wheel step between. a release on its press's cell with no drag or wheel step between emits `click` with that
- * count, and a wheel step emits `wheel` with the rows to scroll, -1 up and 1 down, and its cell.
- * any other report, such as motion with no button or another button held, emits `hover` with the cell.
- * ambiguous escape prefixes wait 20 ms for mouse input before reaching Ink;
- * slower early fragments can reach Ink as keys.
+ * Ink reads keys here. left-button reports emit `pointer` with the action and cell.
+ * a press counts consecutive clicks on that cell within 500 ms of the preceding press.
+ * releasing on the same cell emits `click` with that count unless a drag, wheel step
+ * or motion with no button held cancelled the press.
+ * vertical wheel steps emit `wheel` with the row delta (-1 up, 1 down) and cell.
+ * other reports emit `hover` with the cell and whether no button is held.
+ * ambiguous escape prefixes wait 20 ms for mouse input before reaching Ink.
  */
 export class MouseInput extends EventEmitter {
   readonly isTTY = true;
+  readonly onRender = () => this.emit('frame');
   private text = '';
   private pending = '';
   private escapeTimer: ReturnType<typeof setTimeout> | undefined;
-  /** the cell the left button went down on, until it moves or scrolls what is under it. */
+  /** the cell still eligible for a click on release. */
   private pressed: Cell | undefined;
   private lastPress: { cell: Cell; at: number; count: number } | undefined;
 
@@ -86,6 +88,11 @@ export class MouseInput extends EventEmitter {
     this.source.unref();
   }
 
+  private cancelPress(): void {
+    this.pressed = undefined;
+    this.lastPress = undefined;
+  }
+
   private receive(chunk: string): void {
     clearTimeout(this.escapeTimer);
     this.escapeTimer = undefined;
@@ -119,8 +126,7 @@ export class MouseInput extends EventEmitter {
       const cell = { column: Number(x) - 1, row: Number(y) - 1 };
 
       if (button === 64 || button === 65) {
-        this.pressed = undefined;
-        this.lastPress = undefined;
+        this.cancelPress();
         this.emit('wheel', button === 64 ? -1 : 1, cell);
       } else if (button === 0 && kind === 'M') {
         const at = performance.now();
@@ -141,8 +147,7 @@ export class MouseInput extends EventEmitter {
         this.emit('pointer', 'press', cell, count);
       } else if (button === 32) {
         // held motion is reported only on reaching a new cell, so a drag has left the press cell
-        this.pressed = undefined;
-        this.lastPress = undefined;
+        this.cancelPress();
         this.emit('pointer', 'drag', cell);
       } else if (button === 0) {
         // held motion reports every cell it reaches, so a release elsewhere follows reports that went missing
@@ -156,7 +161,14 @@ export class MouseInput extends EventEmitter {
 
         this.pressed = undefined;
         this.emit('pointer', 'release', cell);
-      } else this.emit('hover', cell);
+      } else {
+        // only motion with no button held proves we missed the left release.
+        const noButton = button === 35;
+
+        if (noButton && this.pressed) this.cancelPress();
+
+        this.emit('hover', cell, noButton);
+      }
     }
 
     this.text += data.slice(end);
@@ -180,7 +192,43 @@ function useMouse<T extends unknown[]>(
   }, [stdin, event, handler]);
 }
 
-/** runs `handler` for each wheel step. outside a MouseInput the wheel never turns. */
+/** Ink can draw during commit, before refs attach, or throttle a draw past several commits. */
+export function useFrame(capture: () => void) {
+  const { stdin } = useStdin();
+  const { stdout } = useStdout();
+  const terminal = 'isTTY' in stdout && stdout.isTTY;
+  const phase = useRef<'commit' | 'drawn' | 'ready'>('ready');
+
+  useInsertionEffect(() => {
+    if (!terminal) return;
+
+    phase.current = 'commit';
+
+    const draw = () => {
+      if (phase.current === 'ready') capture();
+      else phase.current = 'drawn';
+    };
+
+    stdin.on('frame', draw);
+
+    return () => {
+      stdin.off('frame', draw);
+    };
+  });
+
+  useLayoutEffect(() => {
+    if (!terminal || phase.current === 'drawn') capture();
+
+    phase.current = 'ready';
+  });
+}
+
+export function sameBounds(a: ElementMetrics, b: ElementMetrics) {
+  return (
+    a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
+  );
+}
+
 export function useWheel(handler: (rows: number, cell: Cell) => void): void {
   useMouse('wheel', handler);
 }
@@ -189,8 +237,9 @@ export function useClick(handler: () => void): void {
   useMouse('click', handler);
 }
 
-/** runs `handler` for each report that is not the left button's or a vertical wheel step, such as motion with no button held. */
-export function useHover(handler: (cell: Cell) => void): void {
+export function useHover(
+  handler: (cell: Cell, noButton: boolean) => void,
+): void {
   useMouse('hover', handler);
 }
 

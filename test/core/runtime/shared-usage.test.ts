@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { openLocked } from '../../../src/persistence/lock.js';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterEach, beforeEach, test, vi } from 'vitest';
+import { beforeEach, test, vi } from 'vitest';
 import type { AccountReading, Limit } from '../../../src/agents/types.js';
 import { accountReading } from '../../../src/agents/claude/usage.js';
 import { CodexAccount } from '../../../src/agents/codex/limits.js';
@@ -28,10 +28,6 @@ const percents = (reading: { limits: readonly Limit[] } | undefined) =>
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
-});
-
-afterEach(() => {
-  vi.useRealTimers();
 });
 
 /** a session's readings shared through `dir`; `settled` waits for the file reads and writes it has started. */
@@ -186,7 +182,7 @@ test('a Codex balance survives a rolling update and clears a peer refusal throug
   const writer = await session(dir, 'codex');
   const peer = await session(dir, 'codex');
   const account = new CodexAccount();
-  const credits = { hasCredits: true, unlimited: false };
+  const funding = { hasCredits: true, unlimited: false };
   const now = Date.now();
   const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
 
@@ -195,7 +191,7 @@ test('a Codex balance survives a rolling update and clears a peer refusal throug
       'codex',
       account.update(
         {
-          credits: { ...credits, balance },
+          credits: { ...funding, balance },
           spendControlReached: false,
           rateLimitReachedType: null,
         },
@@ -214,7 +210,7 @@ test('a Codex balance survives a rolling update and clears a peer refusal throug
     clock.mockReturnValue(now + 2000);
     reportBalance('20');
     clock.mockReturnValue(now + 3000);
-    writer.usage.report('codex', account.update({ credits }));
+    writer.usage.report('codex', account.update({ credits: funding }));
     const balance = { amount: '20', observedAt: now + 2000 };
     assert.equal(writer.latest()?.funding?.observedAt, now + 3000);
     assert.deepEqual(writer.latest()?.creditBalance, balance);
@@ -898,7 +894,7 @@ test('a delayed local reply requested before a shared full window leaves it in p
   const dir = await scratch('shared-usage-');
   const first = await session(dir);
   const second = await session(dir);
-  const at = Date.now();
+  const at = Date.now() - 1000;
 
   first.usage.report('b', {
     limits: [{ ...limit('7D', 100, at), requestStartedAt: at }],
@@ -950,7 +946,7 @@ for (const during of ['report', 'probe'] as const)
     const dir = await scratch('shared-usage-');
     const first = await session(dir);
     const second = await session(dir);
-    const at = Date.now();
+    const at = Date.now() - 1000;
     const read = Promise.withResolvers<AccountReading>();
     second.agent.accountRead = () => read.promise;
     const probe = during === 'probe' && second.usage.refresh('b', '/w');

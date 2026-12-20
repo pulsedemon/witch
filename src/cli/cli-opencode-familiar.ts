@@ -1,20 +1,22 @@
 import { randomUUID } from 'node:crypto';
 import { open } from 'node:fs/promises';
+import { parse } from 'node:path';
 import type { FamiliarProgress } from '../agents/familiar-report.js';
 import { withEffort } from '../agents/familiar-requests.js';
 import { nativeExecutable } from '../agents/executable.js';
 import type { OpencodeEvent } from '../agents/opencode/client.js';
+import { requireKey } from '../agents/opencode/connection.js';
 import { opencodeModels, opencodeProvider } from '../agents/opencode/models.js';
+import {
+  controlOverlap,
+  launchRefusal,
+} from '../agents/opencode/launch-directory.js';
 import { startServer } from '../agents/opencode/server.js';
 import type { OpencodeServer } from '../agents/opencode/server.js';
 import { withTail } from '../agents/stderr.js';
 import { toolTitle } from '../agents/tool-title.js';
 import type { ExhaustedLimit, TaskStatus } from '../agents/types.js';
-import { gitIn, topLevel } from '../core/repository/checkout-git.js';
-import {
-  insideDirectory,
-  interruptibleRead,
-} from '../core/review/review-files.js';
+import { interruptibleRead } from '../core/review/review-files.js';
 import { errorMessage } from '../errors.js';
 import type { ControlBinding } from '../persistence/control.js';
 import { elapsed } from '../ui/status/elapsed.js';
@@ -48,9 +50,12 @@ export function opencodeArguments(args: readonly string[]): {
         `opencode familiar mode cannot include ${arg}; it takes only --model and --effort.`,
       );
 
-    const value = inline ?? args[++index];
+    const value = inline ?? args[index + 1];
 
-    if (!value) throw new Error(`opencode option ${flag} requires a value.`);
+    if (!value || (inline === undefined && value.startsWith('--')))
+      throw new Error(`opencode option ${flag} requires a value.`);
+
+    if (inline === undefined) index++;
 
     values[flag === '--model' ? 'model' : 'effort'] = value;
   }
@@ -62,7 +67,7 @@ export function opencodeArguments(args: readonly string[]): {
 
   if (!listed)
     throw new Error(
-      `opencode runs only ${opencodeModels.map(({ id }) => id).join(' and ')}, the models it can run with zero retention; ${model} is not one.`,
+      `opencode runs only ${new Intl.ListFormat('en-GB').format(opencodeModels.map(({ id }) => id))}, the models it can run with zero retention; ${model} is not one.`,
     );
 
   if (effort && !listed.efforts.includes(effort))
@@ -80,6 +85,7 @@ export async function runOpencodeFamiliar(
   args: readonly string[],
   _lean: boolean,
   review?: PlanReview,
+  homes?: string,
 ): Promise<number> {
   const { model, effort } = opencodeArguments(args);
   let file = review ? undefined : await open(reportFile, 'wx', 0o600);
@@ -95,8 +101,14 @@ export async function runOpencodeFamiliar(
   let outcome: string | undefined;
   /** set when opencode reported the account out of credits. */
   let refusal: ExhaustedLimit | undefined;
-  /** the texts of the latest assistant message, which carries the final answer once the run ends. */
+  /** a reasoning-only message supersedes earlier text but contributes no text of its own. */
   let answer: { message?: string; texts: string[] } = { texts: [] };
+
+  const answerText = () => {
+    const text = answer.texts.join('\n\n');
+
+    return text.trim() ? text : '';
+  };
 
   const fail = (error: unknown) => {
     failure ??= errorMessage(error);
@@ -109,7 +121,12 @@ export async function runOpencodeFamiliar(
     abort.abort();
   };
 
-  const reports = new FamiliarReports(binding, run, fail);
+  // unerrored, since a plan review never reads stdin and an error with no reader would end the wrapper
+  const reports = new FamiliarReports(binding, run, (error) => {
+    process.stdin.destroy();
+    fail(error);
+  });
+
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
   const suspension = watchSuspension();
@@ -125,6 +142,7 @@ export async function runOpencodeFamiliar(
     );
 
     registered = true;
+    reports.watch(registration.host);
 
     const resendFindings =
       registration.reviewTargets &&
@@ -139,7 +157,7 @@ export async function runOpencodeFamiliar(
       () =>
         fail(
           new Error(
-            `opencode familiar did not send its prompt within ${elapsed(startupDeadlineMs)}.`,
+            `opencode's initial prompt request did not complete within ${elapsed(startupDeadlineMs)}.`,
           ),
         ),
       startupDeadlineMs,
@@ -158,7 +176,12 @@ export async function runOpencodeFamiliar(
     const prepared = await attempt?.prepare();
 
     const prompt =
-      prepared?.prompt ?? (await stdinPrompt('opencode', () => stopped));
+      prepared?.prompt ??
+      (await stdinPrompt(
+        'opencode',
+        () => stopped,
+        () => reports.error,
+      ));
 
     const control = await controlRoot(binding, abort.signal);
     const executable = nativeExecutable('opencode');
@@ -169,30 +192,24 @@ export async function runOpencodeFamiliar(
       await interruptibleRead(prepared.verifyDirectory, abort.signal);
 
     const cwd = prepared?.cwd ?? process.cwd();
+    const refused = await launchRefusal(cwd, control, abort.signal);
 
-    const repository = await topLevel(gitIn(cwd, abort.signal)).catch(
-      () => undefined,
-    );
-
-    const overlap = [cwd, repository].find(
-      (root) =>
-        root &&
-        (root === control ||
-          insideDirectory(root, control) ||
-          insideDirectory(control, root)),
-    );
-
-    if (overlap)
-      throw new Error(
-        `opencode can't keep grep and glob out of Witch's control directory, which overlaps ${overlap}; launch the familiar from a checkout.`,
-      );
+    if (refused) throw new Error(refused);
 
     abort.signal.throwIfAborted();
+
+    if (!homes)
+      throw new Error(
+        "This familiar command names no directory for opencode's server. /restart Witch and launch the familiar with the command it gives then.",
+      );
 
     server = await startServer({
       executable,
       cwd,
+      homes,
       model,
+      key: requireKey(),
+      denied: control,
       signal: abort.signal,
     });
 
@@ -220,6 +237,22 @@ export async function runOpencodeFamiliar(
             : 'opencode familiar stopped before its prompt.',
         );
     }
+
+    // after the report, so Witch already watches the server if the wrapper dies during this read
+    const location = await client.location(abort.signal);
+
+    // opencode's own Git lookup can fail where the one above succeeded, so both answers count; a project at the filesystem root grants its tools nothing
+    const overlap = controlOverlap(
+      [
+        location.directory,
+        location.project === parse(location.project).root
+          ? undefined
+          : location.project,
+      ],
+      control,
+    );
+
+    if (overlap) throw new Error(overlap);
 
     const names = new Map<string, string>();
     const connected = Promise.withResolvers<void>();
@@ -270,14 +303,14 @@ export async function runOpencodeFamiliar(
 
           break;
 
+        case 'session.reasoning.ended':
+
         case 'session.text.ended':
-          answer =
-            answer.message === event.data.assistantMessageID
-              ? { ...answer, texts: [...answer.texts, event.data.text] }
-              : {
-                  message: event.data.assistantMessageID,
-                  texts: [event.data.text],
-                };
+          if (answer.message !== event.data.assistantMessageID)
+            answer = { message: event.data.assistantMessageID, texts: [] };
+
+          if (event.type === 'session.text.ended')
+            answer.texts.push(event.data.text);
 
           return;
 
@@ -350,7 +383,7 @@ export async function runOpencodeFamiliar(
     clearTimeout(startup);
     reports.push(progress);
     await duringRun(ended.promise);
-    const text = answer.texts.join('\n\n');
+    const text = answerText();
 
     const resend =
       status === 'completed' &&
@@ -377,10 +410,17 @@ export async function runOpencodeFamiliar(
   }
 
   try {
-    const text = answer.texts.join('\n\n');
+    const text = answerText();
 
-    if (status === 'completed' && !text)
-      failure ??= 'opencode completed without a final answer.';
+    if (status === 'completed' && !text) {
+      const reason = answer.texts.length
+        ? "the text of the model's last message was blank"
+        : answer.message
+          ? "the model's last message held only reasoning"
+          : 'it sent no message text';
+
+      failure ??= `opencode completed without a final answer: ${reason}.`;
+    }
 
     status = stopped ? 'stopped' : failure ? 'failed' : status;
 
@@ -406,6 +446,7 @@ export async function runOpencodeFamiliar(
       terminal,
       answer: text,
       stopped: () => stopped,
+      failure,
       reports: registered ? reports : undefined,
     });
   } finally {

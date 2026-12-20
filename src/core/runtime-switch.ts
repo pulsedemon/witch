@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type {
   AgentSession,
   ExhaustedLimit,
@@ -6,15 +7,26 @@ import type {
 import { unreadAfterBackgroundExhaustion } from '../agents/types.js';
 import { errorMessage, Refusal } from '../errors.js';
 import type { Memory } from '../memory/memory.js';
-import type { Activity } from './activity.js';
+import type { Workspace } from '../memory/workspace.js';
+import { endActivity, type Activity } from './activity.js';
 import type { SessionCoordination } from './coordination/coordination.js';
 import { taskActivity } from './coordination/coordination-state.js';
 import {
   handoff,
+  HandoffReplies,
+  TurnPlacement,
   type WorkerContinuation,
   type PreparedSummary,
 } from './handoff.js';
 import { ChoiceRecord } from './runtime/choice-record.js';
+import { alone } from './queue.js';
+import {
+  alternatives,
+  confirmed,
+  otherWork,
+  placement,
+} from './runtime/balancing.js';
+import { refreshWait } from './runtime/router.js';
 import {
   modelEffort,
   modelName,
@@ -39,6 +51,8 @@ import {
 export interface SwitchHost {
   conversation(): ConversationRecord;
 
+  workspace(): Workspace;
+
   snapshot(): Snapshot;
 
   subscribe(listener: () => void): () => void;
@@ -58,6 +72,8 @@ export interface SwitchHost {
 
   session(): AgentSession | undefined;
 
+  reviewPending(): boolean;
+
   retainReviewers(): void;
 
   send(
@@ -70,12 +86,12 @@ export interface SwitchHost {
   ): Promise<TurnResult>;
 
   connect(
-    selection: ModelSelection,
+    selection: ModelSelection | undefined,
     ready?: () => boolean,
     pendingMemory?: () => void,
   ): Promise<AgentSession | undefined>;
 
-  disconnect(): Promise<void>;
+  disconnect(quiesced?: boolean): Promise<void>;
 
   save(): Promise<void>;
 
@@ -105,6 +121,10 @@ interface PendingSwitch {
   source: AgentSession | undefined;
   stopWatchingBackground?: () => void;
   background: boolean;
+  review?: {
+    phase: 'initial' | 'resumed';
+    current(): boolean;
+  };
   recovering: boolean;
   moving: boolean;
   destinationRefusal?: { limit?: ExhaustedLimit };
@@ -117,7 +137,7 @@ interface PendingSwitch {
 
 type Destination = { selection: ModelSelection } | { reason: string };
 
-/** moves the conversation between runtimes: a `/model` handoff, or a continuation after the runtime runs out of usage. */
+/** manual and capacity-driven moves share the transactional session switch. */
 export class RuntimeSwitch {
   /** a model selection is in flight, so a stop closes the session it would leave half changed. */
   selecting = false;
@@ -421,8 +441,20 @@ export class RuntimeSwitch {
       this.host.failed(true);
   }
 
-  private async run(request: PendingSwitch): Promise<boolean> {
+  private async run(
+    request: PendingSwitch,
+    prepare?: () => Promise<boolean>,
+  ): Promise<boolean> {
     try {
+      // failed review checks must hold the source queue just like a failed switch.
+      if (
+        prepare &&
+        (!(await prepare()) ||
+          this.pending !== request ||
+          this.host.cancelled())
+      )
+        return false;
+
       return await this.attempt(request);
     } finally {
       if (request.waiting && this.host.snapshot().phase === 'recovery')
@@ -455,12 +487,315 @@ export class RuntimeSwitch {
       ...this.host.conversation().sessions[agent]!,
       model: session.info.model,
       requestedModel: id,
+      nextTurnChoice: this.choices.has(selection) ? randomUUID() : undefined,
       effort: session.info.effort,
       ...(session.info.contextWindow && {
         contextWindow: session.info.contextWindow,
       }),
     };
   }
+
+  private async bounded<T>(read: Promise<T>): Promise<T | undefined> {
+    const stopped = (this.stopping = Promise.withResolvers<void>());
+    const timer = setTimeout(stopped.resolve, refreshWait).unref();
+
+    try {
+      return await Promise.race([read, stopped.promise.then(() => undefined)]);
+    } finally {
+      clearTimeout(timer);
+      this.stopping = undefined;
+    }
+  }
+
+  private holdPlacement(own?: Activity): string | undefined {
+    const host = this.host;
+    const conversation = host.conversation();
+    const snapshot = host.snapshot();
+
+    if (conversation.sessions[conversation.agent]?.nextTurnChoice)
+      return 'Your model choice applies to this turn.';
+
+    if (host.reviewPending())
+      return 'A pending review needs its original producer.';
+
+    if (conversation.queue?.some((prompt) => alone(prompt)))
+      return 'A queued command or slash-prefixed prompt needs this runtime.';
+
+    if (
+      this.pending ||
+      this.hopped ||
+      this.awaitingRecovery ||
+      (conversation.activity && conversation.activity !== own) ||
+      snapshot.pendingModel ||
+      snapshot.pendingMemory ||
+      snapshot.commandsPending ||
+      snapshot.pendingCompaction ||
+      snapshot.sourceReserved ||
+      snapshot.requests.length ||
+      this.backgroundBusy
+    )
+      return 'The current runtime still owns pending work.';
+  }
+
+  /** only a placement veto before the first native write can repeat setup. */
+  readonly balance = async (
+    prompts: readonly string[],
+    run: (placement?: TurnPlacement) => Promise<TurnResult | undefined>,
+  ): Promise<TurnResult | undefined> => {
+    const host = this.host;
+    const conversation = host.conversation();
+    const { agent, cwd } = conversation;
+    const source = host.session();
+    const pending = conversation.handoff;
+
+    if (pending?.balanced && !pending.activated) return;
+
+    const id = source?.info.model ?? conversation.sessions[agent]?.model;
+
+    if (!id || (agent !== 'claude' && agent !== 'codex')) return run();
+
+    const from = { agent, id };
+    const replies = new HandoffReplies(prompts, conversation);
+
+    if (pending?.activated && pending.awaitingInput)
+      return run(
+        new TurnPlacement(pending, replies, host.notice, () => {
+          if (conversation.sessions[agent]?.nextTurnChoice) return true;
+
+          const live = host.session();
+
+          return !!live && confirmed(host.snapshot(), live, from, Date.now());
+        }),
+      );
+
+    const candidates = alternatives(host.snapshot(), from);
+
+    const hold = (own?: Activity) =>
+      pending
+        ? 'A handoff already chose this runtime.'
+        : this.holdPlacement(own);
+
+    const interrupted = () =>
+      host.closed() ||
+      host.cancelled() ||
+      host.conversation() !== conversation ||
+      host.snapshot().phase === 'error' ||
+      !!host.snapshot().recovery;
+
+    const stopped = () => interrupted() || host.halted();
+    const other = candidates[0]?.agent;
+
+    const reads =
+      other && !hold() && !stopped()
+        ? await this.bounded(
+            Promise.all([
+              host
+                .coordination()
+                ?.routingDemand(Date.now() + refreshWait)
+                .catch(() => undefined),
+              host.usage().refresh(agent, cwd),
+              host.usage().refresh(other, cwd),
+            ]),
+          )
+        : undefined;
+
+    if (stopped()) return;
+
+    const demand = reads?.[0] && otherWork(reads[0], agent);
+    const attempted = new Set<string>();
+
+    while (true) {
+      if (replies.refused) {
+        host.notice('The question this reply answers cannot travel with it.');
+
+        return run();
+      }
+
+      const remaining = candidates.filter(
+        (choice) => !attempted.has(choice.id),
+      );
+
+      const decision = placement(
+        host.snapshot(),
+        from,
+        remaining,
+        demand,
+        Date.now(),
+        hold(),
+      );
+
+      const target = decision?.target;
+
+      if (!target) {
+        if (decision) host.notice(decision.reason);
+
+        return run();
+      }
+
+      attempted.add(target.id);
+      const identity = host.snapshot().accounts[target.agent]?.identity;
+
+      const reason = (own?: Activity) => {
+        const snapshot = host.snapshot();
+
+        if (
+          stopped() ||
+          hold(own) ||
+          snapshot.accounts[target.agent]?.identity !== identity
+        )
+          return;
+
+        const latest = placement(snapshot, from, [target], demand, Date.now());
+
+        if (latest?.target) return latest.reason;
+      };
+
+      const ready = () =>
+        !!reason() &&
+        (!host.session() ||
+          (host.session() === source && source?.info.model === id));
+
+      let dirty = false;
+      let destination: AgentSession | undefined;
+
+      const eligible = () =>
+        !!destination &&
+        host.session() === destination &&
+        host.snapshot().accounts[target.agent]?.identity === identity &&
+        confirmed(host.snapshot(), destination, target, Date.now());
+
+      const verified = (own?: Activity) =>
+        eligible() ? reason(own) : undefined;
+
+      const move = await handoff(
+        {
+          ...host,
+          connect: (choice, check) =>
+            host.connect(choice, check, () => {
+              dirty = true;
+            }),
+          select: async (session, choice) => {
+            const selected = await this.applyModel(session, choice);
+            const { initialUsage } = session;
+
+            if (
+              initialUsage &&
+              !(await this.bounded(initialUsage.then(() => true)))
+            )
+              throw new Refusal('The destination usage read timed out.');
+
+            destination = session;
+
+            if (!verified())
+              throw new Refusal(
+                'The destination could not confirm included usage.',
+              );
+
+            return selected;
+          },
+        },
+        target,
+        {
+          balancing: replies,
+          ready,
+          stillRequested: () => !!(destination ? verified() : reason()),
+        },
+      );
+
+      if (!move) {
+        if (stopped() || dirty || conversation.activity || this.pending) return;
+
+        if (host.session() && host.session() !== source) return;
+
+        continue;
+      }
+
+      const gate = new TurnPlacement(
+        move.state,
+        replies,
+        host.notice,
+        eligible,
+        (own) => (replies.check() ? verified(own) : undefined),
+      );
+
+      let result: TurnResult | undefined;
+
+      const current = () =>
+        !host.closed() &&
+        host.conversation() === conversation &&
+        conversation.handoff === move.state &&
+        !this.pending &&
+        host.session() === destination;
+
+      const subscribe = (notify: () => void) => {
+        const unsubscribe = host.subscribe(notify);
+
+        const unwatch = destination?.onBackgroundSettled?.(() => {
+          notify();
+        });
+
+        return () => {
+          unsubscribe();
+          unwatch?.();
+        };
+      };
+
+      const restore = async (retry: boolean) => {
+        if (!gate.unwritten(result)) return false;
+
+        // a resumed session can start work during the activation save or while an idle notification settles.
+        const busy = () => current() && this.backgroundBusy;
+
+        for (;;) {
+          while (busy()) await waitWhile(subscribe, busy);
+
+          if (!current()) return false;
+
+          if (await move.rollback(() => current() && !this.backgroundBusy))
+            break;
+        }
+
+        const { activity } = conversation;
+
+        if (activity) {
+          await endActivity(host.workspace(), conversation, activity, false);
+
+          if (conversation.activity) return false;
+        } else if (await host.workspace().isDirty()) return false;
+
+        if (retry && !stopped()) return true;
+
+        // a failed turn holds its queue, but still needs a live source and spell catalog.
+        const resume = () => !interrupted() && !this.pending;
+
+        if (resume() && (await host.connect(undefined, resume)))
+          host.notice(`No input was sent to ${target.id}. Restored ${id}.`);
+
+        return false;
+      };
+
+      try {
+        if (gate.canStart()) result = await run(gate);
+      } catch (error) {
+        await restore(false).catch((failure: unknown) =>
+          host.notice(
+            `${errorMessage(error)}. Could not restore ${id}: ${errorMessage(failure)}`,
+          ),
+        );
+
+        throw error;
+      }
+
+      if (!(await restore(gate.vetoed))) return result;
+
+      if (!replies.refused)
+        host.notice(
+          `The placement on ${target.id} no longer qualifies. No prompt was sent.`,
+        );
+
+      if (stopped()) return;
+    }
+  };
 
   /** a later stop cancels a waiting choice; one made after a stop waits for its settlement. */
   async released(
@@ -610,7 +945,7 @@ export class RuntimeSwitch {
   }
 
   /** an automatic switch rechecks capacity and skips summarizing on the exhausted source. */
-  handoff(
+  async handoff(
     selection: ModelSelection,
     request?: PendingSwitch,
     workers?: WorkerContinuation,
@@ -644,6 +979,7 @@ export class RuntimeSwitch {
       ? () => {
           if (
             this.pending !== request ||
+            request.review?.current() === false ||
             host.snapshot().error ||
             unavailable ||
             commandBlocked
@@ -674,7 +1010,7 @@ export class RuntimeSwitch {
         }
       : undefined;
 
-    return handoff(
+    await handoff(
       {
         ...host,
         connect: (choice, ready, captureSummary) =>
@@ -777,11 +1113,14 @@ export class RuntimeSwitch {
         summarize: !workers && !request && !host.snapshot().sourceReserved,
         workers,
         prepared: prepared ?? request?.prepared,
-        continueTask: request?.background ? true : undefined,
+        continueTask: request?.review
+          ? false
+          : request?.background || undefined,
         ready: request
           ? () => stillRequested?.() === true && !this.deferBackground(request)
           : undefined,
         stillRequested,
+        reviewCurrent: request?.review?.current,
       },
     ).finally(() => {
       if (!unavailable) return;
@@ -799,15 +1138,26 @@ export class RuntimeSwitch {
     });
   }
 
-  /** after an ordinary turn, or the compaction before it, fails exhausted; true when the conversation continues on another runtime. */
-  continueAfterExhaustion(result: TurnResult): Promise<boolean> {
+  /** a requested review resumes through prompt delivery after activation, with its own instruction and report. */
+  continueAfterExhaustion(
+    result: TurnResult,
+    review?: PendingSwitch['review'] & { prepare(): Promise<boolean> },
+  ): Promise<boolean> {
     const request = unreadAfterBackgroundExhaustion(result)
       ? this.backgroundPending
         ? this.pending
         : undefined
       : this.request(false, result.limit);
 
-    return request ? this.run(request) : Promise.resolve(false);
+    if (!request) {
+      if (review) this.host.failed(true);
+
+      return Promise.resolve(false);
+    }
+
+    request.review = review;
+
+    return this.run(request, review?.prepare);
   }
 
   /** runs a switch the memory decision held once `recovering` succeeds and leaves the conversation idle. */
@@ -897,9 +1247,10 @@ export class RuntimeSwitch {
     const { agent } = host.conversation();
     const from = agentLabel(this.host.snapshot().agents, agent);
 
-    if (host.closed() || error) return false;
+    if (host.closed() || error || request.review?.current() === false)
+      return false;
 
-    if (this.hopped) {
+    if (this.hopped || request.review?.phase === 'resumed') {
       this.alsoExhausted(from, request.limit);
 
       return false;
@@ -922,7 +1273,9 @@ export class RuntimeSwitch {
           this.stopping = undefined;
           request.moving = false;
 
-          if (!request.waiting) this.holdSourceQueue(request);
+          // recovery holds delivery itself. failing a parked review here would discard its outcome before the retry.
+          if (!request.waiting && !(request.review && request.recovering))
+            this.holdSourceQueue(request);
         }
       })
       .catch(() => {});
@@ -959,6 +1312,7 @@ export class RuntimeSwitch {
       host.cancelled() ||
       host.snapshot().error ||
       this.pending !== request ||
+      request.review?.current() === false ||
       host.session() !== request.source
     )
       return;

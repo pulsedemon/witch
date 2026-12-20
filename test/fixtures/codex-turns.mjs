@@ -1,7 +1,7 @@
 import process from 'node:process';
-import { existsSync, readFileSync } from 'node:fs';
+import { closeSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { marker } from './native-markers.mjs';
 import { setInterval } from 'node:timers';
-import { setTimeout as delay } from 'node:timers/promises';
 
 /** a schema-valid reroute of the main thread's first turn. */
 export function firstTurnReroute(notify, fromModel, toModel) {
@@ -151,7 +151,7 @@ export function exitFamiliar(process, mode, threadId) {
   else process.exit();
 }
 
-export function reviewEnvelope(mode, threadId) {
+function reviewEnvelope(mode, threadId) {
   if (mode === 'bad-envelope') return {};
 
   if (mode === 'fractional-id') return { id: 1.5, result: null };
@@ -262,7 +262,7 @@ export function reviewAnswer(context) {
     item: {
       type: 'agentMessage',
       id: 'review-report',
-      text: text,
+      text,
       phase: mode.startsWith('legacy-')
         ? null
         : mode === 'partial-only'
@@ -279,6 +279,18 @@ export function reviewAnswer(context) {
   if (mode === 'settings-after-answer')
     for (const frame of JSON.parse(readFileSync(file('frames.json'), 'utf8')))
       notify(frame.method, frame.params);
+
+  const kill = process.env.WITCH_TEST_CODEX_KILL;
+
+  if (kill === 'before completion')
+    return process.stdout.write('', () => process.kill(process.pid, 'SIGKILL'));
+
+  if (kill === 'after completion') {
+    process.removeAllListeners('SIGTERM');
+    process.on('SIGTERM', () => writeFileSync(file('term'), 'received'));
+    // keep the process alive after stdin closes so the wrapper has to escalate.
+    setInterval(() => {}, 1000);
+  }
 
   if (mode === 'model-after-answer')
     firstTurnReroute(notify, 'model-a', 'later-model');
@@ -388,6 +400,68 @@ function exitWhenIdle(context) {
   const { finish, process } = context;
   finish('completed');
   process.stdout.write('', () => process.exit(1));
+}
+
+export function refreshOnExit(context, complete) {
+  process.removeAllListeners('SIGTERM');
+  process.stdin.pause();
+  closeSync(0);
+  setInterval(() => {}, 1000);
+  // deliver both frames before the wrapper can start closing the session.
+  process.stdout.cork();
+  complete();
+  context.notify('skills/changed', {});
+  process.stdout.uncork();
+}
+
+function exitAfterAnswer({ notify, finish }, request, prompt) {
+  process.removeAllListeners('SIGTERM');
+
+  if (prompt === 'self kill on stop')
+    process.on('SIGTERM', () => process.kill(process.pid, 'SIGKILL'));
+  else if (prompt === 'ignore SIGTERM') process.on('SIGTERM', () => {});
+
+  setInterval(() => {}, 1000);
+
+  notify('item/completed', {
+    item: { type: 'agentMessage', id: 'message-1', text: 'Stopped late.' },
+  });
+
+  if (prompt === 'RPC failure after completion') {
+    // send the bad frame with the completion before the wrapper can shut down the fixture.
+    process.stdout.cork();
+    finish('completed');
+    process.stdout.write('invalid JSON\n');
+    process.stdout.uncork();
+  } else finish('completed');
+}
+
+function repeatedCommand({ notify, finish, file }) {
+  const line = readFileSync(file('marker'), 'utf8');
+  const turn = { threadId: 'native-thread', turnId: 'turn-1' };
+
+  const item = {
+    type: 'commandExecution',
+    id: 'nested',
+    command: 'nested wrapper',
+    cwd: process.cwd(),
+    processId: null,
+    source: 'unifiedExecStartup',
+    status: 'inProgress',
+    commandActions: [],
+  };
+
+  for (const delta of [line.slice(0, 19), line.slice(19)]) {
+    notify('item/started', { ...turn, item });
+
+    notify('item/commandExecution/outputDelta', {
+      ...turn,
+      itemId: item.id,
+      delta,
+    });
+  }
+
+  finish('completed');
 }
 
 function addSkill(context) {
@@ -705,21 +779,22 @@ function turnText(context) {
 function error(context) {
   const { notify, finish } = context;
 
-  const error = (message) => ({
+  const error = (message, additionalDetails = null) => ({
     message,
     codexErrorInfo: null,
-    additionalDetails: null,
+    additionalDetails,
   });
 
-  for (const [willRetry, message] of [
-    [true, 'retrying'],
+  for (const [willRetry, message, details] of [
+    [true, 'retry 1/2', 'at capacity\nnow'],
+    [true, 'retry 2/2'],
     [false, 'native error'],
   ])
     notify('error', {
       threadId: 'native-thread',
       turnId: 'turn-1',
       willRetry,
-      error: error(message),
+      error: error(message, details),
     });
 
   finish('failed', error('native error'));
@@ -1057,10 +1132,7 @@ async function effortChanges(context) {
 async function scriptedFrames(context) {
   const { notify, finish, file } = context;
   const frames = JSON.parse(readFileSync(file('frames.json'), 'utf8'));
-
-  const release = async (index) => {
-    while (!existsSync(file(`go${index}`))) await delay(5);
-  };
+  const release = (index) => marker(file(`go${index}`));
 
   for (const [index, frame] of frames.entries()) {
     await release(index);
@@ -1075,6 +1147,13 @@ export const turns = {
   'scripted frames': scriptedFrames,
   'effort changes': effortChanges,
   'exit when idle': exitWhenIdle,
+  'refresh on exit': (context) =>
+    refreshOnExit(context, () => turnText(context)),
+  'self kill on stop': exitAfterAnswer,
+  'RPC failure after completion': exitAfterAnswer,
+  'exit on SIGTERM': exitAfterAnswer,
+  'ignore SIGTERM': exitAfterAnswer,
+  'repeated command': repeatedCommand,
   'add skill': addSkill,
   usage,
   'familiar-work': familiarWork,
@@ -1194,8 +1273,7 @@ export async function modelSettings(request, { reply, reject, file }) {
 
   turnUpdates++;
 
-  if (existsSync(file('hold-turn-settings')))
-    while (!existsSync(file('release'))) await delay(5);
+  if (existsSync(file('hold-turn-settings'))) await marker(file('release'));
 
   if (turnUpdates > 1 && existsSync(file('turn-restore-refused'))) {
     reject(-32600, 'the turn can no longer change');
@@ -1215,7 +1293,7 @@ export async function modelSettings(request, { reply, reject, file }) {
   return true;
 }
 
-/** a timed-out test can lose the fixture; once its scratch is removed the test is over, so stop polling for frames. */
+/** exit when the fixture's scratch directory disappears after a test times out. */
 export function exitWithScratch() {
   setInterval(
     (directory) => existsSync(directory) || process.exit(0),

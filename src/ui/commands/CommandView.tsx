@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
-import { Box, Text, flushSync } from 'ink';
+import { Box, Text } from 'ink';
 import type { Key } from 'ink';
 import { dirname, join } from 'node:path';
 import type { Coordinator } from '../../core/coordinator.js';
@@ -34,6 +34,7 @@ export function useCommandViews({
   jobs,
   policy,
   checkConnection,
+  checkLaunch,
   onExit,
   onRestart,
   toEnd,
@@ -42,6 +43,7 @@ export function useCommandViews({
   jobs?: Pick<JobWatch, 'list' | 'stop'>;
   policy?: Parameters<typeof delegation>[1];
   checkConnection?: Parameters<typeof delegation>[3];
+  checkLaunch?: Parameters<typeof delegation>[4];
   onExit(): void;
 
   onRestart?(): void;
@@ -322,9 +324,10 @@ export function useCommandViews({
           policy,
           coordinator,
           checkConnection,
+          checkLaunch,
         );
 
-        if (!text) return false;
+        if (!text || !active()) return false;
 
         openPage({ kind: 'page', title: 'Delegation', text });
 
@@ -457,20 +460,17 @@ export function useCommandViews({
     choose,
     dismissPicker,
     handleKey,
-    /** renders the picker before the rest of Ctrl+P's read, so the keys after it reach the picker. */
     showCommands: (modelsOnly = false) =>
-      flushSync(() =>
-        picker(
-          'Commands',
-          commands
-            .filter(({ id }) => !modelsOnly || id === 'model')
-            .map(({ id, label, aliases = [] }) => ({
-              id,
-              label: `${[id, ...aliases].map((name) => `/${name}`).join(', ')}  ${label}`,
-            })),
-          (id) => command(id as CommandName),
-          { coversRequest: modelsOnly, coversChoice: modelsOnly },
-        ),
+      picker(
+        'Commands',
+        commands
+          .filter(({ id }) => !modelsOnly || id === 'model')
+          .map(({ id, label, aliases = [] }) => ({
+            id,
+            label: `${[id, ...aliases].map((name) => `/${name}`).join(', ')}  ${label}`,
+          })),
+        (id) => command(id as CommandName),
+        { coversRequest: modelsOnly, coversChoice: modelsOnly },
       ),
     submit,
   };

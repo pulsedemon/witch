@@ -3,7 +3,7 @@ import type { AccountReading, Limit } from '../../agents/types.js';
 import { modelName, row, type ModelChoice } from './models.js';
 import { capacity } from './capacity.js';
 import { demandText, type Demand } from './demand.js';
-import { familiarOnlyIds } from './familiar-only.js';
+import { allowlistCatalog, familiarOnlyIds } from './familiar-only.js';
 import {
   activeRefusals,
   current,
@@ -60,8 +60,10 @@ export const policySchema = z.object({
 
 export type Policy = z.infer<typeof policySchema>;
 
+export const reserveAt = 90;
+
 export const defaultPolicy: Policy = {
-  shiftAt: 90,
+  shiftAt: reserveAt,
   families: { claude: 'opus', codex: 'sol', ...familiarOnlyFamilies },
   work: {},
   efforts: { ...reviewEfforts },
@@ -85,7 +87,7 @@ export type Route =
       routes: Routed[];
       /** shifted placements that landed on a runtime already routed the same model, so they run once. */
       folded?: Routed[];
-      /** runtimes a review leaves out because they ran out of usage and their share has nowhere to go. */
+      /** runtimes a review leaves out: one that ran out of usage with nowhere for its share to go, and a familiar-only runtime whose state kept it from a seat it would have taken. */
       dropped?: { runtime: string; reason: string }[];
       /** runtimes the request asked to sit out, whose routes were removed. */
       sittingOut?: { runtime: string; reason: string }[];
@@ -97,12 +99,19 @@ export function ruleFor(policy: Policy, kind: Work): string {
   return policy.work[kind] ?? (kind === 'review' ? 'both' : 'auto');
 }
 
-/** families of comparable capability, per each catalog's own descriptions; a shift lands on a runtime's first listed family, and `--tier` tries a row in order, then the weaker rows on a runtime the tier leaves out. */
+/** the usage at which an unruled review hands the fullest conversational runtime's seat to a familiar-only runtime. */
+export const reviewSeatAt = 50;
+
+/** families of comparable capability, per each catalog's own descriptions; a pinned rule's shift lands on a runtime's first listed family, and `--tier` tries a row in order, the policy family first when the row lists it, then the weaker rows on a runtime the tier leaves out. */
 const tiers: Readonly<
   Record<Tier, Readonly<Record<string, readonly string[]>>>
 > = {
   strong: { claude: ['opus', 'fable'], codex: ['astra'] },
-  standard: { claude: ['sonnet'], codex: ['sol', 'terra'] },
+  standard: {
+    claude: ['sonnet'],
+    codex: ['sol', 'terra'],
+    opencode: ['glmfull', 'kimi'],
+  },
   cheap: { claude: ['haiku'], codex: ['luna'], opencode: ['glm', 'deepseek'] },
 };
 
@@ -112,11 +121,21 @@ export function comparable(
   name: string,
   to: string,
 ): string | undefined {
+  return comparableFamilies(from, name, to)[0];
+}
+
+export function comparableFamilies(
+  from: string,
+  name: string,
+  to: string,
+): readonly string[] {
   const segments = name.split('-');
 
-  return Object.values(tiers).find((row) =>
-    row[from]?.some((family) => segments.includes(family)),
-  )?.[to]?.[0];
+  return (
+    Object.values(tiers).find((row) =>
+      row[from]?.some((family) => segments.includes(family)),
+    )?.[to] ?? []
+  );
 }
 
 export interface Catalog {
@@ -125,7 +144,7 @@ export interface Catalog {
   latest: Readonly<Record<string, Readonly<Record<string, string>>>>;
   /** runtimes that run read-only familiars on their listed models. */
   familiarOnly?: readonly string[];
-  /** installed runtimes routing can't offer yet, with what the user has to do. */
+  /** installed runtimes routing can't offer, each with why and what would change it. */
   unavailable?: Readonly<Record<string, string>>;
 }
 
@@ -196,7 +215,7 @@ export function resolve(
     return catalog.familiarOnly?.includes(runtime) &&
       !listed.some(({ id }) => id === name)
       ? {
-          refused: `${runtime} runs only ${listed.map(({ id }) => id).join(' and ')}, the models it can run with zero retention`,
+          refused: `${runtime} runs only ${new Intl.ListFormat('en-GB').format(listed.map(({ id }) => id))}, the models it can run with zero retention`,
         }
       : { model: name };
   }
@@ -219,7 +238,7 @@ export function family(
     : resolve(runtime, name, catalog);
 }
 
-function standing(
+export function standing(
   runtime: string,
   account: AccountReading,
   now: number,
@@ -289,7 +308,7 @@ function reading(
     .join('; ');
 }
 
-/** every level either runtime's catalog has reported, weakest first; a level outside it only ever matches exactly. */
+/** the ranked levels, weakest first; a level outside them, as opencode's `none`, only ever matches exactly. */
 const levels = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 
 /** a model without a catalog row keeps `wanted`, since an unlisted model or a failed catalog read leaves nothing to check it against. */
@@ -337,13 +356,11 @@ export function missing(runtime: string, catalog: Catalog): string {
 }
 
 function paid(runtime: string): string {
-  return `${runtime} runs cheap models on OpenRouter credits`;
+  return `${runtime} bills OpenRouter credits`;
 }
 
 /** a review's routes each carry the policy effort of the runtime they landed on, after any capacity shift, lowered to one the routed model lists. Runtimes in `sitOut` lose their routes unless that would leave none. */
-export function route(
-  input: Parameters<typeof placement>[0] & { sitOut?: readonly string[] },
-): Route {
+export function route(input: Parameters<typeof placement>[0]): Route {
   const decided = placement(input);
 
   if (input.work !== 'review' || 'refused' in decided) return decided;
@@ -419,7 +436,10 @@ function placement({
   accounts,
   demand,
   now,
+  sitOut = [],
 }: {
+  /** runtimes whose routes `route` removes afterwards; a review that sits one out hands over no seat. */
+  sitOut?: readonly string[];
   work: Work;
   /** the runtime asking. */
   caller: string;
@@ -449,11 +469,23 @@ function placement({
 
   const familiarOnly = catalog.familiarOnly ?? [];
 
-  /** an active account-wide refusal blocks every model on a familiar-only runtime. */
-  const spent = (id: string) =>
-    familiarOnly.includes(id)
-      ? outOfUsage(id, accounts[id], undefined, now)
-      : '';
+  /** an active account-wide refusal blocks every model on a familiar-only runtime, and so does a current reading that its balance is gone or its key can't spend. */
+  const spent = (id: string) => {
+    if (!familiarOnly.includes(id)) return '';
+
+    const { funding, creditAccess } = accounts[id] ?? {};
+
+    const unfunded =
+      (funding?.kind === 'credits' &&
+        !funding.available &&
+        current(funding, now)) ||
+      (creditAccess?.state === 'unavailable' && current(creditAccess, now));
+
+    return (
+      outOfUsage(id, accounts[id], undefined, now) ||
+      (unfunded ? `${id} has no usable credits` : '')
+    );
+  };
 
   if (named) {
     if (!installed.includes(named.runtime))
@@ -501,6 +533,8 @@ function placement({
       : undefined;
 
   const cheapOut = cheapest ? spent(cheapest) : (cheapLeftOut ?? '');
+  /** the model each runtime places its own share on, which a share keeps naming after capacity moves or drops it. */
+  const ownModels = new Map<string, string>();
 
   const place = (
     rule: string,
@@ -512,7 +546,7 @@ function placement({
     if (kind === 'auto' && work === 'review')
       return {
         refused:
-          'auto is for planning, implementation and investigation; use both for review',
+          'auto is for planning, implementation and investigation; use /delegation review clear for default review coverage, or both to skip its seat handover',
       };
 
     if (
@@ -625,6 +659,8 @@ function placement({
 
       return out ? { refused: `${out}; ${chosen.refused}`, out: true } : chosen;
     }
+
+    ownModels.set(runtime, chosen.model);
 
     // a familiar-only runtime reports at most a credit balance, with no windows, so there is no capacity to weigh or shift
     if (familiarOnly.includes(runtime))
@@ -769,7 +805,7 @@ function placement({
     );
 
     const ranked = candidates[0];
-    // cheap familiar-only models take read-only work before conversational credits or reserved allowance; at a tier with no family there they run a weaker one, so they take it only from reserved allowance or nowhere
+    // familiar-only models take read-only work before conversational credits or reserved allowance; at a tier with no family there they run a weaker one, so they take it only from reserved allowance or nowhere
     let cheaper: { runtime: string; model: string; note?: string } | undefined;
     let weaker: typeof cheaper;
 
@@ -897,6 +933,136 @@ function placement({
 
     if (!placements.length)
       return { refused: dropped.map(({ reason }) => reason).join('; ') };
+
+    // an explicit `both` skips the handover, and so do a policy with shifts off and a request that sits out a conversational runtime, whose seat needs no other reviewer
+    if (
+      policy.work[work] === undefined &&
+      policy.shiftAt !== null &&
+      !conversational.some((id) => sitOut.includes(id))
+    ) {
+      const seatOf = ({ runtime, from }: Routed) => from ?? runtime;
+
+      /** why a runtime's seat counts toward the handover: it can't run the review on included usage, which counts as full, or the highest current window its review would run under. */
+      const usage = (id: string) => {
+        const full = refused(accounts[id], ownModels.get(id), now)
+          ? 'ran out of usage'
+          : includedPermission(accounts[id], now) === false
+            ? 'allows no included usage'
+            : '';
+
+        if (full)
+          return { percent: 100, why: `${id} ${full} and counts as full` };
+
+        const top = limitsFor(accounts[id], ownModels.get(id))
+          .filter((limit) => current(limit, now) && limit.percent !== null)
+          .sort((left, right) => right.percent! - left.percent!)[0];
+
+        const percent = top?.percent ?? 0;
+
+        return {
+          percent,
+          why: `${id}'s ${top?.window} usage of ${Math.round(percent)}% is the highest at or over ${reviewSeatAt}%`,
+        };
+      };
+
+      const full = conversational
+        .map((id) => ({ id, ...usage(id) }))
+        // rounded as the usage rows show it, so a reading shown at the level meets it; the ranking keeps the reading
+        .filter(({ percent }) => Math.round(percent) >= reviewSeatAt)
+        .sort((left, right) => right.percent - left.percent)[0];
+
+      // another seat has to stay on a conversational runtime, or the familiar-only model would review alone
+      const kept =
+        full &&
+        placements.some(
+          (placed) =>
+            seatOf(placed) !== full.id &&
+            conversational.includes(placed.runtime),
+        );
+
+      if (full && kept) {
+        /** the tier's first family `id` lists in `from` that resolves and can run the review effort, which a model that can't would refuse the whole review for. */
+        const reviewModel = (id: string, from: Catalog) => {
+          const row = tiers[tier ?? 'standard'][id] ?? [];
+          const preferred = policy.families[id];
+          const wanted = policy.efforts[id];
+
+          return (
+            preferred && row.includes(preferred)
+              ? [preferred, ...row.filter((name) => name !== preferred)]
+              : row
+          )
+            .map((name) => family(id, name, from))
+            .find(
+              (resolved): resolved is { model: string } =>
+                'model' in resolved &&
+                !(
+                  wanted &&
+                  'refused' in reviewEffort(id, resolved.model, wanted, from)
+                ),
+            );
+        };
+
+        // only a runtime that could run the review, once offered and funded, is kept out by its state
+        const left = unavailable
+          .filter(
+            ([id]) =>
+              !sitOut.includes(id) && reviewModel(id, allowlistCatalog(id)),
+          )
+          .map(([runtime, reason]) => ({ runtime, reason }));
+
+        let taken = false;
+
+        for (const id of familiarOnly) {
+          if (!installed.includes(id) || sitOut.includes(id)) continue;
+
+          const model = reviewModel(id, catalog);
+
+          if (!model) continue;
+
+          const out = spent(id);
+
+          if (out) {
+            left.push({ runtime: id, reason: out });
+
+            continue;
+          }
+
+          const taker: Routed = {
+            runtime: id,
+            model: model.model,
+            from: full.id,
+            reason: `${subject} requests a familiar on each runtime; ${full.why}, so ${id} takes its seat; ${paid(id)}`,
+          };
+
+          const seat = placements.findIndex(
+            (placed) => seatOf(placed) === full.id,
+          );
+
+          if (seat >= 0) placements.splice(seat, 1, taker);
+          else placements.push(taker);
+
+          const gone = dropped.findIndex(({ runtime }) => runtime === full.id);
+
+          if (gone >= 0) dropped.splice(gone, 1);
+
+          taken = true;
+
+          break;
+        }
+
+        // a capacity shift that skipped the same runtime already says why in its seat's reason
+        if (!taken)
+          dropped.push(
+            ...left.filter(
+              ({ reason }) =>
+                ![...placements, ...dropped].some((held) =>
+                  held.reason.includes(reason),
+                ),
+            ),
+          );
+      }
+    }
 
     const routes = placements.filter(({ from }) => !from);
     const folded: Routed[] = [];

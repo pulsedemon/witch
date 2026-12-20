@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { vi } from 'vitest';
 import { RepositoryWatch } from '../../src/core/repository/repository.js';
@@ -130,10 +130,15 @@ export function harness(
             : '',
         };
 
-      if (args.at(-1) === 'remote.origin.pushurl')
-        return { stdout: `${push?.pushurl ?? ''}\n` };
+      if (
+        args[0] === 'remote' &&
+        args[1] === 'get-url' &&
+        args.at(-1) === 'origin'
+      ) {
+        const url = (args.includes('--push') && push?.pushurl) || push?.url;
 
-      if (args[0] === 'ls-remote') return { stdout: `${push?.url}\n` };
+        return { stdout: `${url}\n` };
+      }
 
       if (command === 'gh') {
         const selector = args[2] === '--json' ? '' : args[2]!;
@@ -196,4 +201,4 @@ export function harness(
   };
 }
 
-export const settle = () => delay(20);
+export const settle = () => setImmediate();

@@ -21,7 +21,12 @@ import type {
   FamiliarSlot,
   ReviewScope,
 } from '../familiar-report.js';
-import type { AgentEvent, TaskStatus, UserResponse } from '../types.js';
+import type {
+  AgentEvent,
+  ReviewHold,
+  TaskStatus,
+  UserResponse,
+} from '../types.js';
 
 /** how long a plan review dropped from Claude's background list waits for its exit notification. */
 const exitNotificationMs = 5 * terminateGraceMs;
@@ -64,9 +69,23 @@ export class ClaudeCommands {
     private readonly session: () => string,
     private readonly knownParent: (id: string) => boolean,
     private readonly emit: (event: AgentEvent) => void,
-    /** the session's familiar prefix and the cleanup that watches its Claude familiars' native children. */
-    private readonly processes?: { prefix?: string; cleanup?: FamiliarCleanup },
+    /** the session's familiar prefix, the cleanup that watches its Claude familiars' native children, and its review hold. */
+    private readonly processes?: {
+      prefix?: string;
+      cleanup?: FamiliarCleanup;
+      held?: () => ReviewHold | undefined;
+    },
   ) {}
+
+  /** throws under a review hold: a familiar's command runs in the background, where it could change the held files after the review reads them again. */
+  private launchable(): void {
+    const hold = this.processes?.held?.();
+
+    if (hold)
+      throw new Error(
+        `A /review is reading ${hold.names.join(', ')}. Launch this familiar once it ends, since its command could change those files after the review reads them again.`,
+      );
+  }
 
   receive(message: SDKMessage): void {
     if (message.type !== 'system' || message.session_id !== this.session())
@@ -327,6 +346,8 @@ export class ClaudeCommands {
             (line) => boundMarker(line, this.binding!)?.run === action.run,
           )
         ) {
+          this.launchable();
+
           // the move arrives as task_updated, and a later poll admits the familiar once its command no longer blocks
           await beforeDeadline(
             this.query.backgroundTasks(entry.toolUse),
@@ -352,8 +373,10 @@ export class ClaudeCommands {
       slot,
       entry.status !== 'running',
       action,
-      (action) =>
-        new FamiliarRun(
+      (action) => {
+        this.launchable();
+
+        return new FamiliarRun(
           action,
           this.emit,
           entry.parent && this.knownParent(entry.parent)
@@ -361,7 +384,8 @@ export class ClaudeCommands {
             : undefined,
           scope,
           prefix && cleanup ? { prefix, cleanup } : undefined,
-        ),
+        );
+      },
       () => this.publish(entry),
     );
   }

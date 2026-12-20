@@ -8,15 +8,20 @@ import * as checkoutGit from '../../src/core/repository/checkout-git.js';
 import * as github from '../../src/core/review/github-reviews.js';
 import type { GitHubReviews } from '../../src/core/review/github-reviews.js';
 import type {
+  FeedbackState,
   ReviewBatch,
   ReviewResult,
 } from '../../src/core/review/feedback-receipts.js';
 import { conversationRecordSchema } from '../../src/core/state.js';
 import { orderedCleanup } from './cleanup.js';
-import { unitCoordinationFixture, git } from './coordination.js';
+import {
+  unitCoordinationFixture,
+  git,
+  signalControlWrites,
+} from './coordination.js';
 import { renderReply, reviewSource } from './github-reviews.js';
 import { scratch } from './scratch.js';
-import { until } from './within.js';
+import { when } from './coordinator.js';
 import { repositoryRead } from './repository.js';
 import type { Fixture, Client } from './coordinator-peer-requests.js';
 
@@ -74,6 +79,7 @@ export async function setup(t: TestContext, subdirectory = '') {
   if (subdirectory) await mkdir(join(f.root, 'A', subdirectory));
 
   const a = await f.start(join('A', subdirectory));
+  signalControlWrites(a.coordination);
   const c = a.coordinator;
   const cwd = c.snapshot.conversation!.cwd;
   await git('-C', cwd, 'config', '--local', 'user.name', 'fixture');
@@ -98,20 +104,26 @@ export async function setup(t: TestContext, subdirectory = '') {
 
   a.coordination.updateRepository(repository);
   c.feedback.updateRepository(repository);
-  await a.claim(source.closingIssues[0]!);
+  const claimed = await a.claim(source.closingIssues[0]!);
+  assert.equal(claimed.kind, 'claimed', JSON.stringify(claimed));
   const observe = () => c.feedback.observe(structuredClone(source));
   const reviews = () => a.a.inputs.filter(({ author }) => author === 'witch');
 
-  const handled = () =>
-    until(
-      'persisted review dispositions',
-      async () =>
+  const allHandled = (state?: FeedbackState) =>
+    !!state?.items.every(({ status }) => status === 'handled');
+
+  const handled = async () => {
+    await when(
+      c,
+      () =>
         c.snapshot.phase === 'idle' &&
         !c.snapshot.reviewing &&
-        !!(await record(f, a)).copilotReviews?.[0]?.items.every(
-          ({ status }) => status === 'handled',
-        ),
+        !c.snapshot.automatic &&
+        allHandled(c.feedback.context()?.state),
     );
+
+    assert.ok(allHandled((await record(f, a)).copilotReviews?.[0]));
+  };
 
   return { f, a, c, source, repository, observe, reviews, handled, cwd };
 }

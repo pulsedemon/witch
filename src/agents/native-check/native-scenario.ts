@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter, once } from 'node:events';
 import { writeFile, readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import type {
@@ -47,7 +48,12 @@ interface ScenarioRun {
   live: boolean;
   binding: NonNullable<SessionOptions['familiarBinding']>;
   runId: string;
-  toolStarted(from: number, what: string): Promise<void>;
+  waitForEvent(
+    from: number,
+    what: string,
+    matches: (event: AgentEvent) => boolean,
+    timeout: number,
+  ): Promise<void>;
 
   backgroundRunning(): Promise<void>;
 }
@@ -90,16 +96,20 @@ export async function nativeScenario(
   const failures: unknown[] = [];
   let finished = false;
   const abort = new AbortController();
-  let turnFailure: unknown;
+  const received = new EventEmitter();
+
+  const signal = options.signal
+    ? AbortSignal.any([options.signal, abort.signal])
+    : abort.signal;
 
   const watchTurn = (turn: Promise<TurnResult>) => {
     void turn.then(
       (result) => {
         if (result.status === 'failed')
-          turnFailure = new Error(result.error ?? 'Native turn failed');
+          abort.abort(new Error(result.error ?? 'Native turn failed'));
       },
       (error: unknown) => {
-        turnFailure = error;
+        abort.abort(error);
       },
     );
   };
@@ -113,10 +123,7 @@ export async function nativeScenario(
     until(
       what,
       () => {
-        options.signal?.throwIfAborted();
-        abort.signal.throwIfAborted();
-
-        if (turnFailure) throw turnFailure;
+        signal.throwIfAborted();
 
         return predicate();
       },
@@ -158,6 +165,8 @@ export async function nativeScenario(
         abort.abort(error);
       }
     }
+
+    received.emit('event');
   };
 
   const binding = {
@@ -169,9 +178,7 @@ export async function nativeScenario(
   const connect = (resume?: string) =>
     adapter.connect({
       ...options,
-      signal: options.signal
-        ? AbortSignal.any([options.signal, abort.signal])
-        : abort.signal,
+      signal,
       resume,
       onEvent,
       onProcess: async (pid) => {
@@ -197,15 +204,27 @@ export async function nativeScenario(
     live,
     binding,
     runId: '00000000-0000-4000-8000-000000000310',
-    toolStarted: (from, what) =>
-      waitFor(
-        what,
-        () =>
-          events
-            .slice(from)
-            .some((event) => event.type === 'tool' && !event.done),
-        4500,
-      ),
+    async waitForEvent(from, what, matches, timeout) {
+      const ready = () => events.slice(from).some(matches);
+
+      if (live) return waitFor(what, ready, 4500);
+
+      const deadline = setTimeout(
+        () => abort.abort(new Error(`Timed out waiting for ${what}`)),
+        timeout,
+      );
+
+      try {
+        while (!ready()) {
+          from = events.length;
+          await once(received, 'event', { signal });
+        }
+
+        signal.throwIfAborted();
+      } finally {
+        clearTimeout(deadline);
+      }
+    },
     backgroundRunning: () =>
       waitFor(
         'native background membership',
@@ -473,24 +492,25 @@ async function basic(run: ScenarioRun): Promise<void> {
 }
 
 async function control(run: ScenarioRun): Promise<void> {
-  const {
-    events,
-    probeStarted,
-    watchTurn,
-    writeProbe,
-    live,
-    toolStarted,
-    waitFor,
-  } = run;
+  const { events, probeStarted, watchTurn, writeProbe, live, waitForEvent } =
+    run;
 
   // a Claude replay keeps recorded order, which answers the approval before the steer or interrupt
   const probeRunning = async (from: number, what: string, count: number) => {
-    await toolStarted(from, what);
+    await waitForEvent(
+      from,
+      what,
+      (event) => event.type === 'tool' && !event.done,
+      90_000,
+    );
 
     if (live) await probeStarted(count);
     else if (run.adapter.id === 'claude') {
-      await waitFor(`${what} approval`, () =>
-        events.slice(from).some((event) => event.type === 'request'),
+      await waitForEvent(
+        from,
+        `${what} approval`,
+        (event) => event.type === 'request',
+        3000,
       );
 
       // onEvent answered the request, but the SDK writes that reply only after its callback settles

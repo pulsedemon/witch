@@ -1,7 +1,13 @@
+import type { SessionLink } from './session-link.js';
+import type { CoordinationSnapshot } from './coordination/coordination-state.js';
 import { waitWhile } from './snapshot.js';
 import { errorMessage } from '../errors.js';
-import type { AgentSession, TurnResult } from '../agents/types.js';
+import type { AgentSession, SendOptions, TurnResult } from '../agents/types.js';
 import type { Phase } from './state.js';
+import type { MemoryScope } from '../memory/memory.js';
+import type { SessionCoordination } from './coordination/coordination.js';
+import { coordinationInstructions } from './coordination/coordination-policy.js';
+import { familiarCommand, witchInstructions } from './prompts.js';
 
 interface Request {
   conversation?: string;
@@ -16,6 +22,7 @@ interface Owner {
     closed: boolean;
     halted: boolean;
     replied: boolean;
+    awaitingInput?: boolean;
     reserved?: boolean;
     agent?: string;
     parent?: Promise<unknown>;
@@ -44,13 +51,14 @@ export async function compactSession(
   cancelled: () => boolean,
   notice: (text: string) => void,
   admitted: () => boolean,
+  prepare: (session: AgentSession) => Pick<SendOptions, 'canStart' | 'onWrite'>,
 ): Promise<TurnResult> {
   const interrupted: TurnResult = { status: 'interrupted', text: '' };
   const unsent: TurnResult = { ...interrupted, inputUnsent: true };
 
   if (!admitted()) return unsent;
 
-  let result = interrupted;
+  let result: TurnResult;
   let session: AgentSession | undefined;
 
   try {
@@ -58,14 +66,15 @@ export async function compactSession(
 
     if (!admitted()) return unsent;
 
-    if (!session) return interrupted;
+    if (!session || cancelled() || session.closed) return interrupted;
 
-    if (!cancelled() && !session.closed)
-      if (session.info.hasHistory) result = await session.compact();
-      else {
-        notice('No conversation history to compact');
-        result = { status: 'completed', text: '' };
-      }
+    if (session.info.hasHistory) {
+      const { canStart, onWrite } = prepare(session);
+      result = await session.compact(canStart, onWrite);
+    } else {
+      notice('No conversation history to compact');
+      result = { status: 'completed', text: '' };
+    }
   } catch (error) {
     if (!session && !admitted()) return unsent;
 
@@ -74,6 +83,119 @@ export async function compactSession(
 
   // a snapshot listener can cancel from inside the notice
   return cancelled() ? interrupted : result;
+}
+
+/** what a compaction no Witch turn covers restores, from the connect's scope and the published claim state; memory stays with the next turn. */
+export function idleCompactionContext(
+  session: AgentSession,
+  root: string,
+  scope: MemoryScope,
+  coordination?: SessionCoordination,
+): string | undefined {
+  try {
+    return witchInstructions({
+      root,
+      scope,
+      controlInstructions:
+        coordination &&
+        coordinationInstructions(
+          coordination.snapshot,
+          coordination.commandPrefixes().control,
+        ),
+      familiarCommand: familiarCommand(session, coordination),
+    });
+  } catch {
+    // a stale activation refuses the prefix; the native hook can't show a notice, so the compaction goes on unrestored
+    return undefined;
+  }
+}
+
+/** native hooks restore context before continuation; a context-only steer covers missing hook restoration. */
+export function resendAfterCompaction(
+  session: AgentSession,
+  {
+    link,
+    compaction,
+    host,
+    resends,
+  }: {
+    link: SessionLink;
+    compaction: Compaction;
+    host: {
+      cancelled(): boolean;
+
+      notice(text: string): void;
+    };
+    resends: Set<Promise<void>>;
+  },
+  context: () => Promise<{ text?: string; policy?: CoordinationSnapshot }>,
+  delivered: (policy: CoordinationSnapshot) => void,
+): () => void {
+  let stopped = false;
+  let restored: { policy?: CoordinationSnapshot } | undefined;
+  const ended = Promise.withResolvers<void>();
+  const live = () => !stopped && !host.cancelled() && link.session === session;
+
+  const stopHook = session.restoreCompactionContext?.(async () => {
+    const { text, policy } = await context();
+
+    if (!live()) return;
+
+    restored = text === undefined ? undefined : { policy };
+
+    return text;
+  });
+
+  const resend = async () => {
+    const { text, policy } = await context();
+
+    if (!text || !live()) return;
+
+    const steer = () =>
+      session.steer(
+        `Witch context, sent again after the conversation compacted:\n\n${text}`,
+        { contextOnly: true },
+      );
+
+    // Claude takes no steer until a manual compaction completes
+    let accepted = await steer();
+
+    if (!accepted) {
+      await compaction.busy;
+      accepted = live() && (await steer());
+    }
+
+    if (accepted && policy) delivered(policy);
+  };
+
+  const unsubscribe = link.onCompacted(() => {
+    if (restored) {
+      const { policy } = restored;
+      restored = undefined;
+
+      // the hook's context is in place by now, and Claude takes no correction until a manual compaction completes
+      if (policy)
+        void Promise.resolve(compaction.busy).then(() => {
+          if (live()) delivered(policy);
+        });
+
+      return;
+    }
+
+    const resending: Promise<void> = Promise.race([
+      resend().catch((error: unknown) => host.notice(errorMessage(error))),
+      ended.promise,
+    ]).finally(() => resends.delete(resending));
+
+    resends.add(resending);
+  });
+
+  return () => {
+    stopped = true;
+    ended.resolve();
+    stopHook?.();
+    unsubscribe();
+  };
 }
 
 /** a manual request blocks delivery until native completion and the next command's admission window. */
@@ -162,7 +284,10 @@ export class Compaction {
 
     if (this.running) {
       const result = await this.running.catch(() => undefined);
-      success = result?.status === 'completed';
+
+      success = result?.inputUnsent
+        ? undefined
+        : result?.status === 'completed';
 
       joinedExhaustion =
         result?.exhausted === true ||
@@ -172,6 +297,7 @@ export class Compaction {
     } else if (
       !request.cancelled &&
       !state.reserved &&
+      !state.awaitingInput &&
       state.phase === 'running'
     ) {
       const native = state.session?.compactDuringTurn?.();

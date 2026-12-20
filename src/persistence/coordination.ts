@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { constants, statSync } from 'node:fs';
-import { mkdir, readdir, rm } from 'node:fs/promises';
+import { mkdir, readdir, rename, rm } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -46,7 +46,7 @@ import type { Pause, PauseRecipient } from '../core/coordination/pauses.js';
 import type { PullRequest } from '../core/repository/pull-requests.js';
 import { identifyProcesses, sameProcess } from './process.js';
 import { lockedFiles, openLocked, tryOpenLocked } from './lock.js';
-import { readJson, writeJson } from './json.js';
+import { gone, readJson, writeJson } from './json.js';
 import {
   add,
   ClaimConflict,
@@ -70,6 +70,9 @@ const ledgerSchema = z.discriminatedUnion('version', [
 
 export type Ledger = { claims: TaskClaim[]; selections: SelectionTicket[] };
 
+// older Witches delete every .json batch before recording any of its writes
+const batchSuffix = '.batch';
+
 const queuedWriteSchema = z.discriminatedUnion('kind', [
   z.object({
     conversation: z.string(),
@@ -85,6 +88,12 @@ const queuedWriteSchema = z.discriminatedUnion('kind', [
 
 /** a pause or answer write made for `conversation` that a busy ledger held back. */
 export type QueuedWrite = z.infer<typeof queuedWriteSchema>;
+
+/** a batch a closing Witch saved, with the file that holds it until its writes are applied. */
+export interface SavedWrites {
+  file: string;
+  writes: QueuedWrite[];
+}
 
 /** runs under the coordination lock with the reconciled ledger, throwing to refuse the operation. */
 export type Verify = (ledger: Ledger) => Promise<void>;
@@ -191,7 +200,7 @@ export function probeFailure(error: unknown, deadline?: number): unknown {
     : error;
 }
 
-/** `work`'s result, or DeadlineExpired once the deadline passes first, so a request that is never answered can't hold its caller. */
+/** `work`'s result, or DeadlineExpired when the deadline's timer fires first, or at once for a deadline already past, so a request that is never answered can't hold its caller; work that settles before an overdue timer runs, or a native promise already settled at the call, still wins. */
 export async function beforeDeadline<T>(
   work: Promise<T>,
   deadline: number,
@@ -489,32 +498,48 @@ export class CoordinationStore {
   /** saved outside the ledger lock, for a ledger still busy when Witch exits. */
   async keepQueuedWrites(writes: readonly QueuedWrite[]): Promise<void> {
     await writeJson(
-      join(this.directory, 'queued-writes', `${randomUUID()}.json`),
+      join(this.directory, 'queued-writes', `${randomUUID()}${batchSuffix}`),
       writes,
     );
   }
 
-  /** removes the saved files only once every one has parsed, so a bad file loses nothing; another Witch taking them too only repeats idempotent writes. */
-  async takeQueuedWrites(): Promise<QueuedWrite[]> {
+  /** validate all batches before moving legacy files out of reach of older readers. */
+  async savedQueuedWrites(): Promise<SavedWrites[]> {
     const directory = join(this.directory, 'queued-writes');
-    const files: string[] = [];
-    const writes: QueuedWrite[] = [];
+    const batches: SavedWrites[] = [];
 
     for (const name of await readdir(directory)) {
-      if (!name.endsWith('.json')) continue;
+      if (!name.endsWith(batchSuffix) && !name.endsWith('.json')) continue;
 
       const file = join(directory, name);
-      const saved = await readJson(file, z.array(queuedWriteSchema));
+      const writes = await readJson(file, z.array(queuedWriteSchema));
 
-      if (!saved) continue;
-
-      files.push(file);
-      writes.push(...saved);
+      if (writes) batches.push({ file, writes });
     }
 
-    for (const file of files) await rm(file, { force: true });
+    for (const batch of batches) {
+      if (!batch.file.endsWith('.json')) continue;
 
-    return writes;
+      const file = batch.file + batchSuffix;
+
+      try {
+        await rename(batch.file, file);
+      } catch (error) {
+        if (!gone(error)) throw error;
+
+        // an older reader may have deleted the file since we read it
+        await writeJson(file, batch.writes);
+      }
+
+      batch.file = file;
+    }
+
+    return batches;
+  }
+
+  /** for a batch whose every write has been applied. */
+  async removeQueuedWrites(file: string): Promise<void> {
+    await rm(file, { force: true });
   }
 
   /** the pauses the conversation issued or receives. */
@@ -661,7 +686,7 @@ export class CoordinationStore {
     return resumed;
   }
 
-  /** `update` returns a pause's new recipients, or undefined to leave it. */
+  /** `update` returns a pause's recipients, keeping each unchanged entry, or undefined to leave it. */
   private async stampPauses(
     deadline: number,
     update: (pause: Pause) => PauseRecipient[] | undefined,
@@ -672,7 +697,11 @@ export class CoordinationStore {
       const next = issued.map((pause) => {
         const recipients = update(pause);
 
-        if (!recipients) return pause;
+        if (
+          !recipients ||
+          recipients.every((recipient, i) => recipient === pause.recipients[i])
+        )
+          return pause;
 
         changed = true;
 
@@ -752,8 +781,23 @@ export class CoordinationStore {
     }
   }
 
-  async claims(): Promise<TaskClaim[]> {
-    return (await this.state()).claims;
+  /** whether `owner`'s conversation lock is held, with the probe killed at `deadline`. */
+  async conversationOpen(
+    { conversation }: ClaimOwner,
+    deadline: number,
+  ): Promise<boolean> {
+    const opened = await this.store
+      .openConversations([conversation], { timeout: checkDeadline(deadline) })
+      .catch((error: unknown) => {
+        throw probeFailure(error, deadline);
+      });
+
+    return opened.has(conversation);
+  }
+
+  /** reads without the ledger lock; a `deadline` kills the reconciling probes at it. */
+  async claims(deadline?: number): Promise<TaskClaim[]> {
+    return (await this.reconcile(await this.read(), deadline)).claims;
   }
 
   /** bind legacy ownership before restart opens a gap in its conversation lock. */
@@ -1381,7 +1425,7 @@ export class CoordinationStore {
 
       if (lock) return lock;
 
-      await delay(Math.min(25, Math.max(0, deadline - Date.now())));
+      await delay(Math.min(25, checkDeadline(deadline)));
     }
   }
 }

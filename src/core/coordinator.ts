@@ -1,6 +1,7 @@
 import { tmpdir } from 'node:os';
 import { publishOnClose, settleMemory } from './memory-settlement.js';
 import { RuntimeSwitch } from './runtime-switch.js';
+import { recoverHandoff } from './handoff.js';
 import { SessionLink, type LinkJobs } from './session-link.js';
 import { TurnRunner } from './turn-runner.js';
 import { PromptDelivery } from './prompt-delivery.js';
@@ -8,7 +9,12 @@ import { FeedbackController } from './review/feedback-controller.js';
 import { PullRequestRepair } from './repository/pr-repair.js';
 import { Compaction } from './compaction.js';
 import { Attachments, unnumbered } from './attachments.js';
-import { agentLabel, initialSnapshot, type Snapshot } from './snapshot.js';
+import {
+  agentLabel,
+  initialSnapshot,
+  updatedSnapshot,
+  type Snapshot,
+} from './snapshot.js';
 import { randomUUID } from 'node:crypto';
 import type { AgentRegistration } from '../agents/registry.js';
 import { aborted, errorMessage, failureOf, Refusal } from '../errors.js';
@@ -28,15 +34,15 @@ import { questionReply } from './prompts.js';
 import type { WorkTreeChanges } from './repository/work-tree-changes.js';
 import type { SessionCoordination } from './coordination/coordination.js';
 import {
-  agentActive,
   sessionWorking,
   taskActivity,
   witchWorking,
 } from './coordination/coordination-state.js';
 import { MergeContinuation } from './repository/merge-continuation.js';
-import { runMergeCleanup } from './repository/merged.js';
-import type { CleanupResult, MergeCleanup } from './repository/merged.js';
+import { installNotices } from './repository/install-refresh.js';
+import { runMergeCleanup, type MergeCleanup } from './repository/merged.js';
 import { PentacleActivity } from './pentacle-activity.js';
+import { CleanupStops, type CleanupWork } from './cleanup-stops.js';
 import {
   adoptMoved,
   commitNotes,
@@ -78,6 +84,7 @@ export class Coordinator {
   private cancelled = false;
   /** memory recovery must keep a failed turn's queue held for the composer. */
   private turnFailed = false;
+  private readonly halted = () => !!this.snapshot.error || this.turnFailed;
   /** counts admitted operations, so a waiting choice can tell another one ran. */
   private operations = 0;
   private stops = 0;
@@ -152,8 +159,7 @@ export class Coordinator {
     record: () => this.record,
     coordination: () => this.coordination,
     ready: () =>
-      this.delivery.automaticReady() &&
-      !this.snapshot.queue.length &&
+      this.delivery.automaticTurnReady() &&
       !this.delivery.answerReady() &&
       !this.repair.ready(),
     save: () => this.save(),
@@ -166,7 +172,7 @@ export class Coordinator {
   readonly repair = new PullRequestRepair({
     record: () => this.record,
     coordination: () => this.coordination,
-    ready: () => this.delivery.automaticReady() && !this.snapshot.queue.length,
+    ready: () => this.delivery.automaticTurnReady(),
     queued: () => !!this.snapshot.queue.length,
     notice: this.noticeWhileOpen,
     changed: () => this.delivery.drainAfter(),
@@ -177,7 +183,7 @@ export class Coordinator {
   readonly merges = new MergeContinuation({
     record: () => this.record,
     coordination: () => this.coordination,
-    ready: () => this.delivery.automaticReady() && !this.snapshot.queue.length,
+    ready: () => this.delivery.automaticTurnReady(),
     queued: () => !!this.snapshot.queue.length,
     canRelease: () => !taskActivity(this.snapshot).running,
     notice: this.noticeWhileOpen,
@@ -186,6 +192,7 @@ export class Coordinator {
   });
   private readonly runtimes: RuntimeSwitch = new RuntimeSwitch({
     conversation: () => this.current(),
+    workspace: () => this.workspace!,
     snapshot: () => this.snapshot,
     memory: () => this.memory,
     coordination: () => this.coordination,
@@ -193,6 +200,7 @@ export class Coordinator {
     cancelled: () => this.cancelled,
     closed: () => this.closed,
     session: () => this.link.session,
+    reviewPending: () => !!this.fileReviews.requested,
     retainReviewers: () => this.reviewers.retain(this.current().id),
     subscribe: this.subscribe,
     send: (prompt, kind, options) =>
@@ -201,14 +209,15 @@ export class Coordinator {
         continuation: this.runtimes.continuing,
       }),
     connect: (choice, ready = () => true, pendingMemory) =>
-      this.link.connect(choice.agent, undefined, choice, ready, pendingMemory),
-    disconnect: () => this.link.disconnect({ keepQuestions: true }),
+      this.link.connect(choice?.agent, undefined, choice, ready, pendingMemory),
+    disconnect: (quiesced) =>
+      this.link.disconnect({ keepQuestions: true, quiesced }),
     save: () => this.save(),
     publish: (update) => this.publish(update),
     notice: this.notice,
     operate: (operation) => this.operate('switching', operation),
     failed: (failed) => this.fail(failed),
-    halted: () => this.halted(),
+    halted: this.halted,
     resumeSelection: (selection) => this.selectModel(selection),
     prepareBackground: () => this.operate('switching', async () => {}),
     changed: () => this.delivery.drainAfter(),
@@ -223,6 +232,7 @@ export class Coordinator {
       closed: this.closed,
       halted: this.halted(),
       replied: this.replied,
+      awaitingInput: this.record?.handoff?.awaitingInput,
       parent: this.task,
       reserved: this.snapshot.sourceReserved,
       draining: this.delivery.drained,
@@ -249,7 +259,8 @@ export class Coordinator {
   });
   private opening = false;
   private editorCancellation?: AbortController;
-  private cleanupCancellation?: AbortController;
+  private readonly cleanupStops = new CleanupStops();
+  readonly installNotice = installNotices(this.notice);
   private readonly fileReviews = new FileReviews(
     (error) => this.report(error),
     (deadline) => this.reviewers.retain(this.current().id, deadline),
@@ -267,6 +278,7 @@ export class Coordinator {
     workspaceFamiliarExecutable?: string,
   ) {
     this.attachments = new Attachments(staging);
+    const snapshot = () => this.snapshot;
 
     if (coordination && workspaceFamiliarExecutable) {
       const launches = new FamiliarLaunches(
@@ -274,7 +286,7 @@ export class Coordinator {
         (event) => {
           if (this.files?.closed === false) this.output.launchEvent(event);
         },
-        (group, stopped) => this.jobs?.track(group, stopped),
+        (...args) => this.link.trackWorker(...args),
         (error) => this.notice(errorMessage(error), { warning: true }),
       );
 
@@ -292,18 +304,8 @@ export class Coordinator {
             'The familiar launch conversation is no longer open.',
           );
 
-        return launches.request(
-          record.cwd,
-          message,
-          authority,
-          (name, report, signal) =>
-            this.delivery.familiarReport(
-              record,
-              name,
-              report,
-              signal,
-              'Familiar report',
-            ),
+        return launches.request(record.cwd, message, authority, (...report) =>
+          this.delivery.familiarReport(record, ...report, 'Familiar report'),
         );
       };
     }
@@ -319,10 +321,11 @@ export class Coordinator {
     this.link = new SessionLink(
       {
         conversation: () => this.current(),
+        reviewHold: () => this.fileReviews.hold,
         record: () => this.record,
         files: () => this.files!,
         workspace: () => this.workspace!,
-        snapshot: () => this.snapshot,
+        snapshot,
         cancelled: () => this.cancelled,
         exhausted: (session, limit) => {
           if (this.delivery.automaticHeld || this.pauses.held || this.closed)
@@ -336,9 +339,8 @@ export class Coordinator {
         turnOpen: () => this.turns.turnOpen,
         unlistedRunStarted: (conversation) => this.runs.forget(conversation),
         publish: (update) => this.publish(update),
-        display: this.output.display,
-        notice: (text, options) => this.notice(text, options),
-        background: this.output.background,
+        output: this.output,
+        notice: this.notice,
         save: () => this.save(),
         persist: (operation) => this.persist(operation),
         retain: (id, context) => this.turns.retain(id, context),
@@ -346,8 +348,7 @@ export class Coordinator {
       },
       this.catalog,
       this.accountUsage,
-      (id) =>
-        this.reviewers.owns(id) || this.familiarLaunches?.owns(id) === true,
+      (id) => this.reviewers.owns(id) || !!this.familiarLaunches?.owns(id),
       coordination,
       jobs,
       changes,
@@ -358,9 +359,11 @@ export class Coordinator {
         conversation: () => this.current(),
         workspace: () => this.workspace!,
         files: () => this.files!,
-        snapshot: () => this.snapshot,
+        balance: this.runtimes.balance,
+        snapshot,
         conflict: () => this.conflict,
         cancelled: () => this.cancelled,
+        halted: this.halted,
         deliveryHeld: (joiningCompaction) =>
           this.delivery.holdsDelivery(joiningCompaction) ||
           this.runtimes.backgroundPending,
@@ -392,7 +395,7 @@ export class Coordinator {
 
     this.delivery = new PromptDelivery(
       {
-        snapshot: () => this.snapshot,
+        snapshot,
         record: () => this.record,
         current: () => this.current(),
         files: () => this.files,
@@ -400,8 +403,9 @@ export class Coordinator {
         opening: () => this.opening,
         closed: () => this.closed,
         cancelled: () => this.cancelled,
+        stopAsked: () => this.stoppedStart === this.nativeStarts,
         replied: () => this.replied,
-        halted: () => this.halted(),
+        halted: this.halted,
         publish: (update) => this.publish(update),
         persist: (operation) => this.persist(operation),
         save: () => this.save(),
@@ -428,13 +432,9 @@ export class Coordinator {
     this.coordination?.attach(() => this.link.session, this.save);
     this.publish({});
 
-    watchEventNotices(
-      coordination,
-      () => this.snapshot,
-      (notice) => {
-        if (!this.closed) this.output.display(notice);
-      },
-    );
+    watchEventNotices(coordination, snapshot, (notice) => {
+      if (!this.closed) this.output.display(notice);
+    });
 
     coordination?.subscribe(() => {
       this.pauses.apply();
@@ -451,7 +451,7 @@ export class Coordinator {
     try {
       await this.task;
     } catch (error) {
-      throw this.enterError(error);
+      throw this.link.shutdownError ?? this.enterError(error);
     } finally {
       this.task = undefined;
       this.delivery.drainAfter();
@@ -489,7 +489,9 @@ export class Coordinator {
     }
 
     // a failed connect leaves the conversation open, as a failed send does
-    const failure = await failureOf(this.link.connect(undefined, scope));
+    const failure = await failureOf(this.link.open(scope));
+
+    if (this.link.shutdownError) throw this.link.shutdownError;
 
     if (moved) this.notice(moved, { save: false });
 
@@ -530,36 +532,34 @@ export class Coordinator {
 
       const workspace = this.memory.workspace(files.directory, files.record.id);
       let items;
+      let failure: unknown;
 
       try {
+        await recoverHandoff(files);
         items = await files.items();
 
         if ('id' in target) await workspace.repairWorktree();
 
         await this.familiarLaunches?.close(stopDeadline());
+        this.delivery.dropReviewRequest('the conversation changed');
+
+        await this.link.disconnect().catch((error: unknown) => {
+          if (this.link.shutdownError) throw error;
+
+          failure = error;
+        });
       } catch (error) {
         await files.close().catch(() => {});
 
         throw error;
       }
 
-      this.delivery.dropReviewRequest('the conversation changed');
-      let failure: unknown;
-
-      try {
-        await this.link.disconnect();
-      } catch (error) {
-        failure = error;
-      } finally {
-        if (this.record)
-          await this.coordination
-            ?.releaseConversation(this.record.id)
-            .catch((error: unknown) => (failure ??= error));
-
-        await this.files
-          ?.close()
+      if (this.record)
+        await this.coordination
+          ?.releaseConversation(this.record.id)
           .catch((error: unknown) => (failure ??= error));
-      }
+
+      await this.files?.close().catch((error: unknown) => (failure ??= error));
 
       if (!this.record) items.push(...this.snapshot.items);
 
@@ -570,15 +570,12 @@ export class Coordinator {
       this.repair.resume();
       this.merges.resume();
       this.workspace = workspace;
-
-      if (!this.record.handoff?.activated)
-        this.record.handoff = this.record.handoff?.previous;
-
       const queue = (this.record.queue ?? []).map(unnumbered);
       this.delivery.restore(queue);
 
       this.publish({
         conversation: this.record,
+        waitingForUsage: undefined,
         queue,
         draft: this.record.draft && unnumbered(this.record.draft),
         takenBack: this.record.takenBack && unnumbered(this.record.takenBack),
@@ -603,13 +600,23 @@ export class Coordinator {
     }
   }
 
-  send = (prompt: string, options: { composer?: boolean } = {}) =>
-    this.delivery.send(prompt, options);
+  send = (prompt: string, options: { composer?: boolean } = {}) => {
+    const { phase, queue } = this.snapshot;
+
+    if (phase === 'cleaning' && !queue.length && prompt.trim())
+      this.turnFailed = false;
+
+    return this.delivery.send(prompt, options);
+  };
+
+  get composer() {
+    return this.delivery.composer;
+  }
 
   unqueue = (id: string, draft: string): string[] =>
-    this.delivery.unqueue(id, draft);
+    this.composer.unqueue(id, draft);
 
-  draft = (id: string, text: string): void => this.delivery.draft(id, text);
+  draft = (id: string, text: string): void => this.composer.draft(id, text);
 
   reserveSource(): () => void {
     if (
@@ -635,10 +642,10 @@ export class Coordinator {
     };
   }
 
-  takeBack = (text: string): void => this.delivery.takeBack(text);
+  takeBack = (text: string): void => this.composer.takeBack(text);
 
   giveBack = (id: string, draft: string): boolean =>
-    this.delivery.giveBack(id, draft);
+    this.composer.giveBack(id, draft);
 
   holdPromptDelivery = (compacting?: () => boolean): (() => void) =>
     this.delivery.holdPromptDelivery(compacting);
@@ -656,8 +663,8 @@ export class Coordinator {
     if (failed) this.delivery.haltRaised();
   }
 
-  private halted(): boolean {
-    return !!this.snapshot.error || this.turnFailed;
+  get reviewFollowUpActive(): boolean {
+    return this.delivery.reviewFollowUpActive;
   }
 
   /** without an agent, continues on this conversation's agent, model and effort. */
@@ -671,7 +678,7 @@ export class Coordinator {
         create: createConversation(source.cwd, chosen, source),
       });
 
-      await this.link.connect(undefined, scope);
+      await this.link.open(scope);
     });
   }
 
@@ -702,7 +709,7 @@ export class Coordinator {
     if (id === this.record?.id) return;
 
     await this.operate('starting', async () => {
-      await this.link.connect(undefined, await this.openConversation({ id }));
+      await this.link.open(await this.openConversation({ id }));
     });
   }
 
@@ -881,12 +888,13 @@ export class Coordinator {
     this.link.connecting?.abort(new NativeStop(stop));
     this.catalog.cancel(new NativeStop(stop));
     this.editorCancellation?.abort();
-    this.cleanupCancellation?.abort();
+    this.cleanupStops.stop();
+    this.link.checkout.cancel();
     const stoppingReview = this.fileReviews.stop(new NativeStop(stop));
 
     const results = await Promise.allSettled([
       stoppingReview,
-      (this.cleanupCancellation || this.fileReviews.active) && this.task,
+      (this.cleanupStops.active || this.fileReviews.active) && this.task,
       this.coordination?.endTurn(),
       (async () => {
         if (refresh && !this.closed) return;
@@ -919,7 +927,7 @@ export class Coordinator {
       return;
     }
 
-    const { questions, replyAsPrompt } = request;
+    const { kind, questions, replyAsPrompt } = request;
 
     if (replyAsPrompt)
       this.publish({
@@ -927,8 +935,8 @@ export class Coordinator {
       });
     else this.link.session?.respond(id, response);
 
-    // the request view closes on answering, so the transcript keeps what was asked and chosen
-    if (questions && response.decision === 'accept') {
+    // forwarded approvals can include questions the user was never shown.
+    if (kind !== 'approval' && questions && response.decision === 'accept') {
       const text = questionReply(questions, response);
 
       if (replyAsPrompt) await this.send(text);
@@ -991,33 +999,33 @@ export class Coordinator {
     });
   }
 
-  async cleanUpMerge(
-    pullRequest: PullRequest,
-    install?: string,
-    progress: MergeCleanup = {},
-  ): Promise<CleanupResult> {
-    let acted: CleanupResult = false;
+  get peerPaused(): boolean {
+    return this.pauses.held;
+  }
 
-    await this.operate('cleaning', async () => {
-      const abort = (this.cleanupCancellation = new AbortController());
+  cleaning<T>(work: CleanupWork<T>) {
+    let result: T;
 
-      if (this.cancelled) abort.abort();
+    return this.operate('cleaning', async () => {
+      result = await this.cleanupStops.run(this.cancelled, (signal, closing) =>
+        work(signal, this.store, closing),
+      );
+    }).then(() => result);
+  }
 
-      try {
-        acted = await runMergeCleanup(pullRequest, progress, {
-          store: this.store,
-          memory: this.memory,
-          conversation: this.current(),
-          install,
-          signal: abort.signal,
-          notice: this.notice,
-        });
-      } finally {
-        this.cleanupCancellation = undefined;
-      }
-    });
-
-    return acted;
+  cleanUpMerge(pr: PullRequest, install?: string, progress?: MergeCleanup) {
+    return this.cleaning((signal, store, closing) =>
+      runMergeCleanup(pr, progress ?? {}, {
+        store,
+        memory: this.memory,
+        conversation: this.current(),
+        install,
+        signal,
+        closing,
+        notice: this.notice,
+        installNotice: this.installNotice,
+      }),
+    );
   }
 
   async review(argument: string, request?: ReviewRequest) {
@@ -1036,12 +1044,11 @@ export class Coordinator {
       contextCleanup: () => this.turns.reviewContextCleanup(record.id),
       retainedReport: (...report) =>
         this.delivery.familiarReport(record, ...report),
+      ...request,
       retain:
         request?.retain ?? ((text) => this.turns.retain(record.id, [text])),
-      finalCorrection: request?.finalCorrection,
-      feedback: request?.feedback,
       turn: (correction, delivered) =>
-        this.turns.reviewCorrection(correction, () => this.halted(), delivered),
+        this.turns.reviewCorrection(correction, delivered),
       operate: (rounds) => this.operate('running', rounds),
       idle: () => !this.snapshot.error && this.snapshot.phase === 'idle',
     });
@@ -1089,6 +1096,7 @@ export class Coordinator {
     this.feedback.close();
     this.merges.close();
     const stop = { ...options, deadline: stopDeadline() };
+    this.cleanupStops.close(stop);
     this.coordination?.attach(undefined);
     const quiescing = this.coordination?.quiesce();
     // interrupt() reads the phase before `closing` replaces it
@@ -1163,21 +1171,19 @@ export class Coordinator {
 
   private async beginActivity(kind: Activity['kind'], scope?: MemoryScope) {
     this.requireFreeSource();
-    const workspace = this.workspace!;
+    const record = this.current();
 
-    const begun = await startActivity(
-      workspace,
-      this.current(),
-      kind,
-      this.store.root,
-      scope,
-    );
+    if (kind !== 'memory-edit' && !this.cancelled)
+      await this.link.checkout.enter(record.cwd);
 
-    if (begun.notice) this.notice(begun.notice, { save: false });
+    const { root } = this.store;
+    const run = await startActivity(this.workspace!, record, kind, root, scope);
+
+    if (run.notice) this.notice(run.notice, { save: false });
 
     await this.save();
 
-    return begun;
+    return run;
   }
 
   private save = (): Promise<void> => this.files!.save(this.current());
@@ -1187,7 +1193,7 @@ export class Coordinator {
 
   private enterError(error: unknown): Error {
     const text = `Restart Witch: ${errorMessage(error)}`;
-    this.publish({ phase: 'error', error: text });
+    this.publish({ phase: this.closed ? 'closing' : 'error', error: text });
 
     return new Error(text, { cause: error });
   }
@@ -1200,7 +1206,7 @@ export class Coordinator {
 
   /** `run` settles the save of the native run counted then, which ends no turn and can't publish under a newer run. */
   private async settle(report?: string, run?: number): Promise<void> {
-    if (this.closed) return;
+    if (this.closed || this.link.shutdownError) return;
 
     if (this.snapshot.sourceReserved) {
       this.publish({ phase: 'idle' });
@@ -1347,7 +1353,7 @@ export class Coordinator {
     this.operations++;
     this.compaction.beginActivity();
 
-    if (expected === 'idle') this.turnFailed = false;
+    if (expected === 'idle' && phase !== 'cleaning') this.turnFailed = false;
 
     this.publish({ phase, error: undefined });
 
@@ -1355,7 +1361,7 @@ export class Coordinator {
       let failure: unknown;
 
       try {
-        await operation();
+        await operation().finally(() => this.link.releaseCheckout());
       } catch (error) {
         failure = error;
         this.report(error);
@@ -1454,29 +1460,19 @@ export class Coordinator {
       update.nativeRunning === true && !this.snapshot.nativeRunning;
 
     this.runtimes.observe(update);
-    const merged = { ...this.snapshot, ...update };
-
-    const next = {
-      ...merged,
-      activityStartedAt:
-        agentActive(merged) && !agentActive(this.snapshot)
-          ? Date.now()
-          : this.snapshot.activityStartedAt,
-      commandsPending: this.delivery.commandsPending,
-      pendingCompaction: this.compaction.pending,
-    };
+    const next = updatedSnapshot(this.snapshot, update);
 
     // a report halts like a failed turn, so a prompt held before it waits for the user
     if (update.error) this.delivery.haltRaised(true);
 
-    this.snapshot = { ...next, queueOwned: this.delivery.queueOwned(next) };
+    this.snapshot = this.delivery.queueSnapshot(next);
 
     if (update.error) this.delivery.dropReviewRequest('an error was reported');
 
     if ('queue' in update) this.delivery.saveQueue();
 
     this.pentacle.set(localActivity, witchWorking(this.snapshot));
-    // merge cleanup and closing start no agent jobs
+    this.link.observeCheckout(next);
     this.jobs?.setActive(sessionWorking(this.snapshot));
     this.coordination?.update(this.snapshot);
 
@@ -1494,6 +1490,9 @@ export class Coordinator {
       if (this.runtimes.backgroundPending) this.delivery.drainAfter();
       else this.delivery.replayDeferred();
     }
+
+    if ((update.usage || update.accounts) && this.snapshot.waitingForUsage)
+      this.delivery.drainAfter();
 
     for (const listener of this.listeners) listener();
   }

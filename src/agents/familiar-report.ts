@@ -115,6 +115,8 @@ export const familiarOutcomeSchema = z.discriminatedUnion('kind', [
     verificationBlockers: z.number().int().positive().optional(),
     /** the host accepts `familiar-process`; a wrapper without it sends none and dispatches its prompt at once. */
     processReport: z.literal(true).optional(),
+    /** the pid of the Witch hosting the mailbox; a wrapper without it can't tell when its host exits. */
+    host: z.number().int().positive().optional(),
   }),
   z.object({
     kind: z.enum([

@@ -5,42 +5,52 @@ import {
   readFileSync,
   writeFileSync,
   existsSync,
+  openSync,
 } from 'node:fs';
+import { once } from 'node:events';
+import { Socket } from 'node:net';
 import { join } from 'node:path';
 import process from 'node:process';
 import { createInterface } from 'node:readline';
-import { clearInterval, setInterval, setTimeout } from 'node:timers';
+import { setInterval } from 'node:timers';
 import { execFileSync, spawn } from 'node:child_process';
 
-const mode = process.env.WITCH_FAMILIAR_FIXTURE;
-// written before reading input, so a test can tell the wrapper never started Claude
-writeFileSync('started', String(process.pid));
+/** open both ends before the wrapper can release the pipe, even if the child hasn't started reading. */
+function gate(file) {
+  execFileSync('mkfifo', [file]);
 
-// the task input cannot arrive, and the native process stays up without output
-if (
-  mode === 'claude-closed-input' ||
-  mode === 'claude-closed-input-ignore-term'
-) {
-  // the marker lets a test act only after the wrapper's SIGTERM arrived
-  if (mode === 'claude-closed-input-ignore-term')
-    process.on('SIGTERM', () => writeFileSync('terminated', ''));
-
-  // destroying process.stdin leaves file descriptor 0 open
-  closeSync(0);
-  setInterval(() => {}, 1000);
-  await new Promise(() => {});
-}
-
-// the first SIGTERM closes the unsent input, every one is counted in `terminated`, and only the kill escalation ends the native process
-if (mode === 'claude-closes-input-on-stop') {
-  process.on('SIGTERM', () => {
-    if (!existsSync('terminated')) closeSync(0);
-
-    appendFileSync('terminated', 'x');
+  const pipe = new Socket({
+    fd: openSync(file, 'r+'),
+    readable: true,
+    writable: false,
   });
 
-  writeFileSync('trapped', '');
-  setInterval(() => {}, 1000);
+  return once(pipe, 'data').finally(() => pipe.destroy());
+}
+
+const mode = process.env.WITCH_FAMILIAR_FIXTURE;
+
+const closedInput =
+  mode === 'claude-closed-input' || mode === 'claude-closed-input-ignore-term';
+
+if (mode === 'claude-closes-input-on-stop')
+  process.once('SIGTERM', () => closeSync(0));
+
+if (
+  mode === 'claude-closes-input-on-stop' ||
+  mode === 'claude-closed-input-ignore-term' ||
+  mode === 'ignore-term'
+)
+  process.on('SIGTERM', () => appendFileSync('terminated', 'x'));
+
+// the test can stop the child as soon as it reads the pid
+writeFileSync('started', String(process.pid));
+
+// destroying process.stdin leaves file descriptor 0 open
+if (closedInput) closeSync(0);
+
+if (closedInput || mode === 'claude-closes-input-on-stop') {
+  setInterval(() => {}, 1 << 30);
   await new Promise(() => {});
 }
 
@@ -54,15 +64,21 @@ if (mode === 'claude-signaled' || mode === 'claude-exit-mid-prompt') {
 
   if (mode === 'claude-exit-mid-prompt') process.exit(3);
 
-  // the broken pipe reaches the wrapper before the exit, as when a loaded host delivers the exit late
+  // the wrapper releases the child as soon as it sees the broken write.
+  const brokenPipe = gate('stop');
   closeSync(0);
-  setTimeout(() => process.kill(process.pid, 'SIGTERM'), 300);
-  await new Promise(() => {});
+  await brokenPipe;
+  process.kill(process.pid, 'SIGTERM');
 }
 
 const emit = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const session_id = 'native-review';
-// a plan review keeps stdin open after its task input, so the input is its frame count: the prompt, plus a lean launch's settings request
+const argv = process.argv.slice(2);
+
+const { hooks, disableAllHooks } = JSON.parse(
+  argv[argv.indexOf('--settings') + 1],
+);
+
 const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
 
 const nextFrame = async () => {
@@ -77,7 +93,8 @@ const nextFrame = async () => {
 
 const input = [];
 
-while (input.length < (process.argv.includes('--strict-mcp-config') ? 2 : 1)) {
+// reviews keep stdin open. only a lean launch sends a settings request after the prompt.
+while (input.length < (disableAllHooks ? 2 : 1)) {
   const frame = await nextFrame();
 
   if (!frame) break;
@@ -104,16 +121,31 @@ const responseModel =
 
 const launch = {
   pid: process.pid,
-  argv: process.argv.slice(2),
+  argv,
   prompt: input.find((frame) => frame.type === 'user')?.message.content,
   input,
   mark: process.env.WITCH_FAMILIAR_MARK,
   tmp: process.env.TMPDIR,
 };
 
-writeFileSync('launched.json', JSON.stringify(launch));
+const effort = mode === 'claude-effort-gated';
+const sendDeadline = mode === 'send-deadline';
+const report = effort && hooks && gate('report');
+const release = (effort || sendDeadline) && gate('release');
 
-if (mode === 'ignore-term') process.on('SIGTERM', () => {});
+const exit =
+  [
+    'gated',
+    'held-pipe',
+    'ignore-term',
+    'later-turn',
+    'repeat-turn',
+    'claude-bad-state',
+  ].includes(mode) && gate('exit');
+
+writeFileSync('launched.json', JSON.stringify(launch) + '\n');
+
+if (sendDeadline) appendFileSync('marker-writes', '\n');
 
 const init = `${JSON.stringify({ type: 'system', subtype: 'init', session_id, model: 'claude-observed' })}\r\n`;
 process.stdout.write(init.slice(0, 37));
@@ -139,7 +171,7 @@ if (settings)
           },
   });
 
-for (const id of ['read-a', 'read-a', 'read-b'])
+const read = (id) =>
   emit({
     type: 'assistant',
     session_id,
@@ -156,6 +188,12 @@ for (const id of ['read-a', 'read-a', 'read-b'])
       ],
     },
   });
+
+read('read-a');
+read('read-a');
+const confirmResult = mode === 'later-turn' || mode === 'held-pipe';
+
+if (!confirmResult) read('read-b');
 
 process.stderr.write('native stderr\n');
 const answer = '{"verdict":"final"}';
@@ -230,15 +268,9 @@ if (mode !== 'claude-unreported-model')
     },
   });
 
-const { hooks } = JSON.parse(
-  launch.argv[launch.argv.indexOf('--settings') + 1],
-);
-
 // a hooked launch runs the wrapper's own Stop hook as Claude would, once the test has seen the turn without a report
-if (mode === 'claude-effort-gated' && hooks) {
-  while (!existsSync('report'))
-    await new Promise((resolve) => setTimeout(resolve, 10));
-
+if (report) {
+  await report;
   const [{ command, args }] = hooks.Stop[0].hooks;
 
   const stdout = execFileSync(command, args, {
@@ -270,16 +302,12 @@ if (mode === 'claude-effort-gated' && hooks) {
   });
 }
 
-if (mode === 'claude-effort-gated')
-  while (!existsSync('release'))
-    await new Promise((resolve) => setTimeout(resolve, 10));
-
-// a plan review's send deadline fires while its result is still pending
-if (mode === 'send-deadline')
-  while (!existsSync('send-deadline-fired'))
-    await new Promise((resolve) => setTimeout(resolve, 10));
+if (release) await release;
 
 emit(result);
+
+// the second tool's progress tells the test that the wrapper consumed the first result.
+if (confirmResult) read('read-b');
 
 if (mode === 'claude-denied-then-result')
   emit({ ...result, permission_denials: [] });
@@ -345,27 +373,17 @@ if (
 
 if (mode === 'nonzero') process.exitCode = 2;
 else if (mode === 'held-pipe') {
+  await exit;
+
   const child = spawn(process.execPath, ['-e', 'setTimeout(()=>{},600_000)'], {
     stdio: ['ignore', 'inherit', 'inherit'],
   });
 
   writeFileSync('descendant.pid', String(child.pid));
   child.unref();
-} else if (
-  [
-    'gated',
-    'ignore-term',
-    'later-turn',
-    'repeat-turn',
-    'claude-bad-state',
-  ].includes(mode)
-) {
-  // exits once stdout drains: on macOS pipe writes are async, so process.exit would drop an unread result
-  const timer = setInterval(() => {
-    if (!existsSync('exit')) return;
-
-    clearInterval(timer);
-
+} else if (exit) {
+  // let stdout drain before exit so the wrapper receives the full result.
+  void exit.then(() => {
     // a finished background task starts a turn after the first result
     if (mode === 'later-turn' || mode === 'repeat-turn')
       emit({
@@ -376,14 +394,21 @@ else if (mode === 'held-pipe') {
         result: answer,
         permission_denials: [],
       });
-  }, 10);
+  });
 }
 
-// a plan review's resend request gets review-resend.txt, or the first reply again
-const resend = await nextFrame();
+// the wrapper ends stdin with the resend. drain it so a duplicate request stays visible.
+for (;;) {
+  const resend = await nextFrame();
 
-if (resend?.type === 'user') {
-  writeFileSync('resend.json', JSON.stringify(resend.message.content));
+  if (!resend) break;
+
+  if (resend.type !== 'user') continue;
+
+  appendFileSync(
+    'resends.jsonl',
+    JSON.stringify(resend.message.content) + '\n',
+  );
 
   const text = existsSync('review-resend.txt')
     ? readFileSync('review-resend.txt', 'utf8')

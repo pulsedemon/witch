@@ -428,6 +428,8 @@ export interface TurnResult {
   inputUnsent?: boolean;
   /** the input passed to send() was written, but the agent reports it never read it. */
   inputUnread?: true;
+  /** the runtime confirmed it never read the message carrying context. */
+  contextUnread?: true;
   /** required when send() carries familiar reports, including on interruption or failure. */
   familiarReportDelivery?: ReportDelivery;
   /** the adapter confirmed native usage exhaustion. */
@@ -480,9 +482,15 @@ export type TurnPurpose =
 export interface SendOptions {
   skill?: SkillCall;
   context?: string;
+  /** recheck after setup when the adapter writes context to history separately from the prompt. */
+  canInjectContext?: () => Promise<boolean>;
   /** read once after native setup. false cancels dispatch when a stop or an empty report-only batch overtakes it. */
   familiarReports?:
     readonly string[] | (() => Promise<readonly string[] | false>);
+  /** wait for durable placement before the first native write, including context injection. */
+  canStart?: () => boolean | Promise<boolean>;
+  /** synchronous at the native write attempt, after all asynchronous setup and final admission checks. */
+  onWrite?: (kind: 'context' | 'input' | 'compact') => void;
   /** runs after native setup, immediately before writing the turn's input. false leaves it unsent. */
   canDispatch?: () => boolean;
   purpose?: TurnPurpose;
@@ -514,8 +522,12 @@ export interface AgentSession {
 
   /** reads the account again, joining a read already in flight; the result arrives as a `usage` event. */
   readAccountUsage?(): Promise<void>;
+  /** the connection's own account read, independent of cached observations. */
+  readonly initialUsage?: Promise<void>;
 
   readonly closed: boolean;
+  /** resolves on actual native process and shell exit, even when close times out first. */
+  readonly checkoutStopped: Promise<unknown>;
   /** the turn in flight has replied and stays open only while familiars or workflows run, as Claude Code's does. it then takes a command. */
   readonly replied: boolean;
   /** the turn in flight takes a model change before it ends. */
@@ -532,13 +544,16 @@ export interface AgentSession {
   /** current native context percentage, or undefined when no usable sample is available. */
   contextUsage(): Promise<number | undefined>;
 
-  /** supplies context through a native hook that runs before post-compaction inference. */
+  /** supplies context through a native hook that runs before post-compaction inference; the newest binding not yet removed answers. */
   restoreCompactionContext?(
     read: () => Promise<string | undefined>,
   ): () => void;
 
   /** replaces native history in place; resolves after native completion, independently of replacement events. */
-  compact(): Promise<TurnResult>;
+  compact(
+    canStart?: SendOptions['canStart'],
+    onWrite?: SendOptions['onWrite'],
+  ): Promise<TurnResult>;
 
   /** queues native compaction within an ordinary turn without interrupting it; undefined refuses delivery. */
   compactDuringTurn?(): Promise<TurnResult> | undefined;
@@ -553,7 +568,7 @@ export interface AgentSession {
    * runs a command the user typed after `!`, unsandboxed in the session's directory, and gives it and its output to
    * the agent without a reply. its output streams as tool events, the first marked `shell`.
    */
-  shell(command: string): Promise<TurnResult>;
+  shell(command: string, onWrite?: () => void): Promise<TurnResult>;
 
   /**
    * adds the prompt to the turn in flight, which the agent reads at its next
@@ -571,6 +586,8 @@ export interface AgentSession {
   steer(
     prompt: string,
     options?: {
+      /** a shell command is spent when admitted, before its output is sent. */
+      onWrite?: () => void;
       command?: string;
       skill?: SkillCall;
       contextOnly?: true;
@@ -670,6 +687,10 @@ export interface SessionOptions {
   /** the effort to start with; omitted keeps the native default. */
   effort?: string;
   memoryDirectories: string[];
+  /** Claude only: the files a running /review reads, which a run outside a turn may not change. */
+  reviewHold?: () => ReviewHold | undefined;
+  /** Claude only. a notification run must have checkout access before its first tool call. */
+  checkoutReady?: () => boolean | Promise<boolean>;
   /** owned conversations use Witch's policy; isolated probes and answers retain native defaults. */
   automaticCompaction?: true;
   /** Codex only: starts the thread with no MCP server and every spell disabled, and fails if it can't list the spells or Codex still exposes a server. */
@@ -719,4 +740,10 @@ export interface AgentAdapter {
 
   /** cancellation rejects with an `Error` named `AbortError`. */
   connect(options: SessionOptions): Promise<AgentSession>;
+}
+
+/** a running /review's files: `names` as the review lists them, `paths` as the files they resolve to. */
+export interface ReviewHold {
+  names: readonly string[];
+  paths: readonly string[];
 }

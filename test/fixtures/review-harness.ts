@@ -12,12 +12,14 @@ import type {
 import type { FileReview } from '../../src/core/review/review.js';
 import type { Routed } from '../../src/core/runtime/routing.js';
 import { callControl } from '../../src/persistence/control.js';
+import type { ControlOutcome } from '../../src/persistence/control.js';
 import { quote } from '../../src/shell.js';
 import { CommandBatches } from '../../src/ui/commands/command-batches.js';
 import type { WitchCommand } from '../../src/ui/commands/commands.js';
-import { FixtureAgent } from './agent.js';
+import { FixtureAgent, TurnGate } from './agent.js';
 import { orderedCleanup } from './cleanup.js';
 import { unitCoordinationFixture } from './coordination.js';
+import { when } from './coordinator.js';
 import { scratch } from './scratch.js';
 import { until } from './within.js';
 
@@ -135,6 +137,8 @@ export async function harness(
   };
 
   const rounds: {
+    /** the reviewers' working directory. a staged one is removed once they finish. */
+    cwd: string;
     reviewers: Reviewer[];
     targets?: readonly string[];
     brief: string;
@@ -145,11 +149,12 @@ export async function harness(
   const run = coordinator.reviewers.run.bind(coordinator.reviewers);
 
   coordinator.reviewers.run = async (input) => {
-    const { reviewers, targets, signal } = input;
+    const { cwd, reviewers, targets, signal } = input;
     const briefFile = /< '([^']+)'$/.exec(reviewers[0]!.command)![1]!;
     const collected = new Set<number>();
 
     rounds.push({
+      cwd,
       collected,
       reviewers: [...reviewers],
       targets,
@@ -215,19 +220,15 @@ export async function harness(
 
   /** the edit each correction turn makes, by its index among them. */
   const corrections: ((prompt: string) => Promise<void>)[] = [];
-
-  claude.onSend = async (prompt) => {
-    if (!prompt.includes('Witch review')) return;
-
-    const index = claude.inputs.filter(({ prompt }) =>
-      prompt.includes('Witch review'),
-    ).length;
-
-    await corrections[index - 1]?.(prompt);
-  };
+  const isCorrection = (prompt: string) => prompt.startsWith('Witch review:');
 
   const correctionInputs = () =>
-    claude.inputs.filter(({ prompt }) => prompt.includes('Witch review'));
+    claude.inputs.filter(({ prompt }) => isCorrection(prompt));
+
+  claude.onSend = async (prompt) => {
+    if (isCorrection(prompt))
+      await corrections[correctionInputs().length - 1]?.(prompt);
+  };
 
   const correctionPrompts = () =>
     correctionInputs().map(({ prompt }) => prompt);
@@ -288,6 +289,82 @@ export async function harness(
     notice,
     publishOutside,
   };
+}
+
+export const follow = 'Continue the task that requested /review';
+
+export const idle = (h: Awaited<ReturnType<typeof harness>>) =>
+  when(
+    h.coordinator,
+    () =>
+      h.coordinator.snapshot.phase === 'idle' &&
+      !h.coordinator.snapshot.automatic,
+  );
+
+/** waits until no drain runs, since one can start its next step after the phase reads idle. */
+export async function settled(h: Awaited<ReturnType<typeof harness>>) {
+  const { delivery } = h.coordinator as unknown as {
+    delivery: { drained?: Promise<void> };
+  };
+
+  for (;;) {
+    await idle(h);
+
+    if (!delivery.drained) return;
+
+    await delivery.drained;
+  }
+}
+
+export const followUps = (h: Awaited<ReturnType<typeof harness>>) =>
+  h.claude.inputs.filter(({ prompt }) => prompt.startsWith(follow));
+
+/** the follow-up's outcome, sent as an untrusted report since it quotes reviewer output. */
+export const reported = (h: Awaited<ReturnType<typeof harness>>) =>
+  followUps(h)[0]!.familiarReports!.join('\n');
+
+export function reviewedDigests(prompt: string, source: 'checkout' | 'commit') {
+  const evidence =
+    /Reviewed target SHA-256 digests by checkout-relative path \((checkout|commit)\): (\{[^\n]+\})/.exec(
+      prompt,
+    );
+
+  assert.ok(evidence, prompt);
+  assert.equal(evidence[1], source);
+
+  return JSON.parse(evidence[2]!) as Record<string, string>;
+}
+
+/** a `Work` turn whose agent issues the request, held open so the test controls when it ends. */
+export async function requesting(
+  t: Parameters<typeof harness>[0],
+  files: string,
+  options: Parameters<typeof harness>[1] = {},
+  declined?: string,
+) {
+  const h = await harness(t, options);
+  const binding = await h.binding();
+  const gate = new TurnGate();
+  h.claude.gate = gate;
+  h.claude.refuseSteer = true;
+  let reply: ControlOutcome | undefined;
+  const onSend = h.claude.onSend;
+
+  h.claude.onSend = async (prompt) => {
+    if (prompt === 'Work')
+      reply = await callControl(
+        binding,
+        declined === undefined
+          ? { kind: 'review', files }
+          : { kind: 'review-declined', files, declined },
+      );
+    else await onSend?.(prompt);
+  };
+
+  const working = h.coordinator.send('Work');
+  await gate.entered;
+
+  return { h, binding, gate, working, reply: () => reply };
 }
 
 /** each wrapper's terminal update and process exit can be released separately. */
