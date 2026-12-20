@@ -21,8 +21,9 @@ test("the stored key is OpenRouter's credential that opencode lists first: flagg
   assert.equal(
     storedKey(
       await opencodeHome([
-        ['a', 'openrouter', key('old-key'), null, 1],
-        ['b', 'openrouter', key('new-key'), null, 2],
+        // the older row has the higher id, so only the creation time puts the newer one first
+        ['b', 'openrouter', key('old-key'), null, 1],
+        ['a', 'openrouter', key('new-key'), null, 2],
         other,
       ]),
     ),
