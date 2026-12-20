@@ -125,7 +125,9 @@ test('one conversation claiming four open pull requests hears about feedback, a 
   for (const number of [2, 3, 4])
     assert.match(
       context,
-      new RegExp(`Your claimed pull request #${number} \\(${url(number)}\\)`),
+      new RegExp(
+        `Your claimed pull request #${number} .*"url":"${url(number)}"`,
+      ),
     );
 
   assert.doesNotMatch(context, /Your claimed pull request #1 /);
