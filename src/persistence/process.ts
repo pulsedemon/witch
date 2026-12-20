@@ -8,8 +8,8 @@ import type { ConversationStore } from './store.js';
 
 const execute = promisify(execFile);
 
-// kinfo_proc is 648 bytes. with no pids this reads KERN_PROC_ALL, else KERN_PROC_PID for each.
-const kernelProcesses = `
+// macOS returns 648-byte kinfo_proc records
+const processReader = `
 sub processes {
   my ($mib, $length) = @_;
   my $size = pack('Q', 0);
@@ -19,6 +19,10 @@ sub processes {
   syscall(202, $mib, $length, $buffer, $size, 0, 0) == 0 or die "Cannot read processes: $!";
   return map { substr($buffer, $_ * 648, 648) } 0 .. unpack('Q', $size) / 648 - 1;
 }
+`;
+
+// KERN_PROC_PID for each requested pid, or KERN_PROC_ALL without a list
+const kernelProcesses = `${processReader}
 # ps lists no pid 0, the kernel itself
 my @records = grep { unpack('i', substr($_, 40, 4)) != 0 } (@ARGV
   ? map { processes(pack('i*', 1, 14, 1, $_), 4) } @ARGV
@@ -39,15 +43,22 @@ for my $record (@records) {
 }
 `;
 
-/** a command printing each process as a `pid pgid state` line, the state starting with Z for a zombie, from the kernel on macOS. */
+/**
+ * prints `pid pgid state` lines for the parent's group on macOS and all processes on Linux.
+ * a zombie's state starts with Z.
+ */
 export const membershipQuery: readonly string[] =
   process.platform === 'linux'
     ? ['/bin/ps', '-A', '-o', 'pid=,pgid=,stat=']
     : [
         '/usr/bin/perl',
         '-e',
-        `${kernelProcesses}
-for my $record (@records) {
+        `${processReader}
+# this reader runs in its own group. its parent, the guard, leads the group to check.
+# a sandbox can allow KERN_PROC_PGRP while denying KERN_PROC_ALL.
+my $group = getpgrp(getppid());
+die "Cannot read the guard's process group: $!" if $group == -1;
+for my $record (processes(pack('i*', 1, 14, 2, $group), 4)) {
   print join(' ',
     unpack('i', substr($record, 40, 4)),
     unpack('i', substr($record, 564, 4)),
@@ -137,9 +148,7 @@ export async function processArguments(
   const { stdout } = await execute(
     '/usr/bin/perl',
     ['-e', argumentsQuery, '--', ...pids.map(String)],
-    options.timeout === undefined
-      ? {}
-      : { timeout: options.timeout, killSignal: 'SIGKILL' },
+    kernelOptions(options),
   );
 
   const fields = stdout.split('\0');
@@ -408,6 +417,8 @@ export async function ps(
   pids?: number[],
   options: { environment?: boolean; timeout?: number } = {},
 ): Promise<string[]> {
+  if (pids?.length === 0) return [];
+
   try {
     const { stdout } = await execute(
       '/bin/ps',
@@ -437,12 +448,37 @@ export async function ps(
 
     return stdout.split('\n').filter(Boolean);
   } catch (error) {
-    // ps exits 1 when none of the listed processes still runs. a full listing always holds Witch, so there it failed
-    if (pids && error instanceof Error && 'code' in error && error.code === 1)
+    // ps exits 1 without a diagnostic when none of the requested pids exists
+    if (
+      pids &&
+      error instanceof Error &&
+      'code' in error &&
+      error.code === 1 &&
+      'stderr' in error &&
+      error.stderr === ''
+    )
       return [];
 
     throw error;
   }
+}
+
+async function processStates(pids: number[], options: { timeout?: number }) {
+  // macOS ps reads the whole table for multiple pids, so one blocked process can stall it
+  if (process.platform !== 'linux' && pids.length > 1)
+    return kernelTable(pids, options);
+
+  const lines = await ps('pid=,stat=,lstart=', pids, options);
+
+  return lines.map((line) => {
+    const [, pid, state, started] = /^\s*(\d+)\s+(\S+)\s+(.+?)\s*$/.exec(line)!;
+
+    return {
+      pid: Number(pid),
+      started: started!,
+      zombie: state!.startsWith('Z'),
+    };
+  });
 }
 
 /** Witch's own identity from the first read that included it, since a running process keeps its pid and start. */
@@ -464,16 +500,8 @@ export async function identifyProcesses(
 
   if (!probed.length) return identities;
 
-  // ps -p with one pid reads only that process, but with more it reads the whole table, which one blocked process stalls
-  if (process.platform !== 'linux' && probed.length > 1)
-    for (const { pid, started } of await kernelTable(probed, options))
-      identities.set(pid, { pid, started });
-  else
-    for (const line of await ps('pid=,lstart=', probed, options)) {
-      const [, id, started] = /^\s*(\d+)\s+(.+?)\s*$/.exec(line)!;
-      const pid = Number(id);
-      identities.set(pid, { pid, started: started! });
-    }
+  for (const { pid, started } of await processStates(probed, options))
+    identities.set(pid, { pid, started });
 
   own ??= identities.get(process.pid);
 
@@ -570,7 +598,12 @@ export async function runs(
   recorded: ProcessIdentity,
   options: { timeout?: number } = {},
 ): Promise<boolean> {
-  return sameProcess(await identifyProcess(recorded.pid, options), recorded);
+  if (recorded.pid === process.pid)
+    return sameProcess(await identifyProcess(recorded.pid, options), recorded);
+
+  const [row] = await processStates([recorded.pid], options);
+
+  return !!row && !row.zombie && sameProcess(row, recorded);
 }
 
 /** `work`'s result, or undefined once `deadline`, a `performance.now()` time, passes first; a late result is dropped. */
@@ -581,10 +614,14 @@ export async function settleBefore<T>(
   let timer: NodeJS.Timeout | undefined;
 
   const expired = new Promise<undefined>((resolve) => {
-    timer = setTimeout(
-      () => resolve(undefined),
-      Math.max(0, deadline - performance.now()),
-    );
+    const check = () => {
+      const left = deadline - performance.now();
+
+      if (left > 0) timer = setTimeout(check, Math.ceil(left));
+      else resolve(undefined);
+    };
+
+    check();
   });
 
   try {
@@ -699,7 +736,8 @@ async function stopPreviousProcess(recorded: ProcessIdentity): Promise<void> {
 
 /** kills a recorded `!` command's group, then the group again once its shell exits, for a child forked as the first kill landed. */
 async function stopPreviousShell(recorded: ProcessIdentity): Promise<void> {
-  if (!(await runs(recorded))) return;
+  // an unreaped shell can still have live children in its group
+  if (!sameProcess(await identifyProcess(recorded.pid), recorded)) return;
 
   signalGroup(recorded.pid, 'SIGKILL');
   await ends(recorded, 'shell command');

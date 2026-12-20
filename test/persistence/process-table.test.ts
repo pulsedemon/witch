@@ -4,18 +4,28 @@ import type { ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test, vi } from 'vitest';
 import { promisify } from 'node:util';
+import { test, vi } from 'vitest';
 import {
   identifyProcesses,
   lstart,
+  membershipQuery,
   processArguments,
   processCommands,
   processTable,
+  ps,
+  runs,
+  settleBefore,
 } from '../../src/persistence/process.js';
 import type { ProcessRow } from '../../src/persistence/process.js';
 import { scratchProbeTimeout } from '../../src/persistence/scratch-usage.js';
 import { preloaded } from '../fixtures/perl.js';
+import { countProbes } from '../fixtures/probes.js';
+import {
+  expireProbe,
+  useProbeClock,
+  waitForProbe,
+} from '../fixtures/probe-clock.js';
 import {
   holdPs,
   pauseProbe,
@@ -23,6 +33,10 @@ import {
 } from '../fixtures/processes.js';
 import { scratch } from '../fixtures/scratch.js';
 import { settled, within } from '../fixtures/within.js';
+
+vi.mock('node:child_process', async (original) =>
+  (await import('../fixtures/probe-clock.js')).clockedProbes(original),
+);
 
 const darwin = process.platform === 'darwin';
 const run = promisify(execFile);
@@ -164,32 +178,87 @@ test('a start reads as ps lstart in UTC, its day padded with a space', () => {
   }
 });
 
+test('a pid-filtered ps read distinguishes missing processes from invalid columns', async () => {
+  const exited = spawn('/usr/bin/true', [], { stdio: 'ignore' });
+  await once(exited, 'close');
+  assert.deepEqual(await ps('pid=', [exited.pid!]), []);
+  await assert.rejects(ps('bogus=', [process.pid]), { code: 1, stderr: /\S/ });
+  const empty = await countProbes(() => ps('pid=', []));
+  assert.deepEqual(empty.value, []);
+  assert.equal(empty.ps, 0);
+});
+
+test('a zombie keeps its identity but no longer runs', async (t) => {
+  const { plain, zombie } = await fixtures(t.onTestFinished);
+  const identities = await identifyProcesses([plain, zombie]);
+  const live = identities.get(plain);
+  const dead = identities.get(zombie);
+  assert.ok(live && dead);
+  assert.equal(await runs(live), true);
+  assert.equal(await runs({ ...live, started: 'another start' }), false);
+  assert.equal(await runs(dead), false);
+});
+
+test('an early timer wakeup leaves a fractional deadline open until the clock reaches it', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const now = vi.spyOn(performance, 'now').mockReturnValue(0);
+  const work = Promise.withResolvers<string>();
+  const reading = settleBefore(work.promise, 2.9);
+  const expired = settleBefore(new Promise<never>(() => {}), 2.9);
+  const done = settled(expired);
+  now.mockReturnValue(2.5);
+  await vi.advanceTimersByTimeAsync(3);
+  assert.equal(done(), false);
+  work.resolve('on time');
+  assert.equal(await reading, 'on time');
+  now.mockReturnValue(3);
+  await vi.advanceTimersByTimeAsync(1);
+  assert.equal(done(), true);
+  assert.equal(await expired, undefined);
+  assert.equal(vi.getTimerCount(), 0);
+});
+
 test.runIf(darwin)(
   'a kernel read that outlasts its timeout is killed, and a table read reports it unanswered',
-  async () => {
+  async (t) => {
+    useProbeClock();
+
     const killed = async (
+      name: string,
       read: (timeout: number) => Promise<unknown>,
       error: object,
     ) => {
       const paused = pauseProbe((child) => child.spawnfile === '/usr/bin/perl');
+      t.onTestFinished(paused.close);
 
       try {
-        await assert.rejects(read(100), error);
+        const rejected = assert.rejects(read(100), error);
+        const child = await waitForProbe(paused.started, rejected, name);
+        const closed = once(child, 'close');
+        await expireProbe(child, 100);
+        await rejected;
+        await closed;
+        assert.equal(child.signalCode, 'SIGKILL');
       } finally {
         await paused.close();
       }
     };
 
-    await killed((timeout) => processTable({ timeout }), {
+    await killed('process table read', (timeout) => processTable({ timeout }), {
       message: "The process table didn't answer within 0.1 s.",
     });
 
-    await killed((timeout) => processCommands(undefined, { timeout }), {
-      message: "Process commands didn't answer within 0.1 s.",
-    });
+    await killed(
+      'process commands read',
+      (timeout) => processCommands(undefined, { timeout }),
+      {
+        message: "Process commands didn't answer within 0.1 s.",
+      },
+    );
 
     // two pids, so the read goes to the kernel rather than ps -p. coordination reads a timeout from this shape
     await killed(
+      'batch identity read',
       (timeout) => identifyProcesses([1, process.ppid], { timeout }),
       {
         killed: true,
@@ -326,6 +395,45 @@ test.runIf(darwin)(
 );
 
 test.runIf(darwin)(
+  "the guard's listing sees only its parent's group when the sandbox denies the full process table",
+  async (t) => {
+    const { plain, zombie } = await fixtures(t.onTestFinished);
+    const [parent] = await psRows([process.pid]);
+    assert.ok(parent);
+
+    const listing = `
+my $all = pack('i*', 1, 14, 0);
+my $size = pack('Q', 0);
+syscall(202, $all, 3, 0, $size, 0, 0) == -1 && $!{EPERM} or die "expected KERN_PROC_ALL to be denied";
+setpgrp(0, 0) or die $!;
+exec { $ARGV[0] } @ARGV;
+die $!;
+`;
+
+    const { stdout } = await run(
+      '/usr/bin/sandbox-exec',
+      [
+        '-p',
+        '(version 1)(allow default)(deny sysctl-read (sysctl-name "kern.proc.all"))',
+        '/usr/bin/perl',
+        '-e',
+        listing,
+        ...membershipQuery,
+      ],
+      { env: {}, signal: t.signal },
+    );
+
+    const rows = stdout.trim().split('\n');
+    assert.ok(rows.includes(`${process.pid} ${parent.pgid} R`));
+    assert.ok(rows.includes(`${plain} ${parent.pgid} R`));
+    assert.ok(rows.includes(`${zombie} ${parent.pgid} Z`));
+
+    for (const row of rows)
+      assert.equal(row.split(' ')[1], String(parent.pgid));
+  },
+);
+
+test.runIf(darwin)(
   'the kernel table gives each field ps does for a session leader, a plain child and a zombie',
   async (t) => {
     const f = await fixtures(t.onTestFinished);
@@ -440,6 +548,34 @@ test.runIf(darwin)(
     assert.match(lines[0]!, /WITCH_KERNEL_MARK=marked/);
     assert.match(lines[0]!, /one two\tthree/);
     assert.match(lines[1]!, /^\d+ <defunct>$/);
+  },
+);
+
+test.runIf(darwin)(
+  'a batch of process arguments can exceed 1 MiB',
+  async (t) => {
+    const padding = 'x'.repeat(300_000);
+
+    const children = Array.from({ length: 4 }, () =>
+      spawn('/usr/bin/perl', ['-e', '<STDIN>', '--', padding], {
+        env: {},
+        stdio: ['pipe', 'ignore', 'ignore'],
+      }),
+    );
+
+    const closed = children.map((child) => once(child, 'close'));
+
+    t.onTestFinished(async () => {
+      for (const child of children) child.stdin.end();
+
+      await Promise.all(closed);
+    });
+
+    await Promise.all(children.map((child) => once(child, 'spawn')));
+    const pids = children.map((child) => child.pid!);
+    const args = await processArguments(pids, { timeout: scratchProbeTimeout });
+
+    for (const pid of pids) assert.ok(args.get(pid)?.at(-1) === padding);
   },
 );
 
