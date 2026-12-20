@@ -24,7 +24,7 @@ const inherited = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE'];
  * a read-only agent on `model`. denying everything else denies `external_directory`, which opencode asks for a path
  * outside the working directory and the project directory it resolves, by path name. grep and glob check only their
  * pattern inside those, so the wrapper refuses a launch where they overlap the directory holding Witch's control directory.
- * a symlink inside them passes every one of these checks; the launch's read denial covers it.
+ * a symlink inside them passes those checks. on macOS the launch sandbox denies reads through it.
  */
 export function familiarConfig(model: string) {
   const reference = `${opencodeProvider}/${model}`;
@@ -35,7 +35,7 @@ export function familiarConfig(model: string) {
     update: 'disable',
     share: 'disabled',
     providers: {
-      // every request, titles included, goes only to endpoints that keep no data and don't collect it for training
+      // ask OpenRouter for zero retention and no training data collection, including for session titles
       [opencodeProvider]: {
         body: { provider: { zdr: true, data_collection: 'deny' } },
       },
@@ -285,8 +285,18 @@ export async function startServer({
   const exit = watchChild(child);
 
   const stop = async () => {
-    await terminateChild(child, exit.closed, stopDeadline());
-    // past a confirmed exit only: a server that outlived the stop still has its database here, and a later launch removes it
+    try {
+      await terminateChild(child, exit.closed, stopDeadline());
+    } catch (error) {
+      // a surviving server holds its own lock. leave its home for the next sweep without keeping the wrapper alive
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.unref();
+      await lock.close();
+
+      throw error;
+    }
+
     await remove();
   };
 
