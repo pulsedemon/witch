@@ -864,7 +864,11 @@ export async function runControl(
       };
     } else if (call.action.kind === 'review-files') {
       const { files, outgoing, head, context, expandedBase } = call.action;
-      const outgoingPatch = await readPatch(outgoing, '--outgoing');
+
+      const outgoingPatch =
+        expandedBase === undefined
+          ? await readPatch(outgoing, '--outgoing')
+          : undefined;
 
       const declined =
         call.action.declined === undefined

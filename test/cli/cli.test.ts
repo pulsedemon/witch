@@ -842,6 +842,7 @@ test('--review sends its file argument through the bound mailbox and prints the 
     const repair = `${prefix} --review c.md --repair-head ${repairHead}`;
     const expandedBase = 'b7'.repeat(20);
     const expanded = `${prefix} --review '' --expanded-base ${expandedBase}`;
+    const missing = join(directory, 'missing.md');
     const context = join(directory, 'repair.diff');
 
     const repairContext =
@@ -855,7 +856,7 @@ test('--review sends its file argument through the bound mailbox and prints the 
       `${declined} ${quote(declines)} --outgoing ${quote(patch)}`,
       repair,
       `${repair} --repair-context ${quote(context)} --outgoing ${quote(patch)} --declined ${quote(declines)}`,
-      `${expanded} --declined ${quote(declines)}`,
+      `${expanded} --declined ${quote(declines)} --outgoing ${quote(missing)}`,
     ]) {
       const carried = await run(`${command} --json`);
       assert.equal(carried.code, 0, carried.stderr);
@@ -901,7 +902,6 @@ test('--review sends its file argument through the bound mailbox and prints the 
     await writeFile(largePatch, 'é'.repeat(256 * 1024 + 1));
     const nul = join(directory, 'nul.diff');
     await writeFile(nul, 'contains\0a NUL byte');
-    const missing = join(directory, 'missing.md');
     // nothing writes to it, so a blocking open would never return
     const fifo = join(directory, 'fifo');
     await once(spawn('mkfifo', [fifo]), 'exit');
