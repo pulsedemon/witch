@@ -271,7 +271,7 @@ export async function runOpencodeFamiliar(
         case 'session.model.selected': {
           if (event.data.sessionID !== session) return;
 
-          const { id, providerID } = event.data.model;
+          const { id, providerID, variant } = event.data.model;
 
           // another provider's copy of the model would run without OpenRouter's zero-retention request
           if (id !== model || providerID !== opencodeProvider)
@@ -280,12 +280,15 @@ export async function runOpencodeFamiliar(
                 `opencode selected ${providerID}/${id} in place of ${opencodeProvider}/${model}.`,
               ),
             );
+          else if (effort && variant !== effort)
+            fail(
+              new Error(
+                `opencode selected ${variant ?? 'no'} effort in place of ${effort}.`,
+              ),
+            );
           else selected.resolve();
 
-          progress = withEffort(
-            { ...progress, model: id },
-            event.data.model.variant,
-          );
+          progress = withEffort({ ...progress, model: id }, variant);
 
           break;
         }
@@ -377,8 +380,8 @@ export async function runOpencodeFamiliar(
 
     void listening.catch(() => {});
 
-    const duringRun = <T>(work: Promise<T>) =>
-      Promise.race([work, listening, closed, aborted]);
+    const duringRun = <T>(...work: Promise<T>[]) =>
+      Promise.race([...work, listening, closed, aborted]);
 
     // subscribe before selecting the model. the event and the HTTP response can arrive in either order
     await duringRun(connected.promise);
@@ -386,7 +389,13 @@ export async function runOpencodeFamiliar(
     await duringRun(client.setModel(session, model, effort, abort.signal));
     await duringRun(selected.promise);
     abort.signal.throwIfAborted();
-    await duringRun(client.prompt(session, prompt, abort.signal));
+
+    // a terminal event also confirms delivery when the prompt response stays open
+    await duringRun(
+      client.prompt(session, prompt, abort.signal),
+      ended.promise,
+    );
+
     clearTimeout(startup);
     reports.push(progress);
     await duringRun(ended.promise);
