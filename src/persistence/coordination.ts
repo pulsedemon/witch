@@ -458,6 +458,7 @@ export class CoordinationStore {
     answers: readonly PeerAnswer[],
     deadline: number,
     preserveAnswered = false,
+    onCloseError?: (error: unknown) => void,
   ): Promise<PeerRequest[]> {
     return this.transact(peerRequests, deadline, async (requests) => {
       const updates = new Map<number, PeerRequest>();
@@ -493,6 +494,7 @@ export class CoordinationStore {
       return {
         result,
         next: requests.map((request, index) => updates.get(index) ?? request),
+        onCloseError,
       };
     });
   }
@@ -1353,7 +1355,10 @@ export class CoordinationStore {
     );
   }
 
-  /** runs `change` on the list under the lock, writing the `next` it returns after a last deadline check. */
+  /**
+   * runs `change` under the lock and checks the deadline before writing `next`.
+   * only a successful write lets `onCloseError` handle a lock close failure in place of a rejection.
+   */
   private async transact<T, R>(
     stored: StoredList<T>,
     deadline: number,

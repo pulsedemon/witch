@@ -30,6 +30,7 @@ import {
   answerTurns,
   ask,
   claimed,
+  isPeerAnswer,
   listed,
   notice,
   owners,
@@ -44,7 +45,9 @@ import {
 beforeEach(servePeerRequests);
 
 const prompts = (client: Client) =>
-  client.a.inputs.map(({ prompt, author }) => (author ? 'answer' : prompt));
+  client.a.inputs.map((input) =>
+    isPeerAnswer(input) ? 'answer' : input.prompt,
+  );
 
 /** the request reached B, which stays held through another refresh. */
 async function holds(
@@ -113,6 +116,7 @@ test('idle owner answers in one attributed turn', async (t) => {
   await refreshed(b);
   await waitForAnswers(b, t.signal);
   const [input] = answerTurns(b);
+  assert.equal(input!.author, 'witch');
   assert.equal(input!.prompt, answerInstruction);
 
   assert.ok(
@@ -474,30 +478,35 @@ test('a restored queue holds answer turns until the composer takes it, which wak
   await waitForAnswers(restarted, t.signal);
 });
 
-for (const timing of [
-  'before verification',
-  'after stamping',
-  'before the next tick',
+const changeOrigin = (f: Fixture) =>
+  git(
+    '-C',
+    join(f.root, 'B'),
+    'remote',
+    'set-url',
+    'origin',
+    join(f.root, 'other'),
+  );
+
+for (const { before, refresh } of [
+  { before: true, refresh: true },
+  { before: true, refresh: false },
+  { before: false, refresh: true },
+  { before: false, refresh: false },
 ]) {
-  test(`an origin change ${timing} prevents an automatic answer`, async (t) => {
+  const timing = before ? 'before verification' : 'after stamping';
+  const tick = refresh ? 'with' : 'without';
+
+  test(`an origin change ${timing} prevents an automatic answer ${tick} a discovery tick`, async (t) => {
     const { f, a, b, claim, refreshes } = await owners(t.onTestFinished);
     const request = await ask(a, claim, 'Same project?');
     const registry = b.coordination['registry'];
     const attempt = registry.attemptPeerRequests.bind(registry);
     const begin = vi.spyOn(b.coordination, 'beginAnswer');
     const answer = vi.spyOn(b.coordinator['turns'], 'answerPeers');
-    const before = timing === 'before verification';
-    const refresh = timing !== 'before the next tick';
 
     const move = async () => {
-      await git(
-        '-C',
-        join(f.root, 'B'),
-        'remote',
-        'set-url',
-        'origin',
-        join(f.root, 'other'),
-      );
+      await changeOrigin(f);
 
       if (!refresh) return;
 
@@ -535,22 +544,80 @@ for (const timing of [
     assert.equal(!!saved.attemptedAt, !before);
     assert.equal(saved.answer, undefined);
 
-    const owner = (await f.registry.presences()).find(
-      ({ id }) => id === request.to,
-    );
+    if (before && !refresh)
+      assert.notEqual(b.coordination['active']!.project, request.project);
+    else {
+      const owner = (await f.registry.presences()).find(
+        ({ id }) => id === request.to,
+      );
 
-    assert.ok(owner);
-    assert.equal(owner.project !== request.project, refresh);
+      assert.ok(owner);
+      assert.equal(owner.project !== request.project, refresh);
+    }
 
     assert.deepEqual(
       await begin.mock.results[0]?.value,
-      refresh ? [] : [saved],
+      before || refresh ? [] : [saved],
     );
 
     assert.equal(await answer.mock.results[0]?.value, false);
     assert.deepEqual(answerTurns(b), []);
   });
 }
+
+for (const timing of ['context usage', 'native setup'])
+  test(`an origin change during ${timing} keeps the admitted batch out of native input`, async (t) => {
+    const { f, a, b, claim } = await owners(t.onTestFinished);
+    const request = await ask(a, claim, 'Same project?');
+    const answer = vi.spyOn(b.coordinator['turns'], 'answerPeers');
+    const session = b.a.sessions.at(-1)!.session;
+
+    if (timing === 'context usage')
+      vi.spyOn(session, 'contextUsage').mockImplementationOnce(async () => {
+        await changeOrigin(f);
+
+        return undefined;
+      });
+    else {
+      const send = session.send.bind(session);
+
+      vi.spyOn(session, 'send').mockImplementationOnce(async (...args) => {
+        await changeOrigin(f);
+
+        return send(...args);
+      });
+    }
+
+    await refreshRequests(b.coordination);
+    await b.coordinator['delivery'].drained;
+    const scope = await f.memory.scopePaths(join(f.root, 'B'));
+    assert.notEqual(scope.project, request.project);
+    const saved = await stored(f, request);
+    assert.ok(saved.attemptedAt);
+    assert.equal(saved.answer, undefined);
+    assert.equal(await answer.mock.results[0]?.value, false);
+    assert.deepEqual(b.a.inputs, []);
+  });
+
+test('an owner session closed during the usage check reports no answer progress', async (t) => {
+  const { f, a, b, claim } = await owners(t.onTestFinished);
+  const request = await ask(a, claim, 'Still there?');
+  const answer = vi.spyOn(b.coordinator['turns'], 'answerPeers');
+  const session = b.a.sessions.at(-1)!.session;
+
+  vi.spyOn(session, 'contextUsage').mockImplementationOnce(async () => {
+    await session.close();
+
+    return undefined;
+  });
+
+  await refreshRequests(b.coordination);
+  await b.coordinator['delivery'].drained;
+  assert.ok(session.closed);
+  assert.ok((await stored(f, request)).attemptedAt);
+  assert.equal(await answer.mock.results[0]?.value, false);
+  assert.deepEqual(b.a.inputs, []);
+});
 
 for (const after of [false, true])
   test(`closing ${after ? 'after' : 'before'} the attempt stamp admits no answer`, async (t) => {
@@ -583,7 +650,8 @@ for (const after of [false, true])
     assert.equal(saved.answer, undefined);
     assert.deepEqual(b.a.inputs, []);
 
-    if (!after) {
+    if (after) assert.equal(b.coordination.snapshot.error, undefined);
+    else {
       await assert.rejects(attempts.mock.results[0]!.value, {
         message:
           'This control activation is no longer current. Use the prefix from the current Witch context.',

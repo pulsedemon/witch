@@ -83,11 +83,9 @@ const purposes = {
 
 type TurnKind = keyof typeof purposes;
 
-const unsentInput = (): TurnResult => ({
-  status: 'interrupted',
-  text: '',
-  inputUnsent: true,
-});
+function unsentInput(): TurnResult {
+  return { status: 'interrupted', text: '', inputUnsent: true };
+}
 
 interface TurnOptions extends TurnNotice {
   placement?: TurnPlacement;
@@ -655,7 +653,7 @@ export class TurnRunner {
         if (!requests.length) return;
 
         const turn = await this.run(answerInstruction, 'answer', { requests });
-        ran = !turn?.inputUnsent;
+        ran = !!turn && !turn.inputUnsent;
       })
       .finally(() => this.host.publish({ answering: false }));
 
@@ -1140,6 +1138,7 @@ export class TurnRunner {
                 );
 
               const turnContext = withReportInstruction(input.context);
+              const beforeContext = reports?.beforeContext;
 
               const dispatch = () => {
                 if (over() || blocked() || (bound && checking.aborted))
@@ -1164,16 +1163,17 @@ export class TurnRunner {
                       placement,
                       dispatch,
                       turnContext === undefined ? 'input' : 'context',
-                      {
-                        submitted: join,
-                        choice,
-                        beforeContext: reports?.beforeContext,
-                      },
+                      { submitted: join, choice, beforeContext },
                     )
                   : undefined;
 
               const sending = session.send(input.prompt, {
                 ...submission,
+                ...(answer && {
+                  canStart: async () =>
+                    (await this.memory.scopePaths(conversation.cwd)).project ===
+                    scope.project,
+                }),
                 skill: skillCall(prompt, this.host.snapshot().skills),
                 context: turnContext,
                 ...(report?.handoff && { canInjectContext: checked }),

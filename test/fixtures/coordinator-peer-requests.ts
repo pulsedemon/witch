@@ -25,7 +25,7 @@ export function servePeerRequests() {
   serveControlRequests();
   const delay = timers.setTimeout;
 
-  // keep the ledger lock's single-argument 25 ms retry on its own clock.
+  // poll for control replies on the next event loop turn. the ledger lock's one-argument retry keeps its real timer.
   const poll = vi
     .spyOn(timers, 'setTimeout')
     .mockImplementation((...args) =>
@@ -92,8 +92,11 @@ export async function owners(
 /** a full context refresh renotifies while requests are answerable. */
 export const refreshed = (client: Client) => client.coordination.context();
 
+export const isPeerAnswer = (input: Client['a']['inputs'][number]) =>
+  input.purpose === 'peer-answer';
+
 export const answerTurns = (client: Client) =>
-  client.a.inputs.filter(({ author }) => author === 'witch');
+  client.a.inputs.filter(isPeerAnswer);
 
 export const notice = (client: Client, id: string) =>
   client.coordinator.snapshot.items.find((item) => item.id === id);

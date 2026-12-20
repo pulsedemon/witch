@@ -607,9 +607,8 @@ export class SessionCoordination {
       return await this.serialize(async () => {
         const active = this.admit();
         const scope = activationOwner(active);
-
-        const current = () =>
-          this.admit() === active && active.project === scope.project;
+        const current = () => this.current(active, scope.project);
+        const deadline = Date.now() + transactionBudget;
 
         const { attempted, requests } = await this.change(
           undefined,
@@ -617,11 +616,15 @@ export class SessionCoordination {
             this.registry.attemptPeerRequests(
               scope.project,
               scope.conversation,
-              Date.now() + transactionBudget,
+              deadline,
               verify,
               (error) => this.fail('peer-admission', error),
             ),
           async () => {
+            this.admit();
+            await this.refreshProject(active, deadline);
+            this.admit();
+
             if (!current())
               throw new Error(
                 'The conversation changed before its peer requests were admitted.',
@@ -629,7 +632,7 @@ export class SessionCoordination {
           },
         );
 
-        if (!current()) return [];
+        if (!active.accepting || !current()) return [];
 
         this.events.recordRequests(scope, requests);
 
@@ -652,6 +655,7 @@ export class SessionCoordination {
           answers,
           Date.now() + transactionBudget,
           true,
+          (error) => this.fail('peer-requests', error),
         );
       } catch (error) {
         if (!(error instanceof DeadlineExpired)) throw error;

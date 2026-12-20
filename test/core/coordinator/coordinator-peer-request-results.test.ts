@@ -39,6 +39,7 @@ import {
   answerTurns,
   ask,
   claimed,
+  isPeerAnswer,
   listed,
   notice,
   owners,
@@ -122,7 +123,7 @@ test('answer turns keep pending context, handoffs, merges and answers, and the c
 
   await onChange(
     b.coordinator.subscribe,
-    () => b.b.inputs.some(({ author }) => author === 'witch') && settled(b),
+    () => b.b.inputs.some(isPeerAnswer) && settled(b),
     t.signal,
   );
 
@@ -137,7 +138,7 @@ test('answer turns keep pending context, handoffs, merges and answers, and the c
     'These peer requests have recorded answers',
   ];
 
-  const answered = b.b.inputs.find(({ author }) => author === 'witch')!;
+  const answered = b.b.inputs.find(isPeerAnswer)!;
 
   for (const paragraph of paragraphs)
     assert.ok(!answered.context!.includes(paragraph), paragraph);
@@ -572,24 +573,12 @@ test('a failed turn cleanup still removes the request file', async (t) => {
   });
 });
 
-test('a committed admission reports a lock close failure and answers once', async (t) => {
-  const { f, a, b, claim } = await owners(t.onTestFinished);
-  const request = await ask(a, claim, 'Still there?');
-
-  const registry = b.coordination['registry'] as unknown as {
+function failNextLockClose(client: Client) {
+  const registry = client.coordination['registry'] as unknown as {
     lock(deadline: number): Promise<FileHandle>;
   };
 
   const lock = registry.lock.bind(registry);
-  const errors = new Set<string>();
-
-  t.onTestFinished(
-    b.coordination.subscribe(() => {
-      const { error } = b.coordination.snapshot;
-
-      if (error) errors.add(error);
-    }),
-  );
 
   vi.spyOn(registry, 'lock').mockImplementationOnce(async (deadline) => {
     const handle = await lock(deadline);
@@ -603,16 +592,69 @@ test('a committed admission reports a lock close failure and answers once', asyn
 
     return handle;
   });
+}
 
+for (const write of ['admission', 'answer'])
+  test(`a committed ${write} reports a lock close failure and completes the turn once`, async (t) => {
+    const { f, a, b, claim } = await owners(t.onTestFinished);
+    const request = await ask(a, claim, 'Still there?');
+    const errors = new Set<string>();
+    const turn = vi.spyOn(b.coordinator['turns'], 'run');
+
+    t.onTestFinished(
+      b.coordination.subscribe(() => {
+        const { error } = b.coordination.snapshot;
+
+        if (error) errors.add(error);
+      }),
+    );
+
+    if (write === 'admission') failNextLockClose(b);
+    else {
+      const registry = b.coordination['registry'];
+      const reply = registry.answerPeers.bind(registry);
+
+      vi.spyOn(registry, 'answerPeers').mockImplementationOnce((...args) => {
+        failNextLockClose(b);
+
+        return reply(...args);
+      });
+    }
+
+    await refreshRequests(b.coordination);
+    await b.coordinator['delivery'].drained;
+    const saved = await stored(f, request);
+    assert.ok(errors.has('Peer lock close failed'));
+    assert.equal((await turn.mock.results[0]?.value)?.status, 'completed');
+    assert.ok(saved.attemptedAt);
+    assert.equal(saved.answer?.message, 'Done.');
+    await refreshed(b);
+    await b.coordinator['delivery'].drained;
+    assert.equal(answerTurns(b).length, 1);
+  });
+
+test('quiescing after admission preserves the lock close error', async (t) => {
+  const { f, a, b, claim } = await owners(t.onTestFinished);
+  const request = await ask(a, claim, 'Still there?');
+  let quiescing: Promise<() => void> | undefined;
+
+  t.onTestFinished(
+    b.coordination.subscribe(() => {
+      if (b.coordination.snapshot.error === 'Peer lock close failed')
+        quiescing ??= b.coordination.quiesce();
+    }),
+  );
+
+  failNextLockClose(b);
   await refreshRequests(b.coordination);
   await b.coordinator['delivery'].drained;
+  assert.ok(quiescing);
+  await quiescing;
+  assert.equal(b.coordination.snapshot.error, 'Peer lock close failed');
   const saved = await stored(f, request);
-  assert.ok(errors.has('Peer lock close failed'));
   assert.ok(saved.attemptedAt);
-  assert.equal(saved.answer?.message, 'Done.');
-  await refreshed(b);
-  await b.coordinator['delivery'].drained;
-  assert.equal(answerTurns(b).length, 1);
+  assert.equal(saved.answer, undefined);
+  assert.deepEqual(answerTurns(b), []);
 });
 
 test('a failed admission clears and retries', async (t) => {
