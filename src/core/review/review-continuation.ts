@@ -57,7 +57,7 @@ export const reviewReport = ({
 /** keep the evidence with the continuation even when a review stops partway through. */
 export async function runRequestedReview(
   continuation: ReviewContinuation,
-  { declined, outgoingPatch }: ReviewCarried,
+  { declined, outgoingPatch, expandedBase }: ReviewCarried,
   pending: PendingCapture | undefined,
   tip: string | undefined,
   run: (options: ReviewRequest) => Promise<boolean>,
@@ -93,7 +93,6 @@ export async function runRequestedReview(
   }
 
   let blocked = false;
-  let base: string | undefined;
 
   const settled = await run({
     declined,
@@ -111,9 +110,11 @@ export async function runRequestedReview(
         feedback: {
           batch,
           tip,
-          expansion: pending.expansion,
+          expansion: pending.expansion && {
+            ...pending.expansion,
+            base: expandedBase!,
+          },
           handOff: (value) => (continuation.expansion = value),
-          verifiedBase: (value) => (base = value),
         },
       }),
   });
@@ -122,7 +123,7 @@ export async function runRequestedReview(
     continuation.verification = {
       batch,
       tip,
-      base: settled ? base : undefined,
+      base: settled ? expandedBase : undefined,
     };
 
   return { settled, blocked };
@@ -175,7 +176,7 @@ export function continuationInstruction(
   if (pending) return instruction;
 
   if (expansion && review)
-    instruction += `\n\nWitch requires expanded verification for this batch. This outcome does not authorize a push. Recheck the numbered blockers and the authority for each fix. Finish the authorized fixes, verify them, and commit only this batch's changes on ${expansion.tip}. Request /review from the checkout root. Cover the union of paths changed by outgoing commits outside the published base's history and paths changed from each merge base of the published base and prepared tip to that tip. Include paths in the published pull request's diff whose entries changed between its published head and the prepared tip. Outgoing merge commits contribute paths that differ from all parents. Name every path in that union still present at the tip, including paths changed on the published pull request before this batch. Use --review '' only when the union contains deletions and no paths still present at the tip. Pass no --outgoing, which this review ignores. End this turn after admission without pushing, posting fix replies, or writing the receipt. If you cannot make the required fix or the request is refused, record the affected findings as blocked and give the reason.`;
+    instruction += `\n\nWitch requires expanded verification for this batch. This outcome does not authorize a push. Recheck the numbered blockers and the authority for each fix. Finish the authorized fixes, verify them, and commit only this batch's changes on ${expansion.tip}. Query GitHub GraphQL once for the bound pull request's baseRef.target.oid. Use that exact ID for coverage and secret screening, then pass it as --expanded-base <full commit ID> with --review from the checkout root. Cover the union of paths changed by outgoing commits outside the published base's history and paths changed from each merge base of the published base and prepared tip to that tip. Include paths in the published pull request's diff whose entries changed between its published head and the prepared tip. Outgoing merge commits contribute paths that differ from all parents. Name every path in that union still present at the tip, including paths changed on the published pull request before this batch. Use --review '' only when the union contains deletions and no paths still present at the tip. Pass no --outgoing, which this review ignores. End this turn after admission without pushing, posting fix replies, or writing the receipt. If you cannot make the required fix or the request is refused, record the affected findings as blocked and give the reason.`;
   else if (published?.pendingCorrection)
     instruction += `\n\nThe pull request publishes ${published.tip} without the full checked correction to ${verification!.tip}. This outcome does not authorize another push. Finish the remaining checked corrections, verify them and commit them. Request a fresh /review of the remaining changes against the current published head under the push review rule. End this turn after admission without pushing, posting fix replies or writing the receipt. If verification or admission fails, record the affected findings as blocked with the reason.`;
   else if (published)

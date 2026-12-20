@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { previewDocumentSchema } from '../preview.js';
+import { gitHubCommit } from '../review/github-reviews.js';
 import { tier, work } from '../runtime/routing.js';
 import type { Snapshot } from '../snapshot.js';
 import {
@@ -125,6 +126,12 @@ export const coordinationActionSchema = z.discriminatedUnion('kind', [
     declined: declined.optional(),
     repairHead,
     repairContext: patch('repair context'),
+  }),
+  z.object({
+    kind: z.literal('review-expanded'),
+    files: z.string(),
+    declined: declined.optional(),
+    expandedBase: gitHubCommit,
   }),
   z.object({ kind: z.literal('peers') }),
   z.object({
@@ -274,12 +281,14 @@ export type RouteAction = Extract<CoordinationAction, { kind: 'route' }>;
 export const isReviewAction = (action: CoordinationAction) =>
   action.kind === 'review' ||
   action.kind === 'review-declined' ||
-  action.kind === 'review-repair';
+  action.kind === 'review-repair' ||
+  action.kind === 'review-expanded';
 
 /** the evidence for a single review request. */
 export interface ReviewCarried {
   declined?: string;
   outgoingPatch?: string;
+  expandedBase?: string;
   repairHead?: string;
   repairContext?: string;
 }

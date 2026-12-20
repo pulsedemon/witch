@@ -8,6 +8,7 @@ import { ReviewLifetime } from './review-lifetime.js';
 import { errorMessage } from '../../errors.js';
 import type { ConflictReview } from '../repository/pr-repair.js';
 import type { SessionCoordination } from '../coordination/coordination.js';
+import type { ReviewCarried } from '../coordination/coordination-state.js';
 import {
   checkCommittedTexts,
   checkRepairComparisons,
@@ -97,10 +98,8 @@ export interface ReviewRequest {
   feedback?: {
     batch: ReviewBatch;
     tip: string;
-    expansion?: ReviewExpansion;
+    expansion?: ReviewExpansion & { base: string };
     handOff(expansion: ReviewExpansion): void;
-
-    verifiedBase(base: string): void;
   };
 }
 
@@ -168,11 +167,7 @@ interface ReviewHost extends Omit<ReviewRequest, 'finalCorrection'> {
 export class FileReviews {
   private current?: ReviewLifetime;
   private retained = new Set<ReviewLifetime>();
-  private pending?: {
-    argument: string;
-    declined?: string;
-    outgoingPatch?: string;
-  };
+  private pending?: ReviewCarried & { argument: string };
 
   constructor(
     private readonly failed: (error: unknown) => void,
@@ -223,9 +218,8 @@ export class FileReviews {
   /** records the agent's request, or refuses with the reason. */
   request(
     argument: string,
-    allowEmpty = false,
-    declined?: string,
-    outgoingPatch?: string,
+    expanding: boolean,
+    { declined, outgoingPatch, expandedBase }: ReviewCarried,
   ): void {
     if (this.busy)
       throw new Error(
@@ -237,13 +231,20 @@ export class FileReviews {
         `A /review of ${this.pending.argument} is already waiting to run. That request stands.`,
       );
 
-    if (
-      !(allowEmpty && argument === '') &&
-      !reviewNames(argument).some(Boolean)
-    )
+    if (expanding && !expandedBase)
+      throw new Error(
+        'Expanded verification requires --expanded-base with the screened base commit ID.',
+      );
+
+    if (!expanding && expandedBase !== undefined)
+      throw new Error(
+        'Only expanded feedback verification can supply --expanded-base.',
+      );
+
+    if (!(expanding && argument === '') && !reviewNames(argument).some(Boolean))
       throw new Error('Name the files to review.');
 
-    this.pending = { argument, declined, outgoingPatch };
+    this.pending = { argument, declined, outgoingPatch, expandedBase };
   }
 
   takeRequest() {
@@ -333,7 +334,6 @@ interface ReviewOutcome {
   reviewed?: ReviewedTargets;
   correctionDigests?: TargetDigests;
   expansion?: ReviewExpansion;
-  verifiedBase?: string;
 }
 
 function isReviewAbort(error: unknown, signal: AbortSignal): boolean {
@@ -371,8 +371,6 @@ async function runReviewCommand(
   if (outcome?.expansion) host.feedback?.handOff(outcome.expansion);
 
   if (!outcome?.ok) return false;
-
-  if (outcome.verifiedBase) host.feedback?.verifiedBase(outcome.verifiedBase);
 
   const { stop, declined, nonBlocking, remaining, directory } = outcome;
 
@@ -571,7 +569,7 @@ async function runReview(
     (await expandedTargets(
       root,
       feedback.batch.pullRequest,
-      expansion.tip,
+      expansion,
       feedback.tip,
       files,
       signal,
@@ -742,7 +740,6 @@ async function runReview(
       nonBlocking,
       remaining: known.length,
       directory,
-      ...(prepared && { verifiedBase: prepared.base }),
     };
   };
 

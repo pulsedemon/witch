@@ -778,7 +778,6 @@ test.for([
 
       verificationTip = feedback.tip;
       request!.retain('Verification settled.');
-      feedback.verifiedBase(baseCommit);
 
       if (!expand && !noCorrection) {
         await writeFile(file, corrected);
@@ -800,9 +799,10 @@ test.for([
   const expansion = 'Witch requires expanded verification';
   const deleted = expand && !drift;
   const target = directory ? 'plan.md/guide.md' : deleted ? '' : 'plan.md';
+  const paths = twoTargets ? 'plan.md guide.md' : target;
 
   const successor = () =>
-    coordination.requestReview!(twoTargets ? 'plan.md guide.md' : target);
+    coordination.requestReview!(paths, undefined, { expandedBase: baseCommit });
 
   let tip = '';
   let refused: Promise<void> | undefined;
@@ -1048,7 +1048,7 @@ test.for([
       prompt.includes('Finish the remaining checked corrections')
     ) {
       tip = await commit('remaining correction');
-      await successor();
+      await coordination.requestReview!(paths);
     }
 
     if (prompt.includes(expansion)) {
