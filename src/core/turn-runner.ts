@@ -1283,7 +1283,7 @@ export class TurnRunner {
         });
 
       // the store must save the restored batch before it removes the only other copy.
-      if ((vetoed || (back && command !== undefined)) && !silent)
+      if ((vetoed || (back && (command !== undefined || answer))) && !silent)
         this.host.display({ ...row, text: '', retracted: true });
 
       // matching a retracted row by text would mark an earlier identical prompt unread.

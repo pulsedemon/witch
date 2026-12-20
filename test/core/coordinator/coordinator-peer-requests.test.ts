@@ -597,6 +597,12 @@ for (const timing of ['context usage', 'native setup'])
     assert.equal(saved.answer, undefined);
     assert.equal(await answer.mock.results[0]?.value, false);
     assert.deepEqual(b.a.inputs, []);
+
+    assert.ok(
+      !b.coordinator.snapshot.items.some(({ text }) =>
+        text.startsWith('Witch started a turn to answer'),
+      ),
+    );
   });
 
 test('an owner session closed during the usage check reports no answer progress', async (t) => {
