@@ -62,7 +62,7 @@ const idSchema = z.string().uuid();
 const renotify = 100;
 /** how soon a failed read retries, and how often an inbox without a watch is read. */
 const interval = 250;
-/** how often a watched inbox is read anyway: a macOS directory watch has stayed silent for two minutes while clients touched their requests. */
+/** how long after a pass a watched inbox is read anyway: a macOS directory watch has stayed silent for two minutes while clients touched their requests. */
 const fallback = 1000;
 /** a handler's GitHub work ends this long before the request's deadline, so the reply is written in time. */
 export const replyMargin = 2000;
@@ -212,15 +212,6 @@ function read(file: string, protectedRead: boolean) {
 
 function sameFile(a: Stats, b: Stats | undefined): boolean {
   return a.dev === b?.dev && a.ino === b.ino && a.birthtimeMs === b.birthtimeMs;
-}
-
-function unchanged(a: Stats, b: Stats): boolean {
-  return (
-    sameFile(a, b) &&
-    a.size === b.size &&
-    a.ctimeMs === b.ctimeMs &&
-    a.mtimeMs === b.mtimeMs
-  );
 }
 
 function observed(file: Stats) {
@@ -454,7 +445,7 @@ function unknown(error: unknown) {
   );
 }
 
-/** reads its inbox on a change, when a handler settles, at an answered request's deadline, `interval` after a failed read, every `fallback` while watched and every `interval` while unwatched. */
+/** reads its inbox on a change, when a handler settles, at an answered request's deadline, `interval` after a failed read, and after each completed pass, `fallback` later while watched and `interval` later while unwatched. */
 export class ControlHost {
   private watcher?: FSWatcher;
   private timer?: ReturnType<typeof setTimeout>;
@@ -768,7 +759,8 @@ export class ControlHost {
 
       if (!listedFile) return;
 
-      if (entry && answered && unchanged(entry.rejected, listedFile.file))
+      // clients only rename a new file into place or touch its times, so identity alone tells a replacement
+      if (entry && answered && sameFile(entry.rejected, listedFile.file))
         return;
 
       const checked = Date.now();
@@ -784,8 +776,9 @@ export class ControlHost {
       // the old reply can disappear during the read and the open file can outlive its name
       const replied = entry ? await hasReply() : answered;
 
+      // act only on the file this read opened, which a rename may have replaced
       if (
-        entry &&
+        (entry || !('request' in loaded)) &&
         !sameFile(loaded.file, await files.lstat(path).catch(missing))
       )
         return;

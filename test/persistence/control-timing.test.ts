@@ -252,6 +252,8 @@ test('a loop blocked between a write and its read pass shows as active time from
     await host.drain();
     await watching(bound.directory);
     vi.advanceTimersByTime(2000);
+    // the fallback pass this starts must finish before the sample, so only the write's pass lists the request
+    await host.drain();
     // what the coordination tick takes every 2 s
     host.sample();
     const written = Date.now() + 500;

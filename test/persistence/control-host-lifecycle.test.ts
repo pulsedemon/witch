@@ -366,6 +366,85 @@ test('a rejection read before replacement cannot write a stale reply', async () 
   await released();
 });
 
+test('a client touching a rejected request during its read still gets the error', async () => {
+  const { inbox, request, reply, poll, calls } = await rejectedExchange();
+  await files.rm(inbox);
+  await files.rm(reply);
+  await writeJson(inbox, { ...request, version: 3 });
+  const read = files.readFile;
+
+  vi.spyOn(files, 'readFile').mockImplementationOnce(async (...args) => {
+    const text = await read(...args);
+    // the waiting client's renotify
+    await files.lutimes(inbox, new Date(), new Date(Date.now() + 60_000));
+
+    return text;
+  });
+
+  await poll();
+  assert.equal(JSON.parse(await files.readFile(reply, 'utf8')).kind, 'error');
+  assert.equal(calls(), 0);
+});
+
+test('a first-seen malformed request replaced after its read gets no stale error', async () => {
+  clock();
+  const spy = spyWatch();
+  spy.dropping = true;
+  const bound = await binding();
+  const { host, failures, calls } = await countingHost(bound);
+  onTestFinished(() => host.close());
+  await host.drain();
+  const request = envelope(bound);
+  const name = `${request.id}.json`;
+  const inbox = join(bound.directory, 'inbox', name);
+  const reply = join(bound.directory, 'replies', name);
+  await writeJson(inbox, { ...request, version: 3 });
+  const open = files.open;
+  let wrapped = false;
+
+  // the replacement lands after the stat that follows the read, which still describes the file read
+  vi.spyOn(files, 'open').mockImplementation(async (...args) => {
+    const handle = await open(...args);
+    const [path, flags] = args;
+
+    if (
+      !wrapped &&
+      basename(String(path)) === name &&
+      typeof flags === 'number' &&
+      (flags & constants.O_CREAT) === 0
+    ) {
+      wrapped = true;
+      const stat = handle.stat.bind(handle);
+
+      handle.stat = (async (...options: Parameters<typeof stat>) => {
+        const result = await stat(...options);
+        await files.rm(inbox);
+        await writeJson(inbox, request);
+
+        return result;
+      }) as typeof handle.stat;
+    }
+
+    return handle;
+  });
+
+  const poll = async () => {
+    vi.advanceTimersByTime(1000);
+    await host.drain();
+  };
+
+  await poll();
+  assert.equal(await exists(reply), false);
+  await poll();
+  assert.equal(calls(), 1);
+  assert.deepEqual(failures, []);
+
+  assert.deepEqual(JSON.parse(await files.readFile(reply, 'utf8')), {
+    id: request.id,
+    kind: 'released',
+  });
+});
+
 test('an unread successful reply expires without undoing its claim', async () => {
   clock();
   const spy = spyWatch();
