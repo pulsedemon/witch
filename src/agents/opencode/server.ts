@@ -91,7 +91,7 @@ async function removeAbandoned(homes: string): Promise<void> {
 
     const file = join(homes, name);
 
-    // one another launch is removing can be gone by now
+    // another launch can remove the lock file after the directory read
     const lock = await tryOpenLocked(file, constants.O_RDWR).catch(
       () => undefined,
     );
@@ -298,6 +298,7 @@ export async function startServer({
         if (match) resolve(match[1]!);
       };
 
+      child.once('error', reject);
       readLines(child.stdout!, ready);
       readLines(child.stderr!, ready);
 
