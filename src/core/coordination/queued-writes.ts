@@ -2,12 +2,17 @@ import { transactionBudget } from '../../persistence/coordination.js';
 import type {
   CoordinationStore,
   QueuedWrite,
+  SavedWrites,
 } from '../../persistence/coordination.js';
 
 interface WriteHost {
   readonly registry: Pick<
     CoordinationStore,
-    'answerPeers' | 'resumeByUser' | 'confirmPause' | 'keepQueuedWrites'
+    | 'answerPeers'
+    | 'resumeByUser'
+    | 'confirmPause'
+    | 'keepQueuedWrites'
+    | 'removeQueuedWrites'
   >;
   serialize<T>(work: () => Promise<T>): Promise<T>;
 
@@ -18,17 +23,24 @@ interface WriteHost {
 
 /** writes that must outlast a busy ledger; ticks retry them, deactivation tries once more, and a close saves the rest for the next Witch to start. */
 export class QueuedWrites {
-  private queued: QueuedWrite[] = [];
+  /** `file` marks a write a saved batch still holds on disk. */
+  private queued: { write: QueuedWrite; file?: string }[] = [];
   private flushing?: Promise<void>;
 
   constructor(private readonly host: WriteHost) {}
 
-  push(...writes: QueuedWrite[]): void {
-    this.queued.push(...writes);
+  /** queues a saved batch's writes together, so the last one applied removes its file. */
+  restore({ file, writes }: SavedWrites): void {
+    for (const write of writes) this.queued.push({ write, file });
+  }
+
+  /** queues without flushing, for a write that waits for the next tick. */
+  push(write: QueuedWrite): void {
+    this.queued.push({ write });
   }
 
   queue(write: QueuedWrite): void {
-    this.queued.push(write);
+    this.push(write);
     void this.flush();
   }
 
@@ -39,7 +51,7 @@ export class QueuedWrites {
     this.flushing ??= this.host
       .serialize(async () => {
         while (this.queued.length) {
-          const write = this.queued[0]!;
+          const { write, file } = this.queued[0]!;
           const { conversation } = write;
           const deadline = Date.now() + transactionBudget;
 
@@ -64,6 +76,10 @@ export class QueuedWrites {
                 deadline,
               );
 
+          // a failed removal leaves the write queued, so the retry repeats an idempotent write rather than orphaning the file
+          if (file && this.queued[1]?.file !== file)
+            await this.host.registry.removeQueuedWrites(file);
+
           this.queued.shift();
         }
 
@@ -81,7 +97,10 @@ export class QueuedWrites {
   async keep(): Promise<void> {
     await this.flushing;
 
-    if (this.queued.length)
-      await this.host.registry.keepQueuedWrites(this.queued.splice(0));
+    const unsaved = this.queued
+      .splice(0)
+      .flatMap(({ write, file }) => (file ? [] : [write]));
+
+    if (unsaved.length) await this.host.registry.keepQueuedWrites(unsaved);
   }
 }

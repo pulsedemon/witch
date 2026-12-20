@@ -1321,7 +1321,7 @@ test('a ledger read keeps the failure of a probe that exited by itself as its ti
   );
 });
 
-test('queued writes kept by one store are taken back by another, and a schema-invalid file keeps them all', async () => {
+test('queued writes kept by one store stay for another until removed, and a schema-invalid file keeps them all', async () => {
   const root = await scratch('witch-queued-writes-');
   const kept = await CoordinationStore.open(await StateStore.open(root));
   const answer = { id: randomUUID(), message: 'Port 4000' };
@@ -1333,14 +1333,18 @@ test('queued writes kept by one store are taken back by another, and a schema-in
   ];
 
   await kept.keepQueuedWrites(writes);
-  const taker = await CoordinationStore.open(await StateStore.open(root));
-  assert.deepEqual(await taker.takeQueuedWrites(), writes);
-  assert.deepEqual(await taker.takeQueuedWrites(), []);
+  const reader = await CoordinationStore.open(await StateStore.open(root));
+  const [batch, ...others] = await reader.savedQueuedWrites();
+  assert.deepEqual(batch?.writes, writes);
+  assert.deepEqual(others, []);
+  assert.deepEqual(await reader.savedQueuedWrites(), [batch]);
+  await reader.removeQueuedWrites(batch.file);
+  assert.deepEqual(await reader.savedQueuedWrites(), []);
   const directory = join(root, 'coordination', 'queued-writes');
   await kept.keepQueuedWrites([writes[0]!]);
   await writeFile(join(directory, 'malformed.json'), '[{"kind":"other"}]');
   const before = (await readdir(directory)).sort();
-  await assert.rejects(taker.takeQueuedWrites());
+  await assert.rejects(reader.savedQueuedWrites());
   assert.deepEqual((await readdir(directory)).sort(), before);
   assert.equal(before.length, 2);
 });

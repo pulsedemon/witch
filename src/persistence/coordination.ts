@@ -86,6 +86,12 @@ const queuedWriteSchema = z.discriminatedUnion('kind', [
 /** a pause or answer write made for `conversation` that a busy ledger held back. */
 export type QueuedWrite = z.infer<typeof queuedWriteSchema>;
 
+/** a batch a closing Witch saved, with the file that holds it until its writes are applied. */
+export interface SavedWrites {
+  file: string;
+  writes: QueuedWrite[];
+}
+
 /** runs under the coordination lock with the reconciled ledger, throwing to refuse the operation. */
 export type Verify = (ledger: Ledger) => Promise<void>;
 
@@ -494,28 +500,26 @@ export class CoordinationStore {
     );
   }
 
-  /** removes the saved files only once every one has parsed, so a bad file loses nothing; another Witch taking them too only repeats idempotent writes. */
-  async takeQueuedWrites(): Promise<QueuedWrite[]> {
+  /** reads every saved batch and removes none, so a bad file or an exit before replay loses nothing; another Witch reading them too only repeats idempotent writes. */
+  async savedQueuedWrites(): Promise<SavedWrites[]> {
     const directory = join(this.directory, 'queued-writes');
-    const files: string[] = [];
-    const writes: QueuedWrite[] = [];
+    const batches: SavedWrites[] = [];
 
     for (const name of await readdir(directory)) {
       if (!name.endsWith('.json')) continue;
 
       const file = join(directory, name);
-      const saved = await readJson(file, z.array(queuedWriteSchema));
+      const writes = await readJson(file, z.array(queuedWriteSchema));
 
-      if (!saved) continue;
-
-      files.push(file);
-
-      for (const write of saved) writes.push(write);
+      if (writes) batches.push({ file, writes });
     }
 
-    for (const file of files) await rm(file, { force: true });
+    return batches;
+  }
 
-    return writes;
+  /** for a batch whose every write has been applied. */
+  async removeQueuedWrites(file: string): Promise<void> {
+    await rm(file, { force: true });
   }
 
   /** the pauses the conversation issued or receives. */

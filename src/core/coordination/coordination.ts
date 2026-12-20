@@ -376,8 +376,8 @@ export class SessionCoordination {
         { concurrent: familiarConcurrency, slow: slow('familiar') },
       );
 
-      const saved = await registry.takeQueuedWrites();
-      saved.forEach((write) => coordination.writes.push(write));
+      const saved = await registry.savedQueuedWrites();
+      saved.forEach((batch) => coordination.writes.restore(batch));
     } catch (error) {
       const { host, familiarHost } = coordination;
       await Promise.allSettled([host.close(), familiarHost?.close()]);

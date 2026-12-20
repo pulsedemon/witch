@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { onTestFinished, test, vi } from 'vitest';
@@ -12,6 +12,14 @@ import { StateStore } from '../../../src/persistence/store.js';
 import { holdLedgerUntilDeadline } from '../../fixtures/coordination.js';
 import { EmptyMemory } from '../../fixtures/empty-memory.js';
 import { scratch } from '../../fixtures/scratch.js';
+
+const savedWrites = async (registry: CoordinationStore) =>
+  (await registry.savedQueuedWrites()).flatMap(({ writes }) => writes);
+
+const pauseWrites = (): QueuedWrite[] => [
+  { conversation: 'a', kind: 'confirm', pauses: [randomUUID()] },
+  { conversation: 'b', kind: 'resume', pauses: [randomUUID()] },
+];
 
 async function startup() {
   const root = await scratch('witch-coordination-startup-');
@@ -71,7 +79,7 @@ for (const mailbox of ['task', 'familiar'])
     await assert.rejects(start(), { code: 'EEXIST', path: inbox });
     assert.deepEqual(closed, new Set(mailbox === 'task' ? [] : [directory]));
     const next = await CoordinationStore.open(store);
-    assert.deepEqual(await next.takeQueuedWrites(), writes);
+    assert.deepEqual(await savedWrites(next), writes);
   });
 
 test('a failed queue read closes both mailboxes before startup rejects', async () => {
@@ -104,4 +112,59 @@ test('a saved batch too large to spread into one call is queued whole', async ()
   } finally {
     await release();
   }
+});
+
+test('a saved batch is removed once its writes are applied', async () => {
+  const { store, registry, start } = await startup();
+  await registry.keepQueuedWrites(pauseWrites());
+  const coordination = await start();
+  onTestFinished(() => coordination.close());
+  await coordination['writes']['flushing'];
+
+  assert.deepEqual(
+    await readdir(join(store.root, 'coordination', 'queued-writes')),
+    [],
+  );
+});
+
+test('a close before a saved batch is applied leaves that one batch for the next start', async () => {
+  const { store, registry, start } = await startup();
+  const writes = pauseWrites();
+  await registry.keepQueuedWrites(writes);
+  const [saved] = await registry.savedQueuedWrites();
+  const release = await holdLedgerUntilDeadline(registry);
+
+  try {
+    const coordination = await start();
+    await coordination['writes']['flushing'];
+    await coordination.close();
+  } finally {
+    await release();
+  }
+
+  const next = await CoordinationStore.open(store);
+  assert.deepEqual(await next.savedQueuedWrites(), [saved]);
+  assert.deepEqual(saved?.writes, writes);
+});
+
+test('a failed removal keeps the applied batch on disk and queued until a retry removes it', async () => {
+  const { store, registry, start } = await startup();
+  const writes = pauseWrites();
+  await registry.keepQueuedWrites(writes);
+  const saved = await registry.savedQueuedWrites();
+
+  vi.spyOn(
+    CoordinationStore.prototype,
+    'removeQueuedWrites',
+  ).mockRejectedValueOnce(new Error('removal failed'));
+
+  const coordination = await start();
+  onTestFinished(() => coordination.close());
+  await coordination['writes']['flushing'];
+  const next = await CoordinationStore.open(store);
+  assert.deepEqual(await next.savedQueuedWrites(), saved);
+  assert.equal(coordination['writes']['queued'].length, 1);
+  await coordination['writes'].flush();
+  assert.deepEqual(await next.savedQueuedWrites(), []);
+  assert.equal(coordination['writes']['queued'].length, 0);
 });
