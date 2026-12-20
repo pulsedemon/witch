@@ -7,7 +7,7 @@ import { once } from 'node:events';
 import { constants } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test, vi } from 'vitest';
+import { afterAll, onTestFinished, test, vi } from 'vitest';
 import { SessionCoordination } from '../../../src/core/coordination/coordination.js';
 import type {
   SelectionTicket,
@@ -23,6 +23,12 @@ import { identifyProcess, ps } from '../../../src/persistence/process.js';
 import { StateStore } from '../../../src/persistence/store.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { isLockProbe, isProcessProbe } from '../../fixtures/probes.js';
+import {
+  closeProbes,
+  expireProbe,
+  useProbeClock,
+  waitForProbe,
+} from '../../fixtures/probe-clock.js';
 import { pauseProbe } from '../../fixtures/processes.js';
 import type { RegisterCleanup } from '../../fixtures/cleanup.js';
 import {
@@ -31,20 +37,77 @@ import {
   legacyLock,
 } from '../../fixtures/coordination.js';
 import { record } from '../../fixtures/store.js';
-import { scratch } from '../../fixtures/scratch.js';
-import { until, within } from '../../fixtures/within.js';
+import { cleanScratch, scratch } from '../../fixtures/scratch.js';
 import type { PullRequest } from '../../../src/core/repository/pull-requests.js';
 
-// a short budget, so a stalled serialized read gives up without the test waiting 10 s
-vi.mock('../../../src/persistence/coordination.js', async (original) => ({
-  ...(await original()),
-  serializedReadBudget: 1500,
-}));
+// the suite setup loads the lock reader before the child process mock
+vi.hoisted(() => vi.resetModules());
+afterAll(cleanScratch);
+
+vi.mock('node:child_process', async (original) =>
+  (await import('../../fixtures/probe-clock.js')).clockedProbes(original),
+);
 
 const identity = (await identifyProcess(process.pid))!;
 const input = { reference: 'task:chosen', summary: 'Chosen task' };
 const requestTimeout = 1500;
 const probeTimeout = /a coordination probe ran past its deadline/;
+
+function timedProbe(...args: Parameters<typeof pauseProbe>) {
+  useProbeClock();
+
+  vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+    const controller = new AbortController();
+
+    setTimeout(
+      () =>
+        controller.abort(
+          new DOMException('The operation timed out.', 'TimeoutError'),
+        ),
+      ms,
+    );
+
+    return controller.signal;
+  });
+
+  const paused = pauseProbe(...args);
+  onTestFinished(paused.close);
+
+  return paused;
+}
+
+function ledgerProbe(
+  registry: CoordinationStore,
+  name: string,
+  ...args: Parameters<typeof pauseProbe>
+) {
+  const paused = timedProbe(...args);
+  const store = registry as unknown as { lock: CoordinationStore['lock'] };
+  const locking = vi.spyOn(store, 'lock');
+
+  return async (rejected: Promise<void>) => {
+    try {
+      const child = await waitForProbe(paused.started, rejected, name);
+      const lock = await locking.mock.results.at(-1)?.value;
+      assert.ok(lock);
+      let held = false;
+
+      child.once('close', () => {
+        held = lock.fd !== -1;
+      });
+
+      await expireProbe(child, requestTimeout);
+      await rejected;
+      assert.equal(child.signalCode, 'SIGKILL');
+      assert.ok(held, 'the ledger must stay locked until the probe closes');
+    } finally {
+      locking.mockRestore();
+      await paused.close();
+      // let the request release the ledger before peer teardown without masking a failed deadline check
+      await closeProbes(rejected).catch(() => {});
+    }
+  };
+}
 
 async function foreignProcess(cleanup: RegisterCleanup, cwd: string) {
   const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
@@ -83,24 +146,27 @@ test('a stalled probe survives a delayed parent spawn notification', async () =>
     const { process: child } = message as { process: ChildProcess };
 
     child.once('spawn', () => {
-      if (child.spawnfile === '/bin/ps')
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+      if (child.spawnfile === '/bin/ps') vi.advanceTimersByTime(100);
     });
   };
 
   subscribe('child_process', delaySpawn);
-  const paused = pauseProbe((child) => child.spawnfile === '/bin/ps');
+
+  onTestFinished(() => {
+    unsubscribe('child_process', delaySpawn);
+  });
+
+  const paused = timedProbe((child) => child.spawnfile === '/bin/ps');
   const rejected = assert.rejects(ps('pid=', [process.pid], { timeout: 300 }));
 
   try {
-    const child = await within(paused.started, 2000, 'probe started');
-    await within(rejected, 2000, 'probe timed out');
+    const child = await waitForProbe(paused.started, rejected, 'ps');
+    await expireProbe(child, 200);
+    await rejected;
     assert.equal(child.signalCode, 'SIGKILL');
     assert.equal(paused.ended, true);
   } finally {
-    unsubscribe('child_process', delaySpawn);
     await paused.close();
-    await rejected;
   }
 });
 
@@ -144,7 +210,9 @@ for (const probe of ['process', 'conversation', 'activation'] as const)
     const file = join(root, 'coordination', 'claims.json');
     await writeFile(file, JSON.stringify(ledger));
 
-    const paused = pauseProbe(
+    const expire = ledgerProbe(
+      registry,
+      `${probe} reconciliation`,
       probe === 'process' ? isProcessProbe : isLockProbe,
       probe === 'activation' ? 2 : 1,
     );
@@ -157,19 +225,9 @@ for (const probe of ['process', 'conversation', 'activation'] as const)
       async () => {},
     );
 
-    const rejected = assert.rejects(request, probeTimeout);
-
-    try {
-      const child = await within(paused.started, 5000, 'probe started');
-      await within(rejected, 5000, 'request rejected');
-      assert.equal(child.signalCode, 'SIGKILL');
-      assert.equal(paused.ended, true);
-      await assertUnlocked(root);
-      assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), ledger);
-    } finally {
-      await paused.close();
-      await rejected;
-    }
+    await expire(assert.rejects(request, probeTimeout));
+    await assertUnlocked(root);
+    assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), ledger);
 
     const later = await registry.claim(
       { conversation: 'later', project: 'project-p' },
@@ -289,7 +347,9 @@ for (const probe of [
       }
     }
 
-    const paused = pauseProbe(
+    const expire = ledgerProbe(
+      f.coordination['registry'],
+      `${probe} verification`,
       (child) =>
         probe === 'project' || probe === 'legacy-project'
           ? child.spawnfile === 'git' && child.spawnargs.includes('remote')
@@ -309,20 +369,14 @@ for (const probe of [
         : assert.rejects(request, probeTimeout);
 
     try {
-      const child = await within(paused.started, 5000, 'probe started');
-      await within(rejected, 5000, 'request rejected');
-      assert.equal(child.signalCode, 'SIGKILL');
-      assert.equal(paused.ended, true);
+      await expire(rejected);
       await assertUnlocked(f.store.root);
       assert.deepEqual(await f.registry.claims(), []);
     } finally {
-      await paused.close();
-      await rejected;
       await releasePeer?.();
     }
 
     const later = await f.claim();
-    assert.equal(later.kind, 'claimed');
 
     if (later.kind !== 'claimed') assert.fail(JSON.stringify(later));
 
@@ -332,18 +386,21 @@ for (const probe of [
 test('a request cancels a stalled earlier project read and keeps the next project', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
   const f = await session(cleanup);
-  const paused = pauseProbe((child) => child.spawnfile === 'git');
+  const paused = timedProbe((child) => child.spawnfile === 'git');
 
   const background = f.coordination['refreshProject'](
     f.coordination['active']!,
   ).catch(() => {});
 
-  let rejected: Promise<void> | undefined;
-
   try {
-    const child = await within(paused.started, 2000, 'background Git started');
-    rejected = assert.rejects(f.claim(Date.now() + requestTimeout));
-    await within(rejected, 5000, 'request rejected');
+    const child = await waitForProbe(
+      paused.started,
+      background,
+      'background Git',
+    );
+
+    const rejected = assert.rejects(f.claim(Date.now() + requestTimeout));
+    await Promise.all([rejected, expireProbe(child, requestTimeout)]);
     await background;
     assert.equal(child.signalCode, 'SIGKILL');
     assert.equal(paused.ended, true);
@@ -351,8 +408,6 @@ test('a request cancels a stalled earlier project read and keeps the next projec
     assert.deepEqual(await f.registry.claims(), []);
   } finally {
     await paused.close();
-    await background;
-    await rejected;
   }
 
   await git(
@@ -367,7 +422,6 @@ test('a request cancels a stalled earlier project read and keeps the next projec
   const { project } = await f.memory.scopePaths(f.cwd);
   assert.notEqual(project, f.project);
   const later = await f.claim();
-  assert.equal(later.kind, 'claimed');
 
   if (later.kind !== 'claimed') assert.fail(JSON.stringify(later));
 
@@ -387,6 +441,35 @@ const merged: PullRequest = {
 
 const isGit = (child: ChildProcess) => child.spawnfile === 'git';
 
+async function claimBehindProbe(
+  f: Awaited<ReturnType<typeof session>>,
+  paused: ReturnType<typeof timedProbe>,
+  child: ChildProcess,
+) {
+  const control = f.coordination['control'];
+  const admit = control.admit;
+  let closedAtAdmission = false;
+
+  vi.spyOn(control, 'admit').mockImplementationOnce((request) => {
+    closedAtAdmission = paused.ended;
+
+    return admit(request);
+  });
+
+  const [outcome] = await Promise.all([
+    f.claim(Date.now() + 4 * serializedReadBudget),
+    expireProbe(child, serializedReadBudget),
+  ]);
+
+  assert.ok(
+    closedAtAdmission,
+    'the claim must start after the stalled probe closes',
+  );
+
+  assert.equal(outcome.kind, 'claimed');
+  assert.equal(child.signalCode, 'SIGKILL');
+}
+
 // a merge from this conversation rereads its project first; one from another conversation starts with discovery, then the recipients' reads
 for (const stall of [
   { read: 'source project read', matches: isGit, own: true },
@@ -397,26 +480,19 @@ for (const stall of [
     const cleanup = orderedCleanup(t.onTestFinished);
     const f = await session(cleanup);
     const source = stall.own ? f.conversation.id : 'merge-source';
-    const paused = pauseProbe(stall.matches);
+    const paused = timedProbe(stall.matches);
     f.coordination.events.observeMerge(f.project, source, merged);
-    let claimed: ReturnType<typeof f.claim> | undefined;
 
     try {
-      const child = await within(paused.started, 2000, `${stall.read} started`);
-      claimed = f.claim(Date.now() + 4 * serializedReadBudget);
-
-      const outcome = await within(
-        claimed,
-        3 * serializedReadBudget,
-        'claim handled',
+      const child = await waitForProbe(
+        paused.started,
+        f.coordination.events.publishMerges(),
+        stall.read,
       );
 
-      assert.equal(outcome.kind, 'claimed');
-      assert.equal(child.signalCode, 'SIGKILL');
-      assert.equal(paused.ended, true);
+      await claimBehindProbe(f, paused, child);
     } finally {
       await paused.close();
-      await claimed?.catch(() => {});
     }
 
     // a lookup cut off at its deadline is retried, so it isn't shown as coordination failing
@@ -430,14 +506,12 @@ for (const stall of [
       [],
     );
 
-    await until('the merge is published', async () => {
-      await f.coordination.events.publishMerges();
+    await f.coordination.events.publishMerges();
 
-      return (
-        (await f.registry.mergeEvents(f.project, f.conversation.id)).length ===
-        1
-      );
-    });
+    assert.equal(
+      (await f.registry.mergeEvents(f.project, f.conversation.id)).length,
+      1,
+    );
   });
 
 // a lookup that fails on its own shows; a read cut off between git commands throws AbortSignal.timeout's TimeoutError, which counts as expired
@@ -463,10 +537,7 @@ for (const lookup of [
 
     try {
       f.coordination.events.observeMerge(f.project, f.conversation.id, merged);
-
-      await until('the lookup fails', () =>
-        f.coordination['failures'].has('merge-publish'),
-      );
+      await f.coordination.events.publishMerges();
 
       assert.equal(
         f.coordination['failures'].get('merge-publish')?.expired,
@@ -476,40 +547,26 @@ for (const lookup of [
       reading.mockRestore();
     }
 
-    await until('the merge is published', async () => {
-      await f.coordination.events.publishMerges();
+    await f.coordination.events.publishMerges();
 
-      return (
-        (await f.registry.mergeEvents(f.project, f.conversation.id)).length ===
-        1
-      );
-    });
+    assert.equal(
+      (await f.registry.mergeEvents(f.project, f.conversation.id)).length,
+      1,
+    );
   });
 
 test('a turn context whose project read stalls lets a queued claim through', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
   const f = await session(cleanup);
-  const paused = pauseProbe((child) => child.spawnfile === 'git');
+  const paused = timedProbe((child) => child.spawnfile === 'git');
   const context = f.coordination.context('projects/elsewhere');
-  let claimed: ReturnType<typeof f.claim> | undefined;
 
   try {
-    const child = await within(paused.started, 2000, 'context Git started');
-    claimed = f.claim(Date.now() + 4 * serializedReadBudget);
-
-    const outcome = await within(
-      claimed,
-      3 * serializedReadBudget,
-      'claim handled',
-    );
-
-    assert.equal(outcome.kind, 'claimed');
-    assert.equal(child.signalCode, 'SIGKILL');
-    assert.equal(paused.ended, true);
+    const child = await waitForProbe(paused.started, context, 'context Git');
+    await claimBehindProbe(f, paused, child);
+    await context;
   } finally {
     await paused.close();
-    await claimed?.catch(() => {});
-    await context.catch(() => {});
   }
 });
 
@@ -522,22 +579,21 @@ test('a discovery error waits for its stalled lock probe before releasing the le
     .spyOn(CoordinationStore.prototype, 'presences')
     .mockRejectedValue(failure);
 
-  const paused = pauseProbe(isLockProbe);
+  const expire = ledgerProbe(
+    f.coordination['registry'],
+    'discovery lock probe',
+    isLockProbe,
+  );
 
   const rejected = assert.rejects(f.claim(Date.now() + requestTimeout), {
     message: `Presence read failed. Nothing was applied, so the command can be run again once its cause is fixed.`,
   });
 
   try {
-    const child = await within(paused.started, 5000, 'lock probe started');
-    await within(rejected, 5000, 'request rejected');
-    assert.equal(child.signalCode, 'SIGKILL');
-    assert.equal(paused.ended, true);
+    await expire(rejected);
     await assertUnlocked(f.store.root);
     assert.deepEqual(await f.registry.claims(), []);
   } finally {
-    await paused.close();
-    await rejected;
     reading.mockRestore();
   }
 
