@@ -36,12 +36,15 @@ const reviews = (pull: PullRequest, finding = true): GitHubReviews => {
 
 function harness(references: string[]) {
   vi.useFakeTimers();
-  const pulls = new Map<string, PullRequest | Error>();
+  const pulls = new Map<string, PullRequest | Error | (() => PullRequest)>();
   const sources = new Map<string, GitHubReviews | Error>();
   const saved = new Map<string, FeedbackState>();
   const notices: string[] = [];
   const reads: string[] = [];
-  let repository: string | Error = 'https://github.com/team/project';
+
+  let repository: string | Error | (() => string) =
+    'https://github.com/team/project';
+
   let gate: Promise<void> = Promise.resolve();
 
   const state = {
@@ -60,7 +63,13 @@ function harness(references: string[]) {
     },
   };
 
-  const answer = <T>(value: T | Error | undefined, what: string): T => {
+  /** a function value answers each call, so a test can change or fail one read of several. */
+  const answer = <T>(
+    value: T | Error | (() => T) | undefined,
+    what: string,
+  ): T => {
+    if (typeof value === 'function') value = (value as () => T)();
+
     if (value instanceof Error) throw value;
 
     if (value === undefined) throw new Error(`no ${what}`);
@@ -99,7 +108,8 @@ function harness(references: string[]) {
     reads,
     state,
     settle,
-    setRepository: (value: string | Error) => (repository = value),
+    setRepository: (value: string | Error | (() => string)) =>
+      (repository = value),
     /** holds pull request reads until the returned release. */
     hold: () => {
       let release!: () => void;
@@ -145,7 +155,7 @@ test('a conflict, each failed check and unhandled feedback are reported at the r
   assert.deepEqual(h.notices, [
     `Claimed pull request #2 at 2222222 has a conflict with main. Its branch feat/2 isn't checked out, so Witch handles it only once it is.`,
     `Claimed pull request #3 at 3333333 has failed check ci / verify; failed check deploy (commit status). Its branch feat/3 isn't checked out, so Witch handles it only once it is.`,
-    `Claimed pull request #4 at 4444444 has 2 unhandled review findings. Its branch feat/4 isn't checked out, so Witch handles it only once it is.`,
+    `Claimed pull request #4 at 4444444 has 2 unhandled review items. Its branch feat/4 isn't checked out, so Witch handles it only once it is.`,
   ]);
 
   assert.deepEqual(h.watch.context(), [
@@ -159,7 +169,7 @@ test('a conflict, each failed check and unhandled feedback are reported at the r
     ),
     line(
       4,
-      '{"url":"https://github.com/team/project/pull/4","commit":"4444444","branch":"feat/4","events":["2 unhandled review findings"]}',
+      '{"url":"https://github.com/team/project/pull/4","commit":"4444444","branch":"feat/4","events":["2 unhandled review items"]}',
     ),
   ]);
 
@@ -256,7 +266,7 @@ test('claim URLs match the cased URL GitHub returns, and its saved feedback', as
   await h.settle();
 
   assert.deepEqual(h.notices, [
-    `Claimed pull request #4 at 4444444 has 2 unhandled review findings, waiting for verification on its branch. Its branch feat/4 isn't checked out, so Witch handles it only once it is.`,
+    `Claimed pull request #4 at 4444444 has 2 unhandled review items, waiting for verification on its branch. Its branch feat/4 isn't checked out, so Witch handles it only once it is.`,
   ]);
 
   assert.deepEqual(h.reads, [url(4), url(5)]);
@@ -349,7 +359,7 @@ test('blocked feedback is reported, and a saved batch says it resumes on its bra
   await h.settle();
 
   assert.deepEqual(h.notices, [
-    `Claimed pull request #4 at 4444444 has 2 unhandled review findings, waiting for its review batch to resume on its branch. Its branch feat/4 isn't checked out, so Witch handles it only once it is.`,
+    `Claimed pull request #4 at 4444444 has 2 unhandled review items, waiting for its review batch to resume on its branch. Its branch feat/4 isn't checked out, so Witch handles it only once it is.`,
   ]);
 });
 
@@ -387,7 +397,7 @@ test('a failed reviews read keeps the check events and the last feedback at that
 
   assert.match(
     h.watch.context()[0]!,
-    /"events":\["failed check verify","2 unhandled review findings"\]/,
+    /"events":\["failed check verify","2 unhandled review items"\]/,
   );
 
   h.sources.set(url(4), new Error('graphql timeout'));
@@ -396,7 +406,7 @@ test('a failed reviews read keeps the check events and the last feedback at that
 
   assert.match(
     h.watch.context()[0]!,
-    /"events":\["failed check verify","2 unhandled review findings"\]/,
+    /"events":\["failed check verify","2 unhandled review items"\]/,
   );
 
   assert.deepEqual(h.notices.slice(1), [
@@ -462,7 +472,7 @@ test('a conflict stays through uncomputed reads, attributed to the head it was f
 
   assert.match(
     h.watch.context()[0]!,
-    /"events":\["a conflict with main found at 2222222"\]/,
+    /"events":\["a conflict with main last confirmed at 2222222"\]/,
   );
 
   h.pulls.set(url(2), pr(2, { mergeable: 'CONFLICTING' }));
@@ -587,7 +597,7 @@ test('a failed batch whose findings all resolved waits for no retry', async (t) 
   await h.settle();
 
   assert.deepEqual(h.notices, [
-    `Claimed pull request #4 at 4444444 has 1 unhandled review finding. Its branch feat/4 isn't checked out, so Witch handles it only once it is.`,
+    `Claimed pull request #4 at 4444444 has 1 unhandled review item. Its branch feat/4 isn't checked out, so Witch handles it only once it is.`,
   ]);
 });
 
@@ -711,4 +721,74 @@ test("an enterprise base repository with a claimed repository's owner and name w
   h.watch.update();
   await h.settle();
   assert.deepEqual(h.reads, []);
+});
+
+test('a failed repository lookup hides what earlier polls reported', async (t) => {
+  const h = harness([ref(2)]);
+  t.onTestFinished(() => h.watch.close());
+  h.pulls.set(url(2), pr(2, { mergeable: 'CONFLICTING' }));
+  h.watch.update();
+  await h.settle();
+  assert.equal(h.watch.context().length, 1);
+  h.setRepository(new Error('gh: no remote'));
+  await h.poll();
+  assert.deepEqual(h.watch.context(), []);
+});
+
+test('a lookup that fails only after the reads gives one notice across polls', async (t) => {
+  const h = harness([ref(2)]);
+  t.onTestFinished(() => h.watch.close());
+  h.pulls.set(url(2), pr(2));
+  let lookups = 0;
+
+  h.setRepository(() => {
+    if (lookups++ % 2) throw new Error('gh: rate limited');
+
+    return 'https://github.com/team/project';
+  });
+
+  h.watch.update();
+  await h.settle();
+  await h.poll();
+
+  assert.deepEqual(h.notices, [
+    "Witch couldn't read this checkout's repository to report your claimed pull requests: gh: rate limited",
+  ]);
+});
+
+test('a retry that fails after the reviews read superseded the cached read drops it and says why', async (t) => {
+  const h = harness([ref(3)]);
+  t.onTestFinished(() => h.watch.close());
+  const pull = pr(3, { failed: [{ name: 'verify' }] });
+  h.pulls.set(url(3), pull);
+  h.watch.update();
+  await h.settle();
+  assert.equal(h.watch.context().length, 1);
+  let reads = 0;
+
+  h.pulls.set(url(3), () => {
+    if (reads++) throw new Error('HTTP 502');
+
+    return pull;
+  });
+
+  h.sources.set(url(3), reviews({ ...pull, commit: 'e'.repeat(40) }, false));
+  await h.poll();
+  assert.deepEqual(h.watch.context(), []);
+  assert.equal(h.notices.at(-1), `Witch couldn't read ${url(3)}: HTTP 502`);
+});
+
+test('a conflict carried through an uncomputed read after a retarget names the base it was found against', async (t) => {
+  const h = harness([ref(2)]);
+  t.onTestFinished(() => h.watch.close());
+  h.pulls.set(url(2), pr(2, { mergeable: 'CONFLICTING' }));
+  h.watch.update();
+  await h.settle();
+  h.pulls.set(url(2), pr(2, { mergeable: 'UNKNOWN', base: 'release' }));
+  await h.poll();
+
+  assert.match(
+    h.watch.context()[0]!,
+    /"events":\["a conflict with main last confirmed at 2222222"\]/,
+  );
 });

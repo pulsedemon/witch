@@ -114,7 +114,7 @@ test('one conversation claiming four open pull requests hears about feedback, a 
   await when(c, () => notices().length === 3);
 
   assert.deepEqual(notices(), [
-    `Claimed pull request #2 at 2222222 has 2 unhandled review findings. Its branch feat/2 isn't checked out, so Witch handles it only once it is.`,
+    `Claimed pull request #2 at 2222222 has 2 unhandled review items. Its branch feat/2 isn't checked out, so Witch handles it only once it is.`,
     `Claimed pull request #3 at 3333333 has failed check ci / verify. Its branch feat/3 isn't checked out, so Witch handles it only once it is.`,
     `Claimed pull request #4 at 4444444 has a conflict with main. Its branch feat/4 isn't checked out, so Witch handles it only once it is.`,
   ]);

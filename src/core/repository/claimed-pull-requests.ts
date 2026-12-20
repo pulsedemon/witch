@@ -107,7 +107,8 @@ function feedbackEvents(
       ? ', waiting for verification on its branch'
       : ', waiting for its review batch to resume on its branch';
 
-  const text = `${unhandled.length} unhandled review ${unhandled.length === 1 ? 'finding' : 'findings'}${batch}`;
+  // a review summary and its inline threads are separate items, so a count of findings would overstate them
+  const text = `${unhandled.length} unhandled review ${unhandled.length === 1 ? 'item' : 'items'}${batch}`;
 
   return [
     {
@@ -124,8 +125,8 @@ function feedbackEvents(
 
 function repairEvents(pr: PullRequest, conflict: Watched['conflict']): Event[] {
   const found =
-    conflict && conflict.commit !== pr.commit
-      ? ` found at ${short(conflict.commit)}`
+    conflict && (conflict.commit !== pr.commit || conflict.base !== pr.base)
+      ? ` last confirmed at ${short(conflict.commit)}`
       : '';
 
   return [
@@ -165,6 +166,8 @@ export class ClaimedPullRequests {
   private readonly failures = new Map<string, string>();
   private membership = '';
   private project?: string;
+  /** the base repository URL the last poll confirmed, unset while a lookup fails. */
+  private base?: string;
   private generation = 0;
   private abort = new AbortController();
   private timer?: NodeJS.Timeout;
@@ -247,6 +250,9 @@ export class ClaimedPullRequests {
   }
 
   private *visible() {
+    // without a confirmed base the observations may belong to another repository
+    if (!this.base) return;
+
     const checkout = this.host.checkout();
     const urls = this.urls();
 
@@ -294,12 +300,8 @@ export class ClaimedPullRequests {
 
       if (!current()) return;
 
-      this.failures.delete('');
+      this.confirm(repository);
       const inRepository = (url: string) => url.startsWith(`${repository}/`);
-
-      for (const url of [...this.watched.keys()])
-        if (!inRepository(url)) this.watched.delete(url);
-
       const checkout = this.host.checkout();
       const reads: (() => void)[] = [];
 
@@ -318,19 +320,25 @@ export class ClaimedPullRequests {
         if (!current()) return;
 
         if (after !== repository) {
+          this.confirm(after);
           this.requested = true;
 
           return;
         }
       }
 
+      this.failures.delete('');
+
       for (const apply of reads) apply();
     } catch (error) {
-      if (current())
-        this.fail(
-          '',
-          `Witch couldn't read this checkout's repository to report your claimed pull requests: ${errorMessage(error)}`,
-        );
+      if (!current()) return;
+
+      this.base = undefined;
+
+      this.fail(
+        '',
+        `Witch couldn't read this checkout's repository to report your claimed pull requests: ${errorMessage(error)}`,
+      );
     } finally {
       this.running = false;
 
@@ -344,12 +352,23 @@ export class ClaimedPullRequests {
     }
   }
 
-  /** reads one claimed pull request, returning the change to apply once the poll confirms its base repository. */
+  /** takes `repository` as the confirmed base, dropping observations from any other. */
+  private confirm(repository: string): void {
+    this.base = repository;
+
+    for (const url of [...this.watched.keys()])
+      if (!url.startsWith(`${repository}/`)) this.watched.delete(url);
+  }
+
+  /**
+   * reads one claimed pull request, returning the change to apply once the poll confirms its base repository.
+   * `superseded` marks a retry after the reviews read showed the cached observation is out of date.
+   */
   private async read(
     url: string,
     checkout: Checkout,
     signal: AbortSignal,
-    retry = true,
+    superseded = false,
   ): Promise<() => void> {
     let pullRequest: PullRequest;
 
@@ -361,11 +380,14 @@ export class ClaimedPullRequests {
             this.issues.add(url);
             this.watched.delete(url);
           }
-        : () =>
+        : () => {
+            if (superseded) this.watched.delete(url);
+
             this.fail(
               url,
               `Witch couldn't read ${url}: ${errorMessage(error)}`,
             );
+          };
     }
 
     const reviews = `reviews:${url}`;
@@ -401,7 +423,7 @@ export class ClaimedPullRequests {
       (confirmed.pullRequest.commit !== pullRequest.commit ||
         confirmed.pullRequest.base !== pullRequest.base)
     )
-      return retry ? this.read(url, checkout, signal, false) : drop;
+      return superseded ? drop : this.read(url, checkout, signal, true);
 
     return () => {
       this.failures.delete(url);
