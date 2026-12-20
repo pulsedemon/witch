@@ -67,17 +67,8 @@ export function usePicker({
     pickerWait.current?.resolve(true);
     const waiting = Promise.withResolvers<boolean>();
     pickerWait.current = waiting;
-    pickerInput.current?.set({ value: '', cursor: 0 });
-    setQuery('');
 
-    setSelection(
-      Math.max(
-        0,
-        filter([...entries], '').findIndex(({ id }) => id === current),
-      ),
-    );
-
-    setView({
+    const next: View = {
       kind: 'picker',
       title,
       choices: [...entries],
@@ -112,10 +103,22 @@ export function usePicker({
             waiting.resolve(false);
           }
         })();
-
-        // a picker the choice opened at once takes those keys instead
-        if (viewRef.current.kind === 'picker') flushSync(() => {});
       },
+    };
+
+    // after an async command, Ink can draw the picker while the composer still receives input.
+    flushSync(() => {
+      pickerInput.current?.set({ value: '', cursor: 0 });
+      setQuery('');
+
+      setSelection(
+        Math.max(
+          0,
+          filter(next.choices, '').findIndex(({ id }) => id === current),
+        ),
+      );
+
+      setView(next);
     });
 
     return waiting.promise;

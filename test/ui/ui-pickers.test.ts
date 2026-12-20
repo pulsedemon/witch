@@ -21,7 +21,7 @@ import {
   settle,
 } from '../fixtures/ui.js';
 import { CMD_C, mounted } from '../fixtures/ui-transcript.js';
-import { until, within } from '../fixtures/within.js';
+import { onChange, until, within } from '../fixtures/within.js';
 
 async function submitCommand(ui: ReturnType<typeof show>, command: string) {
   await composerReady(ui);
@@ -360,7 +360,7 @@ test('a model name carrying a link sequence shows as plain text in the effort pi
 });
 
 for (const typed of ['gpt-5.1', 'gpt-6'])
-  test(`typing ${typed} in the model picker selects exactly it`, async () => {
+  test(`typing ${typed} on the first model picker frame selects exactly it`, async () => {
     const { app, calls } = fake({
       models: ['gpt-5.1-codex', 'gpt-5.1'].map((id) => ({
         agent: 'a',
@@ -373,10 +373,16 @@ for (const typed of ['gpt-5.1', 'gpt-6'])
     const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
     try {
-      await composerReady(ui);
-      await openCommand(ui, '/model', 'gpt-5.1-codex');
+      await submitCommand(ui, '/model');
+
+      await onChange(
+        ui.onFrame,
+        () => ui.text().includes('gpt-5.1-codex'),
+        'the model picker',
+      );
+
       ui.stdin.write(`${typed}${ENTER}`);
-      await until('the selection', () => calls.length === 2);
+      await ui.rendered('the selection', () => calls.length === 2);
 
       assert.deepEqual(calls, [
         ['refreshModels'],

@@ -97,6 +97,7 @@ export function show(element: ReactElement, columns = 100, rows = 40) {
 
   return {
     stdin,
+    onFrame: frames,
     frame: () => stdout.frames.at(-1) ?? '',
     frames: (): readonly string[] => stdout.frames,
     text: () => stripAnsi(stdout.frames.at(-1) ?? ''),

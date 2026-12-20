@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
-import { Box, Text, flushSync } from 'ink';
+import { Box, Text } from 'ink';
 import type { Key } from 'ink';
 import { dirname, join } from 'node:path';
 import type { Coordinator } from '../../core/coordinator.js';
@@ -460,20 +460,17 @@ export function useCommandViews({
     choose,
     dismissPicker,
     handleKey,
-    /** renders the picker before the rest of Ctrl+P's read, so the keys after it reach the picker. */
     showCommands: (modelsOnly = false) =>
-      flushSync(() =>
-        picker(
-          'Commands',
-          commands
-            .filter(({ id }) => !modelsOnly || id === 'model')
-            .map(({ id, label, aliases = [] }) => ({
-              id,
-              label: `${[id, ...aliases].map((name) => `/${name}`).join(', ')}  ${label}`,
-            })),
-          (id) => command(id as CommandName),
-          { coversRequest: modelsOnly, coversChoice: modelsOnly },
-        ),
+      picker(
+        'Commands',
+        commands
+          .filter(({ id }) => !modelsOnly || id === 'model')
+          .map(({ id, label, aliases = [] }) => ({
+            id,
+            label: `${[id, ...aliases].map((name) => `/${name}`).join(', ')}  ${label}`,
+          })),
+        (id) => command(id as CommandName),
+        { coversRequest: modelsOnly, coversChoice: modelsOnly },
       ),
     submit,
   };
