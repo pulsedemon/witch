@@ -92,7 +92,9 @@ for (const failure of [undefined, 'opencode failed.'])
         file,
         review: undefined,
         reportFile,
-        terminal: { status: 'completed', tools: 1, report: answer },
+        terminal: failure
+          ? { status: 'failed', tools: 1, report: `${answer}\n\n${failure}` }
+          : { status: 'completed', tools: 1, report: answer },
         answer,
         stopped: () => false,
         failure,
@@ -107,7 +109,9 @@ for (const failure of [undefined, 'opencode failed.'])
 
       assert.equal(
         await readFile(reportFile, 'utf8'),
-        `${answer}\n\nFamiliar reporting failed: refused`,
+        [answer, failure, 'Familiar reporting failed: refused']
+          .filter(Boolean)
+          .join('\n\n'),
       );
     } finally {
       printed.mockRestore();
@@ -176,7 +180,20 @@ syncBuiltinESMExports();
   assert.doesNotMatch(stdout, /Saved report:/);
 });
 
-test('a terminal report Witch acknowledged stands when Witch exits during the mailbox cleanup after its reply', async () => {
+/** `FamiliarReports.watch` adds process-wide stream error listeners; returns a function that removes the ones added since. */
+function keepStreamListeners() {
+  const streams = [process.stdout, process.stderr];
+  const before = streams.map((stream) => stream.listeners('error'));
+
+  return () =>
+    streams.forEach((stream, i) => {
+      for (const listener of stream.listeners('error'))
+        if (!before[i]!.includes(listener))
+          stream.off('error', listener as (error: Error) => void);
+    });
+}
+
+test('a terminal report Witch acknowledged stands when the host exit is detected after its reply validates', async () => {
   serveControlRequests();
   const directory = join(await scratch('witch-familiar-reports-'), 'control');
   const witch = await standInHost();
@@ -189,6 +206,7 @@ test('a terminal report Witch acknowledged stands when Witch exits during the ma
   );
 
   const failures: Error[] = [];
+  const restoreListeners = keepStreamListeners();
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
 
   const { callControl: actual } = await vi.importActual<{
@@ -230,6 +248,7 @@ test('a terminal report Witch acknowledged stands when Witch exits during the ma
       /Witch exited/,
     );
   } finally {
+    restoreListeners();
     vi.useRealTimers();
     await host.close();
   }
@@ -253,6 +272,7 @@ test("a lost host fails reporting once, and its error outlasts the abandoned upd
   );
 
   const failures: Error[] = [];
+  const restoreListeners = keepStreamListeners();
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
 
   try {
@@ -276,6 +296,7 @@ test("a lost host fails reporting once, and its error outlasts the abandoned upd
     assert.deepEqual(failures, [reports.error]);
     assert.match(reports.error!.message, /Witch exited/);
   } finally {
+    restoreListeners();
     vi.useRealTimers();
     witch.release();
     await host.close();
