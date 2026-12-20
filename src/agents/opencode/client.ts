@@ -12,10 +12,11 @@ function sessionEvent<T extends string, S extends z.ZodRawShape>(
   });
 }
 
-/** the events a familiar reads; opencode emits many more, which the client skips. */
+/** opencode emits other events that the familiar ignores. */
 const eventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('server.connected') }),
   sessionEvent('session.model.selected', {
+    sessionID: z.string(),
     model: z.object({
       id: z.string(),
       providerID: z.string(),
@@ -96,13 +97,13 @@ export class OpencodeClient {
     return { directory, project: project.directory };
   }
 
+  /** leave the model unset here. opencode skips the selection event for an unchanged model. */
   async createSession(signal: AbortSignal): Promise<string> {
     return createdSchema.parse(
       await this.post('/api/session', { agent: this.agent }, signal),
     ).data.id;
   }
 
-  /** a session without a model runs opencode's default model, which the allowlist doesn't name. */
   async setModel(
     session: string,
     model: string,
