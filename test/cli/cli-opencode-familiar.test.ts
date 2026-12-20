@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
-import { execFile, spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import type { ChildProcessByStdio } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
 import {
   chmod,
   copyFile,
@@ -11,7 +13,7 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises';
-import { basename, dirname, join, parse } from 'node:path';
+import { dirname, join, parse } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { promisify } from 'node:util';
 import { onTestFinished, test } from 'vitest';
@@ -20,6 +22,7 @@ import { stopDeadline, terminateChild } from '../../src/agents/shutdown.js';
 import { parseCommand } from '../../src/cli/cli-control.js';
 import { startupDeadlineMs } from '../../src/cli/familiar-run.js';
 import type { ControlRequest } from '../../src/persistence/control.js';
+import { openLocked, tryOpenLocked } from '../../src/persistence/lock.js';
 import { ps } from '../../src/persistence/process.js';
 import { quote } from '../../src/shell.js';
 import { orderedCleanup } from '../fixtures/cleanup.js';
@@ -346,6 +349,8 @@ OpencodeClient.prototype.listen = function (receive, signal) {
         reads: string[];
         /** whether the config home existed as the server started. */
         home: boolean;
+        /** whether the server held the lock file beside its home. */
+        lock: boolean;
       },
   };
 }
@@ -368,13 +373,13 @@ test('an opencode familiar runs its prompt on a read-only agent at the routed mo
     },
   ]);
 
-  const { env, home, pid } = await f.launch();
+  const { env, home, lock } = await f.launch();
   // in the directory Witch named, which an agent that writes scratch can't reach, not under the wrapper's TMPDIR
   assert.equal(dirname(env.XDG_CONFIG_HOME!), f.homes);
   assert.equal(home, true);
-  // named for the wrapper, with the server's pid inside, for a later launch that finds it abandoned
-  assert.equal(basename(env.XDG_CONFIG_HOME!).split('-')[0], `${f.child.pid}`);
-  assert.notEqual(pid, f.child.pid);
+  // the server held the home's lock file, so a later launch leaves the home while the server lives
+  assert.equal(lock, true);
+  assert.deepEqual(await readdir(f.homes), []);
 
   assert.deepEqual(
     Object.keys(env)
@@ -659,9 +664,28 @@ test('teardown stops an orphaned server when the wrapper dies first', async ({
   assert.equal(f.child.signalCode, 'SIGKILL');
   assert.ok(await live());
 
+  // the server holds its home's lock on its own, so a later launch leaves the home until the server is gone too
+  const [file] = (await readdir(f.homes)).filter((name) =>
+    name.endsWith('.lock'),
+  );
+
+  const unheld = () =>
+    tryOpenLocked(join(f.homes, file!), constants.O_RDWR).then((lock) =>
+      lock?.close().then(() => true),
+    );
+
+  assert.equal(await unheld(), undefined);
+
   f.afterTeardown(async () => {
     assert.equal(await live(), false);
+    assert.equal(await unheld(), true);
   });
+});
+
+test('a server that announces its address on stderr as it starts still gets the prompt', async () => {
+  const f = await fixture({ mode: 'stderr' });
+  assert.equal(await f.closed, 0, f.output());
+  assert.equal(await readFile(f.report, 'utf8'), 'The probe word is ember.');
 });
 
 test('an opencode familiar whose Witch exits stops its server and exits with the reason, though its report goes unanswered', async ({
@@ -743,22 +767,23 @@ test('a familiar command that names no directory for the server home is refused 
   );
 });
 
-test('a launch removes the homes whose wrapper and server are gone and keeps the rest', async () => {
-  const gone = spawnSync(process.execPath, ['-e', '']).pid;
+test('a launch removes the homes whose lock nothing holds and keeps the rest', async () => {
+  const [abandoned, held] = [randomUUID(), randomUUID()];
+  let holder: FileHandle | undefined;
+  onTestFinished(() => holder?.close());
 
   const f = await fixture({
     homes: async (homes) => {
-      for (const [name, server] of [
-        [`${gone}-abandoned`, gone],
-        [`${gone}-unstarted`, undefined],
-        [`${gone}-serving`, process.pid],
-        [`${process.pid}-running`, gone],
-      ] as const) {
+      for (const name of [abandoned, held, '41-unrelated'])
         await mkdir(join(homes, name), { recursive: true });
 
-        if (server !== undefined)
-          await writeFile(join(homes, name, 'server'), `${server}`);
-      }
+      await writeFile(join(homes, `${abandoned}.lock`), '');
+      await writeFile(join(homes, 'unrelated.lock'), '');
+
+      holder = await openLocked(
+        join(homes, `${held}.lock`),
+        constants.O_RDWR | constants.O_CREAT,
+      );
     },
   });
 
@@ -766,7 +791,7 @@ test('a launch removes the homes whose wrapper and server are gone and keeps the
 
   assert.deepEqual(
     (await readdir(f.homes)).sort(),
-    [`${gone}-serving`, `${process.pid}-running`].sort(),
+    ['41-unrelated', held, `${held}.lock`, 'unrelated.lock'].sort(),
   );
 });
 

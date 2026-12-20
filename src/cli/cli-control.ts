@@ -151,6 +151,9 @@ function familiarMode(
         : `${label} familiar mode requires -- before native arguments and cannot include other Witch options or prompts.`,
     );
 
+  if (values['opencode-homes'] === '')
+    throw new Error("Option '--opencode-homes' needs a directory");
+
   if (!values[option]?.trim() || !values['report-file'])
     throw new Error(
       `${label} familiar mode requires a task name and --report-file.`,
@@ -186,7 +189,10 @@ function familiarMode(
     args: native,
     lean: review || values.lean === true,
     review: reviewInput,
-    opencodeHomes: values['opencode-homes'],
+    opencodeHomes:
+      values['opencode-homes'] === undefined
+        ? undefined
+        : resolve(values['opencode-homes']),
   };
 }
 
@@ -538,8 +544,10 @@ export function parseCommand(args = process.argv.slice(2)) {
   };
 }
 
-/** source launches need absolute loader and config paths when a tool changes directories; the task mailbox's prefix also asks its host to arbitrate. */
-/** `opencodeHomes` goes in the familiar prefix only: the directory where an opencode familiar's server gets its home. */
+/**
+ * source launches need absolute loader and config paths when a tool changes directories; the task mailbox's prefix also asks its
+ * host to arbitrate. `opencodeHomes` goes in the familiar prefix only: the directory where an opencode familiar's server gets its home.
+ */
 export function controlPrefix(
   binding: ControlBinding,
   entry: string,

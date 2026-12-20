@@ -1,17 +1,13 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import {
-  mkdir,
-  mkdtemp,
-  readdir,
-  readFile,
-  rm,
-  writeFile,
-} from 'node:fs/promises';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import { mkdir, readdir, rename, rm } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { errorMessage } from '../../errors.js';
-import { processRunning } from '../../persistence/instance.js';
+import { interruptibleRead } from '../../core/review/review-files.js';
+import { openLocked, tryOpenLocked } from '../../persistence/lock.js';
 import { nativeLaunch } from '../native-launch.js';
 import { stopDeadline, terminateChild } from '../shutdown.js';
 import { readLines, watchChild, withTail } from '../stderr.js';
@@ -77,40 +73,87 @@ export function launchEnvironment(configHome: string): NodeJS.ProcessEnv {
   };
 }
 
-/** names the server's pid inside its home. a home's own name starts with its wrapper's pid. */
-const serverFile = 'server';
+/** a home `<id>` has the lock file `<id>.lock` beside it, created first and held by the wrapper and, through an inherited descriptor, its server. */
+const homeLock =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.lock$/;
 
 /**
- * removes the homes whose wrapper and server are both gone: a wrapper killed before it could stop its server, or one
- * whose stop wasn't confirmed, leaves its home. a failure leaves the rest for a later launch.
+ * removes the homes whose lock nothing holds: a wrapper killed before it could stop its server, or one whose stop
+ * wasn't confirmed, leaves its home until both processes are gone. a failure leaves the rest for a later launch.
  */
 async function removeAbandoned(homes: string): Promise<void> {
   for (const name of await readdir(homes)) {
-    const wrapper = Number(/^(\d+)-/.exec(name)?.[1]);
+    if (!homeLock.test(name)) continue;
 
-    if (!wrapper || processRunning(wrapper)) continue;
+    const file = join(homes, name);
 
-    const home = join(homes, name);
-
-    const server = Number(
-      await readFile(join(home, serverFile), 'utf8').catch(() => ''),
+    // one another launch is removing can be gone by now
+    const lock = await tryOpenLocked(file, constants.O_RDWR).catch(
+      () => undefined,
     );
 
-    if (!server || !processRunning(server))
-      await rm(home, { recursive: true, force: true });
+    if (!lock) continue;
+
+    try {
+      await rm(file.slice(0, -'.lock'.length), {
+        recursive: true,
+        force: true,
+      });
+
+      await rm(file, { force: true });
+    } finally {
+      await lock.close();
+    }
   }
 }
 
+interface Home {
+  directory: string;
+  lock: FileHandle;
+  /** releases the lock either way, and leaves the lock file for a later launch when the home can't be removed. */
+  remove(): Promise<void>;
+}
+
 /**
- * a fresh empty config home beneath `homes`, which keeps the user's global opencode config out. `homes` is Witch's, outside
- * session scratch: an agent that can write the home could plant config or a due automation before the server reads it.
+ * a fresh empty config home beneath `homes`, which keeps the user's global opencode config out, with its held lock.
+ * `homes` is Witch's, outside session scratch: an agent that can write the home could plant config or a due automation
+ * before the server reads it.
  */
-async function emptyConfigHome(homes: string): Promise<string> {
+async function emptyConfigHome(homes: string): Promise<Home> {
   try {
     await mkdir(homes, { recursive: true, mode: 0o700 });
     await removeAbandoned(homes).catch(() => {});
+    const directory = join(homes, randomUUID());
+    const file = `${directory}.lock`;
 
-    return await mkdtemp(join(homes, `${process.pid}-`));
+    // locked under a name no launch removes, since Linux takes the lock after the open
+    const lock = await openLocked(
+      `${directory}.new`,
+      constants.O_RDWR | constants.O_CREAT | constants.O_EXCL,
+      { mode: 0o600 },
+    );
+
+    try {
+      await rename(`${directory}.new`, file);
+      await mkdir(directory, { mode: 0o700 });
+    } catch (error) {
+      await lock.close();
+
+      throw error;
+    }
+
+    return {
+      directory,
+      lock,
+      remove: async () => {
+        try {
+          await rm(directory, { recursive: true, force: true });
+          await rm(file, { force: true });
+        } finally {
+          await lock.close();
+        }
+      },
+    };
   } catch (error) {
     const refused = ['EPERM', 'EACCES'].includes(
       (error as NodeJS.ErrnoException).code ?? '',
@@ -175,7 +218,22 @@ export async function startServer({
   denied: string;
   signal: AbortSignal;
 }): Promise<OpencodeServer> {
-  const home = await emptyConfigHome(homes);
+  const created = emptyConfigHome(homes);
+
+  // a stalled filesystem can hold this past the startup deadline, so a stop leaves it to settle and then removes it
+  const {
+    directory: home,
+    lock,
+    remove,
+  } = await interruptibleRead(() => created, signal).catch((error: unknown) => {
+    void created.then(
+      ({ remove }) => remove(),
+      () => {},
+    );
+
+    throw error;
+  });
+
   const password = randomBytes(24).toString('base64url');
   let child: ChildProcess;
 
@@ -198,13 +256,14 @@ export async function startServer({
             OPENCODE_PASSWORD: password,
             OPENCODE_CONFIG_CONTENT: JSON.stringify(familiarConfig(model)),
           },
-          stdio: ['ignore', 'pipe', 'pipe'],
+          // the server inherits the lock, so its home stays while it lives, whatever becomes of this wrapper
+          stdio: ['ignore', 'pipe', 'pipe', lock.fd],
           detached: false,
         },
       );
     });
   } catch (error) {
-    await rm(home, { recursive: true, force: true });
+    await remove();
 
     throw error;
   }
@@ -214,13 +273,10 @@ export async function startServer({
   const stop = async () => {
     await terminateChild(child, exit.closed, stopDeadline());
     // past a confirmed exit only: a server that outlived the stop still has its database here, and a later launch removes it
-    await rm(home, { recursive: true, force: true });
+    await remove();
   };
 
   try {
-    if (child.pid !== undefined)
-      await writeFile(join(home, serverFile), String(child.pid));
-
     const url = await new Promise<string>((resolve, reject) => {
       const ready = (line: string) => {
         const match = /listening on (http:\/\/127\.0\.0\.1:\d+)/.exec(line);

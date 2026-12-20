@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { resolve } from 'node:path';
 import { test } from 'vitest';
 import { shellWords } from '../../src/agents/tool-title.js';
 import { controlPrefix, parseCommand } from '../../src/cli/cli-control.js';
@@ -56,6 +57,23 @@ test("the familiar prefix's opencode homes directory reaches the familiar comman
     assert.equal(familiar!.opencodeHomes, homes);
   }
 
+  // a relative directory would name one place for the wrapper and another for the server it starts elsewhere
+  assert.equal(
+    parseCommand([
+      ...words.slice(2, -2),
+      '--opencode-homes',
+      'homes',
+      '--familiar-opencode',
+      'task',
+      '--report-file',
+      '/task/report',
+      '--',
+      '--model',
+      'z-ai/glm-5.3-flash',
+    ]).familiar!.opencodeHomes,
+    resolve('homes'),
+  );
+
   assert.ok(
     !controlPrefix(binding, '/witch/dist/cli.js').includes('opencode-homes'),
   );
@@ -72,6 +90,24 @@ test('the opencode homes option is refused outside a familiar command', () => {
   ];
 
   assert.throws(() => parseCommand(['--opencode-homes', '/state/opencode/41']));
+
+  // an empty value would resolve to the caller's directory, which a launch then clears of abandoned homes
+  assert.throws(
+    () =>
+      parseCommand([
+        ...bound,
+        '--opencode-homes',
+        '',
+        '--familiar-opencode',
+        'task',
+        '--report-file',
+        '/task/report',
+        '--',
+        '--model',
+        'z-ai/glm-5.3-flash',
+      ]),
+    /--opencode-homes/,
+  );
 
   assert.throws(() =>
     parseCommand([
