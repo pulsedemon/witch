@@ -588,6 +588,16 @@ for (const timing of ['context usage', 'native setup'])
       });
     }
 
+    let started = false;
+
+    t.onTestFinished(
+      b.coordinator.subscribe(() => {
+        started ||= b.coordinator.snapshot.items.some(({ text }) =>
+          text.startsWith('Witch started a turn to answer'),
+        );
+      }),
+    );
+
     await refreshRequests(b.coordination);
     await b.coordinator['delivery'].drained;
     const scope = await f.memory.scopePaths(join(f.root, 'B'));
@@ -597,12 +607,7 @@ for (const timing of ['context usage', 'native setup'])
     assert.equal(saved.answer, undefined);
     assert.equal(await answer.mock.results[0]?.value, false);
     assert.deepEqual(b.a.inputs, []);
-
-    assert.ok(
-      !b.coordinator.snapshot.items.some(({ text }) =>
-        text.startsWith('Witch started a turn to answer'),
-      ),
-    );
+    assert.equal(started, false);
   });
 
 test('an owner session closed during the usage check reports no answer progress', async (t) => {

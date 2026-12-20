@@ -4,7 +4,7 @@ import { settleMemory } from './memory-settlement.js';
 import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { aborted, errorMessage } from '../errors.js';
-import type { AgentSession, TurnPurpose, TurnResult } from '../agents/types.js';
+import type { AgentSession, TurnResult } from '../agents/types.js';
 import { unreadAfterBackgroundExhaustion } from '../agents/types.js';
 import type { Memory, MemoryScope } from '../memory/memory.js';
 import type { Workspace } from '../memory/workspace.js';
@@ -69,19 +69,7 @@ import {
   compactionThreshold,
   defaultCompactionPercent,
 } from './compaction-policy.js';
-
-const purposes = {
-  turn: 'user',
-  handoff: 'user',
-  answer: 'peer-answer',
-  review: 'pr-review',
-  repair: 'pr-repair',
-  merge: 'pr-merge',
-  continuation: 'review-continuation',
-  correction: 'review-correction',
-} as const satisfies Record<string, TurnPurpose>;
-
-type TurnKind = keyof typeof purposes;
+import { purposes, type TurnKind } from './turn-purposes.js';
 
 function unsentInput(): TurnResult {
   return { status: 'interrupted', text: '', inputUnsent: true };
@@ -1002,12 +990,16 @@ export class TurnRunner {
 
       if (provisional) saveRow();
 
-      if (!silent)
+      // a refused answer never reaches its runtime, so its row waits for the input write
+      const show = () =>
+        !silent &&
         this.host.display({
           ...row,
           text: turnNotice(prompt, { requests, review, repair, merge }),
           ...(images.length ? { images } : {}),
         });
+
+      if (!answer) show();
 
       if (!provisional) saveRow();
 
@@ -1173,6 +1165,7 @@ export class TurnRunner {
                   canStart: async () =>
                     (await this.memory.scopePaths(conversation.cwd)).project ===
                     scope.project,
+                  onWrite: (kind) => kind === 'input' && show(),
                 }),
                 skill: skillCall(prompt, this.host.snapshot().skills),
                 context: turnContext,
@@ -1283,7 +1276,7 @@ export class TurnRunner {
         });
 
       // the store must save the restored batch before it removes the only other copy.
-      if ((vetoed || (back && (command !== undefined || answer))) && !silent)
+      if ((vetoed || (back && command !== undefined)) && !silent)
         this.host.display({ ...row, text: '', retracted: true });
 
       // matching a retracted row by text would mark an earlier identical prompt unread.
