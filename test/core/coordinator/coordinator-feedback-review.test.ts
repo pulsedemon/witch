@@ -1400,7 +1400,7 @@ test.for(['escape', 'peer pause'] as const)(
 );
 
 test.for(['unrelated root', 'grafted tip', 'shallow side'] as const)(
-  'expanded coverage checks history with an %s',
+  'expanded coverage checks history (%s)',
   async (history, t) => {
     const { cwd, source } = await setup(t);
 
