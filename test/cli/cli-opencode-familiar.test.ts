@@ -11,6 +11,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { join, parse } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type { Readable, Writable } from 'node:stream';
 import { promisify } from 'node:util';
 import { onTestFinished, test } from 'vitest';
@@ -82,6 +83,21 @@ async function fixture(
     await writeFile(join(work, name), text);
 
   await options.prepare?.(root, work);
+  const home = join(root, 'home');
+  const data = join(home, '.local', 'share', 'opencode');
+  await mkdir(data, { recursive: true });
+  const stored = new DatabaseSync(join(data, 'opencode.db'));
+
+  // opencode uses an integration's newest credential while none is flagged active
+  stored.exec(`
+    create table credential (id text primary key, integration_id text, value text not null, active integer, time_created integer not null);
+    insert into credential values
+      ('cred_old', 'openrouter', '{"type":"key","key":"old-key"}', null, 1),
+      ('cred_new', 'openrouter', '{"type":"key","key":"stored-key"}', null, 2),
+      ('cred_other', 'ainode', '{"type":"key","key":"other-key"}', null, 3);
+  `);
+
+  stored.close();
   const server = join(root, 'opencode.mjs');
   await copyFile(new URL('../fixtures/opencode.mjs', import.meta.url), server);
   const executable = join(root, 'opencode');
@@ -253,6 +269,7 @@ OpencodeClient.prototype.listen = function (receive, signal) {
       env: {
         ...withoutGit,
         TMPDIR: root,
+        HOME: home,
         WITCH_OPENCODE_EXECUTABLE: executable,
         OPENCODE_CONFIG: decoy,
         ...options.env,

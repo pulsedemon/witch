@@ -3,21 +3,7 @@ import { onTestFinished, test, vi } from 'vitest';
 import { readOpencodeAccount } from '../../../src/agents/opencode/account.js';
 
 const signal = new AbortController().signal;
-
-const entry = (integrationID: string, active: boolean, key: string) => ({
-  id: `cred_${key}`,
-  integrationID,
-  label: 'API key',
-  active,
-  value: { type: 'key', key },
-});
-
-const stored = async () =>
-  JSON.stringify([
-    entry('ainode', true, 'other-key'),
-    entry('openrouter', false, 'old-key'),
-    entry('openrouter', true, 'live-key'),
-  ]);
+const stored = () => 'live-key';
 
 /** answers each OpenRouter path with its body, recording the path and bearer of every request. */
 function openRouter(
@@ -47,7 +33,7 @@ const key = (
   effective_budget: { remaining_usd: number } | null = null,
 ) => ({ data: { limit_remaining, effective_budget } });
 
-test('the balance is what the account bought less what it used, read with the active OpenRouter key and stamped from its request', async () => {
+test('the balance is what the account bought less what it used, read with the stored OpenRouter key and stamped from its request', async () => {
   let clock = 1_000_000;
   vi.spyOn(Date, 'now').mockImplementation(() => clock);
 
@@ -111,20 +97,13 @@ test('a spent key limit or budget denies spending, and a spent balance is unavai
   assert.equal(funding.available, false);
 });
 
-test('a refused request, a malformed answer or no active OpenRouter key gives no reading', async () => {
+test('a refused request, a malformed answer or no stored OpenRouter key gives no reading', async () => {
   const answered = { credits: credits(45, 10), key: key(null) };
 
   for (const [credentials, { request }] of [
     [stored, openRouter(answered, { credits: 403 })],
     [stored, openRouter({ ...answered, credits: { data: {} } })],
-    [
-      async () =>
-        JSON.stringify([
-          entry('ainode', true, 'other-key'),
-          entry('openrouter', false, 'old-key'),
-        ]),
-      openRouter(answered),
-    ],
+    [() => undefined, openRouter(answered)],
   ] as const)
     await assert.rejects(readOpencodeAccount(signal, credentials, request));
 });

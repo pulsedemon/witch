@@ -1,18 +1,7 @@
 import { z } from 'zod';
 import type { AccountReading } from '../types.js';
-import { opencodeAuth } from './connection.js';
-import { opencodeProvider } from './models.js';
-
-/** `opencode auth export`'s output, which holds every stored secret. */
-type ExportCredentials = (signal: AbortSignal) => Promise<string>;
-
-const credentialsSchema = z.array(
-  z.object({
-    integrationID: z.string(),
-    active: z.boolean(),
-    value: z.object({ key: z.string() }).partial(),
-  }),
-);
+import { requireKey, storedKey } from './connection.js';
+import type { StoredKey } from './connection.js';
 
 // OpenRouter documents /credits as needing a management key, but it answers the ordinary key opencode stores
 const creditsSchema = z.object({
@@ -26,44 +15,16 @@ const keySchema = z.object({
   }),
 });
 
-const exportCredentials: ExportCredentials = (signal) =>
-  opencodeAuth(['export'], signal);
-
-/** the active OpenRouter key opencode stores. */
-export async function openrouterKey(
-  signal: AbortSignal,
-  credentials: ExportCredentials = exportCredentials,
-): Promise<string> {
-  let stored: z.infer<typeof credentialsSchema>;
-
-  try {
-    stored = credentialsSchema.parse(JSON.parse(await credentials(signal)));
-  } catch {
-    signal.throwIfAborted();
-
-    // the command's error carries its output and a parse error quotes its input, either of which can hold a key
-    throw new Error("Could not read opencode's stored credentials");
-  }
-
-  const key = stored.find(
-    ({ integrationID, active }) => integrationID === opencodeProvider && active,
-  )?.value.key;
-
-  if (!key) throw new Error('OpenRouter has no active stored key');
-
-  return key;
-}
-
 /**
  * the OpenRouter account balance opencode's familiars bill, and whether the stored key may still spend it. the key
  * stays in this call; any failure rejects, so no reading replaces the last one.
  */
 export async function readOpencodeAccount(
   signal: AbortSignal,
-  credentials: ExportCredentials = exportCredentials,
+  stored: StoredKey = storedKey,
   request: typeof fetch = fetch,
 ): Promise<AccountReading> {
-  const key = await openrouterKey(signal, credentials);
+  const key = requireKey(stored);
 
   const get = async (path: string): Promise<unknown> => {
     const response = await request(`https://openrouter.ai/api/v1/${path}`, {

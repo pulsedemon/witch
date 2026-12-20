@@ -70,7 +70,7 @@ export function launchEnvironment(configHome: string): NodeJS.ProcessEnv {
 }
 
 /** a fresh empty config home, which keeps the user's global opencode config out. */
-export function emptyConfigHome(): Promise<string> {
+function emptyConfigHome(): Promise<string> {
   return mkdtemp(join(tmpdir(), 'witch-opencode-'));
 }
 

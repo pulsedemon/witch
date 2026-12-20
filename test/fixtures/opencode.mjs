@@ -6,35 +6,12 @@ import {
   readFileSync,
   watch,
   writeFileSync,
-  writeSync,
 } from 'node:fs';
 import { Buffer } from 'node:buffer';
 import { createServer } from 'node:http';
 import process from 'node:process';
 
-const [mode, command, ...rest] = process.argv.slice(2);
-
-// `opencode auth export`, where the wrapper reads the key it gives the server
-if (command === 'auth') {
-  if (rest.join(' ') !== 'export --standalone') {
-    writeSync(2, `unexpected auth arguments: ${rest.join(' ')}\n`);
-    process.exit(2);
-  }
-
-  writeSync(
-    1,
-    JSON.stringify([
-      {
-        integrationID: 'openrouter',
-        active: true,
-        value: { key: 'stored-key' },
-      },
-    ]),
-  );
-
-  process.exit(0);
-}
-
+const [mode] = process.argv.slice(2);
 const authorization = `Basic ${Buffer.from(`opencode:${process.env.OPENCODE_PASSWORD}`).toString('base64')}`;
 const streams = new Set();
 const session = 'ses_fixture';

@@ -1,55 +1,65 @@
-import { execFile } from 'node:child_process';
-import type { PromiseWithChild } from 'node:child_process';
-import { rm } from 'node:fs/promises';
-import { promisify } from 'node:util';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { nativeExecutable } from '../executable.js';
-import { nativeLaunch } from '../native-launch.js';
 import { opencodeProvider } from './models.js';
-import { emptyConfigHome, launchEnvironment } from './server.js';
 
-const run = promisify(execFile);
+/** the stored OpenRouter key, or nothing when opencode stores none. */
+export type StoredKey = () => string | undefined;
 
-const integrationsSchema = z.array(
-  z.object({ id: z.string(), connections: z.array(z.unknown()) }),
-);
+const credentialSchema = z.object({ key: z.string().min(1) });
 
-/** `opencode auth list --format json`'s output, which names each integration and how it connects but never its secret. */
-export type ListIntegrations = (signal: AbortSignal) => Promise<string>;
-
-/** runs a pinned `opencode auth` command with its familiar servers' empty config home, on the data directory where opencode stores the user's credentials. */
-export async function opencodeAuth(
-  args: readonly string[],
-  signal: AbortSignal,
-): Promise<string> {
-  const executable = nativeExecutable('opencode');
-
-  if (!executable) throw new Error('Native executable not found: opencode');
-
-  const configHome = await emptyConfigHome();
-
+/** `text` as JSON, or nothing: a parse error quotes its input, which holds the key. */
+function parsed(text: string): unknown {
   try {
-    // execFile spawns its child even when the signal has already aborted
-    signal.throwIfAborted();
-    let output!: PromiseWithChild<{ stdout: string }>;
-
-    nativeLaunch(executable, (command) => {
-      output = run(command, ['auth', ...args, '--standalone'], {
-        env: launchEnvironment(configHome),
-        signal,
-      });
-
-      return output.child;
-    });
-
-    return (await output).stdout;
-  } finally {
-    await rm(configHome, { recursive: true, force: true });
+    return JSON.parse(text);
+  } catch {
+    return undefined;
   }
 }
 
-const listIntegrations: ListIntegrations = (signal) =>
-  opencodeAuth(['list', '--format', 'json'], signal);
+/**
+ * the OpenRouter key the pinned opencode uses, from the `opencode.db` its release channel keeps beneath `home`: the
+ * credential flagged active, else the newest. Witch reads the database since `opencode auth --standalone` starts a
+ * server on it, which runs the automations it stores. a failure never carries the stored text.
+ */
+export function storedKey(home = homedir()): string | undefined {
+  const path = join(home, '.local', 'share', 'opencode', 'opencode.db');
+
+  if (!existsSync(path)) return undefined;
+
+  let value: unknown;
+
+  try {
+    const database = new DatabaseSync(path, { readOnly: true });
+
+    try {
+      value = database
+        .prepare(
+          'select value from credential where integration_id = ? order by active desc, time_created desc, id desc limit 1',
+        )
+        .get(opencodeProvider)?.value;
+    } finally {
+      database.close();
+    }
+  } catch {
+    throw new Error("Could not read opencode's stored credentials");
+  }
+
+  return typeof value === 'string'
+    ? credentialSchema.safeParse(parsed(value)).data?.key
+    : undefined;
+}
+
+/** the stored key, for a caller that can't go on without one. */
+export function requireKey(stored: StoredKey = storedKey): string {
+  const key = stored();
+
+  if (!key) throw new Error('OpenRouter has no stored key');
+
+  return key;
+}
 
 let connected = false;
 
@@ -58,50 +68,23 @@ export function opencodeConnected(): boolean {
   return connected;
 }
 
-/** a read's own bound, since a caller giving up must not kill a read another caller is waiting on. */
-const readDeadline = 10_000;
-let reading: Promise<boolean> | undefined;
+/**
+ * whether opencode stores an OpenRouter key, or `undefined` when the caller's signal had already ended its wait.
+ * a positive answer holds for the process, and a negative or failed read is asked again next time.
+ */
+export async function checkOpencodeConnection(
+  signal?: AbortSignal,
+  stored: StoredKey = storedKey,
+): Promise<boolean | undefined> {
+  if (connected) return true;
 
-async function read(list: ListIntegrations): Promise<boolean> {
+  if (signal?.aborted) return undefined;
+
   try {
-    const integrations = integrationsSchema.parse(
-      JSON.parse(await list(AbortSignal.timeout(readDeadline))),
-    );
-
-    connected = integrations.some(
-      ({ id, connections }) => id === opencodeProvider && connections.length,
-    );
+    connected = stored() !== undefined;
   } catch {
     return false;
   }
 
   return connected;
-}
-
-/**
- * whether opencode's provider has a stored connection, or `undefined` when the caller's signal ended its wait first.
- * a positive answer holds for the process; callers share the one read in flight, and a negative or failed read is
- * asked again next time.
- */
-export async function checkOpencodeConnection(
-  signal?: AbortSignal,
-  list: ListIntegrations = listIntegrations,
-): Promise<boolean | undefined> {
-  if (connected) return true;
-
-  reading ??= read(list).finally(() => {
-    reading = undefined;
-  });
-
-  if (!signal) return reading;
-
-  const givenUp = new Promise<undefined>((resolve) => {
-    if (signal.aborted) resolve(undefined);
-    else
-      signal.addEventListener('abort', () => resolve(undefined), {
-        once: true,
-      });
-  });
-
-  return Promise.race([reading, givenUp]);
 }
