@@ -327,7 +327,7 @@ export function useCommandViews({
           checkLaunch,
         );
 
-        if (!text) return false;
+        if (!text || !active()) return false;
 
         openPage({ kind: 'page', title: 'Delegation', text });
 

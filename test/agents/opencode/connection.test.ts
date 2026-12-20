@@ -81,7 +81,7 @@ test('no database, no OpenRouter credential or one without a key stores no key, 
   });
 });
 
-test('a caller whose wait already ended gets no answer and starts no read', async () => {
+test('an already-aborted caller without a cached connection gets no answer and starts no read', async () => {
   // the module's connected answer outlives a test, so this one starts fresh
   vi.resetModules();
 

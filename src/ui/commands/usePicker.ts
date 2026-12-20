@@ -32,18 +32,22 @@ export function usePicker({
   const chosenInRead = useRef(false);
 
   /** an exact ID goes first, so Enter never picks a longer ID that contains it. */
-  const filter = (entries: Choice[], text: string) =>
-    entries
+  const filter = (entries: Choice[], text: string) => {
+    const typed = text.trim();
+    const needle = typed.toLowerCase();
+
+    return entries
       .filter((choice) =>
         `${choice.label} ${choice.id} ${choice.search ?? ''}`
           .toLowerCase()
-          .includes(text.toLowerCase()),
+          .includes(needle),
       )
       .sort(
         (a, b) =>
-          Number(b.id === text.trim() || b.exact === text.trim()) -
-          Number(a.id === text.trim() || a.exact === text.trim()),
+          Number(b.id === typed || b.exact === typed) -
+          Number(a.id === typed || a.exact === typed),
       );
+  };
 
   const choices = view.kind === 'picker' ? filter(view.choices, query) : [];
   const selected = Math.min(selection, Math.max(0, choices.length - 1));
