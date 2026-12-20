@@ -1163,7 +1163,7 @@ test('expanded preflight waits for sibling Git cleanup when another binding read
     expandedTargets(
       cwd,
       source.pullRequest,
-      'b'.repeat(40),
+      { tip: 'b'.repeat(40), base: source.pullRequest.commit },
       'c'.repeat(40),
       [],
       stop.signal,
@@ -1467,7 +1467,7 @@ test.for(['unrelated root', 'grafted tip', 'shallow side'] as const)(
     const coverage = expandedTargets(
       cwd,
       source.pullRequest,
-      original,
+      { tip: original, base: published },
       tip,
       ['review.md'],
       new AbortController().signal,

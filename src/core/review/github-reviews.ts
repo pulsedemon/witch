@@ -148,12 +148,12 @@ const reviewFields =
 const requestedFields =
   'requestedReviewer { __typename ... on Bot { login } ... on User { login } }';
 
+export const gitHubCommit = z.string().regex(/^[a-f0-9]{40}$/);
+
 const metadata = gitHubPullRequestFields.extend({
   id: z.string(),
   isDraft: z.boolean(),
-  baseRef: z
-    .object({ target: z.object({ oid: z.string().regex(/^[a-f0-9]{40}$/) }) })
-    .nullish(),
+  baseRef: z.object({ target: z.object({ oid: gitHubCommit }) }).nullish(),
 });
 
 const fields =
@@ -458,7 +458,7 @@ async function collect({
       '--slurp',
     ]),
     api([
-      `repos/${owner}/${name}/rules/branches/${found.baseRefName}?per_page=100`,
+      `repos/${owner}/${name}/rules/branches/${encodeURIComponent(found.baseRefName)}?per_page=100`,
       '--paginate',
       '--slurp',
     ]),
