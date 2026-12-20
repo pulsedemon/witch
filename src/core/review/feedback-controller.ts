@@ -523,6 +523,14 @@ export class FeedbackController {
       return { state, unrequested: this.unrequested(state) };
   }
 
+  /** the review watch and the claimed pull requests' lines for a turn's context. */
+  prompt(bound = false): { reviewWatch?: ReviewWatch; claimed?: string[] } {
+    return {
+      reviewWatch: this.context(bound),
+      claimed: this.claimed?.context(),
+    };
+  }
+
   private current(bound = false): FeedbackState | undefined {
     if (this.abort.signal.aborted) return;
 
