@@ -1304,19 +1304,19 @@ test('an initial HEAD capture timeout reports late cleanup failure and reaches t
     await admission;
   };
 
-  r.script.continuation = async () => {
-    assert.match(
-      r.x.a.a.inputs.at(-1)?.familiarReports?.join('\n') ?? '',
-      /could not capture the prepared commit/,
-    );
-  };
-
+  r.script.continuation = async () => {};
   await r.x.observe();
   await r.settled('blocked');
+  const sent = r.x.a.a.inputs.find((i) => i.prompt.startsWith(followUp));
   await r.x.c.newConversation('a');
   const stopping = r.x.c.interrupt();
   cleanup.reject(new NativeStopTimeout());
   await stopping;
+
+  assert.match(
+    sent?.familiarReports?.join('\n') ?? '',
+    /could not capture the prepared commit/,
+  );
 
   assert.ok(
     !r.x.c.snapshot.items.some(({ text }) =>

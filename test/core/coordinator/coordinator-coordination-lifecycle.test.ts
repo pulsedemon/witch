@@ -411,7 +411,7 @@ test('switch revokes old authority before native close and releases the departed
 
     if (contender.kind !== 'conflict') assert.fail(JSON.stringify(contender));
 
-    assert.equal(contender.claim.id, claim!.id);
+    assert.equal(contender.claim.id, claim.id);
   } finally {
     finish.resolve();
     await switching;
