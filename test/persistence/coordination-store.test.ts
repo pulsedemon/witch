@@ -2,7 +2,15 @@ import assert from 'node:assert/strict';
 import { fork, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { access, chmod, readFile, readdir, writeFile } from 'node:fs/promises';
+import {
+  access,
+  chmod,
+  readFile,
+  readdir,
+  stat,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
@@ -1347,4 +1355,69 @@ test('queued writes kept by one store stay for another until removed, and a sche
   await assert.rejects(reader.savedQueuedWrites());
   assert.deepEqual((await readdir(directory)).sort(), before);
   assert.equal(before.length, 2);
+});
+
+test('older readers cannot take a new batch or a restored legacy batch', async () => {
+  const root = await scratch('witch-queued-writes-');
+  const store = await CoordinationStore.open(await StateStore.open(root));
+  const directory = join(root, 'coordination', 'queued-writes');
+  const legacy = join(directory, `${randomUUID()}.json`);
+
+  const resume: QueuedWrite = {
+    conversation: 'a',
+    kind: 'resume',
+    pauses: ['p1'],
+  };
+
+  const confirm: QueuedWrite = {
+    conversation: 'b',
+    kind: 'confirm',
+    pauses: ['p2'],
+  };
+
+  const visibleToOlderReaders = async () =>
+    (await readdir(directory)).filter((name) => name.endsWith('.json'));
+
+  await store.keepQueuedWrites([resume]);
+  assert.deepEqual(await visibleToOlderReaders(), []);
+  await json.writeJson(legacy, [confirm]);
+  const { ino } = await stat(legacy);
+  const saved = await store.savedQueuedWrites();
+  assert.deepEqual(await visibleToOlderReaders(), []);
+  const moved = saved.find(({ writes }) => writes[0]?.conversation === 'b');
+  assert.ok(moved);
+  assert.equal((await stat(moved.file)).ino, ino);
+
+  assert.deepEqual(
+    new Set(saved.map(({ writes }) => writes)),
+    new Set([[resume], [confirm]]),
+  );
+
+  assert.deepEqual(new Set(await store.savedQueuedWrites()), new Set(saved));
+});
+
+test('a legacy batch removed by an older reader during startup stays replayable', async () => {
+  const root = await scratch('witch-queued-writes-');
+  const store = await CoordinationStore.open(await StateStore.open(root));
+  const legacy = join(root, 'coordination', 'queued-writes', 'legacy.json');
+  const writes = [{ conversation: 'a', kind: 'confirm', pauses: ['p1'] }];
+  await json.writeJson(legacy, writes);
+  const read = json.readJson;
+
+  vi.spyOn(json, 'readJson').mockImplementationOnce(async (file, schema) => {
+    const batch = await read(file, schema);
+    await unlink(legacy);
+
+    return batch;
+  });
+
+  const saved = await store.savedQueuedWrites();
+
+  assert.deepEqual(
+    saved.map((batch) => batch.writes),
+    [writes],
+  );
+
+  assert.ok(!saved[0]!.file.endsWith('.json'));
+  assert.deepEqual(await store.savedQueuedWrites(), saved);
 });

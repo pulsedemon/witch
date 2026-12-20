@@ -133,6 +133,7 @@ async function savedPauseWrites(registry: CoordinationStore) {
   ]);
 
   return {
+    id: pause.id,
     saved: await registry.savedQueuedWrites(),
     recorded: async () => {
       const { recipients } = await registry.pause('i', pause.id);
@@ -143,6 +144,11 @@ async function savedPauseWrites(registry: CoordinationStore) {
       ]);
     },
   };
+}
+
+async function waitForReplay(coordination: SessionCoordination) {
+  await coordination['writes']['flushing'];
+  await coordination['writes']['removing'];
 }
 
 test('a saved batch is removed once its writes are recorded', async () => {
@@ -166,9 +172,45 @@ test('a saved batch is removed once its writes are recorded', async () => {
 
   const coordination = await start();
   onTestFinished(() => coordination.close());
-  await coordination['writes']['flushing'];
+  await waitForReplay(coordination);
   assert.equal(coordination['failures'].get('queued-writes'), undefined);
   assert.deepEqual(await registry.savedQueuedWrites(), []);
+});
+
+test('a stalled removal lets a later resume reach the ledger and the session close', async () => {
+  const { registry, start } = await startup();
+  const { id, saved, recorded } = await savedPauseWrites(registry);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const unlink = registry.removeQueuedWrites.bind(registry);
+
+  const remove = vi
+    .spyOn(CoordinationStore.prototype, 'removeQueuedWrites')
+    .mockImplementation(async (file) => {
+      entered.resolve();
+      await release.promise;
+      await unlink(file);
+    });
+
+  const coordination = await start();
+
+  onTestFinished(async () => {
+    release.resolve();
+    await coordination['writes']['removing'];
+  });
+
+  await entered.promise;
+  coordination.resumePauses('a', [id]);
+  await coordination['writes']['flushing'];
+  await coordination.close();
+
+  assert.deepEqual(await recorded(), [
+    [true, true],
+    [false, true],
+  ]);
+
+  assert.deepEqual(await registry.savedQueuedWrites(), saved);
+  assert.equal(remove.mock.calls.length, 1);
 });
 
 test('a close before a saved batch is applied leaves that one batch for the next start', async () => {
@@ -193,7 +235,7 @@ test('a close before a saved batch is applied leaves that one batch for the next
 
 test('a failed removal keeps the recorded batch on disk without holding back later writes, and a retry removes it', async () => {
   const { registry, start } = await startup();
-  const { saved, recorded } = await savedPauseWrites(registry);
+  const { id, saved, recorded } = await savedPauseWrites(registry);
 
   const remove = vi
     .spyOn(CoordinationStore.prototype, 'removeQueuedWrites')
@@ -201,17 +243,16 @@ test('a failed removal keeps the recorded batch on disk without holding back lat
 
   const coordination = await start();
   onTestFinished(() => coordination.close());
-  await coordination['writes']['flushing'];
+  await waitForReplay(coordination);
   assert.deepEqual(await registry.savedQueuedWrites(), saved);
 
   assert.equal(
-    coordination['failures'].get('queued-writes')?.message,
+    coordination['failures'].get('queued-write-removal')?.message,
     'removal failed',
   );
 
-  const { pauses } = saved[0]!.writes[0] as { pauses: string[] };
-  coordination['writes'].push({ conversation: 'b', kind: 'confirm', pauses });
-  await coordination['writes'].flush();
+  coordination.confirmPause('b', id);
+  await waitForReplay(coordination);
 
   assert.deepEqual(await recorded(), [
     [true, false],
@@ -221,8 +262,9 @@ test('a failed removal keeps the recorded batch on disk without holding back lat
   assert.deepEqual(await registry.savedQueuedWrites(), saved);
   remove.mockRestore();
   await coordination['writes'].flush();
+  await coordination['writes']['removing'];
   assert.deepEqual(await registry.savedQueuedWrites(), []);
-  assert.equal(coordination['failures'].get('queued-writes'), undefined);
+  assert.equal(coordination['failures'].get('queued-write-removal'), undefined);
 });
 
 test('an empty saved batch is removed at the first flush', async () => {
@@ -231,11 +273,11 @@ test('an empty saved batch is removed at the first flush', async () => {
   assert.equal((await registry.savedQueuedWrites()).length, 1);
   const coordination = await start();
   onTestFinished(() => coordination.close());
-  await coordination['writes']['flushing'];
+  await waitForReplay(coordination);
   assert.deepEqual(await registry.savedQueuedWrites(), []);
 });
 
-test('a write that fails is reported ahead of a batch removal that fails with it', async () => {
+test('a failed batch removal leaves a close to succeed and a failed write to be reported as the queued-write failure', async () => {
   const { registry, start } = await startup();
   const { saved } = await savedPauseWrites(registry);
 
@@ -244,10 +286,9 @@ test('a write that fails is reported ahead of a batch removal that fails with it
   );
 
   const coordination = await start();
-  onTestFinished(() => coordination.close());
-  await coordination['writes']['flushing'];
+  await waitForReplay(coordination);
 
-  vi.spyOn(CoordinationStore.prototype, 'resumeByUser').mockRejectedValue(
+  vi.spyOn(CoordinationStore.prototype, 'resumeByUser').mockRejectedValueOnce(
     new Error('resume failed'),
   );
 
@@ -264,6 +305,13 @@ test('a write that fails is reported ahead of a batch removal that fails with it
     'resume failed',
   );
 
-  assert.equal(coordination['writes']['queued'].length, 1);
-  assert.deepEqual(await registry.savedQueuedWrites(), saved);
+  assert.equal(
+    coordination['failures'].get('queued-write-removal')?.message,
+    'removal failed',
+  );
+
+  await coordination.close();
+  const kept = (await registry.savedQueuedWrites()).map(({ file }) => file);
+  assert.equal(kept.length, 2);
+  assert.ok(kept.includes(saved[0]!.file));
 });

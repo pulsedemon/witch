@@ -88,6 +88,7 @@ type FailureSource =
   | 'project'
   | 'peer-admission'
   | 'queued-writes'
+  | 'queued-write-removal'
   | 'ledger'
   | 'handover'
   | 'discovery'
@@ -234,10 +235,9 @@ export class SessionCoordination {
       registry,
       serialize: (work) => this.serialize(work),
       failed: (error) => this.fail('queued-writes', error),
-      flushed: () => {
-        this.failures.delete('queued-writes');
-        this.publish(this.snapshot);
-      },
+      flushed: () => this.recover('queued-writes'),
+      removalFailed: (error) => this.fail('queued-write-removal', error),
+      removed: () => this.recover('queued-write-removal'),
     });
 
     this.transfers = new TransferResponder({

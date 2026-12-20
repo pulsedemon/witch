@@ -19,6 +19,11 @@ interface WriteHost {
   failed(error: unknown): void;
 
   flushed(): void;
+
+  /** a recorded batch's file stays on disk; the next start only repeats its idempotent writes, so this never fails a close. */
+  removalFailed(error: unknown): void;
+
+  removed(): void;
 }
 
 /** writes that must outlast a busy ledger; ticks retry them, deactivation tries once more, and a close saves the rest for the next Witch to start. */
@@ -28,6 +33,7 @@ export class QueuedWrites {
   /** saved batch files whose writes are all applied, until their removal succeeds. */
   private readonly applied = new Set<string>();
   private flushing?: Promise<void>;
+  private removing?: Promise<void>;
 
   constructor(private readonly host: WriteHost) {}
 
@@ -49,74 +55,84 @@ export class QueuedWrites {
     void this.flush();
   }
 
-  /** runs while closing too, without admission, so a resume or answer made just before /restart gets one last attempt. */
+  /** close waits for ledger writes. a stalled removal can safely finish after close or leave the batch for replay. */
   flush(): Promise<void> {
-    if (!this.queued.length && !this.applied.size) return Promise.resolve();
+    if (this.flushing) return this.flushing;
 
-    this.flushing ??= this.host
-      .serialize(async () => {
-        try {
-          await this.apply();
-        } catch (error) {
-          // the unrecorded write is the failure to report; a removal that fails too is retried and reported by a later flush
-          await this.removeApplied().catch(() => {});
+    if (!this.queued.length) {
+      this.cleanup();
 
-          throw error;
-        }
+      return Promise.resolve();
+    }
 
-        await this.removeApplied();
-        this.host.flushed();
-      })
-      .catch((error: unknown) => this.host.failed(error))
-      .finally(() => {
-        this.flushing = undefined;
-      });
+    this.flushing = this.host
+      .serialize(() => this.apply())
+      .then(() => this.cleanup());
 
     return this.flushing;
   }
 
   private async apply(): Promise<void> {
-    while (this.queued.length) {
-      const { write, file } = this.queued[0]!;
-      const { conversation } = write;
-      const deadline = Date.now() + transactionBudget;
+    try {
+      while (this.queued.length) {
+        const { write, file } = this.queued[0]!;
+        await this.record(write);
+        this.queued.shift();
 
-      if (write.kind === 'answer')
-        await this.host.registry.answerPeers(
-          conversation,
-          write.answers,
-          deadline,
-          true,
-        );
-      else if (write.kind === 'resume')
-        await this.host.registry.resumeByUser(
-          conversation,
-          write.pauses,
-          deadline,
-        );
-      else
-        for (const pause of write.pauses)
-          await this.host.registry.confirmPause(conversation, pause, deadline);
+        if (file && this.queued[0]?.file !== file) this.applied.add(file);
+      }
 
-      this.queued.shift();
-
-      if (file && this.queued[0]?.file !== file) this.applied.add(file);
+      this.host.flushed();
+    } catch (error) {
+      this.host.failed(error);
+    } finally {
+      this.flushing = undefined;
     }
   }
 
-  /** a failed removal is reported and retried on later flushes without holding back queued writes; until it succeeds the next start repeats the batch's idempotent writes. */
+  private async record(write: QueuedWrite): Promise<void> {
+    const { conversation } = write;
+    const deadline = Date.now() + transactionBudget;
+
+    if (write.kind === 'answer')
+      await this.host.registry.answerPeers(
+        conversation,
+        write.answers,
+        deadline,
+        true,
+      );
+    else if (write.kind === 'resume')
+      await this.host.registry.resumeByUser(
+        conversation,
+        write.pauses,
+        deadline,
+      );
+    else
+      for (const pause of write.pauses)
+        await this.host.registry.confirmPause(conversation, pause, deadline);
+  }
+
+  private cleanup(): void {
+    if (!this.applied.size || this.removing) return;
+
+    this.removing = this.removeApplied().finally(() => {
+      this.removing = undefined;
+    });
+  }
+
   private async removeApplied(): Promise<void> {
-    const failures: unknown[] = [];
+    let failure: { error: unknown } | undefined;
 
     for (const file of this.applied)
       try {
         await this.host.registry.removeQueuedWrites(file);
         this.applied.delete(file);
       } catch (error) {
-        failures.push(error);
+        failure ??= { error };
       }
 
-    if (failures.length) throw failures[0];
+    if (failure) this.host.removalFailed(failure.error);
+    else this.host.removed();
   }
 
   /** the last flush ran when the conversation deactivated, so whatever a busy ledger still holds back goes to disk. */

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { constants, statSync } from 'node:fs';
-import { mkdir, readdir, rm } from 'node:fs/promises';
+import { mkdir, readdir, rename, rm } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -46,7 +46,7 @@ import type { Pause, PauseRecipient } from '../core/coordination/pauses.js';
 import type { PullRequest } from '../core/repository/pull-requests.js';
 import { identifyProcesses, sameProcess } from './process.js';
 import { lockedFiles, openLocked, tryOpenLocked } from './lock.js';
-import { readJson, writeJson } from './json.js';
+import { gone, readJson, writeJson } from './json.js';
 import {
   add,
   ClaimConflict,
@@ -69,6 +69,9 @@ const ledgerSchema = z.discriminatedUnion('version', [
 ]);
 
 export type Ledger = { claims: TaskClaim[]; selections: SelectionTicket[] };
+
+// older Witches delete every .json batch before recording any of its writes
+const batchSuffix = '.batch';
 
 const queuedWriteSchema = z.discriminatedUnion('kind', [
   z.object({
@@ -495,23 +498,40 @@ export class CoordinationStore {
   /** saved outside the ledger lock, for a ledger still busy when Witch exits. */
   async keepQueuedWrites(writes: readonly QueuedWrite[]): Promise<void> {
     await writeJson(
-      join(this.directory, 'queued-writes', `${randomUUID()}.json`),
+      join(this.directory, 'queued-writes', `${randomUUID()}${batchSuffix}`),
       writes,
     );
   }
 
-  /** reads every saved batch and removes none, so a bad file or an exit before replay loses nothing; another Witch reading them too only repeats idempotent writes. */
+  /** validate all batches before moving legacy files out of reach of older readers. */
   async savedQueuedWrites(): Promise<SavedWrites[]> {
     const directory = join(this.directory, 'queued-writes');
     const batches: SavedWrites[] = [];
 
     for (const name of await readdir(directory)) {
-      if (!name.endsWith('.json')) continue;
+      if (!name.endsWith(batchSuffix) && !name.endsWith('.json')) continue;
 
       const file = join(directory, name);
       const writes = await readJson(file, z.array(queuedWriteSchema));
 
       if (writes) batches.push({ file, writes });
+    }
+
+    for (const batch of batches) {
+      if (!batch.file.endsWith('.json')) continue;
+
+      const file = batch.file + batchSuffix;
+
+      try {
+        await rename(batch.file, file);
+      } catch (error) {
+        if (!gone(error)) throw error;
+
+        // an older reader may have deleted the file since we read it
+        await writeJson(file, batch.writes);
+      }
+
+      batch.file = file;
     }
 
     return batches;
