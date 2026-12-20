@@ -147,6 +147,7 @@ Witch uses these experimental or undeclared native interfaces:
 | opencode | `OPENCODE_CONFIG_CONTENT` `agents.title.model`, `providers.openrouter.body`  | Titles on the routed model, and OpenRouter's zero-retention request.         |
 | opencode | `auth list --format json --standalone`                                       | Whether OpenRouter is connected.                                             |
 | opencode | `auth export --standalone`, OpenRouter's `/api/v1/credits` and `/api/v1/key` | The account balance, and whether the stored key may spend.                   |
+| opencode | `auth export --standalone`, `XDG_DATA_HOME` and `OPENROUTER_API_KEY`         | A familiar's server on its own database, with the stored key.                |
 | opencode | `GET /api/location`                                                          | The project directory a familiar's file tools reach.                         |
 | opencode | `POST /api/session`, `/api/session/:id/model`, `/api/session/:id/prompt`     | A familiar's session, model, variant and prompt.                             |
 | opencode | `GET /api/event` `session.*` events                                          | A familiar's progress, answer and end.                                       |

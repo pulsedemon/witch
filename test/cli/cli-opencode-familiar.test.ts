@@ -357,19 +357,22 @@ test('an opencode familiar runs its prompt on a read-only agent at the routed mo
 
   assert.deepEqual(
     Object.keys(env)
-      .filter(
-        (name) => name.startsWith('OPENCODE_') || name === 'XDG_CONFIG_HOME',
-      )
+      .filter((name) => /^(OPENCODE|XDG|OPENROUTER)_/.test(name))
       .sort(),
     [
       'OPENCODE_CONFIG_CONTENT',
       'OPENCODE_DISABLE_AUTOUPDATE',
       'OPENCODE_DISABLE_PROJECT_CONFIG',
       'OPENCODE_PASSWORD',
+      'OPENROUTER_API_KEY',
       'XDG_CONFIG_HOME',
+      'XDG_DATA_HOME',
     ],
   );
 
+  assert.equal(env.OPENROUTER_API_KEY, 'stored-key');
+  // a data directory of the launch's own, where no stored automation waits for the server to run it
+  assert.equal(env.XDG_DATA_HOME, join(env.XDG_CONFIG_HOME!, 'data'));
   assert.equal(env.WITCH_OPENCODE_EXECUTABLE, undefined);
   const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT!);
   assert.equal(config.model, `openrouter/${model}`);

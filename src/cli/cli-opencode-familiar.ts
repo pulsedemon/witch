@@ -4,6 +4,7 @@ import { parse } from 'node:path';
 import type { FamiliarProgress } from '../agents/familiar-report.js';
 import { withEffort } from '../agents/familiar-requests.js';
 import { nativeExecutable } from '../agents/executable.js';
+import { openrouterKey } from '../agents/opencode/account.js';
 import type { OpencodeEvent } from '../agents/opencode/client.js';
 import { opencodeModels, opencodeProvider } from '../agents/opencode/models.js';
 import {
@@ -200,6 +201,7 @@ export async function runOpencodeFamiliar(
       executable,
       cwd,
       model,
+      key: await openrouterKey(abort.signal),
       denied: control,
       signal: abort.signal,
     });

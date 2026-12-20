@@ -29,6 +29,23 @@ const keySchema = z.object({
 const exportCredentials: ExportCredentials = (signal) =>
   opencodeAuth(['export'], signal);
 
+/** the active OpenRouter key opencode stores. */
+export async function openrouterKey(
+  signal: AbortSignal,
+  credentials: ExportCredentials = exportCredentials,
+): Promise<string> {
+  const key = credentialsSchema
+    .parse(JSON.parse(await credentials(signal)))
+    .find(
+      ({ integrationID, active }) =>
+        integrationID === opencodeProvider && active,
+    )?.value.key;
+
+  if (!key) throw new Error('OpenRouter has no active stored key');
+
+  return key;
+}
+
 /**
  * the OpenRouter account balance opencode's familiars bill, and whether the stored key may still spend it. the key
  * stays in this call; any failure rejects, so no reading replaces the last one.
@@ -38,14 +55,7 @@ export async function readOpencodeAccount(
   credentials: ExportCredentials = exportCredentials,
   request: typeof fetch = fetch,
 ): Promise<AccountReading> {
-  const key = credentialsSchema
-    .parse(JSON.parse(await credentials(signal)))
-    .find(
-      ({ integrationID, active }) =>
-        integrationID === opencodeProvider && active,
-    )?.value.key;
-
-  if (!key) throw new Error('OpenRouter has no active stored key');
+  const key = await openrouterKey(signal, credentials);
 
   const get = async (path: string): Promise<unknown> => {
     const response = await request(`https://openrouter.ai/api/v1/${path}`, {
