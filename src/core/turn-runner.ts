@@ -24,6 +24,7 @@ import type { FeedbackController } from './review/feedback-controller.js';
 import {
   continuationInstruction,
   deferredInstruction,
+  reviewInput,
   reviewReport,
   type ReviewContinuation,
   type ReviewReport,
@@ -245,12 +246,12 @@ export class TurnRunner {
   reviewContextCleanup(id: string) {
     const inbox = this.beginReport(id);
 
-    return (removing: Promise<void>) =>
+    return (removing: Promise<void>, directory: string) =>
       removing
         .catch((error: unknown) =>
           this.reportNotice(
             inbox,
-            `Could not remove the committed review context: ${errorMessage(error)}`,
+            `Could not remove the staged review directory ${directory}: ${errorMessage(error)}`,
           ),
         )
         .finally(() => this.endReport(inbox));
@@ -343,7 +344,8 @@ export class TurnRunner {
       instruction:
         tag &&
         `Apply this rule only to review outcomes enclosed in <${tag}> and </${tag}> in the attached reports. ${deferredInstruction}`,
-      // Codex injects context before asking for reports. Claude has already prepared them.
+      retained: batch.some(({ review }) => review),
+      // a report-only move can write context before it asks for reports.
       beforeContext: reportsOnly ? () => prepared || refresh() : undefined,
       prepare: async (): Promise<readonly string[] | false> => {
         if (!(await refresh())) return false;
@@ -399,7 +401,7 @@ export class TurnRunner {
 
   /** the turn's final answer once it and its memory publication settle. */
   async reviewCorrection(
-    { instruction, report }: Correction,
+    { instruction, report, check }: Correction,
     delivered?: () => void,
   ): Promise<string | undefined> {
     const conversation = this.host.conversation();
@@ -407,7 +409,7 @@ export class TurnRunner {
     const done = await this.run(instruction, 'correction', {
       silent: 'correction',
       delivered,
-      report: { text: report },
+      report: { text: report, check },
     });
 
     if (
@@ -774,7 +776,7 @@ export class TurnRunner {
     read?: MemoryScope,
   ): Promise<TurnResult> {
     const conversation = this.host.conversation();
-    const answer = kind === 'answer';
+    const answer = kind === 'answer' ? new AbortController() : undefined;
     const automatic = purposes[kind] !== 'user';
     const steerable = this.steerable;
     // a familiar-report turn announces its completion, but only the user's own turn becomes the one a handoff resends
@@ -971,11 +973,11 @@ export class TurnRunner {
       if (kind === 'turn' && !silent && conversation.title === untitled)
         conversation.title = prompt.trim().replace(/\s+/g, ' ').slice(0, 80);
 
-      const row = {
-        id: randomUUID(),
-        kind: ordinary ? 'user' : 'notice',
-        cwd: conversation.cwd,
-      } as const;
+      const { cwd } = conversation;
+      const role = ordinary ? 'user' : 'notice';
+      const row = { id: randomUUID(), kind: role, cwd } as const;
+      const text = turnNotice(prompt, { requests, review, repair, merge });
+      const item = { ...row, text, ...(images.length ? { images } : {}) };
 
       const saveRow = () => {
         showing?.(row.id);
@@ -987,16 +989,8 @@ export class TurnRunner {
 
       if (provisional) saveRow();
 
-      // an answer's row appears at its input write, after the project check that can still refuse it
-      const show = () =>
-        !silent &&
-        this.host.display({
-          ...row,
-          text: turnNotice(prompt, { requests, review, repair, merge }),
-          ...(images.length ? { images } : {}),
-        });
-
-      if (!answer) show();
+      // the project check can still refuse an answer before its input write.
+      if (!silent && !answer) this.host.display(item);
 
       if (!provisional) saveRow();
 
@@ -1004,13 +998,9 @@ export class TurnRunner {
       let steering: Promise<void> | undefined;
       let sentContext: readonly string[] | undefined;
       let inputSent = false;
-      const ended = new AbortController();
-
-      const choice =
-        !answer && kind !== 'handoff'
-          ? conversation.sessions[activity.agent]?.nextTurnChoice
-          : undefined;
-
+      let announced = false;
+      const selected = conversation.sessions[activity.agent]?.nextTurnChoice;
+      const choice = answer || kind === 'handoff' ? undefined : selected;
       let reports: ReturnType<TurnRunner['reserveFamiliarReports']> | undefined;
 
       try {
@@ -1096,8 +1086,8 @@ export class TurnRunner {
                 ? [text, reports.instruction].filter(Boolean).join('\n\n')
                 : text;
 
-            const stopResend = answer // an answer runs in its own process, leaving the owner's idle restorer
-              ? undefined
+            const finishDispatch = answer // answers have their own process, so only their project check needs cleanup here
+              ? () => answer.abort()
               : resendAfterCompaction(
                   session,
                   {
@@ -1163,26 +1153,28 @@ export class TurnRunner {
                   canStart: () =>
                     sameProject(
                       this.memory,
-                      conversation.cwd,
+                      cwd,
                       scope.project,
-                      ended.signal,
+                      AbortSignal.any([checking, answer.signal]),
                     ),
-                  onWrite: (kind) => kind === 'input' && show(),
+                  onWrite: (part) => {
+                    if (part !== 'input' || silent) return;
+
+                    announced = true;
+                    this.host.display(item);
+                  },
                 }),
                 skill: skillCall(prompt, this.host.snapshot().skills),
                 context: turnContext,
-                ...(report?.handoff && { canInjectContext: checked }),
                 ...((placement || canDispatch || typed) && {
                   canDispatch: dispatch,
                 }),
                 ...(reports
-                  ? { familiarReports: reports.prepare }
-                  : report && {
-                      familiarReports: report.handoff
-                        ? async () =>
-                            (await checked()) ? [report.text] : false
-                        : [report.text],
-                    }),
+                  ? {
+                      familiarReports: reports.prepare,
+                      reportsAfterPlacement: reports.retained,
+                    }
+                  : report && reviewInput(report, checked)),
                 purpose: purposes[kind],
                 answer: batch && {
                   outputSchema: peerAnswerOutputSchema,
@@ -1213,8 +1205,7 @@ export class TurnRunner {
               if (requests)
                 await recordPeerAnswers(result, requests, this.coordination!);
             } finally {
-              stopResend?.();
-              ended.abort();
+              finishDispatch();
             }
           }
         }
@@ -1279,7 +1270,7 @@ export class TurnRunner {
         });
 
       // the store must save the restored batch before it removes the only other copy.
-      if ((vetoed || (back && command !== undefined)) && !silent)
+      if (!silent && (vetoed || (back && (announced || command !== undefined))))
         this.host.display({ ...row, text: '', retracted: true });
 
       // matching a retracted row by text would mark an earlier identical prompt unread.

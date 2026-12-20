@@ -135,7 +135,11 @@ export class ReviewLifetime {
   private reviewersStarted = false;
   private isRetained = false;
   private cause?: string;
-  private unsettled?: { round: number; reviewers: readonly string[] };
+  private unsettled?: {
+    round: number;
+    reviewers: readonly string[];
+    directory: string;
+  };
 
   /** the targets being read; a review with no live target holds none. */
   held?: ReviewHold;
@@ -176,9 +180,13 @@ export class ReviewLifetime {
   }
 
   /** the round's reports stay unsettled until `acceptReports`. */
-  beginReviewerLaunch(round: number, reviewers: readonly string[]): void {
+  beginReviewerLaunch(
+    round: number,
+    reviewers: readonly string[],
+    directory: string,
+  ): void {
     this.reviewersStarted = true;
-    this.unsettled = { round, reviewers };
+    this.unsettled = { round, reviewers, directory };
   }
 
   acceptReports(): void {
@@ -191,12 +199,13 @@ export class ReviewLifetime {
   }
 
   /** what a stop interrupted, for a round whose reviewers launched and whose reports Witch hadn't accepted. */
-  get interruptedRound(): string | undefined {
+  get interruptedRound(): { reason: string; summary: string } | undefined {
     if (!this.signal.aborted || !this.unsettled || !this.cause) return;
 
-    const { round, reviewers } = this.unsettled;
+    const { round, reviewers, directory } = this.unsettled;
+    const reason = `round ${round} was stopped by ${this.cause} before it settled the reports of ${reviewers.join(', ')}`;
 
-    return `round ${round} was stopped by ${this.cause} before it settled the reports of ${reviewers.join(', ')}`;
+    return { reason, summary: `${reason} · reports in ${directory}` };
   }
 
   track<T>(batch: Promise<T>): Promise<T> {

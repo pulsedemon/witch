@@ -51,8 +51,16 @@ function effortHook(marker: string) {
 }
 
 /** outranks user, project and local settings, so the familiar env applies; lean turns hooks off, and `marker` adds the effort hook. */
-function settings(lean: boolean, control?: string, marker?: string) {
-  const path = control?.replace(/[\\*?[\]]/g, '\\$&');
+function settings(
+  lean: boolean,
+  directories: readonly string[] = [],
+  marker?: string,
+) {
+  const deny = directories.flatMap((directory) => {
+    const path = directory.replace(/[\\*?[\]]/g, '\\$&');
+
+    return [`Read(/${path})`, `Read(/${path}/**)`];
+  });
 
   return JSON.stringify({
     env: familiarEnvironment,
@@ -60,9 +68,7 @@ function settings(lean: boolean, control?: string, marker?: string) {
     ...(marker && {
       hooks: { PreToolUse: effortHook(marker), Stop: effortHook(marker) },
     }),
-    ...(path && {
-      permissions: { deny: [`Read(/${path})`, `Read(/${path}/**)`] },
-    }),
+    ...(deny.length && { permissions: { deny } }),
   });
 }
 
@@ -128,6 +134,8 @@ export async function runClaudeFamiliar(
   args: readonly string[],
   lean: boolean,
   review?: PlanReview,
+  _homes?: string,
+  denied: readonly string[] = [],
 ): Promise<number> {
   // lean familiars run without hooks and keep the effort Claude reports at launch
   const marker = lean ? undefined : `witch-effort-${randomUUID()}:`;
@@ -214,6 +222,11 @@ export async function runClaudeFamiliar(
     reports.watch(host);
     const reviewing = !!review || readOnlyReview === true;
 
+    if (denied.length && !reviewing)
+      throw new Error(
+        'Only a registered reviewer can request checkout isolation.',
+      );
+
     const resendFindings =
       reviewTargets &&
       findingsResend(
@@ -237,7 +250,7 @@ export async function runClaudeFamiliar(
     if (reviewing)
       argv[argv.indexOf('--settings') + 1] = settings(
         lean,
-        await controlRoot(binding, preparation.signal),
+        [await controlRoot(binding, preparation.signal), ...denied],
         marker,
       );
 

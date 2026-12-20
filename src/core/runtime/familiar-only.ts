@@ -59,6 +59,7 @@ export const familiarOnlyModels: readonly ModelChoice[] =
 export type LaunchCheck = (
   directory: string,
   signal: AbortSignal,
+  denied?: readonly string[],
 ) => Promise<string | undefined>;
 
 /** why routing leaves a familiar-only runtime out while the check of its launch directory hasn't answered. */
@@ -70,9 +71,10 @@ export async function launchReason(
   check: LaunchCheck,
   directory: string,
   signal: AbortSignal,
+  denied?: readonly string[],
 ): Promise<string | undefined> {
   try {
-    return await check(directory, signal);
+    return await check(directory, signal, denied);
   } catch (error) {
     return signal.aborted ? launchUnchecked : errorMessage(error);
   }

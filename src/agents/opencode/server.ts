@@ -185,22 +185,26 @@ async function emptyConfigHome(homes: string): Promise<Home> {
 
 const sandboxExec = '/usr/bin/sandbox-exec';
 
-/** the kernel resolves symlinks before matching, which opencode's own path-name checks don't. */
-const readDenial =
-  '(version 1)(allow default)(deny file-read* (subpath (param "DENIED")))';
-
-/**
- * the command and leading arguments that start `executable` unable to read beneath `denied`, by any path. macOS only;
- * elsewhere the executable starts as it is.
- */
+/** macOS checks resolved paths, including reads through a symlink. pass paths as parameters to keep quotes literal. */
 export function withoutReads(
   executable: string,
-  denied: string,
+  denied: readonly string[],
 ): [command: string, ...leading: string[]] {
-  return process.platform === 'darwin'
-    ? // a parameter, since a path spliced into the profile would need its quotes escaped
-      [sandboxExec, '-D', `DENIED=${denied}`, '-p', readDenial, executable]
-    : [executable];
+  if (process.platform !== 'darwin') return [executable];
+
+  const parameters = denied.flatMap((path, i) => ['-D', `DENIED${i}=${path}`]);
+
+  const rules = denied.map(
+    (_, i) => `(deny file-read* (subpath (param "DENIED${i}")))`,
+  );
+
+  return [
+    sandboxExec,
+    ...parameters,
+    '-p',
+    '(version 1)(allow default)' + rules.join(''),
+    executable,
+  ];
 }
 
 export interface OpencodeServer {
@@ -213,7 +217,7 @@ export interface OpencodeServer {
 
 /**
  * starts `opencode serve` on a free local port behind a per-launch password, resolving once it is listening. on macOS
- * the server and its children can't read beneath `denied`, a real path, and a launch that can't apply that fails.
+ * the server and its children can't read beneath any of the real paths in `denied`, and a launch that can't apply that fails.
  * the server runs the automations its data directory stores, shell commands included, so it gets a fresh one and
  * OpenRouter's `key` in its environment.
  */
@@ -231,7 +235,7 @@ export async function startServer({
   homes: string;
   model: string;
   key: string;
-  denied: string;
+  denied: readonly string[];
   signal: AbortSignal;
 }): Promise<OpencodeServer> {
   const created = emptyConfigHome(homes);

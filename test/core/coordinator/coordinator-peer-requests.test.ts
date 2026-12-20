@@ -24,6 +24,7 @@ import {
   refreshRequests,
 } from '../../fixtures/coordination.js';
 import { readRecord } from '../../fixtures/coordinator.js';
+import { pauseProbe } from '../../fixtures/processes.js';
 import { onChange } from '../../fixtures/within.js';
 import type {
   Client,
@@ -481,6 +482,47 @@ test('a restored queue holds answer turns until the composer takes it, which wak
   await waitForAnswers(restarted, t.signal);
 });
 
+test('an expired project lookup releases the ledger and leaves the request for a fresh admission', async (t) => {
+  const { f, a, b, claim } = await owners(t.onTestFinished);
+  const request = await ask(a, claim, 'Same project?');
+  const started = Promise.withResolvers<AbortSignal | undefined>();
+  const late = Promise.withResolvers<void>();
+  t.onTestFinished(() => late.resolve());
+
+  // like realpath, this read ignores cancellation and can finish after the next lookup.
+  const scope = vi
+    .spyOn(f.memory, 'scopePaths')
+    .mockImplementationOnce(async (_, signal) => {
+      started.resolve(signal);
+      await late.promise;
+
+      return { global: 'global', project: 'projects/other' };
+    });
+
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+
+  try {
+    const admission = b.coordination.beginAnswer();
+    const signal = await started.promise;
+    vi.advanceTimersByTime(transactionBudget);
+    assert.equal(signal?.aborted, true);
+    assert.deepEqual(await admission, []);
+    assert.equal((await stored(f, request)).attemptedAt, undefined);
+    const next = await b.coordination.beginAnswer();
+
+    assert.deepEqual(
+      next.map(({ id }) => id),
+      [request.id],
+    );
+  } finally {
+    vi.useRealTimers();
+    late.resolve();
+  }
+
+  await scope.mock.results[0]!.value;
+  assert.equal(b.coordination['active']!.project, request.project);
+});
+
 const changeOrigin = (f: Fixture) =>
   git(
     '-C',
@@ -574,6 +616,16 @@ for (const timing of ['context usage', 'native setup'])
     const request = await ask(a, claim, 'Same project?');
     const answer = vi.spyOn(b.coordinator['turns'], 'answerPeers');
     const session = b.a.sessions.at(-1)!.session;
+    const start = 'Witch started a turn to answer';
+    let announced = false;
+
+    t.onTestFinished(
+      b.coordinator.subscribe(() => {
+        announced ||= b.coordinator.snapshot.items.some(({ text }) =>
+          text.startsWith(start),
+        );
+      }),
+    );
 
     if (timing === 'context usage')
       vi.spyOn(session, 'contextUsage').mockImplementationOnce(async () => {
@@ -591,16 +643,6 @@ for (const timing of ['context usage', 'native setup'])
       });
     }
 
-    let started = false;
-
-    t.onTestFinished(
-      b.coordinator.subscribe(() => {
-        started ||= b.coordinator.snapshot.items.some(({ text }) =>
-          text.startsWith('Witch started a turn to answer'),
-        );
-      }),
-    );
-
     await refreshRequests(b.coordination);
     await b.coordinator['delivery'].drained;
     const scope = await f.memory.scopePaths(join(f.root, 'B'));
@@ -610,50 +652,90 @@ for (const timing of ['context usage', 'native setup'])
     assert.equal(saved.answer, undefined);
     assert.equal(await answer.mock.results[0]?.value, false);
     assert.deepEqual(b.a.inputs, []);
-    assert.equal(started, false);
+    assert.equal(announced, false);
+    const history = await b.coordinator['files']!.history();
+    assert.ok(!history.some(({ text }) => text.startsWith(start)));
   });
 
-for (const ending of ['a stop', 'its time budget'])
-  test(`${ending} ends a stalled project check and refuses the answer`, async (t) => {
-    const { f, a, b, claim } = await owners(t.onTestFinished);
-    const request = await ask(a, claim, 'Same project?');
-    const memory = b.coordinator['turns']['memory'];
+for (const stop of ['Escape', 'session close', 'budget expiry'])
+  test(`${stop} terminates the Git lookup before peer answer dispatch`, async (t) => {
+    const { a, b, claim, f } = await owners(t.onTestFinished);
+    const request = await ask(a, claim, 'Ready?');
     const session = b.a.sessions.at(-1)!.session;
-    const send = session.send.bind(session);
-    const reading = Promise.withResolvers<AbortSignal>();
+    const send = vi.spyOn(session, 'send');
+    const lookup = vi.spyOn(f.memory, 'scopePaths');
     const budget = new AbortController();
     const timeout = AbortSignal.timeout.bind(AbortSignal);
 
-    vi.spyOn(session, 'send').mockImplementationOnce(async (...args) => {
-      vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) =>
-        ms === transactionBudget ? budget.signal : timeout(ms),
-      );
+    // a real deadline could end the lookup before Escape or session close.
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) =>
+      send.mock.calls.length && ms === transactionBudget
+        ? budget.signal
+        : timeout(ms),
+    );
 
-      vi.spyOn(memory, 'scopePaths').mockImplementationOnce(
-        (_cwd, signal) =>
-          new Promise((_, reject) => {
-            assert.ok(signal);
-            reading.resolve(signal);
-            signal.addEventListener('abort', () => reject(signal.reason));
-          }),
-      );
+    const probe = pauseProbe(
+      (child) =>
+        send.mock.calls.length > 0 &&
+        child.spawnfile === 'git' &&
+        child.spawnargs.includes('get-url'),
+    );
 
-      return send(...args);
-    });
-
+    t.onTestFinished(probe.close);
     await refreshRequests(b.coordination);
-    const signal = await reading.promise;
-    assert.equal(signal.aborted, false);
+    const child = await probe.started;
+    const signal = lookup.mock.lastCall?.[1];
+    const closed = new Promise((resolve) => child.once('close', resolve));
+    assert.equal(send.mock.calls[0]![1]?.purpose, 'peer-answer');
+    assert.equal(signal?.aborted, false);
 
-    if (ending === 'a stop') await b.coordinator.interrupt();
+    if (stop === 'Escape') await b.coordinator.interrupt();
+    else if (stop === 'session close') await session.close();
     else budget.abort();
 
     await b.coordinator['delivery'].drained;
-    assert.equal(signal.aborted, true);
-    assert.equal((await stored(f, request)).answer, undefined);
+    assert.equal(signal?.aborted, true);
+    assert.ok(child.killed);
+    await closed;
+    assert.equal(child.signalCode, 'SIGKILL');
     assert.deepEqual(b.a.inputs, []);
-    assert.deepEqual(answerTurns(b), []);
+    const saved = await stored(f, request);
+    assert.ok(saved.attemptedAt);
+    assert.equal(saved.answer, undefined);
   });
+
+test('a refused answer retracts the start notice shown at the input write', async (t) => {
+  const { a, b, claim } = await owners(t.onTestFinished);
+  const request = await ask(a, claim, 'Ready?');
+  const start = `Witch started a turn to answer peer request ${request.id}.`;
+  const writes: boolean[] = [];
+
+  const visible = () =>
+    b.coordinator.snapshot.items.some(({ text }) => text === start);
+
+  vi.spyOn(b.a.sessions.at(-1)!.session, 'send').mockImplementationOnce(
+    async (_, options) => {
+      options?.onWrite?.('context');
+      writes.push(visible());
+      options?.onWrite?.('input');
+      writes.push(visible());
+
+      return {
+        status: 'failed',
+        text: '',
+        inputUnsent: true,
+        error: 'Input refused',
+      };
+    },
+  );
+
+  await refreshRequests(b.coordination);
+  await b.coordinator['delivery'].drained;
+  assert.deepEqual(writes, [false, true]);
+  assert.equal(visible(), false);
+  const items = await b.coordinator['files']!.items();
+  assert.ok(!items.some(({ text }) => text === start));
+});
 
 test('an owner session closed during the usage check reports no answer progress', async (t) => {
   const { f, a, b, claim } = await owners(t.onTestFinished);

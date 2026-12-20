@@ -1182,7 +1182,6 @@ test('queued work keeps its requester, a moved correction becomes the producer, 
 
   claude.onSend = async (prompt) => {
     if (prompt === 'Review') await coordination.requestReview!('plan.md');
-    else if (prompt === 'Queued edit') await h.setLines({ 2: 'queued' });
   };
 
   h.state.outcome = (round, { runtime }) =>
@@ -1199,14 +1198,14 @@ test('queued work keeps its requester, a moved correction becomes the producer, 
 
   const sending = c.send('Review');
   await gate.entered;
-  await c.send('Queued edit');
+  await c.send('Queued question');
   gate.open();
   await sending;
   await settled(h);
 
   assert.deepEqual(
     claude.inputs.map((i) => i.prompt),
-    ['Review', 'Queued edit'],
+    ['Review', 'Queued question'],
   );
 
   assert.deepEqual(
@@ -1223,11 +1222,11 @@ test('queued work keeps its requester, a moved correction becomes the producer, 
   );
 
   const [correction, followUp] = codex.inputs;
-  assert.match(correction!.context!, /User: Queued edit/);
+  assert.match(correction!.context!, /User: Queued question/);
   assert.match(correction!.familiarReports!.join(''), /issue on line 5/);
   assert.equal(followUp!.familiarReports!.length, 1);
   assert.match(followUp!.familiarReports![0]!, /settled: round 2/);
-  assert.ok(!followUp!.context?.includes('User: Queued edit'));
+  assert.ok(!followUp!.context?.includes('User: Queued question'));
 });
 
 for (const stale of ['before context', 'after context', 'never'])

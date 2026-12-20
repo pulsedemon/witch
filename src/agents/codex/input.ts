@@ -64,8 +64,7 @@ export async function prepareInput(
   active: () => boolean,
   recordHistory: () => void,
 ): Promise<readonly string[] | false> {
-  const { context, familiarReports, canStart, canInjectContext, onWrite } =
-    options;
+  const { context, canStart, canInjectContext, onWrite } = options;
 
   if (context !== undefined) {
     if ((canStart && !(await placement.wait(canStart))) || !active())
@@ -104,17 +103,17 @@ export async function prepareInput(
     recordHistory();
   }
 
+  const { familiarReports, canStart: start } = placement.reports(
+    options,
+    context !== undefined,
+  );
+
   const reports =
     typeof familiarReports === 'function'
       ? await familiarReports()
       : (familiarReports ?? []);
 
-  if (
-    reports !== false &&
-    context === undefined &&
-    canStart &&
-    !(await placement.wait(canStart))
-  )
+  if (reports !== false && start && !(await placement.wait(start)))
     return false;
 
   return reports;

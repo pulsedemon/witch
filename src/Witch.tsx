@@ -216,8 +216,8 @@ export async function runWitch(
   timing.mark('delegation');
 
   // resolved as the wrapper resolves it, so both compare the same path
-  const checkLaunch: LaunchCheck = async (directory, signal) =>
-    launchRefusal(directory, await realpath(controlDirectory), signal);
+  const checkLaunch: LaunchCheck = async (directory, signal, denied) =>
+    launchRefusal(directory, await realpath(controlDirectory), signal, denied);
 
   coordination.router = router(
     coordinator,

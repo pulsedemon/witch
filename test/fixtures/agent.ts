@@ -508,12 +508,10 @@ export class FixtureAgent implements AgentAdapter {
           }
         }
       },
-      send: async (
-        prompt,
-        {
+      send: async (prompt, input = {}): Promise<TurnResult> => {
+        const {
           skill,
           context,
-          familiarReports: pendingReports,
           purpose = 'user',
           answer,
           images = [],
@@ -521,14 +519,14 @@ export class FixtureAgent implements AgentAdapter {
           canStart,
           onWrite,
           canDispatch,
-        } = {},
-      ): Promise<TurnResult> => {
+        } = input;
+
         const attempt = beginPlacement();
         const beforeReports = this.id === 'codex' && context !== undefined;
 
         const refused = () => ({
           ...unsent,
-          ...pendingReportReceipt(pendingReports),
+          ...pendingReportReceipt(input.familiarReports),
         });
 
         if (beforeReports) {
@@ -538,6 +536,9 @@ export class FixtureAgent implements AgentAdapter {
           onWrite?.('context');
         }
 
+        const { familiarReports: pendingReports, canStart: start } =
+          attempt.reports(input, beforeReports);
+
         const familiarReports =
           typeof pendingReports === 'function'
             ? await pendingReports()
@@ -545,7 +546,7 @@ export class FixtureAgent implements AgentAdapter {
 
         if (
           familiarReports === false ||
-          (!beforeReports && canStart && !(await attempt.wait(canStart))) ||
+          (start && !(await attempt.wait(start))) ||
           attempt.stopped ||
           canDispatch?.() === false
         )

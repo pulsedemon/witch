@@ -1,6 +1,6 @@
 import { isUtf8 } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, type BigIntStats } from 'node:fs';
 import { mkdtemp, realpath, rm, stat } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -94,9 +94,21 @@ export async function openReviewFile(
   path: string,
   roots: readonly string[],
   control?: string,
-  { allowHardLinks = false } = {},
+  {
+    allowHardLinks = false,
+    gitDirectories = [],
+  }: { allowHardLinks?: boolean; gitDirectories?: readonly string[] } = {},
 ) {
   const resolved = await reviewPath(path, roots, control);
+
+  if (
+    gitDirectories.some((dir) => insideDirectory(dir, resolved)) ||
+    (gitDirectories.length &&
+      resolved.split(sep).some((part) => part.toLowerCase() === '.git'))
+  )
+    throw new ReviewInputError(
+      `Review targets must be outside Git metadata: ${path}`,
+    );
 
   if (!(await stat(resolved)).isFile())
     throw new ReviewInputError(`Review input is not a regular file: ${path}`);
@@ -123,12 +135,18 @@ export async function openReviewFile(
   }
 }
 
-export async function readBytes(file: FileHandle, capacity: number) {
+export async function readBytes(
+  file: FileHandle,
+  capacity: number,
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
   const buffer = Buffer.allocUnsafe(capacity);
   let offset = 0;
 
   while (offset < capacity) {
     const { bytesRead } = await file.read(buffer, offset, capacity - offset);
+    signal?.throwIfAborted();
 
     if (!bytesRead) break;
 
@@ -207,6 +225,7 @@ export async function reviewTargets(
   roots: readonly string[],
   signal: AbortSignal,
   control: string,
+  gitDirectories: readonly string[],
   literal = false,
 ): Promise<string[] | { refused: string }> {
   const files: string[] = [];
@@ -227,7 +246,10 @@ export async function reviewTargets(
       };
 
     try {
-      const opened = await openReviewFile(path, roots, control);
+      const opened = await openReviewFile(path, roots, control, {
+        gitDirectories,
+      });
+
       await opened.file.close();
     } catch (error) {
       if (gone(error))
@@ -281,27 +303,46 @@ export async function snapshotTargets(
   roots: readonly string[],
   signal?: AbortSignal,
   control?: string,
-): Promise<TargetSnapshot> {
+  gitDirectories: readonly string[] = [],
+  account?: (size: number) => void,
+) {
+  const metadata = new Map<string, BigIntStats>();
+  const resolved = new Map<string, string>();
   const entries: [string, string][] = [];
   const canonical = new Map<string, string>();
 
   for (const name of files) {
     signal?.throwIfAborted();
-    const opened = await openReviewFile(resolve(cwd, name), roots, control);
+
+    const opened = await openReviewFile(resolve(cwd, name), roots, control, {
+      gitDirectories,
+    });
 
     try {
       let text = canonical.get(opened.path);
 
       if (text === undefined) {
-        const bytes = await opened.file.readFile({ signal });
+        account?.(opened.size);
+
+        // a file can grow after open. the extra byte detects that without buffering the rest.
+        const bytes = account
+          ? await readBytes(opened.file, opened.size + 1, signal)
+          : await opened.file.readFile({ signal });
+
+        if (account && bytes.length !== opened.size)
+          throw new ReviewInputError(
+            `Review target changed while being read: ${name}`,
+          );
 
         if (!isUtf8(bytes))
           throw new ReviewInputError(`Review target must use UTF-8: ${name}`);
 
         text = bytes.toString('utf8');
+        metadata.set(opened.path, await opened.file.stat({ bigint: true }));
       }
 
       entries.push([name, text]);
+      resolved.set(name, opened.path);
       canonical.set(opened.path, text);
     } finally {
       await opened.file.close();
@@ -313,6 +354,8 @@ export async function snapshotTargets(
   return {
     texts: Object.fromEntries(entries),
     canonical: Object.fromEntries(canonical),
+    resolved,
+    metadata,
   };
 }
 

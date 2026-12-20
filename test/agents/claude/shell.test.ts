@@ -689,6 +689,7 @@ test('a model change waits while a foreground shell command runs outside a turn'
       (event) => event.type === 'tool' && event.title === gated,
     );
 
+    assert.equal(session.shellRunning, true);
     assert.equal(session.canSelectModel('claude-b'), false);
 
     await assert.rejects(
@@ -698,6 +699,7 @@ test('a model change waits while a foreground shell command runs outside a turn'
 
     await allow(cwd, 'go');
     await within(command, 2000, 'the shell command');
+    assert.equal(session.shellRunning, false);
     await session.selectModel('claude-b');
     assert.equal(session.info.model, 'claude-b');
   } finally {
@@ -719,6 +721,7 @@ test('a command steered after the result runs, refuses other prompts while it ru
       (event) => event.type === 'tool' && event.title === gated,
     );
 
+    assert.equal(session.shellRunning, true);
     assert.equal(session.replied, false);
     assert.equal(await session.steer('more'), false);
     assert.equal(session.takesModel, false);
@@ -732,6 +735,7 @@ test('a command steered after the result runs, refuses other prompts while it ru
     const steered = join(cwd, 'steered.jsonl');
     const expected = [replyBlocks(gated, 'held\n')];
     await seen.received(() => seen.texts.includes('Answered.'));
+    assert.equal(session.shellRunning, false);
     await allow(cwd, 'allow-idle');
     assert.equal((await within(turn, 2000, 'turn')).status, 'completed');
     assert.deepEqual(await jsonLines(steered), expected);

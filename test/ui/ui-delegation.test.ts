@@ -11,6 +11,7 @@ import { defaultPolicy } from '../../src/core/runtime/routing.js';
 import type { Catalog, Policy } from '../../src/core/runtime/routing.js';
 import { Refusal } from '../../src/errors.js';
 import { DelegationStore } from '../../src/persistence/delegation.js';
+import * as locks from '../../src/persistence/lock.js';
 import { App } from '../../src/ui/App.js';
 import {
   changeDelegation,
@@ -19,7 +20,7 @@ import {
 } from '../../src/ui/commands/delegation.js';
 import { scratch } from '../fixtures/scratch.js';
 import { ENTER, fake, show } from '../fixtures/ui.js';
-import { until, within } from '../fixtures/within.js';
+import { onChange, within } from '../fixtures/within.js';
 
 const catalog: Catalog = {
   models: ['gpt-6.1-sol', 'gpt-6-astra'].map((id) => ({
@@ -93,7 +94,13 @@ test('each /delegation change round-trips through the policy file', async () => 
   ] as const) {
     const changed = changeDelegation(argument, policy, catalog, installed);
     assert.deepEqual(changed, expected, argument);
-    await store.update(() => changed as typeof policy);
+
+    await store.update(
+      () => changed as typeof policy,
+      () => false,
+      assert.ifError,
+    );
+
     policy = await store.read();
     assert.deepEqual(policy, expected, argument);
   }
@@ -101,6 +108,7 @@ test('each /delegation change round-trips through the policy file', async () => 
 
 /** another Witch's /delegation change, held inside its policy transaction until stdin is written. */
 const heldChange = `
+import assert from 'node:assert/strict';
 import { readSync, writeSync } from 'node:fs';
 const { DelegationStore } = await import(process.argv[1]);
 const store = await DelegationStore.open(process.argv[2]);
@@ -108,7 +116,7 @@ await store.update((policy) => {
   writeSync(1, 'holding');
   readSync(0, Buffer.alloc(1));
   return { ...policy, shiftAt: null };
-});
+}, () => false, assert.ifError);
 `;
 
 /** a policy directory whose transaction another process holds until `release`. */
@@ -212,6 +220,7 @@ test("a /delegation change waits for another Witch's change to a different setti
 
 test('a /delegation change gives up after waiting 5 s for another Witch to release the policy', async (t) => {
   const { directory, release } = await heldPolicy(t);
+  const opening = vi.spyOn(locks, 'tryOpenLocked');
   const retrying = lockRetry(['setTimeout', 'performance']);
 
   const changing = delegation(
@@ -236,33 +245,89 @@ test('a /delegation change gives up after waiting 5 s for another Witch to relea
   ]);
 
   assert.equal(first, 'retried');
-  await vi.advanceTimersByTimeAsync(5000);
+  // the retry wakes at the deadline, before another open can start.
+  vi.advanceTimersByTime(5000);
   await rejected;
+  assert.equal(opening.mock.calls.length, 1);
   await release();
   const saved = await (await DelegationStore.open(directory)).read();
   assert.equal(saved.shiftAt, null);
   assert.equal(saved.efforts.codex, defaultPolicy.efforts.codex);
 });
 
+for (const timing of ['at the deadline', 'after cancellation'])
+  test(`a /delegation lock acquired ${timing} is released without reading or saving`, async () => {
+    const directory = await scratch('witch-delegation-');
+    const store = await DelegationStore.open(directory);
+    const open = locks.tryOpenLocked;
+    const reads = vi.spyOn(store, 'read');
+    let active = true;
+    vi.useFakeTimers({ toFake: ['performance'] });
+
+    const opening = vi
+      .spyOn(locks, 'tryOpenLocked')
+      .mockImplementationOnce(async (...args) => {
+        const lock = await open(...args);
+        assert.ok(lock);
+
+        if (timing === 'at the deadline') vi.advanceTimersByTime(5000);
+        else active = false;
+
+        reads.mockClear();
+
+        return lock;
+      });
+
+    const changing = delegation(
+      'shift off',
+      store,
+      installedCoordinator(),
+      async () => false,
+      undefined,
+      () => active,
+    );
+
+    if (timing === 'at the deadline') await assert.rejects(changing, Refusal);
+    else assert.equal(await changing, undefined);
+
+    assert.equal(reads.mock.calls.length, 0);
+    assert.deepEqual(await store.read(), defaultPolicy);
+    const next = await open(...opening.mock.calls[0]!);
+    assert.ok(next);
+    await next.close();
+  });
+
 test('a /delegation change canceled while it waits for another Witch saves nothing', async (t) => {
   const { directory, release } = await heldPolicy(t);
+  const store = await DelegationStore.open(directory);
+  const reads = vi.spyOn(store, 'read');
+  const opening = vi.spyOn(locks, 'tryOpenLocked');
   const retrying = lockRetry(['setTimeout']);
   let active = true;
 
   const changing = delegation(
     'effort codex medium',
-    await DelegationStore.open(directory),
+    store,
     installedCoordinator(),
     async () => false,
     undefined,
     () => active,
   );
 
-  await Promise.race([retrying, changing]);
+  const waiting = await Promise.race([
+    retrying.then(() => true),
+    changing.then(() => false),
+  ]);
+
+  assert.ok(waiting);
+  assert.equal(opening.mock.calls.length, 1);
+  reads.mockClear();
   active = false;
   await release();
   await vi.runOnlyPendingTimersAsync();
   assert.equal(await changing, undefined);
+  assert.equal(opening.mock.calls.length, 1);
+  assert.equal(reads.mock.calls.length, 0);
   const saved = await (await DelegationStore.open(directory)).read();
   assert.equal(saved.shiftAt, null);
   assert.equal(saved.efforts.codex, defaultPolicy.efforts.codex);
@@ -743,7 +808,7 @@ test('/delegation shows the policy and saves a change before showing it again', 
 
   try {
     ui.stdin.write(`/delegation review other${ENTER}`);
-    await until('the policy page', () => ui.text().includes('Families'));
+    await ui.rendered('the policy page', () => ui.text().includes('Families'));
 
     assert.deepEqual(await policy.read(), {
       ...defaultPolicy,
@@ -759,7 +824,91 @@ test('/delegation shows the policy and saves a change before showing it again', 
   }
 });
 
-test('a refused /delegation change cancels the commands after it', async () => {
+function failPolicyLockClose() {
+  const open = locks.tryOpenLocked;
+
+  vi.spyOn(locks, 'tryOpenLocked').mockImplementationOnce(async (...args) => {
+    const lock = await open(...args);
+    assert.ok(lock);
+    const close = lock.close.bind(lock);
+
+    vi.spyOn(lock, 'close').mockImplementationOnce(async () => {
+      await close();
+
+      throw new Error('Lock release failed');
+    });
+
+    return lock;
+  });
+}
+
+test('a saved /delegation change warns on lock close failure and runs the next command', async (t) => {
+  const policy = await DelegationStore.open(await scratch('witch-delegation-'));
+  const { app, calls } = fake({ agents: [], models: [], latest: {} });
+
+  const ui = show(
+    createElement(App, {
+      coordinator: app,
+      policy,
+      checkConnection: async () => false,
+      onExit: () => {},
+    }),
+  );
+
+  try {
+    failPolicyLockClose();
+    ui.stdin.write(`/delegation shift off /clear${ENTER}`);
+
+    await onChange(
+      app.subscribe,
+      () =>
+        calls.some(
+          ([name, text]) =>
+            name === 'clear' ||
+            (name === 'notice' && String(text).includes('Commands canceled')),
+        ),
+      t.signal,
+    );
+
+    assert.equal((await policy.read()).shiftAt, null);
+
+    assert.deepEqual(
+      calls.filter(
+        ([name]) => name === 'notice' || name === 'report' || name === 'clear',
+      ),
+      [
+        [
+          'notice',
+          'Delegation policy saved, but closing its lock failed: Lock release failed',
+          { save: false, warning: true },
+        ],
+        ['clear'],
+      ],
+    );
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('a lock close failure before a policy write never reports a saved change', async () => {
+  const store = await DelegationStore.open(await scratch('witch-delegation-'));
+  const warned = vi.fn();
+  failPolicyLockClose();
+
+  await assert.rejects(
+    store.update(
+      () => 'Refused',
+      () => false,
+      warned,
+    ),
+    /Lock release failed/,
+  );
+
+  assert.equal(warned.mock.calls.length, 0);
+  assert.deepEqual(await store.read(), defaultPolicy);
+});
+
+test('a refused /delegation change cancels the commands after it', async (t) => {
   const { app, calls } = fake({
     agents: ['claude', 'codex'].map((id) => ({
       id,
@@ -786,13 +935,16 @@ test('a refused /delegation change cancels the commands after it', async () => {
   try {
     ui.stdin.write(`/delegation shift 0 /clear${ENTER}`);
 
-    await until('the canceled batch', () =>
-      calls.some(
-        ([name, text]) =>
-          name === 'notice' &&
-          text ===
-            'Commands canceled. Retry explicitly: /delegation shift 0; /clear',
-      ),
+    await onChange(
+      app.subscribe,
+      () =>
+        calls.some(
+          ([name, text]) =>
+            name === 'notice' &&
+            text ===
+              'Commands canceled. Retry explicitly: /delegation shift 0; /clear',
+        ),
+      t.signal,
     );
 
     assert.ok(

@@ -24,6 +24,7 @@ import { modelName } from '../../core/runtime/models.js';
 import type { Catalog, Policy } from '../../core/runtime/routing.js';
 import type { Coordinator } from '../../core/coordinator.js';
 import { describeReading } from '../../core/runtime/usage.js';
+import { errorMessage } from '../../errors.js';
 import type { DelegationStore } from '../../persistence/delegation.js';
 
 const delegationUsage =
@@ -224,6 +225,14 @@ export async function delegation(
       return changeDelegation(argument, saved, catalog, installed);
     };
 
+    const warn = (error: unknown) => {
+      if (active())
+        coordinator.notice(
+          `Delegation policy saved, but closing its lock failed: ${errorMessage(error)}`,
+          { save: false, warning: true },
+        );
+    };
+
     // a refusal comes before waiting on other Witches; the locked change checks again against what they saved and the catalog then
     const checked = change(current);
 
@@ -231,7 +240,7 @@ export async function delegation(
       typeof checked === 'string' || !policy
         ? checked
         : await policy
-            .update(change, () => !active())
+            .update(change, () => !active(), warn)
             .catch((error) => {
               if (active()) throw error;
             });

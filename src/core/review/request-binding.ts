@@ -13,6 +13,7 @@ import {
   reviewTip,
   type ReviewExpansion,
 } from './expanded-review.js';
+import { captureScreen } from './review-context.js';
 import type { ConflictReview } from '../repository/pr-repair.js';
 import type { ReviewBatch } from './feedback-receipts.js';
 import type { ReviewContinuation } from './review-continuation.js';
@@ -73,9 +74,16 @@ export function reviewOrigin(
   };
 }
 
-/** a review that stages repository context captures its tip before queued work resumes. */
+/** admission holds queued work until it has captured the review inputs. */
 export interface PendingCapture extends ReviewOrigin {
-  read: Promise<{ binding?: RequestBinding; tip?: string } | undefined>;
+  read: Promise<
+    | {
+        binding?: RequestBinding;
+        tip?: string;
+        screen?: Awaited<ReturnType<typeof captureScreen>>;
+      }
+    | undefined
+  >;
   priorOutcome?: string;
   capture: AbortController;
 }
@@ -94,26 +102,61 @@ export function reviewAtPublishedHead(pending?: PendingCapture) {
 export function captureRequest(
   { cwd, tipped, deadline }: { cwd: string; tipped: boolean; deadline: number },
   stop: AbortSignal,
+  ordinary?: { argument: string; control: string },
 ) {
   const timeout = AbortSignal.timeout(
     Math.max(0, deadline - Date.now() - replyMargin),
   );
 
+  let screeningTimeout: Awaited<PendingCapture['read']>;
+
   const capture = captureRead(
-    async (git) => ({
-      // a failed read leaves no binding, and the review then reports that in place of running
-      binding: await readRequestBinding(cwd, git).catch((error: unknown) => {
+    async (git) => {
+      const binding = await readRequestBinding(cwd, git).catch(
+        (error: unknown) => {
+          if (git.aborted) throw error;
+
+          return undefined;
+        },
+      );
+
+      const tip = tipped ? await reviewTip(cwd, git) : undefined;
+
+      if (!ordinary || !binding) return { binding, tip };
+
+      // admission can reach its deadline before the pending read rejects.
+      screeningTimeout = {
+        binding,
+        tip,
+        screen: {
+          refused:
+            'Screening the review inputs timed out. Screen the inputs again and request a fresh review.',
+        },
+      };
+
+      const screen = await captureScreen(
+        cwd,
+        ordinary.argument,
+        tipped,
+        ordinary.control,
+        git,
+      ).catch((error: unknown) => {
         if (git.aborted) throw error;
 
-        return undefined;
-      }),
-      tip: tipped ? await reviewTip(cwd, git) : undefined,
-    }),
+        return {
+          refused:
+            'Could not capture the screened review inputs: ' +
+            errorMessage(error),
+        };
+      });
+
+      return { binding, tip, screen };
+    },
     timeout,
     stop,
   );
 
-  return { timeout, ...capture };
+  return { timeout, ...capture, timedOut: () => screeningTimeout };
 }
 
 /** why a review can't run or continue where it was requested, or nothing while `cwd` is still that checkout on that branch. */

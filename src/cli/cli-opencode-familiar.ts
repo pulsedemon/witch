@@ -8,7 +8,7 @@ import type { OpencodeEvent } from '../agents/opencode/client.js';
 import { requireKey } from '../agents/opencode/connection.js';
 import { opencodeModels, opencodeProvider } from '../agents/opencode/models.js';
 import {
-  controlOverlap,
+  launchOverlap,
   launchRefusal,
 } from '../agents/opencode/launch-directory.js';
 import { startServer } from '../agents/opencode/server.js';
@@ -86,6 +86,7 @@ export async function runOpencodeFamiliar(
   _lean: boolean,
   review?: PlanReview,
   homes?: string,
+  denied: readonly string[] = [],
 ): Promise<number> {
   const { model, effort } = opencodeArguments(args);
   let file = review ? undefined : await open(reportFile, 'wx', 0o600);
@@ -192,7 +193,7 @@ export async function runOpencodeFamiliar(
       await interruptibleRead(prepared.verifyDirectory, abort.signal);
 
     const cwd = prepared?.cwd ?? process.cwd();
-    const refused = await launchRefusal(cwd, control, abort.signal);
+    const refused = await launchRefusal(cwd, control, abort.signal, denied);
 
     if (refused) throw new Error(refused);
 
@@ -209,7 +210,7 @@ export async function runOpencodeFamiliar(
       homes,
       model,
       key: requireKey(),
-      denied: control,
+      denied: [control, ...denied],
       signal: abort.signal,
     });
 
@@ -242,7 +243,7 @@ export async function runOpencodeFamiliar(
     const location = await client.location(abort.signal);
 
     // opencode's Git lookup can differ from ours. a project at the filesystem root grants its tools nothing
-    const overlap = controlOverlap(
+    const overlap = launchOverlap(
       [
         location.directory,
         location.project === parse(location.project).root
@@ -250,6 +251,7 @@ export async function runOpencodeFamiliar(
           : location.project,
       ],
       control,
+      denied,
     );
 
     if (overlap) throw new Error(overlap);

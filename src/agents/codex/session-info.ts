@@ -1,26 +1,38 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import type { SessionInfo } from '../types.js';
+import type { SessionInfo, SessionOptions } from '../types.js';
 
 const activePermissionProfile = z.object({ id: z.string() }).nullish();
 
 /** saved command grants keep the sandbox only while the thread denies a read; a scoped `.` entry keeps a path with glob characters literal. */
-export function readOnlyProfile(control: string) {
+export function readOnlyProfile(
+  control: string,
+  denied: readonly string[] = [],
+) {
   return {
     extends: ':read-only',
-    filesystem: { [control]: { '.': 'deny' } },
+    filesystem: Object.fromEntries(
+      [control, ...denied].map((path) => [path, { '.': 'deny' }]),
+    ),
     network: { enabled: false },
   };
 }
 
-export function reviewPermissionSettings(control: string) {
+export function reviewPermissionSettings({
+  reviewControlDirectory: control,
+  reviewDenied: denied,
+}: Pick<SessionOptions, 'reviewControlDirectory' | 'reviewDenied'>) {
+  if (!control) return;
+
   // a fixed id would merge with a configured profile of the same name
   const permissions = `witch-read-only-review-${randomUUID()}`;
 
   return {
     permissions,
     approvalPolicy: 'never',
-    config: { permissions: { [permissions]: readOnlyProfile(control) } },
+    config: {
+      permissions: { [permissions]: readOnlyProfile(control, denied) },
+    },
   };
 }
 

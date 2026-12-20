@@ -221,6 +221,7 @@ function fixture(
       userRow: () => noop,
       notice: noop,
       reviews: {
+        active: false,
         request: noop,
         requested: undefined,
         takeRequest: () => undefined,

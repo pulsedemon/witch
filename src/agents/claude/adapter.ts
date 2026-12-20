@@ -399,6 +399,10 @@ class ClaudeSession implements AgentSession {
     return skillsOf(await this.query.supportedCommands(), this.bundled);
   }
 
+  get shellRunning(): boolean {
+    return this.userShell.running;
+  }
+
   get commandActive(): boolean {
     return this.commands.backgroundRunning(false);
   }
@@ -466,8 +470,7 @@ class ClaudeSession implements AgentSession {
 
   async send(prompt: string, options: SendOptions = {}): Promise<TurnResult> {
     const { skill, purpose = 'user', images = [] } = options;
-    const pendingReports = options.familiarReports;
-    const unread = pendingReportReceipt(pendingReports);
+    const unread = pendingReportReceipt(options.familiarReports);
 
     if (purpose === 'peer-answer' && !this.options.answer) {
       const result = await this.answers.run(
@@ -494,14 +497,16 @@ class ClaudeSession implements AgentSession {
       if (this.options.automaticCompaction && !stopped)
         await this.context.configure();
 
+      const { familiarReports, canStart } = turn.placement.reports(options);
+
       reports =
-        typeof pendingReports === 'function'
-          ? await pendingReports()
-          : pendingReports;
+        typeof familiarReports === 'function'
+          ? await familiarReports()
+          : familiarReports;
 
       if (
         reports === false ||
-        (options.canStart && !(await turn.placement.wait(options.canStart))) ||
+        (canStart && !(await turn.placement.wait(canStart))) ||
         !this.writes.active(turn) ||
         options.canDispatch?.() === false
       )

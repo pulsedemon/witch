@@ -6,9 +6,11 @@ import { errorMessage } from '../../errors.js';
 import type { Memory } from '../../memory/memory.js';
 import {
   CoordinationStore,
+  beforeDeadline,
   checkDeadline,
   DeadlineExpired,
   probeFailure,
+  remaining,
   serializedReadBudget,
   transactionBudget,
   type Verify,
@@ -33,6 +35,7 @@ import {
   type RequestReview,
   type SelectionScope,
 } from './coordination-state.js';
+import { interruptibleRead } from '../review/review-files.js';
 import type { Reviewers } from '../review/reviewers.js';
 import {
   dispatchFamiliar,
@@ -87,6 +90,7 @@ type FailureSource =
   | 'familiar-control'
   | 'project'
   | 'peer-admission'
+  | 'peer-lock'
   | 'queued-writes'
   | 'ledger'
   | 'handover'
@@ -618,11 +622,12 @@ export class SessionCoordination {
               scope.conversation,
               deadline,
               verify,
-              (error) => this.fail('peer-admission', error),
+              (error) => this.fail('peer-lock', error),
             ),
           async () => {
             this.admit();
-            await this.refreshProject(active, deadline);
+            const read = this.refreshProject(active, deadline);
+            await beforeDeadline(read, deadline);
             this.admit();
 
             if (!current())
@@ -647,23 +652,17 @@ export class SessionCoordination {
 
   answerPeers(answers: readonly PeerAnswer[]): Promise<void> {
     return this.serialize(async () => {
-      const conversation = this.admit().conversation.id;
+      const { id } = this.admit().conversation;
+      const deadline = Date.now() + transactionBudget;
+      const warn = (error: unknown) => this.fail('peer-lock', error);
 
       try {
-        await this.registry.answerPeers(
-          conversation,
-          answers,
-          Date.now() + transactionBudget,
-          true,
-          (error) => this.fail('peer-requests', error),
-        );
+        await this.registry.answerPeers(id, answers, deadline, true, warn);
       } catch (error) {
         if (!(error instanceof DeadlineExpired)) throw error;
 
         // the turn spent the request's one attempt, so its answers wait for the next tick instead of being dropped
-        this.writes.push({ conversation, kind: 'answer', answers });
-
-        return;
+        return this.writes.push({ conversation: id, kind: 'answer', answers });
       }
 
       await this.refreshEvents();
@@ -981,6 +980,7 @@ export class SessionCoordination {
 
     const active = this.active;
     const project = active?.project;
+    const priorLockError = this.failures.get('peer-lock');
     let revision = 0;
 
     const accept = () => {
@@ -1006,6 +1006,10 @@ export class SessionCoordination {
 
       if (accept()) {
         this.failures.delete('ledger');
+
+        // a read already in flight when the lock failed cannot confirm recovery.
+        if (priorLockError && priorLockError === this.failures.get('peer-lock'))
+          this.failures.delete('peer-lock');
 
         if (active) this.transfers.answer(active, ledger);
       }
@@ -1187,48 +1191,36 @@ export class SessionCoordination {
     );
   }
 
-  private refreshProject(active: Activation, deadline?: number): Promise<void> {
+  /** don't await the refreshes this starts. verification can hold the ledger lock they need. */
+  private async refreshProject(active: Activation, deadline?: number) {
     const previous = this.projecting;
     const controller = new AbortController();
+    const { signal } = controller;
+    const delay = remaining(deadline);
 
     const cancel = () => {
       previous?.cancel();
-      controller.abort();
+      controller.abort(new DeadlineExpired());
     };
 
-    const timer =
-      deadline === undefined
-        ? undefined
-        : setTimeout(cancel, checkDeadline(deadline));
-
-    const read = (previous?.promise ?? Promise.resolve()).then(() =>
-      this.readProject(active, controller.signal),
-    );
-
-    const settled = read.finally(() => {
-      clearTimeout(timer);
-
-      if (this.projecting === pending) this.projecting = undefined;
-    });
-
-    const pending = { promise: settled.catch(() => {}), cancel };
+    const timer = delay === undefined ? undefined : setTimeout(cancel, delay);
+    const finished = Promise.withResolvers<void>();
+    const pending = { promise: finished.promise, cancel };
+    let git: Promise<unknown> | undefined;
+    const track = (read: Promise<unknown>) => (git = read);
     this.projecting = pending;
 
-    return settled;
-  }
-
-  /** never awaits the refreshes it starts, since `verify` reads the project while holding the ledger lock they take. */
-  private async readProject(
-    active: Activation,
-    signal: AbortSignal,
-  ): Promise<void> {
     try {
-      const { project } = await this.memory.scopePaths(
-        active.conversation.cwd,
+      await previous?.promise;
+      const { cwd } = active.conversation;
+
+      const { project } = await interruptibleRead(
+        () => this.memory.scopePaths(cwd, signal, track),
         signal,
       );
 
       signal.throwIfAborted();
+      remaining(deadline);
 
       if (this.active !== active || !active.publishing || this.closed) return;
 
@@ -1246,10 +1238,18 @@ export class SessionCoordination {
         void this.refreshEvents();
       }
     } catch (error) {
+      // only the Git child needs to finish before another read starts.
+      if (signal.aborted) await git?.catch(() => {});
+
       if (this.active === active && active.publishing && !this.closed)
         this.fail('project', error);
 
       throw error;
+    } finally {
+      clearTimeout(timer);
+      finished.resolve();
+
+      if (this.projecting === pending) this.projecting = undefined;
     }
   }
 
@@ -1305,6 +1305,7 @@ export class SessionCoordination {
         [
           'discovery',
           'ledger',
+          'peer-lock',
           'merge-events',
           'peer-requests',
           'pauses',

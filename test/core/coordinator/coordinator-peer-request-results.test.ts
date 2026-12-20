@@ -628,8 +628,16 @@ for (const write of ['admission', 'answer'])
     assert.equal((await turn.mock.results[0]?.value)?.status, 'completed');
     assert.ok(saved.attemptedAt);
     assert.equal(saved.answer?.message, 'Done.');
+
+    if (write === 'answer') {
+      assert.equal(b.coordination.snapshot.error, 'Peer lock close failed');
+      await refreshRequests(b.coordination);
+      assert.equal(b.coordination.snapshot.error, 'Peer lock close failed');
+    }
+
     await refreshed(b);
     await b.coordinator['delivery'].drained;
+    assert.equal(b.coordination.snapshot.error, undefined);
     assert.equal(answerTurns(b).length, 1);
   });
 

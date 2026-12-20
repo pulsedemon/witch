@@ -6,9 +6,7 @@ import { getSystemErrorName, promisify } from 'node:util';
 import { z } from 'zod';
 
 const execute = promisify(execFile);
-
-const nativeLocks =
-  process.platform === 'linux' ? await import('fs-ext') : undefined;
+const linux = process.platform === 'linux';
 
 // paths arrive NUL-terminated and states leave space-separated: loading JSON::PP more than doubled each query's startup
 const query = `
@@ -85,6 +83,9 @@ export async function openLocked(
   flags: number,
   options: { shared?: boolean; mode?: number } = {},
 ): Promise<FileHandle> {
+  // review workers import this module without opening locks. loading fs-ext in another V8 isolate resets its process-wide handles.
+  const nativeLocks = linux ? await import('fs-ext') : undefined;
+
   const handle = await open(
     file,
     nativeLocks ? flags : flags | (options.shared ? sharedLock : exclusiveLock),
@@ -136,7 +137,7 @@ export async function lockedFiles(
 
   const result = execute(
     '/usr/bin/perl',
-    ['-e', nativeLocks ? linuxQuery : query, String(files.length)],
+    ['-e', linux ? linuxQuery : query, String(files.length)],
     { ...options, killSignal: 'SIGKILL' },
   );
 

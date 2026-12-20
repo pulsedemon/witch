@@ -30,7 +30,7 @@ import {
 import { git, pauseDiscovery } from '../../fixtures/coordination.js';
 import { when } from '../../fixtures/coordinator.js';
 import { renderReply, reviewSource } from '../../fixtures/github-reviews.js';
-import { onChange, unlessAborted, until } from '../../fixtures/within.js';
+import { onChange, unlessAborted } from '../../fixtures/within.js';
 import type { TurnRunner } from '../../../src/core/turn-runner.js';
 import type { PromptDelivery } from '../../../src/core/prompt-delivery.js';
 
@@ -84,14 +84,18 @@ async function requesting(t: TestContext) {
 
   const saved = async () => (await record(x.f, x.a)).copilotReviews![0]!;
 
-  const settled = (status: 'handled' | 'blocked') =>
+  const settled = (status: 'handled' | 'blocked' | 'closed') =>
     onChange(
       x.c.subscribe,
       async () =>
         x.c.snapshot.phase === 'idle' &&
         !x.c.snapshot.automatic &&
         !x.c.snapshot.reviewing &&
-        (await saved()).items.every((item) => item.status === status),
+        (await saved()).items.every((item) =>
+          status === 'closed'
+            ? item.status !== 'attempted'
+            : item.status === status,
+        ),
       t.signal,
     );
 
@@ -331,15 +335,7 @@ test('a successor review drops when the pull request closes during its continuat
   };
 
   await r.x.observe();
-
-  await until(
-    'settled batch',
-    async () =>
-      r.x.c.snapshot.phase === 'idle' &&
-      !r.x.c.snapshot.automatic &&
-      (await r.saved()).items.every(({ status }) => status !== 'attempted'),
-  );
-
+  await r.settled('closed');
   assert.deepEqual(r.reviewed, ['plan.md']);
   assert.equal(r.followUps(), 1);
 });
@@ -449,7 +445,10 @@ test('a failed ownership check stops the awaited review and names the failure', 
 test('a request admitted again while a dropped one awaits its ownership check is not judged by that check', async (t) => {
   const r = await requesting(t);
   const held = heldOwnership(r);
+  const replacement = Promise.withResolvers<void>();
+  r.script.review = async () => replacement.resolve();
   r.script.continuation = async () => {};
+  await files.writeFile(join(r.x.cwd, 'plan.md'), 'ready');
   await r.x.observe();
   await held.entered;
   await r.releaseClaim();
@@ -459,7 +458,7 @@ test('a request admitted again while a dropped one awaits its ownership check is
   await r.requestReview();
   enter({ type: 'running', running: false, run: 'completed' });
   held.answer(() => Promise.resolve(false));
-  await until('replacement review', () => r.reviewed.length > 0);
+  await unlessAborted(replacement.promise, t.signal);
   assert.deepEqual(r.reviewed, ['plan.md']);
   await when(r.x.c, () => r.x.c.snapshot.phase === 'idle');
 });
@@ -621,8 +620,8 @@ test('a /clear begun during the read before a continuation leaves its outcome to
   answer.resolve();
   await clearing;
 
-  await until(
-    'outcome delivered',
+  await when(
+    r.x.c,
     () =>
       r.x.a.a.inputs.some(({ familiarReports }) =>
         familiarReports?.join('\n').includes(outcome),
@@ -836,15 +835,7 @@ test('a pull request closed while the continuation is parked stops it without an
   r.x.source.pullRequest.state = 'CLOSED';
   await r.x.c.feedback.observe(structuredClone(r.x.source));
   held.answer();
-
-  await until(
-    'settled batch',
-    async () =>
-      r.x.c.snapshot.phase === 'idle' &&
-      !r.x.c.snapshot.automatic &&
-      (await r.saved()).items.every(({ status }) => status !== 'attempted'),
-  );
-
+  await r.settled('closed');
   assert.equal(r.followUps(), 0);
   assert.ok(!r.noticed('the work was stopped'));
 
@@ -992,6 +983,7 @@ test('an interrupt that fails as the pull request closes rejects the observation
   const save = host.save.bind(host);
   const unhandled: unknown[] = [];
   const listener = (reason: unknown) => unhandled.push(reason);
+  const started = Promise.withResolvers<void>();
   let observing: Promise<boolean> | undefined;
   let interrupts = 0;
   let pendingWhileSaving = false;
@@ -1025,10 +1017,11 @@ test('an interrupt that fails as the pull request closes rejects the observation
     await setImmediate();
     pendingWhileSaving = !done;
     release.resolve();
+    started.resolve();
   };
 
   await r.x.observe();
-  await until('closed observation', () => observing !== undefined);
+  await unlessAborted(started.promise, t.signal);
   await assert.rejects(observing!, /stop failed/);
   assert.ok(pendingWhileSaving);
   assert.equal(interrupts, 1);
@@ -1484,14 +1477,17 @@ test('a late context removal failure reaches its original conversation', async (
   const { turns } = c as unknown as { turns: TurnRunner };
   const owner = c.snapshot.conversation!.id;
   const remove = Promise.withResolvers<void>();
-  const finished = turns.reviewContextCleanup(owner)(remove.promise);
+  const directory = join(c.snapshot.conversation!.cwd, 'checkout-1');
+  const finished = turns.reviewContextCleanup(owner)(remove.promise, directory);
   await c.newConversation('a');
   remove.reject(new Error('context removal fixture'));
   await finished;
 
   const reported = () =>
-    c.snapshot.items.some(({ text }) =>
-      text.endsWith('context removal fixture'),
+    c.snapshot.items.some(
+      ({ text }) =>
+        text ===
+        `Could not remove the staged review directory ${directory}: context removal fixture`,
     );
 
   assert.equal(reported(), false);

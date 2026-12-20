@@ -136,7 +136,11 @@ function familiarMode(
     option,
     'report-file',
     'opencode-homes',
-    ...(review ? reviewOptions : ['lean']),
+    ...(review
+      ? reviewOptions
+      : values.lean
+        ? ['lean', 'review-deny']
+        : ['lean']),
   ]);
 
   if (
@@ -188,6 +192,7 @@ function familiarMode(
     reportFile: resolve(values['report-file']),
     args: native,
     lean: review || values.lean === true,
+    denied: values['review-deny']?.map((path) => resolve(path)),
     review: reviewInput,
     opencodeHomes:
       values['opencode-homes'] === undefined
@@ -318,6 +323,7 @@ export function parseCommand(args = process.argv.slice(2)) {
     values['report-file'] !== undefined ||
     values['opencode-homes'] !== undefined ||
     values.lean !== undefined ||
+    values['review-deny'] !== undefined ||
     reviewOptions.some((key) => values[key] !== undefined);
 
   if (reporting) {
