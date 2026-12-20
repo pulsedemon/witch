@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFile, realpath, unlink, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  readFile,
+  realpath,
+  symlink,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
@@ -157,6 +164,17 @@ async function verifying(
   return { root, rounds, notices, inputs: x.a.a.inputs };
 }
 
+/** the completed discovery round stays in the outcome the continuation reads. */
+function assertDiscoveryKept(
+  run: Awaited<ReturnType<typeof verifying>>,
+  reason: RegExp,
+) {
+  const outcome = run.inputs.find(({ prompt }) => prompt.startsWith(followUp));
+  const report = outcome?.familiarReports?.join('\n') ?? '';
+  assert.match(report, reason);
+  assert.match(report, / · 1 round · .* · reports in /);
+}
+
 test('unexpanded feedback verification reviewers read a copy without Git history', async (t) => {
   let copy: Record<string, string | undefined> = {};
 
@@ -253,6 +271,7 @@ test.for(['edited', 'removed'] as const)(
     assert.equal(edited, true);
     assert.equal(run.rounds.length, 1);
     assert.match(run.notices, /Review stopped: The working tree changed/);
+    assertDiscoveryKept(run, /The working tree changed/);
   },
 );
 
@@ -271,13 +290,7 @@ test('a listing that fails before the discovery correction stops verification as
     /Review stopped: The working-tree copy could not be staged: EACCES/,
   );
 
-  const outcome = run.inputs.find(({ prompt }) => prompt.startsWith(followUp));
-
-  // the completed discovery round stays in the outcome the continuation reads
-  assert.match(
-    outcome?.familiarReports?.join('\n') ?? '',
-    /could not be staged: EACCES.* · 1 round · .* · reports in /,
-  );
+  assertDiscoveryKept(run, /could not be staged: EACCES/);
 });
 
 test('verification sends mechanical failures to reviewers instead of a correction turn', async (t) => {
@@ -369,6 +382,7 @@ test('an ignored reference that changes while verification reviewers run stops t
   assert.equal(run.rounds.length, 2, run.notices);
   assert.match(run.notices, /Review stopped: The working tree changed/);
   assert.doesNotMatch(run.notices, /settled/);
+  assertDiscoveryKept(run, /The working tree changed/);
 });
 
 test('a copy that fails while verification stages it keeps the discovery round in the outcome', async (t) => {
@@ -394,10 +408,60 @@ test('a copy that fails while verification stages it keeps the discovery round i
     /Review stopped: The working-tree copy could not be staged: EIO/,
   );
 
-  const outcome = run.inputs.find(({ prompt }) => prompt.startsWith(followUp));
+  assertDiscoveryKept(run, /could not be staged: EIO/);
+});
 
-  assert.match(
-    outcome?.familiarReports?.join('\n') ?? '',
-    /could not be staged: EIO.* · 1 round · .* · reports in /,
-  );
+test('verification tells reviewers which checked references their copy omits', async (t) => {
+  const linked = `${corrected}\nRead [the guide](guide.md) and [the helper](helper.md).\n`;
+
+  const run = await verifying(t, {
+    before: async (root) => {
+      await writeFile(join(root, '.gitignore'), 'guide.md\n');
+      await writeFile(join(root, 'guide.md'), '# Guide\n');
+    },
+    correct: (root) => writeFile(join(root, 'plan.md'), linked),
+    screened: { 'plan.md': sha256(linked) },
+  });
+
+  assert.equal(run.rounds.length, 2, run.notices);
+  assert.match(run.rounds[1]!.brief, /your copy omits them.*\n- guide\.md\n/);
+  assert.doesNotMatch(run.rounds[1]!.brief, /- helper\.md/);
+  assert.doesNotMatch(run.rounds[0]!.brief, /your copy omits them/);
+});
+
+test('verification lists a link through an omitted symbolic link to a copied file', async (t) => {
+  const linked = `${corrected}\nRead [the alias](alias.md).\n`;
+
+  const run = await verifying(t, {
+    before: async (root) => {
+      await writeFile(join(root, '.gitignore'), 'alias.md\n');
+      await symlink('helper.md', join(root, 'alias.md'));
+    },
+    correct: (root) => writeFile(join(root, 'plan.md'), linked),
+    screened: { 'plan.md': sha256(linked) },
+  });
+
+  assert.equal(run.rounds.length, 2, run.notices);
+  assert.match(run.rounds[1]!.brief, /your copy omits them.*\n- alias\.md\n/);
+  assert.doesNotMatch(run.rounds[1]!.brief, /- helper\.md/);
+});
+
+test('a file saved inside a linked directory while reviewers run leaves verification settled', async (t) => {
+  const linked = `${corrected}\nSee [the docs](docs).\n`;
+  let docs = '';
+
+  const run = await verifying(t, {
+    before: async (root) => {
+      docs = join(root, 'docs');
+      await mkdir(docs);
+      await writeFile(join(docs, 'guide.md'), '# Guide\n');
+      await writeFile(join(root, '.gitignore'), 'docs/scratch.md\n');
+    },
+    correct: (root) => writeFile(join(root, 'plan.md'), linked),
+    screened: { 'plan.md': sha256(linked) },
+    verify: () => writeFile(join(docs, 'scratch.md'), 'notes\n'),
+  });
+
+  assert.equal(run.rounds.length, 2, run.notices);
+  assert.match(run.notices, /settled: round 2/);
 });

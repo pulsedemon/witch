@@ -1,6 +1,6 @@
 import { constants, type BigIntStats } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { errorMessage } from '../../errors.js';
 import { gone, unlessGone } from '../../persistence/json.js';
@@ -190,7 +190,15 @@ async function referenceState(
 
       const stat = await unlessGone(lstat(path, { bigint: true }));
 
-      if (stat) return { path, identity: identity(stat) };
+      if (!stat) return;
+
+      // saving a file inside a linked directory changes its size and ctime, not what a link to it checks
+      return {
+        path,
+        identity: stat.isDirectory()
+          ? [stat.dev, stat.ino, stat.mode].join(':')
+          : identity(stat),
+      };
     }, signal);
 
     inputs.set(file, state);
@@ -586,6 +594,26 @@ export function reviewContext({
     /** references a copy can omit, which every later source check compares too. */
     watchReferences(checked: References) {
       references = checked;
+    },
+    /** watched references found in the checkout whose linked path the staged copy lacks, relative to the root. */
+    async uncopiedReferences(checking: AbortSignal) {
+      const uncopied = new Set<string>();
+
+      // a link through an omitted symbolic link is missing from the copy even when its destination is copied
+      for (const [file, state] of references ?? []) {
+        if (!state) continue;
+
+        const path = relative(root, file);
+
+        const copied = await interruptibleRead(
+          () => unlessGone(lstat(join(destination, path))),
+          checking,
+        );
+
+        if (!copied) uncopied.add(path);
+      }
+
+      return [...uncopied];
     },
     async stage(snapshot: Snapshot, track: (finished: Promise<void>) => void) {
       if (tip)

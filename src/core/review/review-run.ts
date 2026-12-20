@@ -699,39 +699,25 @@ async function runReview(
   };
 
   for (const number of prepared ? [2] : [1, 2]) {
-    const verificationBlockers = verification?.blockers.length || undefined;
-    const incomplete = `round ${number} did not complete`;
-
-    const committed =
-      feedback && (!verification || prepared) ? feedback.tip : undefined;
-
-    const tip = committed ?? pushed;
-
-    /** discovery has completed, so a refused feedback copy keeps its reports and committed failures in the outcome. */
-    const refusedCopy = (error: unknown) => {
-      if (
-        !feedback ||
-        tip ||
-        signal.aborted ||
-        !(error instanceof ExpandedReviewRefusal) ||
-        error instanceof CheckoutChanged
-      )
-        throw error;
-
-      return stopped(error.message);
-    };
-
-    if (correctionListing && 'error' in correctionListing)
-      return refusedCopy(
-        new ExpandedReviewRefusal(
-          `The working-tree copy could not be staged: ${errorMessage(correctionListing.error)}`,
-        ),
-      );
-
-    let context: ReturnType<typeof reviewContext>;
+    /** the feedback pass that reads a working-tree copy after discovery completed. */
+    let copyPass = false;
 
     try {
-      context = reviewContext({
+      const verificationBlockers = verification?.blockers.length || undefined;
+      const incomplete = `round ${number} did not complete`;
+
+      const committed =
+        feedback && (!verification || prepared) ? feedback.tip : undefined;
+
+      const tip = committed ?? pushed;
+      copyPass = !!feedback && !tip;
+
+      if (correctionListing && 'error' in correctionListing)
+        throw new ExpandedReviewRefusal(
+          `The working-tree copy could not be staged: ${errorMessage(correctionListing.error)}`,
+        );
+
+      const context = reviewContext({
         root,
         git,
         control,
@@ -743,231 +729,227 @@ async function runReview(
         listing: host.screen?.listing ?? correctionListing?.listing,
         refused: host.stagingFailed,
       });
-    } catch (error) {
-      return refusedCopy(error);
-    }
 
-    const reviewerCwd = context?.directory ?? cwd;
+      const reviewerCwd = context?.directory ?? cwd;
 
-    const citationCwd = context
-      ? resolve(context.directory, relative(root, cwd))
-      : cwd;
+      const citationCwd = context
+        ? resolve(context.directory, relative(root, cwd))
+        : cwd;
 
-    let snapshot =
-      screenedCorrection ??
-      (await read().catch((error: unknown) => {
-        if (host.screen && number === 1 && error instanceof ReviewInputError)
-          throw new CheckoutChanged();
+      let snapshot =
+        screenedCorrection ??
+        (await read().catch((error: unknown) => {
+          if (host.screen && number === 1 && error instanceof ReviewInputError)
+            throw new CheckoutChanged();
 
-        throw error;
-      }));
+          throw error;
+        }));
 
-    if (number === 1 && host.screen)
-      checkScreen(host.screen, root, cwd, git, snapshot);
+      if (number === 1 && host.screen)
+        checkScreen(host.screen, root, cwd, git, snapshot);
 
-    if (correctionTargets && !same(snapshot.texts, correctionTargets))
-      throw new CheckoutChanged();
+      if (correctionTargets && !same(snapshot.texts, correctionTargets))
+        throw new CheckoutChanged();
 
-    const committedCheckout = committed ? snapshot.texts : undefined;
+      const committedCheckout = committed ? snapshot.texts : undefined;
 
-    if (committed) {
-      await preparedHead(signal);
-      const rooted = checkoutTexts(root, cwd, snapshot.texts);
+      if (committed) {
+        await preparedHead(signal);
+        const rooted = checkoutTexts(root, cwd, snapshot.texts);
 
-      const exact = prepared
-        ? await prepared.checkTexts(rooted)
-        : await checkCommittedTexts(root, committed, rooted, signal);
+        const exact = prepared
+          ? await prepared.checkTexts(rooted)
+          : await checkCommittedTexts(root, committed, rooted, signal);
 
-      snapshot = {
-        ...snapshot,
-        texts: Object.fromEntries(
-          files.map((file) => [
-            file,
-            exact[relative(root, resolve(cwd, file))]!,
-          ]),
-        ),
-      };
-    }
+        snapshot = {
+          ...snapshot,
+          texts: Object.fromEntries(
+            files.map((file) => [
+              file,
+              exact[relative(root, resolve(cwd, file))]!,
+            ]),
+          ),
+        };
+      }
 
-    if (conflict && number === 1)
-      repairReferences = await checkRepairTree(
-        root,
-        conflict.head,
-        checkoutTexts(root, cwd, snapshot.texts),
-        signal,
-        host.stagingFailed,
-      );
+      if (conflict && number === 1)
+        repairReferences = await checkRepairTree(
+          root,
+          conflict.head,
+          checkoutTexts(root, cwd, snapshot.texts),
+          signal,
+          host.stagingFailed,
+        );
 
-    const beforeChecks =
-      number === 1 && outgoingPatch !== undefined && !conflict
-        ? snapshot.texts
-        : undefined;
+      const beforeChecks =
+        number === 1 && outgoingPatch !== undefined && !conflict
+          ? snapshot.texts
+          : undefined;
 
-    // reviewers judge these checks' findings from a copy that can omit what they read
-    if (feedback && !tip && context)
-      context.watchReferences(
-        await checkedReferences(cwd, root, control, snapshot, signal),
-      );
+      // reviewers judge these checks' findings from a copy that can omit what they read
+      if (feedback && !tip && context)
+        context.watchReferences(
+          await checkedReferences(cwd, root, control, snapshot, signal),
+        );
 
-    let failures = await check(snapshot, committed, host.stagingFailed);
-    // before each correction, so one that doesn't settle still reports what the check found
-    known = failures;
-
-    if (committed) committedFailures = failures;
-
-    const beforeCorrection = async () => {
-      await context?.checkSources(snapshot.metadata, signal);
-
-      return checkCorrectionInputs(snapshot, read, inputs);
-    };
-
-    const correct: ReviewHost['turn'] = async (correction, delivered) => {
-      if (!context || tip) return host.turn(correction, delivered);
-
-      let refusal: { error: unknown } | undefined;
-
-      // a native veto leaves input unsent. propagate its reason through the review's own stop handling.
-      correction.check = async () => {
-        if (refusal) return false;
-
-        try {
-          await beforeCorrection();
-
-          return true;
-        } catch (error) {
-          refusal = { error };
-
-          return false;
-        }
-      };
-
-      const answer = await host.turn(correction, delivered);
-
-      if (refusal) throw refusal.error;
-
-      return answer;
-    };
-
-    // a second pass sends failures the first correction introduced
-    // no reply digest would cover a mechanical fix, so feedback passes take none
-    for (let pass = 0; !feedback && !conflict && pass < 2; pass++) {
-      const { counts, failures: fresh } = unsent(failures, snapshot.texts);
-
-      if (!fresh.length) break;
-
-      await beforeCorrection();
-      sent = counts;
-
-      if (
-        (await correct(
-          correctionPrompt({ targets: files, failures: fresh }),
-        )) === undefined
-      )
-        return stopped(incomplete);
-
-      snapshot = await read(snapshot.texts);
-      failures = await check(snapshot);
+      let failures = await check(snapshot, committed, host.stagingFailed);
+      // before each correction, so one that doesn't settle still reports what the check found
       known = failures;
-    }
 
-    const { texts, metadata } = snapshot;
+      if (committed) committedFailures = failures;
 
-    if (beforeChecks)
-      mechanicalDiff = await reviewDiff(beforeChecks, texts, signal);
+      const beforeCorrection = async () => {
+        await context?.checkSources(snapshot.metadata, signal);
 
-    const checkedOut = committedCheckout ?? texts;
-    const unreported = new Set(unsent(failures, texts).failures);
-
-    const reported =
-      feedback || conflict
-        ? failures
-        : failures.filter((failure) => !unreported.has(failure));
-
-    const scope = verification ? 'verification' : 'full';
-
-    if (signal.aborted) return stopped(incomplete);
-
-    const cancelled = Promise.withResolvers<undefined>();
-    const cancel = () => cancelled.resolve(undefined);
-    signal.addEventListener('abort', cancel, { once: true });
-
-    const reply = await Promise.race([
-      router(
-        { kind: 'route', work: 'review', ...(author && { of: author }) },
-        signal,
-        context ? directory : cwd,
-        context?.denied,
-      ),
-      cancelled.promise,
-    ]).finally(() => signal.removeEventListener('abort', cancel));
-
-    if (!reply || signal.aborted) return stopped(incomplete);
-
-    if (reply.kind === 'error') return stopped(reply.message);
-
-    if (reply.kind !== 'route') return stopped('unexpected route reply');
-
-    const { routes } = reply;
-
-    if (!routes.length) return stopped('no reviewer was routed');
-
-    // read before any notice, whose listeners can close Witch and make the lookup throw; a correction that reconnects gets a new prefix
-    const prefix = coordination.commandPrefixes().familiar;
-
-    const { agents, catalog } = routingView(
-      {
-        agents: host.agents,
-        models: host.models(),
-        latest: {},
-      },
-      opencodeConnected(),
-    );
-
-    host.notice(
-      `Review round ${number} · ${scope}: ${routes
-        .map(
-          ({ runtime, model }) =>
-            `${agentLabel(agents, runtime)} · ${modelName(catalog, runtime, model)}`,
-        )
-        .join(', ')}`,
-    );
-
-    const briefFile = join(directory, `round-${number}-brief.md`);
-
-    const reviewers: (Reviewer & { route: Routed })[] = routes.map((route) => {
-      const name = `review-${run}-${number}-${route.runtime}`;
-      const reportFile = join(directory, `${name}.md`);
-
-      return {
-        name,
-        route,
-        reportFile,
-        command: reviewerCommand({
-          prefix,
-          route,
-          name,
-          reportFile,
-          briefFile,
-          denied: context?.denied,
-        }),
+        return checkCorrectionInputs(snapshot, read, inputs);
       };
-    });
 
-    let checkRetained: Promise<RetainedReview['checkTargets']> | undefined;
+      const correct: ReviewHost['turn'] = async (correction, delivered) => {
+        if (!context || tip) return host.turn(correction, delivered);
 
-    const targets = () =>
-      (checkRetained ??= retainedTargetCheck(
-        expansion ? checkout : directoryAtStart,
-        checkout,
-        control,
-        checkedOut,
-        workerSignal,
-      ).then((check) => context?.retained(metadata, check) ?? check));
+        let refusal: { error: unknown } | undefined;
 
-    let results: Awaited<ReturnType<typeof collectReviewerBatch>>;
+        // a native veto leaves input unsent. propagate its reason through the review's own stop handling.
+        correction.check = async () => {
+          if (refusal) return false;
 
-    try {
-      results = await collectReviewerBatch(
+          try {
+            await beforeCorrection();
+
+            return true;
+          } catch (error) {
+            refusal = { error };
+
+            return false;
+          }
+        };
+
+        const answer = await host.turn(correction, delivered);
+
+        if (refusal) throw refusal.error;
+
+        return answer;
+      };
+
+      // a second pass sends failures the first correction introduced
+      // no reply digest would cover a mechanical fix, so feedback passes take none
+      for (let pass = 0; !feedback && !conflict && pass < 2; pass++) {
+        const { counts, failures: fresh } = unsent(failures, snapshot.texts);
+
+        if (!fresh.length) break;
+
+        await beforeCorrection();
+        sent = counts;
+
+        if (
+          (await correct(
+            correctionPrompt({ targets: files, failures: fresh }),
+          )) === undefined
+        )
+          return stopped(incomplete);
+
+        snapshot = await read(snapshot.texts);
+        failures = await check(snapshot);
+        known = failures;
+      }
+
+      const { texts, metadata } = snapshot;
+
+      if (beforeChecks)
+        mechanicalDiff = await reviewDiff(beforeChecks, texts, signal);
+
+      const checkedOut = committedCheckout ?? texts;
+      const unreported = new Set(unsent(failures, texts).failures);
+
+      const reported =
+        feedback || conflict
+          ? failures
+          : failures.filter((failure) => !unreported.has(failure));
+
+      const scope = verification ? 'verification' : 'full';
+
+      if (signal.aborted) return stopped(incomplete);
+
+      const cancelled = Promise.withResolvers<undefined>();
+      const cancel = () => cancelled.resolve(undefined);
+      signal.addEventListener('abort', cancel, { once: true });
+
+      const reply = await Promise.race([
+        router(
+          { kind: 'route', work: 'review', ...(author && { of: author }) },
+          signal,
+          context ? directory : cwd,
+          context?.denied,
+        ),
+        cancelled.promise,
+      ]).finally(() => signal.removeEventListener('abort', cancel));
+
+      if (!reply || signal.aborted) return stopped(incomplete);
+
+      if (reply.kind === 'error') return stopped(reply.message);
+
+      if (reply.kind !== 'route') return stopped('unexpected route reply');
+
+      const { routes } = reply;
+
+      if (!routes.length) return stopped('no reviewer was routed');
+
+      // read before any notice, whose listeners can close Witch and make the lookup throw; a correction that reconnects gets a new prefix
+      const prefix = coordination.commandPrefixes().familiar;
+
+      const { agents, catalog } = routingView(
+        {
+          agents: host.agents,
+          models: host.models(),
+          latest: {},
+        },
+        opencodeConnected(),
+      );
+
+      host.notice(
+        `Review round ${number} · ${scope}: ${routes
+          .map(
+            ({ runtime, model }) =>
+              `${agentLabel(agents, runtime)} · ${modelName(catalog, runtime, model)}`,
+          )
+          .join(', ')}`,
+      );
+
+      const briefFile = join(directory, `round-${number}-brief.md`);
+
+      const reviewers: (Reviewer & { route: Routed })[] = routes.map(
+        (route) => {
+          const name = `review-${run}-${number}-${route.runtime}`;
+          const reportFile = join(directory, `${name}.md`);
+
+          return {
+            name,
+            route,
+            reportFile,
+            command: reviewerCommand({
+              prefix,
+              route,
+              name,
+              reportFile,
+              briefFile,
+              denied: context?.denied,
+            }),
+          };
+        },
+      );
+
+      let checkRetained: Promise<RetainedReview['checkTargets']> | undefined;
+
+      const targets = () =>
+        (checkRetained ??= retainedTargetCheck(
+          expansion ? checkout : directoryAtStart,
+          checkout,
+          control,
+          checkedOut,
+          workerSignal,
+        ).then((check) => context?.retained(metadata, check) ?? check));
+
+      const results = await collectReviewerBatch(
         host,
         citationCwd,
         citations,
@@ -975,7 +957,7 @@ async function runReview(
         targets,
         verification,
         async (settled) => {
-          const text = brief({
+          const briefInput = {
             texts,
             known: reported,
             defers,
@@ -1019,12 +1001,7 @@ async function runReview(
                   ),
                 },
               }),
-          });
-
-          // exclusive, so a link already at the path is never followed
-          await bounded(() =>
-            writeFile(briefFile, text, { flag: 'wx', signal }),
-          );
+          };
 
           await verifyDirectories();
           const processes: Promise<void>[] = [];
@@ -1040,6 +1017,17 @@ async function runReview(
             // a target or checked reference replaced, removed or edited before or during staging would otherwise go unseen
             if (feedback && !tip) await beforeCorrection();
 
+            const text = brief({
+              ...briefInput,
+              uncopied: await context?.uncopiedReferences(signal),
+            });
+
+            // exclusive, so a link already at the path is never followed
+            await bounded(() =>
+              writeFile(briefFile, text, { flag: 'wx', signal }),
+            );
+
+            await verifyDirectories();
             signal.throwIfAborted();
             const names = reviewers.map(({ name }) => name);
             lifetime.beginReviewerLaunch(number, names, directory);
@@ -1081,394 +1069,402 @@ async function runReview(
           }
         },
       );
-    } catch (error) {
-      return refusedCopy(error);
-    }
 
-    if (!results || signal.aborted)
-      return stopped(lifetime.interruptedRound?.reason ?? incomplete);
+      if (!results || signal.aborted)
+        return stopped(lifetime.interruptedRound?.reason ?? incomplete);
 
-    const reviews: FileReview[] = [];
-    const failed: { reviewer: Reviewer; failure: string }[] = [];
+      const reviews: FileReview[] = [];
+      const failed: { reviewer: Reviewer; failure: string }[] = [];
 
-    const lines = new Map(
-      citations.map((file) => [
-        file,
-        Object.hasOwn(texts, file) ? lineCount(texts[file]!) : 0,
-      ]),
-    );
-
-    for (const [index, result] of results.entries()) {
-      const reviewer = reviewers[index]!;
-
-      const review = reviewerFindings(
-        result,
-        reviewer.route,
-        citationCwd,
-        citations,
-        {
-          lines,
-          allowInherited: !!conflict?.context,
-          verificationBlockers,
-        },
+      const lines = new Map(
+        citations.map((file) => [
+          file,
+          Object.hasOwn(texts, file) ? lineCount(texts[file]!) : 0,
+        ]),
       );
 
-      if ('failure' in review)
-        failed.push({ reviewer, failure: review.failure });
-      else reviews.push(review);
-    }
+      for (const [index, result] of results.entries()) {
+        const reviewer = reviewers[index]!;
 
-    let findings = reviews.flatMap((review) => review.findings);
-    const sentBlockers = findings.filter(({ blocking }) => blocking);
-    const discovery = verification;
+        const review = reviewerFindings(
+          result,
+          reviewer.route,
+          citationCwd,
+          citations,
+          {
+            lines,
+            allowInherited: !!conflict?.context,
+            verificationBlockers,
+          },
+        );
 
-    const outstanding = discovery
-      ? reviews
-          .flatMap((review) => review.verdicts)
-          .filter(
-            ({ blocker, verdict }) =>
-              verdict === 'blocking' ||
-              (verdict === 'declined' &&
-                !discovery.declined.some(
-                  ({ finding }) => finding === discovery.blockers[blocker - 1],
-                )),
-          )
-      : [];
-
-    const retainVerification = (
-      discovery: DiscoveryBlockers,
-      incomplete: boolean,
-    ) => {
-      if (!host.requested) return;
-
-      for (const finding of findings) host.retain(describeFinding(finding));
-
-      if (incomplete || outstanding.length) {
-        host.retain(describeDiscoveryBlockers(discovery));
-
-        if (host.deferred) host.deferred.reportedBlockers = true;
+        if ('failure' in review)
+          failed.push({ reviewer, failure: review.failure });
+        else reviews.push(review);
       }
 
-      for (const { blocker, verdict, evidence } of outstanding) {
-        const detail =
-          verdict === 'declined' ? 'no decline was recorded' : evidence;
+      let findings = reviews.flatMap((review) => review.findings);
+      const sentBlockers = findings.filter(({ blocking }) => blocking);
+      const discovery = verification;
 
-        host.retain(`Verification for blocker ${blocker}: ${detail}`);
-      }
-    };
-
-    if (failed.length) {
-      const diagnostics = failed
-        .map(({ reviewer, failure }) => reviewerProblem(reviewer, failure))
-        .join('; ');
-
-      // only requested outcomes travel as reports. manual outcomes join the next turn's instruction context
-      const reason = host.requested
-        ? diagnostics
-        : failed
-            .map(({ reviewer }) =>
-              reviewerProblem(reviewer, 'did not complete successfully'),
+      const outstanding = discovery
+        ? reviews
+            .flatMap((review) => review.verdicts)
+            .filter(
+              ({ blocker, verdict }) =>
+                verdict === 'blocking' ||
+                (verdict === 'declined' &&
+                  !discovery.declined.some(
+                    ({ finding }) =>
+                      finding === discovery.blockers[blocker - 1],
+                  )),
             )
-            .join('; ');
-
-      if (!verification && !findings.some((finding) => finding.inherited))
-        return stopped(reason, diagnostics);
-
-      const stale = same((await read()).texts, checkedOut)
-        ? undefined
-        : `the targets changed during ${verification ? 'verification' : 'discovery'}`;
-
-      if (!stale && committed) await preparedHead(signal);
-
-      const details = stale ? `${diagnostics} · ${stale}` : diagnostics;
-
-      const outcome = stopped(
-        stale ? `${reason} · ${stale}` : reason,
-        `${details} · reports in ${directory}`,
-      );
-
-      if (!stale && !signal.aborted) {
-        if (verification) retainVerification(verification, true);
-        else repairCorrections(findings, false, host.retain);
-      }
-
-      return outcome;
-    }
-
-    // verification can send a deferred suggestion even when the reviewers have no new findings, and a feedback copy can omit the references its checks read
-    const afterReviewers =
-      context && !tip && (findings.length || host.deferred || feedback)
-        ? await beforeCorrection()
-        : await read();
-
-    if (!same(afterReviewers.texts, checkedOut))
-      return stopped('the targets changed while reviewers read them');
-
-    if (committed) await preparedHead(signal);
-
-    lifetime.acceptReports();
-    rounds++;
-
-    if (conflict)
-      findings = repairCorrections(findings, !!verification, host.retain);
-
-    const deferred = host.deferred;
-
-    if (deferred)
-      deferred.verified = discoveryCarry(
-        deferred.suggestions,
-        deferred.discovery,
-        reviews,
-      );
-
-    if (verification && (sentBlockers.length || outstanding.length)) {
-      const reason = 'verification found unresolved or new blockers';
-      const outcome = stopped(reason, `${reason} · reports in ${directory}`);
-      host.blockerStop?.();
-      retainVerification(verification, false);
-
-      return outcome;
-    }
-
-    // fixing untouched text before verification can turn a suggestion into a blocker.
-    const withholds = defers && !verification && sentBlockers.length > 0;
-    const carried = deferred?.verified;
-
-    if (deferred)
-      findings = findings.filter(
-        (finding) => !repeatsDecline(finding, deferred.discovery.declined),
-      );
-
-    const correcting = withholds ? sentBlockers : findings;
-    const count = carried ? carriedCount(carried) : 0;
-    const corrects = correcting.length + count > 0;
-    let received = false;
-
-    if (withholds)
-      host.deferred = {
-        suggestions: findings.filter(({ blocking }) => !blocking),
-        discovery: { blockers: sentBlockers, declined: [] },
-      };
-
-    if (allowExpansion && !verification && sentBlockers.length)
-      correctionListing = await checkoutListing(
-        root,
-        [...git, control],
-        signal,
-      ).then(
-        (listing) => ({ listing }),
-        (error: unknown) => {
-          if (signal.aborted || error instanceof NativeStopTimeout) throw error;
-
-          return { error };
-        },
-      );
-
-    const answer = corrects
-      ? await correct(
-          correctionPrompt({
-            targets: files,
-            conflict,
-            findings: correcting,
-            declined: host.declined,
-            outgoingPatch,
-            mechanicalDiff,
-            allowExpansion: allowExpansion && !verification,
-            checkoutRoot: !!prepared,
-            defers,
-            carried,
-          }),
-          () => (received = true),
-        )
-      : '';
-
-    // findings the agent received count as sent even when its turn then doesn't settle
-    if (received) {
-      blockers += sentBlockers.length;
-      nonBlocking += correcting.length - sentBlockers.length + count;
-    }
-
-    if (answer === undefined) return stopped(incomplete);
-
-    let declined =
-      !conflict && sentBlockers.length
-        ? parseDeclines(
-            answer,
-            sentBlockers,
-            withholds && outgoingPatch !== undefined,
-          )
         : [];
 
-    if (withholds) host.deferred!.discovery.declined = declined;
+      const retainVerification = (
+        discovery: DiscoveryBlockers,
+        incomplete: boolean,
+      ) => {
+        if (!host.requested) return;
 
-    // without a correction, settle only the bytes just compared so a later edit can't pass unreviewed.
-    const corrected = corrects ? await read(checkedOut) : afterReviewers;
-    const unchanged = same(corrected.texts, checkedOut);
+        for (const finding of findings) host.retain(describeFinding(finding));
 
-    if (conflict && corrects) {
-      const repair = parseRepairCorrection(
-        answer,
-        sentBlockers,
-        checkedOut,
-        corrected.texts,
-      );
+        if (incomplete || outstanding.length) {
+          host.retain(describeDiscoveryBlockers(discovery));
 
-      if ('invalid' in repair) return stopped(repair.invalid);
+          if (host.deferred) host.deferred.reportedBlockers = true;
+        }
 
-      declined = repair;
-      screenedCorrection = corrected;
+        for (const { blocker, verdict, evidence } of outstanding) {
+          const detail =
+            verdict === 'declined' ? 'no decline was recorded' : evidence;
 
-      if (!sentBlockers.length && !unchanged) {
-        verification = { texts: checkedOut, blockers: [], declined: [] };
+          host.retain(`Verification for blocker ${blocker}: ${detail}`);
+        }
+      };
 
-        continue;
+      if (failed.length) {
+        const diagnostics = failed
+          .map(({ reviewer, failure }) => reviewerProblem(reviewer, failure))
+          .join('; ');
+
+        // only requested outcomes travel as reports. manual outcomes join the next turn's instruction context
+        const reason = host.requested
+          ? diagnostics
+          : failed
+              .map(({ reviewer }) =>
+                reviewerProblem(reviewer, 'did not complete successfully'),
+              )
+              .join('; ');
+
+        if (!verification && !findings.some((finding) => finding.inherited))
+          return stopped(reason, diagnostics);
+
+        const stale = same((await read()).texts, checkedOut)
+          ? undefined
+          : `the targets changed during ${verification ? 'verification' : 'discovery'}`;
+
+        if (!stale && committed) await preparedHead(signal);
+
+        const details = stale ? `${diagnostics} · ${stale}` : diagnostics;
+
+        const outcome = stopped(
+          stale ? `${reason} · ${stale}` : reason,
+          `${details} · reports in ${directory}`,
+        );
+
+        if (!stale && !signal.aborted) {
+          if (verification) retainVerification(verification, true);
+          else repairCorrections(findings, false, host.retain);
+        }
+
+        return outcome;
       }
-    }
 
-    if (!sentBlockers.length) {
-      const settled = `settled: round ${number} found no blockers in a ${scope} pass`;
-      let finalSnapshot = unchanged ? snapshot : corrected;
+      // verification can send a deferred suggestion even when the reviewers have no new findings, and a feedback copy can omit the references its checks read
+      const afterReviewers =
+        context && !tip && (findings.length || host.deferred || feedback)
+          ? await beforeCorrection()
+          : await read();
 
-      if (committed && !unchanged)
-        finalSnapshot = {
-          ...corrected,
-          texts: Object.fromEntries(
-            Object.entries(corrected.texts).map(([file, text]) => [
-              file,
-              text === checkedOut[file] ? texts[file]! : text,
-            ]),
-          ),
+      if (!same(afterReviewers.texts, checkedOut))
+        return stopped('the targets changed while reviewers read them');
+
+      if (committed) await preparedHead(signal);
+
+      lifetime.acceptReports();
+      rounds++;
+
+      if (conflict)
+        findings = repairCorrections(findings, !!verification, host.retain);
+
+      const deferred = host.deferred;
+
+      if (deferred)
+        deferred.verified = discoveryCarry(
+          deferred.suggestions,
+          deferred.discovery,
+          reviews,
+        );
+
+      if (verification && (sentBlockers.length || outstanding.length)) {
+        const reason = 'verification found unresolved or new blockers';
+        const outcome = stopped(reason, `${reason} · reports in ${directory}`);
+        host.blockerStop?.();
+        retainVerification(verification, false);
+
+        return outcome;
+      }
+
+      // fixing untouched text before verification can turn a suggestion into a blocker.
+      const withholds = defers && !verification && sentBlockers.length > 0;
+      const carried = deferred?.verified;
+
+      if (deferred)
+        findings = findings.filter(
+          (finding) => !repeatsDecline(finding, deferred.discovery.declined),
+        );
+
+      const correcting = withholds ? sentBlockers : findings;
+      const count = carried ? carriedCount(carried) : 0;
+      const corrects = correcting.length + count > 0;
+      let received = false;
+
+      if (withholds)
+        host.deferred = {
+          suggestions: findings.filter(({ blocking }) => !blocking),
+          discovery: { blockers: sentBlockers, declined: [] },
         };
 
-      const final = await check(finalSnapshot, committed);
-      await context?.checkSources(metadata, signal);
-      const before = known;
-      known = final;
+      if (allowExpansion && !verification && sentBlockers.length)
+        correctionListing = await checkoutListing(
+          root,
+          [...git, control],
+          signal,
+        ).then(
+          (listing) => ({ listing }),
+          (error: unknown) => {
+            if (signal.aborted || error instanceof NativeStopTimeout)
+              throw error;
 
-      // a changed final snapshot holds corrections the prepared commit lacks
-      if (committed && unchanged) committedFailures = final;
-
-      const finish = (reason: string): ReviewOutcome => ({
-        ...outcome(reason, true),
-        ...(host.reviewed &&
-          files.length > 0 && {
-            reviewed: {
-              source: committed ? 'commit' : 'checkout',
-              digests: targetDigests(root, cwd, texts),
-              stagedCommit: pushed,
-            },
-          }),
-      });
-
-      if (unchanged) return finish(settled);
-
-      const stop = `${settled} · final targets differ from the snapshot reviewers checked`;
-      const previous = countsFor(identities(before, texts));
-
-      const introduced = identities(final, finalSnapshot.texts).findIndex(
-        (identity) => {
-          const remaining = previous.get(identity) ?? 0;
-
-          if (!remaining) return true;
-
-          previous.set(identity, remaining - 1);
-
-          return false;
-        },
-      );
-
-      if (prepared && introduced !== -1) {
-        const { file, line, message } = final[introduced]!;
-
-        return stopped(
-          `the final correction introduced a mechanical failure at ${file}:${line}: ${message}`,
+            return { error };
+          },
         );
+
+      const answer = corrects
+        ? await correct(
+            correctionPrompt({
+              targets: files,
+              conflict,
+              findings: correcting,
+              declined: host.declined,
+              outgoingPatch,
+              mechanicalDiff,
+              allowExpansion: allowExpansion && !verification,
+              checkoutRoot: !!prepared,
+              defers,
+              carried,
+            }),
+            () => (received = true),
+          )
+        : '';
+
+      // findings the agent received count as sent even when its turn then doesn't settle
+      if (received) {
+        blockers += sentBlockers.length;
+        nonBlocking += correcting.length - sentBlockers.length + count;
       }
 
-      if (conflict || !host.finalCorrection || introduced !== -1)
-        return finish(stop);
+      if (answer === undefined) return stopped(incomplete);
 
-      return {
-        ...finish(stop),
-        correctionDigests: targetDigests(root, cwd, corrected.texts),
-      };
-    }
+      let declined =
+        !conflict && sentBlockers.length
+          ? parseDeclines(
+              answer,
+              sentBlockers,
+              withholds && outgoingPatch !== undefined,
+            )
+          : [];
 
-    if (conflict)
-      for (const { finding, reason } of declined)
-        host.retain(
-          `Declined in conflict repair: ${describeFinding(finding)}\n  Reason: ${reason}`,
+      if (withholds) host.deferred!.discovery.declined = declined;
+
+      // without a correction, settle only the bytes just compared so a later edit can't pass unreviewed.
+      const corrected = corrects ? await read(checkedOut) : afterReviewers;
+      const unchanged = same(corrected.texts, checkedOut);
+
+      if (conflict && corrects) {
+        const repair = parseRepairCorrection(
+          answer,
+          sentBlockers,
+          checkedOut,
+          corrected.texts,
         );
 
-    const expanded = allowExpansion ? parseExpansion(answer, sentBlockers) : [];
+        if ('invalid' in repair) return stopped(repair.invalid);
 
-    if ('invalid' in expanded) return stopped(expanded.invalid);
+        declined = repair;
+        screenedCorrection = corrected;
 
-    if (expanded.length) {
-      await preparedHead(signal);
+        if (!sentBlockers.length && !unchanged) {
+          verification = { texts: checkedOut, blockers: [], declined: [] };
 
-      const blockers = sentBlockers.map((finding) => ({
-        ...finding,
-        file: relative(root, resolve(cwd, finding.file)),
-      }));
+          continue;
+        }
+      }
 
-      const stop =
-        'an authorized blocker needs a correction outside the review targets';
+      if (!sentBlockers.length) {
+        const settled = `settled: round ${number} found no blockers in a ${scope} pass`;
+        let finalSnapshot = unchanged ? snapshot : corrected;
 
-      host.notice(`Review needs expanded targets: ${stop}`);
+        if (committed && !unchanged)
+          finalSnapshot = {
+            ...corrected,
+            texts: Object.fromEntries(
+              Object.entries(corrected.texts).map(([file, text]) => [
+                file,
+                text === checkedOut[file] ? texts[file]! : text,
+              ]),
+            ),
+          };
 
-      host.retain(
-        describeDiscoveryBlockers({ blockers: sentBlockers, declined }),
-      );
+        const final = await check(finalSnapshot, committed);
+        await context?.checkSources(metadata, signal);
+        const before = known;
+        known = final;
 
-      for (const { finding, reason } of expanded)
-        host.retain(
-          `Expansion for blocker ${sentBlockers.indexOf(finding) + 1}: ${reason}`,
+        // a changed final snapshot holds corrections the prepared commit lacks
+        if (committed && unchanged) committedFailures = final;
+
+        const finish = (reason: string): ReviewOutcome => ({
+          ...outcome(reason, true),
+          ...(host.reviewed &&
+            files.length > 0 && {
+              reviewed: {
+                source: committed ? 'commit' : 'checkout',
+                digests: targetDigests(root, cwd, texts),
+                stagedCommit: pushed,
+              },
+            }),
+        });
+
+        if (unchanged) return finish(settled);
+
+        const stop = `${settled} · final targets differ from the snapshot reviewers checked`;
+        const previous = countsFor(identities(before, texts));
+
+        const introduced = identities(final, finalSnapshot.texts).findIndex(
+          (identity) => {
+            const remaining = previous.get(identity) ?? 0;
+
+            if (!remaining) return true;
+
+            previous.set(identity, remaining - 1);
+
+            return false;
+          },
         );
 
-      verification = {
-        texts: checkoutTexts(root, cwd, texts),
-        blockers,
-        declined: declined.map(({ finding, reason }) => ({
-          finding: blockers[sentBlockers.indexOf(finding)]!,
-          reason,
-        })),
-      };
+        if (prepared && introduced !== -1) {
+          const { file, line, message } = final[introduced]!;
 
-      return {
-        ...outcome(stop, false),
-        expansion: {
-          root,
-          tip: feedback!.tip,
-          corrected: checkoutTexts(root, cwd, corrected.texts),
-          discovery: verification,
-        },
-      };
-    }
+          return stopped(
+            `the final correction introduced a mechanical failure at ${file}:${line}: ${message}`,
+          );
+        }
 
-    // the checkout as discovery found it, so a CRLF checkout of the committed text shows no edit
-    verification = { texts: checkedOut, blockers: sentBlockers, declined };
+        if (conflict || !host.finalCorrection || introduced !== -1)
+          return finish(stop);
 
-    if (declined.length < sentBlockers.length && unchanged) {
-      const outcome = stopped('the blockers were not applied');
-      host.blockerStop?.();
+        return {
+          ...finish(stop),
+          correctionDigests: targetDigests(root, cwd, corrected.texts),
+        };
+      }
 
-      if (host.requested && !host.deferred?.discovery.declined.length)
-        host.retain(describeDiscoveryBlockers(verification));
+      if (conflict)
+        for (const { finding, reason } of declined)
+          host.retain(
+            `Declined in conflict repair: ${describeFinding(finding)}\n  Reason: ${reason}`,
+          );
 
-      return outcome;
-    }
+      const expanded = allowExpansion
+        ? parseExpansion(answer, sentBlockers)
+        : [];
 
-    if (allowExpansion) {
-      const invalid = checkScreenedCorrection(
-        answer,
-        checkedOut,
-        corrected.texts,
-      );
+      if ('invalid' in expanded) return stopped(expanded.invalid);
 
-      if (invalid) return stopped(invalid);
+      if (expanded.length) {
+        await preparedHead(signal);
 
-      correctionTargets = corrected.texts;
+        const blockers = sentBlockers.map((finding) => ({
+          ...finding,
+          file: relative(root, resolve(cwd, finding.file)),
+        }));
+
+        const stop =
+          'an authorized blocker needs a correction outside the review targets';
+
+        host.notice(`Review needs expanded targets: ${stop}`);
+
+        host.retain(
+          describeDiscoveryBlockers({ blockers: sentBlockers, declined }),
+        );
+
+        for (const { finding, reason } of expanded)
+          host.retain(
+            `Expansion for blocker ${sentBlockers.indexOf(finding) + 1}: ${reason}`,
+          );
+
+        verification = {
+          texts: checkoutTexts(root, cwd, texts),
+          blockers,
+          declined: declined.map(({ finding, reason }) => ({
+            finding: blockers[sentBlockers.indexOf(finding)]!,
+            reason,
+          })),
+        };
+
+        return {
+          ...outcome(stop, false),
+          expansion: {
+            root,
+            tip: feedback!.tip,
+            corrected: checkoutTexts(root, cwd, corrected.texts),
+            discovery: verification,
+          },
+        };
+      }
+
+      // the checkout as discovery found it, so a CRLF checkout of the committed text shows no edit
+      verification = { texts: checkedOut, blockers: sentBlockers, declined };
+
+      if (declined.length < sentBlockers.length && unchanged) {
+        const outcome = stopped('the blockers were not applied');
+        host.blockerStop?.();
+
+        if (host.requested && !host.deferred?.discovery.declined.length)
+          host.retain(describeDiscoveryBlockers(verification));
+
+        return outcome;
+      }
+
+      if (allowExpansion) {
+        const invalid = checkScreenedCorrection(
+          answer,
+          checkedOut,
+          corrected.texts,
+        );
+
+        if (invalid) return stopped(invalid);
+
+        correctionTargets = corrected.texts;
+      }
+    } catch (error) {
+      // discovery has completed, so its reports and committed failures stay in the outcome of a refused or changed copy
+      if (copyPass && !signal.aborted && error instanceof ExpandedReviewRefusal)
+        return stopped(error.message);
+
+      throw error;
     }
   }
 }

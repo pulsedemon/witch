@@ -1106,6 +1106,7 @@ export function brief({
   citationDirectory,
   workingTree,
   uncorrected,
+  uncopied,
   verification,
   expanded,
   expandable,
@@ -1121,6 +1122,8 @@ export function brief({
   workingTree?: boolean;
   /** no correction turn received `known`, so reviewers assess it. */
   uncorrected?: boolean;
+  /** repository-relative references the mechanical checks found in the checkout that the reviewers' copy lacks. */
+  uncopied?: readonly string[];
   verification?: DiscoveryBlockers & { diff: string };
   expanded?: {
     added: readonly string[];
@@ -1256,6 +1259,13 @@ export function brief({
             ? 'Assess these mechanical findings under the same rules before any edit. Report each real defect:'
             : 'These mechanical failures are already reported. Do not file them again:',
           ...known.map(describeCheckFailure),
+        ]
+      : []),
+    ...(uncopied?.length
+      ? [
+          '',
+          'The mechanical checks found these repository-relative paths in the checkout, but your copy omits them, so their absence there is not evidence that a link or citation is broken:',
+          ...uncopied.map((path) => `- ${path}`),
         ]
       : []),
     '',
