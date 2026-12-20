@@ -35,7 +35,6 @@ import {
 import {
   contextBudget,
   ExpandedReviewRefusal,
-  stagingFailure,
   type StagingKind,
 } from './review-staging.js';
 import type { ReviewExpansion } from './expanded-review.js';
@@ -708,26 +707,45 @@ async function runReview(
 
     const tip = committed ?? pushed;
 
+    /** discovery has completed, so a refused feedback copy keeps its reports and committed failures in the outcome. */
+    const refusedCopy = (error: unknown) => {
+      if (
+        !feedback ||
+        tip ||
+        signal.aborted ||
+        !(error instanceof ExpandedReviewRefusal) ||
+        error instanceof CheckoutChanged
+      )
+        throw error;
+
+      return stopped(error.message);
+    };
+
     if (correctionListing && 'error' in correctionListing)
-      stagingFailure(
-        correctionListing.error,
-        signal,
-        undefined,
-        'working-tree copy',
+      return refusedCopy(
+        new ExpandedReviewRefusal(
+          `The working-tree copy could not be staged: ${errorMessage(correctionListing.error)}`,
+        ),
       );
 
-    const context = reviewContext({
-      root,
-      git,
-      control,
-      directory,
-      number,
-      tip,
-      feedback: !!feedback,
-      signal,
-      listing: host.screen?.listing ?? correctionListing?.listing,
-      refused: host.stagingFailed,
-    });
+    let context: ReturnType<typeof reviewContext>;
+
+    try {
+      context = reviewContext({
+        root,
+        git,
+        control,
+        directory,
+        number,
+        tip,
+        feedback: !!feedback,
+        signal,
+        listing: host.screen?.listing ?? correctionListing?.listing,
+        refused: host.stagingFailed,
+      });
+    } catch (error) {
+      return refusedCopy(error);
+    }
 
     const reviewerCwd = context?.directory ?? cwd;
 
@@ -785,11 +803,11 @@ async function runReview(
         ? snapshot.texts
         : undefined;
 
-    // the copy can omit what these checks read, so reviewers must judge their findings against the same references
-    const references =
-      feedback && !tip && context
-        ? await checkedReferences(cwd, root, control, snapshot, signal)
-        : undefined;
+    // reviewers judge these checks' findings from a copy that can omit what they read
+    if (feedback && !tip && context)
+      context.watchReferences(
+        await checkedReferences(cwd, root, control, snapshot, signal),
+      );
 
     let failures = await check(snapshot, committed, host.stagingFailed);
     // before each correction, so one that doesn't settle still reports what the check found
@@ -946,119 +964,126 @@ async function runReview(
         workerSignal,
       ).then((check) => context?.retained(metadata, check) ?? check));
 
-    const results = await collectReviewerBatch(
-      host,
-      citationCwd,
-      citations,
-      reviewers,
-      targets,
-      verification,
-      async (settled) => {
-        const text = brief({
-          texts,
-          known: reported,
-          defers,
-          conflict,
-          declined: host.declined,
-          outgoingPatch,
-          mechanicalDiff,
-          expandable: allowExpansion,
-          ...(context && {
-            citationDirectory: relative(root, cwd),
-            workingTree: !tip,
-          }),
-          uncorrected: !!feedback && !committed,
-          ...(verification && {
-            verification: {
-              ...verification,
-              diff: await reviewDiff(
-                verification.texts,
-                prepared
-                  ? Object.fromEntries(
-                      Object.entries(texts).filter(([file]) =>
-                        Object.hasOwn(verification!.texts, file),
-                      ),
-                    )
-                  : texts,
-                signal,
-              ),
-            },
-          }),
-          ...(prepared &&
-            expansion && {
-              expanded: {
-                added: files.filter(
-                  (file) => !Object.hasOwn(expansion.discovery.texts, file),
-                ),
-                deleted: prepared.deleted,
-                history: prepared.history,
-                removals: prepared.removals,
-                omitted: Object.keys(expansion.discovery.texts).filter(
-                  (file) => !citations.includes(file),
+    let results: Awaited<ReturnType<typeof collectReviewerBatch>>;
+
+    try {
+      results = await collectReviewerBatch(
+        host,
+        citationCwd,
+        citations,
+        reviewers,
+        targets,
+        verification,
+        async (settled) => {
+          const text = brief({
+            texts,
+            known: reported,
+            defers,
+            conflict,
+            declined: host.declined,
+            outgoingPatch,
+            mechanicalDiff,
+            expandable: allowExpansion,
+            ...(context && {
+              citationDirectory: relative(root, cwd),
+              workingTree: !tip,
+            }),
+            uncorrected: !!feedback && !committed,
+            ...(verification && {
+              verification: {
+                ...verification,
+                diff: await reviewDiff(
+                  verification.texts,
+                  prepared
+                    ? Object.fromEntries(
+                        Object.entries(texts).filter(([file]) =>
+                          Object.hasOwn(verification!.texts, file),
+                        ),
+                      )
+                    : texts,
+                  signal,
                 ),
               },
             }),
-        });
-
-        // exclusive, so a link already at the path is never followed
-        await bounded(() => writeFile(briefFile, text, { flag: 'wx', signal }));
-        await verifyDirectories();
-        const processes: Promise<void>[] = [];
-        const finishCleanup = context && host.contextCleanup();
-
-        const staging = context?.stage(snapshot, (finished) =>
-          processes.push(finished),
-        );
-
-        try {
-          if (staging) await bounded(() => staging);
-
-          // a target or checked reference replaced, removed or edited before or during staging would otherwise go unseen
-          if (feedback && !tip)
-            await checkCorrectionInputs(snapshot, read, {
-              ...inputs,
-              references,
-            });
-
-          signal.throwIfAborted();
-          const names = reviewers.map(({ name }) => name);
-          lifetime.beginReviewerLaunch(number, names, directory);
-
-          return await host.reviewers.run({
-            cwd: reviewerCwd,
-            reviewers,
-            targets: citations,
-            ...(citationCwd !== reviewerCwd && {
-              citationDirectory: citationCwd,
-            }),
-            ...(verificationBlockers !== undefined && { verificationBlockers }),
-            signal: workerSignal,
-            settled,
+            ...(prepared &&
+              expansion && {
+                expanded: {
+                  added: files.filter(
+                    (file) => !Object.hasOwn(expansion.discovery.texts, file),
+                  ),
+                  deleted: prepared.deleted,
+                  history: prepared.history,
+                  removals: prepared.removals,
+                  omitted: Object.keys(expansion.discovery.texts).filter(
+                    (file) => !citations.includes(file),
+                  ),
+                },
+              }),
           });
-        } catch (error) {
-          if (isReviewAbort(error, signal))
-            await joinStops(
-              processes.map((finished) =>
-                finished.catch((failure: unknown) => {
-                  if (!isReviewAbort(failure, signal)) throw failure;
-                }),
-              ),
-            );
 
-          throw error;
-        } finally {
-          if (staging) {
-            // the directory may appear after Escape releases a stalled staging operation
-            const remove = () =>
-              rm(reviewerCwd, { force: true, recursive: true });
+          // exclusive, so a link already at the path is never followed
+          await bounded(() =>
+            writeFile(briefFile, text, { flag: 'wx', signal }),
+          );
 
-            const removal = staging.then(remove, remove);
-            const cleanup = finishCleanup!(removal, reviewerCwd);
-            await bounded(() => cleanup).catch(() => {});
+          await verifyDirectories();
+          const processes: Promise<void>[] = [];
+          const finishCleanup = context && host.contextCleanup();
+
+          const staging = context?.stage(snapshot, (finished) =>
+            processes.push(finished),
+          );
+
+          try {
+            if (staging) await bounded(() => staging);
+
+            // a target or checked reference replaced, removed or edited before or during staging would otherwise go unseen
+            if (feedback && !tip) await beforeCorrection();
+
+            signal.throwIfAborted();
+            const names = reviewers.map(({ name }) => name);
+            lifetime.beginReviewerLaunch(number, names, directory);
+
+            return await host.reviewers.run({
+              cwd: reviewerCwd,
+              reviewers,
+              targets: citations,
+              ...(citationCwd !== reviewerCwd && {
+                citationDirectory: citationCwd,
+              }),
+              ...(verificationBlockers !== undefined && {
+                verificationBlockers,
+              }),
+              signal: workerSignal,
+              settled,
+            });
+          } catch (error) {
+            if (isReviewAbort(error, signal))
+              await joinStops(
+                processes.map((finished) =>
+                  finished.catch((failure: unknown) => {
+                    if (!isReviewAbort(failure, signal)) throw failure;
+                  }),
+                ),
+              );
+
+            throw error;
+          } finally {
+            if (staging) {
+              // the directory may appear after Escape releases a stalled staging operation
+              const remove = () =>
+                rm(reviewerCwd, { force: true, recursive: true });
+
+              const removal = staging.then(remove, remove);
+              const cleanup = finishCleanup!(removal, reviewerCwd);
+              await bounded(() => cleanup).catch(() => {});
+            }
           }
-        }
-      },
-    );
+        },
+      );
+    } catch (error) {
+      return refusedCopy(error);
+    }
 
     if (!results || signal.aborted)
       return stopped(lifetime.interruptedRound?.reason ?? incomplete);
@@ -1170,9 +1195,9 @@ async function runReview(
       return outcome;
     }
 
-    // verification can send a deferred suggestion even when the reviewers have no new findings.
+    // verification can send a deferred suggestion even when the reviewers have no new findings, and a feedback copy can omit the references its checks read
     const afterReviewers =
-      context && !tip && (findings.length || host.deferred)
+      context && !tip && (findings.length || host.deferred || feedback)
         ? await beforeCorrection()
         : await read();
 

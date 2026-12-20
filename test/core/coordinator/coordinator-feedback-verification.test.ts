@@ -270,6 +270,14 @@ test('a listing that fails before the discovery correction stops verification as
     run.notices,
     /Review stopped: The working-tree copy could not be staged: EACCES/,
   );
+
+  const outcome = run.inputs.find(({ prompt }) => prompt.startsWith(followUp));
+
+  // the completed discovery round stays in the outcome the continuation reads
+  assert.match(
+    outcome?.familiarReports?.join('\n') ?? '',
+    /could not be staged: EACCES.* · 1 round · .* · reports in /,
+  );
 });
 
 test('verification sends mechanical failures to reviewers instead of a correction turn', async (t) => {
@@ -341,4 +349,55 @@ test('an ignored reference that changes while verification stages its copy stops
   assert.equal(edited, true);
   assert.equal(run.rounds.length, 1);
   assert.match(run.notices, /Review stopped: The working tree changed/);
+});
+
+test('an ignored reference that changes while verification reviewers run stops the review', async (t) => {
+  const linked = `${corrected}\nRead [the guide](guide.md).\n`;
+  let guide = '';
+
+  const run = await verifying(t, {
+    before: async (root) => {
+      guide = join(root, 'guide.md');
+      await writeFile(join(root, '.gitignore'), 'guide.md\n');
+      await writeFile(guide, '# Guide\n');
+    },
+    correct: (root) => writeFile(join(root, 'plan.md'), linked),
+    screened: { 'plan.md': sha256(linked) },
+    verify: () => writeFile(guide, '# Flags\n'),
+  });
+
+  assert.equal(run.rounds.length, 2, run.notices);
+  assert.match(run.notices, /Review stopped: The working tree changed/);
+  assert.doesNotMatch(run.notices, /settled/);
+});
+
+test('a copy that fails while verification stages it keeps the discovery round in the outcome', async (t) => {
+  const open = files.openWithoutSymlinks;
+  const rounds: Round[] = [];
+
+  vi.spyOn(files, 'openWithoutSymlinks').mockImplementation(
+    async (path, ...rest) => {
+      if (rounds.length === 1 && String(path).endsWith('helper.md'))
+        throw Object.assign(new Error('EIO: i/o error, open'), {
+          code: 'EIO',
+        });
+
+      return open(path, ...rest);
+    },
+  );
+
+  const run = await verifying(t, { rounds });
+  assert.equal(run.rounds.length, 1);
+
+  assert.match(
+    run.notices,
+    /Review stopped: The working-tree copy could not be staged: EIO/,
+  );
+
+  const outcome = run.inputs.find(({ prompt }) => prompt.startsWith(followUp));
+
+  assert.match(
+    outcome?.familiarReports?.join('\n') ?? '',
+    /could not be staged: EIO.* · 1 round · .* · reports in /,
+  );
 });

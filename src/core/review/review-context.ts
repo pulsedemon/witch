@@ -159,7 +159,7 @@ export async function checkedReferences(
     await localReferences(cwd, root, snapshot, signal),
     root,
     control,
-    snapshot,
+    snapshot.metadata,
     signal,
   );
 }
@@ -169,7 +169,7 @@ async function referenceState(
   paths: Iterable<string>,
   root: string,
   control: string,
-  snapshot: Snapshot,
+  targets: Snapshot['metadata'],
   signal: AbortSignal,
 ) {
   const inputs = new Map<
@@ -186,7 +186,7 @@ async function referenceState(
       if (!insideDirectory(root, path) || insideDirectory(control, path))
         return null;
 
-      if (snapshot.metadata.has(path)) return { path };
+      if (targets.has(path)) return { path };
 
       const stat = await unlessGone(lstat(path, { bigint: true }));
 
@@ -200,6 +200,24 @@ async function referenceState(
 }
 
 type References = Awaited<ReturnType<typeof referenceState>>;
+
+async function checkReferences(
+  references: References,
+  root: string,
+  control: string,
+  targets: Snapshot['metadata'],
+  signal: AbortSignal,
+) {
+  const current = await referenceState(
+    references.keys(),
+    root,
+    control,
+    targets,
+    signal,
+  );
+
+  if (!isDeepStrictEqual(references, current)) throw new CheckoutChanged();
+}
 
 export interface ScreenedReview {
   root: string;
@@ -311,17 +329,8 @@ export async function checkCorrectionInputs(
     references?: References;
   },
 ) {
-  if (references) {
-    const current = await referenceState(
-      references.keys(),
-      root,
-      control,
-      snapshot,
-      signal,
-    );
-
-    if (!isDeepStrictEqual(references, current)) throw new CheckoutChanged();
-  }
+  if (references)
+    await checkReferences(references, root, control, snapshot.metadata, signal);
 
   const live = await read().catch((error: unknown) => {
     if (!signal.aborted && (gone(error) || error instanceof ReviewInputError))
@@ -495,10 +504,15 @@ export function reviewContext({
       ),
     );
 
+  let references: References | undefined;
+
   async function checkSources(
     targets: Snapshot['metadata'],
     checking: AbortSignal,
   ) {
+    if (references)
+      await checkReferences(references, root, control, targets, checking);
+
     if (!listing) return;
 
     await checkCheckout(root, excluded, checking, targets, listing);
@@ -569,6 +583,10 @@ export function reviewContext({
     denied,
     checkSources,
     retained,
+    /** references a copy can omit, which every later source check compares too. */
+    watchReferences(checked: References) {
+      references = checked;
+    },
     async stage(snapshot: Snapshot, track: (finished: Promise<void>) => void) {
       if (tip)
         return committedReviewContext(
