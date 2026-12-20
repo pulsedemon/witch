@@ -19,6 +19,7 @@ import {
 } from './expanded-review.js';
 import {
   checkCorrectionInputs,
+  checkoutListing,
   checkScreen,
   CheckoutChanged,
   gitDirectories,
@@ -53,9 +54,6 @@ import {
   describeFinding,
   discoveryCarry,
   lineCount,
-  parseDeclines,
-  parseExpansion,
-  parseRepairCorrection,
   repeatsDecline,
   reviewerFindings,
   reviewerProblem,
@@ -70,6 +68,12 @@ import {
   type FileReview,
   type Texts,
 } from './review.js';
+import {
+  checkScreenedCorrection,
+  parseDeclines,
+  parseExpansion,
+  parseRepairCorrection,
+} from './correction-replies.js';
 import { checkTargets, reviewRoot } from './review-checks.js';
 import type { CheckFailure } from './review-checks.js';
 import {
@@ -77,7 +81,8 @@ import {
   verifyReviewDirectories,
   type RetainedReview,
 } from './retained-review.js';
-import type { Reviewer, ReviewerResult, Reviewers } from './reviewers.js';
+import type { Reviewer, Reviewers } from './reviewers.js';
+import { collectReviewerBatch, isReviewAbort } from './reviewer-batch.js';
 import { routingView } from '../runtime/familiar-only.js';
 import { modelName, type ModelChoice } from '../runtime/models.js';
 import type { Routed } from '../runtime/routing.js';
@@ -115,7 +120,7 @@ export interface ReviewRequest {
   };
 }
 
-interface ReviewHost extends Omit<ReviewRequest, 'finalCorrection'> {
+export interface ReviewHost extends Omit<ReviewRequest, 'finalCorrection'> {
   conversation: ConversationRecord;
 
   /** the agent asked for it, so a run that never started tells the agent why. */
@@ -353,14 +358,6 @@ interface ReviewOutcome {
   expansion?: ReviewExpansion;
 }
 
-function isReviewAbort(error: unknown, signal: AbortSignal): boolean {
-  return (
-    signal.aborted &&
-    (error === signal.reason ||
-      (error instanceof Error && error.cause === signal.reason))
-  );
-}
-
 const counted = (count: number, noun: string) =>
   `${count} ${noun}${count === 1 ? '' : 's'}`;
 
@@ -401,125 +398,6 @@ async function runReviewCommand(
     host.finalCorrection?.(outcome.correctionDigests);
 
   return true;
-}
-
-async function deliverRetainedReview(
-  host: ReviewHost,
-  reviewer: Reviewer & { route: Routed },
-  result: ReviewerResult,
-  cwd: string,
-  files: readonly string[],
-  targets: () => Promise<RetainedReview['checkTargets']>,
-  discovery: DiscoveryBlockers | undefined,
-): Promise<void> {
-  const signal = host.lifetime.workerSignal;
-
-  if (signal.aborted) return;
-
-  try {
-    const review = reviewerFindings(result, reviewer.route, cwd, files, {
-      verificationBlockers: discovery?.blockers.length || undefined,
-    });
-
-    if ('failure' in review) {
-      host.notice(
-        `Review stopped: ${reviewerProblem(reviewer, review.failure)}`,
-      );
-
-      return;
-    }
-
-    const retained = {
-      reportFile: reviewer.reportFile,
-      checkTargets: await targets(),
-    };
-
-    const report = discovery
-      ? `${describeDiscoveryBlockers(discovery)}\n\nVerification report:\n${result.report}`
-      : result.report;
-
-    await interruptibleRead(
-      () => host.retainedReport(reviewer.name, report, signal, retained),
-      signal,
-    );
-  } catch (error) {
-    if (!signal.aborted) host.notice(errorMessage(error));
-  }
-}
-
-async function collectReviewerBatch(
-  host: ReviewHost,
-  cwd: string,
-  files: readonly string[],
-  reviewers: readonly (Reviewer & { route: Routed })[],
-  targets: () => Promise<RetainedReview['checkTargets']>,
-  discovery: DiscoveryBlockers | undefined,
-  launch: (
-    settled: (index: number, result: ReviewerResult) => void,
-  ) => Promise<ReviewerResult[]>,
-) {
-  const { lifetime } = host;
-  const { signal, workerSignal } = lifetime;
-  const finished = new Map<number, ReviewerResult>();
-  const reporting: Promise<void>[] = [];
-
-  const deliverFinished = () => {
-    if (!lifetime.retained || workerSignal.aborted) return;
-
-    for (const [index, result] of finished) {
-      reporting.push(
-        deliverRetainedReview(
-          host,
-          reviewers[index]!,
-          result,
-          cwd,
-          files,
-          targets,
-          discovery,
-        ),
-      );
-    }
-
-    finished.clear();
-  };
-
-  signal.addEventListener('abort', deliverFinished, { once: true });
-
-  const batch = launch((index, result) => {
-    finished.set(index, result);
-    deliverFinished();
-  });
-
-  const delivered = lifetime.track(
-    batch
-      .catch((error: unknown) => {
-        if (lifetime.retained) {
-          if (isReviewAbort(error, signal)) return [];
-
-          host.failed(error);
-        }
-
-        throw error;
-      })
-      .finally(async () => {
-        signal.removeEventListener('abort', deliverFinished);
-        deliverFinished();
-        await Promise.all(reporting);
-      }),
-  );
-
-  return interruptibleRead(() => delivered, signal).catch(
-    async (error: unknown) => {
-      if (!isReviewAbort(error, signal)) throw error;
-
-      if (!lifetime.retained)
-        await delivered.catch((failure: unknown) => {
-          if (!isReviewAbort(failure, workerSignal)) throw failure;
-        });
-
-      return undefined;
-    },
-  );
 }
 
 /** runs review rounds until they settle or stop. undefined when routing is unavailable or no targets are accepted. */
@@ -734,6 +612,13 @@ async function runReview(
 
   let verification = expansion?.discovery;
   let screenedCorrection: Awaited<ReturnType<typeof read>> | undefined;
+
+  /** taken before a feedback discovery correction, which screens the checkout after it. a failure counts only if unexpanded verification follows. */
+  let correctionListing:
+    { listing: Map<string, string> } | { error: unknown } | undefined;
+
+  /** the targets a feedback correction's digests bound, which its verification pass must still read. */
+  let correctionTargets: Texts | undefined;
   let mechanicalDiff = '';
   let rounds = 0;
   let blockers = 0;
@@ -810,6 +695,9 @@ async function runReview(
 
     const tip = committed ?? pushed;
 
+    if (correctionListing && 'error' in correctionListing)
+      throw correctionListing.error;
+
     const context = reviewContext({
       root,
       git,
@@ -819,7 +707,7 @@ async function runReview(
       tip,
       feedback: !!feedback,
       signal,
-      listing: host.screen?.listing,
+      listing: host.screen?.listing ?? correctionListing?.listing,
       refused: host.stagingFailed,
     });
 
@@ -840,6 +728,9 @@ async function runReview(
 
     if (number === 1 && host.screen)
       checkScreen(host.screen, root, cwd, git, snapshot);
+
+    if (correctionTargets && !same(snapshot.texts, correctionTargets))
+      throw new CheckoutChanged();
 
     const committedCheckout = committed ? snapshot.texts : undefined;
 
@@ -916,7 +807,8 @@ async function runReview(
     };
 
     // a second pass sends failures the first correction introduced
-    for (let pass = 0; !committed && !conflict && pass < 2; pass++) {
+    // no reply digest would cover a mechanical fix, so feedback passes take none
+    for (let pass = 0; !feedback && !conflict && pass < 2; pass++) {
       const { counts, failures: fresh } = unsent(failures, snapshot.texts);
 
       if (!fresh.length) break;
@@ -945,7 +837,7 @@ async function runReview(
     const unreported = new Set(unsent(failures, texts).failures);
 
     const reported =
-      committed || conflict
+      feedback || conflict
         ? failures
         : failures.filter((failure) => !unreported.has(failure));
 
@@ -1051,6 +943,7 @@ async function runReview(
             citationDirectory: relative(root, cwd),
             workingTree: !tip,
           }),
+          uncorrected: !!feedback && !committed,
           ...(verification && {
             verification: {
               ...verification,
@@ -1095,6 +988,10 @@ async function runReview(
 
         try {
           if (staging) await bounded(() => staging);
+
+          // staging copies the checked target bytes, so a target edited before or during it would otherwise go unseen
+          if (feedback && !tip && !same((await read()).texts, checkedOut))
+            throw new CheckoutChanged();
 
           signal.throwIfAborted();
           const names = reviewers.map(({ name }) => name);
@@ -1301,6 +1198,20 @@ async function runReview(
         discovery: { blockers: sentBlockers, declined: [] },
       };
 
+    if (allowExpansion && !verification && sentBlockers.length)
+      correctionListing = await checkoutListing(
+        root,
+        [...git, control],
+        signal,
+      ).then(
+        (listing) => ({ listing }),
+        (error: unknown) => {
+          if (signal.aborted) throw error;
+
+          return { error };
+        },
+      );
+
     const answer = corrects
       ? await correct(
           correctionPrompt({
@@ -1494,6 +1405,18 @@ async function runReview(
         host.retain(describeDiscoveryBlockers(verification));
 
       return outcome;
+    }
+
+    if (allowExpansion) {
+      const invalid = checkScreenedCorrection(
+        answer,
+        checkedOut,
+        corrected.texts,
+      );
+
+      if (invalid) return stopped(invalid);
+
+      correctionTargets = corrected.texts;
     }
   }
 }

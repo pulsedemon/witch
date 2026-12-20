@@ -30,10 +30,8 @@ import {
 } from '../../../src/core/review/expanded-review.js';
 import { setup } from '../../fixtures/feedback-reviews.js';
 import { scriptedPr, scriptedReviews } from '../../fixtures/github-reviews.js';
-import {
-  committedReference,
-  parseExpansion,
-} from '../../../src/core/review/review.js';
+import { committedReference } from '../../../src/core/review/review.js';
+import { parseExpansion } from '../../../src/core/review/correction-replies.js';
 import { snapshotTargets } from '../../../src/core/review/review-files.js';
 import { git } from '../../fixtures/git.js';
 import { scratch } from '../../fixtures/scratch.js';

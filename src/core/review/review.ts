@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { isAbsolute, normalize, relative } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { marked, type Token } from 'marked';
@@ -14,6 +13,7 @@ import { runCommand } from '../repository/command.js';
 import type { ConflictReview } from '../repository/pr-repair.js';
 import type { Reviewer, ReviewerResult } from './reviewers.js';
 import type { CheckFailure } from './review-checks.js';
+import type { Declined } from './correction-replies.js';
 import type { Routed } from '../runtime/routing.js';
 
 const reviewName = /(?:[^\s"'\\]|\\[^]|"[^"]*"|'[^']*')+/g;
@@ -194,7 +194,7 @@ function reportFence(report: string, jsonOnly: boolean) {
 }
 
 /** the parsed last fenced json block, unless a later json fence remains open. `requireEnd` permits only whitespace after it. */
-function lastJsonBlock(
+export function lastJsonBlock(
   report: string,
   requireEnd: boolean,
 ): { json: unknown } | { invalid: string } {
@@ -359,146 +359,6 @@ export function reviewerProblem(
   reason: string,
 ) {
   return `${name} ${reason} · report ${reportFile}`;
-}
-
-const declinesSchema = z.object({
-  declined: z.array(
-    z.object({
-      blocker: z.number().int().positive(),
-      reason: z.string().trim().min(1),
-      cause: z.unknown().optional(),
-    }),
-  ),
-});
-
-const repairCorrectionSchema = declinesSchema.extend({
-  // z.record drops __proto__, which can be a literal target path.
-  screened: z.custom<Record<string, unknown>>(
-    (value) =>
-      typeof value === 'object' && value !== null && !Array.isArray(value),
-  ),
-});
-
-/** even a correction without edits can send a decline reason to the next reviewer. */
-export function parseRepairCorrection(
-  reply: string,
-  blockers: readonly Finding[],
-  before: Texts,
-  after: Texts,
-): Declined[] | { invalid: string } {
-  const block = lastJsonBlock(reply, true);
-
-  const correction =
-    'json' in block
-      ? repairCorrectionSchema.safeParse(block.json).data
-      : undefined;
-
-  if (!correction)
-    return { invalid: 'the repair correction lacks a valid screening reply' };
-
-  const { screened, declined } = correction;
-
-  const edits = Object.entries(after).filter(
-    ([file, text]) => before[file] !== text,
-  );
-
-  if (
-    edits.length !== Object.keys(screened).length ||
-    edits.some(
-      ([file, text]) =>
-        !Object.hasOwn(screened, file) ||
-        screened[file] !== createHash('sha256').update(text).digest('hex'),
-    )
-  )
-    return { invalid: 'the repair edits do not match a screened correction' };
-
-  return checkedReasons(blockers, declined);
-}
-
-const expansionSchema = declinesSchema.extend({
-  expand: declinesSchema.shape.declined,
-});
-
-export function parseExpansion(
-  reply: string,
-  blockers: readonly Finding[],
-): Declined[] | { invalid: string } {
-  const block = lastJsonBlock(reply, true);
-
-  if (
-    !('json' in block) ||
-    typeof block.json !== 'object' ||
-    block.json === null ||
-    !Object.hasOwn(block.json, 'expand')
-  )
-    return [];
-
-  const parsed = expansionSchema.safeParse(block.json);
-
-  if (!parsed.success)
-    return { invalid: 'the review correction returned an invalid expansion' };
-
-  const { expand, declined } = parsed.data;
-
-  return checkedReasons(blockers, expand, declined);
-}
-
-type Reasons = z.infer<typeof declinesSchema>['declined'];
-
-function checkedReasons(
-  blockers: readonly Finding[],
-  reasons: Reasons,
-  other: Reasons = [],
-): Declined[] | { invalid: string } {
-  const ids = [...reasons, ...other].map(({ blocker }) => blocker);
-
-  if (
-    new Set(ids).size !== ids.length ||
-    ids.some((id) => id > blockers.length)
-  )
-    return {
-      invalid: 'the review correction named invalid or conflicting blockers',
-    };
-
-  return reasons.map(({ blocker, reason }) => ({
-    finding: blockers[blocker - 1]!,
-    reason,
-  }));
-}
-
-/** a blocking finding a correction turn declined on one of `correctionPrompt`'s grounds, with its reason. */
-export interface Declined {
-  finding: Finding;
-  reason: string;
-  /** discovery's claim that neither the outgoing change nor a review edit caused or worsened the defect. */
-  cause?: true;
-}
-
-/** the blockers, numbered from 1 as `correctionPrompt` lists them, that a correction turn's reply declines; none when its block is missing, invalid or doesn't end the reply. */
-export function parseDeclines(
-  reply: string,
-  blockers: readonly Finding[],
-  allowCause = false,
-): Declined[] {
-  const block = lastJsonBlock(reply, true);
-
-  const result =
-    'json' in block ? declinesSchema.safeParse(block.json) : undefined;
-
-  const declined = new Map<number, Declined>();
-
-  for (const { blocker, reason, cause } of result?.data?.declined ?? []) {
-    const finding = blockers[blocker - 1];
-
-    if (finding)
-      declined.set(blocker, {
-        finding,
-        reason,
-        ...(allowCause && cause === true && { cause }),
-      });
-  }
-
-  return [...declined.values()];
 }
 
 const banned = [
@@ -1066,9 +926,14 @@ export function correctionPrompt(
       : blockers.length
         ? [
             'End the reply with a fenced json block naming each blocker you declined by its number and reason, or an empty list:',
+            ...(input.allowExpansion
+              ? [
+                  'Under "screened", put the lowercase SHA-256 of the exact raw checkout bytes you screened for each target you changed, under its literal path from the report. Use an empty object for no edits.',
+                ]
+              : []),
             '```json',
             input.allowExpansion
-              ? '{"declined":[],"expand":[{"blocker":1,"reason":"why an authorized fix needs another file"}]}'
+              ? '{"declined":[],"expand":[{"blocker":1,"reason":"why an authorized fix needs another file"}],"screened":{"path":"sha256"}}'
               : defers && cause === 'outgoing'
                 ? '{"declined":[{"blocker":1,"reason":"which user decision settles it"},{"blocker":2,"reason":"why neither the outgoing change nor a review edit caused or worsened it","cause":true}]}'
                 : '{"declined":[{"blocker":1,"reason":"why it is declined"}]}',
@@ -1240,6 +1105,7 @@ export function brief({
   mechanicalDiff,
   citationDirectory,
   workingTree,
+  uncorrected,
   verification,
   expanded,
   expandable,
@@ -1253,6 +1119,8 @@ export function brief({
   mechanicalDiff?: string;
   citationDirectory?: string;
   workingTree?: boolean;
+  /** no correction turn received `known`, so reviewers assess it. */
+  uncorrected?: boolean;
   verification?: DiscoveryBlockers & { diff: string };
   expanded?: {
     added: readonly string[];
@@ -1384,7 +1252,7 @@ export function brief({
     ...(known.length
       ? [
           '',
-          conflict
+          conflict || uncorrected
             ? 'Assess these mechanical findings under the same rules before any edit. Report each real defect:'
             : 'These mechanical failures are already reported. Do not file them again:',
           ...known.map(describeCheckFailure),

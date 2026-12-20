@@ -418,6 +418,13 @@ async function checkCheckout(
   return sources;
 }
 
+/** the paths and file identities a later working-tree copy must still match. */
+export const checkoutListing = (
+  root: string,
+  excluded: readonly string[],
+  signal: AbortSignal,
+) => checkCheckout(root, excluded, signal, new Map(), undefined);
+
 export function reviewContext({
   root,
   git,
@@ -441,7 +448,7 @@ export function reviewContext({
   listing?: Listing;
   refused?: (kind: StagingKind) => void;
 }) {
-  if (!tip && (feedback || !git.length)) return;
+  if (!tip && !git.length) return;
 
   const kind = tip ? 'committed review context' : 'working-tree copy';
   const denied = [root, ...git];
@@ -453,9 +460,15 @@ export function reviewContext({
   );
 
   function failed(error: unknown): never {
-    if (feedback || error instanceof CheckoutChanged) throw error;
+    if (error instanceof CheckoutChanged || (feedback && tip)) throw error;
 
-    stagingFailure(error, signal, () => refused?.(kind), kind);
+    // the push rule's staging exception applies only outside review-feedback turns
+    stagingFailure(
+      error,
+      signal,
+      feedback ? undefined : () => refused?.(kind),
+      kind,
+    );
   }
 
   if (hidden(directory, denied))

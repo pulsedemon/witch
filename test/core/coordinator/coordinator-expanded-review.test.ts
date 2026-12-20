@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { promises as files } from 'node:fs';
+import { existsSync, promises as files } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
@@ -347,8 +347,15 @@ async function expanding(
     if (fault === 'declined on a CRLF checkout') {
       // discovery read the committed LF blob, and the checkout holds the same text as CRLF
       assert.match(brief, /The targets are unchanged\./);
-      // unexpanded verification in a feedback batch reads the checkout, not the prepared commit
-      assert.equal(cwd, await files.realpath(x.cwd));
+      // unexpanded verification in a feedback batch reads a copy of the checkout, not the prepared commit
+      assert.notEqual(cwd, await files.realpath(x.cwd));
+      assert.equal(existsSync(join(cwd, '.git')), false);
+
+      assert.equal(
+        await readFile(join(cwd, 'behavior.ts'), 'utf8'),
+        await readFile(join(root, 'behavior.ts'), 'utf8'),
+      );
+
       const verdict = { blocker: 1, verdict: 'blocking', evidence: 'unfixed' };
 
       return [completed({ findings: [], verdicts: [verdict] })];
@@ -562,7 +569,10 @@ async function expanding(
       return fenced({ declined: [] });
 
     if (fault === 'declined on a CRLF checkout')
-      return fenced({ declined: [{ blocker: 1, reason: 'declined' }] });
+      return fenced({
+        declined: [{ blocker: 1, reason: 'declined' }],
+        screened: {},
+      });
 
     return fault === 'conflicting reply'
       ? fenced({
