@@ -1,18 +1,46 @@
 import assert from 'node:assert/strict';
-import { vi } from 'vitest';
+import { syncBuiltinESMExports } from 'node:module';
+import timers from 'node:timers/promises';
+import { onTestFinished, vi } from 'vitest';
 import type { TaskClaim } from '../../src/core/coordination/coordination-state.js';
 import type { PeerRequest } from '../../src/core/coordination/peer-requests.js';
 import { callControl } from '../../src/persistence/control.js';
 import { orderedCleanup } from './cleanup.js';
 import type { RegisterCleanup } from './cleanup.js';
 import type { coordinationFixture } from './coordination.js';
-import { pauseDiscovery, unitCoordinationFixture } from './coordination.js';
+import {
+  pauseDiscovery,
+  serveControlRequests,
+  unitCoordinationFixture,
+} from './coordination.js';
+import { onChange } from './within.js';
 
 export type Fixture = Awaited<ReturnType<typeof coordinationFixture>>;
 
 export type Client = Awaited<ReturnType<Fixture['start']>>;
 
 export const secret = 'peer-only-text';
+
+export function servePeerRequests() {
+  serveControlRequests();
+  const delay = timers.setTimeout;
+
+  // poll for control replies on the next event loop turn. the ledger lock's one-argument retry keeps its real timer.
+  const poll = vi
+    .spyOn(timers, 'setTimeout')
+    .mockImplementation((...args) =>
+      args.length === 3 && args[0] === 25 && args[1] === undefined && !args[2]
+        ? timers.setImmediate()
+        : delay(...args),
+    );
+
+  syncBuiltinESMExports();
+
+  onTestFinished(() => {
+    poll.mockRestore();
+    syncBuiltinESMExports();
+  });
+}
 
 export async function claimed(
   client: Client,
@@ -61,11 +89,14 @@ export async function owners(
   return { f, a, b, claim, seen, refreshes };
 }
 
-/** the refresh a discovery tick runs, awaited; it renotifies while requests are answerable. */
+/** a full context refresh renotifies while requests are answerable. */
 export const refreshed = (client: Client) => client.coordination.context();
 
+export const isPeerAnswer = (input: Client['a']['inputs'][number]) =>
+  input.purpose === 'peer-answer';
+
 export const answerTurns = (client: Client) =>
-  client.a.inputs.filter(({ author }) => author === 'witch');
+  client.a.inputs.filter(isPeerAnswer);
 
 export const notice = (client: Client, id: string) =>
   client.coordinator.snapshot.items.find((item) => item.id === id);
@@ -73,6 +104,17 @@ export const notice = (client: Client, id: string) =>
 export const settled = (client: Client) =>
   client.coordinator.snapshot.phase === 'idle' &&
   !client.coordinator.snapshot.answering;
+
+export const waitForAnswers = (
+  client: Client,
+  signal: AbortSignal,
+  count = 1,
+) =>
+  onChange(
+    client.coordinator.subscribe,
+    () => answerTurns(client).length === count && settled(client),
+    signal,
+  );
 
 export const stored = async (f: Fixture, request: PeerRequest) =>
   (await f.registry.peerRequests(request.project, request.to)).find(

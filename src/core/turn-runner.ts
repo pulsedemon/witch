@@ -84,11 +84,9 @@ const purposes = {
 
 type TurnKind = keyof typeof purposes;
 
-const unsentInput = (): TurnResult => ({
-  status: 'interrupted',
-  text: '',
-  inputUnsent: true,
-});
+function unsentInput(): TurnResult {
+  return { status: 'interrupted', text: '', inputUnsent: true };
+}
 
 interface TurnOptions extends TurnNotice {
   placement?: TurnPlacement;
@@ -653,9 +651,11 @@ export class TurnRunner {
     await this.host
       .operate(async () => {
         const requests = await this.coordination!.beginAnswer();
-        ran = requests.length > 0;
 
-        if (ran) await this.run(answerInstruction, 'answer', { requests });
+        if (!requests.length) return;
+
+        const turn = await this.run(answerInstruction, 'answer', { requests });
+        ran = !!turn && !turn.inputUnsent;
       })
       .finally(() => this.host.publish({ answering: false }));
 
@@ -695,6 +695,7 @@ export class TurnRunner {
     const scope = await this.memory.scopePaths(this.host.conversation().cwd);
 
     const held = () =>
+      options.requests?.some(({ project }) => project !== scope.project) ||
       options.placement?.canStart() === false ||
       (options.queued && this.host.deliveryHeld());
 
@@ -790,7 +791,7 @@ export class TurnRunner {
     read?: MemoryScope,
   ): Promise<TurnResult> {
     const conversation = this.host.conversation();
-    const answer = kind === 'answer';
+    const answer = kind === 'answer' ? new AbortController() : undefined;
     const automatic = purposes[kind] !== 'user';
     const steerable = this.steerable;
     // a familiar-report turn announces its completion, but only the user's own turn becomes the one a handoff resends
@@ -987,11 +988,11 @@ export class TurnRunner {
       if (kind === 'turn' && !silent && conversation.title === untitled)
         conversation.title = prompt.trim().replace(/\s+/g, ' ').slice(0, 80);
 
-      const row = {
-        id: randomUUID(),
-        kind: ordinary ? 'user' : 'notice',
-        cwd: conversation.cwd,
-      } as const;
+      const { cwd } = conversation;
+      const role = ordinary ? 'user' : 'notice';
+      const row = { id: randomUUID(), kind: role, cwd } as const;
+      const text = turnNotice(prompt, { requests, review, repair, merge });
+      const item = { ...row, text, ...(images.length ? { images } : {}) };
 
       const saveRow = () => {
         showing?.(row.id);
@@ -1003,12 +1004,7 @@ export class TurnRunner {
 
       if (provisional) saveRow();
 
-      if (!silent)
-        this.host.display({
-          ...row,
-          text: turnNotice(prompt, { requests, review, repair, merge }),
-          ...(images.length ? { images } : {}),
-        });
+      if (!silent && !answer) this.host.display(item);
 
       if (!provisional) saveRow();
 
@@ -1016,12 +1012,9 @@ export class TurnRunner {
       let steering: Promise<void> | undefined;
       let sentContext: readonly string[] | undefined;
       let inputSent = false;
-
-      const choice =
-        !answer && kind !== 'handoff'
-          ? conversation.sessions[activity.agent]?.nextTurnChoice
-          : undefined;
-
+      let announced = false;
+      const selected = conversation.sessions[activity.agent]?.nextTurnChoice;
+      const choice = answer || kind === 'handoff' ? undefined : selected;
       let reports: ReturnType<TurnRunner['reserveFamiliarReports']> | undefined;
 
       try {
@@ -1107,8 +1100,8 @@ export class TurnRunner {
                 ? [text, reports.instruction].filter(Boolean).join('\n\n')
                 : text;
 
-            const stopResend = answer // an answer runs in its own process, leaving the owner's idle restorer
-              ? undefined
+            const finishDispatch = answer // answers have their own process, so only their project check needs cleanup here
+              ? () => answer.abort()
               : resendAfterCompaction(
                   session,
                   {
@@ -1139,6 +1132,7 @@ export class TurnRunner {
                 );
 
               const turnContext = withReportInstruction(input.context);
+              const beforeContext = reports?.beforeContext;
 
               const dispatch = () => {
                 if (over() || blocked() || (bound && checking.aborted))
@@ -1163,16 +1157,25 @@ export class TurnRunner {
                       placement,
                       dispatch,
                       turnContext === undefined ? 'input' : 'context',
-                      {
-                        submitted: join,
-                        choice,
-                        beforeContext: reports?.beforeContext,
-                      },
+                      { submitted: join, choice, beforeContext },
                     )
                   : undefined;
 
               const sending = session.send(input.prompt, {
                 ...submission,
+                ...(answer && {
+                  canStart: async () => {
+                    const signal = AbortSignal.any([checking, answer.signal]);
+                    const live = await this.memory.scopePaths(cwd, signal);
+
+                    return live.project === scope.project;
+                  },
+                  onWrite: (part) => {
+                    announced = part === 'input';
+
+                    if (announced) this.host.display(item);
+                  },
+                }),
                 skill: skillCall(prompt, this.host.snapshot().skills),
                 context: turnContext,
                 ...((placement || canDispatch || typed) && {
@@ -1214,7 +1217,7 @@ export class TurnRunner {
               if (requests)
                 await recordPeerAnswers(result, requests, this.coordination!);
             } finally {
-              stopResend?.();
+              finishDispatch();
             }
           }
         }
@@ -1279,7 +1282,7 @@ export class TurnRunner {
         });
 
       // the store must save the restored batch before it removes the only other copy.
-      if ((vetoed || (back && command !== undefined)) && !silent)
+      if (!silent && (vetoed || (back && (announced || command !== undefined))))
         this.host.display({ ...row, text: '', retracted: true });
 
       // matching a retracted row by text would mark an earlier identical prompt unread.

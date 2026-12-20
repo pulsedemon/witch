@@ -396,6 +396,7 @@ export class CoordinationStore {
     conversation: string,
     deadline: number,
     verify: Verify,
+    onCloseError?: (error: unknown) => void,
   ): Promise<{ attempted: PeerRequest[]; requests: PeerRequest[] }> {
     return this.transact(peerRequests, deadline, async (stored) => {
       const ledger = await this.reconcile(await this.read(), deadline);
@@ -431,6 +432,7 @@ export class CoordinationStore {
           requests: parties(requests, project, conversation),
         },
         next: requests,
+        onCloseError,
       };
     });
   }
@@ -456,6 +458,7 @@ export class CoordinationStore {
     answers: readonly PeerAnswer[],
     deadline: number,
     preserveAnswered = false,
+    onCloseError?: (error: unknown) => void,
   ): Promise<PeerRequest[]> {
     return this.transact(peerRequests, deadline, async (requests) => {
       const updates = new Map<number, PeerRequest>();
@@ -491,6 +494,7 @@ export class CoordinationStore {
       return {
         result,
         next: requests.map((request, index) => updates.get(index) ?? request),
+        onCloseError,
       };
     });
   }
@@ -1351,25 +1355,38 @@ export class CoordinationStore {
     );
   }
 
-  /** runs `change` on the list under the lock, writing the `next` it returns after a last deadline check. */
+  /**
+   * runs `change` under the lock and checks the deadline before writing `next`.
+   * only a successful write lets `onCloseError` handle a lock close failure in place of a rejection.
+   */
   private async transact<T, R>(
     stored: StoredList<T>,
     deadline: number,
-    change: (items: T[]) => Promise<{ result: R; next?: T[] }>,
+    change: (items: T[]) => Promise<{
+      result: R;
+      next?: T[];
+      onCloseError?: (error: unknown) => void;
+    }>,
   ): Promise<R> {
     const lock = await this.lock(deadline);
+    let onCloseError: ((error: unknown) => void) | undefined;
 
     try {
-      const { result, next } = await change(await this.list(stored));
+      const update = await change(await this.list(stored));
 
-      if (next) {
+      if (update.next) {
         checkDeadline(deadline);
-        await writeJson(join(this.directory, stored.file), next);
+        await writeJson(join(this.directory, stored.file), update.next);
+        onCloseError = update.onCloseError;
       }
 
-      return result;
+      return update.result;
     } finally {
-      await lock.close();
+      await lock.close().catch((error: unknown) => {
+        if (!onCloseError) throw error;
+
+        onCloseError(error);
+      });
     }
   }
 

@@ -24,6 +24,7 @@ import { modelName } from '../../core/runtime/models.js';
 import type { Catalog, Policy } from '../../core/runtime/routing.js';
 import type { Coordinator } from '../../core/coordinator.js';
 import { describeReading } from '../../core/runtime/usage.js';
+import { errorMessage } from '../../errors.js';
 import type { DelegationStore } from '../../persistence/delegation.js';
 
 const delegationUsage =
@@ -183,15 +184,16 @@ export function delegationPage(
   ].join('\n');
 }
 
-/** the policy page after applying the argument's change, or `undefined` once a notice says why it was refused. */
+/** the policy page after applying the argument's change, or `undefined` once a notice says why it was refused or `active` stopped holding before the change saved. */
 export async function delegation(
   argument: string,
-  policy: Pick<DelegationStore, 'read' | 'write'> | undefined,
+  policy: Pick<DelegationStore, 'read' | 'update'> | undefined,
   coordinator: Pick<Coordinator, 'snapshot' | 'notice'>,
   checkConnection: (
     signal: AbortSignal,
   ) => Promise<boolean | undefined> = checkOpencodeConnection,
   checkLaunch?: LaunchCheck,
+  active: () => boolean = () => true,
 ): Promise<string | undefined> {
   const deadline = AbortSignal.timeout(refreshWait);
   const cwd = coordinator.snapshot.conversation?.cwd;
@@ -212,12 +214,38 @@ export async function delegation(
       refusal,
     );
 
-  // read after the connection wait, so a change another Witch saves during it isn't written back
+  if (!active()) return;
+
   let current = (await policy?.read()) ?? defaultPolicy;
 
   if (argument) {
-    const { catalog, installed } = view();
-    const changed = changeDelegation(argument, current, catalog, installed);
+    const change = (saved: Policy) => {
+      const { catalog, installed } = view();
+
+      return changeDelegation(argument, saved, catalog, installed);
+    };
+
+    const warn = (error: unknown) => {
+      if (active())
+        coordinator.notice(
+          `Delegation policy saved, but closing its lock failed: ${errorMessage(error)}`,
+          { save: false, warning: true },
+        );
+    };
+
+    // a refusal comes before waiting on other Witches; the locked change checks again against what they saved and the catalog then
+    const checked = change(current);
+
+    const changed =
+      typeof checked === 'string' || !policy
+        ? checked
+        : await policy
+            .update(change, () => !active(), warn)
+            .catch((error) => {
+              if (active()) throw error;
+            });
+
+    if (!changed || !active()) return;
 
     if (typeof changed === 'string' || !policy) {
       coordinator.notice(
@@ -230,7 +258,6 @@ export async function delegation(
       return;
     }
 
-    await policy.write(changed);
     current = changed;
   }
 

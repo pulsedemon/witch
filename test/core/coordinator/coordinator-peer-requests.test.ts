@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { access } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test, vi } from 'vitest';
+import { beforeEach, test, vi } from 'vitest';
 import type { UserRequest } from '../../../src/agents/types.js';
 import {
   answerInstruction,
@@ -11,13 +11,21 @@ import {
 } from '../../../src/core/coordination/peer-requests.js';
 import type { PeerRequest } from '../../../src/core/coordination/peer-requests.js';
 import { untitled } from '../../../src/core/state.js';
-import { CoordinationStore } from '../../../src/persistence/coordination.js';
+import {
+  CoordinationStore,
+  transactionBudget,
+} from '../../../src/persistence/coordination.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { identifyProcess } from '../../../src/persistence/process.js';
 import { TurnGate } from '../../fixtures/agent.js';
-import { coordinationFixture, git } from '../../fixtures/coordination.js';
+import {
+  coordinationFixture,
+  git,
+  refreshRequests,
+} from '../../fixtures/coordination.js';
 import { readRecord } from '../../fixtures/coordinator.js';
-import { until } from '../../fixtures/within.js';
+import { pauseProbe } from '../../fixtures/processes.js';
+import { onChange } from '../../fixtures/within.js';
 import type {
   Client,
   Fixture,
@@ -26,17 +34,24 @@ import {
   answerTurns,
   ask,
   claimed,
+  isPeerAnswer,
   listed,
   notice,
   owners,
   refreshed,
   secret,
+  servePeerRequests,
   settled,
   stored,
+  waitForAnswers,
 } from '../../fixtures/coordinator-peer-requests.js';
 
+beforeEach(servePeerRequests);
+
 const prompts = (client: Client) =>
-  client.a.inputs.map(({ prompt, author }) => (author ? 'answer' : prompt));
+  client.a.inputs.map((input) =>
+    isPeerAnswer(input) ? 'answer' : input.prompt,
+  );
 
 /** the request reached B, which stays held through another refresh. */
 async function holds(
@@ -103,8 +118,9 @@ test('idle owner answers in one attributed turn', async (t) => {
 
   const request = await ask(a, claim, `Which port? ${secret}`);
   await refreshed(b);
-  await until('answer turn', () => answerTurns(b).length === 1 && settled(b));
+  await waitForAnswers(b, t.signal);
   const [input] = answerTurns(b);
+  assert.equal(input!.author, 'witch');
   assert.equal(input!.prompt, answerInstruction);
 
   assert.ok(
@@ -215,7 +231,7 @@ test('a delivery hold taken during admission still runs the admitted answer turn
 
   const request = await ask(a, claim, 'Held?');
   await refreshed(b);
-  await until('answer turn', () => answerTurns(b).length === 1 && settled(b));
+  await waitForAnswers(b, t.signal);
   assert.ok(answerTurns(b)[0]!.context!.includes(request.id));
   assert.ok((await stored(f, request)).attemptedAt);
   release!();
@@ -242,7 +258,7 @@ test('pending requests to one owner coalesce into one answer turn', async (t) =>
   assert.deepEqual(answerTurns(b), []);
   gate.open();
   await working;
-  await until('answer turn', () => answerTurns(b).length === 1 && settled(b));
+  await waitForAnswers(b, t.signal);
   const [input] = answerTurns(b);
   assert.ok(input!.context!.includes(first.id));
   assert.ok(input!.context!.includes(second.id));
@@ -269,12 +285,18 @@ test('busy owner answers after queued prompts', async (t) => {
   const sends = [b.coordinator.send('one')];
   await gate.entered;
   sends.push(b.coordinator.send('two'), b.coordinator.send('three'));
-  await until('queued', () => b.coordinator.snapshot.queue.length === 2);
+
+  await onChange(
+    b.coordinator.subscribe,
+    () => b.coordinator.snapshot.queue.length === 2,
+    t.signal,
+  );
+
   await ask(a, claim, 'Which branch?');
   await refreshed(b);
   gate.open();
   await Promise.all(sends);
-  await until('answer turn', () => answerTurns(b).length === 1 && settled(b));
+  await waitForAnswers(b, t.signal);
   assert.deepEqual(prompts(b), ['one', 'two\nthree', 'answer']);
 });
 
@@ -290,12 +312,7 @@ test('recovery, pending questions and failed turns hold answer turns until resol
   assert.equal(b.coordinator.snapshot.phase, 'recovery');
   await holds(f, b, await ask(a, claim, 'During recovery?'), seen);
   await b.coordinator.recoverMemory('accept');
-
-  await until(
-    'answer after recovery',
-    () => answerTurns(b).length === 1 && settled(b),
-  );
-
+  await waitForAnswers(b, t.signal);
   seen.answering = false;
 
   const question: UserRequest = {
@@ -311,23 +328,13 @@ test('recovery, pending questions and failed turns hold answer turns until resol
   await holds(f, b, await ask(a, claim, 'During a question?'), seen);
   await b.coordinator.respond('question', { decision: 'decline' });
   await refreshed(b);
-
-  await until(
-    'answer after the question',
-    () => answerTurns(b).length === 2 && settled(b),
-  );
-
+  await waitForAnswers(b, t.signal, 2);
   seen.answering = false;
   b.a.failNext = true;
   await b.coordinator.send('fails');
   await holds(f, b, await ask(a, claim, 'After a failure?'), seen);
   await b.coordinator.send('next');
-
-  await until(
-    'answer after the next send',
-    () => answerTurns(b).length === 3 && settled(b),
-  );
-
+  await waitForAnswers(b, t.signal, 3);
   assert.deepEqual(prompts(b).slice(-3), ['fails', 'next', 'answer']);
 });
 
@@ -336,14 +343,15 @@ test('released claim is never admitted, and a prompt sent meanwhile still runs',
   const request = await ask(a, claim, 'Still yours?');
   const attempt = CoordinationStore.prototype.attemptPeerRequests;
   const admission = Promise.withResolvers<void>();
-  let admitting = false;
+  const admitting = Promise.withResolvers<void>();
+  t.onTestFinished(() => admission.resolve());
   const results: ReturnType<typeof attempt>[] = [];
 
   vi.spyOn(
     CoordinationStore.prototype,
     'attemptPeerRequests',
   ).mockImplementation(async function (this: CoordinationStore, ...args) {
-    admitting = true;
+    admitting.resolve();
 
     await f.registry.release(
       claim.owner,
@@ -360,11 +368,17 @@ test('released claim is never admitted, and a prompt sent meanwhile still runs',
   });
 
   await refreshed(b);
-  await until('admission', () => admitting);
+  await admitting.promise;
   const sent = b.coordinator.send('sent during admission');
   admission.resolve();
   await sent;
-  await until('user turn', () => prompts(b).length === 1 && settled(b));
+
+  await onChange(
+    b.coordinator.subscribe,
+    () => prompts(b).length === 1 && settled(b),
+    t.signal,
+  );
+
   assert.deepEqual((await results[0]!).attempted, []);
   assert.equal((await stored(f, request)).attemptedAt, undefined);
   assert.deepEqual(prompts(b), ['sent during admission']);
@@ -385,12 +399,7 @@ test('interrupted answer turn is not retried, and Escape holds answer turns', as
   await working;
   await holds(f, b, waiting, seen);
   await b.coordinator.send('continue');
-
-  await until(
-    'answer after the send',
-    () => answerTurns(b).length === 1 && settled(b),
-  );
-
+  await waitForAnswers(b, t.signal);
   assert.deepEqual(prompts(b), ['working', 'continue', 'answer']);
   const answering = new TurnGate();
   b.a.gate = answering;
@@ -398,7 +407,7 @@ test('interrupted answer turn is not retried, and Escape holds answer turns', as
   await refreshed(b);
   await answering.entered;
   await b.coordinator.interrupt();
-  await until('owner settled', () => settled(b));
+  await onChange(b.coordinator.subscribe, () => settled(b), t.signal);
 
   await assert.rejects(access(answerTurns(b)[1]!.answer!.requestFile), {
     code: 'ENOENT',
@@ -418,12 +427,7 @@ test('interrupted answer turn is not retried, and Escape holds answer turns', as
   await b.coordinator.newConversation();
   const fresh = await ask(a, await claimed(b, 'b-next'), 'New conversation?');
   await refreshed(b);
-
-  await until(
-    'answer in the new conversation',
-    () => answerTurns(b).length === 3 && settled(b),
-  );
-
+  await waitForAnswers(b, t.signal, 3);
   assert.ok(answerTurns(b)[2]!.context!.includes(fresh.id));
 });
 
@@ -435,18 +439,13 @@ test('a restart clears the hold but not the attempt', async (t) => {
   await refreshed(b);
   await gate.entered;
   await b.coordinator.interrupt();
-  await until('owner settled', () => settled(b));
+  await onChange(b.coordinator.subscribe, () => settled(b), t.signal);
   const second = await ask(a, claim, 'Second?');
   const conversation = b.coordinator.snapshot.conversation!.id;
   await b.coordinator.close({ restart: true });
   const restarted = await f.start('B', { conversation });
   await refreshed(restarted);
-
-  await until(
-    'answer after restart',
-    () => answerTurns(restarted).length === 1 && settled(restarted),
-  );
-
+  await waitForAnswers(restarted, t.signal);
   const context = answerTurns(restarted)[0]!.context!;
   assert.ok(context.includes(second.id));
   assert.ok(!context.includes(first.id));
@@ -480,89 +479,52 @@ test('a restored queue holds answer turns until the composer takes it, which wak
     'held',
   );
 
-  await until(
-    'answer after the queue is taken',
-    () => answerTurns(restarted).length === 1 && settled(restarted),
-  );
+  await waitForAnswers(restarted, t.signal);
 });
 
-test('a closing Witch stamps nothing', async (t) => {
+test('an expired project lookup releases the ledger and leaves the request for a fresh admission', async (t) => {
   const { f, a, b, claim } = await owners(t.onTestFinished);
-  const request = await ask(a, claim, 'Before you go?');
-  const attempt = CoordinationStore.prototype.attemptPeerRequests;
-  let closing: Promise<void> | undefined;
-  let admitted: Promise<string> | undefined;
+  const request = await ask(a, claim, 'Same project?');
+  const started = Promise.withResolvers<AbortSignal | undefined>();
+  const late = Promise.withResolvers<void>();
+  t.onTestFinished(() => late.resolve());
 
-  vi.spyOn(
-    CoordinationStore.prototype,
-    'attemptPeerRequests',
-  ).mockImplementation(function (this: CoordinationStore, ...args) {
-    closing ??= b.coordinator.close();
-    const result = attempt.apply(this, args);
+  // like realpath, this read ignores cancellation and can finish after the next lookup.
+  const scope = vi
+    .spyOn(f.memory, 'scopePaths')
+    .mockImplementationOnce(async (_, signal) => {
+      started.resolve(signal);
+      await late.promise;
 
-    admitted = result.then(
-      () => 'admitted',
-      (error: Error) => error.message,
+      return { global: 'global', project: 'projects/other' };
+    });
+
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+
+  try {
+    const admission = b.coordination.beginAnswer();
+    const signal = await started.promise;
+    vi.advanceTimersByTime(transactionBudget);
+    assert.equal(signal?.aborted, true);
+    assert.deepEqual(await admission, []);
+    assert.equal((await stored(f, request)).attemptedAt, undefined);
+    const next = await b.coordination.beginAnswer();
+
+    assert.deepEqual(
+      next.map(({ id }) => id),
+      [request.id],
     );
+  } finally {
+    vi.useRealTimers();
+    late.resolve();
+  }
 
-    return result;
-  });
-
-  const begin = b.coordination.beginAnswer;
-  const admissions: Promise<PeerRequest[]>[] = [];
-
-  vi.spyOn(b.coordination, 'beginAnswer').mockImplementation(function (
-    this: typeof b.coordination,
-  ) {
-    const result = begin.call(this);
-    admissions.push(result);
-
-    return result;
-  });
-
-  // the admission closes B, so this refresh's own activation check rejects
-  await refreshed(b).catch(() => {});
-  await until('admission', () => admitted !== undefined);
-
-  assert.equal(
-    await admitted,
-    'This control activation is no longer current. Use the prefix from the current Witch context.',
-  );
-
-  assert.deepEqual(await admissions[0], []);
-  await closing;
-  const after = await stored(f, request);
-  assert.equal(after.attemptedAt, undefined);
-
-  assert.equal(
-    peerRequestStatus(after, await f.registry.claims()),
-    'undeliverable',
-  );
-
-  assert.deepEqual(b.a.inputs, []);
+  await scope.mock.results[0]!.value;
+  assert.equal(b.coordination['active']!.project, request.project);
 });
 
-test('an origin change during admission stamps nothing', async (t) => {
-  const { f, a, b, claim, refreshes } = await owners(t.onTestFinished);
-  const attempt = CoordinationStore.prototype.attemptPeerRequests;
-  const admission = Promise.withResolvers<void>();
-  let admitting = false;
-
-  vi.spyOn(
-    CoordinationStore.prototype,
-    'attemptPeerRequests',
-  ).mockImplementation(async function (this: CoordinationStore, ...args) {
-    admitting = true;
-    await admission.promise;
-
-    return attempt.apply(this, args);
-  });
-
-  const request = await ask(a, claim, 'Same project?');
-  await refreshed(b);
-  await until('admission', () => admitting);
-
-  await git(
+const changeOrigin = (f: Fixture) =>
+  git(
     '-C',
     join(f.root, 'B'),
     'remote',
@@ -571,21 +533,260 @@ test('an origin change during admission stamps nothing', async (t) => {
     join(f.root, 'other'),
   );
 
-  const owner = b.coordinator.snapshot.conversation!.id;
+for (const { before, refresh } of [
+  { before: true, refresh: true },
+  { before: true, refresh: false },
+  { before: false, refresh: true },
+  { before: false, refresh: false },
+]) {
+  const timing = before ? 'before verification' : 'after stamping';
+  const tick = refresh ? 'with' : 'without';
 
-  await until('project change', async () => {
-    for (const refresh of refreshes) refresh();
+  test(`an origin change ${timing} prevents an automatic answer ${tick} a discovery tick`, async (t) => {
+    const { f, a, b, claim, refreshes } = await owners(t.onTestFinished);
+    const request = await ask(a, claim, 'Same project?');
+    const registry = b.coordination['registry'];
+    const attempt = registry.attemptPeerRequests.bind(registry);
+    const begin = vi.spyOn(b.coordination, 'beginAnswer');
+    const answer = vi.spyOn(b.coordinator['turns'], 'answerPeers');
 
-    return (await f.registry.presences()).some(
-      ({ id, project }) => id === owner && project !== claim.owner.project,
+    const move = async () => {
+      await changeOrigin(f);
+
+      if (!refresh) return;
+
+      // a pending presence write still belongs to the real clock.
+      const presence = b.coordination['presence'];
+      presence.cancel();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+      try {
+        for (const tick of refreshes) tick();
+
+        await b.coordination['projecting']?.promise;
+        vi.advanceTimersByTime(100);
+        await presence.idle();
+      } finally {
+        vi.useRealTimers();
+      }
+    };
+
+    vi.spyOn(registry, 'attemptPeerRequests').mockImplementationOnce(
+      async (...args) => {
+        if (before) await move();
+
+        const result = await attempt(...args);
+
+        if (!before) await move();
+
+        return result;
+      },
     );
+
+    await refreshRequests(b.coordination);
+    await b.coordinator['delivery'].drained;
+    const saved = await stored(f, request);
+    assert.equal(!!saved.attemptedAt, !before);
+    assert.equal(saved.answer, undefined);
+
+    if (before && !refresh)
+      assert.notEqual(b.coordination['active']!.project, request.project);
+    else {
+      const owner = (await f.registry.presences()).find(
+        ({ id }) => id === request.to,
+      );
+
+      assert.ok(owner);
+      assert.equal(owner.project !== request.project, refresh);
+    }
+
+    assert.deepEqual(
+      await begin.mock.results[0]?.value,
+      before || refresh ? [] : [saved],
+    );
+
+    assert.equal(await answer.mock.results[0]?.value, false);
+    assert.deepEqual(answerTurns(b), []);
+  });
+}
+
+for (const timing of ['context usage', 'native setup'])
+  test(`an origin change during ${timing} keeps the admitted batch out of native input`, async (t) => {
+    const { f, a, b, claim } = await owners(t.onTestFinished);
+    const request = await ask(a, claim, 'Same project?');
+    const answer = vi.spyOn(b.coordinator['turns'], 'answerPeers');
+    const session = b.a.sessions.at(-1)!.session;
+    const start = `Witch started a turn to answer peer request ${request.id}.`;
+    let announced = false;
+
+    t.onTestFinished(
+      b.coordinator.subscribe(() => {
+        announced ||= b.coordinator.snapshot.items.some(
+          ({ text }) => text === start,
+        );
+      }),
+    );
+
+    if (timing === 'context usage')
+      vi.spyOn(session, 'contextUsage').mockImplementationOnce(async () => {
+        await changeOrigin(f);
+
+        return undefined;
+      });
+    else {
+      const send = session.send.bind(session);
+
+      vi.spyOn(session, 'send').mockImplementationOnce(async (...args) => {
+        await changeOrigin(f);
+
+        return send(...args);
+      });
+    }
+
+    await refreshRequests(b.coordination);
+    await b.coordinator['delivery'].drained;
+    const scope = await f.memory.scopePaths(join(f.root, 'B'));
+    assert.notEqual(scope.project, request.project);
+    const saved = await stored(f, request);
+    assert.ok(saved.attemptedAt);
+    assert.equal(saved.answer, undefined);
+    assert.equal(await answer.mock.results[0]?.value, false);
+    assert.deepEqual(b.a.inputs, []);
+    assert.equal(announced, false);
+    const history = await b.coordinator['files']!.history();
+    assert.ok(!history.some(({ text }) => text === start));
   });
 
-  admission.resolve();
-  await until('owner settled', () => settled(b));
-  assert.equal((await stored(f, request)).attemptedAt, undefined);
-  assert.deepEqual(answerTurns(b), []);
+for (const stop of ['Escape', 'session close'])
+  test(`${stop} terminates the Git lookup before peer answer dispatch`, async (t) => {
+    const { a, b, claim, f } = await owners(t.onTestFinished);
+    const request = await ask(a, claim, 'Ready?');
+    const session = b.a.sessions.at(-1)!.session;
+    const send = vi.spyOn(session, 'send');
+
+    const probe = pauseProbe(
+      (child) =>
+        send.mock.calls.length > 0 &&
+        child.spawnfile === 'git' &&
+        child.spawnargs.includes('get-url'),
+    );
+
+    t.onTestFinished(probe.close);
+    await refreshRequests(b.coordination);
+    const child = await probe.started;
+    const closed = new Promise((resolve) => child.once('close', resolve));
+    assert.equal(send.mock.calls[0]![1]?.purpose, 'peer-answer');
+
+    if (stop === 'Escape') await b.coordinator.interrupt();
+    else await session.close();
+
+    await b.coordinator['delivery'].drained;
+    assert.ok(child.killed);
+    await closed;
+    assert.equal(child.signalCode, 'SIGKILL');
+    assert.deepEqual(b.a.inputs, []);
+    const saved = await stored(f, request);
+    assert.ok(saved.attemptedAt);
+    assert.equal(saved.answer, undefined);
+  });
+
+test('a refused answer retracts the start notice shown at the input write', async (t) => {
+  const { a, b, claim } = await owners(t.onTestFinished);
+  const request = await ask(a, claim, 'Ready?');
+  const start = `Witch started a turn to answer peer request ${request.id}.`;
+  const writes: boolean[] = [];
+
+  const visible = () =>
+    b.coordinator.snapshot.items.some(({ text }) => text === start);
+
+  vi.spyOn(b.a.sessions.at(-1)!.session, 'send').mockImplementationOnce(
+    async (_, options) => {
+      options?.onWrite?.('context');
+      writes.push(visible());
+      options?.onWrite?.('input');
+      writes.push(visible());
+
+      return {
+        status: 'failed',
+        text: '',
+        inputUnsent: true,
+        error: 'Input refused',
+      };
+    },
+  );
+
+  await refreshRequests(b.coordination);
+  await b.coordinator['delivery'].drained;
+  assert.deepEqual(writes, [false, true]);
+  assert.equal(visible(), false);
+  const items = await b.coordinator['files']!.items();
+  assert.ok(!items.some(({ text }) => text === start));
 });
+
+test('an owner session closed during the usage check reports no answer progress', async (t) => {
+  const { f, a, b, claim } = await owners(t.onTestFinished);
+  const request = await ask(a, claim, 'Still there?');
+  const answer = vi.spyOn(b.coordinator['turns'], 'answerPeers');
+  const session = b.a.sessions.at(-1)!.session;
+
+  vi.spyOn(session, 'contextUsage').mockImplementationOnce(async () => {
+    await session.close();
+
+    return undefined;
+  });
+
+  await refreshRequests(b.coordination);
+  await b.coordinator['delivery'].drained;
+  assert.ok(session.closed);
+  assert.ok((await stored(f, request)).attemptedAt);
+  assert.equal(await answer.mock.results[0]?.value, false);
+  assert.deepEqual(b.a.inputs, []);
+});
+
+for (const after of [false, true])
+  test(`closing ${after ? 'after' : 'before'} the attempt stamp admits no answer`, async (t) => {
+    const { f, a, b, claim } = await owners(t.onTestFinished);
+    const request = await ask(a, claim, 'Before you go?');
+    const registry = b.coordination['registry'];
+    const attempt = registry.attemptPeerRequests.bind(registry);
+    const begin = vi.spyOn(b.coordination, 'beginAnswer');
+    let closing: Promise<void> | undefined;
+
+    const attempts = vi
+      .spyOn(registry, 'attemptPeerRequests')
+      .mockImplementationOnce(async (...args) => {
+        if (!after) closing = b.coordinator.close();
+
+        const result = await attempt(...args);
+
+        if (after) closing = b.coordinator.close();
+
+        return result;
+      });
+
+    await refreshRequests(b.coordination);
+    await b.coordinator['delivery'].drained;
+    assert.deepEqual(await begin.mock.results[0]?.value, []);
+    assert.ok(closing);
+    await closing;
+    const saved = await stored(f, request);
+    assert.equal(!!saved.attemptedAt, after);
+    assert.equal(saved.answer, undefined);
+    assert.deepEqual(b.a.inputs, []);
+
+    if (after) assert.equal(b.coordination.snapshot.error, undefined);
+    else {
+      await assert.rejects(attempts.mock.results[0]!.value, {
+        message:
+          'This control activation is no longer current. Use the prefix from the current Witch context.',
+      });
+
+      assert.equal(
+        peerRequestStatus(saved, await f.registry.claims()),
+        'undeliverable',
+      );
+    }
+  });
 
 test('a prompt sent during an answer turn runs as its own turn after it', async (t) => {
   const { a, b, claim } = await owners(t.onTestFinished);
@@ -599,12 +800,13 @@ test('a prompt sent during an answer turn runs as its own turn after it', async 
 
   const attempt = CoordinationStore.prototype.attemptPeerRequests;
   const admission = Promise.withResolvers<void>();
-  let admitting = false;
+  const admitting = Promise.withResolvers<void>();
+  t.onTestFinished(() => admission.resolve());
 
   const spy = vi
     .spyOn(CoordinationStore.prototype, 'attemptPeerRequests')
     .mockImplementation(async function (this: CoordinationStore, ...args) {
-      admitting = true;
+      admitting.resolve();
       await admission.promise;
 
       return attempt.apply(this, args);
@@ -612,12 +814,18 @@ test('a prompt sent during an answer turn runs as its own turn after it', async 
 
   await ask(a, claim, 'During admission?');
   await refreshed(b);
-  await until('admission', () => admitting);
+  await admitting.promise;
   const duringAdmission = b.coordinator.send('sent during admission');
   admission.resolve();
   await duringAdmission;
   spy.mockRestore();
-  await until('user turn', () => prompts(b).length === 2 && settled(b));
+
+  await onChange(
+    b.coordinator.subscribe,
+    () => prompts(b).length === 2 && settled(b),
+    t.signal,
+  );
+
   assert.deepEqual(prompts(b), ['answer', 'sent during admission']);
   const gate = new TurnGate();
   b.a.gate = gate;
@@ -625,11 +833,23 @@ test('a prompt sent during an answer turn runs as its own turn after it', async 
   await refreshed(b);
   await gate.entered;
   const duringTurn = b.coordinator.send('sent during answer');
-  await until('queued', () => b.coordinator.snapshot.queue.length === 1);
+
+  await onChange(
+    b.coordinator.subscribe,
+    () => b.coordinator.snapshot.queue.length === 1,
+    t.signal,
+  );
+
   assert.deepEqual(b.a.steers, []);
   gate.open();
   await duringTurn;
-  await until('user turn', () => prompts(b).length === 4 && settled(b));
+
+  await onChange(
+    b.coordinator.subscribe,
+    () => prompts(b).length === 4 && settled(b),
+    t.signal,
+  );
+
   assert.deepEqual(prompts(b).slice(2), ['answer', 'sent during answer']);
 
   assert.deepEqual(
@@ -671,7 +891,13 @@ test('a prompt sent during an answer turn runs as its own turn after it', async 
   await steered;
   session.steer = steer;
   session.send = send;
-  await until('steered turn', () => prompts(b).length === 7 && settled(b));
+
+  await onChange(
+    b.coordinator.subscribe,
+    () => prompts(b).length === 7 && settled(b),
+    t.signal,
+  );
+
   assert.deepEqual(prompts(b).slice(4), ['base', 'steered', 'answer']);
   assert.deepEqual(b.coordinator.snapshot.queue, []);
   const failing = new TurnGate();
@@ -681,10 +907,16 @@ test('a prompt sent during an answer turn runs as its own turn after it', async 
   await refreshed(b);
   await failing.entered;
   const kept = b.coordinator.send('after failure');
-  await until('queued', () => b.coordinator.snapshot.queue.length === 1);
+
+  await onChange(
+    b.coordinator.subscribe,
+    () => b.coordinator.snapshot.queue.length === 1,
+    t.signal,
+  );
+
   failing.open();
   await kept;
-  await until('owner settled', () => settled(b));
+  await onChange(b.coordinator.subscribe, () => settled(b), t.signal);
   assert.deepEqual(b.coordinator.snapshot.queue, ['after failure']);
   assert.ok(!prompts(b).includes('after failure'));
 });
@@ -692,7 +924,7 @@ test('a prompt sent during an answer turn runs as its own turn after it', async 
 test('an answer turn keeps a pending run completion, and a run ending during it announces one unless a stop came first', async (t) => {
   const { a, b, claim } = await owners(t.onTestFinished);
   await b.coordinator.send('first');
-  await until('first turn', () => settled(b));
+  await onChange(b.coordinator.subscribe, () => settled(b), t.signal);
   const { options } = b.a.sessions.at(-1)!;
 
   const run = () => {
@@ -702,9 +934,10 @@ test('an answer turn keeps a pending run completion, and a run ending during it 
 
   run();
 
-  await until(
-    'completion after the save',
+  await onChange(
+    b.coordinator.subscribe,
     () => !!b.coordinator.snapshot.completedRun && settled(b),
+    t.signal,
   );
 
   const earlier = b.coordinator.snapshot.completedRun;
@@ -717,19 +950,29 @@ test('an answer turn keeps a pending run completion, and a run ending during it 
   assert.equal(b.coordinator.snapshot.completedRun, earlier);
   run();
 
-  await until('completion during the answer', () => {
-    const current = b.coordinator.snapshot.completedRun;
+  await onChange(
+    b.coordinator.subscribe,
+    () => {
+      const current = b.coordinator.snapshot.completedRun;
 
-    return !!current && current !== earlier;
-  });
+      return !!current && current !== earlier;
+    },
+    t.signal,
+  );
 
   // which process a stop reaches isn't known, so even one the answer takes counts against the run
   options.onEvent({ type: 'running', running: true });
   const stopping = b.coordinator.interrupt();
   options.onEvent({ type: 'running', running: false, run: 'completed' });
-  await until('stopped run idle', () => !b.coordinator.snapshot.nativeRunning);
+
+  await onChange(
+    b.coordinator.subscribe,
+    () => !b.coordinator.snapshot.nativeRunning,
+    t.signal,
+  );
+
   assert.equal(b.coordinator.snapshot.completedRun, undefined);
   gate.open();
   await stopping;
-  await until('answered', () => answerTurns(b).length === 1 && settled(b));
+  await waitForAnswers(b, t.signal);
 });

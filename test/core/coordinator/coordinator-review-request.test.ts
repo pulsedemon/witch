@@ -1081,7 +1081,7 @@ test("a stopped review's outcome reaches the next turn only as a report", async 
 
   assert.match(
     next.familiarReports!.join('\n'),
-    /^Outcome of \/review plan\.md:\nWitch ran \/review plan\.md: round 1 did not complete · /,
+    /^Outcome of \/review plan\.md:\nWitch ran \/review plan\.md: round 1 was stopped by an interruption before it settled the reports of review-\w+-1-claude, review-\w+-1-codex · /,
   );
 
   assert.doesNotMatch(next.context ?? '', /Witch (ran|did not run) \/review/);

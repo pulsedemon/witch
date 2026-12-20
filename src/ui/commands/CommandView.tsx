@@ -325,6 +325,7 @@ export function useCommandViews({
           coordinator,
           checkConnection,
           checkLaunch,
+          active,
         );
 
         if (!text || !active()) return false;

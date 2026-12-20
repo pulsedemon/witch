@@ -136,24 +136,28 @@ export async function harness(
     return { kind: 'route', routes };
   };
 
-  const rounds: {
+  const {
+    events: rounds,
+    record,
+    received,
+  } = eventLog<{
     /** the reviewers' working directory. a staged one is removed once they finish. */
     cwd: string;
     reviewers: Reviewer[];
     targets?: readonly string[];
     brief: string;
     signal: AbortSignal;
-    collected: Set<number>;
-  }[] = [];
+    collected: ReturnType<typeof eventLog<number>>;
+  }>();
 
   const run = coordinator.reviewers.run.bind(coordinator.reviewers);
 
   coordinator.reviewers.run = async (input) => {
     const { cwd, reviewers, targets, signal } = input;
     const briefFile = /< '([^']+)'$/.exec(reviewers[0]!.command)![1]!;
-    const collected = new Set<number>();
+    const collected = eventLog<number>();
 
-    rounds.push({
+    record({
       cwd,
       collected,
       reviewers: [...reviewers],
@@ -169,7 +173,7 @@ export async function harness(
         ...input,
         settled: (index, result) => {
           input.settled?.(index, result);
-          collected.add(index);
+          collected.record(index);
         },
         reviewers: reviewers.map((reviewer) => ({
           ...reviewer,
@@ -281,6 +285,8 @@ export async function harness(
     actions,
     state,
     rounds,
+    waitForRound: (number: number) =>
+      received(() => rounds.length >= number, t.signal),
     corrections,
     correctionInputs,
     correctionReports,
@@ -402,12 +408,9 @@ export async function requestAndContinue(
 
 /** each wrapper's terminal update and process exit can be released separately. */
 export async function gatedReview(t: TestContext, routes: ReviewerRoute[]) {
-  const launched = eventLog<number>();
-
   const h = await harness(t, {
     processCommand: ({ name }) => {
       writeFileSync(join(h.rounds.at(-1)!.cwd, name + '.pid'), '');
-      launched.record(h.rounds.length);
       const gate = quote(name + '.exit');
 
       return `mkfifo ${gate} || exit
@@ -423,7 +426,7 @@ read -r _ <&3`;
   const reviewing = h.coordinator.review('plan.md');
 
   const registerRound = async (number: number) => {
-    await launched.received((round) => round === number, t.signal);
+    await h.waitForRound(number);
     const { reviewers, brief, cwd } = h.rounds[number - 1]!;
 
     const workers = await Promise.all(
