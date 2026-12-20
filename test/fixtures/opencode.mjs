@@ -6,7 +6,6 @@ import {
   fstatSync,
   readFileSync,
   statSync,
-  watch,
   writeFileSync,
 } from 'node:fs';
 import { Buffer } from 'node:buffer';
@@ -109,6 +108,8 @@ function stall(stage) {
   if (mode !== `stall-${stage}`) return false;
 
   for (const stream of streams) stream.end();
+
+  writeFileSync('event-stream-ended', stage);
 
   return true;
 }
@@ -244,6 +245,8 @@ const server = createServer((request, response) => {
 
       if (mode === 'selection-model') model.id = 'other';
 
+      if (mode === 'selection-effort') model.variant = 'low';
+
       emit('session.model.selected', {
         model,
         ...(mode === 'selection-session' && { sessionID: 'ses_other' }),
@@ -255,39 +258,25 @@ const server = createServer((request, response) => {
     }
 
     if (request.url === `/api/session/${session}/prompt`) {
-      if (stall(prompts === 0 ? 'prompt' : 'resend')) return;
+      const stage = prompts === 0 ? 'prompt' : 'resend';
+
+      if (stall(stage)) return;
 
       prompts++;
 
-      if (prompts === 2 && mode === 'pending-resend') return run();
+      if (mode === `pending-${stage}`) return run();
 
-      if (prompts === 2 && mode === 'refused-resend') {
-        response.writeHead(503).end('resend refused');
+      if (mode === `refused-${stage}`) {
+        response.writeHead(503).end(`${stage} refused`);
 
         return;
       }
 
-      const accept = () =>
-        response
-          .writeHead(200, { 'content-type': 'application/json' })
-          .end(JSON.stringify({ data: { type: 'user' } }));
+      response.once('finish', run);
 
-      if (mode === 'instant') {
-        // the event stream and prompt use separate connections, so write order alone cannot order receipt
-        writeFileSync('completion-received', '');
-
-        const gate = watch('completion-received', () => {
-          if (readFileSync('completion-received', 'utf8') !== 'yes') return;
-
-          gate.close();
-          accept();
-        });
-
-        run();
-      } else {
-        response.once('finish', run);
-        accept();
-      }
+      response
+        .writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ data: { type: 'user' } }));
 
       return;
     }

@@ -209,16 +209,20 @@ client.prompt = function (...args) {
     );
   }
 
-  if (options.mode === 'instant') {
+  if (options.mode === 'stop-timeout') {
+    // leave the server alive and expire each wait that terminateChild arms after signaling it
     await addHook(
-      'early-completion',
-      `${clientSetup}
-const { listen } = client;
-client.listen = function (receive, signal) {
-  return listen.call(this, (event) => {
-    receive(event);
-    if (event.type === 'session.execution.succeeded') appendFileSync('completion-received', 'yes');
-  }, signal);
+      'stop-timeout',
+      `import { ChildProcess } from 'node:child_process';
+const { kill } = ChildProcess.prototype;
+ChildProcess.prototype.kill = function (signal) {
+  if (!this.spawnargs.includes('serve')) return kill.call(this, signal);
+  const timeout = globalThis.setTimeout;
+  globalThis.setTimeout = (callback, milliseconds, ...args) => {
+    globalThis.setTimeout = timeout;
+    return setImmediate(callback, ...args);
+  };
+  return true;
 };
 `,
     );
@@ -519,15 +523,22 @@ test('a completed resend supplies the final answer while its POST response stays
   assert.ok(await exists(join(f.work, 'opencode-stopped')));
 });
 
-test('a refused resend fails the review before any execution result', async () => {
-  const f = await fixture({
-    mode: 'refused-resend',
-    reviewTargets: ['plan.md'],
-  });
+test.for(['prompt', 'resend'])(
+  'a refused %s fails the review before any execution result',
+  async (stage) => {
+    const f = await fixture({
+      mode: `refused-${stage}`,
+      reviewTargets: ['plan.md'],
+    });
 
-  assert.equal(await f.closed, 1, f.output());
-  assert.match(await readFile(f.report, 'utf8'), /503: resend refused/);
-});
+    assert.equal(await f.closed, 1, f.output());
+
+    assert.ok(
+      (await readFile(f.report, 'utf8')).includes(`503: ${stage} refused`),
+      f.output(),
+    );
+  },
+);
 
 test('an opencode verifier resends when its report has findings but omits verdicts', async () => {
   const valid = [
@@ -585,14 +596,30 @@ test.for([
   ['resend', '/prompt', 2],
 ] as const)(
   'a pending %s response fails when opencode closes its event stream',
-  async ([stallResponse, endpoint, prompts]) => {
+  async ([stallResponse, endpoint, prompts], { signal }) => {
     const f = await fixture({
       mode: `stall-${stallResponse}`,
       reviewTargets: ['plan.md'],
-      files: { 'review-reply.txt': 'no findings block' },
+      files: {
+        'review-reply.txt': 'no findings block',
+        'event-stream-ended': '',
+      },
     });
 
-    assert.equal(await f.closed, 1, f.output());
+    // measure the response to EOF without charging wrapper startup against it
+    const ended = join(f.work, 'event-stream-ended');
+
+    await written(
+      ended,
+      async () => (await readFile(ended, 'utf8')) === stallResponse,
+      signal,
+    );
+
+    assert.equal(
+      await within(f.closed, 5000, 'the familiar exit'),
+      1,
+      f.output(),
+    );
 
     assert.match(
       await readFile(f.report, 'utf8'),
@@ -638,11 +665,11 @@ test('an upstream quota answer relayed as 429 marks nothing', async () => {
   assert.equal(progress.exhausted, undefined);
 });
 
-test('a run that ends before its prompt request returns saves the answer verbatim', async () => {
+test('a completed run saves the answer verbatim while the first prompt response stays open', async () => {
   const reply = '  The probe word is ember.\n';
 
   const f = await fixture({
-    mode: 'instant',
+    mode: 'pending-prompt',
     files: { 'review-reply.txt': reply },
   });
 
@@ -702,39 +729,51 @@ test('teardown stops a running opencode familiar and its server', async ({
   });
 });
 
-test('teardown stops an orphaned server when the wrapper dies first', async ({
-  signal,
-}) => {
-  const f = await fixture({ mode: 'hang' });
-  await f.prompted(signal);
-  const { pid } = await f.launch();
+test.for(['hang', 'stop-timeout'])(
+  'the server retains its home when it outlives the wrapper (%s)',
+  async (mode, { signal }) => {
+    const f = await fixture({ mode });
+    await f.prompted(signal);
+    const { pid, env } = await f.launch();
 
-  // a Linux container's pid 1 can leave an exited orphan in the process table
-  const live = async () =>
-    (await ps('stat=', [pid])).some((state) => !state.trim().startsWith('Z'));
+    // a Linux container's pid 1 can leave an exited orphan in the process table
+    const live = async () =>
+      (await ps('stat=', [pid])).some((state) => !state.trim().startsWith('Z'));
 
-  assert.ok(f.child.kill('SIGKILL'));
-  await f.closed;
-  assert.equal(f.child.signalCode, 'SIGKILL');
-  assert.ok(await live());
+    if (mode === 'hang') {
+      assert.ok(f.child.kill('SIGKILL'));
+      await f.closed;
+      assert.equal(f.child.signalCode, 'SIGKILL');
+    } else {
+      assert.equal(await f.closed, 1, f.output());
 
-  // the server holds its home's lock on its own, so a later launch leaves the home until the server is gone too
-  const [file] = (await readdir(f.homes)).filter((name) =>
-    name.endsWith('.lock'),
-  );
+      assert.match(
+        await readFile(f.report, 'utf8'),
+        /Could not stop opencode: Native agent shutdown timed out/,
+      );
+    }
 
-  const unheld = () =>
-    tryOpenLocked(join(f.homes, file!), constants.O_RDWR).then((lock) =>
-      lock?.close().then(() => true),
+    assert.ok(await live());
+    assert.ok(await exists(env.XDG_CONFIG_HOME!));
+
+    // the server holds its home's lock on its own, so a later launch leaves the home until the server is gone too
+    const [file] = (await readdir(f.homes)).filter((name) =>
+      name.endsWith('.lock'),
     );
 
-  assert.equal(await unheld(), undefined);
+    const unheld = () =>
+      tryOpenLocked(join(f.homes, file!), constants.O_RDWR).then((lock) =>
+        lock?.close().then(() => true),
+      );
 
-  f.afterTeardown(async () => {
-    assert.equal(await live(), false);
-    assert.equal(await unheld(), true);
-  });
-});
+    assert.equal(await unheld(), undefined);
+
+    f.afterTeardown(async () => {
+      assert.equal(await live(), false);
+      assert.equal(await unheld(), true);
+    });
+  },
+);
 
 test('a server that announces its address on stderr as it starts still gets the prompt', async () => {
   const f = await fixture({ mode: 'stderr' });
@@ -1072,9 +1111,10 @@ test.for([
     'selection-model',
     `selected openrouter/other in place of openrouter/${model}`,
   ],
+  ['selection-effort', 'selected low effort in place of high'],
   ['selection-session', 'opencode startup did not complete within'],
 ] as const)(
-  'a late selection cannot release the prompt for a different model, provider or session (%s)',
+  'a late selection with the wrong model, provider, effort or session cannot release the prompt (%s)',
   async ([mode, reason]) => {
     const f = await fixture({ mode });
     assert.equal(await f.closed, 1, f.output());
