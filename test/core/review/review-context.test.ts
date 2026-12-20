@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { constants } from 'node:fs';
 import {
   appendFile,
   chmod,
@@ -24,7 +25,16 @@ import { test, vi } from 'vitest';
 import { NativeStopTimeout } from '../../../src/agents/shutdown.js';
 import * as command from '../../../src/core/repository/command.js';
 import { captureRequest } from '../../../src/core/review/request-binding.js';
-import { localReferences } from '../../../src/core/review/review-checks.js';
+import {
+  checkTargets,
+  localReferences,
+} from '../../../src/core/review/review-checks.js';
+import {
+  parseFileReview,
+  reviewerFindings,
+  reviewWorker,
+} from '../../../src/core/review/review.js';
+import { openLocked, tryOpenLocked } from '../../../src/persistence/lock.js';
 import * as files from '../../../src/persistence/open-file.js';
 import {
   captureScreen,
@@ -33,6 +43,7 @@ import {
 } from '../../../src/core/review/review-context.js';
 import { snapshotTargets } from '../../../src/core/review/review-files.js';
 import { git } from '../../fixtures/coordination.js';
+import { identity } from '../../fixtures/git.js';
 import { scratch } from '../../fixtures/scratch.js';
 
 vi.mock('node:fs/promises', { spy: true });
@@ -112,6 +123,109 @@ test.for([
     }
   },
 );
+
+test('only Markdown fences in the report can supply the final findings', () => {
+  const parse = (text: string) => parseFileReview(text, '/w', []);
+  const block = '~~~json\n{"findings":[]}\n~~~';
+  const item = '10. result\n\n    ```json\n    {"findings":[]}\n    ````';
+  const empty = { findings: [], verdicts: [] };
+  assert.deepEqual(parse(`<!--\n~~~\n-->\n${block}`), empty);
+  assert.deepEqual(parse(item), empty);
+
+  assert.deepEqual(parse(`<!--\n${block}\n-->`), {
+    invalid: 'no closed json block',
+  });
+
+  for (const text of [
+    `${item}\n    more`,
+    `[ref]: first\n\n${block}\n[ref]: last`,
+  ])
+    assert.deepEqual(parse(text), {
+      invalid: 'the findings block must end the final answer',
+    });
+});
+
+test('a failed Codex review ignores exit examples before the closing fence', () => {
+  const route = { runtime: 'codex', model: 'model-a', reason: 'test' };
+  const failure = 'Familiar reporting failed: refused';
+
+  for (const fence of ['~~~', '  ```']) {
+    const report = [
+      'Codex exited (SIGKILL): example',
+      'warning',
+      `${fence}json`,
+      '{"findings":[]}',
+      fence,
+      '',
+      failure,
+    ].join('\n');
+
+    assert.deepEqual(
+      reviewerFindings({ code: 1, status: 'failed', report }, route, '/w', []),
+      { failure: `ended failed · ${failure}` },
+    );
+  }
+});
+
+test('unanchored links in a prepared review can name directories but not symlinks', async () => {
+  const root = await scratch('review-links-');
+  await git('init', '-q', root);
+  await mkdir(join(root, 'folder'));
+  await writeFile(join(root, 'folder/guide.md'), 'guide');
+  await symlink('folder/guide.md', join(root, 'alias.md'));
+
+  await writeFile(
+    join(root, 'plan.md'),
+    '[alias](alias.md)\n[folder](folder)\n[guide](folder/guide.md)\n',
+  );
+
+  await git('-C', root, 'add', '-A');
+  await git('-C', root, ...identity, 'commit', '-qm', 'links');
+  const commit = (await git('-C', root, 'rev-parse', 'HEAD')).stdout.trim();
+  await unlink(join(root, 'alias.md'));
+  await writeFile(join(root, 'alias.md'), 'local');
+  const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
+
+  assert.deepEqual(await checkTargets(root, snapshot, { root, commit }), [
+    {
+      file: 'plan.md',
+      line: 1,
+      message: 'link target alias.md is not a regular file',
+    },
+  ]);
+});
+
+test('successive Markdown scans work while the main thread holds a lock', async (t) => {
+  const root = await scratch('review-scan-');
+  const path = join(root, 'held');
+  const lock = await openLocked(path, constants.O_RDWR | constants.O_CREAT);
+  t.onTestFinished(() => lock.close());
+
+  for (const guide of ['first.md', 'second.md']) {
+    const text = `Read [guide](${guide}).\n`;
+
+    const paths = await localReferences(
+      root,
+      root,
+      {
+        texts: { 'plan.md': text },
+        canonical: { [join(root, 'plan.md')]: text },
+      },
+      t.signal,
+    );
+
+    assert.deepEqual(paths, new Set([join(root, guide)]));
+    assert.equal(await tryOpenLocked(path, constants.O_RDWR), undefined);
+  }
+});
+
+test('a review worker rejects fs-ext before native initialization', async (t) => {
+  const source = `import ${JSON.stringify(import.meta.resolve('fs-ext'))};`;
+
+  await assert.rejects(reviewWorker('reference', source, undefined, t.signal), {
+    code: 'ERR_DLOPEN_DISABLED',
+  });
+});
 
 test('cancelling a Markdown reference scan joins the worker before admission ends', async (t) => {
   const root = await scratch('review-scan-');

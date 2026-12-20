@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isAbsolute, normalize, relative } from 'node:path';
 import { Worker } from 'node:worker_threads';
-import { marked } from 'marked';
+import { marked, type Token } from 'marked';
 import { z } from 'zod';
 import { errorMessage, issuesText } from '../../errors.js';
 import { quote } from '../../shell.js';
@@ -153,50 +153,66 @@ export function findingsResend(
   };
 }
 
+/** marked recognizes block context but also accepts a code fence left open at EOF. */
+function reportFence(report: string, jsonOnly: boolean) {
+  let last: string | undefined;
+  let open = false;
+  let tail = '';
+
+  function scan(tokens: Token[]) {
+    for (const token of tokens) {
+      if (token.type === 'list') {
+        for (const item of token.items) scan(item.tokens);
+
+        continue;
+      }
+
+      tail += token.raw;
+
+      if (token.type !== 'code' || token.codeBlockStyle) continue;
+
+      if (jsonOnly && !/^json(?:\s|$)/.test(token.lang ?? '')) continue;
+
+      const marker = /^ {0,3}(`{3,}|~{3,})/.exec(token.raw)![1]!;
+      const close = /\n {0,3}(`{3,}|~{3,}) *\n?$/.exec(token.raw);
+      open = !close?.[1]?.startsWith(marker);
+
+      if (!open) {
+        last = token.text;
+        tail = '';
+      }
+    }
+  }
+
+  const source = report
+    .replace(/\r\n?/g, '\n')
+    .replace(/([`~])[ \t]+$/gm, '$1');
+
+  scan(new marked.Lexer().blockTokens(source));
+
+  return { last, open, tail: last === undefined ? report : tail };
+}
+
 /** the parsed last fenced json block, unless a later json fence remains open. `requireEnd` permits only whitespace after it. */
 function lastJsonBlock(
   report: string,
   requireEnd: boolean,
 ): { json: unknown } | { invalid: string } {
-  let open:
-    { start: number; marker: string; size: number; json: boolean } | undefined;
+  const { last, open, tail } = reportFence(report, true);
 
-  let last: { start: number; end: number; after: number } | undefined;
+  if (last === undefined) return { invalid: 'no closed json block' };
 
-  for (const fence of report.matchAll(
-    /^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)\r?$/gm,
-  )) {
-    const run = fence[1]!;
-    const marker = run[0]!;
-    const info = fence[2]!.trim();
-    const after = fence.index + fence[0].length;
+  if (open) return { invalid: 'a json block opens after the last closed one' };
 
-    if (!open) {
-      if (marker === '`' && info.includes('`')) continue;
-
-      open = {
-        start: after,
-        marker,
-        size: run.length,
-        json: /^json(?:\s|$)/.test(info),
-      };
-    } else if (!info && marker === open.marker && run.length >= open.size) {
-      if (open.json) last = { start: open.start, end: fence.index, after };
-
-      open = undefined;
-    }
-  }
-
-  if (!last) return { invalid: 'no closed json block' };
-
-  if (open?.json)
-    return { invalid: 'a json block opens after the last closed one' };
-
-  if (requireEnd && report.slice(last.after).trim())
+  // marked drops repeated link definitions, so verify the final source line too.
+  if (
+    requireEnd &&
+    (tail.trim() || !/\n[ \t]*(?:`{3,}|~{3,})$/.test(report.trimEnd()))
+  )
     return { invalid: 'the findings block must end the final answer' };
 
   try {
-    return { json: JSON.parse(report.slice(last.start, last.end)) };
+    return { json: JSON.parse(last) };
   } catch (error) {
     return { invalid: errorMessage(error) };
   }
@@ -301,20 +317,20 @@ export function reviewerFindings(
   let reason: string;
 
   if (result.status !== 'completed') {
-    const report = result.report.trim();
+    const { report } = result;
+    const codex = result.status === 'failed' && route.runtime === 'codex';
+    const tail = (codex ? reportFence(report, false).tail : report).trim();
 
     // a multiline stderr tail can hide the exit. ignore examples before the review's closing fence.
-    const exit =
-      result.status === 'failed' && route.runtime === 'codex'
-        ? report
-            .slice(report.lastIndexOf('\n```') + 1)
-            .match(
-              /^(?:Codex|Agent process) exited \((?:SIG[A-Z0-9]+|\d+|unknown)\)(?=: [^\n]*\n)/gm,
-            )
-            ?.at(-1)
-        : undefined;
+    const exit = codex
+      ? tail
+          .match(
+            /^(?:Codex|Agent process) exited \((?:SIG[A-Z0-9]+|\d+|unknown)\)(?=: [^\n]*\n)/gm,
+          )
+          ?.at(-1)
+      : undefined;
 
-    const detail = exit ?? report.split('\n').at(-1);
+    const detail = exit ?? tail.split('\n').at(-1);
 
     reason = [
       result.status ? `ended ${result.status}` : 'ended without registering',
@@ -580,13 +596,8 @@ export function committedFiles(
   signal?: AbortSignal,
 ) {
   return async (path: string, readContent: boolean) => {
-    const result = await committedReference(
-      root,
-      commit,
-      path,
-      readContent,
-      signal,
-    );
+    const read = readContent || 'mode';
+    const result = await committedReference(root, commit, path, read, signal);
 
     if (result === null) return null;
 
@@ -599,7 +610,7 @@ export async function committedReference(
   cwd: string,
   revision: string,
   path: string,
-  readContent: boolean,
+  read: boolean | 'mode',
   signal?: AbortSignal,
 ): Promise<{ text: string } | { missing: true } | null | undefined> {
   const git = (...args: string[]) =>
@@ -620,7 +631,7 @@ export async function committedReference(
     });
 
   try {
-    if (!readContent) {
+    if (read === false) {
       await git('cat-file', '-t', '--end-of-options', `${revision}:${path}`);
 
       return { text: '' };
@@ -641,6 +652,9 @@ export async function committedReference(
     if (!entry) return { missing: true };
 
     const regular = /^100(?:644|755) ([0-9a-f]+)\n$/.exec(entry);
+
+    if (read === 'mode')
+      return regular || entry.startsWith('040000 ') ? { text: '' } : null;
 
     if (!regular) return null;
 
@@ -769,7 +783,8 @@ export async function reviewWorker<T>(
 
   const worker = new Worker(
     new URL(`data:text/javascript,${encodeURIComponent(source)}`),
-    { workerData, execArgv },
+    // reject an unsafe native import in the worker before it can crash the whole process.
+    { workerData, execArgv: ['--no-addons', ...execArgv] },
   );
 
   const result = Promise.withResolvers<T>();
