@@ -135,8 +135,6 @@ export class ReviewLifetime {
   private reviewersStarted = false;
   private isRetained = false;
   private cause?: string;
-  private reportsCanArrive = false;
-  private collected = false;
   private unsettled?: { round: number; reviewers: readonly string[] };
 
   /** the targets being read; a review with no live target holds none. */
@@ -181,12 +179,6 @@ export class ReviewLifetime {
   beginReviewerLaunch(round: number, reviewers: readonly string[]): void {
     this.reviewersStarted = true;
     this.unsettled = { round, reviewers };
-    this.collected = false;
-  }
-
-  /** a completed report is held for delivery, which outlasts its reviewer's registration. */
-  reportCollected(): void {
-    this.collected = true;
   }
 
   acceptReports(): void {
@@ -204,7 +196,7 @@ export class ReviewLifetime {
 
     const { round, reviewers } = this.unsettled;
 
-    return `round ${round} was stopped by ${this.cause} before it settled the reports of ${reviewers.join(', ')}${this.reportsCanArrive ? '; verified reports from the round can arrive separately as file reviews' : ''}`;
+    return `round ${round} was stopped by ${this.cause} before it settled the reports of ${reviewers.join(', ')}`;
   }
 
   track<T>(batch: Promise<T>): Promise<T> {
@@ -218,12 +210,10 @@ export class ReviewLifetime {
     });
   }
 
-  /** `admitted` says a registered reviewer stays. it or a collected report lets the batch still deliver one. */
-  preserve(reason: Error, admitted: boolean): Promise<unknown> | undefined {
+  preserve(reason: Error): Promise<unknown> | undefined {
     if (!this.batch || !this.reviewersStarted || this.signal.aborted) return;
 
     this.isRetained = true;
-    this.reportsCanArrive = admitted || this.collected;
     this.loop.abort(reason);
 
     return this.batch;

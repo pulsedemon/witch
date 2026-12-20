@@ -191,11 +191,10 @@ export class FileReviews {
     if (!review) return stop;
 
     review.stoppedBy(switching ? 'a runtime switch' : 'an interruption');
-    const admitted = this.retainReviewers(stop.deadline);
 
-    if (!admitted && !switching) return stop;
+    if (!this.retainReviewers(stop.deadline) && !switching) return stop;
 
-    const batch = review.preserve(new NativeStop(stop), admitted);
+    const batch = review.preserve(new NativeStop(stop));
 
     if (!batch) return stop;
 
@@ -476,9 +475,6 @@ async function collectReviewerBatch(
 
   const batch = launch((index, result) => {
     finished.set(index, result);
-
-    if (result.status === 'completed') lifetime.reportCollected();
-
     deliverFinished();
   });
 
