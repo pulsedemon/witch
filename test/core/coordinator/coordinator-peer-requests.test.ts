@@ -11,7 +11,10 @@ import {
 } from '../../../src/core/coordination/peer-requests.js';
 import type { PeerRequest } from '../../../src/core/coordination/peer-requests.js';
 import { untitled } from '../../../src/core/state.js';
-import { CoordinationStore } from '../../../src/persistence/coordination.js';
+import {
+  CoordinationStore,
+  transactionBudget,
+} from '../../../src/persistence/coordination.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { identifyProcess } from '../../../src/persistence/process.js';
 import { TurnGate } from '../../fixtures/agent.js';
@@ -588,6 +591,16 @@ for (const timing of ['context usage', 'native setup'])
       });
     }
 
+    let started = false;
+
+    t.onTestFinished(
+      b.coordinator.subscribe(() => {
+        started ||= b.coordinator.snapshot.items.some(({ text }) =>
+          text.startsWith('Witch started a turn to answer'),
+        );
+      }),
+    );
+
     await refreshRequests(b.coordination);
     await b.coordinator['delivery'].drained;
     const scope = await f.memory.scopePaths(join(f.root, 'B'));
@@ -597,6 +610,49 @@ for (const timing of ['context usage', 'native setup'])
     assert.equal(saved.answer, undefined);
     assert.equal(await answer.mock.results[0]?.value, false);
     assert.deepEqual(b.a.inputs, []);
+    assert.equal(started, false);
+  });
+
+for (const ending of ['a stop', 'its time budget'])
+  test(`${ending} ends a stalled project check and refuses the answer`, async (t) => {
+    const { f, a, b, claim } = await owners(t.onTestFinished);
+    const request = await ask(a, claim, 'Same project?');
+    const memory = b.coordinator['turns']['memory'];
+    const session = b.a.sessions.at(-1)!.session;
+    const send = session.send.bind(session);
+    const reading = Promise.withResolvers<AbortSignal>();
+    const budget = new AbortController();
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+
+    vi.spyOn(session, 'send').mockImplementationOnce(async (...args) => {
+      vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) =>
+        ms === transactionBudget ? budget.signal : timeout(ms),
+      );
+
+      vi.spyOn(memory, 'scopePaths').mockImplementationOnce(
+        (_cwd, signal) =>
+          new Promise((_, reject) => {
+            assert.ok(signal);
+            reading.resolve(signal);
+            signal.addEventListener('abort', () => reject(signal.reason));
+          }),
+      );
+
+      return send(...args);
+    });
+
+    await refreshRequests(b.coordination);
+    const signal = await reading.promise;
+    assert.equal(signal.aborted, false);
+
+    if (ending === 'a stop') await b.coordinator.interrupt();
+    else budget.abort();
+
+    await b.coordinator['delivery'].drained;
+    assert.equal(signal.aborted, true);
+    assert.equal((await stored(f, request)).answer, undefined);
+    assert.deepEqual(b.a.inputs, []);
+    assert.deepEqual(answerTurns(b), []);
   });
 
 test('an owner session closed during the usage check reports no answer progress', async (t) => {

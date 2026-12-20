@@ -1027,7 +1027,10 @@ for (const runtime of ['codex', 'claude'] as const) {
     const stopping = session.interrupt();
     registered.resolve();
     await stopping;
-    assert.equal((await sending).status, 'interrupted');
+    const result = await sending;
+    assert.equal(result.status, 'interrupted');
+    // the stop came before the answer's send, so its input never went out
+    assert.equal(result.inputUnsent, true);
     assert.throws(() => process.kill(answerPid!, 0), { code: 'ESRCH' });
     assert.equal(session.closed, false);
     assert.ok((await session.skills()).length > 0);

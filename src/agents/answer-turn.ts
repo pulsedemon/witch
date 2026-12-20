@@ -52,7 +52,14 @@ export class AnswerTurn {
     };
 
     this.active = active;
-    let result: TurnResult = { status: 'interrupted', text: '' };
+
+    // a stop before the send leaves the input unsent
+    let result: TurnResult = {
+      status: 'interrupted',
+      text: '',
+      inputUnsent: true,
+    };
+
     const hidden = new Set<string>();
 
     try {

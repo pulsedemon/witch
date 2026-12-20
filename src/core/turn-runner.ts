@@ -4,7 +4,7 @@ import { settleMemory } from './memory-settlement.js';
 import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { aborted, errorMessage } from '../errors.js';
-import type { AgentSession, TurnPurpose, TurnResult } from '../agents/types.js';
+import type { AgentSession, TurnResult } from '../agents/types.js';
 import { unreadAfterBackgroundExhaustion } from '../agents/types.js';
 import type { Memory, MemoryScope } from '../memory/memory.js';
 import type { Workspace } from '../memory/workspace.js';
@@ -69,23 +69,8 @@ import {
   compactionThreshold,
   defaultCompactionPercent,
 } from './compaction-policy.js';
-
-const purposes = {
-  turn: 'user',
-  handoff: 'user',
-  answer: 'peer-answer',
-  review: 'pr-review',
-  repair: 'pr-repair',
-  merge: 'pr-merge',
-  continuation: 'review-continuation',
-  correction: 'review-correction',
-} as const satisfies Record<string, TurnPurpose>;
-
-type TurnKind = keyof typeof purposes;
-
-function unsentInput(): TurnResult {
-  return { status: 'interrupted', text: '', inputUnsent: true };
-}
+import { purposes, unsentInput, type TurnKind } from './turn-purposes.js';
+import { sameProject } from './answer-project.js';
 
 interface TurnOptions extends TurnNotice {
   placement?: TurnPlacement;
@@ -917,7 +902,7 @@ export class TurnRunner {
               : this.host.conflict(),
           blockedRepair: repair?.blocked,
           usage: this.usage.context(this.host.snapshot().agents),
-          reviewWatch: this.feedback.context(bound && !!review),
+          ...this.feedback.prompt(bound && !!review),
           pullRequest: this.coordination?.observedPullRequest(scope.project),
         });
 
@@ -1002,12 +987,16 @@ export class TurnRunner {
 
       if (provisional) saveRow();
 
-      if (!silent)
+      // an answer's row appears at its input write, after the project check that can still refuse it
+      const show = () =>
+        !silent &&
         this.host.display({
           ...row,
           text: turnNotice(prompt, { requests, review, repair, merge }),
           ...(images.length ? { images } : {}),
         });
+
+      if (!answer) show();
 
       if (!provisional) saveRow();
 
@@ -1015,6 +1004,7 @@ export class TurnRunner {
       let steering: Promise<void> | undefined;
       let sentContext: readonly string[] | undefined;
       let inputSent = false;
+      const ended = new AbortController();
 
       const choice =
         !answer && kind !== 'handoff'
@@ -1170,9 +1160,14 @@ export class TurnRunner {
               const sending = session.send(input.prompt, {
                 ...submission,
                 ...(answer && {
-                  canStart: async () =>
-                    (await this.memory.scopePaths(conversation.cwd)).project ===
-                    scope.project,
+                  canStart: () =>
+                    sameProject(
+                      this.memory,
+                      conversation.cwd,
+                      scope.project,
+                      ended.signal,
+                    ),
+                  onWrite: (kind) => kind === 'input' && show(),
                 }),
                 skill: skillCall(prompt, this.host.snapshot().skills),
                 context: turnContext,
@@ -1219,6 +1214,7 @@ export class TurnRunner {
                 await recordPeerAnswers(result, requests, this.coordination!);
             } finally {
               stopResend?.();
+              ended.abort();
             }
           }
         }
