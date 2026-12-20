@@ -38,6 +38,8 @@ export interface ClaimedReaders {
 interface Event {
   id: string;
   text: string;
+  /** `text` for a transcript notice, with GitHub-provided names escaped. */
+  markdown: string;
 }
 
 interface Watched {
@@ -69,7 +71,6 @@ const notPullRequest = (error: unknown) =>
   );
 
 const short = (commit: string) => commit.slice(0, 7);
-const describe = (events: Event[]) => events.map(({ text }) => text).join('; ');
 
 /** claim references lowercase the owner and name, while GitHub returns them as cased. */
 const same = (a: string | undefined, b: string | undefined) =>
@@ -84,7 +85,7 @@ const checkedOut = (pr: PullRequest, checkout: Checkout) =>
   (checkout.url ? same(pr.url, checkout.url) : !checkout.absent);
 
 /** backslash-escapes GitHub-provided names so the transcript's Markdown shows them as written. */
-const literal = (text: string) => text.replace(/[\\`*_[\]<>~|#]/g, '\\$&');
+const literal = (text: string) => text.replace(/[\\`*_[\]<>~|&:.]/g, '\\$&');
 
 function feedbackEvents(
   saved: FeedbackState | undefined,
@@ -99,14 +100,14 @@ function feedbackEvents(
 
   if (!unhandled.length) return [];
 
-  // a failed batch waits for the user's next prompt on that branch; any other recovers once it is checked out
+  // only the checked-out controller's recovery can tell whether a saved batch needs a retry
   const batch = !state.batch
     ? ''
     : state.batch.verifying
       ? ', waiting for verification on its branch'
-      : state.batch.reason
-        ? ', waiting for a retry on its branch'
-        : ', waiting for reconciliation on its branch';
+      : ', waiting for its review batch to resume on its branch';
+
+  const text = `${unhandled.length} unhandled review ${unhandled.length === 1 ? 'finding' : 'findings'}${batch}`;
 
   return [
     {
@@ -115,18 +116,25 @@ function feedbackEvents(
         source.pullRequest.commit,
         ...unhandled.map(({ id, version }) => `${id}@${version}`).sort(),
       ]),
-      text: `${unhandled.length} unhandled review ${unhandled.length === 1 ? 'finding' : 'findings'}${batch}`,
+      text,
+      markdown: text,
     },
   ];
 }
 
 function repairEvents(pr: PullRequest, conflict: Watched['conflict']): Event[] {
+  const found =
+    conflict && conflict.commit !== pr.commit
+      ? ` found at ${short(conflict.commit)}`
+      : '';
+
   return [
     ...(conflict
       ? [
           {
             id: JSON.stringify(['conflict', conflict.commit, conflict.base]),
-            text: `a conflict with ${conflict.base}${conflict.commit === pr.commit ? '' : ` found at ${short(conflict.commit)}`}`,
+            text: `a conflict with ${conflict.base}${found}`,
+            markdown: `a conflict with ${literal(conflict.base)}${found}`,
           },
         ]
       : []),
@@ -140,6 +148,7 @@ function repairEvents(pr: PullRequest, conflict: Watched['conflict']): Event[] {
         check.workflow,
       ]),
       text: `failed check ${checkLabel(check)}`,
+      markdown: `failed check ${literal(checkLabel(check))}`,
     })),
   ];
 }
@@ -273,31 +282,49 @@ export class ClaimedPullRequests {
     const { signal } = this.abort;
     const current = () => !this.closed && this.generation === generation;
 
+    const base = async () =>
+      (await this.readers.repository(signal)).toLowerCase().replace(/\/+$/, '');
+
     try {
       const urls = this.urls();
 
       if (!urls.length) return;
 
-      const repository = (await this.readers.repository(signal))
-        .toLowerCase()
-        .replace(/\/+$/, '');
+      const repository = await base();
 
       if (!current()) return;
 
+      this.failures.delete('');
       const inRepository = (url: string) => url.startsWith(`${repository}/`);
 
       for (const url of [...this.watched.keys()])
         if (!inRepository(url)) this.watched.delete(url);
 
       const checkout = this.host.checkout();
+      const reads: (() => void)[] = [];
 
       for (const url of urls) {
-        if (!current()) return;
-
         if (this.issues.has(url) || !inRepository(url)) continue;
 
-        await this.read(url, checkout, signal, current);
+        reads.push(await this.read(url, checkout, signal));
+
+        if (!current()) return;
       }
+
+      // a detached checkout's origin can change with no status change to say so
+      if (reads.length) {
+        const after = await base();
+
+        if (!current()) return;
+
+        if (after !== repository) {
+          this.requested = true;
+
+          return;
+        }
+      }
+
+      for (const apply of reads) apply();
     } catch (error) {
       if (current())
         this.fail(
@@ -317,103 +344,104 @@ export class ClaimedPullRequests {
     }
   }
 
+  /** reads one claimed pull request, returning the change to apply once the poll confirms its base repository. */
   private async read(
     url: string,
     checkout: Checkout,
     signal: AbortSignal,
-    current: () => boolean,
     retry = true,
-  ): Promise<void> {
+  ): Promise<() => void> {
     let pullRequest: PullRequest;
 
     try {
       pullRequest = await this.readers.pullRequest(url, signal);
     } catch (error) {
-      if (!current()) return;
-
-      if (notPullRequest(error)) {
-        this.issues.add(url);
-        this.watched.delete(url);
-      } else
-        this.fail(url, `Witch couldn't read ${url}: ${errorMessage(error)}`);
-
-      return;
+      return notPullRequest(error)
+        ? () => {
+            this.issues.add(url);
+            this.watched.delete(url);
+          }
+        : () =>
+            this.fail(
+              url,
+              `Witch couldn't read ${url}: ${errorMessage(error)}`,
+            );
     }
 
-    if (!current()) return;
-
-    this.failures.delete(url);
-
-    if (pullRequest.state !== 'OPEN' || checkedOut(pullRequest, checkout)) {
-      this.watched.delete(url);
-
-      return;
-    }
-
-    const previous = this.watched.get(url);
     const reviews = `reviews:${url}`;
-    let feedback: Event[] | undefined;
+
+    const drop = () => {
+      this.failures.delete(url);
+      this.failures.delete(reviews);
+      this.watched.delete(url);
+    };
+
+    if (pullRequest.state !== 'OPEN' || checkedOut(pullRequest, checkout))
+      return drop;
+
+    let source: GitHubReviews | undefined;
+    let failure: string | undefined;
 
     try {
-      const source = await this.readers.reviews(pullRequest, signal);
-
-      if (!current()) return;
-
-      this.failures.delete(reviews);
-
-      if (same(source.pullRequest.url, pullRequest.url)) {
-        if (source.pullRequest.state !== 'OPEN') {
-          this.watched.delete(url);
-
-          return;
-        }
-
-        // a push between the reads leaves the first read's checks and mergeability on a superseded head
-        if (source.pullRequest.commit !== pullRequest.commit)
-          return retry
-            ? this.read(url, checkout, signal, current, false)
-            : undefined;
-
-        feedback = feedbackEvents(this.host.saved(pullRequest.url), source);
-      }
+      source = await this.readers.reviews(pullRequest, signal);
     } catch (error) {
-      if (!current()) return;
-
-      this.fail(
-        reviews,
-        `Witch couldn't read review feedback on ${pullRequest.url}: ${errorMessage(error)}`,
-      );
+      failure = `Witch couldn't read review feedback on ${pullRequest.url}: ${errorMessage(error)}`;
     }
 
-    // reviews that didn't match this read keep the last feedback at the same head, and keep its notices
-    feedback ??=
-      previous?.pullRequest.commit === pullRequest.commit
-        ? previous.feedback
-        : [];
+    const confirmed =
+      source && same(source.pullRequest.url, pullRequest.url)
+        ? source
+        : undefined;
 
-    // an uncomputed read keeps the last confirmed conflict, as the checked-out watch does
-    const conflict =
-      pullRequest.mergeable === 'CONFLICTING'
-        ? { commit: pullRequest.commit, base: pullRequest.base }
-        : pullRequest.mergeable === 'UNKNOWN'
-          ? previous?.conflict
-          : undefined;
+    if (confirmed && confirmed.pullRequest.state !== 'OPEN') return drop;
 
-    const events = [...repairEvents(pullRequest, conflict), ...feedback];
-    const fresh = events.some(({ id }) => !previous?.noticed.has(id));
+    // a push or retarget between the reads leaves the first read's checks and mergeability superseded
+    if (
+      confirmed &&
+      (confirmed.pullRequest.commit !== pullRequest.commit ||
+        confirmed.pullRequest.base !== pullRequest.base)
+    )
+      return retry ? this.read(url, checkout, signal, false) : drop;
 
-    this.watched.set(url, {
-      pullRequest,
-      ...(conflict ? { conflict } : {}),
-      feedback,
-      events,
-      noticed: new Set(events.map(({ id }) => id)),
-    });
+    return () => {
+      this.failures.delete(url);
 
-    if (fresh)
-      this.host.notice(
-        `Claimed pull request #${pullRequest.number} at ${short(pullRequest.commit)} has ${literal(describe(events))}. Its branch ${literal(pullRequest.branch)} isn't checked out, so Witch handles it only once it is.`,
-      );
+      if (failure) this.fail(reviews, failure);
+      else this.failures.delete(reviews);
+
+      const previous = this.watched.get(url);
+
+      // reviews that didn't match this read keep the last feedback at the same head, and keep its notices
+      const feedback = confirmed
+        ? feedbackEvents(this.host.saved(pullRequest.url), confirmed)
+        : previous?.pullRequest.commit === pullRequest.commit
+          ? previous.feedback
+          : [];
+
+      // an uncomputed read keeps the last confirmed conflict, as the checked-out watch does
+      const conflict =
+        pullRequest.mergeable === 'CONFLICTING'
+          ? { commit: pullRequest.commit, base: pullRequest.base }
+          : pullRequest.mergeable === 'UNKNOWN'
+            ? previous?.conflict
+            : undefined;
+
+      const events = [...repairEvents(pullRequest, conflict), ...feedback];
+      const fresh = events.some(({ id }) => !previous?.noticed.has(id));
+
+      this.watched.set(url, {
+        pullRequest,
+        ...(conflict ? { conflict } : {}),
+        feedback,
+        events,
+        noticed: new Set(events.map(({ id }) => id)),
+      });
+
+      if (fresh)
+        this.host.notice(
+          `Claimed pull request #${pullRequest.number} at ${short(pullRequest.commit)} has ${events.map(({ markdown }) => markdown).join('; ')}. Its branch ${literal(pullRequest.branch)} isn't checked out, so Witch handles it only once it is.`,
+        );
+    };
   }
 
   private fail(url: string, text: string): void {

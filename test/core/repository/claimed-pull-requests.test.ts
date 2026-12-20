@@ -262,6 +262,20 @@ test('claim URLs match the cased URL GitHub returns, and its saved feedback', as
   assert.deepEqual(h.reads, [url(4), url(5)]);
 });
 
+test('a repository lookup that fails again after recovering gives another notice', async (t) => {
+  const h = harness([ref(2)]);
+  t.onTestFinished(() => h.watch.close());
+  h.pulls.set(url(2), pr(2));
+  h.setRepository(new Error('gh: not logged in'));
+  h.watch.update();
+  await h.settle();
+  h.setRepository('https://github.com/team/project');
+  await h.poll();
+  h.setRepository(new Error('gh: not logged in'));
+  await h.poll();
+  assert.equal(h.notices.length, 2);
+});
+
 test('a failed repository lookup watches nothing and gives one notice', async (t) => {
   const h = harness([ref(2)]);
   t.onTestFinished(() => h.watch.close());
@@ -309,7 +323,7 @@ test('a reference that leaves the claim stops being reported, and a read in flig
   assert.ok(h.notices.slice(before).every((text) => !text.includes('#3 ')));
 });
 
-test('blocked feedback is reported, and a saved batch says whether it waits for reconciliation or a retry', async (t) => {
+test('blocked feedback is reported, and a saved batch says it resumes on its branch', async (t) => {
   const h = harness([ref(4)]);
   t.onTestFinished(() => h.watch.close());
   const pull = pr(4);
@@ -335,26 +349,8 @@ test('blocked feedback is reported, and a saved batch says whether it waits for 
   await h.settle();
 
   assert.deepEqual(h.notices, [
-    `Claimed pull request #4 at 4444444 has 2 unhandled review findings, waiting for reconciliation on its branch. Its branch feat/4 isn't checked out, so Witch handles it only once it is.`,
+    `Claimed pull request #4 at 4444444 has 2 unhandled review findings, waiting for its review batch to resume on its branch. Its branch feat/4 isn't checked out, so Witch handles it only once it is.`,
   ]);
-
-  const saved = h.saved.get(url(4))!;
-
-  h.saved.set(url(4), {
-    ...saved,
-    batch: {
-      ...saved.batch!,
-      items: saved.items.map(({ id, version }) => ({ id, version })),
-      reason: 'push failed',
-    },
-  });
-
-  await h.poll();
-
-  assert.match(
-    h.watch.context()[0]!,
-    /2 unhandled review findings, waiting for a retry on its branch/,
-  );
 });
 
 test('an event that clears and returns at the same head is reported again while another event stays', async (t) => {
@@ -380,7 +376,7 @@ test('an event that clears and returns at the same head is reported again while 
   assert.match(h.notices[1]!, /a conflict with main; failed check verify/);
 });
 
-test('reviews at another head or a failed reviews read keep the conflict and check events and the last feedback at that head', async (t) => {
+test('a failed reviews read keeps the check events and the last feedback at that head, and reviews at another head drop the superseded read', async (t) => {
   const h = harness([ref(4)]);
   t.onTestFinished(() => h.watch.close());
   const pull = pr(4, { failed: [{ name: 'verify' }] });
@@ -388,14 +384,6 @@ test('reviews at another head or a failed reviews read keep the conflict and che
   h.sources.set(url(4), reviews(pull));
   h.watch.update();
   await h.settle();
-
-  assert.match(
-    h.watch.context()[0]!,
-    /"events":\["failed check verify","2 unhandled review findings"\]/,
-  );
-
-  h.sources.set(url(4), reviews({ ...pull, commit: 'e'.repeat(40) }, false));
-  await h.poll();
 
   assert.match(
     h.watch.context()[0]!,
@@ -429,6 +417,36 @@ test('reviews at another head or a failed reviews read keep the conflict and che
   h.sources.set(url(4), new Error('graphql timeout'));
   await h.poll();
   assert.equal(h.notices.length, 4);
+  h.sources.set(url(4), reviews({ ...moved, commit: 'e'.repeat(40) }, false));
+  await h.poll();
+  assert.deepEqual(h.watch.context(), []);
+});
+
+test('a retarget between the pull request and reviews reads publishes nothing for the old base', async (t) => {
+  const h = harness([ref(2)]);
+  t.onTestFinished(() => h.watch.close());
+  const pull = pr(2, { mergeable: 'CONFLICTING' });
+  h.pulls.set(url(2), pull);
+  h.sources.set(url(2), reviews({ ...pull, base: 'release' }, false));
+  h.watch.update();
+  await h.settle();
+  assert.deepEqual(h.notices, []);
+  assert.deepEqual(h.watch.context(), []);
+});
+
+test("an origin change during a detached checkout's poll publishes nothing from the old repository", async (t) => {
+  const h = harness([ref(2)]);
+  t.onTestFinished(() => h.watch.close());
+  h.pulls.set(url(2), pr(2, { mergeable: 'CONFLICTING' }));
+  h.state.checkout = { branch: 'HEAD', absent: true };
+  const release = h.hold();
+  h.watch.update(true);
+  await h.settle();
+  h.setRepository('https://github.com/other/project');
+  release();
+  await h.settle();
+  assert.deepEqual(h.notices, []);
+  assert.deepEqual(h.watch.context(), []);
 });
 
 test('a conflict stays through uncomputed reads, attributed to the head it was found at', async (t) => {
@@ -656,14 +674,17 @@ test('GitHub names in a notice show as written', async (t) => {
 
   h.pulls.set(
     url(3),
-    pr(3, { branch: 'feat/__x__', failed: [{ name: '_verify_' }] }),
+    pr(3, {
+      branch: 'feat/__x__',
+      failed: [{ name: '_verify_' }, { name: 'api&amp;cli' }],
+    }),
   );
 
   h.watch.update();
   await h.settle();
 
   assert.deepEqual(h.notices, [
-    String.raw`Claimed pull request #3 at 3333333 has failed check \_verify\_. Its branch feat/\_\_x\_\_ isn't checked out, so Witch handles it only once it is.`,
+    String.raw`Claimed pull request #3 at 3333333 has failed check \_verify\_; failed check api\&amp;cli. Its branch feat/\_\_x\_\_ isn't checked out, so Witch handles it only once it is.`,
   ]);
 });
 
