@@ -8,9 +8,9 @@ on:
     - cron: '23 5 * * 1'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  # a later push to main must not cancel the scan of an earlier commit
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # each push and scheduled run gets its own group, so a later one never cancels or displaces an earlier commit's scan
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   analyze:
@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # a major tag: nothing here bumps a pinned SHA, and a pin would freeze the CodeQL release
+      # a major tag: nothing here bumps a pinned SHA, so a pin would stop the action's updates
       - uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
