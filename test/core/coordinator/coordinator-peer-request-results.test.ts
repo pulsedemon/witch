@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import type { FileHandle } from 'node:fs/promises';
 import { access, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { test, vi } from 'vitest';
+import { beforeEach, test, vi } from 'vitest';
 import { ClaudeAdapter } from '../../../src/agents/claude/adapter.js';
 import { CodexAdapter } from '../../../src/agents/codex/adapter.js';
 import { unreportedContextCatalog } from '../../fixtures/codex-adapter.js';
@@ -28,11 +29,10 @@ import {
   holdLedgerUntilDeadline,
   pauseDiscovery,
   refreshRequests,
-  serveControlRequests,
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { onChange, until, within } from '../../fixtures/within.js';
+import { onChange, within } from '../../fixtures/within.js';
 import { pullRequest, repositoryRead } from '../../fixtures/repository.js';
 import type { Client } from '../../fixtures/coordinator-peer-requests.js';
 import {
@@ -44,9 +44,13 @@ import {
   owners,
   refreshed,
   secret,
+  servePeerRequests,
   settled,
   stored,
+  waitForAnswers,
 } from '../../fixtures/coordinator-peer-requests.js';
+
+beforeEach(servePeerRequests);
 
 async function answer(client: Client, request: PeerRequest, message: string) {
   const result = await callControl(await client.binding(), {
@@ -87,17 +91,11 @@ test('answer turns keep pending context, handoffs, merges and answers, and the c
 
   const own = await ask(b, await claimed(a, 'a-work'), 'From B?');
   await answer(a, own, 'From A');
-
-  await until('merge and answer reach the owner', async () => {
-    await refreshed(b);
-    const id = b.coordinator.snapshot.conversation!.id;
-
-    return (
-      b.coordination.events.mergeEvents(id).length === 1 &&
-      !!notice(b, `peer-answer/${own.id}`)
-    );
-  });
-
+  await a.coordination.events.publishMerges();
+  await refreshed(b);
+  const id = b.coordinator.snapshot.conversation!.id;
+  assert.equal(b.coordination.events.mergeEvents(id).length, 1);
+  assert.ok(notice(b, `peer-answer/${own.id}`));
   const session = b.b.sessions.at(-1)!.session;
   const send = session.send;
 
@@ -122,9 +120,10 @@ test('answer turns keep pending context, handoffs, merges and answers, and the c
   await ask(a, claim, 'Answer now?');
   await refreshed(b);
 
-  await until(
-    'answer turn',
+  await onChange(
+    b.coordinator.subscribe,
     () => b.b.inputs.some(({ author }) => author === 'witch') && settled(b),
+    t.signal,
   );
 
   assert.equal(b.b.compactions.length, 1);
@@ -202,7 +201,7 @@ test("the owner's control requests are admitted while an automatic answer is in 
   );
 
   gate.open();
-  await until('owner settled', () => settled(b));
+  await onChange(b.coordinator.subscribe, () => settled(b), t.signal);
   assert.equal((await stored(f, request)).answer?.message, 'Mid-turn');
 
   assert.equal(
@@ -344,7 +343,7 @@ test('peer notices escape peer text', async (t) => {
   );
 
   await refreshed(b);
-  await until('answer turn', () => answerTurns(b).length === 1 && settled(b));
+  await waitForAnswers(b, t.signal);
   const about = 'about task:\\[x\\](https://example.com)';
 
   assert.equal(
@@ -365,7 +364,7 @@ test('invalid native answers publish nothing and consume their one automatic att
   b.a.peerReply = () => '{"answers":[]}';
   const request = await ask(a, claim, 'Malformed?');
   await refreshed(b);
-  await until('failed answer', () => answerTurns(b).length === 1 && settled(b));
+  await waitForAnswers(b, t.signal);
   const stored = await f.registry.peerRequests(request.project, request.to);
   assert.ok(stored.find(({ id }) => id === request.id)?.attemptedAt);
   assert.equal(stored.find(({ id }) => id === request.id)?.answer, undefined);
@@ -409,13 +408,7 @@ test('an answer whose write runs out of time waiting for the ledger is recorded 
 
   try {
     await refreshed(b);
-
-    await until(
-      'answer turn',
-      () => answerTurns(b).length === 1 && settled(b),
-      300,
-    );
-
+    await waitForAnswers(b, t.signal);
     await held();
     // an immediate retry would hold the turn's end for another deadline
     assert.equal(writes.mock.calls.length, 1);
@@ -454,7 +447,7 @@ test('a queued answer leaves a reply recorded by hand in place', async (t) => {
 
   const request = await ask(a, claim, 'Which port?');
   await refreshed(b);
-  await until('answer turn', () => answerTurns(b).length === 1 && settled(b));
+  await waitForAnswers(b, t.signal);
   await answer(b, request, 'Manual');
 
   for (const tick of refreshes) tick();
@@ -474,7 +467,7 @@ test('an answer write that fails for another reason fails the turn and queues no
 
   const request = await ask(a, claim, 'Which port?');
   await refreshed(b);
-  await until('failed answer', () => answerTurns(b).length === 1 && settled(b));
+  await waitForAnswers(b, t.signal);
 
   assert.ok(
     b.coordinator.snapshot.items.some(
@@ -497,13 +490,12 @@ test('a queued answer whose last write fails at close fails the close', async (t
 
   const request = await ask(a, claim, 'Which port?');
   await refreshed(b);
-  await until('answer turn', () => answerTurns(b).length === 1 && settled(b));
+  await waitForAnswers(b, t.signal);
   await assert.rejects(b.coordinator.close(), /disk full/);
   assert.equal((await stored(f, request)).answer, undefined);
 });
 
 test('a queued answer still held by a busy ledger at close is recorded by the next Witch to start', async (t) => {
-  serveControlRequests();
   const { a, b, claim, f } = await owners(t.onTestFinished);
   const write = b.coordination.answerPeers.bind(b.coordination);
   let release: (() => Promise<void>) | undefined;
@@ -525,13 +517,7 @@ test('a queued answer still held by a busy ledger at close is recorded by the ne
 
   try {
     await refreshRequests(b.coordination);
-
-    await onChange(
-      b.coordinator.subscribe,
-      () => answerTurns(b).length === 1 && settled(b),
-      t.signal,
-    );
-
+    await waitForAnswers(b, t.signal);
     // the claim release also waits on the held ledger
     await assert.rejects(b.coordinator.close(), DeadlineExpired);
     assert.equal((await stored(f, request)).answer, undefined);
@@ -553,16 +539,14 @@ test('a queued answer whose write fails during /clear is recorded on a later tic
 
   const request = await ask(a, claim, 'Which port?');
   await refreshed(b);
-  await until('answer turn', () => answerTurns(b).length === 1 && settled(b));
+  await waitForAnswers(b, t.signal);
   await b.coordinator.clear();
   assert.equal((await stored(f, request)).answer, undefined);
 
   for (const tick of refreshes) tick();
 
-  await until(
-    'recorded answer',
-    async () => (await stored(f, request)).answer !== undefined,
-  );
+  await b.coordination['writes']['flushing'];
+  assert.ok((await stored(f, request)).answer);
 });
 
 test('a failed turn cleanup still removes the request file', async (t) => {
@@ -575,16 +559,60 @@ test('a failed turn cleanup still removes the request file', async (t) => {
   await ask(a, claim, 'Cleanup?');
   await refreshed(b);
 
-  await until(
-    'reported cleanup failure',
+  await onChange(
+    b.coordinator.subscribe,
     () =>
       b.coordinator.snapshot.error === 'Turn cleanup failed' &&
       !b.coordinator.snapshot.answering,
+    t.signal,
   );
 
   await assert.rejects(access(answerTurns(b)[0]!.answer!.requestFile), {
     code: 'ENOENT',
   });
+});
+
+test('a committed admission reports a lock close failure and answers once', async (t) => {
+  const { f, a, b, claim } = await owners(t.onTestFinished);
+  const request = await ask(a, claim, 'Still there?');
+
+  const registry = b.coordination['registry'] as unknown as {
+    lock(deadline: number): Promise<FileHandle>;
+  };
+
+  const lock = registry.lock.bind(registry);
+  const errors = new Set<string>();
+
+  t.onTestFinished(
+    b.coordination.subscribe(() => {
+      const { error } = b.coordination.snapshot;
+
+      if (error) errors.add(error);
+    }),
+  );
+
+  vi.spyOn(registry, 'lock').mockImplementationOnce(async (deadline) => {
+    const handle = await lock(deadline);
+    const close = handle.close.bind(handle);
+
+    vi.spyOn(handle, 'close').mockImplementationOnce(async () => {
+      await close();
+
+      throw new Error('Peer lock close failed');
+    });
+
+    return handle;
+  });
+
+  await refreshRequests(b.coordination);
+  await b.coordinator['delivery'].drained;
+  const saved = await stored(f, request);
+  assert.ok(errors.has('Peer lock close failed'));
+  assert.ok(saved.attemptedAt);
+  assert.equal(saved.answer?.message, 'Done.');
+  await refreshed(b);
+  await b.coordinator['delivery'].drained;
+  assert.equal(answerTurns(b).length, 1);
 });
 
 test('a failed admission clears and retries', async (t) => {
@@ -606,9 +634,9 @@ test('a failed admission clears and retries', async (t) => {
 
   const request = await ask(a, claim, 'Retry?');
   await refreshed(b);
-  await until('admission failure', () => failed && settled(b));
+  await onChange(b.coordinator.subscribe, () => failed && settled(b), t.signal);
   await refreshed(b);
-  await until('answer turn', () => answerTurns(b).length === 1 && settled(b));
+  await waitForAnswers(b, t.signal);
   assert.equal(attempts.mock.calls.length, 2);
   assert.equal(b.coordination.snapshot.error, undefined);
   assert.ok((await stored(f, request)).attemptedAt);
@@ -633,14 +661,10 @@ test('a failed peer request read reports and clears', async (t) => {
 
   await ask(a, claim, 'Readable?');
   await refreshed(b);
-
-  await until('read failure', () =>
-    (b.coordination.snapshot.error ?? '').includes('Peer requests unreadable'),
-  );
-
+  assert.match(b.coordination.snapshot.error ?? '', /Peer requests unreadable/);
   assert.deepEqual(answerTurns(b), []);
   await refreshed(b);
-  await until('answer turn', () => answerTurns(b).length === 1 && settled(b));
+  await waitForAnswers(b, t.signal);
   assert.equal(b.coordination.snapshot.error, undefined);
 });
 
@@ -660,7 +684,7 @@ test('a failed merge read leaves peer requests flowing', async (t) => {
   const request = await ask(a, claim, 'Despite merges?');
   await refreshed(b);
   assert.match(b.coordination.snapshot.error ?? '', /Merge events unreadable/);
-  await until('answer turn', () => answerTurns(b).length === 1 && settled(b));
+  await waitForAnswers(b, t.signal);
   assert.ok(notice(b, `peer-request/${request.id}`));
 });
 
@@ -689,12 +713,9 @@ test('a failed peer request read leaves merge events flowing', async (t) => {
     }),
   );
 
-  await until('merge reaches the owner', async () => {
-    await refreshed(b);
-
-    return b.coordination.events.mergeEvents(owner).length === 1;
-  });
-
+  await a.coordination.events.publishMerges();
+  await refreshed(b);
+  assert.equal(b.coordination.events.mergeEvents(owner).length, 1);
   assert.match(b.coordination.snapshot.error ?? '', /Peer requests unreadable/);
 });
 
@@ -703,12 +724,6 @@ test("an answer turn keeps a user turn's completion notice on time", async (t) =
 
   const schedule = await NotificationSchedule.open(
     join(await scratch('witch-peer-notify-'), 'notifications'),
-  );
-
-  // a recent alert defers the next one past the answer turn's start
-  await schedule.attempt(
-    () => 'earlier alert',
-    () => {},
   );
 
   const output: string[] = [];
@@ -731,15 +746,28 @@ test("an answer turn keeps a user turn's completion notice on time", async (t) =
   await refreshed(b);
   const answering = new TurnGate();
   b.a.gate = answering;
-  user.open();
-  await answering.entered;
+  t.onTestFinished(() => answering.open());
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'hrtime'] });
 
-  await until(
-    'completion notice',
-    () => output.some((data) => data.includes('Turn complete')),
-    250,
+  t.onTestFinished(() => {
+    vi.useRealTimers();
+  });
+
+  // a recent alert defers the next one past the answer turn's start
+  await schedule.attempt(
+    () => 'earlier alert',
+    () => {},
   );
 
+  const attempts = vi.spyOn(schedule, 'attempt');
+  user.open();
+  await answering.entered;
+  const retry = await attempts.mock.results[0]?.value;
+  assert.ok(retry && retry > 0);
+  assert.ok(!output.some((data) => data.includes('Turn complete')));
+  vi.advanceTimersByTime(retry);
+  await attempts.mock.results[1]?.value;
+  assert.ok(output.some((data) => data.includes('Turn complete')));
   assert.equal(b.coordinator.snapshot.answering, true);
   answering.open();
   await working;
@@ -796,17 +824,17 @@ async function nativeOwner(
 
   const claim = await claimed(owner, 'native-work');
 
-  const answerTurn = async () => {
+  const answerTurn = async (signal: AbortSignal) => {
     const request = await ask(source, claim, `Native? ${secret}`);
     await refreshed(owner);
 
-    await until(
-      'native answer turn',
+    await onChange(
+      owner.coordinator.subscribe,
       () =>
         owner.coordinator.snapshot.items.some(({ text }) =>
           text.startsWith('Witch started a turn to answer'),
         ) && settled(owner),
-      500,
+      signal,
     );
 
     assert.equal(owner.coordinator.snapshot.error, undefined);
@@ -830,7 +858,7 @@ test("Claude answer turns are labeled as Witch's", async (t) => {
   const user = await typedSend(cwd);
   assert.match(user.context, /Delegate work only through Witch/);
   assert.equal(user.prompt, 'user turn');
-  const request = await answerTurn();
+  const request = await answerTurn(t.signal);
   const input = await content();
   assert.ok(input.endsWith(`Witch request:\n${answerInstruction}`));
   assert.ok(input.includes(request.id));
@@ -845,7 +873,7 @@ test("Claude answer turns are labeled as Witch's", async (t) => {
 
 test('Codex answer turns keep peer text out of native input', async (t) => {
   const { cwd, answerTurn } = await nativeOwner(t.onTestFinished, 'codex');
-  const request = await answerTurn();
+  const request = await answerTurn(t.signal);
 
   const injection = JSON.parse(
     await readFile(join(cwd, 'context.json'), 'utf8'),
