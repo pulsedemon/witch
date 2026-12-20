@@ -6,16 +6,19 @@ import { Memory } from '../../../src/memory/memory.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import type { RegisterCleanup } from '../../fixtures/cleanup.js';
-import { unitCoordinationFixture } from '../../fixtures/coordination.js';
+import { when } from '../../fixtures/coordinator.js';
 import {
-  answerTurns,
+  refreshRequests,
+  unitCoordinationFixture,
+} from '../../fixtures/coordination.js';
+import {
   ask,
   owners,
-  refreshed,
+  servePeerRequests,
   settled,
+  waitForAnswers,
 } from '../../fixtures/coordinator-peer-requests.js';
 import type { Client } from '../../fixtures/coordinator-peer-requests.js';
-import { until } from '../../fixtures/within.js';
 
 /** the binding the restored context's control command names, as an agent reading it would use it. */
 function prefixBinding(context: string | undefined): ControlBinding {
@@ -47,12 +50,13 @@ async function started(register: RegisterCleanup) {
   const f = await unitCoordinationFixture(orderedCleanup(register));
   const a = await f.start();
   await a.coordinator.send('first');
-  await until('first turn', () => a.coordinator.snapshot.phase === 'idle');
+  await when(a.coordinator, () => a.coordinator.snapshot.phase === 'idle');
 
   return a;
 }
 
 test('a compaction in a run the agent starts on its own restores the current prefix, which registers an opened pull request', async (t) => {
+  servePeerRequests();
   const a = await started(t.onTestFinished);
   const { options } = a.a.sessions.at(-1)!;
   options.onEvent({ type: 'running', running: true });
@@ -142,7 +146,7 @@ test("a turn's reader covers the idle one while it runs and hands back when it e
   };
 
   await a.coordinator.send('throws');
-  await until('failed turn', () => a.coordinator.snapshot.phase === 'idle');
+  await when(a.coordinator, () => a.coordinator.snapshot.phase === 'idle');
   assert.equal(a.a.compactionReaders.length, 1);
   assert.deepEqual(prefixBinding(await hook(a)), await a.binding());
 });
@@ -163,13 +167,14 @@ test("Witch's own /compact restores the current prefix", async (t) => {
 });
 
 test("an owner session's compaction during a peer answer restores the owner's prefix and steers nothing", async (t) => {
+  servePeerRequests();
   const { a, b, claim } = await owners(t.onTestFinished);
   await b.coordinator.send('first');
-  await until('first turn', () => settled(b));
+  await when(b.coordinator, () => settled(b));
   const gate = new TurnGate();
   b.a.gate = gate;
   await ask(a, claim, 'Which port?');
-  await refreshed(b);
+  await refreshRequests(b.coordination);
   await gate.entered;
   assert.equal(b.coordinator.snapshot.answering, true);
   assert.equal(b.coordinator.snapshot.phase, 'running');
@@ -179,6 +184,6 @@ test("an owner session's compaction during a peer answer restores the owner's pr
   const steers = b.a.contextSteers.length;
   b.a.sessions.at(-1)!.options.onEvent({ type: 'compacted' });
   gate.open();
-  await until('answered', () => answerTurns(b).length === 1 && settled(b));
+  await waitForAnswers(b, t.signal);
   assert.equal(b.a.contextSteers.length, steers);
 });
