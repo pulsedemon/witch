@@ -1,6 +1,6 @@
 import { constants, type BigIntStats } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { errorMessage } from '../../errors.js';
 import { gone, unlessGone } from '../../persistence/json.js';
@@ -147,12 +147,29 @@ function targetState(root: string, cwd: string, snapshot: Snapshot) {
   };
 }
 
+/** the local references mechanical checks read, which a working-tree copy can omit. */
+export async function checkedReferences(
+  cwd: string,
+  root: string,
+  control: string,
+  snapshot: Snapshot,
+  signal: AbortSignal,
+) {
+  return referenceState(
+    await localReferences(cwd, root, snapshot, signal),
+    root,
+    control,
+    snapshot.metadata,
+    signal,
+  );
+}
+
 /** references to targets use the target snapshot. other local links and citations may resolve to ignored files. */
 async function referenceState(
   paths: Iterable<string>,
   root: string,
   control: string,
-  snapshot: Snapshot,
+  targets: Snapshot['metadata'],
   signal: AbortSignal,
 ) {
   const inputs = new Map<
@@ -169,11 +186,19 @@ async function referenceState(
       if (!insideDirectory(root, path) || insideDirectory(control, path))
         return null;
 
-      if (snapshot.metadata.has(path)) return { path };
+      if (targets.has(path)) return { path };
 
       const stat = await unlessGone(lstat(path, { bigint: true }));
 
-      if (stat) return { path, identity: identity(stat) };
+      if (!stat) return;
+
+      // saving a file inside a linked directory changes its size and ctime, not what a link to it checks
+      return {
+        path,
+        identity: stat.isDirectory()
+          ? [stat.dev, stat.ino, stat.mode].join(':')
+          : identity(stat),
+      };
     }, signal);
 
     inputs.set(file, state);
@@ -182,11 +207,31 @@ async function referenceState(
   return inputs;
 }
 
+type References = Awaited<ReturnType<typeof referenceState>>;
+
+async function checkReferences(
+  references: References,
+  root: string,
+  control: string,
+  targets: Snapshot['metadata'],
+  signal: AbortSignal,
+) {
+  const current = await referenceState(
+    references.keys(),
+    root,
+    control,
+    targets,
+    signal,
+  );
+
+  if (!isDeepStrictEqual(references, current)) throw new CheckoutChanged();
+}
+
 export interface ScreenedReview {
   root: string;
   git: string[];
   targets: ReturnType<typeof targetState>;
-  references?: Awaited<ReturnType<typeof referenceState>>;
+  references?: References;
   listing?: Listing;
 }
 
@@ -247,15 +292,14 @@ export async function captureScreen(
   const targets = targetState(root, cwd, snapshot);
   const screen: ScreenedReview = { root, git, targets, listing };
 
-  if (git.length) {
-    screen.references = await referenceState(
-      await localReferences(cwd, root, snapshot, signal),
+  if (git.length)
+    screen.references = await checkedReferences(
+      cwd,
       root,
       control,
       snapshot,
       signal,
     );
-  }
 
   return screen;
 }
@@ -284,27 +328,17 @@ export async function checkCorrectionInputs(
     cwd,
     control,
     signal,
-    screen,
+    references,
   }: {
     root: string;
     cwd: string;
     control: string;
     signal: AbortSignal;
-    screen?: ScreenedReview;
+    references?: References;
   },
 ) {
-  if (screen?.references) {
-    const current = await referenceState(
-      screen.references.keys(),
-      root,
-      control,
-      snapshot,
-      signal,
-    );
-
-    if (!isDeepStrictEqual(screen.references, current))
-      throw new CheckoutChanged();
-  }
+  if (references)
+    await checkReferences(references, root, control, snapshot.metadata, signal);
 
   const live = await read().catch((error: unknown) => {
     if (!signal.aborted && (gone(error) || error instanceof ReviewInputError))
@@ -418,6 +452,13 @@ async function checkCheckout(
   return sources;
 }
 
+/** the paths and file identities a later working-tree copy must still match. */
+export const checkoutListing = (
+  root: string,
+  excluded: readonly string[],
+  signal: AbortSignal,
+) => checkCheckout(root, excluded, signal, new Map(), undefined);
+
 export function reviewContext({
   root,
   git,
@@ -441,7 +482,7 @@ export function reviewContext({
   listing?: Listing;
   refused?: (kind: StagingKind) => void;
 }) {
-  if (!tip && (feedback || !git.length)) return;
+  if (!tip && !git.length) return;
 
   const kind = tip ? 'committed review context' : 'working-tree copy';
   const denied = [root, ...git];
@@ -453,9 +494,15 @@ export function reviewContext({
   );
 
   function failed(error: unknown): never {
-    if (feedback || error instanceof CheckoutChanged) throw error;
+    if (error instanceof CheckoutChanged || (feedback && tip)) throw error;
 
-    stagingFailure(error, signal, () => refused?.(kind), kind);
+    // the push rule's staging exception applies only outside review-feedback turns
+    stagingFailure(
+      error,
+      signal,
+      feedback ? undefined : () => refused?.(kind),
+      kind,
+    );
   }
 
   if (hidden(directory, denied))
@@ -465,10 +512,15 @@ export function reviewContext({
       ),
     );
 
+  let references: References | undefined;
+
   async function checkSources(
     targets: Snapshot['metadata'],
     checking: AbortSignal,
   ) {
+    if (references)
+      await checkReferences(references, root, control, targets, checking);
+
     if (!listing) return;
 
     await checkCheckout(root, excluded, checking, targets, listing);
@@ -539,6 +591,30 @@ export function reviewContext({
     denied,
     checkSources,
     retained,
+    /** references a copy can omit, which every later source check compares too. */
+    watchReferences(checked: References) {
+      references = checked;
+    },
+    /** watched references found in the checkout whose linked path the staged copy lacks, relative to the root. */
+    async uncopiedReferences(checking: AbortSignal) {
+      const uncopied = new Set<string>();
+
+      // a link through an omitted symbolic link is missing from the copy even when its destination is copied
+      for (const [file, state] of references ?? []) {
+        if (!state) continue;
+
+        const path = relative(root, file);
+
+        const copied = await interruptibleRead(
+          () => unlessGone(lstat(join(destination, path))),
+          checking,
+        );
+
+        if (!copied) uncopied.add(path);
+      }
+
+      return [...uncopied];
+    },
     async stage(snapshot: Snapshot, track: (finished: Promise<void>) => void) {
       if (tip)
         return committedReviewContext(

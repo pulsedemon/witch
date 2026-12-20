@@ -15,7 +15,7 @@ import {
   parseDeclines,
   parseExpansion,
   parseRepairCorrection,
-} from '../../../src/core/review/review.js';
+} from '../../../src/core/review/correction-replies.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { when } from '../../fixtures/coordinator.js';
 import { git } from '../../fixtures/git.js';

@@ -18,14 +18,16 @@ import {
   correctionPrompt,
   findingsResend,
   parseFileReview,
-  parseDeclines,
   parseFindings,
-  parseRepairCorrection,
   readCompletedReceipt,
   reviewerCommand,
   reviewerFindings,
   reviewDiff,
 } from '../../../src/core/review/review.js';
+import {
+  parseDeclines,
+  parseRepairCorrection,
+} from '../../../src/core/review/correction-replies.js';
 import type { Finding } from '../../../src/core/review/review.js';
 import { identity } from '../../fixtures/git.js';
 import { git } from '../../fixtures/memory.js';
