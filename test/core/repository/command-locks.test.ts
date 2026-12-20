@@ -263,8 +263,9 @@ test('a command the guard stops at its timeout fails even when it exits cleanly'
 
   const command = await guarded(
     signal,
+    // a second SIGTERM can arrive after Perl restores the default handler during normal exit.
     () =>
-      `exec /usr/bin/perl -MPOSIX -e '$SIG{TERM} = sub { exit 0 }; $| = 1; print "ready"; POSIX::pause()'`,
+      `exec /usr/bin/perl -MPOSIX -e '$SIG{TERM} = sub { POSIX::_exit(0) }; $| = 1; print "ready"; POSIX::pause()'`,
     { timeout: 100, probe: true },
   );
 
@@ -355,9 +356,9 @@ sleep 1 while -e $ARGV[0];
 
   const parent = await command.logged((line) => /^parent [1-9]\d*$/.test(line));
   await command.exited();
-  assert.equal(command.settled(), false, 'the parent still holds the pipes');
   await command.lock.close();
   assert.equal(await command.free(), true);
+  assert.equal(command.settled(), false, 'the parent still holds the pipes');
   process.kill(Number(parent.slice(7)), 'SIGTERM');
   await command.run;
 });
