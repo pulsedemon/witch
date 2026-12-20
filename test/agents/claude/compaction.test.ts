@@ -67,6 +67,29 @@ test('scripted Claude delivers each frame batch once without directory notificat
   );
 });
 
+test('scripted Claude accepts a frame delivered despite a failed IPC wake', async (t) => {
+  const f = await scriptedFixture('compaction');
+  t.onTestFinished(() => f.session.close());
+
+  const wake = vi.spyOn(f.child, 'send').mockImplementationOnce((...args) => {
+    const callback = args.at(-1);
+    assert.ok(typeof callback === 'function');
+    callback(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+
+    return false;
+  });
+
+  await f.emit(idle);
+  assert.equal(wake.mock.calls.length, 1);
+
+  assert.ok(
+    f.events.some(
+      (event) =>
+        event.type === 'skills' && event.skills[0]?.name === 'barrier-1',
+    ),
+  );
+});
+
 const boundary = {
   type: 'system',
   subtype: 'compact_boundary',
