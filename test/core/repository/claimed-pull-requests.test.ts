@@ -41,7 +41,7 @@ function harness(references: string[]) {
   const saved = new Map<string, FeedbackState>();
   const notices: string[] = [];
   const reads: string[] = [];
-  let repository: string | Error = 'team/project';
+  let repository: string | Error = 'https://github.com/team/project';
   let gate: Promise<void> = Promise.resolve();
 
   const state = {
@@ -56,6 +56,7 @@ function harness(references: string[]) {
       branch?: string;
       url?: string;
       absent?: boolean;
+      project?: string;
     },
   };
 
@@ -187,23 +188,23 @@ test("only this repository's claimed pull requests other than the checked-out on
     }),
   );
 
-  // a fork's pull request whose branch shares the checked-out branch's name
+  // the checked-out pull request, and a fork's whose branch shares its name
+  h.pulls.set(url(1), pr(1, { mergeable: 'CONFLICTING' }));
   h.pulls.set(url(7), pr(7, { branch: 'feat/1', mergeable: 'CONFLICTING' }));
   h.watch.update();
   await h.settle();
-  assert.deepEqual(h.reads, [url(5), url(7)]);
+  assert.deepEqual(h.reads, [url(1), url(5), url(7)]);
   assert.equal(h.notices.length, 1);
   assert.match(h.notices[0]!, /^Claimed pull request #7 /);
   // an issue isn't read again for the same claim
   await h.poll();
-  assert.deepEqual(h.reads, [url(5), url(7), url(7)]);
+  assert.deepEqual(h.reads, [url(1), url(5), url(7), url(1), url(7)]);
   // before the repository watch confirms the checkout's pull request, its branch name stands for it
-  h.pulls.set(url(1), pr(1));
   h.state.checkout = { branch: 'feat/1' };
   h.watch.update(true);
   await h.settle();
   assert.deepEqual(h.watch.context(), []);
-  assert.equal(h.reads.length, 5);
+  assert.equal(h.reads.length, 7);
 
   h.state.claim = {
     ...h.state.claim!,
@@ -212,7 +213,17 @@ test("only this repository's claimed pull requests other than the checked-out on
 
   h.watch.update();
   await h.poll();
-  assert.equal(h.reads.length, 5);
+  assert.equal(h.reads.length, 7);
+});
+
+test('a confirmed pull request on a differently named local branch is reported, since its handlers need the names to match', async (t) => {
+  const h = harness([ref(2)]);
+  t.onTestFinished(() => h.watch.close());
+  h.pulls.set(url(2), pr(2, { mergeable: 'CONFLICTING' }));
+  h.state.checkout = { branch: 'local/2', url: url(2) };
+  h.watch.update();
+  await h.settle();
+  assert.equal(h.watch.context().length, 1);
 });
 
 test('claim URLs match the cased URL GitHub returns, and its saved feedback', async (t) => {
@@ -248,7 +259,7 @@ test('claim URLs match the cased URL GitHub returns, and its saved feedback', as
     `Claimed pull request #4 at 4444444 has 2 unhandled review findings, waiting for verification on its branch. Its branch feat/4 isn't checked out, so Witch handles it only once it is.`,
   ]);
 
-  assert.deepEqual(h.reads, [url(4)]);
+  assert.deepEqual(h.reads, [url(4), url(5)]);
 });
 
 test('a failed repository lookup watches nothing and gives one notice', async (t) => {
@@ -298,7 +309,7 @@ test('a reference that leaves the claim stops being reported, and a read in flig
   assert.ok(h.notices.slice(before).every((text) => !text.includes('#3 ')));
 });
 
-test('blocked feedback is reported, and a batch waiting for a retry says so', async (t) => {
+test('blocked feedback is reported, and a saved batch says whether it waits for reconciliation or a retry', async (t) => {
   const h = harness([ref(4)]);
   t.onTestFinished(() => h.watch.close());
   const pull = pr(4);
@@ -324,8 +335,26 @@ test('blocked feedback is reported, and a batch waiting for a retry says so', as
   await h.settle();
 
   assert.deepEqual(h.notices, [
-    `Claimed pull request #4 at 4444444 has 2 unhandled review findings, waiting for a retry on its branch. Its branch feat/4 isn't checked out, so Witch handles it only once it is.`,
+    `Claimed pull request #4 at 4444444 has 2 unhandled review findings, waiting for reconciliation on its branch. Its branch feat/4 isn't checked out, so Witch handles it only once it is.`,
   ]);
+
+  const saved = h.saved.get(url(4))!;
+
+  h.saved.set(url(4), {
+    ...saved,
+    batch: {
+      ...saved.batch!,
+      items: saved.items.map(({ id, version }) => ({ id, version })),
+      reason: 'push failed',
+    },
+  });
+
+  await h.poll();
+
+  assert.match(
+    h.watch.context()[0]!,
+    /2 unhandled review findings, waiting for a retry on its branch/,
+  );
 });
 
 test('an event that clears and returns at the same head is reported again while another event stays', async (t) => {
@@ -463,7 +492,7 @@ test("a new base repository drops the previous repository's pull requests", asyn
   h.watch.update();
   await h.settle();
   assert.equal(h.watch.context().length, 1);
-  h.setRepository('other/project');
+  h.setRepository('https://github.com/other/project');
   h.pulls.set(url(6, 'other/project'), pr(6, { url: url(6, 'other/project') }));
   await h.poll();
   assert.deepEqual(h.watch.context(), []);
@@ -583,4 +612,82 @@ test('the saved review state a watch reads is found whatever the case of its URL
   } as unknown as ConstructorParameters<typeof FeedbackController>[0]);
 
   assert.equal(controller.saved(url(4)), state);
+});
+
+test('a push between the pull request and reviews reads publishes nothing for the superseded head', async (t) => {
+  const h = harness([ref(3)]);
+  t.onTestFinished(() => h.watch.close());
+  const pushed = pr(3, { commit: 'e'.repeat(40) });
+  h.pulls.set(url(3), pr(3, { failed: [{ name: 'verify' }] }));
+  h.sources.set(url(3), reviews(pushed, false));
+  h.watch.update();
+  await h.settle();
+  assert.deepEqual(h.notices, []);
+  assert.deepEqual(h.watch.context(), []);
+  h.pulls.set(url(3), pushed);
+  await h.poll();
+  assert.deepEqual(h.notices, []);
+});
+
+test('a new origin drops what was read in the old one', async (t) => {
+  const h = harness([ref(2)]);
+  t.onTestFinished(() => h.watch.close());
+  h.pulls.set(url(2), pr(2, { mergeable: 'CONFLICTING' }));
+
+  h.state.checkout = {
+    branch: 'feat/1',
+    absent: true,
+    project: 'team/project',
+  };
+
+  h.watch.update(true);
+  await h.settle();
+  assert.equal(h.watch.context().length, 1);
+  const release = h.hold();
+  h.state.checkout = { branch: 'feat/1', absent: true, project: 'team/fork' };
+  h.watch.update(true);
+  assert.deepEqual(h.watch.context(), []);
+  release();
+});
+
+test('GitHub names in a notice show as written', async (t) => {
+  const h = harness([ref(3)]);
+  t.onTestFinished(() => h.watch.close());
+
+  h.pulls.set(
+    url(3),
+    pr(3, { branch: 'feat/__x__', failed: [{ name: '_verify_' }] }),
+  );
+
+  h.watch.update();
+  await h.settle();
+
+  assert.deepEqual(h.notices, [
+    String.raw`Claimed pull request #3 at 3333333 has failed check \_verify\_. Its branch feat/\_\_x\_\_ isn't checked out, so Witch handles it only once it is.`,
+  ]);
+});
+
+test('an exact URL match wins over a differently cased saved state', () => {
+  const lower = { pullRequest: pr(4), items: [] };
+
+  const exact = {
+    pullRequest: pr(4, { url: url(4, 'Team/Project') }),
+    items: [],
+  };
+
+  const controller = new FeedbackController({
+    record: () => ({ copilotReviews: [lower, exact] }),
+  } as unknown as ConstructorParameters<typeof FeedbackController>[0]);
+
+  assert.equal(controller.saved(url(4, 'Team/Project')), exact);
+});
+
+test("an enterprise base repository with a claimed repository's owner and name watches none of its pull requests", async (t) => {
+  const h = harness([ref(2)]);
+  t.onTestFinished(() => h.watch.close());
+  h.pulls.set(url(2), pr(2, { mergeable: 'CONFLICTING' }));
+  h.setRepository('https://github.example.com/team/project');
+  h.watch.update();
+  await h.settle();
+  assert.deepEqual(h.reads, []);
 });

@@ -31,7 +31,7 @@ export interface ClaimedReaders {
 
   reviews(pr: PullRequest, signal: AbortSignal): Promise<GitHubReviews>;
 
-  /** the checkout's base repository as gh names it, `owner/name`. */
+  /** the checkout's base repository URL as gh names it, `https://host/owner/name`. */
   repository(signal: AbortSignal): Promise<string>;
 }
 
@@ -55,6 +55,8 @@ interface Checkout {
   url?: string;
   /** the repository watch confirmed the branch has no pull request. */
   absent?: boolean;
+  /** the repository the watch last read the branch's pull request in. */
+  project?: string;
 }
 
 /** how long a pull request read stands before the next, as for the repository watch's followed pull requests. */
@@ -73,11 +75,16 @@ const describe = (events: Event[]) => events.map(({ text }) => text).join('; ');
 const same = (a: string | undefined, b: string | undefined) =>
   a?.toLowerCase() === b?.toLowerCase();
 
-/** a confirmed checkout pull request identifies it; while its lookup is pending, its branch name does. */
+/**
+ * the existing handlers act only on a pull request whose head is the checked-out branch's name. a confirmed checkout
+ * pull request must also match by URL, and while its lookup is pending the name alone stands for it.
+ */
 const checkedOut = (pr: PullRequest, checkout: Checkout) =>
-  checkout.url
-    ? same(pr.url, checkout.url)
-    : !checkout.absent && pr.branch === checkout.branch;
+  pr.branch === checkout.branch &&
+  (checkout.url ? same(pr.url, checkout.url) : !checkout.absent);
+
+/** backslash-escapes GitHub-provided names so the transcript's Markdown shows them as written. */
+const literal = (text: string) => text.replace(/[\\`*_[\]<>~|#]/g, '\\$&');
 
 function feedbackEvents(
   saved: FeedbackState | undefined,
@@ -92,12 +99,14 @@ function feedbackEvents(
 
   if (!unhandled.length) return [];
 
-  // a batch that isn't verifying waits for the user's next prompt on that branch to retry it
+  // a failed batch waits for the user's next prompt on that branch; any other recovers once it is checked out
   const batch = !state.batch
     ? ''
     : state.batch.verifying
       ? ', waiting for verification on its branch'
-      : ', waiting for a retry on its branch';
+      : state.batch.reason
+        ? ', waiting for a retry on its branch'
+        : ', waiting for reconciliation on its branch';
 
   return [
     {
@@ -146,6 +155,7 @@ export class ClaimedPullRequests {
   private readonly issues = new Set<string>();
   private readonly failures = new Map<string, string>();
   private membership = '';
+  private project?: string;
   private generation = 0;
   private abort = new AbortController();
   private timer?: NodeJS.Timeout;
@@ -180,6 +190,16 @@ export class ClaimedPullRequests {
     } else if (!checkout) return;
 
     const current = this.host.checkout();
+
+    // a new origin's pull requests share no observations with the old one's
+    if (current.project) {
+      if (this.project && current.project !== this.project) {
+        this.watched.clear();
+        this.issues.clear();
+      }
+
+      this.project = current.project;
+    }
 
     // the checkout's own handlers take over its pull request, and leaving it needs a fresh read
     for (const [url, watched] of [...this.watched])
@@ -258,12 +278,13 @@ export class ClaimedPullRequests {
 
       if (!urls.length) return;
 
-      const repository = (await this.readers.repository(signal)).toLowerCase();
+      const repository = (await this.readers.repository(signal))
+        .toLowerCase()
+        .replace(/\/+$/, '');
 
       if (!current()) return;
 
-      const inRepository = (url: string) =>
-        url.startsWith(`https://github.com/${repository}/`);
+      const inRepository = (url: string) => url.startsWith(`${repository}/`);
 
       for (const url of [...this.watched.keys()])
         if (!inRepository(url)) this.watched.delete(url);
@@ -273,12 +294,7 @@ export class ClaimedPullRequests {
       for (const url of urls) {
         if (!current()) return;
 
-        if (
-          same(url, checkout.url) ||
-          this.issues.has(url) ||
-          !inRepository(url)
-        )
-          continue;
+        if (this.issues.has(url) || !inRepository(url)) continue;
 
         await this.read(url, checkout, signal, current);
       }
@@ -306,6 +322,7 @@ export class ClaimedPullRequests {
     checkout: Checkout,
     signal: AbortSignal,
     current: () => boolean,
+    retry = true,
   ): Promise<void> {
     let pullRequest: PullRequest;
 
@@ -351,8 +368,13 @@ export class ClaimedPullRequests {
           return;
         }
 
-        if (source.pullRequest.commit === pullRequest.commit)
-          feedback = feedbackEvents(this.host.saved(pullRequest.url), source);
+        // a push between the reads leaves the first read's checks and mergeability on a superseded head
+        if (source.pullRequest.commit !== pullRequest.commit)
+          return retry
+            ? this.read(url, checkout, signal, current, false)
+            : undefined;
+
+        feedback = feedbackEvents(this.host.saved(pullRequest.url), source);
       }
     } catch (error) {
       if (!current()) return;
@@ -390,7 +412,7 @@ export class ClaimedPullRequests {
 
     if (fresh)
       this.host.notice(
-        `Claimed pull request #${pullRequest.number} at ${short(pullRequest.commit)} has ${describe(events)}. Its branch ${pullRequest.branch} isn't checked out, so Witch handles it only once it is.`,
+        `Claimed pull request #${pullRequest.number} at ${short(pullRequest.commit)} has ${literal(describe(events))}. Its branch ${literal(pullRequest.branch)} isn't checked out, so Witch handles it only once it is.`,
       );
   }
 
@@ -402,14 +424,14 @@ export class ClaimedPullRequests {
   }
 }
 
-/** the base repository gh resolves for `cwd`, which a bare pull request number refers to. */
+/** the URL of the base repository gh resolves for `cwd`, which a bare pull request number refers to. */
 export const readBaseRepository = async (cwd: string, signal: AbortSignal) =>
   (
-    await runCommand(
-      'gh',
-      ['repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner'],
-      { cwd, timeout: 30_000, signal },
-    )
+    await runCommand('gh', ['repo', 'view', '--json', 'url', '--jq', '.url'], {
+      cwd,
+      timeout: 30_000,
+      signal,
+    })
   ).stdout.trim();
 
 export function watchClaimed(
@@ -433,12 +455,21 @@ export function watchClaimed(
       branch: status?.branch,
       url: pullRequest?.url,
       absent: !!status?.pullRequestAbsent,
+      project: status?.pullRequestProject,
     };
   };
 
   const watch = new ClaimedPullRequests(
     {
-      claim: () => coordinator.coordination?.snapshot.ownClaim,
+      // the coordinator can publish a new conversation before its coordination state activates
+      claim: () => {
+        const claim = coordinator.coordination?.snapshot.ownClaim;
+
+        return claim?.owner.conversation ===
+          coordinator.snapshot.conversation?.id
+          ? claim
+          : undefined;
+      },
       checkout,
       saved: (url) => coordinator.feedback.saved(url),
       notice: (text) => {

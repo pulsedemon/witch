@@ -95,7 +95,7 @@ test('one conversation claiming four open pull requests hears about feedback, a 
   const start = () =>
     watchClaimed(repository, c, '/checkout', {
       reviews: async (pull) => reviews(pull),
-      repository: async () => 'team/project',
+      repository: async () => 'https://github.com/team/project',
     });
 
   let stop = start();
