@@ -489,6 +489,9 @@ export async function launch(
     'parent',
     '--control-activation',
     activation,
+    // the familiar prefix carries it for every runtime
+    '--opencode-homes',
+    await scratch('witch-opencode-homes-'),
     ...reviewArgs(runtime, requested).map((arg) =>
       arg === 'plan.md'
         ? draftFile
@@ -670,6 +673,7 @@ function reviewInProcess(
       args: native,
       lean,
       review,
+      opencodeHomes,
     } = parseCommand(args).familiar!;
 
     const runners = {
@@ -698,6 +702,7 @@ function reviewInProcess(
         native,
         lean,
         review && createPlanReview(runtime, review, binding.directory),
+        opencodeHomes,
       );
     } finally {
       publish.mockRestore();

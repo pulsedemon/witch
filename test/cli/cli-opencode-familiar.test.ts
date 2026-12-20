@@ -2,15 +2,18 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import type { ChildProcessByStdio } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
 import {
   chmod,
   copyFile,
   mkdir,
+  readdir,
   readFile,
   symlink,
   writeFile,
 } from 'node:fs/promises';
-import { join, parse } from 'node:path';
+import { dirname, join, parse } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { promisify } from 'node:util';
 import { onTestFinished, test } from 'vitest';
@@ -19,6 +22,7 @@ import { stopDeadline, terminateChild } from '../../src/agents/shutdown.js';
 import { parseCommand } from '../../src/cli/cli-control.js';
 import { startupDeadlineMs } from '../../src/cli/familiar-run.js';
 import type { ControlRequest } from '../../src/persistence/control.js';
+import { openLocked, tryOpenLocked } from '../../src/persistence/lock.js';
 import { ps } from '../../src/persistence/process.js';
 import { quote } from '../../src/shell.js';
 import { orderedCleanup } from '../fixtures/cleanup.js';
@@ -64,6 +68,10 @@ async function fixture(
     /** registers it with this stand-in Witch, whose mailbox holds every progress update, or only the terminal one with `holdTerminal`. */
     witch?: Awaited<ReturnType<typeof standInHost>>;
     holdTerminal?: boolean;
+    /** launches with a familiar command from before Witch named a directory for the server's home. */
+    withoutHomes?: boolean;
+    /** lays out earlier launches' homes in the directory Witch names. */
+    homes?: (homes: string) => Promise<void>;
   } = {},
 ) {
   // Vitest can finish a timed-out test while setup still awaits the control host
@@ -171,6 +179,9 @@ OpencodeClient.prototype.listen = function (receive, signal) {
     preload.push('--import', hook);
   }
 
+  // apart from the wrapper's TMPDIR, as Witch's state root is from session scratch; the wrapper creates it
+  const homes = join(await scratch('opencode-homes-'), 'opencode');
+  await options.homes?.(homes);
   const decoy = join(root, 'decoy.json');
   await writeFile(decoy, JSON.stringify({ mcp: {} }));
   const report = join(root, 'report.txt');
@@ -238,6 +249,7 @@ OpencodeClient.prototype.listen = function (receive, signal) {
       binding.conversation,
       '--control-activation',
       binding.activation,
+      ...(options.withoutHomes ? [] : ['--opencode-homes', homes]),
       '--familiar-opencode',
       'investigation',
       '--report-file',
@@ -312,6 +324,7 @@ OpencodeClient.prototype.listen = function (receive, signal) {
   return {
     root,
     work,
+    homes,
     report,
     child,
     closed,
@@ -334,6 +347,10 @@ OpencodeClient.prototype.listen = function (receive, signal) {
         pid: number;
         env: Record<string, string>;
         reads: string[];
+        /** whether the config home existed as the server started. */
+        home: boolean;
+        /** whether the server inherited a descriptor to the lock file beside its home. */
+        lockFile: boolean;
       },
   };
 }
@@ -356,7 +373,13 @@ test('an opencode familiar runs its prompt on a read-only agent at the routed mo
     },
   ]);
 
-  const { env } = await f.launch();
+  const { env, home, lockFile } = await f.launch();
+  // in the directory Witch named, which an agent that writes scratch can't reach, not under the wrapper's TMPDIR
+  assert.equal(dirname(env.XDG_CONFIG_HOME!), f.homes);
+  assert.equal(home, true);
+  // the server inherited the lock file's descriptor; the orphaned server test shows the lock stays held
+  assert.equal(lockFile, true);
+  assert.deepEqual(await readdir(f.homes), []);
 
   assert.deepEqual(
     Object.keys(env)
@@ -641,9 +664,28 @@ test('teardown stops an orphaned server when the wrapper dies first', async ({
   assert.equal(f.child.signalCode, 'SIGKILL');
   assert.ok(await live());
 
+  // the server holds its home's lock on its own, so a later launch leaves the home until the server is gone too
+  const [file] = (await readdir(f.homes)).filter((name) =>
+    name.endsWith('.lock'),
+  );
+
+  const unheld = () =>
+    tryOpenLocked(join(f.homes, file!), constants.O_RDWR).then((lock) =>
+      lock?.close().then(() => true),
+    );
+
+  assert.equal(await unheld(), undefined);
+
   f.afterTeardown(async () => {
     assert.equal(await live(), false);
+    assert.equal(await unheld(), true);
   });
+});
+
+test('a server that announces its address on stderr as it starts still gets the prompt', async () => {
+  const f = await fixture({ mode: 'stderr' });
+  assert.equal(await f.closed, 0, f.output());
+  assert.equal(await readFile(f.report, 'utf8'), 'The probe word is ember.');
 });
 
 test('an opencode familiar whose Witch exits stops its server and exits with the reason, though its report goes unanswered', async ({
@@ -717,6 +759,43 @@ async function refusedBeforeLaunch(
   assert.match(f.output(), message);
   assert.equal(await exists(join(f.work, 'opencode-launch.json')), false);
 }
+
+test('a familiar command that names no directory for the server home is refused before opencode starts', async () => {
+  await refusedBeforeLaunch(
+    await fixture({ withoutHomes: true }),
+    /names no directory for opencode's server\. \/restart Witch/,
+  );
+});
+
+test('a launch removes the homes whose lock nothing holds and keeps the rest', async () => {
+  const [abandoned, held] = [randomUUID(), randomUUID()];
+  let holder: FileHandle | undefined;
+  onTestFinished(() => holder?.close());
+
+  const f = await fixture({
+    homes: async (homes) => {
+      for (const name of [abandoned, held, '41-unrelated'])
+        await mkdir(join(homes, name), { recursive: true });
+
+      await writeFile(join(homes, `${abandoned}.lock`), '');
+      // a launch that died after creating its lock file and before its home
+      await writeFile(join(homes, `${randomUUID()}.lock`), '');
+      await writeFile(join(homes, 'unrelated.lock'), '');
+
+      holder = await openLocked(
+        join(homes, `${held}.lock`),
+        constants.O_RDWR | constants.O_CREAT,
+      );
+    },
+  });
+
+  assert.equal(await f.closed, 0, f.output());
+
+  assert.deepEqual(
+    (await readdir(f.homes)).sort(),
+    ['41-unrelated', held, `${held}.lock`, 'unrelated.lock'].sort(),
+  );
+});
 
 const overlapRefusal =
   /can't keep grep and glob out of Witch's control directory/;

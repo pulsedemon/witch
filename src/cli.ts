@@ -85,8 +85,9 @@ Delegated tasks (use the familiar prefix supplied in the current Witch context):
                       report a native Claude task as a familiar; read its prompt from stdin
   --familiar-codex <name> --report-file <file> [--lean] -- <native app-server options>
                       report a Codex task as a familiar; read its prompt from stdin
-  --familiar-opencode <name> --report-file <file> -- --model <model> [--effort <effort>]
-                      report a read-only opencode task on an OpenRouter model as a familiar; read its prompt from stdin
+  --opencode-homes <dir> --familiar-opencode <name> --report-file <file> -- --model <model> [--effort <effort>]
+                      report a read-only opencode task on an OpenRouter model as a familiar; read its prompt from stdin.
+                      Witch's familiar prefix names <dir>, where the opencode server's home is created
   --familiar-codex <name> --report-file <file> --review-plan <file>
       --review-brief <file> --review-model <model> --review-effort <effort>
                       use the read-only preset; --familiar-claude and --familiar-opencode also accept this form
@@ -146,7 +147,16 @@ const { values, control, familiar, spawn } = command;
 
 if (familiar) {
   try {
-    const { runtime, binding, name, reportFile, args, lean, review } = familiar;
+    const {
+      runtime,
+      binding,
+      name,
+      reportFile,
+      args,
+      lean,
+      review,
+      opencodeHomes,
+    } = familiar;
 
     const planReview =
       review && createPlanReview(runtime, review, binding.directory);
@@ -164,6 +174,7 @@ if (familiar) {
       args,
       lean,
       planReview,
+      opencodeHomes,
     );
   } catch (error) {
     process.stderr.write(`witch: ${errorMessage(error)}\n`);

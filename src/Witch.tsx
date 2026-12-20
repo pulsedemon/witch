@@ -150,6 +150,9 @@ export async function runWitch(
     keep: scratchResume !== undefined,
   });
 
+  // outside scratch too: an agent that could write a familiar server's home could plant config the server then runs.
+  // the wrapper creates it, so a failure there stops an opencode familiar and not this startup
+  const opencodeHomes = join(store.root, 'opencode');
   timing.mark('directories');
   process.env.TMPDIR = scratch.directory;
   const memory = new Memory(memoryRepository(store.root));
@@ -159,7 +162,13 @@ export async function runWitch(
     store,
     memory,
     controlDirectory,
-    (binding, arbitrated) => controlPrefix(binding, cli, arbitrated),
+    (binding, arbitrated) =>
+      controlPrefix(
+        binding,
+        cli,
+        arbitrated,
+        arbitrated ? undefined : opencodeHomes,
+      ),
   );
 
   timing.mark('coordination');

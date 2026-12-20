@@ -85,6 +85,7 @@ export async function runOpencodeFamiliar(
   args: readonly string[],
   _lean: boolean,
   review?: PlanReview,
+  homes?: string,
 ): Promise<number> {
   const { model, effort } = opencodeArguments(args);
   let file = review ? undefined : await open(reportFile, 'wx', 0o600);
@@ -197,9 +198,15 @@ export async function runOpencodeFamiliar(
 
     abort.signal.throwIfAborted();
 
+    if (!homes)
+      throw new Error(
+        "This familiar command names no directory for opencode's server. /restart Witch and launch the familiar with the command it gives then.",
+      );
+
     server = await startServer({
       executable,
       cwd,
+      homes,
       model,
       key: requireKey(),
       denied: control,

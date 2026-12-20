@@ -3,7 +3,9 @@
 import {
   appendFileSync,
   existsSync,
+  fstatSync,
   readFileSync,
+  statSync,
   watch,
   writeFileSync,
 } from 'node:fs';
@@ -32,9 +34,27 @@ if (process.env.OPENROUTER_API_KEY !== 'stored-key')
     'Refusing to record a launch without the fixture OpenRouter key',
   );
 
+/** whether descriptor 3 is the lock file beside the config home. this shows the descriptor arrived, not that it is locked. */
+function inheritsLockFile() {
+  try {
+    const held = fstatSync(3);
+    const file = statSync(`${process.env.XDG_CONFIG_HOME}.lock`);
+
+    return held.dev === file.dev && held.ino === file.ino;
+  } catch {
+    return false;
+  }
+}
+
 writeFileSync(
   'opencode-launch.json',
-  JSON.stringify({ pid: process.pid, env: process.env, reads }),
+  JSON.stringify({
+    pid: process.pid,
+    env: process.env,
+    reads,
+    home: existsSync(process.env.XDG_CONFIG_HOME),
+    lockFile: inheritsLockFile(),
+  }),
 );
 
 process.once('SIGTERM', () => {
@@ -273,7 +293,7 @@ server.listen(0, '127.0.0.1', () => {
     return;
   }
 
-  process.stdout.write(
+  (mode === 'stderr' ? process.stderr : process.stdout).write(
     `server listening on http://127.0.0.1:${server.address().port}\n`,
   );
 });
