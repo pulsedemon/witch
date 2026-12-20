@@ -15,19 +15,31 @@ import {
 } from '../../fixtures/opencode-home.js';
 import { scratch } from '../../fixtures/scratch.js';
 
-test("the stored key is OpenRouter's credential that opencode lists first: flagged active, then flagged inactive, then newest", async () => {
+test("the stored key is OpenRouter's credential that opencode lists first: flagged active, then flagged inactive, then newest, then highest id", async () => {
   const other: Credential = ['c', 'ainode', key('other-key'), 1, 9];
 
   assert.equal(
     storedKey(
       await opencodeHome([
-        // the older row has the higher id, so only the creation time puts the newer one first
-        ['b', 'openrouter', key('old-key'), null, 1],
-        ['a', 'openrouter', key('new-key'), null, 2],
+        // the newest row is in the middle by id and by insertion, so only the creation time puts it first
+        ['a', 'openrouter', key('older-key'), null, 1],
+        ['b', 'openrouter', key('new-key'), null, 3],
+        ['d', 'openrouter', key('old-key'), null, 2],
         other,
       ]),
     ),
     'new-key',
+  );
+
+  assert.equal(
+    storedKey(
+      await opencodeHome([
+        ['a', 'openrouter', key('low-id-key'), null, 1],
+        ['b', 'openrouter', key('high-id-key'), null, 1],
+        other,
+      ]),
+    ),
+    'high-id-key',
   );
 
   assert.equal(
@@ -62,7 +74,7 @@ test('no database, no OpenRouter credential or one without a key stores no key, 
     undefined,
   );
 
-  for (const value of ['not json', JSON.stringify({ type: 'oauth' })])
+  for (const value of ['not json', JSON.stringify({ type: 'oauth' }), key('')])
     assert.equal(
       storedKey(await opencodeHome([['a', 'openrouter', value, 1, 1]])),
       undefined,
@@ -89,12 +101,14 @@ test('an already-aborted caller without a cached connection gets no answer and s
   const { checkOpencodeConnection } =
     await import('../../../src/agents/opencode/connection.js');
 
+  const stored = vi.fn(() => 'key');
+
   assert.equal(
-    await checkOpencodeConnection(AbortSignal.abort(), () => {
-      throw new Error('not read');
-    }),
+    await checkOpencodeConnection(AbortSignal.abort(), stored),
     undefined,
   );
+
+  assert.equal(stored.mock.calls.length, 0);
 });
 
 test('opencode counts as connected once it stores an OpenRouter key, and stays connected for the process', async () => {
