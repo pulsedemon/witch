@@ -110,8 +110,6 @@ function stall(stage) {
 
   for (const stream of streams) stream.end();
 
-  writeFileSync('event-stream-ended', stage);
-
   return true;
 }
 
@@ -240,11 +238,15 @@ const server = createServer((request, response) => {
     if (request.url === `/api/session/${session}/model`) {
       if (stall('model')) return;
 
+      const { model } = body;
+
+      if (mode === 'selection-provider') model.providerID = 'opencode';
+
+      if (mode === 'selection-model') model.id = 'other';
+
       emit('session.model.selected', {
-        model:
-          mode === 'other-model'
-            ? { id: body.model.id, providerID: 'opencode' }
-            : body.model,
+        model,
+        ...(mode === 'selection-session' && { sessionID: 'ses_other' }),
       });
 
       response.writeHead(204).end();
@@ -256,6 +258,14 @@ const server = createServer((request, response) => {
       if (stall(prompts === 0 ? 'prompt' : 'resend')) return;
 
       prompts++;
+
+      if (prompts === 2 && mode === 'pending-resend') return run();
+
+      if (prompts === 2 && mode === 'refused-resend') {
+        response.writeHead(503).end('resend refused');
+
+        return;
+      }
 
       const accept = () =>
         response
