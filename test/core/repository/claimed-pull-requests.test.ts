@@ -792,3 +792,48 @@ test('a conflict carried through an uncomputed read after a retarget names the b
     /"events":\["a conflict with main last confirmed at 2222222"\]/,
   );
 });
+
+test('an unknown checkout branch reports nothing until the status read names one', async (t) => {
+  const h = harness([ref(2)]);
+  t.onTestFinished(() => h.watch.close());
+  h.pulls.set(url(2), pr(2, { mergeable: 'CONFLICTING' }));
+  h.watch.update();
+  await h.settle();
+  assert.equal(h.watch.context().length, 1);
+  h.state.checkout = {};
+  h.watch.update(true);
+  await h.settle();
+  assert.deepEqual(h.watch.context(), []);
+  assert.deepEqual(h.reads, [url(2)]);
+  assert.equal(h.notices.length, 1);
+});
+
+test('a superseded read stays dropped when the rest of its poll fails', async (t) => {
+  const h = harness([ref(3)]);
+  t.onTestFinished(() => h.watch.close());
+  const pull = pr(3, { failed: [{ name: 'verify' }] });
+  let reads = 0;
+
+  h.pulls.set(url(3), () => {
+    if (reads++ > 1) throw new Error('HTTP 502');
+
+    return pull;
+  });
+
+  h.watch.update();
+  await h.settle();
+  assert.equal(h.watch.context().length, 1);
+  let lookups = 0;
+
+  // the poll's trailing lookup fails, so it applies none of its reads
+  h.setRepository(() => {
+    if (lookups++ === 1) throw new Error('gh: rate limited');
+
+    return 'https://github.com/team/project';
+  });
+
+  h.sources.set(url(3), reviews({ ...pull, commit: 'e'.repeat(40) }, false));
+  await h.poll();
+  await h.poll();
+  assert.deepEqual(h.watch.context(), []);
+});

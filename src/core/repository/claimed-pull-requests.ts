@@ -250,10 +250,11 @@ export class ClaimedPullRequests {
   }
 
   private *visible() {
-    // without a confirmed base the observations may belong to another repository
-    if (!this.base) return;
-
     const checkout = this.host.checkout();
+
+    // without a confirmed base or a known branch, an observation may belong to another repository or the checkout
+    if (!this.base || checkout.branch === undefined) return;
+
     const urls = this.urls();
 
     for (const [url, watched] of this.watched)
@@ -294,7 +295,8 @@ export class ClaimedPullRequests {
     try {
       const urls = this.urls();
 
-      if (!urls.length) return;
+      // a failed status read leaves the branch unknown, and its pull request could be any of these
+      if (!urls.length || this.host.checkout().branch === undefined) return;
 
       const repository = await base();
 
@@ -308,7 +310,7 @@ export class ClaimedPullRequests {
       for (const url of urls) {
         if (this.issues.has(url) || !inRepository(url)) continue;
 
-        reads.push(await this.read(url, checkout, signal));
+        reads.push(await this.read(url, checkout, signal, current));
 
         if (!current()) return;
       }
@@ -368,6 +370,7 @@ export class ClaimedPullRequests {
     url: string,
     checkout: Checkout,
     signal: AbortSignal,
+    current: () => boolean,
     superseded = false,
   ): Promise<() => void> {
     let pullRequest: PullRequest;
@@ -380,14 +383,11 @@ export class ClaimedPullRequests {
             this.issues.add(url);
             this.watched.delete(url);
           }
-        : () => {
-            if (superseded) this.watched.delete(url);
-
+        : () =>
             this.fail(
               url,
               `Witch couldn't read ${url}: ${errorMessage(error)}`,
             );
-          };
     }
 
     const reviews = `reviews:${url}`;
@@ -422,8 +422,14 @@ export class ClaimedPullRequests {
       confirmed &&
       (confirmed.pullRequest.commit !== pullRequest.commit ||
         confirmed.pullRequest.base !== pullRequest.base)
-    )
-      return superseded ? drop : this.read(url, checkout, signal, true);
+    ) {
+      // the cached observation is out of date whatever the rest of the poll finds, so it goes at once
+      if (current()) this.watched.delete(url);
+
+      return superseded
+        ? drop
+        : this.read(url, checkout, signal, current, true);
+    }
 
     return () => {
       this.failures.delete(url);
