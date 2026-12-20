@@ -193,20 +193,22 @@ export async function fixture(
   return { session, cwd, child: children[0]! };
 }
 
+export const reportsMarker = (name: string) => (event: AgentEvent) =>
+  event.type === 'skills' && event.skills[0]?.name === name;
+
 export async function scriptedFixture(
   mode: 'background' | 'compaction' | 'hold-initial',
   sessionState = true,
 ) {
   const { events, record, received } = eventLog<AgentEvent>();
   const f = await fixture(record, mode, { sessionState });
+  const reported = (name: string) => received(reportsMarker(name), name);
 
-  const reported = (name: string) =>
-    received(
-      (event) => event.type === 'skills' && event.skills[0]?.name === name,
-      name,
-    );
-
-  const emit = frameWriter(f.cwd, reported, f.child);
+  const emit = frameWriter(
+    f.cwd,
+    (name) => events.some(reportsMarker(name)),
+    f.child,
+  );
 
   return { ...f, events, received, reported, emit };
 }
@@ -249,7 +251,7 @@ export async function typedSend(cwd: string) {
   const log = join(cwd, 'inputs.jsonl');
   const inputs = (await jsonLines(log)) as SDKUserMessage[];
   const index = inputs.findLastIndex(({ origin }) => origin?.kind === 'human');
-  assert.notEqual(index, -1, `${log} holds no human-origin input.`);
+  assert.notEqual(index, -1, `could not read human-origin input from ${log}.`);
   const ahead = inputs[index - 1];
 
   return {
@@ -266,6 +268,7 @@ export function frameWriter(
 ) {
   let stdout = '';
   let stderr = '';
+  let closed = child.stdout.closed;
 
   const captureOut = (chunk: Buffer) => {
     stdout = (stdout + chunk.toString()).slice(-16384);
@@ -279,6 +282,7 @@ export function frameWriter(
   child.stderr.on('data', captureErr);
 
   child.once('close', () => {
+    closed = true;
     child.stdout.off('data', captureOut);
     child.stderr.off('data', captureErr);
   });
@@ -287,6 +291,7 @@ export function frameWriter(
 
   return async (...frames: object[]) => {
     const index = ++sequence;
+    const expected = `barrier-${index}`;
     await writeMarker(cwd, `events-${index}.json`, frames);
     const started = performance.now();
     let wake = null as NodeJS.ErrnoException | null;
@@ -302,17 +307,39 @@ export function frameWriter(
           });
         });
 
+      const closing = Promise.withResolvers<void>();
+
       await onChange(
         (notify) => {
-          child.stdout.on('data', notify);
+          const finish = () => {
+            closing.resolve(tick());
+            notify();
+          };
 
-          return () => child.stdout.off('data', notify);
+          child.stdout.on('data', notify);
+          child.once('close', finish);
+
+          return () => {
+            child.stdout.off('data', notify);
+            child.off('close', finish);
+          };
         },
         async () => {
           // let the adapter consume the entire chunk before checking the barrier.
           await tick();
+          const final = closed;
 
-          return received(`barrier-${index}`);
+          // give a pending observer the final stdout without starting a second subscription.
+          const delivered = await Promise.race([
+            received(expected),
+            final ? tick() : closing.promise,
+          ]);
+
+          if (delivered) return true;
+
+          if (delivered === false && !final) return false;
+
+          throw new Error(`scripted Claude closed before ${expected}`);
         },
         signal ?? 'native frame barrier',
       );
@@ -320,7 +347,7 @@ export function frameWriter(
       throw new Error(
         JSON.stringify(
           {
-            expected: `barrier-${index}`,
+            expected,
             file: join(cwd, `events-${index}.json`),
             frames,
             elapsedMs: performance.now() - started,

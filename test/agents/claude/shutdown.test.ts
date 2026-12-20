@@ -6,8 +6,39 @@ import { test, vi } from 'vitest';
 import type { AgentEvent } from '../../../src/agents/types.js';
 import { InputQueue } from '../../../src/agents/input-queue.js';
 import { familiarMarker } from '../../../src/agents/familiar-report.js';
-import { frameWriter, launcher } from '../../fixtures/claude-adapter.js';
+import {
+  frameWriter,
+  launcher,
+  reportsMarker,
+} from '../../fixtures/claude-adapter.js';
+import { background, state } from '../../fixtures/claude-background.js';
+import { hookSession } from '../../fixtures/claude-hooks.js';
 import { eventLog, settled, within } from '../../fixtures/within.js';
+
+for (const mode of ['background', 'hooks'] as const)
+  test(`a failed ${mode} frame leaves no timer after Claude closes`, async () => {
+    const f =
+      mode === 'background' ? await background() : await hookSession({});
+
+    if ('session' in f) {
+      await f.session.close();
+      await f.turn;
+    } else await f.agent.close();
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+    try {
+      const before = vi.getTimerCount();
+
+      await assert.rejects(f.emit(state('idle')), {
+        cause: new Error('scripted Claude closed before barrier-1'),
+      });
+
+      assert.equal(vi.getTimerCount(), before);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
 for (const phase of ['dispatch', 'response', 'idle', 'late response'])
   test(`Claude interruption bounds missing input ${phase} without replaying uncertain input`, async () => {
@@ -18,12 +49,7 @@ for (const phase of ['dispatch', 'response', 'idle', 'late response'])
 
     try {
       const turn = session.send('initial');
-
-      await received(
-        (event) =>
-          event.type === 'skills' && event.skills[0]?.name === 'result-1',
-      );
-
+      await received(reportsMarker('result-1'));
       assert.equal(exited(), false);
 
       if (phase !== 'idle') {
@@ -120,10 +146,7 @@ test('Claude closure bounds a missing familiar stop acknowledgment and resolves 
 
   const emit = frameWriter(
     f.cwd,
-    (name) =>
-      received(
-        (event) => event.type === 'skills' && event.skills[0]?.name === name,
-      ),
+    (name) => events.some(reportsMarker(name)),
     f.children[0]!,
   );
 
@@ -131,11 +154,7 @@ test('Claude closure bounds a missing familiar stop acknowledgment and resolves 
 
   try {
     const turn = session.send('initial');
-
-    await received(
-      (event) =>
-        event.type === 'skills' && event.skills[0]?.name === 'result-1',
-    );
+    await received(reportsMarker('result-1'));
 
     await emit({
       type: 'system',

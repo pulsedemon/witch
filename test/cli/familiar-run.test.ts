@@ -180,7 +180,7 @@ syncBuiltinESMExports();
   assert.doesNotMatch(stdout, /Saved report:/);
 });
 
-/** `FamiliarReports.watch` adds process-wide stream error listeners; returns a function that removes the ones added since. */
+/** returns a cleanup function for stream error listeners added after this snapshot. */
 function keepStreamListeners() {
   const streams = [process.stdout, process.stderr];
   const before = streams.map((stream) => stream.listeners('error'));

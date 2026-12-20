@@ -3,7 +3,13 @@ import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
-import { content, scriptedFixture } from '../../fixtures/claude-adapter.js';
+import {
+  content,
+  fixture,
+  frameWriter,
+  scriptedFixture,
+} from '../../fixtures/claude-adapter.js';
+import type { ClaudeChild } from '../../fixtures/claude-adapter.js';
 import { settled, within } from '../../fixtures/within.js';
 import { state } from '../../fixtures/claude-background.js';
 
@@ -66,6 +72,72 @@ test('scripted Claude delivers each frame batch once without directory notificat
     ['first-frame', 'barrier-1', 'second-frame', 'barrier-2'],
   );
 });
+
+function failWake(child: ClaudeChild) {
+  return vi.spyOn(child, 'send').mockImplementationOnce((...args) => {
+    const callback = args.at(-1);
+    assert.ok(typeof callback === 'function');
+    callback(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+
+    return false;
+  });
+}
+
+test('scripted Claude accepts a frame delivered despite a failed IPC wake', async (t) => {
+  const f = await scriptedFixture('compaction');
+  t.onTestFinished(() => f.session.close());
+  const wake = failWake(f.child);
+  await f.emit(idle);
+  assert.equal(wake.mock.calls.length, 1);
+
+  assert.ok(
+    f.events.some(
+      (event) =>
+        event.type === 'skills' && event.skills[0]?.name === 'barrier-1',
+    ),
+  );
+});
+
+for (const check of ['snapshot', 'pending'] as const)
+  for (const delivered of [false, true]) {
+    const outcome = delivered
+      ? 'accepts the final barrier despite a failed IPC wake'
+      : 'reports the failed IPC wake when the barrier is missing';
+
+    test(`scripted Claude ${outcome} on close with a ${check} check`, async (t) => {
+      const f = await fixture();
+      t.onTestFinished(() => f.session.close());
+      const wake = failWake(f.child);
+      const waiting = Promise.withResolvers<void>();
+      const receipt = Promise.withResolvers<boolean>();
+      const acknowledged = settled(receipt.promise);
+
+      if (delivered) void f.child.finished.then(() => receipt.resolve(true));
+
+      const received = vi.fn(() => {
+        waiting.resolve();
+
+        return check === 'pending' ? receipt.promise : acknowledged();
+      });
+
+      const emit = frameWriter(f.cwd, received, f.child, t.signal);
+      const sent = emit(idle);
+
+      await Promise.all([
+        delivered
+          ? sent
+          : assert.rejects(sent, {
+              message: /EPIPE/,
+              cause: new Error('scripted Claude closed before barrier-1'),
+            }),
+        waiting.promise.then(() => f.session.close()),
+      ]);
+
+      assert.equal(wake.mock.calls.length, 1);
+
+      if (check === 'pending') assert.equal(received.mock.calls.length, 1);
+    });
+  }
 
 const boundary = {
   type: 'system',
