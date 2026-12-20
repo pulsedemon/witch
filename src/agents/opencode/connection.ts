@@ -1,7 +1,6 @@
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { opencodeProvider } from './models.js';
 
@@ -20,9 +19,9 @@ function parsed(text: string): unknown {
 }
 
 /**
- * the OpenRouter key the pinned opencode uses, from the `opencode.db` its release channel keeps beneath `home`: the
- * credential flagged active, else the newest. Witch reads the database since `opencode auth --standalone` starts a
- * server on it, which runs the automations it stores. a failure never carries the stored text.
+ * the OpenRouter key the pinned opencode uses: the credential its `opencode.db` beneath `home` lists first, by active
+ * flag with false ahead of unset, then newest. read here since `opencode auth --standalone` starts a server on that
+ * database, which runs the automations it stores. a failure never carries the stored text.
  */
 export function storedKey(home = homedir()): string | undefined {
   const path = join(home, '.local', 'share', 'opencode', 'opencode.db');
@@ -32,6 +31,8 @@ export function storedKey(home = homedir()): string | undefined {
   let value: unknown;
 
   try {
+    // loaded here: importing it prints an ExperimentalWarning on Node 24.0, which every CLI command would carry
+    const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
     const database = new DatabaseSync(path, { readOnly: true });
 
     try {

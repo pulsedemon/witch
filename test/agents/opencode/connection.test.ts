@@ -43,7 +43,7 @@ async function home(...credentials: Credential[]): Promise<string> {
   return root;
 }
 
-test("the stored key is OpenRouter's credential flagged active, else its newest", async () => {
+test("the stored key is OpenRouter's credential that opencode lists first: flagged active, then flagged inactive, then newest", async () => {
   const other: Credential = ['c', 'ainode', key('other-key'), 1, 9];
 
   assert.equal(
@@ -66,6 +66,18 @@ test("the stored key is OpenRouter's credential flagged active, else its newest"
       ),
     ),
     'flagged-key',
+  );
+
+  // opencode 2.4.6's `auth export` marks this older credential active too
+  assert.equal(
+    storedKey(
+      await home(
+        ['a', 'openrouter', key('unflagged-key'), 0, 1],
+        ['b', 'openrouter', key('new-key'), null, 2],
+        other,
+      ),
+    ),
+    'unflagged-key',
   );
 });
 
