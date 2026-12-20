@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { readdirSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { createElement } from 'react';
 import { test, vi } from 'vitest';
+import type { TestContext } from 'vitest';
 import { routingView } from '../../src/core/runtime/familiar-only.js';
 import { defaultPolicy } from '../../src/core/runtime/routing.js';
-import type { Catalog } from '../../src/core/runtime/routing.js';
+import type { Catalog, Policy } from '../../src/core/runtime/routing.js';
+import { Refusal } from '../../src/errors.js';
 import { DelegationStore } from '../../src/persistence/delegation.js';
 import { App } from '../../src/ui/App.js';
 import {
@@ -14,7 +19,7 @@ import {
 } from '../../src/ui/commands/delegation.js';
 import { scratch } from '../fixtures/scratch.js';
 import { ENTER, fake, show } from '../fixtures/ui.js';
-import { until } from '../fixtures/within.js';
+import { until, within } from '../fixtures/within.js';
 
 const catalog: Catalog = {
   models: ['gpt-6.1-sol', 'gpt-6-astra'].map((id) => ({
@@ -27,6 +32,11 @@ const catalog: Catalog = {
 };
 
 const installed = ['claude', 'codex'];
+
+/** an update that applies its change to the default policy without saving it. */
+const unsaved = async <T extends Policy | string>(
+  change: (policy: Policy) => T,
+) => change(defaultPolicy);
 
 test('each /delegation change round-trips through the policy file', async () => {
   const store = await DelegationStore.open(
@@ -83,10 +93,245 @@ test('each /delegation change round-trips through the policy file', async () => 
   ] as const) {
     const changed = changeDelegation(argument, policy, catalog, installed);
     assert.deepEqual(changed, expected, argument);
-    await store.write(changed as typeof policy);
+    await store.update(() => changed as typeof policy);
     policy = await store.read();
     assert.deepEqual(policy, expected, argument);
   }
+});
+
+/** another Witch's /delegation change, held inside its policy transaction until stdin is written. */
+const heldChange = `
+import { readSync, writeSync } from 'node:fs';
+const { DelegationStore } = await import(process.argv[1]);
+const store = await DelegationStore.open(process.argv[2]);
+await store.update((policy) => {
+  writeSync(1, 'holding');
+  readSync(0, Buffer.alloc(1));
+  return { ...policy, shiftAt: null };
+});
+`;
+
+/** a policy directory whose transaction another process holds until `release`. */
+async function heldPolicy(t: TestContext) {
+  const directory = `${await scratch('witch-delegation-')}/delegation`;
+  await DelegationStore.open(directory);
+
+  const holder = spawn(
+    process.execPath,
+    [
+      '--import',
+      import.meta.resolve('tsx'),
+      '--input-type=module',
+      '--eval',
+      heldChange,
+      new URL('../../src/persistence/delegation.ts', import.meta.url).href,
+      directory,
+    ],
+    { cwd: directory, stdio: ['pipe', 'pipe', 'inherit'] },
+  );
+
+  const closed = once(holder, 'close');
+
+  const early = closed.then(([code, signal]) =>
+    assert.fail(`the holder closed (${code ?? signal}) before holding`),
+  );
+
+  // observed through the race below; it rejects once more when the holder closes after holding
+  early.catch(() => {});
+
+  // the shared hook restores the setTimeout spy before it uninstalls the fake clock
+  t.onTestFinished(async () => {
+    if (holder.exitCode === null && holder.signalCode === null)
+      holder.kill('SIGKILL');
+
+    await closed.catch(() => {});
+  });
+
+  await within(
+    Promise.race([once(holder.stdout, 'data'), early]),
+    10_000,
+    'holder transaction',
+  );
+
+  return {
+    directory,
+    release: async () => {
+      holder.stdin.end('go');
+      assert.deepEqual(await closed, [0, null]);
+    },
+  };
+}
+
+/** fakes the clock and resolves once the store schedules its first lock retry. */
+function lockRetry(toFake: ('setTimeout' | 'performance')[]): Promise<void> {
+  vi.useFakeTimers({ toFake });
+  const schedule = globalThis.setTimeout;
+  let retried!: () => void;
+  const retrying = new Promise<void>((resolve) => (retried = resolve));
+
+  vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+    ...args: Parameters<typeof setTimeout>
+  ) => {
+    retried();
+
+    return schedule(...args);
+  }) as typeof setTimeout);
+
+  return retrying;
+}
+
+const installedCoordinator = () => ({
+  snapshot: fake({
+    agents: installed.map((id) => ({ id, label: id, installed: true })),
+    models: catalog.models,
+    latest: catalog.latest,
+  }).app.snapshot,
+  notice: (text: string) => assert.fail(text),
+});
+
+test("a /delegation change waits for another Witch's change to a different setting and keeps both", async (t) => {
+  const { directory, release } = await heldPolicy(t);
+  const retrying = lockRetry(['setTimeout']);
+
+  const changing = delegation(
+    'effort codex medium',
+    await DelegationStore.open(directory),
+    installedCoordinator(),
+    async () => false,
+  );
+
+  // a store without the shared lock finishes here, before the holder writes over it
+  await Promise.race([retrying, changing]);
+  await release();
+  await vi.runOnlyPendingTimersAsync();
+  await changing;
+  const saved = await (await DelegationStore.open(directory)).read();
+  assert.equal(saved.shiftAt, null);
+  assert.equal(saved.efforts.codex, 'medium');
+});
+
+test('a /delegation change gives up after waiting 5 s for another Witch to release the policy', async (t) => {
+  const { directory, release } = await heldPolicy(t);
+  const retrying = lockRetry(['setTimeout', 'performance']);
+
+  const changing = delegation(
+    'effort codex medium',
+    await DelegationStore.open(directory),
+    installedCoordinator(),
+    async () => false,
+  );
+
+  const rejected = assert.rejects(
+    changing,
+    (error: unknown) =>
+      error instanceof Refusal &&
+      /^Waiting 5 s for other Witches to finish changing the delegation policy at .+ timed out\. Try the change again\.$/.test(
+        error.message,
+      ),
+  );
+
+  const first = await Promise.race([
+    retrying.then(() => 'retried'),
+    rejected.then(() => 'settled'),
+  ]);
+
+  assert.equal(first, 'retried');
+  await vi.advanceTimersByTimeAsync(5000);
+  await rejected;
+  await release();
+  const saved = await (await DelegationStore.open(directory)).read();
+  assert.equal(saved.shiftAt, null);
+  assert.equal(saved.efforts.codex, defaultPolicy.efforts.codex);
+});
+
+test('a /delegation change canceled while it waits for another Witch saves nothing', async (t) => {
+  const { directory, release } = await heldPolicy(t);
+  const retrying = lockRetry(['setTimeout']);
+  let active = true;
+
+  const changing = delegation(
+    'effort codex medium',
+    await DelegationStore.open(directory),
+    installedCoordinator(),
+    async () => false,
+    undefined,
+    () => active,
+  );
+
+  await Promise.race([retrying, changing]);
+  active = false;
+  await release();
+  await vi.runOnlyPendingTimersAsync();
+  assert.equal(await changing, undefined);
+  const saved = await (await DelegationStore.open(directory)).read();
+  assert.equal(saved.shiftAt, null);
+  assert.equal(saved.efforts.codex, defaultPolicy.efforts.codex);
+});
+
+test('a /delegation change canceled during the connection check saves nothing', async () => {
+  const directory = `${await scratch('witch-delegation-')}/delegation`;
+  let active = true;
+
+  const page = await delegation(
+    'shift off',
+    await DelegationStore.open(directory),
+    installedCoordinator(),
+    async () => {
+      active = false;
+
+      return false;
+    },
+    undefined,
+    () => active,
+  );
+
+  assert.equal(page, undefined);
+
+  assert.deepEqual(
+    await (await DelegationStore.open(directory)).read(),
+    defaultPolicy,
+  );
+});
+
+test('a /delegation change canceled after its policy write starts saves nothing', async () => {
+  const directory = `${await scratch('witch-delegation-')}/delegation`;
+  const notices: string[] = [];
+
+  const page = await delegation(
+    'shift off',
+    await DelegationStore.open(directory),
+    { ...installedCoordinator(), notice: (text) => void notices.push(text) },
+    async () => false,
+    undefined,
+    // Escape lands once the write's temporary file exists
+    () => !readdirSync(directory).some((name) => name.endsWith('.tmp')),
+  );
+
+  assert.equal(page, undefined);
+  assert.deepEqual(notices, []);
+  assert.deepEqual(readdirSync(directory), ['policy.json.lock']);
+});
+
+test('an invalid /delegation change is refused without waiting for another Witch', async (t) => {
+  const { directory } = await heldPolicy(t);
+  const retrying = lockRetry(['setTimeout']);
+  const notices: string[] = [];
+
+  const changing = delegation(
+    'shift 0',
+    await DelegationStore.open(directory),
+    { ...installedCoordinator(), notice: (text) => void notices.push(text) },
+    async () => false,
+  );
+
+  const first = await Promise.race([
+    retrying.then(() => 'retried'),
+    changing.then(() => 'settled'),
+  ]);
+
+  assert.equal(first, 'settled');
+  assert.equal(await changing, undefined);
+  assert.deepEqual(notices, ['Use a whole percent from 1 to 100, or off.']);
 });
 
 test('the policy page shows the rule each kind of work follows when it has none', () => {
@@ -266,7 +511,7 @@ test('/delegation names the missing OpenRouter connection when it refuses openco
   });
 
   const notices: string[] = [];
-  const policy = { read: async () => defaultPolicy, write: async () => {} };
+  const policy = { read: async () => defaultPolicy, update: unsaved };
 
   const coordinator = {
     snapshot: fake({ agents: [], models: [], latest: {} }).app.snapshot,
@@ -294,7 +539,7 @@ test("/delegation names the launch refusal for the conversation's directory when
   });
 
   const notices: string[] = [];
-  const policy = { read: async () => defaultPolicy, write: async () => {} };
+  const policy = { read: async () => defaultPolicy, update: unsaved };
   const { snapshot } = fake({ agents: [], models: [], latest: {} }).app;
   const cwd = '/holds/control';
 
@@ -335,7 +580,7 @@ test('the policy page shows a usage reading that lands during the connection che
   }).app;
 
   const coordinator = { snapshot, notice: () => {} };
-  const policy = { read: async () => defaultPolicy, write: async () => {} };
+  const policy = { read: async () => defaultPolicy, update: unsaved };
 
   const page = await delegation('', policy, coordinator, async () => {
     // after the caller has started waiting on this check
@@ -367,7 +612,10 @@ test('the policy page shows a runtime and a usage reading that land during the p
 
   const policy = {
     read: async () => defaultPolicy,
-    write: async () => {
+    update: async <T extends Policy | string>(
+      change: (policy: Policy) => T,
+    ) => {
+      const changed = change(defaultPolicy);
       // after the caller has started waiting on this write
       await Promise.resolve();
 
@@ -383,6 +631,8 @@ test('the policy page shows a runtime and a usage reading that land during the p
           },
         },
       };
+
+      return changed;
     },
   };
 
