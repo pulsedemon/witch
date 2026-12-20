@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { test, vi } from 'vitest';
 import {
   checkOpencodeConnection,
@@ -9,61 +8,34 @@ import {
   requireKey,
   storedKey,
 } from '../../../src/agents/opencode/connection.js';
+import {
+  type Credential,
+  key,
+  opencodeHome,
+} from '../../fixtures/opencode-home.js';
 import { scratch } from '../../fixtures/scratch.js';
-
-type Credential = [
-  id: string,
-  integration: string,
-  value: string,
-  active: number | null,
-  created: number,
-];
-
-const key = (text: string) => JSON.stringify({ type: 'key', key: text });
-
-/** a home whose opencode database stores `credentials`, in the columns opencode 2.4.6 orders its credentials by. */
-async function home(...credentials: Credential[]): Promise<string> {
-  const root = await scratch('opencode-connection-');
-  const data = join(root, '.local', 'share', 'opencode');
-  await mkdir(data, { recursive: true });
-  const database = new DatabaseSync(join(data, 'opencode.db'));
-
-  database.exec(
-    'create table credential (id text primary key, integration_id text, value text not null, active integer, time_created integer not null)',
-  );
-
-  const insert = database.prepare(
-    'insert into credential values (?, ?, ?, ?, ?)',
-  );
-
-  for (const credential of credentials) insert.run(...credential);
-
-  database.close();
-
-  return root;
-}
 
 test("the stored key is OpenRouter's credential that opencode lists first: flagged active, then flagged inactive, then newest", async () => {
   const other: Credential = ['c', 'ainode', key('other-key'), 1, 9];
 
   assert.equal(
     storedKey(
-      await home(
+      await opencodeHome([
         ['a', 'openrouter', key('old-key'), null, 1],
         ['b', 'openrouter', key('new-key'), null, 2],
         other,
-      ),
+      ]),
     ),
     'new-key',
   );
 
   assert.equal(
     storedKey(
-      await home(
+      await opencodeHome([
         ['a', 'openrouter', key('flagged-key'), 1, 1],
         ['b', 'openrouter', key('new-key'), 0, 2],
         other,
-      ),
+      ]),
     ),
     'flagged-key',
   );
@@ -71,13 +43,13 @@ test("the stored key is OpenRouter's credential that opencode lists first: flagg
   // opencode 2.4.6's `auth export` marks this older credential active too
   assert.equal(
     storedKey(
-      await home(
-        ['a', 'openrouter', key('unflagged-key'), 0, 1],
+      await opencodeHome([
+        ['a', 'openrouter', key('inactive-key'), 0, 1],
         ['b', 'openrouter', key('new-key'), null, 2],
         other,
-      ),
+      ]),
     ),
-    'unflagged-key',
+    'inactive-key',
   );
 });
 
@@ -85,13 +57,13 @@ test('no database, no OpenRouter credential or one without a key stores no key, 
   assert.equal(storedKey(await scratch('opencode-connection-')), undefined);
 
   assert.equal(
-    storedKey(await home(['c', 'ainode', key('k'), 1, 1])),
+    storedKey(await opencodeHome([['c', 'ainode', key('k'), 1, 1]])),
     undefined,
   );
 
   for (const value of ['not json', JSON.stringify({ type: 'oauth' })])
     assert.equal(
-      storedKey(await home(['a', 'openrouter', value, 1, 1])),
+      storedKey(await opencodeHome([['a', 'openrouter', value, 1, 1]])),
       undefined,
     );
 

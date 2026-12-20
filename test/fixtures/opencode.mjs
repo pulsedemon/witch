@@ -27,6 +27,11 @@ const reads = existsSync('opencode-reads.json')
     })
   : [];
 
+if (process.env.OPENROUTER_API_KEY !== 'stored-key')
+  throw new Error(
+    'Refusing to record a launch without the fixture OpenRouter key',
+  );
+
 writeFileSync(
   'opencode-launch.json',
   JSON.stringify({ pid: process.pid, env: process.env, reads }),
