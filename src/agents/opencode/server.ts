@@ -70,7 +70,7 @@ export function launchEnvironment(configHome: string): NodeJS.ProcessEnv {
 }
 
 /** a fresh empty config home, which keeps the user's global opencode config out. */
-export function emptyConfigHome(): Promise<string> {
+function emptyConfigHome(): Promise<string> {
   return mkdtemp(join(tmpdir(), 'witch-opencode-'));
 }
 
@@ -98,32 +98,38 @@ export interface OpencodeServer {
   child: ChildProcess;
   exit: ChildExit;
   client: OpencodeClient;
-  /** stops the server and removes the config directory it was given. */
+  /** stops the server and removes the config and data directories it was given. */
   stop(): Promise<void>;
 }
 
 /**
  * starts `opencode serve` on a free local port behind a per-launch password, resolving once it is listening. on macOS
  * the server and its children can't read beneath `denied`, a real path, and a launch that can't apply that fails.
+ * the server runs the automations its data directory stores, shell commands included, so it gets a fresh one and
+ * OpenRouter's `key` in its environment.
  */
 export async function startServer({
   executable,
   cwd,
   model,
+  key,
   denied,
   signal,
 }: {
   executable: string;
   cwd: string;
   model: string;
+  key: string;
   denied: string;
   signal: AbortSignal;
 }): Promise<OpencodeServer> {
-  const configHome = await emptyConfigHome();
+  const home = await emptyConfigHome();
   const password = randomBytes(24).toString('base64url');
   let child: ChildProcess;
 
   try {
+    signal.throwIfAborted();
+
     child = nativeLaunch(executable, (real) => {
       const [command, ...leading] = withoutReads(real, denied);
 
@@ -133,7 +139,10 @@ export async function startServer({
         {
           cwd,
           env: {
-            ...launchEnvironment(configHome),
+            ...launchEnvironment(home),
+            // opencode reads its config from `opencode` beneath the home, so the data beside it stays out of it
+            XDG_DATA_HOME: join(home, 'data'),
+            OPENROUTER_API_KEY: key,
             OPENCODE_PASSWORD: password,
             OPENCODE_CONFIG_CONTENT: JSON.stringify(familiarConfig(model)),
           },
@@ -143,7 +152,7 @@ export async function startServer({
       );
     });
   } catch (error) {
-    await rm(configHome, { recursive: true, force: true });
+    await rm(home, { recursive: true, force: true });
 
     throw error;
   }
@@ -154,7 +163,7 @@ export async function startServer({
     try {
       await terminateChild(child, exit.closed, stopDeadline());
     } finally {
-      await rm(configHome, { recursive: true, force: true });
+      await rm(home, { recursive: true, force: true });
     }
   };
 

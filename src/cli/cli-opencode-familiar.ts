@@ -5,6 +5,7 @@ import type { FamiliarProgress } from '../agents/familiar-report.js';
 import { withEffort } from '../agents/familiar-requests.js';
 import { nativeExecutable } from '../agents/executable.js';
 import type { OpencodeEvent } from '../agents/opencode/client.js';
+import { requireKey } from '../agents/opencode/connection.js';
 import { opencodeModels, opencodeProvider } from '../agents/opencode/models.js';
 import {
   controlOverlap,
@@ -200,6 +201,7 @@ export async function runOpencodeFamiliar(
       executable,
       cwd,
       model,
+      key: requireKey(),
       denied: control,
       signal: abort.signal,
     });

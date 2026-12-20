@@ -21,7 +21,7 @@ import {
   settle,
 } from '../fixtures/ui.js';
 import { CMD_C, mounted } from '../fixtures/ui-transcript.js';
-import { until, within } from '../fixtures/within.js';
+import { onChange, until, within } from '../fixtures/within.js';
 
 async function submitCommand(ui: ReturnType<typeof show>, command: string) {
   await composerReady(ui);
@@ -359,13 +359,17 @@ test('a model name carrying a link sequence shows as plain text in the effort pi
   }
 });
 
-for (const typed of ['gpt-5.1', 'gpt-6'])
-  test(`typing ${typed} in the model picker selects exactly it`, async () => {
+for (const [typed, expected] of [
+  ['gpt-5.1', 'gpt-5.1'],
+  [' gpt-5.1', 'gpt-5.1'],
+  ['gpt-6', 'gpt-6'],
+] as const)
+  test(`typing "${typed}" on the first model picker frame selects ${expected}`, async () => {
     const { app, calls } = fake({
       models: ['gpt-5.1-codex', 'gpt-5.1'].map((id) => ({
         agent: 'a',
         id,
-        label: id,
+        label: id === 'gpt-5.1' ? 'Standard' : id,
         efforts: [],
       })),
     });
@@ -373,14 +377,20 @@ for (const typed of ['gpt-5.1', 'gpt-6'])
     const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
     try {
-      await composerReady(ui);
-      await openCommand(ui, '/model', 'gpt-5.1-codex');
+      await submitCommand(ui, '/model');
+
+      await onChange(
+        ui.onFrame,
+        () => ui.text().includes('gpt-5.1-codex'),
+        'the model picker',
+      );
+
       ui.stdin.write(`${typed}${ENTER}`);
-      await until('the selection', () => calls.length === 2);
+      await ui.rendered('the selection', () => calls.length === 2);
 
       assert.deepEqual(calls, [
         ['refreshModels'],
-        ['selectModel', { agent: 'a', id: typed, effort: undefined }],
+        ['selectModel', { agent: 'a', id: expected, effort: undefined }],
       ]);
     } finally {
       ui.unmount();
@@ -419,7 +429,7 @@ test('a long picker shows as many choices as its rows hold', async () => {
   }
 });
 
-test('a picker keeps a choice row at every height', async () => {
+test('a picker keeps a choice row at terminal heights from 3 to 12 rows', async () => {
   const { app } = fake({
     models: Array.from({ length: 5 }, (_, n) => ({
       agent: 'a',
@@ -1205,6 +1215,33 @@ test('the command picker names each command and says when a filter matches none'
     ui.stdin.write('zzz');
     await until('the empty result', () => ui.text().includes('No matches'));
   } finally {
+    ui.unmount();
+  }
+});
+
+test('a canceled /delegation read leaves the next picker open', async () => {
+  const { app, coordinator } = fake({});
+  const connection = Promise.withResolvers<boolean>();
+
+  const ui = show(
+    createElement(App, {
+      coordinator: app,
+      checkConnection: () => connection.promise,
+      onExit() {},
+    }),
+  );
+
+  try {
+    await submitCommand(ui, '/delegation');
+    assert.ok(coordinator.snapshot.commandsPending);
+    ui.stdin.write('\u001b[27u');
+    assert.equal(coordinator.snapshot.commandsPending, false);
+    await commands(ui);
+    connection.resolve(false);
+    await settle();
+    assert.match(ui.text(), /\/new +New conversation/);
+  } finally {
+    connection.resolve(false);
     ui.unmount();
   }
 });

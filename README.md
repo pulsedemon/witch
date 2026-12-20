@@ -148,8 +148,9 @@ Check these native interfaces when upgrading a runtime. Some are experimental or
 | opencode | `serve` with `OPENCODE_PASSWORD` Basic auth                                  | A familiar's private server.                                                 |
 | opencode | `OPENCODE_CONFIG_CONTENT` agents, `permissions` and `share`                  | The read-only familiar agent.                                                |
 | opencode | `OPENCODE_CONFIG_CONTENT` `agents.title.model`, `providers.openrouter.body`  | Titles on the routed model, and OpenRouter's zero-retention request.         |
-| opencode | `auth list --format json --standalone`                                       | Whether OpenRouter is connected.                                             |
-| opencode | `auth export --standalone`, OpenRouter's `/api/v1/credits` and `/api/v1/key` | The account balance, and whether the stored key may spend.                   |
+| opencode | `opencode.db`'s `credential` table and the order opencode lists it in        | Whether OpenRouter is connected, and its stored key.                         |
+| opencode | OpenRouter's `/api/v1/credits` and `/api/v1/key`                             | The account balance, and whether the stored key may spend.                   |
+| opencode | `XDG_DATA_HOME` and `OPENROUTER_API_KEY` on `serve`                          | A familiar's server on its own database, with the stored key.                |
 | opencode | `GET /api/location`                                                          | The project directory a familiar's file tools reach.                         |
 | opencode | `POST /api/session`, `/api/session/:id/model`, `/api/session/:id/prompt`     | A familiar's session, model, variant and prompt.                             |
 | opencode | `GET /api/event` `session.*` events                                          | A familiar's progress, answer and end.                                       |
@@ -161,7 +162,7 @@ Check these native interfaces when upgrading a runtime. Some are experimental or
 
 The Claude recording verifies that a result waits for native idle. Its result also acknowledges the original and steered inputs, so scripted fixtures remain responsible for isolating pending-input lifecycle acknowledgements.
 
-Dependabot opens one weekly pull request that bumps the Claude and Codex pins, and a separate one for `@opencode/cli`, which `native:check` doesn't cover: take that one after a live opencode familiar passes on it. To take the native-runtimes pull request:
+Dependabot opens one weekly pull request that bumps the Claude and Codex pins, and a separate one for `@opencode/cli`, which `native:check` doesn't cover: take that one after a live opencode familiar passes on it and, with `HOME` set to a disposable directory whose `.local/share/opencode/opencode.db` holds several synthetic OpenRouter credentials and `XDG_DATA_HOME` unset, `pnpm exec opencode auth export --standalone` run from the bump checkout still marks active the one [storedKey](src/agents/opencode/connection.ts) reads for that home. To take the native-runtimes pull request:
 
 1. ci runs typecheck, the replays and the schema guard in [native-pins.test.ts](test/agents/native-pins.test.ts). When the guard fails, `pnpm native:schema`, run with `WITCH_CODEX_EXECUTABLE` unset, writes the pinned Codex's experimental schema over `test/fixtures/native/codex/protocol.schema.json`; compare the diff with the interface table above.
 2. Install dependencies in both the bump branch checkout and a separate checkout of `main`. Set `main_checkout` to the path of the `main` checkout. From the bump branch, run `pnpm native:check --runtime "$runtime" --previous-root "$main_checkout" --out "$(mktemp -d -p "$TMPDIR")/check" --allow-account-usage` once with `runtime=claude` and once with `runtime=codex`.
