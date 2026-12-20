@@ -188,8 +188,11 @@ export class FileReviews {
     const stop = { ...options, deadline: stopDeadline(options.deadline) };
     const review = this.current;
 
-    if (!review || (!this.retainReviewers(stop.deadline) && !switching))
-      return stop;
+    if (!review) return stop;
+
+    review.stoppedBy(switching ? 'a runtime switch' : 'an interruption');
+
+    if (!this.retainReviewers(stop.deadline) && !switching) return stop;
 
     const batch = review.preserve(new NativeStop(stop));
 
@@ -300,10 +303,12 @@ export class FileReviews {
     } finally {
       if (this.current === lifetime) this.current = undefined;
 
+      const interrupted = lifetime.interruptedRound;
+
       // this can follow reviewers or a correction turn, so it doesn't say the review never ran
-      if (host.requested && !summarized)
+      if (!summarized && (host.requested || interrupted))
         host.retain(
-          `Witch could not complete /review ${argument}: ${lifetime.signal.aborted ? 'it was stopped' : (reasons.at(-1) ?? 'it did not start')}`,
+          `Witch could not complete /review ${argument}: ${interrupted ?? (lifetime.signal.aborted ? 'it was stopped' : (reasons.at(-1) ?? 'it did not start'))}`,
         );
 
       if (!settled && review.deferred) {
@@ -1053,7 +1058,11 @@ async function runReview(
           if (staging) await bounded(() => staging);
 
           signal.throwIfAborted();
-          lifetime.beginReviewerLaunch();
+
+          lifetime.beginReviewerLaunch(
+            number,
+            reviewers.map(({ name }) => name),
+          );
 
           return await host.reviewers.run({
             cwd: reviewerCwd,
@@ -1090,7 +1099,8 @@ async function runReview(
       },
     );
 
-    if (!results || signal.aborted) return stopped(incomplete);
+    if (!results || signal.aborted)
+      return stopped(lifetime.interruptedRound ?? incomplete);
 
     const reviews: FileReview[] = [];
     const failed: { reviewer: Reviewer; failure: string }[] = [];
@@ -1206,6 +1216,7 @@ async function runReview(
 
     if (committed) await preparedHead(signal);
 
+    lifetime.acceptReports();
     rounds++;
 
     if (conflict)

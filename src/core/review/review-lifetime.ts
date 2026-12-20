@@ -134,6 +134,8 @@ export class ReviewLifetime {
   private batch?: Promise<unknown>;
   private reviewersStarted = false;
   private isRetained = false;
+  private cause?: string;
+  private unsettled?: { round: number; reviewers: readonly string[] };
 
   /** the targets being read; a review with no live target holds none. */
   held?: ReviewHold;
@@ -173,8 +175,28 @@ export class ReviewLifetime {
     return this.workers.signal;
   }
 
-  beginReviewerLaunch(): void {
+  /** the round's reports stay unsettled until `acceptReports`. */
+  beginReviewerLaunch(round: number, reviewers: readonly string[]): void {
     this.reviewersStarted = true;
+    this.unsettled = { round, reviewers };
+  }
+
+  acceptReports(): void {
+    this.unsettled = undefined;
+  }
+
+  /** the first cause wins, since later stops only join it. */
+  stoppedBy(cause: string): void {
+    this.cause ??= cause;
+  }
+
+  /** what a stop interrupted, for a round whose reviewers launched and whose reports Witch hadn't accepted. */
+  get interruptedRound(): string | undefined {
+    if (!this.signal.aborted || !this.unsettled || !this.cause) return;
+
+    const { round, reviewers } = this.unsettled;
+
+    return `round ${round} was stopped by ${this.cause} before it settled the reports of ${reviewers.join(', ')}`;
   }
 
   track<T>(batch: Promise<T>): Promise<T> {
@@ -198,6 +220,7 @@ export class ReviewLifetime {
   }
 
   async stop(reason: Error): Promise<void> {
+    this.stoppedBy('an interruption');
     this.workers.abort(reason);
     this.loop.abort(reason);
 
