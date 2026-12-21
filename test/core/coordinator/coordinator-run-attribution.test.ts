@@ -109,6 +109,7 @@ test("a run that starts while recovery commits an earlier run's notes leaves the
   await f.emit(failed, state('idle'));
   await f.coordinator.send('Next');
   assert.equal(f.coordinator.snapshot.phase, 'recovery');
+  const committed = Promise.withResolvers<void>();
 
   vi.spyOn(f.workspace, 'commit').mockImplementationOnce(async function (
     this: Workspace,
@@ -117,14 +118,17 @@ test("a run that starts while recovery commits an earlier run's notes leaves the
     await f.emit(state('running'));
     await writeFile(join(f.notes, 'second.md'), 'written by the second run\n');
 
-    return commit.apply(this, args);
+    return commit.apply(this, args).finally(committed.resolve);
   });
 
   const before = await f.published();
-  await f.coordinator.recoverMemory('accept');
+  const accepting = f.coordinator.recoverMemory('accept');
+  await f.reached(() => committed.promise);
+  // the decision's settlement waits for the run that started under it
+  await f.emit(failed, state('idle'));
+  await f.reached(() => accepting);
   assert.equal(await f.published(), before);
   assert.equal(f.coordinator.snapshot.recovery?.kind, 'pending');
-  await f.emit(failed, state('idle'));
   await f.coordinator.recoverMemory('accept');
   assert.equal(await f.recovered(), manualRecovery);
 });

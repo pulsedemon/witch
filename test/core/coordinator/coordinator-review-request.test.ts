@@ -927,8 +927,8 @@ test('a native run that starts while an operation holds the running phase can re
 
   assert.equal(reply.kind === 'review' && reply.admitted, true);
   held.resolve();
-  await operating;
   enter({ type: 'running', running: false, run: 'completed' });
+  await operating;
   await when(h.coordinator, () => followUps(h).length > 0);
   await settled(h);
   assert.equal(h.rounds.length, 1);

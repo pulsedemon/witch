@@ -402,43 +402,6 @@ test('a run stopped while it started during a save announces no completion', asy
   assert.equal(f.coordinator.snapshot.completedRun, undefined);
 });
 
-test('a run that starts while a save settles keeps the commit off main', async (context) => {
-  const f = await idleClaude(context);
-  const status = Workspace.prototype.status;
-  const settling = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-  context.onTestFinished(() => release.resolve());
-  let reads = 0;
-  const before = await f.published();
-  await f.run();
-  await writeFile(join(f.notes, 'brew.md'), 'saved before another run\n');
-
-  // the commit's own read comes first, then settlement's
-  vi.spyOn(f.workspace, 'status').mockImplementation(async function (
-    this: Workspace,
-  ) {
-    if (++reads === 2) {
-      settling.resolve();
-      await release.promise;
-    }
-
-    return status.call(this);
-  });
-
-  await f.emit(result('Saved.'), state('idle'));
-  await f.reached(() => settling.promise);
-  await f.emit(state('running'));
-  release.resolve();
-  await f.eventually('settled', () => f.coordinator.snapshot.phase === 'idle');
-  assert.equal(await f.published(), before);
-  assert.equal(await f.dirty(), false);
-
-  assert.equal(
-    (await f.memory.git(f.notes, ['log', '-1', '--format=%s'])).trim(),
-    'chore(memory): save claude notes',
-  );
-});
-
 test('a prompt sent while Claude runs on its own waits for that run and its saved notes', async (context) => {
   const f = await idleClaude(context);
   const publish = Workspace.prototype.publish;

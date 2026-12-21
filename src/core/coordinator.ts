@@ -1,5 +1,5 @@
 import { tmpdir } from 'node:os';
-import { publishOnClose, settleMemory } from './memory-settlement.js';
+import { settleMemory } from './memory-settlement.js';
 import { RuntimeSwitch } from './runtime-switch.js';
 import { recoverHandoff } from './handoff.js';
 import { SessionLink, type LinkJobs } from './session-link.js';
@@ -339,6 +339,7 @@ export class Coordinator {
         turnOpen: () => this.turns.turnOpen,
         unlistedRunStarted: (conversation) => this.runs.forget(conversation),
         publish: (update) => this.publish(update),
+        subscribe: this.subscribe,
         output: this.output,
         notice: this.notice,
         save: () => this.save(),
@@ -543,7 +544,7 @@ export class Coordinator {
         await this.familiarLaunches?.close(stopDeadline());
         this.delivery.dropReviewRequest('the conversation changed');
 
-        await this.link.disconnect().catch((error: unknown) => {
+        await this.link.disconnectAndPublish().catch((error: unknown) => {
           if (this.link.shutdownError) throw error;
 
           failure = error;
@@ -779,7 +780,7 @@ export class Coordinator {
       return this.runtimes.reviewHandoff(selection, {
         stop: () => this.stopCurrent(this.fileReviews.prepareStop({}, true)),
         reviewing: this.fileReviews.active,
-        settling: this.task,
+        settling: this.link.settlement.reached(this.task),
         release: this.holdPromptDelivery(),
         ready: () => this.released(selection),
         resume: () =>
@@ -846,9 +847,13 @@ export class Coordinator {
     const stop = { ...options, deadline: stopDeadline(options.deadline) };
     const pending = [this.delivery.interrupted(stop)];
 
-    if (this.closed) pending.push(this.stopCurrent(stop));
-    else if (this.runtimes.cancelReviewChoice())
-      pending.push(this.stopCurrent(this.fileReviews.prepareStop(stop)));
+    if (this.closed || this.runtimes.cancelReviewChoice()) {
+      // an operation's settlement stops waiting for a run no stop ends, and what was queued waits for the user's next prompt
+      if (this.link.settlement.release() && this.task) this.fail(true);
+
+      const review = this.closed ? stop : this.fileReviews.prepareStop(stop);
+      pending.push(this.stopCurrent(review));
+    }
 
     return joinStops(pending);
   }
@@ -894,7 +899,8 @@ export class Coordinator {
 
     const results = await Promise.allSettled([
       stoppingReview,
-      (this.cleanupStops.active || this.fileReviews.active) && this.task,
+      (this.cleanupStops.active || this.fileReviews.active) &&
+        this.link.settlement.reached(this.task),
       this.coordination?.endTurn(),
       (async () => {
         if (refresh && !this.closed) return;
@@ -1125,16 +1131,13 @@ export class Coordinator {
 
       await this.task?.catch(() => {});
       await this.delivery.drained;
-
-      if (reserved) await this.link.disconnect({ stop });
-
-      await publishOnClose(this.workspace);
+      await this.link.disconnectAndPublish(stop);
     } catch (error) {
       failure ??= error;
     } finally {
       try {
         await this.accountUsage.close(stop);
-        await this.link.disconnect({ stop });
+        await this.link.disconnectAndPublish(stop);
       } finally {
         try {
           await this.coordination?.close(options);
@@ -1204,7 +1207,7 @@ export class Coordinator {
     return this.record;
   }
 
-  /** `run` settles the save of the native run counted then, which ends no turn and can't publish under a newer run. */
+  /** `run` settles the save of the native run counted then, which ends no turn. memory waits out a run the agent started on its own, and unsaved notes that run `overlapped` lose their activity, so recovery attributes them as manual. */
   private async settle(report?: string, run?: number): Promise<void> {
     if (this.closed || this.link.shutdownError) return;
 
@@ -1218,32 +1221,30 @@ export class Coordinator {
     const { notesRun } = conversation;
     await this.files!.flush();
 
-    const { recovery, failure } = await settleMemory(
-      this.workspace!,
-      () => run === undefined || run === this.nativeStarts,
-    );
+    await this.link.settlement.run(async (beside, overlapped) => {
+      const { recovery, failure } = await settleMemory(this.workspace!, beside);
+      conversation.pendingNotes = recovery?.kind === 'pending' || undefined;
 
-    conversation.pendingNotes = recovery?.kind === 'pending' || undefined;
+      if (recovery?.kind !== 'pending' || overlapped) {
+        delete conversation.activity;
 
-    if (recovery?.kind !== 'pending') {
-      delete conversation.activity;
+        // a run that ended during this settlement keeps its record for the next one
+        if (conversation.notesRun === notesRun) delete conversation.notesRun;
+      }
 
-      // a run that ended during this settlement keeps its record for the next one
-      if (conversation.notesRun === notesRun) delete conversation.notesRun;
-    }
+      await this.save();
+      const error = [report, failure].filter(Boolean).join('\n\n');
 
-    await this.save();
-    const error = [report, failure].filter(Boolean).join('\n\n');
-
-    this.publish({
-      phase: this.closed ? 'closing' : recovery ? 'recovery' : 'idle',
-      recovery,
-      ...(run === undefined && {
-        requests: this.snapshot.requests.filter(
-          (request) => request.replyAsPrompt || request.survivesTurn,
-        ),
-      }),
-      ...(error ? { error } : {}),
+      this.publish({
+        phase: this.closed ? 'closing' : recovery ? 'recovery' : 'idle',
+        recovery,
+        ...(run === undefined && {
+          requests: this.snapshot.requests.filter(
+            (request) => request.replyAsPrompt || request.survivesTurn,
+          ),
+        }),
+        ...(error ? { error } : {}),
+      });
     });
   }
 

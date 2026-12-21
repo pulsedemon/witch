@@ -511,6 +511,8 @@ test('a notification arriving during a build cannot start a tool or skill shell 
   });
 
   assert.deepEqual(during, ['deny', 'deny']);
+  // the save of the run the build refused settles memory, which refuses a later run's calls until it ends
+  await when(coordinator, () => !coordinator['runSave']);
   assert.deepEqual(await notify(), [undefined, undefined]);
 });
 

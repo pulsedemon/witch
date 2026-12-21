@@ -26,12 +26,23 @@ interface Decision {
 }
 
 /** a checkout with `plan.md`, reviewed under the name `alias.md` that links to it. */
-async function reviewed(lookup?: (path: string) => Promise<string>) {
+async function reviewed(
+  lookup?: (path: string) => Promise<string>,
+  checkoutReady?: () => Promise<boolean>,
+) {
   const cwd = await scratch('witch-review-hold-');
   const plan = join(cwd, 'plan.md');
   await writeFile(plan, 'plan\n');
   await symlink(plan, join(cwd, 'alias.md'));
-  const state: { hold?: ReviewHold; turnOpen: boolean } = { turnOpen: false };
+
+  const state: {
+    hold?: ReviewHold;
+    turnOpen: boolean;
+    settling?: boolean;
+    /** runs as the memory warnings are consulted. */
+    warning?: () => void;
+  } = { turnOpen: false };
+
   state.hold = { names: ['alias.md'], paths: [plan] };
   const warned: unknown[] = [];
 
@@ -40,10 +51,13 @@ async function reviewed(lookup?: (path: string) => Promise<string>) {
     () => state.turnOpen,
     (input) => {
       warned.push(input);
+      state.warning?.();
 
       return Promise.resolve({});
     },
     lookup,
+    checkoutReady,
+    () => !!state.settling,
   );
 
   const decide = async (
@@ -367,6 +381,104 @@ test('with no hold every call runs and reaches the memory warnings', async () =>
   );
 
   assert.equal(r.warned.length, 2);
+});
+
+test("while memory settles a call no turn owns is refused without spending a memory warning, and a turn's own call runs", async () => {
+  const r = await reviewed();
+  r.state.hold = undefined;
+  r.state.settling = true;
+  const saving = /Witch is saving memory/;
+
+  for (const decision of [
+    await r.call('Edit', { file_path: r.plan }),
+    await r.call('Bash', { command: 'true' }),
+    await r.decide('skillShell', 'Bash', { command: 'true' }),
+  ]) {
+    assert.equal(decision?.permissionDecision, 'deny');
+    assert.match(decision.permissionDecisionReason!, saving);
+  }
+
+  assert.equal(r.warned.length, 0);
+  r.state.turnOpen = true;
+  assert.equal(await r.call('Edit', { file_path: r.plan }), undefined);
+  assert.equal(r.warned.length, 1);
+  r.state.turnOpen = false;
+  r.state.settling = false;
+  assert.equal(await r.call('Edit', { file_path: r.plan }), undefined);
+
+  assert.equal(
+    await r.decide('skillShell', 'Bash', { command: 'true' }),
+    undefined,
+  );
+});
+
+test('settlement that begins while a call waits for the checkout, or for the memory warnings, refuses that call', async () => {
+  const ready = Promise.withResolvers<boolean>();
+  const r = await reviewed(undefined, () => ready.promise);
+  r.state.hold = undefined;
+  const saving = /Witch is saving memory/;
+
+  const waiting = [
+    r.call('Edit', { file_path: r.plan }),
+    r.decide('skillShell', 'Bash', { command: 'true' }),
+  ];
+
+  r.state.settling = true;
+  ready.resolve(true);
+
+  for (const decision of await Promise.all(waiting)) {
+    assert.equal(decision?.permissionDecision, 'deny');
+    assert.match(decision.permissionDecisionReason!, saving);
+  }
+
+  assert.equal(r.warned.length, 0);
+  r.state.settling = false;
+
+  r.state.warning = () => {
+    r.state.settling = true;
+  };
+
+  const late = await r.call('Edit', { file_path: r.plan });
+  assert.equal(r.warned.length, 1);
+  assert.equal(late?.permissionDecision, 'deny');
+  assert.match(late.permissionDecisionReason!, saving);
+});
+
+test('a session told only that memory settles refuses through its registered hooks', async () => {
+  let settling = true;
+  const s = await hookSession({ memorySettling: () => settling });
+
+  try {
+    const write = {
+      tool_name: 'Write',
+      tool_input: { file_path: join(s.cwd, 'plan.md'), content: 'x' },
+    };
+
+    const refusal = ((await s.preToolUse(1, write)) as Decision)
+      .hookSpecificOutput;
+
+    assert.equal(refusal?.permissionDecision, 'deny');
+    assert.match(refusal.permissionDecisionReason!, /Witch is saving memory/);
+
+    assert.equal(
+      (
+        (await s.hook('PreSkillShellCommand', 0, {
+          tool_name: 'Bash',
+          tool_input: { command: 'true' },
+        })) as Decision
+      ).hookSpecificOutput?.permissionDecision,
+      'deny',
+    );
+
+    settling = false;
+
+    assert.equal(
+      ((await s.preToolUse(1, write)) as Decision).hookSpecificOutput,
+      undefined,
+    );
+  } finally {
+    await s.agent.close();
+  }
 });
 
 test('a session given a hold refuses through its registered hooks without spending a memory warning', async () => {

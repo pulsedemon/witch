@@ -17,6 +17,7 @@ import {
   pauseDiscovery,
 } from '../../fixtures/coordination.js';
 import { FixtureAgent } from '../../fixtures/agent.js';
+import { settlementWaited } from '../../fixtures/coordinator.js';
 import {
   launcher,
   frameWriter,
@@ -358,6 +359,7 @@ for (const [stage, writesMemory, finishes] of [
       });
     }
 
+    const waited = settlementWaited(coordinator);
     emit({ type: 'running', running: true });
     emit({ type: 'exhausted' });
     await coordinator.send('Queued after report');
@@ -368,7 +370,8 @@ for (const [stage, writesMemory, finishes] of [
         'source retained after intervening activity',
         () =>
           restarted &&
-          coordinator.snapshot.phase === (writesMemory ? 'recovery' : 'idle'),
+          // a run still active holds the switch's operation open until it ends
+          (writesMemory ? coordinator.snapshot.phase === 'recovery' : waited()),
       );
 
       assert.equal(coordinator.snapshot.conversation!.agent, 'claude');

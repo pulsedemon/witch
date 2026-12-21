@@ -577,3 +577,68 @@ test('a final correction that trades one mechanical failure for another keeps on
 
   assert.doesNotMatch(prompt, /Checked target SHA-256 digests/);
 });
+
+/** a /review whose correction declines its one blocker, with a self-started run that starts as the correction's memory settles. */
+async function overlappedCorrection(t: Parameters<typeof harness>[0]) {
+  const h = await harness(t);
+  const { settlement } = h.coordinator['link'];
+  const run = settlement.run.bind(settlement);
+  const waiting = Promise.withResolvers<void>();
+
+  const running = (running: boolean) =>
+    h.claude.sessions.at(-1)!.options.onEvent({ type: 'running', running });
+
+  h.state.outcome = (round, { runtime }) =>
+    round === 1 && runtime === 'claude'
+      ? { findings: [{ line: 5, blocking: true }] }
+      : round === 2
+        ? {
+            verdicts: [
+              {
+                blocker: 1,
+                verdict: 'declined',
+                evidence: 'line 5 already meets the requirement',
+              },
+            ],
+          }
+        : {};
+
+  h.claude.reply = (prompt) =>
+    prompt.startsWith('Witch review:')
+      ? `Changed nothing.\n\n\`\`\`json\n${JSON.stringify({
+          declined: [{ blocker: 1, reason: 'line 5 is already right' }],
+        })}\n\`\`\``
+      : undefined;
+
+  vi.spyOn(settlement, 'run').mockImplementationOnce((work) => {
+    running(true);
+    const settled = run(work);
+    waiting.resolve();
+
+    return settled;
+  });
+
+  const reviewing = h.coordinator.review('plan.md');
+  await waiting.promise;
+
+  return { h, running, reviewing };
+}
+
+test('a correction a self-started run follows hands the review its reply only once that run ends', async (t) => {
+  const { h, running, reviewing } = await overlappedCorrection(t);
+  // the verification round needs the correction's reply
+  assert.equal(h.rounds.length, 1);
+  await setImmediate();
+  assert.equal(h.rounds.length, 1);
+  running(false);
+  assert.equal(await reviewing, true);
+  assert.equal(h.rounds.length, 2);
+});
+
+test('an error reported while a correction waits for a self-started run keeps its reply from the review', async (t) => {
+  const { h, running, reviewing } = await overlappedCorrection(t);
+  h.coordinator['report'](new Error('the checkout was lost'));
+  running(false);
+  await reviewing.catch(() => {});
+  assert.equal(h.rounds.length, 1);
+});

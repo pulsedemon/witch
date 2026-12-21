@@ -695,6 +695,8 @@ export interface SessionOptions {
   reviewHold?: () => ReviewHold | undefined;
   /** Claude only. a notification run must have checkout access before its first tool call. */
   checkoutReady?: () => boolean | Promise<boolean>;
+  /** Claude only: whether Witch is settling memory, when a run outside a turn may not use tools. */
+  memorySettling?: () => boolean;
   /** owned conversations use Witch's policy; isolated probes and answers retain native defaults. */
   automaticCompaction?: true;
   /** Codex only: starts the thread with no MCP server and every spell disabled, and fails if it can't list the spells or Codex still exposes a server. */

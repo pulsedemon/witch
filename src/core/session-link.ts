@@ -37,6 +37,7 @@ import {
 import type { ConversationOutput } from './conversation-output.js';
 import type { AccountUsage } from './runtime/usage.js';
 import { idleCompactionContext } from './compaction.js';
+import { MemorySettlement, publishOnClose } from './memory-settlement.js';
 import { CheckoutUse } from './repository/checkout-git.js';
 import type { WorkTreeChanges } from './repository/work-tree-changes.js';
 
@@ -80,6 +81,8 @@ interface LinkHost {
 
   publish(update: Partial<Snapshot>): void;
 
+  subscribe(listener: () => void): () => void;
+
   output: Pick<ConversationOutput, 'display' | 'background'>;
 
   notice: Coordinator['notice'];
@@ -106,12 +109,21 @@ export class SessionLink {
   private compactions = 0;
   private independentWrites = 0;
   private pendingTurnOwnership?: () => boolean;
+  /** a Witch turn's input started the active native run. */
+  private turnOwnedRun = false;
+  /** sessions that left the link whose process or shell may still write notes. */
+  private readonly leaving = new Set<AgentSession>();
+  /** a connect failed with a native process recorded, which nothing here can watch exit. */
+  private unwatched = false;
+  /** the workspace whose closing publication ran, which a close's second disconnect doesn't repeat. */
+  private closedOut?: Workspace;
 
   get shutdownError(): Error | undefined {
     return this.unconfirmed;
   }
 
-  private shutdownFailed(error: unknown): void {
+  /** `watched` when the failing session's own exit signal says whether its process has gone. */
+  private shutdownFailed(error: unknown, watched = false): void {
     const record = this.host.record();
 
     const timedOut = (failure: unknown): boolean =>
@@ -120,6 +132,8 @@ export class SessionLink {
 
     if (!timedOut(error) && !nativeProcessKeys.some((key) => record?.[key]))
       return;
+
+    this.unwatched ||= !watched;
 
     this.unconfirmed ??= new Error(`Restart Witch: ${errorMessage(error)}`, {
       cause: error,
@@ -168,6 +182,14 @@ export class SessionLink {
   /** watches accepted Claude familiars' native children past each session's close. */
   readonly familiarCleanup = new FamiliarCleanup(() => this.postCleanups());
   readonly checkout = new CheckoutUse((text) => this.host.notice(text));
+  readonly settlement = new MemorySettlement({
+    running: () => !!this.host.snapshot().nativeRunning,
+    independent: () =>
+      !this.turnOwnedRun && this.pendingTurnOwnership?.() !== true,
+    abandoned: () =>
+      !!this.unconfirmed || this.host.snapshot().phase === 'closing',
+    subscribe: (listener) => this.host.subscribe(listener),
+  });
 
   /** Codex can finish its turn before it lists a background command. the adapter already knows it is running. */
   observeCheckout(state = this.host.snapshot()): void {
@@ -471,6 +493,7 @@ export class SessionLink {
         reviewHold: () => this.host.reviewHold(),
         checkoutReady: () =>
           this.connection === connection && this.checkout.ready(),
+        memorySettling: () => this.settlement.active,
         automaticCompaction: true,
         signal: this.aborter.signal,
         onEvent: (event) => {
@@ -670,8 +693,14 @@ export class SessionLink {
         .map(({ id }) => id),
     );
 
+    const exited = () => session && this.leaving.delete(session);
+
     // close can reject before the process exits. the UI stops listing its tools even earlier.
-    if (session) this.checkout.retainUntil(session.checkoutStopped);
+    if (session) {
+      this.checkout.retainUntil(session.checkoutStopped);
+      this.leaving.add(session);
+      void session.checkoutStopped.then(exited, () => {});
+    }
 
     this.disconnecting = true;
     this.stopWatchingBackground?.();
@@ -683,29 +712,28 @@ export class SessionLink {
     const ended = this.ended(keep);
     const snapshot = this.host.snapshot();
 
-    this.host.publish({
-      ...ended,
-      skills: [],
-      subagents: snapshot.subagents.filter(({ id }) => keep(id)),
-      requests: keepQuestions
-        ? snapshot.requests.filter((request) => request.replyAsPrompt)
-        : [],
-    });
-
     try {
-      if (!session) return;
-
       try {
-        await session.close(stop);
-      } catch (error) {
-        this.shutdownFailed(error);
+        this.host.publish({
+          ...ended,
+          skills: [],
+          subagents: snapshot.subagents.filter(({ id }) => keep(id)),
+          requests: keepQuestions
+            ? snapshot.requests.filter((request) => request.replyAsPrompt)
+            : [],
+        });
+      } finally {
+        // a subscriber that throws must not leave the native process running
+        await session?.close(stop).then(exited, (error: unknown) => {
+          this.shutdownFailed(error, true);
 
-        throw error;
+          throw error;
+        });
       }
 
       const record = this.host.record();
 
-      if (!record) return;
+      if (!session || !record) return;
 
       delete record.process;
       await this.host.save();
@@ -729,6 +757,38 @@ export class SessionLink {
 
       if (!keepActivation) await this.coordination?.deactivate();
     }
+  }
+
+  /**
+   * closing a conversation publishes its accepted memory once every native writer it had has exited, whatever cleanup
+   * failed around that exit, since nothing settles its workspace afterwards.
+   */
+  async disconnectAndPublish(stop?: AgentStopOptions): Promise<void> {
+    const failures: unknown[] = [];
+    const failed = (error: unknown) => failures.push(error);
+    await this.disconnect({ stop }).catch(failed);
+    const workspace = this.host.workspace();
+    // a disconnect that failed before it reached the session leaves it connected
+    const exited = !this.connected && !this.leaving.size && !this.unwatched;
+
+    if (exited && workspace !== this.closedOut) {
+      this.closedOut = workspace;
+
+      await publishOnClose(workspace).then((conflict) => {
+        // the next start settles a closing Witch's conflict, but nothing reopens a conversation the user only left
+        if (conflict && this.host.snapshot().phase !== 'closing')
+          failed(
+            new Error(
+              `The conversation you left has memory that conflicts with accepted memory in ${conflict.paths.join(', ')}. Reopen it to keep or discard those changes.`,
+            ),
+          );
+      }, failed);
+    }
+
+    if (failures.length > 1)
+      throw new Error(failures.map(errorMessage).join('\n\n'));
+
+    if (failures.length) throw failures[0];
   }
 
   /** disconnect waits for the append; a failure only shows a notice, so the answer and its delivery never depend on it. */
@@ -758,6 +818,7 @@ export class SessionLink {
     keep = this.ownsFamiliar,
   ): Pick<Snapshot, 'native' | 'nativeRunning' | 'nativeCompacting' | 'usage'> {
     this.settleRunOwnership();
+    this.turnOwnedRun = false;
     const events = stoppedActivity(this.host.snapshot(), keep);
     const record = this.host.record();
     const handoff = record?.handoff;
@@ -874,13 +935,18 @@ export class SessionLink {
 
       if (!event.running && currentConnection) this.settleRunOwnership();
 
-      if (live)
+      if (live) {
+        this.turnOwnedRun =
+          event.running &&
+          ((this.turnOwnedRun && !!host.snapshot().nativeRunning) ||
+            !!event.turnOwned);
+
         host.publish({
           nativeRunning: event.running,
           // a later run owns the next completion
           ...(event.running && { completedRun: undefined }),
         });
-      else if (event.running) host.unlistedRunStarted(conversation);
+      } else if (event.running) host.unlistedRunStarted(conversation);
     } else if (event.type === 'compacting') {
       if (this.live(agent))
         host.publish({ nativeCompacting: event.compacting });
