@@ -426,6 +426,11 @@ test('only a supporting session receives familiar instructions and the exact use
     /--familiar-opencode <task-name> --report-file <new-file-under-task-scratch> -- --model <model> \[--effort <routed-effort>\], with no other native arguments/,
   );
 
+  assert.match(
+    input.context!,
+    /--familiar-local <task-name> --report-file <new-file-under-task-scratch> -- --model <model>\./,
+  );
+
   assert.match(input.context!, /--permission-prompts none/);
 
   assert.match(
@@ -479,6 +484,11 @@ test('only a supporting session receives familiar instructions and the exact use
   assert.match(
     rule,
     /Require exit code 0 and a JSON report with status completed, the routed runtime and model, and planSha256 matching the exact draft staged for that round/,
+  );
+
+  assert.match(
+    rule,
+    /For local, omit --review-effort.*--review-model <routed-model>\./,
   );
 
   assert.match(rule, /The receipt file must match the command’s terminal JSON/);

@@ -6,6 +6,54 @@ import { reviewArgs } from '../fixtures/plan-review-args.js';
 
 const preset = () => reviewArgs('claude', 'claude-response');
 
+test('local plan reviews take the three review inputs and reject any effort', () => {
+  const binding = [
+    '--control-dir',
+    'control',
+    '--control-conversation',
+    'parent',
+    '--control-activation',
+    randomUUID(),
+  ];
+
+  const model = 'qwen/qwen4-35b-a3b';
+  const args = reviewArgs('local', model);
+
+  const parse = (argv: string[]) =>
+    parseCommand([...binding, ...argv]).familiar;
+
+  assert.deepEqual(parse(args)?.args, ['--model', model]);
+
+  for (const value of ['high', '']) {
+    assert.throws(
+      () => parse([...args, '--review-effort=' + value]),
+      /local.*omit --review-effort/i,
+    );
+  }
+
+  for (const flag of ['--review-plan', '--review-brief', '--review-model']) {
+    const partial = [...args];
+    partial.splice(partial.indexOf(flag), 2);
+
+    assert.throws(
+      () => parse(partial),
+      /Local plan review needs --review-plan, --review-brief and --review-model\./,
+    );
+  }
+
+  assert.throws(
+    () => parse([...args, '--', '--model', model]),
+    /supplies its own native arguments/,
+  );
+
+  for (const runtime of ['claude', 'codex', 'opencode'] as const) {
+    assert.throws(
+      () => parse(reviewArgs(runtime, model).slice(0, -2)),
+      /needs .*--review-effort/,
+    );
+  }
+});
+
 test('the review preset rejects native argument overrides before launch', () => {
   assert.throws(
     () => parseCommand([...preset(), '--', '--dangerously-skip-permissions']),

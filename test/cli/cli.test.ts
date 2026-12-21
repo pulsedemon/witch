@@ -105,6 +105,7 @@ test('witch --help with stdout piped prints the usage and exits 0 before opening
     const { code, stdout, files } = await run(['--help'], entry);
     assert.equal(code, 0);
     assert.match(stdout, /^Usage: witch /);
+    assert.match(stdout, /^ {2}--lean +.*Claude or Codex/m);
     assert.deepEqual(files, []);
   }
 });

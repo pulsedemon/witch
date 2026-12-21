@@ -88,6 +88,8 @@ Delegated tasks (use the familiar prefix supplied in the current Witch context):
                       report a native Claude task as a familiar; read its prompt from stdin
   --familiar-codex <name> --report-file <file> [--lean] -- <native app-server options>
                       report a Codex task as a familiar; read its prompt from stdin
+  --lean              start a Claude or Codex familiar without MCP servers or the spell catalog
+                      Codex disables every spell. Claude runs without hooks. Plan reviews use this mode automatically.
   --opencode-homes <dir> --familiar-opencode <name> --report-file <file> -- --model <model> [--effort <effort>]
                       report a read-only opencode task on an OpenRouter model as a familiar; read its prompt from stdin.
                       Witch's familiar prefix names <dir>, where the opencode server's home is created
@@ -95,8 +97,10 @@ Delegated tasks (use the familiar prefix supplied in the current Witch context):
                       report a read-only opencode task on a model LM Studio serves on this machine as a familiar; read its prompt from stdin
   --familiar-codex <name> --report-file <file> --review-plan <file>
       --review-brief <file> --review-model <model> --review-effort <effort>
-                      use the read-only preset; --familiar-claude, --familiar-opencode and --familiar-local also accept this form
-                      --lean starts a Claude or Codex familiar without MCP servers or the spell catalog, on Codex with every spell disabled, and on Claude without hooks
+                      use the read-only preset. --familiar-claude and --familiar-opencode also accept this form
+  --familiar-local <name> --report-file <file> --review-plan <file>
+      --review-brief <file> --review-model <model>
+                      review a plan on LM Studio without --review-effort, -- or native arguments
 
 Every word that starts with - is read as an option, so quote a prompt that
 contains one, and put -- before a prompt that starts with -.

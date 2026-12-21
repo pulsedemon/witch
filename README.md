@@ -6,7 +6,7 @@ A personal terminal app for Codex and Claude Code, with Git-backed shared memory
 
 Witch is my personal tool, published as is. You are welcome to use it, read it and send changes, within [its license](#license). I make no promises: no support, no roadmap, and no guarantee that an issue or pull request gets a reply.
 
-Witch drives the Codex and Claude Code versions it pins, signed in under your own accounts and each vendor's terms, and runs read-only familiars on the opencode version it pins, through OpenRouter with its Zero Data Retention routing requested, billed to your OpenRouter credits. It relies on experimental native interfaces, listed under [Development](#development), so it moves to a new native release only through a checked version bump.
+Witch drives the Codex and Claude Code versions it pins, signed in under your own accounts and each vendor's terms, and runs read-only familiars on the opencode version it pins, through OpenRouter with Zero Data Retention requested and billed to your OpenRouter credits, or through LM Studio on this Mac. It relies on experimental native interfaces, listed under [Development](#development), so it moves to a new native release only through a checked version bump.
 
 ## Install
 
@@ -14,7 +14,11 @@ Install Node.js (the version in `package.json` `engines`), pnpm and Git 2.43 or 
 
 Connecting OpenRouter authorizes Witch to send task context for every familiar it routes there, including plan and code reviews, without asking again for each launch. Choose "ZDR only" for "All other models" in OpenRouter's privacy settings and connect with `pnpm exec opencode auth login`. Witch then offers opencode for familiar launches that meet [its launch requirements](docs/rules.md#witch-commands-and-compaction).
 
-For familiars on models that run on this Mac, install [LM Studio](https://lmstudio.ai), start its server with `lms server start` and download a model [Witch lists](src/agents/local/models.ts) with `lms get`. Witch then offers the `local` runtime, which runs the pinned opencode against LM Studio at `127.0.0.1:1234`, sends nothing off the machine and bills nothing. A local model takes read-only work only by name, as in `--named local:qwen`, or by a rule such as `/delegation review local`, never by automatic placement. Before each launch Witch has LM Studio load the model with a 131072-token context, reloading an instance that has less, since LM Studio's on-demand load uses a context too small for a familiar's prompt.
+For local familiars, install [LM Studio](https://lmstudio.ai), start its server with `lms server start` and download a [supported model](src/agents/local/models.ts) with `lms get`. Witch uses the pinned opencode with LM Studio at `127.0.0.1:1234` without a hosted key or account. Check your server configuration if you need inference to stay on this Mac.
+
+Only an explicit name such as `--named local:qwen` or a rule such as `/delegation review local` selects local for read-only review, planning or investigation. With no saved local family, a bare rule picks Qwen when served, otherwise Laguna. A named model, pinned rule or saved family must be available. Use `/delegation family local laguna` to set a preference. Earlier versions could save Qwen when you changed an unrelated setting. Run `/delegation family local clear` to remove the saved preference and follow the available models again, even while LM Studio is offline. Pinned rules stay in place. Local launches take no effort setting.
+
+Witch checks the model’s context before starting opencode and again before each prompt. If no instance is loaded, Witch requests 131072 tokens or the model’s lower limit. Witch launches that share a state directory use a per-model lock to serialize active preparation requests. If a load request fails or is canceled, LM Studio may still be loading the model after Witch releases the lock. Check the outcome in LM Studio before retrying to avoid a second load. Witch never asks LM Studio to unload a model. If an instance is too small or only a custom ID is loaded, wait until it is idle, then reload it under its model key with the required context. Other clients can change the model after a check.
 
 VS Code handles file links other than images and memory editing, which needs it at `/Applications/Visual Studio Code.app`, and a signed-in `gh` adds the branch's pull request to the status line, or one whose branch the checkout left, when HEAD is detached or Witch confirms the checked-out branch has none, and no conflict is cached, and lets Witch clean up after it merges.
 
@@ -40,7 +44,7 @@ Flags and the state default are in `witch --help`. Use `/help` for keyboard cont
 
 Other Witch sessions and exclusive task claims are described under [session coordination](docs/rules.md#session-coordination).
 
-Agents delegate work through the [familiar reporting path](docs/rules.md#native-adapters-and-execution) on Claude, Codex or opencode, with native identity, activity and a saved report. `/delegation` configures work placement, model families, review familiars' effort and the coordinator reserve threshold.
+Agents delegate work through the [familiar reporting path](docs/rules.md#native-adapters-and-execution) on Claude, Codex, opencode or local, with native identity, activity and a saved report. `/delegation` configures work placement, model families, review familiars' effort and the coordinator reserve threshold.
 
 When you authorize edits, Witch's agents fix small flaws they find in the same pull request, even outside the request's scope. They respect explicit requests for a narrow change, leave code claimed by another session to its owner and make no edits for review-only requests. [nativePrompt](src/core/prompts.ts) owns that rule and the precedence of Witch's rules over conflicting user-global rules, project instructions and spell instructions. Native system and developer instructions and permission requirements still come first.
 
@@ -130,35 +134,35 @@ To add another installed agent, pin its package in [package.json](package.json) 
 
 Check these native interfaces when upgrading a runtime. Some are experimental or missing from the SDK types.
 
-| Runtime  | Interface                                                                       | Use                                                                          |
-| -------- | ------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| Codex    | `thread/settings/update`                                                        | Model and effort changes.                                                    |
-| Codex    | `turn/settings/update`, `experimentalFeature/list`                              | A choice during a turn, when `step_model_switching` is on.                   |
-| Codex    | `debug models`, `thread/unsubscribe`                                            | Resolve compaction capacity and reload idle sessions when its limit changes. |
-| Codex    | `thread/backgroundTerminals/list`, `thread/backgroundTerminals/terminate`       | Background command identity and cleanup.                                     |
-| Codex    | `runtimeWorkspaceRoots` on `thread/start`, `thread/resume` and `thread/fork`    | Conversation and memory directory access.                                    |
-| Codex    | `approvalPolicy` and `approvalsReviewer`                                        | Show Codex's approval mode. The live check sets the reviewer to `user`.      |
-| Codex    | `permissions` and `activePermissionProfile`                                     | Select and verify read-only profiles for reviews and automatic peer answers. |
-| Codex    | `additionalContext` on `turn/start` and `turn/steer`                            | Deliver familiar reports separately from user input.                         |
-| Claude   | `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS`                                         | Native idle and turn completion.                                             |
-| Claude   | `usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET`                     | Session and account usage.                                                   |
-| Claude   | `command_lifecycle`                                                             | Input consumption acknowledgements, outside the SDK message union.           |
-| Claude   | `getTaskOutput`                                                                 | Background output, implemented but undeclared by the SDK.                    |
-| Claude   | `getSettings`, `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`                                | Preserve session flags while applying the automatic compaction limit.        |
-| Claude   | `get_settings` on a familiar's stream-json input                                | A lean familiar's launch effort.                                             |
-| Claude   | A hook's `agent_id` as the task subagent's `task_id`                            | Native task subagent effort.                                                 |
-| opencode | `serve` with `OPENCODE_PASSWORD` Basic auth                                     | A familiar's private server.                                                 |
-| opencode | `OPENCODE_CONFIG_CONTENT` agents, `permissions` and `share`                     | The read-only familiar agent.                                                |
-| opencode | `OPENCODE_CONFIG_CONTENT` `agents.title.model`, `providers.openrouter.body`     | Titles on the routed model, and OpenRouter's zero-retention request.         |
-| opencode | `opencode.db`'s `credential` table and the order opencode lists it in           | Whether OpenRouter is connected, and its stored key.                         |
-| opencode | OpenRouter's `/api/v1/credits` and `/api/v1/key`                                | The account balance, and whether the stored key may spend.                   |
-| opencode | `XDG_DATA_HOME` and `OPENROUTER_API_KEY` on `serve`                             | A familiar's server on its own database, with the stored key.                |
-| opencode | `GET /api/location`                                                             | The project directory a familiar's file tools reach.                         |
-| opencode | `POST /api/session`, `/api/session/:id/model`, `/api/session/:id/prompt`        | A familiar's session, model, variant and prompt.                             |
-| opencode | The built-in `lmstudio` provider's discovery of `127.0.0.1:1234`                | A local familiar's models, with no provider configuration.                   |
-| opencode | LM Studio's `/v1/models`, `/api/v1/models`, `/api/v1/models/load` and `/unload` | Whether a listed model is served, and its load with a familiar's context.    |
-| opencode | `GET /api/event` `session.*` events                                             | A familiar's progress, answer and end.                                       |
-| opencode | `session.execution.failed` error `type`, `status` and `retryAfterMs`            | An out-of-credits refusal and its reset.                                     |
+| Runtime  | Interface                                                                    | Use                                                                          |
+| -------- | ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Codex    | `thread/settings/update`                                                     | Model and effort changes.                                                    |
+| Codex    | `turn/settings/update`, `experimentalFeature/list`                           | A choice during a turn, when `step_model_switching` is on.                   |
+| Codex    | `debug models`, `thread/unsubscribe`                                         | Resolve compaction capacity and reload idle sessions when its limit changes. |
+| Codex    | `thread/backgroundTerminals/list`, `thread/backgroundTerminals/terminate`    | Background command identity and cleanup.                                     |
+| Codex    | `runtimeWorkspaceRoots` on `thread/start`, `thread/resume` and `thread/fork` | Conversation and memory directory access.                                    |
+| Codex    | `approvalPolicy` and `approvalsReviewer`                                     | Show Codex's approval mode. The live check sets the reviewer to `user`.      |
+| Codex    | `permissions` and `activePermissionProfile`                                  | Select and verify read-only profiles for reviews and automatic peer answers. |
+| Codex    | `additionalContext` on `turn/start` and `turn/steer`                         | Deliver familiar reports separately from user input.                         |
+| Claude   | `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS`                                      | Native idle and turn completion.                                             |
+| Claude   | `usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET`                  | Session and account usage.                                                   |
+| Claude   | `command_lifecycle`                                                          | Input consumption acknowledgements, outside the SDK message union.           |
+| Claude   | `getTaskOutput`                                                              | Background output, implemented but undeclared by the SDK.                    |
+| Claude   | `getSettings`, `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`                             | Preserve session flags while applying the automatic compaction limit.        |
+| Claude   | `get_settings` on a familiar's stream-json input                             | A lean familiar's launch effort.                                             |
+| Claude   | A hook's `agent_id` as the task subagent's `task_id`                         | Native task subagent effort.                                                 |
+| opencode | `serve` with `OPENCODE_PASSWORD` Basic auth                                  | A familiar's private server.                                                 |
+| opencode | `OPENCODE_CONFIG_CONTENT` agents, `permissions` and `share`                  | The read-only familiar agent.                                                |
+| opencode | `OPENCODE_CONFIG_CONTENT` `agents.title.model`, `providers.openrouter.body`  | Titles on the routed model, and OpenRouter's zero-retention request.         |
+| opencode | `opencode.db`'s `credential` table and the order opencode lists it in        | Whether OpenRouter is connected, and its stored key.                         |
+| opencode | OpenRouter's `/api/v1/credits` and `/api/v1/key`                             | The account balance, and whether the stored key may spend.                   |
+| opencode | `XDG_DATA_HOME` and `OPENROUTER_API_KEY` on `serve`                          | A familiar's server on its own database, with the stored key.                |
+| opencode | `GET /api/location`                                                          | The project directory a familiar's file tools reach.                         |
+| opencode | `POST /api/session`, `/api/session/:id/model`, `/api/session/:id/prompt`     | A familiar's session, model, variant and prompt.                             |
+| opencode | The built-in `lmstudio` provider's discovery of `127.0.0.1:1234`             | A local familiar's models, with no provider configuration.                   |
+| opencode | LM Studio's `/v1/models`, `/api/v1/models` and `/api/v1/models/load`         | Whether a listed model is served, and its load with a familiar's context.    |
+| opencode | `GET /api/event` `session.*` events                                          | A familiar's progress, answer and end.                                       |
+| opencode | `session.execution.failed` error `type`, `status` and `retryAfterMs`         | An out-of-credits refusal and its reset.                                     |
 
 ### Native protocol fixtures
 

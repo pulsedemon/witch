@@ -122,7 +122,9 @@ export async function runCodexFamiliar(
 
   const close = () => {
     shutdown.abort();
-    process.stdin.destroy();
+
+    // Plan reviews never read stdin. Closing fd 0 can make process.execve fail with EBADF during a stalled exit.
+    if (!review) process.stdin.destroy();
 
     if (session) {
       closing ??= session.close();

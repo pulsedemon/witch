@@ -169,10 +169,16 @@ function familiarMode(
   let native = positionals;
 
   if (review) {
-    // a local model takes no effort, so its route carries none
+    if (runtime === 'local' && values['review-effort'] !== undefined)
+      throw new Error(
+        'Local models take no effort setting. Omit --review-effort.',
+      );
+
     if (!plan || !brief || !model || (!effort && runtime !== 'local'))
       throw new Error(
-        'Plan review needs --review-plan, --review-brief, --review-model and --review-effort.',
+        runtime === 'local'
+          ? 'Local plan review needs --review-plan, --review-brief and --review-model.'
+          : 'Plan review needs --review-plan, --review-brief, --review-model and --review-effort.',
       );
 
     if (model.startsWith('-'))

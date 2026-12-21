@@ -13,8 +13,9 @@ export function reviewArgs(runtime: FamiliarRuntime, model: string) {
     'brief.md',
     '--review-model',
     model,
-    '--review-effort',
-    // opencode's models list no medium variant
-    runtime === 'opencode' ? 'high' : 'medium',
+    // local has no variants and opencode's models list no medium variant
+    ...(runtime === 'local'
+      ? []
+      : ['--review-effort', runtime === 'opencode' ? 'high' : 'medium']),
   ];
 }

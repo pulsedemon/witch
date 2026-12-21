@@ -1161,6 +1161,7 @@ for (const ours of ['lf', 'crlf', 'absent'])
     const { root, work, git, marker } = fixture;
     let privateEnv: NodeJS.ProcessEnv | undefined;
     let tree = '';
+    let writes = 0;
 
     const changes = new WorkTreeChanges(
       join(root, 'merge-changes'),
@@ -1169,6 +1170,7 @@ for (const ours of ['lf', 'crlf', 'absent'])
 
         if (args.includes('write-tree')) {
           privateEnv = options.env;
+          writes++;
           tree = result.stdout.trim();
         }
 
@@ -1242,6 +1244,7 @@ for (const ours of ['lf', 'crlf', 'absent'])
     const count = (await readFile(marker)).length;
     assert.deepEqual((await changes.read(work)).files, []);
     assert.equal((await readFile(marker)).length, count);
+    assert.equal(writes, 1);
 
     const indexed = await execute('git', ['ls-tree', tree, '--', 'a.txt'], {
       cwd: work,
@@ -1282,8 +1285,20 @@ for (const ours of ['lf', 'crlf', 'absent'])
     );
 
     const stable = (await readFile(marker)).length;
+    const priorWrites = writes;
     assert.deepEqual((await changes.read(work)).files, []);
     assert.equal((await readFile(marker)).length, stable);
+    assert.equal(writes, priorWrites);
+    // The still-unborn repository must not hide a newly committed sibling.
+    const sibling = join(work, 'sibling');
+    await git('init', '-q', sibling);
+    await git('-C', sibling, 'commit', '--allow-empty', '-qm', 'first');
+
+    assert.deepEqual(
+      (await changes.read(work)).files.map((file) => file.path),
+      [sibling],
+    );
+
     changes.close();
     await changes.settled();
     assert.deepEqual(await readFile(join(work, '.git', 'index')), original);
