@@ -46,7 +46,7 @@ Agent control (use the prefix supplied in the current Witch context):
   --review <files>    ask Witch to run /review on these files after this turn
   --outgoing <file>   carry the outgoing patch into --review
   --expanded-base <sha> bind expanded feedback verification to the screened base
-  --repair-head <sha> bind a conflict repair review to the screened commit
+  --repair-head <sha> bind a repair review to the screened commit
   --repair-context <file>  supply screened merge and correction comparisons
   --declined <file>   carry earlier declined findings and reasons into --review
   --peers             list this project's sessions and reservations

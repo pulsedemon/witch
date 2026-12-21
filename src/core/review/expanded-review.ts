@@ -573,7 +573,7 @@ async function matchDiff(
     for await (const part of output) {
       if (!bytes.subarray(0, part.length).equals(part))
         throw new ExpandedReviewRefusal(
-          'The conflict repair comparison does not match Git.',
+          'The repair comparison does not match Git.',
         );
 
       bytes = bytes.subarray(part.length);
@@ -601,7 +601,7 @@ export async function checkRepairComparisons(
 
   const invalid = () =>
     new ExpandedReviewRefusal(
-      'The conflict repair must start with a two-parent merge onto the published head.',
+      'The repair must start with a two-parent merge onto the published head.',
     );
 
   if (!repairHead.safeParse(published).success) throw invalid();
@@ -621,7 +621,7 @@ export async function checkRepairComparisons(
 
     if (!remaining.subarray(0, header.length).equals(header))
       throw new ExpandedReviewRefusal(
-        'The conflict repair comparison is missing or out of order.',
+        'The repair comparison is missing or out of order.',
       );
 
     remaining = await matchDiff(
@@ -656,7 +656,7 @@ export async function checkRepairComparisons(
 
   if (remaining?.length)
     throw new ExpandedReviewRefusal(
-      'The conflict repair comparison contains unexpected data.',
+      'The repair comparison contains unexpected data.',
     );
 
   if (outgoing !== undefined) {

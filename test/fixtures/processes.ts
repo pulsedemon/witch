@@ -2,8 +2,11 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { subscribe, unsubscribe } from 'node:diagnostics_channel';
 import { once } from 'node:events';
 import { open } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import type { Readable } from 'node:stream';
+import timers from 'node:timers/promises';
+import { onTestFinished, vi } from 'vitest';
 import type { ProcessIdentity } from '../../src/core/state.js';
 import { ps, runs } from '../../src/persistence/process.js';
 import type { ProcessRow } from '../../src/persistence/process.js';
@@ -29,6 +32,26 @@ export async function killRecorded(
 
     throw error;
   }
+}
+
+/** let the stop check the real process table after the child's exit instead of waiting out each poll interval. */
+export function pollOnExit(exited: Promise<unknown>) {
+  const delay = timers.setTimeout;
+
+  const poll = vi
+    .spyOn(timers, 'setTimeout')
+    .mockImplementation((...args) =>
+      args.length === 1 && args[0] === 100
+        ? exited.then(() => timers.setImmediate())
+        : delay(...args),
+    );
+
+  syncBuiltinESMExports();
+
+  onTestFinished(() => {
+    poll.mockRestore();
+    syncBuiltinESMExports();
+  });
 }
 
 /** resolves once a `ps` lookup of `pid` that started after `exited` has closed, by when a stop polling `pid` has seen it gone. */

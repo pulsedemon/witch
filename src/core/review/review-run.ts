@@ -1384,7 +1384,7 @@ async function runReview(
       if (conflict)
         for (const { finding, reason } of declined)
           host.retain(
-            `Declined in conflict repair: ${describeFinding(finding)}\n  Reason: ${reason}`,
+            `Declined in repair: ${describeFinding(finding)}\n  Reason: ${reason}`,
           );
 
       const expanded = allowExpansion
