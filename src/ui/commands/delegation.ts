@@ -6,6 +6,7 @@ import {
   policyFamily,
   family,
   missing,
+  missingFamily,
   readOnlyRefusal,
   reviewSeatAt,
   resolve,
@@ -113,13 +114,13 @@ export function changeDelegation(
     )
       return `${readOnlyRefusal(runtime)}.`;
 
-    const preferred = policyFamily(runtime, policy, catalog);
+    const preferred = policyFamily(runtime, policy, catalog, kind.data);
 
     const resolved = model
       ? resolve(runtime, model, catalog)
       : preferred
         ? family(runtime, preferred, catalog)
-        : { refused: `no family is set for ${runtime}` };
+        : { refused: missingFamily(runtime, kind.data) };
 
     if ('refused' in resolved) return `${resolved.refused}.`;
   }
@@ -137,6 +138,24 @@ export function delegationPage(
 ): string {
   const families = installed.map((runtime) => {
     const name = policyFamily(runtime, policy, catalog);
+
+    if (
+      runtime === 'local' &&
+      policy.families.local === undefined &&
+      catalog.latest.local?.['qwen-small']
+    ) {
+      const larger = name
+        ? modelName(catalog, runtime, catalog.latest.local[name]!)
+        : 'unavailable';
+
+      const small = modelName(
+        catalog,
+        runtime,
+        catalog.latest.local['qwen-small'],
+      );
+
+      return `local  ${small} for routine investigations and investigations under memory pressure. Otherwise ${larger}.`;
+    }
 
     if (!name) return `${runtime}  no family`;
 

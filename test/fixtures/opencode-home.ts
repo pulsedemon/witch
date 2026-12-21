@@ -1,4 +1,4 @@
-import { mkdir } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { scratch } from './scratch.js';
@@ -41,6 +41,20 @@ export async function opencodeHome(
   } finally {
     database.close();
   }
+
+  return home;
+}
+
+/** An isolated LM Studio configuration for a local familiar, with no hosted key. */
+export async function studioHome(jit = false) {
+  const home = await scratch('lm-studio-home-');
+  const directory = join(home, '.lmstudio', '.internal');
+  await mkdir(directory, { recursive: true });
+
+  await writeFile(
+    join(directory, 'http-server-config.json'),
+    JSON.stringify({ port: 1234, justInTimeModelLoading: jit }),
+  );
 
   return home;
 }

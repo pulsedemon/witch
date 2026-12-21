@@ -16,6 +16,35 @@ function exchange(call) {
   });
 }
 
+// The compiled wrapper must never start the machine's real LM Studio CLI.
+globalThis.fixtureStudio = {
+  pressure: async () => 'normal',
+  run: async (args) => {
+    const call = 'lms ' + args.join(' ');
+    appendFileSync('studio-calls', call + '\n');
+
+    if (mode !== 'shared') throw new Error('Unexpected ' + call);
+
+    return JSON.stringify(await exchange(call));
+  },
+};
+
+registerHooks({
+  load(url, context, next) {
+    const loaded = next(url, context);
+
+    if (!url.endsWith('/agents/local/host.js')) return loaded;
+
+    // Keep the production command construction and replace only the host operations.
+    return {
+      ...loaded,
+      source:
+        String(loaded.source) +
+        '\nObject.assign(localHost, globalThis.fixtureStudio);',
+    };
+  },
+});
+
 if (mode === 'shared') {
   globalThis.waitForStudioLock = () => exchange('contended');
 
@@ -58,6 +87,7 @@ globalThis.fetch = async (input, init) => {
   return Response.json({
     models: [
       {
+        type: 'llm',
         key: model,
         max_context_length: 262144,
         loaded_instances: [

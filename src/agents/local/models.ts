@@ -8,12 +8,14 @@ import type { Model } from '../types.js';
 export const localModels: readonly Model[] = [
   { id: 'qwen/qwen4-35b-a3b', label: 'Qwen4 35B', efforts: [] },
   { id: 'poolside/laguna-s-2.1', label: 'Laguna S 2.1', efforts: [] },
+  { id: 'qwen3.5-4b-mlx', label: 'Qwen3.5 4B', efforts: [] },
 ];
 
 /** direct aliases, each without a digit, since routing reads a name with a version as one model. */
 export const localFamilies: Readonly<Record<string, string>> = {
   qwen: 'qwen/qwen4-35b-a3b',
   laguna: 'poolside/laguna-s-2.1',
+  'qwen-small': 'qwen3.5-4b-mlx',
 };
 
 /** the opencode provider that serves every local model. */

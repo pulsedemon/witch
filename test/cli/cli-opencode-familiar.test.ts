@@ -30,7 +30,7 @@ import { orderedCleanup } from '../fixtures/cleanup.js';
 import { cliDeadlineHook } from '../fixtures/cli-deadline.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { notifyOnPost, openFamiliarHost } from '../fixtures/familiar-host.js';
-import { opencodeHome } from '../fixtures/opencode-home.js';
+import { opencodeHome, studioHome } from '../fixtures/opencode-home.js';
 import { scratch } from '../fixtures/scratch.js';
 import { killFixtureGroup } from '../fixtures/shell-gate.js';
 import {
@@ -61,6 +61,7 @@ async function fixture(
     mode?: string;
     /** launches a local familiar, on LM Studio's provider, in place of an opencode one. */
     local?: boolean;
+    jit?: boolean;
     sharedHomes?: string;
     processReport?: boolean;
     /** runs the familiar from the directory holding Witch's control directory. */
@@ -102,7 +103,11 @@ async function fixture(
     await writeFile(join(work, name), text);
 
   await options.prepare?.(root, work);
-  const home = await opencodeHome(options.mode === 'no-key' ? [] : undefined);
+
+  const home = options.local
+    ? await studioHome(options.jit)
+    : await opencodeHome(options.mode === 'no-key' ? [] : undefined);
+
   const server = join(root, 'opencode.mjs');
   await copyFile(new URL('../fixtures/opencode.mjs', import.meta.url), server);
   const executable = join(root, 'opencode');
@@ -557,6 +562,46 @@ test('a local familiar runs on LM Studio with no key, effort or request body', a
   });
 });
 
+test('an expired instance cannot silently produce a local review with a replacement model', async () => {
+  for (const jit of [true, false]) {
+    const f = await fixture({
+      local: true,
+      jit,
+      mode: 'local-expired',
+      reviewTargets: ['plan.md'],
+      files: { 'review-reply.txt': '```json\n{"findings":[]}\n```' },
+    });
+
+    assert.equal(await f.closed, 1, f.output());
+
+    if (jit) {
+      assert.match(f.output(), /Just.in.Time Model Loading/i);
+      assert.equal(await exists(join(f.work, 'opencode-started')), false);
+    } else {
+      assert.deepEqual(await f.studioCalls(), [
+        'GET /api/v1/models',
+        'GET /api/v1/models',
+      ]);
+
+      const calls = await f.served();
+
+      assert.equal(
+        calls.filter(({ path }) => path.endsWith('/prompt')).length,
+        1,
+      );
+
+      assert.match(f.output(), /model is no longer loaded/);
+    }
+
+    assert.equal(
+      f.actions('familiar-update').at(-1)?.progress.status,
+      'failed',
+    );
+
+    assert.doesNotMatch(await readFile(f.report, 'utf8'), /"findings"/);
+  }
+});
+
 test('a stopped LM Studio prevents the local server from starting', async () => {
   const f = await fixture({
     local: true,
@@ -612,6 +657,7 @@ test('overlapping local wrappers serialize through verification and load once', 
   const listing = (loaded: boolean) => ({
     models: [
       {
+        type: 'llm',
         key: localModel,
         max_context_length: 262144,
         loaded_instances: loaded
@@ -622,13 +668,29 @@ test('overlapping local wrappers serialize through verification and load once', 
   });
 
   const list = 'GET /api/v1/models';
-  const load = 'POST /api/v1/models/load';
+  const endpoint = '--host 127.0.0.1 --port 1234';
+  const inventory = `lms ls ${endpoint} --json`;
+  const path = 'vendor/local-mlx-4bit';
+  const load = `lms load ${endpoint} --exact --context-length 131072 --identifier ${localModel} --ttl 600 -- ${path}`;
+  const status = `lms ps ${endpoint} --json`;
   assert.equal(await first.nextStudio(), list);
   first.child.send(listing(false));
-  assert.equal(await first.nextStudio(), load);
+  assert.equal(await first.nextStudio(), inventory);
+  first.child.send([{ type: 'llm', modelKey: localModel, path }]);
+  assert.equal(await first.nextStudio(), list);
   const second = await start();
   assert.equal(await second.nextStudio(), 'contended');
-  first.child.send({ status: 'loaded', instance_id: localModel });
+  first.child.send(listing(false));
+  assert.equal(await first.nextStudio(), load);
+  second.child.send('retry');
+  assert.equal(await second.nextStudio(), 'contended');
+  first.child.send('loaded');
+  assert.equal(await first.nextStudio(), status);
+
+  first.child.send([
+    { modelKey: localModel, identifier: localModel, ttlMs: 600000 },
+  ]);
+
   assert.equal(await first.nextStudio(), list);
   // The lock must still protect the read that verifies the load result.
   second.child.send('retry');
@@ -651,7 +713,16 @@ test('overlapping local wrappers serialize through verification and load once', 
 
   for (const f of [first, second]) assert.equal(await f.closed, 0, f.output());
 
-  assert.deepEqual(await first.studioCalls(), [list, load, list, list]);
+  assert.deepEqual(await first.studioCalls(), [
+    list,
+    inventory,
+    list,
+    load,
+    status,
+    list,
+    list,
+  ]);
+
   assert.deepEqual(await second.studioCalls(), [list, list]);
 });
 

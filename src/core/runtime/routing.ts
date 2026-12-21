@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { MemoryPressure } from '../../agents/local/host.js';
 import type { AccountReading, Limit } from '../../agents/types.js';
 import { modelName, row, type ModelChoice } from './models.js';
 import { capacity } from './capacity.js';
@@ -151,6 +152,7 @@ export interface Catalog {
   familiarOnly?: readonly string[];
   /** familiar-only runtimes that take work only by name or rule, offered or not: no automatic placement, capacity shift or review seat lands on one, and no other route reports its state. */
   explicitOnly?: readonly string[];
+  localPressure?: MemoryPressure;
   /** installed runtimes routing can't offer, each with why and what would change it. */
   unavailable?: Readonly<Record<string, string>>;
 }
@@ -162,21 +164,38 @@ export function automaticFamiliars(catalog: Catalog): readonly string[] {
   );
 }
 
-/** An unset local family tracks the first served allowlisted model. Never persist the inferred choice. */
+const underPressure = (catalog: Catalog) =>
+  catalog.localPressure === 'warning' || catalog.localPressure === 'critical';
+
+/** Keep rule validation and actual routing consistent when discovery has no suitable default. */
+export function missingFamily(runtime: string, kind: Work): string {
+  return runtime === 'local'
+    ? `no suitable local model is available for ${kind}. Name a model or serve Qwen4 35B or Laguna`
+    : `no family is set for ${runtime}`;
+}
+
+/** Unpinned local investigations can use a smaller model. Do not infer a saved preference or downgrade a review. */
 export function policyFamily(
   runtime: string,
   policy: Policy,
   catalog: Catalog,
+  kind?: Work,
+  tier?: Tier,
 ): string | undefined {
   const configured = policy.families[runtime];
 
   if (configured !== undefined || runtime !== 'local') return configured;
 
-  const first = catalog.models.find(({ agent }) => agent === runtime);
+  const available = catalog.latest.local;
 
-  return Object.entries(catalog.latest[runtime] ?? {}).find(
-    ([, id]) => id === first?.id,
-  )?.[0];
+  if (
+    kind === 'investigation' &&
+    available?.['qwen-small'] &&
+    (tier !== 'strong' || underPressure(catalog))
+  )
+    return 'qwen-small';
+
+  return ['qwen', 'laguna'].find((name) => available?.[name]);
 }
 
 /** a name with a version names one model, as does an unversioned id listed by a runtime without aliases; any other name is a family, which resolves to its newest model. */
@@ -647,7 +666,29 @@ function placement({
           : resolved;
       }
 
-      const preferred = policyFamily(id, policy, catalog);
+      const preferred = policyFamily(id, policy, catalog, work, tier);
+
+      if (id === 'local') {
+        if (!preferred) return { refused: missingFamily(id, work) };
+
+        const resolved = family(id, preferred, catalog);
+
+        if (
+          'refused' in resolved ||
+          policy.families.local !== undefined ||
+          preferred !== 'qwen-small'
+        )
+          return resolved;
+
+        return {
+          ...resolved,
+          note:
+            tier === 'strong' && underPressure(catalog)
+              ? 'using the smaller model under memory pressure'
+              : 'using the smaller model for a routine investigation',
+        };
+      }
+
       let note: string | undefined;
 
       if (tier) {
@@ -688,7 +729,7 @@ function placement({
         }
       }
 
-      if (!preferred) return { refused: `no family is set for ${id}` };
+      if (!preferred) return { refused: missingFamily(id, work) };
 
       const resolved = family(id, preferred, catalog);
 

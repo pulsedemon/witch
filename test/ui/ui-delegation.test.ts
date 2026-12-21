@@ -1090,3 +1090,43 @@ test('an unreadable policy file is named in the error rather than replaced', asy
     ),
   );
 });
+
+test('local delegation describes the routine and difficult choices and validates by kind', () => {
+  const small = 'qwen3.5-4b-mlx';
+
+  const { catalog, installed } = routingView(
+    { agents: [], models: [], latest: {} },
+    { local: [small] },
+    () => true,
+  );
+
+  assert.deepEqual(
+    changeDelegation('investigation local', defaultPolicy, catalog, installed),
+    { ...defaultPolicy, work: { investigation: 'local' } },
+  );
+
+  for (const kind of ['planning', 'review']) {
+    assert.equal(
+      changeDelegation(kind + ' local', defaultPolicy, catalog, installed),
+      `no suitable local model is available for ${kind}. Name a model or serve Qwen4 35B or Laguna.`,
+    );
+  }
+
+  const view = routingView(
+    { agents: [], models: [], latest: {} },
+    { local: [small, 'qwen/qwen4-35b-a3b'] },
+    () => true,
+  );
+
+  const page = delegationPage(
+    defaultPolicy,
+    view.catalog,
+    {},
+    view.installed,
+    0,
+  );
+
+  assert.match(page, /Qwen3\.5 4B/);
+  assert.match(page, /Qwen4 35B/);
+  assert.match(page, /memory pressure/);
+});

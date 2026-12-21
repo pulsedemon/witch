@@ -6,15 +6,18 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { interruptibleRead } from '../../core/review/review-files.js';
 import { tryOpenLocked } from '../../persistence/lock.js';
-import { localListWait, localServer } from './models.js';
+import { localDownloads } from './connection.js';
+import {
+  inventoryCommand,
+  localHost,
+  runStudio,
+  type LocalHost,
+} from './host.js';
+import { localFamilies, localListWait } from './models.js';
 
 /** LM Studio's on-demand context can truncate a familiar's prompt without warning. */
 export const localContext = 131_072;
 const tokens = z.number().int().positive();
-
-const listing = z.object({
-  models: z.array(z.looseObject({ key: z.string() })),
-});
 
 const configuration = z.object({
   max_context_length: tokens.nullish(),
@@ -26,44 +29,23 @@ const configuration = z.object({
   ),
 });
 
-const loadResult = z.object({
-  status: z.literal('loaded'),
-  instance_id: z.string(),
-});
+const idleSeconds = 600;
 
-async function call(
-  request: typeof fetch,
-  signal: AbortSignal,
-  body?: { model: string; context_length: number },
-): Promise<unknown> {
-  signal.throwIfAborted();
-  const path = body ? '/api/v1/models/load' : '/api/v1/models';
+const downloads = z.array(
+  z.object({
+    type: z.string(),
+    modelKey: z.string(),
+    path: z.string(),
+  }),
+);
 
-  const response = await request(`${localServer}${path}`, {
-    signal,
-    redirect: 'error',
-    ...(body && {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    }),
-  }).catch((error: unknown) => {
-    signal.throwIfAborted();
-
-    throw new Error('LM Studio is not answering; run `lms server start`', {
-      cause: error,
-    });
-  });
-
-  signal.throwIfAborted();
-
-  if (!response.ok)
-    throw new Error(
-      `LM Studio answered ${path} with ${response.status}: ${await response.text()}`,
-    );
-
-  return response.json();
-}
+const running = z.array(
+  z.object({
+    identifier: z.string(),
+    modelKey: z.string().optional(),
+    ttlMs: z.number().nullish(),
+  }),
+);
 
 /** Only an explicitly empty instance list permits a load. A custom ID cannot establish what opencode will use. */
 async function inspect(
@@ -72,7 +54,7 @@ async function inspect(
   request: typeof fetch,
   minimum = 0,
 ) {
-  const { models } = listing.parse(await call(request, signal));
+  const models = await localDownloads(request, signal);
   const rows = models.filter(({ key }) => key === model);
 
   if (!rows.length)
@@ -138,25 +120,128 @@ export async function verifyLoaded(
   }
 }
 
+async function inventory(
+  host: LocalHost,
+  signal: AbortSignal,
+  command: 'ls' | 'ps',
+): Promise<unknown> {
+  const output = await runStudio(host, signal, command, '--json');
+  signal.throwIfAborted();
+
+  try {
+    return JSON.parse(output);
+  } catch {
+    throw new Error(
+      `LM Studio returned invalid JSON from ${inventoryCommand(command)}. Check the model before retrying.`,
+    );
+  }
+}
+
+/** lms --exact matches a downloaded path, which can differ from the model key. */
+async function downloadPath(
+  model: string,
+  host: LocalHost,
+  signal: AbortSignal,
+) {
+  const rows = downloads.safeParse(await inventory(host, signal, 'ls')).data;
+  const matches = rows?.filter((row) => row.modelKey === model);
+  const match = matches?.[0];
+
+  if (
+    !match ||
+    matches?.length !== 1 ||
+    match.type !== 'llm' ||
+    !match.path.trim() ||
+    rows?.some((row) => row !== match && row.path === match.path)
+  )
+    throw new Error(
+      `Cannot identify one exact path for ${model} in ${inventoryCommand('ls')}. Check the available downloads before retrying.`,
+    );
+
+  return match.path;
+}
+
+/** A suitable instance can be reused even when pressure rules out a new load. */
+async function inspectForLoad(
+  model: string,
+  signal: AbortSignal,
+  request: typeof fetch,
+  host: LocalHost,
+) {
+  const state = await inspect(model, signal, request);
+  signal.throwIfAborted();
+
+  if (state.loaded) return state;
+
+  const pressure = await host.pressure(signal);
+  signal.throwIfAborted();
+
+  if (
+    pressure === 'critical' ||
+    (pressure === 'warning' && model !== localFamilies['qwen-small'])
+  )
+    throw new Error(
+      `Cannot load ${model} at ${pressure} memory pressure. Retry when pressure drops.`,
+    );
+
+  return state;
+}
+
+/** The explicit REST load has no documented idle timeout. Set it on the new instance only. */
+async function loadForSession(
+  model: string,
+  path: string,
+  wanted: number,
+  signal: AbortSignal,
+  host: LocalHost,
+) {
+  await runStudio(
+    host,
+    signal,
+    'load',
+    '--exact',
+    '--context-length',
+    String(wanted),
+    '--identifier',
+    model,
+    '--ttl',
+    String(idleSeconds),
+    '--',
+    path,
+  );
+
+  const loaded = running
+    .safeParse(await inventory(host, signal, 'ps'))
+    .data?.filter((row) => row.identifier === model);
+
+  if (
+    loaded?.length !== 1 ||
+    loaded[0]!.modelKey !== model ||
+    loaded[0]!.ttlMs !== idleSeconds * 1000
+  )
+    throw new Error(
+      `LM Studio did not confirm ${model} with a ${idleSeconds}-second idle timeout. Check ${inventoryCommand('ps')} before retrying.`,
+    );
+}
+
 /** Refuse unsuitable existing instances. Load only when none exists, then verify the actual context. */
 export async function ensureLoaded(
   model: string,
   signal: AbortSignal,
   request: typeof fetch = fetch,
+  host: LocalHost = localHost,
 ): Promise<void> {
-  const { loaded, wanted } = await inspect(model, signal, request);
+  const initial = await inspectForLoad(model, signal, request, host);
+
+  if (initial.loaded) return;
+
+  const path = await downloadPath(model, host, signal);
+  // During inventory another client may load the model or memory pressure may rise.
+  const { loaded, wanted } = await inspectForLoad(model, signal, request, host);
 
   if (loaded) return;
 
-  const result = loadResult.safeParse(
-    await call(request, signal, { model, context_length: wanted }),
-  );
-
-  if (!result.success || result.data.instance_id !== model)
-    throw new Error(
-      `LM Studio did not confirm loading ${model} under its requested ID.`,
-    );
-
+  await loadForSession(model, path, wanted, signal, host);
   await verifyLoaded(model, signal, request, wanted);
 }
 
@@ -166,6 +251,7 @@ export async function prepareLocal(
   signal: AbortSignal,
   homes: string,
   request: typeof fetch = fetch,
+  host: LocalHost = localHost,
 ): Promise<void> {
   await interruptibleRead(
     () => mkdir(homes, { recursive: true, mode: 0o700 }),
@@ -199,7 +285,7 @@ export async function prepareLocal(
 
     try {
       signal.throwIfAborted();
-      await ensureLoaded(model, signal, request);
+      await ensureLoaded(model, signal, request, host);
 
       return;
     } finally {

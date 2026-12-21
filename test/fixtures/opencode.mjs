@@ -139,6 +139,24 @@ function stall(stage) {
 }
 
 function run() {
+  if (local && mode === 'local-expired') {
+    // The verified instance expires just before inference. With JIT the server
+    // could silently substitute a short-context model and return a valid answer.
+    const config = `${process.env.HOME}/.lmstudio/.internal/http-server-config.json`;
+
+    if (!JSON.parse(readFileSync(config, 'utf8')).justInTimeModelLoading) {
+      emit('session.execution.failed', {
+        error: {
+          type: 'provider.error',
+          status: 404,
+          message: 'The model is no longer loaded.',
+        },
+      });
+
+      return;
+    }
+  }
+
   // a second prompt asks the reviewer to resend its findings
   if (prompts > 1) {
     emit('session.execution.started');

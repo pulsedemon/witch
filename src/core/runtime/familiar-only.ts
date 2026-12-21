@@ -1,5 +1,6 @@
 import { nativeExecutable } from '../../agents/executable.js';
 import { checkLocalConnection } from '../../agents/local/connection.js';
+import { localHost, type MemoryPressure } from '../../agents/local/host.js';
 import { localFamilies, localServer } from '../../agents/local/models.js';
 import {
   checkOpencodeConnection,
@@ -9,13 +10,14 @@ import { opencodeFamilies } from '../../agents/opencode/models.js';
 import { lmstudio, openrouter } from '../../agents/opencode/providers.js';
 import type { Model } from '../../agents/types.js';
 import { errorMessage } from '../../errors.js';
+import { interruptibleRead } from '../review/review-files.js';
 import type { Snapshot } from '../snapshot.js';
 import type { ModelChoice } from './models.js';
 import type { Catalog } from './routing.js';
 
 /** a runtime that runs only read-only familiars on the models it lists, and never drives a conversation. */
 interface FamiliarOnlyRuntime {
-  id: keyof Connections;
+  id: 'opencode' | 'local';
   label: string;
   models: readonly Model[];
   latest: Readonly<Record<string, string>>;
@@ -50,7 +52,7 @@ const familiarOnlyRuntimes: readonly FamiliarOnlyRuntime[] = [
     models: lmstudio.models,
     latest: localFamilies,
     unconnected:
-      'LM Studio is not serving a listed model; run `lms server start` and download one with `lms get`',
+      'Local familiars need LM Studio on port 1234 with Just in Time Model Loading off and a supported model downloaded with `lms get`',
     checking: 'the LM Studio check has not finished; route again shortly',
     restriction: lmstudio.restriction,
     cost: `local uses LM Studio at ${localServer} without a hosted account`,
@@ -63,17 +65,29 @@ const familiarOnlyRuntimes: readonly FamiliarOnlyRuntime[] = [
 export interface Connections {
   readonly opencode?: boolean;
   readonly local?: readonly string[];
+  readonly localPressure?: MemoryPressure;
 }
 
 export async function checkConnections(
   signal?: AbortSignal,
 ): Promise<Connections> {
+  // Give the optional probe its own budget starting alongside discovery.
+  const deadline = AbortSignal.timeout(500);
+  const wait = signal ? AbortSignal.any([signal, deadline]) : deadline;
+
+  const pressure = interruptibleRead(
+    () => localHost.pressure(wait),
+    wait,
+  ).catch(() => undefined);
+
   const [opencode, local] = await Promise.all([
     checkOpencodeConnection(signal).catch(() => false),
     checkLocalConnection(signal).catch(() => []),
   ]);
 
-  return { opencode, local };
+  const localPressure = local?.length ? await pressure : undefined;
+
+  return { opencode, local, localPressure };
 }
 
 /** OpenRouter remembers a positive check. LM Studio may have stopped or changed models since the last one. */
@@ -178,6 +192,7 @@ export function routingView(
     runtime !== 'local' || served.has(model);
 
   const catalog: Catalog = {
+    localPressure: connected.localPressure,
     models: [
       ...snapshot.models,
       ...familiarOnly.flatMap(({ id: agent, models }) =>

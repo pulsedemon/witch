@@ -10,6 +10,7 @@ import {
 } from '../../../src/core/runtime/routing.js';
 
 const qwen = 'qwen/qwen4-35b-a3b';
+const small = 'qwen3.5-4b-mlx';
 const laguna = 'poolside/laguna-s-2.1';
 const now = 2_000_000_000_000;
 
@@ -102,7 +103,7 @@ test('a local model takes read-only work by name or rule, without effort or a ho
     }),
     {
       refused:
-        'local runs only qwen/qwen4-35b-a3b and poolside/laguna-s-2.1, the models Witch lists for LM Studio',
+        'local runs only qwen/qwen4-35b-a3b, poolside/laguna-s-2.1 and qwen3.5-4b-mlx, the models Witch lists for LM Studio',
     },
   );
 });
@@ -177,7 +178,7 @@ test('an unpinned local rule follows discovery, but explicit choices never switc
     ),
     {
       refused:
-        'local runs only qwen/qwen4-35b-a3b and poolside/laguna-s-2.1, the models Witch lists for LM Studio',
+        'local runs only qwen/qwen4-35b-a3b, poolside/laguna-s-2.1 and qwen3.5-4b-mlx, the models Witch lists for LM Studio',
     },
   );
 });
@@ -238,7 +239,7 @@ test("a stopped LM Studio is named only by a request for local, and never in ano
   );
 
   const start =
-    'LM Studio is not serving a listed model; run `lms server start` and download one with `lms get`';
+    'Local familiars need LM Studio on port 1234 with Just in Time Model Loading off and a supported model downloaded with `lms get`';
 
   assert.deepEqual(
     askLocal(
@@ -260,4 +261,117 @@ test("a stopped LM Studio is named only by a request for local, and never in ano
       JSON.stringify(decided),
     );
   }
+});
+
+test('an unpinned local investigation uses the small Qwen for routine work and under pressure', () => {
+  for (const localPressure of [
+    undefined,
+    'normal',
+    'warning',
+    'critical',
+  ] as const) {
+    const view = routingView(
+      conversational,
+      { local: [small, qwen], localPressure },
+      () => true,
+    );
+
+    const pressure =
+      localPressure === 'warning' || localPressure === 'critical';
+
+    for (const work of ['investigation', 'planning', 'review'] as const) {
+      const policy = { ...defaultPolicy, work: { [work]: 'local' } };
+
+      for (const tier of [undefined, 'cheap', 'standard', 'strong'] as const) {
+        const result = askLocal({ work, tier, policy }, view);
+        assert.ok('routes' in result, JSON.stringify(result));
+
+        const useSmall =
+          work === 'investigation' && (tier !== 'strong' || pressure);
+
+        assert.equal(result.routes[0]?.model, useSmall ? small : qwen);
+
+        if (useSmall) {
+          const reason = result.routes[0]!.reason;
+
+          if (tier === 'strong') assert.match(reason, /memory pressure/);
+          else {
+            assert.match(reason, /routine investigation/);
+            assert.doesNotMatch(reason, /memory pressure/);
+          }
+        }
+      }
+    }
+  }
+});
+
+test('pressure never overrides a name, a rule pin or a saved family, or opts a runtime into local', () => {
+  const view = routingView(
+    conversational,
+    { local: [small, qwen], localPressure: 'warning' },
+    () => true,
+  );
+
+  const work = 'investigation';
+  const policy = { ...defaultPolicy, work: { investigation: 'local' } };
+
+  for (const request of [
+    { named: { runtime: 'local', model: 'qwen' } },
+    { policy: { ...policy, work: { investigation: 'local:qwen' } } },
+    { policy: { ...policy, families: { local: 'qwen' } } },
+  ]) {
+    const result = askLocal({ work, tier: 'cheap', ...request }, view);
+    assert.ok('routes' in result);
+    assert.equal(result.routes[0]?.model, qwen);
+  }
+
+  const auto = askLocal({ work, tier: 'cheap' }, view);
+
+  assert.ok(
+    'routes' in auto && auto.routes.every((r) => r.runtime !== 'local'),
+  );
+
+  for (const name of [small, 'qwen-small'])
+    assert.deepEqual(resolve('local', name, view.catalog), { model: small });
+});
+
+test('a small-only server supports lookups without silently taking a review', () => {
+  const view = routingView(conversational, { local: [small] }, () => true);
+
+  const policy = {
+    ...defaultPolicy,
+    work: { investigation: 'local', review: 'local' },
+  };
+
+  const result = askLocal({ work: 'investigation', policy }, view);
+  assert.ok('routes' in result);
+  assert.equal(result.routes[0]?.model, small);
+  assert.ok('refused' in askLocal({ work: 'review', policy }, view));
+
+  for (const localPressure of [undefined, 'normal'] as const) {
+    const normal = routingView(
+      conversational,
+      { local: [small], localPressure },
+      () => true,
+    );
+
+    assert.deepEqual(
+      askLocal({ work: 'investigation', tier: 'strong', policy }, normal),
+      {
+        refused:
+          'no suitable local model is available for investigation. Name a model or serve Qwen4 35B or Laguna',
+      },
+    );
+  }
+
+  assert.ok(
+    'refused' in
+      askLocal(
+        {
+          work: 'investigation',
+          policy: { ...policy, families: { local: 'qwen' } },
+        },
+        view,
+      ),
+  );
 });

@@ -2,14 +2,23 @@ import assert from 'node:assert/strict';
 import { constants } from 'node:fs';
 import * as files from 'node:fs/promises';
 import { join } from 'node:path';
-import { test, vi } from 'vitest';
+import { beforeEach, onTestFinished, test, vi } from 'vitest';
 import {
   ensureLoaded,
   prepareLocal,
   verifyLoaded,
 } from '../../../src/agents/local/load.js';
 import * as locks from '../../../src/persistence/lock.js';
+import { studioHome } from '../../fixtures/opencode-home.js';
 import { scratch } from '../../fixtures/scratch.js';
+
+beforeEach(async () => {
+  vi.stubEnv('HOME', await studioHome());
+
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+});
 
 vi.mock('node:fs/promises', { spy: true });
 const model = 'qwen/qwen4-35b-a3b';
@@ -21,50 +30,91 @@ const instance = (context: number, id = model) => ({
 });
 
 const listed = (...instances: unknown[]) => ({
+  type: 'llm',
   key: model,
   max_context_length: 65536,
   loaded_instances: instances,
 });
 
 const ready = listed(instance(65536));
-const loaded = { status: 'loaded', instance_id: model };
+const loaded = { modelKey: model, identifier: model, ttlMs: 600000 };
+const path = 'vendor/qwen-mlx-4bit';
+const endpoint = ['--host', '127.0.0.1', '--port', '1234'];
+const inventory = ['ls', ...endpoint, '--json'];
 
-/** LM Studio list replies in order, with a separate response for the load POST. */
+/** Simulate the loopback listing and the separate LM Studio CLI. */
 function studio(
   models: unknown[],
   after: unknown[] = models,
-  result: unknown = loaded,
+  status: unknown = [loaded],
+  pressure: 'normal' | 'warning' | 'critical' = 'normal',
 ) {
-  const calls: { path: string; body: unknown }[] = [];
+  const calls: string[][] = [];
   const redirects: (RequestRedirect | undefined)[] = [];
   let reads = 0;
+  let current = models;
 
   const request: typeof fetch = async (url, init) => {
-    const path = new URL(String(url)).pathname;
+    assert.equal(new URL(String(url)).pathname, '/api/v1/models');
+    assert.equal(init?.method ?? 'GET', 'GET');
     redirects.push(init?.redirect);
+    reads++;
 
-    if (init?.method === 'POST') {
-      calls.push({ path, body: JSON.parse(String(init.body)) });
-
-      return Response.json(result);
-    }
-
-    return Response.json({ models: reads++ ? after : models });
+    return Response.json({ models: current });
   };
 
-  return { calls, request, redirects, reads: () => reads };
+  const host = {
+    pressure: async () => pressure,
+    run: async (args: string[]) => {
+      calls.push(args);
+
+      if (args[0] === 'ls')
+        return JSON.stringify([
+          { type: 'llm', modelKey: (models[0] as { key: string }).key, path },
+        ]);
+
+      if (args[0] === 'load') {
+        current = after;
+
+        return '';
+      }
+
+      return JSON.stringify(status);
+    },
+  };
+
+  return { calls, request, host, redirects, reads: () => reads };
 }
 
 test('a canonical warm instance suffices even beside an unrelated or custom instance', async () => {
   const f = studio([
-    { key: 'other', max_context_length: null },
+    { type: 'embedding', key: 'other', max_context_length: null },
     listed(instance(8192, 'custom'), instance(131072)),
   ]);
 
-  await ensureLoaded(model, signal, f.request);
+  await ensureLoaded(model, signal, f.request, f.host);
   await verifyLoaded(model, signal, f.request);
   assert.deepEqual(f.calls, []);
   assert.deepEqual(f.redirects, ['error', 'error']);
+});
+
+test('JIT cannot start a cold load or bypass verification after a settings change', async () => {
+  const warm = studio([ready]);
+  await ensureLoaded(model, signal, warm.request, warm.host);
+  const cold = studio([listed()], [ready]);
+  vi.stubEnv('HOME', await studioHome(true));
+
+  await assert.rejects(
+    verifyLoaded(model, signal, warm.request),
+    /Just.in.Time Model Loading/i,
+  );
+
+  await assert.rejects(
+    ensureLoaded(model, signal, cold.request, cold.host),
+    /Just.in.Time Model Loading/i,
+  );
+
+  assert.deepEqual(cold.calls, []);
 });
 
 test('a short canonical context and a custom ID each refuse without unloading', async () => {
@@ -76,7 +126,12 @@ test('a short canonical context and a custom ID each refuse without unloading', 
     [{ id: model, config: {} }],
   ]) {
     const f = studio([listed(...instances)]);
-    await assert.rejects(ensureLoaded(model, signal, f.request), /65536/);
+
+    await assert.rejects(
+      ensureLoaded(model, signal, f.request, f.host),
+      /65536/,
+    );
+
     assert.deepEqual(f.calls, []);
   }
 });
@@ -88,7 +143,7 @@ test('only an explicit empty instance list permits loading, and only during prep
     { ...listed(), loaded_instances: null },
   ]) {
     const f = studio([row]);
-    await assert.rejects(ensureLoaded(model, signal, f.request));
+    await assert.rejects(ensureLoaded(model, signal, f.request, f.host));
     assert.deepEqual(f.calls, []);
   }
 
@@ -106,40 +161,191 @@ test('a cold launch caps context and verifies what the server loaded', async () 
   ] as const) {
     const row = { ...listed(), max_context_length: limit };
     const f = studio([row], [{ ...row, loaded_instances: [instance(wanted)] }]);
-    await ensureLoaded(model, signal, f.request);
+    await ensureLoaded(model, signal, f.request, f.host);
 
     assert.deepEqual(f.calls, [
-      { path: '/api/v1/models/load', body: { model, context_length: wanted } },
+      inventory,
+      [
+        'load',
+        ...endpoint,
+        '--exact',
+        '--context-length',
+        String(wanted),
+        '--identifier',
+        model,
+        '--ttl',
+        '600',
+        '--',
+        path,
+      ],
+      ['ps', ...endpoint, '--json'],
     ]);
 
-    assert.equal(f.reads(), 2);
+    assert.equal(f.reads(), 3);
     assert.deepEqual(f.redirects, ['error', 'error', 'error']);
   }
 });
 
-test('a load that cannot be verified never prompts a second mutation', async () => {
-  for (const [result, after] of [
-    [{ ...loaded, status: 'failed' }, [ready]],
-    [{ ...loaded, instance_id: 'other' }, [ready]],
-    [loaded, []],
-    [loaded, [listed()]],
-    [loaded, [listed(instance(8192))]],
-    [loaded, [listed(instance(65536, 'other'))]],
+test('an instance that appears during inventory is reused or refused without a second load', async () => {
+  const homes = await scratch('studio-');
+
+  for (const arrival of [
+    instance(65536),
+    instance(65536, 'custom'),
+    instance(8192),
+  ]) {
+    const row = listed();
+    const f = studio([row], [ready]);
+    const run = f.host.run;
+
+    f.host.run = async (args) => {
+      const output = await run(args);
+
+      if (args[0] === 'ls') row.loaded_instances.push(arrival);
+
+      return output;
+    };
+
+    const start = prepareLocal(model, signal, homes, f.request, f.host);
+
+    if (arrival.id === model && arrival.config.context_length === 65536)
+      await start;
+    else await assert.rejects(start, /65536/);
+
+    assert.deepEqual(f.calls, [inventory]);
+    assert.equal(f.reads(), 2);
+  }
+});
+
+test('an unconfirmed endpoint or ambiguous model never triggers a load', async () => {
+  const exact = { type: 'llm', modelKey: model, path };
+
+  for (const answer of [
+    null,
+    'unrelated diagnostic',
+    [],
+    [{ ...exact, modelKey: model + '-other' }],
+    [{ ...exact, type: 'embedding' }],
+    [{ ...exact, path: '' }],
+    [exact, { ...exact, path: 'other' }],
+    [exact, { ...exact, modelKey: 'other' }],
+  ]) {
+    const f = studio([listed()], [ready]);
+    const run = f.host.run;
+
+    f.host.run = async (args) => {
+      await run(args);
+
+      if (answer === null) throw new Error('server unavailable');
+
+      return typeof answer === 'string' ? answer : JSON.stringify(answer);
+    };
+
+    await assert.rejects(
+      ensureLoaded(model, signal, f.request, f.host),
+      /server unavailable|lms ls --host 127\.0\.0\.1 --port 1234 --json/,
+    );
+
+    assert.deepEqual(f.calls, [inventory]);
+  }
+});
+
+test('a new instance needs its canonical ID, confirmed idle timeout and sufficient context', async () => {
+  for (const [status, after] of [
+    [[{ ...loaded, ttlMs: null }], [ready]],
+    [[{ ...loaded, ttlMs: 600 }], [ready]],
+    [[{ ...loaded, modelKey: 'other' }], [ready]],
+    [[{ ...loaded, identifier: 'custom' }], [ready]],
+    [[loaded, loaded], [ready]],
+    [[], [ready]],
+    [[loaded], []],
+    [[loaded], [listed()]],
+    [[loaded], [listed(instance(8192))]],
+    [[loaded], [listed(instance(65536, 'other'))]],
   ] as const) {
-    const f = studio([listed()], [...after], result);
-    await assert.rejects(ensureLoaded(model, signal, f.request));
+    const f = studio([listed()], [...after], status);
+    await assert.rejects(ensureLoaded(model, signal, f.request, f.host));
 
     assert.deepEqual(
-      f.calls.map(({ path }) => path),
-      ['/api/v1/models/load'],
+      f.calls.map((args) => args[0]),
+      ['ls', 'load', 'ps'],
     );
   }
 });
 
-test('a redirect during listing or loading fails without following it', async () => {
-  for (const at of [1, 2]) {
+test('an unconfirmed idle timeout directs the user to the same server Witch checked', async () => {
+  const f = studio([listed()], [ready], [{ ...loaded, ttlMs: null }]);
+
+  await assert.rejects(
+    ensureLoaded(model, signal, f.request, f.host),
+    /Check lms ps --host 127\.0\.0\.1 --port 1234 --json before retrying/,
+  );
+
+  assert.deepEqual(f.calls.at(-1), ['ps', ...endpoint, '--json']);
+});
+
+test('pressure rising during download inventory can block a cold load', async () => {
+  for (const [key, pressure] of [
+    [model, 'warning'],
+    [model, 'critical'],
+    ['qwen3.5-4b-mlx', 'critical'],
+  ] as const) {
+    const f = studio([{ ...listed(), key }]);
+    const run = f.host.run;
+
+    f.host.run = async (args) => {
+      const output = await run(args);
+
+      if (args[0] === 'ls') f.host.pressure = async () => pressure;
+
+      return output;
+    };
+
+    await assert.rejects(
+      ensureLoaded(key, signal, f.request, f.host),
+      /memory pressure/,
+    );
+
+    assert.deepEqual(f.calls, [inventory]);
+  }
+});
+
+test('a cold load respects current pressure without touching an existing instance', async () => {
+  const small = 'qwen3.5-4b-mlx';
+
+  for (const pressure of ['warning', 'critical'] as const) {
+    for (const key of [model, small]) {
+      const row = { ...listed(), key };
+      const warm = { ...listed(instance(65536, key)), key };
+      const reuse = studio([warm], [], [], pressure);
+      await ensureLoaded(key, signal, reuse.request, reuse.host);
+      assert.deepEqual(reuse.calls, []);
+
+      const cold = studio(
+        [row],
+        [warm],
+        [{ ...loaded, modelKey: key, identifier: key }],
+        pressure,
+      );
+
+      const start = ensureLoaded(key, signal, cold.request, cold.host);
+
+      if (pressure === 'warning' && key === small) {
+        await start;
+        assert.deepEqual(cold.calls[0], inventory);
+        assert.equal(cold.calls[1]?.at(-1), path);
+      } else {
+        await assert.rejects(start, /memory pressure/);
+        assert.deepEqual(cold.calls, []);
+      }
+    }
+  }
+});
+
+test('a redirect during either listing or verification fails without following it', async () => {
+  for (const at of [1, 2, 3]) {
     let count = 0;
-    const options = studio([listed()]);
+    const options = studio([listed()], [ready]);
 
     const request: typeof fetch = async (url, init) => {
       if (++count === at && init?.redirect === 'error')
@@ -148,8 +354,14 @@ test('a redirect during listing or loading fails without following it', async ()
       return options.request(url, init);
     };
 
-    await assert.rejects(ensureLoaded(model, signal, request), /LM Studio/);
+    await assert.rejects(
+      ensureLoaded(model, signal, request, options.host),
+      /LM Studio/,
+    );
+
     assert.equal(count, at);
+
+    if (at < 3) assert.deepEqual(options.calls, at === 1 ? [] : [inventory]);
   }
 });
 
@@ -189,27 +401,44 @@ test('a caller deadline keeps its own reason during local verification', async (
 test('a cancelled load ends without verification or another mutation', async () => {
   const abort = new AbortController();
   const f = studio([listed()]);
+  const run = f.host.run;
 
-  const request: typeof fetch = async (url, init) => {
-    const response = await f.request(url, init);
+  f.host.run = async (args) => {
+    const result = await run(args);
 
-    if (init?.method === 'POST') abort.abort();
+    if (args[0] === 'load') abort.abort();
 
-    return response;
+    return result;
   };
 
-  await assert.rejects(ensureLoaded(model, abort.signal, request), {
+  await assert.rejects(ensureLoaded(model, abort.signal, f.request, f.host), {
     name: 'AbortError',
   });
 
-  assert.equal(f.reads(), 1);
-  assert.equal(f.calls.length, 1);
+  assert.equal(f.reads(), 2);
+
+  assert.deepEqual(
+    f.calls.map((args) => args[0]),
+    ['ls', 'load'],
+  );
 });
 
 test('a failed load releases the lock for the next launch', async () => {
   const homes = await scratch('studio-');
-  const failed = studio([listed()], [], { status: 'failed' });
-  await assert.rejects(prepareLocal(model, signal, homes, failed.request));
+  const failed = studio([listed()]);
+  const run = failed.host.run;
+
+  failed.host.run = async (args) => {
+    if (args[0] === 'load') throw new Error('load failed');
+
+    return run(args);
+  };
+
+  await assert.rejects(
+    prepareLocal(model, signal, homes, failed.request, failed.host),
+    /load failed/,
+  );
+
   const [file] = await files.readdir(homes);
 
   const handle = await locks.tryOpenLocked(
@@ -311,7 +540,7 @@ test('a cancelled waiter never contacts the server', async () => {
   }
 });
 
-test('a model LM Studio has not downloaded, a stopped server and a refused load each say what to do', async () => {
+test('a model LM Studio has not downloaded, a stopped server and a refused listing each say what to do', async () => {
   await assert.rejects(ensureLoaded(model, signal, studio([]).request), {
     message: `LM Studio has not downloaded ${model}; run \`lms get ${model}\``,
   });
@@ -331,4 +560,28 @@ test('a model LM Studio has not downloaded, a stopped server and a refused load 
     ),
     { message: 'LM Studio answered /api/v1/models with 500: out of memory' },
   );
+});
+
+test('a malformed idle timeout report gives a useful diagnostic without echoing CLI output', async () => {
+  const f = studio([listed()], [ready]);
+  const run = f.host.run;
+
+  f.host.run = async (args) =>
+    args[0] === 'ps' ? 'unrelated diagnostic' : run(args);
+
+  await assert.rejects(
+    ensureLoaded(model, signal, f.request, f.host),
+    (error: Error) => {
+      assert.match(
+        error.message,
+        /lms ps --host 127\.0\.0\.1 --port 1234 --json/,
+      );
+
+      assert.doesNotMatch(error.message, /unrelated diagnostic/);
+
+      return true;
+    },
+  );
+
+  assert.equal(f.reads(), 2);
 });

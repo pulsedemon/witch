@@ -30,7 +30,7 @@ import { cliDeadlineHook } from './cli-deadline.js';
 import { compiledCli } from './compiled-cli.js';
 import { reroute, settings } from './codex-native.js';
 import { notifyOnPost, openFamiliarHost } from './familiar-host.js';
-import { opencodeHome } from './opencode-home.js';
+import { opencodeHome, studioHome } from './opencode-home.js';
 import { reviewArgs } from './plan-review-args.js';
 import type { Fault } from './plan-review-faults.js';
 import { scratch } from './scratch.js';
@@ -513,7 +513,7 @@ export async function launch(
     TMPDIR: fault === 'native-tmpdir' ? checkout : root,
     ...(runtime === 'opencode' && { HOME: await opencodeHome() }),
     ...(runtime === 'local' && {
-      HOME: await opencodeHome([]),
+      HOME: await studioHome(),
       WITCH_TEST_STUDIO: 'ready',
     }),
     ...(fault === 'stalled-checkout' && {
