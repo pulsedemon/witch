@@ -1,5 +1,5 @@
 import type { FamiliarRuntime } from '../familiar-runtime.js';
-import { ensureLoaded } from '../local/load.js';
+import { prepareLocal, verifyLoaded } from '../local/load.js';
 import { localModels, localProvider } from '../local/models.js';
 import type { Model } from '../types.js';
 import { requireKey } from './connection.js';
@@ -19,7 +19,10 @@ export interface FamiliarProvider {
   environment(): NodeJS.ProcessEnv;
 
   /** readies `model` at the provider before the server starts, where the provider doesn't do so itself on the first request. */
-  prepare?(model: string, signal: AbortSignal): Promise<void>;
+  prepare?(model: string, signal: AbortSignal, homes: string): Promise<void>;
+
+  /** Recheck the provider without changing its state immediately before each prompt. */
+  verify?(model: string, signal: AbortSignal): Promise<void>;
 }
 
 export const openrouter: FamiliarProvider = {
@@ -39,10 +42,6 @@ export const lmstudio: FamiliarProvider = {
   restriction: 'the models Witch lists for LM Studio',
   // opencode finds LM Studio's server on its default local port, which takes no key
   environment: () => ({}),
-  prepare: ensureLoaded,
+  prepare: prepareLocal,
+  verify: verifyLoaded,
 };
-
-export const familiarProviders: readonly FamiliarProvider[] = [
-  openrouter,
-  lmstudio,
-];

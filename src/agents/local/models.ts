@@ -2,7 +2,7 @@ import type { Model } from '../types.js';
 
 /**
  * models LM Studio serves on this machine, which the pinned opencode discovers through its `lmstudio` provider with no
- * configuration; nothing leaves the machine and nothing is billed. ids are LM Studio's model keys. opencode lists no
+ * configuration. Witch targets the loopback server without a hosted account. IDs are LM Studio model keys. opencode lists no
  * variants for a local model, so none takes an effort.
  */
 export const localModels: readonly Model[] = [
@@ -18,5 +18,7 @@ export const localFamilies: Readonly<Record<string, string>> = {
 
 /** the opencode provider that serves every local model. */
 export const localProvider = 'lmstudio';
+/** Bound discovery and pre-prompt checks separately from cold model loading. */
+export const localListWait = 1_500;
 /** where LM Studio's server listens unless its port was changed, which is also where opencode's provider looks. */
 export const localServer = 'http://127.0.0.1:1234';

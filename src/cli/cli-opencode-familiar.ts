@@ -13,6 +13,11 @@ import {
 } from '../agents/opencode/launch-directory.js';
 import { startServer } from '../agents/opencode/server.js';
 import type { OpencodeServer } from '../agents/opencode/server.js';
+import {
+  beforeDeadline,
+  NativeStopTimeout,
+  stopDeadline,
+} from '../agents/shutdown.js';
 import { withTail } from '../agents/stderr.js';
 import { toolTitle } from '../agents/tool-title.js';
 import type { ExhaustedLimit, TaskStatus } from '../agents/types.js';
@@ -129,15 +134,19 @@ function providerFamiliar(provider: FamiliarProvider) {
       abort.abort();
     };
 
+    const stopInput = () => {
+      // Plan reviews never read stdin. A blocked filesystem request may require execve with fd 0 intact.
+      if (!review) process.stdin.destroy();
+    };
+
     const stop = () => {
       stopped = true;
-      process.stdin.destroy();
+      stopInput();
       abort.abort();
     };
 
     const reports = new FamiliarReports(binding, run, (error) => {
-      // a plan review never reads stdin, so destroying it with an error would leave that error unhandled
-      process.stdin.destroy();
+      stopInput();
       fail(error);
     });
 
@@ -202,9 +211,12 @@ function providerFamiliar(provider: FamiliarProvider) {
 
       if (!executable) throw new Error('Native executable not found: opencode');
 
-      if (prepared)
-        await interruptibleRead(prepared.verifyDirectory, abort.signal);
+      const verifyDirectory = async () => {
+        if (prepared)
+          await interruptibleRead(prepared.verifyDirectory, abort.signal);
+      };
 
+      await verifyDirectory();
       const cwd = prepared?.cwd ?? process.cwd();
       const refused = await launchRefusal(cwd, control, abort.signal, denied);
 
@@ -217,7 +229,10 @@ function providerFamiliar(provider: FamiliarProvider) {
           "This familiar command names no directory for opencode's server. /restart Witch and launch the familiar with the command it gives then.",
         );
 
-      await provider.prepare?.(model, abort.signal);
+      await provider.prepare?.(model, abort.signal, homes);
+      // The admitted checkout may have been replaced while waiting for the model lock.
+      await verifyDirectory();
+      abort.signal.throwIfAborted();
 
       server = await startServer({
         executable,
@@ -407,7 +422,28 @@ function providerFamiliar(provider: FamiliarProvider) {
       session = await duringRun(client.createSession(abort.signal));
       await duringRun(client.setModel(session, model, effort, abort.signal));
       await duringRun(selected.promise);
-      abort.signal.throwIfAborted();
+
+      const verify = async () => {
+        if (provider.verify)
+          await duringRun(provider.verify(model, abort.signal));
+
+        // The startup timer has already ended on a resend. Bound the final checkout read as for receipt checks.
+        if (prepared)
+          await beforeDeadline(
+            duringRun(verifyDirectory()),
+            stopDeadline(),
+          ).catch((error: unknown) => {
+            if (!(error instanceof NativeStopTimeout)) throw error;
+
+            throw new Error('Checking the plan review directory timed out.', {
+              cause: error,
+            });
+          });
+
+        abort.signal.throwIfAborted();
+      };
+
+      await verify();
 
       // a terminal event also confirms delivery when the prompt response stays open
       await duringRun(
@@ -430,6 +466,7 @@ function providerFamiliar(provider: FamiliarProvider) {
         status = 'failed';
         answer = { texts: [] };
         ended = Promise.withResolvers<void>();
+        await verify();
         // the stream can finish the resend before its POST returns. only an earlier failure should end the wait
         void client.prompt(session, resend, abort.signal).catch(ended.reject);
         await duringRun(ended.promise);
