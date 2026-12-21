@@ -1,9 +1,15 @@
 import { z } from 'zod';
+import type { MemoryPressure } from '../../agents/local/host.js';
 import type { AccountReading, Limit } from '../../agents/types.js';
 import { modelName, row, type ModelChoice } from './models.js';
 import { capacity } from './capacity.js';
 import { demandText, type Demand } from './demand.js';
-import { allowlistCatalog, familiarOnlyIds } from './familiar-only.js';
+import {
+  allowlistCatalog,
+  cost,
+  familiarOnlyIds,
+  restriction,
+} from './familiar-only.js';
 import {
   activeRefusals,
   current,
@@ -38,7 +44,7 @@ const reviewEfforts: Readonly<Record<string, string>> = {
   opencode: 'high',
 };
 
-/** a family for each familiar-only runtime, which a stored policy from before that runtime existed lacks. */
+/** Defaults for older policies. Local has a dynamic default determined from the served models. */
 const familiarOnlyFamilies: Readonly<Record<string, string>> = {
   opencode: 'glm',
 };
@@ -144,8 +150,52 @@ export interface Catalog {
   latest: Readonly<Record<string, Readonly<Record<string, string>>>>;
   /** runtimes that run read-only familiars on their listed models. */
   familiarOnly?: readonly string[];
+  /** familiar-only runtimes that take work only by name or rule, offered or not: no automatic placement, capacity shift or review seat lands on one, and no other route reports its state. */
+  explicitOnly?: readonly string[];
+  localPressure?: MemoryPressure;
   /** installed runtimes routing can't offer, each with why and what would change it. */
   unavailable?: Readonly<Record<string, string>>;
+}
+
+/** Explicit-only runtimes cannot inherit a seat, a capacity shift or a tier. */
+export function automaticFamiliars(catalog: Catalog): readonly string[] {
+  return (catalog.familiarOnly ?? []).filter(
+    (id) => !catalog.explicitOnly?.includes(id),
+  );
+}
+
+const underPressure = (catalog: Catalog) =>
+  catalog.localPressure === 'warning' || catalog.localPressure === 'critical';
+
+/** Keep rule validation and actual routing consistent when discovery has no suitable default. */
+export function missingFamily(runtime: string, kind: Work): string {
+  return runtime === 'local'
+    ? `no suitable local model is available for ${kind}. Name a model or serve Qwen4 35B or Laguna`
+    : `no family is set for ${runtime}`;
+}
+
+/** Unpinned local investigations can use a smaller model. Do not infer a saved preference or downgrade a review. */
+export function policyFamily(
+  runtime: string,
+  policy: Policy,
+  catalog: Catalog,
+  kind?: Work,
+  tier?: Tier,
+): string | undefined {
+  const configured = policy.families[runtime];
+
+  if (configured !== undefined || runtime !== 'local') return configured;
+
+  const available = catalog.latest.local;
+
+  if (
+    kind === 'investigation' &&
+    available?.['qwen-small'] &&
+    (tier !== 'strong' || underPressure(catalog))
+  )
+    return 'qwen-small';
+
+  return ['qwen', 'laguna'].find((name) => available?.[name]);
 }
 
 /** a name with a version names one model, as does an unversioned id listed by a runtime without aliases; any other name is a family, which resolves to its newest model. */
@@ -209,22 +259,37 @@ export function resolve(
   if (name === 'default')
     return { refused: `name a ${runtime} family or model, not default` };
 
-  if (exact(runtime, name, catalog)) {
-    const listed = catalog.models.filter(({ agent }) => agent === runtime);
+  // Distinguish an unknown model from a known model absent from this LM Studio snapshot.
+  const local = runtime === 'local' && catalog.familiarOnly?.includes(runtime);
+  const source = local ? allowlistCatalog(runtime) : catalog;
+  const isModel = exact(runtime, name, source);
+  const model = isModel ? name : newest(runtime, name, source);
 
-    return catalog.familiarOnly?.includes(runtime) &&
-      !listed.some(({ id }) => id === name)
-      ? {
-          refused: `${runtime} runs only ${new Intl.ListFormat('en-GB').format(listed.map(({ id }) => id))}, the models it can run with zero retention`,
-        }
-      : { model: name };
+  if (!model) return { refused: `${runtime} lists no ${name} model to run` };
+
+  if (isModel && catalog.familiarOnly?.includes(runtime)) {
+    const listed = source.models
+      .filter(({ agent }) => agent === runtime)
+      .map(({ id }) => id);
+
+    if (!listed.includes(model))
+      return {
+        refused: `${runtime} runs only ${new Intl.ListFormat('en-GB').format(listed)}, ${restriction(runtime)}`,
+      };
   }
 
-  const model = newest(runtime, name, catalog);
+  if (local) {
+    const served = catalog.models
+      .filter(({ agent }) => agent === runtime)
+      .map(({ id }) => id);
 
-  return model
-    ? { model }
-    : { refused: `${runtime} lists no ${name} model to run` };
+    if (!served.includes(model))
+      return {
+        refused: `LM Studio is not serving ${model}. It serves ${new Intl.ListFormat('en-GB').format(served)}`,
+      };
+  }
+
+  return { model };
 }
 
 /** for a policy family, which must stay a family so it keeps resolving to the newest model. */
@@ -353,10 +418,6 @@ export function readOnlyRefusal(runtime: string): string {
 /** why routing can't offer a runtime it doesn't list as installed. */
 export function missing(runtime: string, catalog: Catalog): string {
   return catalog.unavailable?.[runtime] ?? `${runtime} is not installed`;
-}
-
-function paid(runtime: string): string {
-  return `${runtime} bills OpenRouter credits`;
 }
 
 /** a review's routes each carry the policy effort of the runtime they landed on, after any capacity shift, lowered to one the routed model lists. Runtimes in `sitOut` lose their routes unless that would leave none. */
@@ -515,16 +576,21 @@ function placement({
   const conversational = installed.filter((id) => !familiarOnly.includes(id));
   const base = work === 'review' && of ? of.runtime : caller;
   const subject = `${work}${work === 'review' && of ? ` of ${of.runtime} work` : ''}`;
-
   // read-only automatic work at the cheap tier goes to a familiar-only runtime that has a cheap family, unless it ran out
+  const unprompted = automaticFamiliars(catalog);
+
   const cheapest =
     tier === 'cheap' && work !== 'implementation'
-      ? familiarOnly.find(
+      ? unprompted.find(
           (id) => installed.includes(id) && tiers.cheap[id]?.length,
         )
       : undefined;
 
-  const unavailable = Object.entries(catalog.unavailable ?? {});
+  const explicitOnly = catalog.explicitOnly ?? [];
+
+  const unavailable = Object.entries(catalog.unavailable ?? {}).filter(
+    ([id]) => !explicitOnly.includes(id),
+  );
 
   // a runtime the cheap tier would have preferred, left out of the catalog, says why
   const cheapLeftOut =
@@ -600,15 +666,37 @@ function placement({
           : resolved;
       }
 
-      const policyFamily = policy.families[id];
+      const preferred = policyFamily(id, policy, catalog, work, tier);
+
+      if (id === 'local') {
+        if (!preferred) return { refused: missingFamily(id, work) };
+
+        const resolved = family(id, preferred, catalog);
+
+        if (
+          'refused' in resolved ||
+          policy.families.local !== undefined ||
+          preferred !== 'qwen-small'
+        )
+          return resolved;
+
+        return {
+          ...resolved,
+          note:
+            tier === 'strong' && underPressure(catalog)
+              ? 'using the smaller model under memory pressure'
+              : 'using the smaller model for a routine investigation',
+        };
+      }
+
       let note: string | undefined;
 
       if (tier) {
         const row = tiers[tier][id];
 
         const ordered = (names: readonly string[]) =>
-          policyFamily && names.includes(policyFamily)
-            ? [policyFamily, ...names.filter((name) => name !== policyFamily)]
+          preferred && names.includes(preferred)
+            ? [preferred, ...names.filter((name) => name !== preferred)]
             : names;
 
         if (row) {
@@ -641,9 +729,9 @@ function placement({
         }
       }
 
-      if (!policyFamily) return { refused: `no family is set for ${id}` };
+      if (!preferred) return { refused: missingFamily(id, work) };
 
-      const resolved = family(id, policyFamily, catalog);
+      const resolved = family(id, preferred, catalog);
 
       return note && 'model' in resolved ? { ...resolved, note } : resolved;
     };
@@ -669,7 +757,7 @@ function placement({
         model: chosen.model,
         reason: [
           cheap ? `${work} at the cheap tier goes to ${runtime}` : why,
-          paid(runtime),
+          cost(runtime),
           chosen.note,
         ]
           .filter(Boolean)
@@ -809,7 +897,7 @@ function placement({
     let cheaper: { runtime: string; model: string; note?: string } | undefined;
     let weaker: typeof cheaper;
 
-    for (const id of work === 'implementation' ? [] : familiarOnly) {
+    for (const id of work === 'implementation' ? [] : unprompted) {
       if (!installed.includes(id) || id === producer) continue;
 
       const shifted = choose(id);
@@ -888,7 +976,7 @@ function placement({
       ...(protection ? [protection] : []),
       ...blocked,
       onFamiliar
-        ? `no eligible runtime has verified unreserved included usage, and ${paid(selected.runtime)}`
+        ? `no eligible runtime has verified unreserved included usage, and ${cost(selected.runtime)}`
         : ranked?.capacity.priority === 1
           ? `${selected.runtime} has usable credits for ${ranked.capacity.allowed === false ? 'the work' : 'its full window'}`
           : !unscoredPriorities.has(ranked?.capacity.priority)
@@ -1013,7 +1101,7 @@ function placement({
 
         let taken = false;
 
-        for (const id of familiarOnly) {
+        for (const id of unprompted) {
           if (!installed.includes(id) || sitOut.includes(id)) continue;
 
           const model = reviewModel(id, catalog);
@@ -1032,7 +1120,7 @@ function placement({
             runtime: id,
             model: model.model,
             from: full.id,
-            reason: `${subject} requests a familiar on each runtime; ${full.why}, so ${id} takes its seat; ${paid(id)}`,
+            reason: `${subject} requests a familiar on each runtime; ${full.why}, so ${id} takes its seat; ${cost(id)}`,
           };
 
           const seat = placements.findIndex(

@@ -1,13 +1,12 @@
-import {
-  checkOpencodeConnection,
-  opencodeConnected,
-} from '../../agents/opencode/connection.js';
 import type { AccountReading } from '../../agents/types.js';
 import { refreshWait } from '../../core/runtime/router.js';
 import {
+  automaticFamiliars,
   defaultPolicy,
+  policyFamily,
   family,
   missing,
+  missingFamily,
   readOnlyRefusal,
   reviewSeatAt,
   resolve,
@@ -15,11 +14,16 @@ import {
   work,
 } from '../../core/runtime/routing.js';
 import {
+  checkConnections,
   familiarOnlyInstalled,
   launchReason,
   routingView,
+  withSeen,
 } from '../../core/runtime/familiar-only.js';
-import type { LaunchCheck } from '../../core/runtime/familiar-only.js';
+import type {
+  Connections,
+  LaunchCheck,
+} from '../../core/runtime/familiar-only.js';
 import { modelName } from '../../core/runtime/models.js';
 import type { Catalog, Policy } from '../../core/runtime/routing.js';
 import type { Coordinator } from '../../core/coordinator.js';
@@ -28,7 +32,7 @@ import { errorMessage } from '../../errors.js';
 import type { DelegationStore } from '../../persistence/delegation.js';
 
 const delegationUsage =
-  '/delegation <kind> <auto|same|other|both|runtime[:model or family]|clear>, /delegation family <runtime> <family>, /delegation effort <runtime> <effort> or /delegation shift <1-100|off>';
+  '/delegation <kind> <auto|same|other|both|runtime[:model or family]|clear>, /delegation family <runtime> <family>, /delegation family local clear, /delegation effort <runtime> <effort> or /delegation shift <1-100|off>';
 
 /** why a runtime isn't offered, as a sentence; a launch refusal already ends in a period. */
 const absent = (runtime: string, catalog: Catalog) =>
@@ -56,6 +60,13 @@ export function changeDelegation(
   }
 
   if (first === 'family' && second && third) {
+    if (second === 'local' && third === 'clear') {
+      const families = { ...policy.families };
+      delete families.local;
+
+      return { ...policy, families };
+    }
+
     if (!installed.includes(second)) return absent(second, catalog);
 
     const resolved = family(second, third, catalog);
@@ -103,11 +114,13 @@ export function changeDelegation(
     )
       return `${readOnlyRefusal(runtime)}.`;
 
+    const preferred = policyFamily(runtime, policy, catalog, kind.data);
+
     const resolved = model
       ? resolve(runtime, model, catalog)
-      : policy.families[runtime]
-        ? family(runtime, policy.families[runtime], catalog)
-        : { refused: `no family is set for ${runtime}` };
+      : preferred
+        ? family(runtime, preferred, catalog)
+        : { refused: missingFamily(runtime, kind.data) };
 
     if ('refused' in resolved) return `${resolved.refused}.`;
   }
@@ -124,7 +137,25 @@ export function delegationPage(
   now: number,
 ): string {
   const families = installed.map((runtime) => {
-    const name = policy.families[runtime];
+    const name = policyFamily(runtime, policy, catalog);
+
+    if (
+      runtime === 'local' &&
+      policy.families.local === undefined &&
+      catalog.latest.local?.['qwen-small']
+    ) {
+      const larger = name
+        ? modelName(catalog, runtime, catalog.latest.local[name]!)
+        : 'unavailable';
+
+      const small = modelName(
+        catalog,
+        runtime,
+        catalog.latest.local['qwen-small'],
+      );
+
+      return `local  ${small} for routine investigations and investigations under memory pressure. Otherwise ${larger}.`;
+    }
 
     if (!name) return `${runtime}  no family`;
 
@@ -133,13 +164,15 @@ export function delegationPage(
     return `${runtime}  ${name} → ${'refused' in resolved ? 'unavailable' : modelName(catalog, runtime, resolved.model)}`;
   });
 
-  const usage = installed.map(
+  const hosted = installed.filter((runtime) => runtime !== 'local');
+
+  const usage = hosted.map(
     (runtime) =>
       describeReading(runtime, accounts[runtime], now) ??
       `${runtime} no reading`,
   );
 
-  const familiarOnly = catalog.familiarOnly?.join(' or ');
+  const familiarOnly = automaticFamiliars(catalog).join(' or ');
 
   return [
     `With no rule, review requests a familiar on every runtime that drives conversations; other work ${policy.shiftAt === null ? 'is not moved for capacity' : 'balances remaining allowance, reset timing and active workload where their readings are known'}. Explicit rules set the intended placement.`,
@@ -152,6 +185,11 @@ export function delegationPage(
     '',
     'Families, each at its newest model',
     ...families,
+    ...(installed.includes('local')
+      ? [
+          'local requires an explicit name or rule for read-only work. It takes no effort setting and uses no account.',
+        ]
+      : []),
     ...Object.entries(catalog.unavailable ?? {}).map(
       ([runtime, reason]) => `${runtime}  ${reason}`,
     ),
@@ -173,7 +211,7 @@ export function delegationPage(
     ].join(' '),
     '',
     "Review effort preferences, in place of each runtime's own setting; a listed model that lacks one gets a lower listed effort or a refusal",
-    ...installed.map(
+    ...hosted.map(
       (runtime) => `${runtime}  ${policy.efforts[runtime] ?? 'native setting'}`,
     ),
     '',
@@ -191,7 +229,7 @@ export async function delegation(
   coordinator: Pick<Coordinator, 'snapshot' | 'notice'>,
   checkConnection: (
     signal: AbortSignal,
-  ) => Promise<boolean | undefined> = checkOpencodeConnection,
+  ) => Promise<Connections> = checkConnections,
   checkLaunch?: LaunchCheck,
   active: () => boolean = () => true,
 ): Promise<string | undefined> {
@@ -207,12 +245,7 @@ export async function delegation(
 
   /** built at each use: the snapshot can change, and the shared check can succeed, during the file reads and writes. */
   const view = () =>
-    routingView(
-      coordinator.snapshot,
-      opencodeConnected() || connected,
-      undefined,
-      refusal,
-    );
+    routingView(coordinator.snapshot, withSeen(connected), undefined, refusal);
 
   if (!active()) return;
 

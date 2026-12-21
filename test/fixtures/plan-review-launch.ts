@@ -30,7 +30,7 @@ import { cliDeadlineHook } from './cli-deadline.js';
 import { compiledCli } from './compiled-cli.js';
 import { reroute, settings } from './codex-native.js';
 import { notifyOnPost, openFamiliarHost } from './familiar-host.js';
-import { opencodeHome } from './opencode-home.js';
+import { opencodeHome, studioHome } from './opencode-home.js';
 import { reviewArgs } from './plan-review-args.js';
 import type { Fault } from './plan-review-faults.js';
 import { scratch } from './scratch.js';
@@ -53,6 +53,7 @@ export const model = {
   claude: 'claude-response',
   codex: 'model-a',
   opencode: 'z-ai/glm-5.3-flash',
+  local: 'qwen/qwen4-35b-a3b',
 };
 
 /** the prompts each runtime's stand-in received after the review prompt. */
@@ -169,6 +170,7 @@ export async function launch(
   t: { onTestFinished: (cleanup: () => Promise<void>) => void },
   runtime: Runtime,
   fault?: Fault,
+  studio?: { replaceOnRead: 1 | 2 | 3 } | { blockLock: true },
 ) {
   // exercise single-quote escaping in the generated shell scripts.
   const root = await scratch("witch-plan-review-'");
@@ -181,7 +183,11 @@ export async function launch(
         ? await scratch('witch-review-caller-')
         : checkout;
 
-  if (fault?.startsWith('stalled-draft-check-'))
+  if (studio) assert.equal(runtime, 'local');
+
+  const blockLock = studio && 'blockLock' in studio;
+
+  if (blockLock || fault?.startsWith('stalled-draft-check-'))
     execFileSync('mkfifo', [join(root, 'blocked')]);
 
   if (fault === 'checkout-input' || fault === 'stalled-checkout') {
@@ -218,7 +224,7 @@ export async function launch(
       native,
       `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(join(root, 'codex.mjs'))} "$@"\n`,
     );
-  } else if (runtime === 'opencode') {
+  } else if (runtime === 'opencode' || runtime === 'local') {
     await copyFile(fixture('opencode.mjs'), join(root, 'opencode.mjs'));
 
     await writeFile(
@@ -256,9 +262,9 @@ export async function launch(
 
   if (fault === 'empty-draft') await writeFile(draftFile, '');
 
-  const probe = fault && probeFaults.has(fault);
+  const probe = studio || (fault && probeFaults.has(fault));
 
-  if (fault === 'stalled-mailbox-stop')
+  if (blockLock || fault === 'stalled-mailbox-stop')
     await writeFile(join(root, 'directory-check-stalled'), '');
 
   if (fault === 'stalled-draft-check-unreplaced')
@@ -506,12 +512,17 @@ export async function launch(
   const env = {
     TMPDIR: fault === 'native-tmpdir' ? checkout : root,
     ...(runtime === 'opencode' && { HOME: await opencodeHome() }),
+    ...(runtime === 'local' && {
+      HOME: await studioHome(),
+      WITCH_TEST_STUDIO: 'ready',
+    }),
     ...(fault === 'stalled-checkout' && {
       PATH: `${root}:${process.env.PATH ?? ''}`,
     }),
     ...(probe && {
       WITCH_TEST_PLAN_REVIEW: JSON.stringify({
-        fault,
+        fault: fault ?? 'success',
+        ...studio,
         root,
         draftFile,
         checkout,
@@ -522,15 +533,23 @@ export async function launch(
     WITCH_FAMILIAR_FIXTURE: claudeMode,
   };
 
-  // run the default case end to end. preloads and stop signals also need a separate CLI process.
+  // Every local case needs the child-only LM Studio preload, including ordinary fault cases.
   const child: Wrapper =
-    fault && !probe && !deadline && fault !== 'stopped' && fault !== 'host-lost'
+    runtime !== 'local' &&
+    fault &&
+    !probe &&
+    !deadline &&
+    fault !== 'stopped' &&
+    fault !== 'host-lost'
       ? reviewInProcess(args, cwd, env)
       : (spawn(
           process.execPath,
           [
             '--import',
             cliDeadlineHook('inbox-posted'),
+            ...(runtime === 'local'
+              ? ['--import', fixture('lm-studio.mjs')]
+              : []),
             ...(probe ? ['--import', fixture('plan-review-probe.mjs')] : []),
             ...(deadline ? ['--import', cliDeadlineHook(deadline)] : []),
             ...(witch ? hostPollHook : []),
@@ -675,6 +694,12 @@ function reviewInProcess(
       review,
       opencodeHomes,
     } = parseCommand(args).familiar!;
+
+    // Never let an in-process fixture reach the developer's LM Studio server.
+    assert.ok(
+      runtime !== 'local',
+      'Local plan reviews need the LM Studio preload.',
+    );
 
     const runners = {
       claude: runClaudeFamiliar,

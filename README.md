@@ -6,13 +6,25 @@ A personal terminal app for Codex and Claude Code, with Git-backed shared memory
 
 Witch is my personal tool, published as is. You are welcome to use it, read it and send changes, within [its license](#license). I make no promises: no support, no roadmap, and no guarantee that an issue or pull request gets a reply.
 
-Witch drives the Codex and Claude Code versions it pins, signed in under your own accounts and each vendor's terms, and runs read-only familiars on the opencode version it pins, through OpenRouter with its Zero Data Retention routing requested, billed to your OpenRouter credits. It relies on experimental native interfaces, listed under [Development](#development), so it moves to a new native release only through a checked version bump.
+Witch drives the Codex and Claude Code versions it pins, signed in under your own accounts and each vendor's terms, and runs read-only familiars on the opencode version it pins, through OpenRouter with Zero Data Retention requested and billed to your OpenRouter credits, or through LM Studio on this Mac. It relies on experimental native interfaces, listed under [Development](#development), so it moves to a new native release only through a checked version bump.
 
 ## Install
 
 Install Node.js (the version in `package.json` `engines`), pnpm and Git 2.43 or newer. `pnpm install` brings the pinned Claude Code, Codex and opencode. Sign in once with `pnpm exec codex login` and `node_modules/@anthropic-ai/claude-agent-sdk/../claude-agent-sdk-<platform>/claude auth login`, where `<platform>` is like `darwin-arm64`. Native installs share these logins.
 
 Connecting OpenRouter authorizes Witch to send task context for every familiar it routes there, including plan and code reviews, without asking again for each launch. Choose "ZDR only" for "All other models" in OpenRouter's privacy settings and connect with `pnpm exec opencode auth login`. Witch then offers opencode for familiar launches that meet [its launch requirements](docs/rules.md#witch-commands-and-compaction).
+
+For local familiars, install [LM Studio](https://lmstudio.ai), start its server with `lms server start` and download a [supported model](src/agents/local/models.ts) with `lms get`. Witch uses the pinned opencode with LM Studio at `127.0.0.1:1234` without a hosted key or account. Check your server configuration if you need inference to stay on this Mac.
+
+Use an explicit name such as `--named local:qwen` or a rule such as `/delegation investigation local` to select local for read-only work. For routine investigations the bare rule prefers Qwen3.5 4B (`local:qwen-small`). Download that build with `lms get --mlx https://huggingface.co/lmstudio-community/Qwen3.5-4B-MLX-4bit`. Without a pin or saved family, planning and reviews require Qwen4 35B (`local:qwen`) or Laguna, in that order. Strong investigations have the same requirement unless macOS reports warning or critical memory pressure. At those levels, unpinned investigations prefer the 4B model when available.
+
+A named model, pinned rule or saved family takes precedence and must be available. Use `/delegation family local laguna` to set a preference. Earlier versions could save Qwen when you changed an unrelated setting. Run `/delegation family local clear` to remove the saved preference even while LM Studio is offline. Pinned rules stay in place. Local launches take no effort setting.
+
+Turn off [Just in Time Model Loading](https://lmstudio.ai/docs/developer/core/server/settings) in LM Studio’s Server Settings and keep it off while using local familiars. Otherwise an expired instance can reload with a shorter context after Witch checks it. Witch reads `~/.lmstudio/.internal/http-server-config.json` to verify that JIT is off for port 1234. If it cannot confirm both settings, local work is unavailable. Witch finds [downloaded models](https://lmstudio.ai/docs/developer/rest/list) even when they are unloaded.
+
+Witch checks the model’s context before starting opencode and again before each prompt. Existing instances keep their idle settings. When a load is needed, Witch uses `lms` on PATH to request 131072 tokens or the model’s lower limit and a [ten-minute idle timeout](https://lmstudio.ai/docs/developer/core/ttl-and-auto-evict). Each inference request to the loaded model resets its idle timer. At a macOS memory warning only the 4B model may start cold. Critical pressure blocks all new loads.
+
+Witch launches that share a state directory use a per-model lock to serialize active preparation requests. If a load request fails or is canceled, LM Studio may still be loading the model after Witch releases the lock. Check the outcome in LM Studio before retrying to avoid a second load. Witch never sends an explicit unload. If an instance is too small or only a custom ID is loaded, wait until it is idle, then reload it under its model key with the required context. Other clients can change the model after a check.
 
 VS Code handles file links other than images and memory editing, which needs it at `/Applications/Visual Studio Code.app`, and a signed-in `gh` adds the branch's pull request to the status line, or one whose branch the checkout left, when HEAD is detached or Witch confirms the checked-out branch has none, and no conflict is cached, and lets Witch clean up after it merges.
 
@@ -38,7 +50,7 @@ Flags and the state default are in `witch --help`. Use `/help` for keyboard cont
 
 Other Witch sessions and exclusive task claims are described under [session coordination](docs/rules.md#session-coordination).
 
-Agents delegate work through the [familiar reporting path](docs/rules.md#native-adapters-and-execution) on Claude, Codex or opencode, with native identity, activity and a saved report. `/delegation` configures work placement, model families, review familiars' effort and the coordinator reserve threshold.
+Agents delegate work through the [familiar reporting path](docs/rules.md#native-adapters-and-execution) on Claude, Codex, opencode or local, with native identity, activity and a saved report. `/delegation` configures work placement, model families, review familiars' effort and the coordinator reserve threshold.
 
 When you authorize edits, Witch's agents fix small flaws they find in the same pull request, even outside the request's scope. They respect explicit requests for a narrow change, leave code claimed by another session to its owner and make no edits for review-only requests. [nativePrompt](src/core/prompts.ts) owns that rule and the precedence of Witch's rules over conflicting user-global rules, project instructions and spell instructions. Native system and developer instructions and permission requirements still come first.
 
@@ -153,6 +165,8 @@ Check these native interfaces when upgrading a runtime. Some are experimental or
 | opencode | `XDG_DATA_HOME` and `OPENROUTER_API_KEY` on `serve`                          | A familiar's server on its own database, with the stored key.                |
 | opencode | `GET /api/location`                                                          | The project directory a familiar's file tools reach.                         |
 | opencode | `POST /api/session`, `/api/session/:id/model`, `/api/session/:id/prompt`     | A familiar's session, model, variant and prompt.                             |
+| opencode | The built-in `lmstudio` provider's discovery of `127.0.0.1:1234`             | A local familiar's models, with no provider configuration.                   |
+| opencode | LM Studio `/api/v1/models`, `lms ls`, `lms load`, `lms ps`                   | Downloads, loaded instances, context length and idle timeout.                |
 | opencode | `GET /api/event` `session.*` events                                          | A familiar's progress, answer and end.                                       |
 | opencode | `session.execution.failed` error `type`, `status` and `retryAfterMs`         | An out-of-credits refusal and its reset.                                     |
 

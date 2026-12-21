@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import type { ChildProcessByStdio } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { on } from 'node:events';
 import { constants } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import {
@@ -29,7 +30,7 @@ import { orderedCleanup } from '../fixtures/cleanup.js';
 import { cliDeadlineHook } from '../fixtures/cli-deadline.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { notifyOnPost, openFamiliarHost } from '../fixtures/familiar-host.js';
-import { opencodeHome } from '../fixtures/opencode-home.js';
+import { opencodeHome, studioHome } from '../fixtures/opencode-home.js';
 import { scratch } from '../fixtures/scratch.js';
 import { killFixtureGroup } from '../fixtures/shell-gate.js';
 import {
@@ -41,6 +42,7 @@ import {
 import { exists, within, written } from '../fixtures/within.js';
 
 const model = 'z-ai/glm-5.3-flash';
+const localModel = 'qwen/qwen4-35b-a3b';
 
 const clientSetup = `import { appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
@@ -57,6 +59,10 @@ const withoutGit = Object.fromEntries(
 async function fixture(
   options: {
     mode?: string;
+    /** launches a local familiar, on LM Studio's provider, in place of an opencode one. */
+    local?: boolean;
+    jit?: boolean;
+    sharedHomes?: string;
     processReport?: boolean;
     /** runs the familiar from the directory holding Witch's control directory. */
     inControl?: boolean;
@@ -97,7 +103,11 @@ async function fixture(
     await writeFile(join(work, name), text);
 
   await options.prepare?.(root, work);
-  const home = await opencodeHome(options.mode === 'no-key' ? [] : undefined);
+
+  const home = options.local
+    ? await studioHome(options.jit)
+    : await opencodeHome(options.mode === 'no-key' ? [] : undefined);
+
   const server = join(root, 'opencode.mjs');
   await copyFile(new URL('../fixtures/opencode.mjs', import.meta.url), server);
   const executable = join(root, 'opencode');
@@ -115,6 +125,12 @@ async function fixture(
     await writeFile(hook, source);
     preload.push('--import', hook);
   };
+
+  if (options.local)
+    preload.push(
+      '--import',
+      new URL('../fixtures/lm-studio.mjs', import.meta.url).href,
+    );
 
   if (options.processReport) {
     preload.push('--import', cliDeadlineHook('reply-validated'));
@@ -229,7 +245,9 @@ ChildProcess.prototype.kill = function (signal) {
   }
 
   // apart from the wrapper's TMPDIR, as Witch's state root is from session scratch; the wrapper creates it
-  const homes = join(await scratch('opencode-homes-'), 'opencode');
+  const homes =
+    options.sharedHomes ?? join(await scratch('opencode-homes-'), 'opencode');
+
   await options.homes?.(homes);
   const decoy = join(root, 'decoy.json');
   await writeFile(decoy, JSON.stringify({ mcp: {} }));
@@ -266,7 +284,7 @@ ChildProcess.prototype.kill = function (signal) {
             ...(options.reviewTargets && {
               readOnlyReview: true as const,
               reviewTargets: options.reviewTargets,
-              reviewModel: model,
+              reviewModel: options.local ? localModel : model,
               ...(options.verificationBlockers !== undefined && {
                 verificationBlockers: options.verificationBlockers,
               }),
@@ -299,15 +317,13 @@ ChildProcess.prototype.kill = function (signal) {
       '--control-activation',
       binding.activation,
       ...(options.withoutHomes ? [] : ['--opencode-homes', homes]),
-      '--familiar-opencode',
+      options.local ? '--familiar-local' : '--familiar-opencode',
       'investigation',
       '--report-file',
       report,
       '--',
       '--model',
-      model,
-      '--effort',
-      'high',
+      ...(options.local ? [localModel] : [model, '--effort', 'high']),
     ],
     {
       cwd,
@@ -317,7 +333,9 @@ ChildProcess.prototype.kill = function (signal) {
         ...withoutGit,
         TMPDIR: root,
         HOME: home,
-        WITCH_OPENCODE_EXECUTABLE: executable,
+        [options.local
+          ? 'WITCH_LOCAL_EXECUTABLE'
+          : 'WITCH_OPENCODE_EXECUTABLE']: executable,
         OPENCODE_CONFIG: decoy,
         ...options.env,
       },
@@ -327,6 +345,22 @@ ChildProcess.prototype.kill = function (signal) {
 
   let output = '';
   notifyOnPost(child, host);
+
+  const studio =
+    options.sharedHomes && on(child, 'message', { close: ['close'] });
+
+  const nextStudio = async () => {
+    assert.ok(studio);
+
+    for (;;) {
+      const event = await studio.next();
+      assert.ok(!event.done, output);
+      const message: unknown = event.value[0];
+
+      if (typeof message === 'string' && message.startsWith('studio:'))
+        return message.slice(7);
+    }
+  };
 
   for (const stream of [child.stdout, child.stderr])
     stream.on('data', (chunk: Buffer) => (output += chunk.toString()));
@@ -350,6 +384,13 @@ ChildProcess.prototype.kill = function (signal) {
   cleanup(async () => {
     // the control host waits for held replies, even after the wrapper exits
     options.witch?.release();
+
+    if (studio) {
+      await studio.return?.();
+
+      if (child.connected) child.send('release', () => {});
+    }
+
     await stop().finally(() => host.close());
     assert.deepEqual(errors, []);
   });
@@ -379,6 +420,9 @@ ChildProcess.prototype.kill = function (signal) {
     closed,
     actions,
     served,
+    nextStudio,
+    studioCalls: async () =>
+      (await readFile(join(work, 'studio-calls'), 'utf8')).trim().split('\n'),
     startup,
     afterTeardown: cleanup,
     output: () => output,
@@ -476,6 +520,210 @@ test('an opencode familiar runs its prompt on a read-only agent at the routed mo
     activity: 'read  ./notes.txt',
     report: 'The probe word is ember.',
   });
+});
+
+test('a local familiar runs on LM Studio with no key, effort or request body', async () => {
+  // no stored key, which a local launch never reads
+  const f = await fixture({ local: true, mode: 'no-key' });
+  assert.equal(await f.closed, 0, f.output());
+  assert.equal(await readFile(f.report, 'utf8'), 'The probe word is ember.');
+  assert.equal(f.actions('familiar-register')[0]!.runtime, 'local');
+
+  assert.deepEqual(await f.studioCalls(), [
+    'GET /api/v1/models',
+    'GET /api/v1/models',
+  ]);
+
+  assert.deepEqual((await f.served())[1], {
+    path: '/api/session/ses_fixture/model',
+    body: { model: { id: localModel, providerID: 'lmstudio' } },
+  });
+
+  const { env } = await f.launch();
+  assert.equal(env.OPENROUTER_API_KEY, undefined);
+  const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT!);
+  assert.equal(config.model, `lmstudio/${localModel}`);
+  assert.deepEqual(config.agents.title, { model: `lmstudio/${localModel}` });
+  assert.equal(config.providers, undefined);
+
+  assert.deepEqual(config.agents.witch.permissions, [
+    { action: '*', resource: '*', effect: 'deny' },
+    { action: 'read', resource: '*', effect: 'allow' },
+    { action: 'grep', resource: '*', effect: 'allow' },
+    { action: 'glob', resource: '*', effect: 'allow' },
+  ]);
+
+  assert.deepEqual(f.actions('familiar-update').at(-1)!.progress, {
+    status: 'completed',
+    model: localModel,
+    tools: 1,
+    activity: 'read  ./notes.txt',
+    report: 'The probe word is ember.',
+  });
+});
+
+test('an expired instance cannot silently produce a local review with a replacement model', async () => {
+  for (const jit of [true, false]) {
+    const f = await fixture({
+      local: true,
+      jit,
+      mode: 'local-expired',
+      reviewTargets: ['plan.md'],
+      files: { 'review-reply.txt': '```json\n{"findings":[]}\n```' },
+    });
+
+    assert.equal(await f.closed, 1, f.output());
+
+    if (jit) {
+      assert.match(f.output(), /Just.in.Time Model Loading/i);
+      assert.equal(await exists(join(f.work, 'opencode-started')), false);
+    } else {
+      assert.deepEqual(await f.studioCalls(), [
+        'GET /api/v1/models',
+        'GET /api/v1/models',
+      ]);
+
+      const calls = await f.served();
+
+      assert.equal(
+        calls.filter(({ path }) => path.endsWith('/prompt')).length,
+        1,
+      );
+
+      assert.match(f.output(), /model is no longer loaded/);
+    }
+
+    assert.equal(
+      f.actions('familiar-update').at(-1)?.progress.status,
+      'failed',
+    );
+
+    assert.doesNotMatch(await readFile(f.report, 'utf8'), /"findings"/);
+  }
+});
+
+test('a stopped LM Studio prevents the local server from starting', async () => {
+  const f = await fixture({
+    local: true,
+    env: { WITCH_TEST_STUDIO: 'stopped' },
+  });
+
+  assert.equal(await f.closed, 1, f.output());
+  assert.match(f.output(), /LM Studio is not answering/);
+  assert.deepEqual(await f.studioCalls(), ['GET /api/v1/models']);
+  assert.equal(await exists(join(f.work, 'opencode-started')), false);
+});
+
+for (const shortAt of [2, 3]) {
+  const resend = shortAt === 3;
+
+  test(`a shortened local context stops the ${resend ? 'resend' : 'first prompt'} after model selection`, async () => {
+    const f = await fixture({
+      local: true,
+      env: { WITCH_TEST_STUDIO: String(shortAt) },
+      ...(resend && {
+        reviewTargets: ['plan.md'],
+        files: { 'review-reply.txt': 'No findings block.' },
+      }),
+    });
+
+    assert.equal(await f.closed, 1, f.output());
+    assert.match(f.output(), /8192.*131072/);
+    const calls = await f.served();
+    assert.equal(calls[1]?.path, '/api/session/ses_fixture/model');
+
+    assert.equal(
+      calls.filter(({ path }) => path.endsWith('/prompt')).length,
+      resend ? 1 : 0,
+    );
+
+    assert.deepEqual(
+      await f.studioCalls(),
+      Array(shortAt).fill('GET /api/v1/models'),
+    );
+
+    assert.ok(await exists(join(f.work, 'opencode-stopped')));
+  });
+}
+
+test('overlapping local wrappers serialize through verification and load once', async () => {
+  const sharedHomes = join(await scratch('studio-homes-'), 'opencode');
+
+  const start = () =>
+    fixture({ local: true, sharedHomes, env: { WITCH_TEST_STUDIO: 'shared' } });
+
+  const first = await start();
+
+  const listing = (loaded: boolean) => ({
+    models: [
+      {
+        type: 'llm',
+        key: localModel,
+        max_context_length: 262144,
+        loaded_instances: loaded
+          ? [{ id: localModel, config: { context_length: 131072 } }]
+          : [],
+      },
+    ],
+  });
+
+  const list = 'GET /api/v1/models';
+  const endpoint = '--host 127.0.0.1 --port 1234';
+  const inventory = `lms ls ${endpoint} --json`;
+  const path = 'vendor/local-mlx-4bit';
+  const load = `lms load ${endpoint} --exact --context-length 131072 --identifier ${localModel} --ttl 600 -- ${path}`;
+  const status = `lms ps ${endpoint} --json`;
+  assert.equal(await first.nextStudio(), list);
+  first.child.send(listing(false));
+  assert.equal(await first.nextStudio(), inventory);
+  first.child.send([{ type: 'llm', modelKey: localModel, path }]);
+  assert.equal(await first.nextStudio(), list);
+  const second = await start();
+  assert.equal(await second.nextStudio(), 'contended');
+  first.child.send(listing(false));
+  assert.equal(await first.nextStudio(), load);
+  second.child.send('retry');
+  assert.equal(await second.nextStudio(), 'contended');
+  first.child.send('loaded');
+  assert.equal(await first.nextStudio(), status);
+
+  first.child.send([
+    { modelKey: localModel, identifier: localModel, ttlMs: 600000 },
+  ]);
+
+  assert.equal(await first.nextStudio(), list);
+  // The lock must still protect the read that verifies the load result.
+  second.child.send('retry');
+  assert.equal(await second.nextStudio(), 'contended');
+  first.child.send(listing(true));
+  // The next GET follows model selection, outside the lock.
+  assert.equal(await first.nextStudio(), list);
+
+  assert.equal(
+    (await first.served())[1]?.path,
+    '/api/session/ses_fixture/model',
+  );
+
+  second.child.send('retry');
+  assert.equal(await second.nextStudio(), list);
+  second.child.send(listing(true));
+  assert.equal(await second.nextStudio(), list);
+  second.child.send(listing(true));
+  first.child.send(listing(true));
+
+  for (const f of [first, second]) assert.equal(await f.closed, 0, f.output());
+
+  assert.deepEqual(await first.studioCalls(), [
+    list,
+    inventory,
+    list,
+    load,
+    status,
+    list,
+    list,
+  ]);
+
+  assert.deepEqual(await second.studioCalls(), [list, list]);
 });
 
 test('an opencode file reviewer that drifts from the finding keys saves valid findings after one resend request', async () => {
@@ -1173,6 +1421,36 @@ test('opencode familiar mode takes only an allowlisted model and one of its vari
     [['--effort', '--model', model], /option --effort requires a value/],
     [['--model', model, '--effort', 'medium'], /lists no medium effort/],
     [['--model', model, '--agent', 'build'], /cannot include --agent/],
+  ] as const)
+    assert.throws(() => parse(...native), { message: refusal });
+});
+
+test('local familiar mode takes only a listed model and no effort', () => {
+  const parse = (...native: string[]) =>
+    parseCommand([
+      '--control-dir',
+      '/tmp/control',
+      '--control-conversation',
+      'owner',
+      '--control-activation',
+      randomUUID(),
+      '--familiar-local',
+      'review',
+      '--report-file',
+      'report.txt',
+      '--',
+      ...native,
+    ]).familiar;
+
+  assert.equal(parse('--model', localModel)?.runtime, 'local');
+
+  for (const [native, refusal] of [
+    [
+      ['--model', model],
+      /local runs only .*the models Witch lists for LM Studio/,
+    ],
+    [['--model', localModel, '--effort', 'high'], /takes no effort setting/],
+    [['--model', localModel, '--agent', 'build'], /cannot include --agent/],
   ] as const)
     assert.throws(() => parse(...native), { message: refusal });
 });

@@ -29,7 +29,7 @@ import { exists, within, written } from '../fixtures/within.js';
 const signaled = (path: string, signal: AbortSignal) =>
   written(path, async () => (await readFile(path)).length > 0, signal);
 
-for (const runtime of ['claude', 'codex', 'opencode'] as const) {
+for (const runtime of ['claude', 'codex', 'opencode', 'local'] as const) {
   test(`${runtime} reviews the frozen draft with read-only settings and reports validated findings`, async (t) => {
     const { checkout, outcome, receipt, stdout, root } = await launch(
       t,
@@ -118,16 +118,30 @@ for (const runtime of ['claude', 'codex', 'opencode'] as const) {
         .map((line) => JSON.parse(line));
 
       assert.deepEqual(served[1].body, {
-        model: {
-          id: model[runtime],
-          providerID: 'openrouter',
-          variant: 'high',
-        },
+        model:
+          runtime === 'local'
+            ? { id: model.local, providerID: 'lmstudio' }
+            : {
+                id: model.opencode,
+                providerID: 'openrouter',
+                variant: 'high',
+              },
       });
 
       const { env } = JSON.parse(
         await readFile(join(checkout, 'opencode-launch.json'), 'utf8'),
       );
+
+      if (runtime === 'local') {
+        assert.equal(env.OPENROUTER_API_KEY, undefined);
+
+        assert.deepEqual(
+          (await readFile(join(checkout, 'studio-calls'), 'utf8'))
+            .trim()
+            .split('\n'),
+          ['GET /api/v1/models', 'GET /api/v1/models'],
+        );
+      }
 
       assert.deepEqual(
         JSON.parse(env.OPENCODE_CONFIG_CONTENT).agents.witch.permissions.map(
@@ -150,7 +164,7 @@ for (const runtime of ['claude', 'codex', 'opencode'] as const) {
   });
 }
 
-for (const runtime of ['claude', 'codex', 'opencode'] as const) {
+for (const runtime of ['claude', 'codex', 'opencode', 'local'] as const) {
   test(`the ${runtime} reviewer that drifts from the finding keys completes after one resend request`, async (t) => {
     const write = json.writeJson;
     const { checkout, outcome } = await launch(t, runtime, 'drifted-keys');
@@ -164,6 +178,15 @@ for (const runtime of ['claude', 'codex', 'opencode'] as const) {
     });
 
     assert.equal(json.writeJson, write);
+
+    if (runtime === 'local')
+      assert.deepEqual(
+        (await readFile(join(checkout, 'studio-calls'), 'utf8'))
+          .trim()
+          .split('\n'),
+        Array(3).fill('GET /api/v1/models'),
+      );
+
     const [request, ...more] = await followUps(runtime, checkout);
     assert.deepEqual(more, []);
     assert.match(request!, /findings\.0\.summary/);
@@ -445,6 +468,78 @@ test('a changed checkout after native connect prevents the draft dispatch', asyn
   });
 });
 
+for (const replaceOnRead of [1, 2, 3] as const) {
+  test(`local plan review refuses a checkout replaced during model check ${replaceOnRead}`, async (t) => {
+    const { checkout, outcome } = await launch(
+      t,
+      'local',
+      replaceOnRead === 3 ? 'drifted-keys' : undefined,
+      { replaceOnRead },
+    );
+
+    const admitted = `${checkout}-admitted`;
+    const result = await outcome(1);
+    assert.match(result.reason, /Review directory changed/);
+    assert.equal(await exists(join(checkout, 'opencode-launch.json')), false);
+
+    assert.deepEqual(
+      (await readFile(join(admitted, 'studio-calls'), 'utf8'))
+        .trim()
+        .split('\n'),
+      Array(replaceOnRead).fill('GET /api/v1/models'),
+    );
+
+    if (replaceOnRead === 1) {
+      assert.equal(await exists(join(admitted, 'opencode-launch.json')), false);
+
+      return;
+    }
+
+    const calls = await readFile(
+      join(admitted, 'opencode-requests.jsonl'),
+      'utf8',
+    );
+
+    assert.match(calls, /\/model"/);
+    assert.equal(calls.match(/\/prompt"/g)?.length ?? 0, replaceOnRead - 2);
+    await access(join(admitted, 'opencode-stopped'));
+  });
+}
+
+for (const fault of ['stopped', 'host-lost'] as const) {
+  test(`a local plan review exits with the model lock read pending when ${fault}`, async (t) => {
+    const run = await launch(t, 'local', fault, { blockLock: true });
+
+    t.onTestFinished(() =>
+      closeSync(openSync(join(run.root, 'blocked'), 'r+')),
+    );
+
+    await signaled(join(run.root, 'directory-check-stalled'), t.signal);
+
+    if (run.witch) await run.witch.kill();
+
+    assert.ok(run.child.kill(run.witch ? 'SIGUSR2' : 'SIGTERM'));
+
+    const result = await within(
+      run.outcome(run.witch ? 1 : 130),
+      20_000,
+      'the wrapper exit',
+    );
+
+    assert.equal(result.status, run.witch ? 'failed' : 'stopped');
+
+    if (run.witch) assert.match(result.reason, /Witch exited/);
+
+    assert.equal(await readFile(join(run.root, 'stdin-state'), 'utf8'), 'open');
+    assert.equal(await exists(join(run.root, 'exit-ran')), false);
+
+    assert.equal(
+      await exists(join(run.checkout, 'opencode-launch.json')),
+      false,
+    );
+  });
+}
+
 test('a stalled initial checkout lookup fails at the Codex startup deadline', async (t) => {
   const { root, checkout, outcome } = await launch(
     t,
@@ -566,6 +661,11 @@ for (const fault of [
     assert.ok(run.stdout().includes('o'.repeat(backpressured)));
     assert.ok(stderr.includes('e'.repeat(backpressured)));
     assert.equal(await exists(exitRan), unreplaced);
+
+    assert.equal(
+      await readFile(join(run.root, 'directory-check-stalled'), 'utf8'),
+      'yes',
+    );
   });
 
 test('the report writer closes while receipt verification is still stalled', async (t) => {

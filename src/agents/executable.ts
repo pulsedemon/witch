@@ -19,6 +19,9 @@ const witchRoot = fileURLToPath(new URL('../..', import.meta.url)).replace(
   '',
 );
 
+const opencode = (root: string, platform: string) =>
+  `${root}/node_modules/@opencode/cli/../cli-${platform}/bin/opencode`;
+
 /** each runtime's binary inside its pinned package for a `platform` such as `darwin-arm64`, before the launchable check. */
 const pinned: Readonly<
   Record<string, (root: string, platform: string) => string | undefined>
@@ -39,8 +42,9 @@ const pinned: Readonly<
       ? `${vendor}/${triples[0]}/bin/codex`
       : undefined;
   },
-  opencode: (root, platform) =>
-    `${root}/node_modules/@opencode/cli/../cli-${platform}/bin/opencode`,
+  opencode,
+  // local familiars run the pinned opencode against a model server on this machine
+  local: opencode,
 };
 
 /**

@@ -2,7 +2,9 @@ import process from 'node:process';
 import { performance } from 'node:perf_hooks';
 import childProcess from 'node:child_process';
 import {
+  closeSync,
   existsSync,
+  openSync,
   readFileSync,
   realpathSync,
   writeFileSync,
@@ -19,9 +21,8 @@ import {
   watchMarkerWrites,
 } from './native-markers.mjs';
 
-const { fault, root, draftFile, checkout } = JSON.parse(
-  process.env.WITCH_TEST_PLAN_REVIEW,
-);
+const { fault, root, draftFile, checkout, replaceOnRead, blockLock } =
+  JSON.parse(process.env.WITCH_TEST_PLAN_REVIEW);
 
 /** more than a pipe buffer holds, so the output stays queued until the test reads it. */
 const backpressured = 1024 * 1024;
@@ -76,7 +77,61 @@ globalThis.setTimeout = (callback, ms, ...args) => {
   return schedule(callback, ms, ...args);
 };
 
-if (fault === 'unacknowledged-start') {
+if (replaceOnRead) {
+  // Wrap the scripted studio response so the checkout changes during the selected list request.
+  const request = globalThis.fetch;
+  let reads = 0;
+
+  globalThis.fetch = async (input, init) => {
+    const reply = await request(input, init);
+
+    if (
+      String(input) === 'http://127.0.0.1:1234/api/v1/models' &&
+      ++reads === replaceOnRead
+    ) {
+      await files.rename(checkout, `${checkout}-admitted`);
+      await files.mkdir(checkout);
+    }
+
+    return reply;
+  };
+} else if (blockLock) {
+  const fifo = join(root, 'blocked');
+  const opening = files.open;
+
+  files.open = (path, ...args) => {
+    if (!/\/lmstudio-[a-f0-9]+\.lock$/.test(String(path)))
+      return opening(path, ...args);
+
+    const pending = readFile(fifo);
+    writeFileSync(join(root, 'directory-check-stalled'), 'yes');
+
+    return pending.then(() => opening(path, ...args));
+  };
+
+  syncBuiltinESMExports();
+  // Advance the file settlement window at the first pending check.
+  const resources = process.getActiveResourcesInfo;
+
+  process.getActiveResourcesInfo = () => {
+    process.getActiveResourcesInfo = resources;
+    const now = performance.now.bind(performance);
+    performance.now = () => now() + 1000;
+
+    writeFileSync(
+      join(root, 'stdin-state'),
+      process.stdin.destroyed ? 'closed' : 'open',
+    );
+
+    return resources.call(process);
+  };
+
+  // A failed execve must leave the test able to report the failure.
+  process.on('exit', () => {
+    writeFileSync(join(root, 'exit-ran'), 'yes');
+    closeSync(openSync(fifo, 'r+'));
+  });
+} else if (fault === 'unacknowledged-start') {
   // Codex appends to this inode before renaming prompt.json, whose directory event can be lost.
   const prompts = join(checkout, 'prompts.jsonl');
   writeFileSync(prompts, '');
@@ -211,7 +266,14 @@ if (fault === 'unacknowledged-start') {
       if (path === brief) inputsRead = true;
 
       if (path === blocked && inputsRead && (!gate || existsSync(gate))) {
-        writeFileSync(marker, 'yes');
+        // The pending native read can force execve, which requires an open stdin.
+        writeFileSync(
+          marker,
+          fault.startsWith('stalled-draft-check-') && process.stdin.destroyed
+            ? 'closed'
+            : 'yes',
+        );
+
         stalled.resolve();
 
         if (fault === 'stalled-draft-check-unreplaced') backpressure();

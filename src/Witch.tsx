@@ -32,6 +32,7 @@ import { instanceDirectory } from './persistence/instance.js';
 import { writeJson } from './persistence/json.js';
 import { SharedUsageStore } from './persistence/account-usage.js';
 import { DelegationStore } from './persistence/delegation.js';
+import { checkConnections } from './core/runtime/familiar-only.js';
 import type { LaunchCheck } from './core/runtime/familiar-only.js';
 import { router } from './core/runtime/router.js';
 import { NotificationSchedule } from './persistence/notifications.js';
@@ -223,7 +224,7 @@ export async function runWitch(
     coordinator,
     policy,
     (deadline) => coordination.routingDemand(deadline),
-    checkOpencodeConnection,
+    checkConnections,
     undefined,
     checkLaunch,
   );

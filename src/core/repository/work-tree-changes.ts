@@ -882,11 +882,9 @@ export class WorkTreeChanges {
         [...remove].map((path) => `0 ${zero}\t${path}\0`).join('') +
         input.join('');
 
-      changed ||= Boolean(
-        indexInput.length || files.length || directories.length,
-      );
+      changed ||= Boolean(indexInput.length || files.length);
 
-      if (changed) state.objectsChanged = true;
+      if (changed || directories.length) state.objectsChanged = true;
 
       if (indexInput.length)
         await this.git(
@@ -904,7 +902,9 @@ export class WorkTreeChanges {
           `${files.join('\0')}\0`,
         );
 
-      await this.add(checkout, directories);
+      // Rewriting an unchanged tree can run clean filters again on entries with a recent mtime.
+      const added = await this.add(checkout, directories);
+      changed ||= added;
     }
 
     return changed;
@@ -975,8 +975,9 @@ export class WorkTreeChanges {
     );
   }
 
-  private async add(checkout: Checkout, paths?: string[]): Promise<void> {
-    if (paths?.length === 0) return;
+  /** False when none of the requested directories could contribute an entry. */
+  private async add(checkout: Checkout, paths?: string[]): Promise<boolean> {
+    if (paths?.length === 0) return false;
 
     const excluded = paths
       ? []
@@ -1001,6 +1002,8 @@ export class WorkTreeChanges {
         undefined,
         paths ? `${paths.join('\0')}\0` : undefined,
       );
+
+      return true;
     } catch (error) {
       if (exitCode(error) !== 1) throw error;
 
@@ -1018,6 +1021,12 @@ export class WorkTreeChanges {
 
       if (said.some((line) => line.startsWith('error:')))
         throw Object.assign(error as object, { stderr: said.join('\n') });
+
+      // --ignore-errors can still stage a sibling. Only skip the write when every path was unborn.
+      return (
+        !paths ||
+        paths.some((path) => !nested.has(path) && !nested.has(`${path}/`))
+      );
     }
   }
 

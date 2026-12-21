@@ -27,7 +27,7 @@ import {
   resolve as resolveModel,
 } from '../src/core/runtime/routing.js';
 import { router } from '../src/core/runtime/router.js';
-import { checkOpencodeConnection } from '../src/agents/opencode/connection.js';
+import { checkConnections } from '../src/core/runtime/familiar-only.js';
 import {
   creditCapacity,
   headroom,
@@ -567,7 +567,7 @@ export async function runCase(
       coordinator,
       await DelegationStore.open(join(directory, 'state', 'delegation')),
       (deadline) => coordination!.routingDemand(deadline),
-      checkOpencodeConnection,
+      checkConnections,
     );
 
     unsubscribe = coordinator.subscribe(() => {

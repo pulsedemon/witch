@@ -205,7 +205,7 @@ test("a /delegation change waits for another Witch's change to a different setti
     'effort codex medium',
     await DelegationStore.open(directory),
     installedCoordinator(),
-    async () => false,
+    async () => ({ opencode: false }),
   );
 
   // a store without the shared lock finishes here, before the holder writes over it
@@ -227,7 +227,7 @@ test('a /delegation change gives up after waiting 5 s for another Witch to relea
     'effort codex medium',
     await DelegationStore.open(directory),
     installedCoordinator(),
-    async () => false,
+    async () => ({ opencode: false }),
   );
 
   const rejected = assert.rejects(
@@ -282,7 +282,7 @@ for (const timing of ['at the deadline', 'after cancellation'])
       'shift off',
       store,
       installedCoordinator(),
-      async () => false,
+      async () => ({ opencode: false }),
       undefined,
       () => active,
     );
@@ -309,7 +309,7 @@ test('a /delegation change canceled while it waits for another Witch saves nothi
     'effort codex medium',
     store,
     installedCoordinator(),
-    async () => false,
+    async () => ({ opencode: false }),
     undefined,
     () => active,
   );
@@ -344,7 +344,7 @@ test('a /delegation change canceled during the connection check saves nothing', 
     async () => {
       active = false;
 
-      return false;
+      return { opencode: false };
     },
     undefined,
     () => active,
@@ -366,7 +366,7 @@ test('a /delegation change canceled after its policy write starts saves nothing'
     'shift off',
     await DelegationStore.open(directory),
     { ...installedCoordinator(), notice: (text) => void notices.push(text) },
-    async () => false,
+    async () => ({ opencode: false }),
     undefined,
     // Escape lands once the write's temporary file exists
     () => !readdirSync(directory).some((name) => name.endsWith('.tmp')),
@@ -386,7 +386,7 @@ test('an invalid /delegation change is refused without waiting for another Witch
     'shift 0',
     await DelegationStore.open(directory),
     { ...installedCoordinator(), notice: (text) => void notices.push(text) },
-    async () => false,
+    async () => ({ opencode: false }),
   );
 
   const first = await Promise.race([
@@ -409,6 +409,109 @@ test('the policy page shows the rule each kind of work follows when it has none'
   assert.match(page, /^codex {2}high$/m);
 });
 
+test('family local clear restores discovery offline without dropping pinned rules', async () => {
+  const directory = `${await scratch('witch-delegation-')}/delegation`;
+  const store = await DelegationStore.open(directory);
+  const work = { review: 'local', planning: 'local:qwen' };
+
+  // Earlier versions could save Qwen even when only the shift threshold changed.
+  await writeFile(
+    `${directory}/policy.json`,
+    JSON.stringify({
+      ...defaultPolicy,
+      families: { ...defaultPolicy.families, local: 'qwen' },
+      work,
+    }),
+  );
+
+  const change = (argument: string) =>
+    delegation(argument, store, installedCoordinator(), async () => ({
+      opencode: false,
+      local: [],
+    }));
+
+  await change('shift off');
+  const saved = await store.read();
+  assert.equal(saved.families.local, 'qwen');
+  const laguna = 'poolside/laguna-s-2.1';
+
+  const view = routingView(
+    { agents: [], models: [], latest: {} },
+    { local: [laguna] },
+    () => true,
+  );
+
+  const refusal = changeDelegation(
+    'review local',
+    saved,
+    view.catalog,
+    view.installed,
+  );
+
+  assert.ok(typeof refusal === 'string');
+  assert.match(refusal, /LM Studio is not serving qwen/);
+  const page = await change('family local clear');
+  const cleared = await store.read();
+  assert.deepEqual(cleared, { ...defaultPolicy, work, shiftAt: null });
+  assert.match(page!, /\/delegation family local clear/);
+
+  assert.deepEqual(
+    changeDelegation('review local', cleared, view.catalog, view.installed),
+    cleared,
+  );
+
+  assert.match(
+    delegationPage(cleared, view.catalog, {}, view.installed, 0),
+    /local {2}laguna → Laguna S 2\.1/,
+  );
+});
+
+test('local policy validates pins and shows the available default without advertising automatic work', () => {
+  const laguna = 'poolside/laguna-s-2.1';
+
+  for (const opencode of [false, true]) {
+    const view = routingView(
+      { agents: [], models: [], latest: {} },
+      { opencode, local: [laguna] },
+      () => true,
+    );
+
+    const change = (arg: string) =>
+      changeDelegation(arg, defaultPolicy, view.catalog, view.installed);
+
+    assert.deepEqual(change('review local'), {
+      ...defaultPolicy,
+      work: { review: 'local' },
+    });
+
+    for (const arg of ['review local:qwen', 'family local qwen']) {
+      assert.equal(
+        change(arg),
+        `LM Studio is not serving qwen/qwen4-35b-a3b. It serves ${laguna}.`,
+      );
+    }
+
+    const page = delegationPage(
+      defaultPolicy,
+      view.catalog,
+      {},
+      view.installed,
+      0,
+    );
+
+    assert.match(page, /local {2}laguna → Laguna S 2\.1/);
+    assert.match(page, /local.*explicit.*read-only.*no effort.*no account/i);
+
+    assert.doesNotMatch(
+      page,
+      /(?:start on|can move to|gives) (?:opencode or )?local\b/,
+    );
+
+    assert.doesNotMatch(page, /local +(?:native setting|no reading)/);
+    assert.equal(page.includes('start on opencode'), opencode);
+  }
+});
+
 test('the policy page names a familiar-only runtime as a shift destination only when one is installed', () => {
   const destination =
     /When no eligible runtime has verified unreserved included usage, work other than implementation can move to opencode ahead of another runtime's credits or protected allowance; an unpinned request at a tier opencode has no family for takes those credits first\./;
@@ -425,7 +528,7 @@ test('the policy page names a familiar-only runtime as a shift destination only 
       models: catalog.models,
       latest: catalog.latest,
     },
-    true,
+    { opencode: true },
     () => true,
   );
 
@@ -508,6 +611,16 @@ test("reading a stored policy from before opencode fills in opencode's glm famil
     codex: 'sol',
     opencode: 'glm',
   });
+
+  await store.update(
+    (saved) => ({ ...saved, shiftAt: null }),
+    () => false,
+    (error) => {
+      throw error;
+    },
+  );
+
+  assert.equal((await store.read()).families.local, undefined);
 });
 
 test('/delegation refuses an implementation rule naming opencode and accepts it for review', () => {
@@ -517,7 +630,7 @@ test('/delegation refuses an implementation rule naming opencode and accepts it 
       models: catalog.models,
       latest: catalog.latest,
     },
-    true,
+    { opencode: true },
     () => true,
   );
 
@@ -587,12 +700,18 @@ test('/delegation names the missing OpenRouter connection when it refuses openco
     'OpenRouter is not connected; run `pnpm exec opencode auth login`';
 
   assert.equal(
-    await delegation('review opencode', policy, coordinator, async () => false),
+    await delegation('review opencode', policy, coordinator, async () => ({
+      opencode: false,
+    })),
     undefined,
   );
 
   assert.deepEqual(notices, [`${connect}.`]);
-  const page = await delegation('', policy, coordinator, async () => false);
+
+  const page = await delegation('', policy, coordinator, async () => ({
+    opencode: false,
+  }));
+
   assert.ok(page?.split('\n').includes(`opencode  ${connect}`), page);
 });
 
@@ -619,7 +738,7 @@ test("/delegation names the launch refusal for the conversation's directory when
   const check = async (directory: string) =>
     directory === cwd ? refusal : undefined;
 
-  const connected = async () => true;
+  const connected = async () => ({ opencode: true });
 
   assert.equal(
     await delegation('review opencode', policy, coordinator, connected, check),
@@ -660,7 +779,7 @@ test('the policy page shows a usage reading that lands during the connection che
       },
     };
 
-    return false;
+    return { opencode: false };
   });
 
   assert.match(page!, /^claude 7D 41%/m);
@@ -701,12 +820,9 @@ test('the policy page shows a runtime and a usage reading that land during the p
     },
   };
 
-  const page = await delegation(
-    'shift off',
-    policy,
-    coordinator,
-    async () => false,
-  );
+  const page = await delegation('shift off', policy, coordinator, async () => ({
+    opencode: false,
+  }));
 
   assert.match(page!, /^claude 7D 42%/m);
   assert.match(page!, /^codex {2}sol → /m);
@@ -801,7 +917,7 @@ test('/delegation shows the policy and saves a change before showing it again', 
     createElement(App, {
       coordinator: app,
       policy,
-      checkConnection: async () => true,
+      checkConnection: async () => ({ opencode: true }),
       onExit: () => {},
     }),
   );
@@ -850,7 +966,7 @@ test('a saved /delegation change warns on lock close failure and runs the next c
     createElement(App, {
       coordinator: app,
       policy,
-      checkConnection: async () => false,
+      checkConnection: async () => ({ opencode: false }),
       onExit: () => {},
     }),
   );
@@ -927,7 +1043,7 @@ test('a refused /delegation change cancels the commands after it', async (t) => 
     createElement(App, {
       coordinator: app,
       policy,
-      checkConnection: async () => true,
+      checkConnection: async () => ({ opencode: true }),
       onExit: () => {},
     }),
   );
@@ -973,4 +1089,44 @@ test('an unreadable policy file is named in the error rather than replaced', asy
       `The delegation policy at ${directory}/policy.json is unreadable; fix or delete it. `,
     ),
   );
+});
+
+test('local delegation describes the routine and difficult choices and validates by kind', () => {
+  const small = 'qwen3.5-4b-mlx';
+
+  const { catalog, installed } = routingView(
+    { agents: [], models: [], latest: {} },
+    { local: [small] },
+    () => true,
+  );
+
+  assert.deepEqual(
+    changeDelegation('investigation local', defaultPolicy, catalog, installed),
+    { ...defaultPolicy, work: { investigation: 'local' } },
+  );
+
+  for (const kind of ['planning', 'review']) {
+    assert.equal(
+      changeDelegation(kind + ' local', defaultPolicy, catalog, installed),
+      `no suitable local model is available for ${kind}. Name a model or serve Qwen4 35B or Laguna.`,
+    );
+  }
+
+  const view = routingView(
+    { agents: [], models: [], latest: {} },
+    { local: [small, 'qwen/qwen4-35b-a3b'] },
+    () => true,
+  );
+
+  const page = delegationPage(
+    defaultPolicy,
+    view.catalog,
+    {},
+    view.installed,
+    0,
+  );
+
+  assert.match(page, /Qwen3\.5 4B/);
+  assert.match(page, /Qwen4 35B/);
+  assert.match(page, /memory pressure/);
 });
