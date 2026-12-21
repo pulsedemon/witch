@@ -1,7 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
-import { opencodeConnected } from '../../agents/opencode/connection.js';
 import {
   joinStops,
   NativeStop,
@@ -89,7 +88,7 @@ import {
 } from './retained-review.js';
 import type { Reviewer, Reviewers } from './reviewers.js';
 import { collectReviewerBatch, isReviewAbort } from './reviewer-batch.js';
-import { routingView } from '../runtime/familiar-only.js';
+import { routingView, withSeen } from '../runtime/familiar-only.js';
 import { modelName, type ModelChoice } from '../runtime/models.js';
 import type { Routed } from '../runtime/routing.js';
 import { agentLabel, type Snapshot } from '../snapshot.js';
@@ -903,7 +902,7 @@ async function runReview(
           models: host.models(),
           latest: {},
         },
-        opencodeConnected(),
+        withSeen(),
       );
 
       host.notice(

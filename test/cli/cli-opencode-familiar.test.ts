@@ -41,6 +41,7 @@ import {
 import { exists, within, written } from '../fixtures/within.js';
 
 const model = 'z-ai/glm-5.3-flash';
+const localModel = 'qwen/qwen4-35b-a3b';
 
 const clientSetup = `import { appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
@@ -57,6 +58,8 @@ const withoutGit = Object.fromEntries(
 async function fixture(
   options: {
     mode?: string;
+    /** launches a local familiar, on LM Studio's provider, in place of an opencode one. */
+    local?: boolean;
     processReport?: boolean;
     /** runs the familiar from the directory holding Witch's control directory. */
     inControl?: boolean;
@@ -299,15 +302,13 @@ ChildProcess.prototype.kill = function (signal) {
       '--control-activation',
       binding.activation,
       ...(options.withoutHomes ? [] : ['--opencode-homes', homes]),
-      '--familiar-opencode',
+      options.local ? '--familiar-local' : '--familiar-opencode',
       'investigation',
       '--report-file',
       report,
       '--',
       '--model',
-      model,
-      '--effort',
-      'high',
+      ...(options.local ? [localModel] : [model, '--effort', 'high']),
     ],
     {
       cwd,
@@ -317,7 +318,9 @@ ChildProcess.prototype.kill = function (signal) {
         ...withoutGit,
         TMPDIR: root,
         HOME: home,
-        WITCH_OPENCODE_EXECUTABLE: executable,
+        [options.local
+          ? 'WITCH_LOCAL_EXECUTABLE'
+          : 'WITCH_OPENCODE_EXECUTABLE']: executable,
         OPENCODE_CONFIG: decoy,
         ...options.env,
       },
@@ -472,6 +475,41 @@ test('an opencode familiar runs its prompt on a read-only agent at the routed mo
     status: 'completed',
     model,
     effort: 'high',
+    tools: 1,
+    activity: 'read  ./notes.txt',
+    report: 'The probe word is ember.',
+  });
+});
+
+test('a local familiar runs on LM Studio with no key, effort or request body', async () => {
+  // no stored key, which a local launch never reads
+  const f = await fixture({ local: true, mode: 'no-key' });
+  assert.equal(await f.closed, 0, f.output());
+  assert.equal(await readFile(f.report, 'utf8'), 'The probe word is ember.');
+  assert.equal(f.actions('familiar-register')[0]!.runtime, 'local');
+
+  assert.deepEqual((await f.served())[1], {
+    path: '/api/session/ses_fixture/model',
+    body: { model: { id: localModel, providerID: 'lmstudio' } },
+  });
+
+  const { env } = await f.launch();
+  assert.equal(env.OPENROUTER_API_KEY, undefined);
+  const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT!);
+  assert.equal(config.model, `lmstudio/${localModel}`);
+  assert.deepEqual(config.agents.title, { model: `lmstudio/${localModel}` });
+  assert.equal(config.providers, undefined);
+
+  assert.deepEqual(config.agents.witch.permissions, [
+    { action: '*', resource: '*', effect: 'deny' },
+    { action: 'read', resource: '*', effect: 'allow' },
+    { action: 'grep', resource: '*', effect: 'allow' },
+    { action: 'glob', resource: '*', effect: 'allow' },
+  ]);
+
+  assert.deepEqual(f.actions('familiar-update').at(-1)!.progress, {
+    status: 'completed',
+    model: localModel,
     tools: 1,
     activity: 'read  ./notes.txt',
     report: 'The probe word is ember.',
@@ -1173,6 +1211,36 @@ test('opencode familiar mode takes only an allowlisted model and one of its vari
     [['--effort', '--model', model], /option --effort requires a value/],
     [['--model', model, '--effort', 'medium'], /lists no medium effort/],
     [['--model', model, '--agent', 'build'], /cannot include --agent/],
+  ] as const)
+    assert.throws(() => parse(...native), { message: refusal });
+});
+
+test('local familiar mode takes only a listed model and no effort', () => {
+  const parse = (...native: string[]) =>
+    parseCommand([
+      '--control-dir',
+      '/tmp/control',
+      '--control-conversation',
+      'owner',
+      '--control-activation',
+      randomUUID(),
+      '--familiar-local',
+      'review',
+      '--report-file',
+      'report.txt',
+      '--',
+      ...native,
+    ]).familiar;
+
+  assert.equal(parse('--model', localModel)?.runtime, 'local');
+
+  for (const [native, refusal] of [
+    [
+      ['--model', model],
+      /local runs only .*the models Witch lists for LM Studio/,
+    ],
+    [['--model', localModel, '--effort', 'high'], /takes no effort setting/],
+    [['--model', localModel, '--agent', 'build'], /cannot include --agent/],
   ] as const)
     assert.throws(() => parse(...native), { message: refusal });
 });

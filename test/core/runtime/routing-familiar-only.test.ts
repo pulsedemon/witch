@@ -10,6 +10,9 @@ import { USAGE_CURRENT_MS } from '../../../src/core/runtime/usage.js';
 
 const now = 2_000_000_000_000;
 
+const localChecking =
+  'the LM Studio check has not finished; route again shortly';
+
 /** opencode pinned beside both conversational runtimes, none with a usage reading. */
 const { catalog, installed } = routingView(
   {
@@ -36,7 +39,7 @@ const { catalog, installed } = routingView(
       },
     },
   },
-  true,
+  { opencode: true },
   () => true,
 );
 
@@ -73,8 +76,8 @@ function ask(fields: {
 test('a familiar-only runtime is installed only when its pinned binary resolves', () => {
   const view = routingView(
     { agents: [], models: [], latest: {} },
-    true,
-    (runtime) => runtime !== 'opencode',
+    { opencode: true, local: true },
+    () => false,
   );
 
   assert.deepEqual(view.installed, []);
@@ -91,7 +94,7 @@ test('same-runtime review requires a conversational producer', () => {
         models: [],
         latest: { claude: { opus: 'claude-opus-5-5' } },
       },
-      connected,
+      { opencode: connected },
       () => true,
     );
 
@@ -116,7 +119,7 @@ test('same-runtime review requires a conversational producer', () => {
 test('opencode is left out until OpenRouter is connected, and a route to it says how to connect', () => {
   const view = routingView(
     { agents: [], models: [], latest: {} },
-    false,
+    { opencode: false },
     () => true,
   );
 
@@ -125,7 +128,11 @@ test('opencode is left out until OpenRouter is connected, and a route to it says
 
   assert.deepEqual(view.installed, []);
   assert.deepEqual(view.catalog.familiarOnly, []);
-  assert.deepEqual(view.catalog.unavailable, { opencode: connect });
+
+  assert.deepEqual(view.catalog.unavailable, {
+    opencode: connect,
+    local: localChecking,
+  });
 
   assert.deepEqual(
     route({
@@ -148,13 +155,17 @@ const checking =
 test('opencode left out while the connection check is unfinished says so, apart from not being connected', () => {
   const view = routingView(
     { agents: [], models: [], latest: {} },
-    undefined,
+    {},
     () => true,
   );
 
   assert.deepEqual(view.installed, []);
   assert.deepEqual(view.catalog.familiarOnly, []);
-  assert.deepEqual(view.catalog.unavailable, { opencode: checking });
+
+  assert.deepEqual(view.catalog.unavailable, {
+    opencode: checking,
+    local: localChecking,
+  });
 });
 
 /** the same runtimes and demand as the opencode tests, with opencode left out while its connection is still being checked. */
@@ -171,7 +182,7 @@ const unfinished = routingView(
     ],
     latest: { claude: { opus: 'claude-opus-5-5', haiku: 'claude-haiku-5-5' } },
   },
-  undefined,
+  {},
   () => true,
 );
 
@@ -223,14 +234,18 @@ test("opencode is left out for a launch directory its familiar can't start in, w
   for (const connected of [true, false, undefined]) {
     const view = routingView(
       { agents: [], models: [], latest: {} },
-      connected,
+      { opencode: connected },
       () => true,
       refusal,
     );
 
     assert.deepEqual(view.installed, []);
     assert.deepEqual(view.catalog.familiarOnly, []);
-    assert.deepEqual(view.catalog.unavailable, { opencode: refusal });
+
+    assert.deepEqual(view.catalog.unavailable, {
+      opencode: refusal,
+      local: refusal,
+    });
   }
 
   const refused = routingView(
@@ -243,7 +258,7 @@ test("opencode is left out for a launch directory its familiar can't start in, w
       models: catalog.models.filter(({ agent }) => agent !== 'opencode'),
       latest: { claude: catalog.latest.claude! },
     },
-    true,
+    { opencode: true },
     () => true,
     refusal,
   );

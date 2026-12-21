@@ -13,7 +13,7 @@ import {
   launchUnchecked,
   routingView,
 } from './familiar-only.js';
-import type { LaunchCheck } from './familiar-only.js';
+import type { Connections, LaunchCheck } from './familiar-only.js';
 import { modelName } from './models.js';
 import { route } from './routing.js';
 import type { Demand } from './demand.js';
@@ -29,7 +29,7 @@ export function router(
   coordinator: Pick<Coordinator, 'snapshot' | 'accountUsage' | 'notice'>,
   policy: Pick<DelegationStore, 'read'>,
   readDemand: (deadline: number) => Promise<Demand>,
-  checkConnection: () => Promise<boolean | undefined>,
+  checkConnection: () => Promise<Connections>,
   wait: () => Promise<unknown> = () =>
     delay(refreshWait, undefined, { ref: false }),
   checkLaunch?: LaunchCheck,
@@ -75,7 +75,7 @@ export function router(
       .map(({ id }) => id);
 
     let demand: Demand | undefined;
-    let connected: boolean | undefined;
+    let connected: Connections = {};
     let readingDemand = true;
     let timedOut = false;
     const launch = familiarOnlyInstalled() ? checkLaunch : undefined;

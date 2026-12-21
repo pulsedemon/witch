@@ -1,7 +1,3 @@
-import {
-  checkOpencodeConnection,
-  opencodeConnected,
-} from '../../agents/opencode/connection.js';
 import type { AccountReading } from '../../agents/types.js';
 import { refreshWait } from '../../core/runtime/router.js';
 import {
@@ -15,11 +11,16 @@ import {
   work,
 } from '../../core/runtime/routing.js';
 import {
+  checkConnections,
   familiarOnlyInstalled,
   launchReason,
   routingView,
+  withSeen,
 } from '../../core/runtime/familiar-only.js';
-import type { LaunchCheck } from '../../core/runtime/familiar-only.js';
+import type {
+  Connections,
+  LaunchCheck,
+} from '../../core/runtime/familiar-only.js';
 import { modelName } from '../../core/runtime/models.js';
 import type { Catalog, Policy } from '../../core/runtime/routing.js';
 import type { Coordinator } from '../../core/coordinator.js';
@@ -191,7 +192,7 @@ export async function delegation(
   coordinator: Pick<Coordinator, 'snapshot' | 'notice'>,
   checkConnection: (
     signal: AbortSignal,
-  ) => Promise<boolean | undefined> = checkOpencodeConnection,
+  ) => Promise<Connections> = checkConnections,
   checkLaunch?: LaunchCheck,
   active: () => boolean = () => true,
 ): Promise<string | undefined> {
@@ -207,12 +208,7 @@ export async function delegation(
 
   /** built at each use: the snapshot can change, and the shared check can succeed, during the file reads and writes. */
   const view = () =>
-    routingView(
-      coordinator.snapshot,
-      opencodeConnected() || connected,
-      undefined,
-      refusal,
-    );
+    routingView(coordinator.snapshot, withSeen(connected), undefined, refusal);
 
   if (!active()) return;
 

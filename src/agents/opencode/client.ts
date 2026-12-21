@@ -1,6 +1,5 @@
 import { isAbsolute } from 'node:path';
 import { z } from 'zod';
-import { opencodeProvider } from './models.js';
 
 function sessionEvent<T extends string, S extends z.ZodRawShape>(
   type: T,
@@ -70,6 +69,8 @@ export class OpencodeClient {
     private readonly url: string,
     password: string,
     private readonly agent: string,
+    /** opencode's id for the provider every model is selected from. */
+    private readonly provider: string,
   ) {
     this.authorization = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
   }
@@ -115,7 +116,7 @@ export class OpencodeClient {
       {
         model: {
           id: model,
-          providerID: opencodeProvider,
+          providerID: this.provider,
           ...(variant && { variant }),
         },
       },

@@ -3,7 +3,12 @@ import type { AccountReading, Limit } from '../../agents/types.js';
 import { modelName, row, type ModelChoice } from './models.js';
 import { capacity } from './capacity.js';
 import { demandText, type Demand } from './demand.js';
-import { allowlistCatalog, familiarOnlyIds } from './familiar-only.js';
+import {
+  allowlistCatalog,
+  cost,
+  familiarOnlyIds,
+  restriction,
+} from './familiar-only.js';
 import {
   activeRefusals,
   current,
@@ -41,6 +46,7 @@ const reviewEfforts: Readonly<Record<string, string>> = {
 /** a family for each familiar-only runtime, which a stored policy from before that runtime existed lacks. */
 const familiarOnlyFamilies: Readonly<Record<string, string>> = {
   opencode: 'glm',
+  local: 'qwen',
 };
 
 export const policySchema = z.object({
@@ -144,6 +150,8 @@ export interface Catalog {
   latest: Readonly<Record<string, Readonly<Record<string, string>>>>;
   /** runtimes that run read-only familiars on their listed models. */
   familiarOnly?: readonly string[];
+  /** familiar-only runtimes that take work only by name or rule, offered or not: no automatic placement, capacity shift or review seat lands on one, and no other route reports its state. */
+  explicitOnly?: readonly string[];
   /** installed runtimes routing can't offer, each with why and what would change it. */
   unavailable?: Readonly<Record<string, string>>;
 }
@@ -215,7 +223,7 @@ export function resolve(
     return catalog.familiarOnly?.includes(runtime) &&
       !listed.some(({ id }) => id === name)
       ? {
-          refused: `${runtime} runs only ${new Intl.ListFormat('en-GB').format(listed.map(({ id }) => id))}, the models it can run with zero retention`,
+          refused: `${runtime} runs only ${new Intl.ListFormat('en-GB').format(listed.map(({ id }) => id))}, ${restriction(runtime)}`,
         }
       : { model: name };
   }
@@ -353,10 +361,6 @@ export function readOnlyRefusal(runtime: string): string {
 /** why routing can't offer a runtime it doesn't list as installed. */
 export function missing(runtime: string, catalog: Catalog): string {
   return catalog.unavailable?.[runtime] ?? `${runtime} is not installed`;
-}
-
-function paid(runtime: string): string {
-  return `${runtime} bills OpenRouter credits`;
 }
 
 /** a review's routes each carry the policy effort of the runtime they landed on, after any capacity shift, lowered to one the routed model lists. Runtimes in `sitOut` lose their routes unless that would leave none. */
@@ -524,7 +528,13 @@ function placement({
         )
       : undefined;
 
-  const unavailable = Object.entries(catalog.unavailable ?? {});
+  const explicitOnly = catalog.explicitOnly ?? [];
+  /** the familiar-only runtimes that can take work no rule or name sent them. */
+  const unprompted = familiarOnly.filter((id) => !explicitOnly.includes(id));
+
+  const unavailable = Object.entries(catalog.unavailable ?? {}).filter(
+    ([id]) => !explicitOnly.includes(id),
+  );
 
   // a runtime the cheap tier would have preferred, left out of the catalog, says why
   const cheapLeftOut =
@@ -669,7 +679,7 @@ function placement({
         model: chosen.model,
         reason: [
           cheap ? `${work} at the cheap tier goes to ${runtime}` : why,
-          paid(runtime),
+          cost(runtime),
           chosen.note,
         ]
           .filter(Boolean)
@@ -809,7 +819,7 @@ function placement({
     let cheaper: { runtime: string; model: string; note?: string } | undefined;
     let weaker: typeof cheaper;
 
-    for (const id of work === 'implementation' ? [] : familiarOnly) {
+    for (const id of work === 'implementation' ? [] : unprompted) {
       if (!installed.includes(id) || id === producer) continue;
 
       const shifted = choose(id);
@@ -888,7 +898,7 @@ function placement({
       ...(protection ? [protection] : []),
       ...blocked,
       onFamiliar
-        ? `no eligible runtime has verified unreserved included usage, and ${paid(selected.runtime)}`
+        ? `no eligible runtime has verified unreserved included usage, and ${cost(selected.runtime)}`
         : ranked?.capacity.priority === 1
           ? `${selected.runtime} has usable credits for ${ranked.capacity.allowed === false ? 'the work' : 'its full window'}`
           : !unscoredPriorities.has(ranked?.capacity.priority)
@@ -1013,7 +1023,7 @@ function placement({
 
         let taken = false;
 
-        for (const id of familiarOnly) {
+        for (const id of unprompted) {
           if (!installed.includes(id) || sitOut.includes(id)) continue;
 
           const model = reviewModel(id, catalog);
@@ -1032,7 +1042,7 @@ function placement({
             runtime: id,
             model: model.model,
             from: full.id,
-            reason: `${subject} requests a familiar on each runtime; ${full.why}, so ${id} takes its seat; ${paid(id)}`,
+            reason: `${subject} requests a familiar on each runtime; ${full.why}, so ${id} takes its seat; ${cost(id)}`,
           };
 
           const seat = placements.findIndex(

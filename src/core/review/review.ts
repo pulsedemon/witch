@@ -1342,6 +1342,8 @@ const reviewers: Readonly<
     model,
     ...(effort ? ['--effort', effort] : []),
   ],
+  // a local model takes no effort
+  local: (model) => ['--model', model],
 };
 
 export function reviewerArguments(

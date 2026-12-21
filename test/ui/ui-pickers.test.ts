@@ -1221,7 +1221,7 @@ test('the command picker names each command and says when a filter matches none'
 
 test('a canceled /delegation read leaves the next picker open', async () => {
   const { app, coordinator } = fake({});
-  const connection = Promise.withResolvers<boolean>();
+  const connection = Promise.withResolvers<{ opencode: boolean }>();
 
   const ui = show(
     createElement(App, {
@@ -1237,11 +1237,11 @@ test('a canceled /delegation read leaves the next picker open', async () => {
     ui.stdin.write('\u001b[27u');
     assert.equal(coordinator.snapshot.commandsPending, false);
     await commands(ui);
-    connection.resolve(false);
+    connection.resolve({ opencode: false });
     await settle();
     assert.match(ui.text(), /\/new +New conversation/);
   } finally {
-    connection.resolve(false);
+    connection.resolve({ opencode: false });
     ui.unmount();
   }
 });

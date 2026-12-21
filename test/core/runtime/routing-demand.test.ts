@@ -558,7 +558,7 @@ test('the paid review fallback excludes the producer from available capacity', (
       models: base.catalog.models,
       latest: base.catalog.latest,
     },
-    true,
+    { opencode: true },
     () => true,
   );
 

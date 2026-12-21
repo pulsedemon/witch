@@ -10,7 +10,6 @@ import {
   workspaceFamiliarExecutable,
 } from './agents/executable.js';
 import { readOpencodeAccount } from './agents/opencode/account.js';
-import { checkOpencodeConnection } from './agents/opencode/connection.js';
 import { launchRefusal } from './agents/opencode/launch-directory.js';
 import { errorMessage } from './errors.js';
 import { controlPrefix } from './cli/cli-control.js';
@@ -32,6 +31,7 @@ import { instanceDirectory } from './persistence/instance.js';
 import { writeJson } from './persistence/json.js';
 import { SharedUsageStore } from './persistence/account-usage.js';
 import { DelegationStore } from './persistence/delegation.js';
+import { checkConnections } from './core/runtime/familiar-only.js';
 import type { LaunchCheck } from './core/runtime/familiar-only.js';
 import { router } from './core/runtime/router.js';
 import { NotificationSchedule } from './persistence/notifications.js';
@@ -204,7 +204,7 @@ export async function runWitch(
       read: readOpencodeAccount,
     });
 
-    void checkOpencodeConnection();
+    void checkConnections();
   }
 
   /** a desktop action that failed; nothing in the conversation depends on it. */
@@ -223,7 +223,7 @@ export async function runWitch(
     coordinator,
     policy,
     (deadline) => coordination.routingDemand(deadline),
-    checkOpencodeConnection,
+    checkConnections,
     undefined,
     checkLaunch,
   );

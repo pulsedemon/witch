@@ -55,7 +55,7 @@ async function start(
     session.coordinator,
     { read: async () => current },
     (deadline) => session.coordination.routingDemand(deadline),
-    async () => true,
+    async () => ({ opencode: true }),
   );
 
   const route = async (action: Record<string, unknown> = {}) =>
@@ -505,7 +505,7 @@ test('a read slower than the wait still gets a reply, routed on what is current'
     f.coordinator,
     { read: async () => policy },
     (deadline) => f.coordination.routingDemand(deadline),
-    async () => true,
+    async () => ({ opencode: true }),
     () => expired.promise,
   );
 
@@ -592,7 +592,7 @@ test('a route that gives up on a slow connection check says it is still running,
   });
 
   const f = await start(t.onTestFinished);
-  const check = Promise.withResolvers<boolean>();
+  const check = Promise.withResolvers<{ opencode: boolean }>();
   const asked = Promise.withResolvers<void>();
   const expired = Promise.withResolvers<void>();
   let waits = 0;
@@ -625,7 +625,7 @@ test('a route that gives up on a slow connection check says it is still running,
       'the OpenRouter connection check has not finished; route again shortly',
   });
 
-  check.resolve(true);
+  check.resolve({ opencode: true });
   const second = await f.route(action);
   assert.equal(second.kind, 'route');
 
@@ -650,7 +650,7 @@ test('a route whose launch directory the check refuses leaves opencode out with 
     f.coordinator,
     { read: async () => policy },
     (deadline) => f.coordination.routingDemand(deadline),
-    async () => true,
+    async () => ({ opencode: true }),
     undefined,
     async (directory) => {
       checked.push(directory);
@@ -692,7 +692,7 @@ test('a launch check that fails leaves opencode out with its error and still rou
     f.coordinator,
     { read: async () => policy },
     (deadline) => f.coordination.routingDemand(deadline),
-    async () => true,
+    async () => ({ opencode: true }),
     undefined,
     async () => {
       throw new Error('no such directory');
@@ -727,7 +727,7 @@ test('a route that gives up on a slow launch check stops it and says it has not 
     f.coordinator,
     { read: async () => policy },
     (deadline) => f.coordination.routingDemand(deadline),
-    async () => true,
+    async () => ({ opencode: true }),
     () => expired.promise,
     (_directory, signal) => {
       asked.resolve(signal);
@@ -879,7 +879,7 @@ test('a policy that cannot be read refuses the route in the transcript as well a
       },
     },
     (deadline) => f.coordination.routingDemand(deadline),
-    async () => true,
+    async () => ({ opencode: true }),
   );
 
   const reply = await f.route();

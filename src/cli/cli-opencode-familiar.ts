@@ -5,8 +5,8 @@ import type { FamiliarProgress } from '../agents/familiar-report.js';
 import { withEffort } from '../agents/familiar-requests.js';
 import { nativeExecutable } from '../agents/executable.js';
 import type { OpencodeEvent } from '../agents/opencode/client.js';
-import { requireKey } from '../agents/opencode/connection.js';
-import { opencodeModels, opencodeProvider } from '../agents/opencode/models.js';
+import { lmstudio, openrouter } from '../agents/opencode/providers.js';
+import type { FamiliarProvider } from '../agents/opencode/providers.js';
 import {
   launchOverlap,
   launchRefusal,
@@ -34,8 +34,11 @@ import {
 import type { PlanReview } from './plan-review.js';
 import { findingsResend } from '../core/review/review.js';
 
-/** the wrapper owns the server, agent and permissions. a familiar chooses only a model and its variant. */
-export function opencodeArguments(args: readonly string[]): {
+/** the wrapper owns the server, agent and permissions. a familiar chooses only a model `provider` lists and its variant. */
+function providerArguments(
+  { runtime, models, restriction }: FamiliarProvider,
+  args: readonly string[],
+): {
   model: string;
   effort?: string;
 } {
@@ -47,13 +50,13 @@ export function opencodeArguments(args: readonly string[]): {
 
     if (flag !== '--model' && flag !== '--effort')
       throw new Error(
-        `opencode familiar mode cannot include ${arg}; it takes only --model and --effort.`,
+        `${runtime} familiar mode cannot include ${arg}; it takes only --model and --effort.`,
       );
 
     const value = inline ?? args[index + 1];
 
     if (!value || (inline === undefined && value.startsWith('--')))
-      throw new Error(`opencode option ${flag} requires a value.`);
+      throw new Error(`${runtime} option ${flag} requires a value.`);
 
     if (inline === undefined) index++;
 
@@ -61,416 +64,434 @@ export function opencodeArguments(args: readonly string[]): {
   }
 
   const { model, effort } = values;
-  const listed = opencodeModels.find(({ id }) => id === model);
+  const listed = models.find(({ id }) => id === model);
 
-  if (!model) throw new Error('opencode familiar mode requires --model.');
+  if (!model) throw new Error(`${runtime} familiar mode requires --model.`);
 
   if (!listed)
     throw new Error(
-      `opencode runs only ${new Intl.ListFormat('en-GB').format(opencodeModels.map(({ id }) => id))}, the models it can run with zero retention; ${model} is not one.`,
+      `${runtime} runs only ${new Intl.ListFormat('en-GB').format(models.map(({ id }) => id))}, ${restriction}; ${model} is not one.`,
     );
 
   if (effort && !listed.efforts.includes(effort))
     throw new Error(
-      `${listed.label} lists no ${effort} effort; use ${listed.efforts.join(', ')}.`,
+      listed.efforts.length
+        ? `${listed.label} lists no ${effort} effort; use ${listed.efforts.join(', ')}.`
+        : `${listed.label} takes no effort setting; leave --effort out.`,
     );
 
   return { model, effort };
 }
 
-export async function runOpencodeFamiliar(
-  binding: ControlBinding,
-  name: string,
-  reportFile: string,
-  args: readonly string[],
-  _lean: boolean,
-  review?: PlanReview,
-  homes?: string,
-  denied: readonly string[] = [],
-): Promise<number> {
-  const { model, effort } = opencodeArguments(args);
-  let file = review ? undefined : await open(reportFile, 'wx', 0o600);
-  const run = randomUUID();
-  const abort = new AbortController();
-  let stopped = false;
-  let failure: string | undefined;
-  let server: OpencodeServer | undefined;
-  let startup: ReturnType<typeof setTimeout> | undefined;
-  let registered = false;
-  let progress: FamiliarProgress = { status: 'running', tools: 0 };
-  let status = 'failed' as TaskStatus;
-  let outcome: string | undefined;
-  /** set when opencode reported the account out of credits. */
-  let refusal: ExhaustedLimit | undefined;
-  /** a reasoning-only message supersedes earlier text but contributes no text of its own. */
-  let answer: { message?: string; texts: string[] } = { texts: [] };
+export const opencodeArguments = (args: readonly string[]) =>
+  providerArguments(openrouter, args);
 
-  const answerText = () => {
-    const text = answer.texts.join('\n\n');
+export const localArguments = (args: readonly string[]) =>
+  providerArguments(lmstudio, args);
 
-    return text.trim() ? text : '';
-  };
+/** a familiar runner for `provider`'s runtime: one opencode server per launch, on a model the provider lists. */
+function providerFamiliar(provider: FamiliarProvider) {
+  return async (
+    binding: ControlBinding,
+    name: string,
+    reportFile: string,
+    args: readonly string[],
+    _lean: boolean,
+    review?: PlanReview,
+    homes?: string,
+    denied: readonly string[] = [],
+  ): Promise<number> => {
+    const { model, effort } = providerArguments(provider, args);
+    let file = review ? undefined : await open(reportFile, 'wx', 0o600);
+    const run = randomUUID();
+    const abort = new AbortController();
+    let stopped = false;
+    let failure: string | undefined;
+    let server: OpencodeServer | undefined;
+    let startup: ReturnType<typeof setTimeout> | undefined;
+    let registered = false;
+    let progress: FamiliarProgress = { status: 'running', tools: 0 };
+    let status = 'failed' as TaskStatus;
+    let outcome: string | undefined;
+    /** set when opencode reported the account out of credits. */
+    let refusal: ExhaustedLimit | undefined;
+    /** a reasoning-only message supersedes earlier text but contributes no text of its own. */
+    let answer: { message?: string; texts: string[] } = { texts: [] };
 
-  const fail = (error: unknown) => {
-    failure ??= errorMessage(error);
-    abort.abort();
-  };
+    const answerText = () => {
+      const text = answer.texts.join('\n\n');
 
-  const stop = () => {
-    stopped = true;
-    process.stdin.destroy();
-    abort.abort();
-  };
+      return text.trim() ? text : '';
+    };
 
-  const reports = new FamiliarReports(binding, run, (error) => {
-    // a plan review never reads stdin, so destroying it with an error would leave that error unhandled
-    process.stdin.destroy();
-    fail(error);
-  });
+    const fail = (error: unknown) => {
+      failure ??= errorMessage(error);
+      abort.abort();
+    };
 
-  process.on('SIGINT', stop);
-  process.on('SIGTERM', stop);
-  const suspension = watchSuspension();
+    const stop = () => {
+      stopped = true;
+      process.stdin.destroy();
+      abort.abort();
+    };
 
-  try {
-    const registration = await registerFamiliar(
-      binding,
-      run,
-      name,
-      'opencode',
-      () => stopped,
-      !!review,
-    );
-
-    registered = true;
-    reports.watch(registration.host);
-
-    const resendFindings =
-      registration.reviewTargets &&
-      findingsResend(
-        registration.reviewTargets,
-        registration.reviewCitationDirectory ?? process.cwd(),
-        registration.reviewModel,
-        registration.verificationBlockers,
-      );
-
-    startup = setTimeout(
-      () =>
-        fail(
-          new Error(
-            `opencode startup did not complete within ${elapsed(startupDeadlineMs)}.`,
-          ),
-        ),
-      startupDeadlineMs,
-    );
-
-    const attempt = review
-      ? await review.openReport(
-          reportFile,
-          registration.reviewScope,
-          abort.signal,
-        )
-      : undefined;
-
-    if (attempt) file = attempt.file;
-
-    const prepared = await attempt?.prepare();
-
-    const prompt =
-      prepared?.prompt ??
-      (await stdinPrompt(
-        'opencode',
-        () => stopped,
-        () => reports.error,
-      ));
-
-    const control = await controlRoot(binding, abort.signal);
-    const executable = nativeExecutable('opencode');
-
-    if (!executable) throw new Error('Native executable not found: opencode');
-
-    if (prepared)
-      await interruptibleRead(prepared.verifyDirectory, abort.signal);
-
-    const cwd = prepared?.cwd ?? process.cwd();
-    const refused = await launchRefusal(cwd, control, abort.signal, denied);
-
-    if (refused) throw new Error(refused);
-
-    abort.signal.throwIfAborted();
-
-    if (!homes)
-      throw new Error(
-        "This familiar command names no directory for opencode's server. /restart Witch and launch the familiar with the command it gives then.",
-      );
-
-    server = await startServer({
-      executable,
-      cwd,
-      homes,
-      model,
-      key: requireKey(),
-      denied: [control, ...denied],
-      signal: abort.signal,
+    const reports = new FamiliarReports(binding, run, (error) => {
+      // a plan review never reads stdin, so destroying it with an error would leave that error unhandled
+      process.stdin.destroy();
+      fail(error);
     });
 
-    const { child, exit, client } = server;
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
+    const suspension = watchSuspension();
 
-    if (registration.processReport) {
-      reports.hold();
-
-      const reported = await reportNativeChild({
+    try {
+      const registration = await registerFamiliar(
         binding,
         run,
-        pid: child.pid!,
-        child,
+        name,
+        provider.runtime,
+        () => stopped,
+        !!review,
+      );
+
+      registered = true;
+      reports.watch(registration.host);
+
+      const resendFindings =
+        registration.reviewTargets &&
+        findingsResend(
+          registration.reviewTargets,
+          registration.reviewCitationDirectory ?? process.cwd(),
+          registration.reviewModel,
+          registration.verificationBlockers,
+        );
+
+      startup = setTimeout(
+        () =>
+          fail(
+            new Error(
+              `opencode startup did not complete within ${elapsed(startupDeadlineMs)}.`,
+            ),
+          ),
+        startupDeadlineMs,
+      );
+
+      const attempt = review
+        ? await review.openReport(
+            reportFile,
+            registration.reviewScope,
+            abort.signal,
+          )
+        : undefined;
+
+      if (attempt) file = attempt.file;
+
+      const prepared = await attempt?.prepare();
+
+      const prompt =
+        prepared?.prompt ??
+        (await stdinPrompt(
+          provider.runtime,
+          () => stopped,
+          () => reports.error,
+        ));
+
+      const control = await controlRoot(binding, abort.signal);
+      const executable = nativeExecutable(provider.runtime);
+
+      if (!executable) throw new Error('Native executable not found: opencode');
+
+      if (prepared)
+        await interruptibleRead(prepared.verifyDirectory, abort.signal);
+
+      const cwd = prepared?.cwd ?? process.cwd();
+      const refused = await launchRefusal(cwd, control, abort.signal, denied);
+
+      if (refused) throw new Error(refused);
+
+      abort.signal.throwIfAborted();
+
+      if (!homes)
+        throw new Error(
+          "This familiar command names no directory for opencode's server. /restart Witch and launch the familiar with the command it gives then.",
+        );
+
+      await provider.prepare?.(model, abort.signal);
+
+      server = await startServer({
+        executable,
+        cwd,
+        homes,
+        model,
+        provider,
+        denied: [control, ...denied],
         signal: abort.signal,
-        reports,
-        ended: () => stopped || !!failure,
       });
 
-      if (typeof reported === 'object') throw new Error(reported.refused);
+      const { child, exit, client } = server;
 
-      if (!reported)
-        throw new Error(
-          exit.exited
-            ? withTail('opencode exited before its prompt', exit.tail())
-            : 'opencode familiar stopped before its prompt.',
-        );
-    }
+      if (registration.processReport) {
+        reports.hold();
 
-    // after the report, so Witch already watches the server if the wrapper dies during this read
-    const location = await client.location(abort.signal);
+        const reported = await reportNativeChild({
+          binding,
+          run,
+          pid: child.pid!,
+          child,
+          signal: abort.signal,
+          reports,
+          ended: () => stopped || !!failure,
+        });
 
-    // opencode's Git lookup can differ from ours. a project at the filesystem root grants its tools nothing
-    const overlap = launchOverlap(
-      [
-        location.directory,
-        location.project === parse(location.project).root
-          ? undefined
-          : location.project,
-      ],
-      control,
-      denied,
-    );
+        if (typeof reported === 'object') throw new Error(reported.refused);
 
-    if (overlap) throw new Error(overlap);
-
-    const names = new Map<string, string>();
-    const connected = Promise.withResolvers<void>();
-    const selected = Promise.withResolvers<void>();
-    let session: string | null = null;
-    let ended = Promise.withResolvers<void>();
-
-    const receive = (event: OpencodeEvent) => {
-      if (event.type === 'server.connected') {
-        connected.resolve();
-
-        return;
+        if (!reported)
+          throw new Error(
+            exit.exited
+              ? withTail('opencode exited before its prompt', exit.tail())
+              : 'opencode familiar stopped before its prompt.',
+          );
       }
 
-      switch (event.type) {
-        case 'session.model.selected': {
-          if (event.data.sessionID !== session) return;
+      // after the report, so Witch already watches the server if the wrapper dies during this read
+      const location = await client.location(abort.signal);
 
-          const { id, providerID, variant } = event.data.model;
-
-          // another provider's copy of the model would run without OpenRouter's zero-retention request
-          if (id !== model || providerID !== opencodeProvider)
-            fail(
-              new Error(
-                `opencode selected ${providerID}/${id} in place of ${opencodeProvider}/${model}.`,
-              ),
-            );
-          else if (effort && variant !== effort)
-            fail(
-              new Error(
-                `opencode selected ${variant ?? 'no'} effort in place of ${effort}.`,
-              ),
-            );
-          else selected.resolve();
-
-          progress = withEffort({ ...progress, model: id }, variant);
-
-          break;
-        }
-
-        case 'session.tool.input.started':
-          names.set(event.data.id, event.data.name);
-
-          return;
-
-        case 'session.tool.called':
-          progress = {
-            ...progress,
-            tools: (progress.tools ?? 0) + 1,
-            activity: toolTitle(
-              names.get(event.data.id) ?? 'tool',
-              event.data.input,
-              cwd,
-            ).title,
-          };
-
-          break;
-
-        case 'session.reasoning.ended':
-
-        case 'session.text.ended':
-          if (answer.message !== event.data.assistantMessageID)
-            answer = { message: event.data.assistantMessageID, texts: [] };
-
-          if (event.type === 'session.text.ended')
-            answer.texts.push(event.data.text);
-
-          return;
-
-        case 'session.execution.succeeded':
-          status = 'completed';
-          ended.resolve();
-
-          return;
-
-        case 'session.execution.failed': {
-          const { message, type, status, retryAfterMs } = event.data.error;
-          outcome = message;
-
-          // opencode also types an upstream 429 quota answer `provider.quota`
-          if (type === 'provider.quota' && status === 402)
-            refusal =
-              retryAfterMs === undefined
-                ? {}
-                : { resetsAt: Math.ceil((Date.now() + retryAfterMs) / 1000) };
-
-          ended.resolve();
-
-          return;
-        }
-
-        case 'session.execution.interrupted':
-          outcome = `opencode interrupted the run: ${event.data.reason}`;
-          ended.resolve();
-
-          return;
-      }
-
-      reports.push(progress);
-    };
-
-    const aborted = new Promise<never>((_, reject) => {
-      if (abort.signal.aborted) reject(abort.signal.reason);
-
-      abort.signal.addEventListener(
-        'abort',
-        () => reject(abort.signal.reason),
-        {
-          once: true,
-        },
+      // opencode's Git lookup can differ from ours. a project at the filesystem root grants its tools nothing
+      const overlap = launchOverlap(
+        [
+          location.directory,
+          location.project === parse(location.project).root
+            ? undefined
+            : location.project,
+        ],
+        control,
+        denied,
       );
-    });
 
-    void aborted.catch(() => {});
+      if (overlap) throw new Error(overlap);
 
-    const closed = exit.closed.then(() => {
-      throw new Error(withTail('opencode exited during the run', exit.tail()));
-    });
+      const names = new Map<string, string>();
+      const connected = Promise.withResolvers<void>();
+      const selected = Promise.withResolvers<void>();
+      let session: string | null = null;
+      let ended = Promise.withResolvers<void>();
 
-    void closed.catch(() => {});
+      const receive = (event: OpencodeEvent) => {
+        if (event.type === 'server.connected') {
+          connected.resolve();
 
-    const listening = client.listen(receive, abort.signal).then(() => {
-      throw new Error('opencode closed its event stream during the run.');
-    });
+          return;
+        }
 
-    void listening.catch(() => {});
+        switch (event.type) {
+          case 'session.model.selected': {
+            if (event.data.sessionID !== session) return;
 
-    const duringRun = <T>(...work: Promise<T>[]) =>
-      Promise.race([...work, listening, closed, aborted]);
+            const { id, providerID, variant } = event.data.model;
 
-    // subscribe before selecting the model. the event and the HTTP response can arrive in either order
-    await duringRun(connected.promise);
-    session = await duringRun(client.createSession(abort.signal));
-    await duringRun(client.setModel(session, model, effort, abort.signal));
-    await duringRun(selected.promise);
-    abort.signal.throwIfAborted();
+            // another provider's copy of the model would run elsewhere, without what this one promises for the prompt
+            if (id !== model || providerID !== provider.id)
+              fail(
+                new Error(
+                  `opencode selected ${providerID}/${id} in place of ${provider.id}/${model}.`,
+                ),
+              );
+            else if (effort && variant !== effort)
+              fail(
+                new Error(
+                  `opencode selected ${variant ?? 'no'} effort in place of ${effort}.`,
+                ),
+              );
+            else selected.resolve();
 
-    // a terminal event also confirms delivery when the prompt response stays open
-    await duringRun(
-      client.prompt(session, prompt, abort.signal),
-      ended.promise,
-    );
+            progress = withEffort({ ...progress, model: id }, variant);
 
-    clearTimeout(startup);
-    reports.push(progress);
-    await duringRun(ended.promise);
-    const text = answerText();
+            break;
+          }
 
-    const resend =
-      status === 'completed' &&
-      (review
-        ? review.resend(progress.model, text)
-        : resendFindings?.(progress.model, text));
+          case 'session.tool.input.started':
+            names.set(event.data.id, event.data.name);
 
-    if (resend) {
-      status = 'failed';
-      answer = { texts: [] };
-      ended = Promise.withResolvers<void>();
-      // the stream can finish the resend before its POST returns. only an earlier failure should end the wait
-      void client.prompt(session, resend, abort.signal).catch(ended.reject);
+            return;
+
+          case 'session.tool.called':
+            progress = {
+              ...progress,
+              tools: (progress.tools ?? 0) + 1,
+              activity: toolTitle(
+                names.get(event.data.id) ?? 'tool',
+                event.data.input,
+                cwd,
+              ).title,
+            };
+
+            break;
+
+          case 'session.reasoning.ended':
+
+          case 'session.text.ended':
+            if (answer.message !== event.data.assistantMessageID)
+              answer = { message: event.data.assistantMessageID, texts: [] };
+
+            if (event.type === 'session.text.ended')
+              answer.texts.push(event.data.text);
+
+            return;
+
+          case 'session.execution.succeeded':
+            status = 'completed';
+            ended.resolve();
+
+            return;
+
+          case 'session.execution.failed': {
+            const { message, type, status, retryAfterMs } = event.data.error;
+            outcome = message;
+
+            // opencode also types an upstream 429 quota answer `provider.quota`
+            if (type === 'provider.quota' && status === 402)
+              refusal =
+                retryAfterMs === undefined
+                  ? {}
+                  : { resetsAt: Math.ceil((Date.now() + retryAfterMs) / 1000) };
+
+            ended.resolve();
+
+            return;
+          }
+
+          case 'session.execution.interrupted':
+            outcome = `opencode interrupted the run: ${event.data.reason}`;
+            ended.resolve();
+
+            return;
+        }
+
+        reports.push(progress);
+      };
+
+      const aborted = new Promise<never>((_, reject) => {
+        if (abort.signal.aborted) reject(abort.signal.reason);
+
+        abort.signal.addEventListener(
+          'abort',
+          () => reject(abort.signal.reason),
+          {
+            once: true,
+          },
+        );
+      });
+
+      void aborted.catch(() => {});
+
+      const closed = exit.closed.then(() => {
+        throw new Error(
+          withTail('opencode exited during the run', exit.tail()),
+        );
+      });
+
+      void closed.catch(() => {});
+
+      const listening = client.listen(receive, abort.signal).then(() => {
+        throw new Error('opencode closed its event stream during the run.');
+      });
+
+      void listening.catch(() => {});
+
+      const duringRun = <T>(...work: Promise<T>[]) =>
+        Promise.race([...work, listening, closed, aborted]);
+
+      // subscribe before selecting the model. the event and the HTTP response can arrive in either order
+      await duringRun(connected.promise);
+      session = await duringRun(client.createSession(abort.signal));
+      await duringRun(client.setModel(session, model, effort, abort.signal));
+      await duringRun(selected.promise);
+      abort.signal.throwIfAborted();
+
+      // a terminal event also confirms delivery when the prompt response stays open
+      await duringRun(
+        client.prompt(session, prompt, abort.signal),
+        ended.promise,
+      );
+
+      clearTimeout(startup);
+      reports.push(progress);
       await duringRun(ended.promise);
+      const text = answerText();
+
+      const resend =
+        status === 'completed' &&
+        (review
+          ? review.resend(progress.model, text)
+          : resendFindings?.(progress.model, text));
+
+      if (resend) {
+        status = 'failed';
+        answer = { texts: [] };
+        ended = Promise.withResolvers<void>();
+        // the stream can finish the resend before its POST returns. only an earlier failure should end the wait
+        void client.prompt(session, resend, abort.signal).catch(ended.reject);
+        await duringRun(ended.promise);
+      }
+    } catch (error) {
+      if (!stopped) failure ??= errorMessage(error);
+    } finally {
+      clearTimeout(startup);
+      abort.abort();
+
+      await server?.stop().catch((error: unknown) => {
+        failure ??= `Could not stop opencode: ${errorMessage(error)}`;
+      });
     }
-  } catch (error) {
-    if (!stopped) failure ??= errorMessage(error);
-  } finally {
-    clearTimeout(startup);
-    abort.abort();
 
-    await server?.stop().catch((error: unknown) => {
-      failure ??= `Could not stop opencode: ${errorMessage(error)}`;
-    });
-  }
+    try {
+      const text = answerText();
 
-  try {
-    const text = answerText();
+      if (status === 'completed' && !text) {
+        const reason = answer.texts.length
+          ? "the text of the model's last message was blank"
+          : answer.message
+            ? "the model's last message held only reasoning"
+            : 'it sent no message text';
 
-    if (status === 'completed' && !text) {
-      const reason = answer.texts.length
-        ? "the text of the model's last message was blank"
-        : answer.message
-          ? "the model's last message held only reasoning"
-          : 'it sent no message text';
+        failure ??= `opencode completed without a final answer: ${reason}.`;
+      }
 
-      failure ??= `opencode completed without a final answer: ${reason}.`;
-    }
+      status = stopped ? 'stopped' : failure ? 'failed' : status;
 
-    status = stopped ? 'stopped' : failure ? 'failed' : status;
+      const terminal: FamiliarProgress = {
+        ...progress,
+        status,
+        ...(status === 'failed' && refusal && { exhausted: refusal }),
+        report: [
+          text,
+          outcome,
+          failure,
+          stopped && 'opencode familiar stopped.',
+          suspension(),
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+      };
 
-    const terminal: FamiliarProgress = {
-      ...progress,
-      status,
-      ...(status === 'failed' && refusal && { exhausted: refusal }),
-      report: [
-        text,
-        outcome,
+      return await finishFamiliar({
+        file,
+        review,
+        reportFile,
+        terminal,
+        answer: text,
+        stopped: () => stopped,
         failure,
-        stopped && 'opencode familiar stopped.',
-        suspension(),
-      ]
-        .filter(Boolean)
-        .join('\n\n'),
-    };
-
-    return await finishFamiliar({
-      file,
-      review,
-      reportFile,
-      terminal,
-      answer: text,
-      stopped: () => stopped,
-      failure,
-      reports: registered ? reports : undefined,
-    });
-  } finally {
-    process.off('SIGINT', stop);
-    process.off('SIGTERM', stop);
-    await closeReport(file);
-  }
+        reports: registered ? reports : undefined,
+      });
+    } finally {
+      process.off('SIGINT', stop);
+      process.off('SIGTERM', stop);
+      await closeReport(file);
+    }
+  };
 }
+
+export const runOpencodeFamiliar = providerFamiliar(openrouter);
+export const runLocalFamiliar = providerFamiliar(lmstudio);

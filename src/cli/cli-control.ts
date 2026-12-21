@@ -11,7 +11,7 @@ import { previewBytes } from '../core/preview.js';
 import { aborted, errorMessage } from '../errors.js';
 import { claudeArguments } from './cli-familiar.js';
 import { codexArguments } from './cli-codex-familiar.js';
-import { opencodeArguments } from './cli-opencode-familiar.js';
+import { localArguments, opencodeArguments } from './cli-opencode-familiar.js';
 import {
   familiarOption,
   familiarRuntimeLabels,
@@ -110,6 +110,7 @@ const nativeArguments: Readonly<
   claude: claudeArguments,
   codex: codexArguments,
   opencode: opencodeArguments,
+  local: localArguments,
 };
 
 function familiarMode(
@@ -168,7 +169,8 @@ function familiarMode(
   let native = positionals;
 
   if (review) {
-    if (!plan || !brief || !model || !effort)
+    // a local model takes no effort, so its route carries none
+    if (!plan || !brief || !model || (!effort && runtime !== 'local'))
       throw new Error(
         'Plan review needs --review-plan, --review-brief, --review-model and --review-effort.',
       );
@@ -176,7 +178,7 @@ function familiarMode(
     if (model.startsWith('-'))
       throw new Error('Plan review needs a routed model ID.');
 
-    if (effort.startsWith('-'))
+    if (effort?.startsWith('-'))
       throw new Error('Plan review needs a routed effort.');
 
     reviewInput = { plan: resolve(plan), brief: resolve(brief), model };

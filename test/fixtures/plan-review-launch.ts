@@ -20,7 +20,10 @@ import { FamiliarRun } from '../../src/agents/familiar-requests.js';
 import { parseCommand } from '../../src/cli/cli-control.js';
 import { runCodexFamiliar } from '../../src/cli/cli-codex-familiar.js';
 import { runClaudeFamiliar } from '../../src/cli/cli-familiar.js';
-import { runOpencodeFamiliar } from '../../src/cli/cli-opencode-familiar.js';
+import {
+  runLocalFamiliar,
+  runOpencodeFamiliar,
+} from '../../src/cli/cli-opencode-familiar.js';
 import { createPlanReview } from '../../src/cli/plan-review.js';
 import { reviewDirectory } from '../../src/core/review/review-files.js';
 import { errorMessage } from '../../src/errors.js';
@@ -680,6 +683,7 @@ function reviewInProcess(
       claude: runClaudeFamiliar,
       codex: runCodexFamiliar,
       opencode: runOpencodeFamiliar,
+      local: runLocalFamiliar,
     };
 
     // only the compiled CLI loads the inbox-posted hook

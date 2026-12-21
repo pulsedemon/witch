@@ -49,6 +49,7 @@ export const cliOptions = {
   'familiar-claude': { type: 'string' },
   'familiar-codex': { type: 'string' },
   'familiar-opencode': { type: 'string' },
+  'familiar-local': { type: 'string' },
   'opencode-homes': { type: 'string' },
   'report-file': { type: 'string' },
   'review-plan': { type: 'string' },

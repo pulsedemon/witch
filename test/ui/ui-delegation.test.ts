@@ -205,7 +205,7 @@ test("a /delegation change waits for another Witch's change to a different setti
     'effort codex medium',
     await DelegationStore.open(directory),
     installedCoordinator(),
-    async () => false,
+    async () => ({ opencode: false }),
   );
 
   // a store without the shared lock finishes here, before the holder writes over it
@@ -227,7 +227,7 @@ test('a /delegation change gives up after waiting 5 s for another Witch to relea
     'effort codex medium',
     await DelegationStore.open(directory),
     installedCoordinator(),
-    async () => false,
+    async () => ({ opencode: false }),
   );
 
   const rejected = assert.rejects(
@@ -282,7 +282,7 @@ for (const timing of ['at the deadline', 'after cancellation'])
       'shift off',
       store,
       installedCoordinator(),
-      async () => false,
+      async () => ({ opencode: false }),
       undefined,
       () => active,
     );
@@ -309,7 +309,7 @@ test('a /delegation change canceled while it waits for another Witch saves nothi
     'effort codex medium',
     store,
     installedCoordinator(),
-    async () => false,
+    async () => ({ opencode: false }),
     undefined,
     () => active,
   );
@@ -344,7 +344,7 @@ test('a /delegation change canceled during the connection check saves nothing', 
     async () => {
       active = false;
 
-      return false;
+      return { opencode: false };
     },
     undefined,
     () => active,
@@ -366,7 +366,7 @@ test('a /delegation change canceled after its policy write starts saves nothing'
     'shift off',
     await DelegationStore.open(directory),
     { ...installedCoordinator(), notice: (text) => void notices.push(text) },
-    async () => false,
+    async () => ({ opencode: false }),
     undefined,
     // Escape lands once the write's temporary file exists
     () => !readdirSync(directory).some((name) => name.endsWith('.tmp')),
@@ -386,7 +386,7 @@ test('an invalid /delegation change is refused without waiting for another Witch
     'shift 0',
     await DelegationStore.open(directory),
     { ...installedCoordinator(), notice: (text) => void notices.push(text) },
-    async () => false,
+    async () => ({ opencode: false }),
   );
 
   const first = await Promise.race([
@@ -425,7 +425,7 @@ test('the policy page names a familiar-only runtime as a shift destination only 
       models: catalog.models,
       latest: catalog.latest,
     },
-    true,
+    { opencode: true },
     () => true,
   );
 
@@ -507,6 +507,7 @@ test("reading a stored policy from before opencode fills in opencode's glm famil
     claude: 'sonnet',
     codex: 'sol',
     opencode: 'glm',
+    local: 'qwen',
   });
 });
 
@@ -517,7 +518,7 @@ test('/delegation refuses an implementation rule naming opencode and accepts it 
       models: catalog.models,
       latest: catalog.latest,
     },
-    true,
+    { opencode: true },
     () => true,
   );
 
@@ -587,12 +588,18 @@ test('/delegation names the missing OpenRouter connection when it refuses openco
     'OpenRouter is not connected; run `pnpm exec opencode auth login`';
 
   assert.equal(
-    await delegation('review opencode', policy, coordinator, async () => false),
+    await delegation('review opencode', policy, coordinator, async () => ({
+      opencode: false,
+    })),
     undefined,
   );
 
   assert.deepEqual(notices, [`${connect}.`]);
-  const page = await delegation('', policy, coordinator, async () => false);
+
+  const page = await delegation('', policy, coordinator, async () => ({
+    opencode: false,
+  }));
+
   assert.ok(page?.split('\n').includes(`opencode  ${connect}`), page);
 });
 
@@ -619,7 +626,7 @@ test("/delegation names the launch refusal for the conversation's directory when
   const check = async (directory: string) =>
     directory === cwd ? refusal : undefined;
 
-  const connected = async () => true;
+  const connected = async () => ({ opencode: true });
 
   assert.equal(
     await delegation('review opencode', policy, coordinator, connected, check),
@@ -660,7 +667,7 @@ test('the policy page shows a usage reading that lands during the connection che
       },
     };
 
-    return false;
+    return { opencode: false };
   });
 
   assert.match(page!, /^claude 7D 41%/m);
@@ -701,12 +708,9 @@ test('the policy page shows a runtime and a usage reading that land during the p
     },
   };
 
-  const page = await delegation(
-    'shift off',
-    policy,
-    coordinator,
-    async () => false,
-  );
+  const page = await delegation('shift off', policy, coordinator, async () => ({
+    opencode: false,
+  }));
 
   assert.match(page!, /^claude 7D 42%/m);
   assert.match(page!, /^codex {2}sol → /m);
@@ -801,7 +805,7 @@ test('/delegation shows the policy and saves a change before showing it again', 
     createElement(App, {
       coordinator: app,
       policy,
-      checkConnection: async () => true,
+      checkConnection: async () => ({ opencode: true }),
       onExit: () => {},
     }),
   );
@@ -850,7 +854,7 @@ test('a saved /delegation change warns on lock close failure and runs the next c
     createElement(App, {
       coordinator: app,
       policy,
-      checkConnection: async () => false,
+      checkConnection: async () => ({ opencode: false }),
       onExit: () => {},
     }),
   );
@@ -927,7 +931,7 @@ test('a refused /delegation change cancels the commands after it', async (t) => 
     createElement(App, {
       coordinator: app,
       policy,
-      checkConnection: async () => true,
+      checkConnection: async () => ({ opencode: true }),
       onExit: () => {},
     }),
   );

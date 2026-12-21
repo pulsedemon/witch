@@ -451,7 +451,7 @@ test("a working-tree review from a directory where opencode can't launch keeps t
       h.coordinator,
       { read: async () => policy },
       (deadline) => h.coordination.routingDemand(deadline),
-      async () => true,
+      async () => ({ opencode: true }),
       undefined,
       async (directory, _signal, denied) => {
         assert.deepEqual(denied, [h.cwd, join(h.cwd, '.git')]);

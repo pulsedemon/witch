@@ -13,7 +13,7 @@ import { stopDeadline, terminateChild } from '../shutdown.js';
 import { readLines, watchChild, withTail } from '../stderr.js';
 import type { ChildExit } from '../stderr.js';
 import { OpencodeClient } from './client.js';
-import { opencodeProvider } from './models.js';
+import type { FamiliarProvider } from './providers.js';
 
 /** the agent Witch defines for familiars; opencode's built-in agents allow its shell. */
 const agent = 'witch';
@@ -26,20 +26,20 @@ const inherited = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE'];
  * pattern inside those, so the wrapper refuses a launch where they overlap the directory holding Witch's control directory.
  * a symlink inside them passes those checks. on macOS the launch sandbox denies reads through it.
  */
-export function familiarConfig(model: string) {
-  const reference = `${opencodeProvider}/${model}`;
+export function familiarConfig(
+  model: string,
+  provider: Pick<FamiliarProvider, 'id' | 'body'>,
+) {
+  const reference = `${provider.id}/${model}`;
 
   return {
     model: reference,
     default_agent: agent,
     update: 'disable',
     share: 'disabled',
-    providers: {
-      // ask OpenRouter for zero retention and no training data collection, including for session titles
-      [opencodeProvider]: {
-        body: { provider: { zdr: true, data_collection: 'deny' } },
-      },
-    },
+    ...(provider.body && {
+      providers: { [provider.id]: { body: provider.body } },
+    }),
     agents: {
       [agent]: {
         mode: 'primary',
@@ -219,14 +219,14 @@ export interface OpencodeServer {
  * starts `opencode serve` on a free local port behind a per-launch password, resolving once it is listening. on macOS
  * the server and its children can't read beneath any of the real paths in `denied`, and a launch that can't apply that fails.
  * the server runs the automations its data directory stores, shell commands included, so it gets a fresh one and
- * OpenRouter's `key` in its environment.
+ * what `provider` needs in its environment, such as OpenRouter's key.
  */
 export async function startServer({
   executable,
   cwd,
   homes,
   model,
-  key,
+  provider,
   denied,
   signal,
 }: {
@@ -234,10 +234,12 @@ export async function startServer({
   cwd: string;
   homes: string;
   model: string;
-  key: string;
+  provider: FamiliarProvider;
   denied: readonly string[];
   signal: AbortSignal;
 }): Promise<OpencodeServer> {
+  // before the home exists, so a provider that can't be reached leaves nothing to remove
+  const reach = provider.environment();
   const created = emptyConfigHome(homes);
 
   // a stalled filesystem can hold this past the startup deadline, so a stop leaves it to settle and then removes it
@@ -270,9 +272,11 @@ export async function startServer({
             ...launchEnvironment(home),
             // opencode reads its config from `opencode` beneath the home, so the data beside it stays out of it
             XDG_DATA_HOME: join(home, 'data'),
-            OPENROUTER_API_KEY: key,
+            ...reach,
             OPENCODE_PASSWORD: password,
-            OPENCODE_CONFIG_CONTENT: JSON.stringify(familiarConfig(model)),
+            OPENCODE_CONFIG_CONTENT: JSON.stringify(
+              familiarConfig(model, provider),
+            ),
           },
           // the server inherits the lock, so its home stays while it lives, whatever becomes of this wrapper
           stdio: ['ignore', 'pipe', 'pipe', lock.fd],
@@ -342,7 +346,7 @@ export async function startServer({
     return {
       child,
       exit,
-      client: new OpencodeClient(url, password, agent),
+      client: new OpencodeClient(url, password, agent, provider.id),
       stop,
     };
   } catch (error) {

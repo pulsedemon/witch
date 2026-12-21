@@ -28,9 +28,20 @@ const reads = existsSync('opencode-reads.json')
     })
   : [];
 
-if (process.env.OPENROUTER_API_KEY !== 'stored-key')
+/** a launch on LM Studio's provider reaches no account, so it must carry no key; every other launch needs the fixture's. */
+const local = (
+  JSON.parse(process.env.OPENCODE_CONFIG_CONTENT ?? '{}').model ?? ''
+).startsWith('lmstudio/');
+
+if (
+  local
+    ? process.env.OPENROUTER_API_KEY !== undefined
+    : process.env.OPENROUTER_API_KEY !== 'stored-key'
+)
   throw new Error(
-    'Refusing to record a launch without the fixture OpenRouter key',
+    local
+      ? 'Refusing to record a local launch that carries an OpenRouter key'
+      : 'Refusing to record a launch without the fixture OpenRouter key',
   );
 
 /** whether descriptor 3 is the lock file beside the config home. this shows the descriptor arrived, not that it is locked. */

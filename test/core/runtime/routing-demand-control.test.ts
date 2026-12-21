@@ -54,7 +54,7 @@ async function setup(
     session.coordinator,
     { read: async () => policy },
     (deadline) => session.coordination.routingDemand(deadline),
-    async () => true,
+    async () => ({ opencode: true }),
   );
 
   const report = (a = 93, b = 70, aHours = 67, bHours = 141) => {
@@ -432,7 +432,7 @@ test('failed and slow workload reads retain diagnostics and protection through t
     async () => {
       throw new Error('workload read failed');
     },
-    async () => true,
+    async () => ({ opencode: true }),
   );
 
   assert.deepEqual(
@@ -455,7 +455,7 @@ test('failed and slow workload reads retain diagnostics and protection through t
     f.session.coordinator,
     { read: async () => f.policy },
     stall.read,
-    async () => true,
+    async () => ({ opencode: true }),
     stall.wait,
   );
 
@@ -542,7 +542,7 @@ test('a workload probe killed at its deadline reports the routing timeout', asyn
         f.session.coordination.routingDemand(deadline),
       ));
     },
-    async () => true,
+    async () => ({ opencode: true }),
     () => new Promise(() => {}),
   );
 
@@ -597,7 +597,7 @@ test('a workload read that expires reports the routing timeout once, before or a
     async () => {
       throw new DeadlineExpired();
     },
-    async () => true,
+    async () => ({ opencode: true }),
   );
 
   await f.route();
@@ -609,7 +609,7 @@ test('a workload read that expires reports the routing timeout once, before or a
     f.session.coordinator,
     { read: async () => f.policy },
     stall.read,
-    async () => true,
+    async () => ({ opencode: true }),
     stall.wait,
   );
 
@@ -637,7 +637,7 @@ test('a workload failure after timeout stays out of another conversation', async
     f.session.coordinator,
     { read: async () => f.policy },
     stall.read,
-    async () => true,
+    async () => ({ opencode: true }),
     stall.wait,
   );
 

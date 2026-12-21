@@ -1,18 +1,23 @@
 import { z } from 'zod';
 
 /** the runtimes a familiar wrapper can run. */
-export const familiarRuntimeSchema = z.enum(['claude', 'codex', 'opencode']);
+export const familiarRuntimeSchema = z.enum([
+  'claude',
+  'codex',
+  'opencode',
+  'local',
+]);
 
 export type FamiliarRuntime = z.infer<typeof familiarRuntimeSchema>;
 
 export const familiarRuntimes = familiarRuntimeSchema.options;
 
 export const familiarRuntimeLabels: Readonly<Record<FamiliarRuntime, string>> =
-  { claude: 'Claude', codex: 'Codex', opencode: 'opencode' };
+  { claude: 'Claude', codex: 'Codex', opencode: 'opencode', local: 'local' };
 
 /** runtimes whose wrapper reports its native child, so Witch can stop the child when the wrapper dies without stopping it. */
 export const reportsNativeChild: ReadonlySet<string> = new Set<FamiliarRuntime>(
-  ['claude', 'opencode'],
+  ['claude', 'opencode', 'local'],
 );
 
 /** the wrapper option that selects `runtime`'s familiar mode. */
