@@ -26,6 +26,20 @@ import {
 } from '../../fixtures/review-harness.js';
 import { scratch } from '../../fixtures/scratch.js';
 
+test('a review notice keeps the local model label without another connection reading', async (t) => {
+  const h = await harness(t);
+
+  h.state.routes = () => [
+    { runtime: 'local', model: 'poolside/laguna-s-2.1', reason: 'local rule' },
+  ];
+
+  assert.equal(await h.coordinator.review('plan.md'), true);
+  assert.match(h.notice('Review round 1')!, /local · Laguna S 2\.1/);
+  const command = h.rounds[0]!.reviewers[0]!.command;
+  assert.match(command, /--familiar-local /);
+  assert.doesNotMatch(command, /--effort/);
+});
+
 type Harness = Awaited<ReturnType<typeof harness>>;
 
 const patch = 'diff --git a/plan.md b/plan.md\n@@ -15 +15 @@\n-a\n+b\n';

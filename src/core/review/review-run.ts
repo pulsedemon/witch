@@ -88,7 +88,7 @@ import {
 } from './retained-review.js';
 import type { Reviewer, Reviewers } from './reviewers.js';
 import { collectReviewerBatch, isReviewAbort } from './reviewer-batch.js';
-import { routingView, withSeen } from '../runtime/familiar-only.js';
+import { familiarOnlyModels } from '../runtime/familiar-only.js';
 import { modelName, type ModelChoice } from '../runtime/models.js';
 import type { Routed } from '../runtime/routing.js';
 import { agentLabel, type Snapshot } from '../snapshot.js';
@@ -895,21 +895,14 @@ async function runReview(
 
       // read before any notice, whose listeners can close Witch and make the lookup throw; a correction that reconnects gets a new prefix
       const prefix = coordination.commandPrefixes().familiar;
-
-      const { agents, catalog } = routingView(
-        {
-          agents: host.agents,
-          models: host.models(),
-          latest: {},
-        },
-        withSeen(),
-      );
+      // A later probe can't change the identity of an already routed reviewer.
+      const catalog = { models: [...host.models(), ...familiarOnlyModels] };
 
       host.notice(
         `Review round ${number} · ${scope}: ${routes
           .map(
             ({ runtime, model }) =>
-              `${agentLabel(agents, runtime)} · ${modelName(catalog, runtime, model)}`,
+              `${agentLabel(host.agents, runtime)} · ${modelName(catalog, runtime, model)}`,
           )
           .join(', ')}`,
       );

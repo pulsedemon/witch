@@ -43,10 +43,9 @@ const reviewEfforts: Readonly<Record<string, string>> = {
   opencode: 'high',
 };
 
-/** a family for each familiar-only runtime, which a stored policy from before that runtime existed lacks. */
+/** Defaults for older policies. Local has a dynamic default determined from the served models. */
 const familiarOnlyFamilies: Readonly<Record<string, string>> = {
   opencode: 'glm',
-  local: 'qwen',
 };
 
 export const policySchema = z.object({
@@ -156,6 +155,30 @@ export interface Catalog {
   unavailable?: Readonly<Record<string, string>>;
 }
 
+/** Explicit-only runtimes cannot inherit a seat, a capacity shift or a tier. */
+export function automaticFamiliars(catalog: Catalog): readonly string[] {
+  return (catalog.familiarOnly ?? []).filter(
+    (id) => !catalog.explicitOnly?.includes(id),
+  );
+}
+
+/** An unset local family tracks the first served allowlisted model. Never persist the inferred choice. */
+export function policyFamily(
+  runtime: string,
+  policy: Policy,
+  catalog: Catalog,
+): string | undefined {
+  const configured = policy.families[runtime];
+
+  if (configured !== undefined || runtime !== 'local') return configured;
+
+  const first = catalog.models.find(({ agent }) => agent === runtime);
+
+  return Object.entries(catalog.latest[runtime] ?? {}).find(
+    ([, id]) => id === first?.id,
+  )?.[0];
+}
+
 /** a name with a version names one model, as does an unversioned id listed by a runtime without aliases; any other name is a family, which resolves to its newest model. */
 function exact(runtime: string, name: string, catalog: Catalog): boolean {
   return (
@@ -217,22 +240,37 @@ export function resolve(
   if (name === 'default')
     return { refused: `name a ${runtime} family or model, not default` };
 
-  if (exact(runtime, name, catalog)) {
-    const listed = catalog.models.filter(({ agent }) => agent === runtime);
+  // Distinguish an unknown model from a known model absent from this LM Studio snapshot.
+  const local = runtime === 'local' && catalog.familiarOnly?.includes(runtime);
+  const source = local ? allowlistCatalog(runtime) : catalog;
+  const isModel = exact(runtime, name, source);
+  const model = isModel ? name : newest(runtime, name, source);
 
-    return catalog.familiarOnly?.includes(runtime) &&
-      !listed.some(({ id }) => id === name)
-      ? {
-          refused: `${runtime} runs only ${new Intl.ListFormat('en-GB').format(listed.map(({ id }) => id))}, ${restriction(runtime)}`,
-        }
-      : { model: name };
+  if (!model) return { refused: `${runtime} lists no ${name} model to run` };
+
+  if (isModel && catalog.familiarOnly?.includes(runtime)) {
+    const listed = source.models
+      .filter(({ agent }) => agent === runtime)
+      .map(({ id }) => id);
+
+    if (!listed.includes(model))
+      return {
+        refused: `${runtime} runs only ${new Intl.ListFormat('en-GB').format(listed)}, ${restriction(runtime)}`,
+      };
   }
 
-  const model = newest(runtime, name, catalog);
+  if (local) {
+    const served = catalog.models
+      .filter(({ agent }) => agent === runtime)
+      .map(({ id }) => id);
 
-  return model
-    ? { model }
-    : { refused: `${runtime} lists no ${name} model to run` };
+    if (!served.includes(model))
+      return {
+        refused: `LM Studio is not serving ${model}. It serves ${new Intl.ListFormat('en-GB').format(served)}`,
+      };
+  }
+
+  return { model };
 }
 
 /** for a policy family, which must stay a family so it keeps resolving to the newest model. */
@@ -519,18 +557,17 @@ function placement({
   const conversational = installed.filter((id) => !familiarOnly.includes(id));
   const base = work === 'review' && of ? of.runtime : caller;
   const subject = `${work}${work === 'review' && of ? ` of ${of.runtime} work` : ''}`;
-
   // read-only automatic work at the cheap tier goes to a familiar-only runtime that has a cheap family, unless it ran out
+  const unprompted = automaticFamiliars(catalog);
+
   const cheapest =
     tier === 'cheap' && work !== 'implementation'
-      ? familiarOnly.find(
+      ? unprompted.find(
           (id) => installed.includes(id) && tiers.cheap[id]?.length,
         )
       : undefined;
 
   const explicitOnly = catalog.explicitOnly ?? [];
-  /** the familiar-only runtimes that can take work no rule or name sent them. */
-  const unprompted = familiarOnly.filter((id) => !explicitOnly.includes(id));
 
   const unavailable = Object.entries(catalog.unavailable ?? {}).filter(
     ([id]) => !explicitOnly.includes(id),
@@ -610,15 +647,15 @@ function placement({
           : resolved;
       }
 
-      const policyFamily = policy.families[id];
+      const preferred = policyFamily(id, policy, catalog);
       let note: string | undefined;
 
       if (tier) {
         const row = tiers[tier][id];
 
         const ordered = (names: readonly string[]) =>
-          policyFamily && names.includes(policyFamily)
-            ? [policyFamily, ...names.filter((name) => name !== policyFamily)]
+          preferred && names.includes(preferred)
+            ? [preferred, ...names.filter((name) => name !== preferred)]
             : names;
 
         if (row) {
@@ -651,9 +688,9 @@ function placement({
         }
       }
 
-      if (!policyFamily) return { refused: `no family is set for ${id}` };
+      if (!preferred) return { refused: `no family is set for ${id}` };
 
-      const resolved = family(id, policyFamily, catalog);
+      const resolved = family(id, preferred, catalog);
 
       return note && 'model' in resolved ? { ...resolved, note } : resolved;
     };

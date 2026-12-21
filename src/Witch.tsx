@@ -10,6 +10,7 @@ import {
   workspaceFamiliarExecutable,
 } from './agents/executable.js';
 import { readOpencodeAccount } from './agents/opencode/account.js';
+import { checkOpencodeConnection } from './agents/opencode/connection.js';
 import { launchRefusal } from './agents/opencode/launch-directory.js';
 import { errorMessage } from './errors.js';
 import { controlPrefix } from './cli/cli-control.js';
@@ -204,7 +205,7 @@ export async function runWitch(
       read: readOpencodeAccount,
     });
 
-    void checkConnections();
+    void checkOpencodeConnection();
   }
 
   /** a desktop action that failed; nothing in the conversation depends on it. */

@@ -33,6 +33,7 @@ const window = (percent: number, observedAt = Date.now()): Limit => ({
 async function start(
   register: Parameters<typeof orderedCleanup>[0],
   current = policy,
+  local?: readonly string[],
 ) {
   const { start } = await unitCoordinationFixture(orderedCleanup(register));
   const session = await start('A');
@@ -55,7 +56,7 @@ async function start(
     session.coordinator,
     { read: async () => current },
     (deadline) => session.coordination.routingDemand(deadline),
-    async () => ({ opencode: true }),
+    async () => ({ opencode: true, local }),
   );
 
   const route = async (action: Record<string, unknown> = {}) =>
@@ -67,6 +68,28 @@ async function start(
 
   return { ...session, route };
 }
+
+test('route control reports the only served local reviewer without effort', async (t) => {
+  const id = 'poolside/laguna-s-2.1';
+
+  const f = await start(
+    t.onTestFinished,
+    { ...defaultPolicy, work: { review: 'local' } },
+    [id],
+  );
+
+  const result = await f.route({ work: 'review' });
+  assert.ok(result.kind === 'route', JSON.stringify(result));
+  assert.equal(result.routes[0]?.model, id);
+  assert.equal(result.routes[0]?.effort, undefined);
+
+  assert.ok(
+    f.coordinator.snapshot.items.some(
+      (item) =>
+        item.kind === 'notice' && item.text.includes('local · Laguna S 2.1'),
+    ),
+  );
+});
 
 test('a route answers during a running turn with no selection turn, and shows its choice in the transcript', async (t) => {
   const f = await start(t.onTestFinished);

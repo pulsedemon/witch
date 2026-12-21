@@ -409,6 +409,109 @@ test('the policy page shows the rule each kind of work follows when it has none'
   assert.match(page, /^codex {2}high$/m);
 });
 
+test('family local clear restores discovery offline without dropping pinned rules', async () => {
+  const directory = `${await scratch('witch-delegation-')}/delegation`;
+  const store = await DelegationStore.open(directory);
+  const work = { review: 'local', planning: 'local:qwen' };
+
+  // Earlier versions could save Qwen even when only the shift threshold changed.
+  await writeFile(
+    `${directory}/policy.json`,
+    JSON.stringify({
+      ...defaultPolicy,
+      families: { ...defaultPolicy.families, local: 'qwen' },
+      work,
+    }),
+  );
+
+  const change = (argument: string) =>
+    delegation(argument, store, installedCoordinator(), async () => ({
+      opencode: false,
+      local: [],
+    }));
+
+  await change('shift off');
+  const saved = await store.read();
+  assert.equal(saved.families.local, 'qwen');
+  const laguna = 'poolside/laguna-s-2.1';
+
+  const view = routingView(
+    { agents: [], models: [], latest: {} },
+    { local: [laguna] },
+    () => true,
+  );
+
+  const refusal = changeDelegation(
+    'review local',
+    saved,
+    view.catalog,
+    view.installed,
+  );
+
+  assert.ok(typeof refusal === 'string');
+  assert.match(refusal, /LM Studio is not serving qwen/);
+  const page = await change('family local clear');
+  const cleared = await store.read();
+  assert.deepEqual(cleared, { ...defaultPolicy, work, shiftAt: null });
+  assert.match(page!, /\/delegation family local clear/);
+
+  assert.deepEqual(
+    changeDelegation('review local', cleared, view.catalog, view.installed),
+    cleared,
+  );
+
+  assert.match(
+    delegationPage(cleared, view.catalog, {}, view.installed, 0),
+    /local {2}laguna → Laguna S 2\.1/,
+  );
+});
+
+test('local policy validates pins and shows the available default without advertising automatic work', () => {
+  const laguna = 'poolside/laguna-s-2.1';
+
+  for (const opencode of [false, true]) {
+    const view = routingView(
+      { agents: [], models: [], latest: {} },
+      { opencode, local: [laguna] },
+      () => true,
+    );
+
+    const change = (arg: string) =>
+      changeDelegation(arg, defaultPolicy, view.catalog, view.installed);
+
+    assert.deepEqual(change('review local'), {
+      ...defaultPolicy,
+      work: { review: 'local' },
+    });
+
+    for (const arg of ['review local:qwen', 'family local qwen']) {
+      assert.equal(
+        change(arg),
+        `LM Studio is not serving qwen/qwen4-35b-a3b. It serves ${laguna}.`,
+      );
+    }
+
+    const page = delegationPage(
+      defaultPolicy,
+      view.catalog,
+      {},
+      view.installed,
+      0,
+    );
+
+    assert.match(page, /local {2}laguna → Laguna S 2\.1/);
+    assert.match(page, /local.*explicit.*read-only.*no effort.*no account/i);
+
+    assert.doesNotMatch(
+      page,
+      /(?:start on|can move to|gives) (?:opencode or )?local\b/,
+    );
+
+    assert.doesNotMatch(page, /local +(?:native setting|no reading)/);
+    assert.equal(page.includes('start on opencode'), opencode);
+  }
+});
+
 test('the policy page names a familiar-only runtime as a shift destination only when one is installed', () => {
   const destination =
     /When no eligible runtime has verified unreserved included usage, work other than implementation can move to opencode ahead of another runtime's credits or protected allowance; an unpinned request at a tier opencode has no family for takes those credits first\./;
@@ -507,8 +610,17 @@ test("reading a stored policy from before opencode fills in opencode's glm famil
     claude: 'sonnet',
     codex: 'sol',
     opencode: 'glm',
-    local: 'qwen',
   });
+
+  await store.update(
+    (saved) => ({ ...saved, shiftAt: null }),
+    () => false,
+    (error) => {
+      throw error;
+    },
+  );
+
+  assert.equal((await store.read()).families.local, undefined);
 });
 
 test('/delegation refuses an implementation rule naming opencode and accepts it for review', () => {

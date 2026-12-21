@@ -1,9 +1,6 @@
 import { nativeExecutable } from '../../agents/executable.js';
-import {
-  checkLocalConnection,
-  localConnected,
-} from '../../agents/local/connection.js';
-import { localFamilies } from '../../agents/local/models.js';
+import { checkLocalConnection } from '../../agents/local/connection.js';
+import { localFamilies, localServer } from '../../agents/local/models.js';
 import {
   checkOpencodeConnection,
   opencodeConnected,
@@ -18,7 +15,7 @@ import type { Catalog } from './routing.js';
 
 /** a runtime that runs only read-only familiars on the models it lists, and never drives a conversation. */
 interface FamiliarOnlyRuntime {
-  id: string;
+  id: keyof Connections;
   label: string;
   models: readonly Model[];
   latest: Readonly<Record<string, string>>;
@@ -32,11 +29,6 @@ interface FamiliarOnlyRuntime {
   cost: string;
   /** takes work only by name or by a `/delegation` rule, never by automatic placement, a capacity shift or a review seat. */
   explicit?: true;
-  /** whether its provider can be reached, or `undefined` when `signal` ended the wait. */
-  check(signal?: AbortSignal): Promise<boolean | undefined>;
-
-  /** what this process last saw of its provider, without asking. */
-  seen(): boolean;
 }
 
 const familiarOnlyRuntimes: readonly FamiliarOnlyRuntime[] = [
@@ -51,8 +43,6 @@ const familiarOnlyRuntimes: readonly FamiliarOnlyRuntime[] = [
       'the OpenRouter connection check has not finished; route again shortly',
     restriction: openrouter.restriction,
     cost: 'opencode bills OpenRouter credits',
-    check: checkOpencodeConnection,
-    seen: opencodeConnected,
   },
   {
     id: 'local',
@@ -63,36 +53,32 @@ const familiarOnlyRuntimes: readonly FamiliarOnlyRuntime[] = [
       'LM Studio is not serving a listed model; run `lms server start` and download one with `lms get`',
     checking: 'the LM Studio check has not finished; route again shortly',
     restriction: lmstudio.restriction,
-    cost: 'local runs on this machine at no charge',
+    cost: `local uses LM Studio at ${localServer} without a hosted account`,
     // a local model is slower and weaker than a hosted one, so it never takes work the user didn't send it
     explicit: true,
-    check: checkLocalConnection,
-    seen: localConnected,
   },
 ];
 
-/** each familiar-only runtime's provider state: connected, not, or `undefined` while its check hasn't answered. */
-export type Connections = Readonly<Record<string, boolean | undefined>>;
+/** Missing means unfinished. An empty local list is a completed negative check. */
+export interface Connections {
+  readonly opencode?: boolean;
+  readonly local?: readonly string[];
+}
 
-/** asks every familiar-only runtime's provider; a check that fails counts as not connected. */
 export async function checkConnections(
   signal?: AbortSignal,
 ): Promise<Connections> {
-  return Object.fromEntries(
-    await Promise.all(
-      familiarOnlyRuntimes.map(
-        async ({ id, check }) =>
-          [id, await check(signal).catch(() => false)] as const,
-      ),
-    ),
-  );
+  const [opencode, local] = await Promise.all([
+    checkOpencodeConnection(signal).catch(() => false),
+    checkLocalConnection(signal).catch(() => []),
+  ]);
+
+  return { opencode, local };
 }
 
-/** `checked` with what this process has already seen connected, which stands in for a check that hasn't answered. */
-export function withSeen(checked: Connections = {}): Connections {
-  return Object.fromEntries(
-    familiarOnlyRuntimes.map(({ id, seen }) => [id, seen() || checked[id]]),
-  );
+/** OpenRouter remembers a positive check. LM Studio may have stopped or changed models since the last one. */
+export function withSeen(checked: Connections): Connections {
+  return { ...checked, opencode: opencodeConnected() || checked.opencode };
 }
 
 /** why `runtime` runs only the models it lists. */
@@ -111,7 +97,9 @@ export function cost(runtime: string): string {
   );
 }
 
-export const familiarOnlyIds = familiarOnlyRuntimes.map(({ id }) => id);
+export const familiarOnlyIds: readonly string[] = familiarOnlyRuntimes.map(
+  ({ id }) => id,
+);
 
 /** a familiar-only runtime's models and families whatever its provider's state, for asking what it could run once offered. */
 export function allowlistCatalog(runtime: string): Catalog {
@@ -176,22 +164,38 @@ export function routingView(
   refusal?: string,
 ) {
   const pinned = familiarOnlyRuntimes.filter(({ id }) => installed(id));
+  const served = new Set(connected.local);
 
-  const offered = ({ id }: FamiliarOnlyRuntime) =>
-    !!connected[id] && refusal === undefined;
+  const offered = ({ id, models }: FamiliarOnlyRuntime) =>
+    refusal === undefined &&
+    (id === 'local'
+      ? models.some((model) => served.has(model.id))
+      : connected[id]);
 
   const familiarOnly = pinned.filter(offered);
+
+  const visible = (runtime: string, model: string) =>
+    runtime !== 'local' || served.has(model);
 
   const catalog: Catalog = {
     models: [
       ...snapshot.models,
-      ...familiarOnlyModels.filter(({ agent }) =>
-        familiarOnly.some(({ id }) => id === agent),
+      ...familiarOnly.flatMap(({ id: agent, models }) =>
+        models
+          .filter(({ id }) => visible(agent, id))
+          .map((model) => ({ ...model, agent })),
       ),
     ],
     latest: {
       ...snapshot.latest,
-      ...Object.fromEntries(familiarOnly.map(({ id, latest }) => [id, latest])),
+      ...Object.fromEntries(
+        familiarOnly.map(({ id, latest }) => [
+          id,
+          Object.fromEntries(
+            Object.entries(latest).filter(([, model]) => visible(id, model)),
+          ),
+        ]),
+      ),
     },
     familiarOnly: familiarOnly.map(({ id }) => id),
     explicitOnly: pinned.filter(({ explicit }) => explicit).map(({ id }) => id),

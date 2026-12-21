@@ -76,7 +76,7 @@ function ask(fields: {
 test('a familiar-only runtime is installed only when its pinned binary resolves', () => {
   const view = routingView(
     { agents: [], models: [], latest: {} },
-    { opencode: true, local: true },
+    { opencode: true, local: ['qwen/qwen4-35b-a3b'] },
     () => false,
   );
 
