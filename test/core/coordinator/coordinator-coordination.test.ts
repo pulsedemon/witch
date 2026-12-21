@@ -6,7 +6,7 @@ import { once } from 'node:events';
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setImmediate as nextTick } from 'node:timers/promises';
-import { beforeEach, test, vi } from 'vitest';
+import { beforeEach, test, vi, type TestContext } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import { ClaudeAdapter } from '../../../src/agents/claude/adapter.js';
 import type { TurnResult } from '../../../src/agents/types.js';
@@ -24,17 +24,24 @@ import {
 } from '../../fixtures/claude-adapter.js';
 import {
   driveTransfer,
+  pauseDiscovery,
   coordinationFixture,
   serveControlRequests,
+  transferExpiry,
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { writeMarker } from '../../fixtures/codex-markers.js';
 import { record } from '../../fixtures/store.js';
 import { harness } from '../../fixtures/review-harness.js';
-import { appears, until, within } from '../../fixtures/within.js';
+import { eventLog, onChange, within } from '../../fixtures/within.js';
 
 beforeEach(() => serveControlRequests());
+
+const claimsRequired =
+  /^Witch coordination update:\nClaim coordination is required/;
+
+const resent = 'Witch context, sent again after';
 
 test('a peer joining and leaving updates ongoing work without adding user input', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
@@ -48,7 +55,7 @@ test('a peer joining and leaving updates ongoing work without adding user input'
     await within(gate.entered, 5000, 'solo turn');
     const b = await start('B');
     await a.query();
-    await until('required policy', () => a.a.contextSteers.length === 1);
+    assert.equal(a.a.contextSteers.length, 1);
     assert.match(a.a.contextSteers[0]!, /--claim/);
 
     assert.match(
@@ -56,14 +63,15 @@ test('a peer joining and leaving updates ongoing work without adding user input'
       /Claim any unclaimed task already underway/,
     );
 
-    await b.claim('task:peer', 'Peer summary 291');
-    await a.query();
+    const summary = 'Peer summary 291';
+    assert.equal((await b.claim('task:peer', summary)).kind, 'claimed');
+    assert.equal((await a.query()).peers[0]?.claim?.summary, summary);
     assert.equal(a.a.contextSteers.length, 1);
-    assert.doesNotMatch(a.a.contextSteers[0]!, /Peer summary 291/);
+    assert.ok(!a.a.contextSteers[0]!.includes(summary));
     assert.equal((await a.claim('task:exports')).kind, 'claimed');
     await b.coordinator.close();
     await a.query();
-    await until('solo policy', () => a.a.contextSteers.length === 2);
+    assert.equal(a.a.contextSteers.length, 2);
     assert.match(a.a.contextSteers[1]!, /New work needs no claim/);
     assert.match(a.a.contextSteers[1]!, /--release/);
     assert.deepEqual(a.a.steers, []);
@@ -107,7 +115,7 @@ test('a peer arriving during prompt construction reaches the newly started turn'
     await a.query();
     release.resolve();
     await within(gate.entered, 5000, 'native send');
-    await until('late policy', () => a.a.contextSteers.length === 1);
+    assert.equal(a.a.contextSteers.length, 1);
     assert.match(a.a.inputs[0]!.context!, /New work needs no claim/);
     assert.match(a.a.contextSteers[0]!, /Claim coordination is required/);
     assert.equal(a.a.inputs[0]!.prompt, 'Original request');
@@ -132,9 +140,10 @@ test('a refused policy steer waits for fresh context on the next user turn', asy
     await within(gate.entered, 5000, 'solo turn');
     const b = await start('B');
     await a.query();
-    await until('refused policy', () => steer.mock.calls.length === 1);
-    await b.claim('task:peer', 'Changed summary');
-    await a.query();
+    assert.equal(steer.mock.calls.length, 1);
+    const summary = 'Changed summary';
+    assert.equal((await b.claim('task:peer', summary)).kind, 'claimed');
+    assert.equal((await a.query()).peers[0]?.claim?.summary, summary);
     assert.equal(steer.mock.calls.length, 1);
     assert.deepEqual(a.a.contextSteers, []);
     assert.deepEqual(a.coordinator.snapshot.queue, []);
@@ -157,6 +166,7 @@ test('a refused policy steer waits for fresh context on the next user turn', asy
 });
 
 test('a claim policy change during a /review correction turn is steered into it', async (t) => {
+  pauseDiscovery(vi.spyOn);
   const h = await harness(t);
 
   h.state.outcome = (round, { runtime }) =>
@@ -171,7 +181,9 @@ test('a claim policy change during a /review correction turn is steered into it'
   try {
     await within(gate.entered, 5000, 'the correction turn');
     await h.f.start('B');
-    await until('required policy', () => h.claude.contextSteers.length === 1);
+    await h.coordination.context();
+    assert.equal(h.claude.contextSteers.length, 1);
+    assert.match(h.claude.contextSteers[0]!, claimsRequired);
     assert.match(h.claude.contextSteers[0]!, /--claim/);
   } finally {
     gate.open();
@@ -205,10 +217,25 @@ test('a correction stopped before its input leaves its findings out of the repor
   });
 
   const reviewing = h.coordinator.review('plan.md');
-  await reached.promise;
-  const stopping = h.coordinator.interrupt();
-  held.resolve();
-  await stopping;
+
+  try {
+    const outcome = await within(
+      Promise.race([reached.promise, reviewing]),
+      5000,
+      'correction context read',
+    );
+
+    assert.equal(
+      outcome,
+      undefined,
+      `Review ended before the correction context read.\n${h.notices().join('\n')}`,
+    );
+  } finally {
+    const stopping = h.coordinator.interrupt();
+    held.resolve();
+    await stopping;
+  }
+
   await reviewing;
   assert.equal(h.correctionInputs().length, 0);
   await h.coordinator.send('after');
@@ -238,12 +265,11 @@ for (const finishFirst of [false, true]) {
       return accepted;
     };
 
-    const gate = new TurnGate();
-    a.a.gate = gate;
-    const sending = a.coordinator.send('Solo request');
+    a.a.gate = new TurnGate();
+    let sending = a.coordinator.send('Solo request');
 
     try {
-      await within(gate.entered, 5000, 'solo turn');
+      await within(a.a.gate.entered, 5000, 'solo turn');
       const b = await start('B');
       await a.query();
       await within(entered.promise, 5000, 'pending policy reply');
@@ -252,9 +278,11 @@ for (const finishFirst of [false, true]) {
       assert.equal(a.a.contextSteers.length, 1);
 
       if (finishFirst) {
-        gate.open();
+        a.a.gate.open();
         await sending;
-        await a.coordinator.send('Later solo request');
+        a.a.gate = new TurnGate();
+        sending = a.coordinator.send('Later solo request');
+        await within(a.a.gate.entered, 5000, 'later solo turn');
         assert.match(a.a.inputs[1]!.context!, /New work needs no claim/);
         assert.doesNotMatch(a.a.inputs[1]!.context!, /Control command:/);
         reply.resolve();
@@ -263,14 +291,15 @@ for (const finishFirst of [false, true]) {
         assert.equal(a.a.inputs.length, 2);
       } else {
         reply.resolve();
-        await until('corrected policy', () => a.a.contextSteers.length === 2);
+        await nextTick();
+        assert.equal(a.a.contextSteers.length, 2);
         assert.match(a.a.contextSteers[1]!, /New work needs no claim/);
       }
 
       assert.deepEqual(a.coordinator.snapshot.queue, []);
     } finally {
       reply.resolve();
-      gate.open();
+      a.a.gate.open();
       await sending;
     }
   });
@@ -289,12 +318,11 @@ test('unread coordination context never becomes queued user work', async (t) => 
     await within(gate.entered, 5000, 'solo turn');
     await start('B');
     await a.query();
-    await until('context update', () => a.a.contextSteers.length === 1);
+    assert.equal(a.a.contextSteers.length, 1);
     await a.coordinator.send('Real user follow-up');
     a.a.gate = undefined;
     await a.coordinator.interrupt();
     await sending;
-    await until('user follow-up', () => a.a.inputs.length >= 2);
 
     assert.deepEqual(
       a.a.inputs.map(({ prompt }) => prompt),
@@ -308,6 +336,12 @@ test('unread coordination context never becomes queued user work', async (t) => 
   }
 });
 
+async function waitForResend(coordinator: Coordinator) {
+  const pending = coordinator['turns'].contextResent;
+
+  if (pending) await within(pending, 3000, 'post-compaction context resend');
+}
+
 test('a compaction inside a turn keeps claim policy current', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
   const { start } = await unitCoordinationFixture(cleanup);
@@ -319,9 +353,12 @@ test('a compaction inside a turn keeps claim policy current', async (t) => {
   const compact = async () => {
     const before = a.a.contextSteers.length;
     a.a.sessions[0]!.options.onEvent({ type: 'compacted' });
-    await until('resent context', () => a.a.contextSteers.length > before);
+    await waitForResend(a.coordinator);
+    assert.ok(a.a.contextSteers.length > before);
+    const context = a.a.contextSteers.at(-1)!;
+    assert.ok(context.startsWith(resent));
 
-    return a.a.contextSteers.at(-1)!;
+    return context;
   };
 
   try {
@@ -329,15 +366,7 @@ test('a compaction inside a turn keeps claim policy current', async (t) => {
     assert.doesNotMatch(await compact(), /Claim coordination is required/);
     await start('B');
     await a.query();
-
-    await until('policy update', () =>
-      a.a.contextSteers.some((text) =>
-        /^Witch coordination update:\nClaim coordination is required/.test(
-          text,
-        ),
-      ),
-    );
-
+    assert.match(a.a.contextSteers.at(-1)!, claimsRequired);
     assert.match(await compact(), /Claim coordination is required/);
     assert.deepEqual(a.coordinator.snapshot.queue, []);
   } finally {
@@ -350,14 +379,9 @@ test('a compaction inside a turn keeps claim policy current', async (t) => {
   assert.match(a.a.inputs[1]!.context!, /Claim coordination is required/);
 });
 
-const claimsRequired =
-  /^Witch coordination update:\nClaim coordination is required/;
-
-const resent = 'Witch context, sent again after';
-
 type CoordinationFixture = Awaited<ReturnType<typeof unitCoordinationFixture>>;
 
-/** joins a peer while `build` restores context that has already captured the solo claim policy; returns once `updated`. */
+/** hold restoration of the solo policy until the peer's policy change reaches the session. */
 async function joinDuringRestoration(
   { memory, start }: CoordinationFixture,
   a: Awaited<ReturnType<CoordinationFixture['start']>>,
@@ -380,7 +404,7 @@ async function joinDuringRestoration(
     await within(entered.promise, 5000, 'restored context');
     await start('B');
     await a.query();
-    await until('policy update', updated);
+    assert.ok(updated(), 'policy update during restoration');
   } finally {
     release.resolve();
   }
@@ -397,10 +421,10 @@ for (const refusals of [0, 1])
       const a = await f.start();
       const native = a.a.sessions[0]!;
       const steer = native.session.steer.bind(native.session);
-      let refused = 0;
+      let attempts = 0;
 
       native.session.steer = async (prompt, options) =>
-        prompt.startsWith(resent) && refused++ < refusals
+        prompt.startsWith(resent) && attempts++ < refusals
           ? false
           : steer(prompt, options);
 
@@ -418,16 +442,16 @@ for (const refusals of [0, 1])
           () => a.a.contextSteers.some((text) => claimsRequired.test(text)),
         );
 
-        await until('stale resend', () =>
-          a.a.contextSteers.some((text) => text.startsWith(resent)),
-        );
+        await waitForResend(a.coordinator);
 
         const stale = a.a.contextSteers.findIndex((text) =>
           text.startsWith(resent),
         );
 
+        assert.equal(attempts, refusals + 1);
+        assert.ok(stale >= 0);
         assert.match(a.a.contextSteers[stale]!, /New work needs no claim/);
-        await until('correction', () => a.a.contextSteers.length > stale + 1);
+        assert.ok(a.a.contextSteers.length > stale + 1);
         assert.match(a.a.contextSteers.at(-1)!, claimsRequired);
       } finally {
         gate.open();
@@ -467,7 +491,8 @@ test('a peer that joins while a compaction hook reads context still leaves claim
     assert.match((await restored)!, /New work needs no claim/);
     const before = a.a.contextSteers.length;
     native.options.onEvent({ type: 'compacted' });
-    await until('correction', () => a.a.contextSteers.length > before);
+    await nextTick();
+    assert.ok(a.a.contextSteers.length > before);
     assert.match(a.a.contextSteers.at(-1)!, claimsRequired);
     assert.ok(!a.a.contextSteers.some((text) => text.startsWith(resent)));
   } finally {
@@ -527,11 +552,8 @@ test("a compaction hook's older policy is corrected once a manual compaction adm
     assert.equal(refused, attempts);
     a.a.refuseSteer = false;
     completed.resolve({ status: 'completed', text: '' });
-
-    await until('correction', () =>
-      claimsRequired.test(a.a.contextSteers.at(-1) ?? ''),
-    );
-
+    assert.equal(await within(compacting, 3000, 'manual compaction'), true);
+    assert.match(a.a.contextSteers.at(-1)!, claimsRequired);
     assert.ok(!a.a.contextSteers.some((text) => text.startsWith(resent)));
   } finally {
     completed.resolve({ status: 'completed', text: '' });
@@ -568,18 +590,11 @@ test('a coordination failure and its recovery inside a solo turn send no policy 
     assert.deepEqual(failed.unregistered, []);
     await writeFile(state, saved);
     await a.query();
-    const before = a.a.contextSteers.length;
+    assert.equal(a.a.contextSteers.length, 0);
     const b = await start('B');
     await a.query();
-
-    await until(
-      'claims update',
-      () =>
-        a.a.contextSteers.length > before &&
-        /Claim coordination is required/.test(a.a.contextSteers.at(-1)!),
-    );
-
     assert.equal(a.a.contextSteers.length, 1);
+    assert.match(a.a.contextSteers[0]!, claimsRequired);
 
     assert.ok(
       a.a.contextSteers[0]!.includes(b.coordinator.snapshot.conversation!.id),
@@ -590,20 +605,60 @@ test('a coordination failure and its recovery inside a solo turn send no policy 
   }
 });
 
-test('clear preserves the same exclusive claim while the native runtime reconnects', async (t) => {
+async function claimedPair(t: TestContext, reference: string) {
   const cleanup = orderedCleanup(t.onTestFinished);
+  pauseDiscovery(vi.spyOn);
   const f = await unitCoordinationFixture(cleanup);
   const owner = await f.start('A');
   const peer = await f.start('B');
-  const claimed = await owner.claim('task:clear');
-  assert.equal(claimed.kind, 'claimed');
+  assert.equal((await owner.claim(reference)).kind, 'claimed');
   const before = (await owner.query()).ownClaim;
   assert.ok(before);
+  const registry = peer.coordination['registry'];
+  const request = registry.requestTransfer.bind(registry);
+  const transfer = vi.spyOn(registry, 'requestTransfer');
+
+  const attempt = async () => {
+    let response: { refusal?: string } | { error: unknown } | undefined;
+
+    // let the owner answer the persisted request before the peer's first simulated poll.
+    transfer.mockImplementationOnce(async (...args) => {
+      const pending = await request(...args);
+
+      try {
+        await owner.coordination.context();
+        await owner.coordination['transfers']['handing'];
+        const { ownClaim } = owner.coordination.snapshot;
+        response = { refusal: ownClaim?.automaticTransfer?.refusal };
+      } catch (error) {
+        response = { error };
+      }
+
+      return pending;
+    });
+
+    const result = await driveTransfer(
+      () => peer.claim(reference),
+      () => transferExpiry(f.registry),
+    );
+
+    if (response && 'error' in response) throw response.error;
+    if (result.kind === 'error') throw new Error(result.message);
+
+    assert.ok(response?.refusal, 'missing automatic transfer refusal');
+
+    return result;
+  };
+
+  return { owner, before, attempt };
+}
+
+test('clear preserves the same exclusive claim while the native runtime reconnects', async (t) => {
+  const { owner, before, attempt } = await claimedPair(t, 'task:clear');
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   owner.a.beforeConnect = holdConnect(entered, release);
   const clearing = owner.coordinator.clear();
-  const attempt = () => driveTransfer(() => peer.claim('task:clear'));
 
   try {
     await within(entered.promise, 3000, 'the clear reconnect');
@@ -619,13 +674,7 @@ test('clear preserves the same exclusive claim while the native runtime reconnec
 });
 
 test('a model refused while disconnected keeps the exclusive claim', async (t) => {
-  const cleanup = orderedCleanup(t.onTestFinished);
-  const f = await unitCoordinationFixture(cleanup);
-  const owner = await f.start('A');
-  const peer = await f.start('B');
-  assert.equal((await owner.claim('task:model')).kind, 'claimed');
-  const before = (await owner.query()).ownClaim;
-  assert.ok(before);
+  const { owner, before, attempt } = await claimedPair(t, 'task:model');
   await owner.a.sessions.at(-1)!.session.close();
   owner.a.invalidModel = 'a-typo';
 
@@ -634,7 +683,7 @@ test('a model refused while disconnected keeps the exclusive claim', async (t) =
     /Unknown model/,
   );
 
-  assert.equal((await peer.claim('task:model')).kind, 'conflict');
+  assert.equal((await attempt()).kind, 'conflict');
   assert.deepEqual((await owner.query()).ownClaim, before);
 });
 
@@ -809,15 +858,17 @@ for (const name of ['claude', 'codex'] as const) {
         new URL(`../../fixtures/${name}.mjs`, import.meta.url),
       );
 
+      const files = eventLog<string>();
       let child: ChildProcessWithoutNullStreams | undefined;
 
       const launch = (signal?: AbortSignal) => {
         const spawned = spawn(
           process.execPath,
           [executable, name === 'claude' ? 'background' : 'brews'],
-          { cwd, stdio: 'pipe', signal },
-        );
+          { cwd, stdio: ['pipe', 'pipe', 'pipe', 'ipc'], signal },
+        ) as ChildProcessWithoutNullStreams;
 
+        spawned.on('message', files.record);
         child ??= spawned;
 
         return spawned;
@@ -844,9 +895,10 @@ for (const name of ['claude', 'codex'] as const) {
         turn = coordinator.send('initial');
 
         if (name === 'claude') {
-          await until(
-            'initial Claude reply',
+          await onChange(
+            coordinator.subscribe,
             () => coordinator.snapshot.skills[0]?.name === 'result-1',
+            'initial Claude reply',
           );
 
           const emit = frameWriter(
@@ -883,7 +935,10 @@ for (const name of ['claude', 'codex'] as const) {
 
           assert.equal(coordinator.snapshot.backgroundCommands.length, 1);
         } else {
-          await appears(join(cwd, 'turn-1.json'), 'Codex turn');
+          await files.received(
+            (file) => file === 'turn-1.json',
+            'Codex turn marker',
+          );
 
           await writeMarker(cwd, 'events-1.json', [
             {
@@ -903,12 +958,16 @@ for (const name of ['claude', 'codex'] as const) {
           ]);
 
           await within(turn, 5000, 'Codex main reply');
+          assert.ok(coordinator.snapshot.completedTurn);
         }
 
-        await until('running familiar', () =>
-          coordinator.snapshot.subagents.some(
-            ({ status }) => status === 'running',
-          ),
+        await onChange(
+          coordinator.subscribe,
+          () =>
+            coordinator.snapshot.subagents.some(
+              ({ status }) => status === 'running',
+            ),
+          'running familiar',
         );
 
         assert.equal(coordinator.pentacle.active, true);
@@ -1121,9 +1180,10 @@ for (const name of ['claude', 'codex'] as const) {
         const sending = coordinator.send(prompt);
 
         if (name === 'codex') {
-          await until(
-            'fixture approval',
+          await onChange(
+            coordinator.subscribe,
             () => coordinator.snapshot.requests.length > 0,
+            'fixture approval',
           );
 
           await coordinator.respond(coordinator.snapshot.requests[0]!.id, {
