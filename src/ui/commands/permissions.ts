@@ -3,6 +3,17 @@ import type { Snapshot } from '../../core/snapshot.js';
 
 const indented = (lines: readonly string[]) => lines.map((line) => `  ${line}`);
 
+/**
+ * a row that holds a native value: a control character or line break shows as its escape, so it neither styles the page
+ * nor starts a row of its own, and a backslash is doubled, so an escape on the page is never a name's own text.
+ */
+const literal = (row: string) =>
+  row.replace(/[\\\p{Cc}\p{Zl}\p{Zp}]/gu, (character) =>
+    character === '\\'
+      ? '\\\\'
+      : `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  );
+
 /** the page `/permissions` opens: what the live session's runtime confirmed, and what stands in the way. */
 export function permissionsPage({
   native,
@@ -32,7 +43,7 @@ export function permissionsPage({
           ...(state.restrictions.length
             ? ['Notes:', ...indented(state.restrictions)]
             : []),
-        ];
+        ].map(literal);
 
   return [
     ...session,

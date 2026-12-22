@@ -160,7 +160,14 @@ const sandbox = z.discriminatedUnion('type', [
     networkAccess: z.boolean().default(false),
   }),
   z.object({ type: z.literal('dangerFullAccess') }),
-  z.object({ type: z.literal('externalSandbox') }),
+  z.object({
+    type: z.literal('externalSandbox'),
+    // `restricted` or `enabled`, read as the flag the other variants carry
+    networkAccess: z
+      .enum(['restricted', 'enabled'])
+      .default('restricted')
+      .transform((access) => access === 'enabled'),
+  }),
 ]);
 
 const report = z.object({
@@ -175,7 +182,9 @@ const report = z.object({
   cwd: z.string().optional(),
   workspace: z.array(z.string()).optional(),
   selected: z
-    .array(z.object({ id: z.string(), paths: z.array(z.string()) }))
+    .array(
+      z.object({ id: z.string(), cwd: z.string(), roots: z.array(z.string()) }),
+    )
     .optional(),
 });
 
@@ -229,7 +238,8 @@ export function reported(
         ? previous?.selected
         : selected?.map((environment) => ({
             id: environment.environmentId,
-            paths: [environment.cwd, ...environment.runtimeWorkspaceRoots],
+            cwd: environment.cwd,
+            roots: environment.runtimeWorkspaceRoots,
           })),
   }).data;
 }
@@ -272,12 +282,22 @@ function writable(
 
   switch (sandbox.type) {
     case 'workspaceWrite': {
+      // workspace roots only fill in `:workspace_roots`, which the built-in workspace profile is known to grant;
+      // under another profile they are inputs it may never use
+      const granted =
+        actual.activePermissionProfile?.id === automaticReview.permissions;
+
+      const paths = ({ cwd, roots }: (typeof selected)[number]) => [
+        cwd,
+        ...(granted ? roots : []),
+      ];
+
       const local = [
         ...(actual.cwd === undefined ? [] : [actual.cwd]),
-        ...selected.flatMap(({ id, paths }) =>
-          id === localEnvironment ? paths : [],
+        ...selected.flatMap((environment) =>
+          environment.id === localEnvironment ? paths(environment) : [],
         ),
-        ...(actual.workspace ?? []),
+        ...(granted ? (actual.workspace ?? []) : []),
         ...(sandbox.excludeSlashTmp ? [] : ['/tmp']),
         ...sandbox.writableRoots,
       ];
@@ -287,10 +307,12 @@ function writable(
         ...(sandbox.excludeTmpdirEnvVar
           ? []
           : ["the temporary directory Codex's TMPDIR names"]),
-        ...selected.flatMap(({ id, paths }) =>
-          id === localEnvironment
+        ...selected.flatMap((environment) =>
+          environment.id === localEnvironment
             ? []
-            : paths.map((path) => `${path} (environment ${id})`),
+            : paths(environment).map(
+                (path) => `${path} (environment ${environment.id})`,
+              ),
         ),
       ];
 

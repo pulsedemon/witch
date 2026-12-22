@@ -5,7 +5,11 @@ import { setImmediate as tick } from 'node:timers/promises';
 import { test, vi } from 'vitest';
 import type { Query } from '@anthropic-ai/claude-agent-sdk';
 import { ClaudeModes } from '../../../src/agents/claude/permission-mode.js';
-import type { AgentEvent, SessionOptions } from '../../../src/agents/types.js';
+import type {
+  AgentEvent,
+  SessionInfo,
+  SessionOptions,
+} from '../../../src/agents/types.js';
 import { writeJson } from '../../../src/persistence/json.js';
 import { jsonLines, launcher } from '../../fixtures/claude-adapter.js';
 import { hookDriver } from '../../fixtures/claude-hooks.js';
@@ -336,6 +340,43 @@ test('the first mode Claude names is considered once, whenever it arrives around
     await tick();
     assert.deepEqual(asked, ['auto'], `named after ${ticks} microtasks`);
   }
+});
+
+test('a mode Claude first names after the connect shows at once, ahead of the outcome of the request for auto', async () => {
+  const reply = Promise.withResolvers<{ mode: string }>();
+
+  const query = {
+    setPermissionMode: () => reply.promise,
+  } as unknown as Query;
+
+  const published: Partial<SessionInfo>[] = [];
+
+  const modes = new ClaudeModes(
+    { autoReview: true } as SessionOptions,
+    () => query,
+    () => '',
+    (info) => published.push(info),
+  );
+
+  await modes.initialize({});
+
+  assert.deepEqual(published.at(-1)!.permissions!.access, [
+    'Access is unknown.',
+  ]);
+
+  modes.status('acceptEdits');
+  // nothing awaited: Claude's own report is on the page while the request is out
+  assert.equal(published.at(-1)!.permissionMode, 'acceptEdits');
+
+  assert.deepEqual(published.at(-1)!.permissions!.access, [
+    'Edits in the working directories run without asking.',
+    'Commands ask unless a rule allows them.',
+  ]);
+
+  reply.resolve({ mode: 'auto' });
+  await tick();
+  assert.equal(published.at(-1)!.permissionMode, 'auto');
+  assert.equal(published.at(-1)!.permissions!.inForce, true);
 });
 
 test('a later status message changes the report in both directions', async () => {

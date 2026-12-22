@@ -113,6 +113,29 @@ test("a session that differs from what Witch asked and still has the runtime's r
   assert.doesNotMatch(lines.join('\n'), /without automatic review/);
 });
 
+test("a control character or line break in a native value shows as its escape, on the value's own row", () => {
+  const lines = page(
+    native({
+      inForce: true,
+      access: [],
+      // a line break, and a name that already holds the text of that line break's escape
+      roots: ['/work/a\nb', '/work/a\\u000ab', '/work/\u001b[31mred'],
+      restrictions: ['Claude rejected auto mode (bell\u0007).'],
+    }),
+  );
+
+  assert.deepEqual(lines.slice(0, 8), [
+    'Codex runs under automatic review.',
+    'Approval mode: on-request / auto_review, profile :workspace',
+    'Writable without review:',
+    '  /work/a\\u000ab',
+    '  /work/a\\\\u000ab',
+    '  /work/\\u001b[31mred',
+    'Notes:',
+    '  Claude rejected auto mode (bell\\u0007).',
+  ]);
+});
+
 test('the page without a session, or with one that reports no permission state, says so', () => {
   assert.equal(
     page()[0],

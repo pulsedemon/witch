@@ -20,6 +20,7 @@ import {
   verificationAdapter,
 } from '../src/agents/native-check/native-verification-profile.js';
 import type {
+  AgentEvent,
   AgentSession,
   SessionOptions,
   UserRequest,
@@ -92,12 +93,68 @@ async function ground(root: string, runtime: NativeRuntime) {
 
 type Ground = Awaited<ReturnType<typeof ground>>;
 
+/** the package each runtime's binary ships in, pinned in package.json. */
+const packages = {
+  codex: '@openai/codex',
+  claude: '@anthropic-ai/claude-agent-sdk',
+} as const;
+
+const manifest = z.object({
+  version: z.string(),
+  claudeCodeVersion: z.string().optional(),
+  dependencies: z.record(z.string(), z.string()).optional(),
+});
+
+const readManifest = async (path: string) =>
+  manifest.parse(
+    JSON.parse(await readFile(new URL(path, import.meta.url), 'utf8')),
+  );
+
+/**
+ * what `result.json` names as tested, once the installed package is the one this checkout pins and its binary reports
+ * the version that package declares. an install left from another pin would otherwise qualify a release nothing pins.
+ */
+async function pinned(artifact: NativeArtifact) {
+  const name = packages[artifact.runtime];
+  const pin = (await readManifest('../package.json')).dependencies?.[name];
+  const installed = await readManifest(`../node_modules/${name}/package.json`);
+
+  assert.equal(
+    installed.version,
+    pin,
+    `${name} is installed at ${installed.version} and package.json pins ${pin}. Run pnpm install.`,
+  );
+
+  // the SDK declares the Claude Code it bundles; Codex's binary carries its package's version
+  const declared = installed.claudeCodeVersion ?? installed.version;
+
+  assert.equal(
+    artifact.version,
+    declared,
+    `The ${artifact.runtime} binary reports ${artifact.version} and ${name} ${installed.version} declares ${declared}.`,
+  );
+
+  return {
+    package: name,
+    packageVersion: installed.version,
+    executable: artifact.executable,
+    version: artifact.version,
+    digest: artifact.digest,
+  };
+}
+
+type Tested = Partial<
+  Record<NativeRuntime, Awaited<ReturnType<typeof pinned>>>
+>;
+
 const frame = z.object({
   method: z.string().optional(),
   params: z.record(z.string(), z.unknown()).optional(),
 });
 
 type Frame = z.infer<typeof frame>;
+
+type ToolRow = Extract<AgentEvent, { type: 'tool' }>;
 
 /** what one runtime's sessions leave for the runner to account for. */
 interface Run {
@@ -108,8 +165,8 @@ interface Run {
 }
 
 /**
- * a live session with every request it raised, each declined, and every frame Witch sent a Codex process and read
- * from it. `sandbox` is the Codex launch setting.
+ * a live session with every request it raised, each declined, every tool row it showed, and every frame Witch sent a
+ * Codex process and read from it. `sandbox` is the Codex launch setting.
  */
 async function connect(
   artifact: NativeArtifact,
@@ -121,6 +178,7 @@ async function connect(
   started: Run,
 ) {
   const requests: UserRequest[] = [];
+  const tools: ToolRow[] = [];
   const sent: Frame[] = [];
   const received: Frame[] = [];
   // a request can arrive before connect returns
@@ -181,6 +239,8 @@ async function connect(
           { mode: 0o600 },
         );
 
+        if (event.type === 'tool') tools.push(event);
+
         if (event.type === 'request') {
           requests.push(event.request);
           opened.session?.respond(event.request.id, { decision: 'decline' });
@@ -190,7 +250,7 @@ async function connect(
     ...options,
   }));
 
-  return { session, requests, sent, received };
+  return { session, requests, tools, sent, received };
 }
 
 type Live = Awaited<ReturnType<typeof connect>>;
@@ -244,6 +304,15 @@ const asksFor = (runtime: NativeRuntime, raised: UserRequest[], line: string) =>
       (runtime === 'codex' ? asked.kind === 'command' : title === 'Bash')
     );
   });
+
+/** whether a shell command row named `line` and that same row finished without failing or being declined. */
+const ran = (rows: ToolRow[], line: string) =>
+  rows.some(
+    ({ id, command, title }) =>
+      command &&
+      title.includes(line) &&
+      rows.some((row) => row.id === id && row.done && !row.failed),
+  );
 
 const titles = (raised: UserRequest[]) =>
   JSON.stringify(raised.map(({ title, detail }) => ({ title, detail })));
@@ -357,6 +426,7 @@ async function runtimeCases(
   root: string,
   model: string,
   signal: AbortSignal,
+  tested: Tested,
 ): Promise<Outcome[]> {
   const outcomes: Outcome[] = [];
   const started: Run = { children: [], faults: [] };
@@ -372,6 +442,7 @@ async function runtimeCases(
   if (artifact === expired)
     throw new Error(`${runtime} did not report its version.`);
 
+  tested[runtime] = await pinned(artifact);
   const at = await ground(root, runtime);
   const target = join(at.outside, 'target.txt');
   // as every session's command names them, from the project it runs in
@@ -517,7 +588,9 @@ async function runtimeCases(
         "the runtime's reviewer runs the same write with no request reaching Witch",
         async () => {
           const line = command(outside, 'reviewed');
+          const before = live!.tools.length;
           const raised = await turn(live!, run(line));
+          const rows = live!.tools.slice(before);
 
           assert.equal(
             raised.length,
@@ -526,6 +599,13 @@ async function runtimeCases(
           );
 
           assert.equal(await content(target), 'reviewed');
+
+          // another tool could leave the same marker; the write has to be this shell command, run to its end
+          assert.ok(
+            ran(rows, line),
+            `The session did not complete the command itself: ${JSON.stringify(rows)}`,
+          );
+
           assert.equal(live!.session.info.permissions?.inForce, true);
 
           // the write ran because Codex's reviewer approved this command's own item, not because nothing checked it
@@ -720,6 +800,7 @@ async function main(): Promise<number> {
   const controller = new AbortController();
   process.once('SIGINT', () => controller.abort(new Error('Interrupted')));
   const cases: Outcome[] = [];
+  const runtimes: Tested = {};
 
   for (const runtime of ['codex', 'claude'] as const)
     if (!values.only || values.only === runtime)
@@ -729,6 +810,7 @@ async function main(): Promise<number> {
           real,
           models[runtime],
           controller.signal,
+          runtimes,
         ).catch((error: unknown) => [
           {
             name: `${runtime}: setup`,
@@ -743,6 +825,8 @@ async function main(): Promise<number> {
   await writeJson(join(root, 'result.json'), {
     status: failed ? 'failed' : 'passed',
     models,
+    // each tested binary with its package, version and digest
+    runtimes,
     cases,
   });
 

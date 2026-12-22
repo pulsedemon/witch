@@ -311,6 +311,64 @@ test('a directory Witch asked for is listed as writable only when Codex reports 
   }
 });
 
+test('a workspace root counts as writable only under the :workspace profile', async () => {
+  const f = await open({
+    permissionScript: {
+      mismatch: {
+        activePermissionProfile: { id: 'mine' },
+        sandbox: { type: 'workspaceWrite', writableRoots: ['/explicit'] },
+      },
+    },
+  });
+
+  try {
+    const { roots, restrictions } = f.state()!;
+    // the thread's directory and the roots the sandbox names are Codex's report; the workspace roots only fill in a
+    // profile entry that `mine` may not have
+    assert.ok(roots!.includes(f.cwd));
+    assert.ok(roots!.includes('/explicit'));
+
+    for (const directory of ['/shared/global', '/shared/project'])
+      assert.ok(!roots!.includes(directory), `${directory} is listed`);
+
+    assert.deepEqual(restrictions, [
+      'Codex reported a different permission profile.',
+      'Codex did not report these requested directories as writable: /shared/global, /shared/project.',
+    ]);
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
+test('an external sandbox that enables the network says so', async () => {
+  const f = await open({ mode: 'brews' });
+  const note = 'The native sandbox allows network access.';
+
+  const settings = (networkAccess: string) =>
+    f.emit({
+      method: 'thread/settings/updated',
+      params: {
+        threadId: 'native-thread',
+        threadSettings: {
+          model: 'model-a',
+          effort: 'low',
+          ...automatic,
+          activePermissionProfile: { id: ':workspace' },
+          sandboxPolicy: { type: 'externalSandbox', networkAccess },
+        },
+      },
+    });
+
+  try {
+    await settings('enabled');
+    assert.ok(f.state()!.restrictions.includes(note));
+    await settings('restricted');
+    assert.ok(!f.state()!.restrictions.includes(note));
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
 for (const [method, reason] of [
   ['config/read', 'Witch could not read the Codex configuration.'],
   [
@@ -469,9 +527,11 @@ for (const reload of [false, true])
 
       assert.equal(f.state()!.inForce, false);
 
+      // another profile is not known to grant the workspace roots, so the directories Witch asked for are unverified
       assert.deepEqual(f.state()!.restrictions, [
         'Codex reported a different approvals reviewer.',
         'Codex reported a different permission profile.',
+        'Codex did not report these requested directories as writable: /shared/global, /shared/project.',
       ]);
 
       assert.equal(f.session.info.permissionMode, 'on-request / user');

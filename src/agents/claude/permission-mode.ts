@@ -208,8 +208,10 @@ class AutoMode {
 
     if (!this.opened) return;
 
-    // a session that named no mode as it opened is considered when it first names one
+    // a session that named no mode as it opened is considered when it first names one, which shows at once, ahead of
+    // the request's outcome
     if (!this.considered) {
+      this.report();
       void this.request().then(this.report);
 
       return;

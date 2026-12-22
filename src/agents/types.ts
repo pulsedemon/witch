@@ -348,7 +348,7 @@ export const userRequestSchema = z.object({
   survivesTurn: z.boolean().optional(),
   /** the request opens on its decline choice and takes no one-key approval. */
   declineFirst: z.boolean().optional(),
-  /** an approval's warning, shown on its own rows beside the choices, so it is on screen whenever they are. */
+  /** an approval's warning, shown on the rows the view has above the choices; Allow once needs all of it on screen. */
   warning: z.string().optional(),
   schema: z.record(z.string(), z.unknown()).optional(),
   url: z.string().optional(),
