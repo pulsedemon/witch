@@ -43,16 +43,16 @@ import { noFollowAny, openWithoutSymlinks } from './open-file.js';
 const execute = promisify(execFile);
 
 const cleanup = `
-my ($directory, $name, $flags) = @ARGV;
+my ($directory, $name, $flags, @parts) = @ARGV;
 my @directories;
-for my $part ('replies', 'inbox') {
+for my $part (@parts) {
   sysopen(my $handle, "$directory/$part", $flags)
     or die "Cannot open $part: $!";
   push @directories, $handle;
 }
 for my $handle (@directories) {
   chdir($handle) or die "Cannot enter mailbox directory: $!";
-  unlink($name) or $!{ENOENT} or die "Cannot remove expired control file: $!";
+  unlink($name) or $!{ENOENT} or die "Cannot remove control file: $!";
   close($handle) or die "Cannot close mailbox directory: $!";
 }
 `;
@@ -210,6 +210,50 @@ function read(file: string, protectedRead: boolean) {
     : readText(file).catch(missing);
 }
 
+/** removes an exchange's files in `parts` order, stopping at the first failure; directory handles keep deletion inside the mailbox if a parent path is replaced. */
+async function removeExchange(
+  directory: string,
+  id: string,
+  parts: readonly ('inbox' | 'replies')[],
+): Promise<void> {
+  if (process.platform === 'linux') {
+    const directories: FileHandle[] = [];
+
+    try {
+      for (const part of parts)
+        directories.push(
+          await openWithoutSymlinks(
+            join(directory, part),
+            constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NONBLOCK,
+          ),
+        );
+
+      for (const handle of directories)
+        await files.rm(`/proc/self/fd/${handle.fd}/${id}.json`, {
+          force: true,
+        });
+    } finally {
+      await Promise.all(directories.map((handle) => handle.close()));
+    }
+
+    return;
+  }
+
+  await execute('/usr/bin/perl', [
+    '-e',
+    cleanup,
+    directory,
+    `${id}.json`,
+    String(
+      constants.O_RDONLY |
+        constants.O_DIRECTORY |
+        constants.O_NONBLOCK |
+        noFollowAny,
+    ),
+    ...parts,
+  ]);
+}
+
 function sameFile(a: Stats, b: Stats | undefined): boolean {
   return a.dev === b?.dev && a.ino === b.ino && a.birthtimeMs === b.birthtimeMs;
 }
@@ -321,12 +365,14 @@ export async function callControl(
   // a slow write spends the deadline before the host can see the request, so the failure says so
   const wrote = Date.now() - writing;
 
-  /** the inbox entry first, so the host can't take a request already reported withdrawn. */
+  /** the inbox entry first, so the host can't take a request already reported withdrawn. a version 1 call removes by path, as it reads its reply. */
   const clean = async () => {
-    const removal = (async () => {
-      await files.rm(inbox, { force: true });
-      await files.rm(reply, { force: true });
-    })();
+    const removal = arbitrated
+      ? removeExchange(binding.directory, request.id, ['inbox', 'replies'])
+      : (async () => {
+          await files.rm(inbox, { force: true });
+          await files.rm(reply, { force: true });
+        })();
 
     // a stalled or failed removal is abandoned to the host's expiry or scratch reclamation rather than changing the result
     await Promise.race([
@@ -627,43 +673,8 @@ export class ControlHost {
     this.timer.unref();
   }
 
-  /** directory handles keep deletion inside the mailbox if a parent path is replaced. */
-  private async expire(id: string): Promise<void> {
-    if (process.platform === 'linux') {
-      const directories: FileHandle[] = [];
-
-      try {
-        for (const part of ['replies', 'inbox'])
-          directories.push(
-            await openWithoutSymlinks(
-              join(this.directory, part),
-              constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NONBLOCK,
-            ),
-          );
-
-        for (const handle of directories)
-          await files.rm(`/proc/self/fd/${handle.fd}/${id}.json`, {
-            force: true,
-          });
-      } finally {
-        await Promise.all(directories.map((handle) => handle.close()));
-      }
-
-      return;
-    }
-
-    await execute('/usr/bin/perl', [
-      '-e',
-      cleanup,
-      this.directory,
-      `${id}.json`,
-      String(
-        constants.O_RDONLY |
-          constants.O_DIRECTORY |
-          constants.O_NONBLOCK |
-          noFollowAny,
-      ),
-    ]);
+  private expire(id: string): Promise<void> {
+    return removeExchange(this.directory, id, ['replies', 'inbox']);
   }
 
   /** creates the request's reply file, which only one of this host and a withdrawing client can win; `undefined` when the client did, or already cleaned up. */

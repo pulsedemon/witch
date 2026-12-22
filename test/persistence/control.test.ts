@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { closeSync, constants, promises as files, openSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  promises as files,
+  openSync,
+  renameSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { basename, join } from 'node:path';
 import { test, vi } from 'vitest';
 import { setImmediate } from 'node:timers/promises';
@@ -340,6 +348,40 @@ for (const redirect of ['file', 'inbox'] as const) {
     }
   });
 }
+
+for (const redirect of ['inbox', 'replies'] as const)
+  test(`a version 2 client's cleanup cannot delete through a redirected ${redirect}`, async () => {
+    const bound = await binding();
+    await exchange(bound);
+    const target = await scratch('witch-control-cleanup-target-');
+    let name = '';
+
+    // the redirect lands after validation and before the removals
+    const calling = callControl(
+      bound,
+      { kind: 'peers' },
+      Date.now() + 5000,
+      undefined,
+      true,
+      () => {
+        const directory = join(bound.directory, redirect);
+        renameSync(directory, `${directory}-original`);
+        writeFileSync(join(target, name), 'untouched');
+        symlinkSync(target, directory);
+      },
+    );
+
+    const id = await published(bound);
+    name = `${id}.json`;
+
+    await writeJson(join(bound.directory, 'replies', name), {
+      kind: 'released',
+      id,
+    });
+
+    assert.equal((await calling).kind, 'released');
+    assert.equal(await files.readFile(join(target, name), 'utf8'), 'untouched');
+  });
 
 test('the host cannot create a reply through a redirected parent', async () => {
   const bound = await binding();

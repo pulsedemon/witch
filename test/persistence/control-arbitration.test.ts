@@ -21,7 +21,12 @@ import type {
 import { writeJson } from '../../src/persistence/json.js';
 import { binding, envelope } from '../fixtures/control-host.js';
 import { descriptorPath } from '../fixtures/descriptor-path.js';
+import { perl } from '../fixtures/held-perl.js';
 import { eventually, settled, until, within } from '../fixtures/within.js';
+
+vi.mock('node:child_process', async (original) =>
+  (await import('../fixtures/held-perl.js')).heldPerl(original),
+);
 
 vi.mock('../../src/persistence/control-window.js', () => ({
   controlWindow: 400,
@@ -212,19 +217,29 @@ function stallRemovals(held?: () => void) {
   // synced before the rm spy exists, so json.ts keeps its own rm and a failed publication's cleanup is not held
   syncBuiltinESMExports();
 
+  const hold = async () => {
+    holding = true;
+    held?.();
+    await release.promise;
+  };
+
   const removal = vi
     .spyOn(files, 'rm')
     .mockImplementation(async (...args: Parameters<typeof files.rm>) => {
-      holding = true;
-      held?.();
-      await release.promise;
+      await hold();
 
       return rm(...args);
     });
 
+  // macOS removes through a perl child
+  perl.hold = async (file) => {
+    if (file === '/usr/bin/perl') await hold();
+  };
+
   // restored before the sync, so no named builtin export keeps the timer spy
   onTestFinished(() => {
     release.resolve();
+    perl.hold = undefined;
     removal.mockRestore();
     timer.mockRestore();
     syncBuiltinESMExports();
@@ -812,18 +827,15 @@ test('a failed inbox removal after a withdrawal leaves the reply in place', asyn
   const bound = await binding();
   await files.mkdir(inbox(bound));
   await files.mkdir(replies(bound));
-  const remove = files.rm;
+  const call = callControl(bound, { kind: 'peers' }, 1300, undefined, true);
 
-  vi.spyOn(files, 'rm').mockImplementation(
-    async (...args: Parameters<typeof files.rm>) => {
-      if (String(args[0]).startsWith(inbox(bound)))
-        throw new Error('inbox removal failed');
-
-      return remove(...args);
-    },
+  await until('the published request', async () =>
+    (await entries(inbox(bound))).some((name) => name.endsWith('.json')),
   );
 
-  const call = callControl(bound, { kind: 'peers' }, 1300, undefined, true);
+  // a read-only directory refuses the unlink on both platforms' removal paths
+  await files.chmod(inbox(bound), 0o500);
+  onTestFinished(() => files.chmod(inbox(bound), 0o700));
   vi.setSystemTime(1300);
   await assert.rejects(call, ControlWithdrawn);
   assert.equal((await entries(replies(bound))).length, 1);
