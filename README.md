@@ -191,8 +191,9 @@ Dependabot opens one weekly pull request that bumps the Claude and Codex pins, a
 
 1. ci runs typecheck, the replays and the schema guard in [native-pins.test.ts](test/agents/native-pins.test.ts). When the guard fails, `pnpm native:schema`, run with `WITCH_CODEX_EXECUTABLE` unset, writes the pinned Codex's experimental schema over `test/fixtures/native/codex/protocol.schema.json`; compare the diff with the interface table above.
 2. Install dependencies in both the bump branch checkout and a separate checkout of `main`. Set `main_checkout` to the path of the `main` checkout. From the bump branch, run `pnpm native:check --runtime "$runtime" --previous-root "$main_checkout" --out "$(mktemp -d -p "$TMPDIR")/check" --allow-account-usage` once with `runtime=claude` and once with `runtime=codex`.
-3. Recapture fixtures only when a replay or live check fails, as below.
-4. After merging, run `/restart` in each open Witch session; [native runtime versions](docs/rules.md#native-runtime-versions) says what a session that hasn't restarted can lose.
+3. From the bump branch, with the account usage confirmed, run `pnpm test:integration:permissions --out <new directory> --allow-account-usage`, with `--out` outside the temporary directories. Step 2 runs its answer checks without [automatic review](docs/rules.md#automatic-review) and the replays check only the request's shape, so this is the step that shows both pinned runtimes still apply it.
+4. Recapture fixtures only when a replay or live check fails, as below.
+5. After merging, run `/restart` in each open Witch session; [native runtime versions](docs/rules.md#native-runtime-versions) says what a session that hasn't restarted can lose.
 
 Before capturing new evidence, confirm the account usage. Create a task directory under Witch scratch with `mktemp -d -p "$TMPDIR"`. Generate both schema variants into new directories there with the pinned Codex, with `WITCH_CODEX_EXECUTABLE` unset:
 

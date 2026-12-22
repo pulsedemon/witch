@@ -43,8 +43,13 @@ export class CodexPermissions {
       ...details,
       inForce,
       restrictions: [
-        // a thread Witch asked nothing of is native by choice, so only its reasons are listed
-        ...(inForce ? [] : this.reasons.length ? this.reasons : differing),
+        ...differing,
+        // why the open carried none of Witch's settings, apart from how the thread's settings differ now
+        ...(!inForce && this.reasons.length
+          ? [
+              `Witch's settings were left out when the thread opened: ${this.reasons.join(' ')}`,
+            ]
+          : []),
         ...details.restrictions,
       ],
     };

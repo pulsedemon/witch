@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { tmpdir } from 'node:os';
 import { test, vi } from 'vitest';
 import type { RpcMessage } from '../../../src/agents/codex/json-rpc.js';
 import { close, fixture } from '../../fixtures/codex-adapter.js';
@@ -16,6 +17,13 @@ const discovery = [
   'permissionProfile/list',
   'configRequirements/read',
 ];
+
+/** the report of a thread opened without overrides by a fixture that scripts no native settings. */
+const incomplete = 'Codex did not report complete permission settings.';
+
+/** how the page gives the reasons an open carried none of Witch's settings. */
+const leftOut = (reason: string) =>
+  `Witch's settings were left out when the thread opened: ${reason}`;
 
 /** a model whose window differs from the configured one, so choosing another model reloads the thread. */
 const reloading = {
@@ -86,6 +94,14 @@ for (const resumed of [false, true])
       assert.match(state.reviewer!, /^Codex reviews requests/);
       assert.ok(state.roots!.includes(f.cwd));
       assert.ok(state.roots!.includes(extra));
+      assert.ok(state.roots!.includes('/tmp'));
+
+      // Codex resolves TMPDIR in its own process, so the directory Witch's own names is not listed on its behalf
+      assert.ok(
+        state.roots!.includes("the temporary directory Codex's TMPDIR names"),
+      );
+
+      assert.ok(!state.roots!.includes(tmpdir()));
       assert.equal(f.session.info.permissionProfile, ':workspace');
     } finally {
       await close(f.session, f.cwd);
@@ -171,7 +187,7 @@ for (const [name, options, reason] of [
     try {
       assert.deepEqual(f.requests('thread/start').map(asked), [{}]);
       assert.equal(f.state()!.inForce, false);
-      assert.equal(f.state()!.restrictions[0], reason);
+      assert.deepEqual(f.state()!.restrictions, [incomplete, leftOut(reason)]);
     } finally {
       await close(f.session, f.cwd);
     }
@@ -216,6 +232,49 @@ test("a thread Witch asked nothing of is under automatic review when Codex's own
     assert.match(state.reviewer!, /^Codex reviews requests/);
     assert.deepEqual(state.restrictions, []);
     assert.equal(f.session.info.permissionMode, 'on-request / auto_review');
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
+test('a thread under automatic review by its own settings that later leaves it shows how it differs now, beside why Witch sent nothing', async () => {
+  const native = {
+    ...automatic,
+    permissions: undefined,
+    activePermissionProfile: { id: ':workspace' },
+    sandbox: { type: 'workspaceWrite', writableRoots: [] },
+  };
+
+  const f = await open({
+    mode: 'brews',
+    permissionScript: { profiles: [], native },
+  });
+
+  try {
+    assert.equal(f.state()!.inForce, true);
+    assert.deepEqual(f.state()!.restrictions, []);
+
+    await f.emit({
+      method: 'thread/settings/updated',
+      params: {
+        threadId: 'native-thread',
+        threadSettings: {
+          model: 'model-a',
+          effort: 'low',
+          ...native,
+          sandbox: undefined,
+          sandboxPolicy: native.sandbox,
+          approvalsReviewer: 'user',
+        },
+      },
+    });
+
+    assert.equal(f.state()!.inForce, false);
+
+    assert.deepEqual(f.state()!.restrictions, [
+      'Codex reported a different approvals reviewer.',
+      leftOut('Codex did not list :workspace as an allowed profile.'),
+    ]);
   } finally {
     await close(f.session, f.cwd);
   }
@@ -294,7 +353,12 @@ for (const [method, reason] of [
       try {
         const [start] = sent.events.filter((m) => m.method === 'thread/start');
         assert.deepEqual(asked(start!.params as Record<string, unknown>), {});
-        assert.deepEqual(f.session.info.permissions!.restrictions[0], reason);
+
+        assert.deepEqual(f.session.info.permissions!.restrictions, [
+          incomplete,
+          leftOut(reason),
+        ]);
+
         assert.equal(f.session.info.permissions!.inForce, false);
       } finally {
         await close(f.session, f.cwd);
@@ -312,7 +376,8 @@ test('an open Codex refuses with the overrides is retried once without them', as
     assert.equal(f.state()!.inForce, false);
 
     assert.deepEqual(f.state()!.restrictions, [
-      'Codex rejected the requested permission settings.',
+      incomplete,
+      leftOut('Codex rejected the requested permission settings.'),
     ]);
 
     assert.equal(f.session.info.id, 'native-thread');
@@ -442,6 +507,12 @@ test('a later settings notification changes the report and nothing is sent in an
     assert.equal(state.reviewer, 'Requests that would ask are denied.');
     assert.deepEqual(state.roots, []);
 
+    // the sandbox is not the only way a command runs, so the line promises nothing about every edit
+    assert.equal(
+      state.access[0],
+      'The sandbox allows no edits. A command with a saved Codex approval can still run outside it.',
+    );
+
     assert.deepEqual(state.restrictions, [
       'Codex reported a different approval policy.',
       'Codex reported a different permission profile.',
@@ -462,6 +533,8 @@ test('a later settings notification changes the report and nothing is sent in an
 
     assert.deepEqual(f.state(), state);
     assert.equal(f.session.info.permissionMode, 'never / auto_review');
+    // the profile belongs to the same report, so the row keeps the one the page still judges by
+    assert.equal(f.session.info.permissionProfile, ':read-only');
   } finally {
     await close(f.session, f.cwd);
   }

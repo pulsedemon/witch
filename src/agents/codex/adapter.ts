@@ -975,17 +975,20 @@ export class CodexSession implements AgentSession {
           effort: nullishString.parse(settings.effort) ?? undefined,
         };
 
+        // false when a thread under automatic review got a notification that leaves its permission report as it was
+        const observed = this.permissions?.observe(settings);
+
         this.setInfo({
           ...this.info,
           model: this.native.model,
           nativeEffort: this.native.effort,
-          // the reviewer can change with the profile, and the report the page shows changes with both
-          ...(this.permissions?.observe(settings) && {
-            permissionMode: permissionMode(settings),
+          // the mode and the profile belong to the report the page shows, and change only with it
+          ...(observed && { permissionMode: permissionMode(settings) }),
+          ...(observed !== false && {
+            permissionProfile: permissionProfile(
+              settings.activePermissionProfile,
+            ),
           }),
-          permissionProfile: permissionProfile(
-            settings.activePermissionProfile,
-          ),
         });
 
         this.settings.notified();

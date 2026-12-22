@@ -116,8 +116,12 @@ export function Request({
     approval && request.warning ? wrapLines(request.warning, width) : [];
 
   const warningRows = Math.min(warningLines.length, Math.max(0, height - 1));
-  // Allow once is offered only beside the whole warning; a view too small for it leaves Decline and Cancel turn
-  const firstChoice = warningRows < warningLines.length ? 1 : 0;
+
+  // Allow once is offered only with the whole warning and a row of the request it approves on screen; a view too
+  // small for them leaves Decline and Cancel turn
+  const firstChoice =
+    warningLines.length && height < warningLines.length + 2 ? 1 : 0;
+
   const chosen = Math.max(firstChoice, selection);
   const controlRows = approval ? 1 + warningRows : inputHeight;
   const headingRows = Number(height >= controlRows + 2);

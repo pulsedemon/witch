@@ -361,6 +361,8 @@ export function useCommandViews({
           kind: 'page',
           title: 'Permissions',
           text: permissionsPage(coordinator.snapshot),
+          // a path is shown as it is, and Markdown would read `a*b*c` as emphasis
+          styled: true,
         };
 
         permissionsOpen.current = page;

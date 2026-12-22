@@ -262,6 +262,50 @@ test('a mode change Claude confirms only after the deadline is reported when its
   }
 });
 
+test('a reply that names no mode just before the deadline does not hold the connect past it', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+  try {
+    const reply = Promise.withResolvers<{ mode?: string }>();
+
+    const query = {
+      setPermissionMode: () => reply.promise,
+    } as unknown as Query;
+
+    const restrictions: (string[] | undefined)[] = [];
+
+    const modes = new ClaudeModes(
+      { autoReview: true } as SessionOptions,
+      () => query,
+      () => '',
+      ({ permissions }) => restrictions.push(permissions?.restrictions),
+    );
+
+    let connected = false;
+
+    const initialized = modes
+      .initialize({ current_permission_mode: 'default' })
+      .then(() => {
+        connected = true;
+      });
+
+    await vi.advanceTimersByTimeAsync(9_999);
+    reply.resolve({});
+    await vi.advanceTimersByTimeAsync(0);
+    // the reply named no mode, so a status message still has until the deadline to name one
+    assert.equal(connected, false);
+    await vi.advanceTimersByTimeAsync(1);
+    assert.equal(connected, true);
+    await initialized;
+
+    assert.deepEqual(restrictions.at(-1), [
+      'Claude did not confirm auto mode.',
+    ]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test('the first mode Claude names is considered once, whenever it arrives around an initialize response that names none', async () => {
   for (let ticks = 0; ticks < 12; ticks++) {
     const asked: string[] = [];

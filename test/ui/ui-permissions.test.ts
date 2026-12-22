@@ -144,6 +144,7 @@ test('/permissions opens the page from the live session and takes no argument', 
       inForce: true,
       access: [],
       reviewer: 'Codex reviews requests.',
+      roots: ['/work/a*b*c_d_e'],
       restrictions: [],
     }),
   });
@@ -153,6 +154,8 @@ test('/permissions opens the page from the live session and takes no argument', 
   try {
     await openCommand(ui, '/permissions', 'Codex runs under automatic review.');
     assert.match(ui.text(), /Permissions/);
+    // a path is shown as it is, never read as Markdown emphasis
+    assert.ok(ui.text().includes('/work/a*b*c_d_e'), ui.text());
   } finally {
     ui.unmount();
   }

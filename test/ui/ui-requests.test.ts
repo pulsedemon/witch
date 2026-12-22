@@ -394,9 +394,11 @@ for (const rows of [30, 9, 4])
 
 for (const [columns, rows] of [
   [120, 1],
+  // under the status row the warning and the choices fit, with no row left for the request being approved
+  [120, 3],
   [20, 4],
 ] as const)
-  test(`a warning too long for a ${columns}x${rows} view withholds Allow once and leaves Decline and Cancel turn`, async () => {
+  test(`a ${columns}x${rows} view too small for the warning and a row of the request withholds Allow once and leaves Decline and Cancel turn`, async () => {
     const request = {
       ...approval,
       declineFirst: true,

@@ -100,7 +100,8 @@ class ModeChange {
         const timer = setTimeout(() => pending.named.resolve(), 1500);
 
         try {
-          await pending.named.promise;
+          // the request's own deadline still ends the wait
+          await Promise.race([pending.named.promise, silent.promise]);
         } finally {
           clearTimeout(timer);
         }

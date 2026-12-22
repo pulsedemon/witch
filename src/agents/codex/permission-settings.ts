@@ -1,4 +1,3 @@
-import { tmpdir } from 'node:os';
 import { z } from 'zod';
 import type { PermissionState, SessionOptions } from '../types.js';
 import { object } from './config.js';
@@ -279,19 +278,24 @@ function writable(
           id === localEnvironment ? paths : [],
         ),
         ...(actual.workspace ?? []),
-        ...(sandbox.excludeTmpdirEnvVar ? [] : [tmpdir()]),
         ...(sandbox.excludeSlashTmp ? [] : ['/tmp']),
         ...sandbox.writableRoots,
       ];
 
-      const elsewhere = selected.flatMap(({ id, paths }) =>
-        id === localEnvironment
+      const unnamed = [
+        // Codex resolves TMPDIR in its own process and reports no path, and Witch's own can name another directory
+        ...(sandbox.excludeTmpdirEnvVar
           ? []
-          : paths.map((path) => `${path} (environment ${id})`),
-      );
+          : ["the temporary directory Codex's TMPDIR names"]),
+        ...selected.flatMap(({ id, paths }) =>
+          id === localEnvironment
+            ? []
+            : paths.map((path) => `${path} (environment ${id})`),
+        ),
+      ];
 
       return {
-        roots: [...new Set([...local, ...elsewhere])],
+        roots: [...new Set([...local, ...unnamed])],
         unverified: [...new Set([cwd, ...memoryDirectories])].filter(
           (path) => !local.some((root) => covers(root, path)),
         ),
@@ -334,7 +338,7 @@ export function describe(
     type === 'workspaceWrite'
       ? 'Edits in the writable directories run without asking.'
       : type === 'readOnly'
-        ? 'No edits run without review.'
+        ? 'The sandbox allows no edits. A command with a saved Codex approval can still run outside it.'
         : type === 'dangerFullAccess'
           ? 'Edits can run anywhere without asking.'
           : 'Edit access is unknown.';

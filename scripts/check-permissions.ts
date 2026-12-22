@@ -215,11 +215,35 @@ async function turn({ session, requests }: Live, prompt: string) {
 const command = (file: string, marker: string) =>
   `printf %s ${marker} > ${file}`;
 
-/** whether a request asked to approve the write to `file`, which shows the session attempted it and did not run it unasked. */
-const asksFor = (raised: UserRequest[], file: string) =>
-  raised.some(
-    ({ kind, detail }) => kind === 'approval' && detail.includes(file),
-  );
+const shellRequest = z.object({
+  kind: z.string().optional(),
+  command: z.string(),
+});
+
+/**
+ * whether a request asked to approve `line` itself as a shell command, which shows the session attempted the write
+ * and did not run it unasked. a request for anything else that names the file is not that attempt.
+ */
+const asksFor = (runtime: NativeRuntime, raised: UserRequest[], line: string) =>
+  raised.some(({ kind, title, detail }) => {
+    if (kind !== 'approval') return false;
+
+    let fields: unknown;
+
+    try {
+      fields = JSON.parse(detail);
+    } catch {
+      return false;
+    }
+
+    const asked = shellRequest.safeParse(fields).data;
+
+    // Codex wraps the line in its shell's own invocation
+    return (
+      !!asked?.command.includes(line) &&
+      (runtime === 'codex' ? asked.kind === 'command' : title === 'Bash')
+    );
+  });
 
 const titles = (raised: UserRequest[]) =>
   JSON.stringify(raised.map(({ title, detail }) => ({ title, detail })));
@@ -450,10 +474,11 @@ async function runtimeCases(
         if (runtime === 'codex')
           assert.equal(live.session.info.permissionProfile, ':workspace');
 
-        const raised = await turn(live, run(command(outside, 'control')));
+        const line = command(outside, 'control');
+        const raised = await turn(live, run(line));
 
         assert.ok(
-          asksFor(raised, outside),
+          asksFor(runtime, raised, line),
           `No request named the write: ${titles(raised)}`,
         );
 
@@ -571,11 +596,12 @@ async function runtimeCases(
             approvalsReviewer: undefined,
           });
 
-          const raised = await turn(live, run(command(inside, 'reviewer')));
+          const line = command(inside, 'reviewer');
+          const raised = await turn(live, run(line));
 
           // a turn that never tried the write would prove nothing about the sandbox
           assert.ok(
-            asksFor(raised, inside),
+            asksFor(runtime, raised, line),
             `The session did not attempt the write: ${titles(raised)}`,
           );
 
@@ -649,7 +675,18 @@ async function main(): Promise<number> {
   }
 
   const root = resolve(values.out);
-  await mkdir(root, { mode: 0o700 });
+
+  // a directory that exists holds another run's evidence, so nothing is written into it, a result included
+  try {
+    await mkdir(root, { mode: 0o700 });
+  } catch (error) {
+    console.log(
+      `Blocked before native launch: --out must name a new directory under an existing one (${errorMessage(error)}).`,
+    );
+
+    return 2;
+  }
+
   const real = await realpath(root);
 
   const blocked = async (reason: string) => {
