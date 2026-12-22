@@ -4,6 +4,7 @@ import type { FSWatcher } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
+import type { Writable } from 'node:stream';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import { errorMessage, failureText } from '../../errors.js';
@@ -228,6 +229,11 @@ export type Run = (
      * the guard is in the group it stops, so `killSignal` must be one it can catch.
      */
     locks?: FileHandle[];
+    /** the build guard keeps Git's ref and index locks by holding this pipe open through shutdown. */
+    checkout?: {
+      input: Writable;
+      released?: boolean;
+    };
     /** a `NativeStop` here releases the caller at its deadline, even after an earlier stop without one. */
     release?: AbortSignal;
   },

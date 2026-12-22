@@ -1,14 +1,29 @@
+import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
+import {
+  copyFile,
+  mkdir,
+  mkdtemp,
+  rename,
+  rm,
+  stat,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
-import { joinStops } from '../../agents/shutdown.js';
+import { joinStops, signalGroup } from '../../agents/shutdown.js';
 import { aborted, errorMessage, Refusal } from '../../errors.js';
 import { tryOpenLocked } from '../../persistence/lock.js';
+import { unlessGone } from '../../persistence/json.js';
+import { quote } from '../../shell.js';
 import { escapeRegExp } from '../../regexp.js';
 import { parseStatus, statusArgs } from './repository.js';
-import type { Repository } from './repository.js';
+import type { Repository, Run } from './repository.js';
 import { branchInOperation } from './branch-operations.js';
+import { checkoutFiles } from './checkout-recovery.js';
 import { runCommand } from './command.js';
 
 /** a password prompt would draw over the TUI, and nothing could answer it. */
@@ -37,7 +52,7 @@ export const gitIn = (
 
 export type Git = ReturnType<typeof gitIn>;
 
-type GitRead = (...args: string[]) => Promise<string>;
+export type GitRead = (...args: string[]) => Promise<string>;
 
 export const unlessExit1 = <T>(promise: Promise<T>, absent: T): Promise<T> =>
   promise.catch((error: unknown) => {
@@ -109,6 +124,7 @@ export function isFetchRefConflict(error: unknown): boolean {
 }
 
 export interface CheckoutProgress {
+  phase?: 'published' | 'checking' | 'unconfirmed';
   head?: string;
   target?: string;
   done?: boolean;
@@ -188,24 +204,846 @@ export async function fastForward(
   const target =
     fetched?.target ?? (await commitAt(git, `${base}@{upstream}^{commit}`));
 
-  const ahead =
-    target !== before.commit && (await isAncestor(git, target, before.commit));
-
-  const status = await read(git);
-  const head = status.commit;
-
-  if (left(status) || !head || head !== before.commit) return false;
+  const head = before.commit;
+  const ahead = target !== head && (await isAncestor(git, target, head));
+  const next = ahead ? head : target;
 
   if (progress.head && head !== progress.head && head !== progress.target)
     return false;
 
+  const matches = async (expected: string) => {
+    const status = await read(git);
+
+    return !left(status) && status.commit === expected;
+  };
+
+  if (!(await matches(head)) || !(await clearToMerge(git, !!fetched)))
+    return false;
+
+  if (progress.phase === 'published') {
+    if (head !== progress.target) return false;
+
+    await postMerge(git, progress);
+
+    if (!(await matches(head))) return false;
+  }
+
+  progress.phase = 'checking';
   progress.head = head;
-  progress.target = ahead ? head : target;
-  await git('merge', '--ff-only', '--no-overwrite-ignore', target);
-  progress.head = progress.target;
+  progress.target = next;
+
+  if (
+    !(await advanceCheckout(
+      git,
+      base,
+      head,
+      target,
+      next,
+      progress,
+      async () => (await matches(head)) && (await clearToMerge(git, !!fetched)),
+    ))
+  )
+    return false;
+
+  if (head !== next) await postMerge(git, progress);
+
+  if (!(await matches(next)) || !(await clearToMerge(git, !!fetched)))
+    return false;
+
+  delete progress.phase;
+  progress.head = next;
   progress.done = true;
 
   return true;
+}
+
+async function postMerge(git: Git, progress: CheckoutProgress) {
+  git.signal?.throwIfAborted();
+  progress.phase = 'checking';
+
+  await ignoreHookExit(
+    git,
+    git('hook', 'run', '--ignore-missing', 'post-merge', '--', '0'),
+  );
+}
+
+async function ignoreHookExit(git: Git, hook: Promise<string>) {
+  try {
+    await hook;
+  } catch (error) {
+    const { code, killed } = (error ?? {}) as {
+      code?: unknown;
+      killed?: boolean;
+    };
+
+    if (git.signal?.aborted || typeof code !== 'number' || killed) throw error;
+  }
+}
+
+const gitPath = (git: Git, name: string) =>
+  git('rev-parse', '--path-format=absolute', '--git-path', name);
+
+async function clearToMerge(git: Git, installing: boolean) {
+  const pending = await pendingMerge(git);
+
+  if (pending && !installing)
+    throw new Error(`Git operation in progress (${pending})`);
+
+  return !pending;
+}
+
+export async function pendingMerge(git: Git) {
+  git.signal?.throwIfAborted();
+  const merge = await gitPath(git, 'MERGE_HEAD');
+
+  if (
+    await stat(merge).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+    })
+  )
+    return 'MERGE_HEAD';
+
+  try {
+    await git('show-ref', '--exists', 'CHERRY_PICK_HEAD');
+
+    return 'CHERRY_PICK_HEAD';
+  } catch (error) {
+    if (git.signal?.aborted || (error as { code?: unknown }).code !== 2)
+      throw error;
+  }
+}
+
+function quoted(value: string) {
+  return '"' + value.replace(/["\\]/g, '\\$&').replaceAll('\n', '\\n') + '"';
+}
+
+function silentHooks(entries: string[]) {
+  const hooks = new Set<string>();
+
+  for (let i = 1; i < entries.length; i += 2) {
+    const key = entries[i]!.split('\n', 1)[0]!;
+
+    if (key.startsWith('hook.') && key.endsWith('.event'))
+      hooks.add(key.replace(/\.event$/, '.enabled'));
+  }
+
+  // Git splits --config-env at the last equals sign, so a hook name can itself contain one.
+  return [...hooks].map((key) => `--config-env=${key}=GIT_TERMINAL_PROMPT`);
+}
+
+async function effectiveConfig(git: Git) {
+  const env = { ...process.env };
+  delete env.GIT_CONFIG;
+  const readConfig = gitIn(git.cwd, git.signal, undefined, env);
+
+  const entries = (
+    await readConfig('config', '--null', '--list', '--includes', '--show-scope')
+  ).split('\0');
+
+  return { env, entries };
+}
+
+/** Git splits branch merge options with split_cmdline before parsing grouped short flags. */
+function mergeArguments(options: string, root: string) {
+  const args: string[] = [];
+  let arg = '';
+  let quotedBy = '';
+  let started = false;
+
+  for (let i = 0; i < options.length; i++) {
+    const char = options[i]!;
+
+    if (!quotedBy && /[ \t\r\n]/.test(char)) {
+      if (started) args.push(arg);
+
+      arg = '';
+      started = false;
+
+      continue;
+    }
+
+    started = true;
+
+    if (char === quotedBy) quotedBy = '';
+    else if (!quotedBy && (char === "'" || char === '"')) quotedBy = char;
+    else if (char === '\\' && quotedBy !== "'") arg += options[++i] ?? '';
+    else arg += char;
+  }
+
+  if (started) args.push(arg);
+
+  const strategies: string[] = [];
+
+  const names = [
+    'message',
+    'file',
+    'strategy',
+    'strategy-option',
+    'into-name',
+    'cleanup',
+  ];
+
+  let rewritten = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i]!;
+
+    if (word === '--') break;
+
+    const long = /^--([^=]+)(?:=(.*))?$/s.exec(word);
+    const short = /^(-[qvne]*)([sXmF])(.*)$/s.exec(word);
+    let option: string | undefined;
+    let attached: string | undefined;
+    let prefix: string;
+
+    if (long) {
+      option = names.find((name) => name.startsWith(long[1]!));
+
+      if (!option) continue;
+
+      attached = long[2];
+      prefix = '--' + long[1] + '=';
+    } else if (short) {
+      option = short[2];
+      attached = short[3] || undefined;
+      prefix = short[1]! + option;
+    } else continue;
+
+    const value = attached ?? args[++i];
+
+    if (value === undefined) break;
+
+    if (option === 'strategy' || option === 's') strategies.push(value);
+
+    if (option === 'file' || option === 'F') {
+      args[i] = (attached === undefined ? '' : prefix) + resolve(root, value);
+      rewritten = true;
+    }
+  }
+
+  return {
+    strategies,
+    options: rewritten ? args.map(quote).join(' ') : options,
+  };
+}
+
+/** resolve gitdir includes in the real checkout, before changing directories. */
+async function checkoutSettings(
+  git: Git,
+  directory: string,
+  base: string,
+  moving: boolean,
+  root: string,
+) {
+  const { env, entries } = await effectiveConfig(git);
+  const local: string[] = [];
+  const command: string[] = [];
+  const filterRoot = quote(root);
+  const expandedRoot = filterRoot.replaceAll('%', '%%');
+  let storage = '';
+  let strategies: string[] = [];
+  let twoHead = '';
+
+  for (let i = 0; i < entries.length - 1; i += 2) {
+    const entry = entries[i + 1]!;
+    const newline = entry.indexOf('\n');
+    const key = newline < 0 ? entry : entry.slice(0, newline);
+    let value = newline < 0 ? undefined : entry.slice(newline + 1);
+
+    if (
+      /^(include(if)?|extensions)\./.test(key) &&
+      !key.startsWith('extensions.objectformat') &&
+      !key.startsWith('extensions.partialclone')
+    )
+      continue;
+
+    if (key.startsWith('hook.')) continue;
+
+    if (key === 'lfs.storage') storage = value ?? '';
+
+    if (key === `branch.${base}.mergeoptions` && value !== undefined)
+      ({ strategies, options: value } = mergeArguments(value, root));
+
+    if (key === 'pull.twohead') twoHead = value ?? '';
+
+    const first = key.indexOf('.');
+    const last = key.lastIndexOf('.');
+    const section = key.slice(0, first);
+    const name = first === last ? '' : ' ' + quoted(key.slice(first + 1, last));
+    // filters may use scripts and files relative to the original checkout.
+    const cwd = key.endsWith('.process') ? filterRoot : expandedRoot;
+
+    const setting =
+      value && /^filter\..+\.(smudge|process|clean)$/.test(key)
+        ? 'cd ' + cwd + ' && ' + value
+        : value;
+
+    const assignment = setting === undefined ? '' : ' = ' + quoted(setting);
+    const lines = entries[i] === 'command' ? command : local;
+    lines.push(`[${section}${name}]\n${key.slice(last + 1)}${assignment}\n`);
+  }
+
+  // ours and subtree override --ff-only even when the flag comes last.
+  const selected = strategies.length ? strategies : twoHead.split(/\s+/);
+
+  if (
+    moving &&
+    selected.some((strategy) => strategy === 'ours' || strategy === 'subtree')
+  )
+    throw new Error('The configured merge strategy prevents a fast-forward.');
+
+  const override = join(directory, 'overrides');
+  await writeFile(join(directory, 'config'), local.join(''), { mode: 0o600 });
+  await writeFile(override, command.join(''), { mode: 0o600 });
+
+  const common = await git(
+    'rev-parse',
+    '--path-format=absolute',
+    '--git-common-dir',
+  );
+
+  const quiet = [
+    '-c',
+    'core.hooksPath=/dev/null',
+    '-c',
+    'core.splitIndex=false',
+    '-c',
+    'core.fsmonitor=false',
+  ];
+
+  const disabled = silentHooks(entries);
+
+  const options = [
+    '-c',
+    `include.path=${override}`,
+    ...quiet,
+    '-c',
+    'maintenance.auto=false',
+    '-c',
+    `lfs.storage=${resolve(common, storage || 'lfs')}`,
+  ];
+
+  for (const key of Object.keys(env))
+    if (/^GIT_CONFIG_(PARAMETERS|COUNT|KEY_\d+|VALUE_\d+)$/.test(key))
+      delete env[key];
+
+  return { env, options, disabled, quiet };
+}
+
+async function copyIfPresent(from: string, to: string) {
+  try {
+    await copyFile(from, to);
+
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+
+    return false;
+  }
+}
+
+/** private refs let merge run without taking a second lock on the real reftable. */
+async function privateCheckout(
+  git: Git,
+  directory: string,
+  base: string,
+  head: string,
+  moving: boolean,
+) {
+  const ref = `refs/heads/${base}`;
+  await git('check-ref-format', ref);
+  await mkdir(dirname(join(directory, ref)), { recursive: true });
+  await writeFile(join(directory, ref), head + '\n');
+  await writeFile(join(directory, 'HEAD'), `ref: ${ref}\n`);
+  await mkdir(join(directory, 'info'));
+
+  for (const name of [
+    'shallow',
+    'info/grafts',
+    'info/attributes',
+    'info/exclude',
+    'info/sparse-checkout',
+  ])
+    await copyIfPresent(await gitPath(git, name), join(directory, name));
+
+  const prefix = process.env.GIT_REPLACE_REF_BASE || 'refs/replace/';
+
+  const replacements = await git(
+    'for-each-ref',
+    '--format=%(refname) %(objectname)',
+    '--',
+    prefix,
+  );
+
+  for (const line of replacements.split('\n').filter(Boolean)) {
+    const [name, oid] = line.split(' ');
+    await mkdir(dirname(join(directory, name!)), { recursive: true });
+    await writeFile(join(directory, name!), oid + '\n');
+  }
+
+  const root = await topLevel(git);
+
+  const { env, options, disabled, quiet } = await checkoutSettings(
+    git,
+    directory,
+    base,
+    moving,
+    root,
+  );
+
+  const tree = join(directory, 'tree');
+  await mkdir(tree);
+  const objects = await gitPath(git, 'objects');
+
+  const run = (index: string, signal = new AbortController().signal) => {
+    const command = gitIn(root, signal, undefined, {
+      ...env,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_DIR: directory,
+      GIT_COMMON_DIR: directory,
+      GIT_INDEX_FILE: index,
+      GIT_OBJECT_DIRECTORY: objects,
+      GIT_WORK_TREE: tree,
+    });
+
+    return (...args: string[]) => command(...options, ...args);
+  };
+
+  const working = join(directory, 'index');
+  const staged = run(working);
+
+  const prepare = async (index: string) => {
+    const exists = await copyIfPresent(index, working);
+
+    if (exists) {
+      const original = gitIn(git.cwd, git.signal, undefined, {
+        ...process.env,
+        GIT_INDEX_FILE: working,
+      });
+
+      if (await original('rev-parse', '--shared-index-path'))
+        await original(
+          ...quiet,
+          ...disabled,
+          'update-index',
+          '--no-split-index',
+        );
+    } else await staged('read-tree', '--empty');
+
+    return exists;
+  };
+
+  return {
+    working,
+    prepare,
+    disabled,
+    root,
+    tree,
+    run,
+  };
+}
+
+/** preparing can veto before Git takes ref locks. defer prepared until the published index matches the files. */
+const transactionHook = `#!/bin/sh
+set -e
+case "$1" in
+  preparing)
+    cat > "$0.input"
+    unset GIT_CONFIG_PARAMETERS
+    if test "\${WITCH_GIT_PARAMETERS+x}" = x; then
+      export GIT_CONFIG_PARAMETERS="$WITCH_GIT_PARAMETERS"
+      unset WITCH_GIT_PARAMETERS
+    fi
+    exec git hook run --ignore-missing --to-stdin="$0.input" reference-transaction -- preparing
+    ;;
+  prepared) cat > "$0.input" ;;
+  committed|aborted) cat > "$0.$1" ;;
+esac
+`;
+
+export class CheckoutBusy extends Error {}
+
+function refBusy(code: unknown, stderr: unknown) {
+  return (
+    code === 128 &&
+    typeof stderr === 'string' &&
+    /^fatal: prepare: (?:cannot lock references$|cannot lock ref .*\.lock': File exists\.$)/m.test(
+      stderr,
+    )
+  );
+}
+
+/** a switch writes files before taking HEAD.lock. hold index.lock too, including through rollback. */
+async function advanceCheckout(
+  git: Git,
+  base: string,
+  head: string,
+  target: string,
+  next: string,
+  progress: CheckoutProgress,
+  matches: () => Promise<boolean>,
+): Promise<boolean> {
+  for (const commit of [head, target]) checkObjectId(commit);
+
+  const index = await gitPath(git, 'index');
+  const lock = index + '.lock';
+  const directory = await mkdtemp(index + '.witch-');
+  const original = join(directory, 'original');
+  const transaction = gitIn(git.cwd);
+  const moving = head !== next;
+  const stop = new AbortController();
+
+  const signal = git.signal
+    ? AbortSignal.any([git.signal, stop.signal])
+    : stop.signal;
+
+  try {
+    const { working, prepare, disabled, tree, run, root } =
+      await privateCheckout(git, directory, base, head, moving);
+
+    const forward = run(working, signal);
+    const capture = join(directory, 'reference-transaction');
+
+    if (moving) await writeFile(capture, transactionHook, { mode: 0o700 });
+
+    const notify = (runner: Git, phase: string) =>
+      runner(
+        'hook',
+        'run',
+        '--ignore-missing',
+        `--to-stdin=${capture}.input`,
+        'reference-transaction',
+        '--',
+        phase,
+      );
+
+    let hadIndex = false;
+    let replaced = false;
+    let checked = false;
+    let outcome: 'committed' | 'aborted' | undefined = 'aborted';
+    let approval: Promise<boolean> | undefined;
+    let recovery: Awaited<ReturnType<typeof checkoutFiles>> | undefined;
+
+    async function rollback() {
+      try {
+        await recovery?.rollback();
+      } finally {
+        if (replaced) {
+          if (hadIndex) await rename(original, index);
+          else await unlink(index);
+        }
+      }
+    }
+
+    async function approve() {
+      if (!(await matches())) return false;
+
+      signal.throwIfAborted();
+
+      if (moving)
+        recovery = await checkoutFiles(
+          forward,
+          root,
+          directory,
+          tree,
+          head,
+          next,
+        );
+
+      try {
+        await forward(
+          'merge',
+          '--ff-only',
+          '--no-squash',
+          '--no-autostash',
+          '--no-overwrite-ignore',
+          target,
+        );
+
+        if (
+          (await commitAt(forward, 'HEAD')) !== next ||
+          (await forward('write-tree')) !==
+            (await commitAt(transaction, `${next}^{tree}`))
+        )
+          throw new Error('Git did not produce the expected fast-forward.');
+
+        if (moving) {
+          if (!(await matches())) return false;
+
+          await recovery!.apply(signal);
+          const ready = join(directory, 'ready');
+          signal.throwIfAborted();
+          await copyFile(working, ready);
+          signal.throwIfAborted();
+          await rename(ready, index);
+          replaced = true;
+          signal.throwIfAborted();
+          await notify(gitIn(git.cwd, signal), 'prepared');
+        }
+
+        signal.throwIfAborted();
+        checked = true;
+
+        return moving;
+      } catch (error) {
+        await rollback();
+
+        throw error;
+      }
+    }
+
+    const published = () => {
+      outcome = 'committed';
+      progress.phase = 'published';
+    };
+
+    await writeFile(lock, '', { flag: 'wx' }).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === 'EEXIST')
+          throw new CheckoutBusy('The checkout index is locked.');
+
+        throw error;
+      },
+    );
+
+    const preparing = new AbortController();
+    const cancel = () => preparing.abort(git.signal?.reason);
+    git.signal?.addEventListener('abort', cancel, { once: true });
+    const prepared = () => git.signal?.removeEventListener('abort', cancel);
+
+    try {
+      git.signal?.throwIfAborted();
+      hadIndex = await prepare(index);
+
+      if (hadIndex) await copyFile(index, original);
+
+      const committed = await transactRefs(
+        gitIn(git.cwd, preparing.signal),
+        [
+          'option no-deref',
+          `update ORIG_HEAD ${head}`,
+          `update HEAD ${next} ${head}`,
+        ],
+        () => {
+          prepared();
+
+          return (approval = approve());
+        },
+        {
+          message: `merge ${target}: Fast-forward`,
+          args: [
+            ...disabled,
+            '-c',
+            `core.hooksPath=${moving ? directory : '/dev/null'}`,
+          ],
+        },
+      );
+
+      if (committed) published();
+      else if (checked && !moving) {
+        // committing a verify of HEAD writes a reflog entry on the files backend.
+        await transaction(
+          ...disabled,
+          '-c',
+          'core.hooksPath=/dev/null',
+          'update-ref',
+          '--no-deref',
+          'ORIG_HEAD',
+          head,
+        );
+      }
+
+      return checked;
+    } catch (error) {
+      stop.abort(error);
+      // a command timeout can return while the approval callback is still recovering files.
+      await approval?.catch(() => {});
+
+      if (moving && checked) {
+        outcome = undefined;
+        progress.phase = 'unconfirmed';
+        const current = await commitAt(transaction, `refs/heads/${base}`);
+
+        if (current === next) {
+          if (await unlessGone(stat(capture + '.committed'))) published();
+
+          git.signal?.throwIfAborted();
+
+          return outcome === 'committed';
+        }
+
+        if (current === head) {
+          outcome = 'aborted';
+          await rollback();
+        }
+      }
+
+      git.signal?.throwIfAborted();
+      const failure = error as { code?: unknown; stderr?: unknown } | null;
+
+      if (!approval && refBusy(failure?.code, failure?.stderr))
+        throw new CheckoutBusy('The checkout reference is locked.', {
+          cause: error,
+        });
+
+      throw error;
+    } finally {
+      prepared();
+      await unlink(lock);
+
+      if (moving && outcome && (await unlessGone(stat(capture + '.input')))) {
+        const hooks = gitIn(git.cwd, new AbortController().signal);
+        await ignoreHookExit(hooks, notify(hooks, outcome));
+      }
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+/** the builder can die before spawning the guard. keep index.lock with Git until the last writer closes its pipe. */
+const holdIndex = `
+use Fcntl qw(O_WRONLY O_CREAT O_EXCL);
+my $lock = shift;
+$SIG{TERM} = sub {};
+sysopen(my $file, $lock, O_WRONLY | O_CREAT | O_EXCL, 0600) or do {
+  if ($!{EEXIST}) { print "index busy\\n"; exit 0; }
+  die "cannot acquire index lock: $!";
+};
+my $result = system { $ARGV[0] } @ARGV;
+unlink $lock or die "cannot release index lock: $!";
+exit 127 if $result == -1;
+exit (($result & 127) ? 128 + ($result & 127) : $result >> 8);
+`;
+
+type BuildGuard = NonNullable<Parameters<Run>[2]['checkout']>;
+
+/** the guard inherits Git's input. EOF aborts the transaction only after the last build member exits. */
+export async function guardBuild(
+  git: Git,
+  base: string,
+  head: string,
+  build: (guard: BuildGuard) => Promise<void>,
+) {
+  checkObjectId(head);
+  const indexLock = (await gitPath(git, 'index')) + '.lock';
+  const { env, entries } = await effectiveConfig(git);
+
+  const args = [
+    ...silentHooks(entries),
+    '-c',
+    'core.hooksPath=/dev/null',
+    'update-ref',
+    '--stdin',
+  ];
+
+  git.signal?.throwIfAborted();
+
+  const child = spawn(
+    '/usr/bin/perl',
+    ['-e', holdIndex, indexLock, 'git', ...args],
+    {
+      cwd: git.cwd,
+      env: { ...env, LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0' },
+      detached: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    },
+  );
+
+  let diagnostic = '';
+
+  child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+    diagnostic += chunk;
+  });
+
+  const closed = new Promise<number | null>((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', resolve);
+  });
+
+  void closed.catch(() => {});
+  const lines = createInterface({ input: child.stdout });
+  child.stdin.on('error', () => {});
+  const guard: BuildGuard = { input: child.stdin };
+
+  const stop = () => {
+    child.stdin.destroy();
+
+    if (child.pid && child.exitCode === null && child.signalCode === null)
+      signalGroup(child.pid, 'SIGTERM');
+  };
+
+  let prepared = false;
+  let timedOut = false;
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    stop();
+  }, 60_000);
+
+  git.signal?.addEventListener('abort', stop, { once: true });
+
+  const finishPreparation = () => {
+    clearTimeout(timer);
+    git.signal?.removeEventListener('abort', stop);
+  };
+
+  try {
+    child.stdin.write(`start\nupdate HEAD ${head} ${head}\nprepare\n`);
+
+    for await (const line of lines) {
+      if (line === 'index busy') return 'busy';
+
+      if (line !== 'prepare: ok') continue;
+
+      finishPreparation();
+      prepared = true;
+      const status = await read(git);
+
+      if (
+        status.branch !== base ||
+        status.commit !== head ||
+        changed(status) ||
+        (await pendingMerge(git))
+      )
+        return 'moved';
+
+      git.signal?.throwIfAborted();
+      await build(guard);
+
+      return 'built';
+    }
+
+    git.signal?.throwIfAborted();
+
+    if (timedOut) throw new Error('Timed out preparing Git checkout guard');
+
+    const code = await closed;
+    const current = await read(git);
+
+    if (current.branch !== base || current.commit !== head) return 'moved';
+
+    if (refBusy(code, diagnostic)) return 'busy';
+
+    throw new Error(`Git checkout guard exited ${code}: ${diagnostic.trim()}`);
+  } finally {
+    finishPreparation();
+    lines.close();
+    child.stdin.destroy();
+
+    if (guard.released) {
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.unref();
+    } else
+      await closed.then((code) => {
+        if (prepared && code !== 0 && !git.signal?.aborted)
+          throw new Error(
+            `Git checkout guard exited ${code}: ${diagnostic.trim()}`,
+          );
+      });
+  }
 }
 
 /** git answers no with exit 1; any other failure throws. */
@@ -475,16 +1313,29 @@ async function transactRefs(
   git: Git,
   commands: string[],
   approve: () => Promise<boolean>,
+  checkout?: { message: string; args: string[] },
 ): Promise<boolean> {
   let approved = false;
 
   await runCommand(
     'git',
-    ['update-ref', '--stdin'],
+    [
+      ...(checkout?.args ?? []),
+      'update-ref',
+      ...(checkout ? ['-m', checkout.message] : []),
+      '--stdin',
+    ],
     {
       cwd: git.cwd,
       timeout: 60_000,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      env: {
+        ...process.env,
+        ...(checkout && {
+          LC_ALL: 'C',
+          WITCH_GIT_PARAMETERS: process.env.GIT_CONFIG_PARAMETERS,
+        }),
+        GIT_TERMINAL_PROMPT: '0',
+      },
       killSignal: 'SIGTERM',
       signal: git.signal,
     },
@@ -515,6 +1366,11 @@ async function transactRefs(
   return approved;
 }
 
+function checkObjectId(commit: string) {
+  if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(commit))
+    throw new Error('the branch tip was not a Git object ID');
+}
+
 export async function deleteDirectBranch(
   git: Git,
   branch: string,
@@ -523,10 +1379,7 @@ export async function deleteDirectBranch(
 ): Promise<boolean> {
   const ref = `refs/heads/${branch}`;
   await git('check-ref-format', ref);
-
-  if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(commit))
-    throw new Error('the branch tip was not a Git object ID');
-
+  checkObjectId(commit);
   const commands = [];
 
   if (checks && typeof checks !== 'function') {
@@ -568,7 +1421,7 @@ export async function hasBranchConfig(
 }
 
 export function reconcilePull(progress: CheckoutProgress, head: string): void {
-  if (progress.target && head === progress.target) {
+  if (!progress.phase && progress.target && head === progress.target) {
     progress.head = progress.target;
     progress.done = true;
   }
