@@ -58,10 +58,16 @@ async function psRows(pids?: number[]): Promise<ProcessRow[]> {
     run(
       '/bin/ps',
       [...(pids ? ['-p', pids.join(',')] : ['-A']), '-o', columns],
-      { env: psEnvironment, maxBuffer: 64 << 20 },
-    ).catch((error: { code?: number; stdout?: string }) => {
-      // ps exits 1 when none of the listed pids exists
-      if (error.code === 1) return { stdout: '' };
+      {
+        env: psEnvironment,
+        maxBuffer: 64 << 20,
+        timeout: scratchProbeTimeout,
+        killSignal: 'SIGKILL',
+      },
+    ).catch((error: { code?: number; stderr?: string }) => {
+      // ps exits 1 without a diagnostic when none of the listed pids exists
+      if (pids && error.code === 1 && error.stderr === '')
+        return { stdout: '' };
 
       throw error;
     }),
@@ -101,8 +107,8 @@ async function psCommand(pid: number): Promise<string | undefined> {
     '/bin/ps',
     ['-E', '-p', String(pid), '-o', 'pid=,command='],
     { env: psEnvironment, maxBuffer: 64 << 20 },
-  ).catch((error: { code?: number }) => {
-    if (error.code === 1) return { stdout: '' };
+  ).catch((error: { code?: number; stderr?: string }) => {
+    if (error.code === 1 && error.stderr === '') return { stdout: '' };
 
     throw error;
   });
@@ -286,11 +292,12 @@ test('a timed table read rejects at its timeout while its reader never closes', 
       const reading = read(10_000);
       const rejected = assert.rejects(reading, { message });
       const done = settled(reading);
-      await paused.started;
+      await waitForProbe(paused.started, reading, 'the stalled reader');
       await vi.advanceTimersByTimeAsync(9_999);
       assert.equal(done(), false);
       await vi.advanceTimersByTimeAsync(1);
       await rejected;
+      assert.equal(paused.ended, false);
     } finally {
       vi.useRealTimers();
       await paused.close();
@@ -591,17 +598,22 @@ test.runIf(darwin)(
   async (t) => {
     // four 300 KB environments put the listing over the 1 MiB default of execFile
     const padded = Array.from({ length: 4 }, () =>
-      spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
-        stdio: 'ignore',
-        env: { ...process.env, WITCH_PADDING: 'x'.repeat(300_000) },
-      }),
+      spawn(
+        process.execPath,
+        ['-e', "process.stdout.write('ready'); setInterval(() => {}, 1000)"],
+        {
+          stdio: ['ignore', 'pipe', 'ignore'],
+          env: { ...process.env, WITCH_PADDING: 'x'.repeat(300_000) },
+        },
+      ),
     );
 
     t.onTestFinished(() => {
       for (const child of padded) child.kill('SIGKILL');
     });
 
-    await Promise.all(padded.map((child) => once(child, 'spawn')));
+    // a child's command text can still change during its startup
+    await Promise.all(padded.map((child) => once(child.stdout, 'data')));
     const timed = { timeout: scratchProbeTimeout };
     const table = await processTable(timed);
     const lines = await processCommands(undefined, timed);
@@ -616,6 +628,8 @@ test.runIf(darwin)(
       run('/bin/ps', ['-A', '-E', '-o', 'pid=,command='], {
         env: psEnvironment,
         maxBuffer: 64 << 20,
+        timeout: scratchProbeTimeout,
+        killSignal: 'SIGKILL',
       }),
       scratchProbeTimeout,
       'the ps -E oracle',
