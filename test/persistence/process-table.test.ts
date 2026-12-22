@@ -517,6 +517,11 @@ test.runIf(darwin)(
   'the commands read gives ps -E text for a marked child, an argument with a newline and a tab, and a zombie',
   async (t) => {
     const f = await fixtures(t.onTestFinished);
+    vi.stubEnv('WITCH_PARENT_ONLY', 'private');
+
+    t.onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
 
     const child = spawn(
       process.execPath,
@@ -528,7 +533,7 @@ test.runIf(darwin)(
       ],
       {
         stdio: ['ignore', 'pipe', 'ignore'],
-        env: { ...process.env, WITCH_KERNEL_MARK: 'marked' },
+        env: { WITCH_KERNEL_MARK: 'marked' },
       },
     );
 
@@ -539,6 +544,8 @@ test.runIf(darwin)(
     // until startup clears some of the kernel's own strings, an environment ending on an 8-byte boundary runs into them in both reads
     await once(child.stdout, 'data');
     const lines = await processCommands([child.pid!, f.zombie]);
+    // keep the worker's environment out of assertion diffs
+    assert.ok(!lines[0]?.includes('WITCH_PARENT_ONLY='));
 
     assert.deepEqual(lines, [
       await psCommand(child.pid!),
