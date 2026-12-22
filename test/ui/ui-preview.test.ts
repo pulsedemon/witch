@@ -22,6 +22,7 @@ import {
   left,
   TAB,
   tools,
+  UP,
 } from '../fixtures/ui.js';
 import { CMD_C, mounted } from '../fixtures/ui-transcript.js';
 import type { Terminal } from '../fixtures/ui-act.js';
@@ -1119,6 +1120,138 @@ test('the next question in the same request owns the wheel only once drawn', asy
   assert.ok(text().includes('Question 2/2'));
   assert.ok(!text().includes('Second question'), text());
 });
+
+test('Enter declines until Ink redraws the request after a blank page', async () => {
+  const request = {
+    ...approval,
+    declineFirst: true,
+    warning: 'Unchecked call',
+  };
+
+  const { app, calls } = fake({ phase: 'running', requests: [request] });
+
+  const { send, flush, text } = await interactive(
+    createElement(App, { coordinator: app, onExit() {} }),
+    120,
+    4,
+  );
+
+  await advance(500);
+  await change(() => send(UP));
+  await flush();
+  assert.match(text(), /› Allow once/);
+
+  await change(() => {
+    flushSync(() => send('\u001b[6~'));
+    assert.doesNotMatch(text(), /Allow once/);
+    flushSync(() => send('\u001b[5~'));
+    assert.match(text(), /› Decline/);
+    send(ENTER);
+  });
+
+  assert.deepEqual(calls, [['respond', approval.id, { decision: 'decline' }]]);
+});
+
+for (const [action, keys, decision] of [
+  ['PageUp and y', '\u001b[5~y', 'accept'],
+  ['PageUp and Enter', '\u001b[5~' + ENTER, 'accept'],
+  ['Down and Enter', DOWN + ENTER, 'decline'],
+  ['Up, Down and Enter', UP + DOWN + ENTER, 'decline'],
+  ['Down twice and Enter', DOWN + DOWN + ENTER, 'cancel'],
+] as const)
+  test(`${action} follows the visible approval while a blank page awaits redraw`, async () => {
+    const request = {
+      ...approval,
+      warning: 'Unchecked call',
+      detail: '\nrun tool',
+    };
+
+    const { app, calls } = fake({ phase: 'running', requests: [request] });
+
+    const { send, flush, text } = await interactive(
+      createElement(App, { coordinator: app, onExit() {} }),
+      120,
+      10,
+    );
+
+    await advance(500);
+    await change(() => send(DOWN));
+    await flush();
+    assert.match(text(), /› Decline/);
+
+    await change(() => {
+      flushSync(() => send(UP));
+      flushSync(() => send('\u001b[6~'));
+      assert.match(text(), /› Allow once/);
+      assert.match(text(), /y ALLOW/);
+      send(keys);
+    });
+
+    assert.deepEqual(calls, [['respond', approval.id, { decision }]]);
+  });
+
+for (const input of ['wheel', 'drag', 'wheel then PageUp', 'footer error'])
+  test(`Enter waits for redraw when a ${input} hides Allow once`, async () => {
+    const footer = input === 'footer error';
+
+    const request = {
+      ...approval,
+      detail: '\n\nrun tool\nmore',
+      declineFirst: true,
+      warning: 'Unchecked call',
+    };
+
+    const { app, calls, coordinator } = fake({
+      phase: 'running',
+      requests: [request],
+    });
+
+    const view = () => createElement(App, { coordinator: app, onExit() {} });
+
+    const { ui, send, flush, text } = await interactive(
+      view(),
+      120,
+      footer ? 13 : 4,
+    );
+
+    await advance(500);
+
+    if (footer) await change(() => send('\u001b[6~'));
+
+    await flush();
+
+    await change(() => {
+      flushSync(() => send(UP));
+      const [x, y] = cell({ text }, footer ? 'run tool' : request.title);
+
+      if (footer) {
+        coordinator.publish({ error: 'One line error' });
+        flushSync(() => ui.rerender(view()));
+      } else {
+        const scroll =
+          input === 'drag'
+            ? left('press', x, y) +
+              left('drag', x, y + 1) +
+              left('release', x, y + 1)
+            : wheel(65, y).repeat(input === 'wheel' ? 1 : 2);
+
+        flushSync(() => send(scroll));
+      }
+
+      assert.match(text(), /› Allow once/);
+      send(input === 'wheel then PageUp' ? '\u001b[5~' + ENTER : ENTER);
+    });
+
+    assert.deepEqual(calls, []);
+    await flush();
+    assert.doesNotMatch(text(), /Allow once/);
+    assert.match(text(), /› Decline/);
+    await change(() => send(ENTER));
+
+    assert.deepEqual(calls, [
+      ['respond', approval.id, { decision: 'decline' }],
+    ]);
+  });
 
 test('Close ignores the new row of a moving pane until Ink draws it', async () => {
   const owner = new PreviewOwner();
