@@ -13,6 +13,7 @@ import {
   exitWithScratch,
 } from './codex-turns.mjs';
 import { peerAnswer } from './peer-answer.mjs';
+import { discovery, replyOpened } from './codex-permissions.mjs';
 import { marker, watchMarkerWrites } from './native-markers.mjs';
 import { clearInterval, setInterval, setTimeout } from 'node:timers';
 import process from 'node:process';
@@ -130,19 +131,25 @@ const record = (name, value) => {
   process.send?.(name);
 };
 
+/** a thread opened read-only: an answer, a review launched read-only, or one opened with Witch's review profile. */
+const isolated = () =>
+  answering ||
+  readOnlyReview ||
+  permissionProfile?.startsWith('witch-read-only-review-');
+
 const session = () => ({
   thread: { id: answering ? 'answer-thread' : mainThreadId },
   model: run.model,
   cwd: process.cwd(),
   approvalPolicy:
-    (answering || readOnlyReview) &&
+    isolated() &&
     reviewMode !== 'approval-policy' &&
     familiar !== 'ordinary-overrides'
       ? 'never'
       : 'on-request',
   approvalsReviewer: 'user',
   reasoningEffort: effort,
-  ...((answering || readOnlyReview) &&
+  ...(isolated() &&
     reviewMode !== 'missing-policy' && {
       sandbox: {
         type:
@@ -508,14 +515,7 @@ for await (const line of lines) {
     reply({});
   }
 
-  if (request.method === 'config/read') {
-    reply({
-      config: configuration(),
-      origins: {},
-    });
-
-    continue;
-  }
+  if (discovery(request, configuration, reply, reject)) continue;
 
   if (request.method === 'mcpServerStatus/list') {
     reply({
@@ -806,7 +806,7 @@ for await (const line of lines) {
       mkdirSync(request.params.cwd);
     }
 
-    reply(session());
+    replyOpened(request, session());
   }
 
   if (await modelSettings(request, { reply, reject, file })) continue;

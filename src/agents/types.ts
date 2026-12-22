@@ -50,6 +50,20 @@ export interface Cast {
   name: string;
 }
 
+/** what the runtime reports for a session Witch asked to run under automatic review. */
+export interface PermissionState {
+  /** whether the runtime's latest report has its automatic reviewer in force. */
+  inForce: boolean;
+  /** what runs without asking, a line for each kind of work. */
+  access: string[];
+  /** who answers a request that would ask. */
+  reviewer?: string;
+  /** Codex only: the directories it reports as writable without review. */
+  roots?: string[];
+  /** why automatic review is not in force, and what Witch could not verify. */
+  restrictions: string[];
+}
+
 export interface SessionInfo {
   id: string;
   agent: string;
@@ -58,6 +72,8 @@ export interface SessionInfo {
   modelBeforeFallback?: string;
   permissionMode: string;
   permissionProfile?: string;
+  /** set only on a session opened with `autoReview`. */
+  permissions?: PermissionState;
   hasHistory: boolean;
   /** the requested effort in force; undefined when none was requested. */
   effort?: string;
@@ -330,6 +346,10 @@ export const userRequestSchema = z.object({
   replyAsPrompt: z.boolean().optional(),
   /** the adapter resolves this request explicitly; settling a Witch turn keeps it. */
   survivesTurn: z.boolean().optional(),
+  /** the request opens on its decline choice and takes no one-key approval. */
+  declineFirst: z.boolean().optional(),
+  /** an approval's warning, shown on the rows the view has above the choices; Allow once needs all of it on screen. */
+  warning: z.string().optional(),
   schema: z.record(z.string(), z.unknown()).optional(),
   url: z.string().optional(),
 });
@@ -699,6 +719,11 @@ export interface SessionOptions {
   memorySettling?: () => boolean;
   /** owned conversations use Witch's policy; isolated probes and answers retain native defaults. */
   automaticCompaction?: true;
+  /**
+   * asks the runtime for its automatic reviewer, where the user's own runtime settings and the runtime allow it.
+   * `SessionLink.connect` is the only production caller that sets it; peer answers, reviewers and lean sessions never run under it.
+   */
+  autoReview?: true;
   /** Codex only: starts the thread with no MCP server and every spell disabled, and fails if it can't list the spells or Codex still exposes a server. */
   lean?: boolean;
   /** Codex only: require isolated review permissions and keep the control mailbox private. */

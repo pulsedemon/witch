@@ -111,6 +111,19 @@ const commands = [
   ...(reloading ? [simplify] : []),
 ];
 
+/**
+ * `permissions.json` scripts the permission mode: `initial` is the mode at launch, `unreported` leaves it out of the
+ * initialize response, `init` is the mode each turn's init frame names, and `changes` answers each mode change in
+ * turn with an `error`, another `mode`, an `empty` reply, no status message (`silent`), no reply at all (`mute`) or
+ * one `held` until a test writes `release-mode`, after a status message for each mode in `before`. `late` is a mode a status message names as the settings are read,
+ * after the connect has considered the mode.
+ */
+const permissions = existsSync('permissions.json')
+  ? JSON.parse(readFileSync('permissions.json', 'utf8'))
+  : {};
+
+let permissionMode = permissions.initial ?? 'default';
+let modeChanges = 0;
 let initialization = 0;
 let model = 'claude-a';
 let appliedEffort = 'high';
@@ -439,7 +452,7 @@ const begin = (message) => {
     type: 'system',
     subtype: 'init',
     model,
-    permissionMode: 'default',
+    permissionMode: permissions.init ?? permissionMode,
     cwd: process.cwd(),
     session_id,
     tools: [],
@@ -526,6 +539,9 @@ for await (const line of lines) {
       }
 
       response = {
+        ...(!permissions.unreported && {
+          current_permission_mode: permissionMode,
+        }),
         commands,
         agents: [],
         output_style: 'default',
@@ -553,6 +569,50 @@ for await (const line of lines) {
           },
         ],
       };
+    }
+
+    if (request.subtype === 'set_permission_mode') {
+      const step = permissions.changes?.[modeChanges++] ?? {};
+      appendFileSync('modes.jsonl', `${JSON.stringify(request.mode)}\n`);
+      process.send?.(`mode-${modeChanges}`);
+
+      if (step.mute) continue;
+
+      for (const named of step.before ?? [])
+        task('status', { status: null, permissionMode: named });
+
+      if (step.error) {
+        send({
+          type: 'control_response',
+          response: {
+            subtype: 'error',
+            request_id: message.request_id,
+            error: step.error,
+          },
+        });
+
+        continue;
+      }
+
+      const confirm = () => {
+        permissionMode = step.mode ?? request.mode;
+
+        send({
+          type: 'control_response',
+          response: {
+            subtype: 'success',
+            request_id: message.request_id,
+            response: step.empty ? {} : { mode: permissionMode },
+          },
+        });
+
+        if (!step.silent) task('status', { status: null, permissionMode });
+      };
+
+      if (step.held) once('release-mode', confirm, true);
+      else confirm();
+
+      continue;
     }
 
     if (
@@ -675,6 +735,11 @@ for await (const line of lines) {
               },
         behaviors: null,
       };
+
+    if (request.subtype === 'get_settings' && permissions.late) {
+      permissionMode = permissions.late;
+      task('status', { status: null, permissionMode });
+    }
 
     if (
       (request.subtype === 'get_settings' &&

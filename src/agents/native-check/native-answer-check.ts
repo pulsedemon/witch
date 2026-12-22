@@ -29,11 +29,35 @@ for await (const line of createInterface({ input: process.stdin })) {
 }
 `;
 
+interface Frame {
+  type?: string;
+  subtype?: string;
+  tools?: string[];
+  permissionMode?: string;
+  request?: { subtype?: string; mode?: string };
+  response?: {
+    subtype?: string;
+    response?: { current_permission_mode?: string; mode?: string };
+  };
+}
+
+/** the permission mode a frame from Claude names, in a control reply or in a status message. */
+const namedMode = ({ type, subtype, permissionMode, response }: Frame) =>
+  response?.response?.mode ??
+  response?.response?.current_permission_mode ??
+  (type === 'system' && subtype === 'status' ? permissionMode : undefined);
+
+/**
+ * `autoReview` opens the owner under automatic review, as a conversation's session is, and requires it confirmed. Its
+ * Claude answer is launched in `auto`, as a fork that inherited its owner's mode would start, and must be confirmed
+ * in `default` before its first input.
+ */
 export async function checkNativeAnswer(
   candidate: NativeArtifact,
   model: string,
   directory: string,
   signal: AbortSignal,
+  { autoReview = false } = {},
 ): Promise<void> {
   const cwd = join(directory, 'project');
   await mkdir(cwd, { recursive: true, mode: 0o700 });
@@ -58,9 +82,27 @@ export async function checkNativeAnswer(
   const inventories: string[][] = [];
   const observationErrors: string[] = [];
   const launches: { command: string; args: string[] }[] = [];
+  /** what the Claude answer process was sent and what it said, in order. */
+  const exchange: { sent: boolean; frame: Frame }[] = [];
 
   const adapter = await verificationAdapter(candidate.runtime, directory, {
-    start: (command, args, cwd, env, childSignal) => {
+    start: (command, launched, cwd, env, childSignal) => {
+      const answer =
+        candidate.runtime === 'claude' &&
+        launched.some(
+          (argument) =>
+            argument === '--tools' || argument.startsWith('--tools='),
+        );
+
+      const args =
+        answer && autoReview
+          ? launched.map((argument) =>
+              argument === '--permission-mode=default'
+                ? '--permission-mode=auto'
+                : argument,
+            )
+          : launched;
+
       const child = spawn(command, args, {
         cwd,
         env,
@@ -73,24 +115,16 @@ export async function checkNativeAnswer(
 
       launches.push({ command, args });
 
-      if (
-        candidate.runtime === 'claude' &&
-        args.some(
-          (argument) =>
-            argument === '--tools' || argument.startsWith('--tools='),
-        )
-      )
-        readLines(child.stdout, (line) => {
+      if (answer) {
+        const observe = (sent: boolean) => (line: string) => {
           if (!line.trim()) return;
 
           try {
-            const frame = JSON.parse(line) as {
-              type?: string;
-              subtype?: string;
-              tools?: string[];
-            };
+            const frame = JSON.parse(line) as Frame;
+            exchange.push({ sent, frame });
 
             if (
+              !sent &&
               frame.type === 'system' &&
               frame.subtype === 'init' &&
               frame.tools
@@ -99,11 +133,24 @@ export async function checkNativeAnswer(
           } catch (error) {
             observationErrors.push(String(error));
           }
-        });
+        };
+
+        readLines(child.stdout, observe(false));
+        const write = child.stdin.write;
+        const sent = observe(true);
+
+        child.stdin.write = (...parameters: unknown[]) => {
+          for (const line of String(parameters[0]).split('\n')) sent(line);
+
+          return Reflect.apply(write, child.stdin, parameters) as boolean;
+        };
+      }
 
       return child;
     },
     mcp: { command: process.execPath, args: [server, marker] },
+    // unset under automatic review, where a configured sandbox mode would hide a profile Codex cannot reload
+    sandbox: autoReview ? 'native' : 'read-only',
   });
 
   let session: AgentSession | undefined;
@@ -129,6 +176,7 @@ export async function checkNativeAnswer(
           decision: expected ? 'accept' : 'decline',
         });
       }),
+      ...(autoReview && { autoReview: true as const }),
       // a Codex answer denies its owner's control directory and needs one
       ...(candidate.runtime === 'codex' && {
         familiarBinding: {
@@ -138,6 +186,13 @@ export async function checkNativeAnswer(
         },
       }),
     });
+
+    if (autoReview)
+      assert.equal(
+        session.info.permissions?.inForce,
+        true,
+        `The owner is not under automatic review: ${JSON.stringify(session.info.permissions)}`,
+      );
 
     const ordinaryWrite = async () => {
       const result = await session!.send(
@@ -227,6 +282,58 @@ export async function checkNativeAnswer(
       }
     }
 
+    if (candidate.runtime === 'claude' && autoReview) {
+      const index = (match: (entry: (typeof exchange)[number]) => boolean) =>
+        exchange.findIndex(match);
+
+      const input = index(({ sent, frame }) => sent && frame.type === 'user');
+
+      const asked = index(
+        ({ sent, frame }) =>
+          sent &&
+          frame.request?.subtype === 'set_permission_mode' &&
+          frame.request.mode === 'default',
+      );
+
+      // every mode Claude named before the input, in order: a reply can name it, or a status message after a reply that names none
+      const named = exchange
+        .slice(0, Math.max(input, 0))
+        .flatMap((entry, at) => {
+          const mode = entry.sent ? undefined : namedMode(entry.frame);
+
+          return mode ? [{ at, mode }] : [];
+        });
+
+      const started = named[0]?.mode === 'auto' ? named[0].at : -1;
+
+      const confirmed =
+        named.find(({ at, mode }) => at > asked && mode === 'default')?.at ??
+        -1;
+
+      const order = JSON.stringify({ started, asked, confirmed, input, named });
+
+      assert.notEqual(
+        started,
+        -1,
+        `The answer did not start in auto: ${order}`,
+      );
+
+      assert.ok(
+        asked !== -1 &&
+          started < asked &&
+          asked < confirmed &&
+          confirmed < input &&
+          named.at(-1)?.mode === 'default',
+        `The answer was not in default before its input: ${order}`,
+      );
+
+      assert.equal(
+        session.info.permissions?.inForce,
+        true,
+        'The answer changed its owner out of automatic review',
+      );
+    }
+
     answering = false;
     await ordinaryWrite();
 
@@ -242,6 +349,13 @@ export async function checkNativeAnswer(
       await writeJson(join(directory, 'boundary-evidence.json'), {
         launches,
         inventories,
+        // the frames' kinds only; an input's text stays out of the evidence
+        exchange: exchange.map(({ sent, frame }) => ({
+          sent,
+          type: frame.type,
+          subtype: frame.subtype ?? frame.request?.subtype,
+          mode: frame.request?.mode ?? namedMode(frame),
+        })),
         observationErrors,
         answerEvents,
         unexpectedRequest,

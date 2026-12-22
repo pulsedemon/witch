@@ -215,6 +215,7 @@ export async function launch(
     for (const name of [
       'codex.mjs',
       'codex-turns.mjs',
+      'codex-permissions.mjs',
       'peer-answer.mjs',
       'native-markers.mjs',
     ])

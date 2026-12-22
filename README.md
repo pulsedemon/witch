@@ -52,6 +52,8 @@ Other Witch sessions and exclusive task claims are described under [session coor
 
 Agents delegate work through the [familiar reporting path](docs/rules.md#native-adapters-and-execution) on Claude, Codex, opencode or local, with native identity, activity and a saved report. `/delegation` configures work placement, model families, review familiars' effort and the coordinator reserve threshold.
 
+Witch asks every Codex and Claude Code session it opens for a conversation to run under [automatic review](docs/rules.md#automatic-review): the runtime's own reviewer decides what would otherwise ask you, and Witch forwards the requests the runtime still delivers to it. It is the only mode, with nothing to choose or save. A Claude session in `default` or `acceptEdits` moves to `auto`. A Claude session in another mode keeps it, as does a Codex session configured for another approval policy, sandbox or profile. `/permissions` shows what the live session confirmed, who reviews its requests and how it differs from what Witch asked.
+
 When you authorize edits, Witch's agents fix small flaws they find in the same pull request, even outside the request's scope. They respect explicit requests for a narrow change, leave code claimed by another session to its owner and make no edits for review-only requests. [nativePrompt](src/core/prompts.ts) owns that rule and the precedence of Witch's rules over conflicting user-global rules, project instructions and spell instructions. Native system and developer instructions and permission requirements still come first.
 
 Witch automatically repairs conversations, prompt history, spawned worktrees' Git links and shared-memory paths the next time it starts after a directory moves on the same volume. If Witch can't verify the move, such as after a copy to another volume, run the startup notice's `--recover-directory` command from the new location to preview the repair. Check the proposed changes, then repeat the command with `--apply` to make them.
@@ -110,6 +112,8 @@ Confirm before running `pnpm test:integration`: it runs real turns with your nat
 
 `pnpm test:integration:codex-brews` checks native child brews with the pinned Codex and a localhost model fixture, without account usage, and retains its evidence under `TMPDIR`.
 
+`pnpm test:integration:permissions` checks [automatic review](docs/rules.md#automatic-review) against the pinned runtimes, in isolated native homes under `--out <new directory>`, which must be outside the temporary directories. On each runtime a session without it must ask before a write outside the workspace, and a session under it, in the same sandbox, must run the same write with no request reaching Witch; Codex must also report its reviewer's approval of that command. It also checks a Codex resume, a lean Codex session, which must attempt a write and be asked, and a peer answer's isolation, where a scripted local model makes the Codex answer attempt its write. Confirm its account usage before running it with `--allow-account-usage`.
+
 `pnpm test:integration:background-exhaustion` runs the real background-exhaustion acceptance check for [#882](https://github.com/pulsedemon/witch/issues/882). Confirm its account usage before running it with `--allow-account-usage`. Supply two concrete Claude model IDs, a healthy source and a separately refusable one; the check picks the Codex destination comparable to the refusal model. Preflight needs that Codex model to exist with a current reading below 100 percent for every window that applies to it, or verified usable credits; the handoff checks Codex's permission to use included allowance separately. Preflight also needs a current Claude limit that applies to the refusal model at or above 100 percent, and it cannot verify whether Claude will continue on paid extra usage. Native setup determines whether the source can run; its catalog and usage meter do not establish that. The command does not change account settings or exhaust healthy allowance. A native permission request or refused model change blocks staging.
 
 ```sh
@@ -149,6 +153,10 @@ Check these native interfaces when upgrading a runtime. Some are experimental or
 | Codex    | `runtimeWorkspaceRoots` on `thread/start`, `thread/resume` and `thread/fork` | Conversation and memory directory access.                                    |
 | Codex    | `approvalPolicy` and `approvalsReviewer`                                     | Show Codex's approval mode. The live check sets the reviewer to `user`.      |
 | Codex    | `permissions` and `activePermissionProfile`                                  | Select and verify read-only profiles for reviews and automatic peer answers. |
+| Codex    | `default_permissions` in a peer answer's thread config                       | Codex refuses to reload profiles that name no default.                       |
+| Codex    | `:workspace` with the `auto_review` reviewer on thread opens                 | Automatic review for a conversation's own thread.                            |
+| Codex    | `config/read`, `permissionProfile/list`, `configRequirements/read`           | Whether a thread may be asked for automatic review.                          |
+| Codex    | `sandbox`, `sandboxPolicy`, `runtimeWorkspaceRoots` and `environments`       | What a thread reports it can write without review.                           |
 | Codex    | `additionalContext` on `turn/start` and `turn/steer`                         | Deliver familiar reports separately from user input.                         |
 | Claude   | `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS`                                      | Native idle and turn completion.                                             |
 | Claude   | `usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET`                  | Session and account usage.                                                   |
@@ -156,6 +164,9 @@ Check these native interfaces when upgrading a runtime. Some are experimental or
 | Claude   | `getTaskOutput`                                                              | Background output, implemented but undeclared by the SDK.                    |
 | Claude   | `getSettings`, `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`                             | Preserve session flags while applying the automatic compaction limit.        |
 | Claude   | `get_settings` on a familiar's stream-json input                             | A lean familiar's launch effort.                                             |
+| Claude   | `setPermissionMode`, `current_permission_mode` in the initialize response    | Move a session to `auto`. The initialize field is outside the SDK types.     |
+| Claude   | `permissionMode` on status and init messages                                 | Report the session's permission mode.                                        |
+| Claude   | `askWhenAutoModeCannotCheck`, `defaultToNo`, `autoModeUnchecked`             | Requests that open on Decline, and calls auto mode could not check.          |
 | Claude   | A hook's `agent_id` as the task subagent's `task_id`                         | Native task subagent effort.                                                 |
 | opencode | `serve` with `OPENCODE_PASSWORD` Basic auth                                  | A familiar's private server.                                                 |
 | opencode | `OPENCODE_CONFIG_CONTENT` agents, `permissions` and `share`                  | The read-only familiar agent.                                                |
@@ -180,8 +191,9 @@ Dependabot opens one weekly pull request that bumps the Claude and Codex pins, a
 
 1. ci runs typecheck, the replays and the schema guard in [native-pins.test.ts](test/agents/native-pins.test.ts). When the guard fails, `pnpm native:schema`, run with `WITCH_CODEX_EXECUTABLE` unset, writes the pinned Codex's experimental schema over `test/fixtures/native/codex/protocol.schema.json`; compare the diff with the interface table above.
 2. Install dependencies in both the bump branch checkout and a separate checkout of `main`. Set `main_checkout` to the path of the `main` checkout. From the bump branch, run `pnpm native:check --runtime "$runtime" --previous-root "$main_checkout" --out "$(mktemp -d -p "$TMPDIR")/check" --allow-account-usage` once with `runtime=claude` and once with `runtime=codex`.
-3. Recapture fixtures only when a replay or live check fails, as below.
-4. After merging, run `/restart` in each open Witch session; [native runtime versions](docs/rules.md#native-runtime-versions) says what a session that hasn't restarted can lose.
+3. From the bump branch, with the account usage confirmed, run `pnpm test:integration:permissions --out <new directory> --allow-account-usage`, with `--out` outside the temporary directories. Step 2 runs its answer checks without [automatic review](docs/rules.md#automatic-review) and the replays check only the request's shape, so this is the step that shows both pinned runtimes still apply it.
+4. Recapture fixtures only when a replay or live check fails, as below.
+5. After merging, run `/restart` in each open Witch session; [native runtime versions](docs/rules.md#native-runtime-versions) says what a session that hasn't restarted can lose.
 
 Before capturing new evidence, confirm the account usage. Create a task directory under Witch scratch with `mktemp -d -p "$TMPDIR"`. Generate both schema variants into new directories there with the pinned Codex, with `WITCH_CODEX_EXECUTABLE` unset:
 

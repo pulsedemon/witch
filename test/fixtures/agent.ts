@@ -183,6 +183,8 @@ export class FixtureAgent implements AgentAdapter {
   turnUsage?: Usage;
   /** the compact-hook readers its sessions hold, newest last, which Claude's hook reads from the end. */
   readonly compactionReaders: (() => Promise<string | undefined>)[] = [];
+  /** what its sessions report of automatic review. */
+  permissions?: SessionInfo['permissions'];
   /** runs before a connect does anything else. */
   beforeConnect?: (options: SessionOptions) => Promise<void>;
   /** runs before checkModel decides. */
@@ -246,6 +248,7 @@ export class FixtureAgent implements AgentAdapter {
       hasHistory: true,
       effort: options.effort,
       ...(options.contextWindow && { contextWindow: options.contextWindow }),
+      ...(this.permissions && { permissions: this.permissions }),
     };
 
     options.onEvent({ type: 'info', info });

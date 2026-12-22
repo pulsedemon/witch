@@ -4,7 +4,7 @@ import { createElement } from 'react';
 import { App } from '../../src/ui/App.js';
 import { sidebarWidth } from '../../src/ui/status/sidebar-layout.js';
 import type { UserRequest } from '../../src/agents/types.js';
-import { fake, ENTER, DOWN, CTRL_P, approval } from '../fixtures/ui.js';
+import { fake, ENTER, DOWN, UP, CTRL_P, approval } from '../fixtures/ui.js';
 import {
   advance,
   change,
@@ -360,6 +360,112 @@ for (const [name, keys, decision] of [
       await change(ui.unmount);
     }
   });
+
+for (const rows of [30, 9, 4])
+  test(`a request's warning shows beside the choices in ${rows} rows, whatever the diff fills`, async () => {
+    const request = {
+      ...fileApproval('file-approval', 'proposal'),
+      declineFirst: true,
+      warning: "Claude's auto mode check did not run for this call.",
+    };
+
+    const { app } = fake({ phase: 'running', requests: [request] });
+
+    const ui = await mount(
+      createElement(App, { coordinator: app, onExit: () => {} }),
+      120,
+      rows,
+    );
+
+    try {
+      // every line of the diff, which fills the rows the detail would take
+      await write(ui, '\u001b[111;5u');
+      const lines = ui.text().split('\n');
+      const warning = lines.findIndex((line) => line.includes(request.warning));
+      assert.notEqual(warning, -1, ui.text());
+      assert.match(lines[warning + 1]!, /Allow once.*› Decline/);
+      // the warning's rows are counted, so the request keeps its own title in the rows that remain
+      assert.match(ui.text(), /proposal/);
+      assert.doesNotMatch(ui.text(), /reason: review this change/);
+    } finally {
+      await change(ui.unmount);
+    }
+  });
+
+for (const [columns, rows] of [
+  [120, 1],
+  // under the status row the warning and the choices fit, with no row left for the request being approved
+  [120, 3],
+  [20, 4],
+] as const)
+  test(`a ${columns}x${rows} view too small for the warning and a row of the request withholds Allow once and leaves Decline and Cancel turn`, async () => {
+    const request = {
+      ...approval,
+      declineFirst: true,
+      warning: "Claude's auto mode check did not run for this call.",
+    };
+
+    const { app, calls } = fake({ phase: 'running', requests: [request] });
+
+    const ui = await mount(
+      createElement(App, { coordinator: app, onExit: () => {} }),
+      columns,
+      rows,
+    );
+
+    try {
+      await advance(500);
+      assert.doesNotMatch(ui.text(), /Allow once/);
+      assert.match(ui.text(), /› Decline/);
+      // nothing above Decline to move to, and y approves nothing
+      await write(ui, `y${UP}${DOWN}`);
+      assert.deepEqual(calls, []);
+      assert.match(ui.text(), /› Cancel turn/);
+      await write(ui, UP + ENTER);
+      assert.deepEqual(calls, [['respond', 'r1', { decision: 'decline' }]]);
+    } finally {
+      await change(ui.unmount);
+    }
+  });
+
+test('a decline-first approval opens on Decline, takes no y and offers none', async () => {
+  const request = { ...approval, declineFirst: true };
+  const { app, calls } = fake({ phase: 'running', requests: [request] });
+
+  const ui = await mount(
+    createElement(App, { coordinator: app, onExit: () => {} }),
+  );
+
+  try {
+    await advance(500);
+    assert.match(ui.text(), /› Decline/);
+    assert.doesNotMatch(ui.text(), /y ALLOW/);
+    assert.match(ui.text(), /n DECLINE/);
+    await write(ui, 'y');
+    assert.deepEqual(calls, []);
+    await write(ui, ENTER);
+    assert.deepEqual(calls, [['respond', 'r1', { decision: 'decline' }]]);
+  } finally {
+    await change(ui.unmount);
+  }
+});
+
+test('a decline-first approval is still allowed by choosing Allow once', async () => {
+  const request = { ...approval, declineFirst: true };
+  const { app, calls } = fake({ phase: 'running', requests: [request] });
+
+  const ui = await mount(
+    createElement(App, { coordinator: app, onExit: () => {} }),
+  );
+
+  try {
+    await advance(500);
+    await write(ui, UP + ENTER);
+    assert.deepEqual(calls, [['respond', 'r1', { decision: 'accept' }]]);
+  } finally {
+    await change(ui.unmount);
+  }
+});
 
 test('two questions answered in one read each get their own option', async () => {
   const { app, calls } = fake({

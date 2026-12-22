@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text } from 'ink';
 import type { Key } from 'ink';
 import { dirname, join } from 'node:path';
@@ -14,6 +14,7 @@ import type { WitchCommand, CommandName } from './commands.js';
 import type { View } from './choices.js';
 import { conversationLabel } from './conversations.js';
 import { delegation } from './delegation.js';
+import { permissionsPage } from './permissions.js';
 import { elapsed } from '../status/elapsed.js';
 import { helpText } from './help.js';
 import { Input } from '../input/Input.js';
@@ -86,6 +87,26 @@ export function useCommandViews({
     setPageScroll(pageStart);
     setView(next);
   };
+
+  /** the open permissions page, which follows the live session: a later report from the runtime replaces its text. */
+  const permissionsOpen = useRef<View | undefined>(undefined);
+  const permissions = permissionsPage(coordinator.snapshot);
+
+  // through setView, which keeps the scroll position, and also while a request covers the page
+  useEffect(() => {
+    const shown = viewRef.current;
+
+    if (
+      shown !== permissionsOpen.current ||
+      shown.kind !== 'page' ||
+      shown.text === permissions
+    )
+      return;
+
+    const next = { ...shown, text: permissions };
+    permissionsOpen.current = next;
+    setView(next);
+  }, [permissions]);
 
   const [leaving, leavingRef, setLeaving] = useLiveState<string | undefined>(
     undefined,
@@ -331,6 +352,21 @@ export function useCommandViews({
         if (!text || !active()) return false;
 
         openPage({ kind: 'page', title: 'Delegation', text });
+
+        break;
+      }
+
+      case 'permissions': {
+        const page: View = {
+          kind: 'page',
+          title: 'Permissions',
+          text: permissionsPage(coordinator.snapshot),
+          // a path is shown as it is, and Markdown would read `a*b*c` as emphasis
+          styled: true,
+        };
+
+        permissionsOpen.current = page;
+        openPage(page);
 
         break;
       }
