@@ -7,13 +7,10 @@ const indented = (lines: readonly string[]) => lines.map((line) => `  ${line}`);
 export function permissionsPage({
   native,
   agents,
-  conversation,
-}: Pick<Snapshot, 'native' | 'agents' | 'conversation'>): string {
+}: Pick<Snapshot, 'native' | 'agents'>): string {
   const state = native?.permissions;
-
-  const label = conversation
-    ? agentLabel(agents, conversation.agent)
-    : 'The agent';
+  // the session's own runtime: during a handoff the conversation still names the one it is leaving
+  const label = native && agentLabel(agents, native.agent);
 
   const session = !native
     ? [

@@ -17,60 +17,112 @@ const initialMode = (response: unknown) =>
   z.object({ current_permission_mode: modes }).safeParse(response).data
     ?.current_permission_mode;
 
+/** one mode change: the status messages that named a mode around its reply. */
+interface Pending {
+  /** the newest mode a status message named before the reply was read, and after it. */
+  before?: PermissionMode;
+  after?: PermissionMode;
+  replied: boolean;
+  /** resolves at the first status message. */
+  named: PromiseWithResolvers<void>;
+}
+
 class ModeChange {
-  private waiting?: PromiseWithResolvers<PermissionMode | undefined>;
+  private pending?: Pending;
+  /** the newest mode a status message or an init frame named. */
+  private seen?: PermissionMode;
 
   status(mode: PermissionMode) {
-    this.waiting?.resolve(mode);
+    this.seen = mode;
+    const { pending } = this;
+
+    if (!pending) return;
+
+    if (pending.replied) pending.after = mode;
+    else pending.before = mode;
+
+    pending.named.resolve();
   }
 
   /**
-   * the mode Claude names for the change, or none when it names none. the wait is bounded from the request, since a
-   * reply that never comes would keep the connect waiting on it.
+   * asks Claude for `mode` and hands `settle` the newest mode Claude named for the change, in the order its messages
+   * came: a status message behind the reply, else the reply's own, else a status message ahead of it, and none when
+   * Claude named none. `settle` runs in the step that reads them, so no later message comes between. the wait is
+   * bounded from the request, since a reply that never comes would keep the connect waiting on it.
    */
-  async set(query: Query, mode: PermissionMode) {
-    const waiting = Promise.withResolvers<PermissionMode | undefined>();
-    this.waiting = waiting;
+  async set(
+    query: Query,
+    mode: PermissionMode,
+    settle: (named?: PermissionMode) => void,
+  ) {
+    const pending: Pending = {
+      replied: false,
+      named: Promise.withResolvers<void>(),
+    };
+
+    this.pending = pending;
     const silent = Promise.withResolvers<undefined>();
     const deadline = setTimeout(() => silent.resolve(undefined), 10_000);
 
     try {
-      const reply = query.setPermissionMode(mode).then((result) => ({
-        mode: result?.mode,
-      }));
+      const reply = query.setPermissionMode(mode).then((result) => {
+        // marked as the reply is read, so a status message behind it counts as newer
+        pending.replied = true;
+
+        return { mode: result?.mode };
+      });
 
       // a refusal that arrives after the deadline has no one left to report it to
       void reply.catch(() => {});
       const answer = await Promise.race([reply, silent.promise]);
-
-      if (answer?.mode) return modes.parse(answer.mode);
+      const own = answer?.mode ? modes.parse(answer.mode) : undefined;
 
       // a reply without a mode leaves a status message a moment to name it, and silence only one already received
-      if (!answer) waiting.resolve(undefined);
+      if (answer && !own && !pending.before && !pending.after) {
+        const timer = setTimeout(() => pending.named.resolve(), 1500);
 
-      const timer = setTimeout(() => waiting.resolve(undefined), 1500);
-
-      try {
-        return await waiting.promise;
-      } finally {
-        clearTimeout(timer);
+        try {
+          await pending.named.promise;
+        } finally {
+          clearTimeout(timer);
+        }
       }
+
+      const named = pending.after ?? own ?? pending.before;
+      // a reply can name the mode with no status message beside it
+      this.seen = named ?? this.seen;
+      settle(named);
     } finally {
       clearTimeout(deadline);
-      this.waiting = undefined;
+      this.pending = undefined;
     }
+  }
+
+  /**
+   * whether the newest mode Claude named leaves a peer answer's calls to the answer's own refusal. `initial` is the
+   * mode the initialize response named. a status message that came since is newer, and a fork that named no mode may
+   * be in `auto`.
+   */
+  answerSafe(initial?: PermissionMode) {
+    const mode = this.seen ?? initial;
+
+    return !!mode && mode !== 'auto';
   }
 
   /**
    * a peer answer forks the owner's session and can start in the owner's mode. under `auto` Claude's reviewer would
    * answer the calls an answer's own refusal is there to stop, so the fork returns to `default` before any input.
    */
-  async restoreAnswer(query: Query, mode?: PermissionMode) {
-    if (mode !== 'auto') return;
+  async restoreAnswer(query: Query, initial?: PermissionMode) {
+    if (this.answerSafe(initial)) return;
 
-    const confirmed = await this.set(query, 'default').catch(() => undefined);
+    const confirmed: { mode?: PermissionMode } = {};
 
-    if (confirmed !== 'default')
+    await this.set(query, 'default', (named) => {
+      confirmed.mode = named;
+    }).catch(() => {});
+
+    if (confirmed.mode !== 'default')
       throw new Error(
         'Claude did not confirm the default permission mode for this peer answer.',
       );
@@ -109,7 +161,8 @@ class AutoMode {
   constructor(
     private readonly set: (
       mode: PermissionMode,
-    ) => Promise<PermissionMode | undefined>,
+      settle: (named?: PermissionMode) => void,
+    ) => Promise<void>,
     private readonly publish: (
       mode: PermissionMode | undefined,
       state: PermissionState,
@@ -133,8 +186,15 @@ class AutoMode {
     if (!this.opened) return;
 
     // a session that named no mode as it opened is considered when it first names one
-    if (this.considered) this.report();
-    else void this.request().then(this.report);
+    if (!this.considered) {
+      void this.request().then(this.report);
+
+      return;
+    }
+
+    // a reason describes the mode it was written for
+    this.reason = undefined;
+    this.report();
   }
 
   get state(): PermissionState {
@@ -181,13 +241,14 @@ class AutoMode {
     }
 
     try {
-      const confirmed = await this.set('auto');
-      // silence leaves whatever a status message named in the meantime
-      this.mode = confirmed ?? this.mode;
+      await this.set('auto', (confirmed) => {
+        // silence leaves whatever a status message named in the meantime
+        this.mode = confirmed ?? this.mode;
 
-      if (!confirmed) this.reason = 'Claude did not confirm auto mode.';
-      else if (confirmed !== 'auto')
-        this.reason = `Claude answered the request for auto mode with ${confirmed}.`;
+        if (!confirmed) this.reason = 'Claude did not confirm auto mode.';
+        else if (confirmed !== 'auto')
+          this.reason = `Claude answered the request for auto mode with ${confirmed}.`;
+      });
     } catch (error) {
       this.reason = `Claude rejected auto mode (${errorMessage(error)}).`;
     }
@@ -198,6 +259,8 @@ class AutoMode {
 export class ClaudeModes {
   private readonly change = new ModeChange();
   private readonly auto?: AutoMode;
+  /** the mode the initialize response named. */
+  private initial?: PermissionMode;
 
   /** `current` is the mode the session's info shows. */
   constructor(
@@ -210,7 +273,7 @@ export class ClaudeModes {
   ) {
     if (options.autoReview && !options.answer)
       this.auto = new AutoMode(
-        (mode) => this.change.set(query(), mode),
+        (mode, settle) => this.change.set(query(), mode, settle),
         (mode, permissions) =>
           publish({ ...(mode && { permissionMode: mode }), permissions }),
       );
@@ -218,12 +281,25 @@ export class ClaudeModes {
 
   /** `response` is the initialize response. */
   async initialize(response: unknown) {
-    const mode = initialMode(response);
-
-    if (this.options.answer)
-      await this.change.restoreAnswer(this.query(), mode);
-
+    const mode = (this.initial = initialMode(response));
+    await this.restoreAnswer();
     await this.auto?.initialize(mode);
+  }
+
+  /** returns a peer answer's fork to `default` when Claude last named `auto` or no mode, and throws when Claude does not confirm it. */
+  async restoreAnswer() {
+    if (this.options.answer)
+      await this.change.restoreAnswer(this.query(), this.initial);
+  }
+
+  /**
+   * why input may not be written, if so: a peer answer's goes only to a fork whose newest named mode is not `auto`.
+   * read in the step that writes, since a status message can name `auto` at any time.
+   */
+  get refusal() {
+    return !this.options.answer || this.change.answerSafe(this.initial)
+      ? undefined
+      : 'Claude left the default permission mode before this peer answer was sent.';
   }
 
   /** the mode from a status message or a turn's init frame. */

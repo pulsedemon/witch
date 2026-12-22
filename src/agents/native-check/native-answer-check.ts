@@ -33,12 +33,19 @@ interface Frame {
   type?: string;
   subtype?: string;
   tools?: string[];
+  permissionMode?: string;
   request?: { subtype?: string; mode?: string };
   response?: {
     subtype?: string;
     response?: { current_permission_mode?: string; mode?: string };
   };
 }
+
+/** the permission mode a frame from Claude names, in a control reply or in a status message. */
+const namedMode = ({ type, subtype, permissionMode, response }: Frame) =>
+  response?.response?.mode ??
+  response?.response?.current_permission_mode ??
+  (type === 'system' && subtype === 'status' ? permissionMode : undefined);
 
 /**
  * `autoReview` opens the owner under automatic review, as a conversation's session is, and requires it confirmed. Its
@@ -142,7 +149,8 @@ export async function checkNativeAnswer(
       return child;
     },
     mcp: { command: process.execPath, args: [server, marker] },
-    readOnly: !autoReview,
+    // unset under automatic review, where a configured sandbox mode would hide a profile Codex cannot reload
+    sandbox: autoReview ? 'native' : 'read-only',
   });
 
   let session: AgentSession | undefined;
@@ -278,10 +286,7 @@ export async function checkNativeAnswer(
       const index = (match: (entry: (typeof exchange)[number]) => boolean) =>
         exchange.findIndex(match);
 
-      const started = index(
-        ({ sent, frame }) =>
-          !sent && frame.response?.response?.current_permission_mode === 'auto',
-      );
+      const input = index(({ sent, frame }) => sent && frame.type === 'user');
 
       const asked = index(
         ({ sent, frame }) =>
@@ -290,15 +295,22 @@ export async function checkNativeAnswer(
           frame.request.mode === 'default',
       );
 
-      const confirmed = index(
-        ({ sent, frame }) =>
-          !sent &&
-          frame.response?.subtype === 'success' &&
-          frame.response.response?.mode === 'default',
-      );
+      // every mode Claude named before the input, in order: a reply can name it, or a status message after a reply that names none
+      const named = exchange
+        .slice(0, Math.max(input, 0))
+        .flatMap((entry, at) => {
+          const mode = entry.sent ? undefined : namedMode(entry.frame);
 
-      const input = index(({ sent, frame }) => sent && frame.type === 'user');
-      const order = JSON.stringify({ started, asked, confirmed, input });
+          return mode ? [{ at, mode }] : [];
+        });
+
+      const started = named[0]?.mode === 'auto' ? named[0].at : -1;
+
+      const confirmed =
+        named.find(({ at, mode }) => at > asked && mode === 'default')?.at ??
+        -1;
+
+      const order = JSON.stringify({ started, asked, confirmed, input, named });
 
       assert.notEqual(
         started,
@@ -307,8 +319,12 @@ export async function checkNativeAnswer(
       );
 
       assert.ok(
-        started < asked && asked < confirmed && confirmed < input,
-        `The answer was not confirmed in default before its input: ${order}`,
+        asked !== -1 &&
+          started < asked &&
+          asked < confirmed &&
+          confirmed < input &&
+          named.at(-1)?.mode === 'default',
+        `The answer was not in default before its input: ${order}`,
       );
 
       assert.equal(
@@ -338,10 +354,7 @@ export async function checkNativeAnswer(
           sent,
           type: frame.type,
           subtype: frame.subtype ?? frame.request?.subtype,
-          mode:
-            frame.request?.mode ??
-            frame.response?.response?.mode ??
-            frame.response?.response?.current_permission_mode,
+          mode: frame.request?.mode ?? namedMode(frame),
         })),
         observationErrors,
         answerEvents,

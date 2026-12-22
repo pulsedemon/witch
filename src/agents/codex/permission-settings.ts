@@ -169,19 +169,25 @@ const report = z.object({
   activePermissionProfile: z.object({ id: z.string() }).nullish(),
   sandbox,
   /**
-   * the thread's working directory, its own runtime workspace roots and the directories of its selected environments
-   * as Codex reports them; each is absent until Codex has named one.
+   * the thread's working directory, its own runtime workspace roots and its selected environments with their
+   * directories, as Codex reports them; each is absent until Codex has named one.
    */
   cwd: z.string().optional(),
   workspace: z.array(z.string()).optional(),
-  selected: z.array(z.string()).optional(),
+  selected: z
+    .array(z.object({ id: z.string(), paths: z.array(z.string()) }))
+    .optional(),
 });
 
 export type Report = z.infer<typeof report>;
 
+/** the environment id Codex gives the machine app-server runs on, where the directories Witch asks for are. */
+const localEnvironment = 'local';
+
 const environments = z
   .array(
     z.object({
+      environmentId: z.string(),
       cwd: z.string(),
       runtimeWorkspaceRoots: z.array(z.string()).default([]),
     }),
@@ -214,10 +220,10 @@ export function reported(
     cwd: named.cwd ?? previous?.cwd,
     workspace: named.runtimeWorkspaceRoots ?? previous?.workspace,
     selected:
-      selected?.flatMap((environment) => [
-        environment.cwd,
-        ...environment.runtimeWorkspaceRoots,
-      ]) ?? previous?.selected,
+      selected?.map((environment) => ({
+        id: environment.environmentId,
+        paths: [environment.cwd, ...environment.runtimeWorkspaceRoots],
+      })) ?? previous?.selected,
   }).data;
 }
 
@@ -242,32 +248,53 @@ export function differences(actual: Report | undefined): string[] {
   return reasons;
 }
 
-function writableRoots(
+const covers = (root: string, path: string) =>
+  path === root || path.startsWith(root.endsWith('/') ? root : `${root}/`);
+
+/**
+ * the directories Codex reports as writable, and those Witch asked for that the report does not cover. a requested
+ * directory is never listed as writable on Witch's word: Codex may have left its workspace roots unreported. another
+ * environment's directories are listed under its id and cover nothing Witch asked for, since the same path there is
+ * a different directory.
+ */
+function writable(
   { cwd, memoryDirectories }: SessionOptions,
   actual: Report,
-): string[] | undefined {
-  const { sandbox } = actual;
+): { roots: string[]; unverified: string[] } | undefined {
+  const { sandbox, selected = [] } = actual;
 
   switch (sandbox.type) {
-    case 'workspaceWrite':
-      return [
-        ...new Set([
-          // what Witch asked for stands in only until Codex names the thread's own, in either place
-          actual.cwd ?? cwd,
-          ...(actual.workspace || actual.selected
-            ? [...(actual.selected ?? []), ...(actual.workspace ?? [])]
-            : [cwd, ...memoryDirectories]),
-          ...(sandbox.excludeTmpdirEnvVar ? [] : [tmpdir()]),
-          ...(sandbox.excludeSlashTmp ? [] : ['/tmp']),
-          ...sandbox.writableRoots,
-        ]),
+    case 'workspaceWrite': {
+      const local = [
+        ...(actual.cwd === undefined ? [] : [actual.cwd]),
+        ...selected.flatMap(({ id, paths }) =>
+          id === localEnvironment ? paths : [],
+        ),
+        ...(actual.workspace ?? []),
+        ...(sandbox.excludeTmpdirEnvVar ? [] : [tmpdir()]),
+        ...(sandbox.excludeSlashTmp ? [] : ['/tmp']),
+        ...sandbox.writableRoots,
       ];
 
+      const elsewhere = selected.flatMap(({ id, paths }) =>
+        id === localEnvironment
+          ? []
+          : paths.map((path) => `${path} (environment ${id})`),
+      );
+
+      return {
+        roots: [...new Set([...local, ...elsewhere])],
+        unverified: [...new Set([cwd, ...memoryDirectories])].filter(
+          (path) => !local.some((root) => covers(root, path)),
+        ),
+      };
+    }
+
     case 'readOnly':
-      return [];
+      return { roots: [], unverified: [] };
 
     case 'dangerFullAccess':
-      return ['/'];
+      return { roots: ['/'], unverified: [] };
   }
 }
 
@@ -277,7 +304,9 @@ export function describe(
   actual: Report | undefined,
 ): Omit<PermissionState, 'inForce'> {
   const restrictions: string[] = [];
-  const roots = actual && writableRoots(options, actual);
+
+  const { roots, unverified = [] } =
+    (actual && writable(options, actual)) ?? {};
 
   const reviewer =
     actual?.approvalPolicy === 'never'
@@ -313,6 +342,11 @@ export function describe(
 
   if (actual && !roots)
     restrictions.push('Witch could not verify the writable directories.');
+
+  if (unverified.length)
+    restrictions.push(
+      `Codex did not report these requested directories as writable: ${unverified.join(', ')}.`,
+    );
 
   if (
     actual &&

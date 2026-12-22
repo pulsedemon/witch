@@ -195,6 +195,63 @@ test('a configured workspace-write sandbox with on-request approval still gets a
   }
 });
 
+test("a thread Witch asked nothing of is under automatic review when Codex's own settings have it", async () => {
+  const f = await open({
+    permissionScript: {
+      profiles: [],
+      native: {
+        ...automatic,
+        permissions: undefined,
+        activePermissionProfile: { id: ':workspace' },
+        sandbox: { type: 'workspaceWrite', writableRoots: [] },
+      },
+    },
+  });
+
+  try {
+    assert.deepEqual(f.requests('thread/start').map(asked), [{}]);
+    const state = f.state()!;
+    // the reviewer line and the verdict come from the same report
+    assert.equal(state.inForce, true);
+    assert.match(state.reviewer!, /^Codex reviews requests/);
+    assert.deepEqual(state.restrictions, []);
+    assert.equal(f.session.info.permissionMode, 'on-request / auto_review');
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
+test('a directory Witch asked for is listed as writable only when Codex reports it', async () => {
+  const requested = ['/shared/global', '/shared/project'];
+  const f = await open({ permissionScript: { unreportedRoots: true } });
+
+  try {
+    const state = f.state()!;
+    assert.equal(state.inForce, true);
+    assert.ok(state.roots!.includes(f.cwd));
+
+    for (const directory of requested)
+      assert.ok(!state.roots!.includes(directory), `${directory} is listed`);
+
+    assert.deepEqual(state.restrictions, [
+      `Codex did not report these requested directories as writable: ${requested.join(', ')}.`,
+    ]);
+  } finally {
+    await close(f.session, f.cwd);
+  }
+
+  const reporting = await open();
+
+  try {
+    for (const directory of requested)
+      assert.ok(reporting.state()!.roots!.includes(directory));
+
+    assert.deepEqual(reporting.state()!.restrictions, []);
+  } finally {
+    await close(reporting.session, reporting.cwd);
+  }
+});
+
 for (const [method, reason] of [
   ['config/read', 'Witch could not read the Codex configuration.'],
   [
@@ -410,7 +467,7 @@ test('a later settings notification changes the report and nothing is sent in an
   }
 });
 
-test('the thread roots an open reply named survive a notification that lists only environments', async () => {
+test("the thread roots an open reply named survive a notification that lists only environments, and another environment's directories stay its own", async () => {
   const f = await open({
     mode: 'brews',
     permissionScript: { mismatch: { runtimeWorkspaceRoots: ['/thread-root'] } },
@@ -431,20 +488,39 @@ test('the thread roots an open reply named survive a notification that lists onl
           sandboxPolicy: { type: 'workspaceWrite', writableRoots: [] },
           environments: [
             {
+              environmentId: 'local',
               cwd: '/environment',
-              runtimeWorkspaceRoots: ['/environment-root'],
+              runtimeWorkspaceRoots: ['/environment-root', '/shared/project'],
+            },
+            // the same path as a directory Witch asked for, on another machine
+            {
+              environmentId: 'remote',
+              cwd: '/shared/global',
+              runtimeWorkspaceRoots: [],
             },
           ],
         },
       },
     });
 
-    const roots = f.state()!.roots!;
+    const { roots, restrictions, inForce } = f.state()!;
 
-    for (const root of ['/thread-root', '/environment', '/environment-root'])
-      assert.ok(roots.includes(root), `${root} is not listed`);
+    for (const root of [
+      '/thread-root',
+      '/environment',
+      '/environment-root',
+      '/shared/project',
+      '/shared/global (environment remote)',
+    ])
+      assert.ok(roots!.includes(root), `${root} is not listed`);
 
-    assert.equal(f.state()!.inForce, true);
+    assert.ok(!roots!.includes('/shared/global'));
+
+    assert.deepEqual(restrictions, [
+      'Codex did not report these requested directories as writable: /shared/global.',
+    ]);
+
+    assert.equal(inForce, true);
   } finally {
     await close(f.session, f.cwd);
   }

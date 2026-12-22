@@ -108,7 +108,12 @@ export function Request({
     ? 0
     : Math.min(3, Math.max(1, Math.floor(height / 4)));
 
-  const controlRows = approval ? 1 : inputHeight;
+  // a warning takes its rows with the choices, ahead of the heading, the hints and the body
+  const warningLines =
+    approval && request.warning ? wrapLines(request.warning, width) : [];
+
+  const warningRows = Math.min(warningLines.length, Math.max(0, height - 1));
+  const controlRows = approval ? 1 + warningRows : inputHeight;
   const headingRows = Number(height >= controlRows + 2);
   const errorLines = error ? wrapLines(error, width) : [];
 
@@ -394,9 +399,16 @@ export function Request({
         <Text dimColor>{hints.slice(0, hintRows).join('\n')}</Text>
       </Box>
       {approval ? (
-        <Box height={1} flexShrink={0}>
-          <Text wrap="truncate-end">{approvalChoices(width, selection)}</Text>
-        </Box>
+        <>
+          <Box height={warningRows} flexShrink={0} overflow="hidden">
+            <Text bold color="yellow">
+              {warningLines.slice(0, warningRows).join('\n')}
+            </Text>
+          </Box>
+          <Box height={1} flexShrink={0}>
+            <Text wrap="truncate-end">{approvalChoices(width, selection)}</Text>
+          </Box>
+        </>
       ) : (
         <Input
           key={questionIndex}

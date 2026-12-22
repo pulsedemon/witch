@@ -138,6 +138,7 @@ export async function reloadBundled(
   abort: AbortController,
   bundled: (names: string[]) => void,
 ): Promise<void> {
+  // Claude Code's default 30 s skill-sync wait plus its rescan; a longer `CLAUDE_CODE_SYNC_SKILLS_INSTALL_TIMEOUT_MS` is cut short
   const deadline = setTimeout(() => abort.abort(), 60_000);
 
   try {

@@ -114,7 +114,9 @@ const commands = [
 /**
  * `permissions.json` scripts the permission mode: `initial` is the mode at launch, `unreported` leaves it out of the
  * initialize response, `init` is the mode each turn's init frame names, and `changes` answers each mode change in
- * turn with an `error`, another `mode`, an `empty` reply, no status message (`silent`) or no reply at all (`mute`).
+ * turn with an `error`, another `mode`, an `empty` reply, no status message (`silent`) or no reply at all (`mute`),
+ * after a status message for each mode in `before`. `late` is a mode a status message names as the settings are read,
+ * after the connect has considered the mode.
  */
 const permissions = existsSync('permissions.json')
   ? JSON.parse(readFileSync('permissions.json', 'utf8'))
@@ -576,6 +578,9 @@ for await (const line of lines) {
 
       if (step.mute) continue;
 
+      for (const named of step.before ?? [])
+        task('status', { status: null, permissionMode: named });
+
       if (step.error) {
         send({
           type: 'control_response',
@@ -725,6 +730,11 @@ for await (const line of lines) {
               },
         behaviors: null,
       };
+
+    if (request.subtype === 'get_settings' && permissions.late) {
+      permissionMode = permissions.late;
+      task('status', { status: null, permissionMode });
+    }
 
     if (
       (request.subtype === 'get_settings' &&

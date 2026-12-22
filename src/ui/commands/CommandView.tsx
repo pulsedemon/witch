@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text } from 'ink';
 import type { Key } from 'ink';
 import { dirname, join } from 'node:path';
@@ -87,6 +87,26 @@ export function useCommandViews({
     setPageScroll(pageStart);
     setView(next);
   };
+
+  /** the open permissions page, which follows the live session: a later report from the runtime replaces its text. */
+  const permissionsOpen = useRef<View | undefined>(undefined);
+  const permissions = permissionsPage(coordinator.snapshot);
+
+  // through setView, which keeps the scroll position, and also while a request covers the page
+  useEffect(() => {
+    const shown = viewRef.current;
+
+    if (
+      shown !== permissionsOpen.current ||
+      shown.kind !== 'page' ||
+      shown.text === permissions
+    )
+      return;
+
+    const next = { ...shown, text: permissions };
+    permissionsOpen.current = next;
+    setView(next);
+  }, [permissions]);
 
   const [leaving, leavingRef, setLeaving] = useLiveState<string | undefined>(
     undefined,
@@ -336,14 +356,18 @@ export function useCommandViews({
         break;
       }
 
-      case 'permissions':
-        openPage({
+      case 'permissions': {
+        const page: View = {
           kind: 'page',
           title: 'Permissions',
           text: permissionsPage(coordinator.snapshot),
-        });
+        };
+
+        permissionsOpen.current = page;
+        openPage(page);
 
         break;
+      }
 
       case 'review':
         return coordinator.review(argument);

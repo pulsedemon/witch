@@ -7,7 +7,10 @@ import { parseCommands } from '../../src/ui/commands/commands.js';
 import { permissionsPage } from '../../src/ui/commands/permissions.js';
 import { fake, openCommand, show } from '../fixtures/ui.js';
 
-const agents = [{ id: 'codex', label: 'Codex', installed: true }];
+const agents = [
+  { id: 'codex', label: 'Codex', installed: true },
+  { id: 'claude', label: 'Claude Code', installed: true },
+];
 
 const conversation = {
   id: 'c',
@@ -33,7 +36,7 @@ const native = (
 });
 
 const page = (info?: SessionInfo) =>
-  permissionsPage({ native: info, agents, conversation }).split('\n');
+  permissionsPage({ native: info, agents }).split('\n');
 
 test('the page for a session under automatic review lists what runs, who reviews and where it can write', () => {
   const lines = page(
@@ -98,6 +101,17 @@ test('the page without a session, or with one that reports no permission state, 
   );
 });
 
+test("the page names the session's own runtime, which a handoff changes before the conversation's", () => {
+  const lines = page(
+    native(
+      { inForce: true, access: [], restrictions: [] },
+      { agent: 'claude', permissionMode: 'auto', permissionProfile: undefined },
+    ),
+  );
+
+  assert.equal(lines[0], 'Claude Code runs under automatic review.');
+});
+
 test('/permissions opens the page from the live session and takes no argument', async () => {
   const { app } = fake({
     agents,
@@ -123,4 +137,62 @@ test('/permissions opens the page from the live session and takes no argument', 
   assert.deepEqual(parseCommands('/permissions native', []), [
     { name: 'permissions', argument: '' },
   ]);
+});
+
+test('the open page follows a later report from the runtime and keeps its scroll position', async () => {
+  const roots = (prefix: string) =>
+    Array.from({ length: 30 }, (_, index) => `/${prefix}${index + 1}`);
+
+  const reported = (prefix: string) =>
+    native({
+      inForce: true,
+      access: [],
+      reviewer: 'Codex reviews requests.',
+      roots: roots(prefix),
+      restrictions: [],
+    });
+
+  const { app, coordinator } = fake({
+    agents,
+    conversation,
+    native: reported('first'),
+  });
+
+  const ui = show(
+    createElement(App, { coordinator: app, onExit() {} }),
+    100,
+    16,
+  );
+
+  try {
+    await openCommand(ui, '/permissions', 'Codex runs under automatic review.');
+    ui.stdin.write('\u001b[6~');
+
+    await ui.rendered(
+      'the scrolled page',
+      () => !ui.text().includes('Codex runs under automatic review.'),
+    );
+
+    assert.match(ui.text(), /\/first\d+/);
+    coordinator.publish({ native: reported('second') });
+    await ui.rendered('the later report', () => /\/second\d+/.test(ui.text()));
+    assert.doesNotMatch(ui.text(), /\/first\d+/);
+    assert.ok(!ui.text().includes('Codex runs under automatic review.'));
+
+    // a report that arrives while a request covers the page is the one shown when the request is answered
+    coordinator.publish({
+      phase: 'running',
+      requests: [
+        { id: 'r1', kind: 'approval', title: 'covering', detail: '{}' },
+      ],
+    });
+
+    await ui.rendered('the request', () => ui.text().includes('covering'));
+    coordinator.publish({ native: reported('third') });
+    coordinator.publish({ requests: [] });
+    await ui.rendered('the third report', () => /\/third\d+/.test(ui.text()));
+    assert.doesNotMatch(ui.text(), /\/second\d+/);
+  } finally {
+    ui.unmount();
+  }
 });

@@ -23,6 +23,7 @@ export type OpenThread = (
  */
 export class CodexPermissions {
   private actual?: Report;
+  /** why the latest open carried no overrides. the thread's own settings can still have the reviewer in force. */
   private reasons: string[] = [];
 
   constructor(
@@ -34,13 +35,18 @@ export class CodexPermissions {
 
   get state(): PermissionState {
     const details = describe(this.options, this.actual);
-    // a thread Witch asked nothing of is native by choice, so only its reasons are listed
-    const differing = this.reasons.length ? [] : differences(this.actual);
+    const differing = differences(this.actual);
+    // the latest report decides, whoever asked for what it names
+    const inForce = !differing.length;
 
     return {
       ...details,
-      inForce: !this.reasons.length && !differing.length,
-      restrictions: [...this.reasons, ...differing, ...details.restrictions],
+      inForce,
+      restrictions: [
+        // a thread Witch asked nothing of is native by choice, so only its reasons are listed
+        ...(inForce ? [] : this.reasons.length ? this.reasons : differing),
+        ...details.restrictions,
+      ],
     };
   }
 

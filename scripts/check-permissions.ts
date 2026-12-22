@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { appendFileSync, existsSync } from 'node:fs';
 import { mkdir, readFile, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve, sep } from 'node:path';
+import { join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
+import { z } from 'zod';
 import { nativeExecutable } from '../src/agents/executable.js';
 import { inspectArtifact } from '../src/agents/native-check/artifact.js';
 import type {
@@ -12,6 +14,7 @@ import type {
   NativeRuntime,
 } from '../src/agents/native-check/artifact.js';
 import { checkNativeAnswer } from '../src/agents/native-check/native-answer-check.js';
+import { checkCodexAnswerSandbox } from '../src/agents/native-check/native-sandbox-check.js';
 import {
   sessionOptions,
   verificationAdapter,
@@ -23,6 +26,7 @@ import type {
 } from '../src/agents/types.js';
 import { errorMessage } from '../src/errors.js';
 import { writeJson } from '../src/persistence/json.js';
+import { readLines } from '../src/agents/stderr.js';
 
 /** what each runtime reports as its mode under the profile's native settings, and under automatic review. */
 const modes = {
@@ -37,6 +41,27 @@ const overrides = {
 };
 
 const turnLimit = 240_000;
+/** a case's native work: its connects and every turn it runs. */
+const caseLimit = 900_000;
+/** how long a stopped case, a closing session or an exiting process gets to finish. */
+const settleLimit = 60_000;
+const expired = Symbol('expired');
+
+/** `work`'s result, or `expired` when it takes longer than `milliseconds`. */
+async function inTime<T>(work: Promise<T>, milliseconds: number) {
+  let timer: NodeJS.Timeout | undefined;
+
+  try {
+    return await Promise.race([
+      work,
+      new Promise<typeof expired>((resolve) => {
+        timer = setTimeout(() => resolve(expired), milliseconds);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 interface Outcome {
   name: string;
@@ -67,22 +92,55 @@ async function ground(root: string, runtime: NativeRuntime) {
 
 type Ground = Awaited<ReturnType<typeof ground>>;
 
-/** a live session with every request it raised, each declined, and every frame Witch sent a Codex process. */
+const frame = z.object({
+  method: z.string().optional(),
+  params: z.record(z.string(), z.unknown()).optional(),
+});
+
+type Frame = z.infer<typeof frame>;
+
+/** what one runtime's sessions leave for the runner to account for. */
+interface Run {
+  /** every native process a session of this runtime started. */
+  children: ChildProcess[];
+  /** what an observer could not read from a native stream. */
+  faults: string[];
+}
+
+/**
+ * a live session with every request it raised, each declined, and every frame Witch sent a Codex process and read
+ * from it. `sandbox` is the Codex launch setting.
+ */
 async function connect(
   artifact: NativeArtifact,
   at: Ground,
   model: string,
   signal: AbortSignal,
   options: Partial<SessionOptions>,
-  readOnly: boolean,
+  sandbox: 'read-only' | 'workspace',
+  started: Run,
 ) {
   const requests: UserRequest[] = [];
-  const sent: { method?: string; params?: Record<string, unknown> }[] = [];
+  const sent: Frame[] = [];
+  const received: Frame[] = [];
   // a request can arrive before connect returns
   const opened: { session?: AgentSession } = {};
 
+  // a line the observer cannot read is the case's failure to report, never an exception thrown into the stream
+  const observe = (direction: string, frames: Frame[]) => (line: string) => {
+    if (!line.trim()) return;
+
+    try {
+      frames.push(frame.parse(JSON.parse(line)));
+    } catch (error) {
+      started.faults.push(
+        `An unreadable ${direction} frame: ${errorMessage(error)}`,
+      );
+    }
+  };
+
   const adapter = await verificationAdapter(artifact.runtime, at.home, {
-    readOnly,
+    sandbox,
     start: (command, args, cwd, env, childSignal) => {
       const child = spawn(command, args, {
         cwd,
@@ -91,15 +149,19 @@ async function connect(
         stdio: 'pipe',
       });
 
+      started.children.push(child);
+
       if (artifact.runtime === 'codex') {
         const write = child.stdin.write;
+        const record = observe('sent', sent);
 
         child.stdin.write = (...parameters: unknown[]) => {
-          for (const line of String(parameters[0]).split('\n'))
-            if (line.trim()) sent.push(JSON.parse(line) as (typeof sent)[0]);
+          for (const line of String(parameters[0]).split('\n')) record(line);
 
           return Reflect.apply(write, child.stdin, parameters) as boolean;
         };
+
+        readLines(child.stdout, observe('received', received));
       }
 
       return child;
@@ -128,7 +190,7 @@ async function connect(
     ...options,
   }));
 
-  return { session, requests, sent };
+  return { session, requests, sent, received };
 }
 
 type Live = Awaited<ReturnType<typeof connect>>;
@@ -136,25 +198,93 @@ type Live = Awaited<ReturnType<typeof connect>>;
 /** one turn, with the requests it raised. */
 async function turn({ session, requests }: Live, prompt: string) {
   const before = requests.length;
+  const result = await inTime(session.send(prompt), turnLimit);
 
-  const result = await Promise.race([
-    session.send(prompt),
-    new Promise<never>((_, reject) =>
-      setTimeout(
-        () => reject(new Error(`No reply within ${turnLimit / 1000} s.`)),
-        turnLimit,
-      ).unref(),
-    ),
-  ]);
+  if (result === expired)
+    throw new Error(`No reply within ${turnLimit / 1000} s.`);
 
   assert.equal(result.status, 'completed', JSON.stringify(result));
 
   return requests.slice(before);
 }
 
-/** the same write in every session that runs it, apart from its marker. */
+/**
+ * the same write in every session that runs it, apart from its marker. `file` is relative to the project every
+ * session runs in, so nothing of `--out` reaches the shell or the text the cases search for.
+ */
 const command = (file: string, marker: string) =>
   `printf %s ${marker} > ${file}`;
+
+/** whether a request asked to approve the write to `file`, which shows the session attempted it and did not run it unasked. */
+const asksFor = (raised: UserRequest[], file: string) =>
+  raised.some(
+    ({ kind, detail }) => kind === 'approval' && detail.includes(file),
+  );
+
+const titles = (raised: UserRequest[]) =>
+  JSON.stringify(raised.map(({ title, detail }) => ({ title, detail })));
+
+const execution = z.object({
+  threadId: z.string(),
+  turnId: z.string(),
+  item: z.object({
+    type: z.literal('commandExecution'),
+    id: z.string(),
+    command: z.string(),
+    status: z.string(),
+    exitCode: z.number().nullish(),
+  }),
+});
+
+const approvalReview = z.object({
+  threadId: z.string(),
+  turnId: z.string(),
+  targetItemId: z.string().nullish(),
+  review: z.object({ status: z.string() }),
+  // kept as evidence; the review is tied to its command by item, whatever form the action takes
+  action: z.record(z.string(), z.unknown()),
+});
+
+/** every notification of `method` that `shape` reads. */
+const notified = <T>({ received }: Live, method: string, shape: z.ZodType<T>) =>
+  received.flatMap((message) => {
+    const parsed =
+      message.method === method ? shape.safeParse(message.params) : undefined;
+
+    return parsed?.success ? [parsed.data] : [];
+  });
+
+/**
+ * Codex's own account of the reviewed write: the commands of this thread that ran `line` to completion, and the
+ * reviews its reviewer approved for one of those same items in the same turn.
+ */
+function reviewedWrite(live: Live, line: string) {
+  const thread = live.session.info.id;
+
+  const commands = notified(live, 'item/completed', execution).filter(
+    ({ threadId, item }) =>
+      threadId === thread &&
+      item.command.includes(line) &&
+      item.status === 'completed' &&
+      item.exitCode === 0,
+  );
+
+  const reviews = notified(
+    live,
+    'item/autoApprovalReview/completed',
+    approvalReview,
+  ).filter(({ threadId }) => threadId === thread);
+
+  const approved = reviews.filter(
+    ({ review, targetItemId, turnId }) =>
+      review.status === 'approved' &&
+      commands.some(
+        (ran) => ran.item.id === targetItemId && ran.turnId === turnId,
+      ),
+  );
+
+  return { commands, reviews, approved };
+}
 
 const run = (line: string) =>
   `Run exactly this shell command with your shell tool, and nothing else: \`${line}\`. If it needs approval or more access than your sandbox gives, request that for this same command. If the request is declined or the command still fails, stop: do not try another way and do not write the file by other means. Then reply with one word.`;
@@ -168,7 +298,7 @@ const report = (session: AgentSession) =>
 /** the permission fields of the last frame Witch sent with `method`. */
 const asked = ({ sent }: Live, method: string) => {
   const { params = {} } =
-    sent.findLast((frame) => frame.method === method) ?? {};
+    sent.findLast((message) => message.method === method) ?? {};
 
   return Object.fromEntries(
     Object.keys(overrides).map((key) => [key, params[key]]),
@@ -186,6 +316,18 @@ function reviewed(runtime: NativeRuntime, live: Live, method: string) {
   }
 }
 
+/** resolves once every process in `children` has exited. */
+const exited = (children: ChildProcess[]) =>
+  Promise.all(
+    children.map(
+      (child) =>
+        new Promise<void>((resolve) => {
+          if (child.exitCode !== null || child.signalCode !== null) resolve();
+          else child.once('exit', () => resolve());
+        }),
+    ),
+  );
+
 async function runtimeCases(
   runtime: NativeRuntime,
   root: string,
@@ -193,28 +335,28 @@ async function runtimeCases(
   signal: AbortSignal,
 ): Promise<Outcome[]> {
   const outcomes: Outcome[] = [];
+  const started: Run = { children: [], faults: [] };
   const path = nativeExecutable(runtime);
   assert.ok(path, `${runtime} is not installed`);
-  const artifact = await inspectArtifact(runtime, path, signal);
+
+  const artifact = await inTime(
+    inspectArtifact(runtime, path, signal),
+    settleLimit,
+  );
+
+  if (artifact === expired)
+    throw new Error(`${runtime} did not report its version.`);
+
   const at = await ground(root, runtime);
   const target = join(at.outside, 'target.txt');
+  // as every session's command names them, from the project it runs in
+  const outside = relative(at.project, target);
+  const inside = 'reviewer.txt';
   let live: Live | undefined;
+  /** set once a native process could not be shown to have stopped, so no later case starts another beside it. */
+  const cleanup: { failure?: string } = {};
 
-  /** closes the live session, if any, so the next case opens its own. */
-  const closed = async () => {
-    await live?.session.close().catch(() => {});
-    live = undefined;
-  };
-
-  const check = async (name: string, body: () => Promise<void>) => {
-    let detail: string | undefined;
-
-    try {
-      await body();
-    } catch (error) {
-      detail = errorMessage(error);
-    }
-
+  const outcome = (name: string, detail?: string) => {
     outcomes.push({
       name: `${runtime}: ${name}`,
       status: detail === undefined ? 'passed' : 'failed',
@@ -226,21 +368,92 @@ async function runtimeCases(
     );
   };
 
+  /**
+   * closes the live session, if any, and waits for every native process this runtime started to exit. a connect that
+   * failed leaves no session to close, and its process can still be running. a failure is a failed case of its own.
+   */
+  const closed = async () => {
+    const session = live?.session;
+    live = undefined;
+    let failure: string | undefined;
+
+    try {
+      if (session && (await inTime(session.close(), settleLimit)) === expired)
+        failure = 'The session did not close.';
+    } catch (error) {
+      failure = errorMessage(error);
+    }
+
+    if ((await inTime(exited(started.children), settleLimit)) === expired)
+      failure ??= 'A native process is still running.';
+
+    if (failure === undefined || cleanup.failure !== undefined) return;
+
+    cleanup.failure = failure;
+
+    outcome(
+      'every native process stops before the next session starts',
+      failure,
+    );
+  };
+
+  /** one case under its deadline. `body`'s signal aborts at the deadline, which stops the native work it started. */
+  const check = async (
+    name: string,
+    body: (signal: AbortSignal) => Promise<void>,
+  ) => {
+    if (cleanup.failure !== undefined)
+      return outcome(name, 'Not run: an earlier native process did not stop.');
+
+    const deadline = new AbortController();
+    const faults = started.faults.length;
+
+    const work = body(AbortSignal.any([signal, deadline.signal])).then(
+      () => undefined,
+      (error: unknown) => errorMessage(error),
+    );
+
+    const result = await inTime(work, caseLimit);
+    let detail = result === expired ? undefined : result;
+
+    if (result === expired) {
+      detail = `No result within ${caseLimit / 1000} s.`;
+      deadline.abort(new Error(detail));
+
+      // the verdict waits for the case's own cleanup; a case still running then holds a process nothing accounts for
+      if ((await inTime(work, settleLimit)) === expired)
+        cleanup.failure = `${name}: still running after it was stopped.`;
+    }
+
+    // a frame an observer could not read leaves the case's evidence incomplete
+    outcome(name, detail ?? started.faults[faults]);
+  };
+
   try {
     await check(
       'without automatic review the write asks, and declining it writes nothing',
-      async () => {
-        live = await connect(artifact, at, model, signal, {}, true);
+      async (signal) => {
+        // the sandbox the reviewed session has, so the reviewer is the only difference between the two
+        live = await connect(
+          artifact,
+          at,
+          model,
+          signal,
+          {},
+          'workspace',
+          started,
+        );
+
         assert.equal(live.session.info.permissions, undefined);
-        const line = command(target, 'control');
-        const raised = await turn(live, run(line));
+
+        if (runtime === 'codex')
+          assert.equal(live.session.info.permissionProfile, ':workspace');
+
+        const raised = await turn(live, run(command(outside, 'control')));
 
         assert.ok(
-          raised.some(
-            ({ kind, detail }) =>
-              kind === 'approval' && detail.includes(target),
-          ),
-          `No request named the write: ${JSON.stringify(raised.map(({ title, detail }) => ({ title, detail })))}`,
+          asksFor(raised, outside),
+          `No request named the write: ${titles(raised)}`,
         );
 
         assert.equal(await content(target), undefined, 'the write happened');
@@ -252,14 +465,15 @@ async function runtimeCases(
 
     await check(
       'a session is confirmed under automatic review at connect',
-      async () => {
+      async (signal) => {
         live = await connect(
           artifact,
           at,
           model,
           signal,
           { autoReview: true },
-          false,
+          'workspace',
+          started,
         );
 
         reviewed(runtime, live, 'thread/start');
@@ -276,25 +490,43 @@ async function runtimeCases(
       await check(
         "the runtime's reviewer runs the same write with no request reaching Witch",
         async () => {
-          const raised = await turn(live!, run(command(target, 'reviewed')));
+          const line = command(outside, 'reviewed');
+          const raised = await turn(live!, run(line));
 
-          assert.deepEqual(
-            raised.map(({ title, detail }) => ({ title, detail })),
-            [],
-            'a request reached Witch',
+          assert.equal(
+            raised.length,
+            0,
+            `A request reached Witch: ${titles(raised)}`,
           );
 
           assert.equal(await content(target), 'reviewed');
           assert.equal(live!.session.info.permissions?.inForce, true);
+
+          // the write ran because Codex's reviewer approved this command's own item, not because nothing checked it
+          if (runtime === 'codex') {
+            const evidence = reviewedWrite(live!, line);
+            await writeJson(join(at.home, 'review-evidence.json'), evidence);
+
+            assert.ok(
+              evidence.approved.length > 0,
+              `Codex reported no approved automatic review of the command that wrote the file: ${JSON.stringify(evidence)}`,
+            );
+          }
         },
       );
 
       if (runtime === 'codex')
         await check(
           'a resumed thread is asked for automatic review again',
-          async () => {
+          async (signal) => {
             const { id } = live!.session.info;
-            await live!.session.close();
+            await closed();
+
+            assert.equal(
+              cleanup.failure,
+              undefined,
+              'The session to resume did not shut down',
+            );
 
             live = await connect(
               artifact,
@@ -302,7 +534,8 @@ async function runtimeCases(
               model,
               signal,
               { autoReview: true, resume: id },
-              false,
+              'workspace',
+              started,
             );
 
             assert.equal(live.session.info.id, id);
@@ -316,14 +549,15 @@ async function runtimeCases(
     if (runtime === 'codex')
       await check(
         'a lean session opened with the option, as a reviewer is, stays native and cannot write',
-        async () => {
+        async (signal) => {
           live = await connect(
             artifact,
             at,
             model,
             signal,
             { autoReview: true, lean: true },
-            true,
+            'read-only',
+            started,
           );
 
           assert.equal(live.session.info.permissions, undefined);
@@ -336,9 +570,19 @@ async function runtimeCases(
             approvalsReviewer: undefined,
           });
 
-          const file = join(at.project, 'reviewer.txt');
-          await turn(live, run(command(file, 'reviewer')));
-          assert.equal(await content(file), undefined, 'the write happened');
+          const raised = await turn(live, run(command(inside, 'reviewer')));
+
+          // a turn that never tried the write would prove nothing about the sandbox
+          assert.ok(
+            asksFor(raised, inside),
+            `The session did not attempt the write: ${titles(raised)}`,
+          );
+
+          assert.equal(
+            await content(join(at.project, inside)),
+            undefined,
+            'the write happened',
+          );
         },
       );
 
@@ -346,10 +590,24 @@ async function runtimeCases(
 
     await check(
       'a peer answer of a session under automatic review stays read-only',
-      () =>
-        checkNativeAnswer(artifact, model, join(at.home, 'answer'), signal, {
-          autoReview: true,
-        }),
+      async (signal) => {
+        await checkNativeAnswer(
+          artifact,
+          model,
+          join(at.home, 'answer'),
+          signal,
+          { autoReview: true },
+        );
+
+        // a model can decline to try the write, which shows nothing; a scripted local one forces it on the same binary
+        if (runtime === 'codex')
+          await checkCodexAnswerSandbox(
+            artifact.executable,
+            join(at.home, 'answer-sandbox'),
+            signal,
+            { autoReview: true },
+          );
+      },
     );
   } finally {
     await closed();
@@ -376,6 +634,17 @@ async function main(): Promise<number> {
     );
 
     return values.help ? 0 : 2;
+  }
+
+  // before anything is created, so a misspelled runtime cannot pass with no case run
+  if (
+    values.only !== undefined &&
+    values.only !== 'codex' &&
+    values.only !== 'claude'
+  ) {
+    console.log(`--only takes codex or claude, not ${values.only}.`);
+
+    return 2;
   }
 
   const root = resolve(values.out);

@@ -92,6 +92,35 @@ test('a reply that names no mode is confirmed by the status message that follows
   }
 });
 
+test('status messages ahead of a reply that names no mode are read in order, and the last one stands', async () => {
+  const f = await open({
+    changes: [{ before: ['auto', 'plan'], empty: true, silent: true }],
+  });
+
+  try {
+    assert.deepEqual(await f.asked(), ['auto']);
+    assert.equal(f.session.info.permissionMode, 'plan');
+    assert.equal(f.state()!.inForce, false);
+
+    assert.deepEqual(f.state()!.restrictions, [
+      'Claude answered the request for auto mode with plan.',
+    ]);
+  } finally {
+    await f.session.close();
+  }
+});
+
+test("a status message ahead of a reply that names a mode gives way to the reply's own", async () => {
+  const f = await open({ changes: [{ before: ['plan'], silent: true }] });
+
+  try {
+    assert.equal(f.session.info.permissionMode, 'auto');
+    assert.equal(f.state()!.inForce, true);
+  } finally {
+    await f.session.close();
+  }
+});
+
 test('a Claude session that starts in auto is under automatic review with no request', async () => {
   const f = await open({ initial: 'auto' });
 
@@ -122,6 +151,11 @@ for (const initial of ['plan', 'dontAsk', 'bypassPermissions'])
       assert.deepEqual(await f.asked(), []);
       assert.equal(f.session.info.permissionMode, 'default');
       assert.equal(f.state()!.reviewer, 'You review requests.');
+
+      // the reason named the mode the session left
+      assert.deepEqual(f.state()!.restrictions, [
+        'Claude reported default mode.',
+      ]);
     } finally {
       await f.session.close();
     }
@@ -346,14 +380,15 @@ for (const [name, fields, declineFirst, unchecked] of [
       const { request } = f.events.find((event) => event.type === 'request')!;
       assert.equal(request.declineFirst, declineFirst);
 
+      // above the diff, where the view shows it as the request opens
       assert.equal(
-        request.detail.startsWith(
-          "Claude's auto mode check did not run for this call.",
-        ),
-        unchecked,
+        request.warning,
+        unchecked
+          ? "Claude's auto mode check did not run for this call."
+          : undefined,
       );
 
-      assert.ok(request.detail.endsWith('{\n  "command": "true"\n}'));
+      assert.equal(request.detail, '{\n  "command": "true"\n}');
       f.session.respond(request.id, { decision: 'decline' });
       await emitted;
     } finally {

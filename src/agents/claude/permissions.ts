@@ -106,7 +106,7 @@ export class ClaudeRequests {
 
     // nothing reviewed this call, so the person approving it is its only check
     if (context.autoModeUnchecked)
-      request.detail = `Claude's auto mode check did not run for this call.\n\n${request.detail}`;
+      request.warning = "Claude's auto mode check did not run for this call.";
 
     const response = await this.ask(request, context.signal);
 

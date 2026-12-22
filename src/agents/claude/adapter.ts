@@ -87,7 +87,6 @@ const launch: ClaudeLaunch = (options) =>
     }),
   );
 
-/** Claude Code's default 30 s skill-sync wait plus its rescan; a longer `CLAUDE_CODE_SYNC_SKILLS_INSTALL_TIMEOUT_MS` is cut short. */
 const effortLevel = z.enum(['low', 'medium', 'high', 'xhigh', 'max']);
 
 export class ClaudeAdapter implements AgentAdapter {
@@ -518,6 +517,9 @@ class ClaudeSession implements AgentSession {
       if (this.options.automaticCompaction && !stopped)
         await this.context.configure();
 
+      // an owned send has no mode to restore, and waiting here would let a stop overtake its write
+      if (this.options.answer) await this.modes.restoreAnswer();
+
       const { familiarReports, canStart } = turn.placement.reports(options);
 
       reports =
@@ -535,6 +537,9 @@ class ClaudeSession implements AgentSession {
     } catch (error) {
       return this.unsent(turn, errorMessage(error));
     }
+
+    // read in the step that writes, so no later status message comes between
+    if (this.modes.refusal) return this.unsent(turn, this.modes.refusal);
 
     const uuid = pushInitialInput(turn, (...args) => this.push(...args), {
       prompt,

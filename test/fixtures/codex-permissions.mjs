@@ -4,8 +4,9 @@ import process from 'node:process';
 /**
  * `permissions.json` in the fixture's directory scripts the permission exchange: `mute` lists discovery methods left
  * unanswered, `profiles` and `requirements` replace the discovery replies, `refuse` rejects an open that carries
- * overrides, `mismatch` replaces settings an open with overrides reports, and `updated` follows that open's reply
- * with a settings notification in the same write.
+ * overrides, `mismatch` replaces settings an open with overrides reports, `native` is what an open without them
+ * reports, `unreportedRoots` leaves the workspace roots out of an open's reply, and `updated` follows an open with
+ * overrides with a settings notification in the same write.
  */
 const script = () =>
   existsSync('permissions.json')
@@ -73,19 +74,29 @@ export function discovery(request, configuration, reply, reject) {
   return true;
 }
 
-/** replies to an open as Codex does: a thread opened with overrides reports them, and one without keeps `result`. */
+/**
+ * replies to an open as Codex does: it names the workspace roots it was given, a thread opened with overrides reports
+ * them, and one without keeps `result`.
+ */
 export function replyOpened(request, result) {
-  const { mismatch, roots = [], updated } = script();
+  const { mismatch, native, roots = [], unreportedRoots, updated } = script();
 
-  const settings = overrides(request.params)
-    ? {
-        approvalPolicy: request.params.approvalPolicy,
-        approvalsReviewer: request.params.approvalsReviewer,
-        activePermissionProfile: { id: request.params.permissions },
-        sandbox: { type: 'workspaceWrite', writableRoots: roots },
-        ...mismatch,
-      }
-    : {};
+  const settings = {
+    ...(!unreportedRoots && {
+      runtimeWorkspaceRoots: request.params.runtimeWorkspaceRoots ?? [
+        result.cwd,
+      ],
+    }),
+    ...(overrides(request.params)
+      ? {
+          approvalPolicy: request.params.approvalPolicy,
+          approvalsReviewer: request.params.approvalsReviewer,
+          activePermissionProfile: { id: request.params.permissions },
+          sandbox: { type: 'workspaceWrite', writableRoots: roots },
+          ...mismatch,
+        }
+      : native),
+  };
 
   const lines = [{ id: request.id, result: { ...result, ...settings } }];
 
@@ -98,6 +109,8 @@ export function replyOpened(request, result) {
           model: result.model,
           effort: result.reasoningEffort,
           ...settings,
+          // a notification names no thread roots
+          runtimeWorkspaceRoots: undefined,
           ...updated,
         },
       },

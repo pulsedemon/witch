@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { test, vi } from 'vitest';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { claudeResult } from '../../src/agents/claude/turn.js';
+import { ClaudeModes } from '../../src/agents/claude/permission-mode.js';
 import { AnswerTurn } from '../../src/agents/answer-turn.js';
 import type {
   AgentEvent,
@@ -262,6 +263,109 @@ test('a Claude peer answer that starts in auto returns to default, and is refuse
     assert.deepEqual(await jsonLines(join(f.cwd, 'modes.jsonl')), ['default']);
     assert.equal(session.info.permissions?.inForce, true);
   }
+});
+
+test('a Claude peer answer whose fork names no mode is set to default before its input, or refused', async (t) => {
+  for (const [changes, refused] of [
+    [[], false],
+    [[{ error: 'mode change refused' }], true],
+  ] as const) {
+    const f = await claude();
+
+    // an unnamed mode may be the owner's auto, so the answer may not run on it
+    await writeJson(join(f.cwd, 'permissions.json'), {
+      unreported: true,
+      changes,
+    });
+
+    const session = await f.connect({});
+    t.onTestFinished(() => session.close());
+
+    if (refused) {
+      const batch = await input(f.cwd);
+
+      await assert.rejects(
+        session.send(answerInstruction, {
+          context: batch.context,
+          purpose: 'peer-answer',
+          answer: {
+            outputSchema: peerAnswerOutputSchema,
+            requestFile: batch.file,
+          },
+        }),
+        /did not confirm the default permission mode/,
+      );
+    } else await answer(session, f.cwd);
+
+    assert.deepEqual(await jsonLines(join(f.cwd, 'modes.jsonl')), ['default']);
+  }
+});
+
+test('a Claude peer answer whose fork names auto after its connect is reset before its input, or left unsent', async (t) => {
+  for (const [changes, refused] of [
+    [[], false],
+    [[{ error: 'mode change refused' }], true],
+  ] as const) {
+    const f = await claude();
+    // the fork starts in default, and a status message names auto while its settings are read
+    await writeJson(join(f.cwd, 'permissions.json'), { late: 'auto', changes });
+    const session = await f.connect({});
+    t.onTestFinished(() => session.close());
+
+    if (refused) {
+      const batch = await input(f.cwd);
+
+      const result = await session.send(answerInstruction, {
+        context: batch.context,
+        purpose: 'peer-answer',
+        answer: {
+          outputSchema: peerAnswerOutputSchema,
+          requestFile: batch.file,
+        },
+      });
+
+      assert.equal(result.status, 'failed');
+
+      assert.match(
+        result.error!,
+        /did not confirm the default permission mode/,
+      );
+
+      assert.equal(result.inputUnsent, true);
+    } else await answer(session, f.cwd);
+
+    assert.deepEqual(await jsonLines(join(f.cwd, 'modes.jsonl')), ['default']);
+  }
+});
+
+test('a Claude peer answer whose fork names auto after its mode was checked is left unsent', async (t) => {
+  const f = await claude();
+  const check = ClaudeModes.prototype.restoreAnswer;
+
+  // a status message that arrives after each mode check, the last of them between the send's check and its write
+  const checked = vi
+    .spyOn(ClaudeModes.prototype, 'restoreAnswer')
+    .mockImplementation(async function (this: ClaudeModes) {
+      await check.call(this);
+      this.status('auto');
+    });
+
+  t.onTestFinished(() => checked.mockRestore());
+  const session = await f.connect({});
+  t.onTestFinished(() => session.close());
+  const batch = await input(f.cwd);
+
+  const result = await session.send(answerInstruction, {
+    context: batch.context,
+    purpose: 'peer-answer',
+    answer: { outputSchema: peerAnswerOutputSchema, requestFile: batch.file },
+  });
+
+  assert.equal(result.status, 'failed');
+  assert.match(result.error!, /left the default permission mode/);
+  assert.equal(result.inputUnsent, true);
+  // the send's own check reset the mode its connect was left in
+  assert.deepEqual(await jsonLines(join(f.cwd, 'modes.jsonl')), ['default']);
 });
 
 test('an effective writable Codex policy prevents peer-answer dispatch', async (t) => {

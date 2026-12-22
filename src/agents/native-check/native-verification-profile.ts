@@ -61,15 +61,18 @@ export async function verificationAdapter(
     mcp,
     ordinarySettings = false,
     allow = [],
-    readOnly = true,
+    sandbox = 'read-only',
   }: {
     start?: VerificationLaunch;
     mcp?: { command: string; args: string[] };
     ordinarySettings?: boolean;
     /** Claude permission rules; flag settings apply where untrusted project settings are ignored. */
     allow?: readonly string[];
-    /** Codex only: false leaves the sandbox mode unset, since a configured read-only sandbox keeps automatic review off. */
-    readOnly?: boolean;
+    /**
+     * Codex only. a configured read-only sandbox keeps automatic review off, so a session that may take it launches
+     * with the workspace profile as its default, or with `native`, which configures neither.
+     */
+    sandbox?: 'read-only' | 'workspace' | 'native';
   } = {},
 ): Promise<AgentAdapter> {
   const config = verificationHome(directory);
@@ -125,7 +128,11 @@ export async function verificationAdapter(
               'approval_policy="on-request"',
               '-c',
               'approvals_reviewer="user"',
-              ...(readOnly ? ['-c', 'sandbox_mode="read-only"'] : []),
+              ...(sandbox === 'read-only'
+                ? ['-c', 'sandbox_mode="read-only"']
+                : sandbox === 'workspace'
+                  ? ['-c', 'default_permissions=":workspace"']
+                  : []),
               '-c',
               'features.apps=false',
               '-c',
