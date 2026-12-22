@@ -45,28 +45,29 @@ test('an answered request whose cleanup stalls holds no later request', async ()
   let held = false;
   const rm = files.rm.bind(files);
 
-  const hold = async () => {
-    held = true;
-    await release.promise;
-  };
-
   vi.spyOn(files, 'rm').mockImplementation(async (path, options) => {
     // on Linux the cleanup removes each file through its directory's descriptor
     if (
       String(path).startsWith('/proc/self/fd/') &&
       basename(String(path)) === name
-    )
-      await hold();
+    ) {
+      held = true;
+      await release.promise;
+    }
 
     return rm(path, options);
   });
 
-  perl.hold = async (_, args) => {
-    if (args.includes(name)) await hold();
+  perl.stall = (args) => {
+    if (!args.includes(name)) return false;
+
+    held = true;
+
+    return true;
   };
 
   onTestFinished(() => {
-    perl.hold = undefined;
+    perl.release();
     vi.restoreAllMocks();
   });
 
@@ -81,12 +82,14 @@ test('an answered request whose cleanup stalls holds no later request', async ()
     const reply = await callControl(bound, { kind: 'peers' });
     assert.equal(reply.kind, 'released');
     release.resolve();
+    perl.release();
     await host.drain();
     assert.deepEqual(await files.readdir(join(bound.directory, 'inbox')), []);
     assert.deepEqual(await files.readdir(join(bound.directory, 'replies')), []);
     assert.deepEqual(failures, []);
   } finally {
     release.resolve();
+    perl.release();
     await host.close();
   }
 });

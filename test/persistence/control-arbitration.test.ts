@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { constants, promises as files } from 'node:fs';
+import {
+  constants,
+  promises as files,
+  renameSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { basename, dirname, join } from 'node:path';
 import timerPromises, { setImmediate } from 'node:timers/promises';
@@ -22,6 +28,7 @@ import { writeJson } from '../../src/persistence/json.js';
 import { binding, envelope } from '../fixtures/control-host.js';
 import { descriptorPath } from '../fixtures/descriptor-path.js';
 import { perl } from '../fixtures/held-perl.js';
+import { scratch } from '../fixtures/scratch.js';
 import { eventually, settled, until, within } from '../fixtures/within.js';
 
 vi.mock('node:child_process', async (original) =>
@@ -193,64 +200,104 @@ function takes() {
   return () => taking.mock.calls.map(([id]) => id);
 }
 
-/** holds every mailbox removal until the test finishes. `requested(call)` resolves with the length of the client's removal bound, the control path's only unreferenced delay, once it is asked for while a removal is held, and fails if `call` settles first; `end()` ends that bound. */
-function stallRemovals(held?: () => void) {
+/** the client's removal bound, the control path's only unreferenced delay, ends only on `end()`; `asked` resolves with its length. */
+function holdRemovalBound() {
   const delay = timerPromises.setTimeout;
-  const rm = files.rm;
-  const release = Promise.withResolvers<void>();
-  const requested = Promise.withResolvers<number>();
+  const asked = Promise.withResolvers<number>();
   const ended = Promise.withResolvers<void>();
-  let holding = false;
 
   const timer = vi.spyOn(timerPromises, 'setTimeout').mockImplementation(((
     ms?: number,
     value?: unknown,
     options?: { ref?: boolean },
   ) => {
-    if (!holding || options?.ref !== false) return delay(ms, value, options);
+    if (options?.ref !== false) return delay(ms, value, options);
 
-    requested.resolve(ms!);
+    asked.resolve(ms!);
 
     return ended.promise.then(() => value);
   }) as typeof delay);
 
-  // synced before the rm spy exists, so json.ts keeps its own rm and a failed publication's cleanup is not held
   syncBuiltinESMExports();
 
-  const hold = async () => {
-    holding = true;
+  return {
+    asked: asked.promise,
+    end: () => ended.resolve(),
+    restore: () => {
+      timer.mockRestore();
+      syncBuiltinESMExports();
+    },
+  };
+}
+
+/** holds every mailbox removal until the test finishes. `requested(call)` resolves with the length of the client's removal bound once it is asked for and a removal is held, and fails if `call` settles first; `end()` ends that bound. */
+function stallRemovals(held?: () => void) {
+  const rm = files.rm;
+  const release = Promise.withResolvers<void>();
+  const reached = Promise.withResolvers<void>();
+  // synced before the rm spy exists, so json.ts keeps its own rm and a failed publication's cleanup is not held
+  const bound = holdRemovalBound();
+
+  const holding = () => {
     held?.();
-    await release.promise;
+    reached.resolve();
   };
 
   const removal = vi
     .spyOn(files, 'rm')
     .mockImplementation(async (...args: Parameters<typeof files.rm>) => {
-      await hold();
+      holding();
+      await release.promise;
 
       return rm(...args);
     });
 
   // macOS removes through a perl child
-  perl.hold = async (file) => {
-    if (file === '/usr/bin/perl') await hold();
+  perl.stall = () => {
+    holding();
+
+    return true;
   };
 
   // restored before the sync, so no named builtin export keeps the timer spy
   onTestFinished(() => {
     release.resolve();
-    perl.hold = undefined;
+    perl.release();
     removal.mockRestore();
-    timer.mockRestore();
-    syncBuiltinESMExports();
+    bound.restore();
   });
+
+  const requested = Promise.all([bound.asked, reached.promise]).then(
+    ([ms]) => ms,
+  );
 
   return {
     requested: (call: Promise<unknown>) =>
-      before(requested.promise, call, 'its removal bound'),
-    end: () => ended.resolve(),
+      before(requested, call, 'its removal bound'),
+    end: bound.end,
   };
 }
+
+/** the file name of the request a client published to the inbox. */
+async function published(bound: ControlBinding): Promise<string> {
+  let name = '';
+
+  await until('the published request', async () => {
+    name =
+      (await entries(inbox(bound))).find((entry) => entry.endsWith('.json')) ??
+      '';
+
+    return !!name;
+  });
+
+  return name;
+}
+
+/** child processes and pipes that keep the event loop alive. */
+const childHandles = () =>
+  process
+    .getActiveResourcesInfo()
+    .filter((type) => type === 'ProcessWrap' || type === 'PipeWrap').length;
 
 test('a request queued behind a slow handler is withdrawn at its deadline and never runs', async () => {
   vi.useFakeTimers({ toFake: ['Date'], now: 1000 });
@@ -822,17 +869,67 @@ test('a symlink planted at the reply path leaves a version 2 result unknown', as
   await unknown;
 });
 
+test("a client's cleanup removes its inbox entry when the replies directory is gone", async () => {
+  const bound = await binding();
+  await files.mkdir(inbox(bound));
+  await files.mkdir(replies(bound));
+  const removalBound = holdRemovalBound();
+  onTestFinished(removalBound.restore);
+
+  const calling = callControl(
+    bound,
+    { kind: 'peers' },
+    Date.now() + 5000,
+    undefined,
+    true,
+    () => renameSync(replies(bound), `${replies(bound)}-original`),
+  );
+
+  const name = await published(bound);
+
+  await writeJson(join(replies(bound), name), {
+    kind: 'released',
+    id: name.slice(0, -'.json'.length),
+  });
+
+  assert.equal((await calling).kind, 'released');
+  assert.deepEqual(await entries(inbox(bound)), []);
+});
+
+test("a client's cleanup removes its files through a mailbox spelled past a missing directory", async () => {
+  const bound = await binding();
+  await files.mkdir(inbox(bound));
+  await files.mkdir(replies(bound));
+  const removalBound = holdRemovalBound();
+  onTestFinished(removalBound.restore);
+
+  const calling = callControl(
+    { ...bound, directory: `${bound.directory}/missing/..` },
+    { kind: 'peers' },
+    Date.now() + 5000,
+    undefined,
+    true,
+  );
+
+  const name = await published(bound);
+
+  await writeJson(join(replies(bound), name), {
+    kind: 'released',
+    id: name.slice(0, -'.json'.length),
+  });
+
+  assert.equal((await calling).kind, 'released');
+  assert.deepEqual(await entries(inbox(bound)), []);
+  assert.deepEqual(await entries(replies(bound)), []);
+});
+
 test('a failed inbox removal after a withdrawal leaves the reply in place', async () => {
   vi.useFakeTimers({ toFake: ['Date'], now: 1000 });
   const bound = await binding();
   await files.mkdir(inbox(bound));
   await files.mkdir(replies(bound));
   const call = callControl(bound, { kind: 'peers' }, 1300, undefined, true);
-
-  await until('the published request', async () =>
-    (await entries(inbox(bound))).some((name) => name.endsWith('.json')),
-  );
-
+  await published(bound);
   // a read-only directory refuses the unlink on both platforms' removal paths
   await files.chmod(inbox(bound), 0o500);
   onTestFinished(() => files.chmod(inbox(bound), 0o700));
@@ -842,9 +939,10 @@ test('a failed inbox removal after a withdrawal leaves the reply in place', asyn
   assert.equal((await entries(inbox(bound))).length, 1);
 });
 
-test('a stalled removal after a validated reply still returns that reply', async () => {
+test('a stalled removal after a validated reply still returns that reply and releases its child', async () => {
   const bound = await binding();
   await host(bound, async () => released);
+  const baseline = childHandles();
   const removal = stallRemovals();
 
   const calling = callControl(
@@ -858,7 +956,45 @@ test('a stalled removal after a validated reply still returns that reply', async
   assert.equal(await removal.requested(calling), 1000);
   removal.end();
   assert.equal((await calling).kind, 'released');
+  assert.equal(childHandles(), baseline);
 });
+
+for (const redirect of ['inbox', 'replies'] as const)
+  test(`a client's cleanup cannot delete through a redirected ${redirect}`, async () => {
+    const bound = await binding();
+    await files.mkdir(inbox(bound));
+    await files.mkdir(replies(bound));
+    const target = await scratch('witch-control-cleanup-target-');
+    // the bound never ends, so the call returns only once its removals settle
+    const removalBound = holdRemovalBound();
+    onTestFinished(removalBound.restore);
+    let name = '';
+
+    // the redirect lands after validation and before the removals
+    const calling = callControl(
+      bound,
+      { kind: 'peers' },
+      Date.now() + 5000,
+      undefined,
+      true,
+      () => {
+        const directory = join(bound.directory, redirect);
+        renameSync(directory, `${directory}-original`);
+        writeFileSync(join(target, name), 'untouched');
+        symlinkSync(target, directory);
+      },
+    );
+
+    name = await published(bound);
+
+    await writeJson(join(replies(bound), name), {
+      kind: 'released',
+      id: name.slice(0, -'.json'.length),
+    });
+
+    assert.equal((await calling).kind, 'released');
+    assert.equal(await files.readFile(join(target, name), 'utf8'), 'untouched');
+  });
 
 /** a bounded call to a version 2 host: the control command's call. */
 const bounded = (bound: ControlBinding, deadline: number) =>

@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { constants, promises as files, watch } from 'node:fs';
 import type { FSWatcher, Stats } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
-import { join } from 'node:path';
+import type { Socket } from 'node:net';
+import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { z } from 'zod';
@@ -43,18 +44,22 @@ import { noFollowAny, openWithoutSymlinks } from './open-file.js';
 const execute = promisify(execFile);
 
 const cleanup = `
-my ($directory, $name, $flags, @parts) = @ARGV;
+my ($directory, $name, $flags, $openFirst, @parts) = @ARGV;
 my @directories;
+sub remove {
+  for my $handle (splice(@directories)) {
+    chdir($handle) or die "Cannot enter mailbox directory: $!";
+    unlink($name) or $!{ENOENT} or die "Cannot remove control file: $!";
+    close($handle) or die "Cannot close mailbox directory: $!";
+  }
+}
 for my $part (@parts) {
   sysopen(my $handle, "$directory/$part", $flags)
     or die "Cannot open $part: $!";
   push @directories, $handle;
+  remove() unless $openFirst;
 }
-for my $handle (@directories) {
-  chdir($handle) or die "Cannot enter mailbox directory: $!";
-  unlink($name) or $!{ENOENT} or die "Cannot remove control file: $!";
-  close($handle) or die "Cannot close mailbox directory: $!";
-}
+remove();
 `;
 
 const idSchema = z.string().uuid();
@@ -210,17 +215,32 @@ function read(file: string, protectedRead: boolean) {
     : readText(file).catch(missing);
 }
 
-/** removes an exchange's files in `parts` order, stopping at the first failure; directory handles keep deletion inside the mailbox if a parent path is replaced. */
+/**
+ * removes an exchange's files in `parts` order, stopping at the first failure; directory handles keep deletion inside the mailbox if a parent path is replaced.
+ * with `openFirst` every part's directory opens before any removal, otherwise each part is removed as its directory opens. a macOS removal `abandoned` while it runs no longer holds the process open through its child.
+ */
 async function removeExchange(
   directory: string,
   id: string,
   parts: readonly ('inbox' | 'replies')[],
+  {
+    openFirst = false,
+    abandoned,
+  }: { openFirst?: boolean; abandoned?: AbortSignal } = {},
 ): Promise<void> {
   if (process.platform === 'linux') {
     const directories: FileHandle[] = [];
+    let removed = 0;
+
+    const remove = async () => {
+      for (; removed < directories.length; removed++)
+        await files.rm(`/proc/self/fd/${directories[removed]!.fd}/${id}.json`, {
+          force: true,
+        });
+    };
 
     try {
-      for (const part of parts)
+      for (const part of parts) {
         directories.push(
           await openWithoutSymlinks(
             join(directory, part),
@@ -228,10 +248,10 @@ async function removeExchange(
           ),
         );
 
-      for (const handle of directories)
-        await files.rm(`/proc/self/fd/${handle.fd}/${id}.json`, {
-          force: true,
-        });
+        if (!openFirst) await remove();
+      }
+
+      await remove();
     } finally {
       await Promise.all(directories.map((handle) => handle.close()));
     }
@@ -239,7 +259,7 @@ async function removeExchange(
     return;
   }
 
-  await execute('/usr/bin/perl', [
+  const running = execute('/usr/bin/perl', [
     '-e',
     cleanup,
     directory,
@@ -250,8 +270,22 @@ async function removeExchange(
         constants.O_NONBLOCK |
         noFollowAny,
     ),
+    openFirst ? '1' : '0',
     ...parts,
   ]);
+
+  const release = () => {
+    const { child } = running;
+    child.unref();
+
+    for (const stream of [child.stdin, child.stdout, child.stderr])
+      (stream as Socket | null)?.unref();
+  };
+
+  if (abandoned?.aborted) release();
+  else abandoned?.addEventListener('abort', release, { once: true });
+
+  await running;
 }
 
 function sameFile(a: Stats, b: Stats | undefined): boolean {
@@ -319,8 +353,10 @@ export async function callControl(
     action,
   });
 
-  const inbox = join(binding.directory, 'inbox', `${request.id}.json`);
-  const reply = join(binding.directory, 'replies', `${request.id}.json`);
+  // removal walks this spelling one directory at a time, so it can't keep a `..` past a missing directory
+  const mailbox = resolve(binding.directory);
+  const inbox = join(mailbox, 'inbox', `${request.id}.json`);
+  const reply = join(mailbox, 'replies', `${request.id}.json`);
   const last = deadline + (arbitrated ? controlWindow : 0);
   let lapsed = false;
 
@@ -367,18 +403,29 @@ export async function callControl(
 
   /** the inbox entry first, so the host can't take a request already reported withdrawn. a version 1 call removes by path, as it reads its reply. */
   const clean = async () => {
-    const removal = arbitrated
-      ? removeExchange(binding.directory, request.id, ['inbox', 'replies'])
-      : (async () => {
-          await files.rm(inbox, { force: true });
-          await files.rm(reply, { force: true });
-        })();
+    const abandoned = new AbortController();
+
+    const removal = (async () => {
+      if (!arbitrated) {
+        await files.rm(inbox, { force: true });
+        await files.rm(reply, { force: true });
+
+        return;
+      }
+
+      // each part as it opens, so a missing replies directory can't keep the inbox entry
+      await removeExchange(mailbox, request.id, ['inbox', 'replies'], {
+        abandoned: abandoned.signal,
+      });
+    })();
 
     // a stalled or failed removal is abandoned to the host's expiry or scratch reclamation rather than changing the result
     await Promise.race([
       removal.catch(() => {}),
       delay(removalWindow, undefined, { ref: false }),
     ]);
+
+    abandoned.abort();
   };
 
   /** returns only when the host already holds the request. */
@@ -674,7 +721,9 @@ export class ControlHost {
   }
 
   private expire(id: string): Promise<void> {
-    return removeExchange(this.directory, id, ['replies', 'inbox']);
+    return removeExchange(this.directory, id, ['replies', 'inbox'], {
+      openFirst: true,
+    });
   }
 
   /** creates the request's reply file, which only one of this host and a withdrawing client can win; `undefined` when the client did, or already cleaned up. */
