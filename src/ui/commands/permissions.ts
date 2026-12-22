@@ -48,6 +48,6 @@ export function permissionsPage({
   return [
     ...session,
     '',
-    "Witch asks every Codex and Claude Code session it opens for a conversation to let the runtime's own reviewer decide what would otherwise ask you. A runtime's rules, managed settings and safety checks still apply, and the requests they raise reach you. Claude's default and acceptEdits modes move to auto, and another Claude mode stays. A Codex approval policy, sandbox or profile you configured otherwise stays. Reviewers, peer answers and familiars are unchanged.",
+    "Witch asks every Codex and Claude Code session it opens for a conversation to let the runtime's own reviewer decide what would otherwise ask you. A runtime's rules, managed settings and safety checks still apply, and Witch shows you the requests the runtime sends it. Claude's default and acceptEdits modes move to auto, and another Claude mode stays. A Codex approval policy, sandbox or profile you configured otherwise stays. Reviewers, peer answers and familiars are unchanged.",
   ].join('\n');
 }
