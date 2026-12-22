@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import type { UserRequest } from '../../../src/agents/types.js';
 import { ranCommand } from '../../../src/core/prompts.js';
+import { untitled } from '../../../src/core/state.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import {
   awaitedModelChange,
@@ -11,6 +12,7 @@ import {
   turns,
   unitFixture,
 } from '../../fixtures/coordinator.js';
+import { onConnection, setup } from '../../fixtures/coordinator-balancing.js';
 import { until, within } from '../../fixtures/within.js';
 
 test('an unsent follow-up prompt never reruns an executed command', async () => {
@@ -69,6 +71,7 @@ test('a ! prompt runs its command, then a turn that sends the prompt as typed an
   const reopened = await reopen();
 
   try {
+    assert.equal(reopened.snapshot.items[0]?.text, '!git status');
     const row = reopened.snapshot.items.find(({ kind }) => kind === 'tool');
     assert.equal(row?.shell, true);
   } finally {
@@ -703,7 +706,7 @@ for (const rejected of [false, true])
       } finally {
         release.resolve();
         gate.open();
-        await selecting;
+        await Promise.allSettled([selecting]);
         await coordinator.close();
         await sending;
       }
@@ -787,6 +790,142 @@ test('a ! command whose shell ran gets its reply when a delivery hold arrived me
     gate.open();
     await f.coordinator.close();
   }
+});
+
+test('a held shell command on an activated handoff stays queued without an interruption notice', async (t) => {
+  const { coordinator: c, codex, f } = await setup(t);
+  await c.send('First');
+
+  onConnection(codex, (session) => {
+    session.send = async (_, options) => {
+      assert.ok(await options!.canStart!());
+      options!.onWrite!('context');
+
+      return { status: 'interrupted', text: '', inputUnsent: true };
+    };
+  });
+
+  await c.send('Moved');
+  const { id, handoff } = c.snapshot.conversation!;
+  assert.ok(handoff?.balanced && handoff.activated);
+  assert.deepEqual(c.unqueue(id, ''), ['Moved']);
+  const before = notices(c).length;
+
+  const unsubscribe = c.subscribe(() => {
+    if (!c.snapshot.items.some(({ text }) => text === '!ls')) return;
+
+    unsubscribe();
+    c.holdPromptDelivery();
+  });
+
+  t.onTestFinished(unsubscribe);
+  await c.send('!ls');
+  assert.deepEqual(codex.shells, []);
+  assert.deepEqual(c.snapshot.queue, ['!ls']);
+  assert.equal((await readRecord(f.root, id)).activity, undefined);
+  assert.ok(!notices(c).slice(before).includes('Turn interrupted'));
+});
+
+test('a delivery hold taken as a queued ! row appears runs no shell and leaves the command queued', async () => {
+  const { coordinator, a } = await unitFixture();
+  const gate = new TurnGate();
+  let holding = false;
+  let release = () => {};
+
+  const unsubscribe = coordinator.subscribe(() => {
+    if (
+      !holding &&
+      coordinator.snapshot.items.some(({ text }) => text === '!ls')
+    ) {
+      // the hold publishes, which calls this listener again
+      holding = true;
+      release = coordinator.holdPromptDelivery();
+    }
+  });
+
+  try {
+    a.gate = gate;
+    const first = coordinator.send('first');
+    await within(gate.entered, 2000, 'the gated turn');
+    await coordinator.send('!ls');
+    a.gate = undefined;
+    gate.open();
+    await within(first, 2000, 'the first turn');
+    await until('the hold', () => holding);
+    assert.deepEqual(a.shells, []);
+    assert.deepEqual(coordinator.snapshot.queue, ['!ls']);
+
+    assert.ok(
+      !coordinator.snapshot.items.some(({ text }) => text === '!ls'),
+      'the unsent command row is taken back',
+    );
+
+    assert.deepEqual(notices(coordinator), []);
+    unsubscribe();
+    release();
+    await until('the command', () => a.shells.length === 1);
+    assert.deepEqual(a.shells, ['ls']);
+  } finally {
+    unsubscribe();
+    gate.open();
+    await coordinator.close();
+  }
+});
+
+test("the first prompt's row publishes with the title it gives the conversation", async () => {
+  const { coordinator } = await unitFixture();
+  let shownTitle: string | undefined;
+
+  const unsubscribe = coordinator.subscribe(() => {
+    if (coordinator.snapshot.items.some(({ text }) => text === 'hello'))
+      shownTitle ??= coordinator.snapshot.conversation?.title;
+  });
+
+  try {
+    await coordinator.send('hello');
+    assert.equal(shownTitle, 'hello');
+  } finally {
+    unsubscribe();
+    await coordinator.close();
+  }
+});
+
+test('a stop taken as the first ! row appears runs no shell, takes the row back and leaves the conversation untitled', async () => {
+  const { coordinator, a, store } = await unitFixture();
+  let stopped = false;
+  let stopping = Promise.resolve();
+
+  const unsubscribe = coordinator.subscribe(() => {
+    if (
+      !stopped &&
+      coordinator.snapshot.items.some(({ text }) => text === '!ls')
+    ) {
+      // the stop publishes, which calls this listener again
+      stopped = true;
+      stopping = coordinator.interrupt();
+    }
+  });
+
+  try {
+    await within(coordinator.send('!ls'), 2000, 'the command turn');
+    assert.ok(stopped);
+    await within(stopping, 2000, 'the stop');
+    assert.deepEqual(a.shells, []);
+
+    assert.ok(
+      !coordinator.snapshot.items.some(({ text }) => text === '!ls'),
+      'the unrun command row is taken back',
+    );
+
+    const { id, title } = coordinator.snapshot.conversation!;
+    assert.equal(title, untitled);
+    assert.deepEqual(coordinator.unqueue(id, ''), ['!ls']);
+  } finally {
+    unsubscribe();
+    await coordinator.close();
+  }
+
+  assert.deepEqual(await store.conversations(), []);
 });
 
 test("a /compact requested while a ! command runs waits for the command's reply", async () => {
