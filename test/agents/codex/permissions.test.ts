@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { tmpdir } from 'node:os';
 import { test, vi } from 'vitest';
 import type { RpcMessage } from '../../../src/agents/codex/json-rpc.js';
 import { close, fixture } from '../../fixtures/codex-adapter.js';
@@ -70,11 +69,14 @@ const asked = (params: Record<string, unknown> | undefined) =>
 for (const resumed of [false, true])
   test(`Codex asks for automatic review on ${resumed ? 'resume' : 'start'} and reports what the thread has`, async () => {
     const extra = await scratch('extra-');
+    // Witch's own TMPDIR, set apart from /tmp: an unset one falls back to /tmp, which Codex does list
+    const own = await scratch('own-tmpdir-');
+    vi.stubEnv('TMPDIR', own);
 
     const f = await open({
       resume: resumed ? 'native-thread' : undefined,
       permissionScript: { roots: [extra] },
-    });
+    }).finally(() => vi.unstubAllEnvs());
 
     try {
       const method = resumed ? 'thread/resume' : 'thread/start';
@@ -101,7 +103,7 @@ for (const resumed of [false, true])
         state.roots!.includes("the temporary directory Codex's TMPDIR names"),
       );
 
-      assert.ok(!state.roots!.includes(tmpdir()));
+      assert.ok(!state.roots!.includes(own));
       assert.equal(f.session.info.permissionProfile, ':workspace');
     } finally {
       await close(f.session, f.cwd);
