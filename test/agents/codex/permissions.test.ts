@@ -525,3 +525,44 @@ test("the thread roots an open reply named survive a notification that lists onl
     await close(f.session, f.cwd);
   }
 });
+
+test('a notification whose environments are null clears the ones named before, and one that omits them keeps them', async () => {
+  const f = await open({ mode: 'brews' });
+
+  const settings = (environments?: unknown) =>
+    f.emit({
+      method: 'thread/settings/updated',
+      params: {
+        threadId: 'native-thread',
+        threadSettings: {
+          model: 'model-a',
+          effort: 'low',
+          ...automatic,
+          activePermissionProfile: { id: ':workspace' },
+          sandboxPolicy: { type: 'workspaceWrite', writableRoots: [] },
+          ...(environments !== undefined && { environments }),
+        },
+      },
+    });
+
+  try {
+    await settings([
+      {
+        environmentId: 'local',
+        cwd: '/environment',
+        runtimeWorkspaceRoots: [],
+      },
+    ]);
+
+    assert.ok(f.state()!.roots!.includes('/environment'));
+    await settings();
+    assert.ok(f.state()!.roots!.includes('/environment'));
+    // the server no longer exposes a selection, so the page stops listing the last one as writable
+    await settings(null);
+    assert.ok(!f.state()!.roots!.includes('/environment'));
+    // the thread's own directory is not part of the selection
+    assert.ok(f.state()!.roots!.includes(f.cwd));
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});

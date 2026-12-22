@@ -147,7 +147,7 @@ class ClaudeSession implements AgentSession {
   private readonly writes = new InputWrites({
     current: () => this.turn,
     closed: () => this.closed,
-    unsent: (turn) => void this.unsent(turn),
+    unsent: (turn) => void this.unsent(turn, this.modes.refusal),
     idle: (turn) => this.finishIdle(turn),
   });
   private readonly query: Query;
@@ -538,9 +538,6 @@ class ClaudeSession implements AgentSession {
       return this.unsent(turn, errorMessage(error));
     }
 
-    // read in the step that writes, so no later status message comes between
-    if (this.modes.refusal) return this.unsent(turn, this.modes.refusal);
-
     const uuid = pushInitialInput(turn, (...args) => this.push(...args), {
       prompt,
       options,
@@ -550,7 +547,7 @@ class ClaudeSession implements AgentSession {
       skill,
     });
 
-    this.writes.initial(turn, uuid, options.onWrite);
+    this.writes.initial(turn, uuid, this.modes.guarded(options.onWrite));
     turn.initialReportDelivery = reports?.length ? 'unconfirmed' : undefined;
     turn.idle = false;
     turn.started.resolve(true);

@@ -338,19 +338,23 @@ test('a Claude peer answer whose fork names auto after its connect is reset befo
   }
 });
 
-test('a Claude peer answer whose fork names auto after its mode was checked is left unsent', async (t) => {
+test('a Claude peer answer whose fork names auto as its input is written is left unsent', async (t) => {
   const f = await claude();
-  const check = ClaudeModes.prototype.restoreAnswer;
+  const guarded = ClaudeModes.prototype.guarded;
 
-  // a status message that arrives after each mode check, the last of them between the send's check and its write
-  const checked = vi
-    .spyOn(ClaudeModes.prototype, 'restoreAnswer')
-    .mockImplementation(async function (this: ClaudeModes) {
-      await check.call(this);
-      this.status('auto');
+  // a status message read after the input was queued, in the step that writes it to stdin
+  const written = vi
+    .spyOn(ClaudeModes.prototype, 'guarded')
+    .mockImplementation(function (this: ClaudeModes, onWrite) {
+      const guard = guarded.call(this, onWrite);
+
+      return (kind) => {
+        this.status('auto');
+        guard?.(kind);
+      };
     });
 
-  t.onTestFinished(() => checked.mockRestore());
+  t.onTestFinished(() => written.mockRestore());
   const session = await f.connect({});
   t.onTestFinished(() => session.close());
   const batch = await input(f.cwd);
@@ -364,8 +368,8 @@ test('a Claude peer answer whose fork names auto after its mode was checked is l
   assert.equal(result.status, 'failed');
   assert.match(result.error!, /left the default permission mode/);
   assert.equal(result.inputUnsent, true);
-  // the send's own check reset the mode its connect was left in
-  assert.deepEqual(await jsonLines(join(f.cwd, 'modes.jsonl')), ['default']);
+  // the fork was in default at every check before the write, so no mode was asked for
+  await assert.rejects(access(join(f.cwd, 'modes.jsonl')), { code: 'ENOENT' });
 });
 
 test('an effective writable Codex policy prevents peer-answer dispatch', async (t) => {

@@ -392,6 +392,40 @@ for (const rows of [30, 9, 4])
     }
   });
 
+for (const [columns, rows] of [
+  [120, 1],
+  [20, 4],
+] as const)
+  test(`a warning too long for a ${columns}x${rows} view withholds Allow once and leaves Decline and Cancel turn`, async () => {
+    const request = {
+      ...approval,
+      declineFirst: true,
+      warning: "Claude's auto mode check did not run for this call.",
+    };
+
+    const { app, calls } = fake({ phase: 'running', requests: [request] });
+
+    const ui = await mount(
+      createElement(App, { coordinator: app, onExit: () => {} }),
+      columns,
+      rows,
+    );
+
+    try {
+      await advance(500);
+      assert.doesNotMatch(ui.text(), /Allow once/);
+      assert.match(ui.text(), /› Decline/);
+      // nothing above Decline to move to, and y approves nothing
+      await write(ui, `y${UP}${DOWN}`);
+      assert.deepEqual(calls, []);
+      assert.match(ui.text(), /› Cancel turn/);
+      await write(ui, UP + ENTER);
+      assert.deepEqual(calls, [['respond', 'r1', { decision: 'decline' }]]);
+    } finally {
+      await change(ui.unmount);
+    }
+  });
+
 test('a decline-first approval opens on Decline, takes no y and offers none', async () => {
   const request = { ...approval, declineFirst: true };
   const { app, calls } = fake({ phase: 'running', requests: [request] });

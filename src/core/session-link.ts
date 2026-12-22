@@ -588,7 +588,7 @@ export class SessionLink {
       // once per connect; the page follows later changes
       if (permissions && !permissions.inForce)
         this.host.notice(
-          `${agentLabel(this.host.snapshot().agents, agent)} runs without automatic review. ${permissions.restrictions.join(' ')} /permissions shows what is in force.`,
+          `${agentLabel(this.host.snapshot().agents, agent)} does not run with the settings Witch asks for automatic review. ${[...(permissions.reviewer ? [permissions.reviewer] : []), ...permissions.restrictions].join(' ')} /permissions shows what is in force.`,
           { warning: true, save: false },
         );
 

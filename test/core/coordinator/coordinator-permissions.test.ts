@@ -3,7 +3,7 @@ import { test } from 'vitest';
 import type { SessionInfo } from '../../../src/agents/types.js';
 import { notices, unitFixture } from '../../fixtures/coordinator.js';
 
-const warning = /runs without automatic review\./;
+const warning = /does not run with the settings Witch asks for/;
 
 /** `permissions` is what the launch's session reports. */
 const connected = (permissions?: SessionInfo['permissions']) =>
@@ -33,6 +33,8 @@ test('a session that kept its native settings says why once per connect, and sti
   const f = await connected({
     inForce: false,
     access: [],
+    // a session can differ from what Witch asked and still have the runtime's reviewer, which the notice names
+    reviewer: 'Codex reviews requests.',
     restrictions: ['First reason.', 'Second reason.'],
   });
 
@@ -49,7 +51,7 @@ test('a session that kept its native settings says why once per connect, and sti
 
     assert.match(
       posted[0]!.text,
-      /^\S.* runs without automatic review\. First reason\. Second reason\. \/permissions shows what is in force\.$/,
+      /^\S.* does not run with the settings Witch asks for automatic review\. Codex reviews requests\. First reason\. Second reason\. \/permissions shows what is in force\.$/,
     );
 
     assert.equal(posted[0]!.kind === 'notice' && posted[0]!.warning, true);

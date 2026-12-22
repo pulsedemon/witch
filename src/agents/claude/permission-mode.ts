@@ -1,7 +1,12 @@
 import type { PermissionMode, Query } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import { errorMessage } from '../../errors.js';
-import type { PermissionState, SessionInfo, SessionOptions } from '../types.js';
+import { errorMessage, Refusal } from '../../errors.js';
+import type {
+  PermissionState,
+  SendOptions,
+  SessionInfo,
+  SessionOptions,
+} from '../types.js';
 
 const modes = z.enum([
   'default',
@@ -23,6 +28,8 @@ interface Pending {
   before?: PermissionMode;
   after?: PermissionMode;
   replied: boolean;
+  /** the change stopped waiting for its reply. */
+  settled: boolean;
   /** resolves at the first status message. */
   named: PromiseWithResolvers<void>;
 }
@@ -31,6 +38,9 @@ class ModeChange {
   private pending?: Pending;
   /** the newest mode a status message or an init frame named. */
   private seen?: PermissionMode;
+
+  /** `late` takes the mode a reply names after its change stopped waiting for it. */
+  constructor(private readonly late: (mode: PermissionMode) => void) {}
 
   status(mode: PermissionMode) {
     this.seen = mode;
@@ -57,6 +67,7 @@ class ModeChange {
   ) {
     const pending: Pending = {
       replied: false,
+      settled: false,
       named: Promise.withResolvers<void>(),
     };
 
@@ -68,6 +79,13 @@ class ModeChange {
       const reply = query.setPermissionMode(mode).then((result) => {
         // marked as the reply is read, so a status message behind it counts as newer
         pending.replied = true;
+
+        const late = pending.settled
+          ? modes.safeParse(result?.mode).data
+          : undefined;
+
+        // Claude changed mode after the deadline; taken as the reply is read, so only a later message replaces it
+        if (late) this.late(late);
 
         return { mode: result?.mode };
       });
@@ -94,6 +112,7 @@ class ModeChange {
       settle(named);
     } finally {
       clearTimeout(deadline);
+      pending.settled = true;
       this.pending = undefined;
     }
   }
@@ -172,7 +191,10 @@ class AutoMode {
   /** `mode` is the one the initialize response named; a status message that came since is newer. */
   async initialize(mode?: PermissionMode) {
     this.mode ??= mode;
-    await this.request();
+
+    // with no mode to consider nothing is awaited, so the first one a status message names is not read unconsidered
+    if (this.mode) await this.request();
+
     this.opened = true;
     this.report();
   }
@@ -257,7 +279,7 @@ class AutoMode {
 
 /** the session's permission mode: an owned session moves to automatic review, and a peer answer stays out of it. */
 export class ClaudeModes {
-  private readonly change = new ModeChange();
+  private readonly change = new ModeChange((mode) => this.status(mode));
   private readonly auto?: AutoMode;
   /** the mode the initialize response named. */
   private initial?: PermissionMode;
@@ -293,9 +315,20 @@ export class ClaudeModes {
   }
 
   /**
-   * why input may not be written, if so: a peer answer's goes only to a fork whose newest named mode is not `auto`.
-   * read in the step that writes, since a status message can name `auto` at any time.
+   * `onWrite` for a send's input. a peer answer's is refused at the stdin write itself, since the SDK writes after
+   * the input is queued and a status message can name `auto` in between.
    */
+  guarded(onWrite: SendOptions['onWrite']): SendOptions['onWrite'] {
+    if (!this.options.answer) return onWrite;
+
+    return (written) => {
+      if (this.refusal) throw new Refusal(this.refusal);
+
+      onWrite?.(written);
+    };
+  }
+
+  /** why a peer answer's input may not be written, if so: it goes only to a fork whose newest named mode is not `auto`. */
   get refusal() {
     return !this.options.answer || this.change.answerSafe(this.initial)
       ? undefined

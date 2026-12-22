@@ -114,8 +114,8 @@ const commands = [
 /**
  * `permissions.json` scripts the permission mode: `initial` is the mode at launch, `unreported` leaves it out of the
  * initialize response, `init` is the mode each turn's init frame names, and `changes` answers each mode change in
- * turn with an `error`, another `mode`, an `empty` reply, no status message (`silent`) or no reply at all (`mute`),
- * after a status message for each mode in `before`. `late` is a mode a status message names as the settings are read,
+ * turn with an `error`, another `mode`, an `empty` reply, no status message (`silent`), no reply at all (`mute`) or
+ * one `held` until a test writes `release-mode`, after a status message for each mode in `before`. `late` is a mode a status message names as the settings are read,
  * after the connect has considered the mode.
  */
 const permissions = existsSync('permissions.json')
@@ -594,18 +594,23 @@ for await (const line of lines) {
         continue;
       }
 
-      permissionMode = step.mode ?? request.mode;
+      const confirm = () => {
+        permissionMode = step.mode ?? request.mode;
 
-      send({
-        type: 'control_response',
-        response: {
-          subtype: 'success',
-          request_id: message.request_id,
-          response: step.empty ? {} : { mode: permissionMode },
-        },
-      });
+        send({
+          type: 'control_response',
+          response: {
+            subtype: 'success',
+            request_id: message.request_id,
+            response: step.empty ? {} : { mode: permissionMode },
+          },
+        });
 
-      if (!step.silent) task('status', { status: null, permissionMode });
+        if (!step.silent) task('status', { status: null, permissionMode });
+      };
+
+      if (step.held) once('release-mode', confirm, true);
+      else confirm();
 
       continue;
     }

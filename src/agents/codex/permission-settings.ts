@@ -41,8 +41,9 @@ const named = (value: unknown) =>
   typeof value === 'string' ? value : 'custom';
 
 /**
- * why Witch sends no overrides for a thread in `cwd`: the user's own configuration chose otherwise, or Codex or its
- * managed requirements don't allow what Witch would ask for. Witch never widens a stricter setup.
+ * why Witch sends no overrides for a thread in `cwd`: the user's own configuration names another approval policy,
+ * sandbox or profile, or Codex or its managed requirements don't allow what Witch would ask for. a configured
+ * `approvals_reviewer` is not a reason: automatic review replaces it.
  */
 export async function restrictions(
   rpc: JsonRpc,
@@ -212,7 +213,12 @@ export function reported(
 ): Report | undefined {
   const data = object.parse(value);
   const named = scope.safeParse(data).data ?? {};
-  const selected = named.environments ?? named.thread?.environments;
+
+  // null says Codex does not expose the selection, which leaves none to show; only an omitted one keeps the last
+  const selected =
+    named.environments !== undefined
+      ? named.environments
+      : named.thread?.environments;
 
   return report.safeParse({
     ...data,
@@ -220,10 +226,12 @@ export function reported(
     cwd: named.cwd ?? previous?.cwd,
     workspace: named.runtimeWorkspaceRoots ?? previous?.workspace,
     selected:
-      selected?.map((environment) => ({
-        id: environment.environmentId,
-        paths: [environment.cwd, ...environment.runtimeWorkspaceRoots],
-      })) ?? previous?.selected,
+      selected === undefined
+        ? previous?.selected
+        : selected?.map((environment) => ({
+            id: environment.environmentId,
+            paths: [environment.cwd, ...environment.runtimeWorkspaceRoots],
+          })),
   }).data;
 }
 

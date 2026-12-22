@@ -46,9 +46,12 @@ const approvals = [
   { label: 'Cancel turn', decision: 'cancel' },
 ] as const;
 
-function approvalChoices(width: number, selection: number) {
+/** `first` is the first choice offered: 1 leaves Allow once out. */
+function approvalChoices(width: number, selection: number, first: number) {
   const labels = approvals
-    .map(({ label }, index) => `${index === selection ? '› ' : '  '}${label}`)
+    .flatMap(({ label }, index) =>
+      index < first ? [] : [`${index === selection ? '› ' : '  '}${label}`],
+    )
     .join('   ');
 
   if (wrapLines(labels, width).length === 1) return labels;
@@ -113,6 +116,9 @@ export function Request({
     approval && request.warning ? wrapLines(request.warning, width) : [];
 
   const warningRows = Math.min(warningLines.length, Math.max(0, height - 1));
+  // Allow once is offered only beside the whole warning; a view too small for it leaves Decline and Cancel turn
+  const firstChoice = warningRows < warningLines.length ? 1 : 0;
+  const chosen = Math.max(firstChoice, selection);
   const controlRows = approval ? 1 + warningRows : inputHeight;
   const headingRows = Number(height >= controlRows + 2);
   const errorLines = error ? wrapLines(error, width) : [];
@@ -128,7 +134,7 @@ export function Request({
       ? piped([
           '↑/↓ CHOOSE',
           'ENTER CONFIRM',
-          ...(declineFirst ? [] : ['y ALLOW']),
+          ...(declineFirst || firstChoice ? [] : ['y ALLOW']),
           'n DECLINE',
           'ESC DECLINE',
           'CTRL+C STOP TURN',
@@ -261,21 +267,23 @@ export function Request({
 
     if (!count) return;
 
-    if (key.upArrow) setSelection(Math.max(0, selectionRef.current - 1));
+    // a selection made before the view shrank can sit on a choice no longer offered
+    const first = approval ? firstChoice : 0;
+    const at = Math.max(first, selectionRef.current);
 
-    if (key.downArrow)
-      setSelection(Math.min(count - 1, selectionRef.current + 1));
+    if (key.upArrow) setSelection(Math.max(first, at - 1));
+
+    if (key.downArrow) setSelection(Math.min(count - 1, at + 1));
 
     if (approval) {
       const unmodified = !key.ctrl && !key.meta && !key.super;
 
-      if (unmodified && input === 'y' && !declineFirst)
+      if (unmodified && input === 'y' && !declineFirst && !first)
         respond({ decision: 'accept' });
 
       if (unmodified && input === 'n') respond({ decision: 'decline' });
 
-      if (key.return)
-        respond({ decision: approvals[selectionRef.current]!.decision });
+      if (key.return) respond({ decision: approvals[at]!.decision });
     }
   });
 
@@ -406,7 +414,9 @@ export function Request({
             </Text>
           </Box>
           <Box height={1} flexShrink={0}>
-            <Text wrap="truncate-end">{approvalChoices(width, selection)}</Text>
+            <Text wrap="truncate-end">
+              {approvalChoices(width, chosen, firstChoice)}
+            </Text>
           </Box>
         </>
       ) : (

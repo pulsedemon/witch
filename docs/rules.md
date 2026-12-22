@@ -46,7 +46,7 @@ Witch has one permission mode. Every session [SessionLink](../src/core/session-l
 - A session that did not take automatic review keeps its native settings and runs. Witch never holds a turn for it and never restores an earlier setting. Its reasons show on the page, and SessionLink posts one warning notice per connect.
 - The report follows the runtime. A later Codex settings notification, Claude status message or Claude init frame changes what the page shows, and Witch sends nothing in answer.
 - Peer answers, `/review` reviewers, lean sessions and familiars are never asked. [AnswerTurn](../src/agents/answer-turn.ts) clears the option, and a Claude answer whose fork starts in `auto`, or names no mode, returns to `default` before its input, or is refused when Claude does not confirm it.
-- An approval request that Claude marks `defaultToNo`, or raises for a call auto mode could not check, opens on Decline and takes no `y`. The second also says, beside its choices, that the check did not run.
+- An approval request that Claude marks `defaultToNo`, or raises for a call auto mode could not check, opens on Decline and takes no `y`. The second also says, beside its choices, that the check did not run, and offers Allow once only while that warning fits whole.
 
 ### Witch commands and compaction
 

@@ -80,13 +80,37 @@ test('the page for a session that kept its native settings gives each reason', (
   );
 
   assert.deepEqual(lines.slice(0, 6), [
-    'Codex runs without automatic review and keeps its native settings.',
+    'Codex does not run with the settings Witch asks for automatic review.',
     'Edits and commands ask unless a rule allows them.',
     'You review requests.',
     'Approval mode: default',
     'Notes:',
     '  Claude rejected auto mode (not available).',
   ]);
+});
+
+test("a session that differs from what Witch asked and still has the runtime's reviewer is not called unreviewed", () => {
+  const lines = page(
+    native(
+      {
+        inForce: false,
+        access: [],
+        reviewer: 'Codex reviews requests.',
+        restrictions: ['Codex reported a different permission profile.'],
+      },
+      { permissionProfile: 'mine' },
+    ),
+  );
+
+  assert.deepEqual(lines.slice(0, 5), [
+    'Codex does not run with the settings Witch asks for automatic review.',
+    'Codex reviews requests.',
+    'Approval mode: on-request / auto_review, profile mine',
+    'Notes:',
+    '  Codex reported a different permission profile.',
+  ]);
+
+  assert.doesNotMatch(lines.join('\n'), /without automatic review/);
 });
 
 test('the page without a session, or with one that reports no permission state, says so', () => {

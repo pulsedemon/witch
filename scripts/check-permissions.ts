@@ -336,7 +336,8 @@ async function runtimeCases(
 ): Promise<Outcome[]> {
   const outcomes: Outcome[] = [];
   const started: Run = { children: [], faults: [] };
-  const path = nativeExecutable(runtime);
+  // the package's pin, never a `WITCH_<RUNTIME>_EXECUTABLE` override: the check speaks for the pinned runtimes
+  const path = nativeExecutable(runtime, { environment: {} });
   assert.ok(path, `${runtime} is not installed`);
 
   const artifact = await inTime(

@@ -3,10 +3,13 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setImmediate as tick } from 'node:timers/promises';
 import { test, vi } from 'vitest';
+import type { Query } from '@anthropic-ai/claude-agent-sdk';
+import { ClaudeModes } from '../../../src/agents/claude/permission-mode.js';
 import type { AgentEvent, SessionOptions } from '../../../src/agents/types.js';
 import { writeJson } from '../../../src/persistence/json.js';
 import { jsonLines, launcher } from '../../fixtures/claude-adapter.js';
 import { hookDriver } from '../../fixtures/claude-hooks.js';
+import { writeMarker } from '../../fixtures/codex-markers.js';
 import { eventLog } from '../../fixtures/within.js';
 
 /** `script` is the fixture's `permissions.json`; only the `background` mode sends a test's frames, and only the default one answers a prompt. */
@@ -222,6 +225,75 @@ test('a Claude session that never answers the mode change connects after the dea
   }
 });
 
+test('a mode change Claude confirms only after the deadline is reported when its reply arrives', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+  try {
+    // the reply alone names the mode: no status message follows it
+    const f = await launched({ changes: [{ held: true, silent: true }] });
+    const connecting = f.connect();
+
+    while (!f.children.length) await tick();
+
+    await f.children[0]!.reached('mode-1');
+    await vi.advanceTimersByTimeAsync(10_000);
+    vi.useRealTimers();
+    const session = await connecting;
+
+    try {
+      assert.deepEqual(session.info.permissions!.restrictions, [
+        'Claude did not confirm auto mode.',
+      ]);
+
+      await writeMarker(f.cwd, 'release-mode');
+
+      await f.received(
+        (event) => event.type === 'info' && !!event.info.permissions?.inForce,
+        'the late confirmation',
+      );
+
+      assert.equal(session.info.permissionMode, 'auto');
+      assert.deepEqual(session.info.permissions!.restrictions, []);
+    } finally {
+      await session.close();
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('the first mode Claude names is considered once, whenever it arrives around an initialize response that names none', async () => {
+  for (let ticks = 0; ticks < 12; ticks++) {
+    const asked: string[] = [];
+
+    const query = {
+      setPermissionMode: async (mode: string) => {
+        asked.push(mode);
+
+        return { mode };
+      },
+    } as unknown as Query;
+
+    const modes = new ClaudeModes(
+      { autoReview: true } as SessionOptions,
+      () => query,
+      () => '',
+      () => {},
+    );
+
+    const initialized = modes.initialize({});
+
+    for (let waited = 0; waited < ticks; waited++) await Promise.resolve();
+
+    modes.status('default');
+    await initialized;
+    // a later frame that names the same mode changes nothing, so the first one has to have been considered
+    modes.status('default');
+    await tick();
+    assert.deepEqual(asked, ['auto'], `named after ${ticks} microtasks`);
+  }
+});
+
 test('a later status message changes the report in both directions', async () => {
   const f = await open();
 
@@ -380,7 +452,6 @@ for (const [name, fields, declineFirst, unchecked] of [
       const { request } = f.events.find((event) => event.type === 'request')!;
       assert.equal(request.declineFirst, declineFirst);
 
-      // above the diff, where the view shows it as the request opens
       assert.equal(
         request.warning,
         unchecked

@@ -19,9 +19,10 @@ export function permissionsPage({
     : !state
       ? [`${label} is connected without automatic review.`]
       : [
+          // who reviews is the reviewer line's to say: a session can differ from what Witch asks and still have the runtime's reviewer
           state.inForce
             ? `${label} runs under automatic review.`
-            : `${label} runs without automatic review and keeps its native settings.`,
+            : `${label} does not run with the settings Witch asks for automatic review.`,
           ...state.access,
           ...(state.reviewer ? [state.reviewer] : []),
           `Approval mode: ${native.permissionMode || 'unknown'}${native.permissionProfile ? `, profile ${native.permissionProfile}` : ''}`,
@@ -36,6 +37,6 @@ export function permissionsPage({
   return [
     ...session,
     '',
-    "Witch asks every Codex and Claude Code session it opens for a conversation to let the runtime's own reviewer decide what would otherwise ask you. A runtime's rules, managed settings and safety checks still apply, and the requests they raise reach you. A session you configured for another mode, sandbox or profile keeps it. Reviewers, peer answers and familiars are unchanged.",
+    "Witch asks every Codex and Claude Code session it opens for a conversation to let the runtime's own reviewer decide what would otherwise ask you. A runtime's rules, managed settings and safety checks still apply, and the requests they raise reach you. Claude's default and acceptEdits modes move to auto, and another Claude mode stays. A Codex approval policy, sandbox or profile you configured otherwise stays. Reviewers, peer answers and familiars are unchanged.",
   ].join('\n');
 }
