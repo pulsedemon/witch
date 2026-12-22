@@ -1,4 +1,11 @@
-import { errorMessage } from '../errors.js';
+import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
+import { lstat, readdir, realpath } from 'node:fs/promises';
+import { join } from 'node:path';
+import { previewIndex } from '../memory/index-files.js';
+import { printable } from '../memory/names.js';
+import { errorMessage, Refusal } from '../errors.js';
+import { openWithoutSymlinks } from '../persistence/open-file.js';
 import type { MemoryConflict, Workspace } from '../memory/workspace.js';
 import type { Recovery } from './snapshot.js';
 
@@ -17,7 +24,7 @@ interface SettlementHost {
 
 /** keeps a run Claude Code started on its own from writing notes under the Git work that settles them. */
 export class MemorySettlement {
-  /** set while memory settles, when the session refuses the tool calls of a run that starts meanwhile. */
+  /** refuses unowned tool calls during worktree changes and settlement. */
   active = false;
   /** the user interrupted under the active run, so nothing waits on that run again. */
   private released = false;
@@ -95,15 +102,188 @@ export class MemorySettlement {
 
     if (host.abandoned()) return;
 
+    const beside = host.running();
+
+    return this.marked(() => work(beside, overlapped || beside));
+  }
+
+  /** unlike publication, a reset cannot run beside a writer even after an interrupt. */
+  async exclusive<T>(work: () => Promise<T>): Promise<T> {
+    if (this.host.running() || this.host.abandoned())
+      throw new Refusal(
+        'Wait for the native run to finish before changing memory',
+      );
+
+    return this.marked(work);
+  }
+
+  private async marked<T>(work: () => Promise<T>): Promise<T> {
     this.active = true;
 
     try {
-      const beside = host.running();
-
-      return await work(beside, overlapped || beside);
+      return await work();
     } finally {
       this.active = false;
     }
+  }
+}
+
+/** git lists a nested repository as one entry, but discard removes all its files. */
+async function unreadable(workspace: Workspace, error: unknown, index: string) {
+  const hash = createHash('sha256').update(index);
+  const unchecked: string[] = [];
+  const root = await realpath(workspace.root);
+
+  async function visit(path: string) {
+    const file = join(root, path);
+    hash.update(JSON.stringify(path));
+
+    try {
+      const stat = await lstat(file, { bigint: true });
+      hash.update(`${stat.ino}:${stat.mode}:${stat.size}:${stat.ctimeNs}\n`);
+
+      if (stat.isDirectory()) {
+        for (const name of (await readdir(file)).sort()) {
+          if (!path && name === '.git') continue;
+
+          await visit(join(path, name));
+        }
+      } else if (stat.isFile()) {
+        // a FIFO or symlink swapped in after lstat must not block or redirect the read
+        const handle = await openWithoutSymlinks(
+          file,
+          constants.O_RDONLY | constants.O_NONBLOCK,
+        );
+
+        try {
+          const opened = await handle.stat({ bigint: true });
+
+          if (
+            !opened.isFile() ||
+            opened.ino !== stat.ino ||
+            opened.dev !== stat.dev
+          )
+            throw new Error(`Replaced while reading: ${path}`);
+
+          const contents = createHash('sha256');
+
+          for await (const chunk of handle.createReadStream({
+            autoClose: false,
+          }))
+            contents.update(chunk as Buffer);
+
+          hash.update(contents.digest());
+        } finally {
+          await handle.close();
+        }
+      } else if (!stat.isSymbolicLink()) unchecked.push(path);
+    } catch (cause) {
+      hash.update(errorMessage(cause));
+      unchecked.push(path);
+    }
+  }
+
+  await visit('');
+  const reason = printable(errorMessage(error));
+
+  const diff = await workspace
+    .diff()
+    .catch((cause: unknown) => printable(errorMessage(cause)));
+
+  return {
+    identity: hash.digest('hex'),
+    discardOnly: true,
+    confirmDiscard: true,
+    diff: [
+      `Cannot read pending notes: ${reason}`,
+      ...unchecked.map((path) => 'Unchecked: ' + printable(path || '.')),
+      diff,
+    ].join('\n'),
+  };
+}
+
+export async function capturePending(workspace: Workspace) {
+  const { staged, notes } = await previewIndex(workspace);
+  const previous = notes?.previous ?? (await workspace.revision());
+
+  return {
+    notes,
+    staged,
+    previous,
+    identity: [previous, staged, notes?.tree].join(':'),
+  };
+}
+
+export async function pendingNotes(workspace: Workspace) {
+  const { root, memory } = workspace;
+
+  try {
+    const { notes, staged, previous, identity } =
+      await capturePending(workspace);
+
+    if (!notes) {
+      const stagedDiff = await workspace.diff({ previous, tree: staged });
+
+      if (!stagedDiff && !(await workspace.isDirty())) return;
+
+      return {
+        identity,
+        discardOnly: true,
+        diff: `Only staged changes remain. Discard to clear them.\n\n${stagedDiff}`,
+      };
+    }
+
+    const stagedPaths = (
+      await memory.git(root, [
+        'diff',
+        '--name-only',
+        '--no-renames',
+        '-z',
+        previous,
+        staged,
+      ])
+    )
+      .split('\0')
+      .filter(Boolean);
+
+    // staged versions the worktree still matches commit unchanged
+    const replaced = stagedPaths.length
+      ? await memory.git(root, [
+          '--literal-pathspecs',
+          'diff',
+          '--no-ext-diff',
+          '--no-prefix',
+          staged,
+          notes.tree,
+          '--',
+          ...stagedPaths,
+        ])
+      : '';
+
+    const diff = await workspace.diff(notes);
+
+    return {
+      identity,
+      diff: replaced
+        ? `${diff}\n\nStaged versions that Accept replaces with the worktree's:\n${replaced}`
+        : diff,
+    };
+  } catch (error) {
+    const index = await memory.git(root, ['ls-files', '--stage', '-z']);
+    const fallback = await unreadable(workspace, error, index);
+
+    const stagedDiff = await memory
+      .git(root, ['diff', '--cached', '--no-ext-diff', '--no-prefix', '--'])
+      .catch((cause: unknown) => printable(errorMessage(cause)));
+
+    return {
+      ...fallback,
+      diff: stagedDiff
+        ? fallback.diff +
+          '\n\nStaged changes that will be discarded:\n' +
+          stagedDiff
+        : fallback.diff,
+    };
   }
 }
 
@@ -142,21 +322,24 @@ export async function settleMemory(
       throw new Error('memory is stuck in a rebase that could not be aborted.');
   }
 
-  const recovery: Recovery | undefined =
-    dirty && !conflict
+  // a preview beside a writer still binds decisions, which wait for the writer at admission
+  const pending =
+    dirty && !conflict ? await pendingNotes(workspace) : undefined;
+
+  const recovery: Recovery | undefined = pending
+    ? {
+        kind: 'pending',
+        paths: [],
+        ...pending,
+        root: workspace.root,
+      }
+    : conflict
       ? {
-          kind: 'pending',
-          paths: [],
-          diff: await workspace.diff(),
+          kind: 'conflict',
+          ...conflict,
           root: workspace.root,
         }
-      : conflict
-        ? {
-            kind: 'conflict',
-            ...conflict,
-            root: workspace.root,
-          }
-        : undefined;
+      : undefined;
 
   return { recovery, failure };
 }

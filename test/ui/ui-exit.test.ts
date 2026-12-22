@@ -157,7 +157,13 @@ test('Ctrl+C in the error phase keeps the recovered prompts', async () => {
 test('Ctrl+C in memory recovery quits at once, even with a request open', async () => {
   const { ui, calls, state } = exiting({
     phase: 'recovery',
-    recovery: { kind: 'pending', paths: [], diff: 'changed', root: '/memory' },
+    recovery: {
+      kind: 'pending',
+      identity: 'shown',
+      paths: [],
+      diff: 'changed',
+      root: '/memory',
+    },
     requests: [approval],
   });
 

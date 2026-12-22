@@ -148,7 +148,11 @@ interface TurnHost {
   beginActivity(
     kind: Activity['kind'],
     scope?: MemoryScope,
-  ): Promise<{ activity: Activity; scope: MemoryScope }>;
+  ): Promise<{
+    activity: Activity;
+    scope: MemoryScope;
+    ownsWrites: () => boolean;
+  }>;
 
   steerQueued(): Promise<void>;
 
@@ -792,10 +796,7 @@ export class TurnRunner {
 
     if (kind === 'turn') this.host.publish({ completedTurn: undefined });
 
-    const ownsWrites =
-      queued && kind === 'turn' ? this.link.memoryOwner() : undefined;
-
-    const { activity, scope } = await this.host.beginActivity(
+    const { activity, scope, ownsWrites } = await this.host.beginActivity(
       kind === 'handoff' ? 'handoff' : 'turn',
       read,
     );
@@ -1323,7 +1324,9 @@ export class TurnRunner {
         await this.finishActivity(
           activity,
           this.compaction.failure ?? result,
-          this.compaction.failure ? undefined : ownsWrites,
+          queued && kind === 'turn' && !this.compaction.failure
+            ? ownsWrites
+            : undefined,
           bound,
         );
 

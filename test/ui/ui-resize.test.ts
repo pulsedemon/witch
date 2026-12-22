@@ -279,7 +279,13 @@ for (const [mode, expected] of [
       mode === 'recovery'
         ? {
             phase: 'recovery',
-            recovery: { kind: 'pending', paths: [], root: '/m', diff: detail },
+            recovery: {
+              kind: 'pending',
+              identity: 'shown',
+              paths: [],
+              root: '/m',
+              diff: detail,
+            },
           }
         : { requests: [request] },
     );

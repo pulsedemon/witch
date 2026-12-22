@@ -952,19 +952,17 @@ export class Coordinator {
     if (response.decision === 'cancel') await this.interrupt();
   }
 
-  async recoverMemory(decision: 'accept' | 'discard' | 'keep'): Promise<void> {
-    const kind = this.snapshot.recovery?.kind;
+  recoverMemory(decision: 'accept' | 'discard' | 'keep'): Promise<void> {
+    const { recovery } = this.snapshot;
 
-    await this.runtimes.recovered(
-      this.operate(
-        'editing',
-        async () => {
-          await recoverMemory(this.workspace!, this.current(), kind, decision);
-          await this.save();
-        },
-        'recovery',
-      ),
-    );
+    const apply = async () => {
+      await recoverMemory(this.workspace!, this.current(), recovery!, decision);
+      await this.save();
+    };
+
+    const run = () => this.link.settlement.exclusive(apply);
+
+    return this.runtimes.recovered(this.operate('editing', run, 'recovery'));
   }
 
   async memoryView() {
@@ -1172,15 +1170,18 @@ export class Coordinator {
       throw new Refusal('Wait for the reserved source to finish');
   }
 
-  private async beginActivity(kind: Activity['kind'], scope?: MemoryScope) {
+  private async beginActivity(kind: Activity['kind'], read?: MemoryScope) {
     this.requireFreeSource();
     const record = this.current();
 
     if (kind !== 'memory-edit' && !this.cancelled)
       await this.link.checkout.enter(record.cwd);
 
-    const { root } = this.store;
-    const run = await startActivity(this.workspace!, record, kind, root, scope);
+    const run = await this.link.beginActivity(
+      kind,
+      () => startActivity(this.workspace!, record, kind, this.store.root, read),
+      () => this.cancelled || this.halted(),
+    );
 
     if (run.notice) this.notice(run.notice, { save: false });
 
@@ -1207,15 +1208,10 @@ export class Coordinator {
     return this.record;
   }
 
-  /** `run` settles the save of the native run counted then, which ends no turn. memory waits out a run the agent started on its own, and unsaved notes that run `overlapped` lose their activity, so recovery attributes them as manual. */
   private async settle(report?: string, run?: number): Promise<void> {
     if (this.closed || this.link.shutdownError) return;
 
-    if (this.snapshot.sourceReserved) {
-      this.publish({ phase: 'idle' });
-
-      return;
-    }
+    if (this.snapshot.sourceReserved) return this.publish({ phase: 'idle' });
 
     const conversation = this.current();
     const { notesRun } = conversation;
@@ -1238,11 +1234,13 @@ export class Coordinator {
       this.publish({
         phase: this.closed ? 'closing' : recovery ? 'recovery' : 'idle',
         recovery,
-        ...(run === undefined && {
-          requests: this.snapshot.requests.filter(
-            (request) => request.replyAsPrompt || request.survivesTurn,
-          ),
-        }),
+        // the run settlement ran beside can still be waiting on its requests
+        ...(run === undefined &&
+          !beside && {
+            requests: this.snapshot.requests.filter(
+              (request) => request.replyAsPrompt || request.survivesTurn,
+            ),
+          }),
         ...(error ? { error } : {}),
       });
     });
