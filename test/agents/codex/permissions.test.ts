@@ -1,0 +1,451 @@
+import assert from 'node:assert/strict';
+import { test, vi } from 'vitest';
+import type { RpcMessage } from '../../../src/agents/codex/json-rpc.js';
+import { close, fixture } from '../../fixtures/codex-adapter.js';
+import { scratch } from '../../fixtures/scratch.js';
+import { eventLog } from '../../fixtures/within.js';
+
+const automatic = {
+  permissions: ':workspace',
+  approvalPolicy: 'on-request',
+  approvalsReviewer: 'auto_review',
+};
+
+const discovery = [
+  'config/read',
+  'permissionProfile/list',
+  'configRequirements/read',
+];
+
+/** a model whose window differs from the configured one, so choosing another model reloads the thread. */
+const reloading = {
+  model: 'model-a',
+  automaticCompaction: true,
+  configuration: { model_context_window: 1_000_000 },
+  contextCatalog: async () => ({
+    models: [
+      {
+        slug: 'model-a',
+        context_window: 500_000,
+        max_context_window: 1_000_000,
+        effective_context_window_percent: 100,
+      },
+    ],
+  }),
+} as const;
+
+async function open(options: Parameters<typeof fixture>[1] = {}) {
+  const sent = eventLog<RpcMessage>();
+
+  const f = await fixture(undefined, {
+    autoReview: true,
+    ...options,
+    onClient: sent.record,
+  });
+
+  const requests = (method: string) =>
+    sent.events
+      .filter((message) => message.method === method)
+      .map((message) => message.params as Record<string, unknown>);
+
+  return { ...f, sent, requests, state: () => f.session.info.permissions };
+}
+
+/** the permission fields of an open or settings request. */
+const asked = (params: Record<string, unknown> | undefined) =>
+  Object.fromEntries(
+    Object.entries(params ?? {}).filter(([key]) =>
+      ['permissions', 'approvalPolicy', 'approvalsReviewer'].includes(key),
+    ),
+  );
+
+for (const resumed of [false, true])
+  test(`Codex asks for automatic review on ${resumed ? 'resume' : 'start'} and reports what the thread has`, async () => {
+    const extra = await scratch('extra-');
+
+    const f = await open({
+      resume: resumed ? 'native-thread' : undefined,
+      permissionScript: { roots: [extra] },
+    });
+
+    try {
+      const method = resumed ? 'thread/resume' : 'thread/start';
+      const methods = f.sent.events.map((message) => message.method);
+
+      for (const read of discovery)
+        assert.ok(
+          methods.includes(read) &&
+            methods.indexOf(read) < methods.indexOf(method),
+          `${read} was not sent before ${method}`,
+        );
+
+      assert.deepEqual(f.requests(method).map(asked), [automatic]);
+      const state = f.state()!;
+      assert.equal(state.inForce, true);
+      assert.deepEqual(state.restrictions, []);
+      assert.match(state.reviewer!, /^Codex reviews requests/);
+      assert.ok(state.roots!.includes(f.cwd));
+      assert.ok(state.roots!.includes(extra));
+      assert.equal(f.session.info.permissionProfile, ':workspace');
+    } finally {
+      await close(f.session, f.cwd);
+    }
+  });
+
+for (const [name, options, reason] of [
+  [
+    'a configured approval policy',
+    { configuration: { approval_policy: 'never' } },
+    'Codex keeps its configured approval policy (never).',
+  ],
+  [
+    'a configured sandbox mode',
+    { configuration: { sandbox_mode: 'read-only' } },
+    'Codex keeps its configured sandbox mode (read-only).',
+  ],
+  [
+    'a configured built-in profile',
+    { configuration: { default_permissions: ':read-only' } },
+    'Codex keeps its configured permission profile (:read-only).',
+  ],
+  [
+    'a configured named profile',
+    { configuration: { default_permissions: 'mine' } },
+    'Codex keeps its configured permission profile (mine).',
+  ],
+  [
+    'custom workspace sandbox settings',
+    { configuration: { sandbox_workspace_write: { network_access: true } } },
+    'Codex keeps its custom workspace sandbox settings.',
+  ],
+  [
+    'a profile list without :workspace',
+    { permissionScript: { profiles: [{ id: ':read-only', allowed: true }] } },
+    'Codex did not list :workspace as an allowed profile.',
+  ],
+  [
+    'a disallowed :workspace profile',
+    { permissionScript: { profiles: [{ id: ':workspace', allowed: false }] } },
+    'Codex did not list :workspace as an allowed profile.',
+  ],
+  [
+    'managed requirements without the reviewer',
+    {
+      permissionScript: {
+        requirements: { allowedApprovalsReviewers: ['user'] },
+      },
+    },
+    'Managed requirements forbid the auto_review reviewer.',
+  ],
+  [
+    'managed requirements without on-request approval',
+    {
+      permissionScript: {
+        requirements: { allowedApprovalPolicies: ['never'] },
+      },
+    },
+    'Managed requirements forbid on-request approval.',
+  ],
+  [
+    'managed requirements without the workspace sandbox',
+    {
+      permissionScript: {
+        requirements: { allowedSandboxModes: ['read-only'] },
+      },
+    },
+    'Managed requirements forbid the workspace-write sandbox.',
+  ],
+  [
+    'managed requirements without the profile',
+    {
+      permissionScript: {
+        requirements: { allowedPermissionProfiles: { ':read-only': true } },
+      },
+    },
+    'Managed requirements do not allow the :workspace profile.',
+  ],
+] as const)
+  test(`Codex keeps its native settings under ${name} and says why`, async () => {
+    const f = await open(options);
+
+    try {
+      assert.deepEqual(f.requests('thread/start').map(asked), [{}]);
+      assert.equal(f.state()!.inForce, false);
+      assert.equal(f.state()!.restrictions[0], reason);
+    } finally {
+      await close(f.session, f.cwd);
+    }
+  });
+
+test('a configured workspace-write sandbox with on-request approval still gets automatic review', async () => {
+  const f = await open({
+    configuration: {
+      sandbox_mode: 'workspace-write',
+      approval_policy: 'on-request',
+      default_permissions: ':workspace',
+      approvals_reviewer: 'user',
+    },
+  });
+
+  try {
+    assert.deepEqual(f.requests('thread/start').map(asked), [automatic]);
+    assert.equal(f.state()!.inForce, true);
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
+for (const [method, reason] of [
+  ['config/read', 'Witch could not read the Codex configuration.'],
+  [
+    'permissionProfile/list',
+    'Codex did not list :workspace as an allowed profile.',
+  ],
+  [
+    'configRequirements/read',
+    'Witch could not verify Codex managed requirements.',
+  ],
+] as const)
+  test(`an unanswered ${method} ends as a reason after its deadline instead of holding the connect`, async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+    try {
+      const sent = eventLog<RpcMessage>();
+      const replies = eventLog<RpcMessage>();
+
+      const opening = fixture(undefined, {
+        autoReview: true,
+        permissionScript: { mute: [method] },
+        onClient: sent.record,
+        onServer: replies.record,
+      });
+
+      // the other two reads are answered before the clock moves, so only this one is still open at its deadline
+      for (const read of discovery.filter((name) => name !== method)) {
+        await sent.received((m) => m.method === read, read);
+        const { id } = sent.events.find((m) => m.method === read)!;
+        await replies.received((m) => m.id === id, `${read} reply`);
+      }
+
+      await sent.received((message) => message.method === method, method);
+      await vi.advanceTimersByTimeAsync(9_999);
+      assert.ok(!sent.events.some((m) => m.method === 'thread/start'));
+      await vi.advanceTimersByTimeAsync(1);
+      vi.useRealTimers();
+      const f = await opening;
+
+      try {
+        const [start] = sent.events.filter((m) => m.method === 'thread/start');
+        assert.deepEqual(asked(start!.params as Record<string, unknown>), {});
+        assert.deepEqual(f.session.info.permissions!.restrictions[0], reason);
+        assert.equal(f.session.info.permissions!.inForce, false);
+      } finally {
+        await close(f.session, f.cwd);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+test('an open Codex refuses with the overrides is retried once without them', async () => {
+  const f = await open({ permissionScript: { refuse: true } });
+
+  try {
+    assert.deepEqual(f.requests('thread/start').map(asked), [automatic, {}]);
+    assert.equal(f.state()!.inForce, false);
+
+    assert.deepEqual(f.state()!.restrictions, [
+      'Codex rejected the requested permission settings.',
+    ]);
+
+    assert.equal(f.session.info.id, 'native-thread');
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
+test('a thread that reports other settings than it was asked for is not under automatic review', async () => {
+  const f = await open({
+    permissionScript: { mismatch: { approvalsReviewer: 'user' } },
+  });
+
+  try {
+    assert.equal(f.state()!.inForce, false);
+    assert.equal(f.state()!.reviewer, 'You review requests.');
+
+    assert.deepEqual(f.state()!.restrictions, [
+      'Codex reported a different approvals reviewer.',
+    ]);
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
+for (const [name, options] of [
+  ['without the option', { autoReview: undefined }],
+  ['that is lean', { lean: true }],
+  ['that reviews', { reviewControlDirectory: '/review/control' }],
+] as const)
+  test(`a Codex session ${name} reads nothing, asks for nothing and reports no permission state`, async () => {
+    const f = await open(options);
+
+    try {
+      const methods = f.sent.events.map((message) => message.method);
+
+      for (const read of discovery.slice(1))
+        assert.ok(!methods.includes(read), `${read} was sent`);
+
+      const [start] = f.requests('thread/start');
+      assert.equal(start!.approvalsReviewer, undefined);
+      assert.equal(f.state(), undefined);
+    } finally {
+      await close(f.session, f.cwd);
+    }
+  });
+
+test('a context-window reload asks for automatic review again, and a model change sends no permission field', async () => {
+  const f = await open({ ...reloading, resume: 'native-thread' });
+
+  try {
+    await f.session.selectModel('model-b');
+    assert.deepEqual(f.requests('thread/settings/update').map(asked), [{}]);
+
+    assert.deepEqual(f.requests('thread/resume').map(asked), [
+      automatic,
+      automatic,
+    ]);
+
+    assert.equal(f.state()!.inForce, true);
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
+for (const reload of [false, true])
+  test(`a settings notification in the same write as ${reload ? "a reload's new thread" : 'the first open'} is read after the reply, and wins`, async () => {
+    const f = await open({
+      ...(reload && reloading),
+      permissionScript: {
+        updated: {
+          approvalsReviewer: 'user',
+          activePermissionProfile: { id: 'mine' },
+        },
+      },
+    });
+
+    try {
+      if (reload) {
+        await f.session.selectModel('model-b');
+        // without history the reload starts a new thread, whose notification names the new id
+        assert.equal(f.session.info.id, 'native-thread-2');
+
+        assert.deepEqual(f.requests('thread/start').map(asked), [
+          automatic,
+          automatic,
+        ]);
+      }
+
+      assert.equal(f.state()!.inForce, false);
+
+      assert.deepEqual(f.state()!.restrictions, [
+        'Codex reported a different approvals reviewer.',
+        'Codex reported a different permission profile.',
+      ]);
+
+      assert.equal(f.session.info.permissionMode, 'on-request / user');
+      assert.equal(f.session.info.permissionProfile, 'mine');
+    } finally {
+      await close(f.session, f.cwd);
+    }
+  });
+
+test('a later settings notification changes the report and nothing is sent in answer', async () => {
+  const f = await open({ mode: 'brews' });
+
+  try {
+    const before = f.sent.events.length;
+
+    await f.emit({
+      method: 'thread/settings/updated',
+      params: {
+        threadId: 'native-thread',
+        threadSettings: {
+          model: 'model-a',
+          effort: 'low',
+          approvalPolicy: 'never',
+          approvalsReviewer: 'auto_review',
+          activePermissionProfile: { id: ':read-only' },
+          sandboxPolicy: { type: 'readOnly', networkAccess: false },
+        },
+      },
+    });
+
+    const state = f.state()!;
+    assert.equal(state.inForce, false);
+    assert.equal(state.reviewer, 'Requests that would ask are denied.');
+    assert.deepEqual(state.roots, []);
+
+    assert.deepEqual(state.restrictions, [
+      'Codex reported a different approval policy.',
+      'Codex reported a different permission profile.',
+      'Codex reported a different sandbox mode.',
+    ]);
+
+    assert.equal(f.session.info.permissionMode, 'never / auto_review');
+    assert.equal(f.sent.events.length, before);
+
+    // a notification that names only the model leaves the permission report as it is
+    await f.emit({
+      method: 'thread/settings/updated',
+      params: {
+        threadId: 'native-thread',
+        threadSettings: { model: 'model-a', effort: 'low' },
+      },
+    });
+
+    assert.deepEqual(f.state(), state);
+    assert.equal(f.session.info.permissionMode, 'never / auto_review');
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
+test('the thread roots an open reply named survive a notification that lists only environments', async () => {
+  const f = await open({
+    mode: 'brews',
+    permissionScript: { mismatch: { runtimeWorkspaceRoots: ['/thread-root'] } },
+  });
+
+  try {
+    assert.ok(f.state()!.roots!.includes('/thread-root'));
+
+    await f.emit({
+      method: 'thread/settings/updated',
+      params: {
+        threadId: 'native-thread',
+        threadSettings: {
+          model: 'model-a',
+          effort: 'low',
+          ...automatic,
+          activePermissionProfile: { id: ':workspace' },
+          sandboxPolicy: { type: 'workspaceWrite', writableRoots: [] },
+          environments: [
+            {
+              cwd: '/environment',
+              runtimeWorkspaceRoots: ['/environment-root'],
+            },
+          ],
+        },
+      },
+    });
+
+    const roots = f.state()!.roots!;
+
+    for (const root of ['/thread-root', '/environment', '/environment-root'])
+      assert.ok(roots.includes(root), `${root} is not listed`);
+
+    assert.equal(f.state()!.inForce, true);
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});

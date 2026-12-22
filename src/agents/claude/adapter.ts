@@ -33,9 +33,11 @@ import { InputQueue } from '../input-queue.js';
 import * as turns from './turn.js';
 import { ClaudeUsage, readAccount, usageUpdate } from './usage.js';
 import { ClaudeCompaction } from './compaction.js';
+import { ClaudeModes } from './permission-mode.js';
 import { ClaudeContext } from './context.js';
 import {
   promptless,
+  reloadBundled,
   sideQuery,
   startupFailure,
   withoutModelPins,
@@ -86,7 +88,6 @@ const launch: ClaudeLaunch = (options) =>
   );
 
 /** Claude Code's default 30 s skill-sync wait plus its rescan; a longer `CLAUDE_CODE_SYNC_SKILLS_INSTALL_TIMEOUT_MS` is cut short. */
-const reloadDeadlineMs = 60_000;
 const effortLevel = z.enum(['low', 'medium', 'high', 'xhigh', 'max']);
 
 export class ClaudeAdapter implements AgentAdapter {
@@ -168,6 +169,7 @@ class ClaudeSession implements AgentSession {
   private readonly abort = new AbortController();
   private readonly cancelConnection = () => this.abort.abort();
   private readonly requests: ClaudeRequests;
+  private readonly modes: ClaudeModes;
   private turn?: turns.Turn;
   private readonly rateLimit = new RateLimit<object>();
   private backgroundRun?: {
@@ -201,6 +203,14 @@ class ClaudeSession implements AgentSession {
     connect: (options: SessionOptions) => Promise<AgentSession>,
   ) {
     this.answers = new AnswerTurn(options, connect);
+
+    this.modes = new ClaudeModes(
+      options,
+      () => this.query,
+      () => this.info.permissionMode,
+      (info) => this.publish(info),
+    );
+
     this.answerUsage = options.answer ? new AnswerUsage() : undefined;
     this.userShell = new ClaudeShell(options);
 
@@ -305,6 +315,8 @@ class ClaudeSession implements AgentSession {
         },
         canUseTool: this.requests.canUseTool,
         onElicitation: this.requests.onElicitation,
+        // a person answers an owned session's requests; an answer refuses every call
+        askWhenAutoModeCannotCheck: options.autoReview && !options.answer,
       },
     });
 
@@ -350,20 +362,29 @@ class ClaudeSession implements AgentSession {
   }
 
   async initialize(): Promise<void> {
+    let response;
+
     try {
-      await this.query.initializationResult();
+      response = await this.query.initializationResult();
     } catch (error) {
       throw await startupFailure(error, this.child);
     }
 
     this.connected = true;
     await this.registered;
+    await this.modes.initialize(response);
     await this.reportSettings();
 
     if (!this.options.answer) {
       this.initialUsage = this.readUsage();
       this.mcp.refresh();
-      this.reloaded = this.reloadBundled();
+
+      this.reloaded = reloadBundled(
+        (settings) => (this.reloadProcess = this.start(settings)),
+        this.options,
+        this.reloadAbort,
+        (names) => this.bundledSkills(names),
+      );
     }
   }
 
@@ -1070,7 +1091,9 @@ class ClaudeSession implements AgentSession {
     this.projection.receive(message);
 
     if (message.type === 'system') {
-      if (message.subtype === 'init') this.initialized(message);
+      if (message.subtype === 'status' && message.permissionMode)
+        this.modes.status(message.permissionMode);
+      else if (message.subtype === 'init') this.initialized(message);
       else if (message.subtype === 'model_refusal_fallback')
         this.fellBack(message);
       else if (message.subtype === 'compact_boundary') {
@@ -1106,6 +1129,11 @@ class ClaudeSession implements AgentSession {
     }
   }
 
+  private publish(patch: Partial<SessionInfo>): void {
+    this.info = { ...this.info, ...patch };
+    this.options.onEvent({ type: 'info', info: this.info });
+  }
+
   private initialized(message: SDKSystemMessage): void {
     this.reloadAbort.abort();
     this.native.initialized(this.turn, message);
@@ -1130,6 +1158,7 @@ class ClaudeSession implements AgentSession {
     };
 
     this.options.onEvent({ type: 'info', info: this.info });
+    this.modes.status(message.permissionMode);
     this.mcp.refresh();
     this.bundledSkills(message.skills);
   }
@@ -1154,35 +1183,6 @@ class ClaudeSession implements AgentSession {
     );
   }
 
-  /** a side query, because Claude Code holds prompts and interrupts while a reload waits on skill sync; a turn's init, the session's close or the deadline stops it and discards its answer. */
-  private async reloadBundled(): Promise<void> {
-    const deadline = setTimeout(
-      () => this.reloadAbort.abort(),
-      reloadDeadlineMs,
-    );
-
-    try {
-      const { skills } = await sideQuery(
-        (settings) => (this.reloadProcess = this.start(settings)),
-        {
-          cwd: this.options.cwd,
-          executable: this.options.executable,
-          signal: this.reloadAbort.signal,
-        },
-        (query) => query.reloadSkills(),
-      );
-
-      if (!this.reloadAbort.signal.aborted)
-        this.bundledSkills(
-          skills.flatMap((skill) => (skill.builtin ? [skill.name] : [])),
-        );
-    } catch {
-      // a failed or stopped reload leaves the first turn's init as the source
-    } finally {
-      clearTimeout(deadline);
-    }
-  }
-
   private fellBack(message: SDKModelRefusalFallbackMessage): void {
     const model = fallbackModel(message);
 
@@ -1205,8 +1205,7 @@ class ClaudeSession implements AgentSession {
 
     if (model !== this.info.model) this.report(this.context.invalidate());
 
-    this.info = { ...this.info, model, modelBeforeFallback };
-    this.options.onEvent({ type: 'info', info: this.info });
+    this.publish({ model, modelBeforeFallback });
   }
 
   private sessionState(message: SDKSessionStateChangedMessage): void {

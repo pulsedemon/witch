@@ -81,7 +81,13 @@ export function Request({
   current,
   active = true,
 }: Props) {
-  const [selection, selectionRef, setSelection] = useLiveState(0);
+  // a request the runtime marks decline-first opens on Decline and takes no single key that approves it
+  const declineFirst = request.kind === 'approval' && !!request.declineFirst;
+
+  const [selection, selectionRef, setSelection] = useLiveState(
+    declineFirst ? 1 : 0,
+  );
+
   const [questionIndex, questionIndexRef, setQuestionIndex] = useLiveState(0);
   // never rendered, so a ref alone carries answers between keys
   const answers = useRef<Record<string, string[]>>({});
@@ -117,7 +123,7 @@ export function Request({
       ? piped([
           '↑/↓ CHOOSE',
           'ENTER CONFIRM',
-          'y ALLOW',
+          ...(declineFirst ? [] : ['y ALLOW']),
           'n DECLINE',
           'ESC DECLINE',
           'CTRL+C STOP TURN',
@@ -258,7 +264,8 @@ export function Request({
     if (approval) {
       const unmodified = !key.ctrl && !key.meta && !key.super;
 
-      if (unmodified && input === 'y') respond({ decision: 'accept' });
+      if (unmodified && input === 'y' && !declineFirst)
+        respond({ decision: 'accept' });
 
       if (unmodified && input === 'n') respond({ decision: 'decline' });
 

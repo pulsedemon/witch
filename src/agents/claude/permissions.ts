@@ -101,6 +101,13 @@ export class ClaudeRequests {
         interrupt: true,
       };
 
+    if (context.defaultToNo || context.autoModeUnchecked)
+      request.declineFirst = true;
+
+    // nothing reviewed this call, so the person approving it is its only check
+    if (context.autoModeUnchecked)
+      request.detail = `Claude's auto mode check did not run for this call.\n\n${request.detail}`;
+
     const response = await this.ask(request, context.signal);
 
     if (response.decision !== 'accept')

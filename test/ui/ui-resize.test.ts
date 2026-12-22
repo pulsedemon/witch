@@ -392,7 +392,7 @@ for (const covered of [false, true]) {
       ui.stdin.write('\u001b[6~');
 
       await until('shell command explanation', () =>
-        first().startsWith('finishes, unless the agent'),
+        first().startsWith('sandbox, and the agent then replies'),
       );
 
       const before = first();
@@ -418,7 +418,7 @@ for (const covered of [false, true]) {
         coordinator.publish({ requests: [] });
       }
 
-      await until('narrow paragraph', () => first() === 'agent finishes,');
+      await until('narrow paragraph', () => first() === 'without a sandbox,');
 
       assert.ok(
         ui

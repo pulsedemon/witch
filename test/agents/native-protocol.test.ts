@@ -608,6 +608,52 @@ wireCase(
 );
 
 wireCase(
+  'an owned thread asks for automatic review through the generated native contract',
+  async (requests) => {
+    const contract = new CodexSchema(schema);
+    const sent: RpcMessage[] = [];
+
+    const f = await fixture(undefined, {
+      autoReview: true,
+      onClient(message) {
+        if (!message.method) return;
+
+        contract.client(message);
+        requests.push(message);
+        sent.push(message);
+      },
+    });
+
+    try {
+      const methods = sent.map(({ method }) => method);
+
+      for (const method of [
+        'config/read',
+        'permissionProfile/list',
+        'configRequirements/read',
+      ])
+        assert.ok(
+          methods.indexOf(method) !== -1 &&
+            methods.indexOf(method) < methods.indexOf('thread/start'),
+          `${method} was not sent before the thread opened`,
+        );
+
+      const opened = sent.find(({ method }) => method === 'thread/start');
+
+      assert.partialDeepStrictEqual(opened?.params, {
+        permissions: ':workspace',
+        approvalPolicy: 'on-request',
+        approvalsReviewer: 'auto_review',
+      });
+
+      assert.equal(f.session.info.permissions?.inForce, true);
+    } finally {
+      await close(f.session, f.cwd);
+    }
+  },
+);
+
+wireCase(
   'a choice during a Codex turn reads the feature and updates the turn through the generated native contract',
   async (requests, signal) => {
     const contract = new CodexSchema(schema);

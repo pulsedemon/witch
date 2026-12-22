@@ -124,6 +124,10 @@ export async function answerConfiguration(
     );
   } else config.permissions = { [permissions]: readOnlyProfile(control) };
 
+  // Codex refuses to reload a config that defines profiles and names no default, as listing MCP servers does, unless a
+  // legacy sandbox mode is configured
+  config.default_permissions = permissions;
+
   return { config, approvalPolicy: 'never', ephemeral: true, permissions };
 }
 

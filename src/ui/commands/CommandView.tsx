@@ -14,6 +14,7 @@ import type { WitchCommand, CommandName } from './commands.js';
 import type { View } from './choices.js';
 import { conversationLabel } from './conversations.js';
 import { delegation } from './delegation.js';
+import { permissionsPage } from './permissions.js';
 import { elapsed } from '../status/elapsed.js';
 import { helpText } from './help.js';
 import { Input } from '../input/Input.js';
@@ -334,6 +335,15 @@ export function useCommandViews({
 
         break;
       }
+
+      case 'permissions':
+        openPage({
+          kind: 'page',
+          title: 'Permissions',
+          text: permissionsPage(coordinator.snapshot),
+        });
+
+        break;
 
       case 'review':
         return coordinator.review(argument);

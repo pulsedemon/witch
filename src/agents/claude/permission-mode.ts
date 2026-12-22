@@ -1,0 +1,236 @@
+import type { PermissionMode, Query } from '@anthropic-ai/claude-agent-sdk';
+import { z } from 'zod';
+import { errorMessage } from '../../errors.js';
+import type { PermissionState, SessionInfo, SessionOptions } from '../types.js';
+
+const modes = z.enum([
+  'default',
+  'acceptEdits',
+  'auto',
+  'plan',
+  'dontAsk',
+  'bypassPermissions',
+]);
+
+// the initialize response carries this field on the wire only
+const initialMode = (response: unknown) =>
+  z.object({ current_permission_mode: modes }).safeParse(response).data
+    ?.current_permission_mode;
+
+class ModeChange {
+  private waiting?: PromiseWithResolvers<PermissionMode | undefined>;
+
+  status(mode: PermissionMode) {
+    this.waiting?.resolve(mode);
+  }
+
+  /**
+   * the mode Claude names for the change, or none when it names none. the wait is bounded from the request, since a
+   * reply that never comes would keep the connect waiting on it.
+   */
+  async set(query: Query, mode: PermissionMode) {
+    const waiting = Promise.withResolvers<PermissionMode | undefined>();
+    this.waiting = waiting;
+    const silent = Promise.withResolvers<undefined>();
+    const deadline = setTimeout(() => silent.resolve(undefined), 10_000);
+
+    try {
+      const reply = query.setPermissionMode(mode).then((result) => ({
+        mode: result?.mode,
+      }));
+
+      // a refusal that arrives after the deadline has no one left to report it to
+      void reply.catch(() => {});
+      const answer = await Promise.race([reply, silent.promise]);
+
+      if (answer?.mode) return modes.parse(answer.mode);
+
+      // a reply without a mode leaves a status message a moment to name it, and silence only one already received
+      if (!answer) waiting.resolve(undefined);
+
+      const timer = setTimeout(() => waiting.resolve(undefined), 1500);
+
+      try {
+        return await waiting.promise;
+      } finally {
+        clearTimeout(timer);
+      }
+    } finally {
+      clearTimeout(deadline);
+      this.waiting = undefined;
+    }
+  }
+
+  /**
+   * a peer answer forks the owner's session and can start in the owner's mode. under `auto` Claude's reviewer would
+   * answer the calls an answer's own refusal is there to stop, so the fork returns to `default` before any input.
+   */
+  async restoreAnswer(query: Query, mode?: PermissionMode) {
+    if (mode !== 'auto') return;
+
+    const confirmed = await this.set(query, 'default').catch(() => undefined);
+
+    if (confirmed !== 'default')
+      throw new Error(
+        'Claude did not confirm the default permission mode for this peer answer.',
+      );
+  }
+}
+
+const access: Record<PermissionMode, string[]> = {
+  auto: [
+    "Claude's reviewer decides which edits and commands run without asking.",
+  ],
+  acceptEdits: [
+    'Edits in the working directories run without asking.',
+    'Commands ask unless a rule allows them.',
+  ],
+  default: ['Edits and commands ask unless a rule allows them.'],
+  plan: ['Claude plans without editing.'],
+  dontAsk: ['Whatever no rule allows is denied without asking.'],
+  bypassPermissions: ['Edits and commands run without asking.'],
+};
+
+/** the modes Witch moves to automatic review. the others are the user's own choice, stricter or looser, and stay. */
+const replaced = (mode?: PermissionMode) =>
+  mode === 'default' || mode === 'acceptEdits';
+
+/**
+ * asks Claude for `auto` once per connect and reports the mode Claude names from then on. nothing is restored: a
+ * session that did not take it runs in the mode it has, with the reason.
+ */
+class AutoMode {
+  private mode?: PermissionMode;
+  private reason?: string;
+  private opened = false;
+  /** whether a mode Claude named has been considered, which happens once per connect. */
+  private considered = false;
+
+  constructor(
+    private readonly set: (
+      mode: PermissionMode,
+    ) => Promise<PermissionMode | undefined>,
+    private readonly publish: (
+      mode: PermissionMode | undefined,
+      state: PermissionState,
+    ) => void,
+  ) {}
+
+  /** `mode` is the one the initialize response named; a status message that came since is newer. */
+  async initialize(mode?: PermissionMode) {
+    this.mode ??= mode;
+    await this.request();
+    this.opened = true;
+    this.report();
+  }
+
+  /** the mode from a status message or a turn's init frame. */
+  status(mode: PermissionMode) {
+    if (mode === this.mode) return;
+
+    this.mode = mode;
+
+    if (!this.opened) return;
+
+    // a session that named no mode as it opened is considered when it first names one
+    if (this.considered) this.report();
+    else void this.request().then(this.report);
+  }
+
+  get state(): PermissionState {
+    const { mode } = this;
+    const inForce = mode === 'auto';
+
+    return {
+      inForce,
+      access: mode ? access[mode] : ['Access is unknown.'],
+      reviewer: inForce
+        ? 'Claude reviews requests. Its rules and safety checks can still ask you.'
+        : replaced(mode)
+          ? 'You review requests.'
+          : undefined,
+      restrictions: inForce
+        ? []
+        : [
+            this.reason ??
+              (mode
+                ? `Claude reported ${mode} mode.`
+                : 'Claude did not report its permission mode.'),
+          ],
+    };
+  }
+
+  private readonly report = () => {
+    if (this.mode === 'auto') this.reason = undefined;
+
+    this.publish(this.mode, this.state);
+  };
+
+  private async request() {
+    const { mode } = this;
+
+    if (!mode) return;
+
+    this.considered = true;
+
+    if (!replaced(mode)) {
+      if (mode !== 'auto')
+        this.reason = `Witch leaves Claude's native ${mode} mode unchanged.`;
+
+      return;
+    }
+
+    try {
+      const confirmed = await this.set('auto');
+      // silence leaves whatever a status message named in the meantime
+      this.mode = confirmed ?? this.mode;
+
+      if (!confirmed) this.reason = 'Claude did not confirm auto mode.';
+      else if (confirmed !== 'auto')
+        this.reason = `Claude answered the request for auto mode with ${confirmed}.`;
+    } catch (error) {
+      this.reason = `Claude rejected auto mode (${errorMessage(error)}).`;
+    }
+  }
+}
+
+/** the session's permission mode: an owned session moves to automatic review, and a peer answer stays out of it. */
+export class ClaudeModes {
+  private readonly change = new ModeChange();
+  private readonly auto?: AutoMode;
+
+  /** `current` is the mode the session's info shows. */
+  constructor(
+    private readonly options: SessionOptions,
+    private readonly query: () => Query,
+    private readonly current: () => string,
+    private readonly publish: (
+      info: Partial<Pick<SessionInfo, 'permissionMode' | 'permissions'>>,
+    ) => void,
+  ) {
+    if (options.autoReview && !options.answer)
+      this.auto = new AutoMode(
+        (mode) => this.change.set(query(), mode),
+        (mode, permissions) =>
+          publish({ ...(mode && { permissionMode: mode }), permissions }),
+      );
+  }
+
+  /** `response` is the initialize response. */
+  async initialize(response: unknown) {
+    const mode = initialMode(response);
+
+    if (this.options.answer)
+      await this.change.restoreAnswer(this.query(), mode);
+
+    await this.auto?.initialize(mode);
+  }
+
+  /** the mode from a status message or a turn's init frame. */
+  status(mode: PermissionMode) {
+    this.change.status(mode);
+
+    if (this.auto) this.auto.status(mode);
+    else if (mode !== this.current()) this.publish({ permissionMode: mode });
+  }
+}

@@ -127,3 +127,31 @@ export async function sideQuery<T>(
     options.signal?.removeEventListener('abort', cancel);
   }
 }
+
+/**
+ * the bundled skill names from a side query, because Claude Code holds prompts and interrupts while a reload waits on
+ * skill sync; a turn's init, the session's close or the deadline stops it through `abort` and discards its answer.
+ */
+export async function reloadBundled(
+  start: ClaudeLaunch,
+  { cwd, executable }: Pick<ModelDiscoveryOptions, 'cwd' | 'executable'>,
+  abort: AbortController,
+  bundled: (names: string[]) => void,
+): Promise<void> {
+  const deadline = setTimeout(() => abort.abort(), 60_000);
+
+  try {
+    const { skills } = await sideQuery(
+      start,
+      { cwd, executable, signal: abort.signal },
+      (query) => query.reloadSkills(),
+    );
+
+    if (!abort.signal.aborted)
+      bundled(skills.flatMap((skill) => (skill.builtin ? [skill.name] : [])));
+  } catch {
+    // a failed or stopped reload leaves the first turn's init as the source
+  } finally {
+    clearTimeout(deadline);
+  }
+}

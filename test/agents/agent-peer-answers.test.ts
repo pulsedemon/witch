@@ -25,7 +25,7 @@ import {
   fixture as codex,
   controlledFixture,
 } from '../fixtures/codex-adapter.js';
-import { launcher as claude } from '../fixtures/claude-adapter.js';
+import { jsonLines, launcher as claude } from '../fixtures/claude-adapter.js';
 import { scratch } from '../fixtures/scratch.js';
 import type { ControlBinding } from '../../src/persistence/control.js';
 
@@ -196,6 +196,73 @@ for (const runtime of ['codex', 'claude']) {
     assert.equal((await session.send('normal afterward')).status, 'completed');
   });
 }
+
+test('a Codex peer answer of a thread under automatic review is opened without it', async (t) => {
+  const f = await codex(undefined, {
+    autoReview: true,
+    familiarBinding: await owner(),
+  });
+
+  t.onTestFinished(() => f.session.close());
+  assert.equal(f.session.info.permissions?.inForce, true);
+  await answer(f.session, f.cwd);
+
+  const { params } = JSON.parse(
+    await readFile(join(f.cwd, 'answer-connect.json'), 'utf8'),
+  ) as { params: Record<string, unknown> };
+
+  assert.equal(params.approvalsReviewer, undefined);
+  assert.equal(params.approvalPolicy, 'never');
+  assert.match(String(params.permissions), /^witch-read-only-answer-/);
+
+  // without a default, Codex refuses the MCP check that follows the open when no sandbox mode is configured
+  assert.equal(
+    (params.config as Record<string, unknown>).default_permissions,
+    params.permissions,
+  );
+
+  assert.equal(f.session.info.permissions?.inForce, true);
+});
+
+test('a Claude peer answer that starts in auto returns to default, and is refused when Claude does not confirm it', async (t) => {
+  for (const [changes, refused] of [
+    [[], false],
+    [[{ mode: 'auto' }], true],
+    [[{ error: 'mode change refused' }], true],
+  ] as const) {
+    const f = await claude();
+
+    // the fork inherits its owner's mode, which the fixture's answer process reads from the same script
+    await writeJson(join(f.cwd, 'permissions.json'), {
+      initial: 'auto',
+      changes,
+    });
+
+    const session = await f.connect({ autoReview: true });
+    t.onTestFinished(() => session.close());
+    assert.equal(session.info.permissions?.inForce, true);
+
+    if (refused) {
+      const batch = await input(f.cwd);
+
+      await assert.rejects(
+        session.send(answerInstruction, {
+          context: batch.context,
+          purpose: 'peer-answer',
+          answer: {
+            outputSchema: peerAnswerOutputSchema,
+            requestFile: batch.file,
+          },
+        }),
+        /did not confirm the default permission mode/,
+      );
+    } else await answer(session, f.cwd);
+
+    // only the answer asked for a mode; its owner started in auto
+    assert.deepEqual(await jsonLines(join(f.cwd, 'modes.jsonl')), ['default']);
+    assert.equal(session.info.permissions?.inForce, true);
+  }
+});
 
 test('an effective writable Codex policy prevents peer-answer dispatch', async (t) => {
   const { session, cwd } = await codex(undefined, {

@@ -25,7 +25,7 @@ import {
   type ModelCatalog,
   type ModelSelection,
 } from './runtime/models.js';
-import type { Snapshot } from './snapshot.js';
+import { agentLabel, type Snapshot } from './snapshot.js';
 import { castRow } from './spells.js';
 import {
   agentDisplay,
@@ -175,7 +175,7 @@ export class SessionLink {
 
   private readonly answerUsage = new Set<Promise<void>>();
   private readonly compactedListeners = new Set<() => undefined>();
-  /** the project memory the live session may write; native permissions are fixed at connect. */
+  /** the project whose memory directories the live session was granted at connect. */
   private sessionProject?: string;
   /** the failure to read file changes each conversation last posted, until a success, so a repeat in a row stays quiet. */
   private readonly changeFailures = new WeakMap<ConversationStore, string>();
@@ -495,6 +495,7 @@ export class SessionLink {
           this.connection === connection && this.checkout.ready(),
         memorySettling: () => this.settlement.active,
         automaticCompaction: true,
+        autoReview: true,
         signal: this.aborter.signal,
         onEvent: (event) => {
           if (event.type === 'exhausted') {
@@ -582,6 +583,14 @@ export class SessionLink {
       this.sessionProject = scope.project;
       recordSession(conversation, agent, session.info);
       await this.host.save();
+      const { permissions } = session.info;
+
+      // once per connect; the page follows later changes
+      if (permissions && !permissions.inForce)
+        this.host.notice(
+          `${agentLabel(this.host.snapshot().agents, agent)} runs without automatic review. ${permissions.restrictions.join(' ')} /permissions shows what is in force.`,
+          { warning: true, save: false },
+        );
 
       if (this.aborter.signal.aborted)
         throw new DOMException('Connection was interrupted', 'AbortError');
