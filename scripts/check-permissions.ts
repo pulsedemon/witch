@@ -305,13 +305,26 @@ const asksFor = (runtime: NativeRuntime, raised: UserRequest[], line: string) =>
     );
   });
 
-/** whether a shell command row named `line` and that same row finished without failing or being declined. */
-const ran = (rows: ToolRow[], line: string) =>
+const shellInput = z.object({ command: z.string() });
+
+/** the command a shell row started. Claude's title also holds the call's own description, so its input is read. */
+const rowCommand = (runtime: NativeRuntime, { title, text }: ToolRow) => {
+  if (runtime === 'codex') return title;
+
+  try {
+    return shellInput.parse(JSON.parse(text)).command;
+  } catch {
+    return undefined;
+  }
+};
+
+/** whether a shell command row ran `line` and that same row finished without failing or being declined. */
+const ran = (runtime: NativeRuntime, rows: ToolRow[], line: string) =>
   rows.some(
-    ({ id, command, title }) =>
-      command &&
-      title.includes(line) &&
-      rows.some((row) => row.id === id && row.done && !row.failed),
+    (row) =>
+      row.command &&
+      rowCommand(runtime, row)?.includes(line) &&
+      rows.some(({ id, done, failed }) => id === row.id && done && !failed),
   );
 
 const titles = (raised: UserRequest[]) =>
@@ -602,7 +615,7 @@ async function runtimeCases(
 
           // another tool could leave the same marker; the write has to be this shell command, run to its end
           assert.ok(
-            ran(rows, line),
+            ran(runtime, rows, line),
             `The session did not complete the command itself: ${JSON.stringify(rows)}`,
           );
 
