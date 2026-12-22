@@ -869,32 +869,37 @@ test('a symlink planted at the reply path leaves a version 2 result unknown', as
   await unknown;
 });
 
-test("a client's cleanup removes its inbox entry when the replies directory is gone", async () => {
-  const bound = await binding();
-  await files.mkdir(inbox(bound));
-  await files.mkdir(replies(bound));
-  const removalBound = holdRemovalBound();
-  onTestFinished(removalBound.restore);
+for (const [gone, kept] of [
+  ['replies', 'inbox'],
+  ['inbox', 'replies'],
+] as const)
+  test(`a client's cleanup removes its ${kept} entry when the ${gone} directory is gone`, async () => {
+    const bound = await binding();
+    await files.mkdir(inbox(bound));
+    await files.mkdir(replies(bound));
+    const removalBound = holdRemovalBound();
+    onTestFinished(removalBound.restore);
+    const directory = join(bound.directory, gone);
 
-  const calling = callControl(
-    bound,
-    { kind: 'peers' },
-    Date.now() + 5000,
-    undefined,
-    true,
-    () => renameSync(replies(bound), `${replies(bound)}-original`),
-  );
+    const calling = callControl(
+      bound,
+      { kind: 'peers' },
+      Date.now() + 5000,
+      undefined,
+      true,
+      () => renameSync(directory, `${directory}-original`),
+    );
 
-  const name = await published(bound);
+    const name = await published(bound);
 
-  await writeJson(join(replies(bound), name), {
-    kind: 'released',
-    id: name.slice(0, -'.json'.length),
+    await writeJson(join(replies(bound), name), {
+      kind: 'released',
+      id: name.slice(0, -'.json'.length),
+    });
+
+    assert.equal((await calling).kind, 'released');
+    assert.deepEqual(await entries(join(bound.directory, kept)), []);
   });
-
-  assert.equal((await calling).kind, 'released');
-  assert.deepEqual(await entries(inbox(bound)), []);
-});
 
 test("a client's cleanup removes its files through a mailbox spelled past a missing directory", async () => {
   const bound = await binding();

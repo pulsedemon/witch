@@ -15,29 +15,31 @@ export const perl = {
 /** a `node:child_process` mock factory; callers promisify `execFile` before a test runs, so it keeps the real `{ stdout, stderr }` result and its child. */
 export async function heldPerl(original: () => Promise<typeof ChildProcess>) {
   const actual = await original();
-  const execute = promisify(actual.execFile);
+
+  const execute = promisify(actual.execFile) as (
+    ...args: unknown[]
+  ) => ChildProcess.PromiseWithChild<unknown>;
 
   return {
     ...actual,
     execFile: Object.assign(
       (...args: Parameters<typeof actual.execFile>) => actual.execFile(...args),
       {
-        [promisify.custom]: (
-          file: string,
-          args: readonly string[] = [],
-          options: ChildProcess.ExecFileOptions = {},
-        ) => {
+        [promisify.custom]: (...args: unknown[]) => {
+          const [file, script] = args;
+
           if (
             file !== '/usr/bin/perl' ||
-            args[0] !== '-e' ||
-            !perl.stall?.(args)
+            !Array.isArray(script) ||
+            script[0] !== '-e' ||
+            !perl.stall?.(script as string[])
           )
-            return execute(file, args, options);
+            return execute(...args);
 
           const running = execute(
             file,
-            ['-e', `<STDIN>; ${args[1]}`, ...args.slice(2)],
-            options,
+            ['-e', `<STDIN>; ${script[1]}`, ...script.slice(2)],
+            ...args.slice(2),
           );
 
           perl.stalled.push(running.child);

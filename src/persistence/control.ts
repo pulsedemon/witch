@@ -54,8 +54,11 @@ sub remove {
   }
 }
 for my $part (@parts) {
-  sysopen(my $handle, "$directory/$part", $flags)
-    or die "Cannot open $part: $!";
+  my $handle;
+  if (!sysopen($handle, "$directory/$part", $flags)) {
+    next if $!{ENOENT} && !$openFirst;
+    die "Cannot open $part: $!";
+  }
   push @directories, $handle;
   remove() unless $openFirst;
 }
@@ -217,7 +220,7 @@ function read(file: string, protectedRead: boolean) {
 
 /**
  * removes an exchange's files in `parts` order, stopping at the first failure; directory handles keep deletion inside the mailbox if a parent path is replaced.
- * with `openFirst` every part's directory opens before any removal, otherwise each part is removed as its directory opens. a macOS removal `abandoned` while it runs no longer holds the process open through its child.
+ * with `openFirst` every part's directory opens before any removal, otherwise each part is removed as its directory opens and a missing directory counts as removed. a macOS removal `abandoned` while it runs no longer holds the process open through its child.
  */
 async function removeExchange(
   directory: string,
@@ -241,12 +244,17 @@ async function removeExchange(
 
     try {
       for (const part of parts) {
-        directories.push(
-          await openWithoutSymlinks(
-            join(directory, part),
-            constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NONBLOCK,
-          ),
-        );
+        const handle = await openWithoutSymlinks(
+          join(directory, part),
+          constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NONBLOCK,
+        ).catch((error: unknown) => {
+          if (openFirst || (error as NodeJS.ErrnoException).code !== 'ENOENT')
+            throw error;
+        });
+
+        if (!handle) continue;
+
+        directories.push(handle);
 
         if (!openFirst) await remove();
       }
@@ -353,7 +361,7 @@ export async function callControl(
     action,
   });
 
-  // removal walks this spelling one directory at a time, so it can't keep a `..` past a missing directory
+  // every mailbox path, the request write included, fails on a `..` after a missing directory, so the spelling is normalized once
   const mailbox = resolve(binding.directory);
   const inbox = join(mailbox, 'inbox', `${request.id}.json`);
   const reply = join(mailbox, 'replies', `${request.id}.json`);
