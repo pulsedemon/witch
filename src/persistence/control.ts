@@ -267,20 +267,25 @@ async function removeExchange(
     return;
   }
 
-  const running = execute('/usr/bin/perl', [
-    '-e',
-    cleanup,
-    directory,
-    `${id}.json`,
-    String(
-      constants.O_RDONLY |
-        constants.O_DIRECTORY |
-        constants.O_NONBLOCK |
-        noFollowAny,
-    ),
-    openFirst ? '1' : '0',
-    ...parts,
-  ]);
+  const running = execute(
+    '/usr/bin/perl',
+    [
+      '-e',
+      cleanup,
+      directory,
+      `${id}.json`,
+      String(
+        constants.O_RDONLY |
+          constants.O_DIRECTORY |
+          constants.O_NONBLOCK |
+          noFollowAny,
+      ),
+      openFirst ? '1' : '0',
+      ...parts,
+    ],
+    // settings such as `PERL5OPT=-T` would break it
+    { env: {} },
+  );
 
   const release = () => {
     const { child } = running;
@@ -361,7 +366,7 @@ export async function callControl(
     action,
   });
 
-  // every mailbox path, the request write included, fails on a `..` after a missing directory, so the spelling is normalized once
+  // the macOS cleanup reopens this path after changing directory, and fails on a `..` after a missing directory, so it gets one that is absolute and normalized
   const mailbox = resolve(binding.directory);
   const inbox = join(mailbox, 'inbox', `${request.id}.json`);
   const reply = join(mailbox, 'replies', `${request.id}.json`);
@@ -411,43 +416,44 @@ export async function callControl(
 
   /** the inbox entry first, so the host can't take a request already reported withdrawn. a version 1 call removes by path, as it reads its reply. */
   const clean = async () => {
-    const abandoned = new AbortController();
+    // a stalled or failed removal is abandoned to the host's expiry or scratch reclamation rather than changing the result
+    const window = () => delay(removalWindow, undefined, { ref: false });
 
-    const removal = (async () => {
-      if (!arbitrated) {
+    if (!arbitrated) {
+      const removal = (async () => {
         await files.rm(inbox, { force: true });
         await files.rm(reply, { force: true });
+      })();
 
-        return;
-      }
+      await Promise.race([removal.catch(() => {}), window()]);
 
-      // each part as it opens, so a missing replies directory can't keep the inbox entry
-      await removeExchange(mailbox, request.id, ['inbox', 'replies'], {
-        abandoned: abandoned.signal,
-      });
-    })();
+      return;
+    }
 
-    // a stalled or failed removal is abandoned to the host's expiry or scratch reclamation rather than changing the result
-    await Promise.race([
-      removal.catch(() => {}),
-      delay(removalWindow, undefined, { ref: false }),
-    ]);
+    const abandoned = new AbortController();
+    // armed before the macOS removal launches its child, which happens synchronously
+    const lapse = window();
 
+    // each part as it opens, so a missing replies directory can't keep the inbox entry
+    const removal = removeExchange(mailbox, request.id, ['inbox', 'replies'], {
+      abandoned: abandoned.signal,
+    });
+
+    await Promise.race([removal.catch(() => {}), lapse]);
     abandoned.abort();
   };
 
   /** returns only when the host already holds the request. */
   const withdraw = async (): Promise<void> => {
     try {
-      const marker = await bound(
+      // the close is chained to the open, so an open that outlasts the cutoff still closes
+      await bound(
         openWithoutSymlinks(
           reply,
           constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
           0o600,
-        ),
+        ).then((marker) => marker.close()),
       );
-
-      await bound(marker.close());
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'EEXIST') return;
 

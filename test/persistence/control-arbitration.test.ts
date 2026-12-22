@@ -901,6 +901,39 @@ for (const [gone, kept] of [
     assert.deepEqual(await entries(join(bound.directory, kept)), []);
   });
 
+test("a client's cleanup ignores an inherited perl environment", async () => {
+  const bound = await binding();
+  await files.mkdir(inbox(bound));
+  await files.mkdir(replies(bound));
+  const removalBound = holdRemovalBound();
+  onTestFinished(removalBound.restore);
+  // taint mode refuses an unlink of a name from the arguments
+  vi.stubEnv('PERL5OPT', '-T');
+
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const calling = callControl(
+    bound,
+    { kind: 'peers' },
+    Date.now() + 5000,
+    undefined,
+    true,
+  );
+
+  const name = await published(bound);
+
+  await writeJson(join(replies(bound), name), {
+    kind: 'released',
+    id: name.slice(0, -'.json'.length),
+  });
+
+  assert.equal((await calling).kind, 'released');
+  assert.deepEqual(await entries(inbox(bound)), []);
+  assert.deepEqual(await entries(replies(bound)), []);
+});
+
 test("a client's cleanup removes its files through a mailbox spelled past a missing directory", async () => {
   const bound = await binding();
   await files.mkdir(inbox(bound));
