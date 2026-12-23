@@ -32,10 +32,11 @@ const answered = (h: Harness, prompt: string) =>
     ),
   );
 
-/** reviewers that report only once released, and a distinct answer for each prompt. */
-function held(h: Harness) {
+/** reviewers that report only once released, or once `signal` aborts so a timed-out test can tear down, and a distinct answer for each prompt. */
+function held(h: Harness, signal?: AbortSignal) {
   const release = Promise.withResolvers<void>();
   const running = Promise.withResolvers<void>();
+  signal?.addEventListener('abort', () => release.resolve(), { once: true });
   h.state.hold = release.promise;
   h.state.during = async () => running.resolve();
 
@@ -183,35 +184,42 @@ test('a prompt turn that fails stops the review and admits no other prompt', asy
 for (const stage of ['send setup', 'compaction'] as const)
   test(`a failed ${stage} leaves the prompt queued and the review running`, async (t) => {
     const h = await harness(t);
-    const reviewers = held(h);
+    const reviewers = held(h, t.signal);
     const review = requestAndContinue(h);
-    await reviewers.running;
-    const { session } = h.claude.sessions.at(-1)!;
-    const error = stage === 'compaction' ? 'Compaction failed' : 'Setup failed';
 
-    if (stage === 'compaction') {
-      vi.spyOn(session, 'contextUsage').mockResolvedValueOnce(99);
-      h.claude.failNext = true;
-    } else
-      vi.spyOn(session, 'send').mockResolvedValueOnce({
-        status: 'failed',
-        text: '',
-        error,
-        inputUnsent: true,
-      });
+    try {
+      await reviewers.running;
+      const { session } = h.claude.sessions.at(-1)!;
 
-    await h.coordinator.send('typed meanwhile');
+      const error =
+        stage === 'compaction' ? 'Compaction failed' : 'Setup failed';
 
-    await when(
-      h.coordinator,
-      () =>
-        !!h.notice(error) &&
-        h.coordinator.snapshot.queue.includes('typed meanwhile'),
-    );
+      if (stage === 'compaction') {
+        vi.spyOn(session, 'contextUsage').mockResolvedValueOnce(99);
+        h.claude.failNext = true;
+      } else
+        vi.spyOn(session, 'send').mockResolvedValueOnce({
+          status: 'failed',
+          text: '',
+          error,
+          inputUnsent: true,
+        });
 
-    assert.equal(h.coordinator.snapshot.phase, 'running');
-    assert.equal(h.coordinator.snapshot.error, undefined);
-    reviewers.release();
+      await h.coordinator.send('typed meanwhile');
+
+      await when(
+        h.coordinator,
+        () =>
+          !!h.notice(error) &&
+          h.coordinator.snapshot.queue.includes('typed meanwhile'),
+      );
+
+      assert.equal(h.coordinator.snapshot.phase, 'running');
+      assert.equal(h.coordinator.snapshot.error, undefined);
+    } finally {
+      reviewers.release();
+    }
+
     await review;
     await answered(h, 'typed meanwhile');
     assert.ok(h.notice('Review finished'));
@@ -225,7 +233,7 @@ for (const stage of ['send setup', 'compaction'] as const)
 
 test('a shutdown timeout reconnecting for review prompt compaction keeps the restart error', async (t) => {
   const { h, gate, working } = await requesting(t, 'plan.md');
-  const reviewers = held(h);
+  const reviewers = held(h, t.signal);
   gate.open();
   await reviewers.running;
   const { session } = h.claude.sessions.at(-1)!;
