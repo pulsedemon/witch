@@ -565,7 +565,7 @@ test('holds the gate', async () => {
 });
 
 for (const [kind, maxWorkers, env] of [
-  ['a run within its worker pool', '--maxWorkers=2', {}],
+  ['a run at its worker limit below the platform cap', '--maxWorkers=2', {}],
   [
     'a suite-sized run inside a gated run',
     '--maxWorkers=1',

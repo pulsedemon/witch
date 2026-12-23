@@ -11,8 +11,9 @@ const holding = 'WITCH_TEST_SUITE_GATE_HELD';
 let gate: FileHandle | undefined;
 
 /**
- * queues one-shot runs that select more files than the cutoff below, across every checkout of this user, so
- * overlapping suites don't oversubscribe the machine. `WITCH_TEST_SUITE_GATE` names another lock file.
+ * queues one-shot runs that select more files than the cutoff below while another process of this user holds
+ * the same lock file, from any checkout, so overlapping suites don't oversubscribe the machine.
+ * `WITCH_TEST_SUITE_GATE` names another lock file.
  */
 export default async function setup(project: TestProject) {
   // a larger machine's pool keeps the cutoff the 8-core one had: its extra cores didn't make overlapping runs cheaper
