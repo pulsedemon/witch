@@ -246,7 +246,7 @@ export class FileReviews {
     expanding: boolean,
     { declined, outgoingPatch, expandedBase }: ReviewCarried,
   ): void {
-    if (this.busy)
+    if (this.active)
       throw new Error(
         'A /review is already running. Request another once it ends.',
       );
