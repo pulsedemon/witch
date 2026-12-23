@@ -809,7 +809,8 @@ async function runReview(
       };
 
       const correct: ReviewHost['turn'] = async (correction, delivered) => {
-        if (!context || tip) return host.turn(correction, delivered);
+        if (!context || (tip && !host.screen))
+          return host.turn(correction, delivered);
 
         let refusal: { error: unknown } | undefined;
 

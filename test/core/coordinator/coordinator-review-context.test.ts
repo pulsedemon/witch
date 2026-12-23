@@ -45,6 +45,22 @@ const outsideGit: typeof unitCoordinationFixture = async (...args) => {
   return fixture;
 };
 
+async function commitFile(cwd: string, file: string) {
+  await git('-C', cwd, 'add', file);
+
+  await git(
+    '-C',
+    cwd,
+    '-c',
+    'user.name=f',
+    '-c',
+    'user.email=f@example.invalid',
+    'commit',
+    '-qm',
+    `add ${file}`,
+  );
+}
+
 test.for([
   'listed file',
   'ignored link',
@@ -219,6 +235,42 @@ test.for(['mechanical', 'findings'] as const)(
     assert.match(reported(h), /working tree changed.*fresh review/);
     assert.equal(h.correctionInputs().length, 0);
     assert.equal(await readFile(join(h.cwd, 'plan.md'), 'utf8'), plan);
+  },
+);
+
+test.for(['identical replacement', 'newly resolved link'] as const)(
+  'a patch review withholds a mechanical correction after a change during native setup (%s)',
+  async (change, t) => {
+    const plan = 'Read [guide](missing.md).\n';
+    const h = await harness(t, { plan });
+    await commitFile(h.cwd, 'plan.md');
+    const patch = await git('-C', h.cwd, 'show', '--format=', 'HEAD');
+    const file = join(h.cwd, 'plan.md');
+    const session = h.claude.sessions.at(-1)!.session;
+    const send = session.send.bind(session);
+    let changed = false;
+
+    session.send = async (prompt, options) => {
+      if (options?.purpose === 'review-correction') {
+        if (change === 'identical replacement') {
+          const replacement = join(h.cwd, 'replacement');
+          await writeFile(replacement, plan);
+          await rename(replacement, file);
+        } else await writeFile(join(h.cwd, 'missing.md'), 'Guide.\n');
+
+        changed = true;
+      }
+
+      return send(prompt, options);
+    };
+
+    h.corrections.push(() => h.setLines({ 1: 'Removed the broken link.' }));
+    await requestAndContinue(h, patch.stdout);
+    assert.ok(changed);
+    assert.equal(h.correctionInputs().length, 0);
+    assert.equal(h.rounds.length, 0);
+    assert.equal(await readFile(file, 'utf8'), plan);
+    assert.match(reported(h), /working tree changed.*fresh review/);
   },
 );
 
@@ -399,20 +451,7 @@ test('a removed file present only in history stays out of the copy and reviewer 
   const h = await harness(t);
   const privateFile = join(h.cwd, 'removed.txt');
   await writeFile(privateFile, 'synthetic history marker');
-  await git('-C', h.cwd, 'add', 'removed.txt');
-
-  await git(
-    '-C',
-    h.cwd,
-    '-c',
-    'user.name=f',
-    '-c',
-    'user.email=f@example.invalid',
-    'commit',
-    '-qm',
-    'record marker',
-  );
-
+  await commitFile(h.cwd, 'removed.txt');
   await writeFile(join(h.cwd, '.gitignore'), 'ignored.txt\n');
   await writeFile(join(h.cwd, 'ignored.txt'), 'ignored');
   await unlink(privateFile);
