@@ -127,12 +127,12 @@ export class ReviewCaptures {
   }
 }
 
-/** preservation stops the review loop and lets already launched reviewers finish with their staged inputs. */
+/** preservation stops the review loop and gives admitted reviewers up to five minutes to finish. */
 export class ReviewLifetime {
   private readonly workers = new AbortController();
   private readonly loop = new AbortController();
   private batch?: Promise<unknown>;
-  private reviewersStarted = false;
+  private reviewerExpiry?: AbortController;
   private isRetained = false;
   private cause?: string;
   private unsettled?: {
@@ -179,14 +179,16 @@ export class ReviewLifetime {
     return this.workers.signal;
   }
 
-  /** the round's reports stay unsettled until `acceptReports`. */
+  /** expiry stops the processes while completed reports can still reach the conversation. */
   beginReviewerLaunch(
     round: number,
     reviewers: readonly string[],
     directory: string,
-  ): void {
-    this.reviewersStarted = true;
+  ): AbortSignal {
+    this.reviewerExpiry = new AbortController();
     this.unsettled = { round, reviewers, directory };
+
+    return AbortSignal.any([this.workerSignal, this.reviewerExpiry.signal]);
   }
 
   acceptReports(): void {
@@ -214,18 +216,29 @@ export class ReviewLifetime {
     return batch.finally(() => {
       if (this.batch === batch) {
         this.batch = undefined;
-        this.reviewersStarted = false;
+        this.reviewerExpiry = undefined;
       }
     });
   }
 
   preserve(reason: Error): Promise<unknown> | undefined {
-    if (!this.batch || !this.reviewersStarted || this.signal.aborted) return;
+    const expiry = this.reviewerExpiry;
+
+    if (!this.batch || !expiry || this.signal.aborted) return;
 
     this.isRetained = true;
     this.loop.abort(reason);
+    const minutes = 5;
 
-    return this.batch;
+    const timer = setTimeout(
+      () =>
+        expiry.abort(
+          new Error(`Witch's ${minutes}-minute review retention limit expired`),
+        ),
+      minutes * 60_000,
+    );
+
+    return this.batch.finally(() => clearTimeout(timer));
   }
 
   async stop(reason: Error): Promise<void> {
