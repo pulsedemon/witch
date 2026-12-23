@@ -32,7 +32,7 @@ export async function memoryView(
   return { revision, scope, ...(linked ? { root: workspace.root } : {}) };
 }
 
-/** applies the user's recovery decision; discarding makes every native session reread memory. */
+/** stale decisions leave recovery to refresh the preview. only a completed discard invalidates memory delivery. */
 export async function recoverMemory(
   workspace: Workspace,
   conversation: ConversationRecord,
@@ -40,11 +40,14 @@ export async function recoverMemory(
   decision: 'accept' | 'discard' | 'keep',
 ): Promise<void> {
   if (recovery.kind === 'conflict') {
-    if ((await workspace.isDirty()) && !(await workspace.refusalBase())) return;
+    if (decision === 'accept')
+      throw new Error('Keep your memory changes or discard them.');
 
-    if (decision === 'keep') await workspace.keepMine();
-    else if (decision === 'discard') await workspace.discardMine();
-    else throw new Error('Keep your memory changes or discard them.');
+    if (
+      !recovery.identity ||
+      !(await workspace.resolveConflict(decision, recovery.identity))
+    )
+      return;
   } else {
     if (decision === 'accept') {
       const activity =

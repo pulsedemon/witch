@@ -81,7 +81,7 @@ export interface Snapshot {
 }
 
 export interface Recovery {
-  /** binds pending decisions to the preview shown. */
+  /** identifies the pending edits or the main commit used for a conflict preview. */
   identity?: string;
   discardOnly?: boolean;
   confirmDiscard?: boolean;
