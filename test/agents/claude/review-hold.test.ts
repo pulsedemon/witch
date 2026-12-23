@@ -38,6 +38,7 @@ async function reviewed(
   await mkdir(memory);
   const linked = join(cwd, 'memory-link');
   await symlink(memory, linked);
+  const project = join(cwd, 'project');
 
   const state: {
     hold?: ReviewHold;
@@ -62,7 +63,7 @@ async function reviewed(
     lookup,
     checkoutReady,
     () => !!state.settling,
-    [linked],
+    [linked, project],
   );
 
   const decide = async (
@@ -89,7 +90,7 @@ async function reviewed(
   const call = (name: string, input: object, directory?: string) =>
     decide('tool', name, input, directory);
 
-  return { cwd, plan, memory, state, warned, call, decide };
+  return { cwd, plan, memory, project, state, warned, call, decide };
 }
 
 const refused = (decision: Decision['hookSpecificOutput']) => {
@@ -133,7 +134,7 @@ test("a prompt turn's shell commands and edits outside memory are refused, and i
 
     assert.equal(
       decision.permissionDecisionReason,
-      'A /review is still running, so this turn can read and answer but not write. Edits outside memory and every shell command are refused until it ends. Take this work up again on a later prompt.',
+      'While /review runs, this turn can read, answer, and edit memory. Edits outside memory and every shell command are refused until it ends. Take this work up again on a later prompt.',
     );
   };
 
@@ -152,13 +153,34 @@ test("a prompt turn's shell commands and edits outside memory are refused, and i
   assert.equal(r.warned.length, 2);
 });
 
-test("a prompt turn's new note is allowed in a memory directory configured through a link", async () => {
+test("a prompt turn's new note must stay inside the resolved memory directory", async () => {
+  const r = await reviewed();
+  r.state.hold = { ...r.state.hold!, prompt: true };
+  r.state.turnOpen = true;
+  const root = join(r.cwd, 'memory-link');
+  await symlink(r.cwd, join(root, 'outside'));
+  await symlink(join(r.cwd, 'missing.md'), join(root, 'dangling.md'));
+
+  const write = (path: string) =>
+    r.call('Write', { file_path: join(root, path), content: 'note' });
+
+  assert.equal((await write('outside/new.md'))?.permissionDecision, 'deny');
+  assert.equal((await write('dangling.md'))?.permissionDecision, 'deny');
+  assert.deepEqual(r.warned, []);
+  assert.equal(await write('new.md'), undefined);
+  assert.equal(await write('folder/new.md'), undefined);
+});
+
+test('a prompt turn can write the first note in a missing project memory directory', async () => {
   const r = await reviewed();
   r.state.hold = { ...r.state.hold!, prompt: true };
   r.state.turnOpen = true;
 
   assert.equal(
-    await r.call('Write', { file_path: join(r.cwd, 'memory-link', 'new.md') }),
+    await r.call('Write', {
+      file_path: join(r.project, 'new.md'),
+      content: 'note',
+    }),
     undefined,
   );
 });
@@ -346,7 +368,7 @@ test('a context-only update taken after the result does not give the turn its ca
   assert.equal(ownsCalls(turn, true), true);
 });
 
-/** a command registry with one running command whose output carries a familiar's marker; `read` runs during each output read. */
+/** `read` runs during each output read of the command carrying the familiar's marker. */
 function familiarCommand(background: boolean, read: () => void) {
   const binding = {
     directory: '/control',
