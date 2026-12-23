@@ -120,7 +120,10 @@ export async function harness(
 
   const state: {
     routes: (round: number) => Routed[];
-    outcome: (round: number, reviewer: { runtime: string }) => Outcome;
+    outcome: (
+      round: number,
+      reviewer: { runtime: string; name: string },
+    ) => Outcome;
     /** a round's reviewers wait for this before reporting, when set. */
     hold?: Promise<void>;
     during?: () => Promise<void>;
@@ -187,6 +190,7 @@ export async function harness(
     return reviewers.map((reviewer, index) => {
       const outcome = state.outcome(rounds.length, {
         runtime: runtimeOf(reviewer),
+        name: reviewer.name,
       });
 
       const model = /'--model' '([^']+)'|'model="([^"]+)"'/.exec(
@@ -380,6 +384,7 @@ export async function requestAndContinue(
   h: Awaited<ReturnType<typeof harness>>,
   outgoingPatch?: string,
   admitted?: () => Promise<unknown>,
+  files = 'plan.md',
 ) {
   const binding = await h.binding();
   const count = followUps(h).length;
@@ -393,7 +398,7 @@ export async function requestAndContinue(
 
     reply = await callControl(binding, {
       kind: 'review',
-      files: 'plan.md',
+      files,
       outgoingPatch,
     });
 

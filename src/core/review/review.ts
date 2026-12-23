@@ -606,12 +606,25 @@ export function citedLines(text: string, start: number, end: number): string {
 /** the targets' contents by cwd-relative path. */
 export type Texts = Readonly<Record<string, string>>;
 
+/** an unchanged line keeps this many characters in a correction diff. the target holds the rest. */
+const contextCharacters = 16_384;
+
 const diffWorkerSource = `
   import { parentPort, workerData } from 'node:worker_threads';
   import { formatPatch, structuredPatch } from ${JSON.stringify(import.meta.resolve('diff'))};
-  parentPort.postMessage(formatPatch(workerData.map(([file, before, after]) =>
-    structuredPatch(file, file, before, after)
-  )));
+  const kept = ${contextCharacters};
+  const cut = (line) => {
+    if (line[0] !== ' ' || line.length <= kept + 1) return line;
+    const high = line.charCodeAt(kept) >= 0xd800 && line.charCodeAt(kept) <= 0xdbff;
+    const end = kept + (high ? 0 : 1);
+    const short = line.slice(0, end) + ' … [' + (line.length - end) + ' more unchanged characters]';
+    return short.length < line.length ? short : line;
+  };
+  parentPort.postMessage(formatPatch(workerData.map(([file, before, after]) => {
+    const patch = structuredPatch(file, file, before, after);
+    for (const hunk of patch.hunks) hunk.lines = hunk.lines.map(cut);
+    return patch;
+  })));
 `;
 
 /** keep large replacements off the coordinator thread and stop the worker with the review. */
@@ -1117,6 +1130,7 @@ export function brief({
   expanded,
   expandable,
   staged = [],
+  part,
 }: {
   texts: Texts;
   known: readonly CheckFailure[];
@@ -1143,11 +1157,17 @@ export function brief({
   expandable?: boolean;
   /** targets left out of the brief, whose frozen text reviewers read from the commit staged as their working directory. */
   staged?: readonly string[];
+  /** in a round split across briefs, without a patch: the targets this brief shows. reviewers read the rest from their working-tree copy. */
+  part?: readonly string[];
 }): string {
   const hasPatch = outgoingPatch !== undefined;
 
+  const filed = part
+    ? Object.keys(texts).filter((file) => !part.includes(file))
+    : staged;
+
   const inline = Object.entries(texts).filter(
-    ([file]) => !staged.includes(file),
+    ([file]) => !filed.includes(file),
   );
 
   const cause = reviewCause(conflict, hasPatch);
@@ -1175,11 +1195,11 @@ export function brief({
     'You are reviewing these files for Witch:',
     ...Object.keys(texts).map((file) => `- ${file}`),
     '',
-    ...(staged.length
+    ...(filed.length
       ? [
           `The complete frozen text of each target ${inline.length ? 'listed next ' : ''}is the file at ${inline.length ? 'that' : 'its listed'} path${citationDirectory ? ` under ${JSON.stringify(citationDirectory)}` : ''} in the working directory. That file is the only source for it. Use the listed path in findings. Line numbers count from the file's first line.`,
-          ...(inline.length ? staged.map((file) => `- ${file}`) : []),
-          ...staged
+          ...(inline.length ? filed.map((file) => `- ${file}`) : []),
+          ...filed
             .filter((file) => !texts[file]!.endsWith('\n'))
             .map((file) => `Target ${file} has no final newline.`),
           '',
@@ -1187,7 +1207,7 @@ export function brief({
       : []),
     ...(inline.length
       ? [
-          `The blocks below hold the complete frozen ${staged.length ? 'text of the other targets' : 'target text'} and are the only source for it. Use the path above each block in findings. Line numbers count from each block's first line. Read other repository files only for context.`,
+          `The blocks below hold the complete frozen ${filed.length ? 'text of the other targets' : 'target text'} and are the only source for it. Use the path above each block in findings. Line numbers count from each block's first line. Read other repository files only for context.`,
         ]
       : ['Read other repository files only for context.']),
     ...(citationDirectory === undefined
@@ -1265,9 +1285,11 @@ export function brief({
             describeDiscoveryBlockers(verification),
           ]
         : [
-            staged.length
-              ? `${inline.length ? 'Review the full text of every target shown in a block. ' : ''}In each target read from a file, review what the outgoing patch and any mechanical correction change in it. Read the file for the text around each change and for unchanged text a change depends on or affects.`
-              : 'Review the full text of every file.',
+            part && filed.length
+              ? 'Review the full text of every target shown in a block. Other reviewers of this round review the full text of the targets read from files. Read one when your review depends on it.'
+              : staged.length
+                ? `${inline.length ? 'Review the full text of every target shown in a block. ' : ''}In each target read from a file, review what the outgoing patch and any mechanical correction change in it. Read the file for the text around each change and for unchanged text a change depends on or affects.`
+                : 'Review the full text of every file.',
           ]),
     '',
     ...(declined

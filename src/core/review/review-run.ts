@@ -66,7 +66,6 @@ import {
   reviewNames,
   repairCorrections,
   reviewDiff,
-  reviewerCommand,
   type Correction,
   type DiscoveryBlockers,
   type DiscoveryCarry,
@@ -89,9 +88,9 @@ import {
 } from './retained-review.js';
 import type { Reviewer, Reviewers } from './reviewers.js';
 import { collectReviewerBatch, isReviewAbort } from './reviewer-batch.js';
+import { briefParts, briefReviewers, copiedTargets } from './brief-parts.js';
 import { familiarOnlyModels } from '../runtime/familiar-only.js';
 import { modelName, type ModelChoice } from '../runtime/models.js';
-import type { Routed } from '../runtime/routing.js';
 import { agentLabel, type Snapshot } from '../snapshot.js';
 import { untitled } from '../state.js';
 import type { ConversationRecord, DisplayUpdate } from '../state.js';
@@ -904,38 +903,92 @@ async function runReview(
       // A later probe can't change the identity of an already routed reviewer.
       const catalog = { models: [...host.models(), ...familiarOnlyModels] };
 
+      const briefInput = async () => ({
+        texts,
+        known: reported,
+        defers,
+        conflict,
+        declined: host.declined,
+        outgoingPatch,
+        mechanicalDiff,
+        expandable: allowExpansion,
+        staged,
+        ...(context && {
+          citationDirectory: relative(root, cwd),
+          workingTree: !tip,
+        }),
+        uncorrected: !!feedback && !committed,
+        ...(verification && {
+          verification: {
+            ...verification,
+            diff: await reviewDiff(
+              verification.texts,
+              prepared
+                ? Object.fromEntries(
+                    Object.entries(texts).filter(([file]) =>
+                      Object.hasOwn(verification!.texts, file),
+                    ),
+                  )
+                : texts,
+              signal,
+            ),
+          },
+        }),
+        ...(prepared &&
+          expansion && {
+            expanded: {
+              added: files.filter(
+                (file) => !Object.hasOwn(expansion.discovery.texts, file),
+              ),
+              deleted: prepared.deleted,
+              history: prepared.history,
+              removals: prepared.removals,
+              omitted: Object.keys(expansion.discovery.texts).filter(
+                (file) => !citations.includes(file),
+              ),
+            },
+          }),
+      });
+
+      // only this kind of round stages a copy whose target files are known before the reviewers are named
+      const listing =
+        !feedback && !conflict && !tip ? host.screen?.listing : undefined;
+
+      let planned: string[] | undefined;
+
+      try {
+        if (listing)
+          planned = briefParts(
+            await briefInput(),
+            copiedTargets(root, cwd, listing, snapshot.resolved),
+          );
+      } catch (error) {
+        if (!isReviewAbort(error, signal)) throw error;
+
+        return stopped(incomplete);
+      }
+
+      const split =
+        planned && planned.length > 1 ? ` · ${planned.length} briefs` : '';
+
       host.notice(
         `Review round ${number} · ${scope}: ${routes
           .map(
             ({ runtime, model }) =>
               `${agentLabel(host.agents, runtime)} · ${modelName(catalog, runtime, model)}`,
           )
-          .join(', ')}`,
+          .join(', ')}${split}`,
       );
 
-      const briefFile = join(directory, `round-${number}-brief.md`);
+      const launches = briefReviewers(planned?.length ?? 1, routes, {
+        directory,
+        round: number,
+        run,
+        prefix,
+        denied: context?.denied,
+      });
 
-      const reviewers: (Reviewer & { route: Routed })[] = routes.map(
-        (route) => {
-          const name = `review-${run}-${number}-${route.runtime}`;
-          const reportFile = join(directory, `${name}.md`);
-
-          return {
-            name,
-            route,
-            reportFile,
-            command: reviewerCommand({
-              prefix,
-              route,
-              name,
-              reportFile,
-              briefFile,
-              denied: context?.denied,
-            }),
-          };
-        },
-      );
-
+      const reviewers = launches.flatMap((launch) => launch.reviewers);
       let checkRetained: Promise<RetainedReview['checkTargets']> | undefined;
 
       const targets = () =>
@@ -955,53 +1008,7 @@ async function runReview(
         targets,
         verification,
         async (settled) => {
-          const briefInput = {
-            texts,
-            known: reported,
-            defers,
-            conflict,
-            declined: host.declined,
-            outgoingPatch,
-            mechanicalDiff,
-            expandable: allowExpansion,
-            staged,
-            ...(context && {
-              citationDirectory: relative(root, cwd),
-              workingTree: !tip,
-            }),
-            uncorrected: !!feedback && !committed,
-            ...(verification && {
-              verification: {
-                ...verification,
-                diff: await reviewDiff(
-                  verification.texts,
-                  prepared
-                    ? Object.fromEntries(
-                        Object.entries(texts).filter(([file]) =>
-                          Object.hasOwn(verification!.texts, file),
-                        ),
-                      )
-                    : texts,
-                  signal,
-                ),
-              },
-            }),
-            ...(prepared &&
-              expansion && {
-                expanded: {
-                  added: files.filter(
-                    (file) => !Object.hasOwn(expansion.discovery.texts, file),
-                  ),
-                  deleted: prepared.deleted,
-                  history: prepared.history,
-                  removals: prepared.removals,
-                  omitted: Object.keys(expansion.discovery.texts).filter(
-                    (file) => !citations.includes(file),
-                  ),
-                },
-              }),
-          };
-
+          const input = planned ? undefined : await briefInput();
           await verifyDirectories();
           const processes: Promise<void>[] = [];
           const finishCleanup = context && host.contextCleanup();
@@ -1016,15 +1023,21 @@ async function runReview(
             // a target or checked reference replaced, removed or edited before or during staging would otherwise go unseen
             if (feedback && !tip) await beforeCorrection();
 
-            const text = brief({
-              ...briefInput,
-              uncopied: await context?.uncopiedReferences(signal),
-            });
+            const briefs = planned ?? [
+              brief({
+                ...input!,
+                uncopied: await context?.uncopiedReferences(signal),
+              }),
+            ];
 
             // exclusive, so a link already at the path is never followed
-            await bounded(() =>
-              writeFile(briefFile, text, { flag: 'wx', signal }),
-            );
+            for (const [part, text] of briefs.entries())
+              await bounded(() =>
+                writeFile(launches[part]!.briefFile, text, {
+                  flag: 'wx',
+                  signal,
+                }),
+              );
 
             await verifyDirectories();
             signal.throwIfAborted();

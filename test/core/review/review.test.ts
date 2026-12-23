@@ -279,6 +279,36 @@ test('the verification diff includes deletions and leaves unchanged targets out'
   assert.equal(await reviewDiff(before, before, t.signal), '');
 });
 
+test('the verification diff cuts a very long unchanged line and keeps the changed ones', async (t) => {
+  const long = 'x'.repeat(1_050_000);
+
+  const diff = await reviewDiff(
+    { 'plan.md': `${long}\nold\n` },
+    { 'plan.md': `${long}\nnew\n` },
+    t.signal,
+  );
+
+  assert.ok(diff.length < 20_000);
+
+  assert.ok(
+    diff.includes(
+      `\n ${'x'.repeat(16_384)} … [1033616 more unchanged characters]\n-old\n+new\n`,
+    ),
+  );
+
+  // a line the marker would not shorten stays whole, and so does a changed line of any length
+  const edge = ` ${'y'.repeat(16_390)}`;
+  const changed = 'z'.repeat(40_000);
+
+  const kept = await reviewDiff(
+    { 'plan.md': `${edge.slice(1)}\n${changed}\n` },
+    { 'plan.md': `${edge.slice(1)}\n${changed}!\n` },
+    t.signal,
+  );
+
+  assert.ok(kept.includes(`\n${edge}\n-${changed}\n+${changed}!\n`));
+});
+
 test('an interrupted large replacement stops the verification diff', async (t) => {
   const text = (prefix: string) =>
     Array.from({ length: 4000 }, (_, index) => `${prefix} ${index}\n`).join('');
@@ -805,7 +835,7 @@ test('a brief leaves staged targets out, whatever their length, and keeps every 
   assert.ok(!all.includes('alpha'));
   assert.ok(!all.includes('The blocks below'));
   assert.ok(all.includes('\nIn each target read from a file, review what'));
-  // with no target left out, the wording a reviewer gets today
+  // with no target left out
   const inline = brief(input(10));
 
   assert.ok(
@@ -824,6 +854,44 @@ test('a brief leaves staged targets out, whatever their length, and keeps every 
 
   assert.ok(inline.includes('\nReview the full text of every file.\n'));
   assert.ok(!inline.includes('is the file at'));
+});
+
+test('a brief of a split round shows its own targets and names the files of the rest', () => {
+  const texts = { 'a.ts': 'x\n', 'b.md': 'alpha\nbeta', 'c.ts': 'y\n' };
+  const input = { texts, known: [], citationDirectory: '', workingTree: true };
+  const one = brief({ ...input, part: ['a.ts'] });
+
+  assert.ok(
+    one.includes(
+      "The complete frozen text of each target listed next is the file at that path in the working directory. That file is the only source for it. Use the listed path in findings. Line numbers count from the file's first line.\n- b.md\n- c.ts\nTarget b.md has no final newline.\n\nThe blocks below hold the complete frozen text of the other targets and are the only source for it.",
+    ),
+  );
+
+  assert.ok(one.includes('\na.ts\n```\nx\n```\n'));
+  assert.ok(!one.includes('alpha'));
+
+  assert.ok(
+    one.includes(
+      '\nReview the full text of every target shown in a block. Other reviewers of this round review the full text of the targets read from files. Read one when your review depends on it.\n',
+    ),
+  );
+
+  const blockers = [
+    { file: 'b.md', line: 1, blocking: true, summary: 's', correction: 'c' },
+  ];
+
+  const verifying = brief({
+    ...input,
+    part: ['a.ts'],
+    verification: { blockers, declined: [], diff: '' },
+  });
+
+  // a verifier judges every blocker, including one in a target it reads from a file
+  assert.ok(verifying.includes('is the file at that path'));
+  assert.ok(verifying.includes('\n1. b.md:1'));
+  assert.ok(!verifying.includes('Other reviewers of this round'));
+  // every target shown is the brief an unsplit round gets
+  assert.equal(brief({ ...input, part: Object.keys(texts) }), brief(input));
 });
 
 test('both the brief and the correction report mark a patch without a final newline', () => {
