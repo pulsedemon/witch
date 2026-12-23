@@ -43,7 +43,10 @@ export function turnSubmission(
   let publish: Awaited<ReturnType<typeof prepareSubmission>>;
 
   return {
-    async canStart() {
+    async canStart(kind) {
+      // compaction can turn a prompt-only send into a context injection.
+      if (kind) first = kind;
+
       if (!ready()) return false;
 
       if (move) move.submission = { id: randomUUID(), session: thread };

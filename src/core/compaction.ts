@@ -110,7 +110,9 @@ export function idleCompactionContext(
   }
 }
 
-/** native hooks restore context before continuation; a context-only steer covers missing hook restoration. */
+/** Codex rebuilds stale context before its first write because a steer must wait for the turn to start.
+ * otherwise a context-only steer restores context when no native hook did.
+ */
 export function resendAfterCompaction(
   session: AgentSession,
   {
@@ -130,7 +132,11 @@ export function resendAfterCompaction(
   },
   context: () => Promise<{ text?: string; policy?: CoordinationSnapshot }>,
   delivered: (policy: CoordinationSnapshot) => void,
-): () => void {
+  current: () => boolean,
+  rebuild: () => Promise<string | false>,
+) {
+  // only Codex calls refreshContext before its first write.
+  let beforeWrite = session.info.agent === 'codex';
   let stopped = false;
   let restored: { policy?: CoordinationSnapshot } | undefined;
   const ended = Promise.withResolvers<void>();
@@ -169,6 +175,9 @@ export function resendAfterCompaction(
   };
 
   const unsubscribe = link.onCompacted(() => {
+    // a steer here would duplicate the context the pending send will inject.
+    if (beforeWrite) return;
+
     if (restored) {
       const { policy } = restored;
       restored = undefined;
@@ -190,11 +199,20 @@ export function resendAfterCompaction(
     resends.add(resending);
   });
 
-  return () => {
-    stopped = true;
-    ended.resolve();
-    stopHook?.();
-    unsubscribe();
+  return {
+    refreshContext() {
+      if (!current()) return rebuild();
+
+      beforeWrite = false;
+
+      return undefined;
+    },
+    finish() {
+      stopped = true;
+      ended.resolve();
+      stopHook?.();
+      unsubscribe();
+    },
   };
 }
 

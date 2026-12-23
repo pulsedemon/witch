@@ -907,6 +907,7 @@ export class TurnRunner {
       };
 
       let input = await context();
+      const contextCurrent = () => input.generation === this.link.generation;
       const owned = review ?? repair;
 
       // its receipt has no head, so a blocked repair dispatched for a head already replaced would spend the new one's
@@ -1025,6 +1026,7 @@ export class TurnRunner {
         else {
           // a hold can't stop the reply to a command that already ran
           const blocked = () => command === undefined && held();
+          const unavailable = () => over() || blocked();
           const checking = this.reportSignal;
 
           // a read published during an awaited check can have replaced the one that confirmed the pull request
@@ -1059,15 +1061,16 @@ export class TurnRunner {
           };
 
           const needsCheck = options.checkTip || (bound && owned);
-          let ready: boolean;
 
-          for (;;) {
-            ready = !over() && !blocked() && (!needsCheck || (await checked()));
-
-            if (!ready || input.generation === this.link.generation) break;
-
+          const rebuild = async () => {
             input = await context();
-          }
+
+            return !unavailable() && (!needsCheck || checked());
+          };
+
+          let ready = !unavailable() && (!needsCheck || (await checked()));
+
+          while (ready && !contextCurrent()) ready = await rebuild();
 
           const inbox = this.familiarReports.get(conversation.id);
 
@@ -1092,8 +1095,8 @@ export class TurnRunner {
                 ? [text, reports.instruction].filter(Boolean).join('\n\n')
                 : text;
 
-            const finishDispatch = answer // answers have their own process, so only their project check needs cleanup here
-              ? () => answer.abort()
+            const recovery = answer // answers run in a separate process, so only their project check needs cleanup here
+              ? { finish: () => answer.abort(), refreshContext: undefined }
               : resendAfterCompaction(
                   session,
                   {
@@ -1112,14 +1115,18 @@ export class TurnRunner {
                     };
                   },
                   (policy) => watch?.delivered(policy),
+                  contextCurrent,
+                  async () =>
+                    (await rebuild()) &&
+                    (withReportInstruction(input.context) ?? false),
                 );
 
             try {
-              if (eligible && inbox)
+              if (eligible)
                 reports = this.reserveFamiliarReports(
                   inbox,
                   checking,
-                  () => over() || blocked(),
+                  unavailable,
                   silent === 'reports',
                 );
 
@@ -1127,8 +1134,7 @@ export class TurnRunner {
               const beforeContext = reports?.beforeContext;
 
               const dispatch = () => {
-                if (over() || blocked() || (bound && checking.aborted))
-                  return false;
+                if (unavailable() || (bound && checking.aborted)) return false;
 
                 const why = lost();
 
@@ -1153,16 +1159,13 @@ export class TurnRunner {
                     )
                   : undefined;
 
+              const stop = answer && AbortSignal.any([checking, answer.signal]);
+
               const sending = session.send(input.prompt, {
                 ...submission,
-                ...(answer && {
+                ...(stop && {
                   canStart: () =>
-                    sameProject(
-                      this.memory,
-                      cwd,
-                      scope.project,
-                      AbortSignal.any([checking, answer.signal]),
-                    ),
+                    sameProject(this.memory, cwd, scope.project, stop),
                   onWrite: (part) => {
                     if (part !== 'input' || silent) return;
 
@@ -1172,9 +1175,9 @@ export class TurnRunner {
                 }),
                 skill: skillCall(prompt, this.host.snapshot().skills),
                 context: turnContext,
-                ...((placement || canDispatch || typed) && {
-                  canDispatch: dispatch,
-                }),
+                refreshContext: recovery.refreshContext,
+                canDispatch:
+                  placement || canDispatch || typed ? dispatch : undefined,
                 ...(reports
                   ? {
                       familiarReports: reports.prepare,
@@ -1211,7 +1214,7 @@ export class TurnRunner {
               if (requests)
                 await recordPeerAnswers(result, requests, this.coordination!);
             } finally {
-              finishDispatch();
+              recovery.finish();
             }
           }
         }
@@ -1329,7 +1332,7 @@ export class TurnRunner {
         );
 
       if (result.status === 'completed' && !answer && !back) {
-        if (input.generation === this.link.generation) {
+        if (contextCurrent()) {
           const reference = conversation.sessions[activity.agent]!;
           reference.deliveredRevision = activity.baseRevision;
           reference.deliveredInstructionsRevision = input.instructionsRevision;
