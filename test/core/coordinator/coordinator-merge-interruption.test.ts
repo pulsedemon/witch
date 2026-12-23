@@ -16,7 +16,17 @@ import type { RegisterCleanup } from '../../fixtures/cleanup.js';
 import { git } from '../../fixtures/git.js';
 import { psEach } from '../../fixtures/processes.js';
 import { repositoryRead } from '../../fixtures/repository.js';
-import { mergedOrigin, pullRequest } from '../../fixtures/merged.js';
+import {
+  mergedOrigin,
+  pullRequest,
+  refreshStep,
+} from '../../fixtures/merged.js';
+
+function refreshSteps(calls: string[][]) {
+  return calls
+    .filter(([tool]) => tool === 'pnpm')
+    .map(([, ...args]) => refreshStep(args));
+}
 
 /**
  * with `worktree`, the project is a linked worktree of `install`, a clone that holds `main`. with `slowReconcile`, the
@@ -158,7 +168,7 @@ hold_after() {
 }
 
 if [ "$tool" = pnpm ]; then
-  if [ ! -e "$ready" ] && [ "$1" = ${quote(stage === 'advanced' ? 'install' : stage)} ]; then
+  if [ ! -e "$ready" ] && [ "$1" = ${quote(stage === 'advanced' ? 'install' : stage === 'build' ? '--dir' : stage)} ]; then
     intercept hold
   fi
   exit 0
@@ -323,13 +333,7 @@ test('a busy continuation after interrupted revision reporting waits without cac
     `Rebuilt Witch at ${await git(install, 'rev-parse', '--short', expectedHead)}, for its next start.`,
   );
 
-  assert.deepEqual(
-    (await commands()).filter(([tool]) => tool === 'pnpm'),
-    [
-      ['pnpm', 'install', '--frozen-lockfile'],
-      ['pnpm', 'build'],
-    ],
-  );
+  assert.deepEqual(refreshSteps(await commands()), ['install', 'build']);
 });
 
 function deletion([tool, command, option, extra]: string[]): boolean {
@@ -453,23 +457,12 @@ for (const [stage, worktree] of [
       );
 
       assert.deepEqual(
-        calls.filter(([tool]) => tool === 'pnpm'),
+        refreshSteps(calls),
         stage === 'install' || stage === 'advanced'
-          ? [
-              ['pnpm', 'install', '--frozen-lockfile'],
-              ['pnpm', 'install', '--frozen-lockfile'],
-              ['pnpm', 'build'],
-            ]
+          ? ['install', 'install', 'build']
           : stage === 'build'
-            ? [
-                ['pnpm', 'install', '--frozen-lockfile'],
-                ['pnpm', 'build'],
-                ['pnpm', 'build'],
-              ]
-            : [
-                ['pnpm', 'install', '--frozen-lockfile'],
-                ['pnpm', 'build'],
-              ],
+            ? ['install', 'build', 'build']
+            : ['install', 'build'],
       );
     } finally {
       stop();
@@ -521,8 +514,8 @@ for (const stage of ['delete', 'install'])
       assert.equal(calls.filter(deletion).length, stage === 'delete' ? 1 : 2);
 
       assert.deepEqual(
-        calls.filter(([tool]) => tool === 'pnpm'),
-        stage === 'delete' ? [] : [['pnpm', 'install', '--frozen-lockfile']],
+        refreshSteps(calls),
+        stage === 'delete' ? [] : ['install'],
       );
     } finally {
       stop();
@@ -593,7 +586,7 @@ for (const changed of [
   'commit',
   'recreated branch',
 ])
-  test(`a ${changed} after cancellation prevents unsafe cleanup continuation`, async (t) => {
+  test(`cleanup stays stopped when the checkout changes after cancellation (${changed})`, async (t) => {
     const { coordinator, project, tip, entered, stopped, commands } =
       await interruptedCleanup('install', t.onTestFinished);
 
@@ -638,10 +631,7 @@ for (const changed of [
     if (changed === 'recreated branch')
       assert.equal(await git(project, 'rev-parse', 'feat/x'), tip);
 
-    assert.equal(
-      (await commands()).filter(([tool]) => tool === 'pnpm').length,
-      1,
-    );
+    assert.equal(refreshSteps(await commands()).length, 1);
   });
 
 for (const restart of [false, true])
@@ -655,11 +645,7 @@ for (const restart of [false, true])
     await coordinator.close({ restart });
     assert.equal(await cleanup, 'interrupted');
     await stopped();
-
-    assert.deepEqual(
-      (await commands()).filter(([tool]) => tool === 'pnpm'),
-      [['pnpm', 'install', '--frozen-lockfile']],
-    );
+    assert.deepEqual(refreshSteps(await commands()), ['install']);
   });
 
 for (const stage of ['delete', 'prune'])
