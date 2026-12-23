@@ -131,6 +131,26 @@ test('task selection checks Dependabot before issue triage with or without peers
   }
 });
 
+test('a selection request that also asks to claim or work the chosen task continues past the choice, with or without peers', () => {
+  for (const snapshot of [solo, joined]) {
+    const instructions = coordinationInstructions(snapshot, 'control');
+    let previous = instructions.indexOf('before presenting it');
+    assert.ok(previous >= 0);
+
+    for (const part of [
+      'When the request also asks you to claim the chosen task, or to plan, investigate or implement it, do not stop at the choice',
+      'promote it when the request asks for a claim or these rules require one',
+      'start that work in the same turn',
+      'Beside an active claim, promoting it adds it to that claim, so write a summary covering both pieces of work.',
+      'Otherwise present the choice. Keep the suggestion reserved while awaiting the user.',
+    ]) {
+      const position = instructions.indexOf(part, previous + 1);
+      assert.ok(position > previous, part);
+      previous = position;
+    }
+  }
+});
+
 test('a solo suggestion beside an active claim keeps the promotion text, and selection no longer requires releasing', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
   const { start } = await unitCoordinationFixture(cleanup);
