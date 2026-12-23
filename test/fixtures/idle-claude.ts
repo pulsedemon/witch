@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setImmediate as tick } from 'node:timers/promises';
@@ -14,6 +15,7 @@ import {
   launcher,
   stubClaudeSideQueries,
 } from './claude-adapter.js';
+import { hookCalls } from './claude-hooks.js';
 import { quiescent } from './coordinator.js';
 import { seededMemory } from './seeded-memory.js';
 import { scratch } from './scratch.js';
@@ -155,6 +157,27 @@ export async function idleClaude(
   );
 
   const emit = (...frames: object[]) => reached(() => barrier(...frames));
+  const { hook } = await hookCalls(source.cwd, barrier);
+
+  /** the session's answer to a tool call of the main agent, through its tool guards. */
+  const preToolUse = (input: object) => {
+    signal.throwIfAborted();
+
+    return unlessAborted(hook('PreToolUse', 1, input), signal);
+  };
+
+  /** another conversation's workspace, for publishing to main from outside. */
+  const outsider = async () => {
+    const id = randomUUID();
+    const directory = join(root, 'state', 'conversations', id);
+    await mkdir(directory, { recursive: true });
+    const other = memory.workspace(directory, id);
+    await other.ensureWorktree();
+    await other.scope(project);
+
+    return other;
+  };
+
   await emit(state('idle'));
   await initial;
 
@@ -283,6 +306,8 @@ export async function idleClaude(
     /** whether the latest Claude session is told to refuse the tool calls no turn owns while memory settles. */
     settling: () => !!memorySettling?.(),
     emit,
+    preToolUse,
+    outsider,
     eventually,
     reached,
     run,

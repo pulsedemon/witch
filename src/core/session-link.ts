@@ -38,7 +38,12 @@ import {
 import type { ConversationOutput } from './conversation-output.js';
 import type { AccountUsage } from './runtime/usage.js';
 import { idleCompactionContext } from './compaction.js';
-import { MemorySettlement, publishOnClose } from './memory-settlement.js';
+import {
+  MemorySettlement,
+  publishOnClose,
+  recoveryKey,
+  recoveryNotice,
+} from './memory-settlement.js';
 import { CheckoutUse } from './repository/checkout-git.js';
 import type { WorkTreeChanges } from './repository/work-tree-changes.js';
 
@@ -521,6 +526,15 @@ export class SessionLink {
         checkoutReady: () =>
           this.connection === connection && this.checkout.ready(),
         memorySettling: () => this.settlement.active,
+        memoryRecovery: () => {
+          const { phase, recovery } = this.host.snapshot();
+
+          return this.connection === connection &&
+            phase === 'recovery' &&
+            recovery
+            ? { key: recoveryKey(recovery), notice: recoveryNotice(recovery) }
+            : undefined;
+        },
         automaticCompaction: true,
         autoReview: true,
         signal: this.aborter.signal,

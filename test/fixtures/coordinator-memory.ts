@@ -5,7 +5,7 @@ import type { fixture } from './coordinator.js';
 
 /** publishes a change to main from a workspace no conversation owns. */
 export async function publishOutside(
-  context: Awaited<ReturnType<typeof fixture>>,
+  context: Pick<Awaited<ReturnType<typeof fixture>>, 'outsider'>,
   files: Record<string, string>,
 ) {
   const other = await context.outsider();

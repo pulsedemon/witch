@@ -57,6 +57,7 @@ import {
 import { steerPrompt } from './runtime/submission.js';
 import { confirmed } from './runtime/balancing.js';
 import type { DeliveryHost } from './delivery-host.js';
+import { recoveryNotice } from './memory-settlement.js';
 import type { FamiliarReport } from './report-inbox.js';
 import type { RuntimeSwitch } from './runtime-switch.js';
 import type { SessionLink } from './session-link.js';
@@ -278,7 +279,10 @@ export class PromptDelivery {
     deadline = Date.now() + controlWindow,
     evidence: ReviewCarried = {},
   ): Promise<void> {
-    const { phase } = this.host.snapshot();
+    const { phase, recovery } = this.host.snapshot();
+
+    if (!this.host.opening() && phase === 'recovery' && recovery)
+      throw new Error(recoveryNotice(recovery));
 
     if (this.host.opening() || (phase !== 'idle' && phase !== 'running'))
       throw new Error(

@@ -10,7 +10,7 @@ import {
 import { join, resolve } from 'node:path';
 import { test } from 'vitest';
 import { Memory } from '../../src/memory/memory.js';
-import { settleMemory } from '../../src/core/memory-settlement.js';
+import { recoveryKey, settleMemory } from '../../src/core/memory-settlement.js';
 import { main } from '../../src/memory/names.js';
 import type { Workspace } from '../../src/memory/workspace.js';
 import { passThrough } from '../fixtures/git.js';
@@ -326,27 +326,59 @@ test('keep mine wins conflicting lines and merges every other change, and discar
   }
 });
 
+test('a recovery that still waits keeps its key across new previews, and a changed preview or a later recovery takes another', async () => {
+  const { open } = await fixture();
+  const { workspace } = await open('first');
+  const note = join(workspace.root, 'global/pending.md');
+  await writeFile(note, 'unsaved\n');
+  const { recovery: first } = await settleMemory(workspace);
+  assert.equal(first?.kind, 'pending');
+  const { recovery: again } = await settleMemory(workspace);
+  assert.deepEqual(again, first);
+  assert.notEqual(again, first);
+  assert.equal(recoveryKey(again!), recoveryKey(first));
+  await writeFile(note, 'unsaved, then edited\n');
+  const { recovery: edited } = await settleMemory(workspace);
+  assert.notEqual(recoveryKey(edited!), recoveryKey(first));
+  await workspace.discardPending();
+  assert.equal((await settleMemory(workspace)).recovery, undefined);
+  await writeFile(note, 'unsaved\n');
+  const { recovery: repeated } = await settleMemory(workspace);
+  assert.deepEqual(repeated, first);
+  assert.notEqual(recoveryKey(repeated!), recoveryKey(first));
+});
+
 const index = 'global/MEMORY.md';
 
 const indexOf = (...bullets: string[]) =>
   `# Global memory\n${bullets.map((bullet) => `- ${bullet}\n`).join('')}`;
 
-/** theirs publishes `theirLines` and mine then tries `myLines`, both from an index of one, two and three. */
+/** theirs publishes `theirLines` and mine then tries `myLines`, both from an index of one, two and three. each side also writes its own text to `beside`. */
 async function indexEdits(
   f: Awaited<ReturnType<typeof fixture>>,
   theirLines: string[],
   myLines: string[],
+  beside?: string,
 ) {
   const { workspace: theirs } = await f.open('theirs');
   const { workspace: mine } = await f.open('mine');
   await save(theirs, { [index]: indexOf('one', 'two', 'three') });
   await theirs.publish();
   await f.begin(mine, f.project);
-  await save(theirs, { [index]: indexOf(...theirLines) });
-  await theirs.publish();
-  await save(mine, { [index]: indexOf(...myLines) });
 
-  return { mine, published: await mine.publish() };
+  await save(theirs, {
+    [index]: indexOf(...theirLines),
+    ...(beside && { [beside]: 'theirs\n' }),
+  });
+
+  await theirs.publish();
+
+  await save(mine, {
+    [index]: indexOf(...myLines),
+    ...(beside && { [beside]: 'mine\n' }),
+  });
+
+  return { mine, theirs, published: await mine.publish() };
 }
 
 test('an index line both sides reword stops publication, and keep or discard leaves one wording', async () => {
@@ -392,6 +424,36 @@ test('rewordings of neighboring index lines and an addition beside them publish 
   );
 });
 
+test('an index line both sides removed publishes beside a rewording of its neighbor', async () => {
+  const f = await fixture();
+
+  const { published } = await indexEdits(
+    f,
+    ['one', 'three', 'four by theirs'],
+    ['one', 'three by mine'],
+  );
+
+  assert.equal(published, 'published');
+
+  assert.equal(
+    await f.memory.read(main, index),
+    indexOf('one', 'three by mine', 'four by theirs'),
+  );
+});
+
+test("an index removal their change already made publishes nothing over main's commit", async () => {
+  const f = await fixture();
+
+  const { theirs, published } = await indexEdits(
+    f,
+    ['one', 'three by theirs'],
+    ['one', 'three'],
+  );
+
+  assert.equal(published, 'published');
+  assert.equal(await f.memory.resolve(main), await theirs.revision());
+});
+
 test('keep mine on an index conflict keeps their change beside it', async () => {
   const f = await fixture();
 
@@ -409,6 +471,30 @@ test('keep mine on an index conflict keeps their change beside it', async () => 
     await f.memory.read(main, index),
     indexOf('one', 'two by mine', 'three by mine', 'four by theirs'),
   );
+});
+
+test('keep mine on a conflicting note leaves an index the merge settles as merged', async () => {
+  const f = await fixture();
+  const note = 'global/note.md';
+
+  const { mine, published } = await indexEdits(
+    f,
+    ['one', 'three by theirs'],
+    ['one', 'three'],
+    note,
+  );
+
+  assert.ok(published !== 'published');
+  assert.ok(published.paths.includes(note));
+  await mine.resolveConflict('keep', published.identity);
+  assert.equal(await mine.publish(), 'published');
+
+  assert.equal(
+    await f.memory.read(main, index),
+    indexOf('one', 'three by theirs'),
+  );
+
+  assert.equal(await f.memory.read(main, note), 'mine\n');
 });
 
 test('initialize drops the union merge an older repository set on its indexes', async () => {

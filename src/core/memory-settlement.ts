@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { previewIndex } from '../memory/index-files.js';
 import { printable } from '../memory/names.js';
 import { errorMessage, Refusal } from '../errors.js';
@@ -278,6 +279,17 @@ export async function pendingNotes(workspace: Workspace) {
   }
 }
 
+/** each workspace's recovery as last settled, so the next preview of one that still waits takes over its key. */
+const waiting = new WeakMap<Workspace, Recovery>();
+const keys = new WeakMap<Recovery, object>();
+
+/**
+ * the same object for every preview settlement returns of one recovery, until the preview's content changes or the
+ * recovery is settled. the previews themselves are new objects each time, which the recovery view's key guard needs.
+ */
+export const recoveryKey = (recovery: Recovery): object =>
+  keys.get(recovery) ?? recovery;
+
 /**
  * publish eligible commits and offer recovery for conflicts or remaining edits. a captured refusal can publish while
  * later edits are pending. `beside` an active run, ordinary publication waits for a later settlement, since it
@@ -332,7 +344,35 @@ export async function settleMemory(
         }
       : undefined;
 
+  const previous = waiting.get(workspace);
+
+  if (recovery) {
+    keys.set(
+      recovery,
+      previous && isDeepStrictEqual(previous, recovery)
+        ? recoveryKey(previous)
+        : {},
+    );
+
+    waiting.set(workspace, recovery);
+  } else waiting.delete(workspace);
+
   return { recovery, failure };
+}
+
+/** what the agent is told while a recovery waits for the user's decision, since Witch runs it no turn that could say so. */
+export function recoveryNotice({ kind, paths, root }: Recovery): string {
+  // a name can hold a comma or a line break, which JSON keeps apart from the next name and from the instructions
+  const where = paths.length
+    ? ` Conflicting paths, as a JSON array: ${JSON.stringify(paths.map((path) => join(root, path)))}.`
+    : '';
+
+  const cause =
+    kind === 'conflict'
+      ? `Witch couldn't publish your memory notes: they conflict with another conversation's.${where}`
+      : 'Memory notes in this conversation were left unsaved.';
+
+  return `${cause} Your user settles this in Witch's memory recovery, and until then Witch runs no turn and takes no /review request in this conversation. Write no memory notes meanwhile, leave commits that need a /review unpushed without requesting one again, finish the work that needs neither, and say in your reply that memory recovery blocks the rest.`;
 }
 
 /** closing skips operation settlement, so publish any accepted recovery after the native writer stops. a conflict leaves the commit on its branch for the next open to settle. */
