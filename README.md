@@ -10,7 +10,7 @@ Witch drives the Codex and Claude Code versions it pins, signed in under your ow
 
 ## Install
 
-For a [macOS package](docs/macos-package.md), follow its included README. To build one locally, use a clean checkout with the official Node distribution and its license, install dependencies with `corepack pnpm install --frozen-lockfile`, then run `pnpm package:macos <parent>`. Choose an existing directory outside the checkout. The command prints the new directory for this Mac's architecture after verifying it.
+For a [macOS package](docs/macos-package.md), follow its included README. To build one locally, use a clean checkout with the [build prerequisites](#install-from-a-checkout) and the official Node distribution with its license, install dependencies with `corepack pnpm install --frozen-lockfile`, then run `pnpm package:macos <parent>`. Choose an existing directory outside the checkout. The command prints the new directory for this Mac's architecture after verifying it.
 
 ### Install from a checkout
 
@@ -85,7 +85,7 @@ The lifecycle, recovery rules and scope are defined in the [rules](docs/rules.md
 
 ## Development
 
-To verify a macOS package, use a disposable checkout. Run `pnpm build` and `pnpm install:cli <temporary-launcher>` there. Move the package outside the checkout and run `pnpm check:package <package-root> <temporary-launcher>`. The check runs both installs with fixture agents, an isolated home and no Node or pnpm on PATH. It verifies the process name, restart, update detection, control and familiar commands, and the checkout build guard.
+To verify a macOS package, use a disposable checkout. Run `pnpm build` and `pnpm install:cli <temporary-launcher>` there. Build a package with `pnpm package:macos <parent>` outside the checkout and move the resulting directory to check relocation. From the same disposable checkout, run `pnpm check:package <moved-package-root> <temporary-launcher>`. The check runs both installs with fixture agents, an isolated home and no Node or pnpm on PATH. It verifies the process name, restart, update detection, control and familiar commands, and the checkout build guard.
 
 Checks run on macOS or Ubuntu 24.04 ARM without a native agent login. Witch remains a macOS application. Use the Node version in [.nvmrc](.nvmrc) and check [Corepack's position on PATH](#install) after enabling pnpm. [package.json](package.json) defines the development scripts. On macOS, install the [native build prerequisites](#install). On Ubuntu, install `build-essential`, `python3`, `git`, `perl`, `procps`, `zsh` and `lsof`.
 

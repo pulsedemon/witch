@@ -204,6 +204,14 @@ async function checkCommands(
 }
 
 async function check(launcher: string, home: string, packageRoot?: string) {
+  const install = dirname(import.meta.dirname);
+
+  const directory = packageRoot
+    ? join(packageRoot, 'app')
+    : join(install, 'dist');
+
+  const runtime = join(directory, 'witch');
+  const entry = join(directory, 'cli.js');
   const cwd = join(home, 'project');
   await mkdir(cwd);
   const store = await StateStore.open(join(home, 'state'));
@@ -288,13 +296,6 @@ async function check(launcher: string, home: string, packageRoot?: string) {
         .split('\n')
         .map((line) => JSON.parse(line));
 
-      const runtime: string = records[0].runtime;
-      const entry = join(dirname(runtime), 'cli.js');
-      const install = dirname(dirname(runtime));
-
-      if (packageRoot) assert.equal(runtime, join(packageRoot, 'app/witch'));
-      else assert.equal(runtime, join(install, 'dist/witch'));
-
       const expected = (restart: boolean) => [
         { pid: child.pid, runtime, entry, restart },
         { watchMerges: packageRoot ? null : install },
@@ -307,13 +308,11 @@ async function check(launcher: string, home: string, packageRoot?: string) {
         records,
         restart ? [...expected(false), ...expected(true)] : expected(false),
       );
-
-      return { runtime, entry };
     };
 
     await startup(false);
     await submit('/restart');
-    const { runtime, entry } = await startup(true);
+    await startup(true);
     const prompts = join(cwd, 'prompts.jsonl');
     await writeFile(prompts, '');
     await submit('probe-ready');
@@ -349,6 +348,14 @@ assert.equal(
 );
 
 const root = await realpath(process.argv[2]!);
+
+const shims = execFileSync(
+  '/usr/bin/find',
+  [root, '-path', '*/node_modules/.bin'],
+  { encoding: 'utf8' },
+);
+
+assert.equal(shims, '', `Package contains pnpm shims: ${shims}`);
 const scratch = await mkdtemp(join(tmpdir(), 'witch-package-'));
 
 try {

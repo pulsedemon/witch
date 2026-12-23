@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import {
   copyFile,
   mkdir,
@@ -8,6 +9,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { promisify } from 'node:util';
 import { test } from 'vitest';
 import { assemblePackage } from '../../scripts/package-macos.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
@@ -74,10 +76,53 @@ test('an agent symlink to the builder cannot pass as a bundled binary', async ()
   await refused(/External executable for claude/);
 });
 
-test('shared pnpm shims are removed once and a missing native binding stops assembly', async () => {
+test('a missing binding is diagnosed even with multiple links to a shared package', async () => {
   const { modules, claude, binary, refused } = await staged();
   await binary(claude);
   await mkdir(join(modules, 'shared/node_modules/.bin'), { recursive: true });
   await symlink('shared', join(modules, 'alias'));
   await refused(/ENOENT.*fs_ext\.node/);
 });
+
+test('a relative dependency link cannot reach outside the assembled package', async () => {
+  const { modules, claude, binary, refused } = await staged();
+  await binary(claude);
+  await symlink('../../previous', join(modules, 'escape'));
+  await refused(/Nonportable link: .*escape/);
+});
+
+test.skipIf(process.platform !== 'darwin')(
+  'an interrupted package build cleans up its staging directory',
+  async () => {
+    const parent = await scratch('witch-interrupted-');
+
+    const preload = `if (process.argv[1]?.endsWith('/scripts/build.mjs')) {
+    process.kill(process.ppid, 'SIGINT');
+    process.exit(42);
+  }`;
+
+    await writeFile(join(parent, 'previous'), 'keep');
+
+    await assert.rejects(
+      promisify(execFile)(
+        process.execPath,
+        [
+          '--import',
+          import.meta.resolve('tsx'),
+          join(import.meta.dirname, '../../scripts/package-macos.ts'),
+          parent,
+        ],
+        {
+          env: {
+            ...process.env,
+            NODE_OPTIONS:
+              '--import=data:text/javascript,' + encodeURIComponent(preload),
+          },
+        },
+      ),
+      /Command failed: .*scripts\/build\.mjs/,
+    );
+
+    assert.deepEqual(await readdir(parent), ['previous']);
+  },
+);

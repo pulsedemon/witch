@@ -13,6 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { nativeExecutable } from '../src/agents/executable.js';
 import { errorMessage } from '../src/errors.js';
@@ -206,11 +207,23 @@ if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
     if (within(parent, repository))
       throw new Error('Choose a package directory outside the Witch checkout.');
 
+    // let synchronous children release the staging tree before cleaning it up.
+    const stop = new AbortController();
+    process.on('SIGINT', () => stop.abort());
+    process.on('SIGTERM', () => stop.abort());
     const stage = mkdtempSync(join(parent, '.witch-build-'));
 
     try {
       build(stage);
-      process.stdout.write(`${await assemblePackage(parent, stage)}\n`);
+      await setImmediate();
+      stop.signal.throwIfAborted();
+      const root = await assemblePackage(parent, stage);
+      await setImmediate();
+
+      if (stop.signal.aborted) rmSync(root, { recursive: true, force: true });
+
+      stop.signal.throwIfAborted();
+      process.stdout.write(`${root}\n`);
     } finally {
       rmSync(stage, { recursive: true, force: true });
     }
