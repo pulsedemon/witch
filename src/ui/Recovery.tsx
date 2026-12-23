@@ -1,10 +1,39 @@
+import { useRef } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
 import { Box, Text } from 'ink';
 import { ScrollPage } from './ScrollPage.js';
+import { useFrame } from './terminal/mouse.js';
 import type { PagePosition } from './scroll-page-layout.js';
 import { piped } from './theme.js';
 import { wrapLines } from './wrap.js';
 import type { WrappedLines } from './wrap.js';
+
+const hintLimit = (height: number) =>
+  Math.max(1, height - Number(height >= 3) - 2);
+
+export function useDiscardPrompt(
+  confirmation: object | undefined,
+  width: number,
+  height: number,
+) {
+  const drawn = useRef<object | undefined>(undefined);
+  const warning = ['y DISCARD INCLUDING UNCHECKED FILES', 'n CANCEL'];
+
+  const fits =
+    !!confirmation &&
+    wrapLines(piped(warning), width).length <= hintLimit(height);
+
+  useFrame(() => {
+    drawn.current = fits ? confirmation : undefined;
+  });
+
+  if (!confirmation) return;
+
+  return {
+    hints: fits ? warning : ['RESIZE TO CONFIRM', 'n CANCEL'],
+    accepts: (pending: object) => fits && drawn.current === pending,
+  };
+}
 
 export function Recovery({
   conflict,
@@ -13,7 +42,7 @@ export function Recovery({
   width,
   scroll,
   setScroll,
-  confirming,
+  confirmation,
   waiting,
   discardOnly,
   changed,
@@ -21,7 +50,7 @@ export function Recovery({
   copy,
   current,
 }: {
-  confirming: boolean;
+  confirmation?: string[];
   waiting: boolean;
   discardOnly?: boolean;
   changed: boolean;
@@ -48,8 +77,8 @@ export function Recovery({
     piped([
       ...(waiting
         ? ['WAITING FOR THE NATIVE RUN TO FINISH']
-        : confirming
-          ? ['y DISCARD INCLUDING UNCHECKED FILES', 'n CANCEL']
+        : confirmation
+          ? confirmation
           : changed
             ? ['ENTER ENABLE CHOICES FOR UPDATED PREVIEW']
             : conflict
@@ -66,7 +95,7 @@ export function Recovery({
     width,
   );
 
-  const hintRows = Math.min(hints.length, Math.max(1, height - heading - 2));
+  const hintRows = Math.min(hints.length, hintLimit(height));
 
   const explanationRows = Math.min(
     wrapLines(explanation, width).length,

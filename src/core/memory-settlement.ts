@@ -248,16 +248,7 @@ export async function pendingNotes(workspace: Workspace) {
 
     // staged versions the worktree still matches commit unchanged
     const replaced = stagedPaths.length
-      ? await memory.git(root, [
-          '--literal-pathspecs',
-          'diff',
-          '--no-ext-diff',
-          '--no-prefix',
-          staged,
-          notes.tree,
-          '--',
-          ...stagedPaths,
-        ])
+      ? await workspace.patch([staged, notes.tree], stagedPaths)
       : '';
 
     const diff = await workspace.diff(notes);
@@ -272,8 +263,8 @@ export async function pendingNotes(workspace: Workspace) {
     const index = await memory.git(root, ['ls-files', '--stage', '-z']);
     const fallback = await unreadable(workspace, error, index);
 
-    const stagedDiff = await memory
-      .git(root, ['diff', '--cached', '--no-ext-diff', '--no-prefix', '--'])
+    const stagedDiff = await workspace
+      .patch(['--cached'])
       .catch((cause: unknown) => printable(errorMessage(cause)));
 
     return {

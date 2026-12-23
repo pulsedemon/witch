@@ -469,6 +469,33 @@ test('paging onto blank rows hides Allow once until request text returns', async
   }
 });
 
+test('Enter still declines after two blank pages in the same read', async () => {
+  const request = {
+    ...approval,
+    detail: '\nrun tool',
+    warning: 'Unchecked call',
+    declineFirst: true,
+  };
+
+  const { app, calls } = fake({ phase: 'running', requests: [request] });
+
+  const ui = await mount(
+    createElement(App, { coordinator: app, onExit: () => {} }),
+    120,
+    4,
+  );
+
+  try {
+    await advance(500);
+    await write(ui, UP);
+    assert.match(ui.text(), /› Allow once/);
+    await write(ui, '\u001b[6~'.repeat(2) + ENTER);
+    assert.deepEqual(calls, [['respond', request.id, { decision: 'decline' }]]);
+  } finally {
+    await change(ui.unmount);
+  }
+});
+
 test('a warning without decline-first shows y only where it approves', async () => {
   const request = {
     ...approval,

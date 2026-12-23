@@ -34,7 +34,7 @@ import { Preview } from './Preview.js';
 import type { PreviewHandle } from './Preview.js';
 import { usePreview } from './usePreview.js';
 import { previewLayout } from './preview-layout.js';
-import { Recovery } from './Recovery.js';
+import { Recovery, useDiscardPrompt } from './Recovery.js';
 import { pageStart } from './scroll-page-layout.js';
 import {
   canExpandDiff,
@@ -366,12 +366,11 @@ export function App({
 
   const recovering = state.phase === 'recovery';
 
-  const request =
-    (recovering && !requestCoversRecovery(state)) ||
-    ((view.kind === 'picker' || view.kind === 'chat') && view.coversRequest)
-      ? undefined
-      : state.requests[0];
+  const requestHidden = recovering
+    ? !requestCoversRecovery(state)
+    : (view.kind === 'picker' || view.kind === 'chat') && view.coversRequest;
 
+  const request = requestHidden ? undefined : state.requests[0];
   const chat = view.kind === 'chat' && !request && !recovering;
   const toolHint = toolFocus.focused ? toolHintLines(bodyWidth, diffHint) : [];
 
@@ -854,10 +853,11 @@ export function App({
   const recovery = recovering ? state.recovery : undefined;
   const [submitted, setSubmitted] = useState<typeof recovery>();
 
-  const [confirming, confirmingRef, setConfirming] =
-    useLiveState<typeof recovery>(undefined);
+  const [confirming, confirmingRef, setConfirming] = useLiveState<
+    { recovery: NonNullable<typeof recovery> } | undefined
+  >(undefined);
 
-  const confirmDiscard = !!recovery && confirming === recovery;
+  const confirmDiscard = !!recovery && confirming?.recovery === recovery;
   const changed = !!submitted && submitted !== recovery;
   const ready = useRef(false);
 
@@ -883,6 +883,12 @@ export function App({
 
   const conflict = recovery?.kind === 'conflict';
   const waiting = !!recovery && !!state.nativeRunning;
+
+  const confirmation = useDiscardPrompt(
+    confirmDiscard && !waiting && !request ? confirming : undefined,
+    bodyWidth,
+    bodyHeight,
+  );
 
   const pageLines = useMemo(() => {
     const root = recovery?.root ?? cwd;
@@ -928,8 +934,9 @@ export function App({
     if (key.eventType === 'release') return;
 
     if (key.ctrl && input === 'c') {
-      // a second Ctrl+C while closing quits without waiting for the agent; a request can outlive its turn into recovery
-      if (state.phase === 'closing' || state.phase === 'recovery') onExit();
+      if (recovering && request) return;
+
+      if (state.phase === 'closing' || recovering) onExit();
       else if (
         busy ||
         state.requests.length ||
@@ -954,7 +961,8 @@ export function App({
     if (selection.key(input, key)) return;
 
     if (request) {
-      if (key.ctrl && input === 'p') run(commandViews.showCommands(true));
+      if (!recovering && key.ctrl && input === 'p')
+        run(commandViews.showCommands(true));
 
       return;
     }
@@ -993,23 +1001,22 @@ export function App({
         return;
       }
 
-      // a cancel earlier in the same read must hold, and y only counts once the confirmation shows
-      const confirmed = confirmDiscard && confirmingRef.current === recovery;
+      // a cancel and a new discard can arrive in one read before Ink redraws.
+      const pending = confirmingRef.current;
+      const confirmingDiscard = pending?.recovery === recovery;
 
-      if (confirmed && input !== 'y') {
+      if (confirmingDiscard) {
         if (key.escape || input === 'n') setConfirming(undefined);
 
-        return;
-      }
-
-      if (input === 'd' && recovery.confirmDiscard) {
-        setConfirming(recovery);
+        if (input !== 'y' || !confirmation?.accepts(pending)) return;
+      } else if (input === 'd' && recovery.confirmDiscard) {
+        setConfirming({ recovery });
 
         return;
       }
 
       const decision =
-        confirmed || input === 'd'
+        confirmingDiscard || input === 'd'
           ? 'discard'
           : input === 'a' &&
               recovery.kind === 'pending' &&
@@ -1097,6 +1104,7 @@ export function App({
       <Request
         key={request.id}
         request={request}
+        recovering={recovering}
         copy={copySelection}
         current={() =>
           currentConversation() &&
@@ -1115,7 +1123,7 @@ export function App({
   else if (state.phase === 'recovery') {
     body = (
       <Recovery
-        confirming={confirmDiscard}
+        confirmation={confirmation?.hints}
         waiting={waiting}
         discardOnly={recovery?.discardOnly}
         changed={changed}
