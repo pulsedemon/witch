@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
+import { NativeStopTimeout } from '../../../src/agents/shutdown.js';
 import type { TurnResult } from '../../../src/agents/types.js';
 import type { Workspace } from '../../../src/memory/workspace.js';
 import { ReviewTurns } from '../../../src/core/review/review-turns.js';
 import type { ConversationRecord } from '../../../src/core/state.js';
 import { TurnGate } from '../../fixtures/agent.js';
+import { git } from '../../fixtures/coordination.js';
 import { when } from '../../fixtures/coordinator.js';
 import { setup } from '../../fixtures/coordinator-balancing.js';
 import {
@@ -14,6 +16,7 @@ import {
   harness,
   reported,
   requestAndContinue,
+  requesting,
   settled,
 } from '../../fixtures/review-harness.js';
 
@@ -177,6 +180,86 @@ test('a prompt turn that fails stops the review and admits no other prompt', asy
   assert.deepEqual(prompts(h), ['Work', 'fails']);
 });
 
+for (const stage of ['send setup', 'compaction'] as const)
+  test(`a failed ${stage} leaves the prompt queued and the review running`, async (t) => {
+    const h = await harness(t);
+    const reviewers = held(h);
+    const review = requestAndContinue(h);
+    await reviewers.running;
+    const { session } = h.claude.sessions.at(-1)!;
+    const error = stage === 'compaction' ? 'Compaction failed' : 'Setup failed';
+
+    if (stage === 'compaction') {
+      vi.spyOn(session, 'contextUsage').mockResolvedValueOnce(99);
+      h.claude.failNext = true;
+    } else
+      vi.spyOn(session, 'send').mockResolvedValueOnce({
+        status: 'failed',
+        text: '',
+        error,
+        inputUnsent: true,
+      });
+
+    await h.coordinator.send('typed meanwhile');
+
+    await when(
+      h.coordinator,
+      () =>
+        !!h.notice(error) &&
+        h.coordinator.snapshot.queue.includes('typed meanwhile'),
+    );
+
+    assert.equal(h.coordinator.snapshot.phase, 'running');
+    assert.equal(h.coordinator.snapshot.error, undefined);
+    reviewers.release();
+    await review;
+    await answered(h, 'typed meanwhile');
+    assert.ok(h.notice('Review finished'));
+    assert.match(reported(h), /Witch ran \/review plan\.md: settled/);
+
+    assert.deepEqual(
+      prompts(h).map((prompt) => prompt.slice(0, follow.length)),
+      ['Work', 'typed meanwhile', follow],
+    );
+  });
+
+test('a shutdown timeout reconnecting for review prompt compaction keeps the restart error', async (t) => {
+  const { h, gate, working } = await requesting(t, 'plan.md');
+  const reviewers = held(h);
+  gate.open();
+  await reviewers.running;
+  const { session } = h.claude.sessions.at(-1)!;
+  const timeout = new NativeStopTimeout();
+
+  try {
+    // a different project needs a new session with the new memory directories.
+    await git(
+      '-C',
+      h.cwd,
+      'remote',
+      'set-url',
+      'origin',
+      'https://example.com/witch/changed.git',
+    );
+
+    vi.spyOn(session, 'contextUsage').mockResolvedValueOnce(99);
+    vi.spyOn(session, 'close').mockRejectedValueOnce(timeout);
+    await h.coordinator.send('typed meanwhile');
+    await when(h.coordinator, () => !!h.notice(timeout.message));
+  } finally {
+    reviewers.release();
+  }
+
+  await working;
+  assert.equal(h.coordinator.snapshot.phase, 'error');
+  assert.deepEqual(h.coordinator.snapshot.queue, ['typed meanwhile']);
+
+  await assert.rejects(
+    h.coordinator.send('another'),
+    /Restart Witch: Native agent shutdown timed out/,
+  );
+});
+
 test('Escape during a prompt turn stops the review without a prompt-settlement stop', async (t) => {
   const h = await harness(t);
   const reviewers = held(h);
@@ -264,7 +347,7 @@ test("a prompt sent while a typed /review's reviewers run waits for it", async (
   runs.submit([{ name: 'review', argument: 'plan.md' }]);
   await reviewers.running;
   await h.coordinator.send('typed meanwhile');
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await h.coordinator['delivery'].reviewTurns['turn']?.done;
   assert.deepEqual(h.coordinator.snapshot.queue, ['typed meanwhile']);
   assert.deepEqual(prompts(h), []);
   reviewers.release();

@@ -656,12 +656,16 @@ export class TurnRunner {
       this.host.publish({ phase: 'compacting' });
       const compacted = await this.compact(scope, options);
 
-      if (compacted.status !== 'completed' && !compacted.inputUnsent)
+      if (
+        this.host.snapshot().phase === 'compacting' &&
+        (compacted.status === 'completed' ||
+          compacted.inputUnsent ||
+          (compacted.status === 'failed' && options.reviewPrompt !== undefined))
+      )
+        this.host.publish({ phase: 'running' });
+
+      if (compacted.status !== 'completed' || compacted.inputUnsent)
         return compacted;
-
-      this.host.publish({ phase: 'running' });
-
-      if (compacted.inputUnsent) return compacted;
 
       if (held()) return unsentInput();
     }
@@ -1272,15 +1276,15 @@ export class TurnRunner {
 
       // rollback or operation settlement must keep the notes' author until the destination is quiet.
       if (!vetoed)
-        await this.finishActivity(
-          activity,
-          this.compaction.failure ?? result,
-          queued && kind === 'turn' && !this.compaction.failure
-            ? ownsWrites
-            : undefined,
-          bound || continues,
-          shellHeld && !this.host.cancelled(),
-        );
+        await this.finishActivity(activity, this.compaction.failure ?? result, {
+          ownsWrites:
+            queued && kind === 'turn' && !this.compaction.failure
+              ? ownsWrites
+              : undefined,
+          bound: bound || continues,
+          shellHeld: shellHeld && !this.host.cancelled(),
+          pendingReviewPrompt: reviewPrompt !== undefined && back,
+        });
 
       if (result.status === 'completed' && !answer && !back) {
         if (contextCurrent()) {
@@ -1329,7 +1333,7 @@ export class TurnRunner {
 
   private async compactActivity(
     read: MemoryScope | undefined,
-    { queued, bound, continues, placement }: CompactOptions,
+    { queued, bound, continues, placement, reviewPrompt }: CompactOptions,
   ): Promise<TurnResult> {
     const { activity, scope } = await this.host.beginActivity('turn', read);
 
@@ -1366,7 +1370,12 @@ export class TurnRunner {
     if (result.status !== 'failed')
       this.host.failed(result.status !== 'completed');
 
-    await this.finishActivity(activity, result, undefined, bound || continues);
+    await this.finishActivity(activity, result, {
+      bound: bound || continues,
+      // compaction can reach the agent before the prompt does.
+      pendingReviewPrompt: reviewPrompt !== undefined,
+    });
+
     await this.host.save();
 
     if (!this.host.cancelled()) return result;
@@ -1395,9 +1404,17 @@ export class TurnRunner {
   private async finishActivity(
     activity: Activity,
     result: TurnResult,
-    ownsWrites?: () => boolean,
-    bound = false,
-    shellHeld = false,
+    {
+      ownsWrites,
+      bound = false,
+      shellHeld = false,
+      pendingReviewPrompt = false,
+    }: {
+      ownsWrites?: () => boolean;
+      bound?: boolean;
+      shellHeld?: boolean;
+      pendingReviewPrompt?: boolean;
+    } = {},
   ): Promise<void> {
     const conversation = this.host.conversation();
     const completed = result.status === 'completed';
@@ -1407,7 +1424,11 @@ export class TurnRunner {
       this.host.notice(result.error ?? 'Turn interrupted');
 
       // a terminal failure drops any successor review this follow-up has already admitted
-      if (result.status === 'failed' && !(bound && result.exhausted))
+      if (
+        result.status === 'failed' &&
+        !(bound && result.exhausted) &&
+        !pendingReviewPrompt
+      )
         this.host.failed(true);
     }
 
