@@ -87,7 +87,7 @@ The lifecycle, recovery rules and scope are defined in the [rules](docs/rules.md
 
 To verify a macOS package, use a disposable checkout. Run `pnpm build` and `pnpm install:cli <temporary-launcher>` there. Build a package with `pnpm package:macos <parent>` outside the checkout and move the resulting directory to check relocation. From the same disposable checkout, run `pnpm check:package <moved-package-root> <temporary-launcher>`. The check runs both installs with fixture agents, an isolated home and no Node or pnpm on PATH. It verifies the process name, restart, update detection, control and familiar commands, and the checkout build guard.
 
-Checks run on macOS or Ubuntu 24.04 ARM without a native agent login. Witch remains a macOS application. Use the Node version in [.nvmrc](.nvmrc) and check [Corepack's position on PATH](#install) after enabling pnpm. [package.json](package.json) defines the development scripts. On macOS, install the [native build prerequisites](#install). On Ubuntu, install `build-essential`, `python3`, `git`, `perl`, `procps`, `zsh` and `lsof`.
+Checks run on macOS or Ubuntu 24.04 ARM without a native agent login. Witch remains a macOS application. Use the Node version in [.nvmrc](.nvmrc) and check [Corepack's position on PATH](#install-from-a-checkout) after enabling pnpm. [package.json](package.json) defines the development scripts. On macOS, install the [native build prerequisites](#install-from-a-checkout). On Ubuntu, install `build-essential`, `python3`, `git`, `perl`, `procps`, `zsh` and `lsof`.
 
 Run checks as an ordinary user so permission assertions remain effective. On macOS, run them outside a native sandbox, since the opencode familiar tests apply a seatbelt profile of their own. Linux needs `/proc` mounted in the same PID namespace as the test processes. Give Linux containers an init process, such as Docker's `--init`, to reap orphaned test children. With nvm, run from the repository root:
 
@@ -100,7 +100,7 @@ pnpm check
 
 Installing dependencies enables the [pre-commit hook](.husky/pre-commit). It selects staged paths and runs the applicable ESLint, Prettier and React Compiler checks on their working-tree contents. Fix reported errors, using `pnpm format` for formatting, then stage your fixes before retrying the commit. The [ci workflow](.github/workflows/ci.yml) runs the complete `pnpm check` on Linux.
 
-`pnpm check` also builds `dist`. Agents validating a checkout installed as `witch` must use a disposable copy unless an installed rebuild is authorized. Keep `TMPDIR` outside that copy so fixtures that model non-repositories do not inherit its Git identity. Running the app and native checks requires the [installation prerequisites](#install).
+`pnpm check` also builds `dist`. Agents validating a checkout installed as `witch` must use a disposable copy unless an installed rebuild is authorized. Keep `TMPDIR` outside that copy so fixtures that model non-repositories do not inherit its Git identity. Running the app and native checks requires the [installation prerequisites](#install-from-a-checkout).
 
 The CLI tests, the [desktop CLI test](test/cli/cli-desktop.test.ts) included, share one build per run through the same [build script](scripts/build.mjs), so the desktop test's startup deadline measures the compiled executable.
 

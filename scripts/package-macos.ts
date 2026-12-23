@@ -18,6 +18,7 @@ import { pathToFileURL } from 'node:url';
 import { nativeExecutable } from '../src/agents/executable.js';
 import { errorMessage } from '../src/errors.js';
 import { within } from '../src/paths.js';
+import { buildSignals } from './build-signals.js';
 
 const repository = dirname(import.meta.dirname);
 const binding = 'node_modules/fs-ext/build/Release/fs_ext.node';
@@ -209,8 +210,9 @@ if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
 
     // let synchronous children release the staging tree before cleaning it up.
     const stop = new AbortController();
-    process.on('SIGINT', () => stop.abort());
-    process.on('SIGTERM', () => stop.abort());
+
+    for (const signal of buildSignals) process.on(signal, () => stop.abort());
+
     const stage = mkdtempSync(join(parent, '.witch-build-'));
 
     try {

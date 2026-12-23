@@ -91,13 +91,15 @@ test('a relative dependency link cannot reach outside the assembled package', as
   await refused(/Nonportable link: .*escape/);
 });
 
-test.skipIf(process.platform !== 'darwin')(
-  'an interrupted package build cleans up its staging directory',
-  async () => {
+test
+  .skipIf(process.platform !== 'darwin')
+  .each(['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT'])(
+  'a package build interrupted by %s cleans up its staging directory',
+  async (signal) => {
     const parent = await scratch('witch-interrupted-');
 
     const preload = `if (process.argv[1]?.endsWith('/scripts/build.mjs')) {
-    process.kill(process.ppid, 'SIGINT');
+    process.kill(process.ppid, '${signal}');
     process.exit(42);
   }`;
 
