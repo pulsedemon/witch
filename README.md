@@ -179,7 +179,7 @@ Check these native interfaces when upgrading a runtime. Some are experimental or
 | opencode | The built-in `lmstudio` provider's discovery of `127.0.0.1:1234`             | A local familiar's models, with no provider configuration.                   |
 | opencode | LM Studio `/api/v1/models`, `lms ls`, `lms load`, `lms ps`                   | Downloads, loaded instances, context length and idle timeout.                |
 | opencode | `GET /api/event` `session.*` events                                          | A familiar's progress, answer and end.                                       |
-| opencode | `session.execution.failed` error `type`, `status` and `retryAfterMs`         | An out-of-credits refusal and its reset.                                     |
+| opencode | `session.execution.failed` error `type` and `status`                         | A refusal for credits.                                                       |
 
 ### Native protocol fixtures
 

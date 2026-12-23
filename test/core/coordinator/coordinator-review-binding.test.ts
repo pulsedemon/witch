@@ -17,7 +17,9 @@ import { TurnGate } from '../../fixtures/agent.js';
 import { git } from '../../fixtures/coordination.js';
 import { when } from '../../fixtures/coordinator.js';
 import {
+  claudeRoute,
   followUps,
+  gatedReview,
   harness,
   names,
   reported,
@@ -428,16 +430,17 @@ test('patch and typed Git reviews route from the staging directory with the chec
   assert.deepEqual(launched.slice(1), [dirname(h.rounds[1]!.cwd)]);
 });
 
-test("a working-tree review from a directory where opencode can't launch keeps the seat opencode would take on its runtime", async (t) => {
-  // any launchable path installs opencode for routing, which never runs it here
+/** any launchable path installs opencode for routing, which never runs it here. */
+function installOpencode(t: Parameters<typeof harness>[0]) {
   vi.stubEnv('WITCH_OPENCODE_EXECUTABLE', process.execPath);
 
   t.onTestFinished(() => {
     vi.unstubAllEnvs();
   });
+}
 
-  const h = await harness(t);
-
+/** Codex over the mark at which an unruled review hands its seat to opencode, with the policy that routes it. */
+async function codexOverHalf(h: Harness) {
   // a versioned model on each fixture runtime, which a family resolves to and which runs the review effort
   for (const agent of [h.claude, h.codex])
     agent.catalog.splice(0, 2, {
@@ -452,11 +455,16 @@ test("a working-tree review from a directory where opencode can't launch keeps t
     limits: [{ window: '7D', percent: 60, observedAt: Date.now() }],
   });
 
-  const policy = {
+  return {
     ...defaultPolicy,
     families: { ...defaultPolicy.families, claude: 'big', codex: 'big' },
   };
+}
 
+test("a working-tree review from a directory where opencode can't launch keeps the seat opencode would take on its runtime", async (t) => {
+  installOpencode(t);
+  const h = await harness(t);
+  const policy = await codexOverHalf(h);
   const refused = "opencode can't start in this directory";
   const checked: string[] = [];
 
@@ -487,4 +495,42 @@ test("a working-tree review from a directory where opencode can't launch keeps t
     checked,
     h.rounds.map(({ cwd }) => dirname(cwd)),
   );
+});
+
+test('an opencode reviewer refused for credits marks opencode, so the next review route keeps its seat on Codex', async (t) => {
+  installOpencode(t);
+
+  const { h, reviewing, workers } = await gatedReview(t, [
+    claudeRoute,
+    { runtime: 'opencode', model: 'z-ai/glm-5.3', reason: 'test' },
+  ]);
+
+  await workers[1]!.publish(
+    'failed',
+    'This request would exceed your available credits given your current in-flight requests.',
+    {},
+  );
+
+  await Promise.all(workers.map(({ exit }) => exit()));
+  assert.equal(await reviewing, false);
+  await settled(h);
+  const policy = await codexOverHalf(h);
+
+  const outcome = await router(
+    h.coordinator,
+    { read: async () => policy },
+    (deadline) => h.coordination.routingDemand(deadline),
+    async () => ({ opencode: true }),
+  )({ kind: 'route', work: 'review' });
+
+  assert.ok(outcome.kind === 'route', JSON.stringify(outcome));
+
+  assert.deepEqual(
+    outcome.routes.map(({ runtime }) => runtime),
+    ['claude', 'codex'],
+  );
+
+  assert.deepEqual(outcome.dropped, [
+    { runtime: 'opencode', reason: 'opencode ran out of usage' },
+  ]);
 });

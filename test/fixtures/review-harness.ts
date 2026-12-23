@@ -4,7 +4,7 @@ import { constants, writeFileSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { TestContext } from 'vitest';
-import type { Usage } from '../../src/agents/types.js';
+import type { ExhaustedLimit, Usage } from '../../src/agents/types.js';
 import type {
   Reviewer,
   ReviewerResult,
@@ -23,7 +23,7 @@ import { when } from './coordinator.js';
 import { scratch } from './scratch.js';
 import { eventLog, written } from './within.js';
 
-type ReviewerRoute = Routed & { runtime: 'claude' | 'codex' };
+type ReviewerRoute = Routed & { runtime: 'claude' | 'codex' | 'opencode' };
 
 export const claudeRoute: ReviewerRoute = {
   runtime: 'claude',
@@ -461,8 +461,9 @@ read -r _ <&3`;
         assert.equal(registration.kind, 'familiar-registered');
 
         const publish = async (
-          status: 'completed' | 'stopped',
+          status: 'completed' | 'stopped' | 'failed',
           report: string,
+          exhausted?: ExhaustedLimit,
         ) => {
           await writeFile(reportFile, report);
 
@@ -470,7 +471,12 @@ read -r _ <&3`;
             kind: 'familiar-update',
             run,
             sequence: 1,
-            progress: { status, model, report },
+            progress: {
+              status,
+              model,
+              report,
+              ...(exhausted && { exhausted }),
+            },
           });
 
           assert.equal(reply.kind, 'familiar-updated');

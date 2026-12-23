@@ -40,7 +40,6 @@ const eventSchema = z.discriminatedUnion('type', [
       message: z.string(),
       /** the provider's HTTP status, when the failure came from a response. */
       status: z.number().optional(),
-      retryAfterMs: z.number().optional(),
     }),
   }),
   sessionEvent('session.execution.interrupted', { reason: z.string() }),

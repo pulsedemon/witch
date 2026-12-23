@@ -110,11 +110,13 @@ const failures = {
     message: 'Insufficient credits',
     status: 402,
   },
-  'quota-reset': {
+  // OpenRouter's answer while earlier requests hold the credits, with its Retry-After
+  'quota-in-flight': {
     type: 'provider.quota',
-    message: 'Insufficient credits',
+    message:
+      'This request would exceed your available credits given your current in-flight requests. Retry after in-flight requests settle, or add credits.',
     status: 402,
-    retryAfterMs: 3_600_000,
+    retryAfterMs: 30_000,
   },
   // an upstream's quota answer that OpenRouter relays as 429
   'quota-429': {
