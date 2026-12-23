@@ -1,7 +1,19 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdir, readdir, symlink, writeFile } from 'node:fs/promises';
+import files, {
+  chmod,
+  lstat,
+  readFile,
+  readlink,
+  mkdir,
+  readdir,
+  rename,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
+import { runCommand } from '../../src/core/repository/command.js';
 import type { Run } from '../../src/core/repository/repository.js';
 import { spawnWorktrees } from '../../src/cli/spawn.js';
 import { git } from '../fixtures/git.js';
@@ -29,7 +41,382 @@ async function ignoredEnv(main: string) {
   await writeFile(join(main, '.env.local'), 'local');
 }
 
+async function stageSubmodule(repo: string, path: string) {
+  const head = await git(repo, 'rev-parse', 'HEAD');
+  await git(repo, 'update-index', '--add', '--cacheinfo', '160000', head, path);
+}
+
 const isAdd = (args: string[]) => args[0] === 'worktree' && args[1] === 'add';
+
+async function missingParent() {
+  const { main, slot } = await checkout();
+  await writeFile(join(main, '.gitignore'), 'cache/vendor/\n');
+  await git(main, 'add', '.gitignore');
+  await stageSubmodule(main, 'cache/vendor/sdk');
+  await git(main, 'commit', '-m', 'submodule');
+  await git(main, 'push');
+  await git(main, 'rm', '--cached', 'cache/vendor/sdk');
+  const source = join(main, 'cache', 'vendor');
+  await mkdir(source, { recursive: true });
+  // the tracked sibling makes Git list cache/vendor/ on its own.
+  await writeFile(join(main, 'cache', 'tracked'), '');
+  await git(main, 'add', 'cache/tracked');
+  await hook(main, 'rmdir cache/vendor/sdk cache/vendor cache');
+
+  return { main, slot, source, target: join(slot(1), 'cache', 'vendor') };
+}
+
+test('a missing submodule keeps aliases on its volume out of the copy', async () => {
+  const { main, slot } = await checkout();
+  await writeFile(join(main, '.gitignore'), '*.md\n');
+  await git(main, 'add', '.gitignore');
+  await stageSubmodule(main, 'license.md');
+  await git(main, 'commit', '-m', 'submodule');
+  await git(main, 'push');
+  await git(main, 'rm', '--cached', 'license.md');
+  await writeFile(join(main, 'licenſe.md'), 'keep only when distinct');
+  const alias = await exists(join(main, 'license.md'));
+  await hook(main, 'rmdir license.md');
+
+  const { slots } = await spawnWorktrees(main, 1, {
+    run: recording().run,
+    live,
+  });
+
+  assert.equal(slots[0]!.error, undefined);
+  assert.equal(await exists(join(slot(1), 'licenſe.md')), !alias);
+  assert.equal(await exists(join(slot(1), 'license.md')), false);
+
+  assert.deepEqual(
+    (await readdir(slot(1))).filter((name) => name.startsWith('.witch-names-')),
+    [],
+  );
+});
+
+test('existing children behind an outside link need no copy and keep the prompt', async () => {
+  const { root, main, slot } = await checkout();
+  await mkdir(join(root, 'outside', 'cache'), { recursive: true });
+  await writeFile(join(root, 'outside', 'cache', 'held'), 'original');
+  await mkdir(join(main, 'config', 'cache'), { recursive: true });
+  await writeFile(join(main, 'config', 'tracked'), '');
+  await writeFile(join(main, 'config', 'cache', 'held'), 'copy');
+  await writeFile(join(main, '.gitignore'), 'config/cache/\n');
+  await git(main, 'add', '.');
+  await git(main, 'commit', '-m', 'config');
+  await git(main, 'push');
+  await hook(main, 'mv config saved && ln -s ../outside config');
+  const { run, osascriptArgs } = recording();
+
+  const { slots } = await spawnWorktrees(main, 1, {
+    run,
+    live,
+    prompt: 'start',
+  });
+
+  assert.equal(slots[0]!.error, undefined);
+  assert.match(osascriptArgs()[0]![2]!, /WITCH_SPAWNED=/);
+
+  assert.equal(
+    await readFile(join(slot(1), 'config', 'cache', 'held'), 'utf8'),
+    'original',
+  );
+});
+
+test('a missing parent keeps eligible siblings without reading the submodule', async () => {
+  const { main, source, target } = await missingParent();
+  await mkdir(join(source, 'sdk'));
+  await writeFile(join(source, 'sdk', 'private'), '', { mode: 0 });
+  await writeFile(join(source, 'keep'), 'eligible');
+  await symlink('keep', join(source, 'link'));
+  await runCommand('mkfifo', ['pipe'], { cwd: source, timeout: 60000 });
+  await mkdir(join(source, 'nested'));
+  await writeFile(join(source, 'nested', '.git'), 'gitdir: elsewhere');
+  await mkdir(join(source, 'venv'));
+  await writeFile(join(source, 'venv', 'pyvenv.cfg'), '');
+  await mkdir(join(source, '.godot'));
+
+  const { slots } = await spawnWorktrees(main, 1, {
+    run: recording().run,
+    live,
+  });
+
+  assert.equal(slots[0]!.error, undefined);
+  assert.deepEqual((await readdir(target)).sort(), ['keep', 'link', 'pipe']);
+  assert.equal(await readFile(join(target, 'keep'), 'utf8'), 'eligible');
+  assert.equal(await readlink(join(target, 'link')), 'keep');
+  assert.ok((await lstat(join(target, 'pipe'))).isFIFO());
+});
+
+test('a directory that appears as spawn claims the missing parent stays untouched', async () => {
+  const { main, source, target } = await missingParent();
+  await writeFile(join(source, 'copy'), '');
+  const create = files.mkdir;
+
+  const spy = vi
+    .spyOn(files, 'mkdir')
+    .mockImplementation(async (...args: Parameters<typeof files.mkdir>) => {
+      if (String(args[0]) === target) {
+        await create(target);
+        await writeFile(join(target, 'hook'), '');
+      }
+
+      return create(...args);
+    });
+
+  syncBuiltinESMExports();
+
+  try {
+    const { slots } = await spawnWorktrees(main, 1, {
+      run: recording().run,
+      live,
+    });
+
+    assert.equal(slots[0]!.error, undefined);
+    assert.deepEqual(await readdir(target), ['hook']);
+  } finally {
+    spy.mockRestore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('a directory already at a leaf is never used as a cp container', async () => {
+  const { main, source, target } = await missingParent();
+  await writeFile(join(source, 'one'), 'first');
+  await writeFile(join(source, 'two'), 'second');
+  const { run: recorded } = recording();
+  let held: string | undefined;
+
+  const run: Run = async (command, args, options) => {
+    if (command === 'cp' && !held) {
+      held = join(target, args.at(-1) === join(target, 'one') ? 'two' : 'one');
+      await mkdir(held);
+    }
+
+    return recorded(command, args, options);
+  };
+
+  const { slots } = await spawnWorktrees(main, 1, { run, live });
+  assert.equal(slots[0]!.error, undefined);
+  assert.ok(held);
+  assert.deepEqual(await readdir(held), []);
+  assert.deepEqual((await readdir(target)).sort(), ['one', 'two']);
+});
+
+test.runIf(process.platform === 'linux')(
+  'a missing parent keeps raw file, link and FIFO names including a trailing newline',
+  async () => {
+    const { main, source, target } = await missingParent();
+
+    const raw = (dir: string, kind: string) =>
+      Buffer.concat([Buffer.from(join(dir, kind)), Buffer.from([255, 10])]);
+
+    await writeFile(raw(source, 'file'), 'bytes');
+    const link = Buffer.from([255, 10]);
+    await symlink(link, raw(source, 'link'));
+
+    await runCommand(
+      '/bin/sh',
+      [
+        '-c',
+        String.raw`mkfifo "pipe$(printf '\377')
+"`,
+      ],
+      { cwd: source, timeout: 60000 },
+    );
+
+    const { run: recorded } = recording();
+
+    const run: Run = (command, args, options) =>
+      command === '/bin/sh'
+        ? runCommand(command, args, options)
+        : recorded(command, args, options);
+
+    const { slots } = await spawnWorktrees(main, 1, { run, live });
+    assert.equal(slots[0]!.error, undefined);
+    assert.equal(await readFile(raw(target, 'file'), 'utf8'), 'bytes');
+
+    assert.deepEqual(
+      await readlink(raw(target, 'link'), { encoding: 'buffer' }),
+      link,
+    );
+
+    assert.ok((await lstat(raw(target, 'pipe'))).isFIFO());
+  },
+);
+
+test('an upstream submodule stays empty through both its own path and a tracked alias', async () => {
+  const { root, main, origin, slot } = await checkout();
+  await writeFile(join(main, '.gitignore'), 'cache/\n*.local\n');
+  await mkdir(join(main, 'config'));
+  await writeFile(join(main, 'config', 'tracked'), '');
+  await git(main, 'add', '.');
+  await git(main, 'commit', '-m', 'config');
+  await git(main, 'push');
+  await mkdir(join(main, 'cache', 'sdk'), { recursive: true });
+  await writeFile(join(main, 'cache', 'sdk', 'direct'), '');
+  await writeFile(join(main, 'cache', 'sibling'), '');
+  await writeFile(join(main, 'config', 'alias.local'), '');
+  const other = join(root, 'other');
+  await git(root, 'clone', origin, other);
+  await git(other, 'rm', '-rq', 'config');
+  await symlink('cache/sdk', join(other, 'config'));
+  await git(other, 'add', 'config');
+  await stageSubmodule(other, 'cache/sdk');
+  await git(other, 'commit', '-m', 'submodule');
+  await git(other, 'push');
+
+  const { slots } = await spawnWorktrees(main, 1, {
+    run: recording().run,
+    live,
+  });
+
+  assert.equal(slots[0]!.error, undefined);
+  assert.deepEqual(await readdir(join(slot(1), 'cache', 'sdk')), []);
+  assert.equal(await exists(join(slot(1), 'cache', 'sibling')), true);
+});
+
+test('a non-UTF-8 submodule name leaves a literal replacement character distinct', async () => {
+  const { main, slot } = await checkout();
+  await writeFile(join(main, '.gitignore'), '*.local\n');
+  await git(main, 'add', '.gitignore');
+  await git(main, 'commit', '-m', 'ignores');
+  await git(main, 'push');
+  await writeFile(join(main, '\ufffd.local'), 'keep');
+
+  // stage the raw byte without asking the filesystem to create an invalid UTF-8 name.
+  await hook(
+    main,
+    String.raw`printf '160000 %s\t\377.local\n' "$(git rev-parse HEAD)" | git update-index --index-info`,
+  );
+
+  const { slots } = await spawnWorktrees(main, 1, {
+    run: recording().run,
+    live,
+  });
+
+  assert.equal(slots[0]!.error, undefined);
+  assert.equal(await exists(join(slot(1), '\ufffd.local')), true);
+});
+
+test('an excluded source behind a link outside the slot causes no copy error', async () => {
+  const { root, main, slot } = await checkout();
+  await mkdir(join(root, 'outside'));
+  await mkdir(join(main, 'config', '.godot'), { recursive: true });
+  await writeFile(join(main, '.gitignore'), '.godot/\n');
+  await writeFile(join(main, 'config', 'tracked'), '');
+  await writeFile(join(main, 'config', '.godot', 'ignored'), '');
+  await git(main, 'add', '.');
+  await git(main, 'commit', '-m', 'config');
+  await git(main, 'push');
+  await hook(main, 'mv config original && ln -s ../outside config');
+
+  const { slots } = await spawnWorktrees(main, 1, {
+    run: recording().run,
+    live,
+  });
+
+  assert.equal(slots[0]!.error, undefined);
+  assert.deepEqual(await readdir(join(slot(1), 'config')), []);
+});
+
+test('an ignored link cannot replace a missing parent of an indexed submodule', async () => {
+  const { main, slot } = await checkout();
+  await writeFile(join(main, '.gitignore'), 'cache/\n');
+  await git(main, 'add', '.gitignore');
+  await stageSubmodule(main, 'cache/vendor/sdk');
+  await git(main, 'commit', '-m', 'submodule');
+  await git(main, 'push');
+  await git(main, 'rm', '--cached', 'cache/vendor/sdk');
+  await mkdir(join(main, 'cache'));
+  await symlink(main, join(main, 'cache', 'vendor'));
+  await writeFile(join(main, 'cache', 'keep'), '');
+  await hook(main, 'rmdir cache/vendor/sdk cache/vendor cache');
+
+  const { slots } = await spawnWorktrees(main, 1, {
+    run: recording().run,
+    live,
+  });
+
+  assert.equal(slots[0]!.error, undefined);
+  assert.deepEqual(await readdir(join(slot(1), 'cache')), ['keep']);
+});
+
+test('a directory copy omits a worktree whose .git link resolves to a file and keeps a clone', async () => {
+  const { root, main, slot } = await checkout();
+  await writeFile(join(main, '.gitignore'), 'tools/\n');
+  await git(main, 'add', '.gitignore');
+  await git(main, 'commit', '-m', 'ignores');
+  await git(main, 'push');
+  const tools = join(main, 'tools');
+  await mkdir(join(tools, 'linked'), { recursive: true });
+  await writeFile(join(root, 'gitfile'), `gitdir: ${join(main, '.git')}\n`);
+  await symlink(join(root, 'gitfile'), join(tools, 'linked', '.git'));
+  await git(tools, 'init', 'clone');
+
+  const { slots } = await spawnWorktrees(main, 1, {
+    run: recording().run,
+    live,
+  });
+
+  assert.equal(slots[0]!.error, undefined);
+  assert.deepEqual(await readdir(join(slot(1), 'tools')), ['clone']);
+
+  assert.equal(
+    await exists(join(slot(1), 'tools', 'clone', '.git', 'HEAD')),
+    true,
+  );
+});
+
+test('a worktree moved after find reports its .git file still leaves no copy', async () => {
+  const { root, main, slot } = await checkout();
+  await writeFile(join(main, '.gitignore'), 'tools/\n');
+  await git(main, 'add', '.gitignore');
+  await git(main, 'commit', '-m', 'ignores');
+  await git(main, 'push');
+  const tools = join(main, 'tools');
+  const gitfile = `gitdir: ${join(main, '.git')}\n`;
+  await mkdir(join(tools, 'nested'), { recursive: true });
+  await writeFile(join(tools, 'nested', '.git'), gitfile);
+  await mkdir(join(tools, 'upper'));
+  await writeFile(join(tools, 'upper', '.GIT'), gitfile);
+  const upperIsGit = await exists(join(tools, 'upper', '.git'));
+
+  if (!upperIsGit) await symlink('.git', join(main, '.GIT'));
+
+  await writeFile(join(tools, 'keep'), '');
+  const { run: recorded } = recording();
+
+  const run: Run = async (command, args, options) => {
+    const result = await recorded(command, args, options);
+
+    if (command === 'find') await rename(tools, join(root, 'moved'));
+
+    return result;
+  };
+
+  const { slots } = await spawnWorktrees(main, 1, { run, live });
+  assert.equal(slots[0]!.error, undefined);
+  assert.equal(await exists(join(root, 'moved', 'nested', '.git')), true);
+
+  assert.deepEqual(
+    (await readdir(join(slot(1), 'tools'))).sort(),
+    upperIsGit ? ['keep'] : ['keep', 'upper'],
+  );
+});
+
+test('an unreadable slot index stops seeding before the first copy', async () => {
+  const { main, slot } = await checkout();
+  await ignoredEnv(main);
+  await hook(main, 'echo broken > "$(git rev-parse --git-path index)"');
+
+  const { slots } = await spawnWorktrees(main, 1, {
+    run: recording().run,
+    live,
+  });
+
+  assert.match(slots[0]!.error!, /ls-files --stage/);
+  assert.equal(await exists(join(slot(1), '.env.local')), false);
+});
 
 test('a file the post-checkout hook wrote survives the cleanup, which still removes a copy', async () => {
   const { main, slot } = await checkout();
