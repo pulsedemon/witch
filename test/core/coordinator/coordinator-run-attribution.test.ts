@@ -81,10 +81,18 @@ test("notes from a run that starts while recovery holds an earlier run's notes a
   await f.emit(failed, state('idle'));
   await f.coordinator.send('Next');
   assert.equal(f.coordinator.snapshot.phase, 'recovery');
-  // the conversation isn't idle, so this run isn't tracked
+  const before = await f.published();
   await f.emit(state('running'));
   await writeFile(join(f.notes, 'second.md'), 'written by the second run\n');
   await f.emit(failed, state('idle'));
+  await f.coordinator.recoverMemory('accept');
+  assert.equal(await f.published(), before);
+
+  assert.match(
+    f.coordinator.snapshot.recovery!.diff,
+    /written by the second run/,
+  );
+
   await f.coordinator.recoverMemory('accept');
   assert.equal(await f.recovered(), manualRecovery);
 });
@@ -103,7 +111,7 @@ test('a failed run that started with pending notes leaves them recovered as manu
 
 test("a run that starts while recovery commits an earlier run's notes leaves them pending as manual", async (context) => {
   const f = await idleClaude(context);
-  const commit = Workspace.prototype.commit;
+  const commit = Workspace.prototype.commitCaptured;
   await f.run();
   await writeFile(join(f.notes, 'first.md'), 'written by the first run\n');
   await f.emit(failed, state('idle'));
@@ -111,15 +119,21 @@ test("a run that starts while recovery commits an earlier run's notes leaves the
   assert.equal(f.coordinator.snapshot.phase, 'recovery');
   const committed = Promise.withResolvers<void>();
 
-  vi.spyOn(f.workspace, 'commit').mockImplementationOnce(async function (
-    this: Workspace,
-    ...args: Parameters<Workspace['commit']>
-  ) {
-    await f.emit(state('running'));
-    await writeFile(join(f.notes, 'second.md'), 'written by the second run\n');
+  vi.spyOn(f.workspace, 'commitCaptured').mockImplementationOnce(
+    async function (
+      this: Workspace,
+      ...args: Parameters<Workspace['commitCaptured']>
+    ) {
+      await f.emit(state('running'));
 
-    return commit.apply(this, args).finally(committed.resolve);
-  });
+      await writeFile(
+        join(f.notes, 'second.md'),
+        'written by the second run\n',
+      );
+
+      return commit.apply(this, args).finally(committed.resolve);
+    },
+  );
 
   const before = await f.published();
   const accepting = f.coordinator.recoverMemory('accept');

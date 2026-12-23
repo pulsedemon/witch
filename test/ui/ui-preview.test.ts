@@ -1026,6 +1026,7 @@ for (const page of ['help', 'recovery', 'approval'] as const)
                 phase: 'recovery',
                 recovery: {
                   kind: 'pending',
+                  identity: 'shown',
                   root: '/work',
                   paths: [],
                   diff: history.text,

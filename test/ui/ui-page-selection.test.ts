@@ -210,7 +210,13 @@ test('a wrapped note copies source spaces across rows while recovery diff rows s
   const diff = await mount(
     {
       phase: 'recovery',
-      recovery: { kind: 'pending', root: '/work', paths: [], diff: '+abcdef' },
+      recovery: {
+        kind: 'pending',
+        identity: 'shown',
+        root: '/work',
+        paths: [],
+        diff: '+abcdef',
+      },
     },
     7,
     40,
@@ -359,7 +365,13 @@ const long = Array.from({ length: 80 }, (_, row) => `row ${row + 1}`).join(
 test('wheel, drag and copy in one read use the latest page scroll position', async () => {
   const mounted = await mount({
     phase: 'recovery',
-    recovery: { kind: 'pending', root: '/work', paths: [], diff: long },
+    recovery: {
+      kind: 'pending',
+      identity: 'shown',
+      root: '/work',
+      paths: [],
+      diff: long,
+    },
   });
 
   try {
@@ -380,7 +392,14 @@ test('wheel, drag and copy in one read use the latest page scroll position', asy
 });
 
 test('a batched replacement recovery cannot retain a matching range, click run or edge drag', async () => {
-  const a = { kind: 'pending' as const, root: '/work', paths: [], diff: long };
+  const a = {
+    kind: 'pending' as const,
+    identity: 'shown',
+    root: '/work',
+    paths: [],
+    diff: long,
+  };
+
   const mounted = await mount({ phase: 'recovery', recovery: a });
   const { ui, coordinator, copied } = mounted;
 
@@ -438,7 +457,13 @@ for (const edge of ['top', 'bottom'] as const) {
   test(`a held page ${edge} scroll advances on ticks and ends on release, lost motion or unmount`, async () => {
     const mounted = await mount({
       phase: 'recovery',
-      recovery: { kind: 'pending', root: '/work', paths: [], diff: long },
+      recovery: {
+        kind: 'pending',
+        identity: 'shown',
+        root: '/work',
+        paths: [],
+        diff: long,
+      },
     });
 
     const { ui } = mounted;
@@ -747,5 +772,44 @@ test('an MCP request covering a page owns copying before and after both view tra
     assert.deepEqual(mounted.calls, []);
   } finally {
     await change(ui.unmount);
+  }
+});
+
+test('a request that covers recovery before the next frame blocks copying the recovery selection', async () => {
+  const text = '+memory recovery line';
+
+  const mounted = await mount({
+    phase: 'recovery',
+    recovery: {
+      kind: 'pending',
+      identity: 'shown',
+      root: '/work',
+      paths: [],
+      diff: text,
+    },
+  });
+
+  const { ui, coordinator, copied } = mounted;
+
+  try {
+    await advance(600);
+    await write(ui, dragText(ui, text));
+
+    await change(() => {
+      coordinator.publish({
+        nativeRunning: true,
+        requests: [
+          { id: 'r', kind: 'approval', title: 'rm -rf build', detail: '{}' },
+        ],
+      });
+
+      ui.stdin.write(CMD_C);
+    });
+
+    await advance(40);
+    assert.ok(ui.text().includes('rm -rf build'), ui.text());
+    assert.deepEqual(copied, []);
+  } finally {
+    ui.unmount();
   }
 });

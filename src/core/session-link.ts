@@ -14,6 +14,7 @@ import type { MemoryScope } from '../memory/memory.js';
 import type { Workspace } from '../memory/workspace.js';
 import { nativeProcessKeys, processReports } from '../persistence/process.js';
 import type { ConversationStore, StateStore } from '../persistence/store.js';
+import type { Activity } from './activity.js';
 import { stoppedActivity } from './background-activity.js';
 import { interruptedFamiliarContext } from './handoff.js';
 import type { Coordinator } from './coordinator.js';
@@ -142,8 +143,34 @@ export class SessionLink {
     this.host.publish({ phase: 'error', error: this.unconfirmed.message });
   }
 
+  /** keep the admitted input until its writer finishes, without starting it after a stop. */
+  async beginActivity<T>(
+    kind: Activity['kind'],
+    setup: () => Promise<T>,
+    stopped: () => boolean,
+  ) {
+    const work = async () => {
+      const ownsWrites = this.memoryOwner();
+
+      return { ...(await setup()), ownsWrites };
+    };
+
+    if (kind === 'memory-edit' || !this.host.snapshot().nativeRunning)
+      return this.settlement.exclusive(work);
+
+    const result = await this.settlement.run(async (beside) => {
+      if (beside || stopped()) return;
+
+      return work();
+    });
+
+    if (result === undefined) throw new Refusal('Memory setup canceled');
+
+    return result;
+  }
+
   /** tracks independent writes through staging; later worktree edits cannot change the captured tree. */
-  memoryOwner(): () => boolean {
+  private memoryOwner(): () => boolean {
     const starts = this.independentWrites;
 
     const noBackgroundWriter = () => {

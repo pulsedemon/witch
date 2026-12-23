@@ -1330,6 +1330,9 @@ for (const laterWriter of [
         );
 
         onEvent({ type: 'running', running: false });
+        // the writer changed the preview, so the first accept only shows it again
+        await current.recoverMemory('accept');
+        assert.match(current.snapshot.recovery!.diff, /a separate writer/);
       }
 
       if (laterWriter === 'none') {

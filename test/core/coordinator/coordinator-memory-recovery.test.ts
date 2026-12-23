@@ -1,8 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import {
+  chmod,
+  mkdir,
+  readFile,
+  rename,
+  symlink,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 import { test, vi } from 'vitest';
 import { promisify } from 'node:util';
 import { Coordinator } from '../../../src/core/coordinator.js';
@@ -14,6 +22,7 @@ import {
   readRecord,
   stranded,
 } from '../../fixtures/coordinator.js';
+import { exhaustion } from '../../fixtures/coordinator-exhaustion.js';
 import { passThrough, identity } from '../../fixtures/git.js';
 import { within } from '../../fixtures/within.js';
 import {
@@ -30,6 +39,8 @@ test('an agent-created nested repository is refused on accept and removed on dis
     const nested = join(workspace().root, await note(), '..', 'nested');
     await mkdir(nested);
     await promisify(execFile)('git', ['init', '--quiet', nested]);
+    const child = join(nested, 'child.md');
+    await writeFile(child, 'old');
 
     await assert.rejects(
       coordinator.recoverMemory('accept'),
@@ -37,6 +48,9 @@ test('an agent-created nested repository is refused on accept and removed on dis
     );
 
     assert.equal(coordinator.snapshot.recovery?.kind, 'pending');
+    await writeFile(child, 'new');
+    await coordinator.recoverMemory('discard');
+    assert.equal(await readFile(child, 'utf8'), 'new');
     await coordinator.recoverMemory('discard');
     assert.equal(coordinator.snapshot.phase, 'idle');
     assert.equal(await workspace().isDirty(), false);
@@ -606,6 +620,541 @@ test('the memory view reads accepted memory, and links into the worktree only wh
     assert.equal(behind.root, undefined);
     await coordinator.send('Next');
     assert.equal((await coordinator.memoryView()).root, workspace().root);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+for (const decision of ['accept', 'discard'] as const) {
+  test(`a stale ${decision} shows the new notes and leaves them for a second decision`, async () => {
+    const { coordinator, a, workspace, memory, note } = await fixture();
+
+    try {
+      a.interruptNext = true;
+      await coordinator.send('remember-port');
+      const before = await workspace().revision();
+      const path = await note();
+      const file = join(workspace().root, path);
+      await writeFile(file, 'later edit\n');
+      await coordinator.recoverMemory(decision);
+      assert.match(coordinator.snapshot.recovery!.diff, /later edit/);
+      assert.equal(await workspace().revision(), before);
+      assert.equal(await readFile(file, 'utf8'), 'later edit\n');
+      await coordinator.recoverMemory(decision);
+      assert.equal(coordinator.snapshot.phase, 'idle');
+      assert.equal(await workspace().isDirty(), false);
+
+      if (decision === 'accept')
+        assert.equal(await memory.read(main, path), 'later edit\n');
+      else assert.equal(await workspace().revision(), before);
+    } finally {
+      await coordinator.close();
+    }
+  });
+}
+
+test('a native run starting at edit admission prevents a worktree fast-forward', async () => {
+  const f = await fixture(async () => assert.fail('editor opened'));
+  const { coordinator, a, workspace } = f;
+
+  try {
+    await coordinator.send('Start');
+    const before = await workspace().revision();
+    await publishOutside(f, { 'global/new.md': 'outside' });
+    const { options } = a.sessions.at(-1)!;
+
+    const off = coordinator.subscribe(() => {
+      if (coordinator.snapshot.phase !== 'editing') return;
+
+      off();
+      options.onEvent({ type: 'running', running: true });
+    });
+
+    const editing = assert.rejects(coordinator.editMemory(), /native run/);
+    await coordinator['link'].settlement.reached(coordinator['task']);
+    options.onEvent({ type: 'running', running: false });
+    await editing;
+    assert.equal(await workspace().revision(), before);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+for (const kind of ['pending', 'conflict'] as const) {
+  test(`an active run blocks resets during ${kind} recovery`, async () => {
+    const f = await fixture();
+    const { coordinator, a, workspace } = f;
+    const gate = new TurnGate();
+
+    try {
+      a.failNext = kind === 'pending';
+      a.gate = gate;
+      const sending = coordinator.send('remember:mine');
+      await gate.entered;
+
+      if (kind === 'conflict')
+        await publishOutside(f, { [await f.notes()]: 'theirs' });
+
+      gate.open();
+      await sending;
+      assert.equal(coordinator.snapshot.recovery?.kind, kind);
+      const { options } = a.sessions.at(-1)!;
+      const before = await workspace().revision();
+      const shown = coordinator.snapshot.recovery!.diff;
+
+      const decisions =
+        kind === 'conflict'
+          ? (['keep', 'discard'] as const)
+          : (['discard'] as const);
+
+      for (const decision of decisions) {
+        options.onEvent({ type: 'running', running: true });
+
+        const blocked = assert.rejects(
+          coordinator.recoverMemory(decision),
+          /native run/,
+        );
+
+        await coordinator['link'].settlement.reached(coordinator['task']);
+        options.onEvent({ type: 'running', running: false });
+        await blocked;
+        assert.equal(await workspace().revision(), before);
+        assert.equal(coordinator.snapshot.recovery?.kind, kind);
+        assert.equal(coordinator.snapshot.recovery?.diff, shown);
+      }
+    } finally {
+      gate.open();
+      await coordinator.close();
+    }
+  });
+}
+
+test('keep mine leaves a newer note pending before resolving the conflict', async () => {
+  const f = await fixture();
+
+  try {
+    const target = await stranded(f, { 'global/a.md': 'mine' });
+    await target.files.close();
+    await publishOutside(f, { 'global/a.md': 'theirs' });
+    await f.coordinator.selectConversation(target.id);
+    assert.equal(f.coordinator.snapshot.recovery?.kind, 'conflict');
+    const path = join(target.memory.root, 'global/late.md');
+    await writeFile(path, 'newer');
+    await f.coordinator.recoverMemory('keep');
+    assert.equal(f.coordinator.snapshot.recovery?.kind, 'pending');
+    assert.equal(await readFile(path, 'utf8'), 'newer');
+  } finally {
+    await f.coordinator.close();
+  }
+});
+
+for (const decision of ['accept', 'discard'] as const) {
+  test(`a stale ${decision} cannot act on replacement bytes with the same UTF-8 rendering`, async () => {
+    const { coordinator, a, workspace, note } = await fixture();
+
+    try {
+      a.interruptNext = true;
+      await coordinator.send('remember-port');
+      const before = await workspace().revision();
+      const file = join(workspace().root, await note());
+      await writeFile(file, Buffer.from([0x80]));
+      await coordinator.recoverMemory(decision);
+      await writeFile(file, Buffer.from([0x81]));
+      await coordinator.recoverMemory(decision);
+      assert.equal(coordinator.snapshot.phase, 'recovery');
+      assert.equal(await workspace().revision(), before);
+      assert.deepEqual(await readFile(file), Buffer.from([0x81]));
+    } finally {
+      await coordinator.close();
+    }
+  });
+}
+
+test('a note changed during staging needs another accept', async () => {
+  const { coordinator, a, workspace, memory, note, hook } = await fixture();
+
+  try {
+    a.interruptNext = true;
+    await coordinator.send('remember-port');
+    const before = await workspace().revision();
+    const path = await note();
+    const index = () => memory.git(workspace().root, ['write-tree']);
+    const original = await index();
+
+    hook.current = async (args, run) => {
+      if (args[0] === 'add') {
+        hook.current = passThrough;
+        await writeFile(join(workspace().root, path), 'during staging');
+      }
+
+      return run();
+    };
+
+    await coordinator.recoverMemory('accept');
+    assert.equal(await workspace().revision(), before);
+    assert.equal(await index(), original);
+    assert.match(coordinator.snapshot.recovery!.diff, /during staging/);
+    await coordinator.recoverMemory('accept');
+    assert.equal(await memory.read(main, path), 'during staging');
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('an unreadable note needs a fresh discard and cannot be accepted', async () => {
+  const { coordinator, a, workspace, note } = await fixture();
+
+  try {
+    a.interruptNext = true;
+    await coordinator.send('remember-port');
+    const path = join(workspace().root, await note());
+    await chmod(path, 0);
+    await coordinator.recoverMemory('discard');
+
+    assert.match(
+      coordinator.snapshot.recovery!.diff,
+      /Cannot read pending notes/,
+    );
+
+    assert.equal(coordinator.snapshot.recovery?.discardOnly, true);
+    assert.equal(coordinator.snapshot.recovery?.confirmDiscard, true);
+
+    await assert.rejects(
+      coordinator.recoverMemory('accept'),
+      /Permission denied|unable to index/i,
+    );
+
+    await coordinator.recoverMemory('discard');
+    assert.equal(coordinator.snapshot.phase, 'idle');
+    assert.equal(await workspace().isDirty(), false);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+for (const operation of ['queued prompt', 'compaction'] as const) {
+  test(`a ${operation} waits out an independent run at memory setup and starts once`, async () => {
+    const { coordinator, a } = await fixture();
+
+    try {
+      await coordinator.send('Start');
+      const { options } = a.sessions.at(-1)!;
+
+      const running = (value: boolean) =>
+        options.onEvent({ type: 'running', running: value });
+
+      if (operation === 'compaction') running(true);
+      else {
+        const off = coordinator.subscribe(() => {
+          if (coordinator.snapshot.phase !== 'running') return;
+
+          off();
+          running(true);
+        });
+      }
+
+      const gate = coordinator['link'].settlement;
+      const run = gate.run.bind(gate);
+      const waiting = Promise.withResolvers<void>();
+
+      vi.spyOn(gate, 'run').mockImplementationOnce((work) => {
+        const result = run(work);
+        waiting.resolve();
+
+        return result;
+      });
+
+      const done =
+        operation === 'compaction'
+          ? coordinator.compact()
+          : coordinator.send('queued');
+
+      await waiting.promise;
+      assert.equal(a.inputs.length, 1);
+      assert.equal(a.compactions.length, 0);
+      running(false);
+      await done;
+
+      if (operation === 'compaction') assert.equal(a.compactions.length, 1);
+      else
+        assert.deepEqual(
+          a.inputs.map((input) => input.prompt),
+          ['Start', 'queued'],
+        );
+    } finally {
+      await coordinator.close();
+    }
+  });
+}
+
+test('discard clears a staged addition after the note disappears', async () => {
+  const { coordinator, a, workspace, note, memory } = await fixture();
+
+  try {
+    a.interruptNext = true;
+    await coordinator.send('remember-port');
+    const { root } = workspace();
+    await memory.git(root, ['add', '--all']);
+    await unlink(join(root, await note()));
+    await coordinator.recoverMemory('discard');
+    assert.equal(coordinator.snapshot.recovery?.discardOnly, true);
+    assert.match(coordinator.snapshot.recovery!.diff, /MEMORY.md/);
+    await coordinator.recoverMemory('discard');
+    assert.equal(await workspace().isDirty(), false);
+    await coordinator.send('next');
+    assert.equal(a.inputs.at(-1)?.prompt, 'next');
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('a file replacing a tracked directory can be discarded after a fresh preview', async () => {
+  const context = await fixture();
+  const { coordinator, a, workspace, note } = context;
+
+  try {
+    const path = await note();
+    await publishOutside(context, { [path]: 'original' });
+    a.interruptNext = true;
+    await coordinator.send('remember-port');
+    const file = join(workspace().root, path);
+    const directory = dirname(file);
+    await rename(directory, directory + '-old');
+    await writeFile(directory, 'replacement');
+    await coordinator.recoverMemory('discard');
+    assert.equal(coordinator.snapshot.phase, 'recovery');
+    assert.equal(await readFile(directory, 'utf8'), 'replacement');
+    await coordinator.recoverMemory('discard');
+    assert.equal(await readFile(file, 'utf8'), 'original');
+    assert.equal(await workspace().isDirty(), false);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('a refused turn owns its notes after waiting for an independent run', async () => {
+  const { coordinator, claude, memory } = await exhaustion();
+
+  try {
+    await coordinator.send('Start');
+    claude.exhaust = (prompt) => prompt === 'remember-port';
+    const { options } = claude.sessions.at(-1)!;
+
+    const off = coordinator.subscribe(() => {
+      if (coordinator.snapshot.phase !== 'running') return;
+
+      off();
+      options.onEvent({ type: 'running', running: true });
+    });
+
+    const gate = coordinator['link'].settlement;
+    const run = gate.run.bind(gate);
+    const waiting = Promise.withResolvers<void>();
+
+    vi.spyOn(gate, 'run').mockImplementationOnce((work) => {
+      const result = run(work);
+      waiting.resolve();
+
+      return result;
+    });
+
+    const sent = coordinator.send('remember-port');
+    await waiting.promise;
+    options.onEvent({ type: 'running', running: false });
+    await sent;
+    assert.equal(coordinator.snapshot.recovery, undefined);
+
+    const message = await memory.git(memory.root, [
+      'log',
+      '-1',
+      '--format=%B',
+      main,
+    ]);
+
+    assert.match(message, /save claude notes/);
+
+    assert.ok(
+      message.includes(
+        'conversation: ' + coordinator.snapshot.conversation!.id,
+      ),
+    );
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('accept preserves tracked executable notes when Git ignores mode changes', async () => {
+  const { coordinator, outsider, a, memory } = await fixture();
+
+  try {
+    const other = await outsider();
+    const path = 'global/executable.md';
+    await writeFile(join(other.root, path), 'exec', { mode: 0o755 });
+    await other.commit('add executable');
+    await other.publish();
+    await memory.git(memory.root, ['config', 'core.fileMode', 'false']);
+    a.interruptNext = true;
+    await coordinator.send('remember-port');
+    await coordinator.recoverMemory('accept');
+    assert.equal(coordinator.snapshot.phase, 'idle');
+
+    assert.match(
+      await memory.git(memory.root, ['ls-tree', main, path]),
+      /^100755/,
+    );
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('discard rechecks a staged version even when the worktree stays the same', async () => {
+  const { coordinator, a, memory, note, workspace } = await fixture();
+
+  try {
+    a.interruptNext = true;
+    await coordinator.send('remember-port');
+    const { root } = workspace();
+    const file = join(root, await note());
+    const current = await readFile(file);
+
+    for (const staged of ['first staged note', 'second staged note']) {
+      await writeFile(file, staged);
+      await memory.git(root, ['add', '--all']);
+      await writeFile(file, current);
+      await coordinator.recoverMemory('discard');
+      assert.ok(coordinator.snapshot.recovery!.diff.includes(staged));
+      assert.deepEqual(await readFile(file), current);
+    }
+
+    await coordinator.recoverMemory('discard');
+    assert.equal(await workspace().isDirty(), false);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('discard skips tracked children when a symlink replaces their parent', async () => {
+  const f = await fixture();
+  const { coordinator, a, workspace, note } = f;
+  const target = join(f.root, 'inaccessible');
+  await mkdir(target, { mode: 0 });
+
+  try {
+    const path = await note();
+    await publishOutside(f, { [path]: 'original' });
+    a.interruptNext = true;
+    await coordinator.send('remember-port');
+    const file = join(workspace().root, path);
+    const directory = dirname(file);
+    await rename(directory, directory + '-old');
+    await symlink(target, directory);
+    await coordinator.recoverMemory('discard');
+    assert.equal(coordinator.snapshot.recovery?.discardOnly, true);
+    await coordinator.recoverMemory('discard');
+    assert.equal(await readFile(file, 'utf8'), 'original');
+  } finally {
+    await chmod(target, 0o700);
+    await coordinator.close();
+  }
+});
+
+test('the preview lists only staged versions that accept replaces', async () => {
+  const { coordinator, a, memory, workspace } = await fixture();
+
+  try {
+    a.interruptNext = true;
+    await coordinator.send('remember-port');
+    const { root } = workspace();
+    const kept = join(root, 'global', 'kept.md');
+    const replaced = join(root, 'global', 'replaced.md');
+    await writeFile(kept, 'staged and kept\n');
+    await writeFile(replaced, 'staged then edited\n');
+    await memory.git(root, ['add', '--all']);
+    await writeFile(replaced, 'edited after staging\n');
+    await coordinator.recoverMemory('discard');
+
+    const [, staged] =
+      coordinator.snapshot.recovery!.diff.split('Staged versions');
+
+    assert.ok(staged);
+    assert.match(staged, /-staged then edited/);
+    assert.doesNotMatch(staged, /kept/);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('the preview lists both names of a staged rename whose source the worktree restored', async () => {
+  const f = await fixture();
+  const { coordinator, a, memory, workspace } = f;
+
+  try {
+    await publishOutside(f, { 'global/source.md': 'moved note\n' });
+    a.interruptNext = true;
+    await coordinator.send('remember-port');
+    const { root } = workspace();
+    await memory.git(root, ['mv', 'global/source.md', 'global/target.md']);
+    await writeFile(join(root, 'global/source.md'), 'moved note\n');
+    await coordinator.recoverMemory('discard');
+
+    const [, staged] =
+      coordinator.snapshot.recovery!.diff.split('Staged versions');
+
+    assert.match(staged ?? '', /global\/source\.md/);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('accept keeps a version staged after its preview and asks again', async () => {
+  const { coordinator, a, workspace, memory, note, hook } = await fixture();
+
+  try {
+    a.interruptNext = true;
+    await coordinator.send('remember-port');
+    const before = await workspace().revision();
+    const { root } = workspace();
+    const path = await note();
+
+    hook.current = async (args, run) => {
+      if (args.includes('--git-path') && args.includes('index')) {
+        hook.current = passThrough;
+        await writeFile(join(root, path), 'staged later\n');
+        await memory.git(root, ['add', '--', path]);
+      }
+
+      return run();
+    };
+
+    await coordinator.recoverMemory('accept');
+    assert.equal(await workspace().revision(), before);
+
+    assert.equal(
+      await memory.git(root, ['show', `:${path}`]),
+      'staged later\n',
+    );
+
+    assert.match(coordinator.snapshot.recovery!.diff, /staged later/);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test("accept leaves another Git process's index lock in place", async () => {
+  const { coordinator, a, workspace, memory } = await fixture();
+
+  try {
+    a.interruptNext = true;
+    await coordinator.send('remember-port');
+    const before = await workspace().revision();
+    const { root } = workspace();
+    const index = await memory.git(root, ['rev-parse', '--git-path', 'index']);
+    const lock = `${resolve(root, index.trim())}.lock`;
+    await writeFile(lock, 'held');
+    await coordinator.recoverMemory('accept');
+    assert.equal(await workspace().revision(), before);
+    assert.equal(await readFile(lock, 'utf8'), 'held');
+    await unlink(lock);
   } finally {
     await coordinator.close();
   }

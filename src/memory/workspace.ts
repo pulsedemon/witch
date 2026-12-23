@@ -12,6 +12,7 @@ import { dirname, join, posix, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { errorMessage } from '../errors.js';
 import { escapeRegExp } from '../regexp.js';
+import { temporaryIndex } from './index-files.js';
 import {
   conflictCounts,
   mergeIndex,
@@ -907,16 +908,7 @@ export class Workspace {
         };
 
       const env = {
-        GIT_INDEX_FILE: resolve(
-          this.root,
-          (
-            await this.git([
-              'rev-parse',
-              '--git-path',
-              `witch-index-${randomUUID()}`,
-            ])
-          ).trim(),
-        ),
+        GIT_INDEX_FILE: await temporaryIndex(this.memory, this.root),
       };
 
       try {
@@ -1035,7 +1027,10 @@ export class Workspace {
   }
 
   /** once staged, later worktree writes cannot change the tree git writes from this index. */
-  async capture(ownsWrites = () => true): Promise<CapturedNotes | undefined> {
+  async capture(
+    ownsWrites = () => true,
+    env?: Record<string, string>,
+  ): Promise<CapturedNotes | undefined> {
     if (!ownsWrites() || !(await this.isDirty())) return;
 
     const files = await this.git(['ls-files', '--cached', '--others', '-z']);
@@ -1046,11 +1041,11 @@ export class Workspace {
     if (!ownsWrites()) return;
 
     const previous = await this.revision();
-    await this.git(['add', '--all', '--force', '--', '.']);
+    await this.git(['add', '--all', '--force', '--', '.'], { env });
 
     if (!ownsWrites()) return;
 
-    const tree = (await this.git(['write-tree'])).trim();
+    const tree = (await this.git(['write-tree'], { env })).trim();
 
     // notes reverted since the dirty check leave nothing to commit
     if (tree === (await this.git(['rev-parse', `${previous}^{tree}`])).trim())
@@ -1080,7 +1075,9 @@ export class Workspace {
   }
 
   /** the pending changes, with new files shown whole. */
-  async diff(): Promise<string> {
+  async diff(notes?: CapturedNotes): Promise<string> {
+    if (notes) return this.patch(notes.previous, notes.tree);
+
     const tracked = await this.patch('HEAD');
 
     const untracked = (await this.git(['ls-files', '--others', '-z']))
@@ -1090,10 +1087,9 @@ export class Workspace {
     const additions = await Promise.all(
       untracked.map(
         async (file) =>
-          `New file: ${printable(file)}\n${await this.checkedPath(file).then(
-            (path) => readFile(path, 'utf8'),
-            (error: unknown) => printable(String(error)),
-          )}`,
+          `New file: ${printable(file)}\n${await this.checkedPath(file)
+            .then((path) => readFile(path, 'utf8'))
+            .catch((error: unknown) => printable(String(error)))}`,
       ),
     );
 
@@ -1309,17 +1305,7 @@ export class Workspace {
     const base =
       capturedBase ?? (await this.git(['merge-base', head, latest])).trim();
 
-    const index = resolve(
-      this.root,
-      (
-        await this.git([
-          'rev-parse',
-          '--git-path',
-          `witch-index-${randomUUID()}`,
-        ])
-      ).trim(),
-    );
-
+    const index = await temporaryIndex(this.memory, this.root);
     const env = { GIT_INDEX_FILE: index };
 
     try {

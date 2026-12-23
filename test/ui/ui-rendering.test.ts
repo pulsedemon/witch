@@ -98,6 +98,7 @@ test('recovery snapshots and scrolling reuse wrapping while changed diffs and wi
 
   const recovery = {
     kind: 'pending' as const,
+    identity: 'shown',
     paths: [],
     diff,
     root: '/memory',
@@ -161,6 +162,7 @@ test('recovery snapshots and scrolling reuse wrapping while changed diffs and wi
 test('page movement starts from the visible top after content shrinks', async () => {
   const recovery = (label: string, count: number) => ({
     kind: 'pending' as const,
+    identity: 'shown',
     paths: [],
     root: '/memory',
     diff: Array.from({ length: count }, (_, i) => `+${label} ${i + 1}`).join(
@@ -203,6 +205,7 @@ test('page key releases do not scroll', async () => {
     phase: 'recovery',
     recovery: {
       kind: 'pending',
+      identity: 'shown',
       paths: [],
       root: '/memory',
       diff: Array.from({ length: 60 }, (_, i) => `+row ${i + 1}`).join('\n'),

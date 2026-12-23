@@ -249,7 +249,13 @@ for (const [name, update, focusTools] of [
     'recovery',
     {
       phase: 'recovery',
-      recovery: { kind: 'pending', paths: [], diff: 'x', root: '/m' },
+      recovery: {
+        kind: 'pending',
+        identity: 'shown',
+        paths: [],
+        diff: 'x',
+        root: '/m',
+      },
     },
     false,
   ],

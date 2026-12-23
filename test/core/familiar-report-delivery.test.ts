@@ -120,7 +120,6 @@ function fixture(
 
   const link = {
     session,
-    memoryOwner: () => () => true,
     live: () => session,
     connect: () => Promise.resolve(session),
     onCompacted: () => noop,
@@ -188,6 +187,7 @@ function fixture(
       display,
       beginActivity: (kind) =>
         Promise.resolve({
+          ownsWrites: () => true,
           activity: {
             id: String(++activities),
             agent: conversation.agent,
