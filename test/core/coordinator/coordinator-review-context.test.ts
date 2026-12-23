@@ -38,7 +38,19 @@ import {
   target,
 } from '../../fixtures/review-harness.js';
 
-test.for(['listed file', 'ignored link', 'ignored citation'] as const)(
+const outsideGit: typeof unitCoordinationFixture = async (...args) => {
+  const fixture = await unitCoordinationFixture(...args);
+  await rename(join(fixture.root, 'A/.git'), join(fixture.root, 'metadata'));
+
+  return fixture;
+};
+
+test.for([
+  'listed file',
+  'ignored link',
+  'ignored citation',
+  'outside Git',
+] as const)(
   'a queued change stops mechanical correction before it edits the target (%s)',
   async (kind, t) => {
     const plan =
@@ -46,10 +58,15 @@ test.for(['listed file', 'ignored link', 'ignored citation'] as const)(
         ? 'See `guide.md:5`.\n'
         : 'Open [the guide](guide.md).\n';
 
-    const h = await harness(t, { plan });
+    const h = await harness(
+      t,
+      { plan },
+      kind === 'outside Git' ? outsideGit : undefined,
+    );
+
     const guide = join(h.cwd, 'guide.md');
 
-    if (kind !== 'listed file')
+    if (kind === 'ignored link' || kind === 'ignored citation')
       await writeFile(join(h.cwd, '.gitignore'), 'guide.md\n');
 
     await writeFile(guide, 'a\nb\nc\nd\ne\n');
@@ -437,15 +454,38 @@ test('a named file in Git metadata cannot enter the brief through a link or its 
   );
 });
 
-test.for(['read', 'write'] as const)(
-  'a queued shell %s to a context file runs before review',
-  async (action, t) => {
-    const h = await harness(t);
-    const helper = join(h.cwd, 'helper');
+test.for([
+  ['read', 'in Git'],
+  ['write', 'in Git'],
+  ['read', 'outside Git'],
+  ['write', 'outside Git'],
+] as const)(
+  'a queued shell %s to a context file runs before review %s',
+  async ([action, location], t) => {
+    const h = await harness(
+      t,
+      {},
+      location === 'outside Git' ? outsideGit : undefined,
+    );
+
+    await mkdir(join(h.cwd, '.hidden'));
+    const path = '.hidden/helper';
+    const helper = join(h.cwd, path);
     await writeFile(helper, 'before');
     const session = h.claude.sessions.at(-1)!.session;
     const shell = session.shell.bind(session);
-    const command = action === 'read' ? 'cat helper' : 'printf after > helper';
+
+    const command =
+      action === 'read' ? `cat ${path}` : `printf after > ${path}`;
+
+    h.state.during = async () => {
+      const { cwd, reviewers } = h.rounds[0]!;
+      assert.notEqual(cwd, h.cwd);
+      assert.equal(await readFile(join(cwd, path), 'utf8'), 'before');
+
+      for (const { command } of reviewers)
+        assert.ok(command.includes(`--review-deny '${h.cwd}'`));
+    };
 
     session.shell = (cmd, onWrite, canDispatch) =>
       shell(
@@ -715,15 +755,8 @@ test.for(['large', 'plan.md'])(
   },
 );
 
-test('outside Git the reviewer still reads the conversation directory', async (t) => {
-  const h = await harness(t, {}, async (...args) => {
-    const fixture = await unitCoordinationFixture(...args);
-    await rename(join(fixture.root, 'A/.git'), join(fixture.root, 'metadata'));
-
-    return fixture;
-  });
-
-  await requestAndContinue(h);
-  assert.match(reported(h), /settled: round 1/);
+test('a typed review outside Git still reads the conversation directory', async (t) => {
+  const h = await harness(t, {}, outsideGit);
+  assert.equal(await h.coordinator.review('plan.md'), true);
   assert.equal(h.rounds[0]!.cwd, h.cwd);
 });
