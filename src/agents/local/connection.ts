@@ -39,11 +39,7 @@ async function requireManualLoading(signal: AbortSignal) {
   );
 }
 
-/** Discovery and every readiness check use the same download list and loading policy. */
-export async function localDownloads(
-  request: typeof fetch,
-  signal: AbortSignal,
-) {
+async function listedModels(request: typeof fetch, signal: AbortSignal) {
   signal.throwIfAborted();
   const path = '/api/v1/models';
 
@@ -66,9 +62,26 @@ export async function localDownloads(
     );
 
   const { models } = listing.parse(await response.json());
-  await requireManualLoading(signal);
 
   return models.filter(({ type }) => type === 'llm');
+}
+
+/** the usage row reports LM Studio's inventory independently of Witch's launch policy. */
+export async function localAvailable(signal: AbortSignal, request = fetch) {
+  const wait = AbortSignal.any([signal, AbortSignal.timeout(localListWait)]);
+  const models = await listedModels(request, wait).catch(() => []);
+
+  return models.length > 0;
+}
+
+export async function localDownloads(
+  request: typeof fetch,
+  signal: AbortSignal,
+) {
+  const models = await listedModels(request, signal);
+  await requireManualLoading(signal);
+
+  return models;
 }
 
 /** A fresh intersection in allowlist order. Only a caller that ended the wait gets no answer. */

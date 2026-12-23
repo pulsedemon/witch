@@ -20,6 +20,7 @@ import {
   claudeRoute,
   followUps,
   gatedReview,
+  gatedReviewers,
   harness,
   names,
   reported,
@@ -533,4 +534,155 @@ test('an opencode reviewer refused for credits marks opencode, so the next revie
   assert.deepEqual(outcome.dropped, [
     { runtime: 'opencode', reason: 'opencode ran out of usage' },
   ]);
+});
+
+test('Escape during routing preserves the incomplete round summary', async (t) => {
+  const h = await harness(t);
+  const entered = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<ControlOutcome>();
+
+  h.coordination.router = () => {
+    entered.resolve();
+
+    return reply.promise;
+  };
+
+  const reviewing = h.coordinator.review('plan.md');
+  await entered.promise;
+  await h.coordinator.interrupt();
+  assert.equal(await reviewing, false);
+  reply.resolve({ kind: 'error', message: 'late reply' });
+  await h.coordinator.send('next');
+
+  assert.match(
+    h.claude.inputs.at(-1)!.context!,
+    /round 1 did not complete · 0 rounds/,
+  );
+});
+
+for (const interrupt of [false, true]) {
+  test(
+    interrupt
+      ? 'Escape retains the replacement without attributing the credit refusal to it'
+      : 'a credit refusal returns only the handed-over seat to Codex in the same review',
+    async (t) => {
+      installOpencode(t);
+      const { h, registerRound } = await gatedReviewers(t, []);
+      const policy = await codexOverHalf(h);
+
+      h.coordination.router = router(
+        h.coordinator,
+        { read: async () => policy },
+        (deadline) => h.coordination.routingDemand(deadline),
+        async () => ({ opencode: true }),
+      );
+
+      const reviewing = h.coordinator.review('plan.md');
+      const { workers, brief } = await registerRound(1);
+      assert.deepEqual(names(h.rounds[0]!), ['claude', 'opencode']);
+      const clean = 'Report.\n\n```json\n{"findings":[]}\n```';
+      await workers[0]!.publish('completed', clean);
+      await workers[1]!.publish('failed', 'Insufficient credits.', {});
+      await Promise.all([workers[0]!.exit(), workers[1]!.exit(1)]);
+      const replacement = await registerRound(2);
+      assert.deepEqual(names(h.rounds[1]!), ['codex']);
+      assert.equal(replacement.brief, brief);
+      assert.equal(h.rounds[1]!.cwd, h.rounds[0]!.cwd);
+
+      assert.match(
+        h.notices().join('\n'),
+        /Review round 1 · Codex · codex-2-big replaces opencode/i,
+      );
+
+      if (interrupt) await h.coordinator.interrupt();
+
+      await replacement.workers[0]!.publish('completed', clean);
+      await replacement.workers[0]!.exit();
+      assert.equal(await reviewing, !interrupt);
+      assert.equal(h.rounds.length, 2);
+
+      if (interrupt) {
+        const { name } = replacement.workers[0]!;
+        await noticed(h, `File review received from ${name}`);
+        assert.equal(h.notice(`Review stopped: ${name}`), undefined);
+      }
+    },
+  );
+}
+
+for (const killed of [true, false]) {
+  test(
+    killed
+      ? 'a killed wrapper cannot turn its credit report into a retry'
+      : 'a failed peer prevents a credit retry',
+    async (t) => {
+      const { h, reviewing, workers } = await gatedReview(t, [
+        claudeRoute,
+        {
+          runtime: 'opencode',
+          model: 'z-ai/glm-5.3',
+          reason: 'test',
+          from: 'codex',
+        },
+      ]);
+
+      const peer = workers[0]!;
+      const refused = workers[1]!;
+      const clean = 'Report.\n\n```json\n{"findings":[]}\n```';
+
+      await peer.publish(
+        killed ? 'completed' : 'failed',
+        killed ? clean : 'crashed',
+      );
+
+      await refused.publish('failed', 'Insufficient credits.', {});
+      await peer.exit(killed ? 0 : 1);
+
+      if (killed) process.kill(refused.pid, 'SIGKILL');
+      else await refused.exit(1);
+
+      assert.equal(await reviewing, false);
+      assert.equal(h.actions.length, 1);
+    },
+  );
+}
+
+test('local replaces the refused Codex seat when both hosted runtimes have since run out', async (t) => {
+  installOpencode(t);
+  vi.stubEnv('WITCH_LOCAL_EXECUTABLE', process.execPath);
+  const { h, registerRound } = await gatedReviewers(t, []);
+  const policy = await codexOverHalf(h);
+
+  h.coordination.router = router(
+    h.coordinator,
+    { read: async () => policy },
+    (deadline) => h.coordination.routingDemand(deadline),
+    async () => ({ opencode: true, local: ['qwen/qwen4-35b-a3b'] }),
+  );
+
+  const reviewing = h.coordinator.review('plan.md');
+  const { workers } = await registerRound(1);
+  assert.deepEqual(names(h.rounds[0]!), ['claude', 'opencode']);
+  const clean = 'Report.\n\n```json\n{"findings":[]}\n```';
+  await workers[0]!.publish('completed', clean);
+  await workers[0]!.exit();
+
+  for (const id of ['claude', 'codex'])
+    h.coordinator.accountUsage.exhausted(id, h.cwd);
+
+  await workers[1]!.publish('failed', 'Insufficient credits.', {});
+  await workers[1]!.exit(1);
+  const replacement = await Promise.race([registerRound(2), reviewing]);
+  assert.ok(typeof replacement !== 'boolean', h.notices().join('\n'));
+  assert.deepEqual(names(h.rounds[1]!), ['local']);
+
+  assert.match(
+    h.notice('Routed review to local')!,
+    /passing over Codex for capacity/i,
+  );
+
+  assert.doesNotMatch(h.notices().join('\n'), /Left Codex out of review/i);
+  await replacement.workers[0]!.publish('completed', clean);
+  await replacement.workers[0]!.exit();
+  assert.equal(await reviewing, true);
 });

@@ -218,7 +218,11 @@ export interface AccountReading {
   /** when the runtime reported which model windows belong to the list, including an empty list. */
   modelLimitsObservedAt?: number;
   funding?: Funding;
-  creditBalance?: AccountObservation & { amount: string };
+  creditBalance?: AccountObservation & {
+    /** placement and refusal recovery need the balance before display rounding. */
+    amount: string;
+    displayDecimals?: number;
+  };
   /** permission to spend account credits, independent of model access. */
   creditAccess?: AccountObservation & {
     state: 'available' | 'unavailable' | 'unknown';

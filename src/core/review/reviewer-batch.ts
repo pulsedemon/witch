@@ -1,5 +1,7 @@
 import { errorMessage } from '../../errors.js';
-import type { Routed } from '../runtime/routing.js';
+import type { ControlOutcome } from '../../persistence/control.js';
+import { briefReviewers } from './brief-parts.js';
+import type { ReviewRetry, Routed } from '../runtime/routing.js';
 import type { RetainedReview } from './retained-review.js';
 import type { ReviewHost } from './review-run.js';
 import { interruptibleRead } from './review-files.js';
@@ -82,17 +84,20 @@ export async function collectReviewerBatch(
 ) {
   const { lifetime } = host;
   const { signal, workerSignal } = lifetime;
-  const finished = new Map<number, ReviewerResult>();
+  const finished = new Map<(typeof reviewers)[number], ReviewerResult>();
   const reporting: Promise<void>[] = [];
 
   const deliverFinished = () => {
     if (!lifetime.retained || workerSignal.aborted) return;
 
-    for (const [index, result] of finished) {
+    for (const [reviewer, result] of finished) {
+      // a retry replaces the reviewer in the same slot, superseding its credit refusal.
+      if (!reviewers.includes(reviewer)) continue;
+
       reporting.push(
         deliverRetainedReview(
           host,
-          reviewers[index]!,
+          reviewer,
           result,
           cwd,
           files,
@@ -108,7 +113,7 @@ export async function collectReviewerBatch(
   signal.addEventListener('abort', deliverFinished, { once: true });
 
   const batch = launch((index, result) => {
-    finished.set(index, result);
+    finished.set(reviewers[index]!, result);
     deliverFinished();
   });
 
@@ -142,4 +147,128 @@ export async function collectReviewerBatch(
       return undefined;
     },
   );
+}
+
+/** reuse the same staged files and briefs. only the parts refused for credits need another reviewer. */
+export async function runReviewers(
+  host: Pick<ReviewHost, 'reviewers' | 'lifetime' | 'notice'>,
+  reviewers: (Reviewer & { route: Routed })[],
+  parts: number,
+  options: Parameters<typeof briefReviewers>[2] & {
+    label(route: Routed): string;
+  },
+  routeReview: (retry: ReviewRetry) => Promise<ControlOutcome>,
+  verifyDirectories: () => Promise<void>,
+  settled: (index: number, result: ReviewerResult) => void,
+  input: Omit<
+    Parameters<ReviewHost['reviewers']['run']>[0],
+    'reviewers' | 'settled' | 'signal'
+  >,
+) {
+  const { lifetime } = host;
+
+  const run = (batch: Reviewer[], report: typeof settled) => {
+    const signal = lifetime.beginReviewerLaunch(
+      options.round,
+      reviewers.map(({ name }) => name),
+      options.directory,
+    );
+
+    return host.reviewers.run({
+      ...input,
+      reviewers: batch,
+      signal,
+      settled(index, result) {
+        if (signal.aborted && !lifetime.workerSignal.aborted)
+          result.diagnostics = [errorMessage(signal.reason), result.diagnostics]
+            .filter(Boolean)
+            .join(' · ');
+
+        report(index, result);
+      },
+    });
+  };
+
+  await verifyDirectories();
+  lifetime.signal.throwIfAborted();
+  const results = await run(reviewers, settled);
+
+  if (lifetime.signal.aborted) return results;
+
+  const refused = results.flatMap((result, index) => {
+    const { route } = reviewers[index]!;
+
+    return result.code === 1 &&
+      result.exhausted &&
+      route.runtime === 'opencode' &&
+      route.from
+      ? [index]
+      : [];
+  });
+
+  if (!refused.length) return results;
+
+  const seat = reviewers[refused[0]!]!.route.from!;
+
+  for (const [index, result] of results.entries()) {
+    const { route } = reviewers[index]!;
+
+    if (refused.includes(index)) {
+      if (route.from !== seat) return results;
+
+      continue;
+    }
+
+    const review = reviewerFindings(
+      result,
+      route,
+      input.citationDirectory ?? input.cwd,
+      input.targets ?? [],
+      { verificationBlockers: input.verificationBlockers },
+    );
+
+    if ('failure' in review) return results;
+  }
+
+  const used = reviewers.map(({ route }) => route.runtime);
+  const reply = await routeReview({ seat, used });
+
+  if (reply.kind !== 'route') return results;
+
+  const replacement = reply.routes.find(
+    ({ runtime, from }) =>
+      (runtime === seat || from === seat) && !used.includes(runtime),
+  );
+
+  if (!replacement) return results;
+
+  const launches = briefReviewers(parts, [replacement], options);
+  const width = reviewers.length / parts;
+
+  const retry = refused.map(
+    (index) => launches[Math.floor(index / width)]!.reviewers[0]!,
+  );
+
+  await verifyDirectories();
+  lifetime.signal.throwIfAborted();
+
+  host.notice(
+    `Review round ${options.round} · ${options.label(replacement)} replaces opencode after a credit refusal`,
+  );
+
+  lifetime.signal.throwIfAborted();
+
+  for (const [index, original] of refused.entries())
+    reviewers[original] = retry[index]!;
+
+  const retried = await run(retry, (index, result) =>
+    settled(refused[index]!, result),
+  );
+
+  for (const [index, result] of retried.entries()) {
+    const original = refused[index]!;
+    results[original] = result;
+  }
+
+  return results;
 }

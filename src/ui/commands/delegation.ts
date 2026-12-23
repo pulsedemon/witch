@@ -1,7 +1,7 @@
 import type { AccountReading } from '../../agents/types.js';
 import { refreshWait } from '../../core/runtime/router.js';
 import {
-  automaticFamiliars,
+  hostedFamiliars,
   defaultPolicy,
   policyFamily,
   family,
@@ -9,6 +9,7 @@ import {
   missingFamily,
   readOnlyRefusal,
   reviewSeatAt,
+  reviewCreditFloor,
   resolve,
   ruleFor,
   work,
@@ -172,7 +173,7 @@ export function delegationPage(
       `${runtime} no reading`,
   );
 
-  const familiarOnly = automaticFamiliars(catalog).join(' or ');
+  const familiarOnly = hostedFamiliars(catalog).join(' or ');
 
   return [
     `With no rule, review requests a familiar on every runtime that drives conversations; other work ${policy.shiftAt === null ? 'is not moved for capacity' : 'balances remaining allowance, reset timing and active workload where their readings are known'}. Explicit rules set the intended placement.`,
@@ -187,7 +188,7 @@ export function delegationPage(
     ...families,
     ...(installed.includes('local')
       ? [
-          'local requires an explicit name or rule for read-only work. It takes no effort setting and uses no account.',
+          `local takes ${policy.shiftAt === null ? 'only explicit requests for read-only work' : 'explicit requests and can take read-only work without a rule when hosted capacity runs out'}. It takes no effort setting and uses no account.`,
         ]
       : []),
     ...Object.entries(catalog.unavailable ?? {}).map(
@@ -204,7 +205,7 @@ export function delegationPage(
             ...(policy.shiftAt === null || policy.work.review !== undefined
               ? []
               : [
-                  `A review with no rule gives ${familiarOnly} the seat of the conversational runtime with the highest usage at or over ${reviewSeatAt}% in the current windows that apply to the model its own review seat runs, counting one that ran out of usage or allows no included usage as full whatever its percentage, when the request sits out neither a conversational runtime nor ${familiarOnly}, another seat stays on a conversational runtime and ${familiarOnly} has a model at the request's tier, the standard tier when it names none, that runs the review effort, even from a runtime whose usable credits would keep its work, unless ${familiarOnly} ran out of usage or a current reading shows it can't spend; /delegation review both turns this off, and capacity shifts still apply.`,
+                  `A review with no rule gives ${familiarOnly} the seat of the conversational runtime with the highest usage at or over ${reviewSeatAt}% in the current windows that apply to the model its own review seat runs, counting one that ran out of usage or allows no included usage as full whatever its percentage, when the request sits out neither a conversational runtime nor ${familiarOnly}, another seat stays on a conversational runtime and ${familiarOnly} has a model at the request's tier, the standard tier when it names none, that runs the review effort, even from a runtime whose usable credits would keep its work, unless ${familiarOnly} ran out of usage, can't spend or has less than $${reviewCreditFloor} in current credits; /delegation review both turns this off, and capacity shifts still apply.`,
                 ]),
           ]
         : []),
