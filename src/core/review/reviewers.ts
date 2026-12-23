@@ -42,6 +42,7 @@ export interface ReviewerResult {
   diagnostics?: string;
   /** the familiar's last status, absent when it never registered. */
   status?: TaskStatus;
+  exhausted?: true;
   model?: string;
   report: string;
 }
@@ -388,6 +389,8 @@ export class Reviewers {
 
           const registration = reviewer && {
             status: reviewer.status,
+            ...(reviewer.status === 'failed' &&
+              reviewer.exhausted && { exhausted: true as const }),
             ...(reviewer.model ? { model: reviewer.model } : {}),
           };
 

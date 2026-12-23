@@ -52,8 +52,6 @@ const askLocal = (
   });
 
 test('a local model takes read-only work by name or rule, without effort or a hosted account', () => {
-  assert.deepEqual(withLocal.catalog.explicitOnly, ['local']);
-
   for (const work of ['review', 'planning', 'investigation'] as const) {
     assert.deepEqual(
       askLocal({ work, named: { runtime: 'local', model: 'qwen' } }),
@@ -200,7 +198,7 @@ test('a launch refusal overrides even a partial model listing', () => {
   );
 });
 
-test('no automatic placement, cheap tier, capacity shift or review seat lands on a local model', () => {
+test('hosted work stays hosted even when a usage window reads 100% without a refusal', () => {
   const full = (percent: number): AccountReading => ({
     limits: [{ window: '7D', percent, observedAt: now }],
   });
@@ -373,5 +371,130 @@ test('a small-only server supports lookups without silently taking a review', ()
         },
         view,
       ),
+  );
+});
+
+test('a low OpenRouter balance keeps both hosted reviewers until a seat runs out', () => {
+  const accounts = {
+    claude: { limits: [{ window: '7D', percent: 60, observedAt: now }] },
+    codex: { limits: [{ window: '7D', percent: 10, observedAt: now }] },
+    opencode: {
+      limits: [],
+      creditBalance: { amount: '0.996', displayDecimals: 2, observedAt: now },
+    },
+  };
+
+  const hosted = askLocal({ work: 'review', accounts });
+  assert.ok('routes' in hosted);
+
+  assert.deepEqual(
+    hosted.routes.map((r) => r.runtime),
+    ['claude', 'codex'],
+  );
+
+  assert.match(hosted.dropped![0]!.reason, /less than \$1/);
+  const named = { runtime: 'opencode', model: 'z-ai/glm-5.3' };
+  const explicit = askLocal({ work: 'review', accounts, named });
+  assert.ok('routes' in explicit);
+  assert.deepEqual(explicit.routes, [{ ...named, reason: 'named explicitly' }]);
+  const exhausted = { limits: [], exhausted: [{ at: now, balance: null }] };
+
+  const funded = askLocal({
+    work: 'review',
+    accounts: {
+      ...accounts,
+      opencode: {
+        limits: [],
+        creditBalance: { amount: '1', displayDecimals: 2, observedAt: now },
+      },
+    },
+  });
+
+  assert.ok('routes' in funded);
+
+  assert.deepEqual(
+    funded.routes.map(({ runtime }) => runtime),
+    ['codex', 'opencode'],
+  );
+
+  const fallback = askLocal({
+    work: 'review',
+    accounts: { ...accounts, claude: exhausted },
+  });
+
+  assert.ok('routes' in fallback);
+
+  assert.deepEqual(
+    fallback.routes.map((r) => [r.runtime, r.from, r.model]),
+    [
+      ['codex', undefined, 'gpt-6.1-sol'],
+      ['local', 'claude', qwen],
+    ],
+  );
+});
+
+test('only read-only work falls back to LM Studio after all hosted runtimes refuse usage', () => {
+  const exhausted = { limits: [], exhausted: [{ at: now, balance: null }] };
+  const accounts = { claude: exhausted, codex: exhausted, opencode: exhausted };
+
+  for (const work of ['review', 'planning', 'investigation'] as const) {
+    const result = askLocal({ work, accounts });
+    assert.ok('routes' in result, JSON.stringify(result));
+
+    assert.deepEqual(
+      result.routes.map((r) => r.model),
+      [qwen],
+    );
+  }
+
+  assert.ok('refused' in askLocal({ work: 'implementation', accounts }));
+
+  assert.ok(
+    'refused' in
+      askLocal({
+        work: 'review',
+        accounts,
+        policy: { ...defaultPolicy, work: { review: 'both' } },
+      }),
+  );
+});
+
+test('a public sit-out keeps opencode when it is the only destination for a review rule', () => {
+  const exhausted = { limits: [], exhausted: [{ at: now, balance: null }] };
+
+  const result = askLocal({
+    work: 'review',
+    policy: { ...defaultPolicy, efforts: {}, work: { review: 'claude' } },
+    accounts: { claude: exhausted, codex: exhausted },
+    sitOut: ['opencode'],
+  });
+
+  assert.ok('routes' in result);
+
+  assert.deepEqual(
+    result.routes.map(({ runtime }) => runtime),
+    ['opencode'],
+  );
+});
+
+test('local fills the first eligible dropped seat and only uncovered seats stay dropped', () => {
+  const exhausted = { limits: [], exhausted: [{ at: now, balance: null }] };
+
+  const result = askLocal({
+    work: 'review',
+    accounts: { claude: exhausted, codex: exhausted, opencode: exhausted },
+    sitOut: ['claude'],
+  });
+
+  assert.ok('routes' in result);
+
+  assert.deepEqual(
+    result.routes.map(({ runtime, from }) => [runtime, from]),
+    [['local', 'codex']],
+  );
+
+  assert.deepEqual(
+    result.dropped?.map(({ runtime }) => runtime),
+    ['claude'],
   );
 });

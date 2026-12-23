@@ -107,6 +107,7 @@ export function ruleFor(policy: Policy, kind: Work): string {
 
 /** the usage at which an unruled review hands the fullest conversational runtime's seat to a familiar-only runtime. */
 export const reviewSeatAt = 50;
+export const reviewCreditFloor = 1;
 
 /** families of comparable capability, per each catalog's own descriptions; a pinned rule's shift lands on a runtime's first listed family, and `--tier` tries a row in order, the policy family first when the row lists it, then the weaker rows on a runtime the tier leaves out. */
 const tiers: Readonly<
@@ -150,18 +151,14 @@ export interface Catalog {
   latest: Readonly<Record<string, Readonly<Record<string, string>>>>;
   /** runtimes that run read-only familiars on their listed models. */
   familiarOnly?: readonly string[];
-  /** familiar-only runtimes that take work only by name or rule, offered or not: no automatic placement, capacity shift or review seat lands on one, and no other route reports its state. */
-  explicitOnly?: readonly string[];
   localPressure?: MemoryPressure;
   /** installed runtimes routing can't offer, each with why and what would change it. */
   unavailable?: Readonly<Record<string, string>>;
 }
 
-/** Explicit-only runtimes cannot inherit a seat, a capacity shift or a tier. */
-export function automaticFamiliars(catalog: Catalog): readonly string[] {
-  return (catalog.familiarOnly ?? []).filter(
-    (id) => !catalog.explicitOnly?.includes(id),
-  );
+/** ordinary shifts and tier preferences run before local fallback. */
+export function hostedFamiliars(catalog: Catalog): readonly string[] {
+  return (catalog.familiarOnly ?? []).filter((id) => id !== 'local');
 }
 
 const underPressure = (catalog: Catalog) =>
@@ -323,8 +320,7 @@ export function standing(
     );
 
   if (funding) {
-    const amount = creditBalance && Number(creditBalance.amount).toFixed(2);
-    const text = fundingText(funding, creditBalance, amount);
+    const text = fundingText(funding, creditBalance, 2);
     const observation = fundingObservation(funding, creditBalance);
     parts.push(current(observation, now) ? text : `${text}, not current`);
   }
@@ -485,6 +481,12 @@ export function route(input: Parameters<typeof placement>[0]): Route {
   };
 }
 
+/** only a file review can retry a refused seat. unlike public sit-outs, these exclusions are mandatory. */
+export interface ReviewRetry {
+  seat: string;
+  used: readonly string[];
+}
+
 function placement({
   work,
   caller,
@@ -492,15 +494,17 @@ function placement({
   named,
   tier,
   policy,
-  installed,
+  installed: available,
   catalog,
   accounts,
   demand,
   now,
+  retry,
   sitOut = [],
 }: {
   /** runtimes whose routes `route` removes afterwards; a review that sits one out hands over no seat. */
   sitOut?: readonly string[];
+  retry?: ReviewRetry;
   work: Work;
   /** the runtime asking. */
   caller: string;
@@ -517,6 +521,10 @@ function placement({
   demand?: Demand;
   now: number;
 }): Route {
+  const installed = retry
+    ? available.filter((id) => !retry.used.includes(id))
+    : available;
+
   const evidence = (runtime: string, model: string) => {
     const limits = limitsFor(accounts[runtime], model);
     const state = reading(runtime, accounts[runtime], model, now, limits);
@@ -542,10 +550,26 @@ function placement({
         current(funding, now)) ||
       (creditAccess?.state === 'unavailable' && current(creditAccess, now));
 
-    return (
-      outOfUsage(id, accounts[id], undefined, now) ||
-      (unfunded ? `${id} has no usable credits` : '')
-    );
+    const out = outOfUsage(id, accounts[id], undefined, now);
+
+    if (out) return out;
+
+    if (unfunded) return `${id} has no usable credits`;
+
+    const balance = accounts[id]?.creditBalance;
+
+    if (
+      id === 'opencode' &&
+      !named &&
+      work === 'review' &&
+      policy.work.review?.split(':')[0] !== id &&
+      balance &&
+      current(balance, now) &&
+      Number(balance.amount) < reviewCreditFloor
+    )
+      return `opencode has less than $${reviewCreditFloor} for an automatic review`;
+
+    return '';
   };
 
   if (named) {
@@ -577,7 +601,7 @@ function placement({
   const base = work === 'review' && of ? of.runtime : caller;
   const subject = `${work}${work === 'review' && of ? ` of ${of.runtime} work` : ''}`;
   // read-only automatic work at the cheap tier goes to a familiar-only runtime that has a cheap family, unless it ran out
-  const unprompted = automaticFamiliars(catalog);
+  const unprompted = hostedFamiliars(catalog);
 
   const cheapest =
     tier === 'cheap' && work !== 'implementation'
@@ -586,10 +610,8 @@ function placement({
         )
       : undefined;
 
-  const explicitOnly = catalog.explicitOnly ?? [];
-
   const unavailable = Object.entries(catalog.unavailable ?? {}).filter(
-    ([id]) => !explicitOnly.includes(id),
+    ([id]) => id !== 'local',
   );
 
   // a runtime the cheap tier would have preferred, left out of the catalog, says why
@@ -1002,11 +1024,38 @@ function placement({
 
   const rule = ruleFor(policy, work);
 
+  const localFallback = (from: string) => {
+    if (
+      policy.work[work] !== undefined ||
+      policy.shiftAt === null ||
+      work === 'implementation' ||
+      sitOut.includes('local') ||
+      !installed.includes('local') ||
+      !familiarOnly.includes('local') ||
+      catalog.localPressure === 'critical'
+    )
+      return;
+
+    const local = place('local', `no hosted capacity for ${from}'s ${work}`);
+
+    if ('refused' in local) return;
+
+    if (
+      underPressure(catalog) &&
+      local.model !== catalog.latest.local?.['qwen-small']
+    )
+      return;
+
+    return { ...local, from };
+  };
+
   if (rule === 'both') {
     const placements: Routed[] = [];
     const dropped: { runtime: string; reason: string }[] = [];
 
     for (const runtime of conversational) {
+      if (retry && retry.seat !== runtime) continue;
+
       const placed = place(
         runtime,
         `${subject} requests a familiar on each runtime`,
@@ -1018,9 +1067,6 @@ function placement({
       else if (placed.out) dropped.push({ runtime, reason: placed.refused });
       else return placed;
     }
-
-    if (!placements.length)
-      return { refused: dropped.map(({ reason }) => reason).join('; ') };
 
     // an explicit `both` skips the handover, and so do a policy with shifts off and a request that sits out a conversational runtime, whose seat needs no other reviewer
     if (
@@ -1165,6 +1211,36 @@ function placement({
       (taken ? folded : routes).push(placed);
     }
 
+    // an exhausted seat shifted to a reviewer already on the round still lacks independent coverage
+    const duplicate = folded.find(
+      ({ from }) =>
+        from &&
+        !sitOut.includes(from) &&
+        (refused(accounts[from], ownModels.get(from), now) ||
+          includedPermission(accounts[from], now) === false),
+    );
+
+    const missing = dropped.findIndex(
+      ({ runtime }) =>
+        conversational.includes(runtime) && !sitOut.includes(runtime),
+    );
+
+    const missingSeat = duplicate?.from ?? dropped[missing]?.runtime;
+
+    if (missingSeat) {
+      const local = localFallback(missingSeat);
+
+      if (local) {
+        if (duplicate) folded.splice(folded.indexOf(duplicate), 1);
+        else dropped.splice(missing, 1);
+
+        routes.push(local);
+      }
+    }
+
+    if (!routes.length)
+      return { refused: dropped.map(({ reason }) => reason).join('; ') };
+
     return {
       routes,
       ...(folded.length ? { folded } : {}),
@@ -1179,7 +1255,10 @@ function placement({
         : `${work} stays on ${caller}`
       : `the policy sends ${subject} to ${rule}`;
 
-  const placed = place(rule, why);
+  let placed = place(rule, why);
+
+  if ('refused' in placed && placed.out) placed = localFallback(base) ?? placed;
+
   const fallback = rule === 'auto' && cheapOut ? `; ${cheapOut}` : '';
 
   return 'refused' in placed

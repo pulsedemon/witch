@@ -466,7 +466,7 @@ test('family local clear restores discovery offline without dropping pinned rule
   );
 });
 
-test('local policy validates pins and shows the available default without advertising automatic work', () => {
+test('local policy validates pins and shows the available default and when local can fill a gap', () => {
   const laguna = 'poolside/laguna-s-2.1';
 
   for (const opencode of [false, true]) {
@@ -499,8 +499,28 @@ test('local policy validates pins and shows the available default without advert
       0,
     );
 
+    const fixed = delegationPage(
+      { ...defaultPolicy, shiftAt: null },
+      view.catalog,
+      {},
+      view.installed,
+      0,
+    );
+
+    assert.doesNotMatch(fixed, /local.*hosted capacity/);
+
+    assert.match(
+      fixed,
+      /local takes only explicit requests for read-only work/,
+    );
+
+    assert.match(page, /local.*without a rule/);
     assert.match(page, /local {2}laguna → Laguna S 2\.1/);
-    assert.match(page, /local.*explicit.*read-only.*no effort.*no account/i);
+
+    assert.match(
+      page,
+      /local.*explicit.*read-only.*hosted capacity runs out.*no effort.*no account/i,
+    );
 
     assert.doesNotMatch(
       page,
@@ -544,7 +564,7 @@ test('the policy page names a familiar-only runtime as a shift destination only 
   );
 
   const seat =
-    /A review with no rule gives opencode the seat of the conversational runtime with the highest usage at or over 50% in the current windows that apply to the model its own review seat runs, counting one that ran out of usage or allows no included usage as full whatever its percentage, when the request sits out neither a conversational runtime nor opencode, another seat stays on a conversational runtime and opencode has a model at the request's tier, the standard tier when it names none, that runs the review effort, even from a runtime whose usable credits would keep its work, unless opencode ran out of usage or a current reading shows it can't spend; \/delegation review both turns this off, and capacity shifts still apply\./;
+    /A review with no rule gives opencode the seat of the conversational runtime with the highest usage at or over 50% in the current windows that apply to the model its own review seat runs, counting one that ran out of usage or allows no included usage as full whatever its percentage, when the request sits out neither a conversational runtime nor opencode, another seat stays on a conversational runtime and opencode has a model at the request's tier, the standard tier when it names none, that runs the review effort, even from a runtime whose usable credits would keep its work, unless opencode ran out of usage, can't spend or has less than \$1 in current credits; \/delegation review both turns this off, and capacity shifts still apply\./;
 
   for (const [policy, shown, row] of [
     [defaultPolicy, true, /^review +both \(default\)$/m],

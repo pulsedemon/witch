@@ -1,10 +1,12 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { constants, promises as files, watch } from 'node:fs';
 import type { FSWatcher, Stats } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import type { Socket } from 'node:net';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { z } from 'zod';
@@ -43,6 +45,9 @@ import { noFollowAny, openWithoutSymlinks } from './open-file.js';
 
 const execute = promisify(execFile);
 
+const directoryFlags =
+  constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NONBLOCK;
+
 const cleanup = `
 my ($directory, $name, $flags, $openFirst, @parts) = @ARGV;
 my @directories;
@@ -68,7 +73,7 @@ remove();
 const idSchema = z.string().uuid();
 /** how often a waiting client touches its request, since macOS can drop a directory watch's events, as when another watch in the host's process opens or closes. */
 const renotify = 100;
-/** how soon a failed read retries, and how often an inbox without a watch is read. */
+/** retry delay after a failed pass or a pass without a watch. */
 const interval = 250;
 /** how long after a pass a watched inbox is read anyway: a macOS directory watch has stayed silent for two minutes while clients touched their requests. */
 const fallback = 1000;
@@ -218,6 +223,156 @@ function read(file: string, protectedRead: boolean) {
     : readText(file).catch(missing);
 }
 
+function releaseOnAbort(child: ChildProcess, abandoned: AbortSignal) {
+  const release = () => {
+    child.unref();
+
+    for (const stream of [child.stdin, child.stdout, child.stderr])
+      (stream as Socket | null)?.unref();
+  };
+
+  if (abandoned.aborted) release();
+  else abandoned.addEventListener('abort', release, { once: true });
+}
+
+const inboxOperation = `
+use Fcntl qw(O_WRONLY O_CREAT O_EXCL);
+my ($operation, $temporary, $name) = @ARGV;
+chdir(STDIN) or die "Cannot enter inbox: $!";
+if ($operation eq "create") {
+  sysopen(my $file, $temporary, O_WRONLY | O_CREAT | O_EXCL, 0600)
+    or die "Cannot create temporary request: $!";
+  my ($dev, $ino) = stat($file) or die "Cannot identify temporary request: $!";
+  print "$dev:$ino";
+} elsif ($operation eq "publish") {
+  rename($temporary, $name) or die "Cannot publish request: $!";
+} else {
+  unlink($temporary) or die "Cannot remove temporary request: $!";
+}
+`;
+
+async function requestIdentity(file: FileHandle) {
+  const { dev, ino } = await file.stat({ bigint: true });
+
+  return `${dev}:${ino}`;
+}
+
+/** keep the rename and any cleanup in the directory we opened, even if the inbox path changes during the write. */
+async function publish(
+  inbox: string,
+  request: ControlRequest,
+  abandoned: AbortSignal,
+  proceed?: () => void,
+) {
+  if (request.version === 1) {
+    await writeJson(inbox, request, proceed);
+
+    return;
+  }
+
+  proceed?.();
+  const directory = await openWithoutSymlinks(dirname(inbox), directoryFlags);
+  const name = basename(inbox);
+
+  try {
+    const temporary = `${name}.${randomUUID()}.tmp`;
+    const linux = process.platform === 'linux';
+    const path = linux ? `/proc/self/fd/${directory.fd}` : dirname(inbox);
+    const pending = join(path, temporary);
+
+    // macOS has no /proc/self/fd. only the child changes its working directory.
+    const inInbox = async (operation: 'create' | 'publish' | 'remove') => {
+      const child = spawn(
+        '/usr/bin/perl',
+        ['-e', inboxOperation, operation, temporary, name],
+        { env: {}, stdio: [directory.fd, 'pipe', 'pipe'] },
+      );
+
+      releaseOnAbort(child, abandoned);
+      let identity = '';
+      let message = '';
+
+      child.stdout!.setEncoding('utf8').on('data', (chunk: string) => {
+        identity += chunk;
+      });
+
+      child.stderr!.setEncoding('utf8').on('data', (chunk: string) => {
+        message += chunk;
+      });
+
+      const [code] = await once(child, 'close');
+
+      if (code !== 0)
+        throw new Error(message.trim() || 'Cannot finish control request.');
+
+      return identity;
+    };
+
+    proceed?.();
+    const created = linux ? undefined : await inInbox('create');
+    let identity: string;
+    let file: FileHandle | undefined;
+
+    try {
+      proceed?.();
+
+      file = linux
+        ? await files.open(pending, 'wx', 0o600)
+        : await openWithoutSymlinks(
+            pending,
+            constants.O_WRONLY | constants.O_NONBLOCK,
+          );
+
+      try {
+        // the inbox path may now lead to another directory with the same temporary name.
+        identity = await requestIdentity(file);
+
+        if (created !== undefined && identity !== created)
+          throw new Error('The temporary control request was replaced.');
+
+        proceed?.();
+        await file.writeFile(`${JSON.stringify(request, null, 2)}\n`);
+        proceed?.();
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+
+      proceed?.();
+
+      if (linux) await files.rename(pending, join(path, name));
+      else await inInbox('publish');
+
+      return identity;
+    } catch (error) {
+      if (!linux) await inInbox('remove').catch(() => {});
+      else if (file) await files.unlink(pending).catch(() => {});
+
+      throw error;
+    }
+  } finally {
+    // a failed close cannot undo publication or change its outcome.
+    await directory.close().catch(() => {});
+  }
+}
+
+async function touchRequest(inbox: string, identity: string | undefined) {
+  const now = new Date();
+
+  if (identity === undefined) return files.lutimes(inbox, now, now);
+
+  const file = await openWithoutSymlinks(inbox, readFlags);
+
+  try {
+    if ((await requestIdentity(file)) !== identity)
+      throw new Error('The control request was replaced.');
+
+    await file.utimes(now, now);
+  } finally {
+    await file.close();
+  }
+}
+
 /**
  * removes an exchange's files in `parts` order, stopping at the first failure; directory handles keep deletion inside the mailbox if a parent path is replaced.
  * with `openFirst` every part's directory opens before any removal, otherwise each part is removed as its directory opens and a missing directory counts as removed. a macOS removal `abandoned` while it runs no longer holds the process open through its child.
@@ -246,7 +401,7 @@ async function removeExchange(
       for (const part of parts) {
         const handle = await openWithoutSymlinks(
           join(directory, part),
-          constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NONBLOCK,
+          directoryFlags,
         ).catch((error: unknown) => {
           if (openFirst || (error as NodeJS.ErrnoException).code !== 'ENOENT')
             throw error;
@@ -274,12 +429,7 @@ async function removeExchange(
       cleanup,
       directory,
       `${id}.json`,
-      String(
-        constants.O_RDONLY |
-          constants.O_DIRECTORY |
-          constants.O_NONBLOCK |
-          noFollowAny,
-      ),
+      String(directoryFlags | noFollowAny),
       openFirst ? '1' : '0',
       ...parts,
     ],
@@ -287,16 +437,7 @@ async function removeExchange(
     { env: {} },
   );
 
-  const release = () => {
-    const { child } = running;
-    child.unref();
-
-    for (const stream of [child.stdin, child.stdout, child.stderr])
-      (stream as Socket | null)?.unref();
-  };
-
-  if (abandoned?.aborted) release();
-  else abandoned?.addEventListener('abort', release, { once: true });
+  if (abandoned) releaseOnAbort(running.child, abandoned);
 
   await running;
 }
@@ -366,24 +507,23 @@ export async function callControl(
     action,
   });
 
-  // the macOS cleanup reopens this path after changing directory, and fails on a `..` after a missing directory, so it gets one that is absolute and normalized
+  // macOS cleanup needs an absolute path after chdir and cannot traverse a missing component before `..`.
   const mailbox = resolve(binding.directory);
   const inbox = join(mailbox, 'inbox', `${request.id}.json`);
   const reply = join(mailbox, 'replies', `${request.id}.json`);
   const last = deadline + (arbitrated ? controlWindow : 0);
-  let lapsed = false;
+  const cutoffReached = new AbortController();
 
   /** a lost request may still finish its own file operations; nothing after it runs. */
   const bound = <T>(step: Promise<T>): Promise<T> => {
     if (!bounded) return step;
 
-    step.catch(() => {});
     let timer: NodeJS.Timeout | undefined;
 
     const cutoff = new Promise<never>((_, reject) => {
       timer = setTimeout(
         () => {
-          lapsed = true;
+          cutoffReached.abort();
 
           reject(
             new ControlTimeoutError(
@@ -400,9 +540,11 @@ export async function callControl(
 
   const writing = Date.now();
 
-  await bound(writeJson(inbox, request, proceed)).catch((error: unknown) => {
+  const identity = await bound(
+    publish(inbox, request, cutoffReached.signal, proceed),
+  ).catch((error: unknown) => {
     // the write may have landed, so its outcome is as unknown as a lost reply's
-    if (lapsed) throw unknown(error);
+    if (cutoffReached.signal.aborted) throw unknown(error);
 
     if (signal?.aborted || error instanceof ControlTimeoutError) throw error;
 
@@ -489,7 +631,9 @@ export async function callControl(
         proceed?.();
 
         if (text?.endsWith('\n')) {
-          const result = replySchema.parse(JSON.parse(text));
+          const result = (arbitrated ? replySchema : controlResultSchema).parse(
+            JSON.parse(text),
+          );
 
           if (result.id !== request.id)
             throw new Error('Reply id does not match.');
@@ -507,7 +651,7 @@ export async function callControl(
           touched = performance.now();
 
           try {
-            await bound(files.lutimes(inbox, new Date(), new Date()));
+            await bound(touchRequest(inbox, identity));
           } catch (error) {
             if (
               (error as NodeJS.ErrnoException).code !== 'ENOENT' ||
@@ -552,7 +696,7 @@ function unknown(error: unknown) {
   );
 }
 
-/** reads its inbox on a change, when a handler settles, at an answered request's deadline, `interval` after a failed read, and after each completed pass, `fallback` later while watched and `interval` later while unwatched. */
+/** reads on changes, handler settlement and exchange expiry, with periodic scans in case a watch misses an event. */
 export class ControlHost {
   private watcher?: FSWatcher;
   private timer?: ReturnType<typeof setTimeout>;
@@ -563,7 +707,7 @@ export class ControlHost {
   private readonly expiring = new Map<string, Promise<void>>();
   /** each serial group takes one reply descriptor at a time. */
   private readonly busy = new Set<false | string>();
-  /** a corrected file can replace a rejection under the same ID between inbox scans. */
+  /** rereading every pending request can stall the queue for seconds. only a rejected entry can be corrected under the same ID. */
   private readonly known = new Map<
     string,
     | { request: ControlRequest; answered: boolean; exchange: Exchange }
@@ -603,7 +747,7 @@ export class ControlHost {
         this.poll('timer');
       });
     } catch {
-      // without a watch the inbox is read every `interval`
+      // without a watch subsequent scans use the shorter polling interval
     }
 
     this.poll('timer');
@@ -827,7 +971,7 @@ export class ControlHost {
 
       const [answered, listedFile] = await Promise.all([
         hasReply(),
-        // the client writes a temporary file and renames it here, so this is when its write began; 0 where the filesystem keeps none
+        // the temporary file's birth time includes the client's write before the rename
         files.lstat(path).then(observed, missing),
       ]);
 

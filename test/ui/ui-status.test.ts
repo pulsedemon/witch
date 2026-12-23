@@ -1457,3 +1457,41 @@ test('a usage window turns dim with its age once it stops being current, without
     ui.unmount();
   }
 });
+
+test('local inventory uses green and red in the usage block and follows usage into the footer', async () => {
+  for (const available of [true, false]) {
+    const { app, coordinator } = fake({});
+    const checkLocal = async () => available;
+
+    const ui = show(
+      createElement(App, { coordinator: app, onExit: () => {}, checkLocal }),
+      sidebarTerminal,
+      40,
+    );
+
+    const label = available ? 'AVAILABLE' : 'UNAVAILABLE';
+    const color = available ? '\x1b[32m' : '\x1b[31m';
+
+    try {
+      await ui.rendered('local inventory', () =>
+        sidebarRows(ui.text()).includes('LOCAL   ' + label),
+      );
+
+      assert.ok(ui.frame().includes(color + label));
+      ui.resize(95);
+
+      await ui.rendered('footer inventory', () =>
+        ui.text().includes('LOCAL ' + label),
+      );
+
+      assert.ok(ui.frame().includes(color + label));
+      const limits = [{ window: '7D', percent: 40, observedAt: Date.now() }];
+      coordinator.publish({ accounts: { a: { limits } } });
+      ui.resize(38);
+      const narrow = new RegExp(`7D 40%.*\n *LOCAL ${label} *\n`);
+      await ui.rendered('narrow inventory', () => narrow.test(ui.text()));
+    } finally {
+      ui.unmount();
+    }
+  }
+});

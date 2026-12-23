@@ -32,6 +32,7 @@ import { instanceDirectory } from './persistence/instance.js';
 import { writeJson } from './persistence/json.js';
 import { SharedUsageStore } from './persistence/account-usage.js';
 import { DelegationStore } from './persistence/delegation.js';
+import { localAvailable } from './agents/local/connection.js';
 import { checkConnections } from './core/runtime/familiar-only.js';
 import type { LaunchCheck } from './core/runtime/familiar-only.js';
 import { router } from './core/runtime/router.js';
@@ -340,6 +341,7 @@ export async function runWitch(
       store={store}
       policy={policy}
       checkLaunch={checkLaunch}
+      checkLocal={localAvailable}
       onExit={shutdown}
       onRestart={restart}
       initialPrompt={prompt || undefined}

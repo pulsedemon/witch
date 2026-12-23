@@ -15,7 +15,7 @@ import {
 } from './familiar-only.js';
 import type { Connections, LaunchCheck } from './familiar-only.js';
 import { modelName } from './models.js';
-import { route } from './routing.js';
+import { route, type ReviewRetry } from './routing.js';
 import type { Demand } from './demand.js';
 
 /** bounded reads keep a route responsive when a usage probe, session inspection or connection check stalls. */
@@ -35,7 +35,7 @@ export function router(
   checkLaunch?: LaunchCheck,
 ) {
   return async (
-    action: RouteAction,
+    action: RouteAction & { retry?: ReviewRetry },
     signal?: AbortSignal,
     launchDirectory?: string,
     denied?: readonly string[],
