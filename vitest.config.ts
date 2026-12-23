@@ -51,7 +51,8 @@ export default defineConfig({
       ...configDefaults.forceRerunTriggers,
       '**/test/fixtures/**',
     ],
-    // a worker per core ran the suite fastest on an 18-core mac, and 12 workers on the 8-core one
+    // a worker per core ran the suite fastest on an 18-core Mac, and 12 workers on the 8-core one. Linux, unmeasured,
+    // follows the same rule
     maxWorkers: macOS ? Math.max(cores, Math.min(8, cores) + 4) : cores,
     environment: 'node',
     pool: 'forks',

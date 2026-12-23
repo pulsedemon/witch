@@ -16,7 +16,7 @@ let gate: FileHandle | undefined;
  * `WITCH_TEST_SUITE_GATE` names another lock file.
  */
 export default async function setup(project: TestProject) {
-  // a larger machine's pool keeps the cutoff the 8-core one had: its extra cores didn't make overlapping runs cheaper
+  // caps at the pool an 8-core machine had, 12 on macOS and 8 on Linux: more cores didn't make overlapping runs cheaper
   const cutoff = Math.min(
     project.config.maxWorkers,
     process.platform === 'darwin' ? 12 : 8,
