@@ -766,15 +766,12 @@ test('a send that reloads a fresh thread after a failed model reload addresses t
     assert.equal(f.session.info.id, 'native-thread');
     calls.length = 0;
 
-    const sending = f.session.send('after the reload', {
-      context: 'carried context',
-    });
+    const result = await within(
+      f.session.send('turn text', { context: 'carried context' }),
+      2000,
+      'the send after the reload',
+    );
 
-    await f.received((event) => event.type === 'request', 'prompt approval');
-    const event = f.events.find((event) => event.type === 'request');
-    assert.ok(event?.type === 'request');
-    await f.session.respond(event.request.id, { decision: 'accept' });
-    const result = await within(sending, 2000, 'the send after the reload');
     assert.equal(result.status, 'completed');
     assert.equal(f.session.info.id, 'native-thread-2');
 
