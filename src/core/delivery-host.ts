@@ -1,3 +1,4 @@
+import type { Workspace } from '../memory/workspace.js';
 import type { ComposerHost } from './queue.js';
 import type { ReviewRequest } from './review/review-host.js';
 import type { FileReviews } from './review/review-run.js';
@@ -26,9 +27,11 @@ export interface DeliveryHost extends ComposerHost {
 
   operate(operation: () => Promise<void>): Promise<void>;
 
+  workspace(): Workspace;
+
   reviews: Pick<
     FileReviews,
-    'request' | 'requested' | 'takeRequest' | 'active'
+    'request' | 'requested' | 'takeRequest' | 'active' | 'hold'
   >;
 
   /** the requested review reports its outcome even when it never ran. */

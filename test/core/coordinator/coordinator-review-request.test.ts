@@ -37,6 +37,7 @@ import {
   resolved,
   settled,
   target,
+  queueBehindReview,
 } from '../../fixtures/review-harness.js';
 import { onChange } from '../../fixtures/within.js';
 
@@ -709,13 +710,7 @@ async function pendingRequest(t: Parameters<typeof harness>[0]) {
 
 test('a prompt queued during the requested review runs before its follow-up turn', async (t) => {
   const { h, gate } = await requesting(t, 'plan.md');
-
-  h.state.during = () => {
-    void h.coordinator.send('during');
-
-    return Promise.resolve();
-  };
-
+  h.state.during = queueBehindReview(h, 'during');
   gate.open();
   await when(h.coordinator, () => followUps(h).length > 0);
   await settled(h);
@@ -732,9 +727,8 @@ test('Escape after the requested review and before its follow-up turn cancels th
 
   h.state.during = () => {
     h.claude.gate = later;
-    void h.coordinator.send('during');
 
-    return Promise.resolve();
+    return queueBehindReview(h, 'during')();
   };
 
   gate.open();

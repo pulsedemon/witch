@@ -1,10 +1,6 @@
 import { dirname } from 'node:path';
 import { joinStops, NativeStop, stopDeadline } from '../agents/shutdown.js';
-import type {
-  AgentStopOptions,
-  ReportDelivery,
-  TurnResult,
-} from '../agents/types.js';
+import type { AgentStopOptions, TurnResult } from '../agents/types.js';
 import { errorMessage } from '../errors.js';
 import { replyMargin } from '../persistence/control.js';
 import { controlWindow } from '../persistence/control-window.js';
@@ -27,6 +23,7 @@ import {
 } from './review/review-lifetime.js';
 import { interruptibleRead } from './review/review-files.js';
 import type { Attachments } from './attachments.js';
+import { deliverFamiliarReport } from './familiar-report-delivery.js';
 import type { Compaction } from './compaction.js';
 import type { SessionCoordination } from './coordination/coordination.js';
 import type { ReviewCarried } from './coordination/coordination-state.js';
@@ -39,6 +36,7 @@ import {
 } from './review/review-continuation.js';
 import type { RetainedReview } from './review/retained-review.js';
 import { ReviewStreak } from './review/review-streak.js';
+import { ReviewTurns, type QueuedTurn } from './review/review-turns.js';
 import type { MergeContinuation } from './repository/merge-continuation.js';
 import type { PullRequestRepair } from './repository/pr-repair.js';
 import { unbound } from './repository/review-ownership.js';
@@ -46,6 +44,7 @@ import { shellCommand, skillCall } from './prompts.js';
 import {
   heldAnswer,
   QueueComposer,
+  alone,
   joining,
   nextTurn,
   reviewInputWaiting,
@@ -66,6 +65,7 @@ import type { TurnRunner } from './turn-runner.js';
 
 export class PromptDelivery {
   readonly composer: QueueComposer;
+  readonly reviewTurns: ReviewTurns;
   /** prompts taken from the queue's head whose user row isn't saved yet. */
   private taken: Pending[] = [];
   /** prompts `send` is admitting, which neither steered nor queued yet. */
@@ -121,6 +121,25 @@ export class PromptDelivery {
 
       if (resume || restored) this.drainAfter(true);
     });
+
+    this.reviewTurns = new ReviewTurns(
+      { ...host, conversation: host.current, held: () => host.reviews.hold },
+      turns,
+      link,
+      {
+        ready: () => {
+          const { queue, skills, nativeRunning } = host.snapshot();
+
+          return (
+            this.steerable() &&
+            !nativeRunning &&
+            queue.length > 0 &&
+            !alone(queue[0]!, skills)
+          );
+        },
+        run: (line) => this.runNext((turn) => turn(), line),
+      },
+    );
 
     if (coordination)
       coordination.requestReview = this.requestReview.bind(this);
@@ -246,6 +265,7 @@ export class PromptDelivery {
   nativeRunEnded(start: number, outcome?: 'completed' | 'unfinished'): void {
     const unreported = !outcome && this.settledStart !== start;
     this.settledStart = start;
+    this.reviewTurns.wake();
 
     if ((outcome === 'unfinished' || unreported) && !this.turns.turnOpen)
       this.dropReviewRequest('a native run did not finish');
@@ -922,6 +942,8 @@ export class PromptDelivery {
     const steered = await admitted;
     this.restoredQueue = false;
 
+    if (!steered) this.reviewTurns.wake();
+
     if (!steered && !(during && this.host.halted())) {
       // a hold that outlives the run that held this prompt replays it on release
       if (this.holdsForNativeRun() || (held && this.deliveryHeld))
@@ -1062,7 +1084,9 @@ export class PromptDelivery {
       !this.runtimes.backgroundPending &&
       !this.host.cancelled() &&
       !this.deliveryHeld &&
-      !this.host.halted()
+      !this.host.halted() &&
+      // nothing joins a turn answering a prompt during a /review
+      !this.reviewTurns.prompting
     );
   }
 
@@ -1070,86 +1094,34 @@ export class PromptDelivery {
     return this.automaticHeld && this.turns.pendingFamiliarReports.length > 0;
   }
 
-  async familiarReport(
+  familiarReport(
     record: ConversationRecord,
     name: string,
     report: string,
     signal: AbortSignal,
     source: 'Familiar report' | RetainedReview,
   ): Promise<void> {
-    if (signal.aborted || this.host.closed() || this.host.record() !== record)
-      return;
-
-    const review = source === 'Familiar report' ? undefined : source;
-    const label = review ? 'File review' : 'Familiar report';
-    const text = `${label} from ${name}:\n${report}`;
-    const entry = { text, name, review };
-    const inbox = this.turns.beginReport(record.id);
-
-    try {
-      const session = this.link.session;
-      const activity = record.activity;
-
-      const eligible = () =>
-        !this.host.closed() &&
-        !this.host.opening() &&
-        !signal.aborted &&
-        this.host.record() === record &&
-        this.link.session === session &&
-        record.activity === activity &&
-        !this.runtimes.reviewSwitchPending &&
-        !this.automaticHeld &&
-        !this.host.cancelled() &&
-        this.turns.turnOpen &&
-        this.host.snapshot().phase === 'running' &&
-        (this.runtimes.continuing || !this.host.snapshot().pendingModel);
-
-      let consumed = false;
-
-      if (session?.steerReport && eligible()) {
-        const checking = AbortSignal.any([signal, this.turns.reportSignal]);
-
-        if (
-          review &&
-          !(await this.turns.freshReports(inbox, [entry], checking)).length
-        )
-          return;
-
-        if (!checking.aborted && eligible()) {
-          let outcome: ReportDelivery;
-
-          try {
-            outcome = await session.steerReport(text);
-          } catch {
-            outcome = 'unconfirmed';
-          }
-
-          if (outcome === 'unconfirmed') {
-            this.turns.reportNotice(
-              inbox,
-              `Could not confirm delivery of the ${label.toLowerCase()} from ${name}.\n${report}`,
-            );
-
-            return;
-          }
-
-          consumed = outcome === 'consumed';
-        }
-      }
-
-      if (!consumed) inbox.pending.push(entry);
-
-      this.turns.reportNotice(inbox, `${label} received from ${name}`);
-
-      if (!consumed && this.host.record()?.id === record.id) this.drainAfter();
-    } finally {
-      this.turns.endReport(inbox);
-    }
+    return deliverFamiliarReport(
+      {
+        host: this.host,
+        turns: this.turns,
+        link: this.link,
+        runtimes: this.runtimes,
+        prompting: () => this.reviewTurns.prompting,
+        wake: () => this.drainAfter(),
+      },
+      record,
+      name,
+      report,
+      signal,
+      source,
+    );
   }
 
   drainAfter(releasedHold = false): void {
     if (this.host.closed()) return;
 
+    this.reviewTurns.wake();
     const record = this.host.record();
 
     if (record && !this.host.opening() && this.host.files()?.closed === false)
@@ -1315,46 +1287,14 @@ export class PromptDelivery {
           continue;
         }
 
-        const { queue, heldAnswer, waitingForUsage } = this.host.snapshot();
+        const { heldAnswer, waitingForUsage } = this.host.snapshot();
 
         if (this.relinquished || heldAnswer !== undefined || waitingForUsage)
           return;
 
-        const batch = nextTurn(
-          queue,
-          this.link.session ? this.host.snapshot().skills : undefined,
+        const { delivered, result } = await this.runNext((turn) =>
+          this.host.operate(turn),
         );
-
-        const taken = batch.map((prompt) => ({ prompt }));
-        this.taken.push(...taken);
-        this.host.publish({ queue: queue.slice(batch.length) });
-        let delivered = false;
-        let result = undefined as TurnResult | undefined;
-
-        try {
-          await this.host.operate(async () => {
-            result = await this.turns.run(batch, 'turn', {
-              delivered: () => (delivered = true),
-              showing: (row) => {
-                const move = this.host.record()?.handoff;
-
-                if (move?.balanced) move.unsubmitted = { row, prompts: batch };
-
-                this.taken = without(this.taken, taken);
-                this.recordQueue();
-              },
-              unsent: () => this.taken.unshift(...taken),
-            });
-          });
-        } finally {
-          if (!delivered) {
-            this.taken = without(this.taken, taken);
-
-            this.host.publish({
-              queue: [...batch, ...this.host.snapshot().queue],
-            });
-          }
-        }
 
         if (result?.status === 'failed' && !result.exhausted)
           this.runtimes.stop();
@@ -1389,6 +1329,48 @@ export class PromptDelivery {
       )
         this.drainAfter();
     }
+  }
+
+  /** takes the queue's next turn and runs it; a batch the agent never took goes back to the queue's head. */
+  private async runNext(
+    operate: (turn: () => Promise<void>) => Promise<void>,
+    reviewPrompt?: string,
+  ): Promise<QueuedTurn> {
+    const { queue, skills } = this.host.snapshot();
+    const batch = nextTurn(queue, this.link.session ? skills : undefined);
+    const taken = batch.map((prompt) => ({ prompt }));
+    this.taken.push(...taken);
+    this.host.publish({ queue: queue.slice(batch.length) });
+    let delivered = false;
+    let result = undefined as TurnResult | undefined;
+
+    try {
+      await operate(async () => {
+        result = await this.turns.run(batch, 'turn', {
+          reviewPrompt,
+          delivered: () => (delivered = true),
+          showing: (row) => {
+            const move = this.host.record()?.handoff;
+
+            if (move?.balanced) move.unsubmitted = { row, prompts: batch };
+
+            this.taken = without(this.taken, taken);
+            this.recordQueue();
+          },
+          unsent: () => this.taken.unshift(...taken),
+        });
+      });
+    } finally {
+      if (!delivered) {
+        this.taken = without(this.taken, taken);
+
+        this.host.publish({
+          queue: [...batch, ...this.host.snapshot().queue],
+        });
+      }
+    }
+
+    return { delivered, result };
   }
 
   /** an automatic turn's admission and reconciliation run at idle, so the flag marks what the phase doesn't. */
@@ -1436,6 +1418,8 @@ export class PromptDelivery {
 
   /** the prompts queued behind a queued turn's prompt join that turn; a `!` command and what follows it wait. */
   steerQueued(): Promise<void> {
+    if (this.reviewTurns.prompting) return Promise.resolve();
+
     const steering = this.admitting.then(async () => {
       if (
         this.deliveryHeld ||

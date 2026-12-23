@@ -304,6 +304,21 @@ export async function harness(
 
 export const follow = 'Continue the task that requested /review';
 
+/** a `state.during` that sends `prompt` while the reviewers run and keeps it queued behind the review. unheld, it would be answered during the review. */
+export const queueBehindReview =
+  (
+    h: Pick<Awaited<ReturnType<typeof harness>>, 'coordinator'>,
+    prompt: string,
+  ) =>
+  () => {
+    const release = h.coordinator.holdPromptDelivery();
+    void h.coordinator.send(prompt);
+    // the reviewers return in this turn of the event loop, which closes their prompt window
+    setImmediate(release);
+
+    return Promise.resolve();
+  };
+
 export const idle = (h: Awaited<ReturnType<typeof harness>>) =>
   when(
     h.coordinator,

@@ -322,7 +322,7 @@ export class Coordinator {
     this.link = new SessionLink(
       {
         conversation: () => this.current(),
-        reviewHold: () => this.fileReviews.hold,
+        reviewHold: () => this.delivery.reviewTurns.hold(),
         record: () => this.record,
         files: () => this.files!,
         workspace: () => this.workspace!,
@@ -416,6 +416,7 @@ export class Coordinator {
         report: (error) => this.report(error),
         operate: (operation) => this.operate('running', operation),
         notice: this.notice,
+        workspace: () => this.workspace!,
         reviews: this.fileReviews,
         review: (argument, request) => this.review(argument, request),
       },
@@ -1041,7 +1042,7 @@ export class Coordinator {
       conversation: record,
       requested: request !== undefined,
       coordination: this.coordination,
-      reviewers: this.reviewers,
+      reviewers: this.delivery.reviewTurns.reviewers(this.reviewers),
       staging: this.staging,
       agents: this.snapshot.agents,
       models: () => this.snapshot.models,
@@ -1053,9 +1054,8 @@ export class Coordinator {
       ...request,
       retain:
         request?.retain ?? ((text) => this.turns.retain(record.id, [text])),
-      turn: (correction, delivered) =>
-        this.turns.reviewCorrection(correction, delivered),
-      operate: (rounds) => this.operate('running', rounds),
+      turn: (...turn) => this.delivery.reviewTurns.correction(...turn),
+      operate: (rounds) => this.delivery.reviewTurns.operation(rounds),
       idle: () => !this.snapshot.error && this.snapshot.phase === 'idle',
     });
   }

@@ -192,7 +192,7 @@ test('a Codex correction rechecks the target after rebuilding compacted context'
   calls.length = 0;
   let checks = 0;
 
-  await c['turns'].reviewCorrection({
+  await c['delivery'].reviewTurns.correction({
     instruction: 'turn text',
     report: 'finding',
     check: async () => {

@@ -170,6 +170,7 @@ export async function nativePrompt({
   pendingHandoff,
   coordination,
   pendingContext,
+  reviewPrompt,
   command,
   familiarCommand,
   familiarLaunchCommand,
@@ -193,6 +194,8 @@ export async function nativePrompt({
   pendingHandoff?: Conversation['handoff'];
   coordination?: Awaited<ReturnType<SessionCoordination['context']>>;
   pendingContext?: readonly string[];
+  /** what a turn answering a prompt during a running /review may do. */
+  reviewPrompt?: string;
   command?: string;
   familiarCommand?: FamiliarCommand;
   familiarLaunchCommand?: string;
@@ -307,6 +310,7 @@ export async function nativePrompt({
     ...(!requests && pullRequest?.blocked && !blockedRepair
       ? [blockedContext(pullRequest)]
       : []),
+    ...(reviewPrompt ? [reviewPrompt] : []),
     ...(pendingContext
       ? [
           'Context retained from before an interrupt. Shell commands in it already ran, so use their output instead of running them again:',
