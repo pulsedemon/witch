@@ -738,6 +738,66 @@ test('a fresh Codex model change starts a replacement thread and sends the first
   }
 });
 
+test('a send that reloads a fresh thread after a failed model reload addresses the replacement', async () => {
+  const calls: RpcMessage[] = [];
+
+  const f = await fixture(undefined, {
+    model: 'model-a',
+    automaticCompaction: true,
+    contextCatalog: catalog,
+    onClient: (message) => calls.push(message),
+  });
+
+  const request = JsonRpc.prototype.request;
+
+  // rejected before it is written, so the fixture names the next thread it starts `native-thread-2`
+  const refusal = vi
+    .spyOn(JsonRpc.prototype, 'request')
+    .mockImplementation(function (this: JsonRpc, method, ...rest) {
+      if (method !== 'thread/start') return request.call(this, method, ...rest);
+
+      refusal.mockRestore();
+
+      return Promise.reject(new Error('start refused'));
+    });
+
+  try {
+    await assert.rejects(f.session.selectModel('model-b'), /start refused/);
+    assert.equal(f.session.info.id, 'native-thread');
+    calls.length = 0;
+
+    const sending = f.session.send('after the reload', {
+      context: 'carried context',
+    });
+
+    await f.received((event) => event.type === 'request', 'prompt approval');
+    const event = f.events.find((event) => event.type === 'request');
+    assert.ok(event?.type === 'request');
+    await f.session.respond(event.request.id, { decision: 'accept' });
+    const result = await within(sending, 2000, 'the send after the reload');
+    assert.equal(result.status, 'completed');
+    assert.equal(f.session.info.id, 'native-thread-2');
+
+    assert.deepEqual(
+      calls
+        .filter(({ method }) =>
+          ['thread/inject_items', 'turn/start'].includes(method ?? ''),
+        )
+        .map(({ method, params }) => [
+          method,
+          (params as { threadId: string }).threadId,
+        ]),
+      [
+        ['thread/inject_items', 'native-thread-2'],
+        ['turn/start', 'native-thread-2'],
+      ],
+    );
+  } finally {
+    refusal.mockRestore();
+    await close(f.session, f.cwd);
+  }
+});
+
 test('Codex reduces the resolved window before deriving a limit below the token cap', async () => {
   const calls: RpcMessage[] = [];
 
