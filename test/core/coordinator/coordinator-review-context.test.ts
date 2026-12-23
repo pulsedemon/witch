@@ -605,6 +605,43 @@ test('the working-tree copy has the target snapshot even if routing overwrites t
   assert.match(reported(h), /targets changed while reviewers read them/);
 });
 
+function blockLineFive(h: Awaited<ReturnType<typeof harness>>) {
+  h.state.outcome = (round, { runtime }) =>
+    round === 2
+      ? resolved('fixed')
+      : runtime === 'claude'
+        ? { findings: [{ line: 5, blocking: true }] }
+        : {};
+}
+
+test.for(['mechanical', 'discovery'] as const)(
+  'a %s correction that makes a target executable stops before the next round',
+  async (stage, t) => {
+    const mechanical = stage === 'mechanical';
+
+    const h = await harness(
+      t,
+      mechanical ? { plan: 'Read [guide](missing.md).\n' } : {},
+    );
+
+    const plan = join(h.cwd, 'plan.md');
+    await chmod(plan, 0o644);
+
+    if (!mechanical) blockLineFive(h);
+
+    h.corrections.push(async () => {
+      await h.setLines({ [mechanical ? 1 : 5]: 'fixed' });
+      await chmod(plan, 0o755);
+    });
+
+    await requestAndContinue(h);
+    assert.equal(h.correctionInputs().length, 1);
+    assert.equal(h.rounds.length, mechanical ? 0 : 1);
+    assert.match(reported(h), /working tree changed.*fresh review/);
+    assert.doesNotMatch(followUps(h)[0]!.prompt, /SHA-256/);
+  },
+);
+
 test('mechanical corrections and verification use the corrected file named through a link', async (t) => {
   const h = await harness(t, {
     plan: ['[missing](missing.md)', ...target.slice(1)].join('\n') + '\n',
@@ -619,13 +656,7 @@ test('mechanical corrections and verification use the corrected file named throu
     () => h.setLines({ 5: 'fixed' }),
   );
 
-  h.state.outcome = (round, { runtime }) =>
-    round === 2
-      ? resolved('fixed')
-      : runtime === 'claude'
-        ? { findings: [{ line: 5, blocking: true }] }
-        : {};
-
+  blockLineFive(h);
   const seen: string[] = [];
 
   h.state.during = async () => {
@@ -648,14 +679,7 @@ test('a user shell command sent during correction waits for verification', async
   h.claude.replied = true;
   const gate = new TurnGate();
   h.claude.gate = gate;
-
-  h.state.outcome = (round, { runtime }) =>
-    round === 2
-      ? resolved('fixed')
-      : runtime === 'claude'
-        ? { findings: [{ line: 5, blocking: true }] }
-        : {};
-
+  blockLineFive(h);
   h.corrections.push(() => h.setLines({ 5: 'fixed' }));
   h.state.during = async () => assert.deepEqual(h.claude.shells, []);
   work.open();

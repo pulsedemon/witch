@@ -448,10 +448,24 @@ async function runReview(
     return snapshot;
   };
 
+  type Snapshot = Awaited<ReturnType<typeof read>>;
+
+  const initialModes = new Map<string, bigint>();
+
+  const checkModes = ({ resolved, metadata }: Snapshot) => {
+    for (const [name, path] of resolved) {
+      const mode = metadata.get(path)!.mode;
+      const initial = initialModes.get(name);
+
+      if (initial === undefined) initialModes.set(name, mode);
+      else if (mode !== initial) throw new CheckoutChanged();
+    }
+  };
+
   let repairReferences: Awaited<ReturnType<typeof checkRepairTree>> | undefined;
 
   const check = async (
-    snapshot: Awaited<ReturnType<typeof read>>,
+    snapshot: Snapshot,
     commit?: string,
     staging?: () => void,
   ) => {
@@ -522,7 +536,7 @@ async function runReview(
   };
 
   let verification = expansion?.discovery;
-  let screenedCorrection: Awaited<ReturnType<typeof read>> | undefined;
+  let screenedCorrection: Snapshot | undefined;
 
   /** taken before a feedback discovery correction, which screens the checkout after it. a failure counts only if unexpanded verification follows. */
   let correctionListing:
@@ -669,6 +683,8 @@ async function runReview(
       if (number === 1 && host.screen)
         checkScreen(host.screen, root, cwd, git, snapshot);
 
+      checkModes(snapshot);
+
       if (correctionTargets && !same(snapshot.texts, correctionTargets))
         throw new CheckoutChanged();
 
@@ -781,6 +797,7 @@ async function runReview(
           return unanswered(incomplete);
 
         snapshot = await read(snapshot.texts);
+        checkModes(snapshot);
         failures = await check(snapshot);
         known = failures;
       }
@@ -1248,6 +1265,9 @@ async function runReview(
 
       // without a correction, settle only the bytes just compared so a later edit can't pass unreviewed.
       const corrected = corrects ? await read(checkedOut) : afterReviewers;
+
+      if (sentBlockers.length) checkModes(corrected);
+
       const unchanged = same(corrected.texts, checkedOut);
 
       if (conflict && corrects) {
