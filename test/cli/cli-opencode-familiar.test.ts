@@ -884,20 +884,15 @@ test.for([
   },
 );
 
-test('out of credits marks all of opencode until the reset opencode gave', async () => {
-  const before = Date.now();
-  const f = await fixture({ mode: 'quota-reset' });
+test('a refusal for credits that requests in flight hold marks opencode with no reset, whatever retry time it gives', async () => {
+  const f = await fixture({ mode: 'quota-in-flight' });
   assert.equal(await f.closed, 1);
-  const after = Date.now();
   const { progress } = f.actions('familiar-update').at(-1)!;
   assert.equal(progress.status, 'failed');
-  assert.equal(progress.exhausted?.model, undefined);
-  const resetsAt = progress.exhausted?.resetsAt ?? 0;
-  assert.ok(resetsAt >= Math.ceil((before + 3_600_000) / 1000), `${resetsAt}`);
-  assert.ok(resetsAt <= Math.ceil((after + 3_600_000) / 1000), `${resetsAt}`);
+  assert.deepEqual(progress.exhausted, {});
 });
 
-test('out of credits without a retry time marks opencode with no reset', async () => {
+test('an insufficient-credits refusal marks opencode with no reset', async () => {
   const f = await fixture({ mode: 'quota' });
   assert.equal(await f.closed, 1);
   const { progress } = f.actions('familiar-update').at(-1)!;

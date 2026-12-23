@@ -20,7 +20,7 @@ import {
 } from '../agents/shutdown.js';
 import { withTail } from '../agents/stderr.js';
 import { toolTitle } from '../agents/tool-title.js';
-import type { ExhaustedLimit, TaskStatus } from '../agents/types.js';
+import type { TaskStatus } from '../agents/types.js';
 import { interruptibleRead } from '../core/review/review-files.js';
 import { errorMessage } from '../errors.js';
 import type { ControlBinding } from '../persistence/control.js';
@@ -118,8 +118,8 @@ function providerFamiliar(provider: FamiliarProvider) {
     let progress: FamiliarProgress = { status: 'running', tools: 0 };
     let status = 'failed' as TaskStatus;
     let outcome: string | undefined;
-    /** set when opencode reported the account out of credits. */
-    let refusal: ExhaustedLimit | undefined;
+    /** OpenRouter refused the run for credits. */
+    let creditRefused = false as boolean;
     /** a reasoning-only message supersedes earlier text but contributes no text of its own. */
     let answer: { message?: string; texts: string[] } = { texts: [] };
 
@@ -361,16 +361,10 @@ function providerFamiliar(provider: FamiliarProvider) {
             return;
 
           case 'session.execution.failed': {
-            const { message, type, status, retryAfterMs } = event.data.error;
+            const { message, type, status } = event.data.error;
             outcome = message;
-
             // opencode also types an upstream 429 quota answer `provider.quota`
-            if (type === 'provider.quota' && status === 402)
-              refusal =
-                retryAfterMs === undefined
-                  ? {}
-                  : { resetsAt: Math.ceil((Date.now() + retryAfterMs) / 1000) };
-
+            creditRefused = type === 'provider.quota' && status === 402;
             ended.resolve();
 
             return;
@@ -500,7 +494,8 @@ function providerFamiliar(provider: FamiliarProvider) {
       const terminal: FamiliarProgress = {
         ...progress,
         status,
-        ...(status === 'failed' && refusal && { exhausted: refusal }),
+        // no reset: the retry time a 402 carries only waits out requests in flight, and a low balance refuses again after it
+        ...(status === 'failed' && creditRefused && { exhausted: {} }),
         report: [
           text,
           outcome,
