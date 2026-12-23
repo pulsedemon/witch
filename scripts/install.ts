@@ -23,7 +23,15 @@ try {
     throw new Error('Usage: pnpm install:cli [destination]');
 
   const entry = await realpath(resolve('dist/cli.js'));
-  await access(entry, constants.X_OK);
+  const darwin = process.platform === 'darwin';
+  const runtime = join(dirname(entry), 'witch');
+
+  for (const path of darwin ? [entry, runtime] : [entry]) {
+    if (!(await lstat(path)).isFile())
+      throw new Error(`Expected a regular file at ${path}`);
+
+    await access(path, constants.X_OK);
+  }
 
   const destination = resolve(
     process.argv[2] ?? join(homedir(), '.local', 'bin', 'witch'),
@@ -54,7 +62,7 @@ try {
 
     await file.writeFile(`${marker}recorded=${quote(entry)}
 entry=$recorded
-# a moved checkout keeps its device and inode, which macOS resolves under /.vol; a path alone could name another checkout
+# resolve the original checkout by device and inode since another can take its old path
 if [ -d /.vol ]; then
   # command substitution strips trailing newlines, which a directory name can end in
   root=$(CDPATH= cd -P /.vol/${dev}/${ino} 2>/dev/null && pwd -P && echo x) || root=
@@ -62,11 +70,20 @@ if [ -d /.vol ]; then
   root=\${root%?}
   entry=\${root:+$root/dist/cli.js}
 fi
-if [ ! -f "$entry" ]; then
-  printf '%s\\n' "witch: missing compiled entry: $recorded" 'Run pnpm build and pnpm install:cli from the relocated Witch checkout.' >&2
+if [ ! -f "$entry" ] || [ ! -x "$entry" ]; then
+  printf '%s\\n' "witch: missing or unusable compiled entry: $recorded" 'Run pnpm build and pnpm install:cli from the relocated Witch checkout.' >&2
   exit 1
 fi
-exec "$entry" "$@"
+${
+  darwin
+    ? `runtime=\${entry%/*}/witch
+if [ ! -f "$runtime" ] || [ ! -x "$runtime" ] || [ -L "$runtime" ]; then
+  printf '%s\\n' "witch: missing or unusable runtime: $runtime" 'Run pnpm build in the Witch checkout.' >&2
+  exit 1
+fi
+exec "$runtime" "$entry" "$@"`
+    : 'exec "$entry" "$@"'
+}
 `);
 
     await file.sync();

@@ -25,6 +25,8 @@ If installation fails with only `ELIFECYCLE`, run `corepack pnpm install --repor
 
 `pnpm install:cli` writes the launcher to `~/.local/bin/witch` unless given another path. Put its directory on `PATH`.
 
+On macOS the launcher runs the copy of Node built into `dist/witch`, so process tools show `witch`. Run `pnpm build && pnpm install:cli` once to update an existing launcher, passing its path to `install:cli` for a custom destination. Rebuild with `pnpm build` after upgrading Node or replacing its linked libraries.
+
 The install includes the pinned versions of Claude Code, Codex and opencode. Sign in once with `pnpm exec codex login` and `node_modules/@anthropic-ai/claude-agent-sdk/../claude-agent-sdk-<platform>/claude auth login`, where `<platform>` is like `darwin-arm64`. Native installs share these logins.
 
 Connecting OpenRouter authorizes Witch to send task context for every familiar it routes there, including plan and code reviews, without asking again for each launch. Choose "ZDR only" for "All other models" in OpenRouter's privacy settings and connect with `pnpm exec opencode auth login`. Witch then offers opencode for familiar launches that meet [its launch requirements](docs/rules.md#witch-commands-and-compaction).

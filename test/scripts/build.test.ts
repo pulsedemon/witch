@@ -42,6 +42,14 @@ function build(output: string, beforeBabel?: string) {
   });
 }
 
+async function checkHelp(output: string) {
+  const runtime =
+    process.platform === 'darwin' ? join(output, 'witch') : process.execPath;
+
+  const { stdout } = await execute(runtime, [join(output, 'cli.js'), '--help']);
+  assert.match(stdout, /^Usage: witch\b/);
+}
+
 async function previousBuild() {
   const root = await scratch('witch-build-');
   const output = join(root, 'dist');
@@ -88,13 +96,7 @@ test(
     );
 
     assert.deepEqual(await snapshot(output), before);
-
-    const { stdout } = await execute(process.execPath, [
-      join(output, 'cli.js'),
-      '--help',
-    ]);
-
-    assert.match(stdout, /^Usage: witch\b/);
+    await checkHelp(output);
   },
 );
 
@@ -164,12 +166,7 @@ for (const guarded of [false, true])
         'package.json',
       ]);
 
-      const { stdout } = await execute(process.execPath, [
-        join(output, 'cli.js'),
-        '--help',
-      ]);
-
-      assert.match(stdout, /^Usage: witch\b/);
+      await checkHelp(output);
     },
   );
 

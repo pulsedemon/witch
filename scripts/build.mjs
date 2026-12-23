@@ -1,8 +1,17 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import console from 'node:console';
-import { lstatSync, realpathSync } from 'node:fs';
-import { chmod, mkdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { constants, lstatSync, realpathSync } from 'node:fs';
+import {
+  access,
+  chmod,
+  copyFile,
+  mkdir,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import process from 'node:process';
 import { setImmediate } from 'node:timers/promises';
@@ -136,6 +145,13 @@ try {
 
   const cli = join(staging, 'cli.js');
   await chmod(cli, (await stat(cli)).mode | 0o111);
+
+  if (process.platform === 'darwin') {
+    // macOS takes the process name from the executable, even through a symlink.
+    const runtime = join(staging, 'witch');
+    await copyFile(process.execPath, runtime, constants.COPYFILE_FICLONE);
+    await access(runtime, constants.X_OK);
+  }
 
   await writeFile(
     join(staging, buildIdName),
