@@ -29,7 +29,7 @@ function edits(base: string[], side: string[]): Edit[] {
     }
 
     if (change.removed) current.end = position += change.count;
-    else current.lines.push(...change.value);
+    else for (const line of change.value) current.lines.push(line);
   }
 
   return result;
@@ -46,6 +46,49 @@ function clash(a: Edit, b: Edit): boolean {
   return a.start < b.end && b.start < a.end;
 }
 
+/**
+ * `side` with each removal cut back by its overlaps with `other`'s edits, both in base order. an overlap is cut only
+ * when all of it fits in the lines that edit still removes beyond those it adds, since which removed line an added one
+ * rewords isn't recorded. an overlap that doesn't fit stays whole, for the merge to find the clash.
+ */
+function unshared(side: Edit[], other: Edit[]): Edit[] {
+  const spare = other.map((edit) => edit.end - edit.start - edit.lines.length);
+  let first = 0;
+
+  return side.flatMap((edit) => {
+    if (edit.lines.length) return [edit];
+
+    while (first < other.length && other[first]!.end <= edit.start) first++;
+
+    const pieces: Edit[] = [];
+    let start = edit.start;
+
+    for (
+      let index = first;
+      index < other.length && other[index]!.start < edit.end;
+      index++
+    ) {
+      const covering = other[index]!;
+
+      const overlap =
+        Math.min(edit.end, covering.end) - Math.max(start, covering.start);
+
+      if (overlap <= 0 || overlap > spare[index]!) continue;
+
+      spare[index]! -= overlap;
+
+      if (start < covering.start)
+        pieces.push({ start, end: covering.start, lines: [] });
+
+      start = covering.end;
+    }
+
+    if (start < edit.end) pieces.push({ start, end: edit.end, lines: [] });
+
+    return pieces;
+  });
+}
+
 const same = (a: Edit, b: Edit) =>
   a.start === b.start &&
   a.end === b.end &&
@@ -53,26 +96,31 @@ const same = (a: Edit, b: Edit) =>
   a.lines.every((line, index) => line === b.lines[index]);
 
 /**
- * a three-way merge of MEMORY.md by line: a change only one side made applies even beside the other side's, and lines
- * both sides inserted at one place are all kept, the accepted side's first and a shared line once. a base line both
- * sides changed differently returns undefined, or with `keepMine` takes mine.
+ * the base lines with both sides' edits applied, and the accepted edits left out because one of mine clashes with
+ * them. without `keepMine` the first clash returns undefined.
  */
-export function mergeIndex(
-  base: string | undefined,
-  accepted: string,
-  mine: string,
-  keepMine = false,
-): string | undefined {
-  const original = split(base ?? '');
-  const fromAccepted = edits(original, split(accepted));
-  const fromMine = edits(original, split(mine));
+function combine(
+  original: string[],
+  fromAccepted: Edit[],
+  fromMine: Edit[],
+  keepMine: boolean,
+) {
   const merged: string[] = [];
+  const clashing = new Set<Edit>();
   let position = 0;
   let i = 0;
   let j = 0;
 
+  // pushed one at a time: a spread of a long unchanged run passes more arguments than a call takes
+  const unchanged = (end: number) => {
+    for (; position < end; position++) merged.push(original[position]!);
+  };
+
   const apply = (edit: Edit, lines = edit.lines) => {
-    merged.push(...original.slice(position, edit.start), ...lines);
+    unchanged(edit.start);
+
+    for (const line of lines) merged.push(line);
+
     position = edit.end;
   };
 
@@ -104,6 +152,7 @@ export function mergeIndex(
       if (clash(a, m)) {
         if (!keepMine) return undefined;
 
+        clashing.add(a);
         i++;
 
         continue;
@@ -123,9 +172,47 @@ export function mergeIndex(
     }
   }
 
-  merged.push(...original.slice(position));
+  unchanged(original.length);
+  const eol = merged.some((line) => line.endsWith('\r\n')) ? '\r\n' : '\n';
 
-  return merged.join('');
+  // one side's last line, left without a line ending, can land ahead of lines the other side added
+  const lines = merged.map((line, index) =>
+    index < merged.length - 1 && !line.endsWith('\n') ? line + eol : line,
+  );
+
+  return { merged: lines.join(''), clashing };
+}
+
+/**
+ * a three-way merge of MEMORY.md by line: a change only one side made applies even beside the other side's, and lines
+ * both sides inserted at one place are all kept, the accepted side's first and a shared line once. one side's removal
+ * yields to the other side's overlapping edit within that edit's net removal, so a line both removed stays removed.
+ * any other base line both sides changed differently returns undefined, or with `keepMine` takes mine there and
+ * merges the rest as before.
+ */
+export function mergeIndex(
+  base: string | undefined,
+  accepted: string,
+  mine: string,
+  keepMine = false,
+): string | undefined {
+  const original = split(base ?? '');
+  const mineEdits = edits(original, split(mine));
+  let fromAccepted = unshared(edits(original, split(accepted)), mineEdits);
+
+  for (;;) {
+    const combined = combine(
+      original,
+      fromAccepted,
+      unshared(mineEdits, fromAccepted),
+      keepMine,
+    );
+
+    if (!combined?.clashing.size) return combined?.merged;
+
+    // a removal of mine that yielded to an edit dropped here applies again on the next pass
+    fromAccepted = fromAccepted.filter((edit) => !combined.clashing.has(edit));
+  }
 }
 
 /** an index with each non-blank line of `added` it lacks appended once, in its own line endings. */
