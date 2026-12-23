@@ -435,18 +435,21 @@ const initSkills = new Map([
   ['repeat skills', ['advisor', 'advisor']],
 ]);
 
+function lifecycle(command_uuid, state) {
+  send({
+    type: 'command_lifecycle',
+    command_uuid,
+    state,
+    uuid: randomUUID(),
+    session_id,
+  });
+}
+
 /** acknowledges a pushed input and reports the init that starts its run. */
 const begin = (message) => {
   // Claude Code starts a pushed input before init advertises lifecycle acknowledgements
   if (mode === 'spell-user' || mode === 'background')
-    for (const state of ['queued', 'started'])
-      send({
-        type: 'command_lifecycle',
-        command_uuid: message.uuid,
-        state,
-        uuid: randomUUID(),
-        session_id,
-      });
+    for (const state of ['queued', 'started']) lifecycle(message.uuid, state);
 
   send({
     type: 'system',
@@ -834,16 +837,27 @@ for await (const line of lines) {
         continue;
       }
 
-      if (mode === 'background' || (mode === 'hold-initial' && held.length)) {
-        response = {
-          still_queued: existsSync(join(process.cwd(), 'receipt.json'))
-            ? JSON.parse(
-                readFileSync(join(process.cwd(), 'receipt.json'), 'utf8'),
-              )
-            : [...held],
-        };
+      const interrupt = (uuids) =>
+        request.cancel_queued
+          ? { still_queued: [], cancelled: uuids }
+          : { still_queued: uuids };
 
-        if (!response.still_queued.length)
+      if (mode === 'background' || (mode === 'hold-initial' && held.length)) {
+        const queued = existsSync('receipt.json')
+          ? JSON.parse(readFileSync('receipt.json', 'utf8'))
+          : held;
+
+        response = Array.isArray(queued) ? interrupt(queued) : queued;
+
+        for (const uuid of response.cancelled ?? [])
+          lifecycle(uuid, 'cancelled');
+
+        if (existsSync('pause-interrupt')) {
+          process.send?.('receipt-ready');
+          await marker('release-interrupt');
+        }
+
+        if (!response.still_queued?.length && !response.cancelled?.length)
           setImmediate(() => {
             result({
               subtype: 'error_during_execution',
@@ -856,14 +870,14 @@ for await (const line of lines) {
             if (existsSync('hold-idle')) process.send?.('idle-held');
           });
       } else if (run.lastPrompt === 'reporting familiar' && held.length)
-        response = {
-          still_queued: mode === 'first-reply-read' ? held.slice(1) : held,
-        };
+        response = interrupt(
+          mode === 'first-reply-read' ? held.slice(1) : held,
+        );
       else if (run.lastPrompt === 'still queued')
         response = { still_queued: ['q-1'] };
       // the first steered prompt was folded in at a tool step, so the CLI still holds the rest
       else if (run.lastPrompt === 'steerable' && steered.length > 1)
-        response = { still_queued: steered.slice(1) };
+        response = interrupt(steered.slice(1));
       // after the reply Claude Code stops the familiar and idles, with no fresh result
       else if (run.lastPrompt === 'background familiar') {
         task('task_notification', {
@@ -888,6 +902,10 @@ for await (const line of lines) {
         response,
       },
     });
+
+    if (mode === 'background' && request.subtype === 'interrupt')
+      for (const uuid of response.still_queued ?? [])
+        lifecycle(uuid, 'started');
   } else if (message.type === 'user') {
     appendFileSync(join(process.cwd(), 'inputs.jsonl'), `${line}\n`);
 
