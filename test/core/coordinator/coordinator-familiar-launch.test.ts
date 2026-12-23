@@ -17,7 +17,6 @@ import * as shutdown from '../../../src/agents/shutdown.js';
 import { FamiliarLaunches } from '../../../src/core/familiar-launches.js';
 import { JobWatch } from '../../../src/core/jobs/jobs.js';
 import { callControl } from '../../../src/persistence/control.js';
-import * as json from '../../../src/persistence/json.js';
 import { tryOpenLocked } from '../../../src/persistence/lock.js';
 import { identifyProcess, runs } from '../../../src/persistence/process.js';
 import { App } from '../../../src/ui/App.js';
@@ -28,7 +27,7 @@ import { unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { when } from '../../fixtures/coordinator.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { DOWN, requestReady, settle, show } from '../../fixtures/ui.js';
-import { within } from '../../fixtures/within.js';
+import { eventually, within } from '../../fixtures/within.js';
 
 const receipt = 'Finished the workspace task.';
 
@@ -265,23 +264,20 @@ test('unanswered workspace launches wait in the mailbox while peer reads continu
   const { sending, turn } = await f.userTurn();
   const first = f.request(turn, 'First launch.');
   const approval = await f.approval();
-  const posted = Promise.withResolvers<void>();
-  const write = json.writeJson;
   const inbox = join(f.bound.directory, 'inbox');
-
-  vi.spyOn(json, 'writeJson').mockImplementation(async (...args) => {
-    await write(...args);
-
-    if (dirname(args[0]) === inbox) posted.resolve();
-  });
-
   const second = f.request(turn, 'Second launch.');
-  await posted.promise;
+  const waiting = new AbortController();
 
-  assert.equal(
-    (await readdir(inbox)).filter((name) => name.endsWith('.json')).length,
-    2,
-  );
+  await Promise.race([
+    eventually(
+      AbortSignal.any([t.signal, waiting.signal]),
+      'both launch requests in the inbox',
+      async () =>
+        (await readdir(inbox)).filter((name) => name.endsWith('.json'))
+          .length === 2,
+    ),
+    second.then(() => assert.fail('second launch settled before approval')),
+  ]).finally(() => waiting.abort());
 
   const peers = await callControl(
     f.bound,

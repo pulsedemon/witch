@@ -78,7 +78,7 @@ function bindingOf(values: {
   [name in (typeof bindingOptions)[number]]?: string;
 }) {
   return controlBindingSchema.parse({
-    directory: values['control-dir'] && resolve(values['control-dir']),
+    directory: values['control-dir'],
     conversation: values['control-conversation'],
     activation: values['control-activation'],
   });
@@ -165,6 +165,7 @@ function familiarMode(
     );
 
   const binding = bindingOf(values);
+  binding.directory = resolve(binding.directory);
   let reviewInput;
   let native = positionals;
 
