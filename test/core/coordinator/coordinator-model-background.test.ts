@@ -86,18 +86,43 @@ const compacted = {
   },
 };
 
-for (const carried of [true, false])
-  test(`Codex compaction during model choice placement restores memory before ${carried ? 'carried context and input' : 'a prompt with no initial context'}`, async (t) => {
+for (const scenario of ['carried context', 'handoff', 'hold during rebuild'])
+  test(`Codex compaction during model choice placement (${scenario})`, async (t) => {
     const { coordinator: c, calls, emit } = await codexCoordinator();
     t.onTestFinished(() => c.close());
+    // the usage line alone would make a prompt-only turn inject context.
     vi.spyOn(c.accountUsage, 'context').mockReturnValue(undefined);
     await c.send('turn text');
     const conversation = c.snapshot.conversation!;
     const reference = conversation.sessions.codex!;
     assert.ok(reference.deliveredRevision);
     reference.nextTurnChoice = 'choice';
+    const carried = scenario === 'carried context';
 
     if (carried) c['turns'].retain(conversation.id, ['prior shell output']);
+    else
+      conversation.handoff = {
+        from: 'claude',
+        to: 'codex',
+        activated: true,
+        balanced: true,
+        awaitingInput: true,
+        summary: 'resume the draft',
+        contextSession: reference.id,
+      };
+
+    const move = conversation.handoff;
+
+    if (scenario === 'hold during rebuild') {
+      const memory = c['turns']['memory'];
+      const snapshot = memory.snapshot.bind(memory);
+
+      vi.spyOn(memory, 'snapshot').mockImplementationOnce(async (...args) => {
+        c.holdPromptDelivery();
+
+        return snapshot(...args);
+      });
+    }
 
     const send = vi.spyOn(c['link'].session!, 'send');
     const files = c['files']!;
@@ -122,6 +147,16 @@ for (const carried of [true, false])
         method === 'turn/steer',
     );
 
+    if (scenario === 'hold during rebuild') {
+      assert.deepEqual(writes, []);
+      assert.deepEqual(c.snapshot.queue, ['turn text']);
+      assert.equal(reference.nextTurnChoice, 'choice');
+      assert.equal(move!.submission, undefined);
+      assert.equal(move!.contextSession, undefined);
+
+      return;
+    }
+
     assert.deepEqual(
       writes.map((call) => call.method),
       ['thread/inject_items', 'turn/start'],
@@ -135,6 +170,11 @@ for (const carried of [true, false])
     assert.match(text, /Fixture memory snapshot/);
     assert.match(text, /You are running inside Witch/);
     assert.equal(text.includes('prior shell output'), carried);
+
+    if (move) {
+      assert.match(text, /resume the draft/);
+      assert.equal(move.contextSession, reference.id);
+    }
 
     assert.deepEqual((writes[1]!.params as { input: unknown }).input, [
       { type: 'text', text: 'turn text', text_elements: [] },
