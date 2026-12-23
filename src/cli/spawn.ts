@@ -1,19 +1,14 @@
 import { isUtf8 } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
-import { constants, type BigIntStats } from 'node:fs';
+import { constants } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import {
-  chmod,
-  copyFile,
-  link,
   lstat,
   mkdir,
   mkdtemp,
   opendir,
   readdir,
   readFile,
-  readlink,
-  symlink,
   realpath,
   utimes,
   rename,
@@ -349,8 +344,9 @@ async function submodules(worktree: string) {
     let candidates = links;
     let parent: string | undefined = worktree;
     let volume = await names(rootDevice, roots);
+    const parts = path.toString('latin1').split('/');
 
-    for (const [index, part] of path.toString('latin1').split('/').entries()) {
+    for (const [index, part] of parts.entries()) {
       const bytes = Buffer.from(part, 'latin1');
       const name = isUtf8(bytes) ? bytes.toString() : undefined;
 
@@ -376,9 +372,27 @@ async function submodules(worktree: string) {
         parent = join(parent, name);
         const directory = await unlessGone(lstat(parent, { bigint: true }));
 
-        if (directory?.isDirectory())
-          volume = await names(directory.dev, [parent]);
-        else parent = undefined;
+        if (directory?.isDirectory()) {
+          // a mount's root can be read-only while a directory further along the path on it is writable
+          const places = [parent];
+
+          for (const next of parts.slice(index + 1)) {
+            if (volumes.has(directory.dev)) break;
+
+            const bytes = Buffer.from(next, 'latin1');
+
+            if (!isUtf8(bytes)) break;
+
+            const at = join(places.at(-1)!, bytes.toString());
+            const found = await unlessGone(lstat(at, { bigint: true }));
+
+            if (!found?.isDirectory() || found.dev !== directory.dev) break;
+
+            places.push(at);
+          }
+
+          volume = await names(directory.dev, places);
+        } else parent = undefined;
       } else parent = undefined;
     }
 
@@ -386,19 +400,6 @@ async function submodules(worktree: string) {
   };
 
   return { check, directories };
-}
-
-const childPath = (parent: Buffer, name: Buffer | string) =>
-  Buffer.concat([parent, Buffer.from('/'), Buffer.from(name)]);
-
-/** a pyvenv.cfg link counts even when dangling, as find's name match does. */
-async function excluded(directory: Buffer) {
-  return (
-    !!(
-      await stat(childPath(directory, '.git')).catch(() => undefined)
-    )?.isFile() ||
-    !!(await lstat(childPath(directory, 'pyvenv.cfg')).catch(() => undefined))
-  );
 }
 
 /** removes what seed leaves out from a directory copy. find prints each match in hex so names that aren't UTF-8 stay exact. */
@@ -438,7 +439,7 @@ async function prune(run: Run, main: string, source: string, target: string) {
       '-exec',
       '/bin/sh',
       '-c',
-      'for match; do printf %s "$match" | od -An -v -tx1 | tr -d " \\n"; echo; done',
+      'for match; do hex=$(printf %s "$match" | od -An -v -tx1) && hex=$(printf %s "$hex" | tr -d " \\n") && [ -n "$hex" ] && printf "%s\\n" "$hex" || exit 1; done',
       'find',
       '{}',
       '+',
@@ -485,182 +486,6 @@ async function prune(run: Run, main: string, source: string, target: string) {
   if (stuck.length) throw new Error(`left in the copy: ${stuck.join(', ')}`);
 }
 
-/** creates a non-directory at exactly `target`, so a directory that appears there is never used as a container. */
-async function copyEntry(
-  run: Run,
-  main: string,
-  source: Buffer,
-  target: Buffer,
-  info: BigIntStats,
-): Promise<boolean> {
-  try {
-    if (info.isFile()) await copyFile(source, target, constants.COPYFILE_EXCL);
-    else if (info.isSymbolicLink())
-      await symlink(await readlink(source, { encoding: 'buffer' }), target);
-    else {
-      // cp fills a directory of its own, then the hard link publishes its copy and fails on any existing entry
-      const parent = target.subarray(0, target.lastIndexOf('/'));
-      const held = childPath(parent, `.witch-copy-${randomUUID()}`);
-      await mkdir(held, { mode: 0o700 });
-      const copy = childPath(held, 'copy');
-
-      const octal = (path: Buffer) =>
-        Array.from(
-          path,
-          (byte) => '\\0' + byte.toString(8).padStart(3, '0'),
-        ).join('');
-
-      try {
-        // Run encodes string arguments as UTF-8. printf's sentinel keeps trailing newlines through command substitution
-        if (isUtf8(source) && isUtf8(copy))
-          await run('cp', ['-R', source.toString(), copy.toString()], {
-            cwd: main,
-            timeout: 0,
-          });
-        else
-          await run(
-            '/bin/sh',
-            [
-              '-c',
-              'src=$(printf "%b." "$1") && dst=$(printf "%b." "$2") && exec cp -R "${src%.}" "${dst%.}"',
-              'cp',
-              octal(source),
-              octal(copy),
-            ],
-            { cwd: main, timeout: 0 },
-          );
-
-        await link(copy, target);
-      } finally {
-        await rm(held, { recursive: true, force: true });
-      }
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
-
-    throw error;
-  }
-
-  return true;
-}
-
-/**
- * a bulk copy would recreate the submodule, so the directories above it are walked and a cleared subtree goes in whole.
- * only the entries this creates are claimed, so what a hook puts beside them stays out of the cleanup.
- */
-async function copySiblings(
-  run: Run,
-  main: string,
-  worktree: string,
-  name: string,
-  landing: Buffer,
-  copied: string[],
-  boundary: Boundary,
-) {
-  const failed: string[] = [];
-  const reserved = new Set<string>();
-  const holding = new Set<string>();
-
-  // by identity, since the volume can answer to a plan directory under another spelling. a directory holding one is
-  // walked rather than copied whole. one that can't be looked at holds nothing this copy reaches.
-  for (const plan of [...planDirectories.plans, planDirectories.ledgers])
-    for (let at: string = plan; at !== '.'; at = dirname(at)) {
-      const found = await lstat(join(main, at), { bigint: true }).catch(
-        () => undefined,
-      );
-
-      if (found)
-        (at === plan ? reserved : holding).add(`${found.dev}:${found.ino}`);
-    }
-
-  const visit = async (
-    path: Buffer,
-    actual: Buffer,
-    above: boolean,
-  ): Promise<void> => {
-    const source = childPath(Buffer.from(main), path);
-    const target = childPath(Buffer.from(worktree), actual);
-    const info = await lstat(source, { bigint: true });
-    const mode = Number(info.mode & 0o7777n);
-    const identity = `${info.dev}:${info.ino}`;
-
-    if (!info.isDirectory()) {
-      if (!above && (await copyEntry(run, main, source, target, info)))
-        copied.push(actual.toString());
-
-      return;
-    }
-
-    if (reserved.has(identity) || (await excluded(source))) return;
-
-    try {
-      await mkdir(target, { mode: 0o700 });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return;
-
-      throw error;
-    }
-
-    if (!above && !holding.has(identity) && isUtf8(source) && isUtf8(target)) {
-      copied.push(actual.toString());
-
-      await run(
-        'cp',
-        ['-c', '-R', `${source.toString()}/.`, target.toString()],
-        {
-          cwd: main,
-          timeout: 0,
-        },
-      )
-        .finally(() => prune(run, main, source.toString(), target.toString()))
-        .then(
-          () => chmod(target, mode),
-          // prune removes the whole copy when find fails, and that failure is the one to report
-          async (error: unknown) => {
-            await unlessGone(chmod(target, mode)).catch(() => undefined);
-
-            throw error;
-          },
-        );
-
-      return;
-    }
-
-    try {
-      for (const child of await readdir(source, { encoding: 'buffer' })) {
-        if (child.equals(Buffer.from('.godot'))) continue;
-
-        const next = childPath(path, child);
-        const destination = childPath(actual, child);
-
-        try {
-          const logical = above && (await boundary(next));
-
-          const resolved = next.equals(destination)
-            ? logical
-            : above && (await boundary(destination));
-
-          if (logical === 'inside' || resolved === 'inside') continue;
-
-          await visit(
-            next,
-            destination,
-            logical === 'above' || resolved === 'above',
-          );
-        } catch (error) {
-          failed.push(commandFailure('copy', error));
-        }
-      }
-    } finally {
-      await chmod(target, mode);
-    }
-  };
-
-  await visit(Buffer.from(name), landing, true);
-
-  if (failed.length) throw new Error(failed.join(', '));
-}
-
 /**
  * clone an ignored path from the main checkout, skipping .godot, virtualenvs, plans, ledgers and destination submodules.
  * skip directories whose .git resolves to a file, even through a link. clones with their own .git directory come along.
@@ -686,9 +511,11 @@ async function seed(
   );
 
   // a failed look reads as nothing to leave behind, so an ignored link into an unreadable directory is still copied
+  // a pyvenv.cfg link counts even when dangling, as find's name match does
   const left = async (directory: string) =>
     basename(directory) === '.godot' ||
-    (await excluded(Buffer.from(directory)));
+    !!(await stat(join(directory, '.git')).catch(() => undefined))?.isFile() ||
+    !!(await lstat(join(directory, 'pyvenv.cfg')).catch(() => undefined));
 
   // deleted since the listing; any other failure to look is reported
   const listed = await unlessGone(lstat(source));
@@ -763,15 +590,13 @@ async function seed(
 
   if (resolved === 'inside') return;
 
-  const above = logical === 'above' || resolved === 'above';
-
-  if (above && !listed.isDirectory()) return;
+  // a copy would recreate the submodule inside it
+  if (logical === 'above' || resolved === 'above')
+    throw new Error(
+      `${path} holds a submodule the worktree adds, so it wasn't copied`,
+    );
 
   await mkdir(dirname(target), { recursive: true });
-
-  if (boundary && above)
-    return copySiblings(run, main, worktree, name, landing, copied, boundary);
-
   copied.push(landing.toString());
 
   // node's copyFile can't clone on macOS, so cp -c does, and dependencies and assets cost no space until a copy changes
