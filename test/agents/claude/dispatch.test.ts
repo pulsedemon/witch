@@ -414,7 +414,7 @@ test('a dispatch permission check that throws fails the turn unsent and frees th
   }
 });
 
-test('a prompt started after the receipt stays with Claude while cancelled steers return once in submission order', async (t) => {
+test('a prompt Claude starts after the receipt is not replayed and cancelled steers return once in submission order', async (t) => {
   const f = await background();
   t.onTestFinished(() => f.session.close());
   const first = await f.steer('first');
@@ -461,6 +461,7 @@ test('a prompt started after the receipt stays with Claude while cancelled steer
       ),
   );
 
+  assert.match(result.error!, /Queued input consumption could not be verified/);
   assert.deepEqual(result.unread, ['first', 'last']);
   assert.equal(f.session.closed, true);
 });

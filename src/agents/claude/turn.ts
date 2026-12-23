@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type {
   Query,
+  SDKControlInterruptResponse,
   SDKMessage,
   SDKResultMessage,
   SDKSessionStateChangedMessage,
@@ -298,12 +299,15 @@ export function awaitingContextReceipt(turn: Turn): boolean {
 
 export function interruptResult(
   turn: Turn,
-  cancelled: readonly string[],
+  receipt?: SDKControlInterruptResponse,
 ): TurnResult {
   return {
     status: 'interrupted',
     text: turn.messages.text,
-    ...unreadInput(turn, cancelled),
+    ...(receipt?.still_queued.some((uuid) => turn.inputs.has(uuid)) && {
+      error: unverifiedInput,
+    }),
+    ...unreadInput(turn, receipt?.cancelled ?? []),
     ...(awaitingContextReceipt(turn) && unwrittenInput(turn)),
   };
 }

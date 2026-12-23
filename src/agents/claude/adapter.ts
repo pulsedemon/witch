@@ -892,7 +892,7 @@ class ClaudeSession implements AgentSession {
       // the SDK rejects once closed, and when the CLI dies with the interrupt pending
       if (!this.closed && !this.child?.exited) {
         if (turns.awaitingContextReceipt(turn))
-          this.finish(turn, turns.interruptResult(turn, []));
+          this.finish(turn, turns.interruptResult(turn));
         else this.finishIdle(turn);
 
         throw error;
@@ -904,13 +904,13 @@ class ClaudeSession implements AgentSession {
     }
 
     turn.recovering = false;
-    const cancelled = receipt?.cancelled ?? [];
-    const close = cancelled.length || receipt?.still_queued.length;
+    // close before a queued prompt starts outside the turn or a retry races the old run's final result.
+    const close = receipt?.cancelled?.length || receipt?.still_queued.length;
 
     if (close) void this.markClosed().catch(() => {});
 
     if (close || turns.awaitingContextReceipt(turn))
-      this.finish(turn, turns.interruptResult(turn, cancelled));
+      this.finish(turn, turns.interruptResult(turn, receipt));
     else this.finishIdle(turn);
 
     if (close) this.query.close();

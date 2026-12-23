@@ -857,7 +857,7 @@ for await (const line of lines) {
           await marker('release-interrupt');
         }
 
-        if (!response.still_queued.length && !response.cancelled?.length)
+        if (!response.still_queued?.length && !response.cancelled?.length)
           setImmediate(() => {
             result({
               subtype: 'error_during_execution',
