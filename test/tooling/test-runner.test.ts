@@ -586,6 +586,29 @@ for (const [kind, maxWorkers, env] of [
     }
   });
 
+test('a run whose files fit a pool above the cutoff still waits for a held gate', async ({
+  signal,
+}) => {
+  // 13 files are over the cutoff on macOS and Linux and under the 18 workers
+  const f = await fixture(
+    Array.from({ length: 13 }, (_, index) => `test/file-${index}.test.ts`),
+  );
+
+  const lock = await openLocked(f.gate, constants.O_RDWR | constants.O_CREAT);
+  const running = await f.start(vitest('run', '--maxWorkers=18'));
+
+  try {
+    await eventually(signal, 'the waiting line', () =>
+      running.output().includes(waiting),
+    );
+
+    assert.equal(await readFile(f.markers, 'utf8'), '');
+  } finally {
+    await running.stop();
+    await lock.close();
+  }
+});
+
 test('Ctrl-C ends a run waiting for the gate before its tests start', async ({
   signal,
 }) => {

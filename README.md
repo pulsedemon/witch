@@ -106,7 +106,7 @@ The CLI tests, the [desktop CLI test](test/cli/cli-desktop.test.ts) included, sh
 
 `pnpm test` runs the suite with Vitest. [vitest.config.ts](vitest.config.ts) owns discovery, worker policy, global setup and the React compiler transform.
 
-An independent one-shot run that selects more files than its worker pool waits, and says so, while another such run of yours is running from any checkout that includes [the gate](test/fixtures/suite-gate.ts), since overlapping suites oversubscribe the machine and fail timing-sensitive tests. Watch runs, one-shot runs that select no more files than the worker pool and runs started by a test of a run holding the gate never wait.
+An independent one-shot run that selects more files than its worker pool, or more than 12 on macOS and 8 on Linux where the pool is larger, waits, and says so, while another such run of yours is running from any checkout that includes [the gate](test/fixtures/suite-gate.ts), since overlapping suites oversubscribe the machine and fail timing-sensitive tests. Watch runs, one-shot runs that select no more files than that and runs started by a test of a run holding the gate never wait.
 
 Run a file or one of its named tests with Vitest:
 
