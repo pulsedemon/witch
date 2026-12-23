@@ -1073,6 +1073,13 @@ test("a close during the build returns at its deadline, stays recorded, and leav
   const cwd = await scratch('witch-refresh-member-');
   const log = join(cwd, 'log');
   await writeFile(log, '');
+  const indexLock = join(install, '.git/index.lock');
+
+  const indexGuard = watchGuard(install, (child) =>
+    child.spawnargs.includes(indexLock),
+  );
+
+  onTestFinished(indexGuard.close);
   const guard = watchGuard(install);
   onTestFinished(guard.close);
   onTestFinished(() => endMembers(log));
@@ -1143,19 +1150,14 @@ test("a close during the build returns at its deadline, stays recorded, and leav
   };
 
   await checkLocks(true);
-  assert.equal(await exists(join(install, '.git/index.lock')), true);
+  assert.equal(await exists(indexLock), true);
   const head = await git(install, 'rev-parse', 'HEAD');
   await assert.rejects(git(install, 'update-ref', 'HEAD', head, head), /lock/);
   process.kill(member, 'SIGKILL');
   await guard.exited();
   await checkLocks(false);
-
-  await written(
-    join(install, '.git'),
-    async () => !(await exists(join(install, '.git/index.lock'))),
-    signal,
-  );
-
+  await indexGuard.exited();
+  assert.equal(await exists(indexLock), false);
   await git(install, 'update-ref', 'HEAD', head, head);
   assert.equal(await retryDue(install), 'main');
 });
