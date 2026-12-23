@@ -1124,6 +1124,7 @@ export function brief({
   mechanicalDiff,
   citationDirectory,
   workingTree,
+  outsideGit,
   uncorrected,
   uncopied,
   verification,
@@ -1141,6 +1142,8 @@ export function brief({
   mechanicalDiff?: string;
   citationDirectory?: string;
   workingTree?: boolean;
+  /** the working-tree copy came from a plain directory, so ignore rules didn't apply. */
+  outsideGit?: boolean;
   /** no correction turn received `known`, so reviewers assess it. */
   uncorrected?: boolean;
   /** repository-relative references the mechanical checks found in the checkout that the reviewers' copy lacks. */
@@ -1214,7 +1217,7 @@ export function brief({
       ? []
       : [
           workingTree
-            ? 'The working directory is a copy of tracked and non-ignored untracked regular files in Git, or regular files in the reviewed directory outside Git. Use only this directory for repository context. Git history, symbolic links, submodules and hard-linked files are absent.'
+            ? `The working directory is a copy of ${outsideGit ? 'the regular files in the reviewed directory' : 'tracked and non-ignored untracked regular files in the working tree'}. Use only this directory for repository context. Git history, symbolic links, submodules and hard-linked files are absent.`
             : 'The working directory contains only regular files from the prepared commit. Use only this directory for repository context. Symbolic links and submodules were not materialized.',
           ...(conflict?.context
             ? [

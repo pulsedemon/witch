@@ -105,12 +105,13 @@ async function* directoryEntries(
   const directories = [root];
 
   for (const directory of directories) {
+    // a directory replaced or removed mid-scan is a changed tree, like a vanished file.
     const names = await interruptibleRead(async () => {
-      if ((await realpath(directory)) !== directory)
-        throw new CheckoutChanged();
-
-      return readdir(directory, { encoding: 'buffer' });
+      if ((await unlessGone(realpath(directory))) === directory)
+        return unlessGone(readdir(directory, { encoding: 'buffer' }));
     }, signal);
+
+    if (!names) throw new CheckoutChanged();
 
     for (const bytes of names) {
       if (!isUtf8(bytes))
@@ -122,11 +123,11 @@ async function* directoryEntries(
       if (name.toLowerCase() === '.git' || file === control) continue;
 
       const stat = await interruptibleRead(
-        () => lstat(file, { bigint: true }),
+        () => unlessGone(lstat(file, { bigint: true })),
         signal,
       );
 
-      if (stat.isDirectory()) directories.push(file);
+      if (stat?.isDirectory()) directories.push(file);
       else yield { path: relative(root, file), file, stat };
     }
   }

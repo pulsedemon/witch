@@ -479,9 +479,14 @@ test.for([
       action === 'read' ? `cat ${path}` : `printf after > ${path}`;
 
     h.state.during = async () => {
-      const { cwd, reviewers } = h.rounds[0]!;
+      const { cwd, reviewers, brief } = h.rounds[0]!;
       assert.notEqual(cwd, h.cwd);
       assert.equal(await readFile(join(cwd, path), 'utf8'), 'before');
+
+      assert.equal(
+        brief.includes('non-ignored untracked'),
+        location === 'in Git',
+      );
 
       for (const { command } of reviewers)
         assert.ok(command.includes(`--review-deny '${h.cwd}'`));

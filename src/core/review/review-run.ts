@@ -916,6 +916,7 @@ async function runReview(
         ...(context && {
           citationDirectory: relative(root, cwd),
           workingTree: !tip,
+          outsideGit: !git.length,
         }),
         uncorrected: !!feedback && !committed,
         ...(verification && {
