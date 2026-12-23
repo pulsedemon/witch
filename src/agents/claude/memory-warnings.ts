@@ -59,7 +59,7 @@ export function memoryWarnings({
 
   const refused = new Set<string>();
 
-  return async (input) => {
+  return async (input, _id, { signal }) => {
     if (input.hook_event_name !== 'PreToolUse') return {};
 
     const target = toolTarget(input.tool_name, input.tool_input);
@@ -77,8 +77,9 @@ export function memoryWarnings({
       () => undefined,
     );
 
-    // an identical call can pass the first check while this one reads the notes
-    if (!context || refused.has(call)) return {};
+    // an identical call can pass the first check while this one reads the notes. a call cancelled meanwhile
+    // has its answer discarded, so a warning spent on it would be missing from the live retry
+    if (!context || refused.has(call) || signal.aborted) return {};
 
     if (!context.refuse)
       return {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
+import { memoryWarnings } from '../../../src/agents/claude/memory-warnings.js';
 import { hookSession } from '../../fixtures/claude-hooks.js';
 import { scratch } from '../../fixtures/scratch.js';
 
@@ -154,4 +155,28 @@ test("warnings keep the subagent effort report and stay off a session without me
   } finally {
     await bare.agent.close();
   }
+});
+
+test('a call cancelled while its warning loads spends none, so its live retry is refused with it', async () => {
+  const memory = await scratch('witch-claude-warnings-');
+  await writeFile(join(memory, 'lock.md'), lockfile);
+  const warn = memoryWarnings({ memoryDirectories: [memory], cwd: '/repo' })!;
+
+  const write = {
+    hook_event_name: 'PreToolUse',
+    cwd: '/repo',
+    tool_name: 'Write',
+    tool_input: { file_path: '/repo/pnpm-lock.yaml', content: 'x' },
+  } as never;
+
+  const cancelled = new AbortController();
+  const answer = warn(write, undefined, { signal: cancelled.signal });
+  cancelled.abort();
+  assert.deepEqual(await answer, {});
+
+  const retry = (await warn(write, undefined, {
+    signal: new AbortController().signal,
+  })) as { hookSpecificOutput?: { permissionDecision?: string } };
+
+  assert.equal(retry.hookSpecificOutput?.permissionDecision, 'deny');
 });
