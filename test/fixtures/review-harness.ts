@@ -411,8 +411,8 @@ export async function requestAndContinue(
   await settled(h);
 }
 
-/** each wrapper's terminal update and process exit can be released separately. */
-export async function gatedReview(t: TestContext, routes: ReviewerRoute[]) {
+/** reviewers whose wrappers wait on a fifo, so each one's terminal update and process exit can be released separately. */
+export async function gatedReviewers(t: TestContext, routes: ReviewerRoute[]) {
   const h = await harness(t, {
     processCommand: ({ name }) => {
       writeFileSync(join(h.rounds.at(-1)!.cwd, name + '.pid'), '');
@@ -428,7 +428,6 @@ read -r _ <&3`;
   h.state.routes = () => routes;
   h.coordination.ownFamiliars = h.coordinator.reviewers;
   const binding = h.coordination.familiarBinding();
-  const reviewing = h.coordinator.review('plan.md');
 
   const registerRound = async (number: number) => {
     await h.waitForRound(number);
@@ -493,6 +492,13 @@ read -r _ <&3`;
     return { workers, brief };
   };
 
+  return { h, registerRound };
+}
+
+/** a typed review whose first round's reviewers are gated as in `gatedReviewers`. */
+export async function gatedReview(t: TestContext, routes: ReviewerRoute[]) {
+  const { h, registerRound } = await gatedReviewers(t, routes);
+  const reviewing = h.coordinator.review('plan.md');
   const { workers, brief } = await registerRound(1);
 
   return { h, reviewing, workers, brief, registerRound };
