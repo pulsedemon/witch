@@ -543,7 +543,7 @@ test.each(['merge', 'build'])(
         if (
           stage === 'merge' &&
           args[0] === 'git' &&
-          args[1][0] === 'merge' &&
+          args[1].includes('merge') &&
           args[2].cwd === project
         )
           await hold();

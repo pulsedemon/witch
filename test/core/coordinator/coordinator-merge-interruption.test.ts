@@ -147,7 +147,8 @@ reconciling() {
 
 hold_after() {
   case "$stage:$1" in
-    switch:switch|pull:merge) return 0 ;;
+    switch:switch) return 0 ;;
+    pull:*) has_arg merge "$@" ;;
     delete:update-ref) [ "$2" = --stdin ] ;;
     prune:update-ref) [ "$2" = --stdin ] && [ "$#" -eq 2 ] && ! "$real_git" show-ref --verify --quiet refs/heads/feat/x ;;
     config:config) [ "$2" = --remove-section ] ;;
