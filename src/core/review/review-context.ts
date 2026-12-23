@@ -1,5 +1,6 @@
+import { isUtf8 } from 'node:buffer';
 import { constants, type BigIntStats } from 'node:fs';
-import { lstat, realpath } from 'node:fs/promises';
+import { lstat, readdir, realpath } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { errorMessage } from '../../errors.js';
@@ -89,13 +90,58 @@ async function checkoutStat(file: string, parents?: Map<string, boolean>) {
   if (direct) return unlessGone(lstat(file, { bigint: true }));
 }
 
+interface ReviewSource {
+  root: string;
+  git: readonly string[];
+  control: string;
+}
+
+/** outside Git, dotfiles and files named by ignore rules are review inputs too. */
+async function* directoryEntries(
+  root: string,
+  control: string,
+  signal: AbortSignal,
+) {
+  const directories = [root];
+
+  for (const directory of directories) {
+    // a directory replaced or removed mid-scan is a changed tree, like a vanished file.
+    const names = await interruptibleRead(async () => {
+      if ((await unlessGone(realpath(directory))) === directory)
+        return unlessGone(readdir(directory, { encoding: 'buffer' }));
+    }, signal);
+
+    if (!names) throw new CheckoutChanged();
+
+    for (const bytes of names) {
+      if (!isUtf8(bytes))
+        throw new ExpandedReviewRefusal('A review path is not valid UTF-8.');
+
+      const name = bytes.toString();
+      const file = join(directory, name);
+
+      if (name.toLowerCase() === '.git' || file === control) continue;
+
+      const stat = await interruptibleRead(
+        () => unlessGone(lstat(file, { bigint: true })),
+        signal,
+      );
+
+      if (stat?.isDirectory()) directories.push(file);
+      else yield { path: relative(root, file), file, stat };
+    }
+  }
+}
+
 /** Git lists every unmerged index stage and can still list files under a replaced directory. */
 async function* checkoutEntries(
-  root: string,
-  excluded: readonly string[],
+  { root, git, control }: ReviewSource,
   signal: AbortSignal,
   track?: (finished: Promise<void>) => void,
 ) {
+  if (!git.length) return yield* directoryEntries(root, control, signal);
+
+  const excluded = [...git, control];
   const seen = new Set<string>();
   const parents = new Map<string, boolean>();
   const args = ['ls-files', '-z', '--cached', '--others', '--exclude-standard'];
@@ -231,7 +277,7 @@ export interface ScreenedReview {
   root: string;
   git: string[];
   targets: ReturnType<typeof targetState>;
-  references?: References;
+  references: References;
   listing?: Listing;
 }
 
@@ -261,13 +307,12 @@ export async function captureScreen(
 
   let listing: Listing | undefined;
 
-  if (!patch && git.length) {
+  if (!patch) {
     listing = new Map();
     const account = contextBudget();
 
     for await (const { path, stat } of checkoutEntries(
-      root,
-      [...git, control],
+      { root, git, control },
       signal,
     )) {
       listing.set(path, stat ? identity(stat) : '');
@@ -289,19 +334,13 @@ export async function captureScreen(
     snapshotTargets(cwd, files, [root], signal, control, git, contextBudget()),
   );
 
-  const targets = targetState(root, cwd, snapshot);
-  const screen: ScreenedReview = { root, git, targets, listing };
-
-  if (git.length)
-    screen.references = await checkedReferences(
-      cwd,
-      root,
-      control,
-      snapshot,
-      signal,
-    );
-
-  return screen;
+  return {
+    root,
+    git,
+    targets: targetState(root, cwd, snapshot),
+    listing,
+    references: await checkedReferences(cwd, root, control, snapshot, signal),
+  };
 }
 
 export function checkScreen(
@@ -360,8 +399,7 @@ export async function checkCorrectionInputs(
 
 /** a typed review has no admission listing. keep the identities observed while staging for its correction check. */
 async function checkCheckout(
-  root: string,
-  excluded: readonly string[],
+  source: ReviewSource,
   signal: AbortSignal,
   targets: Snapshot['metadata'],
   listing: Listing | undefined,
@@ -378,8 +416,7 @@ async function checkCheckout(
   let count = 0;
 
   for await (const { path, file, stat } of checkoutEntries(
-    root,
-    excluded,
+    source,
     signal,
     copy?.track,
   )) {
@@ -453,11 +490,8 @@ async function checkCheckout(
 }
 
 /** the paths and file identities a later working-tree copy must still match. */
-export const checkoutListing = (
-  root: string,
-  excluded: readonly string[],
-  signal: AbortSignal,
-) => checkCheckout(root, excluded, signal, new Map(), undefined);
+export const checkoutListing = (source: ReviewSource, signal: AbortSignal) =>
+  checkCheckout(source, signal, new Map(), undefined);
 
 export function reviewContext({
   root,
@@ -470,10 +504,7 @@ export function reviewContext({
   signal,
   listing,
   refused,
-}: {
-  root: string;
-  git: readonly string[];
-  control: string;
+}: ReviewSource & {
   directory: string;
   number: number;
   tip?: string;
@@ -482,11 +513,11 @@ export function reviewContext({
   listing?: Listing;
   refused?: (kind: StagingKind) => void;
 }) {
-  if (!tip && !git.length) return;
+  if (!tip && !git.length && !listing) return;
 
   const kind = tip ? 'committed review context' : 'working-tree copy';
   const denied = [root, ...git];
-  const excluded = [...git, control];
+  const source = { root, git, control };
 
   const destination = join(
     directory,
@@ -523,7 +554,7 @@ export function reviewContext({
 
     if (!listing) return;
 
-    await checkCheckout(root, excluded, checking, targets, listing);
+    await checkCheckout(source, checking, targets, listing);
 
     // corrections can change target text, but must preserve modes even for targets Git leaves out.
     for (const [path, { mode }] of targets) {
@@ -626,8 +657,7 @@ export function reviewContext({
         ).catch(failed);
 
       listing = await checkCheckout(
-        root,
-        excluded,
+        source,
         signal,
         snapshot.metadata,
         listing,

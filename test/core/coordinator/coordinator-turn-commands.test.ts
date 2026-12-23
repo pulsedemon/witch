@@ -208,6 +208,48 @@ test('a refused ! steer leaves no row, and its queued turn shows the prompt once
   }
 });
 
+test('a delivery hold taken as a steered ! row appears runs no shell and leaves the command queued', async () => {
+  const { coordinator, a } = await unitFixture();
+  const gate = new TurnGate();
+  let holding = false;
+  let release = () => {};
+
+  const shown = () =>
+    coordinator.snapshot.items.some(({ text }) => text === '!git status');
+
+  const unsubscribe = coordinator.subscribe(() => {
+    if (!holding && shown()) {
+      // the hold publishes, which calls this listener again
+      holding = true;
+      release = coordinator.holdPromptDelivery();
+    }
+  });
+
+  try {
+    a.gate = gate;
+    const sending = coordinator.send('Start');
+    await within(gate.entered, 2000, 'the gated turn');
+    a.replied = true;
+    await coordinator.send('!git status');
+    assert.ok(holding);
+    assert.deepEqual(a.shells, []);
+    assert.deepEqual(a.steers, []);
+    assert.deepEqual(coordinator.snapshot.queue, ['!git status']);
+    assert.ok(!shown(), 'the unsent command row is taken back');
+    release();
+    a.gate = undefined;
+    gate.open();
+    await within(sending, 2000, 'the queued turn');
+    assert.deepEqual(a.shells, ['git status']);
+    assert.deepEqual(a.steers, []);
+    assert.deepEqual(coordinator.snapshot.queue, []);
+  } finally {
+    unsubscribe();
+    gate.open();
+    await coordinator.close();
+  }
+});
+
 test('after the reply, a listed spell steers trimmed with its call, and an unlisted slash command steers as a prompt', async () => {
   const { coordinator, a } = await unitFixture(undefined, (a) => {
     a.skills = [{ name: 'review', description: 'Review changes' }];

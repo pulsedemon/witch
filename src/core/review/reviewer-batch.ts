@@ -162,19 +162,31 @@ export async function runReviewers(
   settled: (index: number, result: ReviewerResult) => void,
   input: Omit<
     Parameters<ReviewHost['reviewers']['run']>[0],
-    'reviewers' | 'settled'
+    'reviewers' | 'settled' | 'signal'
   >,
 ) {
   const { lifetime } = host;
 
   const run = (batch: Reviewer[], report: typeof settled) => {
-    lifetime.beginReviewerLaunch(
+    const signal = lifetime.beginReviewerLaunch(
       options.round,
       reviewers.map(({ name }) => name),
       options.directory,
     );
 
-    return host.reviewers.run({ ...input, reviewers: batch, settled: report });
+    return host.reviewers.run({
+      ...input,
+      reviewers: batch,
+      signal,
+      settled(index, result) {
+        if (signal.aborted && !lifetime.workerSignal.aborted)
+          result.diagnostics = [errorMessage(signal.reason), result.diagnostics]
+            .filter(Boolean)
+            .join(' · ');
+
+        report(index, result);
+      },
+    });
   };
 
   await verifyDirectories();
