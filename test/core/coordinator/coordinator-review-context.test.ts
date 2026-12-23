@@ -638,7 +638,7 @@ test.for(['mechanical', 'discovery'] as const)(
     assert.equal(h.correctionInputs().length, 1);
     assert.equal(h.rounds.length, mechanical ? 0 : 1);
     const report = reported(h);
-    assert.match(report, /file mode.*fresh review.*reports in /);
+    assert.match(report, /changed a target’s file mode.*reports in /);
     assert.equal(/Discovery blockers/.test(report), !mechanical);
     assert.doesNotMatch(followUps(h)[0]!.prompt, /SHA-256/);
   },
@@ -662,8 +662,18 @@ test('a mechanical correction before verification that makes a target executable
   assert.equal(h.correctionInputs().length, 2);
   assert.equal(h.rounds.length, 1);
   const report = reported(h);
-  assert.match(report, /file mode.*fresh review/);
+  assert.match(report, /changed a target’s file mode/);
   assert.equal(report.match(/Discovery blockers/g)?.length, 1);
+});
+
+test('a blocker correction that only changes a target mode stops as unapplied', async (t) => {
+  const h = await harness(t);
+  const plan = join(h.cwd, 'plan.md');
+  await chmod(plan, 0o644);
+  blockLineFive(h);
+  h.corrections.push(() => chmod(plan, 0o755));
+  await requestAndContinue(h);
+  assert.match(reported(h), /the blockers were not applied/);
 });
 
 test('mechanical corrections and verification use the corrected file named through a link', async (t) => {

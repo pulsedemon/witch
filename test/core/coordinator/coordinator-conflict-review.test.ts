@@ -1229,6 +1229,25 @@ test('a discovery correction that only makes the target executable stops the rep
   assert.doesNotMatch(prompt, /SHA-256/);
 });
 
+test('a mode change while repair reviewers run stops before the correction', async (t) => {
+  const m = await merge(t);
+
+  const { result, corrections } = await review(
+    m,
+    async (_, number) => {
+      if (number > 1) return { findings: [], ...resolved('label is combined') };
+
+      await chmod(join(m.s.cwd, file), 0o755);
+
+      return { findings: [{ ...label, blocking: true }] };
+    },
+    { correct: source('combined', '0') },
+  );
+
+  assert.equal(corrections.length, 0);
+  assert.match(result, /file mode changed while reviewers read it/);
+});
+
 test('verification accepts a discovery fix and reports inherited and new minor findings without another edit', async (t) => {
   const m = await merge(t);
   const correct = source('combined', '0');

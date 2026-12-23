@@ -450,22 +450,13 @@ async function runReview(
 
   type Snapshot = Awaited<ReturnType<typeof read>>;
 
-  const initialModes = new Map<string, bigint>();
-
-  /** records the first read's modes, so later reads report a change. */
-  const modesChanged = ({ resolved, metadata }: Snapshot) => {
-    let changed = false;
-
-    for (const [name, path] of resolved) {
-      const mode = metadata.get(path)!.mode;
-      const initial = initialModes.get(name);
-
-      if (initial === undefined) initialModes.set(name, mode);
-      else if (mode !== initial) changed = true;
-    }
-
-    return changed;
-  };
+  /** compares a correction's result with the snapshot its turn started from. */
+  const modesChanged = (before: Snapshot, after: Snapshot) =>
+    [...after.resolved].some(
+      ([name, path]) =>
+        after.metadata.get(path)!.mode !==
+        before.metadata.get(before.resolved.get(name)!)!.mode,
+    );
 
   let repairReferences: Awaited<ReturnType<typeof checkRepairTree>> | undefined;
 
@@ -542,6 +533,8 @@ async function runReview(
 
   let verification = expansion?.discovery;
   let screenedCorrection: Snapshot | undefined;
+  /** the last correction result whose modes were compared, which the next round's read must still match. */
+  let checkedCorrection: Snapshot | undefined;
 
   /** taken before a feedback discovery correction, which screens the checkout after it. a failure counts only if unexpanded verification follows. */
   let correctionListing:
@@ -589,15 +582,11 @@ async function runReview(
     return outcome(reason, false);
   };
 
-  /** keeps any pending verification's numbered blockers, which deferred cleanup would list only beside a decline. feedback and repair continuations direct their own next step. */
+  /** keeps any pending verification's numbered blockers, which deferred cleanup would list only beside a decline. */
   const modeStop = (
     reason = 'a correction changed a target’s file mode',
   ): ReviewOutcome => {
-    const outcome = stopped(
-      feedback || conflict
-        ? reason
-        : `${reason}. Screen the inputs again and request a fresh review.`,
-    );
+    const outcome = stopped(reason);
 
     if (host.requested && verification?.blockers.length) {
       host.retain(describeDiscoveryBlockers(verification));
@@ -707,8 +696,7 @@ async function runReview(
       if (number === 1 && host.screen)
         checkScreen(host.screen, root, cwd, git, snapshot);
 
-      // every correction's own result was compared already
-      if (modesChanged(snapshot))
+      if (checkedCorrection && modesChanged(checkedCorrection, snapshot))
         return modeStop('a target’s file mode changed after the correction');
 
       if (correctionTargets && !same(snapshot.texts, correctionTargets))
@@ -822,9 +810,10 @@ async function runReview(
         )
           return unanswered(incomplete);
 
+        const before = snapshot;
         snapshot = await read(snapshot.texts);
 
-        if (modesChanged(snapshot)) return modeStop();
+        if (modesChanged(before, snapshot)) return modeStop();
 
         failures = await check(snapshot);
         known = failures;
@@ -1236,6 +1225,10 @@ async function runReview(
           discovery: { blockers: sentBlockers, declined: [] },
         };
 
+      // a correction result is compared with the post-review read, which must still match what reviewers read
+      if (corrects && modesChanged(snapshot, afterReviewers))
+        return modeStop('a target’s file mode changed while reviewers read it');
+
       if (allowExpansion && !verification && sentBlockers.length)
         correctionListing = await checkoutListing(
           { root, git, control },
@@ -1293,6 +1286,7 @@ async function runReview(
 
       // without a correction, settle only the bytes just compared so a later edit can't pass unreviewed.
       const corrected = corrects ? await read(checkedOut) : afterReviewers;
+      checkedCorrection = corrected;
       const unchanged = same(corrected.texts, checkedOut);
 
       if (conflict && corrects) {
@@ -1309,7 +1303,8 @@ async function runReview(
         screenedCorrection = corrected;
 
         // with blockers, the check below keeps them on the stop
-        if (!sentBlockers.length && modesChanged(corrected)) return modeStop();
+        if (!sentBlockers.length && modesChanged(afterReviewers, corrected))
+          return modeStop();
 
         if (!sentBlockers.length && !unchanged) {
           verification = { texts: checkedOut, blockers: [], declined: [] };
@@ -1393,17 +1388,23 @@ async function runReview(
             `Declined in repair: ${describeFinding(finding)}\n  Reason: ${reason}`,
           );
 
-      if (modesChanged(corrected)) {
-        verification = { texts: checkedOut, blockers: sentBlockers, declined };
-
-        return modeStop();
-      }
-
       const expanded = allowExpansion
         ? parseExpansion(answer, sentBlockers)
         : [];
 
       if ('invalid' in expanded) return stopped(expanded.invalid);
+
+      // without an expansion, an unapplied blocker stops below, counting toward the blocker loop limit
+      const proceeds =
+        expanded.length > 0 ||
+        !unchanged ||
+        declined.length === sentBlockers.length;
+
+      if (proceeds && modesChanged(afterReviewers, corrected)) {
+        verification = { texts: checkedOut, blockers: sentBlockers, declined };
+
+        return modeStop();
+      }
 
       if (expanded.length) {
         await preparedHead(signal);
