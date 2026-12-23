@@ -103,7 +103,7 @@ test('task selection checks Dependabot before issue triage with or without peers
 
     for (const step of [
       '--select-next <selection-turn-id> --json before triage',
-      "Run it in the foreground with your shell tool's longest timeout, since a background command is a brew and, without an active claim, a running brew blocks the selection",
+      "Run it in the foreground with your shell tool's longest timeout and, without an active claim, after any running familiars and brews finish, since a background command is a brew and a running familiar or brew blocks the selection",
       'After position 1 is granted',
       'open Dependabot alerts first',
       'Read every page of alerts even without an update pull request',
