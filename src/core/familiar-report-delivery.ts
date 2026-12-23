@@ -1,5 +1,5 @@
 import type { ReportDelivery } from '../agents/types.js';
-import type { DeliveryHost } from './prompt-delivery.js';
+import type { DeliveryHost } from './delivery-host.js';
 import type { RetainedReview } from './review/retained-review.js';
 import type { RuntimeSwitch } from './runtime-switch.js';
 import type { SessionLink } from './session-link.js';

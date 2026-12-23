@@ -831,7 +831,7 @@ test('no prompt is steered into a turn once it is interrupted or its session clo
   }
 });
 
-test('an interrupt that leaves steered prompts queued closes the session and reports only those unread, one with an image as its text', async () => {
+test('an interrupt closes the session and returns only the cancelled image prompt as text', async () => {
   const { seen, onEvent } = working();
   const { session, child, cwd } = await fixture(onEvent);
 

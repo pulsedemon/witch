@@ -124,6 +124,9 @@ interface PendingSwitch {
   review?: {
     phase: 'initial' | 'resumed';
     current(): boolean;
+
+    /** runs again before a switch retried after memory recovery, during which the checkout can change. */
+    recheck?(): Promise<boolean>;
   };
   recovering: boolean;
   moving: boolean;
@@ -1223,7 +1226,7 @@ export class RuntimeSwitch {
     request.recovering = false;
 
     if (request.background) this.host.changed();
-    else await this.run(request);
+    else await this.run(request, request.review?.recheck);
   }
 
   private commandsBlock(request: PendingSwitch): boolean {

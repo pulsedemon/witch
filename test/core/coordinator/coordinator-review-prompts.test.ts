@@ -284,6 +284,7 @@ function turns() {
       workspace: () => ({ isDirty: async () => false }) as Workspace,
       cancelled: () => false,
       halted: () => false,
+      failed: () => {},
       notice: () => {},
       report: (error) => {
         throw error;

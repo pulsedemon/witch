@@ -213,6 +213,7 @@ function fixture(
   const delivery = new PromptDelivery(
     {
       ...host,
+      failed: noop,
       task: none,
       opening: no,
       stopAsked: no,

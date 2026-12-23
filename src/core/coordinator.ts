@@ -49,7 +49,8 @@ import {
   startActivity,
   type Activity,
 } from './activity.js';
-import { FileReviews, type ReviewRequest } from './review/review-run.js';
+import type { ReviewRequest } from './review/review-host.js';
+import { FileReviews } from './review/review-run.js';
 import { Reviewers } from './review/reviewers.js';
 import { FamiliarLaunches } from './familiar-launches.js';
 import { ModelCatalog, type ModelSelection } from './runtime/models.js';
@@ -407,6 +408,7 @@ export class Coordinator {
         stopAsked: () => this.stoppedStart === this.nativeStarts,
         replied: () => this.replied,
         halted: this.halted,
+        failed: (failed) => this.fail(failed),
         publish: (update) => this.publish(update),
         persist: (operation) => this.persist(operation),
         save: () => this.save(),
@@ -1052,8 +1054,7 @@ export class Coordinator {
       ...request,
       retain:
         request?.retain ?? ((text) => this.turns.retain(record.id, [text])),
-      turn: (correction, delivered) =>
-        this.delivery.reviewTurns.correction(correction, delivered),
+      turn: (...turn) => this.delivery.reviewTurns.correction(...turn),
       operate: (rounds) => this.delivery.reviewTurns.operation(rounds),
       idle: () => !this.snapshot.error && this.snapshot.phase === 'idle',
     });

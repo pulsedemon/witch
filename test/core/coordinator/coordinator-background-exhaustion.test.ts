@@ -17,7 +17,7 @@ import {
   pauseDiscovery,
 } from '../../fixtures/coordination.js';
 import { FixtureAgent } from '../../fixtures/agent.js';
-import { settlementWaited } from '../../fixtures/coordinator.js';
+import { when } from '../../fixtures/coordinator.js';
 import {
   launcher,
   frameWriter,
@@ -25,12 +25,7 @@ import {
 } from '../../fixtures/claude-adapter.js';
 import { seededMemory } from '../../fixtures/seeded-memory.js';
 import { scratch } from '../../fixtures/scratch.js';
-import {
-  onChange,
-  unlessAborted,
-  until,
-  within,
-} from '../../fixtures/within.js';
+import { onChange, unlessAborted, within } from '../../fixtures/within.js';
 
 // `waiting` sends during the run, which holds it; `late` and `exit` send before the run starts, so Claude has it
 for (const timing of ['queued', 'waiting', 'late', 'exit'] as const)
@@ -359,20 +354,27 @@ for (const [stage, writesMemory, finishes] of [
       });
     }
 
-    const waited = settlementWaited(coordinator);
     emit({ type: 'running', running: true });
     emit({ type: 'exhausted' });
     await coordinator.send('Queued after report');
     emit({ type: 'running', running: false });
 
     if (writesMemory || !finishes) {
-      await until(
-        'source retained after intervening activity',
-        () =>
-          restarted &&
-          // a run still active holds the switch's operation open until it ends
-          (writesMemory ? coordinator.snapshot.phase === 'recovery' : waited()),
-      );
+      if (writesMemory)
+        await when(
+          coordinator,
+          () => restarted && coordinator.snapshot.phase === 'recovery',
+        );
+      else {
+        await when(
+          coordinator,
+          () => restarted && !!coordinator.snapshot.nativeRunning,
+        );
+
+        const { settlement } = coordinator['link'];
+        await settlement.reached(coordinator['task']);
+        assert.ok(settlement['waiting']);
+      }
 
       assert.equal(coordinator.snapshot.conversation!.agent, 'claude');
       assert.equal(source.session.closed, false);
@@ -392,8 +394,8 @@ for (const [stage, writesMemory, finishes] of [
       }
     }
 
-    await until(
-      'continuation with late report',
+    await when(
+      coordinator,
       () => codex.inputs.length === 2 && coordinator.snapshot.phase === 'idle',
     );
 
@@ -486,8 +488,8 @@ for (const mode of [
       const success = await within(compacting, 5000, 'background compaction');
       assert.equal(success, mode === 'command');
 
-      await until(
-        'compaction command settled',
+      await when(
+        coordinator,
         () =>
           !batches.pending &&
           coordinator.snapshot.phase === 'idle' &&

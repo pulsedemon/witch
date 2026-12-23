@@ -1,4 +1,4 @@
-import { turnNotice, type TurnNotice } from './conversation-output.js';
+import { turnNotice } from './conversation-output.js';
 import { submitShell, turnSubmission } from './runtime/submission.js';
 import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
@@ -68,35 +68,9 @@ import {
   compactionThreshold,
   defaultCompactionPercent,
 } from './compaction-policy.js';
+import type { CompactOptions, TurnOptions } from './turn-options.js';
 import { purposes, unsentInput, type TurnKind } from './turn-purposes.js';
 import { sameProject } from './answer-project.js';
-
-interface TurnOptions extends TurnNotice {
-  placement?: TurnPlacement;
-  /** after setup, cancel dispatch for a superseding switch or review, or input a retry must yield to. */
-  canDispatch?: () => boolean;
-  delivered?: () => void;
-  /** takes the batch out of the saved queue when publishing its row. */
-  showing?: (row: string) => void;
-  /** the agent never read the prompt, before the unread prompts go back to the queue. */
-  unsent?: () => void;
-  queued?: boolean;
-  /** a turn Witch composed, such as a /review correction, adds no user row and doesn't title the conversation. */
-  silent?: 'correction' | 'reports';
-  /** the turn answers a prompt sent while a /review's reviewers run: it carries this line as context, stays on the review's runtime and takes no familiar report. */
-  reviewPrompt?: string;
-  continuation?: 'review' | 'task';
-  /** the turn continues its repair's or feedback batch's /review, whose binding a read dropped for a moved commit still confirms. */
-  bound?: true;
-  /** a repair or /review continuation refused before native input, with the ownership check's error when it threw. `moved` marks a blocked repair whose pull request head changed, which spends no attempt. */
-  refused?: (error: string, moved?: boolean) => void;
-  checkTip?: () => Promise<string | undefined>;
-  report?: ReviewReport;
-  /** saved images the turn sends as they are, as a handoff's continuation resends its unfinished turn's. */
-  images?: readonly string[];
-}
-
-type CompactOptions = Pick<TurnOptions, 'queued' | 'bound' | 'placement'>;
 
 interface FamiliarReport extends Pick<ReviewReport, 'text' | 'deferred'> {
   review?: RetainedReview;
@@ -736,6 +710,7 @@ export class TurnRunner {
       reviewPrompt,
       continuation,
       bound,
+      continues,
       review,
       repair,
       refused,
@@ -1303,7 +1278,7 @@ export class TurnRunner {
           queued && kind === 'turn' && !this.compaction.failure
             ? ownsWrites
             : undefined,
-          bound,
+          bound || continues,
           shellHeld && !this.host.cancelled(),
         );
 
@@ -1354,7 +1329,7 @@ export class TurnRunner {
 
   private async compactActivity(
     read: MemoryScope | undefined,
-    { queued, bound, placement }: CompactOptions,
+    { queued, bound, continues, placement }: CompactOptions,
   ): Promise<TurnResult> {
     const { activity, scope } = await this.host.beginActivity('turn', read);
 
@@ -1391,12 +1366,17 @@ export class TurnRunner {
     if (result.status !== 'failed')
       this.host.failed(result.status !== 'completed');
 
-    await this.finishActivity(activity, result, undefined, bound);
+    await this.finishActivity(activity, result, undefined, bound || continues);
     await this.host.save();
 
-    if (this.host.cancelled()) this.host.failed(true);
+    if (!this.host.cancelled()) return result;
 
-    return this.host.cancelled() ? { status: 'interrupted', text: '' } : result;
+    this.host.failed(true);
+
+    // a stopped correction keeps its confirmed refusal for the review's outcome
+    return continues && result.status === 'failed' && result.exhausted
+      ? result
+      : { status: 'interrupted', text: '' };
   }
 
   private recordExhaustion(activity: Activity, result: TurnResult): void {

@@ -17,6 +17,9 @@ export interface ReviewTurnsHost {
 
   halted(): boolean;
 
+  /** sets whether a failed turn holds the queue for the composer. */
+  failed(failed: boolean): void;
+
   notice(text: string): void;
 
   report(error: unknown): void;
@@ -189,18 +192,26 @@ export class ReviewTurns {
     return false;
   }
 
-  /** the review's correction turn: its final answer once it and its memory publication settle. */
+  /** the review's correction turn: its final answer once it and its memory publication settle, or the usage refusal of a correction whose review continues elsewhere. */
   async correction(
-    { instruction, report, check }: Correction,
+    { instruction, report, check, continues }: Correction,
     delivered?: () => void,
-  ): Promise<string | undefined> {
-    const done = await this.settled(
-      await this.turns.run(instruction, 'correction', {
-        silent: 'correction',
-        delivered,
-        report: { text: report, check },
-      }),
-    );
+  ): Promise<string | TurnResult | undefined> {
+    const turn = await this.turns.run(instruction, 'correction', {
+      silent: 'correction',
+      delivered,
+      report: { text: report, check },
+      continues,
+    });
+
+    if (continues && turn?.status === 'failed' && turn.exhausted) {
+      // no switch holds the queue once a stop has won.
+      if (this.host.cancelled()) this.host.failed(true);
+
+      return turn;
+    }
+
+    const done = await this.settled(turn);
 
     return done && (done.final ?? done.text);
   }
