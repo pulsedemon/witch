@@ -57,6 +57,7 @@ import {
 import { steerPrompt } from './runtime/submission.js';
 import { confirmed } from './runtime/balancing.js';
 import type { DeliveryHost } from './delivery-host.js';
+import type { FamiliarReport } from './report-inbox.js';
 import type { RuntimeSwitch } from './runtime-switch.js';
 import type { SessionLink } from './session-link.js';
 import type { Snapshot } from './snapshot.js';
@@ -151,11 +152,11 @@ export class PromptDelivery {
 
   /** a stop holds automatic work and interrupts target checks until the next user prompt. a conversation switch restores the selected inbox's hold. */
   get automaticHeld(): boolean {
-    return this.turns.reportSignal.aborted;
+    return this.turns.reports.signal.aborted;
   }
 
   set automaticHeld(held: boolean) {
-    this.turns.holdReports(held);
+    this.turns.reports.hold(held);
   }
 
   get drained(): Promise<void> | undefined {
@@ -354,16 +355,16 @@ export class PromptDelivery {
         : { argument, control: this.reviewControl()! },
     );
 
-    const inbox = this.turns.beginReport(id);
+    const inbox = this.turns.reports.begin(id);
 
     const failed = (error: unknown) =>
-      this.turns.reportNotice(
+      this.turns.reports.notice(
         inbox,
         `Review HEAD cleanup failed: ${errorMessage(error)}`,
       );
 
     this.reviewCaptures.track(id, cleanup, failed, () =>
-      this.turns.endReport(inbox),
+      this.turns.reports.end(inbox),
     );
 
     const admitted = interruptibleRead(async () => {
@@ -440,10 +441,10 @@ export class PromptDelivery {
     if (!dropped.length || !record || this.host.closed()) return;
 
     if (continuing)
-      this.turns.retainReport(record.id, reviewReport(continuing));
+      this.turns.reports.retain(record.id, reviewReport(continuing));
 
     if (priorOutcome)
-      this.turns.retainReport(record.id, { text: priorOutcome });
+      this.turns.reports.retain(record.id, { text: priorOutcome });
 
     this.turns.retain(
       record.id,
@@ -579,7 +580,7 @@ export class PromptDelivery {
 
       if (this.continuing !== continuation) {
         if (record && this.host.record() === record)
-          this.turns.retainReport(record.id, reviewReport(continuation));
+          this.turns.reports.retain(record.id, reviewReport(continuation));
 
         await this.endReview(undefined);
       }
@@ -635,7 +636,7 @@ export class PromptDelivery {
 
     if (lost || this.host.cancelled() || this.host.halted()) {
       this.continuing = undefined;
-      this.turns.retainReport(id, reviewReport(continuation));
+      this.turns.reports.retain(id, reviewReport(continuation));
 
       if (lost) this.stopNotice(argument, lost);
 
@@ -1091,7 +1092,7 @@ export class PromptDelivery {
   }
 
   get pausedReport(): boolean {
-    return this.automaticHeld && this.turns.pendingFamiliarReports.length > 0;
+    return this.automaticHeld && this.turns.reports.pending.length > 0;
   }
 
   familiarReport(
@@ -1125,7 +1126,7 @@ export class PromptDelivery {
     const record = this.host.record();
 
     if (record && !this.host.opening() && this.host.files()?.closed === false)
-      this.turns.showReportNotices(record.id);
+      this.turns.reports.showNotices(record.id);
 
     if (this.runtimes.backgroundPending) {
       if (!this.backgroundSwitchReady()) return;
@@ -1151,7 +1152,7 @@ export class PromptDelivery {
       !this.runtimes.backgroundPending &&
       !(
         this.automaticReady() &&
-        (this.turns.pendingFamiliarReports.length > 0 ||
+        (this.turns.reports.pending.length > 0 ||
           this.answerReady() ||
           this.reviewWaiting ||
           this.repair.ready() ||
@@ -1208,9 +1209,7 @@ export class PromptDelivery {
     // an admission that didn't run isn't retried in this drain until its candidate changes. repairs and merges need no
     // entry: one that doesn't run either recorded its key or found its candidate changed
     const tried = new Set<string>();
-
-    let attemptedReport:
-      TurnRunner['pendingFamiliarReports'][number] | undefined;
+    let attemptedReport: FamiliarReport | undefined;
 
     try {
       while (this.host.snapshot().phase === 'idle') {
@@ -1246,7 +1245,7 @@ export class PromptDelivery {
 
           const answers = `answer ${this.answerable().join(' ')}`;
           let ran: boolean;
-          const nextReport = this.turns.pendingFamiliarReports[0];
+          const nextReport = this.turns.reports.pending[0];
 
           if (nextReport && attemptedReport !== nextReport) {
             attemptedReport = nextReport;
@@ -1259,7 +1258,7 @@ export class PromptDelivery {
               );
             });
 
-            ran = this.turns.pendingFamiliarReports[0] !== nextReport;
+            ran = this.turns.reports.pending[0] !== nextReport;
           } else if (this.answerReady() && !tried.has(answers)) {
             tried.add(answers);
             ran = await this.runAutomatic(() => this.turns.answerPeers());
