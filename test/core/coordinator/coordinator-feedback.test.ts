@@ -11,6 +11,7 @@ import { callControl } from '../../../src/persistence/control.js';
 import { RepositoryWatch } from '../../../src/core/repository/repository.js';
 import { watchFeedback } from '../../../src/core/review/feedback-watch.js';
 import { answerInstruction } from '../../../src/core/coordination/peer-requests.js';
+import { branchStop } from '../../../src/core/review/review.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { fixedProjectScopes, git } from '../../fixtures/coordination.js';
 import {
@@ -478,6 +479,21 @@ for (const kind of ['branch', 'claim', 'project']) {
       x.c.snapshot.items.some(({ text }) =>
         text.includes('branch or task ownership changed'),
       ),
+    );
+
+    const turn = x.a.a.inputs.find(({ purpose }) => purpose === 'pr-review');
+    assert.ok(turn?.prompt.includes(branchStop));
+    gate.open();
+    const sent = x.a.a.inputs.length;
+    await x.c.send('what happened?');
+    await until('the next prompt', () => x.a.a.inputs.length > sent);
+
+    assert.ok(
+      x.a.a.inputs
+        .at(-1)!
+        .context?.includes(
+          'Witch, not the user, ended an automatic run for pull request https://github.com/team/project/pull/12: Review handling stopped because its branch or task ownership changed.',
+        ),
     );
   });
 }

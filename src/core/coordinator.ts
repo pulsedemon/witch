@@ -156,30 +156,30 @@ export class Coordinator {
     changed: () => this.delivery.drainAfter(),
     notice: (text) => this.notice(text, { save: false }),
   });
-  readonly feedback = new FeedbackController({
+  private readonly pullRequestHost = {
     record: () => this.record,
     coordination: () => this.coordination,
+    notice: this.noticeWhileOpen,
+    changed: () => this.delivery.drainAfter(),
+    retain: (id: string, context: readonly string[]) =>
+      this.turns.retain(id, context),
+    interrupt: () => this.stopCurrent(),
+    dropReview: (why: string) => this.delivery.dropReviewRequest(why),
+  };
+  readonly feedback = new FeedbackController({
+    ...this.pullRequestHost,
     ready: () =>
       this.delivery.automaticTurnReady() &&
       !this.delivery.answerReady() &&
       !this.repair.ready(),
     save: () => this.save(),
-    notice: this.noticeWhileOpen,
-    changed: () => this.delivery.drainAfter(),
     run: (batch) => this.turns.handleFeedback(batch),
-    interrupt: () => this.stopCurrent(),
-    dropReview: (why) => this.delivery.dropReviewRequest(why),
   });
   readonly repair = new PullRequestRepair({
-    record: () => this.record,
-    coordination: () => this.coordination,
+    ...this.pullRequestHost,
     ready: () => this.delivery.automaticTurnReady(),
     queued: () => !!this.snapshot.queue.length,
-    notice: this.noticeWhileOpen,
-    changed: () => this.delivery.drainAfter(),
     run: (repair, refused) => this.turns.repairPullRequest(repair, refused),
-    interrupt: () => this.stopCurrent(),
-    dropReview: (why) => this.delivery.dropReviewRequest(why),
   });
   readonly merges = new MergeContinuation({
     record: () => this.record,
