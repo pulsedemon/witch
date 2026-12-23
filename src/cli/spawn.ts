@@ -1,10 +1,11 @@
 import { isUtf8 } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
-import { constants, type Stats } from 'node:fs';
+import { constants, type BigIntStats } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import {
   chmod,
   copyFile,
+  link,
   lstat,
   mkdir,
   mkdtemp,
@@ -296,6 +297,13 @@ async function submodules(worktree: string) {
   const links = paths.map((path) => path.split('/'));
   const components = new Set(links.flat());
   const rootDevice = (await stat(worktree, { bigint: true })).dev;
+  const outer = dirname(worktree);
+
+  const roots =
+    (await stat(outer, { bigint: true })).dev === rootDevice
+      ? [worktree, outer]
+      : [worktree];
+
   const directories: string[] = [];
 
   const volumes = new Map<
@@ -303,13 +311,21 @@ async function submodules(worktree: string) {
     { directory: string; inodes: Map<string, bigint> }
   >();
 
-  // a hook can remove the gitlink and all its parents. let the volume compare the names even then.
-  const names = async (parent: string, device: bigint) => {
+  // a hook can remove the gitlink and all its parents. let the volume compare the names even then, from any writable
+  // directory on it, since the hook can also leave the slot root read-only.
+  const names = async (device: bigint, places: string[]) => {
     const known = volumes.get(device);
 
     if (known) return known;
 
-    const directory = await mkdtemp(join(parent, '.witch-names-'));
+    const probe = async (index: number): Promise<string> =>
+      mkdtemp(join(places[index]!, '.witch-names-')).catch((error: unknown) => {
+        if (index === places.length - 1) throw error;
+
+        return probe(index + 1);
+      });
+
+    const directory = await probe(0);
     directories.push(directory);
     const inodes = new Map<string, bigint>();
 
@@ -332,7 +348,7 @@ async function submodules(worktree: string) {
   const check: Boundary = async (path) => {
     let candidates = links;
     let parent: string | undefined = worktree;
-    let volume = await names(parent, rootDevice);
+    let volume = await names(rootDevice, roots);
 
     for (const [index, part] of path.toString('latin1').split('/').entries()) {
       const bytes = Buffer.from(part, 'latin1');
@@ -361,7 +377,7 @@ async function submodules(worktree: string) {
         const directory = await unlessGone(lstat(parent, { bigint: true }));
 
         if (directory?.isDirectory())
-          volume = await names(parent, directory.dev);
+          volume = await names(directory.dev, [parent]);
         else parent = undefined;
       } else parent = undefined;
     }
@@ -375,66 +391,187 @@ async function submodules(worktree: string) {
 const childPath = (parent: Buffer, name: Buffer | string) =>
   Buffer.concat([parent, Buffer.from('/'), Buffer.from(name)]);
 
+/** a pyvenv.cfg link counts even when dangling, as find's name match does. */
 async function excluded(directory: Buffer) {
   return (
     !!(
       await stat(childPath(directory, '.git')).catch(() => undefined)
     )?.isFile() ||
-    !!(await stat(childPath(directory, 'pyvenv.cfg')).catch(() => undefined))
+    !!(await lstat(childPath(directory, 'pyvenv.cfg')).catch(() => undefined))
   );
 }
 
-/** argv cannot carry invalid UTF-8. printf's sentinel keeps trailing newlines through command substitution. */
-async function copyRaw(
+/** removes what seed leaves out from a directory copy. find prints each match in hex so names that aren't UTF-8 stay exact. */
+async function prune(run: Run, main: string, source: string, target: string) {
+  const found = await run(
+    'find',
+    [
+      source,
+      '-mindepth',
+      '1',
+      '(',
+      '-name',
+      '.godot',
+      '-o',
+      '-name',
+      '.git',
+      '-type',
+      'f',
+      '-o',
+      '-iname',
+      '.git',
+      '!',
+      '-type',
+      'd',
+      '-exec',
+      '/bin/sh',
+      '-c',
+      'test -f "${1%/*}/.git"',
+      'find',
+      '{}',
+      ';',
+      '-o',
+      '-name',
+      'pyvenv.cfg',
+      ')',
+      '-prune',
+      '-exec',
+      '/bin/sh',
+      '-c',
+      'for match; do printf %s "$match" | od -An -v -tx1 | tr -d " \\n"; echo; done',
+      'find',
+      '{}',
+      '+',
+    ],
+    // hex doubles each match, so the default buffer would hold half the listing
+    { cwd: main, timeout: 60_000, maxBuffer: 256 * 1024 * 1024 },
+  ).catch(async (error: unknown) => {
+    await rm(target, { recursive: true, force: true });
+
+    throw error;
+  });
+
+  const leftovers = found.stdout
+    .split('\n')
+    .filter(Boolean)
+    .map((hex) => {
+      const match = Buffer.from(hex, 'hex');
+      const slash = match.lastIndexOf('/');
+
+      return match.subarray(slash + 1).equals(Buffer.from('.godot'))
+        ? match
+        : match.subarray(0, slash);
+    });
+
+  const plans = [...planDirectories.plans, planDirectories.ledgers].map(
+    (plan) => Buffer.from(join(main, plan)),
+  );
+
+  const prefix = Buffer.from(`${source}/`);
+  const stuck: string[] = [];
+
+  for (const leftover of [...leftovers, ...plans])
+    if (leftover.subarray(0, prefix.length).equals(prefix))
+      await rm(
+        Buffer.concat([
+          Buffer.from(target),
+          leftover.subarray(prefix.length - 1),
+        ]),
+        { recursive: true, force: true },
+      ).catch((error: unknown) => {
+        stuck.push(failure(error));
+      });
+
+  if (stuck.length) throw new Error(`left in the copy: ${stuck.join(', ')}`);
+}
+
+/** creates a non-directory at exactly `target`, so a directory that appears there is never used as a container. */
+async function copyEntry(
   run: Run,
   main: string,
   source: Buffer,
   target: Buffer,
-  info: Stats,
-) {
-  if (info.isFile()) {
-    await copyFile(source, target, constants.COPYFILE_EXCL);
-    await chmod(target, info.mode & 0o777);
-  } else if (info.isSymbolicLink()) {
-    await symlink(await readlink(source, { encoding: 'buffer' }), target);
-  } else {
-    const octal = (path: Buffer) =>
-      Array.from(
-        path,
-        (byte) => '\\0' + byte.toString(8).padStart(3, '0'),
-      ).join('');
+  info: BigIntStats,
+): Promise<boolean> {
+  try {
+    if (info.isFile()) await copyFile(source, target, constants.COPYFILE_EXCL);
+    else if (info.isSymbolicLink())
+      await symlink(await readlink(source, { encoding: 'buffer' }), target);
+    else {
+      // cp fills a directory of its own, then the hard link publishes its copy and fails on any existing entry
+      const parent = target.subarray(0, target.lastIndexOf('/'));
+      const held = childPath(parent, `.witch-copy-${randomUUID()}`);
+      await mkdir(held, { mode: 0o700 });
+      const copy = childPath(held, 'copy');
 
-    await run(
-      '/bin/sh',
-      [
-        '-c',
-        'src=$(printf "%b." "$1") && dst=$(printf "%b." "$2") && exec cp -nR "${src%.}" "${dst%.}"',
-        'cp',
-        octal(source),
-        octal(target),
-      ],
-      { cwd: main, timeout: 0 },
-    );
+      const octal = (path: Buffer) =>
+        Array.from(
+          path,
+          (byte) => '\\0' + byte.toString(8).padStart(3, '0'),
+        ).join('');
+
+      try {
+        // Run encodes string arguments as UTF-8. printf's sentinel keeps trailing newlines through command substitution
+        if (isUtf8(source) && isUtf8(copy))
+          await run('cp', ['-R', source.toString(), copy.toString()], {
+            cwd: main,
+            timeout: 0,
+          });
+        else
+          await run(
+            '/bin/sh',
+            [
+              '-c',
+              'src=$(printf "%b." "$1") && dst=$(printf "%b." "$2") && exec cp -R "${src%.}" "${dst%.}"',
+              'cp',
+              octal(source),
+              octal(copy),
+            ],
+            { cwd: main, timeout: 0 },
+          );
+
+        await link(copy, target);
+      } finally {
+        await rm(held, { recursive: true, force: true });
+      }
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+
+    throw error;
   }
+
+  return true;
 }
 
-/** a bulk copy would recreate the submodule. keep byte names intact while selecting its siblings. */
+/**
+ * a bulk copy would recreate the submodule, so the directories above it are walked and a cleared subtree goes in whole.
+ * only the entries this creates are claimed, so what a hook puts beside them stays out of the cleanup.
+ */
 async function copySiblings(
   run: Run,
   main: string,
   worktree: string,
   name: string,
-  landing: string,
+  landing: Buffer,
   copied: string[],
   boundary: Boundary,
 ) {
   const failed: string[] = [];
+  const reserved = new Set<string>();
+  const holding = new Set<string>();
 
-  const plans = [...planDirectories.plans, planDirectories.ledgers].map(
-    (plan) => Buffer.from(plan),
-  );
+  // by identity, since the volume can answer to a plan directory under another spelling. a directory holding one is
+  // walked rather than copied whole. one that can't be looked at holds nothing this copy reaches.
+  for (const plan of [...planDirectories.plans, planDirectories.ledgers])
+    for (let at: string = plan; at !== '.'; at = dirname(at)) {
+      const found = await lstat(join(main, at), { bigint: true }).catch(
+        () => undefined,
+      );
 
-  const root = Buffer.from(name);
+      if (found)
+        (at === plan ? reserved : holding).add(`${found.dev}:${found.ino}`);
+    }
 
   const visit = async (
     path: Buffer,
@@ -443,23 +580,18 @@ async function copySiblings(
   ): Promise<void> => {
     const source = childPath(Buffer.from(main), path);
     const target = childPath(Buffer.from(worktree), actual);
-    const info = await lstat(source);
+    const info = await lstat(source, { bigint: true });
+    const mode = Number(info.mode & 0o7777n);
+    const identity = `${info.dev}:${info.ino}`;
 
     if (!info.isDirectory()) {
-      if (above || (await unlessGone(lstat(target)))) return;
-
-      if (isUtf8(source) && isUtf8(target))
-        await run(
-          'cp',
-          ['-c', '-n', '-R', source.toString(), target.toString()],
-          { cwd: main, timeout: 0 },
-        );
-      else await copyRaw(run, main, source, target, info);
+      if (!above && (await copyEntry(run, main, source, target, info)))
+        copied.push(actual.toString());
 
       return;
     }
 
-    if (await excluded(source)) return;
+    if (reserved.has(identity) || (await excluded(source))) return;
 
     try {
       await mkdir(target, { mode: 0o700 });
@@ -469,16 +601,36 @@ async function copySiblings(
       throw error;
     }
 
-    if (path === root) copied.push(landing);
+    if (!above && !holding.has(identity) && isUtf8(source) && isUtf8(target)) {
+      copied.push(actual.toString());
+
+      await run(
+        'cp',
+        ['-c', '-R', `${source.toString()}/.`, target.toString()],
+        {
+          cwd: main,
+          timeout: 0,
+        },
+      )
+        .finally(() => prune(run, main, source.toString(), target.toString()))
+        .then(
+          () => chmod(target, mode),
+          // prune removes the whole copy when find fails, and that failure is the one to report
+          async (error: unknown) => {
+            await unlessGone(chmod(target, mode)).catch(() => undefined);
+
+            throw error;
+          },
+        );
+
+      return;
+    }
 
     try {
       for (const child of await readdir(source, { encoding: 'buffer' })) {
         if (child.equals(Buffer.from('.godot'))) continue;
 
         const next = childPath(path, child);
-
-        if (plans.some((plan) => next.equals(plan))) continue;
-
         const destination = childPath(actual, child);
 
         try {
@@ -500,11 +652,11 @@ async function copySiblings(
         }
       }
     } finally {
-      await chmod(target, info.mode & 0o777);
+      await chmod(target, mode);
     }
   };
 
-  await visit(root, Buffer.from(landing), true);
+  await visit(Buffer.from(name), landing, true);
 
   if (failed.length) throw new Error(failed.join(', '));
 }
@@ -543,7 +695,8 @@ async function seed(
 
   if (!listed) return;
 
-  // never follow a tracked symlink at the destination or replace a file a hook created.
+  // lstat checks only the final component, so a tracked symlink there is never followed and a hook's file never replaced.
+  // symlinks in the parent components are resolved below.
   const placed = await unlessGone(lstat(target));
 
   if (placed && !placed.isDirectory()) return;
@@ -585,16 +738,28 @@ async function seed(
   while (!(await lstat(parent).catch(() => undefined)))
     parent = dirname(parent);
 
-  const [real, root] = [await realpath(parent), await realpath(worktree)];
+  // as bytes, so a name that isn't UTF-8 reaches the boundary check as cp would follow it
+  const [real, root] = [
+    await realpath(parent, { encoding: 'buffer' }),
+    await realpath(worktree, { encoding: 'buffer' }),
+  ];
 
-  if (!within(real, root))
+  const prefix = Buffer.concat([root, Buffer.from('/')]);
+  const inside = real.subarray(0, prefix.length).equals(prefix);
+
+  if (!inside && !real.equals(root))
     throw new Error(`${path} would land outside the worktree, at ${real}`);
 
   // a tracked symlink can redirect an individually listed child into a submodule.
-  const landing = join(relative(root, real), relative(parent, target));
+  const rest = Buffer.from(relative(parent, target));
 
-  const resolved =
-    landing === name ? logical : await boundary?.(Buffer.from(landing));
+  const landing = inside
+    ? Buffer.concat([real.subarray(prefix.length), Buffer.from('/'), rest])
+    : rest;
+
+  const resolved = landing.equals(Buffer.from(name))
+    ? logical
+    : await boundary?.(landing);
 
   if (resolved === 'inside') return;
 
@@ -607,7 +772,7 @@ async function seed(
   if (boundary && above)
     return copySiblings(run, main, worktree, name, landing, copied, boundary);
 
-  copied.push(landing);
+  copied.push(landing.toString());
 
   // node's copyFile can't clone on macOS, so cp -c does, and dependencies and assets cost no space until a copy changes
   const copy = run('cp', ['-c', '-R', source, target], {
@@ -622,66 +787,7 @@ async function seed(
   }
 
   // a failed copy still leaves what it got through, so the paths seed leaves out are removed from it either way
-  await copy.finally(async () => {
-    const found = await run(
-      'find',
-      [
-        source,
-        '-mindepth',
-        '1',
-        '(',
-        '-name',
-        '.godot',
-        '-o',
-        '-name',
-        '.git',
-        '-type',
-        'f',
-        '-o',
-        '-iname',
-        '.git',
-        '!',
-        '-type',
-        'd',
-        '-exec',
-        '/bin/sh',
-        '-c',
-        'test -f "${1%/*}/.git"',
-        'find',
-        '{}',
-        ';',
-        '-o',
-        '-name',
-        'pyvenv.cfg',
-        ')',
-        '-prune',
-        '-print0',
-      ],
-      { cwd: main, timeout: 60_000 },
-    ).catch(async (error: unknown) => {
-      await rm(target, { recursive: true, force: true });
-
-      throw error;
-    });
-
-    const leftovers = found.stdout
-      .split('\0')
-      .filter(Boolean)
-      .map((match) => (basename(match) === '.godot' ? match : dirname(match)));
-
-    const stuck: string[] = [];
-
-    for (const leftover of [...leftovers, ...plans])
-      if (leftover.startsWith(`${source}/`))
-        await rm(join(target, relative(source, leftover)), {
-          recursive: true,
-          force: true,
-        }).catch((error: unknown) => {
-          stuck.push(failure(error));
-        });
-
-    if (stuck.length) throw new Error(`left in the copy: ${stuck.join(', ')}`);
-  });
+  await copy.finally(() => prune(run, main, source, target));
 }
 
 /**

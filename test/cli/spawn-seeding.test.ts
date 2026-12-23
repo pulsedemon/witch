@@ -12,7 +12,7 @@ import files, {
 } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
-import { test, vi } from 'vitest';
+import { onTestFinished, test, vi } from 'vitest';
 import { runCommand } from '../../src/core/repository/command.js';
 import type { Run } from '../../src/core/repository/repository.js';
 import { spawnWorktrees } from '../../src/cli/spawn.js';
@@ -125,7 +125,9 @@ test('existing children behind an outside link need no copy and keep the prompt'
 test('a missing parent keeps eligible siblings without reading the submodule', async () => {
   const { main, source, target } = await missingParent();
   await mkdir(join(source, 'sdk'));
-  await writeFile(join(source, 'sdk', 'private'), '', { mode: 0 });
+  await writeFile(join(source, 'sdk', 'private'), '');
+  await chmod(join(source, 'sdk'), 0);
+  onTestFinished(() => chmod(join(source, 'sdk'), 0o755));
   await writeFile(join(source, 'keep'), 'eligible');
   await symlink('keep', join(source, 'link'));
   await runCommand('mkfifo', ['pipe'], { cwd: source, timeout: 60000 });
@@ -133,7 +135,12 @@ test('a missing parent keeps eligible siblings without reading the submodule', a
   await writeFile(join(source, 'nested', '.git'), 'gitdir: elsewhere');
   await mkdir(join(source, 'venv'));
   await writeFile(join(source, 'venv', 'pyvenv.cfg'), '');
+  await mkdir(join(source, 'dangling'));
+  await symlink('missing', join(source, 'dangling', 'pyvenv.cfg'));
   await mkdir(join(source, '.godot'));
+  await mkdir(join(source, 'shared'));
+  await writeFile(join(source, 'shared', 'held'), '');
+  await chmod(join(source, 'shared'), 0o1777);
 
   const { slots } = await spawnWorktrees(main, 1, {
     run: recording().run,
@@ -141,8 +148,17 @@ test('a missing parent keeps eligible siblings without reading the submodule', a
   });
 
   assert.equal(slots[0]!.error, undefined);
-  assert.deepEqual((await readdir(target)).sort(), ['keep', 'link', 'pipe']);
+
+  assert.deepEqual((await readdir(target)).sort(), [
+    'keep',
+    'link',
+    'pipe',
+    'shared',
+  ]);
+
   assert.equal(await readFile(join(target, 'keep'), 'utf8'), 'eligible');
+  assert.equal((await lstat(join(target, 'shared'))).mode & 0o7777, 0o1777);
+  assert.deepEqual(await readdir(join(target, 'shared')), ['held']);
   assert.equal(await readlink(join(target, 'link')), 'keep');
   assert.ok((await lstat(join(target, 'pipe'))).isFIFO());
 });
@@ -179,16 +195,15 @@ test('a directory that appears as spawn claims the missing parent stays untouche
   }
 });
 
-test('a directory already at a leaf is never used as a cp container', async () => {
+test('a directory that appears at a copy destination during cp is never used as its container', async () => {
   const { main, source, target } = await missingParent();
-  await writeFile(join(source, 'one'), 'first');
-  await writeFile(join(source, 'two'), 'second');
+  await runCommand('mkfifo', ['pipe'], { cwd: source, timeout: 60000 });
   const { run: recorded } = recording();
   let held: string | undefined;
 
   const run: Run = async (command, args, options) => {
-    if (command === 'cp' && !held) {
-      held = join(target, args.at(-1) === join(target, 'one') ? 'two' : 'one');
+    if (command === 'cp' && args.at(-2) === join(source, 'pipe')) {
+      held = join(target, 'pipe');
       await mkdir(held);
     }
 
@@ -199,7 +214,7 @@ test('a directory already at a leaf is never used as a cp container', async () =
   assert.equal(slots[0]!.error, undefined);
   assert.ok(held);
   assert.deepEqual(await readdir(held), []);
-  assert.deepEqual((await readdir(target)).sort(), ['one', 'two']);
+  assert.deepEqual(await readdir(target), ['pipe']);
 });
 
 test.runIf(process.platform === 'linux')(
@@ -401,6 +416,58 @@ test('a worktree moved after find reports its .git file still leaves no copy', a
   assert.deepEqual(
     (await readdir(join(slot(1), 'tools'))).sort(),
     upperIsGit ? ['keep'] : ['keep', 'upper'],
+  );
+});
+
+test('a plan directory under another spelling stays out of a subtree beside a submodule', async () => {
+  const { main, slot } = await checkout();
+  await writeFile(join(main, '.gitignore'), 'docs/\n');
+  await git(main, 'add', '.gitignore');
+  await stageSubmodule(main, 'docs/vendor/sdk');
+  await git(main, 'commit', '-m', 'submodule');
+  await git(main, 'push');
+  await git(main, 'rm', '--cached', 'docs/vendor/sdk');
+  const plans = join(main, 'docs', 'Superpowers', 'plans');
+  await mkdir(plans, { recursive: true });
+  await writeFile(join(plans, 'plan.md'), '');
+  await writeFile(join(main, 'docs', 'Superpowers', 'keep'), '');
+  const alias = await exists(join(main, 'docs', 'superpowers', 'plans'));
+  await hook(main, 'rmdir docs/vendor/sdk docs/vendor docs');
+
+  const { slots } = await spawnWorktrees(main, 1, {
+    run: recording().run,
+    live,
+  });
+
+  assert.equal(slots[0]!.error, undefined);
+  const copy = join(slot(1), 'docs', 'Superpowers');
+  assert.equal(await exists(join(copy, 'keep')), true);
+  assert.equal(await exists(join(copy, 'plans')), !alias);
+});
+
+test('a read-only slot root still seeds a writable directory beside an unrelated submodule', async () => {
+  const { main, slot } = await checkout();
+  await writeFile(join(main, '.gitignore'), '*.local\n');
+  await mkdir(join(main, 'config'));
+  await writeFile(join(main, 'config', 'tracked'), '');
+  await git(main, 'add', '.');
+  await stageSubmodule(main, 'vendor/sdk');
+  await git(main, 'commit', '-m', 'submodule');
+  await git(main, 'push');
+  await writeFile(join(main, 'config', '.env.local'), 'local');
+  await hook(main, 'chmod a-w .');
+  onTestFinished(() => chmod(slot(1), 0o755));
+
+  const { slots } = await spawnWorktrees(main, 1, {
+    run: recording().run,
+    live,
+  });
+
+  assert.equal(slots[0]!.error, undefined);
+
+  assert.equal(
+    await readFile(join(slot(1), 'config', '.env.local'), 'utf8'),
+    'local',
   );
 });
 
