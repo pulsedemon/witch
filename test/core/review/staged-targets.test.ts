@@ -183,6 +183,25 @@ test('a target stays inline when its old blob is not valid UTF-8', async () => {
   );
 });
 
+test('targets stay inline when their paths from a nested request directory exceed the argument limit', async () => {
+  const { root, tip, patch } = await repository();
+  // over 128 KiB a path, which Linux refuses for one argument, and over macOS's 1 MiB for the list
+  const depth = 700;
+  const nested = join(root, ...Array<string>(depth).fill('n'.repeat(200)));
+
+  const texts = Object.fromEntries(
+    Array.from({ length: 10 }, (_, index) => [`${index}.md`, lines()]),
+  );
+
+  // this name is plan.md, which is left out whenever the lookup runs
+  texts[`${'../'.repeat(depth)}plan.md`] = lines('changed');
+
+  assert.deepEqual(
+    await stagedTargets(root, nested, tip, texts, patch, signal),
+    [],
+  );
+});
+
 test('each listed name is judged by its own path from the request directory', async () => {
   const { root, tip, patch } = await repository();
 

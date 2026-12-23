@@ -23,12 +23,16 @@ const git = (root: string, signal: AbortSignal, ...args: string[]) =>
     env: reviewGitEnv(),
   }).then(({ stdout }) => stdout);
 
-/** whether Git exited by itself or overran the buffer. a timeout or an unconfirmed stop must stop the review instead. */
+/**
+ * whether Git exited by itself, overran the buffer or never started because its arguments exceed the system limit.
+ * a timeout or an unconfirmed stop must stop the review instead.
+ */
 const refused = (error: unknown) => {
   const { code, killed } = error as { code?: unknown; killed?: unknown };
 
   return (
     code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ||
+    code === 'E2BIG' ||
     (typeof code === 'number' && killed === false)
   );
 };
