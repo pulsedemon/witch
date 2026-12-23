@@ -7,7 +7,7 @@ const ui = fileURLToPath(new URL('./src/ui/', import.meta.url));
 const configFile = fileURLToPath(new URL('./babel.config.js', import.meta.url));
 // leave headroom above the slowest cases under contention
 const timeout = 60_000;
-const workers = Math.min(8, availableParallelism());
+const cores = availableParallelism();
 const macOS = process.platform === 'darwin';
 const include = ['test/**/*.test.ts'];
 const shutdown = ['test/cli/cli-shutdown.test.ts'];
@@ -51,7 +51,9 @@ export default defineConfig({
       ...configDefaults.forceRerunTriggers,
       '**/test/fixtures/**',
     ],
-    maxWorkers: macOS ? workers + 4 : workers,
+    // a worker per core ran the suite fastest on an 18-core Mac, and 12 workers on the 8-core one. Linux, unmeasured,
+    // follows the same rule
+    maxWorkers: macOS ? Math.max(cores, Math.min(8, cores) + 4) : cores,
     environment: 'node',
     pool: 'forks',
     isolate: true,

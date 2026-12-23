@@ -730,7 +730,7 @@ test('both briefs show the requester-supplied patch and condition blockers on ca
 
     assert.match(
       text,
-      /Mark a finding blocking only when the target text would mislead or act wrongly and the outgoing change[^\n]* introduces the defect or makes it worse, even on an unchanged line\. Report every other real defect as non-blocking\. Say what edit causes each blocker in its summary\./,
+      /Mark a finding blocking only when the target text or an interaction with another file would mislead or act wrongly and the outgoing change[^\n]* introduces the defect or makes it worse, even on an unchanged line\. Report every other real defect as non-blocking\. Say what edit causes each blocker in its summary\./,
     );
   }
 
@@ -840,7 +840,7 @@ test('a brief leaves staged targets out, whatever their length, and keeps every 
 
   assert.ok(
     inline.includes(
-      "\nThe blocks below hold the complete frozen target text and are the only source for it. Use the path above each block in findings. Line numbers count from each block's first line. Read other repository files only for context.\n",
+      "\nThe blocks below hold the complete frozen target text and are the only source for it. Use the path above each block in findings. Line numbers count from each block's first line. Judging cause includes checking whether changes in the patch outside the targets break interactions with already-published code. Read other files for context.\n",
     ),
   );
 
