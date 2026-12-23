@@ -900,7 +900,7 @@ async function runReview(
 
       // read before any notice, whose listeners can close Witch and make the lookup throw; a correction that reconnects gets a new prefix
       const prefix = coordination.commandPrefixes().familiar;
-      // A later probe can't change the identity of an already routed reviewer.
+      // a later probe can't change the identity of an already routed reviewer.
       const catalog = { models: [...host.models(), ...familiarOnlyModels] };
 
       const briefInput = async () => ({
@@ -916,6 +916,7 @@ async function runReview(
         ...(context && {
           citationDirectory: relative(root, cwd),
           workingTree: !tip,
+          outsideGit: !git.length,
         }),
         uncorrected: !!feedback && !committed,
         ...(verification && {
@@ -1265,8 +1266,7 @@ async function runReview(
 
       if (allowExpansion && !verification && sentBlockers.length)
         correctionListing = await checkoutListing(
-          root,
-          [...git, control],
+          { root, git, control },
           signal,
         ).then(
           (listing) => ({ listing }),
