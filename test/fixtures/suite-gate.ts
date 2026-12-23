@@ -11,14 +11,21 @@ const holding = 'WITCH_TEST_SUITE_GATE_HELD';
 let gate: FileHandle | undefined;
 
 /**
- * queues one-shot runs that select more files than the worker pool, across every checkout of this user, so
- * overlapping suites don't oversubscribe the machine. `WITCH_TEST_SUITE_GATE` names another lock file.
+ * queues one-shot runs that select more files than the cutoff below while another process of this user holds
+ * the same lock file, from any checkout, so overlapping suites don't oversubscribe the machine.
+ * `WITCH_TEST_SUITE_GATE` names another lock file.
  */
 export default async function setup(project: TestProject) {
+  // caps at the pool an 8-core machine had, 12 on macOS and 8 on Linux: more cores didn't make overlapping runs cheaper
+  const cutoff = Math.min(
+    project.config.maxWorkers,
+    process.platform === 'darwin' ? 12 : 8,
+  );
+
   if (
     project.config.watch ||
     process.env[holding] ||
-    project.vitest.state.getPaths().length <= project.config.maxWorkers
+    project.vitest.state.getPaths().length <= cutoff
   )
     return;
 

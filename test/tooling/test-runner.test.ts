@@ -508,15 +508,42 @@ type Running = Awaited<
   ReturnType<Awaited<ReturnType<typeof fixture>>['start']>
 >;
 
-async function finished(running: Running, markers: string) {
+async function finished(
+  running: Running,
+  markers: string,
+  files: readonly string[] = suiteFiles,
+) {
   const [code] = await running.closed;
   assert.equal(code, 0, running.output());
 
   assert.deepEqual(
     (await readFile(markers, 'utf8')).split('\n').filter(Boolean).sort(),
-    suiteFiles.flatMap((file) => [`${file}:start`, `${file}:end`]).sort(),
+    files.flatMap((file) => [`${file}:start`, `${file}:end`]).sort(),
   );
 }
+
+/** fails with the run's output when it ends before printing the waiting line. */
+async function waits(signal: AbortSignal, running: Running) {
+  let ended = false;
+
+  void running.closed.then(() => {
+    ended = true;
+  });
+
+  await eventually(signal, 'the waiting line', () => {
+    if (running.output().includes(waiting)) return true;
+
+    assert.equal(ended, false, running.output());
+
+    return false;
+  });
+}
+
+// the gate's cap: a run of this many files skips the gate whatever its worker limit, and one more waits
+const cap = process.platform === 'darwin' ? 12 : 8;
+
+const files = (count: number) =>
+  Array.from({ length: count }, (_, index) => `test/file-${index}.test.ts`);
 
 test('a suite-sized run waits while another holds the gate and runs once the holder dies', async ({
   signal,
@@ -548,12 +575,7 @@ test('holds the gate', async () => {
       WITCH_TEST_SUITE_GATE: holder.gate,
     });
 
-    const started = waiter;
-
-    await eventually(signal, 'the waiting line', () =>
-      started.output().includes(waiting),
-    );
-
+    await waits(signal, waiter);
     assert.equal(await readFile(queued.markers, 'utf8'), '');
     await holding.stop();
     await finished(waiter, queued.markers);
@@ -564,27 +586,55 @@ test('holds the gate', async () => {
   }
 });
 
-for (const [kind, maxWorkers, env] of [
-  ['a run within its worker pool', '--maxWorkers=2', {}],
+for (const [kind, selected, maxWorkers, env] of [
+  [
+    'a run at its worker limit below the platform cap',
+    suiteFiles,
+    '--maxWorkers=2',
+    {},
+  ],
+  [
+    'a run at the platform cap below its worker limit',
+    files(cap),
+    '--maxWorkers=18',
+    {},
+  ],
   [
     'a suite-sized run inside a gated run',
+    suiteFiles,
     '--maxWorkers=1',
     { WITCH_TEST_SUITE_GATE_HELD: '1' },
   ],
 ] as const)
   test(`${kind} doesn't wait for a held gate`, async () => {
-    const f = await fixture();
+    const f = await fixture(selected);
     const lock = await openLocked(f.gate, constants.O_RDWR | constants.O_CREAT);
     const running = await f.start(vitest('run', maxWorkers), env);
 
     try {
-      await finished(running, f.markers);
+      await finished(running, f.markers, selected);
       assert.equal(running.output().includes(waiting), false);
     } finally {
       await running.stop();
       await lock.close();
     }
   });
+
+test('a run one file over the platform cap waits for a held gate below its worker limit', async ({
+  signal,
+}) => {
+  const f = await fixture(files(cap + 1));
+  const lock = await openLocked(f.gate, constants.O_RDWR | constants.O_CREAT);
+  const running = await f.start(vitest('run', '--maxWorkers=18'));
+
+  try {
+    await waits(signal, running);
+    assert.equal(await readFile(f.markers, 'utf8'), '');
+  } finally {
+    await running.stop();
+    await lock.close();
+  }
+});
 
 test('Ctrl-C ends a run waiting for the gate before its tests start', async ({
   signal,
