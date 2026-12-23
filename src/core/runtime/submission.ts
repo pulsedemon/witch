@@ -177,7 +177,8 @@ export async function steerPrompt({
 
   if (!move?.balanced) {
     const retract = command === undefined ? undefined : show();
-    const accepted = await send();
+    // a listener can take a delivery hold as the command's row publishes
+    const accepted = !(retract && moved()) && (await send());
 
     if (!accepted) retract?.();
     else if (!retract) show();
