@@ -705,7 +705,7 @@ export async function* gitRecords(
   }
 }
 
-export async function* treeEntries(
+async function* treeEntries(
   root: string,
   tip: string,
   signal: AbortSignal,

@@ -7,14 +7,25 @@ import { identity } from '../../fixtures/git.js';
 import { git } from '../../fixtures/memory.js';
 import { scratch } from '../../fixtures/scratch.js';
 
-const lines = (changed?: string) =>
+const lines = (changed?: string, third = 'line 3') =>
   `${Array.from({ length: 30 }, (_, index) =>
-    index === 14 && changed ? changed : `line ${index + 1}`,
+    index === 2
+      ? third
+      : index === 14 && changed
+        ? changed
+        : `line ${index + 1}`,
   ).join('\n')}\n`;
 
+/** U+2028 ends a line for a JavaScript `^` but not for Git, so this changed line only looks like it starts a section. */
+const separated = 'x\u2028diff --git a/sep.md b/sep.md';
+/** names Git quotes in a patch header: always for the tab and quotes, and for `é` unless `core.quotePath` is off. */
+const quoted = ['café.md', 'tab\t"q".md'];
 const signal = new AbortController().signal;
 
-/** a repository whose tip changes line 15 of `plan.md` and of `d/a.ts`, adds `new.md` without a final newline and adds the link `link`. */
+/**
+ * a repository whose tip changes line 15 of every file, adds `new.md` without a final newline and adds the link `link`.
+ * the tip also replaces the invalid UTF-8 byte on line 3 of `bytes.md` with U+FFFD.
+ */
 async function repository() {
   const root = await scratch('staged-targets-');
 
@@ -26,11 +37,22 @@ async function repository() {
   await writeFile(join(root, 'plan.md'), lines());
   await writeFile(join(root, 'd/a.ts'), lines());
   await writeFile(join(root, 'd/d/a.ts'), lines());
+
+  for (const name of quoted) await writeFile(join(root, name), lines());
+
+  await writeFile(join(root, 'bytes.md'), lines(undefined, 'c\xff'), 'latin1');
+  await writeFile(join(root, 'sep.md'), lines());
   await git(root, 'add', '.');
   await commit('base');
   await writeFile(join(root, 'plan.md'), lines('changed'));
   await writeFile(join(root, 'd/a.ts'), lines('changed'));
   await writeFile(join(root, 'd/d/a.ts'), lines('changed'));
+
+  for (const name of quoted)
+    await writeFile(join(root, name), lines('changed'));
+
+  await writeFile(join(root, 'bytes.md'), lines('changed', 'c\ufffd'));
+  await writeFile(join(root, 'sep.md'), lines(separated));
   await writeFile(join(root, 'new.md'), 'added');
   await symlink('plan.md', join(root, 'link'));
   await git(root, 'add', '.');
@@ -56,11 +78,15 @@ test('a target is left out when the commit holds its text and its patch section 
       root,
       root,
       tip,
-      { 'plan.md': lines('changed'), 'new.md': 'added' },
+      {
+        'plan.md': lines('changed'),
+        'new.md': 'added',
+        'sep.md': lines(separated),
+      },
       patch,
       signal,
     ),
-    ['plan.md', 'new.md'],
+    ['plan.md', 'new.md', 'sep.md'],
   );
 });
 
@@ -107,6 +133,50 @@ test('a target stays inline when its text, its tree entry or its patch section d
       later,
       { 'plan.md': lines('changed again') },
       patch,
+      signal,
+    ),
+    [],
+  );
+});
+
+test('a target is left out under the path quoting and short ids Git can write', async () => {
+  const { root, tip, diff } = await repository();
+
+  const texts = Object.fromEntries(
+    quoted.map((name) => [name, lines('changed')]),
+  );
+
+  const quoting = await diff('-c', 'core.quotePath=true');
+  const short = await diff('-c', 'core.abbrev=4');
+  assert.match(quoting, /^diff --git "a\/caf\\303\\251\.md" /m);
+  assert.match(short, /^index [0-9a-f]{4}\.\.[0-9a-f]{4} /m);
+
+  for (const patch of [
+    quoting,
+    short,
+    await diff('-c', 'core.quotePath=false'),
+  ])
+    assert.deepEqual(
+      await stagedTargets(root, root, tip, texts, patch, signal),
+      quoted,
+    );
+});
+
+test('a target stays inline when its old blob is not valid UTF-8', async () => {
+  const { root, tip } = await repository();
+
+  const [header, , second] = (
+    await git(root, 'diff', 'HEAD~1', 'HEAD', '--', 'bytes.md')
+  ).split(/^(?=@@ )/m);
+
+  // without the hunk for line 3, only decoding the old blob's invalid byte to U+FFFD makes the replay equal the text
+  assert.deepEqual(
+    await stagedTargets(
+      root,
+      root,
+      tip,
+      { 'bytes.md': lines('changed', 'c\ufffd') },
+      `${header}${second}`,
       signal,
     ),
     [],
