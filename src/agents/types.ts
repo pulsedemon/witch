@@ -722,7 +722,7 @@ export interface SessionOptions {
   /** the effort to start with; omitted keeps the native default. */
   effort?: string;
   memoryDirectories: string[];
-  /** Claude only: the files a running /review reads, which a run outside a turn may not change. */
+  /** Claude only: the files a running /review reads, which a run outside a turn may not change. a prompt's turn may write only memory. */
   reviewHold?: () => ReviewHold | undefined;
   /** Claude only. a notification run must have checkout access before its first tool call. */
   checkoutReady?: () => boolean | Promise<boolean>;
@@ -789,4 +789,6 @@ export interface AgentAdapter {
 export interface ReviewHold {
   names: readonly string[];
   paths: readonly string[];
+  /** the open turn answers a prompt the user sent while the reviewers run, so it may read and edit memory but nothing else. */
+  prompt?: true;
 }

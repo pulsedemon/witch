@@ -1,6 +1,5 @@
 import { turnNotice } from './conversation-output.js';
 import { submitShell, turnSubmission } from './runtime/submission.js';
-import { settleMemory } from './memory-settlement.js';
 import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { aborted, errorMessage } from '../errors.js';
@@ -30,7 +29,6 @@ import {
   type ReviewReport,
 } from './review/review-continuation.js';
 import type { RetainedReview } from './review/retained-review.js';
-import type { Correction } from './review/review.js';
 import {
   reviewInstruction,
   type ReviewBatch,
@@ -371,50 +369,6 @@ export class TurnRunner {
     private readonly coordination?: SessionCoordination,
   ) {}
 
-  /** the turn's final answer once it and its memory publication settle, or the usage refusal of a correction whose review continues elsewhere. */
-  async reviewCorrection(
-    { instruction, report, check, continues }: Correction,
-    delivered?: () => void,
-  ): Promise<string | TurnResult | undefined> {
-    const conversation = this.host.conversation();
-
-    const done = await this.run(instruction, 'correction', {
-      silent: 'correction',
-      delivered,
-      report: { text: report, check },
-      continues,
-    });
-
-    if (continues && done?.status === 'failed' && done.exhausted) {
-      // no switch holds the queue once a stop has won.
-      if (this.host.cancelled()) this.host.failed(true);
-
-      return done;
-    }
-
-    if (
-      done?.status !== 'completed' ||
-      this.host.cancelled() ||
-      this.host.halted() ||
-      conversation.activity
-    )
-      return;
-
-    const settled = await this.link.settlement.run((beside) =>
-      settleMemory(this.host.workspace(), beside),
-    );
-
-    if (!settled) return;
-
-    const { recovery, failure } = settled;
-
-    if (failure) this.host.notice(`Memory publication failed: ${failure}`);
-
-    // a stop or error during memory settlement also ends the review.
-    if (!recovery && !failure && !this.host.cancelled() && !this.host.halted())
-      return done.final ?? done.text;
-  }
-
   /** a turn that never delivered its input returns its batch unsent, so the batch waits for a later attempt. */
   async handleFeedback(batch: ReviewBatch): Promise<TurnResult | undefined> {
     let result: TurnResult | undefined;
@@ -650,7 +604,8 @@ export class TurnRunner {
       const run = (placement?: TurnPlacement) =>
         this.runHere(prompt, kind, { ...options, queued, placement });
 
-      if (kind === 'answer') return await run();
+      if (kind === 'answer' || options.reviewPrompt !== undefined)
+        return await run();
 
       return await this.host.balance(queued ? input : [], run);
     } catch (error) {
@@ -752,6 +707,7 @@ export class TurnRunner {
       queued = false,
       requests,
       silent,
+      reviewPrompt,
       continuation,
       bound,
       continues,
@@ -866,6 +822,7 @@ export class TurnRunner {
           pendingHandoff: !resent && hadSummary ? undefined : pendingHandoff,
           coordination: resent ? resent.coordination : initial,
           pendingContext: resent ? undefined : pendingContext,
+          reviewPrompt,
           command: resent ? undefined : command,
           familiarCommand: familiarCommand(session, this.coordination),
           familiarLaunchCommand: this.coordination?.familiarLaunchCommand(
@@ -1060,9 +1017,18 @@ export class TurnRunner {
           const inbox = this.familiarReports.get(conversation.id);
 
           const eligible =
-            kind === 'turn' && !!inbox?.pending.length && !checking.aborted;
+            kind === 'turn' &&
+            reviewPrompt === undefined &&
+            !!inbox?.pending.length &&
+            !checking.aborted;
 
-          if (silent === 'reports' && !eligible) return unsentInput();
+          // Claude Code can list a prompt as a spell after delivery took it as text, and a spell waits for the review's end
+          const spell =
+            reviewPrompt !== undefined &&
+            !!skillCall(prompt, this.host.snapshot().skills);
+
+          if ((silent === 'reports' && !eligible) || spell)
+            return unsentInput();
 
           if (!ready)
             result =

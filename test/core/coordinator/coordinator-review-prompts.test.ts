@@ -1,0 +1,374 @@
+import assert from 'node:assert/strict';
+import { test } from 'vitest';
+import type { TurnResult } from '../../../src/agents/types.js';
+import type { Workspace } from '../../../src/memory/workspace.js';
+import { ReviewTurns } from '../../../src/core/review/review-turns.js';
+import type { ConversationRecord } from '../../../src/core/state.js';
+import { TurnGate } from '../../fixtures/agent.js';
+import { when } from '../../fixtures/coordinator.js';
+import { setup } from '../../fixtures/coordinator-balancing.js';
+import {
+  batches,
+  follow,
+  followUps,
+  harness,
+  reported,
+  requestAndContinue,
+  settled,
+} from '../../fixtures/review-harness.js';
+
+type Harness = Awaited<ReturnType<typeof harness>>;
+
+const reading = /A \/review is still running\. This turn can read and answer/;
+const prompts = (h: Harness) => h.claude.inputs.map(({ prompt }) => prompt);
+
+const answered = (h: Harness, prompt: string) =>
+  when(h.coordinator, () =>
+    h.coordinator.snapshot.items.some(
+      ({ kind, text }) => kind === 'assistant' && text === `re: ${prompt}`,
+    ),
+  );
+
+/** reviewers that report only once released, and a distinct answer for each prompt. */
+function held(h: Harness) {
+  const release = Promise.withResolvers<void>();
+  const running = Promise.withResolvers<void>();
+  h.state.hold = release.promise;
+  h.state.during = async () => running.resolve();
+
+  h.claude.reply = (prompt) =>
+    prompt === 'Work' || prompt.startsWith('Witch') || prompt.startsWith(follow)
+      ? undefined
+      : `re: ${prompt}`;
+
+  return { running: running.promise, release: () => release.resolve() };
+}
+
+test("a prompt sent while reviewers run is answered before the review's outcome, and the review settles", async (t) => {
+  const h = await harness(t);
+  const reviewers = held(h);
+  const review = requestAndContinue(h);
+  await reviewers.running;
+  await h.coordinator.send('typed meanwhile');
+  await answered(h, 'typed meanwhile');
+  assert.equal(h.coordinator.snapshot.phase, 'running');
+  assert.deepEqual(h.coordinator.snapshot.queue, []);
+  assert.equal(h.notice('Review finished'), undefined);
+  reviewers.release();
+  await review;
+
+  const input = h.claude.inputs.find(
+    ({ prompt }) => prompt === 'typed meanwhile',
+  )!;
+
+  assert.match(input.context!, reading);
+  assert.doesNotMatch(input.context!, /Context retained from before/);
+  assert.ok(h.notice('Review finished'));
+
+  assert.deepEqual(
+    prompts(h).map((prompt) => prompt.slice(0, follow.length)),
+    ['Work', 'typed meanwhile', follow],
+  );
+});
+
+test('the correction turn waits for a prompt turn that outlasts the reviewers', async (t) => {
+  const h = await harness(t);
+  const gate = new TurnGate();
+  const returned = Promise.withResolvers<void>();
+  h.state.outcome = () => ({ findings: [{ line: 5, blocking: false }] });
+  h.corrections.push(() => h.setLines({ 5: 'fixed five' }));
+
+  h.state.during = async () => {
+    h.claude.gate = gate;
+    void h.coordinator.send('typed meanwhile');
+    await gate.entered;
+    h.claude.gate = undefined;
+    setImmediate(returned.resolve);
+  };
+
+  const review = requestAndContinue(h);
+  await returned.promise;
+  assert.equal(h.correctionInputs().length, 0);
+  gate.open();
+  await review;
+  const sent = prompts(h);
+
+  assert.ok(
+    sent.indexOf('typed meanwhile') <
+      sent.findIndex((prompt) => prompt.startsWith('Witch review:')),
+  );
+
+  assert.ok(h.notice('Review finished'));
+});
+
+test('nothing joins a prompt turn: a later prompt takes the next one', async (t) => {
+  const h = await harness(t);
+  const reviewers = held(h);
+  const gate = new TurnGate();
+  const review = requestAndContinue(h);
+  await reviewers.running;
+  h.claude.gate = gate;
+  void h.coordinator.send('first');
+  await gate.entered;
+  h.claude.gate = undefined;
+  await h.coordinator.send('second');
+  assert.deepEqual(h.claude.steers, []);
+  assert.deepEqual(h.coordinator.snapshot.queue, ['second']);
+  gate.open();
+  await answered(h, 'second');
+  assert.deepEqual(h.claude.steers, []);
+  assert.equal(h.notice('Review finished'), undefined);
+  reviewers.release();
+  await review;
+
+  assert.deepEqual(
+    prompts(h).map((prompt) => prompt.slice(0, follow.length)),
+    ['Work', 'first', 'second', follow],
+  );
+});
+
+test('a prompt turn that changes a target stops the review, and no digest is reported for it', async (t) => {
+  const h = await harness(t);
+  const reviewers = held(h);
+  const onSend = h.claude.onSend;
+
+  h.claude.onSend = async (prompt) => {
+    if (prompt === 'edit it') await h.setLines({ 3: 'edited by the prompt' });
+    else await onSend?.(prompt);
+  };
+
+  const review = requestAndContinue(h);
+  await reviewers.running;
+  await h.coordinator.send('edit it');
+  await answered(h, 'edit it');
+  reviewers.release();
+  await review;
+  assert.equal(h.notice('Review finished'), undefined);
+  assert.match(reported(h), /the targets changed while reviewers read them/);
+  assert.doesNotMatch(followUps(h)[0]!.prompt, /Reviewed target SHA-256/);
+});
+
+test('a prompt turn that fails stops the review and admits no other prompt', async (t) => {
+  const h = await harness(t);
+  const reviewers = held(h);
+  const gate = new TurnGate();
+  // no follow-up turn comes, so the request's wait for one is left behind
+  void requestAndContinue(h).catch(() => {});
+  await reviewers.running;
+  h.claude.gate = gate;
+  h.claude.failNext = true;
+  void h.coordinator.send('fails');
+  await gate.entered;
+  h.claude.gate = undefined;
+  await h.coordinator.send('waits');
+  gate.open();
+  await when(h.coordinator, () => !!h.notice('Overloaded'));
+  assert.equal(h.coordinator.snapshot.phase, 'running');
+  assert.deepEqual(h.coordinator.snapshot.queue, ['waits']);
+  reviewers.release();
+  await when(h.coordinator, () => h.coordinator.snapshot.phase === 'idle');
+
+  assert.ok(
+    h.notice('Review stopped: a prompt sent during the review did not settle'),
+  );
+
+  assert.equal(h.coordinator.snapshot.error, undefined);
+  assert.equal(followUps(h).length, 0);
+  assert.deepEqual(prompts(h), ['Work', 'fails']);
+});
+
+test('Escape during a prompt turn stops the review without a prompt-settlement stop', async (t) => {
+  const h = await harness(t);
+  const reviewers = held(h);
+  const gate = new TurnGate();
+  void requestAndContinue(h).catch(() => {});
+  await reviewers.running;
+  h.claude.gate = gate;
+  void h.coordinator.send('typed meanwhile');
+  await gate.entered;
+  h.claude.gate = undefined;
+  const stopping = h.coordinator.interrupt();
+  // the scripted reviewers exit only when released, as real ones do on the stop
+  reviewers.release();
+  await stopping;
+  await when(h.coordinator, () => h.coordinator.snapshot.phase === 'idle');
+  assert.equal(h.notice('Review finished'), undefined);
+  assert.ok(h.notice('Turn interrupted'));
+  assert.ok(!h.notices().some((text) => text.includes('did not settle')));
+  assert.equal(h.coordinator.snapshot.error, undefined);
+  assert.equal(followUps(h).length, 0);
+});
+
+test("a prompt turn stays on the review's runtime when balancing would move an ordinary prompt", async (t) => {
+  const h = await setup(t);
+  const reviewers = held(h);
+  // `Work` spends the direct choice's protected turn, so the next typed prompt would move to Codex
+  void requestAndContinue(h).catch(() => {});
+  await reviewers.running;
+  await h.coordinator.send('typed meanwhile');
+  await answered(h, 'typed meanwhile');
+  assert.deepEqual(prompts(h), ['Work', 'typed meanwhile']);
+  assert.deepEqual(h.codex.inputs, []);
+  assert.equal(h.coordinator.snapshot.native?.agent, 'claude');
+  reviewers.release();
+  await when(h.coordinator, () => !!h.notice('Review finished'));
+});
+
+test('a familiar report waits in the inbox through a prompt turn', async (t) => {
+  const h = await harness(t);
+  const reviewers = held(h);
+  const review = requestAndContinue(h);
+  await reviewers.running;
+
+  await h.coordinator['delivery'].familiarReport(
+    h.coordinator.snapshot.conversation!,
+    'scout',
+    'found it',
+    new AbortController().signal,
+    'Familiar report',
+  );
+
+  await h.coordinator.send('typed meanwhile');
+  await answered(h, 'typed meanwhile');
+  assert.equal(h.claude.inputs.at(-1)!.familiarReports, undefined);
+  reviewers.release();
+  await review;
+
+  assert.ok(
+    h.claude.inputs.some(({ familiarReports }) =>
+      familiarReports?.some((text) => text.includes('found it')),
+    ),
+  );
+});
+
+test('a ! command sent while reviewers run waits for the review', async (t) => {
+  const h = await harness(t);
+  const reviewers = held(h);
+  const review = requestAndContinue(h);
+  await reviewers.running;
+  await h.coordinator.send('!true');
+  await h.coordinator.send('behind it');
+  assert.deepEqual(h.coordinator.snapshot.queue, ['!true', 'behind it']);
+  assert.deepEqual(h.claude.shells, []);
+  reviewers.release();
+  await review;
+  await settled(h);
+  assert.deepEqual(h.claude.shells, ['true']);
+  assert.ok(h.notice('Review finished'));
+});
+
+test("a prompt sent while a typed /review's reviewers run waits for it", async (t) => {
+  const h = await harness(t);
+  const reviewers = held(h);
+  const runs = batches(h);
+  runs.submit([{ name: 'review', argument: 'plan.md' }]);
+  await reviewers.running;
+  await h.coordinator.send('typed meanwhile');
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(h.coordinator.snapshot.queue, ['typed meanwhile']);
+  assert.deepEqual(prompts(h), []);
+  reviewers.release();
+  await runs.idle();
+  await answered(h, 'typed meanwhile');
+  assert.ok(h.notice('Review finished'));
+});
+
+/** a ReviewTurns over stand-ins, with the prompt turns it started. */
+function turns() {
+  const state = { ready: true, ran: [] as string[], operations: 0 };
+  const completed: TurnResult = { status: 'completed', text: '' };
+
+  const reviewTurns = new ReviewTurns(
+    {
+      conversation: () => ({}) as ConversationRecord,
+      workspace: () => ({ isDirty: async () => false }) as Workspace,
+      cancelled: () => false,
+      halted: () => false,
+      failed: () => {},
+      notice: () => {},
+      report: (error) => {
+        throw error;
+      },
+      operate: async (operation) => {
+        state.operations++;
+        await operation();
+      },
+      held: () => undefined,
+    },
+    { run: async () => completed },
+    { settlement: { run: async () => ({}) } } as never,
+    {
+      ready: () => state.ready,
+      run: async () => {
+        // the queue held one prompt
+        state.ready = false;
+        state.ran.push(`review ${state.operations}`);
+
+        return { delivered: true, result: completed };
+      },
+    },
+  );
+
+  return { reviewTurns, state };
+}
+
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+test("a stopped review's late reviewers neither open a prompt turn in the next review nor close its window", async () => {
+  const { reviewTurns, state } = turns();
+  const first = Promise.withResolvers<string>();
+  const second = Promise.withResolvers<string>();
+  let late!: Promise<unknown>;
+
+  await reviewTurns.operation(async () => {
+    late = reviewTurns
+      .reviewers({ run: () => first.promise } as never)
+      .run({} as never);
+
+    state.ready = false;
+    await tick();
+  });
+
+  state.ready = true;
+
+  await reviewTurns.operation(async () => {
+    reviewTurns.wake();
+    await tick();
+    assert.deepEqual(state.ran, []);
+    state.ready = false;
+
+    const reviewers = reviewTurns
+      .reviewers({ run: () => second.promise } as never)
+      .run({} as never);
+
+    first.resolve('late');
+    await late;
+    state.ready = true;
+    reviewTurns.wake();
+    await tick();
+    assert.deepEqual(state.ran, ['review 2']);
+    second.resolve('done');
+    await reviewers;
+  });
+});
+
+test('a prompt held while a prompt turn could not start is answered on the next wake', async () => {
+  const { reviewTurns, state } = turns();
+  const reviewers = Promise.withResolvers<string>();
+  state.ready = false;
+
+  await reviewTurns.operation(async () => {
+    const running = reviewTurns
+      .reviewers({ run: () => reviewers.promise } as never)
+      .run({} as never);
+
+    await tick();
+    assert.deepEqual(state.ran, []);
+    state.ready = true;
+    reviewTurns.wake();
+    await tick();
+    assert.deepEqual(state.ran, ['review 1']);
+    reviewers.resolve('done');
+    await running;
+  });
+});

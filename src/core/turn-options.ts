@@ -14,6 +14,8 @@ export interface TurnOptions extends TurnNotice {
   queued?: boolean;
   /** a turn Witch composed, such as a /review correction, adds no user row and doesn't title the conversation. */
   silent?: 'correction' | 'reports';
+  /** the turn answers a prompt sent while a /review's reviewers run: it carries this line as context, stays on the review's runtime and takes no familiar report. */
+  reviewPrompt?: string;
   continuation?: 'review' | 'task';
   /** the turn continues its repair's or feedback batch's /review, whose binding a read dropped for a moved commit still confirms. */
   bound?: true;
