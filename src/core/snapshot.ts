@@ -81,6 +81,10 @@ export interface Snapshot {
 }
 
 export interface Recovery {
+  /** binds pending decisions to the preview shown. */
+  identity?: string;
+  discardOnly?: boolean;
+  confirmDiscard?: boolean;
   kind: 'pending' | 'conflict';
   /** the conflicting paths; empty when the conflict has no single path. */
   paths: string[];

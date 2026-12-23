@@ -25,7 +25,11 @@ function waiting(snapshot: Snapshot) {
       }[request.kind],
     };
 
-  if (snapshot.phase === 'recovery' || snapshot.phase === 'error')
+  // recovery takes no decision while a native run is active
+  if (
+    (snapshot.phase === 'recovery' && !snapshot.nativeRunning) ||
+    snapshot.phase === 'error'
+  )
     return {
       key: `${conversation}/${snapshot.phase}`,
       reason:

@@ -21,8 +21,15 @@ import {
   prepareDiff,
 } from './transcript/diff.js';
 import { wrapLines, wrapSourceLines } from './wrap.js';
+import { textEnd } from './selection.js';
+import { useFrame } from './terminal/mouse.js';
 import { ScrollPage } from './ScrollPage.js';
-import { pageAnchorAt, pageRowOf, pageStart } from './scroll-page-layout.js';
+import {
+  pageAnchorAt,
+  pageRowOf,
+  pageStart,
+  pageTop,
+} from './scroll-page-layout.js';
 import type { PagePosition } from './scroll-page-layout.js';
 
 interface Props {
@@ -95,7 +102,8 @@ export function Request({
   // never rendered, so a ref alone carries answers between keys
   const answers = useRef<Record<string, string[]>>({});
   const answered = useRef(false);
-  const [scroll, setScroll] = useState<PagePosition>(pageStart);
+  const [scroll, scrollRef, setScroll] = useLiveState<PagePosition>(pageStart);
+  const pagedToBlank = useRef<PagePosition | undefined>(undefined);
   const followedSelection = useRef({ question: -1, option: -1 });
   const [error, setError] = useState('');
   const [full, setFull] = useState(false);
@@ -116,13 +124,6 @@ export function Request({
     approval && request.warning ? wrapLines(request.warning, width) : [];
 
   const warningRows = Math.min(warningLines.length, Math.max(0, height - 1));
-
-  // Allow once is offered only with the whole warning and a row of the request it approves on screen; a view too
-  // small for them leaves Decline and Cancel turn
-  const firstChoice =
-    warningLines.length && height < warningLines.length + 2 ? 1 : 0;
-
-  const chosen = Math.max(firstChoice, selection);
   const controlRows = approval ? 1 + warningRows : inputHeight;
   const headingRows = Number(height >= controlRows + 2);
   const errorLines = error ? wrapLines(error, width) : [];
@@ -132,27 +133,33 @@ export function Request({
     Math.max(0, height - controlRows - headingRows),
   );
 
-  const hints = [
-    ...(expandable ? [diffExpansionHint(full)] : []),
-    approval
-      ? piped([
-          '↑/↓ CHOOSE',
-          'ENTER CONFIRM',
-          ...(declineFirst || firstChoice ? [] : ['y ALLOW']),
-          'n DECLINE',
-          'ESC DECLINE',
-          'CTRL+C STOP TURN',
-        ])
-      : question
-        ? questionHint(question)
-        : form
-          ? 'Enter a JSON object with the requested fields.'
-          : 'Click the URL, then press Enter when finished.',
-    ...(!approval ? [piped(['ESC DECLINE', 'CTRL+C STOP TURN'])] : []),
-  ].flatMap((line) => wrapLines(line, width));
+  const canAllowWithY = (first: number) => !declineFirst && first === 0;
+
+  const requestHints = (first: number) =>
+    [
+      ...(expandable ? [diffExpansionHint(full)] : []),
+      approval
+        ? piped([
+            '↑/↓ CHOOSE',
+            'ENTER CONFIRM',
+            ...(canAllowWithY(first) ? ['y ALLOW'] : []),
+            'n DECLINE',
+            'ESC DECLINE',
+            'CTRL+C STOP TURN',
+          ])
+        : question
+          ? questionHint(question)
+          : form
+            ? 'Enter a JSON object with the requested fields.'
+            : 'Click the URL, then press Enter when finished.',
+      ...(!approval ? [piped(['ESC DECLINE', 'CTRL+C STOP TURN'])] : []),
+    ].flatMap((line) => wrapLines(line, width));
+
+  // reserve the shortcut’s space so paging cannot resize the page itself
+  const fullHints = requestHints(0);
 
   const hintRows = Math.min(
-    hints.length,
+    fullHints.length,
     Math.max(0, height - controlRows - headingRows - errorRows - 2),
   );
 
@@ -188,14 +195,34 @@ export function Request({
     ];
   }, [request, detail, fields, question, width, cwd, renderDiff]);
 
-  const allocation = previewLayout(
-    detailBudget,
-    lines.reduce((count, line) => count + line.length, 0),
-    width,
-    preview,
-  );
-
+  const rows = useMemo(() => lines.flat(), [lines]);
+  const allocation = previewLayout(detailBudget, rows.length, width, preview);
   const bodyHeight = allocation.body;
+
+  const firstChoiceAt = (position: PagePosition) => {
+    if (!warningLines.length) return 0;
+
+    if (warningRows < warningLines.length) return 1;
+
+    const top = pageTop(lines, position, rows.length, bodyHeight);
+
+    return rows
+      .slice(top, top + bodyHeight)
+      .some(({ text }) => textEnd(text) !== undefined)
+      ? 0
+      : 1;
+  };
+
+  const firstChoice = firstChoiceAt(scroll);
+  const hints = firstChoice ? requestHints(firstChoice) : fullHints;
+  const chosen = Math.max(firstChoice, selection);
+  const drawnFirstChoice = useRef(warningLines.length ? 1 : 0);
+
+  useFrame(() => {
+    drawnFirstChoice.current = firstChoice;
+
+    if (pagedToBlank.current === scroll) pagedToBlank.current = undefined;
+  });
 
   const selectedRow =
     question && options[selection] !== undefined
@@ -271,23 +298,34 @@ export function Request({
 
     if (!count) return;
 
-    // a selection made before the view shrank can sit on a choice no longer offered
-    const first = approval ? firstChoice : 0;
-    const at = Math.max(first, selectionRef.current);
+    // step from the drawn choice and any arrow keys since the last draw
+    const at = Math.max(drawnFirstChoice.current, selectionRef.current);
 
-    if (key.upArrow) setSelection(Math.max(first, at - 1));
+    const first = Math.max(
+      drawnFirstChoice.current,
+      firstChoiceAt(scrollRef.current),
+    );
 
-    if (key.downArrow) setSelection(Math.min(count - 1, at + 1));
+    if (key.upArrow || key.downArrow) {
+      const next = at + (key.upArrow ? -1 : 1);
+
+      if (next >= first && next < count) setSelection(next);
+    }
 
     if (approval) {
       const unmodified = !key.ctrl && !key.meta && !key.super;
 
-      if (unmodified && input === 'y' && !declineFirst && !first)
+      if (unmodified && input === 'y' && canAllowWithY(first))
         respond({ decision: 'accept' });
 
       if (unmodified && input === 'n') respond({ decision: 'decline' });
 
-      if (key.return) respond({ decision: approvals[at]!.decision });
+      if (key.return) {
+        // only explicit paging can select Decline before the replacement frame is drawn
+        if (at < first && pagedToBlank.current !== scrollRef.current) return;
+
+        respond({ decision: approvals[Math.max(first, at)]!.decision });
+      }
     }
   });
 
@@ -405,6 +443,14 @@ export function Request({
         height={bodyHeight}
         scroll={scroll}
         setScroll={setScroll}
+        setKeyboardScroll={(position) => {
+          pagedToBlank.current =
+            !firstChoiceAt(scrollRef.current) && firstChoiceAt(position)
+              ? position
+              : undefined;
+
+          setScroll(position);
+        }}
         previewHandle={previewHandle}
       />
       <Box height={hintRows} flexShrink={0} overflow="hidden">

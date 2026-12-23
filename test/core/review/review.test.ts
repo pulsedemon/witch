@@ -750,6 +750,82 @@ test('both briefs show the requester-supplied patch and condition blockers on ca
   }
 });
 
+test('a brief leaves staged targets out, whatever their length, and keeps every other target inline', () => {
+  const outgoingPatch = 'diff --git a/pkg/a.ts b/pkg/a.ts\n';
+
+  const input = (length: number) => ({
+    texts: { 'a.ts': 'x\n'.repeat(length), 'b.md': 'alpha\nbeta' },
+    known: [],
+    outgoingPatch,
+    citationDirectory: 'pkg',
+  });
+
+  const mixed = brief({ ...input(10), staged: ['a.ts'] });
+
+  assert.equal(
+    mixed.length,
+    brief({ ...input(100_000), staged: ['a.ts'] }).length,
+  );
+
+  assert.ok(
+    mixed.includes(
+      'The complete frozen text of each target listed next is the file at that path under "pkg" in the working directory. That file is the only source for it. Use the listed path in findings. Line numbers count from the file\'s first line.\n- a.ts\n\nThe blocks below hold the complete frozen text of the other targets and are the only source for it.',
+    ),
+  );
+
+  assert.ok(!mixed.includes('x\nx\n'));
+
+  assert.ok(
+    mixed.includes(
+      '\nb.md\n```\nalpha\nbeta\n```\nTarget has no final newline.\n',
+    ),
+  );
+
+  assert.ok(
+    mixed.includes(
+      'Outgoing patch supplied by the requester. It is the outgoing change. Use it to judge cause, and to see what changed in the targets read from files.\n```diff\n',
+    ),
+  );
+
+  assert.ok(
+    mixed.includes(
+      '\nReview the full text of every target shown in a block. In each target read from a file, review what the outgoing patch and any mechanical correction change in it. Read the file for the text around each change and for unchanged text a change depends on or affects.\n',
+    ),
+  );
+
+  const all = brief({ ...input(10), staged: ['a.ts', 'b.md'] });
+
+  assert.ok(
+    all.includes(
+      'The complete frozen text of each target is the file at its listed path under "pkg" in the working directory.',
+    ),
+  );
+
+  assert.ok(all.includes('\nTarget b.md has no final newline.\n'));
+  assert.ok(!all.includes('alpha'));
+  assert.ok(!all.includes('The blocks below'));
+  assert.ok(all.includes('\nIn each target read from a file, review what'));
+  // with no target left out, the wording a reviewer gets today
+  const inline = brief(input(10));
+
+  assert.ok(
+    inline.includes(
+      "\nThe blocks below hold the complete frozen target text and are the only source for it. Use the path above each block in findings. Line numbers count from each block's first line. Read other repository files only for context.\n",
+    ),
+  );
+
+  assert.ok(inline.includes(`\na.ts\n\`\`\`\n${'x\n'.repeat(10)}\`\`\`\n`));
+
+  assert.ok(
+    inline.includes(
+      'Outgoing patch supplied by the requester. Use it only to judge cause.\n```diff\n',
+    ),
+  );
+
+  assert.ok(inline.includes('\nReview the full text of every file.\n'));
+  assert.ok(!inline.includes('is the file at'));
+});
+
 test('both the brief and the correction report mark a patch without a final newline', () => {
   const outgoingPatch = '@@ -1 +1 @@\r\n-old\r\n+```\t';
 

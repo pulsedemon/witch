@@ -789,10 +789,12 @@ function repairSection({ published, head, context }: ConflictReview) {
   ];
 }
 
-function outgoingPatchSection(patch: string): string[] {
+function outgoingPatchSection(patch: string, followed = false): string[] {
   return [
     '',
-    'Outgoing patch supplied by the requester. Use it only to judge cause.',
+    followed
+      ? 'Outgoing patch supplied by the requester. It is the outgoing change. Use it to judge cause, and to see what changed in the targets read from files.'
+      : 'Outgoing patch supplied by the requester. Use it only to judge cause.',
     fenced(patch, 'diff'),
     ...(patch.endsWith('\n') ? [] : ['Outgoing patch has no final newline.']),
   ];
@@ -1114,6 +1116,7 @@ export function brief({
   verification,
   expanded,
   expandable,
+  staged = [],
 }: {
   texts: Texts;
   known: readonly CheckFailure[];
@@ -1138,8 +1141,15 @@ export function brief({
   };
   /** discovery's correction turn can hand an authorized fix outside the targets to a successor review. */
   expandable?: boolean;
+  /** targets left out of the brief, whose frozen text reviewers read from the commit staged as their working directory. */
+  staged?: readonly string[];
 }): string {
   const hasPatch = outgoingPatch !== undefined;
+
+  const inline = Object.entries(texts).filter(
+    ([file]) => !staged.includes(file),
+  );
+
   const cause = reviewCause(conflict, hasPatch);
 
   const optionalField =
@@ -1165,7 +1175,21 @@ export function brief({
     'You are reviewing these files for Witch:',
     ...Object.keys(texts).map((file) => `- ${file}`),
     '',
-    "The blocks below hold the complete frozen target text and are the only source for it. Use the path above each block in findings. Line numbers count from each block's first line. Read other repository files only for context.",
+    ...(staged.length
+      ? [
+          `The complete frozen text of each target ${inline.length ? 'listed next ' : ''}is the file at ${inline.length ? 'that' : 'its listed'} path${citationDirectory ? ` under ${JSON.stringify(citationDirectory)}` : ''} in the working directory. That file is the only source for it. Use the listed path in findings. Line numbers count from the file's first line.`,
+          ...(inline.length ? staged.map((file) => `- ${file}`) : []),
+          ...staged
+            .filter((file) => !texts[file]!.endsWith('\n'))
+            .map((file) => `Target ${file} has no final newline.`),
+          '',
+        ]
+      : []),
+    ...(inline.length
+      ? [
+          `The blocks below hold the complete frozen ${staged.length ? 'text of the other targets' : 'target text'} and are the only source for it. Use the path above each block in findings. Line numbers count from each block's first line. Read other repository files only for context.`,
+        ]
+      : ['Read other repository files only for context.']),
     ...(citationDirectory === undefined
       ? []
       : [
@@ -1183,7 +1207,7 @@ export function brief({
               ]
             : []),
         ]),
-    ...Object.entries(texts).flatMap(([file, text]) => [
+    ...inline.flatMap(([file, text]) => [
       '',
       file,
       fenced(text),
@@ -1191,7 +1215,7 @@ export function brief({
     ]),
     ...(hasPatch
       ? [
-          ...outgoingPatchSection(outgoingPatch),
+          ...outgoingPatchSection(outgoingPatch, staged.length > 0),
           ...(mechanicalDiff
             ? ['', mechanicalDiffLabel, fenced(mechanicalDiff, 'diff')]
             : []),
@@ -1240,7 +1264,11 @@ export function brief({
             '',
             describeDiscoveryBlockers(verification),
           ]
-        : ['Review the full text of every file.']),
+        : [
+            staged.length
+              ? `${inline.length ? 'Review the full text of every target shown in a block. ' : ''}In each target read from a file, review what the outgoing patch and any mechanical correction change in it. Read the file for the text around each change and for unchanged text a change depends on or affects.`
+              : 'Review the full text of every file.',
+          ]),
     '',
     ...(declined
       ? [

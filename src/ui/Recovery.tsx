@@ -13,10 +13,18 @@ export function Recovery({
   width,
   scroll,
   setScroll,
+  confirming,
+  waiting,
+  discardOnly,
+  changed,
   identity,
   copy,
   current,
 }: {
+  confirming: boolean;
+  waiting: boolean;
+  discardOnly?: boolean;
+  changed: boolean;
   identity: unknown;
   copy?(text: string): void;
 
@@ -30,18 +38,28 @@ export function Recovery({
 }) {
   const heading = Number(height >= 3);
 
-  const explanation = conflict
-    ? 'Another conversation published changes to the same notes. Keep mine merges your current changes.'
-    : 'Accept these changes with their original attribution, or discard them.';
+  const explanation = discardOnly
+    ? 'These changes can only be discarded.'
+    : conflict
+      ? 'Another conversation published changes to the same notes. Keep mine merges your current changes.'
+      : 'Accept these changes with their original attribution, or discard them.';
 
   const hints = wrapLines(
     piped([
-      ...(conflict
-        ? [
-            'k KEEP MINE (YOUR SIDE OF EACH CONFLICTING CHANGE WINS)',
-            'd DISCARD MINE',
-          ]
-        : ['a ACCEPT', 'd DISCARD']),
+      ...(waiting
+        ? ['WAITING FOR THE NATIVE RUN TO FINISH']
+        : confirming
+          ? ['y DISCARD INCLUDING UNCHECKED FILES', 'n CANCEL']
+          : changed
+            ? ['ENTER ENABLE CHOICES FOR UPDATED PREVIEW']
+            : conflict
+              ? [
+                  'k KEEP MINE (YOUR SIDE OF EACH CONFLICTING CHANGE WINS)',
+                  'd DISCARD MINE',
+                ]
+              : discardOnly
+                ? ['d DISCARD']
+                : ['a ACCEPT', 'd DISCARD']),
       '↑/↓ SCROLL',
       'CTRL+C QUIT',
     ]),

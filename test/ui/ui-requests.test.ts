@@ -428,6 +428,78 @@ for (const [columns, rows] of [
     }
   });
 
+test('paging onto blank rows hides Allow once until request text returns', async () => {
+  const request = {
+    ...approval,
+    detail: '\u200b\nrun tool',
+    declineFirst: true,
+    warning: 'Unchecked call',
+  };
+
+  const { app, calls } = fake({ phase: 'running', requests: [request] });
+
+  const ui = await mount(
+    createElement(App, { coordinator: app, onExit: () => {} }),
+    120,
+    4,
+  );
+
+  try {
+    await advance(500);
+    assert.ok(ui.text().includes(request.title));
+    await write(ui, UP);
+    assert.match(ui.text(), /› Allow once/);
+
+    for (let page = 0; page < 3; page++) {
+      await write(ui, '\u001b[6~');
+      assert.doesNotMatch(ui.text(), /Allow once/);
+      assert.match(ui.text(), /› Decline/);
+    }
+
+    await write(ui, '\u001b[6~');
+    assert.ok(ui.text().includes('run tool'));
+    assert.match(ui.text(), /› Allow once/);
+    await write(ui, '\u001b[5~'.repeat(4));
+    assert.ok(ui.text().includes(request.title));
+    assert.match(ui.text(), /› Allow once/);
+    await write(ui, '\u001b[6~' + ENTER);
+    assert.deepEqual(calls, [['respond', 'r1', { decision: 'decline' }]]);
+  } finally {
+    await change(ui.unmount);
+  }
+});
+
+test('a warning without decline-first shows y only where it approves', async () => {
+  const request = {
+    ...approval,
+    warning: 'Unchecked call',
+    detail: '\nrun tool',
+  };
+
+  const { app, calls } = fake({ phase: 'running', requests: [request] });
+
+  const ui = await mount(
+    createElement(App, { coordinator: app, onExit: () => {} }),
+    120,
+    10,
+  );
+
+  try {
+    await advance(500);
+    assert.match(ui.text(), /y ALLOW/);
+    await write(ui, '\u001b[6~');
+    assert.doesNotMatch(ui.text(), /y ALLOW/);
+    await write(ui, 'y');
+    assert.deepEqual(calls, []);
+    await write(ui, '\u001b[6~');
+    assert.match(ui.text(), /y ALLOW/);
+    await write(ui, 'y');
+    assert.deepEqual(calls, [['respond', 'r1', { decision: 'accept' }]]);
+  } finally {
+    await change(ui.unmount);
+  }
+});
+
 test('a decline-first approval opens on Decline, takes no y and offers none', async () => {
   const request = { ...approval, declineFirst: true };
   const { app, calls } = fake({ phase: 'running', requests: [request] });

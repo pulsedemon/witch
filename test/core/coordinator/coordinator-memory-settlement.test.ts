@@ -774,3 +774,36 @@ test('close publishes nothing once an earlier disconnect left the native shutdow
   await coordinator.close().catch(() => {});
   assert.equal(await memory.resolve(main), before);
 });
+
+test("recovery beside a run keeps that run's request and takes decisions once it ends", async (context) => {
+  const f = await idleClaude(context);
+  const waiting = overlapped(f);
+  const sent = turn(f, failed, () => note(f, 'turn.md', 'saved by the turn\n'));
+  await f.reached(() => waiting);
+
+  await f.emit({
+    type: 'control_request',
+    request_id: 'ask',
+    request: {
+      subtype: 'can_use_tool',
+      tool_name: 'Bash',
+      input: { command: 'true' },
+      tool_use_id: 'ask',
+    },
+  });
+
+  await f.eventually(
+    'the request',
+    () => !!f.coordinator.snapshot.requests.length,
+  );
+
+  await f.reached(() => f.coordinator.interrupt());
+  await f.reached(() => sent.catch(() => {}));
+  assert.equal(f.coordinator.snapshot.phase, 'recovery');
+  assert.equal(f.coordinator.snapshot.requests.length, 1);
+  assert.match(f.coordinator.snapshot.recovery!.diff, /saved by the turn/);
+  await assert.rejects(f.coordinator.recoverMemory('accept'), /native run/);
+  await f.emit(result('Done.'), state('idle'));
+  await f.reached(() => f.coordinator.recoverMemory('accept'));
+  assert.equal(await onMain(f, 'turn.md'), true);
+});

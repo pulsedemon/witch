@@ -39,7 +39,7 @@ export interface ReviewExpansion {
   discovery: DiscoveryBlockers & { texts: Texts };
 }
 
-const reviewGitEnv = () => ({
+export const reviewGitEnv = () => ({
   ...process.env,
   LC_ALL: 'C',
   GIT_GRAFT_FILE: '/dev/null',
@@ -730,7 +730,7 @@ async function* treeEntries(
   }
 }
 
-const regular = (mode: string) => /^100(?:644|755)$/.test(mode);
+export const regular = (mode: string) => /^100(?:644|755)$/.test(mode);
 
 /** pin the original repair targets and the regular files visible beside them in both passes. */
 export async function checkRepairTree(
