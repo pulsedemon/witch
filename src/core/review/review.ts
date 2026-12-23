@@ -695,6 +695,8 @@ export interface Correction {
   instruction: string;
   report: string;
   check?: () => Promise<boolean>;
+  /** a usage refusal of this turn hands the review's continuation to another runtime. */
+  continues?: boolean;
 }
 
 export function describeFinding(finding: Finding, marker = '-') {

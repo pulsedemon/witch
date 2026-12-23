@@ -1,0 +1,36 @@
+import type { ComposerHost } from './queue.js';
+import type { ReviewRequest } from './review/review-host.js';
+import type { FileReviews } from './review/review-run.js';
+
+export interface DeliveryHost extends ComposerHost {
+  task(): Promise<unknown> | undefined;
+
+  opening(): boolean;
+
+  closed(): boolean;
+
+  cancelled(): boolean;
+
+  stopAsked(): boolean;
+
+  replied(): boolean;
+
+  halted(): boolean;
+
+  /** sets whether a failed turn holds the queue for the composer. */
+  failed(failed: boolean): void;
+
+  userRow(text: string, images?: string[], id?: string): () => void;
+
+  report(error: unknown): void;
+
+  operate(operation: () => Promise<void>): Promise<void>;
+
+  reviews: Pick<
+    FileReviews,
+    'request' | 'requested' | 'takeRequest' | 'active'
+  >;
+
+  /** the requested review reports its outcome even when it never ran. */
+  review(argument: string, request: ReviewRequest): Promise<boolean>;
+}

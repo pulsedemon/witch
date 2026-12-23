@@ -234,8 +234,11 @@ export function dispatchCheck(
   const expanded = expandedReview(continuation);
 
   const tip =
-    (handoff?.kind === 'successor' ? handoff.tip : handoff?.checkout?.tip) ??
-    expanded?.tip;
+    (handoff?.kind === 'successor'
+      ? handoff.tip
+      : handoff?.kind === 'retry'
+        ? handoff.checkout?.tip
+        : undefined) ?? expanded?.tip;
 
   if (!tip && !binding) return;
 
