@@ -39,6 +39,7 @@ import {
   reported,
   resolved,
   settled,
+  queueBehindReview,
 } from '../../fixtures/review-harness.js';
 
 test('a model refusal after partial edits continues the stopped review once with its original blocker report', async (t) => {
@@ -739,7 +740,8 @@ test.for([
       ) {
         h.state.outcome = () => resolved('The obsolete text is gone.');
 
-        if (queuedSuccessor) h.state.during = () => coordinator.send('Queued');
+        if (queuedSuccessor)
+          h.state.during = queueBehindReview({ coordinator }, 'Queued');
 
         return runReview(argument, request);
       }

@@ -22,13 +22,16 @@ interface ReportDeliveryContext {
   >;
   link: Pick<SessionLink, 'session'>;
   runtimes: Pick<RuntimeSwitch, 'reviewSwitchPending' | 'continuing'>;
+  /** whether the open turn answers a prompt during a /review, which takes no report. */
+  prompting(): boolean;
+
   /** wakes delivery for a report the open turn didn't take. */
   wake(): void;
 }
 
 /** steers a finished familiar's or retained reviewer's report into the open turn, or leaves it in the inbox for the next one. */
 export async function deliverFamiliarReport(
-  { host, turns, link, runtimes, wake }: ReportDeliveryContext,
+  { host, turns, link, runtimes, prompting, wake }: ReportDeliveryContext,
   record: ConversationRecord,
   name: string,
   report: string,
@@ -58,6 +61,7 @@ export async function deliverFamiliarReport(
       !turns.reportSignal.aborted &&
       !host.cancelled() &&
       turns.turnOpen &&
+      !prompting() &&
       host.snapshot().phase === 'running' &&
       (runtimes.continuing || !host.snapshot().pendingModel);
 

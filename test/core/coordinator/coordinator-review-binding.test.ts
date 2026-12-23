@@ -26,6 +26,7 @@ import {
   reported,
   reviewedDigests,
   settled,
+  queueBehindReview,
 } from '../../fixtures/review-harness.js';
 import { scratch } from '../../fixtures/scratch.js';
 
@@ -209,10 +210,7 @@ test('restoring the outgoing blob after reviewers saw a working-tree edit requir
     outgoing,
   );
 
-  h.state.during = async () => {
-    void h.coordinator.send('restore');
-  };
-
+  h.state.during = queueBehindReview(h, 'restore');
   gate.open();
   await when(h.coordinator, () => followUps(h).length === 1);
   await settled(h);
@@ -293,12 +291,7 @@ test.for([
       outgoingPatch,
     );
 
-    h.state.during = () => {
-      void h.coordinator.send('during');
-
-      return Promise.resolve();
-    };
-
+    h.state.during = queueBehindReview(h, 'during');
     gate.open();
 
     await noticed(

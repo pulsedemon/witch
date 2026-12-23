@@ -28,6 +28,7 @@ import {
   requesting,
   resolved,
   settled,
+  queueBehindReview,
 } from '../../fixtures/review-harness.js';
 
 const deferredHeading =
@@ -497,9 +498,8 @@ test('Escape while a stopped review waits behind a queued prompt still instructs
 
   h.state.during = () => {
     h.claude.gate = later;
-    void h.coordinator.send('during');
 
-    return Promise.resolve();
+    return queueBehindReview(h, 'during')();
   };
 
   gate.open();

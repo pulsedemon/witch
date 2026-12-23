@@ -83,6 +83,8 @@ interface TurnOptions extends TurnNotice {
   queued?: boolean;
   /** a turn Witch composed, such as a /review correction, adds no user row and doesn't title the conversation. */
   silent?: 'correction' | 'reports';
+  /** the turn answers a prompt sent while a /review's reviewers run: it carries this line as context, stays on the review's runtime and takes no familiar report. */
+  reviewPrompt?: string;
   continuation?: 'review' | 'task';
   /** the turn continues its repair's or feedback batch's /review, whose binding a read dropped for a moved commit still confirms. */
   bound?: true;
@@ -628,7 +630,8 @@ export class TurnRunner {
       const run = (placement?: TurnPlacement) =>
         this.runHere(prompt, kind, { ...options, queued, placement });
 
-      if (kind === 'answer') return await run();
+      if (kind === 'answer' || options.reviewPrompt !== undefined)
+        return await run();
 
       return await this.host.balance(queued ? input : [], run);
     } catch (error) {
@@ -730,6 +733,7 @@ export class TurnRunner {
       queued = false,
       requests,
       silent,
+      reviewPrompt,
       continuation,
       bound,
       review,
@@ -843,6 +847,7 @@ export class TurnRunner {
           pendingHandoff: !resent && hadSummary ? undefined : pendingHandoff,
           coordination: resent ? resent.coordination : initial,
           pendingContext: resent ? undefined : pendingContext,
+          reviewPrompt,
           command: resent ? undefined : command,
           familiarCommand: familiarCommand(session, this.coordination),
           familiarLaunchCommand: this.coordination?.familiarLaunchCommand(
@@ -1037,9 +1042,18 @@ export class TurnRunner {
           const inbox = this.familiarReports.get(conversation.id);
 
           const eligible =
-            kind === 'turn' && !!inbox?.pending.length && !checking.aborted;
+            kind === 'turn' &&
+            reviewPrompt === undefined &&
+            !!inbox?.pending.length &&
+            !checking.aborted;
 
-          if (silent === 'reports' && !eligible) return unsentInput();
+          // Claude Code can list a prompt as a spell after delivery took it as text, and a spell waits for the review's end
+          const spell =
+            reviewPrompt !== undefined &&
+            !!skillCall(prompt, this.host.snapshot().skills);
+
+          if ((silent === 'reports' && !eligible) || spell)
+            return unsentInput();
 
           if (!ready)
             result =

@@ -37,7 +37,7 @@ import {
 import type { RetainedReview } from './review/retained-review.js';
 import type { FileReviews, ReviewRequest } from './review/review-run.js';
 import { ReviewStreak } from './review/review-streak.js';
-import { ReviewTurns } from './review/review-turns.js';
+import { ReviewTurns, type QueuedTurn } from './review/review-turns.js';
 import type { MergeContinuation } from './repository/merge-continuation.js';
 import type { PullRequestRepair } from './repository/pr-repair.js';
 import { unbound } from './repository/review-ownership.js';
@@ -46,6 +46,7 @@ import {
   heldAnswer,
   QueueComposer,
   type ComposerHost,
+  alone,
   joining,
   nextTurn,
   reviewInputWaiting,
@@ -89,7 +90,7 @@ export interface DeliveryHost extends ComposerHost {
 
   reviews: Pick<
     FileReviews,
-    'request' | 'requested' | 'takeRequest' | 'active'
+    'request' | 'requested' | 'takeRequest' | 'active' | 'hold'
   >;
 
   /** the requested review reports its outcome even when it never ran. */
@@ -156,9 +157,22 @@ export class PromptDelivery {
     });
 
     this.reviewTurns = new ReviewTurns(
-      { ...host, conversation: host.current },
+      { ...host, conversation: host.current, held: () => host.reviews.hold },
       turns,
       link,
+      {
+        ready: () => {
+          const { queue, skills, nativeRunning } = host.snapshot();
+
+          return (
+            this.steerable() &&
+            !nativeRunning &&
+            queue.length > 0 &&
+            !alone(queue[0]!, skills)
+          );
+        },
+        run: (line) => this.runNext((turn) => turn(), line),
+      },
     );
 
     if (coordination)
@@ -285,6 +299,7 @@ export class PromptDelivery {
   nativeRunEnded(start: number, outcome?: 'completed' | 'unfinished'): void {
     const unreported = !outcome && this.settledStart !== start;
     this.settledStart = start;
+    this.reviewTurns.wake();
 
     if ((outcome === 'unfinished' || unreported) && !this.turns.turnOpen)
       this.dropReviewRequest('a native run did not finish');
@@ -929,6 +944,8 @@ export class PromptDelivery {
     const steered = await admitted;
     this.restoredQueue = false;
 
+    if (!steered) this.reviewTurns.wake();
+
     if (!steered && !(during && this.host.halted())) {
       // a hold that outlives the run that held this prompt replays it on release
       if (this.holdsForNativeRun() || (held && this.deliveryHeld))
@@ -1069,7 +1086,9 @@ export class PromptDelivery {
       !this.runtimes.backgroundPending &&
       !this.host.cancelled() &&
       !this.deliveryHeld &&
-      !this.host.halted()
+      !this.host.halted() &&
+      // nothing joins a turn answering a prompt during a /review
+      !this.reviewTurns.prompting
     );
   }
 
@@ -1090,6 +1109,7 @@ export class PromptDelivery {
         turns: this.turns,
         link: this.link,
         runtimes: this.runtimes,
+        prompting: () => this.reviewTurns.prompting,
         wake: () => this.drainAfter(),
       },
       record,
@@ -1103,6 +1123,7 @@ export class PromptDelivery {
   drainAfter(releasedHold = false): void {
     if (this.host.closed()) return;
 
+    this.reviewTurns.wake();
     const record = this.host.record();
 
     if (record && !this.host.opening() && this.host.files()?.closed === false)
@@ -1268,46 +1289,14 @@ export class PromptDelivery {
           continue;
         }
 
-        const { queue, heldAnswer, waitingForUsage } = this.host.snapshot();
+        const { heldAnswer, waitingForUsage } = this.host.snapshot();
 
         if (this.relinquished || heldAnswer !== undefined || waitingForUsage)
           return;
 
-        const batch = nextTurn(
-          queue,
-          this.link.session ? this.host.snapshot().skills : undefined,
+        const { delivered, result } = await this.runNext((turn) =>
+          this.host.operate(turn),
         );
-
-        const taken = batch.map((prompt) => ({ prompt }));
-        this.taken.push(...taken);
-        this.host.publish({ queue: queue.slice(batch.length) });
-        let delivered = false;
-        let result = undefined as TurnResult | undefined;
-
-        try {
-          await this.host.operate(async () => {
-            result = await this.turns.run(batch, 'turn', {
-              delivered: () => (delivered = true),
-              showing: (row) => {
-                const move = this.host.record()?.handoff;
-
-                if (move?.balanced) move.unsubmitted = { row, prompts: batch };
-
-                this.taken = without(this.taken, taken);
-                this.recordQueue();
-              },
-              unsent: () => this.taken.unshift(...taken),
-            });
-          });
-        } finally {
-          if (!delivered) {
-            this.taken = without(this.taken, taken);
-
-            this.host.publish({
-              queue: [...batch, ...this.host.snapshot().queue],
-            });
-          }
-        }
 
         if (result?.status === 'failed' && !result.exhausted)
           this.runtimes.stop();
@@ -1342,6 +1331,48 @@ export class PromptDelivery {
       )
         this.drainAfter();
     }
+  }
+
+  /** takes the queue's next turn and runs it; a batch the agent never took goes back to the queue's head. */
+  private async runNext(
+    operate: (turn: () => Promise<void>) => Promise<void>,
+    reviewPrompt?: string,
+  ): Promise<QueuedTurn> {
+    const { queue, skills } = this.host.snapshot();
+    const batch = nextTurn(queue, this.link.session ? skills : undefined);
+    const taken = batch.map((prompt) => ({ prompt }));
+    this.taken.push(...taken);
+    this.host.publish({ queue: queue.slice(batch.length) });
+    let delivered = false;
+    let result = undefined as TurnResult | undefined;
+
+    try {
+      await operate(async () => {
+        result = await this.turns.run(batch, 'turn', {
+          reviewPrompt,
+          delivered: () => (delivered = true),
+          showing: (row) => {
+            const move = this.host.record()?.handoff;
+
+            if (move?.balanced) move.unsubmitted = { row, prompts: batch };
+
+            this.taken = without(this.taken, taken);
+            this.recordQueue();
+          },
+          unsent: () => this.taken.unshift(...taken),
+        });
+      });
+    } finally {
+      if (!delivered) {
+        this.taken = without(this.taken, taken);
+
+        this.host.publish({
+          queue: [...batch, ...this.host.snapshot().queue],
+        });
+      }
+    }
+
+    return { delivered, result };
   }
 
   /** an automatic turn's admission and reconciliation run at idle, so the flag marks what the phase doesn't. */
@@ -1389,6 +1420,8 @@ export class PromptDelivery {
 
   /** the prompts queued behind a queued turn's prompt join that turn; a `!` command and what follows it wait. */
   steerQueued(): Promise<void> {
+    if (this.reviewTurns.prompting) return Promise.resolve();
+
     const steering = this.admitting.then(async () => {
       if (
         this.deliveryHeld ||

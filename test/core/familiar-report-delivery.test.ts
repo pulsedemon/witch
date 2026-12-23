@@ -223,6 +223,7 @@ function fixture(
       workspace: () => workspace as unknown as Workspace,
       reviews: {
         active: false,
+        hold: undefined,
         request: noop,
         requested: undefined,
         takeRequest: () => undefined,
