@@ -892,7 +892,7 @@ test('a refusal for credits that requests in flight hold marks opencode with no 
   assert.deepEqual(progress.exhausted, {});
 });
 
-test('out of credits without a retry time marks opencode with no reset', async () => {
+test('an insufficient-credits refusal marks opencode with no reset', async () => {
   const f = await fixture({ mode: 'quota' });
   assert.equal(await f.closed, 1);
   const { progress } = f.actions('familiar-update').at(-1)!;

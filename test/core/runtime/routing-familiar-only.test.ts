@@ -846,16 +846,16 @@ const occurrences = (text: string) => text.split(ranOut).length - 1;
 
 test('a runtime held by several refusals names the latest reset only when every one resets', () => {
   for (const [resetsAt, expected] of [
-    [now / 1000 + 7200, /opencode ran out of usage, resets in 2h0m/],
-    [undefined, /opencode ran out of usage(?!, resets)/],
+    [now / 1000 + 7200, /codex ran out of usage, resets in 2h0m/],
+    [undefined, /codex ran out of usage(?!, resets)/],
   ] as const) {
     const result = ask({
       ...pressure,
       work: 'planning',
       accounts: {
         ...pressure.accounts,
-        opencode: {
-          limits: [],
+        codex: {
+          ...pressure.accounts.codex,
           exhausted: [
             {
               at: now - 60_000,
