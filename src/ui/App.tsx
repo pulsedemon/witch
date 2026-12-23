@@ -67,7 +67,11 @@ import { Sidebar } from './status/Sidebar.js';
 import { sidebarWidth, usagePlacement } from './status/sidebar-layout.js';
 import { TooltipLayer } from './Tooltip.js';
 import type { delegation } from './commands/delegation.js';
-import { StatusLine, useStatusTime } from './status/StatusLine.js';
+import {
+  StatusLine,
+  useLocalAvailability,
+  useStatusTime,
+} from './status/StatusLine.js';
 import { statusFooter } from './status/status-rows.js';
 import { PhaseRow } from './status/PhaseRow.js';
 import { useToolFocus } from './transcript/useToolFocus.js';
@@ -128,6 +132,7 @@ export function App({
   policy,
   checkConnection,
   checkLaunch,
+  checkLocal,
   copy,
 }: {
   coordinator: Coordinator;
@@ -147,6 +152,7 @@ export function App({
   checkConnection?: Parameters<typeof delegation>[3];
   /** why an opencode familiar can't start in a directory; without it, /delegation offers opencode whatever the conversation's directory. */
   checkLaunch?: Parameters<typeof delegation>[4];
+  checkLocal?: (signal: AbortSignal) => Promise<boolean>;
   onExit(): void;
 
   /** replaces Witch with a fresh one on this conversation; /restart does nothing without it. */
@@ -224,7 +230,8 @@ export function App({
   const height = Math.max(1, size.rows);
   const phaseRows = Number(height > 2);
   const statusTime = useStatusTime(state.accounts);
-  const usage = usagePlacement(state, sidebar, height, statusTime);
+  const local = useLocalAvailability(checkLocal, statusTime);
+  const usage = usagePlacement(state, sidebar, height, statusTime, local);
   // the compiler needs the native fallback's string type to memoize its consumers.
   const cwd = state.conversation?.cwd ?? String(process.cwd());
   const [top, topRef, setAnchor] = useLiveState<ScrollAnchor | null>(null);

@@ -166,3 +166,26 @@ test('a stalled pressure probe cannot withhold either connection result', async 
     await pending;
   }
 });
+
+test('availability counts unloaded language models outside the routing allowlist and clears on a failed read', async () => {
+  const signal = new AbortController().signal;
+
+  assert.equal(
+    await discovery.localAvailable(signal, serving(['other'])),
+    true,
+  );
+
+  assert.equal(await discovery.localAvailable(signal, serving([])), false);
+
+  assert.equal(
+    await discovery.localAvailable(signal, serving([qwen], 500)),
+    false,
+  );
+
+  assert.equal(
+    await discovery.localAvailable(signal, async () =>
+      Response.json({ models: [{ key: 'other', type: 'embedding' }] }),
+    ),
+    false,
+  );
+});
