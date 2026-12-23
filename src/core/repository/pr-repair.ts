@@ -630,7 +630,7 @@ export class PullRequestRepair {
 
     revoke(
       this.host,
-      repair.owner,
+      repair,
       `${repair.failed ? 'Check' : repair.blocked ? 'Blocked merge' : 'Conflict'} repair stopped because ${lostRepair}.`,
     );
   }

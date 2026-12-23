@@ -190,13 +190,13 @@ export function revoke(
 
     interrupt(): Promise<void>;
   },
-  owner: string,
+  { owner, pullRequest }: Pick<PullRequestBinding, 'owner' | 'pullRequest'>,
   text: string,
 ): void {
   host.notice(text);
 
   host.retain(owner, [
-    `Witch, not the user, ended an automatic run for this pull request: ${text} A tool call a runtime reported as declined by the user at that point was stopped by Witch.`,
+    `Witch, not the user, ended an automatic run for pull request ${pullRequest.url}: ${text} A tool call a runtime reported as declined by the user at that point was stopped by Witch.`,
   ]);
 
   void host

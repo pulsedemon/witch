@@ -492,7 +492,7 @@ for (const kind of ['branch', 'claim', 'project']) {
       x.a.a.inputs
         .at(-1)!
         .context?.includes(
-          'Witch, not the user, ended an automatic run for this pull request: Review handling stopped because its branch or task ownership changed.',
+          'Witch, not the user, ended an automatic run for pull request https://github.com/team/project/pull/12: Review handling stopped because its branch or task ownership changed.',
         ),
     );
   });

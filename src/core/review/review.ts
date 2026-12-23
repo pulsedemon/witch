@@ -94,7 +94,7 @@ export function readCompletedReceipt(report: string | undefined) {
 export const findingBar =
   'A finding must show that the reviewed text would mislead or slow a reader, act wrongly, or leave a concrete defect such as a typo, dead code or a stale comment. A preference, such as wording, naming or ordering, with no such effect is not a finding.';
 
-/** the binding check stops a repair or review-feedback turn on any branch it observes, a baseline checkout included. */
+/** the binding check stops a repair or review-feedback turn, and its /review's correction and continuation turns, on any branch but the pull request's, even a brief switch inside one command. */
 export const branchStop =
   "Witch stops this turn when it sees the checkout off the pull request's branch, even inside one command, so read other commits without switching, as with git show, git diff or git archive into a scratch directory.";
 

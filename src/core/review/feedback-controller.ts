@@ -147,7 +147,7 @@ export class FeedbackController {
       if (this.running(batch))
         revoke(
           this.host,
-          batch.owner,
+          batch,
           'Review handling stopped because its branch or task ownership changed.',
         );
     }

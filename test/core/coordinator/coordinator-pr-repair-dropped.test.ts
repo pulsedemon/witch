@@ -307,7 +307,7 @@ test('a repair turn told to stay on its branch is stopped off it, and the next p
 
   assert.match(
     s.x.a.inputs.at(-1)!.context ?? '',
-    /Witch, not the user, ended an automatic run for this pull request: Conflict repair stopped because /,
+    /Witch, not the user, ended an automatic run for pull request https:\/\/github\.com\/o\/r\/pull\/7: Conflict repair stopped because /,
   );
 });
 
