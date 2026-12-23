@@ -7,8 +7,10 @@ import { watchConflicts } from '../../../src/core/repository/pr-repair.js';
 import { RepositoryWatch } from '../../../src/core/repository/repository.js';
 import type { Repository } from '../../../src/core/repository/repository.js';
 import type { PullRequest } from '../../../src/core/repository/pull-requests.js';
+import { branchStop } from '../../../src/core/review/review.js';
+import { TurnGate } from '../../fixtures/agent.js';
 import { pullRequest } from '../../fixtures/repository.js';
-import { until } from '../../fixtures/within.js';
+import { until, within } from '../../fixtures/within.js';
 import {
   blockedPrefix,
   head,
@@ -283,6 +285,31 @@ test('a repair turn first dispatched on a dropped read is refused as before', as
 });
 
 const stopped = 'Conflict repair stopped';
+
+test('a repair turn told to stay on its branch is stopped off it, and the next prompt hears Witch stopped it', async (t) => {
+  const s = await setup(t);
+  const gate = new TurnGate();
+  s.x.a.gate = gate;
+  s.observe(s.read());
+  await within(gate.entered, 5000, 'repair');
+  assert.ok(s.repairs()[0]!.prompt.includes(branchStop));
+  s.observe({ ...s.read(), branch: 'baseline', pullRequest: undefined });
+
+  assert.equal(
+    (await within(gate.result, 5000, 'repair stopped')).status,
+    'interrupted',
+  );
+
+  gate.open();
+  await s.idle();
+  await s.c.send('what happened?');
+  await until('the next prompt', () => s.x.a.inputs.length === 2);
+
+  assert.match(
+    s.x.a.inputs.at(-1)!.context ?? '',
+    /Witch, not the user, ended an automatic run for this pull request: Conflict repair stopped because /,
+  );
+});
 
 /** a conflict repair whose turn sees a dropped read answering its pull request changed by `answer`, after requesting its review when `request` says so. */
 async function dropping(

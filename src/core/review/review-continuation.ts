@@ -16,6 +16,7 @@ import type { PendingCapture, RequestBinding } from './request-binding.js';
 import type { ReviewedTargets, TargetDigests } from './review-files.js';
 import type { StagingKind } from './review-staging.js';
 import type { ReviewRequest } from './review-run.js';
+import { branchStop } from './review.js';
 import { stopLimit } from './review-streak.js';
 
 /** a finished review whose continuation waits for delivery to reopen. it holds the outcome, which goes with that turn. */
@@ -215,7 +216,8 @@ export function continuationInstruction(
 
   if (deferred) instruction += `\n\n${deferredInstruction}`;
 
-  if (pending) return instruction;
+  if (pending)
+    return review || repair ? `${instruction} ${branchStop}` : instruction;
 
   if (expansion && review)
     instruction += `\n\nWitch requires expanded verification for this batch. This outcome does not authorize a push. Recheck the numbered blockers and the authority for each fix. Finish the authorized fixes, verify them, and commit only this batch's changes on ${expansion.tip}. Query GitHub GraphQL once for the bound pull request's baseRef.target.oid. Use that exact ID for coverage and secret screening, then pass it as --expanded-base <full commit ID> with --review from the checkout root. Cover the union of paths changed by outgoing commits outside the published base's history and paths changed from each merge base of the published base and prepared tip to that tip. Include paths in the published pull request's diff whose entries changed between its published head and the prepared tip. Outgoing merge commits contribute paths that differ from all parents. Name every path in that union still present at the tip, including paths changed on the published pull request before this batch. Use --review '' only when the union contains deletions and no paths still present at the tip. Pass no --outgoing, which this review ignores. End this turn after admission without pushing, posting fix replies, or writing the receipt. If you cannot make the required fix or the request is refused, record the affected findings as blocked and give the reason.`;

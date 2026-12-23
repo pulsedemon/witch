@@ -16,10 +16,12 @@ import {
   parseExpansion,
   parseRepairCorrection,
 } from '../../../src/core/review/correction-replies.js';
+import { branchStop } from '../../../src/core/review/review.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { when } from '../../fixtures/coordinator.js';
 import { git } from '../../fixtures/git.js';
 import { reviewSource } from '../../fixtures/github-reviews.js';
+import { pullRequest } from '../../fixtures/repository.js';
 import {
   claudeRoute,
   followUps,
@@ -616,4 +618,26 @@ test('a pending review suppresses the loop exception while keeping the deferral 
   assert.ok(instruction.includes(deferredInstruction));
   assert.match(instruction, /Leave its changes unpushed/);
   assert.doesNotMatch(instruction, /push without another review/);
+});
+
+test('a pending review keeps the branch warning for the repair it continues', () => {
+  const continuation = { argument: 'plan.md', outcome: [] };
+
+  const repair = {
+    owner: 'conversation',
+    claim: 'claim',
+    pullRequest: pullRequest(),
+  };
+
+  assert.ok(
+    continuationInstruction(continuation, { repair, pending: true }).includes(
+      branchStop,
+    ),
+  );
+
+  assert.ok(
+    !continuationInstruction(continuation, { pending: true }).includes(
+      branchStop,
+    ),
+  );
 });

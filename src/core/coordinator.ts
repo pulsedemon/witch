@@ -166,6 +166,7 @@ export class Coordinator {
     notice: this.noticeWhileOpen,
     changed: () => this.delivery.drainAfter(),
     run: (batch) => this.turns.handleFeedback(batch),
+    retain: (id, context) => this.turns.retain(id, context),
     interrupt: () => this.stopCurrent(),
     dropReview: (why) => this.delivery.dropReviewRequest(why),
   });
@@ -177,6 +178,7 @@ export class Coordinator {
     notice: this.noticeWhileOpen,
     changed: () => this.delivery.drainAfter(),
     run: (repair, refused) => this.turns.repairPullRequest(repair, refused),
+    retain: (id, context) => this.turns.retain(id, context),
     interrupt: () => this.stopCurrent(),
     dropReview: (why) => this.delivery.dropReviewRequest(why),
   });
