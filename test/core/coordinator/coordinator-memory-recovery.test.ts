@@ -113,6 +113,59 @@ test('a failed rebase abort stops in the error phase until restart', async () =>
 });
 
 for (const decision of ['keep', 'discard'] as const) {
+  test(`a stale ${decision} refreshes the conflict without changing either side or memory delivery`, async () => {
+    const f = await fixture();
+    const { coordinator, a, memory } = f;
+    const gate = new TurnGate();
+
+    try {
+      await coordinator.send('Start');
+      const id = coordinator.snapshot.conversation!.id;
+      const path = await f.notes();
+      a.gate = gate;
+      const sending = coordinator.send('remember:mine');
+      await gate.entered;
+      await publishOutside(f, { [path]: 'theirs' });
+      gate.open();
+      await sending;
+      const shown = coordinator.snapshot.recovery;
+      assert.equal(shown?.kind, 'conflict');
+      assert.equal(shown.identity, await memory.resolve(main));
+      const head = await f.workspace().revision();
+
+      const delivered = (await readRecord(f.root, id)).sessions.a!
+        .deliveredRevision;
+
+      assert.ok(delivered);
+      await publishOutside(f, { [path]: 'newer' });
+      const latest = await memory.resolve(main);
+      await coordinator.recoverMemory(decision);
+      const fresh = coordinator.snapshot.recovery;
+      assert.equal(coordinator.snapshot.phase, 'recovery');
+      assert.notEqual(fresh, shown);
+      assert.equal(fresh?.kind, 'conflict');
+      assert.equal(fresh.identity, latest);
+      assert.equal(await f.workspace().revision(), head);
+      assert.equal(await memory.resolve(main), latest);
+
+      assert.equal(
+        (await readRecord(f.root, id)).sessions.a!.deliveredRevision,
+        delivered,
+      );
+
+      await coordinator.recoverMemory(decision);
+      assert.equal(coordinator.snapshot.phase, 'idle');
+
+      assert.equal(
+        await memory.read(main, path),
+        decision === 'keep' ? 'mine' : 'newer',
+      );
+    } finally {
+      gate.open();
+      await coordinator.close();
+    }
+  });
+
   test(`recovery shows the blocked commit after a later local revert (${decision})`, async () => {
     const f = await fixture();
 

@@ -116,8 +116,9 @@ test('memory works under user Git configuration with no identity, an empty templ
        await theirs.publish();
        await note(mine, 'global/preference.md', 'New preference.');
        await mine.commit('my preference');
-       if ((await mine.publish()) === 'published') throw new Error('expected a conflict');
-       await mine.keepMine();
+       const conflict = await mine.publish();
+       if (conflict === 'published') throw new Error('expected a conflict');
+       await mine.resolveConflict('keep', conflict.identity);
        await mine.publish();
        console.log(await memory.read('refs/heads/main', 'global/preference.md'));
        await rename(join(mine.root, 'global/mine.md'), join(mine.root, 'global/renamed.md'));
@@ -1091,7 +1092,7 @@ test('discarding works when notes are named main and HEAD', async () => {
   await writeFile(join(workspace.root, 'HEAD'), 'Pending.');
   await workspace.discardPending();
   assert.equal(await workspace.isDirty(), false);
-  await workspace.discardMine();
+  await workspace.resolveConflict('discard', await memory.resolve(main));
   assert.equal(await workspace.revision(), await memory.resolve(main));
 });
 

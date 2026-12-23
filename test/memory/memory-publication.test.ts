@@ -23,6 +23,13 @@ const lines = (changes: Record<number, string> = {}) =>
   [1, 2, 3, 4, 5].map((line) => changes[line] ?? `line ${line}`).join('\n') +
   '\n';
 
+async function conflictPreview(workspace: Workspace) {
+  const result = await workspace.publish();
+  assert.ok(result !== 'published');
+
+  return result;
+}
+
 test('two workspaces publish different notes, each with its own attribution', async () => {
   const { memory, open } = await fixture();
   const { workspace: first } = await open('first');
@@ -202,6 +209,7 @@ test('publication retains its conflict preview when main advances during abort',
   await save(mine, { 'global/n.md': 'a-change\n' });
   await save(theirs, { 'global/n.md': 'b-change\n' });
   await theirs.publish();
+  const shown = await memory.resolve(main);
 
   hook.current = async (command, run) => {
     const result = await run();
@@ -217,6 +225,7 @@ test('publication retains its conflict preview when main advances during abort',
 
   const result = await mine.publish();
   assert.ok(result !== 'published');
+  assert.equal(result.identity, shown);
   assert.deepEqual(result.paths, ['global/n.md']);
   assert.match(result.diff, /^\+a-change$/m);
   assert.equal(await memory.read(main, 'global/n.md'), 'one\n');
@@ -283,15 +292,14 @@ test('keep mine wins conflicting lines and merges every other change, and discar
       'global/three.md': 'Mine only.',
     });
 
-    const conflict = await mine.publish();
-    assert.ok(conflict !== 'published');
+    const conflict = await conflictPreview(mine);
     assert.deepEqual(conflict.paths, ['global/one.md']);
     assert.match(conflict.diff, /^--- global\/one\.md$/m);
     assert.match(conflict.diff, /^\+mine 1$/m);
     assert.doesNotMatch(conflict.diff, /theirs/);
+    await mine.resolveConflict(decision, conflict.identity);
 
     if (decision === 'keep') {
-      await mine.keepMine();
       assert.equal(await mine.publish(), 'published');
 
       assert.equal(
@@ -306,7 +314,6 @@ test('keep mine wins conflicting lines and merges every other change, and discar
 
       assert.equal(await memory.read(main, 'global/three.md'), 'Mine only.');
     } else {
-      await mine.discardMine();
       assert.equal(await mine.revision(), await memory.resolve(main));
 
       assert.equal(
@@ -354,10 +361,7 @@ test('an index line both sides reword stops publication, and keep or discard lea
 
     assert.ok(published !== 'published');
     assert.deepEqual(published.paths, [index]);
-
-    if (decision === 'keep') await mine.keepMine();
-    else await mine.discardMine();
-
+    await mine.resolveConflict(decision, published.identity);
     assert.equal(await mine.publish(), 'published');
 
     assert.equal(
@@ -398,7 +402,7 @@ test('keep mine on an index conflict keeps their change beside it', async () => 
   );
 
   assert.ok(published !== 'published');
-  await mine.keepMine();
+  await mine.resolveConflict('keep', published.identity);
   assert.equal(await mine.publish(), 'published');
 
   assert.equal(
@@ -464,10 +468,9 @@ for (const [name, conflictingPath, myFiles, theirFiles, keptFiles] of [
     await save(mine, { ...myFiles, 'global/mine.md': 'mine-only\n' });
     await save(theirs, { ...theirFiles, 'global/theirs.md': 'theirs-only\n' });
     await theirs.publish();
-    const conflict = await mine.publish();
-    assert.ok(conflict !== 'published');
+    const conflict = await conflictPreview(mine);
     assert.deepEqual(conflict.paths, [conflictingPath]);
-    await mine.keepMine();
+    await mine.resolveConflict('keep', conflict.identity);
     assert.equal(await mine.publish(), 'published');
 
     const expectedFiles = {
@@ -519,8 +522,8 @@ test('keep mine carries no markers through a rename on either side', async () =>
     }
 
     await theirs.publish();
-    assert.notEqual(await mine.publish(), 'published');
-    await mine.keepMine();
+    const conflict = await conflictPreview(mine);
+    await mine.resolveConflict('keep', conflict.identity);
     assert.equal(await mine.publish(), 'published');
 
     await memory.run(memory.root, ['grep', '-q', '<<<<<<<', main], {
@@ -584,7 +587,7 @@ test('keep mine merges against the main it read even when main moves', async () 
   await save(mine, { 'global/one.md': 'Mine.\n' });
   await save(other, { 'global/other.md': 'Other.' });
   await theirs.publish();
-  assert.notEqual(await mine.publish(), 'published');
+  const conflict = await conflictPreview(mine);
 
   hook.current = async (command, run) => {
     const result = await run();
@@ -597,7 +600,7 @@ test('keep mine merges against the main it read even when main moves', async () 
     return result;
   };
 
-  await mine.keepMine();
+  await mine.resolveConflict('keep', conflict.identity);
   assert.equal(await mine.publish(), 'published');
   assert.equal(await memory.read(main, 'global/one.md'), 'Mine.\n');
   assert.equal(await memory.read(main, 'global/other.md'), 'Other.');
@@ -617,7 +620,7 @@ test('a crash inside keep mine before its reset leaves the worktree clean and th
 
     await save(mine, { 'global/one.md': 'Mine.\n' });
     await theirs.publish();
-    assert.notEqual(await mine.publish(), 'published');
+    const conflict = await conflictPreview(mine);
     const head = await mine.revision();
     const accepted = await memory.resolve(main);
 
@@ -635,7 +638,11 @@ test('a crash inside keep mine before its reset leaves the worktree clean and th
       return result;
     };
 
-    await assert.rejects(mine.keepMine(), /crashed/);
+    await assert.rejects(
+      mine.resolveConflict('keep', conflict.identity),
+      /crashed/,
+    );
+
     hook.current = passThrough;
     assert.equal(await mine.revision(), head);
     assert.equal(await memory.resolve(main), accepted);
@@ -725,8 +732,8 @@ for (const [name, mineChange, theirChange, expected] of [
     await save(theirs, { 'global/one.md': theirChange });
     await save(mine, { 'global/one.md': mineChange });
     await theirs.publish();
-    assert.notEqual(await mine.publish(), 'published');
-    await mine.keepMine();
+    const conflict = await conflictPreview(mine);
+    await mine.resolveConflict('keep', conflict.identity);
     await mine.publish();
 
     if (expected === undefined)
@@ -747,8 +754,8 @@ test('keep mine keeps their renamed copy of a note I deleted', async () => {
   await save(theirs, { 'global/one.md': null, 'global/renamed.md': lines() });
   await save(mine, { 'global/one.md': null });
   await theirs.publish();
-  assert.notEqual(await mine.publish(), 'published');
-  await mine.keepMine();
+  const conflict = await conflictPreview(mine);
+  await mine.resolveConflict('keep', conflict.identity);
   await mine.publish();
   assert.equal(await memory.read(main, 'global/renamed.md'), lines());
 });
@@ -830,10 +837,10 @@ for (const decision of ['keep', 'discard'] as const)
     assert.notEqual(await workspace.publish(), 'published');
     const later = 'global/follow-up.md';
     await writeFile(join(workspace.root, later), 'later');
-    assert.equal((await settleMemory(workspace)).recovery?.kind, 'conflict');
-
-    if (decision === 'keep') await workspace.keepMine();
-    else await workspace.discardMine();
+    const { recovery } = await settleMemory(workspace);
+    assert.equal(recovery?.kind, 'conflict');
+    assert.ok(recovery.identity);
+    await workspace.resolveConflict(decision, recovery.identity);
 
     assert.equal(
       await memory.read(main, path),
@@ -876,10 +883,8 @@ for (const decision of ['keep', 'discard'] as const)
     await save(other, { [file]: 'upstream' });
     await other.publish();
     await save(workspace, { 'global/later.md': 'later' }, 'later writer');
-    assert.notEqual(await workspace.publish(), 'published');
-
-    if (decision === 'discard') await workspace.discardMine();
-    else await workspace.keepMine();
+    const conflict = await conflictPreview(workspace);
+    await workspace.resolveConflict(decision, conflict.identity);
 
     assert.equal(
       await memory.read(main, file),
@@ -891,6 +896,51 @@ for (const decision of ['keep', 'discard'] as const)
     assert.equal(
       await git(memory.root, 'log', '-1', '--format=%s', main),
       'later writer\n',
+    );
+  });
+
+for (const decision of ['keep', 'discard'] as const)
+  test(`a refusal cannot retry ${decision} against a publication that won the ref update`, async () => {
+    const { memory, open, hook } = await fixture();
+    const { workspace: other } = await open('other');
+    const { workspace: mine } = await open('mine');
+    const path = 'global/n.md';
+    await writeFile(join(mine.root, path), 'mine');
+
+    await mine.commitCaptured(
+      (await mine.capture())!,
+      'refused',
+      undefined,
+      true,
+    );
+
+    const base = await mine.refusalBase();
+    assert.ok(base);
+    await save(other, { [path]: 'first' });
+    await other.publish();
+    const shown = await conflictPreview(mine);
+    assert.equal(shown.identity, await memory.resolve(main));
+    await save(other, { [path]: 'second' });
+
+    hook.current = async (command, run) => {
+      if (command.join(' ') === 'update-ref --stdin') {
+        hook.current = passThrough;
+        await other.publish();
+      }
+
+      return run();
+    };
+
+    assert.equal(await mine.resolveConflict(decision, shown.identity), false);
+    assert.equal(await mine.refusalBase(), base);
+    assert.equal(await memory.read(main, path), 'second');
+    const fresh = await conflictPreview(mine);
+    assert.equal(fresh.identity, await other.revision());
+    assert.equal(await mine.resolveConflict(decision, fresh.identity), true);
+
+    assert.equal(
+      await memory.read(main, path),
+      decision === 'keep' ? 'mine' : 'second',
     );
   });
 
@@ -1013,11 +1063,11 @@ test('a decision on the first refused commit leaves a separate conflict for the 
   const one = await workspace.publish();
   assert.ok(one !== 'published');
   assert.deepEqual(one.paths, [first]);
-  await workspace.discardMine();
+  await workspace.resolveConflict('discard', one.identity);
   const two = await workspace.publish();
   assert.ok(two !== 'published');
   assert.deepEqual(two.paths, [second]);
-  await workspace.keepMine();
+  await workspace.resolveConflict('keep', two.identity);
   assert.equal(await memory.read(main, first), 'first upstream');
   assert.equal(await memory.read(main, second), 'accepted second');
 });

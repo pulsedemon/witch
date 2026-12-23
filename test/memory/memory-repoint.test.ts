@@ -308,7 +308,11 @@ test('a follow-up repoint that loses to another conversation starts the turn fro
   const spy = vi
     .spyOn(f.first, 'publish')
     .mockImplementationOnce(publish)
-    .mockResolvedValueOnce({ paths: [f.index], diff: '' });
+    .mockImplementationOnce(async () => ({
+      identity: await f.memory.resolve(main),
+      paths: [f.index],
+      diff: '',
+    }));
 
   const begun = await f.first.begin(f.scope, f.ledger);
   assert.equal(spy.mock.calls.length, 2);
