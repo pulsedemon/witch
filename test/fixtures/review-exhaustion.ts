@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { vi, type TestContext } from 'vitest';
 import type { AgentSession } from '../../src/agents/types.js';
+import type { Repository } from '../../src/core/repository/repository.js';
 import { callControl } from '../../src/persistence/control.js';
 import { close, fixture as codexFixture } from './codex-adapter.js';
 import { coordinationFixture, git } from './coordination.js';
@@ -32,9 +34,9 @@ export async function setup(t: TestContext, memory = false) {
   return { ...h, request };
 }
 
-export async function setupFeedback(t: TestContext, memory = false) {
+async function claimedPullRequest(t: TestContext, memory = false) {
   const h = await setup(t, memory);
-  const { coordinator, coordination, cwd } = h;
+  const { coordination, cwd } = h;
   const source = reviewSource();
   const pr = source.pullRequest;
 
@@ -68,7 +70,6 @@ export async function setupFeedback(t: TestContext, memory = false) {
   });
 
   coordination.updateRepository(repository);
-  coordinator.feedback.updateRepository(repository);
 
   const claim = await callControl(await h.binding(), {
     kind: 'claim',
@@ -77,7 +78,51 @@ export async function setupFeedback(t: TestContext, memory = false) {
 
   assert.equal(claim.kind, 'claimed');
 
-  return { ...h, source, at, commit, claim: claim.claim };
+  return { ...h, source, at, commit, claim: claim.claim, repository };
+}
+
+export function feedbackBatch() {
+  return {
+    id: randomUUID(),
+    claim: randomUUID(),
+    owner: 'conversation',
+    pullRequest: reviewSource().pullRequest,
+    items: [],
+    packet: '/project/packet.json',
+    result: '/project/result.json',
+  };
+}
+
+export async function setupFeedback(t: TestContext, memory = false) {
+  const h = await claimedPullRequest(t, memory);
+  h.coordinator.feedback.updateRepository(h.repository);
+
+  return h;
+}
+
+export async function setupRepair(t: TestContext, memory = false) {
+  const h = await claimedPullRequest(t, memory);
+  const { coordinator, coordination, repository, source } = h;
+
+  const observe = () => {
+    const pr = source.pullRequest;
+
+    const failing: Repository = {
+      ...repository,
+      commit: pr.commit,
+      pullRequest: {
+        ...pr,
+        mergeable: 'MERGEABLE',
+        checks: 'failing',
+        failed: [{ name: 'verify', url: pr.url + '/checks' }],
+      },
+    };
+
+    coordination.updateRepository(failing);
+    coordinator.repair.observe(failing);
+  };
+
+  return { ...h, observe };
 }
 
 /** observe the two native writes separately, including a stop after context but before the prompt. */

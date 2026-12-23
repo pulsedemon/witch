@@ -4,6 +4,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import type { TurnResult } from '../../../src/agents/types.js';
+import * as github from '../../../src/core/review/github-reviews.js';
 import type { ReviewRequest } from '../../../src/core/review/review-host.js';
 import {
   runRequestedReview,
@@ -13,17 +14,25 @@ import type { PendingCapture } from '../../../src/core/review/request-binding.js
 import { RuntimeSwitch } from '../../../src/core/runtime-switch.js';
 import { TurnRunner } from '../../../src/core/turn-runner.js';
 import { callControl } from '../../../src/persistence/control.js';
+import { git as runGit } from '../../fixtures/coordination.js';
 import { when } from '../../fixtures/coordinator.js';
 import { reading } from '../../fixtures/coordinator-exhaustion.js';
+import { blockedWriter } from '../../fixtures/feedback-reviews.js';
 import { git } from '../../fixtures/git.js';
-import { reviewSource } from '../../fixtures/github-reviews.js';
 import {
+  blockedPrefix,
   checkPrefix,
   failing,
   setup as repair,
 } from '../../fixtures/pr-repair.js';
-import { setup } from '../../fixtures/review-exhaustion.js';
 import {
+  setup,
+  feedbackBatch,
+  setupFeedback,
+  setupRepair,
+} from '../../fixtures/review-exhaustion.js';
+import {
+  follow,
   followUps,
   harness,
   reviewedDigests,
@@ -354,15 +363,7 @@ test('a checkout that leaves the requesting branch during the refused correction
   assert.ok(reports(h.claude.inputs.at(-1)!).includes(usageStop));
 });
 
-test('a checkout that leaves the requesting branch during a memory decision stops the retried switch', async (t) => {
-  const h = await setup(t, true);
-  h.claude.exhaust = (prompt) => prompt.startsWith(correction);
-
-  h.state.outcome = (round, { runtime }) =>
-    round === 1 && runtime === 'claude'
-      ? { findings: [{ line: 5, blocking: true }] }
-      : {};
-
+function holdSwitchForMemory(h: Awaited<ReturnType<typeof setup>>) {
   const { session, options } = h.claude.sessions.at(-1)!;
   const close = session.close.bind(session);
 
@@ -374,7 +375,18 @@ test('a checkout that leaves the requesting branch during a memory decision stop
 
     await close(stop);
   });
+}
 
+test('a checkout that leaves the requesting branch during a memory decision stops the retried switch', async (t) => {
+  const h = await setup(t, true);
+  h.claude.exhaust = (prompt) => prompt.startsWith(correction);
+
+  h.state.outcome = (round, { runtime }) =>
+    round === 1 && runtime === 'claude'
+      ? { findings: [{ line: 5, blocking: true }] }
+      : {};
+
+  holdSwitchForMemory(h);
   await h.coordinator.send('Work');
   assert.equal(h.coordinator.snapshot.phase, 'recovery');
   await git(h.cwd, 'symbolic-ref', 'HEAD', 'refs/heads/other');
@@ -413,7 +425,7 @@ function switching() {
 
 test('a refused mechanical correction keeps the failures it was sent', async (t) => {
   const h = await harness(t, {
-    plan: `${['one', 'two — dash', ...target.slice(2)].join('\n')}\n`,
+    plan: `${['one', 'two \u2014 dash', ...target.slice(2)].join('\n')}\n`,
   });
 
   h.claude.exhaust = (prompt) => prompt.startsWith(correction);
@@ -511,68 +523,557 @@ test('a correction that fails without a usage refusal still drops the continuati
   assert.ok(h.notices().some((line) => /round 1 did not complete/.test(line)));
 });
 
-test('a failed-check repair stops without switching when its correction runs out of usage', async (t) => {
-  const s = await repair(t);
-  s.x.coordination.router = async () => ({ kind: 'route', routes: [] });
-  const resume = vi.spyOn(RuntimeSwitch.prototype, 'continueAfterExhaustion');
-  await writeFile(join(s.cwd, 'plan.md'), 'one \u2014 two\n');
+test.for(['failed-check', 'blocked-merge'] as const)(
+  'a %s repair with no other runtime keeps the correction on its source',
+  async (kind, t) => {
+    const s = await repair(t);
+    const source = s.c.snapshot.conversation!.agent;
+    s.x.coordination.router = async () => ({ kind: 'route', routes: [] });
+    const resume = vi.spyOn(RuntimeSwitch.prototype, 'continueAfterExhaustion');
+    await writeFile(join(s.cwd, 'plan.md'), 'one \u2014 two\n');
+    const blocked = kind === 'blocked-merge';
 
-  s.x.a.onSend = async (prompt) => {
-    if (prompt.startsWith(checkPrefix)) await s.requestReview(false);
-  };
-
-  s.x.a.exhaust = (prompt) => prompt.startsWith(correction);
-  s.observe(failing(s));
-  await s.quiet();
-
-  assert.ok(
-    s.x.a.inputs.some(({ prompt }) => prompt.startsWith(correction)),
-    s.notices().join('\n'),
-  );
-
-  assert.ok(s.notices().includes('Usage limit reached'));
-
-  assert.ok(
-    s.notices().some((line) => line?.includes('round 1 did not complete')),
-  );
-
-  assert.equal(resume.mock.calls.length, 0);
-});
-
-test.for(['batch', 'conflict'] as const)(
-  'a %s review takes no correction handoff',
-  async (owner) => {
-    const continuation: ReviewContinuation = {
-      argument: 'plan.md',
-      outcome: [],
-      binding: { cwd: '/project' },
+    s.x.a.onSend = async (prompt) => {
+      if (prompt.startsWith(blocked ? blockedPrefix : checkPrefix))
+        await s.requestReview(false);
     };
 
-    const pending = {
-      ...(owner === 'batch' && {
-        batch: { pullRequest: reviewSource().pullRequest },
-      }),
-      ...(owner === 'conflict' && { conflict: { head: 'tip' } }),
-    } as unknown as PendingCapture;
+    s.x.a.exhaust = (prompt) => prompt.startsWith(correction);
+    s.observe(blocked ? s.blockedRead() : failing(s));
+    await s.quiet();
+    const notices = s.notices().join('\n');
 
-    let offered: ReviewRequest | undefined;
-
-    await runRequestedReview(
-      continuation,
-      {},
-      pending,
-      { binding: continuation.binding, tip: 'tip' } as Awaited<
-        PendingCapture['read']
-      >,
-      async (options) => {
-        offered = options;
-
-        return false;
-      },
-      () => {},
+    assert.ok(
+      s.x.a.inputs.some(({ prompt }) => prompt.startsWith(correction)),
+      notices,
     );
 
-    assert.ok(offered);
-    assert.equal(offered.correctionExhausted, undefined);
+    assert.equal(s.c.snapshot.conversation!.agent, source);
+
+    if (blocked) {
+      assert.equal(resume.mock.calls.length, 0);
+      assert.match(notices, /round 1 did not complete/);
+
+      return;
+    }
+
+    assert.equal(resume.mock.calls.length, 1);
+    assert.ok(notices.includes(usageStop), notices);
+    assert.doesNotMatch(notices, /round 1 did not complete/);
+    s.x.a.exhaust = undefined;
+    await s.c.send('Next');
+    await s.quiet();
+
+    const retained = reports(
+      s.x.a.inputs.find(({ prompt }) => prompt === 'Next')!,
+    );
+
+    assert.ok(retained.includes(prepared));
+    assert.match(retained, /plan\.md:1/);
+  },
+);
+
+async function offerCorrection(
+  origin: Omit<PendingCapture, 'read' | 'capture'>,
+) {
+  const continuation: ReviewContinuation = {
+    argument: 'plan.md',
+    outcome: [],
+    binding: { cwd: '/project' },
+  };
+
+  const captured = { binding: continuation.binding, tip: 'tip' };
+  const refusal: TurnResult = { status: 'failed', exhausted: true, text: '' };
+  const switching = vi.fn();
+
+  const result = await runRequestedReview(
+    continuation,
+    origin.expansion ? { expandedBase: 'base' } : {},
+    {
+      ...origin,
+      read: Promise.resolve(captured),
+      capture: new AbortController(),
+    },
+    captured,
+    async ({ correctionExhausted }) => {
+      correctionExhausted?.(refusal, {
+        instruction: 'fix it',
+        report: 'report',
+      });
+
+      return false;
+    },
+    switching,
+  );
+
+  return { continuation, result, refusal, switching };
+}
+
+test.for(['batch', 'conflict', 'successor'] as const)(
+  'a %s review offers the correction handoff',
+  async (owner) => {
+    const { continuation, result, refusal, switching } = await offerCorrection(
+      owner === 'conflict'
+        ? { conflict: { published: 'published', head: 'tip' } }
+        : {
+            batch: feedbackBatch(),
+            priorOutcome: owner === 'successor' ? 'Earlier outcome' : undefined,
+          },
+    );
+
+    assert.equal(switching.mock.calls.length, 1);
+
+    assert.deepEqual(continuation.handoff, {
+      kind: 'correction',
+      instruction: 'fix it',
+    });
+
+    assert.equal(result.exhausted, refusal);
+  },
+);
+
+test('an expanded verification takes no correction handoff', async () => {
+  const texts = { 'plan.md': 'reviewed' };
+
+  const { continuation, result, switching } = await offerCorrection({
+    batch: feedbackBatch(),
+    expansion: {
+      root: '/project',
+      tip: 'discovery',
+      corrected: texts,
+      discovery: {
+        texts,
+        blockers: [
+          {
+            file: 'plan.md',
+            line: 1,
+            blocking: true,
+            summary: 'missing document',
+            correction: 'add guide.md',
+          },
+        ],
+        declined: [],
+      },
+    },
+  });
+
+  assert.equal(switching.mock.calls.length, 0);
+  assert.equal(continuation.handoff, undefined);
+  assert.equal(result.exhausted, undefined);
+});
+
+async function feedbackCorrection(
+  t: Parameters<typeof setupFeedback>[0],
+  successor = false,
+) {
+  const h = await setupFeedback(t, successor);
+
+  vi.spyOn(github, 'readGitHubReviews').mockImplementation(async () =>
+    structuredClone(h.source),
+  );
+
+  const reviews = vi.spyOn(h.coordinator, 'review');
+
+  h.claude.exhaust = (prompt) =>
+    prompt.startsWith(successor ? follow : correction);
+
+  h.state.outcome = (round, { runtime }) =>
+    round === (successor ? 2 : 1) && runtime === 'claude'
+      ? { findings: [{ line: 5, blocking: true }] }
+      : {};
+
+  h.claude.onSend = async (prompt) => {
+    if (
+      prompt.startsWith('Witch started this turn to handle review feedback')
+    ) {
+      await h.setLines({ 5: 'source change' });
+      await h.commit('apply feedback');
+      await h.request();
+    } else if (successor && prompt.startsWith(follow)) await h.request();
+  };
+
+  return { ...h, reviews };
+}
+
+test('a refused correction of a feedback review continues the batch on Codex, which requests a fresh review of it', async (t) => {
+  const h = await feedbackCorrection(t);
+
+  const write = blockedWriter(
+    async () => (await h.f.store.records()).records[0]!.copilotReviews![0]!,
+  );
+
+  let amended = '';
+
+  h.codex.onSend = async (prompt) => {
+    if (!prompt.startsWith(follow)) return;
+
+    if (amended) return write('push unavailable');
+
+    await h.setLines({ 5: 'corrected' });
+    await h.at('commit', '-qa', '--amend', '--no-edit');
+    amended = await h.at('rev-parse', 'HEAD');
+    await h.request();
+  };
+
+  assert.equal(await h.coordinator.feedback.observe(h.source), true);
+  await settled(h);
+
+  assert.equal(
+    h.coordinator.snapshot.conversation!.agent,
+    'codex',
+    h.notices().join('\n'),
+  );
+
+  const [first, fresh] = h.codex.inputs;
+
+  assert.match(
+    first!.prompt,
+    /ran out of usage during this review's correction turn/,
+  );
+
+  assert.match(
+    first!.prompt,
+    /A discovery correction records this under "expand"/,
+  );
+
+  assert.doesNotMatch(
+    first!.prompt,
+    /make authorized fixes even outside the targets/,
+  );
+
+  assert.match(
+    first!.prompt,
+    /leave the batch unpushed and record the affected findings as blocked/,
+  );
+
+  assert.match(
+    first!.prompt,
+    /without pushing, posting fix replies or writing the result file/,
+  );
+
+  assert.match(
+    first!.prompt,
+    /The review-feedback turn this continues had this instruction:/,
+  );
+
+  assert.ok(
+    first!.prompt.endsWith(
+      'The refused correction turn had this instruction:\n' +
+        h.correctionPrompts()[0],
+    ),
+  );
+
+  assert.ok(reports(first!).includes(usageStop));
+  assert.ok(reports(first!).includes(prepared));
+  assert.ok(reports(first!).includes(h.correctionReports()[0]!));
+  assert.doesNotMatch(h.notices().join('\n'), /round 1 did not complete/);
+
+  const ids = h.reviews.mock.calls.map(
+    ([, request]) => request?.feedback?.batch.id,
+  );
+
+  assert.ok(ids[0]);
+  assert.deepEqual(ids, [ids[0], ids[0]]);
+  assert.equal(h.rounds.length, 2);
+  assert.match(reports(fresh!), /settled: round 1 found no blockers/);
+  const { stdout } = await runGit('-C', h.cwd, 'show', amended + ':plan.md');
+
+  assert.deepEqual(reviewedDigests(fresh!.prompt, 'commit'), {
+    'plan.md': createHash('sha256').update(stdout).digest('hex'),
+  });
+
+  assert.equal(h.correctionInputs().length, 1);
+
+  assert.ok(
+    !h.codex.inputs.some((input) => input.prompt.startsWith(correction)),
+  );
+});
+
+test("a refused correction of a check repair's review continues the repair on Codex", async (t) => {
+  const h = await setupRepair(t);
+  const plan = join(h.cwd, 'plan.md');
+  await writeFile(plan, 'one \u2014 two\n');
+  h.claude.exhaust = (prompt) => prompt.startsWith(correction);
+
+  h.claude.onSend = async (prompt) => {
+    if (prompt.startsWith(checkPrefix)) await h.request();
+  };
+
+  h.codex.onSend = async () => {
+    if (h.codex.inputs.length !== 1) return;
+
+    await writeFile(plan, 'one, two\n');
+    await h.commit('fix punctuation');
+    await h.request();
+  };
+
+  h.observe();
+  await settled(h);
+
+  assert.equal(
+    h.coordinator.snapshot.conversation!.agent,
+    'codex',
+    h.notices().join('\n'),
+  );
+
+  const [first, fresh] = h.codex.inputs;
+
+  assert.match(
+    first!.prompt,
+    /ran out of usage during this review's correction turn/,
+  );
+
+  assert.match(first!.prompt, /apply the push review rule to the whole repair/);
+  assert.match(first!.prompt, /make authorized fixes even outside the targets/);
+  assert.doesNotMatch(first!.prompt, /posting fix replies/);
+  assert.ok(reports(first!).includes(usageStop));
+  assert.match(reports(first!), /plan\.md:1/);
+  assert.match(reports(fresh!), /settled: round 1 found no blockers/);
+
+  for (const input of [first, fresh])
+    assert.ok(
+      input!.prompt.includes(
+        "Witch started this turn to finish the check repair on your existing task's pull request " +
+          h.source.pullRequest.url,
+      ),
+    );
+
+  assert.doesNotMatch(h.notices().join('\n'), /did not complete/);
+});
+
+test('a successor correction refused after memory recovery cannot switch back', async (t) => {
+  const h = await feedbackCorrection(t, true);
+  const { coordinator, codex } = h;
+  holdSwitchForMemory(h);
+  const switches = vi.spyOn(RuntimeSwitch.prototype, 'continueAfterExhaustion');
+  codex.exhaust = (prompt) => prompt.startsWith(correction);
+  assert.equal(await coordinator.feedback.observe(h.source), true);
+
+  await when(
+    coordinator,
+    () =>
+      coordinator.snapshot.phase === 'recovery' &&
+      !coordinator.snapshot.automatic,
+  );
+
+  await coordinator.recoverMemory('accept');
+  await settled(h);
+  assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
+
+  assert.ok(
+    codex.inputs[0]?.prompt.startsWith(correction),
+    h.notices().join('\n'),
+  );
+
+  assert.deepEqual(
+    switches.mock.calls.map(([, review]) => review?.phase),
+    ['initial', 'resumed'],
+  );
+
+  assert.match(h.notices().join('\n'), /codex is also out of usage/);
+  await coordinator.send('Next');
+  await settled(h);
+
+  const retained = reports(
+    codex.inputs.find(({ prompt }) => prompt === 'Next')!,
+  );
+
+  assert.ok(retained.includes(prepared));
+  assert.match(retained, /settled: round 1 found no blockers/);
+});
+
+test('a feedback batch revoked before the switch gets no continuation on Codex', async (t) => {
+  const h = await feedbackCorrection(t);
+  const resume = RuntimeSwitch.prototype.continueAfterExhaustion;
+
+  const switching = vi
+    .spyOn(RuntimeSwitch.prototype, 'continueAfterExhaustion')
+    .mockImplementationOnce(function (this: RuntimeSwitch, ...args) {
+      const closed = {
+        ...h.repository,
+        pullRequest: { ...h.source.pullRequest, state: 'CLOSED' as const },
+      };
+
+      h.coordination.updateRepository(closed);
+      h.coordinator.feedback.updateRepository(closed);
+
+      return resume.apply(this, args);
+    });
+
+  assert.equal(await h.coordinator.feedback.observe(h.source), true);
+  await settled(h);
+  assert.equal(switching.mock.calls.length, 1);
+  assert.equal(h.codex.inputs.length, 0);
+  assert.equal(h.coordinator.snapshot.conversation!.agent, 'claude');
+  assert.equal(h.reviews.mock.calls.length, 1);
+});
+
+test.for(['correction', 'follow-up'] as const)(
+  'the fresh repair review cannot switch back during its %s after memory recovery',
+  async (stage, t) => {
+    const h = await setupRepair(t, true);
+    const { coordinator, claude, codex } = h;
+    holdSwitchForMemory(h);
+
+    const switches = vi.spyOn(
+      RuntimeSwitch.prototype,
+      'continueAfterExhaustion',
+    );
+
+    await h.setLines({ 5: 'one \u2014 two' });
+    claude.exhaust = (prompt) => prompt.startsWith(correction);
+
+    claude.onSend = async (prompt) => {
+      if (prompt.startsWith(checkPrefix)) await h.request();
+    };
+
+    if (stage === 'correction')
+      h.state.outcome = (_, { runtime }) =>
+        runtime === 'claude' ? { findings: [{ line: 7, blocking: true }] } : {};
+
+    codex.onSend = async (prompt) => {
+      if (!prompt.startsWith(follow) || codex.inputs.length !== 1) return;
+
+      await h.setLines({ 5: 'one, two' });
+      await h.commit('fix punctuation');
+      await h.request();
+    };
+
+    codex.exhaust = (prompt) =>
+      codex.inputs.length === 2 &&
+      prompt.startsWith(stage === 'correction' ? correction : follow);
+
+    h.observe();
+
+    await when(
+      coordinator,
+      () =>
+        coordinator.snapshot.phase === 'recovery' &&
+        !coordinator.snapshot.automatic,
+    );
+
+    await coordinator.recoverMemory('accept');
+    await settled(h);
+    assert.ok(reports(codex.inputs[0]!).includes(prepared));
+
+    assert.match(
+      reports(codex.inputs[1]!),
+      stage === 'correction'
+        ? /plan\.md:7/
+        : /settled: round 1 found no blockers/,
+    );
+
+    assert.deepEqual(
+      switches.mock.calls.map(([, review]) => review?.phase),
+      ['initial', 'resumed'],
+    );
+
+    assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
+    assert.match(h.notices().join('\n'), /codex is also out of usage/);
+  },
+);
+
+test('a repair review requested before the follow-up runs out shares its switch through recovery', async (t) => {
+  const h = await setupRepair(t, true);
+  const { coordinator, claude, codex } = h;
+  holdSwitchForMemory(h);
+  const switches = vi.spyOn(RuntimeSwitch.prototype, 'continueAfterExhaustion');
+
+  claude.onSend = async (prompt) => {
+    if (prompt.startsWith(checkPrefix)) {
+      await h.setLines({ 5: 'repair' });
+      await h.commit('repair');
+      await h.request();
+    } else if (prompt.startsWith(follow)) {
+      await h.setLines({ 6: 'follow-up' });
+      await h.at('commit', '-qa', '--amend', '--no-edit');
+      await h.request();
+    }
+  };
+
+  h.state.outcome = (round, { runtime }) =>
+    round === 2 && runtime === 'claude'
+      ? { findings: [{ line: 6, blocking: true }] }
+      : {};
+
+  codex.exhaust = (prompt) => prompt.startsWith(correction);
+  h.observe();
+
+  await when(
+    coordinator,
+    () =>
+      coordinator.snapshot.phase === 'recovery' &&
+      !coordinator.snapshot.automatic,
+  );
+
+  assert.equal(h.rounds.length, 1);
+  await coordinator.recoverMemory('accept');
+  await settled(h);
+  assert.match(codex.inputs[0]!.prompt, /Another review is already pending/);
+  assert.match(reports(codex.inputs[1]!), /plan\.md:6/);
+
+  assert.deepEqual(
+    switches.mock.calls.map(([, review]) => review?.phase),
+    ['initial', 'resumed'],
+  );
+
+  assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
+  assert.match(h.notices().join('\n'), /codex is also out of usage/);
+});
+
+test.for(['review', 'dispatch'] as const)(
+  'a receipt written during fresh feedback %s prevents a second continuation',
+  async (stage, t) => {
+    const h = await feedbackCorrection(t);
+
+    const saved = async () =>
+      (await h.f.store.records()).records[0]!.copilotReviews![0]!;
+
+    const write = blockedWriter(saved);
+
+    h.codex.onSend = async (prompt) => {
+      if (!prompt.startsWith(follow) || h.codex.inputs.length !== 1) return;
+
+      await h.setLines({ 5: 'corrected' });
+      await h.at('commit', '-qa', '--amend', '--no-edit');
+      await h.request();
+    };
+
+    h.state.during = async () => {
+      if (h.rounds.length !== 2) return;
+
+      if (stage === 'review') return write('late receipt');
+
+      const { session } = h.codex.sessions.at(-1)!;
+      const send = session.send.bind(session);
+
+      vi.spyOn(session, 'send').mockImplementationOnce(
+        async (prompt, input) => {
+          await write('late receipt');
+
+          return send(prompt, input);
+        },
+      );
+    };
+
+    assert.equal(await h.coordinator.feedback.observe(h.source), true);
+    await settled(h);
+    assert.equal(h.rounds.length, 2);
+
+    assert.equal(
+      h.codex.inputs.filter(({ purpose }) => purpose === 'pr-review').length,
+      1,
+    );
+
+    const { items } = await saved();
+    assert.ok(items.length);
+
+    assert.ok(
+      items.every(({ receipts }) =>
+        receipts.some(
+          (r) => r.disposition === 'blocked' && r.reason === 'late receipt',
+        ),
+      ),
+    );
   },
 );

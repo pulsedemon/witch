@@ -16,11 +16,17 @@ import {
   parseExpansion,
   parseRepairCorrection,
 } from '../../../src/core/review/correction-replies.js';
+import { repairContinuation } from '../../../src/core/repository/pr-repair.js';
 import { branchStop } from '../../../src/core/review/review.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { when } from '../../fixtures/coordinator.js';
 import { git } from '../../fixtures/git.js';
 import { reviewSource } from '../../fixtures/github-reviews.js';
+import { checkPrefix } from '../../fixtures/pr-repair.js';
+import {
+  feedbackBatch,
+  setupRepair,
+} from '../../fixtures/review-exhaustion.js';
 import { pullRequest } from '../../fixtures/repository.js';
 import {
   claudeRoute,
@@ -620,14 +626,14 @@ test('a pending review suppresses the loop exception while keeping the deferral 
   assert.doesNotMatch(instruction, /push without another review/);
 });
 
+const repair = {
+  owner: 'conversation',
+  claim: randomUUID(),
+  pullRequest: pullRequest(),
+};
+
 test('a pending review keeps the branch warning for the repair it continues', () => {
   const continuation = { argument: 'plan.md', outcome: [] };
-
-  const repair = {
-    owner: 'conversation',
-    claim: 'claim',
-    pullRequest: pullRequest(),
-  };
 
   assert.ok(
     continuationInstruction(continuation, { repair, pending: true }).includes(
@@ -641,3 +647,160 @@ test('a pending review keeps the branch warning for the repair it continues', ()
     ),
   );
 });
+
+const refusedCorrection: ReviewContinuation = {
+  argument: 'plan.md',
+  outcome: [],
+  handoff: { kind: 'correction', instruction: 'REFUSED TURN' },
+};
+
+test.for(['review', 'repair'] as const)(
+  'a %s continuation quotes the refused correction only when it can act on it',
+  (owner) => {
+    const binding =
+      owner === 'review' ? { review: feedbackBatch() } : { repair };
+
+    const instruction = continuationInstruction(refusedCorrection, {
+      ...binding,
+      pending: false,
+    });
+
+    assert.ok(
+      instruction.endsWith(
+        'The refused correction turn had this instruction:\nREFUSED TURN',
+      ),
+    );
+
+    assert.match(instruction, /That stopped review authorizes no push/);
+
+    if (owner === 'repair') {
+      assert.match(
+        instruction,
+        /First run the live gh pr view check in the repair instruction below\. Stop unless it passes\. Only then check the working files and commits\. Then carry out/,
+      );
+
+      assert.ok(
+        instruction.includes(
+          `First run gh pr view ${repair.pullRequest.url} --json state,headRefOid,baseRefName`,
+        ),
+      );
+    }
+
+    assert.equal(
+      instruction.includes(
+        'leave the batch unpushed and record the affected findings as blocked',
+      ),
+      owner === 'review',
+    );
+
+    assert.equal(
+      instruction.includes(
+        'Override any instruction to defer those fixes to the continuation or decline them solely because they fall outside the targets',
+      ),
+      owner === 'repair',
+    );
+
+    assert.match(
+      instruction,
+      owner === 'review'
+        ? /unless a Witch-authored instruction continues it after a usage refusal/
+        : /a correction turn's usage refusal that Witch's instruction above continues/,
+    );
+
+    const pending = continuationInstruction(refusedCorrection, {
+      ...binding,
+      pending: true,
+    });
+
+    assert.doesNotMatch(
+      pending,
+      /REFUSED TURN|commit them and apply the push review rule/,
+    );
+  },
+);
+
+test('a blocked merge still stops on an incomplete review', () => {
+  const instruction = repairContinuation({ ...repair, blocked: true });
+  assert.match(instruction, /a refused or incomplete review/);
+  assert.doesNotMatch(instruction, /usage refusal/);
+});
+
+test('a pending or ordinary review keeps the deferral rule without the repair exception', () => {
+  const check = {
+    ...repair,
+    failed: [{ name: 'verify', url: 'https://example.test/check' }],
+  };
+
+  const instruction = (
+    options: Parameters<typeof continuationInstruction>[1],
+  ) =>
+    continuationInstruction({ ...refusedCorrection, deferred: true }, options);
+
+  for (const prompt of [
+    instruction({ repair: check, pending: true }),
+    instruction({ pending: false }),
+  ]) {
+    assert.ok(prompt.includes(deferredInstruction));
+    assert.doesNotMatch(prompt, /under its Non-blocking section/);
+  }
+});
+
+test.for(['discovery', 'final'] as const)(
+  'a refused %s check repair correction keeps the deferred suggestion tied to the quoted instruction',
+  async (stage, t) => {
+    const h = await setupRepair(t);
+    const final = stage === 'final';
+
+    h.state.outcome = (round, { runtime }) =>
+      round === 1
+        ? runtime === 'claude'
+          ? blockerAndSuggestion
+          : {}
+        : resolved('line 5 fixed');
+
+    h.claude.onSend = async (prompt) => {
+      if (prompt.startsWith(checkPrefix)) await h.request();
+
+      if (final && prompt.startsWith('Witch review: this round'))
+        await h.setLines({ 5: 'fixed blocker' });
+    };
+
+    h.claude.exhaust = (prompt) =>
+      prompt.startsWith('Witch review:') &&
+      h.correctionInputs().length === (final ? 2 : 1);
+
+    h.observe();
+    await settled(h);
+    const { prompt, familiarReports } = h.codex.inputs[0]!;
+    assert.match(familiarReports!.join('\n'), deferredHeading);
+    assert.ok(prompt.includes(deferredInstruction));
+
+    assert.match(
+      prompt,
+      /Treat only findings the quoted instruction directs you to handle under its Non-blocking section as received by a final correction/,
+    );
+
+    assert.doesNotMatch(
+      prompt,
+      /The refused turn's report is a final correction/,
+    );
+
+    const quoted = h.correctionPrompts().at(-1)!;
+    assert.ok(prompt.endsWith(quoted));
+    assert.equal(quoted.includes('\nNon-blocking.'), final);
+
+    assert.equal(
+      h.correctionReports().at(-1)!.includes('issue on line 7'),
+      final,
+    );
+
+    if (!final) {
+      assert.match(quoted, /Make no edit for anything but the blockers/);
+
+      assert.match(
+        prompt,
+        /A blockers-only or mechanical correction leaves the separately deferred findings unedited/,
+      );
+    }
+  },
+);

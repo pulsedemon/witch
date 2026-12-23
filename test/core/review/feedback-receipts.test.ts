@@ -1127,7 +1127,7 @@ test('the instruction defers the push and result to the outcome of a required /r
   for (const direction of [
     /When the push review rule needs a \/review first, request it and end this turn without writing the result file\./,
     /from the turn that holds the outcome, re-check that the pull request is open, its branch is checked out and your claim still holds it, and push, reply and write the result there\./,
-    /A refused or incomplete review records the affected findings as blocked\./,
+    /A refused or incomplete review records the affected findings as blocked, unless a Witch-authored instruction continues it after a usage refusal in its correction turn\./,
   ])
     assert.match(prompt, direction);
 });

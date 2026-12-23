@@ -1409,7 +1409,7 @@ test.for([
       `${kind} repair on your existing task's pull request https://github.com/o/r/pull/7`,
       `stop if the pull request is no longer open, its head commit is no longer ${head(1)} or its base branch is no longer main.`,
       "Push only the repair: when an outgoing commit isn't part of it, such as one a queued prompt added, stop and leave the branch unpushed.",
-      "When the outcome is a refused review, or one left incomplete by anything but its blockers, report it and leave the repair unpushed, unless Witch's instruction above offers an exact-change spell review under the push review rule's staging exception.",
+      "When the outcome is a refused review, or one left incomplete by anything but its blockers or a correction turn's usage refusal that Witch's instruction above continues, report it and leave the repair unpushed, unless Witch's instruction above offers an exact-change spell review under the push review rule's staging exception.",
       kind === 'check'
         ? 'push without force'
         : 'merge only when main has advanced again',
