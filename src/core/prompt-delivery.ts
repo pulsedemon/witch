@@ -94,7 +94,7 @@ export class PromptDelivery {
   private readonly reviewPreflights = new ReviewPreflights((id, text) =>
     this.turns.retain(id, [text]),
   );
-  private pendingCapture?: PendingCapture;
+  private pendingCapture?: PendingCapture & { resumed?: true };
   private readonly reviewCaptures = new ReviewCaptures();
   /** the drain owns the queue through reconciliation, even after the turn that can request a successor ends. */
   private reviewStep?: { turn?: ReviewOrigin };
@@ -506,6 +506,7 @@ export class PromptDelivery {
       outcome: [],
       binding: captured?.binding,
       publishedHead: pending?.publishedHead,
+      handoff: pending?.resumed ? { kind: 'successor' } : undefined,
     };
 
     const binding = await this.checkReviewBinding(continuation);
@@ -548,10 +549,11 @@ export class PromptDelivery {
         reviewAtPublishedHead(pending),
         captured,
         (options) => this.host.review(request.argument, options),
-        // the review publishes idle before the switch takes the queue
-        this.repair.reviewBinding()
+        // a blocked-merge repair can push only merges, so it cannot publish corrections
+        this.repair.reviewBinding()?.blocked
           ? undefined
-          : () => (this.reviewStep ??= {}),
+          : // hold the queue through the idle phase before the switch
+            () => (this.reviewStep ??= {}),
       );
 
       // no switch holds the queue once a stop has won.
@@ -604,7 +606,8 @@ export class PromptDelivery {
     };
 
     await this.runtimes.continueAfterExhaustion(exhausted, {
-      phase: 'initial',
+      // a successor shares the first switch even if memory recovery started a new drain
+      phase: pending?.resumed ? 'resumed' : 'initial',
       current: () =>
         !this.automaticHeld &&
         this.continuing === continuation &&
@@ -656,6 +659,7 @@ export class PromptDelivery {
     const expanded = expandedReview(continuation);
     const control = expanded ? this.reviewControl() : undefined;
     const check = dispatchCheck(continuation, cwd, control);
+    const waiting = this.pendingCapture;
     this.reviewStep = { turn: reviewOrigin(review, continuation) };
     let attempt: Awaited<ReturnType<TurnRunner['continueReview']>> | undefined;
 
@@ -673,6 +677,14 @@ export class PromptDelivery {
       });
     } finally {
       if (this.reviewStep) this.reviewStep.turn = undefined;
+
+      // a turn can request its next review before exhausting. a request already waiting belongs to other work.
+      if (
+        this.pendingCapture &&
+        this.pendingCapture !== waiting &&
+        (handoff || attempt?.exhausted)
+      )
+        this.pendingCapture.resumed = true;
 
       if (attempt?.recompose) this.parkReview(continuation);
       else if (!attempt?.exhausted)
