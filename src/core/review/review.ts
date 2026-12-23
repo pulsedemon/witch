@@ -101,6 +101,9 @@ export const branchStop =
 export const findingLines =
   'In each finding, line is a line of the file named in file, never of a file it cites. Use line 0 for a finding about that file as a whole or something it leaves out.';
 
+const interactionBlocker =
+  'A tracking issue cannot excuse a broken interaction outside the targets if the outgoing change or a review edit caused it or made it worse.';
+
 export const findingsFormat = [
   '```json',
   '{"findings":[{"file":"path","line":1,"blocking":true,"summary":"what is wrong","correction":"the minimal fix"}]}',
@@ -768,7 +771,7 @@ function carriedCause(
     : `A decline that rests only on what caused the defect stands only when this brief holds ${evidence} that still supports it.`;
 
   if (defers && cause === 'outgoing')
-    return `${rule} A review edit that introduces or worsens the defect defeats that reason.`;
+    return `${interactionBlocker} ${rule} A review edit that introduces or worsens the defect defeats that reason.`;
 
   return cause === 'comparisons'
     ? rule +
@@ -899,6 +902,11 @@ export function correctionPrompt(
           ...(defers
             ? [
                 "Make no edit for anything but the blockers. Witch holds this round's non-blocking findings for the final correction after verification finds no blockers.",
+              ]
+            : []),
+          ...(defers && cause === 'outgoing'
+            ? [
+                `${interactionBlocker} If the fix requires editing another file, leave it to the continuation without declining the blocker.`,
               ]
             : []),
           ...(cause === 'local'
@@ -1188,16 +1196,22 @@ export function brief({
         ? 'causeOnly'
         : undefined;
 
-  const repeat =
-    defers && cause === 'outgoing'
-      ? 'If a decline stands on cause alone, recheck the defect in the current targets and report it as non-blocking if it still exists. For any other decline that stands, report the finding again only when'
-      : 'File a finding whose decline stands again only when';
+  const ordinaryPatch = defers && cause === 'outgoing';
+
+  const repeat = ordinaryPatch
+    ? 'If a decline stands on cause alone, recheck the defect in the current targets and report it as non-blocking if it still exists. For any other decline that stands, report the finding again only when'
+    : 'File a finding whose decline stands again only when';
+
+  const contextRule =
+    cause === 'outgoing'
+      ? 'Judging cause includes checking whether changes in the patch outside the targets break interactions with already-published code. Read other files for context.'
+      : 'Read other repository files only for context.';
 
   const blocking =
     cause === 'comparisons'
       ? repairCause
       : cause === 'outgoing'
-        ? `Mark a finding blocking only when the target text would mislead or act wrongly and the outgoing change${mechanicalDiff || verification ? ' or a review correction' : ''} introduces the defect or makes it worse, even on an unchanged line. Report every other real defect as non-blocking. Say what edit causes each blocker in its summary.`
+        ? `Mark a finding blocking only when the target text or an interaction with another file would mislead or act wrongly and the outgoing change${mechanicalDiff || verification ? ' or a review correction' : ''} introduces the defect or makes it worse, even on an unchanged line. Report every other real defect as non-blocking. Say what edit causes each blocker in its summary.`
         : 'Mark a finding blocking only when the text would mislead or act wrongly.';
 
   return [
@@ -1216,9 +1230,9 @@ export function brief({
       : []),
     ...(inline.length
       ? [
-          `The blocks below hold the complete frozen ${filed.length ? 'text of the other targets' : 'target text'} and are the only source for it. Use the path above each block in findings. Line numbers count from each block's first line. Read other repository files only for context.`,
+          `The blocks below hold the complete frozen ${filed.length ? 'text of the other targets' : 'target text'} and are the only source for it. Use the path above each block in findings. Line numbers count from each block's first line. ${contextRule}`,
         ]
-      : ['Read other repository files only for context.']),
+      : [contextRule]),
     ...(citationDirectory === undefined
       ? []
       : [
@@ -1274,7 +1288,7 @@ export function brief({
       : verification
         ? [
             `Verify the discovery blockers below against the current targets and relevant code. Check the effects of every edit and report any regressions, including ones that appear on unchanged lines. ${cause === 'comparisons' ? 'Judge every new finding by the repair rule below.' : cause === 'outgoing' ? 'Report a new blocker only when the outgoing change or a correction introduces the defect or makes it worse, including a correction that restores text from the base.' : 'Report any other real blocker you find.'}`,
-            `For each numbered blocker give exactly one verdict with evidence. Use resolved if the blocker was fixed, declined if the recorded reason holds, or blocking if it still needs work. Treat a cited user decision or tracking issue as reported. A reason that cites a user decision holds unless evidence in the current targets or code contradicts it. A reason that cites a tracking issue holds only when it also shows the fix cannot be completed within the review targets and the task's authorization, and nothing in the current targets or code contradicts that.${expandable ? " Discovery could extend this review past its targets, so a reason that rests only on the fix falling outside them does not hold when the fix is within the task's authorization." : ''} ${verificationCause(cause)} Otherwise use blocking.`,
+            `For each numbered blocker give exactly one verdict with evidence. Use resolved if the blocker was fixed, declined if the recorded reason holds, or blocking if it still needs work. Treat a cited user decision or tracking issue as reported. A reason that cites a user decision holds unless evidence in the current targets or code contradicts it. A reason that cites a tracking issue holds only when it also shows the fix cannot be completed within the review targets and the task's authorization, and nothing in the current targets or code contradicts that.${ordinaryPatch ? ` ${interactionBlocker}` : ''}${expandable ? " Discovery could extend this review past its targets, so a reason that rests only on the fix falling outside them does not hold when the fix is within the task's authorization." : ''} ${verificationCause(cause)} Otherwise use blocking.`,
             ...(verification.diff
               ? [
                   ...(hasPatch || conflict
@@ -1338,6 +1352,11 @@ export function brief({
       : []),
     '',
     findingLines,
+    ...(cause === 'outgoing'
+      ? [
+          'For an interaction blocker with no line in any target, use line 0 of the first target. Cite the actual paths and lines in the summary.',
+        ]
+      : []),
     ...(conflict
       ? [
           'For a repair or interaction blocker with no line in any target, use line 0 of the first target, even when the merge cause is uncertain. Cite the actual paths and lines in the summary.',

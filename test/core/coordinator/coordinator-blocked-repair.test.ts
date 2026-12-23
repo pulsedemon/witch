@@ -38,6 +38,7 @@ test('a blocked repair merges the base only for a required result that never ran
 
   const steps = new RegExp(
     [
+      String.raw`Wait for the repair's checks to finish, then request any required /review before this turn ends\. Don't leave either step to a later run started by a background command's completion\.`,
       String.raw`Without switching branches, choose a remote name or URL for the base and store it in the shell variable source\. For each fetch, set ref to refs/witch/repair/<fresh UUID> and verify that git ls-remote --get-url -- "\$source" names the repository of \S+\. Use that argument unchanged in git fetch --no-tags --no-write-fetch-head --refmap= -- "\$source" 'refs/heads/main:'"\$ref"\. Store the full commit ID in id with git show-ref --verify --hash "\$ref"\. Remove only that temporary ref with git update-ref --no-deref -d "\$ref" "\$id"\. Stop if any step fails and report any remaining temporary ref\.`,
       `When the branch already contains that commit and this repair has merged nothing, report the missing result and stop\\.`,
       String.raw`Before each merge of main, run the control command with --merge-collisions "\$id" from the checkout\. [^.]*\.`,
@@ -45,6 +46,7 @@ test('a blocked repair merges the base only for a required result that never ran
       String.raw`Merge that same commit ID into the pull request branch without rebasing\. If a merge conflicts, abort it, report the conflict and stop\.`,
       String.raw`Next run the checks the project requires before publishing, following its pre-publication procedure where it has one\. Use the fetch above for every base fetch and freshness check in place of main from origin\. Replace every base merge in that procedure with the collision check and merge above, using the same fetched commit ID for both\. Whenever the base advances, repeat those steps with the new commit ID and refresh the affected checks\.`,
       `Once those checks pass on the commit to push, and whether or not main advanced, ${stillBlocked}`,
+      String.raw`Apply the push review rule's exemptions and complete any required review before pushing\.`,
       String.raw`Choose the remote name or URL for git push and store it in the shell variable remote\. Immediately before pushing, verify that gh pr view \S+ --json state,baseRefName,headRepositoryOwner,headRepository,headRefName,headRefOid shows the pull request open into main with head feat/x at a1b2c3 and that "\$remote" has exactly one effective push URL pointing to that head repository\.`,
       `Prove a1b2c3 is an ancestor of the commit to push with GIT_GRAFT_FILE=/dev/null git --no-replace-objects merge-base --is-ancestor\\. Stop if either check fails\\.`,
       String.raw`Pass "\$remote" unchanged, even if Git rewrites its URL\. Push only this repair's merge commit once using git push --no-follow-tags --no-recurse-submodules '--force-with-lease=refs/heads/feat/x:a1b2c3' -- "\$remote" '<verified-commit-id>:refs/heads/feat/x'\. Replace the leading <verified-commit-id> inside the quotes with its full SHA\. Use the lease solely to guard that fast-forward\. If the lease fails, leave the repair unpushed and report it\.`,
@@ -63,12 +65,13 @@ test('a blocked repair merges the base only for a required result that never ran
     assert.match(instruction, expected);
 
   assert.doesNotMatch(instruction, /Push without force\./);
+  assert.doesNotMatch(instruction, /without conflict edits needs no \/review/);
   const continuation = repairContinuation(repair);
   assert.match(continuation, /to finish the blocked merge repair on /);
 
   assert.match(
     continuation,
-    /merge only when main has advanced again, and run the rest whether or not it has\. Without switching branches, choose a remote/,
+    /merge only when main has advanced again, and run the rest whether or not it has\. Wait for the repair's checks to finish/,
   );
 
   assert.match(continuation, steps);

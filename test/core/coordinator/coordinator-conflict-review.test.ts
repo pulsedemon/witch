@@ -486,6 +486,7 @@ test('both check repair turns guard base merges and select review by the first o
   for (const prompt of [initial, continuation]) {
     const [beforeReview] = prompt.split('If it merges release,');
     assert.doesNotMatch(beforeReview!, /Pass --repair-head|--repair-context/);
+    assert.doesNotMatch(prompt, /base merges without conflict edits/);
     let previous = -1;
 
     for (const step of [
@@ -499,9 +500,9 @@ test('both check repair turns guard base merges and select review by the first o
       /Use the fetch above for every base fetch and freshness check .*using the same fetched commit ID for both\. Whenever the base advances, repeat those steps with the new commit ID and refresh the affected checks\./,
       /For every push, with or without a merge, pin the full commit ID that passed the checks\./,
       /After the checks pass, verify that the outgoing history for the exact tip contains only this repair and its base merges\. Confirm that the checkout is still on feat\/x at that ID\. Stop and leave the branch unpushed if either check fails\./,
-      /Repeat the checks and verification for every new tip\. Use only the verified ID for review and push\. Only then apply the push review rule's exemptions\. No review is needed if the only changes are base merges without conflict edits, file deletions or both\./,
+      /Repeat the checks and verification for every new tip\. Use only the verified ID for review and push\. Only then apply the push review rule's exemptions\./,
       /For a tip without a base merge, follow the ordinary push review rule and push without force\. For a tip containing a base merge, use these push safeguards even when no review is required\. .*open into release with head feat\/x at a1b2c3 .*--force-with-lease=refs\/heads\/feat\/x:a1b2c3/,
-      /If review is required, choose its mode by the first outgoing commit\. If it does not merge release, request ordinary review without --repair-head\. If it merges release, review the files the repair's own commits edit .*Pass --repair-head <full screened commit ID> to --review\. Keep a1b2c3 as the published head .*--repair-context/,
+      /If review is required, choose its mode by the first outgoing commit\. If it does not merge release, request ordinary review without --repair-head\. If it merges release, review every file the repair edits, including files edited during any base merge, .*Pass --repair-head <full screened commit ID> to --review\. Keep a1b2c3 as the published head .*--repair-context/,
       /merge's differing intermediate version of a regular UTF-8 target\. Use the screened --repair-context .*Start with the prepared commit's exact Git blob for the target\. Reverse the first-parent diffs after the initial merge, newest first\. .*matches the merge blob byte for byte\. If those comparisons are missing or the match fails, use the exact-change spell for the whole push instead of \/review\./,
     ]) {
       const match = step.exec(prompt);
