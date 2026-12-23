@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, rename, symlink, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  mkdir,
+  readFile,
+  rename,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { join } from 'node:path';
 import { applyPatch, parsePatch, reversePatch } from 'diff';
 import { test, vi, type TestContext } from 'vitest';
@@ -1198,6 +1205,27 @@ test('a separate inherited finding cannot hide a later staging failure', async (
   assert.match(result, /Inherited from the merged base/);
   assert.match(result, /could not complete .*staging failed/);
   assert.doesNotMatch(result, /settled: round/);
+});
+
+test('a discovery correction that only makes the target executable stops the repair', async (t) => {
+  const m = await merge(t);
+
+  const write = async (name: string, text: string) => {
+    await m.write(name, text);
+
+    if (name === file) await chmod(join(m.s.cwd, file), 0o755);
+  };
+
+  const { rounds, corrections, result, prompt } = await review(
+    { ...m, write },
+    () => ({ findings: [label] }),
+    { correct: merged, reply: json({ declined: [], screened: {} }) },
+  );
+
+  assert.equal(corrections.length, 1);
+  assert.equal(rounds.length, 1);
+  assert.match(result, /file mode.*fresh review/);
+  assert.doesNotMatch(prompt, /SHA-256/);
 });
 
 test('verification accepts a discovery fix and reports inherited and new minor findings without another edit', async (t) => {

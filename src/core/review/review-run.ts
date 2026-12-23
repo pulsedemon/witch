@@ -452,15 +452,23 @@ async function runReview(
 
   const initialModes = new Map<string, bigint>();
 
-  const checkModes = ({ resolved, metadata }: Snapshot) => {
+  /** records the first read's modes, so later reads report a change. */
+  const modesChanged = ({ resolved, metadata }: Snapshot) => {
+    let changed = false;
+
     for (const [name, path] of resolved) {
       const mode = metadata.get(path)!.mode;
       const initial = initialModes.get(name);
 
       if (initial === undefined) initialModes.set(name, mode);
-      else if (mode !== initial) throw new CheckoutChanged();
+      else if (mode !== initial) changed = true;
     }
+
+    return changed;
   };
+
+  const modeChange =
+    'a correction changed a target’s file mode. Screen the inputs again and request a fresh review.';
 
   let repairReferences: Awaited<ReturnType<typeof checkRepairTree>> | undefined;
 
@@ -584,6 +592,19 @@ async function runReview(
     return outcome(reason, false);
   };
 
+  /** keeps any pending verification's numbered blockers, which deferred cleanup would list only beside a decline. */
+  const modeStop = (): ReviewOutcome => {
+    const outcome = stopped(modeChange);
+
+    if (host.requested && verification?.blockers.length) {
+      host.retain(describeDiscoveryBlockers(verification));
+
+      if (host.deferred) host.deferred.reportedBlockers = true;
+    }
+
+    return outcome;
+  };
+
   /** the report prepared for a correction turn that was refused for usage. */
   let refused: string | undefined;
 
@@ -683,7 +704,7 @@ async function runReview(
       if (number === 1 && host.screen)
         checkScreen(host.screen, root, cwd, git, snapshot);
 
-      checkModes(snapshot);
+      if (modesChanged(snapshot)) return modeStop();
 
       if (correctionTargets && !same(snapshot.texts, correctionTargets))
         throw new CheckoutChanged();
@@ -797,7 +818,9 @@ async function runReview(
           return unanswered(incomplete);
 
         snapshot = await read(snapshot.texts);
-        checkModes(snapshot);
+
+        if (modesChanged(snapshot)) return modeStop();
+
         failures = await check(snapshot);
         known = failures;
       }
@@ -1265,9 +1288,6 @@ async function runReview(
 
       // without a correction, settle only the bytes just compared so a later edit can't pass unreviewed.
       const corrected = corrects ? await read(checkedOut) : afterReviewers;
-
-      if (sentBlockers.length) checkModes(corrected);
-
       const unchanged = same(corrected.texts, checkedOut);
 
       if (conflict && corrects) {
@@ -1282,6 +1302,9 @@ async function runReview(
 
         declined = repair;
         screenedCorrection = corrected;
+
+        // with blockers, the check below keeps them on the stop
+        if (!sentBlockers.length && modesChanged(corrected)) return modeStop();
 
         if (!sentBlockers.length && !unchanged) {
           verification = { texts: checkedOut, blockers: [], declined: [] };
@@ -1364,6 +1387,12 @@ async function runReview(
           host.retain(
             `Declined in repair: ${describeFinding(finding)}\n  Reason: ${reason}`,
           );
+
+      if (modesChanged(corrected)) {
+        verification = { texts: checkedOut, blockers: sentBlockers, declined };
+
+        return modeStop();
+      }
 
       const expanded = allowExpansion
         ? parseExpansion(answer, sentBlockers)
