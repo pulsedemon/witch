@@ -85,6 +85,8 @@ The lifecycle, recovery rules and scope are defined in the [rules](docs/rules.md
 
 ## Development
 
+To verify a macOS package, use a disposable checkout. Run `pnpm build` and `pnpm install:cli <temporary-launcher>` there. Move the package outside the checkout and run `pnpm check:package <package-root> <temporary-launcher>`. The check runs both installs with fixture agents, an isolated home and no Node or pnpm on PATH. It verifies the process name, restart, update detection, control and familiar commands, and the checkout build guard.
+
 Checks run on macOS or Ubuntu 24.04 ARM without a native agent login. Witch remains a macOS application. Use the Node version in [.nvmrc](.nvmrc) and check [Corepack's position on PATH](#install) after enabling pnpm. [package.json](package.json) defines the development scripts. On macOS, install the [native build prerequisites](#install). On Ubuntu, install `build-essential`, `python3`, `git`, `perl`, `procps`, `zsh` and `lsof`.
 
 Run checks as an ordinary user so permission assertions remain effective. On macOS, run them outside a native sandbox, since the opencode familiar tests apply a seatbelt profile of their own. Linux needs `/proc` mounted in the same PID namespace as the test processes. Give Linux containers an init process, such as Docker's `--init`, to reap orphaned test children. With nvm, run from the repository root:
