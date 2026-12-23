@@ -111,34 +111,39 @@ export async function statusEnv(
   return (await statusSettings(run, cwd)).env;
 }
 
+function configEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  // GIT_CONFIG redirects git config alone, hiding settings other Git commands use.
+  delete env.GIT_CONFIG;
+
+  return env;
+}
+
 /** without a local clean filter, a working copy that matches the index after filtering can look modified. */
 export async function statusSettings(run: Run, cwd: string) {
-  const overrides = await filterless(run, cwd);
+  const env = configEnv();
+  const filtersDisabled = await disableLocalFilters(run, cwd, env);
+  env.GIT_NO_LAZY_FETCH = '1';
+  // older Git ignores GIT_NO_LAZY_FETCH, so transports stay disabled too
+  env.GIT_ALLOW_PROTOCOL = '';
 
-  return {
-    filtersDisabled: !!overrides,
-    env: {
-      ...(overrides ?? process.env),
-      GIT_NO_LAZY_FETCH: '1',
-      // older Git ignores GIT_NO_LAZY_FETCH, so transports stay disabled too
-      GIT_ALLOW_PROTOCOL: '',
-    },
-  };
+  return { filtersDisabled, env };
 }
 
 /**
- * blanks the filter drivers the repository's own config defines, since status runs a clean filter on a file whose stat
- * data changed; the user's own filters stay. an empty `process` stops `clean` too, and `required` would fail the read.
+ * status runs a clean filter on a file whose stat data changed. keep user filters and blank repository drivers.
+ * an empty `process` stops `clean` too, and `required` would fail the read.
  * set through the environment, since `-c` splits a name at its `=`. a name Node decoded lossily can't be set, so it throws.
  */
-async function filterless(
+async function disableLocalFilters(
   run: Run,
   cwd: string,
-): Promise<NodeJS.ProcessEnv | undefined> {
+  env: NodeJS.ProcessEnv,
+): Promise<boolean> {
   const { stdout } = await run(
     'git',
     ['config', '-z', '--name-only', '--show-scope', '--list'],
-    { cwd, timeout: 10_000 },
+    { cwd, timeout: 10_000, env },
   );
 
   const entries = stdout.split('\0');
@@ -158,10 +163,9 @@ async function filterless(
     drivers.add(name);
   }
 
-  if (!drivers.size) return undefined;
+  if (!drivers.size) return false;
 
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  let count = Number(process.env.GIT_CONFIG_COUNT) || 0;
+  let count = Number(env.GIT_CONFIG_COUNT) || 0;
 
   const set = (key: string, value: string) => {
     env[`GIT_CONFIG_KEY_${count}`] = key;
@@ -175,7 +179,7 @@ async function filterless(
 
   env.GIT_CONFIG_COUNT = String(count);
 
-  return env;
+  return true;
 }
 
 /** reads `git status --porcelain=v2 --branch`. */
@@ -915,9 +919,7 @@ export class RepositoryWatch {
    * for `includeIf.onbranch`. Git replaces a file to change it, so a change undone since still shows. '' when Git fails.
    */
   private async configStamp(): Promise<string> {
-    const env = { ...process.env };
-    // it redirects `git config` alone, not the remote reads gh makes
-    delete env.GIT_CONFIG;
+    const env = configEnv();
 
     const git = async (args: string[]) =>
       (await this.run('git', args, { cwd: this.cwd, timeout: 10_000, env }))
