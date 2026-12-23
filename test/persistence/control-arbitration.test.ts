@@ -224,6 +224,7 @@ function holdRemovalBound() {
     asked: asked.promise,
     end: () => ended.resolve(),
     restore: () => {
+      // restore before syncing so no named builtin export keeps the timer spy
       timer.mockRestore();
       syncBuiltinESMExports();
     },
@@ -259,7 +260,7 @@ function stallRemovals(held?: () => void) {
     return true;
   };
 
-  // restored before the sync, so no named builtin export keeps the timer spy
+  // restore rm before bound.restore syncs the named exports
   onTestFinished(() => {
     release.resolve();
     perl.release();
@@ -822,6 +823,226 @@ test('a version 2 request sent to a host that does not arbitrate is refused with
   assert.match(refused.message, /version 2/);
   assert.equal(calls, 0);
 });
+
+test('a version 1 client cannot infer a safe retry from a version 2 withdrawal reply', async () => {
+  const bound = await binding();
+  await files.mkdir(inbox(bound));
+  await files.mkdir(replies(bound));
+
+  vi.spyOn(files, 'readFile').mockImplementationOnce(
+    async (path) =>
+      `${JSON.stringify({ id: basename(String(path), '.json'), kind: 'not-handled' })}\n`,
+  );
+
+  await assert.rejects(
+    callControl(bound, { kind: 'peers' }),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.ok(!(error instanceof ControlWithdrawn));
+      assert.match(error.message, /result unknown/);
+      assert.equal((error.cause as Error).name, 'ZodError');
+
+      return true;
+    },
+  );
+});
+
+test('a version 2 client cannot write a request through a redirected inbox', async () => {
+  const bound = await binding();
+  const target = await scratch('witch-control-publication-');
+  await files.symlink(target, inbox(bound));
+  await files.mkdir(replies(bound));
+
+  await assert.rejects(
+    callControl(bound, { kind: 'peers' }, Date.now() - 1, undefined, true),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal((error.cause as NodeJS.ErrnoException).code, 'ELOOP');
+
+      return true;
+    },
+  );
+
+  assert.deepEqual(await entries(target), []);
+});
+
+test.runIf(process.platform === 'darwin')(
+  'a replacement inbox gets no temporary request after the client opens the directory',
+  async () => {
+    const bound = await binding();
+    const held = join(bound.directory, 'held');
+    await files.mkdir(inbox(bound));
+    await files.mkdir(replies(bound));
+    const open = files.open;
+
+    vi.spyOn(files, 'open').mockImplementationOnce(async (...args) => {
+      assert.equal(args[0], inbox(bound));
+      const directory = await open(...args);
+      await files.rename(inbox(bound), held);
+      await files.mkdir(inbox(bound));
+
+      return directory;
+    });
+
+    await assert.rejects(
+      callControl(bound, { kind: 'peers' }, Date.now() - 1, undefined, true),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.equal((error.cause as NodeJS.ErrnoException).code, 'ENOENT');
+
+        return true;
+      },
+    );
+
+    assert.deepEqual(await entries(inbox(bound)), []);
+    assert.deepEqual(await entries(held), []);
+  },
+);
+
+test('an inbox close failure after publication still lets the client receive the reply', async () => {
+  const bound = await binding();
+  await host(bound, async () => released);
+  const open = files.open;
+  let failed = false;
+
+  const spy = vi.spyOn(files, 'open').mockImplementation(async (...args) => {
+    const handle = await open(...args);
+
+    if (descriptorPath(String(args[0])) === inbox(bound)) {
+      spy.mockRestore();
+      const close = handle.close.bind(handle);
+
+      handle.close = async () => {
+        await close();
+        failed = true;
+
+        throw new Error('inbox close failed');
+      };
+    }
+
+    return handle;
+  });
+
+  const result = await callControl(
+    bound,
+    { kind: 'peers' },
+    undefined,
+    undefined,
+    true,
+  );
+
+  assert.ok(failed);
+  assert.equal(result.kind, 'released');
+});
+
+test('replacing the inbox after the temporary file opens cannot redirect publication', async () => {
+  const bound = await binding();
+  const held = join(bound.directory, 'held');
+  const target = await scratch('witch-control-publication-');
+  await files.mkdir(inbox(bound));
+  await files.mkdir(replies(bound));
+  const open = files.open;
+
+  const spy = vi
+    .spyOn(files, 'open')
+    .mockImplementation(async (...args: Parameters<typeof files.open>) => {
+      const handle = await open(...args);
+
+      try {
+        const path = descriptorPath(String(args[0]));
+
+        if (dirname(path) === inbox(bound) && path.endsWith('.tmp')) {
+          await files.rename(inbox(bound), held);
+          await files.symlink(target, inbox(bound));
+          await files.writeFile(join(target, basename(path)), 'untouched');
+        }
+
+        return handle;
+      } catch (error) {
+        await handle.close();
+
+        throw error;
+      }
+    });
+
+  syncBuiltinESMExports();
+
+  onTestFinished(() => {
+    spy.mockRestore();
+    syncBuiltinESMExports();
+  });
+
+  // the replaced inbox cannot confirm withdrawal
+  await assert.rejects(
+    callControl(bound, { kind: 'peers' }, Date.now() - 1, undefined, true),
+    /result unknown/,
+  );
+
+  const [name] = await entries(held);
+  assert.ok(name && name.endsWith('.json'));
+
+  const request = controlRequestSchema.parse(
+    JSON.parse(await files.readFile(join(held, name), 'utf8')),
+  );
+
+  assert.equal(name, `${request.id}.json`);
+  assert.deepEqual(request.action, { kind: 'peers' });
+  const outside = await entries(target);
+  assert.equal(outside.length, 1);
+  assert.ok(outside[0]!.endsWith('.tmp'));
+
+  assert.equal(
+    await files.readFile(join(target, outside[0]!), 'utf8'),
+    'untouched',
+  );
+});
+
+for (const redirect of ['symlink', 'directory'] as const)
+  test(`a version 2 re-notification cannot touch a replacement request through a new inbox ${redirect}`, async () => {
+    const bound = await binding();
+    await files.mkdir(inbox(bound));
+    await files.mkdir(replies(bound));
+    const target = await scratch('witch-control-touch-');
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const open = files.open;
+    let replacement = '';
+
+    vi.spyOn(files, 'open').mockImplementation(async (...args) => {
+      const path = descriptorPath(String(args[0]));
+
+      if (dirname(path) === replies(bound)) {
+        if (replacement) throw new Error('unexpected second reply poll');
+
+        await files.rename(inbox(bound), join(bound.directory, 'held'));
+
+        if (redirect === 'symlink') await files.symlink(target, inbox(bound));
+        else await files.mkdir(inbox(bound));
+
+        replacement = join(inbox(bound), basename(path));
+        await files.writeFile(replacement, 'untouched');
+        await files.utimes(replacement, 1, 1);
+        clock.mockReturnValue(101);
+      }
+
+      return open(...args);
+    });
+
+    await assert.rejects(
+      callControl(bound, { kind: 'peers' }, undefined, undefined, true),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /result unknown/);
+
+        if (redirect === 'symlink')
+          assert.equal((error.cause as NodeJS.ErrnoException).code, 'ELOOP');
+        else assert.match(error.message, /control request was replaced/);
+
+        return true;
+      },
+    );
+
+    assert.equal((await files.stat(replacement)).mtimeMs, 1000);
+  });
 
 test('a symlink planted at the reply path leaves a version 2 result unknown', async () => {
   // the deadline never passes, so the client is still polling when the link lands

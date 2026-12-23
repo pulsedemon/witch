@@ -1,10 +1,10 @@
 import { performance } from 'node:perf_hooks';
 import type { EventLoopUtilization } from 'node:perf_hooks';
 
-/** an exchange whose reply lands this long after its request's write began is recorded: a third of a control window. */
+/** record an exchange when syncing its reply finishes this long after the request write began. */
 export const slowExchange = 10_000;
 
-/** a change in the inbox, a settled handler, or a timer: an answered request's expiry, a failed read's retry, the watched fallback or the unwatched poll. */
+/** `timer` includes the initial scan and recovery after a watch error. */
 export type PassCause = 'change' | 'settled' | 'timer';
 
 export interface Pass {
@@ -37,7 +37,7 @@ export interface Exchange {
   loop: LoopSample;
 }
 
-/** one slow or expired exchange; step times are ms after its request's write began, and a step it never reached is absent. */
+/** step times are ms relative to the request write. a pass can start earlier. */
 export interface ControlTiming {
   action: string;
   version: number;
@@ -55,13 +55,13 @@ export interface ControlTiming {
   settled?: number;
   written?: number;
   synced?: number;
-  /** the event loop's active time from a sample `age` ms before the write began to the listing pass's start, `window` ms later. */
+  /** active time over the `window` ms ending at the listing pass's start. `age` is the write time minus the baseline sample time in ms, negative for a later sample. */
   loop: { active: number; window: number; age: number };
 }
 
 /**
- * event-loop utilization samples kept at most one a second for about four minutes, longer than any exchange lives. reading
- * libuv's idle counters needs no timer, so a host samples on its own events and its owner's existing tick.
+ * at most one sample per second keeps about four minutes of history at full capacity, enough for the default exchange windows.
+ * the host samples libuv's idle counters on its own events and its owner's tick to avoid a dedicated timer.
  */
 export class LoopSamples {
   private readonly samples: LoopSample[] = [];
