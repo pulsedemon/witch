@@ -283,20 +283,17 @@ export class TurnRunner {
     reports: readonly FamiliarReport[],
     signal: AbortSignal,
   ): Promise<FamiliarReport[]> {
-    const checked = new Map<
-      RetainedReview['checkTargets'],
-      Awaited<ReturnType<RetainedReview['checkTargets']>>
-    >();
+    type Check = RetainedReview['checkTargets'];
 
-    for (const { review } of reports) {
+    const checked = new Map<Check, Awaited<ReturnType<Check>>>();
+
+    for (const { review } of reports)
       if (review && !checked.has(review.checkTargets) && !signal.aborted)
         checked.set(review.checkTargets, await review.checkTargets(signal));
-    }
 
-    for (const [check, verdict] of checked) {
+    for (const [check, verdict] of checked)
       if (typeof verdict === 'function' && !signal.aborted)
         checked.set(check, await verdict());
-    }
 
     return reports.filter(({ name, review }) => {
       if (!review) return true;

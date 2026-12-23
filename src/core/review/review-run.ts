@@ -36,6 +36,7 @@ import {
   ExpandedReviewRefusal,
   type StagingKind,
 } from './review-staging.js';
+import { stagedTargets } from './staged-targets.js';
 import type { ReviewExpansion } from './expanded-review.js';
 import type { ReviewBatch } from './feedback-receipts.js';
 import {
@@ -857,6 +858,11 @@ async function runReview(
       if (beforeChecks)
         mechanicalDiff = await reviewDiff(beforeChecks, texts, signal);
 
+      const staged =
+        outgoingPatch !== undefined && tip && !conflict
+          ? await stagedTargets(root, cwd, tip, texts, outgoingPatch, signal)
+          : [];
+
       const checkedOut = committedCheckout ?? texts;
       const unreported = new Set(unsent(failures, texts).failures);
 
@@ -958,6 +964,7 @@ async function runReview(
             outgoingPatch,
             mechanicalDiff,
             expandable: allowExpansion,
+            staged,
             ...(context && {
               citationDirectory: relative(root, cwd),
               workingTree: !tip,
