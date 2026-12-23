@@ -9,6 +9,7 @@ import { pathToFileURL } from 'node:url';
 import {
   RepositoryWatch,
   parseStatus,
+  statusSettings,
 } from '../../../src/core/repository/repository.js';
 import { parsePullRequest } from '../../../src/core/repository/pull-requests.js';
 import {
@@ -18,10 +19,20 @@ import {
   view,
 } from '../../fixtures/repository.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { until } from '../../fixtures/within.js';
+import { onChange, until } from '../../fixtures/within.js';
 import { identity } from '../../fixtures/git.js';
 
 const execute = promisify(execFile);
+
+async function firstStatus(watch: RepositoryWatch) {
+  await onChange(
+    watch.subscribe,
+    () => watch.snapshot !== undefined,
+    'status read',
+  );
+
+  assert.equal(watch.snapshot?.branch, 'main');
+}
 
 test("Git's status counts staged, modified and untracked entries, and the branch's distance from its upstream", async () => {
   const root = await scratch('witch-repository-');
@@ -83,7 +94,7 @@ test("the watch's status read never runs the repository's fsmonitor command", as
   });
 
   try {
-    await until('status read', () => watch.snapshot?.branch === 'main');
+    await firstStatus(watch);
     await assert.rejects(access(marker), { code: 'ENOENT' });
   } finally {
     watch.close();
@@ -192,6 +203,35 @@ test.each([true, false])(
   },
 );
 
+test.each([false, true])(
+  'the status environment keeps repository config visible to later reads (local filter: %s)',
+  async (localFilter) => {
+    const cwd = await scratch('witch-repository-');
+    await execute('git', ['init', '--quiet'], { cwd });
+    await execute('git', ['config', 'test.source', 'repository'], { cwd });
+
+    if (localFilter)
+      await execute('git', ['config', 'filter.probe.clean', 'cat'], { cwd });
+
+    vi.stubEnv('GIT_CONFIG', '/dev/null');
+
+    try {
+      const { env, filtersDisabled } = await statusSettings(execute, cwd);
+      assert.equal(filtersDisabled, localFilter);
+
+      const { stdout } = await execute(
+        'git',
+        ['config', '--get', 'test.source'],
+        { cwd, env },
+      );
+
+      assert.equal(stdout.trim(), 'repository');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  },
+);
+
 test("the watch's status read runs no filter driver from the repository's config, and keeps the user's own config", async () => {
   const root = await scratch('witch-repository-');
   const work = join(root, 'work');
@@ -220,7 +260,7 @@ test("the watch's status read runs no filter driver from the repository's config
 
   // a `;` outside quotes starts a config comment
   await writeFile(global, `[filter "g"]\n\tclean = "touch '${kept}'; cat"\n`);
-  // `-c` would split `x=y`, a `(.+)` match drops the empty name, and `.` without the `s` flag stops at U+2028
+  // `-c` would split `x=y`, `(.*)` keeps the empty name, and `.` without the `s` flag stops at U+2028
   await git('config', 'filter.x=y.clean', filter);
   await git('config', 'filter.x=y.required', 'true');
   await git('config', 'filter..clean', filter);
@@ -232,12 +272,14 @@ test("the watch's status read runs no filter driver from the repository's config
     'a filter=x=y\nb filter=\nc filter=p\u2028q\ne filter=g\n',
   );
 
+  await writeFile(join(work, 'a'), 'x\n');
   const later = new Date(Date.now() + 60_000);
 
   for (const name of ['a', 'b', 'c', 'e'])
     await utimes(join(work, name), later, later);
 
   const inherited: Record<string, string> = {
+    GIT_CONFIG: '/dev/null',
     GIT_CONFIG_GLOBAL: global,
     GIT_CONFIG_COUNT: '1',
     GIT_CONFIG_KEY_0: 'status.showUntrackedFiles',
@@ -257,9 +299,10 @@ test("the watch's status read runs no filter driver from the repository's config
   });
 
   try {
-    await until('status read', () => watch.snapshot?.branch === 'main');
+    await firstStatus(watch);
     await assert.rejects(access(marker), { code: 'ENOENT' });
     await access(kept);
+    assert.equal(watch.snapshot?.modified, 1);
     assert.equal(watch.snapshot?.untracked, 0);
   } finally {
     watch.close();
@@ -319,7 +362,7 @@ test("a submodule's own filter driver never runs, and changes inside its work tr
   );
 
   try {
-    await until('status read', () => watch.snapshot?.branch === 'main');
+    await firstStatus(watch);
     await assert.rejects(access(marker), { code: 'ENOENT' });
     assert.equal(watch.snapshot?.modified, 0);
 
