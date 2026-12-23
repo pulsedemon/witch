@@ -8,6 +8,7 @@ import { ClaudeCommands } from '../../../src/agents/claude/commands.js';
 import {
   ownsCalls,
   reviewHold,
+  toolGuards,
 } from '../../../src/agents/claude/review-hold.js';
 import {
   acknowledgeInput,
@@ -606,4 +607,140 @@ test('a session given a hold refuses through its registered hooks without spendi
   } finally {
     await s.agent.close();
   }
+});
+
+const retry =
+  ' Witch refused this call once to tell you. Repeat it if it still applies.';
+
+/** the main agent's tool guard in a session whose pending memory recovery is `state.pending`. */
+function recoveryGuard(memoryDirectories: string[] = []) {
+  const state: {
+    pending?: { key: object; notice: string };
+    settling?: boolean;
+  } = {};
+
+  const guards = toolGuards(
+    {
+      cwd: '/checkout',
+      memoryDirectories,
+      checkoutReady: () => true,
+      memorySettling: () => !!state.settling,
+      memoryRecovery: () => state.pending,
+    },
+    () => false,
+    [],
+  );
+
+  const call = async (
+    input: object = {},
+    signal = new AbortController().signal,
+  ) =>
+    (
+      (await guards.PreToolUse[0]!.hooks[0]!(
+        {
+          hook_event_name: 'PreToolUse',
+          cwd: '/checkout',
+          tool_name: 'Bash',
+          tool_input: { command: 'pwd' },
+          ...input,
+        } as never,
+        undefined,
+        { signal },
+      )) as { hookSpecificOutput?: object }
+    ).hookSpecificOutput;
+
+  const told = (reason: string, context?: object) => ({
+    hookEventName: 'PreToolUse',
+    ...context,
+    permissionDecision: 'deny',
+    permissionDecisionReason: reason,
+  });
+
+  return { state, call, told };
+}
+
+test('a pending memory recovery refuses one call with its notice, also when reported again after a decision fails, and another recovery one more', async () => {
+  const g = recoveryGuard();
+  const first = { key: {}, notice: 'Notes conflict.' };
+  assert.equal(await g.call(), undefined);
+  g.state.pending = first;
+  assert.deepEqual(await g.call(), g.told('Notes conflict.' + retry));
+  assert.equal(await g.call(), undefined);
+  g.state.pending = undefined;
+  assert.equal(await g.call(), undefined);
+  g.state.pending = { ...first };
+  assert.equal(await g.call(), undefined);
+  g.state.pending = { key: {}, notice: 'Notes conflict.' };
+  assert.deepEqual(await g.call(), g.told('Notes conflict.' + retry));
+  assert.equal(await g.call(), undefined);
+});
+
+test('a session told only of a memory recovery still refuses one call with its notice', async () => {
+  const pending = { key: {}, notice: 'Notes conflict.' };
+
+  const guards = toolGuards(
+    { cwd: '/checkout', memoryDirectories: [], memoryRecovery: () => pending },
+    () => false,
+    [],
+  );
+
+  const call = () =>
+    guards.PreToolUse[0]!.hooks[0]!(
+      {
+        hook_event_name: 'PreToolUse',
+        cwd: '/checkout',
+        tool_name: 'Bash',
+        tool_input: { command: 'pwd' },
+      } as never,
+      undefined,
+      { signal: new AbortController().signal },
+    );
+
+  assert.deepEqual(await call(), {
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: 'Notes conflict.' + retry,
+    },
+  });
+
+  assert.deepEqual(await call(), {});
+});
+
+test("a subagent's call and a cancelled call leave the recovery notice for the main agent's next call", async () => {
+  const g = recoveryGuard();
+  g.state.pending = { key: {}, notice: 'Notes conflict.' };
+  assert.equal(await g.call({ agent_id: 'subagent' }), undefined);
+  assert.equal(await g.call({}, AbortSignal.abort()), undefined);
+  assert.deepEqual(await g.call(), g.told('Notes conflict.' + retry));
+});
+
+test("the recovery notice follows another guard's refusal, and that call's retry runs", async () => {
+  const g = recoveryGuard();
+  g.state.pending = { key: {}, notice: 'Notes conflict.' };
+  g.state.settling = true;
+
+  assert.deepEqual(
+    await g.call(),
+    g.told(
+      'Witch is saving memory, which takes a moment. Retry this call.\n\nNotes conflict.',
+    ),
+  );
+
+  g.state.settling = false;
+  assert.equal(await g.call(), undefined);
+});
+
+test('a call refused with the recovery notice keeps the context its memory warning carries', async () => {
+  const memory = await scratch('witch-recovery-notice-memory-');
+  await writeFile(join(memory, 'bad.md'), '---\nwarn-command: ([bad\n---\n');
+  const g = recoveryGuard([memory]);
+  g.state.pending = { key: {}, notice: 'Notes conflict.' };
+
+  assert.deepEqual(
+    await g.call(),
+    g.told('Notes conflict.' + retry, {
+      additionalContext: `Memory note ${join(memory, 'bad.md')} has an invalid warn-command ([bad: Invalid regular expression: /([bad/: Unterminated character class. Fix or remove it.`,
+    }),
+  );
 });

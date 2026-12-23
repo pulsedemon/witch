@@ -728,6 +728,8 @@ export interface SessionOptions {
   checkoutReady?: () => boolean | Promise<boolean>;
   /** Claude only: whether Witch is settling memory, when a run outside a turn may not use tools. */
   memorySettling?: () => boolean;
+  /** Claude only: what the agent is told about the pending memory recovery, once while `key` stays the same object. a key that was replaced must not come back, or its notice repeats. */
+  memoryRecovery?: () => { key: object; notice: string } | undefined;
   /** owned conversations use Witch's policy; isolated probes and answers retain native defaults. */
   automaticCompaction?: true;
   /**

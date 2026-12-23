@@ -9,14 +9,11 @@ interface Registration {
   hookCallbackIds: string[];
 }
 
-/** sends frames and hook callbacks to a scripted Claude as Claude Code would. `received` tells when a frame barrier arrived. */
-export async function hookDriver(
+/** sends hook callbacks to a scripted Claude through `emit`, the one frame writer its test numbers frames with. */
+export async function hookCalls(
   cwd: string,
-  child: ChildProcessWithoutNullStreams,
-  received: (name: string) => boolean | Promise<boolean>,
+  emit: ReturnType<typeof frameWriter>,
 ) {
-  const emit = frameWriter(cwd, received, child);
-
   const { hooks } = JSON.parse(
     await readFile(join(cwd, 'initialize.json'), 'utf8'),
   ) as { hooks: Record<string, Registration[] | undefined> };
@@ -64,6 +61,13 @@ export async function hookDriver(
 
   return { emit, hooks, hook };
 }
+
+/** sends frames and hook callbacks to a scripted Claude as Claude Code would. `received` tells when a frame barrier arrived. */
+export const hookDriver = (
+  cwd: string,
+  child: ChildProcessWithoutNullStreams,
+  received: (name: string) => boolean | Promise<boolean>,
+) => hookCalls(cwd, frameWriter(cwd, received, child));
 
 /** a session whose test sends hook callbacks to it. */
 export async function hookSession(options: Partial<SessionOptions>) {
