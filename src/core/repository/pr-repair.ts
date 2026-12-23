@@ -83,8 +83,10 @@ const pushRepair = (
   return `Choose the remote name or URL for git push and store it in the shell variable remote. Immediately before pushing, verify that gh pr view ${url} --json state,baseRefName,headRepositoryOwner,headRepository,headRefName,headRefOid shows the pull request open into ${base} with head ${branch} at ${commit} and that "$remote" has exactly one effective push URL pointing to that head repository. Prove ${commit} is an ancestor of the commit to push with GIT_GRAFT_FILE=/dev/null git --no-replace-objects merge-base --is-ancestor. Stop if either check fails. Pass "$remote" unchanged, even if Git rewrites its URL. Push only this repair's ${tip} once using git push --no-follow-tags --no-recurse-submodules ${lease} -- "$remote" ${refspec}. Replace the leading <verified-commit-id> inside the quotes with its full SHA. Use the lease solely to guard that fast-forward. If the lease fails, leave the repair unpushed and report it.`;
 };
 
-const foregroundReview =
-  "Finish the repair's checks in the foreground and request any required /review before this turn ends. Don't leave either step to a later run started by a background command's completion.";
+const requestReviewThisTurn =
+  "request any required /review before this turn ends. Don't leave either step to a later run started by a background command's completion.";
+
+const foregroundReview = `Finish the repair's checks in the foreground and ${requestReviewThisTurn}`;
 
 const verifyRepairHistory =
   'After the checks pass, verify that the outgoing history for the exact tip contains only this repair and its base merges.';
@@ -132,11 +134,11 @@ function checkSteps(pullRequest: MergeTarget, initial: boolean) {
     'For every push, with or without a merge, pin the full commit ID that passed the checks.',
     verifyRepairHistory,
     `Confirm that the checkout is still on ${branch} at that ID. Stop and leave the branch unpushed if either check fails. Repeat the checks and verification for every new tip. Use only the verified ID for review and push.`,
-    "Only then apply the push review rule's exemptions. No review is needed if the only changes are base merges without conflict edits, file deletions or both.",
+    "Only then apply the push review rule's exemptions.",
     'For a tip without a base merge, follow the ordinary push review rule and push without force.',
     'For a tip containing a base merge, use these push safeguards even when no review is required. Complete any required review before pushing.',
     pushRepair(pullRequest, 'verified tip'),
-    `If review is required, choose its mode by the first outgoing commit. If it does not merge ${base}, request ordinary review without --repair-head. If it merges ${base}, review the files the repair's own commits edit under the following repair instructions.`,
+    `If review is required, choose its mode by the first outgoing commit. If it does not merge ${base}, request ordinary review without --repair-head. If it merges ${base}, review every file the repair edits, including files edited during any base merge, under the following repair instructions.`,
     checkMergeCoverage,
     conflictReviewInstructions(commit),
   ].join(' ');
@@ -171,13 +173,13 @@ const stillBlocked = (pullRequest: MergeTarget) =>
 const blockedSteps = (pullRequest: MergeTarget) => {
   const { url, base } = pullRequest;
 
-  return `${fetchBase(pullRequest)} When the branch already contains that commit and this repair has merged nothing, report the missing result and stop. ${mergeBase(base, stillBlocked(pullRequest))} If a merge conflicts, abort it, report the conflict and stop. ${mergeChecks} Once those checks pass on the commit to push, and whether or not ${base} advanced, ${stillBlocked(pullRequest)}. ${pushRepair(pullRequest, 'merge commit')} After the push, before reporting the pull request ready, read gh pr view ${url} --json mergeStateStatus and require a successful CLEAN or HAS_HOOKS result.`;
+  return `Wait for the repair's checks to finish, then ${requestReviewThisTurn} ${fetchBase(pullRequest)} When the branch already contains that commit and this repair has merged nothing, report the missing result and stop. ${mergeBase(base, stillBlocked(pullRequest))} If a merge conflicts, abort it, report the conflict and stop. ${mergeChecks} Once those checks pass on the commit to push, and whether or not ${base} advanced, ${stillBlocked(pullRequest)}. Apply the push review rule's exemptions and complete any required review before pushing. ${pushRepair(pullRequest, 'merge commit')} After the push, before reporting the pull request ready, read gh pr view ${url} --json mergeStateStatus and require a successful CLEAN or HAS_HOOKS result.`;
 };
 
 function blockedRepairInstruction({ pullRequest }: Repair): string {
   const { url, commit, base } = pullRequest;
 
-  return `Witch started this turn to repair the blocked merge on your existing task's pull request ${url}: at head ${commit}, GitHub blocks the merge into ${base} though the checks it reported pass. This is not a new user request. First confirm that ${blockedGate(pullRequest)} and that the local branch is at ${commit}, and stop otherwise. Find every requirement that blocks the merge from the rules for ${base} and the check and code scanning results on the commit GitHub evaluates for each, ${commit} or the pull request's test merge commit. Continue only when the one thing blocking it is a required check or code scanning result with no result on the commit GitHub evaluates for it; for any other requirement, such as an approval, unresolved conversations, a deployment or a merge queue, or a result you can't verify there, report it and stop. ${untouched} ${blockedSteps(pullRequest)} ${boundaries} A merge of ${base} without conflict edits needs no /review. When the repair can't finish, keep the merge in the checkout unpushed and report the specific blocker. Report the missing result, the merge commit and the check results.`;
+  return `Witch started this turn to repair the blocked merge on your existing task's pull request ${url}: at head ${commit}, GitHub blocks the merge into ${base} though the checks it reported pass. This is not a new user request. First confirm that ${blockedGate(pullRequest)} and that the local branch is at ${commit}, and stop otherwise. Find every requirement that blocks the merge from the rules for ${base} and the check and code scanning results on the commit GitHub evaluates for each, ${commit} or the pull request's test merge commit. Continue only when the one thing blocking it is a required check or code scanning result with no result on the commit GitHub evaluates for it; for any other requirement, such as an approval, unresolved conversations, a deployment or a merge queue, or a result you can't verify there, report it and stop. ${untouched} ${blockedSteps(pullRequest)} ${boundaries} When the repair can't finish, keep the merge in the checkout unpushed and report the specific blocker. Report the missing result, the merge commit and the check results.`;
 }
 
 /**

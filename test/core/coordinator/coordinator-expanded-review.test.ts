@@ -333,6 +333,11 @@ async function expanding(
       assert.deepEqual(targets, ['behavior.ts']);
       assert.ok(brief.includes(outgoingPatch));
 
+      assert.match(
+        brief,
+        /Judging cause includes checking whether changes in the patch outside the targets break interactions[\s\S]*use line 0 of the first target/,
+      );
+
       const finding = {
         file: 'behavior.ts',
         line: 1,
