@@ -494,12 +494,13 @@ export class CodexSession implements AgentSession {
       skill && this.spellIndex.find(({ name }) => name === skill.name)?.path;
 
     const turn = this.beginTurn();
-    const thread = this.info.id;
     const review = this.options.reviewControlDirectory;
 
     try {
       await this.settings.saved;
       await this.configureCompaction();
+      // a reload of a thread without history replaces it, and its ID
+      const thread = this.info.id;
       const active = () => this.active(turn);
 
       const reports =
