@@ -10,7 +10,22 @@ Witch drives the Codex and Claude Code versions it pins, signed in under your ow
 
 ## Install
 
-Install Node.js (the version in `package.json` `engines`), pnpm and Git 2.43 or newer. `pnpm install` brings the pinned Claude Code, Codex and opencode. Sign in once with `pnpm exec codex login` and `node_modules/@anthropic-ai/claude-agent-sdk/../claude-agent-sdk-<platform>/claude auth login`, where `<platform>` is like `darwin-arm64`. Native installs share these logins.
+Install a Node.js version supported by [package.json](package.json), Git 2.43 or newer, Python 3 and the Xcode Command Line Tools. If `corepack` is missing (including on Node.js 26), [install Corepack](https://github.com/nodejs/corepack#installation). Lock observation requires macOS's `/usr/bin/perl` with its core `Fcntl` module.
+
+Use Corepack to run the project's pinned pnpm. Standalone pnpm can leave `fs-ext` without the `node-gyp` command it needs to compile. Run these commands from the Witch checkout.
+
+```sh
+corepack enable pnpm
+corepack pnpm install && pnpm build && pnpm install:cli
+```
+
+Witch runs `pnpm` directly for automatic updates and when `--spawn` sets up a worktree with a `pnpm-lock.yaml` file. Check that `command -v pnpm` and `command -v corepack` point into the same directory. If standalone pnpm takes precedence, move Corepack's directory ahead of it on `PATH` and check again.
+
+If installation fails with only `ELIFECYCLE`, run `corepack pnpm install --reporter=append-only` to see the failing script's output.
+
+`pnpm install:cli` writes the launcher to `~/.local/bin/witch` unless given another path. Put its directory on `PATH`.
+
+The install includes the pinned versions of Claude Code, Codex and opencode. Sign in once with `pnpm exec codex login` and `node_modules/@anthropic-ai/claude-agent-sdk/../claude-agent-sdk-<platform>/claude auth login`, where `<platform>` is like `darwin-arm64`. Native installs share these logins.
 
 Connecting OpenRouter authorizes Witch to send task context for every familiar it routes there, including plan and code reviews, without asking again for each launch. Choose "ZDR only" for "All other models" in OpenRouter's privacy settings and connect with `pnpm exec opencode auth login`. Witch then offers opencode for familiar launches that meet [its launch requirements](docs/rules.md#witch-commands-and-compaction).
 
@@ -28,13 +43,7 @@ Witch launches that share a state directory use a per-model lock to serialize ac
 
 VS Code handles file links other than images and memory editing, which needs it at `/Applications/Visual Studio Code.app`, and a signed-in `gh` adds the branch's pull request to the status line, or one whose branch the checkout left, when HEAD is detached or Witch confirms the checked-out branch has none, and no conflict is cached, and lets Witch clean up after it merges.
 
-Lock observation requires macOS's `/usr/bin/perl` with its core `Fcntl` module. Installing the native dependency requires Python 3 and Xcode Command Line Tools.
-
-```sh
-pnpm install && pnpm build && pnpm install:cli
-```
-
-`pnpm install:cli` writes the launcher to `~/.local/bin/witch` unless given another path; put its directory on `PATH`. Rerun `pnpm build` after changes, and `/restart` loads the new build into a running Witch's conversation. A built Witch shows `UPDATE AVAILABLE` at the right of its top row, when that row has room, once its checkout holds a build with different output or a different lockfile. When a built Witch finishes cleaning up after a merge into Witch's own repository, it also pulls and rebuilds this checkout, if this one sits on the base branch with nothing staged, modified or conflicted and the branch already contains its upstream or can fast-forward to it. If another Witch is rebuilding this checkout, the conversation waits for and reports that rebuild's result. Other checkout work skips the refresh with a notice.
+After changes to the Witch checkout, rerun `pnpm build`. Use `/restart` to load the new build into a running conversation. A built Witch shows `UPDATE AVAILABLE` at the right of its top row, when that row has room, once its checkout holds a build with different output or a different lockfile. When a built Witch finishes cleaning up after a merge into Witch's own repository, it also pulls and rebuilds this checkout, if this one sits on the base branch with nothing staged, modified or conflicted and the branch already contains its upstream or can fast-forward to it. If another Witch is rebuilding this checkout, the conversation waits for and reports that rebuild's result. Other checkout work skips the refresh with a notice.
 
 On macOS the installed launcher follows the Witch checkout when it moves on the same volume. A copy to another volume leaves the launcher on the original checkout; run `pnpm build && pnpm install:cli` from the copy to switch to it. Once the original's compiled entry is gone, or after a remount that renumbers the volume, the launcher names its missing target, and the same command from the new checkout repairs it. A launcher installed before this behavior keeps following only its recorded path until `pnpm install:cli` runs once. In each case, pass `pnpm install:cli` the launcher's path when it isn't the default, since it replaces only the path it writes.
 
@@ -70,14 +79,14 @@ The lifecycle, recovery rules and scope are defined in the [rules](docs/rules.md
 
 ## Development
 
-Checks run on macOS or Ubuntu 24.04 ARM without a native agent login. Witch remains a macOS application. Use the Node version in [.nvmrc](.nvmrc); [package.json](package.json) pins pnpm and owns the development scripts. On macOS, install the [native build prerequisites](#install). On Ubuntu, install `build-essential`, `python3`, `git`, `perl`, `procps`, `zsh` and `lsof`.
+Checks run on macOS or Ubuntu 24.04 ARM without a native agent login. Witch remains a macOS application. Use the Node version in [.nvmrc](.nvmrc) and check [Corepack's position on PATH](#install) after enabling pnpm. [package.json](package.json) defines the development scripts. On macOS, install the [native build prerequisites](#install). On Ubuntu, install `build-essential`, `python3`, `git`, `perl`, `procps`, `zsh` and `lsof`.
 
 Run checks as an ordinary user so permission assertions remain effective. On macOS, run them outside a native sandbox, since the opencode familiar tests apply a seatbelt profile of their own. Linux needs `/proc` mounted in the same PID namespace as the test processes. Give Linux containers an init process, such as Docker's `--init`, to reap orphaned test children. With nvm, run from the repository root:
 
 ```sh
 nvm install
 corepack enable pnpm
-pnpm install --frozen-lockfile
+corepack pnpm install --frozen-lockfile
 pnpm check
 ```
 
