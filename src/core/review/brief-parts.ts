@@ -57,7 +57,7 @@ export function briefParts(
   return briefs.length > 1 && briefs.every(fits) ? briefs : [whole];
 }
 
-/** each brief's file and its reviewers, one per route. brief k from 2 adds `-k` to those names, so an unsplit round keeps the old ones. */
+/** each brief's file and its reviewers, one per route. brief k from 2 adds `-k` to those names; the first brief takes no suffix. */
 export function briefReviewers(
   briefs: number,
   routes: readonly Routed[],
