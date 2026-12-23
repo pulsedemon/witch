@@ -15,7 +15,7 @@ import { reviewInstruction, type ReviewBatch } from './feedback-receipts.js';
 import type { PendingCapture, RequestBinding } from './request-binding.js';
 import type { ReviewedTargets, TargetDigests } from './review-files.js';
 import type { StagingKind } from './review-staging.js';
-import type { ReviewRequest } from './review-run.js';
+import type { ReviewRequest } from './review-host.js';
 import { stopLimit } from './review-streak.js';
 
 /** a finished review whose continuation waits for delivery to reopen. it holds the outcome, which goes with that turn. */
@@ -29,7 +29,8 @@ export interface ReviewContinuation {
   verification?: ReviewVerification;
   handoff?:
     | { kind: 'retry'; checkout?: ExpandedCheckout }
-    | { kind: 'successor'; tip?: string };
+    | { kind: 'successor'; tip?: string }
+    | { kind: 'correction'; instruction: string };
   /** this review's blocker stop reached the limit. */
   limit?: true;
   /** discovery sent only blockers for correction and the review did not settle. */
@@ -41,7 +42,7 @@ export interface ReviewReport {
   /** untrusted review text sent through the familiar-report channel. */
   text: string;
   check?: () => Promise<boolean>;
-  /** recheck the checkout at dispatch before sending a retry or successor's report. */
+  /** recheck the checkout at dispatch before sending the report of a retry, a successor or a refused correction. */
   handoff?: boolean;
   /** the native result once a bound turn sends the report. */
   receipt?: TurnResult;
@@ -78,14 +79,15 @@ export const reviewReport = ({
   handoff: !!handoff,
 });
 
-/** keep the evidence with the continuation even when a review stops partway through. */
+/** keep the evidence with the continuation even when a review stops partway through. `switching` runs when an ordinary review's correction is refused for usage, which leaves that refusal in `exhausted`. */
 export async function runRequestedReview(
   continuation: ReviewContinuation,
   { declined, outgoingPatch, expandedBase }: ReviewCarried,
   pending: PendingCapture | undefined,
   captured: Awaited<PendingCapture['read']>,
   run: (options: ReviewRequest) => Promise<boolean>,
-) {
+  switching?: () => void,
+): Promise<{ settled: boolean; blocked: boolean; exhausted?: TurnResult }> {
   const tip = captured?.tip;
   const batch = pending?.batch;
   const conflict = pending?.conflict;
@@ -133,6 +135,7 @@ export async function runRequestedReview(
   }
 
   let blocked = false;
+  let exhausted: TurnResult | undefined;
 
   const settled = await run({
     declined,
@@ -143,6 +146,16 @@ export async function runRequestedReview(
     finalCorrection: (digests) => (continuation.correctionDigests = digests),
     blockerStop: () => (blocked = true),
     deferredStop: () => (continuation.deferred = true),
+    // a feedback or repair continuation's own instruction treats an incomplete review as blocked
+    ...(switching &&
+      !batch &&
+      !conflict && {
+        correctionExhausted: (result, { instruction }) => {
+          exhausted = result;
+          continuation.handoff ??= { kind: 'correction', instruction };
+          switching();
+        },
+      }),
     screen,
     stagingFailed: (kind = 'committed review context') =>
       (continuation.stagingFailed = kind),
@@ -168,7 +181,7 @@ export async function runRequestedReview(
       base: settled ? expandedBase : undefined,
     };
 
-  return { settled, blocked };
+  return { settled, blocked, exhausted };
 }
 
 /** fixing them before the next review gives its reviewers new text to block on. */
@@ -197,6 +210,7 @@ export function continuationInstruction(
   }: { review?: ReviewBatch; repair?: Repair; pending: boolean },
 ): string {
   const retry = handoff?.kind === 'retry' ? handoff : undefined;
+  const correction = handoff?.kind === 'correction' ? handoff : undefined;
   const published = retry?.checkout?.published ? retry.checkout : undefined;
 
   let instruction =
@@ -206,9 +220,16 @@ export function continuationInstruction(
     instruction +=
       ' The previous runtime ran out of usage during this follow-up.';
 
+  if (correction)
+    instruction +=
+      " The previous runtime ran out of usage during this review's correction turn, so the review stopped before settling.";
+
   if (pending)
     instruction +=
       ' Another review is already pending. Leave its changes unpushed and end this turn for that review to run.';
+  else if (correction)
+    instruction +=
+      " The report holds the correction report prepared for that turn, and the previous runtime may have applied part of it. Check the working files and commits first. Then carry out that turn's instruction, quoted at the end, with two changes: its reply requirements no longer apply, and neither does any clause against starting a review. Once the corrections are done, request a fresh /review of the corrected contents under the push review rule, committing first only where that rule calls for it and there are changes to commit.";
   else if (retry)
     instruction +=
       ' Check the working files, commits and any actions already taken. Resume only unfinished work. Do not rerun the completed review.';
@@ -245,7 +266,9 @@ export function continuationInstruction(
   if (review)
     return `${instruction}\n\nThe review-feedback turn this continues had this instruction:\n${reviewInstruction(review)}`;
 
-  return repair
-    ? `${instruction}\n\n${repairContinuation(repair, limit)}`
+  if (repair) return `${instruction}\n\n${repairContinuation(repair, limit)}`;
+
+  return correction
+    ? `${instruction}\n\nThe refused correction turn had this instruction:\n${correction.instruction}`
     : instruction;
 }

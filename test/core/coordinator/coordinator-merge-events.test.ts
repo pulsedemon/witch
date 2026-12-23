@@ -21,7 +21,8 @@ import {
   git,
   pauseDiscovery,
 } from '../../fixtures/coordination.js';
-import { until, within } from '../../fixtures/within.js';
+import { when } from '../../fixtures/coordinator.js';
+import { within } from '../../fixtures/within.js';
 import { repositoryRead } from '../../fixtures/repository.js';
 
 const merged: PullRequest = {
@@ -41,10 +42,12 @@ const repository = (pullRequest = merged): Repository =>
     pullRequest,
   });
 
-async function observe(
-  client: { coordinator: Coordinator; coordination: SessionCoordination },
-  pullRequest = merged,
-): Promise<void> {
+interface Client {
+  coordinator: Coordinator;
+  coordination: SessionCoordination;
+}
+
+async function observe(client: Client, pullRequest = merged): Promise<void> {
   const { project } = await client.coordinator.memory.scopePaths(
     client.coordinator.snapshot.conversation!.cwd,
   );
@@ -59,6 +62,16 @@ const notices = (coordinator: Coordinator) =>
   coordinator.snapshot.items.filter(({ id }) =>
     id.startsWith('project-merge/'),
   );
+
+async function receiveMerge(source: Client, recipient: Client, count = 1) {
+  await source.coordination.events['publishing'];
+  recipient.coordination['tick']();
+
+  await when(
+    recipient.coordinator,
+    () => notices(recipient.coordinator).length === count,
+  );
+}
 
 const events = (context: string): MergeEvent[] => {
   const paragraph = context
@@ -83,11 +96,10 @@ test('busy and dirty observers publish once to open project peers without starti
   await observe(a);
   await observe(b);
 
-  await until(
-    'both notices',
-    () =>
-      notices(a.coordinator).length === 1 &&
-      notices(b.coordinator).length === 1,
+  await Promise.all(
+    [a, b].map(({ coordinator }) =>
+      when(coordinator, () => notices(coordinator).length === 1),
+    ),
   );
 
   assert.equal(a.coordinator.snapshot.phase, 'running');
@@ -110,7 +122,7 @@ test('native receipts and stable notices survive restart and a runtime switch', 
   const a = await f.start('A');
   const b = await f.start('B');
   await observe(a);
-  await until('recipient notice', () => notices(b.coordinator).length === 1);
+  await receiveMerge(a, b);
   const prompt = '  continue this task\nkeep the exact request  ';
   await b.coordinator.send(prompt);
   assert.equal(b.a.inputs.at(-1)!.prompt, prompt);
@@ -158,7 +170,7 @@ test('a merge arriving during a turn remains pending after that turn completes',
   const a = await f.start('A');
   const b = await f.start('B');
   await observe(a);
-  await until('first merge', () => notices(b.coordinator).length === 1);
+  await receiveMerge(a, b);
   const gate = new TurnGate();
   b.a.gate = gate;
   t.onTestFinished(() => gate.open());
@@ -173,7 +185,7 @@ test('a merge arriving during a turn remains pending after that turn completes',
   };
 
   await observe(a, second);
-  await until('second merge', () => notices(b.coordinator).length === 2);
+  await receiveMerge(a, b, 2);
 
   assert.deepEqual(
     events(b.a.inputs.at(-1)!.context!).map(({ pullRequest }) => pullRequest),
@@ -194,7 +206,7 @@ test('interruption and confirmed compaction retain events for the next native tu
   const f = await coordinationFixture(t.onTestFinished);
   const a = await f.start('A');
   await observe(a);
-  await until('merge notice', () => notices(a.coordinator).length === 1);
+  await when(a.coordinator, () => notices(a.coordinator).length === 1);
   a.a.interruptNext = true;
   await a.coordinator.send('interrupted delivery');
   const delivered = events(a.a.inputs.at(-1)!.context!);
@@ -213,7 +225,7 @@ test('conversation and project changes do not inherit another recipient scope', 
   const a = await f.start('A');
   const b = await f.start('B');
   await observe(a);
-  await until('merge notice', () => notices(b.coordinator).length === 1);
+  await receiveMerge(a, b);
   const recipient = b.coordinator.snapshot.conversation!.id;
   await b.coordinator.newConversation();
   await b.coordinator.send('new conversation');
@@ -275,8 +287,8 @@ test('an open recipient retains merges while its native activation is reconnecti
 
     await observe(source);
 
-    await until(
-      'merge published during reconnect',
+    await when(
+      source.coordinator,
       () => notices(source.coordinator).length === 1,
     );
 
@@ -316,8 +328,8 @@ test('idle origin changes use the current project for recipients and notices', a
 
   await observe(source);
 
-  await until(
-    'old project publication',
+  await when(
+    source.coordinator,
     () => notices(source.coordinator).length === 1,
   );
 
@@ -329,14 +341,8 @@ test('idle origin changes use the current project for recipients and notices', a
   };
 
   await observe(other, current);
-
-  await until(
-    'current project notice without a user turn',
-    () =>
-      notices(recipient.coordinator).some(({ text }) => text.includes('#31')),
-    500,
-  );
-
+  await receiveMerge(other, recipient);
+  assert.match(notices(recipient.coordinator)[0]!.text, /#31/);
   assert.equal(notices(recipient.coordinator).length, 1);
   assert.equal(recipient.a.inputs.length, 0);
   await recipient.coordinator.send('current project work');
@@ -357,19 +363,14 @@ test('merge notices leave memory recovery and queued user input intact', async (
   assert.equal(a.coordinator.snapshot.phase, 'recovery');
   await a.coordinator.send('queued user request');
   await observe(a);
-
-  await until(
-    'notice during recovery',
-    () => notices(a.coordinator).length === 1,
-  );
-
+  await when(a.coordinator, () => notices(a.coordinator).length === 1);
   assert.equal(a.coordinator.snapshot.phase, 'recovery');
   assert.deepEqual(a.coordinator.snapshot.queue, ['queued user request']);
   assert.equal(a.a.inputs.length, 1);
   await a.coordinator.recoverMemory('discard');
 
-  await until(
-    'queued turn',
+  await when(
+    a.coordinator,
     () => a.a.inputs.length === 2 && a.coordinator.snapshot.phase === 'idle',
   );
 
@@ -428,12 +429,7 @@ for (const name of ['codex', 'claude'] as const) {
 
     t.onTestFinished(stop);
     await observe(source);
-
-    await until(
-      'native recipient notice',
-      () => notices(recipient.coordinator).length === 1,
-    );
-
+    await receiveMerge(source, recipient);
     const prompt = '  exact native request  ';
     await within(recipient.coordinator.send(prompt), 10_000, 'native turn');
     assert.equal(recipient.coordinator.snapshot.phase, 'idle');
@@ -492,13 +488,11 @@ test('failed publication retries the captured observation after the source leave
   );
 
   await observe(source);
+  await source.coordination.events['publishing'];
 
-  await until(
-    'publication failure',
-    () =>
-      !!source.coordination.snapshot.error?.includes(
-        'merge publication unavailable',
-      ),
+  assert.match(
+    source.coordination.snapshot.error!,
+    /merge publication unavailable/,
   );
 
   source.coordination.updateRepository({
@@ -510,16 +504,16 @@ test('failed publication retries the captured observation after the source leave
   const late = await f.start('A');
   const project = await projectOf(source);
   ticks[0]!();
+  await source.coordination.events['publishing'];
 
-  await until(
-    'retried publication',
-    async () =>
-      (
-        await f.registry.mergeEvents(
-          project,
-          recipient.coordinator.snapshot.conversation!.id,
-        )
-      ).length === 1,
+  assert.equal(
+    (
+      await f.registry.mergeEvents(
+        project,
+        recipient.coordinator.snapshot.conversation!.id,
+      )
+    ).length,
+    1,
   );
 
   await recipient.coordination.context();
@@ -571,11 +565,7 @@ test("a followed pull request's merge is announced from another branch", async (
       }),
     );
 
-    await until(
-      'merge notice',
-      () => notices(followedPeer.coordinator).length === 1,
-    );
-
+    await receiveMerge(source, followedPeer);
     assert.deepEqual(notices(peer.coordinator), []);
     await followedPeer.coordinator.send('read the merge');
 
@@ -602,7 +592,7 @@ test("a followed pull request's merge is announced from another branch", async (
   // merges publish in the order observed, so this one arrives after any the update above recorded
   const own = { ...merged, number: 18, url: `${merged.url.slice(0, -2)}18` };
   await observe(source, own);
-  await until('the later merge', () => notices(peer.coordinator).length > 0);
+  await receiveMerge(source, peer);
   await peer.coordinator.send('read the merges');
 
   assert.deepEqual(
@@ -620,11 +610,7 @@ test('a merge publishes and control queries answer while another open conversati
   await f.start('C');
   await rename(join(f.root, 'C'), join(f.root, 'C-moved'));
   await observe(source);
-
-  await until(
-    'merge delivered',
-    () => notices(recipient.coordinator).length === 1,
-  );
+  await receiveMerge(source, recipient);
 
   assert.deepEqual(
     (await source.query()).peers.map(({ presence }) => presence.id),

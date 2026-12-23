@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { scriptedFixture } from '../../fixtures/claude-adapter.js';
+import { writeMarker } from '../../fixtures/codex-markers.js';
 import { within } from '../../fixtures/within.js';
 import {
   background,
@@ -587,4 +588,60 @@ test('a correlated refusal without native session state cannot establish memory 
   } finally {
     await f.session.close();
   }
+});
+
+test('Escape during background recovery waits for its cancellation receipt', async (t) => {
+  const f = await background();
+  t.onTestFinished(() => f.session.close());
+  await f.emit(idle);
+  await f.turn;
+  await f.emit(state('running'));
+  const next = f.session.send('waiting request');
+  await f.child.inputs(2);
+  const writes = vi.spyOn(f.child.stdin, 'write');
+  await writeFile(join(f.cwd, 'pause-interrupt'), '');
+  await f.emit(limit(), { ...failed, user_message_uuids: [] });
+  await f.child.reached('receipt-ready');
+  const stop = f.session.interrupt();
+  await writeMarker(f.cwd, 'release-interrupt');
+  await stop;
+  const outcome = await next;
+  assert.equal(outcome.status, 'interrupted');
+  assert.equal(outcome.exhausted, true);
+  assert.equal(outcome.inputUnread, true);
+
+  const requests = writes.mock.calls.map(
+    ([line]) => JSON.parse(String(line)).request,
+  );
+
+  assert.deepEqual(
+    requests.filter((request) => request?.subtype === 'interrupt'),
+    [{ subtype: 'interrupt', cancel_queued: true }],
+  );
+});
+
+test('background recovery keeps cancelled steers when Claude can still start the initial prompt', async (t) => {
+  const f = await background();
+  t.onTestFinished(() => f.session.close());
+  await f.emit(idle);
+  await f.turn;
+  await f.emit(state('running'));
+  const next = f.session.send('waiting request');
+  const initial = (await f.child.inputs(2))[1]!.uuid;
+  const steer = await f.steer('cancelled follow-up');
+
+  await writeFile(
+    join(f.cwd, 'receipt.json'),
+    JSON.stringify({
+      still_queued: [initial],
+      cancelled: [steer],
+    }),
+  );
+
+  await f.emit(limit(), { ...failed, user_message_uuids: [] });
+  const outcome = await next;
+  assert.equal(outcome.inputUnread, undefined);
+  assert.equal(outcome.exhausted, undefined);
+  assert.match(outcome.error!, /consumption could not be verified/);
+  assert.deepEqual(outcome.unread, ['cancelled follow-up']);
 });

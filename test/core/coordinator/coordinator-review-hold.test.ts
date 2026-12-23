@@ -10,7 +10,7 @@ import {
 import { hookDriver } from '../../fixtures/claude-hooks.js';
 import { coordinationFixture } from '../../fixtures/coordination.js';
 import { claudeRoute, harness } from '../../fixtures/review-harness.js';
-import { until } from '../../fixtures/within.js';
+import { when } from '../../fixtures/coordinator.js';
 
 test("the session's hold names the targets from the review's first read until it ends, its correction turn included", async (t) => {
   const h = await harness(t);
@@ -46,7 +46,7 @@ test('an edit a notification run attempts while reviewers read is refused, and t
 
   const skill = () => coordinator.snapshot.skills[0]?.name;
   const initial = coordinator.send('Start');
-  await until('the first reply', () => skill() === 'result-1');
+  await when(coordinator, () => skill() === 'result-1');
 
   const native = await hookDriver(
     source.cwd,
@@ -56,7 +56,7 @@ test('an edit a notification run attempts while reviewers read is refused, and t
 
   await native.emit(state('idle'));
   await initial;
-  await until('idle', () => coordinator.snapshot.phase === 'idle');
+  await when(coordinator, () => coordinator.snapshot.phase === 'idle');
   const plan = join(coordinator.snapshot.conversation!.cwd, 'plan.md');
   await writeFile(plan, 'one\ntwo\n');
   coordination.router = async () => ({ kind: 'route', routes: [claudeRoute] });
@@ -74,7 +74,7 @@ test('an edit a notification run attempts while reviewers read is refused, and t
       state('running'),
     );
 
-    await until('the native run', () => !!coordinator.snapshot.nativeRunning);
+    await when(coordinator, () => !!coordinator.snapshot.nativeRunning);
 
     attempt = await native.hook('PreToolUse', 1, {
       tool_name: 'Edit',
