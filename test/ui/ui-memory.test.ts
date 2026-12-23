@@ -1241,6 +1241,16 @@ test('unchecked notes require a distinct confirmation before discard', async () 
     ui.stdin.write('d');
     await settle();
     assert.deepEqual(calls, []);
+    ui.resize(18, 5);
+    await settle();
+    assert.match(ui.text(), /RESIZE/);
+    assert.doesNotMatch(ui.text(), /y DISCARD/);
+    ui.stdin.write('y');
+    await settle();
+    assert.deepEqual(calls, []);
+    ui.resize(100, 12);
+    await settle();
+    assert.match(ui.text(), /y DISCARD INCLUDING UNCHECKED FILES/);
     ui.stdin.write('y');
     await settle();
     assert.deepEqual(calls, [['recoverMemory', 'discard']]);

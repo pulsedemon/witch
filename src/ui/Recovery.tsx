@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
 import { Box, Text } from 'ink';
 import { ScrollPage } from './ScrollPage.js';
@@ -22,6 +22,11 @@ export function useDiscardPrompt(
   const fits =
     !!confirmation &&
     wrapLines(piped(warning), width).length <= hintLimit(height);
+
+  // a waiting view can come and go between two Ink frames.
+  useLayoutEffect(() => {
+    if (!fits || confirmation !== drawn.current) drawn.current = undefined;
+  }, [fits, confirmation]);
 
   useFrame(() => {
     drawn.current = fits ? confirmation : undefined;

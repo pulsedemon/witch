@@ -1122,8 +1122,8 @@ test('the next question in the same request owns the wheel only once drawn', asy
   assert.ok(!text().includes('Second question'), text());
 });
 
-const uncheckedNotes = () =>
-  fake({
+test('discard waits for Ink to draw the confirmation for unchecked notes', async () => {
+  const { app, calls, coordinator } = fake({
     phase: 'recovery',
     recovery: {
       kind: 'pending',
@@ -1135,43 +1135,29 @@ const uncheckedNotes = () =>
     },
   });
 
-test('discard waits for the whole warning to fit again after shrinking', async () => {
-  const { app, calls } = uncheckedNotes();
-  const ui = await mount(createElement(App, { coordinator: app, onExit() {} }));
-
-  try {
-    await advance(500);
-    await write(ui, 'd');
-    assert.match(ui.text(), /y DISCARD INCLUDING UNCHECKED FILES/);
-    await change(() => ui.resize(18, 5));
-    assert.match(ui.text(), /RESIZE/);
-    assert.doesNotMatch(ui.text(), /y DISCARD/);
-    await write(ui, 'y');
-    assert.deepEqual(calls, []);
-    await change(() => ui.resize(100, 12));
-    assert.match(ui.text(), /y DISCARD INCLUDING UNCHECKED FILES/);
-    await write(ui, 'y');
-    assert.deepEqual(calls, [['recoverMemory', 'discard']]);
-  } finally {
-    await change(ui.unmount);
-  }
-});
-
-test('discard waits for Ink to draw the confirmation for unchecked notes', async () => {
-  const { app, calls } = uncheckedNotes();
-
-  const { send, flush, text } = await interactive(
-    createElement(App, { coordinator: app, onExit() {} }),
-    100,
-    12,
-  );
-
+  const view = () => createElement(App, { coordinator: app, onExit() {} });
+  const { ui, send, flush, text } = await interactive(view(), 100, 12);
   await advance(500);
 
   await change(() => {
     flushSync(() => send(DOWN));
     flushSync(() => send('d'));
     assert.match(text(), /d DISCARD/);
+    send('y');
+  });
+
+  assert.deepEqual(calls, []);
+  await flush();
+  assert.match(text(), /y DISCARD INCLUDING/);
+
+  await change(() => {
+    flushSync(() => send(DOWN));
+
+    for (const nativeRunning of [true, false]) {
+      coordinator.publish({ nativeRunning });
+      flushSync(() => ui.rerender(view()));
+    }
+
     send('y');
   });
 
