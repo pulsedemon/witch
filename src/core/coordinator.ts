@@ -414,6 +414,7 @@ export class Coordinator {
         report: (error) => this.report(error),
         operate: (operation) => this.operate('running', operation),
         notice: this.notice,
+        workspace: () => this.workspace!,
         reviews: this.fileReviews,
         review: (argument, request) => this.review(argument, request),
       },
@@ -1052,7 +1053,7 @@ export class Coordinator {
       retain:
         request?.retain ?? ((text) => this.turns.retain(record.id, [text])),
       turn: (correction, delivered) =>
-        this.turns.reviewCorrection(correction, delivered),
+        this.delivery.reviewTurns.correction(correction, delivered),
       operate: (rounds) => this.operate('running', rounds),
       idle: () => !this.snapshot.error && this.snapshot.phase === 'idle',
     });

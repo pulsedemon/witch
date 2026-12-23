@@ -1,6 +1,5 @@
 import { turnNotice, type TurnNotice } from './conversation-output.js';
 import { submitShell, turnSubmission } from './runtime/submission.js';
-import { settleMemory } from './memory-settlement.js';
 import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { aborted, errorMessage } from '../errors.js';
@@ -30,7 +29,6 @@ import {
   type ReviewReport,
 } from './review/review-continuation.js';
 import type { RetainedReview } from './review/retained-review.js';
-import type { Correction } from './review/review.js';
 import {
   reviewInstruction,
   type ReviewBatch,
@@ -394,42 +392,6 @@ export class TurnRunner {
     private readonly feedback: FeedbackController,
     private readonly coordination?: SessionCoordination,
   ) {}
-
-  /** the turn's final answer once it and its memory publication settle. */
-  async reviewCorrection(
-    { instruction, report, check }: Correction,
-    delivered?: () => void,
-  ): Promise<string | undefined> {
-    const conversation = this.host.conversation();
-
-    const done = await this.run(instruction, 'correction', {
-      silent: 'correction',
-      delivered,
-      report: { text: report, check },
-    });
-
-    if (
-      done?.status !== 'completed' ||
-      this.host.cancelled() ||
-      this.host.halted() ||
-      conversation.activity
-    )
-      return;
-
-    const settled = await this.link.settlement.run((beside) =>
-      settleMemory(this.host.workspace(), beside),
-    );
-
-    if (!settled) return;
-
-    const { recovery, failure } = settled;
-
-    if (failure) this.host.notice(`Memory publication failed: ${failure}`);
-
-    // a stop or error during memory settlement also ends the review.
-    if (!recovery && !failure && !this.host.cancelled() && !this.host.halted())
-      return done.final ?? done.text;
-  }
 
   /** a turn that never delivered its input returns its batch unsent, so the batch waits for a later attempt. */
   async handleFeedback(batch: ReviewBatch): Promise<TurnResult | undefined> {

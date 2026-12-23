@@ -1,10 +1,6 @@
 import { dirname } from 'node:path';
 import { joinStops, NativeStop, stopDeadline } from '../agents/shutdown.js';
-import type {
-  AgentStopOptions,
-  ReportDelivery,
-  TurnResult,
-} from '../agents/types.js';
+import type { AgentStopOptions, TurnResult } from '../agents/types.js';
 import { errorMessage } from '../errors.js';
 import { replyMargin } from '../persistence/control.js';
 import { controlWindow } from '../persistence/control-window.js';
@@ -27,6 +23,7 @@ import {
 } from './review/review-lifetime.js';
 import { interruptibleRead } from './review/review-files.js';
 import type { Attachments } from './attachments.js';
+import { deliverFamiliarReport } from './familiar-report-delivery.js';
 import type { Compaction } from './compaction.js';
 import type { SessionCoordination } from './coordination/coordination.js';
 import type { ReviewCarried } from './coordination/coordination-state.js';
@@ -40,6 +37,7 @@ import {
 import type { RetainedReview } from './review/retained-review.js';
 import type { FileReviews, ReviewRequest } from './review/review-run.js';
 import { ReviewStreak } from './review/review-streak.js';
+import { ReviewTurns } from './review/review-turns.js';
 import type { MergeContinuation } from './repository/merge-continuation.js';
 import type { PullRequestRepair } from './repository/pr-repair.js';
 import { unbound } from './repository/review-ownership.js';
@@ -63,9 +61,10 @@ import type { RuntimeSwitch } from './runtime-switch.js';
 import type { SessionLink } from './session-link.js';
 import type { Snapshot } from './snapshot.js';
 import type { ConversationRecord } from './state.js';
+import type { Workspace } from '../memory/workspace.js';
 import type { TurnRunner } from './turn-runner.js';
 
-interface DeliveryHost extends ComposerHost {
+export interface DeliveryHost extends ComposerHost {
   task(): Promise<unknown> | undefined;
 
   opening(): boolean;
@@ -86,6 +85,8 @@ interface DeliveryHost extends ComposerHost {
 
   operate(operation: () => Promise<void>): Promise<void>;
 
+  workspace(): Workspace;
+
   reviews: Pick<
     FileReviews,
     'request' | 'requested' | 'takeRequest' | 'active'
@@ -97,6 +98,7 @@ interface DeliveryHost extends ComposerHost {
 
 export class PromptDelivery {
   readonly composer: QueueComposer;
+  readonly reviewTurns: ReviewTurns;
   /** prompts taken from the queue's head whose user row isn't saved yet. */
   private taken: Pending[] = [];
   /** prompts `send` is admitting, which neither steered nor queued yet. */
@@ -152,6 +154,12 @@ export class PromptDelivery {
 
       if (resume || restored) this.drainAfter(true);
     });
+
+    this.reviewTurns = new ReviewTurns(
+      { ...host, conversation: host.current },
+      turns,
+      link,
+    );
 
     if (coordination)
       coordination.requestReview = this.requestReview.bind(this);
@@ -1069,81 +1077,27 @@ export class PromptDelivery {
     return this.automaticHeld && this.turns.pendingFamiliarReports.length > 0;
   }
 
-  async familiarReport(
+  familiarReport(
     record: ConversationRecord,
     name: string,
     report: string,
     signal: AbortSignal,
     source: 'Familiar report' | RetainedReview,
   ): Promise<void> {
-    if (signal.aborted || this.host.closed() || this.host.record() !== record)
-      return;
-
-    const review = source === 'Familiar report' ? undefined : source;
-    const label = review ? 'File review' : 'Familiar report';
-    const text = `${label} from ${name}:\n${report}`;
-    const entry = { text, name, review };
-    const inbox = this.turns.beginReport(record.id);
-
-    try {
-      const session = this.link.session;
-      const activity = record.activity;
-
-      const eligible = () =>
-        !this.host.closed() &&
-        !this.host.opening() &&
-        !signal.aborted &&
-        this.host.record() === record &&
-        this.link.session === session &&
-        record.activity === activity &&
-        !this.runtimes.reviewSwitchPending &&
-        !this.automaticHeld &&
-        !this.host.cancelled() &&
-        this.turns.turnOpen &&
-        this.host.snapshot().phase === 'running' &&
-        (this.runtimes.continuing || !this.host.snapshot().pendingModel);
-
-      let consumed = false;
-
-      if (session?.steerReport && eligible()) {
-        const checking = AbortSignal.any([signal, this.turns.reportSignal]);
-
-        if (
-          review &&
-          !(await this.turns.freshReports(inbox, [entry], checking)).length
-        )
-          return;
-
-        if (!checking.aborted && eligible()) {
-          let outcome: ReportDelivery;
-
-          try {
-            outcome = await session.steerReport(text);
-          } catch {
-            outcome = 'unconfirmed';
-          }
-
-          if (outcome === 'unconfirmed') {
-            this.turns.reportNotice(
-              inbox,
-              `Could not confirm delivery of the ${label.toLowerCase()} from ${name}.\n${report}`,
-            );
-
-            return;
-          }
-
-          consumed = outcome === 'consumed';
-        }
-      }
-
-      if (!consumed) inbox.pending.push(entry);
-
-      this.turns.reportNotice(inbox, `${label} received from ${name}`);
-
-      if (!consumed && this.host.record()?.id === record.id) this.drainAfter();
-    } finally {
-      this.turns.endReport(inbox);
-    }
+    return deliverFamiliarReport(
+      {
+        host: this.host,
+        turns: this.turns,
+        link: this.link,
+        runtimes: this.runtimes,
+        wake: () => this.drainAfter(),
+      },
+      record,
+      name,
+      report,
+      signal,
+      source,
+    );
   }
 
   drainAfter(releasedHold = false): void {

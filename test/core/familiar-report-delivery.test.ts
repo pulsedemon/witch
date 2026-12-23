@@ -220,6 +220,7 @@ function fixture(
       replied: no,
       userRow: () => noop,
       notice: noop,
+      workspace: () => workspace as unknown as Workspace,
       reviews: {
         active: false,
         request: noop,
