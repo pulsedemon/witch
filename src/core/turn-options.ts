@@ -31,5 +31,5 @@ export interface TurnOptions extends TurnNotice {
 
 export type CompactOptions = Pick<
   TurnOptions,
-  'queued' | 'bound' | 'continues' | 'placement'
+  'queued' | 'bound' | 'continues' | 'placement' | 'reviewPrompt'
 >;

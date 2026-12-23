@@ -1,19 +1,32 @@
-import { realpath } from 'node:fs/promises';
-import { resolve, sep } from 'node:path';
+import { lstat, realpath } from 'node:fs/promises';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import type {
   HookCallback,
   HookCallbackMatcher,
   HookJSONOutput,
 } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
+import { unlessGone } from '../../persistence/json.js';
 import type { ReviewHold, SessionOptions } from '../types.js';
 import { memoryWarnings, toolTarget } from './memory-warnings.js';
 import { pendingInput } from './turn.js';
 import type { Turn } from './turn.js';
 
 const background = z.object({ run_in_background: z.literal(true) });
-/** the file a path names once links resolve, or the path itself for one that doesn't exist yet. */
-const canonical = (path: string) => realpath(path).catch(() => path);
+
+/** stop at a dangling link so a new note can't inherit permission from the link's parent. */
+async function destination(path: string): Promise<string | undefined> {
+  try {
+    let existing = path;
+
+    while (existing !== sep && !(await unlessGone(lstat(existing))))
+      existing = dirname(existing);
+
+    return join(await realpath(existing), relative(existing, path));
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * whether a turn makes the calls: from sending its input until its result, an interrupt, or Claude Code refusing,
@@ -55,18 +68,15 @@ const whileWanted = <T>(
   });
 
 /**
- * keeps a running /review's files as its reviewers read them. a call no turn owns, which only a run Claude Code
- * started on its own makes, is refused until the review ends when it edits one of them or runs a shell command. the
- * review's correction turn edits freely, but a shell command it launches in the background, and a Monitor command,
- * is refused. a foreground command Claude Code moves to the background later is not caught. a turn answering a
- * prompt sent while the reviewers run reads freely, and its shell commands and edits outside memory are refused.
+ * guard review targets even outside a turn because Claude Code can start a run on its own.
+ * the hook can't catch a foreground command Claude Code moves to the background later.
  */
 export function reviewHold(
   held: () => ReviewHold | undefined,
   turnOpen: () => boolean,
   /** runs only for a call the hold lets through, so a refusal here spends no memory warning. */
   otherwise: HookCallback | undefined,
-  lookup = canonical,
+  lookup = destination,
   checkoutReady?: SessionOptions['checkoutReady'],
   memorySettling?: SessionOptions['memorySettling'],
   memoryDirectories: readonly string[] = [],
@@ -81,7 +91,7 @@ export function reviewHold(
     `A /review is reading ${names.join(', ')}. Edits to those files and every shell command are refused until it ends. Leave the files and the checked-out commit as they are, and take this work up again on a later prompt.`;
 
   const reading =
-    'A /review is still running, so this turn can read and answer but not write. Edits outside memory and every shell command are refused until it ends. Take this work up again on a later prompt.';
+    'While /review runs, this turn can read, answer, and edit memory. Edits outside memory and every shell command are refused until it ends. Take this work up again on a later prompt.';
 
   const foreground = ({ names }: ReviewHold) =>
     `Run this command in the foreground. A /review reads ${names.join(', ')} again when this turn ends, and a command still running then could change them.`;
@@ -97,8 +107,10 @@ export function reviewHold(
     if (!target) return undefined;
 
     if ('paths' in target) {
+      const requested = target.paths.map((path) => resolve(cwd, path));
+
       const paths = await whileWanted(
-        Promise.all(target.paths.map((path) => lookup(resolve(cwd, path)))),
+        Promise.all(requested.map(lookup)),
         () => !held(),
         signal,
       );
@@ -119,18 +131,18 @@ export function reviewHold(
 
         if (!held()?.prompt) return undefined;
 
-        // a file not created yet keeps its path as written, so it is matched against the directories as written too
-        const directories = [...(memory ?? []), ...memoryDirectories];
-
         return paths?.every((path) =>
-          directories.some((directory) => path.startsWith(directory + sep)),
+          memory?.some(
+            (directory) => directory && path?.startsWith(directory + sep),
+          ),
         )
           ? undefined
           : reading;
       }
 
       // a cancelled call never ran its lookups to the end, so it stays refused
-      return !paths || paths.some((path) => hold.paths.includes(path))
+      return !paths ||
+        paths.some((path, i) => hold.paths.includes(path ?? requested[i]!))
         ? waiting(hold)
         : undefined;
     }
@@ -235,7 +247,7 @@ export function toolGuards(
       options.reviewHold ?? (() => undefined),
       turnOpen,
       warnings,
-      canonical,
+      destination,
       options.checkoutReady,
       options.memorySettling,
       options.memoryDirectories,

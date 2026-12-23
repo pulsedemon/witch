@@ -501,15 +501,30 @@ class GitBytes {
   }
 }
 
-function rawGit(root: string, args: readonly string[], signal: AbortSignal) {
+/** `release` gives a stop its own deadline even after an earlier stop without one. */
+type CommitSource = {
+  kind: 'committed review context' | 'build source';
+  release?: AbortSignal;
+};
+
+function rawGit(
+  root: string,
+  args: readonly string[],
+  signal: AbortSignal,
+  source?: CommitSource,
+) {
   const { input, output, finished, close } = streamCommand(
     'git',
     ['--no-replace-objects', ...args],
     {
       cwd: root,
-      env: reviewGitEnv(),
+      env:
+        source?.kind === 'build source'
+          ? { ...process.env, GIT_TERMINAL_PROMPT: '0' }
+          : reviewGitEnv(),
       timeout: 60_000,
       signal,
+      ...(source?.release && { release: source.release }),
     },
   );
 
@@ -679,8 +694,9 @@ export async function* gitRecords(
   args: readonly string[],
   signal: AbortSignal,
   track?: (finished: Promise<void>) => void,
+  source?: CommitSource,
 ) {
-  const { input, output, finished, close } = rawGit(root, args, signal);
+  const { input, output, finished, close } = rawGit(root, args, signal, source);
   const stdout = new GitBytes(output[Symbol.asyncIterator]());
   track?.(finished);
   input.end();
@@ -711,6 +727,7 @@ async function* treeEntries(
   signal: AbortSignal,
   track?: (finished: Promise<void>) => void,
   paths: readonly string[] = [],
+  source?: CommitSource,
 ) {
   for await (const record of gitRecords(
     root,
@@ -723,6 +740,7 @@ async function* treeEntries(
     ],
     signal,
     track,
+    source,
   )) {
     const tab = record.indexOf('\t');
     const [mode = '', , oid = ''] = record.slice(0, tab).split(' ');
@@ -793,18 +811,15 @@ export async function checkRepairTree(
 }
 
 /** stage raw regular blobs without checkout filters, archive attributes or links outside the commit. */
-export async function committedReviewContext(
+export async function stageCommit(
   root: string,
   tip: string,
   directory: string,
   signal: AbortSignal,
+  source: CommitSource,
   track?: (finished: Promise<void>) => void,
 ) {
-  const write = await contextWriter(
-    directory,
-    'committed review context',
-    signal,
-  );
+  const write = await contextWriter(directory, source.kind, signal);
 
   await withGitBlobs(
     root,
@@ -815,6 +830,8 @@ export async function committedReviewContext(
         tip,
         signal,
         track,
+        [],
+        source,
       )) {
         if (!regular(mode)) continue;
 
@@ -823,6 +840,7 @@ export async function committedReviewContext(
       }
     },
     track,
+    source,
   );
 }
 
@@ -836,11 +854,13 @@ async function withGitBlobs<T>(
     ) => Promise<{ size: number; bytes: AsyncIterable<Buffer> }>,
   ) => Promise<T>,
   track?: (finished: Promise<void>) => void,
+  source: CommitSource = { kind: 'committed review context' },
 ): Promise<T> {
   const { input, output, finished, close } = rawGit(
     root,
     ['cat-file', '--batch'],
     signal,
+    source,
   );
 
   const stdout = new GitBytes(output[Symbol.asyncIterator]());
@@ -863,7 +883,7 @@ async function withGitBlobs<T>(
         size < 0
       )
         throw new ExpandedReviewRefusal(
-          `The committed review context could not read ${path}.`,
+          `The ${source.kind} could not read ${path}.`,
         );
 
       return { size, bytes: stdout.blob(size) };

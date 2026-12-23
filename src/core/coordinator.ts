@@ -567,7 +567,7 @@ export class Coordinator {
 
       if (!this.record) items.push(...this.snapshot.items);
 
-      this.turns.selectReportInbox(this.record?.id, files.record.id);
+      this.turns.reports.select(this.record?.id, files.record.id);
       this.files = files;
       this.record = files.record;
       this.feedback.activate();
@@ -1048,7 +1048,7 @@ export class Coordinator {
       models: () => this.snapshot.models,
       notice: this.notice,
       display: this.output.display,
-      contextCleanup: () => this.turns.reviewContextCleanup(record.id),
+      contextCleanup: () => this.turns.reports.contextCleanup(record.id),
       retainedReport: (...report) =>
         this.delivery.familiarReport(record, ...report),
       ...request,

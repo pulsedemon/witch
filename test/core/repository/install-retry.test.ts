@@ -14,6 +14,11 @@ import { join } from 'node:path';
 import timers from 'node:timers/promises';
 import { onTestFinished, test, vi } from 'vitest';
 import { NativeStop } from '../../../src/agents/shutdown.js';
+import {
+  gitIn,
+  guardBuild,
+} from '../../../src/core/repository/checkout-git.js';
+import * as staging from '../../../src/core/review/expanded-review.js';
 import { runCommand } from '../../../src/core/repository/command.js';
 import * as locks from '../../../src/persistence/lock.js';
 import { quote } from '../../../src/shell.js';
@@ -25,7 +30,7 @@ import {
 } from '../../../src/core/repository/install-refresh.js';
 import type { Run } from '../../../src/core/repository/repository.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { merge, merged } from '../../fixtures/merged.js';
+import { merge, merged, refreshStep, withGit } from '../../fixtures/merged.js';
 import { git } from '../../fixtures/git.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
 import {
@@ -49,7 +54,7 @@ async function installed() {
   const calls: string[] = [];
 
   const run: Run = async (_, args) => {
-    calls.push(args[0]!);
+    calls.push(refreshStep(args));
 
     return { stdout: '' };
   };
@@ -282,7 +287,7 @@ test.each(['index.lock', 'HEAD.lock'])(
 );
 
 test.each(['index.lock', 'HEAD.lock', 'MERGE_HEAD', 'switch'])(
-  'a %s during install leaves the build pending',
+  'the build stays pending when the checkout changes or locks during install (%s)',
   async (change) => {
     const { install, recorded, run, calls, rebuilt } = await installed();
     const progress: InstallProgress = {};
@@ -610,7 +615,7 @@ test('a retry whose build fails after its install returns the failure, posts not
       (text) => posted.push(text),
       {
         run: (_, args) =>
-          args[0] === 'build'
+          args[2] === 'exec'
             ? Promise.reject(new Error('Command failed: pnpm build'))
             : Promise.resolve({ stdout: '' }),
       },
@@ -871,7 +876,7 @@ test.each(['install', 'revision notice'])(
             throw abort.signal.reason;
           }
 
-          if (args[0] === 'build') abort.abort();
+          if (args[2] === 'exec') abort.abort();
 
           return { stdout: '' };
         },
@@ -912,7 +917,7 @@ test('a build cannot settle a newer request stopped before admission', async () 
   const finish = Promise.withResolvers<void>();
 
   const leader = refreshInstall(install, 'main', async (_, args) => {
-    if (args[0] === 'build') {
+    if (args[2] === 'exec') {
       entered.resolve();
       await finish.promise;
     }
@@ -1059,6 +1064,183 @@ test('a fresh request waiting for a previous build to publish stays recorded if 
   }
 });
 
+test('a patch edit hidden from the live index during staging fails the build and consumes the request', async () => {
+  const patch = 'patches/ink.patch';
+  const { root, origin } = await merged({ [patch]: 'verified\n' });
+  const install = join(root, 'install');
+  await git(root, 'clone', origin, install);
+  await git(install, 'update-index', '--assume-unchanged', patch);
+  const stage = staging.stageCommit;
+
+  vi.spyOn(staging, 'stageCommit').mockImplementationOnce(async (...args) => {
+    await stage(...args);
+    await writeFile(join(install, patch), 'local\n');
+  });
+
+  await assert.rejects(
+    refreshInstall(install, 'main', async (_, args) => {
+      assert.equal(refreshStep(args), 'install');
+
+      return { stdout: '' };
+    }),
+    /wasn't rebuilt: Git's index reports patches\/ink\.patch unchanged, but the files differ from [0-9a-f]{8}\.$/,
+  );
+
+  assert.equal(await retryDue(install), undefined);
+  assert.equal(await readFile(join(install, patch), 'utf8'), 'local\n');
+  assert.equal(await git(install, 'diff', '--name-only'), '');
+});
+
+test('a lockfile edit git status reports during staging leaves the install pending', async () => {
+  const { root, origin } = await merged({ 'pnpm-lock.yaml': 'verified\n' });
+  const install = join(root, 'install');
+  await git(root, 'clone', origin, install);
+  const stage = staging.stageCommit;
+
+  vi.spyOn(staging, 'stageCommit').mockImplementationOnce(async (...args) => {
+    await stage(...args);
+    await writeFile(join(install, 'pnpm-lock.yaml'), 'local\n');
+  });
+
+  const progress: InstallProgress = {};
+
+  const result = await refreshInstall(
+    install,
+    'main',
+    async (_, args) => {
+      assert.equal(refreshStep(args), 'install');
+
+      return { stdout: '' };
+    },
+    { progress },
+  );
+
+  assert.match(result, /isn't clean/);
+  assert.equal(progress.installed, undefined);
+  assert.equal(await retryDue(install), undefined);
+  await git(install, 'checkout', '--', 'pnpm-lock.yaml');
+  assert.equal(await retryDue(install), 'main');
+});
+
+for (const phase of ['preparation', 'cleanup'])
+  test(`close releases the caller while the snapshot guard is held during ${phase}`, async ({
+    signal,
+  }) => {
+    const { install } = await installed();
+    const head = await git(install, 'rev-parse', 'HEAD');
+    const lock = join(install, '.git/index.lock');
+
+    const guard = watchGuard(install, (child) =>
+      child.spawnargs.includes(lock),
+    );
+
+    onTestFinished(guard.close);
+    const stop = new AbortController();
+    const closing = new AbortController();
+    const root = await scratch('witch-held-guard-');
+    const marker = join(root, 'ready');
+    await writeFile(marker, '');
+    const cleanup = Promise.withResolvers<void>();
+    const preparing = phase === 'preparation';
+
+    const ready = preparing
+      ? written(marker, async () => !!(await readFile(marker, 'utf8')), signal)
+      : cleanup.promise;
+
+    const run = () =>
+      guardBuild(
+        gitIn(install, stop.signal),
+        'main',
+        head,
+        async ({ input }) => {
+          assert.ok(!preparing);
+          guard.child().kill('SIGSTOP');
+          input.once('close', cleanup.resolve);
+        },
+        closing.signal,
+      );
+
+    const result = preparing
+      ? withGit(
+          root,
+          ['update-ref'],
+          `
+if (args.includes('--stdin')) {
+  process.kill(process.ppid, 'SIGSTOP');
+  writeFileSync(${JSON.stringify(marker)}, 'ready');
+  process.stdin.resume();
+  return;
+}
+`,
+          run,
+        )
+      : run();
+
+    let directory: string;
+
+    try {
+      await Promise.race([
+        ready,
+        result.then(() => assert.fail('guard exited before the hold')),
+      ]);
+
+      directory = await readFile(lock, 'utf8');
+      stop.abort();
+      closing.abort(new NativeStop({ deadline: performance.now() }));
+      await assert.rejects(result, (error) => error === stop.signal.reason);
+      assert.equal(await exists(directory), true);
+    } finally {
+      guard.child().kill('SIGCONT');
+    }
+
+    await guard.exited();
+    assert.equal(await exists(directory), false);
+    assert.equal(await exists(lock), false);
+  });
+
+test('cancellation while staging a blob removes the source and leaves the refresh pending', async () => {
+  const { install, calls, run, recorded } = await installed();
+  const stop = new AbortController();
+  const write = files.writeFile;
+  let interrupted = false;
+
+  const staging = vi
+    .spyOn(files, 'writeFile')
+    .mockImplementation(async (...args) => {
+      if (String(args[0]).startsWith(join(install, 'dist.source-'))) {
+        interrupted = true;
+        stop.abort();
+      }
+
+      return write(...args);
+    });
+
+  syncBuiltinESMExports();
+
+  try {
+    await assert.rejects(
+      refreshInstall(install, 'main', run, { signal: stop.signal }),
+      (error) => error === stop.signal.reason,
+    );
+  } finally {
+    staging.mockRestore();
+    syncBuiltinESMExports();
+  }
+
+  assert.ok(interrupted);
+  assert.deepEqual(calls, ['install']);
+  assert.deepEqual(await recorded(), ['main']);
+
+  assert.equal(
+    (await readdir(install)).some((name) => name.startsWith('dist.source-')),
+    false,
+  );
+
+  await assert.rejects(files.stat(join(install, '.git/index.lock')), {
+    code: 'ENOENT',
+  });
+});
+
 test("a close during the build returns at its deadline, stays recorded, and leaves the checkout locked until the build's member exits", async ({
   signal,
 }) => {
@@ -1080,8 +1262,9 @@ test("a close during the build returns at its deadline, stays recorded, and leav
   );
 
   onTestFinished(indexGuard.close);
-  const guard = watchGuard(install);
-  onTestFinished(guard.close);
+  let guard: ReturnType<typeof watchGuard> | undefined;
+  let source: string | undefined;
+  onTestFinished(() => guard?.close());
   onTestFinished(() => endMembers(log));
   const stop = new AbortController();
   const close = new AbortController();
@@ -1094,10 +1277,14 @@ test("a close during the build returns at its deadline, stays recorded, and leav
     (text) => posted.push(text),
     {
       closing: close.signal,
-      run: async (_, args, options) =>
-        args[0] === 'build'
-          ? runCommand('sh', ['-c', memberScript(log)], options)
-          : { stdout: '' },
+      run: async (_, args, options) => {
+        if (args[2] !== 'exec') return { stdout: '' };
+
+        source = join(options.cwd, 'source');
+        guard = watchGuard(options.cwd);
+
+        return runCommand('sh', ['-c', memberScript(log)], options);
+      },
     },
   );
 
@@ -1149,6 +1336,8 @@ test("a close during the build returns at its deadline, stays recorded, and leav
     }
   };
 
+  assert.ok(guard && source);
+  assert.equal(await exists(join(source, '.gitignore')), true);
   await checkLocks(true);
   assert.equal(await exists(indexLock), true);
   const head = await git(install, 'rev-parse', 'HEAD');
@@ -1157,6 +1346,7 @@ test("a close during the build returns at its deadline, stays recorded, and leav
   await guard.exited();
   await checkLocks(false);
   await indexGuard.exited();
+  await assert.rejects(files.stat(source), { code: 'ENOENT' });
   assert.equal(await exists(indexLock), false);
   await git(install, 'update-ref', 'HEAD', head, head);
   assert.equal(await retryDue(install), 'main');

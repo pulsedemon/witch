@@ -22,13 +22,10 @@ import {
 import type { FeedbackController } from './review/feedback-controller.js';
 import {
   continuationInstruction,
-  deferredInstruction,
   reviewInput,
   reviewReport,
   type ReviewContinuation,
-  type ReviewReport,
 } from './review/review-continuation.js';
-import type { RetainedReview } from './review/retained-review.js';
 import {
   reviewInstruction,
   type ReviewBatch,
@@ -53,6 +50,7 @@ import {
 import { repairInstruction, type Repair } from './repository/pr-repair.js';
 import type { Conflict } from './repository/repository.js';
 import type { SessionLink } from './session-link.js';
+import { ReportInboxes } from './report-inbox.js';
 import type { RuntimeSwitch } from './runtime-switch.js';
 import type { TurnPlacement } from './handoff.js';
 import type { Snapshot } from './snapshot.js';
@@ -71,19 +69,6 @@ import {
 import type { CompactOptions, TurnOptions } from './turn-options.js';
 import { purposes, unsentInput, type TurnKind } from './turn-purposes.js';
 import { sameProject } from './answer-project.js';
-
-interface FamiliarReport extends Pick<ReviewReport, 'text' | 'deferred'> {
-  review?: RetainedReview;
-  name: string;
-}
-
-interface ReportInbox {
-  heldOnLeave?: boolean;
-  conversation: string;
-  pending: FamiliarReport[];
-  notices: string[];
-  inFlight: number;
-}
 
 interface TurnHost {
   balance: RuntimeSwitch['balance'];
@@ -154,8 +139,7 @@ export class TurnRunner {
   /** the turn in flight replies to a `!` command, so the prompts queued behind it wait for a later turn. */
   answeringCommand = false;
   private readonly pendingContext = new Map<string, string[]>();
-  private readonly familiarReports = new Map<string, ReportInbox>();
-  private reportPause = new AbortController();
+  readonly reports: ReportInboxes;
   private openTurns = 0;
   private readonly resends = new Set<Promise<void>>();
 
@@ -166,199 +150,6 @@ export class TurnRunner {
       : undefined;
   }
 
-  get reportSignal(): AbortSignal {
-    return this.reportPause.signal;
-  }
-
-  holdReports(held: boolean): void {
-    if (held) this.reportPause.abort();
-    else if (this.reportPause.signal.aborted)
-      this.reportPause = new AbortController();
-  }
-
-  selectReportInbox(previous: string | undefined, next: string): void {
-    const leaving = previous && this.familiarReports.get(previous);
-
-    if (leaving) leaving.heldOnLeave = this.reportSignal.aborted;
-
-    this.holdReports(this.familiarReports.get(next)?.heldOnLeave === true);
-  }
-
-  get pendingFamiliarReports(): readonly FamiliarReport[] {
-    return this.familiarReports.get(this.host.conversation().id)?.pending ?? [];
-  }
-
-  beginReport(id: string): ReportInbox {
-    let inbox = this.familiarReports.get(id);
-
-    if (!inbox) {
-      inbox = { conversation: id, pending: [], notices: [], inFlight: 0 };
-      this.familiarReports.set(id, inbox);
-    }
-
-    inbox.inFlight++;
-
-    return inbox;
-  }
-
-  endReport(inbox: ReportInbox): void {
-    inbox.inFlight--;
-    this.releaseReportInbox(inbox);
-  }
-
-  private releaseReportInbox(inbox: ReportInbox): void {
-    if (
-      !inbox.inFlight &&
-      !inbox.pending.length &&
-      !inbox.notices.length &&
-      this.familiarReports.get(inbox.conversation) === inbox
-    )
-      this.familiarReports.delete(inbox.conversation);
-  }
-
-  reviewContextCleanup(id: string) {
-    const inbox = this.beginReport(id);
-
-    return (removing: Promise<void>, directory: string) =>
-      removing
-        .catch((error: unknown) =>
-          this.reportNotice(
-            inbox,
-            `Could not remove the staged review directory ${directory}: ${errorMessage(error)}`,
-          ),
-        )
-        .finally(() => this.endReport(inbox));
-  }
-
-  reportNotice(inbox: ReportInbox, notice: string): void {
-    // clear detaches the inbox, including receipts still waiting on the native session.
-    if (this.familiarReports.get(inbox.conversation) !== inbox) return;
-
-    if (
-      this.host.conversation().id === inbox.conversation &&
-      !this.host.files().closed
-    )
-      this.host.notice(notice);
-    else inbox.notices.push(notice);
-  }
-
-  showReportNotices(id: string): void {
-    const inbox = this.familiarReports.get(id);
-
-    if (inbox?.notices.length) {
-      for (const notice of inbox.notices.splice(0)) this.host.notice(notice);
-
-      this.releaseReportInbox(inbox);
-    }
-  }
-
-  async freshReports(
-    inbox: ReportInbox,
-    reports: readonly FamiliarReport[],
-    signal: AbortSignal,
-  ): Promise<FamiliarReport[]> {
-    type Check = RetainedReview['checkTargets'];
-
-    const checked = new Map<Check, Awaited<ReturnType<Check>>>();
-
-    for (const { review } of reports)
-      if (review && !checked.has(review.checkTargets) && !signal.aborted)
-        checked.set(review.checkTargets, await review.checkTargets(signal));
-
-    for (const [check, verdict] of checked)
-      if (typeof verdict === 'function' && !signal.aborted)
-        checked.set(check, await verdict());
-
-    return reports.filter(({ name, review }) => {
-      if (!review) return true;
-
-      const problem = checked.get(review.checkTargets);
-
-      if (typeof problem !== 'string') return true;
-
-      this.reportNotice(
-        inbox,
-        `Review stopped: ${name} ${problem} · report ${review.reportFile}`,
-      );
-
-      return false;
-    });
-  }
-
-  private reserveFamiliarReports(
-    inbox: ReportInbox,
-    signal: AbortSignal,
-    blocked: () => boolean,
-    reportsOnly: boolean,
-  ) {
-    inbox.inFlight++;
-    let batch = inbox.pending.splice(0);
-    let prepared = false;
-
-    // context can arrive before stale reports drop out, so positions cannot identify the deferred outcomes.
-    const tag = batch.some(({ deferred }) => deferred)
-      ? `deferred-review-${randomUUID()}`
-      : undefined;
-
-    const refresh = async () => {
-      if (signal.aborted || blocked()) return false;
-
-      batch = await this.freshReports(inbox, batch, signal);
-
-      return (
-        !signal.aborted && (!reportsOnly || batch.length > 0) && !blocked()
-      );
-    };
-
-    return {
-      instruction:
-        tag &&
-        `Apply this rule only to review outcomes enclosed in <${tag}> and </${tag}> in the attached reports. ${deferredInstruction}`,
-      retained: batch.some(({ review }) => review),
-      // a report-only move can write context before it asks for reports.
-      beforeContext: reportsOnly ? () => prepared || refresh() : undefined,
-      prepare: async (): Promise<readonly string[] | false> => {
-        if (!(await refresh())) return false;
-
-        prepared = true;
-
-        return batch.map(({ text, deferred }) =>
-          deferred ? `<${tag}>\n${text}\n</${tag}>` : text,
-        );
-      },
-      settle: (result: TurnResult) => {
-        try {
-          if (!prepared) inbox.pending.unshift(...batch);
-          else if (batch.length)
-            this.settleFamiliarReports(inbox, batch, result);
-        } finally {
-          this.endReport(inbox);
-        }
-      },
-    };
-  }
-
-  private settleFamiliarReports(
-    inbox: ReportInbox,
-    sent: FamiliarReport[],
-    result: TurnResult,
-  ): void {
-    const delivery =
-      result.familiarReportDelivery ??
-      (result.inputUnsent || result.inputUnread
-        ? 'unread'
-        : result.status === 'completed'
-          ? 'consumed'
-          : 'unconfirmed');
-
-    if (delivery === 'unread') inbox.pending.unshift(...sent);
-    else if (delivery === 'unconfirmed')
-      this.reportNotice(
-        inbox,
-        `Could not confirm delivery of the completed familiar reports.\n${sent.map(({ text }) => text).join('\n\n')}`,
-      );
-  }
-
   constructor(
     private readonly host: TurnHost,
     private readonly memory: Memory,
@@ -367,7 +158,9 @@ export class TurnRunner {
     private readonly usage: AccountUsage,
     private readonly feedback: FeedbackController,
     private readonly coordination?: SessionCoordination,
-  ) {}
+  ) {
+    this.reports = new ReportInboxes(host);
+  }
 
   /** a turn that never delivered its input returns its batch unsent, so the batch waits for a later attempt. */
   async handleFeedback(batch: ReviewBatch): Promise<TurnResult | undefined> {
@@ -444,7 +237,7 @@ export class TurnRunner {
     let result: TurnResult | undefined;
     let parked = false;
     let feedbackFinished = false;
-    const stop = this.reportSignal;
+    const stop = this.reports.signal;
 
     try {
       await this.steerableTurn(async () => {
@@ -519,20 +312,7 @@ export class TurnRunner {
       return { result };
     } finally {
       // the parked review owns the report until its instruction is current and can run.
-      if (!parked) this.retainReport(conversation, report);
-    }
-  }
-
-  /** unsent and unread outcomes stay in the inbox with their deferral rule. */
-  retainReport(id: string, { text, deferred, receipt }: ReviewReport): void {
-    const inbox = this.beginReport(id);
-    const entry = { text, deferred, name: '/review' };
-
-    try {
-      if (receipt) this.settleFamiliarReports(inbox, [entry], receipt);
-      else inbox.pending.push(entry);
-    } finally {
-      this.endReport(inbox);
+      if (!parked) this.reports.retain(conversation, report);
     }
   }
 
@@ -654,14 +434,25 @@ export class TurnRunner {
 
     if (usage !== undefined && usage >= compactAt) {
       this.host.publish({ phase: 'compacting' });
-      const compacted = await this.compact(scope, options);
 
-      if (compacted.status !== 'completed' && !compacted.inputUnsent)
+      const compacted = await this.compact(scope, options).finally(() => {
+        // a review prompt runs inside the review's operation, which resets the phase only when the review ends
+        if (
+          options.reviewPrompt !== undefined &&
+          !this.host.cancelled() &&
+          this.host.snapshot().phase === 'compacting'
+        )
+          this.host.publish({ phase: 'running' });
+      });
+
+      if (
+        this.host.snapshot().phase === 'compacting' &&
+        (compacted.status === 'completed' || compacted.inputUnsent)
+      )
+        this.host.publish({ phase: 'running' });
+
+      if (compacted.status !== 'completed' || compacted.inputUnsent)
         return compacted;
-
-      this.host.publish({ phase: 'running' });
-
-      if (compacted.inputUnsent) return compacted;
 
       if (held()) return unsentInput();
     }
@@ -949,7 +740,7 @@ export class TurnRunner {
       let announced = false;
       const selected = conversation.sessions[activity.agent]?.nextTurnChoice;
       const choice = answer || kind === 'handoff' ? undefined : selected;
-      let reports: ReturnType<TurnRunner['reserveFamiliarReports']> | undefined;
+      let reserved: ReturnType<ReportInboxes['reserve']> | undefined;
       let shellHeld = false;
 
       try {
@@ -969,7 +760,7 @@ export class TurnRunner {
           // a hold can't stop the reply to a command that already ran
           const blocked = () => command === undefined && held();
           const unavailable = () => over() || blocked();
-          const checking = this.reportSignal;
+          const checking = this.reports.signal;
 
           // a read published during an awaited check can have replaced the one that confirmed the pull request
           const lost = () =>
@@ -1014,7 +805,7 @@ export class TurnRunner {
 
           while (ready && !contextCurrent()) ready = await rebuild();
 
-          const inbox = this.familiarReports.get(conversation.id);
+          const inbox = this.reports.get(conversation.id);
 
           const eligible =
             kind === 'turn' &&
@@ -1042,8 +833,8 @@ export class TurnRunner {
             let watch: ClaimPolicyWatch | undefined;
 
             const withReportInstruction = (text?: string) =>
-              reports?.instruction
-                ? [text, reports.instruction].filter(Boolean).join('\n\n')
+              reserved?.instruction
+                ? [text, reserved.instruction].filter(Boolean).join('\n\n')
                 : text;
 
             const recovery = answer // answers run in a separate process, so only their project check needs cleanup here
@@ -1074,7 +865,7 @@ export class TurnRunner {
 
             try {
               if (eligible)
-                reports = this.reserveFamiliarReports(
+                reserved = this.reports.reserve(
                   inbox,
                   checking,
                   unavailable,
@@ -1082,7 +873,7 @@ export class TurnRunner {
                 );
 
               const turnContext = withReportInstruction(input.context);
-              const beforeContext = reports?.beforeContext;
+              const beforeContext = reserved?.beforeContext;
 
               const dispatch = () => {
                 if (unavailable() || (bound && checking.aborted)) return false;
@@ -1129,10 +920,10 @@ export class TurnRunner {
                 refreshContext: recovery.refreshContext,
                 canDispatch:
                   placement || canDispatch || typed ? dispatch : undefined,
-                ...(reports
+                ...(reserved
                   ? {
-                      familiarReports: reports.prepare,
-                      reportsAfterPlacement: reports.retained,
+                      familiarReports: reserved.prepare,
+                      reportsAfterPlacement: reserved.retained,
                     }
                   : report && reviewInput(report, checked)),
                 purpose: purposes[kind],
@@ -1185,7 +976,7 @@ export class TurnRunner {
         result = { ...result, inputUnsent: true };
 
       this.recordExhaustion(activity, result);
-      reports?.settle(result);
+      reserved?.settle(result);
 
       const vetoed =
         result.inputUnsent && (placement?.vetoed || closedBeforeStart());
@@ -1272,15 +1063,15 @@ export class TurnRunner {
 
       // rollback or operation settlement must keep the notes' author until the destination is quiet.
       if (!vetoed)
-        await this.finishActivity(
-          activity,
-          this.compaction.failure ?? result,
-          queued && kind === 'turn' && !this.compaction.failure
-            ? ownsWrites
-            : undefined,
-          bound || continues,
-          shellHeld && !this.host.cancelled(),
-        );
+        await this.finishActivity(activity, this.compaction.failure ?? result, {
+          ownsWrites:
+            queued && kind === 'turn' && !this.compaction.failure
+              ? ownsWrites
+              : undefined,
+          bound: bound || continues,
+          shellHeld: shellHeld && !this.host.cancelled(),
+          pendingReviewPrompt: reviewPrompt !== undefined && back,
+        });
 
       if (result.status === 'completed' && !answer && !back) {
         if (contextCurrent()) {
@@ -1329,7 +1120,7 @@ export class TurnRunner {
 
   private async compactActivity(
     read: MemoryScope | undefined,
-    { queued, bound, continues, placement }: CompactOptions,
+    { queued, bound, continues, placement, reviewPrompt }: CompactOptions,
   ): Promise<TurnResult> {
     const { activity, scope } = await this.host.beginActivity('turn', read);
 
@@ -1363,10 +1154,17 @@ export class TurnRunner {
 
     this.recordExhaustion(activity, result);
 
+    // a compaction before a review prompt ends before the prompt is sent, so the prompt stays queued and the review keeps running; a stop halts below.
     if (result.status !== 'failed')
-      this.host.failed(result.status !== 'completed');
+      this.host.failed(
+        result.status !== 'completed' && reviewPrompt === undefined,
+      );
 
-    await this.finishActivity(activity, result, undefined, bound || continues);
+    await this.finishActivity(activity, result, {
+      bound: bound || continues,
+      pendingReviewPrompt: reviewPrompt !== undefined,
+    });
+
     await this.host.save();
 
     if (!this.host.cancelled()) return result;
@@ -1395,9 +1193,17 @@ export class TurnRunner {
   private async finishActivity(
     activity: Activity,
     result: TurnResult,
-    ownsWrites?: () => boolean,
-    bound = false,
-    shellHeld = false,
+    {
+      ownsWrites,
+      bound = false,
+      shellHeld = false,
+      pendingReviewPrompt = false,
+    }: {
+      ownsWrites?: () => boolean;
+      bound?: boolean;
+      shellHeld?: boolean;
+      pendingReviewPrompt?: boolean;
+    } = {},
   ): Promise<void> {
     const conversation = this.host.conversation();
     const completed = result.status === 'completed';
@@ -1407,7 +1213,11 @@ export class TurnRunner {
       this.host.notice(result.error ?? 'Turn interrupted');
 
       // a terminal failure drops any successor review this follow-up has already admitted
-      if (result.status === 'failed' && !(bound && result.exhausted))
+      if (
+        result.status === 'failed' &&
+        !(bound && result.exhausted) &&
+        !pendingReviewPrompt
+      )
         this.host.failed(true);
     }
 
@@ -1451,6 +1261,6 @@ export class TurnRunner {
 
   forget(id: string): void {
     this.pendingContext.delete(id);
-    this.familiarReports.delete(id);
+    this.reports.forget(id);
   }
 }

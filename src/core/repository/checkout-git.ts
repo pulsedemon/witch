@@ -14,7 +14,7 @@ import type { FileHandle } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
-import { joinStops, signalGroup } from '../../agents/shutdown.js';
+import { joinStops, signalGroup, stopOptions } from '../../agents/shutdown.js';
 import { aborted, errorMessage, Refusal } from '../../errors.js';
 import { tryOpenLocked } from '../../persistence/lock.js';
 import { unlessGone } from '../../persistence/json.js';
@@ -24,6 +24,7 @@ import { parseStatus, statusArgs } from './repository.js';
 import type { Repository, Run } from './repository.js';
 import { branchInOperation } from './branch-operations.js';
 import { checkoutFiles } from './checkout-recovery.js';
+import { holdIndex } from './lock-guard.js';
 import { runCommand } from './command.js';
 
 /** a password prompt would draw over the TUI, and nothing could answer it. */
@@ -902,21 +903,6 @@ async function advanceCheckout(
   }
 }
 
-/** the builder can die before spawning the guard. keep index.lock with Git until the last writer closes its pipe. */
-const holdIndex = `
-use Fcntl qw(O_WRONLY O_CREAT O_EXCL);
-my $lock = shift;
-$SIG{TERM} = sub {};
-sysopen(my $file, $lock, O_WRONLY | O_CREAT | O_EXCL, 0600) or do {
-  if ($!{EEXIST}) { print "index busy\\n"; exit 0; }
-  die "cannot acquire index lock: $!";
-};
-my $result = system { $ARGV[0] } @ARGV;
-unlink $lock or die "cannot release index lock: $!";
-exit 127 if $result == -1;
-exit (($result & 127) ? 128 + ($result & 127) : $result >> 8);
-`;
-
 type BuildGuard = NonNullable<Parameters<Run>[2]['checkout']>;
 
 /** the guard inherits Git's input. EOF aborts the transaction only after the last build member exits. */
@@ -924,7 +910,8 @@ export async function guardBuild(
   git: Git,
   base: string,
   head: string,
-  build: (guard: BuildGuard) => Promise<void>,
+  build: (guard: BuildGuard, snapshot: string) => Promise<'moved' | void>,
+  closing?: AbortSignal,
 ) {
   checkObjectId(head);
   const indexLock = (await gitPath(git, 'index')) + '.lock';
@@ -957,13 +944,52 @@ export async function guardBuild(
     diagnostic += chunk;
   });
 
-  const closed = new Promise<number | null>((resolve, reject) => {
-    child.once('error', reject);
-    child.once('close', resolve);
-  });
+  const {
+    promise: closed,
+    resolve: exited,
+    reject,
+  } = Promise.withResolvers<number | null>();
 
+  child.once('error', reject);
+  child.once('close', exited);
   void closed.catch(() => {});
   const lines = createInterface({ input: child.stdout });
+  // closing the reader releases preparation. only the build callback can give up Git's input while staging.
+  let deadline = Infinity;
+  let expiry: ReturnType<typeof setTimeout> | undefined;
+  let expired = false;
+  const overdue = Promise.withResolvers<never>();
+  void overdue.promise.catch(reject);
+  // after the deadline, Git's input stays open until the build callback settles.
+  let building: Promise<unknown> | undefined;
+
+  const arm = () => {
+    const next = Math.min(
+      stopOptions(git.signal)?.deadline ?? Infinity,
+      stopOptions(closing)?.deadline ?? Infinity,
+    );
+
+    if (next >= deadline) return;
+
+    deadline = next;
+    clearTimeout(expiry);
+
+    expiry = setTimeout(
+      () => {
+        expired = true;
+        lines.close();
+
+        overdue.reject(
+          git.signal?.aborted ? git.signal.reason : closing?.reason,
+        );
+      },
+      Math.max(0, deadline - performance.now()),
+    );
+  };
+
+  git.signal?.addEventListener('abort', arm, { once: true });
+  closing?.addEventListener('abort', arm, { once: true });
+  arm();
   child.stdin.on('error', () => {});
   const guard: BuildGuard = { input: child.stdin };
 
@@ -991,8 +1017,15 @@ export async function guardBuild(
 
   try {
     child.stdin.write(`start\nupdate HEAD ${head} ${head}\nprepare\n`);
+    let snapshot: string | undefined;
 
     for await (const line of lines) {
+      if (!snapshot) {
+        snapshot = line;
+
+        continue;
+      }
+
       if (line === 'index busy') return 'busy';
 
       if (line !== 'prepare: ok') continue;
@@ -1010,9 +1043,10 @@ export async function guardBuild(
         return 'moved';
 
       git.signal?.throwIfAborted();
-      await build(guard);
+      const built = build(guard, snapshot);
+      building = built.catch(() => {});
 
-      return 'built';
+      return (await Promise.race([built, overdue.promise])) ?? 'built';
     }
 
     git.signal?.throwIfAborted();
@@ -1030,19 +1064,29 @@ export async function guardBuild(
   } finally {
     finishPreparation();
     lines.close();
-    child.stdin.destroy();
 
-    if (guard.released) {
-      child.stdout.destroy();
-      child.stderr.destroy();
-      child.unref();
-    } else
-      await closed.then((code) => {
-        if (prepared && code !== 0 && !git.signal?.aborted)
-          throw new Error(
-            `Git checkout guard exited ${code}: ${diagnostic.trim()}`,
-          );
-      });
+    if (expired && building) void building.then(() => child.stdin.destroy());
+    else child.stdin.destroy();
+
+    try {
+      if (!guard.released)
+        await closed.then((code) => {
+          if (prepared && code !== 0 && !git.signal?.aborted)
+            throw new Error(
+              `Git checkout guard exited ${code}: ${diagnostic.trim()}`,
+            );
+        });
+    } finally {
+      clearTimeout(expiry);
+      git.signal?.removeEventListener('abort', arm);
+      closing?.removeEventListener('abort', arm);
+
+      if (guard.released || expired) {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        child.unref();
+      }
+    }
   }
 }
 

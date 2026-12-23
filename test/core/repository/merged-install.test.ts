@@ -1,16 +1,36 @@
 import assert from 'node:assert/strict';
 import { constants } from 'node:fs';
-import { chmod, readFile, stat, symlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { test } from 'vitest';
+import {
+  chmod,
+  copyFile,
+  mkdir,
+  readdir,
+  readFile,
+  stat,
+  symlink,
+  rename,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import { test, vi } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import { quote } from '../../../src/shell.js';
+import { runCommand } from '../../../src/core/repository/command.js';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import { refreshInstall } from '../../../src/core/repository/install-refresh.js';
+import * as staging from '../../../src/core/review/expanded-review.js';
 import type { Run } from '../../../src/core/repository/repository.js';
 import { openLocked } from '../../../src/persistence/lock.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { idle, merged, pullRequest, write } from '../../fixtures/merged.js';
+import { watchGuard } from '../../fixtures/lock-guard.js';
+import {
+  idle,
+  merged,
+  pullRequest,
+  refreshStep,
+  write,
+} from '../../fixtures/merged.js';
 import { git } from '../../fixtures/git.js';
 import { exists, within } from '../../fixtures/within.js';
 import {
@@ -19,6 +39,7 @@ import {
 } from '../../fixtures/merged-environment.js';
 
 configureGitEnvironment();
+const refreshCommands = ['install', 'build'];
 
 test('the install pulls, installs and builds when clean on the base, and stays put otherwise', async () => {
   const { root, origin, other } = await merged({ 'a.txt': 'a\n' });
@@ -26,19 +47,33 @@ test('the install pulls, installs and builds when clean on the base, and stays p
   await git(root, 'clone', origin, install);
   await git(other, 'commit', '--allow-empty', '-m', 'ahead');
   await git(other, 'push');
-  const calls: Parameters<Run>[] = [];
+  const calls: string[][] = [];
   // the inodes of the lock descriptors each build holds, while they are open
   const held: number[][] = [];
 
   const run: Run = async (command, args, options) => {
-    const { locks, checkout: guard, ...rest } = options;
+    const { locks, checkout: guard, cwd, env, ...rest } = options;
+    assert.equal(command, 'pnpm');
 
-    if (args[0] === 'build') {
+    if (args[2] === 'exec') {
+      assert.equal(dirname(cwd), install);
+
+      assert.equal(
+        join(install, args[4]!),
+        join(cwd, 'source/scripts/build.mjs'),
+      );
+
+      assert.equal(env?.pnpm_config_verify_deps_before_run, 'error');
+      assert.equal(env?.npm_config_verify_deps_before_run, 'error');
+      assert.deepEqual(rest, { timeout: 300_000, killSignal: 'SIGTERM' });
       assert.ok(guard?.input.writable);
       assert.equal(await exists(join(install, '.git/index.lock')), true);
+    } else {
+      assert.equal(cwd, install);
+      assert.deepEqual(rest, { timeout: 300_000 });
     }
 
-    calls.push([command, args, rest]);
+    calls.push(args);
 
     if (locks)
       held.push(
@@ -62,20 +97,7 @@ test('the install pulls, installs and builds when clean on the base, and stays p
   );
 
   assert.equal(await git(install, 'rev-parse', 'HEAD'), head);
-
-  assert.deepEqual(calls, [
-    [
-      'pnpm',
-      ['install', '--frozen-lockfile'],
-      { cwd: install, timeout: 300_000 },
-    ],
-    [
-      'pnpm',
-      ['build'],
-      { cwd: install, timeout: 300_000, killSignal: 'SIGTERM' },
-    ],
-  ]);
-
+  assert.deepEqual(calls.map(refreshStep), refreshCommands);
   const kept = `Witch's checkout at ${install} isn't clean on main, so it wasn't rebuilt. Witch rebuilds it once it is clean on main.`;
   await writeFile(join(install, 'a.txt'), 'changed\n');
   assert.equal(await refreshInstall(install, 'main', run), kept);
@@ -92,20 +114,228 @@ test('the install pulls, installs and builds when clean on the base, and stays p
     `Rebuilt Witch at ${short}, for its next start.`,
   );
 
-  assert.deepEqual(calls.slice(2), [
-    [
-      'pnpm',
-      ['install', '--frozen-lockfile'],
-      { cwd: install, timeout: 300_000 },
-    ],
-    [
-      'pnpm',
-      ['build'],
-      { cwd: install, timeout: 300_000, killSignal: 'SIGTERM' },
-    ],
-  ]);
-
+  assert.deepEqual(calls.slice(2).map(refreshStep), refreshCommands);
   assert.deepEqual(held, [checkout, checkout]);
+});
+
+test('a source edit after the checkout check stays local to the install', async () => {
+  const { root, origin } = await merged({ 'src/cli.ts': 'verified' });
+  const install = join(root, 'install');
+  await git(root, 'clone', origin, install);
+  const file = join(install, 'src/cli.ts');
+
+  await writeFile(
+    join(install, '.git/info/attributes'),
+    'src/cli.ts filter=probe\n',
+  );
+
+  const marker = join(root, 'filtered');
+
+  await git(
+    install,
+    'config',
+    'filter.probe.smudge',
+    `echo invoked >> ${quote(marker)}; cat`,
+  );
+
+  const stage = staging.stageCommit;
+
+  vi.spyOn(staging, 'stageCommit').mockImplementationOnce(async (...args) => {
+    await writeFile(file, 'local');
+    await stage(...args);
+  });
+
+  let source: string | undefined;
+
+  const result = await refreshInstall(
+    install,
+    'main',
+    async (_, args, { cwd }) => {
+      if (args[2] === 'exec') {
+        const project = resolve(cwd, args[1]!);
+        source = dirname(dirname(join(project, args[4]!)));
+        const output = resolve(project, args[5]!);
+        await mkdir(output);
+        await copyFile(join(source, 'src/cli.ts'), join(output, 'cli.js'));
+      }
+
+      return { stdout: '' };
+    },
+  );
+
+  assert.match(result, /^Rebuilt Witch at /);
+
+  assert.equal(
+    await readFile(join(install, 'dist/cli.js'), 'utf8'),
+    'verified',
+  );
+
+  assert.equal(await readFile(file, 'utf8'), 'local');
+  await assert.rejects(stat(marker), { code: 'ENOENT' });
+  assert.ok(source);
+  await assert.rejects(stat(source), { code: 'ENOENT' });
+});
+
+test('the index guard removes the snapshot if its reader exits before the announcement', async (t) => {
+  const { root, origin } = await merged();
+  const install = join(root, 'install');
+  await git(root, 'clone', origin, install);
+  const lock = join(install, '.git/index.lock');
+  const guard = watchGuard(install, (child) => child.spawnargs.includes(lock));
+  t.onTestFinished(guard.close);
+  await refreshInstall(install, 'main', async () => ({ stdout: '' }));
+  await guard.exited();
+
+  // replay the guard with no reader from the first write, without racing its startup.
+  await execute(
+    '/usr/bin/perl',
+    [
+      '-e',
+      `pipe(my $read, my $write) or die $!;
+close $read;
+open STDOUT, '>&', $write or die $!;
+exec @ARGV or die $!;`,
+      ...guard.child().spawnargs,
+    ],
+    { cwd: install, signal: t.signal },
+  );
+
+  assert.deepEqual(
+    (await readdir(install)).filter((name) => name.startsWith('dist.source-')),
+    [],
+  );
+
+  await assert.rejects(stat(lock), { code: 'ENOENT' });
+});
+
+async function pnpmProject(mode: 'standalone' | 'workspace' | 'patch') {
+  const {
+    packageManager,
+    pnpm: { patchedDependencies },
+  } = JSON.parse(
+    await readFile(new URL('../../../package.json', import.meta.url), 'utf8'),
+  ) as {
+    packageManager: string;
+    pnpm: { patchedDependencies: Record<string, string> };
+  };
+
+  const files: Record<string, string> = {
+    'package.json': JSON.stringify({
+      name: 'refresh',
+      private: true,
+      packageManager,
+      ...(mode === 'patch' && {
+        pnpm: { patchedDependencies, allowUnusedPatches: true },
+      }),
+    }),
+    'scripts/build.mjs':
+      "import {writeFileSync} from 'node:fs'; writeFileSync('compiled','yes');",
+  };
+
+  if (mode === 'workspace')
+    files['pnpm-workspace.yaml'] =
+      'packages:\n  - "."\nverifyDepsBeforeRun: install\n';
+
+  if (mode === 'patch') {
+    for (const patch of Object.values(patchedDependencies))
+      files[patch] = await readFile(
+        new URL('../../../' + patch, import.meta.url),
+        'utf8',
+      );
+  }
+
+  const project = await scratch('witch-pnpm-');
+  const npmrc = 'offline=true\nauto-install-peers=true\n';
+  await write(join(project, '.npmrc'), npmrc);
+
+  for (const [path, text] of Object.entries(files))
+    await write(join(project, path), text);
+
+  await execute(
+    'pnpm',
+    ['install', '--lockfile-only', '--offline', '--no-frozen-lockfile'],
+    { cwd: project },
+  );
+
+  files['pnpm-lock.yaml'] = await readFile(
+    join(project, 'pnpm-lock.yaml'),
+    'utf8',
+  );
+
+  const { root, origin } = await merged(files);
+  const install = join(root, 'install');
+  await git(root, 'clone', origin, install);
+  await writeFile(join(install, '.npmrc'), npmrc);
+
+  return { install, patchedDependencies };
+}
+
+test('an unchanged Ink patch newer than the lockfile permits the build', async () => {
+  const { install, patchedDependencies } = await pnpmProject('patch');
+  const patch = join(install, Object.values(patchedDependencies)[0]!);
+  const lock = join(install, 'pnpm-lock.yaml');
+
+  const result = await refreshInstall(
+    install,
+    'main',
+    async (command, args, options) => {
+      const result = await runCommand(command, args, options);
+
+      if (args[0] === 'install') {
+        await utimes(lock, 1, 1);
+        assert.ok((await stat(patch)).mtimeMs > (await stat(lock)).mtimeMs);
+      }
+
+      return result;
+    },
+  );
+
+  assert.match(result, /^Rebuilt Witch at /);
+  assert.equal(await readFile(join(install, 'compiled'), 'utf8'), 'yes');
+});
+
+test('workspace install mode cannot reinstall missing dependency state before the build', async () => {
+  const { install } = await pnpmProject('workspace');
+  const state = join(install, 'node_modules/.pnpm-workspace-state-v1.json');
+
+  await assert.rejects(
+    refreshInstall(install, 'main', async (command, args, options) => {
+      if (args[2] === 'exec')
+        await rename(state, join(install, 'previous-state'));
+
+      return runCommand(command, args, options);
+    }),
+    /ERR_PNPM_VERIFY_DEPS_BEFORE_RUN/,
+  );
+
+  await assert.rejects(stat(state), { code: 'ENOENT' });
+  await assert.rejects(stat(join(install, 'compiled')), { code: 'ENOENT' });
+});
+
+test('pnpm checks the installed project configuration before compiling the snapshot', async () => {
+  const { install } = await pnpmProject('standalone');
+  const config = join(install, '.npmrc');
+  let installed = false;
+
+  await assert.rejects(
+    refreshInstall(install, 'main', async (command, args, options) => {
+      if (args[2] === 'exec') {
+        assert.ok(installed);
+        assert.equal(resolve(options.cwd, args[1]!), install);
+        await writeFile(config, 'offline=true\nauto-install-peers=false\n');
+      }
+
+      const result = await runCommand(command, args, options);
+
+      if (args[0] === 'install') installed = true;
+
+      return result;
+    }),
+    /ERR_PNPM_VERIFY_DEPS_BEFORE_RUN.*autoInstallPeers/,
+  );
+
+  assert.ok(installed);
+  await assert.rejects(stat(join(install, 'compiled')), { code: 'ENOENT' });
 });
 
 test('a busy install is skipped before fetching', async () => {
@@ -233,11 +463,7 @@ test('an install stays locked through install and build, aliases share it, and a
         );
 
         assert.equal(await git(independent, 'rev-parse', 'HEAD'), head);
-
-        assert.deepEqual(independentCalls, [
-          ['install', '--frozen-lockfile'],
-          ['build'],
-        ]);
+        assert.deepEqual(independentCalls.map(refreshStep), refreshCommands);
       }
 
       gates[stage].release.resolve();
@@ -245,11 +471,7 @@ test('an install stays locked through install and build, aliases share it, and a
 
     assert.equal(await refreshing, rebuilt);
     assert.deepEqual(await Promise.all(contenders), [rebuilt, rebuilt]);
-
-    assert.deepEqual(leaderCalls, [
-      ['install', '--frozen-lockfile'],
-      ['build'],
-    ]);
+    assert.deepEqual(leaderCalls.map(refreshStep), refreshCommands);
 
     assert.deepEqual(await cleanUpMerge(install, request, idle), {
       text: '#7 merged, but main is still on its remote, so it stays.',
@@ -257,7 +479,7 @@ test('an install stays locked through install and build, aliases share it, and a
     });
 
     assert.equal(await refreshInstall(install, 'main', run), rebuilt);
-    assert.deepEqual(calls, [['install', '--frozen-lockfile'], ['build']]);
+    assert.deepEqual(calls.map(refreshStep), refreshCommands);
   } finally {
     gates.install.release.resolve();
     gates.build.release.resolve();
@@ -266,8 +488,8 @@ test('an install stays locked through install and build, aliases share it, and a
   }
 });
 
-test('an install stays locked through revision reporting and releases on success or failure', async () => {
-  const { root, origin } = await merged();
+test('revision reporting holds the install lock and names the built commit even after HEAD moves', async () => {
+  const { root, origin, tip } = await merged();
   const install = join(root, 'install');
   await git(root, 'clone', origin, install);
   const head = await git(origin, 'rev-parse', '--short', 'main');
@@ -277,26 +499,30 @@ test('an install stays locked through revision reporting and releases on success
   const realGit = (await execute('/usr/bin/which', ['git'])).stdout.trim();
   const previousPath = process.env.PATH;
 
-  for (const failing of [false, true]) {
-    // only the revision read starts node; every other command goes straight to git
+  for (const failing of [true, false]) {
+    const probe = [
+      process.execPath,
+      '--import',
+      import.meta.resolve('tsx'),
+      fileURLToPath(
+        new URL('../../fixtures/revision-lock.mts', import.meta.url),
+      ),
+      directory,
+      marker,
+      realGit,
+      String(failing),
+    ]
+      .map(quote)
+      .join(' ');
+
+    // the lock probe expects HEAD. move it before the actual revision query.
     await write(
       join(bin, 'git'),
       `#!/bin/sh
-[ "$*" = 'rev-parse --short HEAD' ] || exec ${quote(realGit)} "$@"
-exec ${[
-        process.execPath,
-        '--import',
-        import.meta.resolve('tsx'),
-        fileURLToPath(
-          new URL('../../fixtures/revision-lock.mts', import.meta.url),
-        ),
-        directory,
-        marker,
-        realGit,
-        String(failing),
-      ]
-        .map(quote)
-        .join(' ')} "$@"
+[ "$1 $2" = 'rev-parse --short' ] || exec ${quote(realGit)} "$@"
+${probe} rev-parse --short HEAD >/dev/null || exit $?
+${quote(realGit)} update-ref HEAD ${tip} || exit $?
+exec ${quote(realGit)} "$@"
 `,
     );
 
@@ -323,11 +549,14 @@ exec ${[
 
           return true;
         });
-      else
+      else {
         assert.equal(
           await result,
           `Rebuilt Witch at ${head}, for its next start.`,
         );
+
+        assert.equal(await git(install, 'rev-parse', 'HEAD'), tip);
+      }
 
       assert.equal(await readFile(marker, 'utf8'), 'EAGAIN');
 
@@ -412,7 +641,7 @@ test("a failed rebuild names the install and keeps tsc's errors", async () => {
   await git(root, 'clone', origin, install);
 
   const run = async (_: string, args: string[]) => {
-    if (args[0] !== 'build') return { stdout: '' };
+    if (args[2] !== 'exec') return { stdout: '' };
 
     // as execFile rejects, with the command's stdout beside the message
     throw Object.assign(new Error('Command failed: pnpm build\n'), {
@@ -434,7 +663,7 @@ test("a failed rebuild names the install and keeps tsc's errors", async () => {
 
   await assert.rejects(
     refreshInstall(install, 'main', async (_, args) => {
-      if (args[0] === 'build') throw timeout;
+      if (args[2] === 'exec') throw timeout;
 
       return { stdout: '' };
     }),
@@ -464,7 +693,7 @@ test("a failed rebuild names the install and keeps tsc's errors", async () => {
     `Rebuilt Witch at ${short}, for its next start.`,
   );
 
-  assert.deepEqual(calls, [['install', '--frozen-lockfile'], ['build']]);
+  assert.deepEqual(calls.map(refreshStep), refreshCommands);
 });
 
 test("an edit made during the install's fetch keeps it from being pulled and built", async () => {
