@@ -504,13 +504,15 @@ export interface SendOptions {
   context?: string;
   /** recheck after setup when the adapter writes context to history separately from the prompt. */
   canInjectContext?: () => Promise<boolean>;
-  /** read once after native setup. false cancels dispatch when a stop or an empty report-only batch overtakes it. */
+  /** undefined admits the first write synchronously. after compaction, await the rebuilt context or cancel on false. */
+  refreshContext?: () => Promise<string | false> | undefined;
+  /** recheck reports if compaction adds a context write after setup. false cancels dispatch. */
   familiarReports?:
     readonly string[] | (() => Promise<readonly string[] | false>);
   /** a working-tree check must still see changes made during the placement save. */
   reportsAfterPlacement?: boolean;
-  /** wait for durable placement before the first native write, including context injection. */
-  canStart?: () => boolean | Promise<boolean>;
+  /** wait for durable placement. Codex names the first write when it needs to inject context. */
+  canStart?: (first?: 'context') => boolean | Promise<boolean>;
   /** synchronous at the native write attempt, after all asynchronous setup and final admission checks. */
   onWrite?: (kind: 'context' | 'input' | 'compact') => void;
   /** runs after native setup, immediately before writing the turn's input. false leaves it unsent. */

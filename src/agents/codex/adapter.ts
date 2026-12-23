@@ -503,9 +503,8 @@ export class CodexSession implements AgentSession {
       const thread = this.info.id;
       const active = () => this.active(turn);
 
-      const reports =
-        active() &&
-        (await prepareInput(
+      const prepare = (options: SendOptions) =>
+        prepareInput(
           this.rpc,
           thread,
           options,
@@ -513,7 +512,22 @@ export class CodexSession implements AgentSession {
           turn.placement,
           active,
           () => this.recordHistory(),
-        ));
+        );
+
+      let reports = active() && (await prepare(options));
+
+      if (reports !== false && options.context === undefined && active()) {
+        const refresh = options.refreshContext?.();
+
+        if (refresh) {
+          const context = await turn.placement.wait(() => refresh);
+
+          reports =
+            context !== false &&
+            active() &&
+            (await prepare({ ...options, context }));
+        }
+      }
 
       if (reports === false || !active() || options.canDispatch?.() === false) {
         if (this.turn === turn) this.finish('interrupted');

@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { CodexAdapter } from '../../../src/agents/codex/adapter.js';
 import type { RpcMessage } from '../../../src/agents/codex/json-rpc.js';
 import { Coordinator } from '../../../src/core/coordinator.js';
@@ -12,7 +12,7 @@ import { coordinatorFrames, turnFrame } from '../../fixtures/codex-adapter.js';
 import { unitFixture } from '../../fixtures/coordinator.js';
 import { EmptyMemory } from '../../fixtures/empty-memory.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { settled, until, within } from '../../fixtures/within.js';
+import { eventLog, onChange, settled, within } from '../../fixtures/within.js';
 
 async function codexCoordinator() {
   const cwd = await scratch('witch-model-background-');
@@ -22,7 +22,7 @@ async function codexCoordinator() {
     JSON.stringify({ model_context_window: 1_000_000 }),
   );
 
-  const calls: RpcMessage[] = [];
+  const { events: calls, record, received } = eventLog<RpcMessage>();
 
   const adapter = new CodexAdapter(
     (_, directory, signal) => {
@@ -38,7 +38,7 @@ async function codexCoordinator() {
       const write = child.stdin.write;
 
       child.stdin.write = (...args) => {
-        calls.push(JSON.parse(String(args[0])) as RpcMessage);
+        record(JSON.parse(String(args[0])) as RpcMessage);
 
         return Reflect.apply(write, child.stdin, args) as boolean;
       };
@@ -74,21 +74,116 @@ async function codexCoordinator() {
   await coordinator.initialize(cwd);
   const emit = coordinatorFrames(cwd, coordinator);
 
-  return { coordinator, calls, emit };
+  return { coordinator, calls, emit, received };
 }
+
+const compacted = {
+  method: 'item/completed',
+  params: {
+    threadId: 'native-thread',
+    turnId: 'prior',
+    item: { id: 'compact', type: 'contextCompaction' },
+  },
+};
+
+for (const carried of [true, false])
+  test(`Codex compaction during model choice placement restores memory before ${carried ? 'carried context and input' : 'a prompt with no initial context'}`, async (t) => {
+    const { coordinator: c, calls, emit } = await codexCoordinator();
+    t.onTestFinished(() => c.close());
+    vi.spyOn(c.accountUsage, 'context').mockReturnValue(undefined);
+    await c.send('turn text');
+    const conversation = c.snapshot.conversation!;
+    const reference = conversation.sessions.codex!;
+    assert.ok(reference.deliveredRevision);
+    reference.nextTurnChoice = 'choice';
+
+    if (carried) c['turns'].retain(conversation.id, ['prior shell output']);
+
+    const send = vi.spyOn(c['link'].session!, 'send');
+    const files = c['files']!;
+    const stage = files.stageSubmission.bind(files);
+
+    vi.spyOn(files, 'stageSubmission').mockImplementationOnce(async (save) => {
+      await stage(save);
+      await emit(compacted);
+    });
+
+    calls.length = 0;
+    await c.send('turn text');
+    const initial = send.mock.calls[0]![1]!.context;
+
+    if (carried) assert.match(initial!, /prior shell output/);
+    else assert.equal(initial, undefined);
+
+    const writes = calls.filter(
+      ({ method }) =>
+        method === 'thread/inject_items' ||
+        method === 'turn/start' ||
+        method === 'turn/steer',
+    );
+
+    assert.deepEqual(
+      writes.map((call) => call.method),
+      ['thread/inject_items', 'turn/start'],
+    );
+
+    const { items } = writes[0]!.params as {
+      items: { content: { text: string }[] }[];
+    };
+
+    const text = items[0]!.content[0]!.text;
+    assert.match(text, /Fixture memory snapshot/);
+    assert.match(text, /You are running inside Witch/);
+    assert.equal(text.includes('prior shell output'), carried);
+
+    assert.deepEqual((writes[1]!.params as { input: unknown }).input, [
+      { type: 'text', text: 'turn text', text_elements: [] },
+    ]);
+
+    assert.equal(reference.nextTurnChoice, undefined);
+    assert.ok(reference.deliveredRevision);
+    assert.deepEqual(c.snapshot.queue, []);
+  });
+
+test('a Codex correction rechecks the target after rebuilding compacted context', async (t) => {
+  const { coordinator: c, calls, emit } = await codexCoordinator();
+  t.onTestFinished(() => c.close());
+  await c.send('turn text');
+  calls.length = 0;
+  let checks = 0;
+
+  await c['turns'].reviewCorrection({
+    instruction: 'turn text',
+    report: 'finding',
+    check: async () => {
+      if (++checks > 1) return false;
+
+      await emit(compacted);
+
+      return true;
+    },
+  });
+
+  assert.equal(checks, 2);
+
+  assert.equal(
+    calls.some(
+      ({ method }) =>
+        method === 'thread/inject_items' || method === 'turn/start',
+    ),
+    false,
+  );
+});
 
 for (const duringTurn of [false, true])
   test(`a Codex model reload chosen ${duringTurn ? 'during a turn' : 'at idle'} waits for native background work before queued input`, async () => {
-    const { coordinator: c, calls, emit } = await codexCoordinator();
+    const { coordinator: c, calls, emit, received } = await codexCoordinator();
     let sending: Promise<void> | undefined;
 
     try {
       if (duringTurn) {
         sending = c.send('hold');
-
-        await until('the main turn', () =>
-          calls.some((call) => call.method === 'turn/start'),
-        );
+        await received((call) => call.method === 'turn/start', 'the main turn');
       }
 
       await emit(turnFrame('child-run', 'inProgress', 'child-thread'));
@@ -125,16 +220,11 @@ for (const duringTurn of [false, true])
       assert.equal(changes.length, 1);
       assert.equal((changes[0]!.params as { model: string }).model, 'model-b');
       release();
-      const expectedTurns = duringTurn ? 2 : 1;
-
-      await until(
-        'the queued turn',
-        () =>
-          calls.filter((call) => call.method === 'turn/start').length ===
-          expectedTurns,
-      );
-
-      const next = calls.filter((call) => call.method === 'turn/start').at(-1)!;
+      const starts = () => calls.filter((call) => call.method === 'turn/start');
+      const expected = duringTurn ? 2 : 1;
+      await received(() => starts().length >= expected, 'the queued turn');
+      assert.equal(starts().length, expected);
+      const next = starts().at(-1)!;
       assert.ok(calls.indexOf(changes[0]!) < calls.indexOf(next));
 
       assert.deepEqual((next.params as { input: unknown }).input, [
@@ -143,9 +233,10 @@ for (const duringTurn of [false, true])
 
       await emit(turnFrame('turn-1', 'completed', c.snapshot.native!.id));
 
-      await until(
-        'the completed queued turn',
+      await onChange(
+        c.subscribe,
         () => c.snapshot.phase === 'idle',
+        'the completed queued turn',
       );
 
       assert.deepEqual(c.snapshot.queue, []);
@@ -202,9 +293,10 @@ for (const nativeRunning of [false, true])
       const selection = { agent: 'b', id: 'b-big' };
       const choosing = c.selectModel(selection);
 
-      await until(
-        'the pending handoff',
+      await onChange(
+        c.subscribe,
         () => c.snapshot.pendingModel !== undefined,
+        'the pending handoff',
       );
 
       assert.deepEqual(c.snapshot.backgroundCommands, []);
@@ -241,12 +333,10 @@ test('a closed source with stale native familiar state hands off and delivers qu
     const choosing = c.selectModel({ agent: 'b', id: 'b-big' });
     await c.send('/after');
     await within(choosing, 3000, 'the closed-source handoff');
+    const sent = Promise.withResolvers<void>();
+    b.onSend = async () => sent.resolve();
     release();
-
-    await until('the queued destination turn', () =>
-      b.inputs.some(({ prompt }) => prompt === '/after'),
-    );
-
+    await within(sent.promise, 3000, 'the queued destination turn');
     assert.equal(c.snapshot.native!.model, 'b-big');
 
     assert.equal(
