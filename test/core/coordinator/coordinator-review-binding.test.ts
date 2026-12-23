@@ -24,6 +24,8 @@ import {
   harness,
   names,
   reported,
+  requestAndContinue,
+  resolved,
   reviewedDigests,
   settled,
 } from '../../fixtures/review-harness.js';
@@ -356,13 +358,29 @@ test('a request runs when a queued prompt commits on its branch', async (t) => {
   assert.equal(h.rounds.length, 1);
 });
 
+test('a request from a detached HEAD runs when a queued prompt commits on top of it', async (t) => {
+  const h = await committed(t);
+  await run(h, 'switch', '--quiet', '--detach');
+
+  const gate = await request(h, {
+    queued: () => run(h, 'commit', '--quiet', '--allow-empty', '-m', 'more'),
+  });
+
+  await h.coordinator.send('queued');
+  gate.open();
+  await when(h.coordinator, () => followUps(h).length > 0);
+  await settled(h);
+  assert.equal(h.rounds.length, 1);
+});
+
 test('a request from a detached HEAD is dropped when a queued prompt checks out another commit', async (t) => {
   const h = await committed(t);
+  await run(h, 'commit', '--quiet', '--allow-empty', '-m', 'requesting');
   await run(h, 'switch', '--quiet', '--detach');
   const commit = await run(h, 'rev-parse', 'HEAD');
 
   const gate = await request(h, {
-    queued: () => run(h, 'commit', '--quiet', '--allow-empty', '-m', 'more'),
+    queued: () => run(h, 'switch', '--quiet', '--detach', 'HEAD~1'),
   });
 
   await h.coordinator.send('queued');
@@ -375,6 +393,28 @@ test('a request from a detached HEAD is dropped when a queued prompt checks out 
 
   await settled(h);
   assert.equal(h.rounds.length, 0);
+});
+
+test('a request from a detached HEAD continues after its correction turn commits the fix', async (t) => {
+  const h = await committed(t);
+  await run(h, 'switch', '--quiet', '--detach');
+  const commit = await run(h, 'rev-parse', 'HEAD');
+
+  h.state.outcome = (round, { runtime }) =>
+    round === 1
+      ? runtime === 'claude'
+        ? { findings: [{ line: 4, blocking: true }] }
+        : {}
+      : resolved('line 4 contains the corrected value');
+
+  h.corrections.push(async () => {
+    await h.setLines({ 4: 'corrected value' });
+    await run(h, 'commit', '--quiet', '--all', '-m', 'fix');
+  });
+
+  await requestAndContinue(h);
+  assert.equal(h.rounds.length, 2);
+  assert.notEqual(await run(h, 'rev-parse', 'HEAD'), commit);
 });
 
 test('a directory outside a Git work tree binds alone, so its review still runs', async () => {
