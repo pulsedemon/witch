@@ -771,6 +771,7 @@ async function interactive(element: ReactElement, columns = 40, rows = 4) {
 
   return {
     ui,
+    stdout,
     close,
     send,
     flush,
@@ -1136,7 +1137,7 @@ test('discard waits for Ink to draw the confirmation for unchecked notes', async
   });
 
   const view = () => createElement(App, { coordinator: app, onExit() {} });
-  const { ui, send, flush, text } = await interactive(view(), 100, 12);
+  const { ui, stdout, send, flush, text } = await interactive(view(), 100, 12);
   await advance(500);
 
   await change(() => {
@@ -1149,6 +1150,19 @@ test('discard waits for Ink to draw the confirmation for unchecked notes', async
   assert.deepEqual(calls, []);
   await flush();
   assert.match(text(), /y DISCARD INCLUDING/);
+
+  await change(() => {
+    flushSync(() => send(DOWN));
+    stdout.columns = 35;
+    stdout.emit('resize');
+    send('y');
+    flushSync(() => ui.rerender(view()));
+    send('y');
+  });
+
+  assert.deepEqual(calls, []);
+  await flush();
+  assert.match(text(), /UNCHECKED\s+FILES/);
 
   await change(() => {
     flushSync(() => send(DOWN));

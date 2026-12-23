@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
-import { Box, Text } from 'ink';
+import { Box, Text, useStdout } from 'ink';
+import type { WindowSize } from 'ink';
 import { ScrollPage } from './ScrollPage.js';
 import { useFrame } from './terminal/mouse.js';
 import type { PagePosition } from './scroll-page-layout.js';
@@ -13,9 +14,11 @@ const hintLimit = (height: number) =>
 
 export function useDiscardPrompt(
   confirmation: object | undefined,
+  size: WindowSize,
   width: number,
   height: number,
 ) {
+  const { stdout } = useStdout();
   const drawn = useRef<object | undefined>(undefined);
   const warning = ['y DISCARD INCLUDING UNCHECKED FILES', 'n CANCEL'];
 
@@ -23,10 +26,10 @@ export function useDiscardPrompt(
     !!confirmation &&
     wrapLines(piped(warning), width).length <= hintLimit(height);
 
-  // a waiting view can come and go between two Ink frames.
+  // a resize or a covering view can invalidate the warning between Ink frames.
   useLayoutEffect(() => {
-    if (!fits || confirmation !== drawn.current) drawn.current = undefined;
-  }, [fits, confirmation]);
+    drawn.current = undefined;
+  }, [fits, confirmation, width, height, size]);
 
   useFrame(() => {
     drawn.current = fits ? confirmation : undefined;
@@ -36,7 +39,14 @@ export function useDiscardPrompt(
 
   return {
     hints: fits ? warning : ['RESIZE TO CONFIRM', 'n CANCEL'],
-    accepts: (pending: object) => fits && drawn.current === pending,
+    // Ink can repaint the old layout before useWindowSize commits a resize.
+    accepts: (pending: object) =>
+      fits &&
+      drawn.current === pending &&
+      (!('columns' in stdout) ||
+        !stdout.columns ||
+        stdout.columns === size.columns) &&
+      (!('rows' in stdout) || !stdout.rows || stdout.rows === size.rows),
   };
 }
 

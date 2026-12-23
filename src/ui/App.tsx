@@ -886,6 +886,7 @@ export function App({
 
   const confirmation = useDiscardPrompt(
     confirmDiscard && !waiting && !request ? confirming : undefined,
+    size,
     bodyWidth,
     bodyHeight,
   );
