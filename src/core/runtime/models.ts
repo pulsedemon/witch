@@ -144,7 +144,7 @@ export class ModelCatalog {
 
     if (!registration?.executable)
       throw new Error(
-        `${registration?.adapter.label ?? id} is not installed. Run pnpm install in Witch's checkout, and sign in through its native CLI once.`,
+        `${registration?.adapter.label ?? id} is not installed. See Install in the Witch README to restore the agent and sign in.`,
       );
 
     return registration;

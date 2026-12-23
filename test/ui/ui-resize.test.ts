@@ -574,7 +574,7 @@ for (const [columns, rows, toolRows] of [
 test('a short terminal shows a command error instead of the gap below the tool window', async () => {
   const { app } = fake({
     error:
-      "nonexistent is not installed. Run pnpm install in Witch's checkout, and sign in through its native CLI once.",
+      'nonexistent is not installed. See Install in the Witch README to restore the agent and sign in.',
   });
 
   const ui = show(

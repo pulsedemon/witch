@@ -10,6 +10,10 @@ Witch drives the Codex and Claude Code versions it pins, signed in under your ow
 
 ## Install
 
+For a [macOS package](docs/macos-package.md), follow its included README. To build one locally, use a clean checkout with the [build prerequisites](#install-from-a-checkout) and the official Node distribution with its license, install dependencies with `corepack pnpm install --frozen-lockfile`, then run `pnpm package:macos <parent>`. Choose an existing directory outside the checkout. The command prints the new directory for this Mac's architecture after verifying it.
+
+### Install from a checkout
+
 Install a Node.js version supported by [package.json](package.json), Git 2.43 or newer, Python 3 and the Xcode Command Line Tools. If `corepack` is missing (including on Node.js 26), [install Corepack](https://github.com/nodejs/corepack#installation). Lock observation requires macOS's `/usr/bin/perl` with its core `Fcntl` module.
 
 Use Corepack to run the project's pinned pnpm. Standalone pnpm can leave `fs-ext` without the `node-gyp` command it needs to compile. Run these commands from the Witch checkout.
@@ -24,6 +28,8 @@ Witch runs `pnpm` directly for automatic updates and when `--spawn` sets up a wo
 If installation fails with only `ELIFECYCLE`, run `corepack pnpm install --reporter=append-only` to see the failing script's output.
 
 `pnpm install:cli` writes the launcher to `~/.local/bin/witch` unless given another path. Put its directory on `PATH`.
+
+On macOS the launcher runs the copy of Node built into `dist/witch`, so process tools show `witch`. Run `pnpm build && pnpm install:cli` once to update an existing launcher, passing its path to `install:cli` for a custom destination. Rebuild with `pnpm build` after upgrading Node or replacing its linked libraries.
 
 The install includes the pinned versions of Claude Code, Codex and opencode. Sign in once with `pnpm exec codex login` and `node_modules/@anthropic-ai/claude-agent-sdk/../claude-agent-sdk-<platform>/claude auth login`, where `<platform>` is like `darwin-arm64`. Native installs share these logins.
 
@@ -79,7 +85,9 @@ The lifecycle, recovery rules and scope are defined in the [rules](docs/rules.md
 
 ## Development
 
-Checks run on macOS or Ubuntu 24.04 ARM without a native agent login. Witch remains a macOS application. Use the Node version in [.nvmrc](.nvmrc) and check [Corepack's position on PATH](#install) after enabling pnpm. [package.json](package.json) defines the development scripts. On macOS, install the [native build prerequisites](#install). On Ubuntu, install `build-essential`, `python3`, `git`, `perl`, `procps`, `zsh` and `lsof`.
+To verify a macOS package, use a disposable checkout. Run `pnpm build` and `pnpm install:cli <temporary-launcher>` there. Build a package with `pnpm package:macos <parent>` outside the checkout and move the resulting directory to check relocation. From the same disposable checkout, run `pnpm check:package <moved-package-root> <temporary-launcher>`. The check runs both installs with fixture agents, an isolated home and no Node or pnpm on PATH. It verifies the process name, restart, update detection, control and familiar commands, and the checkout build guard.
+
+Checks run on macOS or Ubuntu 24.04 ARM without a native agent login. Witch remains a macOS application. Use the Node version in [.nvmrc](.nvmrc) and check [Corepack's position on PATH](#install-from-a-checkout) after enabling pnpm. [package.json](package.json) defines the development scripts. On macOS, install the [native build prerequisites](#install-from-a-checkout). On Ubuntu, install `build-essential`, `python3`, `git`, `perl`, `procps`, `zsh` and `lsof`.
 
 Run checks as an ordinary user so permission assertions remain effective. On macOS, run them outside a native sandbox, since the opencode familiar tests apply a seatbelt profile of their own. Linux needs `/proc` mounted in the same PID namespace as the test processes. Give Linux containers an init process, such as Docker's `--init`, to reap orphaned test children. With nvm, run from the repository root:
 
@@ -92,7 +100,7 @@ pnpm check
 
 Installing dependencies enables the [pre-commit hook](.husky/pre-commit). It selects staged paths and runs the applicable ESLint, Prettier and React Compiler checks on their working-tree contents. Fix reported errors, using `pnpm format` for formatting, then stage your fixes before retrying the commit. The [ci workflow](.github/workflows/ci.yml) runs the complete `pnpm check` on Linux.
 
-`pnpm check` also builds `dist`. Agents validating a checkout installed as `witch` must use a disposable copy unless an installed rebuild is authorized. Keep `TMPDIR` outside that copy so fixtures that model non-repositories do not inherit its Git identity. Running the app and native checks requires the [installation prerequisites](#install).
+`pnpm check` also builds `dist`. Agents validating a checkout installed as `witch` must use a disposable copy unless an installed rebuild is authorized. Keep `TMPDIR` outside that copy so fixtures that model non-repositories do not inherit its Git identity. Running the app and native checks requires the [installation prerequisites](#install-from-a-checkout).
 
 The CLI tests, the [desktop CLI test](test/cli/cli-desktop.test.ts) included, share one build per run through the same [build script](scripts/build.mjs), so the desktop test's startup deadline measures the compiled executable.
 

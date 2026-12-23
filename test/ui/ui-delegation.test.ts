@@ -717,7 +717,7 @@ test('/delegation names the missing OpenRouter connection when it refuses openco
   };
 
   const connect =
-    'OpenRouter is not connected; run `pnpm exec opencode auth login`';
+    'OpenRouter is not connected. See Install in the Witch README to sign in.';
 
   assert.equal(
     await delegation('review opencode', policy, coordinator, async () => ({
@@ -726,7 +726,7 @@ test('/delegation names the missing OpenRouter connection when it refuses openco
     undefined,
   );
 
-  assert.deepEqual(notices, [`${connect}.`]);
+  assert.deepEqual(notices, [connect]);
 
   const page = await delegation('', policy, coordinator, async () => ({
     opencode: false,

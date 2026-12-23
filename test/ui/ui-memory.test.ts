@@ -525,7 +525,7 @@ test('/memory reads one commit even when main moves during the action', async ()
     // only the launch's connect report, no error from reading memory
     assert.equal(
       coordinator.snapshot.error,
-      "a is not installed. Run pnpm install in Witch's checkout, and sign in through its native CLI once.",
+      'a is not installed. See Install in the Witch README to restore the agent and sign in.',
     );
   } finally {
     ui.unmount();

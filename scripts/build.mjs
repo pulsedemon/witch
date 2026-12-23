@@ -1,13 +1,23 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import console from 'node:console';
-import { lstatSync, realpathSync } from 'node:fs';
-import { chmod, mkdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { constants, lstatSync, realpathSync } from 'node:fs';
+import {
+  access,
+  chmod,
+  copyFile,
+  mkdir,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import process from 'node:process';
 import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath, URL } from 'node:url';
 import { buildId, buildIdName } from './build-id.ts';
+import { buildSignals } from './build-signals.ts';
 
 const repository = realpathSync.native(
   fileURLToPath(new URL('../', import.meta.url)),
@@ -103,7 +113,6 @@ async function swap(staging, output) {
   if (moved) await remove(retired);
 }
 
-const signals = ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT'];
 let interrupted;
 let staging;
 
@@ -137,12 +146,19 @@ try {
   const cli = join(staging, 'cli.js');
   await chmod(cli, (await stat(cli)).mode | 0o111);
 
+  if (process.platform === 'darwin') {
+    // macOS takes the process name from the executable, even through a symlink.
+    const runtime = join(staging, 'witch');
+    await copyFile(process.execPath, runtime, constants.COPYFILE_FICLONE);
+    await access(runtime, constants.X_OK);
+  }
+
   await writeFile(
     join(staging, buildIdName),
     `${await buildId(staging, repository)}\n`,
   );
 
-  for (const signal of signals) process.on(signal, defer);
+  for (const signal of buildSignals) process.on(signal, defer);
 
   await swap(staging, output);
 } catch (error) {
@@ -155,7 +171,7 @@ try {
   await setImmediate();
   await setImmediate();
 
-  for (const signal of signals) process.off(signal, defer);
+  for (const signal of buildSignals) process.off(signal, defer);
 
   if (interrupted) process.kill(process.pid, interrupted);
 }

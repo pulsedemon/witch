@@ -14,6 +14,8 @@
     "prepare": "husky",
     "dev": "node --experimental-strip-types --import ./scripts/inherited-flags.mjs --import ./scripts/register.mjs src/cli.ts",
     "build": "node scripts/build.mjs",
+    "check:package": "node --import tsx scripts/check-package.ts",
+    "package:macos": "node --import tsx scripts/package-macos.ts",
     "install:cli": "node --import tsx scripts/install.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
