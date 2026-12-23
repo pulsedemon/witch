@@ -848,16 +848,10 @@ export class TurnRunner {
       if (ordinary) this.directSteers = direct;
 
       batch = requests && (await preparePeerAnswers(requests));
-
       // plan reviews stay listed so a late failure amends their row
-      this.host.publish({
-        subagents: this.host
-          .snapshot()
-          .subagents.filter(
-            ({ status, planReview }) => status === 'running' || planReview,
-          ),
-      });
-
+      const runs = this.host.snapshot().subagents;
+      const keep = runs.filter((s) => s.planReview || s.status === 'running');
+      this.host.publish({ subagents: keep });
       this.answeringCommand = command !== undefined;
       const handoff = conversation.handoff;
 
@@ -1022,7 +1016,10 @@ export class TurnRunner {
         const ran =
           command === undefined
             ? undefined
-            : await submitShell(files, session, command, admit, delivered);
+            : await submitShell(files, session, command, admit, () => {
+                inputSent = true;
+                delivered?.();
+              });
 
         if (ran && ran.status !== 'completed') result = ran;
         else {
@@ -1193,7 +1190,7 @@ export class TurnRunner {
                 ...(typed && { typed }),
               });
 
-              inputSent = true;
+              if (command === undefined) inputSent = true;
 
               watch = watchClaimPolicy(
                 this.coordination,
@@ -1249,7 +1246,7 @@ export class TurnRunner {
       await this.compaction.busy;
 
       // the drain requeues user input. an unread automatic instruction stays out of that queue.
-      if (command === undefined && (!inputSent || result.inputUnread))
+      if (!inputSent || (command === undefined && result.inputUnread))
         result = { ...result, inputUnsent: true };
 
       if (command === undefined && !result.inputUnsent) delivered?.();
@@ -1261,7 +1258,7 @@ export class TurnRunner {
         reference.nextTurnChoice ??= randomUUID();
 
       // an unread reply cannot put an executed command back on the queue.
-      const back = (command === undefined || unsubmitted) && result.inputUnsent;
+      const back = command === undefined ? result.inputUnsent : !inputSent;
 
       if (back) {
         placement?.restoreInput();

@@ -12,8 +12,14 @@ import {
   turns,
   unitFixture,
 } from '../../fixtures/coordinator.js';
-import { onConnection, setup } from '../../fixtures/coordinator-balancing.js';
-import { until, within } from '../../fixtures/within.js';
+import {
+  astra,
+  onConnection,
+  setup,
+} from '../../fixtures/coordinator-balancing.js';
+import { fixture as codexFixture } from '../../fixtures/codex-adapter.js';
+import { settled } from '../../fixtures/review-harness.js';
+import { within } from '../../fixtures/within.js';
 
 test('an unsent follow-up prompt never reruns an executed command', async () => {
   const { coordinator, a } = await unitFixture();
@@ -94,10 +100,7 @@ test('a ! prompt sent during a turn waits in the queue and runs alone before the
     gate.open();
     await within(first, 5000, 'the queue');
     const prompts = a.inputs.map(({ prompt }) => prompt);
-    assert.equal(prompts.length, 3);
-    assert.ok(prompts[0]! === 'first');
-    assert.ok(prompts[1]! === '!ls');
-    assert.ok(prompts[2]! === 'after');
+    assert.deepEqual(prompts, ['first', '!ls', 'after']);
     assert.deepEqual(a.shells, ['ls']);
   } finally {
     gate.open();
@@ -422,14 +425,13 @@ test('a model choice waits for a turn that cannot take it and applies before que
     assert.deepEqual(a.selections.slice(before), [['a-big', 'high']]);
     assert.deepEqual(coordinator.snapshot.queue, ['/after']);
     releaseSelection();
-    await until('queued input', () => sent.length === 2);
+    await within(sending, 2000, 'the turn');
+    await coordinator['delivery'].drained;
 
     assert.deepEqual(sent, [
       ['Start', 'a-model'],
       ['/after', 'a-big'],
     ]);
-
-    await within(sending, 2000, 'the turn');
   } finally {
     gate.open();
     await coordinator.close();
@@ -460,8 +462,8 @@ test('another runtime chosen during a turn interrupts it, settles its approval u
     assert.deepEqual(coordinator.snapshot.requests, []);
     assert.equal(coordinator.snapshot.conversation!.agent, 'b');
     assert.equal(coordinator.snapshot.native!.model, 'b-big');
-    await until('the task on the destination', () => turns(b).length === 1);
     await within(sending, 2000, 'the turn');
+    assert.equal(turns(b).length, 1);
   } finally {
     gate.open();
     await coordinator.close();
@@ -792,6 +794,73 @@ test('a ! command whose shell ran gets its reply when a delivery hold arrived me
   }
 });
 
+for (const action of ['hold', 'stop', 'handoff hold'])
+  test(`a ${action} during Codex shell setup preserves one queued command`, async (t) => {
+    const h = await setup(t);
+    const { coordinator: c, codex } = h;
+
+    if (action === 'handoff hold') {
+      await c.send('First');
+      codex.failNext = true;
+      await c.send('Moved');
+      assert.ok(c.snapshot.conversation!.handoff?.activated);
+    } else await c.selectModel(astra);
+
+    const writes: unknown[] = [];
+
+    const { session: native } = await codexFixture(undefined, {
+      onClient({ method, params }) {
+        if (method === 'thread/shellCommand') writes.push(params);
+      },
+    });
+
+    t.onTestFinished(() => native.close());
+    const { session } = codex.sessions.at(-1)!;
+    const before = codex.inputs.length;
+    const prior = notices(c).length;
+    let release: (() => void) | undefined;
+    let stopping: Promise<void> | undefined;
+    session.interrupt = native.interrupt.bind(native);
+
+    session.shell = (...args) => {
+      session.shell = native.shell.bind(native);
+      const result = native.shell(...args);
+
+      if (action === 'stop') stopping = c.interrupt();
+      else release = c.holdPromptDelivery();
+
+      return result;
+    };
+
+    await c.send('!echo hi');
+    await stopping;
+    assert.deepEqual(writes, []);
+    assert.deepEqual(c.snapshot.queue, ['!echo hi']);
+    assert.equal(codex.inputs.length, before);
+    assert.ok(!c.snapshot.items.some(({ text }) => text === '!echo hi'));
+
+    assert.equal(
+      notices(c).slice(prior).includes('Turn interrupted'),
+      action === 'stop',
+    );
+
+    if (release) release();
+    else await c.send('Resume');
+
+    await settled(h);
+
+    assert.deepEqual(writes, [
+      { threadId: native.info.id, command: 'echo hi' },
+    ]);
+
+    assert.deepEqual(c.snapshot.queue, []);
+
+    assert.deepEqual(
+      codex.inputs.slice(before).map(({ prompt }) => prompt),
+      action === 'stop' ? ['!echo hi', 'Resume'] : ['!echo hi'],
+    );
+  });
+
 test('a held shell command on an activated handoff stays queued without an interruption notice', async (t) => {
   const { coordinator: c, codex, f } = await setup(t);
   await c.send('First');
@@ -851,7 +920,7 @@ test('a delivery hold taken as a queued ! row appears runs no shell and leaves t
     a.gate = undefined;
     gate.open();
     await within(first, 2000, 'the first turn');
-    await until('the hold', () => holding);
+    assert.ok(holding);
     assert.deepEqual(a.shells, []);
     assert.deepEqual(coordinator.snapshot.queue, ['!ls']);
 
@@ -863,8 +932,15 @@ test('a delivery hold taken as a queued ! row appears runs no shell and leaves t
     assert.deepEqual(notices(coordinator), []);
     unsubscribe();
     release();
-    await until('the command', () => a.shells.length === 1);
+    await coordinator['delivery'].drained;
     assert.deepEqual(a.shells, ['ls']);
+
+    assert.deepEqual(turns(a), [
+      ['first', undefined],
+      ['!ls', undefined],
+    ]);
+
+    assert.deepEqual(coordinator.snapshot.queue, []);
   } finally {
     unsubscribe();
     gate.open();
@@ -955,7 +1031,7 @@ test("a /compact requested while a ! command runs waits for the command's reply"
 
     f.a.gate = gate;
     const sending = f.coordinator.send('!pnpm test');
-    await until('the shell', () => f.a.shells.length === 1);
+    await within(gate.entered, 2000, 'the gated shell');
     const compacting = f.coordinator.compact();
     gate.open();
     await within(sending, 2000, 'the command turn');

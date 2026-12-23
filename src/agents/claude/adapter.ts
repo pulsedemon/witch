@@ -641,17 +641,20 @@ class ClaudeSession implements AgentSession {
     if (!this.native.running) this.backgroundRun = undefined;
 
     this.noTurnRun = undefined;
-    const turn = turns.createTurn();
-    this.turn = turn;
 
-    return turn;
+    return (this.turn = turns.createTurn());
   }
 
-  async shell(command: string, onWrite?: () => void): Promise<TurnResult> {
+  async shell(
+    ...[command, onWrite, canDispatch]: Parameters<AgentSession['shell']>
+  ): Promise<TurnResult> {
     if (this.closed) throw new Error('The Claude session is closed');
 
     if (this.turn || this.userShell.running)
       throw new Error('This agent is already running');
+
+    if (canDispatch?.() === false)
+      return { status: 'interrupted', text: '', inputUnsent: true };
 
     onWrite?.();
 
