@@ -29,8 +29,6 @@ interface FamiliarOnlyRuntime {
   restriction: string;
   /** what a run on it costs, for a route's reason. */
   cost: string;
-  /** takes work only by name or by a `/delegation` rule, never by automatic placement, a capacity shift or a review seat. */
-  explicit?: true;
 }
 
 const familiarOnlyRuntimes: readonly FamiliarOnlyRuntime[] = [
@@ -56,8 +54,6 @@ const familiarOnlyRuntimes: readonly FamiliarOnlyRuntime[] = [
     checking: 'the LM Studio check has not finished; route again shortly',
     restriction: lmstudio.restriction,
     cost: `local uses LM Studio at ${localServer} without a hosted account`,
-    // a local model is slower and weaker than a hosted one, so it never takes work the user didn't send it
-    explicit: true,
   },
 ];
 
@@ -125,7 +121,6 @@ export function allowlistCatalog(runtime: string): Catalog {
     ),
     latest: Object.fromEntries(listed.map(({ id, latest }) => [id, latest])),
     familiarOnly: listed.map(({ id }) => id),
-    explicitOnly: listed.filter(({ explicit }) => explicit).map(({ id }) => id),
   };
 }
 
@@ -213,7 +208,6 @@ export function routingView(
       ),
     },
     familiarOnly: familiarOnly.map(({ id }) => id),
-    explicitOnly: pinned.filter(({ explicit }) => explicit).map(({ id }) => id),
     unavailable: Object.fromEntries(
       pinned
         .filter((runtime) => !offered(runtime))

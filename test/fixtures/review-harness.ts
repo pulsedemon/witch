@@ -4,6 +4,7 @@ import { constants, writeFileSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { TestContext } from 'vitest';
+import { familiarRuntimeSchema } from '../../src/agents/familiar-runtime.js';
 import type { ExhaustedLimit, Usage } from '../../src/agents/types.js';
 import type {
   Reviewer,
@@ -421,7 +422,8 @@ export async function gatedReviewers(t: TestContext, routes: ReviewerRoute[]) {
       return `mkfifo ${gate} || exit
 exec 3<> ${gate}
 echo $$ > ${quote(name + '.pid')}
-read -r _ <&3`;
+read -r code <&3
+exit "$code"`;
     },
   });
 
@@ -434,8 +436,10 @@ read -r _ <&3`;
     const { reviewers, brief, cwd } = h.rounds[number - 1]!;
 
     const workers = await Promise.all(
-      reviewers.map(async ({ name, reportFile }, index) => {
-        const { runtime, model } = routes[index]!;
+      reviewers.map(async (reviewer) => {
+        const { name, reportFile, route } = reviewer;
+        const runtime = familiarRuntimeSchema.parse(runtimeOf(reviewer));
+        const model = route!.model;
         const run = randomUUID();
         let pid = 0;
         const file = join(cwd, name + '.pid');
@@ -487,8 +491,8 @@ read -r _ <&3`;
           pid,
           reportFile,
           publish,
-          exit: () =>
-            writeFile(join(cwd, name + '.exit'), '\n', {
+          exit: (code = 0) =>
+            writeFile(join(cwd, name + '.exit'), `${code}\n`, {
               flag: constants.O_WRONLY | constants.O_NONBLOCK,
             }),
         };

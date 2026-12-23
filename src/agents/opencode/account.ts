@@ -57,7 +57,7 @@ export async function readOpencodeAccount(
       available: left > 0,
       ...observation,
     },
-    creditBalance: { amount: left.toFixed(2), ...observation },
+    creditBalance: { amount: String(left), displayDecimals: 2, ...observation },
     creditAccess: {
       state: spent ? 'unavailable' : 'available',
       ...observation,

@@ -87,8 +87,13 @@ import {
   type RetainedReview,
 } from './retained-review.js';
 import type { Reviewer, Reviewers } from './reviewers.js';
-import { collectReviewerBatch, isReviewAbort } from './reviewer-batch.js';
+import {
+  collectReviewerBatch,
+  isReviewAbort,
+  runReviewers,
+} from './reviewer-batch.js';
 import { briefParts, briefReviewers, copiedTargets } from './brief-parts.js';
+import type { ReviewRetry } from '../runtime/routing.js';
 import { familiarOnlyModels } from '../runtime/familiar-only.js';
 import { modelName, type ModelChoice } from '../runtime/models.js';
 import { agentLabel, type Snapshot } from '../snapshot.js';
@@ -874,19 +879,26 @@ async function runReview(
 
       if (signal.aborted) return stopped(incomplete);
 
-      const cancelled = Promise.withResolvers<undefined>();
-      const cancel = () => cancelled.resolve(undefined);
-      signal.addEventListener('abort', cancel, { once: true });
+      const routeReview = (retry?: ReviewRetry) =>
+        bounded(() =>
+          router(
+            {
+              kind: 'route',
+              work: 'review',
+              ...(author && { of: author }),
+              ...(retry && { retry }),
+            },
+            signal,
+            context ? directory : cwd,
+            context?.denied,
+          ),
+        );
 
-      const reply = await Promise.race([
-        router(
-          { kind: 'route', work: 'review', ...(author && { of: author }) },
-          signal,
-          context ? directory : cwd,
-          context?.denied,
-        ),
-        cancelled.promise,
-      ]).finally(() => signal.removeEventListener('abort', cancel));
+      const reply = await routeReview().catch((error: unknown) => {
+        if (isReviewAbort(error, signal)) return undefined;
+
+        throw error;
+      });
 
       if (!reply || signal.aborted) return stopped(incomplete);
 
@@ -971,23 +983,24 @@ async function runReview(
       const split =
         planned && planned.length > 1 ? ` · ${planned.length} briefs` : '';
 
+      const label = ({ runtime, model }: (typeof routes)[number]) =>
+        `${agentLabel(host.agents, runtime)} · ${modelName(catalog, runtime, model)}`;
+
       host.notice(
-        `Review round ${number} · ${scope}: ${routes
-          .map(
-            ({ runtime, model }) =>
-              `${agentLabel(host.agents, runtime)} · ${modelName(catalog, runtime, model)}`,
-          )
-          .join(', ')}${split}`,
+        `Review round ${number} · ${scope}: ${routes.map(label).join(', ')}${split}`,
       );
 
-      const launches = briefReviewers(planned?.length ?? 1, routes, {
+      const launchOptions = {
+        label,
         directory,
         round: number,
         run,
         prefix,
         denied: context?.denied,
-      });
+      };
 
+      const parts = planned?.length ?? 1;
+      const launches = briefReviewers(parts, routes, launchOptions);
       const reviewers = launches.flatMap((launch) => launch.reviewers);
       let checkRetained: Promise<RetainedReview['checkTargets']> | undefined;
 
@@ -1039,24 +1052,26 @@ async function runReview(
                 }),
               );
 
-            await verifyDirectories();
-            signal.throwIfAborted();
-            const names = reviewers.map(({ name }) => name);
-            lifetime.beginReviewerLaunch(number, names, directory);
-
-            return await host.reviewers.run({
-              cwd: reviewerCwd,
+            return await runReviewers(
+              host,
               reviewers,
-              targets: citations,
-              ...(citationCwd !== reviewerCwd && {
-                citationDirectory: citationCwd,
-              }),
-              ...(verificationBlockers !== undefined && {
-                verificationBlockers,
-              }),
-              signal: workerSignal,
+              launches.length,
+              launchOptions,
+              routeReview,
+              verifyDirectories,
               settled,
-            });
+              {
+                cwd: reviewerCwd,
+                targets: citations,
+                ...(citationCwd !== reviewerCwd && {
+                  citationDirectory: citationCwd,
+                }),
+                ...(verificationBlockers !== undefined && {
+                  verificationBlockers,
+                }),
+                signal: workerSignal,
+              },
+            );
           } catch (error) {
             if (isReviewAbort(error, signal))
               await joinStops(
