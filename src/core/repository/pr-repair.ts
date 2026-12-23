@@ -19,7 +19,7 @@ import {
 import type { ConversationRecord } from '../state.js';
 import { FollowedReview } from '../review/followed-review.js';
 import { repairDiff, repairHistory } from '../review/expanded-review.js';
-import { reconstructMerge, repairCause } from '../review/review.js';
+import { branchStop, reconstructMerge, repairCause } from '../review/review.js';
 
 function conflictNotice(conflict: Conflict): string {
   const { number, url, commit, base } = conflict.pullRequest;
@@ -58,9 +58,7 @@ const cleanCheckout =
   "if they would block the merge, or the project's rules for checks before publication require a clean checkout, stop and report them before merging";
 
 const untouched = `Leave uncommitted changes not made in this turn untouched; ${cleanCheckout}.`;
-
-const boundaries =
-  "Don't merge or edit the pull request, and don't release the task. Stop and report anything that needs new authorization, within native permissions.";
+const boundaries = `Don't merge or edit the pull request, and don't release the task. Stop and report anything that needs new authorization, within native permissions. ${branchStop}`;
 
 type MergeTarget = Pick<PullRequest, 'url' | 'branch' | 'commit' | 'base'>;
 
@@ -297,6 +295,9 @@ interface RepairHost {
     repair: Repair,
     refused: (error: string, moved?: boolean) => void,
   ): Promise<TurnResult | undefined>;
+
+  /** keeps context for conversation `id`'s next user-started turn. */
+  retain(id: string, context: readonly string[]): void;
 
   interrupt(): Promise<void>;
 
@@ -629,6 +630,7 @@ export class PullRequestRepair {
 
     revoke(
       this.host,
+      repair,
       `${repair.failed ? 'Check' : repair.blocked ? 'Blocked merge' : 'Conflict'} repair stopped because ${lostRepair}.`,
     );
   }

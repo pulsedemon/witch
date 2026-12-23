@@ -178,16 +178,26 @@ export function bindingChanged(
   );
 }
 
-/** posts why an automatic turn stopped and interrupts it, posting an interrupt failure too. */
+/**
+ * posts why an automatic turn stopped and interrupts it, posting an interrupt failure too. runtimes word an interrupt
+ * as the user declining the running tool call, so the owner's next user-started turn learns Witch stopped it.
+ */
 export function revoke(
   host: {
     notice(text: string): void;
 
+    retain(id: string, context: readonly string[]): void;
+
     interrupt(): Promise<void>;
   },
+  { owner, pullRequest }: Pick<PullRequestBinding, 'owner' | 'pullRequest'>,
   text: string,
 ): void {
   host.notice(text);
+
+  host.retain(owner, [
+    `Witch, not the user, ended an automatic run for pull request ${pullRequest.url}: ${text} A tool call a runtime reported as declined by the user at that point was stopped by Witch.`,
+  ]);
 
   void host
     .interrupt()
