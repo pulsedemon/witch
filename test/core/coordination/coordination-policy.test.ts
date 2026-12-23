@@ -103,6 +103,7 @@ test('task selection checks Dependabot before issue triage with or without peers
 
     for (const step of [
       '--select-next <selection-turn-id> --json before triage',
+      'Witch refuses it while it has a familiar or brew of yours recorded as running, and a backgrounded --select-next can be recorded as a brew before Witch handles it, so run it in the foreground',
       'After position 1 is granted',
       'open Dependabot alerts first',
       'Read every page of alerts even without an update pull request',
