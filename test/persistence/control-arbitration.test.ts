@@ -233,16 +233,10 @@ function holdRemovalBound() {
     return ended.promise.then(() => value);
   }) as typeof delay);
 
-  syncBuiltinESMExports();
-
   return {
     asked: asked.promise,
     end: () => ended.resolve(),
-    restore: () => {
-      // restore before syncing so no named builtin export keeps the timer spy
-      timer.mockRestore();
-      syncBuiltinESMExports();
-    },
+    restore: () => timer.mockRestore(),
   };
 }
 
@@ -251,7 +245,6 @@ function stallRemovals(held?: () => void) {
   const rm = files.rm;
   const release = Promise.withResolvers<void>();
   const reached = Promise.withResolvers<void>();
-  // synced before the rm spy exists, so json.ts keeps its own rm and a failed publication's cleanup is not held
   const bound = holdRemovalBound();
 
   const holding = () => {
@@ -275,7 +268,6 @@ function stallRemovals(held?: () => void) {
     return true;
   };
 
-  // restore rm before bound.restore syncs the named exports
   onTestFinished(() => {
     release.resolve();
     perl.release();
@@ -565,6 +557,7 @@ for (const change of ['replaced', 'restored'] as const)
       assert.ok(error instanceof Error);
       assert.ok(!(error instanceof ControlWithdrawn));
       assert.match(error.message, /result unknown/);
+      assert.match(error.message, /another replies directory/);
 
       return true;
     });

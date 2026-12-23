@@ -501,7 +501,8 @@ const removalWindow = 1000;
 
 /**
  * with a `signal`, abandoning the request stops every further step except cleanup, and its deadline is checked between them.
- * an `arbitrated` request goes to the task mailbox's host as version 2: at its deadline the client either withdraws it, throwing `ControlWithdrawn`, or finds the host has it and waits `controlWindow` more.
+ * an `arbitrated` request uses version 2 of the task mailbox protocol. at the deadline, the client throws `ControlWithdrawn` on a successful withdrawal or waits another `controlWindow` for an existing reply.
+ * if the host took the request in another replies directory, the client reports an unknown result immediately.
  * `validated` runs once, synchronously, when the reply this returns has passed validation and before the mailbox cleanup that precedes the return.
  * `bounded` fails a mailbox file request that hasn't settled by the exchange's last limit, which an await alone never reaches when the request blocks in libuv's threadpool.
  */
