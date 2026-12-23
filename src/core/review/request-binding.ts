@@ -3,6 +3,7 @@ import { replyMargin } from '../../persistence/control.js';
 import {
   commitAt,
   gitIn,
+  isAncestor,
   outsideRepository,
   unlessExit1,
 } from '../repository/checkout-git.js';
@@ -21,7 +22,7 @@ import type { ReviewContinuation } from './review-continuation.js';
 /** where an agent's `--review` request was made. queued prompts run before the review and before its continuation, and either may leave it. */
 export interface RequestBinding {
   cwd: string;
-  /** the branch ref, or the commit of a detached HEAD. absent outside a Git work tree, where the directory alone binds. */
+  /** the branch ref, or the commit of a detached HEAD, which also holds for its descendants. absent outside a Git work tree, where the directory alone binds. */
   head?: string;
 }
 
@@ -159,7 +160,7 @@ export function captureRequest(
   return { timeout, ...capture, timedOut: () => screeningTimeout };
 }
 
-/** why a review can't run or continue where it was requested, or nothing while `cwd` is still that checkout on that branch. */
+/** why a review can't run or continue where it was requested, or nothing while `cwd` is still that checkout on that branch, or detached at that commit or a descendant of it. */
 export async function requestBindingLost(
   bound: RequestBinding,
   cwd: string,
@@ -171,7 +172,17 @@ export async function requestBindingLost(
   if (bound.head === undefined) return;
 
   try {
-    if ((await headIdentity(cwd, signal)) === bound.head) return;
+    const head = await headIdentity(cwd, signal);
+
+    if (head === bound.head) return;
+
+    if (
+      head !== undefined &&
+      !head.startsWith(branchPrefix) &&
+      !bound.head.startsWith(branchPrefix) &&
+      (await isAncestor(gitIn(cwd, signal, 'C'), bound.head, head))
+    )
+      return;
   } catch (error) {
     if (!signal.aborted)
       return `the requesting checkout's branch could not be read: ${errorMessage(error)}`;
