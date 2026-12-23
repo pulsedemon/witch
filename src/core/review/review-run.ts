@@ -1042,7 +1042,12 @@ async function runReview(
             await verifyDirectories();
             signal.throwIfAborted();
             const names = reviewers.map(({ name }) => name);
-            lifetime.beginReviewerLaunch(number, names, directory);
+
+            const reviewerSignal = lifetime.beginReviewerLaunch(
+              number,
+              names,
+              directory,
+            );
 
             return await host.reviewers.run({
               cwd: reviewerCwd,
@@ -1054,8 +1059,18 @@ async function runReview(
               ...(verificationBlockers !== undefined && {
                 verificationBlockers,
               }),
-              signal: workerSignal,
-              settled,
+              signal: reviewerSignal,
+              settled(index, result) {
+                if (reviewerSignal.aborted && !workerSignal.aborted)
+                  result.diagnostics = [
+                    errorMessage(reviewerSignal.reason),
+                    result.diagnostics,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ');
+
+                settled(index, result);
+              },
             });
           } catch (error) {
             if (isReviewAbort(error, signal))
