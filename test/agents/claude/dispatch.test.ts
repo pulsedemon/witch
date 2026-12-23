@@ -23,6 +23,15 @@ test('command admission matches Claude shell executions', async () => {
       /no admission/,
     );
 
+    const held = await session.shell(
+      command,
+      () => assert.fail('held command admitted'),
+      () => false,
+    );
+
+    assert.equal(held.inputUnsent, true);
+    assert.equal(held.status, 'interrupted');
+
     const result = await session.shell(command, () => {
       admitted = true;
     });

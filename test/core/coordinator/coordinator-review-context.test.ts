@@ -447,12 +447,16 @@ test.for(['read', 'write'] as const)(
     const shell = session.shell.bind(session);
     const command = action === 'read' ? 'cat helper' : 'printf after > helper';
 
-    session.shell = async (cmd, onWrite) => {
-      const result = spawnSync('/bin/sh', ['-c', cmd], { cwd: h.cwd });
-      assert.equal(result.status, 0);
-
-      return shell(cmd, onWrite);
-    };
+    session.shell = (cmd, onWrite, canDispatch) =>
+      shell(
+        cmd,
+        () => {
+          onWrite?.();
+          const result = spawnSync('/bin/sh', ['-c', cmd], { cwd: h.cwd });
+          assert.equal(result.status, 0);
+        },
+        canDispatch,
+      );
 
     h.claude.refuseSteer = true;
 

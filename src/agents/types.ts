@@ -591,8 +591,13 @@ export interface AgentSession {
   /**
    * runs a command the user typed after `!`, unsandboxed in the session's directory, and gives it and its output to
    * the agent without a reply. its output streams as tool events, the first marked `shell`.
+   * after setup, a false `canDispatch` leaves the command unsent. `onWrite` commits the execution attempt.
    */
-  shell(command: string, onWrite?: () => void): Promise<TurnResult>;
+  shell(
+    command: string,
+    onWrite?: () => void,
+    canDispatch?: SendOptions['canDispatch'],
+  ): Promise<TurnResult>;
 
   /**
    * adds the prompt to the turn in flight, which the agent reads at its next

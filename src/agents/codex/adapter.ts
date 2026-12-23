@@ -652,17 +652,19 @@ export class CodexSession implements AgentSession {
   }
 
   /** Codex records the command and its output in the thread, and its turn ends without a reply. */
-  async shell(command: string, onWrite?: () => void): Promise<TurnResult> {
+  async shell(
+    ...[command, onWrite, canDispatch]: Parameters<AgentSession['shell']>
+  ): Promise<TurnResult> {
     const turn = this.beginTurn();
     turn.command = command;
 
     try {
       await this.configureCompaction();
 
-      if (!this.active(turn)) {
+      if (!this.active(turn) || canDispatch?.() === false) {
         if (this.turn === turn) this.finish('interrupted');
 
-        return turn.finished.promise;
+        return { ...(await turn.finished.promise), inputUnsent: true };
       }
 
       await this.rpc.request(

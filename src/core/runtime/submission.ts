@@ -10,6 +10,7 @@ import type { ConversationStore } from '../../persistence/store.js';
 import { prepareSubmission } from '../../persistence/submission.js';
 import { activate, type TurnPlacement } from '../handoff.js';
 import { ranCommand } from '../prompts.js';
+import { unsentInput } from '../turn-purposes.js';
 import { holdFollowers, type Pending } from '../queue.js';
 
 /** context and compaction choose the native session. only the request spends a shown batch. */
@@ -123,16 +124,13 @@ export async function submitShell(
     { submitted: delivered },
   );
 
-  if (!canStart) {
-    delivered?.();
+  if (canStart && !(await canStart())) return unsentInput();
 
-    return session.shell(command);
-  }
-
-  if (!(await canStart()))
-    return { status: 'interrupted', text: '', inputUnsent: true };
-
-  return session.shell(command, () => onWrite!('input'));
+  return session.shell(
+    command,
+    onWrite ? () => onWrite('input') : delivered,
+    ready,
+  );
 }
 
 interface Steer {

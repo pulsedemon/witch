@@ -421,8 +421,10 @@ export class FixtureAgent implements AgentAdapter {
       respond: (id, response) => {
         this.responses.push([id, response]);
       },
-      shell: async (command, onWrite): Promise<TurnResult> => {
+      shell: async (command, onWrite, canDispatch): Promise<TurnResult> => {
         if (closed) throw new Error('Session closed');
+
+        if (canDispatch?.() === false) return unsent;
 
         onWrite?.();
         this.shells.push(command);
