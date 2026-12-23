@@ -11,15 +11,7 @@ interface ReportDeliveryContext {
     DeliveryHost,
     'closed' | 'record' | 'opening' | 'cancelled' | 'snapshot'
   >;
-  turns: Pick<
-    TurnRunner,
-    | 'beginReport'
-    | 'endReport'
-    | 'freshReports'
-    | 'reportNotice'
-    | 'reportSignal'
-    | 'turnOpen'
-  >;
+  turns: Pick<TurnRunner, 'reports' | 'turnOpen'>;
   link: Pick<SessionLink, 'session'>;
   runtimes: Pick<RuntimeSwitch, 'reviewSwitchPending' | 'continuing'>;
   /** whether the open turn answers a prompt during a /review, which takes no report. */
@@ -44,7 +36,7 @@ export async function deliverFamiliarReport(
   const label = review ? 'File review' : 'Familiar report';
   const text = `${label} from ${name}:\n${report}`;
   const entry = { text, name, review };
-  const inbox = turns.beginReport(record.id);
+  const inbox = turns.reports.begin(record.id);
 
   try {
     const session = link.session;
@@ -58,7 +50,7 @@ export async function deliverFamiliarReport(
       link.session === session &&
       record.activity === activity &&
       !runtimes.reviewSwitchPending &&
-      !turns.reportSignal.aborted &&
+      !turns.reports.signal.aborted &&
       !host.cancelled() &&
       turns.turnOpen &&
       !prompting() &&
@@ -68,11 +60,11 @@ export async function deliverFamiliarReport(
     let consumed = false;
 
     if (session?.steerReport && eligible()) {
-      const checking = AbortSignal.any([signal, turns.reportSignal]);
+      const checking = AbortSignal.any([signal, turns.reports.signal]);
 
       if (
         review &&
-        !(await turns.freshReports(inbox, [entry], checking)).length
+        !(await turns.reports.fresh(inbox, [entry], checking)).length
       )
         return;
 
@@ -86,7 +78,7 @@ export async function deliverFamiliarReport(
         }
 
         if (outcome === 'unconfirmed') {
-          turns.reportNotice(
+          turns.reports.notice(
             inbox,
             `Could not confirm delivery of the ${label.toLowerCase()} from ${name}.\n${report}`,
           );
@@ -100,10 +92,10 @@ export async function deliverFamiliarReport(
 
     if (!consumed) inbox.pending.push(entry);
 
-    turns.reportNotice(inbox, `${label} received from ${name}`);
+    turns.reports.notice(inbox, `${label} received from ${name}`);
 
     if (!consumed && host.record()?.id === record.id) wake();
   } finally {
-    turns.endReport(inbox);
+    turns.reports.end(inbox);
   }
 }
