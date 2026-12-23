@@ -654,13 +654,20 @@ export class TurnRunner {
 
     if (usage !== undefined && usage >= compactAt) {
       this.host.publish({ phase: 'compacting' });
-      const compacted = await this.compact(scope, options);
+
+      const compacted = await this.compact(scope, options).finally(() => {
+        // a review prompt runs inside the review's operation, which resets the phase only when the review ends
+        if (
+          options.reviewPrompt !== undefined &&
+          !this.host.cancelled() &&
+          this.host.snapshot().phase === 'compacting'
+        )
+          this.host.publish({ phase: 'running' });
+      });
 
       if (
         this.host.snapshot().phase === 'compacting' &&
-        (compacted.status === 'completed' ||
-          compacted.inputUnsent ||
-          (compacted.status === 'failed' && options.reviewPrompt !== undefined))
+        (compacted.status === 'completed' || compacted.inputUnsent)
       )
         this.host.publish({ phase: 'running' });
 
@@ -1367,12 +1374,14 @@ export class TurnRunner {
 
     this.recordExhaustion(activity, result);
 
+    // a compaction before a review prompt ends before the prompt is sent, so the prompt stays queued and the review keeps running; a stop halts below.
     if (result.status !== 'failed')
-      this.host.failed(result.status !== 'completed');
+      this.host.failed(
+        result.status !== 'completed' && reviewPrompt === undefined,
+      );
 
     await this.finishActivity(activity, result, {
       bound: bound || continues,
-      // compaction can reach the agent before the prompt does.
       pendingReviewPrompt: reviewPrompt !== undefined,
     });
 

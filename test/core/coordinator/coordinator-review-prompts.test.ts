@@ -181,29 +181,39 @@ test('a prompt turn that fails stops the review and admits no other prompt', asy
   assert.deepEqual(prompts(h), ['Work', 'fails']);
 });
 
-for (const stage of ['send setup', 'compaction'] as const)
+const stages = {
+  'send setup': 'Setup failed',
+  compaction: 'Compaction failed',
+  'natively interrupted compaction': 'Turn interrupted',
+} as const;
+
+for (const [stage, error] of Object.entries(stages))
   test(`a failed ${stage} leaves the prompt queued and the review running`, async (t) => {
-    const h = await harness(t);
+    const { h, gate, working } = await requesting(t, 'plan.md');
     const reviewers = held(h, t.signal);
-    const review = requestAndContinue(h);
+    gate.open();
 
     try {
       await reviewers.running;
       const { session } = h.claude.sessions.at(-1)!;
 
-      const error =
-        stage === 'compaction' ? 'Compaction failed' : 'Setup failed';
-
-      if (stage === 'compaction') {
-        vi.spyOn(session, 'contextUsage').mockResolvedValueOnce(99);
-        h.claude.failNext = true;
-      } else
+      if (stage === 'send setup')
         vi.spyOn(session, 'send').mockResolvedValueOnce({
           status: 'failed',
           text: '',
           error,
           inputUnsent: true,
         });
+      else {
+        vi.spyOn(session, 'contextUsage').mockResolvedValueOnce(99);
+
+        if (stage === 'compaction') h.claude.failNext = true;
+        else
+          vi.spyOn(session, 'compact').mockResolvedValueOnce({
+            status: 'interrupted',
+            text: '',
+          });
+      }
 
       await h.coordinator.send('typed meanwhile');
 
@@ -220,8 +230,8 @@ for (const stage of ['send setup', 'compaction'] as const)
       reviewers.release();
     }
 
-    await review;
-    await answered(h, 'typed meanwhile');
+    await working;
+    await settled(h);
     assert.ok(h.notice('Review finished'));
     assert.match(reported(h), /Witch ran \/review plan\.md: settled/);
 
@@ -230,6 +240,31 @@ for (const stage of ['send setup', 'compaction'] as const)
       ['Work', 'typed meanwhile', follow],
     );
   });
+
+test('a review prompt compaction that throws leaves the phase running while the reviewers finish', async (t) => {
+  const { h, gate, working } = await requesting(t, 'plan.md');
+  const reviewers = held(h, t.signal);
+  gate.open();
+
+  try {
+    await reviewers.running;
+    const { session } = h.claude.sessions.at(-1)!;
+    vi.spyOn(session, 'contextUsage').mockResolvedValueOnce(99);
+
+    vi.spyOn(h.coordinator['turns'], 'compact').mockRejectedValueOnce(
+      new Error('Compaction setup failed'),
+    );
+
+    await h.coordinator.send('typed meanwhile');
+    await when(h.coordinator, () => !!h.coordinator.snapshot.error);
+    assert.equal(h.coordinator.snapshot.error, 'Compaction setup failed');
+    assert.equal(h.coordinator.snapshot.phase, 'running');
+  } finally {
+    reviewers.release();
+  }
+
+  await working;
+});
 
 test('a shutdown timeout reconnecting for review prompt compaction keeps the restart error', async (t) => {
   const { h, gate, working } = await requesting(t, 'plan.md');
