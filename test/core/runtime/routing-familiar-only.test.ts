@@ -124,7 +124,7 @@ test('opencode is left out until OpenRouter is connected, and a route to it says
   );
 
   const connect =
-    'OpenRouter is not connected; run `pnpm exec opencode auth login`';
+    'OpenRouter is not connected. See Install in the Witch README to sign in.';
 
   assert.deepEqual(view.installed, []);
   assert.deepEqual(view.catalog.familiarOnly, []);

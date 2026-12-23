@@ -10,6 +10,10 @@ Witch drives the Codex and Claude Code versions it pins, signed in under your ow
 
 ## Install
 
+For a [macOS package](docs/macos-package.md), follow its included README. To build one locally, use a clean checkout with the official Node distribution and its license, install dependencies with `corepack pnpm install --frozen-lockfile`, then run `pnpm package:macos <parent>`. Choose an existing directory outside the checkout. The command prints the new directory for this Mac's architecture after verifying it.
+
+### Install from a checkout
+
 Install a Node.js version supported by [package.json](package.json), Git 2.43 or newer, Python 3 and the Xcode Command Line Tools. If `corepack` is missing (including on Node.js 26), [install Corepack](https://github.com/nodejs/corepack#installation). Lock observation requires macOS's `/usr/bin/perl` with its core `Fcntl` module.
 
 Use Corepack to run the project's pinned pnpm. Standalone pnpm can leave `fs-ext` without the `node-gyp` command it needs to compile. Run these commands from the Witch checkout.

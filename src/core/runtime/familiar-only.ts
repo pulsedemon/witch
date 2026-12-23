@@ -38,7 +38,7 @@ const familiarOnlyRuntimes: readonly FamiliarOnlyRuntime[] = [
     models: openrouter.models,
     latest: opencodeFamilies,
     unconnected:
-      'OpenRouter is not connected; run `pnpm exec opencode auth login`',
+      'OpenRouter is not connected. See Install in the Witch README to sign in.',
     checking:
       'the OpenRouter connection check has not finished; route again shortly',
     restriction: openrouter.restriction,
