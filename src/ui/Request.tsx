@@ -34,6 +34,7 @@ import type { PagePosition } from './scroll-page-layout.js';
 
 interface Props {
   request: UserRequest;
+  recovering?: boolean;
   preview?: PreviewPane;
   previewHandle?: RefObject<PreviewHandle | null>;
   active?: boolean;
@@ -81,6 +82,7 @@ function questionHint({ multiple, options }: Question) {
 
 export function Request({
   request,
+  recovering = false,
   preview,
   previewHandle,
   width,
@@ -134,6 +136,7 @@ export function Request({
   );
 
   const canAllowWithY = (first: number) => !declineFirst && first === 0;
+  const stopHint = recovering ? 'CTRL+C CANCEL REQUEST' : 'CTRL+C STOP TURN';
 
   const requestHints = (first: number) =>
     [
@@ -145,14 +148,14 @@ export function Request({
             ...(canAllowWithY(first) ? ['y ALLOW'] : []),
             'n DECLINE',
             'ESC DECLINE',
-            'CTRL+C STOP TURN',
+            stopHint,
           ])
         : question
           ? questionHint(question)
           : form
             ? 'Enter a JSON object with the requested fields.'
             : 'Click the URL, then press Enter when finished.',
-      ...(!approval ? [piped(['ESC DECLINE', 'CTRL+C STOP TURN'])] : []),
+      ...(!approval ? [piped(['ESC DECLINE', stopHint])] : []),
     ].flatMap((line) => wrapLines(line, width));
 
   // reserve the shortcut’s space so paging cannot resize the page itself
@@ -274,6 +277,13 @@ export function Request({
 
   useInput((input, key) => {
     if (!active || key.eventType === 'release') return;
+
+    // an independent run has no Witch turn to interrupt.
+    if (recovering && key.ctrl && input === 'c') {
+      if (current?.() ?? true) respond({ decision: 'cancel' });
+
+      return;
+    }
 
     if (key.ctrl && input === 'o' && expandable) {
       flushSync(() => {
@@ -444,10 +454,13 @@ export function Request({
         scroll={scroll}
         setScroll={setScroll}
         setKeyboardScroll={(position) => {
+          const current = scrollRef.current;
+
+          const paging =
+            pagedToBlank.current === current || !firstChoiceAt(current);
+
           pagedToBlank.current =
-            !firstChoiceAt(scrollRef.current) && firstChoiceAt(position)
-              ? position
-              : undefined;
+            paging && firstChoiceAt(position) ? position : undefined;
 
           setScroll(position);
         }}

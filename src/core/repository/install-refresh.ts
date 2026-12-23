@@ -5,10 +5,13 @@ import { z } from 'zod';
 import { errorMessage } from '../../errors.js';
 import { replaceFile, unlessGone } from '../../persistence/json.js';
 import {
+  CheckoutBusy,
   changed,
   fastForward,
   fetchRemote,
   gitIn,
+  guardBuild,
+  pendingMerge,
   isFetchRefConflict,
   lockCheckout,
   read,
@@ -221,6 +224,12 @@ export async function refreshInstall(
   });
 
   const pending = pendingFile(directory, base);
+
+  const hookFile = join(
+    directory,
+    'witch-refresh-hook.' + basename(pending).slice(pendingPrefix.length),
+  );
+
   const current = () => unlessGone(readFile(pending, 'utf8'));
   let settled = false;
 
@@ -313,6 +322,7 @@ export async function refreshInstall(
       if (
         status.branch !== base ||
         changed(status) ||
+        (checkout.done && !progress.built && (await pendingMerge(git))) ||
         (checkout.head &&
           status.commit !== checkout.head &&
           status.commit !== checkout.target)
@@ -379,19 +389,46 @@ export async function refreshInstall(
       // failed fast-forwards, installs and builds are terminal. a changed checkout or a stop still needs a retry.
       settled = true;
 
-      if (
-        !checkout.done &&
-        !(await fastForward(git, base, checkout, {
-          upstream: active.upstream,
-          target,
-        }))
-      ) {
-        settled = false;
-        const after = await read(git);
+      if (!checkout.done) {
+        const hook = await unlessGone(readFile(hookFile, 'utf8'));
 
-        return after.branch === base && after.upstream !== active.upstream
-          ? rebound
-          : moved;
+        // a fresh request can replace the generation without dispatching the previous commit's hook.
+        if (hook && hook === status.commit) {
+          checkout.phase = 'published';
+          checkout.target = status.commit;
+        }
+
+        let advanced: boolean;
+
+        try {
+          advanced = await fastForward(git, base, checkout, {
+            upstream: active.upstream,
+            target,
+          });
+        } catch (error) {
+          if (error instanceof CheckoutBusy) {
+            settled = false;
+
+            return busy;
+          }
+
+          throw error;
+        } finally {
+          // the timer starts its next attempt with a fresh progress object.
+          if (checkout.phase === 'published') {
+            settled = false;
+            await replaceFile(hookFile, checkout.target!);
+          } else if (hook !== undefined) await rm(hookFile, { force: true });
+        }
+
+        if (!advanced) {
+          settled = false;
+          const after = await read(git);
+
+          return after.branch === base && after.upstream !== active.upstream
+            ? rebound
+            : moved;
+        }
       }
 
       if (!progress.installed) {
@@ -405,22 +442,39 @@ export async function refreshInstall(
       }
 
       if (!progress.built) {
-        building = true;
+        const result = await guardBuild(
+          git,
+          base,
+          checkout.head!,
+          async (guard) => {
+            building = true;
 
-        await run('pnpm', ['build'], {
-          cwd: root,
-          timeout: 300_000,
-          ...(signal ? { signal } : {}),
-          ...(closing ? { release: closing } : {}),
-          // the build defers SIGTERM across the two dist renames so a stop can't leave dist missing
-          killSignal: 'SIGTERM',
-          // a build member that outlives a stop keeps the checkout locked
-          locks: lock.handles(),
-        }).catch((error: unknown) => {
-          throw signal?.aborted ? signal.reason : error;
-        });
+            await run('pnpm', ['build'], {
+              cwd: root,
+              timeout: 300_000,
+              ...(signal ? { signal } : {}),
+              ...(closing ? { release: closing } : {}),
+              // the build defers SIGTERM across the two dist renames so a stop can't leave dist missing
+              killSignal: 'SIGTERM',
+              // a build member that outlives a stop keeps the checkout locked
+              locks: lock.handles(),
+              checkout: guard,
+            }).catch((error: unknown) => {
+              throw signal?.aborted ? signal.reason : error;
+            });
 
-        building = false;
+            building = false;
+          },
+        );
+
+        if (result !== 'built') {
+          settled = false;
+
+          if (result === 'moved') delete progress.installed;
+
+          return result === 'busy' ? busy : moved;
+        }
+
         progress.built = true;
       }
 

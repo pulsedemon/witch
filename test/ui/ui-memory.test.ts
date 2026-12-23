@@ -26,6 +26,7 @@ import {
   forgedLink,
   fake,
   approval,
+  CTRL_P,
   openCommand,
   composerReady,
   draft,
@@ -1240,6 +1241,16 @@ test('unchecked notes require a distinct confirmation before discard', async () 
     ui.stdin.write('d');
     await settle();
     assert.deepEqual(calls, []);
+    ui.resize(18, 5);
+    await settle();
+    assert.match(ui.text(), /RESIZE/);
+    assert.doesNotMatch(ui.text(), /y DISCARD/);
+    ui.stdin.write('y');
+    await settle();
+    assert.deepEqual(calls, []);
+    ui.resize(100, 12);
+    await settle();
+    assert.match(ui.text(), /y DISCARD INCLUDING UNCHECKED FILES/);
     ui.stdin.write('y');
     await settle();
     assert.deepEqual(calls, [['recoverMemory', 'discard']]);
@@ -1249,8 +1260,8 @@ test('unchecked notes require a distinct confirmation before discard', async () 
   }
 });
 
-test('a request shows over recovery while a native run is active', async () => {
-  const { app, coordinator } = fake({
+test('a request over recovery stays visible on Ctrl+P and takes Ctrl+C until the run ends', async () => {
+  const { app, coordinator, calls } = fake({
     phase: 'recovery',
     nativeRunning: true,
     requests: [approval],
@@ -1267,6 +1278,13 @@ test('a request shows over recovery while a native run is active', async () => {
 
   try {
     await until('the request', () => ui.text().includes(approval.title));
+    assert.match(ui.text(), /CTRL\+C CANCEL REQUEST/);
+    ui.stdin.write(CTRL_P);
+    await settle();
+    assert.ok(ui.text().includes(approval.title));
+    ui.stdin.write('\u0003');
+    await settle();
+    assert.deepEqual(calls, [['respond', approval.id, { decision: 'cancel' }]]);
     coordinator.publish({ nativeRunning: false });
     await until('the recovery', () => ui.text().includes('a ACCEPT'));
   } finally {

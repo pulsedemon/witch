@@ -48,6 +48,7 @@ export async function replaceIndex(
 ): Promise<boolean> {
   const { memory, root } = workspace;
   const index = await liveIndex(workspace);
+  const copy = await temporaryIndex(memory, root);
 
   const lock = await open(`${index}.lock`, 'wx').catch((error: unknown) => {
     if ((error as NodeJS.ErrnoException).code === 'EEXIST') return;
@@ -57,7 +58,6 @@ export async function replaceIndex(
 
   if (!lock) return false;
 
-  const copy = await temporaryIndex(memory, root);
   const env = { GIT_INDEX_FILE: copy };
   let replaced = false;
 
@@ -74,10 +74,14 @@ export async function replaceIndex(
 
     return true;
   } finally {
-    await lock.close();
-    await rm(copy, { force: true });
-
-    // after the rename the lock path may already be another process's
-    if (!replaced) await rm(`${index}.lock`, { force: true });
+    try {
+      await lock.close();
+    } finally {
+      await Promise.all([
+        rm(copy, { force: true }),
+        // after the rename the lock path may already be another process's
+        !replaced && rm(`${index}.lock`, { force: true }),
+      ]);
+    }
   }
 }

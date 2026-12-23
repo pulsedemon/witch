@@ -31,7 +31,13 @@ test('the install pulls, installs and builds when clean on the base, and stays p
   const held: number[][] = [];
 
   const run: Run = async (command, args, options) => {
-    const { locks, ...rest } = options;
+    const { locks, checkout: guard, ...rest } = options;
+
+    if (args[0] === 'build') {
+      assert.ok(guard?.input.writable);
+      assert.equal(await exists(join(install, '.git/index.lock')), true);
+    }
+
     calls.push([command, args, rest]);
 
     if (locks)

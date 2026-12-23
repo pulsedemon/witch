@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 import {
   lstat,
@@ -28,6 +29,17 @@ import type { Ledger } from '../persistence/directories.js';
 interface CapturedNotes {
   readonly tree: string;
   readonly previous: string;
+}
+
+function previewText(bytes: Buffer): string {
+  if (isUtf8(bytes) && !bytes.includes(0)) return bytes.toString();
+
+  const escape = (byte: string) =>
+    '\\x' + byte.charCodeAt(0).toString(16).padStart(2, '0');
+
+  const escaped = bytes.toString('latin1').replace(/[^\n -~]|\\/g, escape);
+
+  return 'Binary or invalid UTF-8 content. Bytes shown as \\xNN.\n' + escaped;
 }
 
 export interface MemoryConflict {
@@ -904,7 +916,7 @@ export class Workspace {
               merged.paths.map((path) => merged.relocated.get(path) ?? path),
             ),
           ],
-          diff: await this.patch(base, snapshot),
+          diff: await this.patch([base, snapshot]),
         };
 
       const env = {
@@ -1076,9 +1088,9 @@ export class Workspace {
 
   /** the pending changes, with new files shown whole. */
   async diff(notes?: CapturedNotes): Promise<string> {
-    if (notes) return this.patch(notes.previous, notes.tree);
+    if (notes) return this.patch([notes.previous, notes.tree]);
 
-    const tracked = await this.patch('HEAD');
+    const tracked = await this.patch(['HEAD']);
 
     const untracked = (await this.git(['ls-files', '--others', '-z']))
       .split('\0')
@@ -1088,7 +1100,8 @@ export class Workspace {
       untracked.map(
         async (file) =>
           `New file: ${printable(file)}\n${await this.checkedPath(file)
-            .then((path) => readFile(path, 'utf8'))
+            .then((path) => readFile(path))
+            .then(previewText)
             .catch((error: unknown) => printable(String(error)))}`,
       ),
     );
@@ -1243,19 +1256,25 @@ export class Workspace {
 
     return {
       paths: [...new Set(paths.map((path) => relocated.get(path) ?? path))],
-      diff: await this.patch(`${blocked}^`, blocked),
+      diff: await this.patch([`${blocked}^`, blocked]),
     };
   }
 
-  /** a unified diff; a user's diff.external would otherwise replace it. */
-  private patch(...revisions: string[]): Promise<string> {
-    return this.git([
+  /** show note bytes even when Git attributes mark them binary or supply a converter. */
+  async patch(revisions: string[], paths: string[] = []): Promise<string> {
+    const { stdout } = await this.memory.run(this.root, [
+      '--literal-pathspecs',
       'diff',
+      '--text',
       '--no-ext-diff',
+      '--no-textconv',
       '--no-prefix',
       ...revisions,
       '--',
+      ...paths,
     ]);
+
+    return previewText(stdout);
   }
 
   /** `git merge-tree` exits 1 for a conflicted merge it still reports. */

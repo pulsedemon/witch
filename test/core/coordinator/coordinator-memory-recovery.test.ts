@@ -14,6 +14,7 @@ import { dirname, join, resolve } from 'node:path';
 import { test, vi } from 'vitest';
 import { promisify } from 'node:util';
 import { Coordinator } from '../../../src/core/coordinator.js';
+import { replaceIndex } from '../../../src/memory/index-files.js';
 import { main } from '../../../src/memory/names.js';
 import { FixtureAgent, TurnGate } from '../../fixtures/agent.js';
 import {
@@ -1058,8 +1059,9 @@ test('discard skips tracked children when a symlink replaces their parent', asyn
   }
 });
 
-test('the preview lists only staged versions that accept replaces', async () => {
-  const { coordinator, a, memory, workspace } = await fixture();
+test('the preview shows new notes and only replaced staged versions even with textconv', async () => {
+  const f = await fixture();
+  const { coordinator, a, memory, workspace } = f;
 
   try {
     a.interruptNext = true;
@@ -1067,18 +1069,48 @@ test('the preview lists only staged versions that accept replaces', async () => 
     const { root } = workspace();
     const kept = join(root, 'global', 'kept.md');
     const replaced = join(root, 'global', 'replaced.md');
+    const attributes = join(f.root, 'attributes');
+    await writeFile(attributes, '*.md diff=hidden\nnew.md -diff\n');
+    await memory.git(root, ['config', 'core.attributesFile', attributes]);
+    await memory.git(root, ['config', 'diff.hidden.textconv', 'true']);
     await writeFile(kept, 'staged and kept\n');
     await writeFile(replaced, 'staged then edited\n');
     await memory.git(root, ['add', '--all']);
     await writeFile(replaced, 'edited after staging\n');
+    await writeFile(join(root, 'global', 'new.md'), 'new note\n');
+    await writeFile(join(root, 'global', 'converted.md'), 'unconverted\n');
     await coordinator.recoverMemory('discard');
 
-    const [, staged] =
+    const [pending, staged] =
       coordinator.snapshot.recovery!.diff.split('Staged versions');
 
+    assert.match(pending!, /\+new note/);
+    assert.match(pending!, /\+unconverted/);
     assert.ok(staged);
     assert.match(staged, /-staged then edited/);
     assert.doesNotMatch(staged, /kept/);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('recovery identifies opaque note bytes and accepts them unchanged', async () => {
+  const { coordinator, a, workspace, note } = await fixture();
+
+  try {
+    a.interruptNext = true;
+    await coordinator.send('remember-port');
+    const file = join(workspace().root, await note());
+    const bytes = Buffer.from([0x80, 0, 0x81]);
+    await writeFile(file, bytes);
+    await coordinator.recoverMemory('accept');
+    const diff = coordinator.snapshot.recovery!.diff;
+    assert.match(diff, /Binary or invalid UTF-8/);
+    assert.ok(diff.includes('\\x80\\x00\\x81'));
+    await coordinator.recoverMemory('accept');
+    assert.equal(coordinator.snapshot.phase, 'idle');
+    assert.equal(await workspace().isDirty(), false);
+    assert.deepEqual(await readFile(file), bytes);
   } finally {
     await coordinator.close();
   }
@@ -1135,6 +1167,37 @@ test('accept keeps a version staged after its preview and asks again', async () 
     );
 
     assert.match(coordinator.snapshot.recovery!.diff, /staged later/);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('a failed scratch index lookup leaves the live index available for accept', async () => {
+  const { coordinator, a, workspace, hook, memory } = await fixture();
+
+  try {
+    a.interruptNext = true;
+    await coordinator.send('remember-port');
+    const { root } = workspace();
+    const staged = (await memory.git(root, ['write-tree'])).trim();
+
+    hook.current = async (args, run) => {
+      if (args.at(-1)?.startsWith('witch-index-')) {
+        hook.current = passThrough;
+
+        throw new Error('scratch index unavailable');
+      }
+
+      return run();
+    };
+
+    await assert.rejects(
+      replaceIndex(workspace(), staged, staged),
+      /scratch index unavailable/,
+    );
+
+    await coordinator.recoverMemory('accept');
+    assert.equal(coordinator.snapshot.phase, 'idle');
   } finally {
     await coordinator.close();
   }
