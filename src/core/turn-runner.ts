@@ -88,10 +88,7 @@ interface TurnOptions extends TurnNotice {
   continuation?: 'review' | 'task';
   /** the turn continues its repair's or feedback batch's /review, whose binding a read dropped for a moved commit still confirms. */
   bound?: true;
-  /**
-   * a repair or /review continuation refused before native input, with the ownership check's error when it threw.
-   * `moved` marks a blocked repair whose pull request head changed, which spends no attempt.
-   */
+  /** a repair or /review continuation refused before native input, with the ownership check's error when it threw. `moved` marks a blocked repair whose pull request head changed, which spends no attempt. */
   refused?: (error: string, moved?: boolean) => void;
   checkTip?: () => Promise<string | undefined>;
   report?: ReviewReport;
@@ -135,7 +132,7 @@ interface TurnHost {
 
   publish(update: Partial<Snapshot>): void;
 
-  display(update: DisplayUpdate): void;
+  display(update: DisplayUpdate, save?: boolean): void;
 
   notice(text: string): void;
 
@@ -148,7 +145,11 @@ interface TurnHost {
   beginActivity(
     kind: Activity['kind'],
     scope?: MemoryScope,
-  ): Promise<{ activity: Activity; scope: MemoryScope }>;
+  ): Promise<{
+    activity: Activity;
+    scope: MemoryScope;
+    ownsWrites: () => boolean;
+  }>;
 
   steerQueued(): Promise<void>;
 
@@ -164,10 +165,8 @@ interface TurnHost {
 }
 
 /** a Codex steer's reply can land after its turn completes, and another steer can start while one settles. */
-async function settleSteers(
-  pending: readonly Promise<boolean>[] = [],
-): Promise<void> {
-  for (let index = 0; index < pending.length; index++) await pending[index];
+async function settleSteers(pending: readonly Promise<boolean>[] = []) {
+  for (const steer of pending) await steer;
 }
 
 const headMoved = "its pull request's head changed";
@@ -430,7 +429,7 @@ export class TurnRunner {
 
     if (failure) this.host.notice(`Memory publication failed: ${failure}`);
 
-    // an interrupt that released the wait, or an error reported during it, stops the review as one before it does
+    // a stop or error during memory settlement also ends the review.
     if (!recovery && !failure && !this.host.cancelled() && !this.host.halted())
       return done.final ?? done.text;
   }
@@ -792,10 +791,7 @@ export class TurnRunner {
 
     if (kind === 'turn') this.host.publish({ completedTurn: undefined });
 
-    const ownsWrites =
-      queued && kind === 'turn' ? this.link.memoryOwner() : undefined;
-
-    const { activity, scope } = await this.host.beginActivity(
+    const { activity, scope, ownsWrites } = await this.host.beginActivity(
       kind === 'handoff' ? 'handoff' : 'turn',
       read,
     );
@@ -978,27 +974,37 @@ export class TurnRunner {
 
       if (held()) return unsentInput();
 
-      if (kind === 'turn' && !silent && conversation.title === untitled)
-        conversation.title = prompt.trim().replace(/\s+/g, ' ').slice(0, 80);
-
-      const { cwd } = conversation;
+      const { cwd, title } = conversation;
       const role = ordinary ? 'user' : 'notice';
       const row = { id: randomUUID(), kind: role, cwd } as const;
       const text = turnNotice(prompt, { requests, review, repair, merge });
       const item = { ...row, text, ...(images.length ? { images } : {}) };
+      const provisional = queued && pendingHandoff?.balanced;
 
       const saveRow = () => {
         showing?.(row.id);
         this.host.persist(this.host.save());
       };
 
-      // a provisional row must be recoverable before its history append reaches disk.
-      const provisional = queued && pendingHandoff?.balanced;
+      if (kind === 'turn' && !silent && title === untitled)
+        conversation.title = prompt.trim().replace(/\s+/g, ' ').slice(0, 80);
 
-      if (provisional) saveRow();
+      if (provisional) saveRow(); // recovery needs the row id before the history append
 
-      // the project check can still refuse an answer before its input write.
-      if (!silent && !answer) this.host.display(item);
+      if (command !== undefined && !provisional && !silent) {
+        const shown = { ...item, at: new Date().toISOString() };
+        this.host.publish({ items: [...this.host.snapshot().items, shown] });
+
+        // listeners can stop or hold delivery here. even a retracted row would make the session resumable.
+        if (over() || held()) {
+          conversation.title = title;
+          this.host.display({ ...row, text: '', retracted: true }, false);
+
+          return over() ? interrupted() : unsentInput();
+        }
+
+        this.host.persist(this.host.files().append(shown));
+      } else if (!silent && !answer) this.host.display(item);
 
       if (!provisional) saveRow();
 
@@ -1010,18 +1016,16 @@ export class TurnRunner {
       const selected = conversation.sessions[activity.agent]?.nextTurnChoice;
       const choice = answer || kind === 'handoff' ? undefined : selected;
       let reports: ReturnType<TurnRunner['reserveFamiliarReports']> | undefined;
+      let shellHeld = false;
 
       try {
+        const files = this.host.files();
+        const admit = () => !over() && !(shellHeld = held());
+
         const ran =
           command === undefined
             ? undefined
-            : await submitShell(
-                this.host.files(),
-                session,
-                command,
-                () => !over() && !held(),
-                delivered,
-              );
+            : await submitShell(files, session, command, admit, delivered);
 
         if (ran && ran.status !== 'completed') result = ran;
         else {
@@ -1146,7 +1150,7 @@ export class TurnRunner {
               const submission =
                 pendingHandoff || choice
                   ? turnSubmission(
-                      this.host.files(),
+                      files,
                       session,
                       placement,
                       dispatch,
@@ -1323,8 +1327,11 @@ export class TurnRunner {
         await this.finishActivity(
           activity,
           this.compaction.failure ?? result,
-          this.compaction.failure ? undefined : ownsWrites,
+          queued && kind === 'turn' && !this.compaction.failure
+            ? ownsWrites
+            : undefined,
           bound,
+          shellHeld && !this.host.cancelled(),
         );
 
       if (result.status === 'completed' && !answer && !back) {
@@ -1437,12 +1444,13 @@ export class TurnRunner {
     result: TurnResult,
     ownsWrites?: () => boolean,
     bound = false,
+    shellHeld = false,
   ): Promise<void> {
     const conversation = this.host.conversation();
     const completed = result.status === 'completed';
     await this.host.files().flush();
 
-    if (!completed) {
+    if (result.status === 'failed' || (!completed && !shellHeld)) {
       this.host.notice(result.error ?? 'Turn interrupted');
 
       // a terminal failure drops any successor review this follow-up has already admitted

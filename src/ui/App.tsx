@@ -45,7 +45,6 @@ import type { Graphics } from './transcript/images.js';
 import { TranscriptLayout } from './transcript/transcript-layout.js';
 import type { ScrollAnchor } from './transcript/transcript-layout.js';
 import { linkify, oneLine, plain } from './links.js';
-import { useKeysReady } from './input/useKeysReady.js';
 import { useLiveState } from './useLiveState.js';
 import { useDrafts } from './input/useDrafts.js';
 import { usePromptHistory } from './input/usePromptHistory.js';
@@ -111,6 +110,10 @@ function queueMerges(
     safeQueueMerge(snapshot.queue, draft, snapshot.skills)
   );
 }
+
+/** a native run that asks during recovery holds the decisions that wait for it. */
+const requestCoversRecovery = (snapshot: Snapshot) =>
+  !!snapshot.nativeRunning && snapshot.requests.length > 0;
 
 export function App({
   coordinator,
@@ -364,7 +367,7 @@ export function App({
   const recovering = state.phase === 'recovery';
 
   const request =
-    recovering ||
+    (recovering && !requestCoversRecovery(state)) ||
     ((view.kind === 'picker' || view.kind === 'chat') && view.coversRequest)
       ? undefined
       : state.requests[0];
@@ -848,14 +851,38 @@ export function App({
 
   // rechecked on every snapshot, since a hold can start and end between renders, and on every edit
   useEffect(giveBack, [state, draft]);
-  const recoveryReady = useKeysReady(state.phase === 'recovery');
+  const recovery = recovering ? state.recovery : undefined;
+  const [submitted, setSubmitted] = useState<typeof recovery>();
+
+  const [confirming, confirmingRef, setConfirming] =
+    useLiveState<typeof recovery>(undefined);
+
+  const confirmDiscard = !!recovery && confirming === recovery;
+  const changed = !!submitted && submitted !== recovery;
+  const ready = useRef(false);
 
   useEffect(() => {
     if (state.phase === 'recovery') setPageScroll(pageStart);
   }, [state.phase]);
 
-  const recovery = recovering ? state.recovery : undefined;
+  useLayoutEffect(() => {
+    if (!recovery) {
+      if (state.phase !== 'editing') setSubmitted(undefined);
+
+      return;
+    }
+
+    ready.current = false;
+
+    const timer = setTimeout(() => {
+      ready.current = true;
+    }, 500);
+
+    return () => clearTimeout(timer);
+  }, [recovery, state.phase]);
+
   const conflict = recovery?.kind === 'conflict';
+  const waiting = !!recovery && !!state.nativeRunning;
 
   const pageLines = useMemo(() => {
     const root = recovery?.root ?? cwd;
@@ -948,17 +975,55 @@ export function App({
         return;
       }
 
-      if (!recoveryReady || modified) return;
+      if (
+        !recovery ||
+        key.eventType === 'repeat' ||
+        modified ||
+        coordinator.snapshot.recovery !== recovery ||
+        coordinator.snapshot.nativeRunning
+      )
+        return;
 
-      const kind = recovery?.kind;
+      if (!ready.current) return;
 
-      if (input === 'd') run(coordinator.recoverMemory('discard'));
+      // plain terminals cannot distinguish a delayed repeat from a fresh press
+      if (changed) {
+        if (key.return) setSubmitted(undefined);
 
-      if (input === 'a' && kind === 'pending')
-        run(coordinator.recoverMemory('accept'));
+        return;
+      }
 
-      if (input === 'k' && kind === 'conflict')
-        run(coordinator.recoverMemory('keep'));
+      // a cancel earlier in the same read must hold, and y only counts once the confirmation shows
+      const confirmed = confirmDiscard && confirmingRef.current === recovery;
+
+      if (confirmed && input !== 'y') {
+        if (key.escape || input === 'n') setConfirming(undefined);
+
+        return;
+      }
+
+      if (input === 'd' && recovery.confirmDiscard) {
+        setConfirming(recovery);
+
+        return;
+      }
+
+      const decision =
+        confirmed || input === 'd'
+          ? 'discard'
+          : input === 'a' &&
+              recovery.kind === 'pending' &&
+              !recovery.discardOnly
+            ? 'accept'
+            : input === 'k' && recovery.kind === 'conflict'
+              ? 'keep'
+              : undefined;
+
+      if (decision) {
+        setConfirming(undefined);
+        setSubmitted(recovery);
+        run(coordinator.recoverMemory(decision));
+      }
 
       return;
     }
@@ -1050,12 +1115,17 @@ export function App({
   else if (state.phase === 'recovery') {
     body = (
       <Recovery
+        confirming={confirmDiscard}
+        waiting={waiting}
+        discardOnly={recovery?.discardOnly}
+        changed={changed}
         identity={recovery}
         copy={copySelection}
         current={() =>
           currentConversation() &&
           coordinator.snapshot.phase === 'recovery' &&
-          coordinator.snapshot.recovery === recovery
+          coordinator.snapshot.recovery === recovery &&
+          !requestCoversRecovery(coordinator.snapshot)
         }
         conflict={conflict}
         lines={pageLines}

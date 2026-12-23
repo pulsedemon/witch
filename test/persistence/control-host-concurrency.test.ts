@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import type * as ChildProcess from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants, promises as files } from 'node:fs';
 import { basename, join } from 'node:path';
@@ -13,41 +12,12 @@ import type {
 } from '../../src/persistence/control.js';
 import { writeJson } from '../../src/persistence/json.js';
 import { binding, envelope } from '../fixtures/control-host.js';
+import { perl } from '../fixtures/held-perl.js';
 import { until } from '../fixtures/within.js';
 
-/** on macOS a host removes an expired exchange through a perl child, which a `files` spy can't reach. */
-const perl = vi.hoisted(() => ({
-  hold: undefined as string | undefined,
-  held: false,
-  release: Promise.withResolvers<void>(),
-}));
-
-vi.mock('node:child_process', async (original) => {
-  const actual = await original<typeof ChildProcess>();
-  const { promisify } = await import('node:util');
-  // callers promisify it before a test runs, so it keeps the real `{ stdout, stderr }` result
-  const execute = promisify(actual.execFile);
-
-  return {
-    ...actual,
-    execFile: Object.assign(
-      (...args: Parameters<typeof actual.execFile>) => actual.execFile(...args),
-      {
-        [promisify.custom]: async (...args: Parameters<typeof execute>) => {
-          if (
-            perl.hold &&
-            (args[1] as string[] | undefined)?.includes(perl.hold)
-          ) {
-            perl.held = true;
-            await perl.release.promise;
-          }
-
-          return execute(...args);
-        },
-      },
-    ),
-  };
-});
+vi.mock('node:child_process', async (original) =>
+  (await import('../fixtures/held-perl.js')).heldPerl(original),
+);
 
 function open(
   bound: ControlBinding,
@@ -88,12 +58,16 @@ test('an answered request whose cleanup stalls holds no later request', async ()
     return rm(path, options);
   });
 
-  perl.hold = name;
+  perl.stall = (args) => {
+    if (!args.includes(name)) return false;
+
+    held = true;
+
+    return true;
+  };
 
   onTestFinished(() => {
-    perl.hold = undefined;
-    perl.held = false;
-    perl.release = Promise.withResolvers();
+    perl.release();
     vi.restoreAllMocks();
   });
 
@@ -104,18 +78,18 @@ test('an answered request whose cleanup stalls holds no later request', async ()
   const { host, failures } = await open(bound, released);
 
   try {
-    await until('the stalled cleanup', () => held || perl.held);
+    await until('the stalled cleanup', () => held);
     const reply = await callControl(bound, { kind: 'peers' });
     assert.equal(reply.kind, 'released');
     release.resolve();
-    perl.release.resolve();
+    perl.release();
     await host.drain();
     assert.deepEqual(await files.readdir(join(bound.directory, 'inbox')), []);
     assert.deepEqual(await files.readdir(join(bound.directory, 'replies')), []);
     assert.deepEqual(failures, []);
   } finally {
     release.resolve();
-    perl.release.resolve();
+    perl.release();
     await host.close();
   }
 });
