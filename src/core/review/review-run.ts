@@ -736,7 +736,8 @@ async function runReview(
       };
 
       const correct: typeof send = async (correction, delivered) => {
-        if (!context || tip) return send(correction, delivered);
+        if (!context || (tip && !host.screen))
+          return send(correction, delivered);
 
         let refusal: { error: unknown } | undefined;
 
