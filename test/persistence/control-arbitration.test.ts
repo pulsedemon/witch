@@ -29,11 +29,24 @@ import { binding, envelope } from '../fixtures/control-host.js';
 import { descriptorPath } from '../fixtures/descriptor-path.js';
 import { perl } from '../fixtures/held-perl.js';
 import { scratch } from '../fixtures/scratch.js';
-import { eventually, settled, until, within } from '../fixtures/within.js';
+import { settled, until, within } from '../fixtures/within.js';
 
 vi.mock('node:child_process', async (original) =>
   (await import('../fixtures/held-perl.js')).heldPerl(original),
 );
+
+vi.mock('node:timers/promises', async (original) => {
+  const timers = await original<typeof timerPromises>();
+
+  return {
+    ...timers,
+    // yield to mailbox I/O on each client poll. keep the independent removal bound.
+    setTimeout: (ms: number, value: unknown, options?: { ref?: boolean }) =>
+      ms === 25
+        ? timers.setImmediate(value)
+        : timerPromises.setTimeout(ms, value, options),
+  };
+});
 
 vi.mock('../../src/persistence/control-window.js', () => ({
   controlWindow: 400,
@@ -193,11 +206,13 @@ function decisions(bound: ControlBinding) {
 /** the ids the host has started to take, recorded at entry to `take`, before its file operations. */
 function takes() {
   const taking = vi.spyOn(
-    ControlHost.prototype as unknown as { take(id: string): Promise<unknown> },
+    ControlHost.prototype as unknown as {
+      take(request: ControlRequest): Promise<unknown>;
+    },
     'take',
   );
 
-  return () => taking.mock.calls.map(([id]) => id);
+  return () => taking.mock.calls.map(([request]) => request.id);
 }
 
 /** the client's removal bound, the control path's only unreferenced delay, ends only on `end()`; `asked` resolves with its length. */
@@ -366,6 +381,7 @@ test('a request queued behind a slow handler is withdrawn at its deadline and ne
   assert.equal((await slow).kind, 'released');
   await opened.drain();
   assert.deepEqual(handled, ['peers']);
+  assert.deepEqual(await entries(bound.directory), ['inbox', 'replies']);
   assert.deepEqual(await entries(inbox(bound)), []);
   assert.deepEqual(await entries(replies(bound)), []);
   assert.deepEqual(failures, []);
@@ -504,6 +520,83 @@ test('with no host reading the mailbox an arbitrated request is withdrawn at its
   assert.deepEqual(await entries(replies(bound)), []);
 });
 
+for (const change of ['replaced', 'restored'] as const)
+  test(`a handled request stays unsafe to retry when replies is ${change} before withdrawal`, async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: 1000 });
+    const bound = await binding();
+    const original = join(bound.directory, 'original');
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    let calls = 0;
+
+    const { host: opened, failures } = await host(bound, async () => {
+      calls++;
+      entered.resolve();
+      await finish.promise;
+
+      return released;
+    });
+
+    onTestFinished(() => finish.resolve());
+
+    const replace = async () => {
+      await files.rename(replies(bound), original);
+      await files.mkdir(replies(bound));
+    };
+
+    const paused = pauseAfterRequestRead();
+    onTestFinished(() => paused.resume());
+    const call = bounded(bound, 1300);
+    await before(paused.reached, call, 'the host read the request');
+
+    if (change === 'restored') await replace();
+
+    paused.resume();
+    await before(entered.promise, call, 'dispatch');
+
+    if (change === 'restored') {
+      await files.rename(replies(bound), join(bound.directory, 'held'));
+      await files.rename(original, replies(bound));
+    } else await replace();
+
+    vi.setSystemTime(1300);
+
+    await assert.rejects(call, (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.ok(!(error instanceof ControlWithdrawn));
+      assert.match(error.message, /result unknown/);
+
+      return true;
+    });
+
+    finish.resolve();
+    await opened.drain();
+    assert.equal(calls, 1);
+    assert.deepEqual(failures, []);
+  });
+
+test('an inbox check failure after taking the reply reaches the client without dispatch', async () => {
+  const bound = await binding();
+  const lstat = files.lstat;
+  let checks = 0;
+  const handle = vi.fn(async () => released);
+
+  vi.spyOn(files, 'lstat').mockImplementation(async (...args) => {
+    if (dirname(String(args[0])) === inbox(bound) && ++checks === 2)
+      throw Object.assign(new Error('inbox check failed'), { code: 'EIO' });
+
+    return lstat(...args);
+  });
+
+  const { failures } = await host(bound, handle);
+  const result = await bounded(bound, Date.now() + 3000);
+  assert.equal(result.kind, 'error');
+  assert.equal(result.message, 'inbox check failed');
+  assert.equal(handle.mock.calls.length, 0);
+  assert.deepEqual(failures, []);
+  assert.deepEqual(await entries(bound.directory), ['inbox', 'replies']);
+});
+
 test('a handler that takes an arbitrated request in time and finishes after its deadline still replies', async () => {
   vi.useFakeTimers({ toFake: ['Date'], now: 1000 });
   const bound = await binding();
@@ -539,19 +632,7 @@ async function mailbox(bound: ControlBinding, request: ControlRequest) {
   await writeJson(join(inbox(bound), `${request.id}.json`), request);
 }
 
-/** whether the reply at `path` is complete; a reply not yet created reads as incomplete, and any other read failure throws. */
-const replied = async (path: string) =>
-  (
-    await files.readFile(path, 'utf8').catch((error: NodeJS.ErrnoException) => {
-      if (error.code === 'ENOENT') return '';
-
-      throw error;
-    })
-  ).endsWith('\n');
-
-test('a taken request whose deadline passes right after the host reads the clock still runs', async ({
-  signal,
-}) => {
+test('a taken request whose deadline passes right after the host reads the clock still runs', async () => {
   const bound = await binding();
   const request = arbitrated(bound, Date.now() + 60_000);
   const lstat = files.lstat;
@@ -577,9 +658,9 @@ test('a taken request whose deadline passes right after the host reads the clock
   });
 
   await mailbox(bound, request);
-  const { failures } = await host(bound, async () => released);
+  const { host: opened, failures } = await host(bound, async () => released);
   const reply = join(replies(bound), `${request.id}.json`);
-  await eventually(signal, 'the reply', () => replied(reply));
+  await opened.drain();
 
   assert.deepEqual(JSON.parse(await files.readFile(reply, 'utf8')), {
     ...released,
@@ -595,9 +676,7 @@ test('a taken request whose deadline passes right after the host reads the clock
   assert.deepEqual(failures, []);
 });
 
-test('a version 2 request found past its deadline gets the not-handled reply and no dispatch', async ({
-  signal,
-}) => {
+test('a version 2 request found past its deadline gets the not-handled reply and no dispatch', async () => {
   const bound = await binding();
   const now = Date.now();
   // past its deadline and inside its reply retention however long a loaded host takes to reach it
@@ -606,14 +685,14 @@ test('a version 2 request found past its deadline gets the not-handled reply and
   let calls = 0;
   await mailbox(bound, request);
 
-  const { failures } = await host(bound, async () => {
+  const { host: opened, failures } = await host(bound, async () => {
     calls++;
 
     return released;
   });
 
   const reply = join(replies(bound), `${request.id}.json`);
-  await eventually(signal, 'the reply', () => replied(reply));
+  await opened.drain();
 
   assert.deepEqual(JSON.parse(await files.readFile(reply, 'utf8')), {
     kind: 'not-handled',
@@ -713,64 +792,54 @@ test('a withdrawal created between the host reading a request and taking it is s
   assert.deepEqual(failures, []);
 });
 
-test('a late reply stays until the host expires the exchange at its deadline plus two windows', async ({
-  signal,
-}) => {
-  vi.useFakeTimers({ toFake: ['Date'], now: 1000 });
-  const bound = await binding();
-  const request = arbitrated(bound, 1200);
-  const entered = Promise.withResolvers<void>();
-  const finish = Promise.withResolvers<void>();
-  await mailbox(bound, request);
+for (const entry of ['late reply', 'withdrawal marker'] as const)
+  test(`a ${entry} expires after two windows without another request`, async () => {
+    vi.useFakeTimers({
+      toFake: ['Date', 'setTimeout', 'clearTimeout'],
+      now: 1000,
+    });
 
-  const { host: opened } = await host(bound, async () => {
-    entered.resolve();
-    await finish.promise;
+    const bound = await binding();
+    const request = arbitrated(bound, 1200);
+    const last = request.deadline + 2 * window - 1;
+    const name = `${request.id}.json`;
+    const reply = join(replies(bound), name);
+    const marker = join(bound.directory, name);
+    await mailbox(bound, request);
 
-    return released;
+    if (entry === 'withdrawal marker') {
+      await files.writeFile(reply, '');
+      await files.writeFile(marker, '');
+    }
+
+    const handle = vi.fn(async () => {
+      vi.setSystemTime(last);
+
+      return released;
+    });
+
+    const { host: opened, failures } = await host(bound, handle);
+    await opened.drain();
+    vi.advanceTimersByTime(last - Date.now());
+    await opened.drain();
+    assert.equal(handle.mock.calls.length, entry === 'late reply' ? 1 : 0);
+    assert.deepEqual(await entries(inbox(bound)), [name]);
+    assert.equal(await files.readFile(marker, 'utf8'), '');
+
+    assert.equal(
+      await files.readFile(reply, 'utf8'),
+      entry === 'late reply'
+        ? `${JSON.stringify({ ...released, id: request.id })}\n`
+        : '',
+    );
+
+    vi.advanceTimersByTime(1);
+    await opened.drain();
+    assert.deepEqual(await entries(inbox(bound)), []);
+    assert.deepEqual(await entries(replies(bound)), []);
+    assert.deepEqual(await entries(bound.directory), ['inbox', 'replies']);
+    assert.deepEqual(failures, []);
   });
-
-  onTestFinished(() => finish.resolve());
-  await entered.promise;
-  // the last moment before expiry, so a host that drops the exchange any earlier fails
-  vi.setSystemTime(request.deadline + 2 * window - 1);
-  finish.resolve();
-  // the host's scan after the handler settles is where an early expiry would drop the exchange
-  await opened.drain();
-  assert.ok(await replied(join(replies(bound), `${request.id}.json`)));
-  assert.equal((await entries(inbox(bound))).length, 1);
-  vi.setSystemTime(request.deadline + 2 * window);
-
-  // no further request wakes the host, so its own scan time removes both entries
-  await eventually(
-    signal,
-    'the expired exchange',
-    async () =>
-      (await entries(inbox(bound))).length === 0 &&
-      (await entries(replies(bound))).length === 0,
-  );
-});
-
-test('a marker left by a withdrawal expires without another request', async () => {
-  const bound = await binding();
-  const request = arbitrated(bound, Date.now() + 200);
-  const name = `${request.id}.json`;
-  await files.mkdir(inbox(bound));
-  await files.mkdir(replies(bound));
-  await writeJson(join(inbox(bound), name), request);
-  await files.writeFile(join(replies(bound), name), '');
-  await host(bound, async () => released);
-
-  await until(
-    'the expired marker',
-    async () =>
-      (await entries(inbox(bound))).length === 0 &&
-      (await entries(replies(bound))).length === 0,
-    200,
-  );
-
-  assert.ok(Date.now() >= request.deadline + 2 * window);
-});
 
 test('a client that reaches its withdrawal after the host may be expiring the exchange reports unknown', async () => {
   const bound = await binding();
@@ -798,15 +867,13 @@ test('a client that reaches its withdrawal after the host may be expiring the ex
   assert.deepEqual(await entries(replies(bound)), []);
 });
 
-test('a version 2 request sent to a host that does not arbitrate is refused without dispatch', async ({
-  signal,
-}) => {
+test('a version 2 request sent to a host that does not arbitrate is refused without dispatch', async () => {
   const bound = await binding();
   const request = arbitrated(bound, Date.now() + 60_000);
   let calls = 0;
   await mailbox(bound, request);
 
-  await host(
+  const { host: opened } = await host(
     bound,
     async () => {
       calls++;
@@ -817,7 +884,7 @@ test('a version 2 request sent to a host that does not arbitrate is refused with
   );
 
   const reply = join(replies(bound), `${request.id}.json`);
-  await eventually(signal, 'the reply', () => replied(reply));
+  await opened.drain();
   const refused = JSON.parse(await files.readFile(reply, 'utf8'));
   assert.equal(refused.kind, 'error');
   assert.match(refused.message, /version 2/);
@@ -1196,6 +1263,17 @@ test('a failed inbox removal after a withdrawal leaves the reply in place', asyn
   await assert.rejects(call, ControlWithdrawn);
   assert.equal((await entries(replies(bound))).length, 1);
   assert.equal((await entries(inbox(bound))).length, 1);
+  // even a host whose clock still allows dispatch must respect the withdrawal after a swap.
+  await files.rename(replies(bound), join(bound.directory, 'original'));
+  await files.mkdir(replies(bound));
+  vi.setSystemTime(1200);
+  const taken = takes();
+  const handle = vi.fn(async () => released);
+  const { host: opened, failures } = await host(bound, handle);
+  await opened.drain();
+  assert.equal(taken().length, 1);
+  assert.equal(handle.mock.calls.length, 0);
+  assert.deepEqual(failures, []);
 });
 
 test('a stalled removal after a validated reply still returns that reply and releases its child', async () => {
