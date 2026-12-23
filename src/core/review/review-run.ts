@@ -8,10 +8,9 @@ import {
   stopDeadline,
 } from '../../agents/shutdown.js';
 import type { AgentStopOptions, ReviewHold } from '../../agents/types.js';
+import type { ReviewHost } from './review-host.js';
 import { ReviewLifetime } from './review-lifetime.js';
 import { errorMessage } from '../../errors.js';
-import type { ConflictReview } from '../repository/pr-repair.js';
-import type { SessionCoordination } from '../coordination/coordination.js';
 import type { ReviewCarried } from '../coordination/coordination-state.js';
 import {
   checkCommittedTexts,
@@ -29,16 +28,10 @@ import {
   CheckoutChanged,
   gitDirectories,
   reviewContext,
-  type ScreenedReview,
 } from './review-context.js';
-import {
-  contextBudget,
-  ExpandedReviewRefusal,
-  type StagingKind,
-} from './review-staging.js';
+import { contextBudget, ExpandedReviewRefusal } from './review-staging.js';
 import { stagedTargets } from './staged-targets.js';
 import type { ReviewExpansion } from './expanded-review.js';
-import type { ReviewBatch } from './feedback-receipts.js';
 import {
   interruptibleDirectory,
   interruptibleRead,
@@ -68,8 +61,6 @@ import {
   reviewDiff,
   type Correction,
   type DiscoveryBlockers,
-  type DiscoveryCarry,
-  type Finding,
   type FileReview,
   type Texts,
 } from './review.js';
@@ -86,7 +77,7 @@ import {
   verifyReviewDirectories,
   type RetainedReview,
 } from './retained-review.js';
-import type { Reviewer, Reviewers } from './reviewers.js';
+import type { Reviewer } from './reviewers.js';
 import {
   collectReviewerBatch,
   isReviewAbort,
@@ -95,101 +86,9 @@ import {
 import { briefParts, briefReviewers, copiedTargets } from './brief-parts.js';
 import type { ReviewRetry } from '../runtime/routing.js';
 import { familiarOnlyModels } from '../runtime/familiar-only.js';
-import { modelName, type ModelChoice } from '../runtime/models.js';
-import { agentLabel, type Snapshot } from '../snapshot.js';
+import { modelName } from '../runtime/models.js';
+import { agentLabel } from '../snapshot.js';
 import { untitled } from '../state.js';
-import type { ConversationRecord, DisplayUpdate } from '../state.js';
-
-export interface ReviewRequest {
-  declined?: string;
-  outgoingPatch?: string;
-  conflict?: ConflictReview;
-  /** the checked-out commit a review outside a feedback batch stages. */
-  admittedHead?: string;
-
-  /** keeps context for the agent's next turn. */
-  retain(text: string): void;
-
-  reviewed?(targets: ReviewedTargets): void;
-
-  finalCorrection(digests: TargetDigests): void;
-
-  /** the review ended unsettled with blockers its reviewers reported. */
-  blockerStop?(): void;
-
-  /** a review that defers non-blocking fixes to its final correction ended unsettled. */
-  deferredStop?(): void;
-  screen?: ScreenedReview;
-  stagingFailed?: (kind?: StagingKind) => void;
-
-  feedback?: {
-    batch: ReviewBatch;
-    tip: string;
-    expansion?: ReviewExpansion & { base: string };
-    handOff(expansion: ReviewExpansion): void;
-  };
-}
-
-export interface ReviewHost extends Omit<ReviewRequest, 'finalCorrection'> {
-  conversation: ConversationRecord;
-
-  /** the agent asked for it, so a run that never started tells the agent why. */
-  requested: boolean;
-  /** present from the blockers-only correction until this request settles. */
-  deferred?: {
-    suggestions: readonly Finding[];
-    discovery: DiscoveryBlockers;
-    verified?: DiscoveryCarry;
-    reportedBlockers?: boolean;
-  };
-  coordination:
-    | Pick<
-        SessionCoordination,
-        'router' | 'commandPrefixes' | 'familiarBinding'
-      >
-    | undefined;
-  reviewers: Pick<Reviewers, 'run'>;
-
-  /** where the brief and reports go; app startup passes one outside agent scratch. */
-  staging: string;
-
-  agents: Snapshot['agents'];
-
-  /** read at each notice, since a refresh can replace the catalog mid-review. */
-  models(): readonly ModelChoice[];
-
-  lifetime: ReviewLifetime;
-  notice(text: string): void;
-
-  contextCleanup(): (removal: Promise<void>, path: string) => Promise<void>;
-
-  failed(error: unknown): void;
-
-  summary(text: string): void;
-
-  display(update: DisplayUpdate): void;
-
-  finalCorrection?: ReviewRequest['finalCorrection'];
-
-  retainedReport(
-    name: string,
-    report: string,
-    signal: AbortSignal,
-    review: RetainedReview,
-  ): Promise<void>;
-
-  /** runs a silent correction turn and returns its reply; undefined when it or its memory publication didn't settle. `delivered` runs once the agent has the prompt. */
-  turn(
-    correction: Correction,
-    delivered?: () => void,
-  ): Promise<string | undefined>;
-
-  /** runs the rounds as one operation in the running phase. */
-  operate(rounds: () => Promise<void>): Promise<void>;
-
-  /** whether the operation settled without an error and left Witch idle. */
-  idle(): boolean;
-}
 
 export class FileReviews {
   private current?: ReviewLifetime;
@@ -343,10 +242,12 @@ export class FileReviews {
         const { suggestions, discovery, verified } = review.deferred;
         const carry = verified ?? discoveryCarry(suggestions, discovery);
 
-        if (!review.deferred.reportedBlockers && discovery.declined.length)
-          host.retain(describeDiscoveryBlockers(discovery));
+        if (!review.deferred.listed) {
+          if (!review.deferred.reportedBlockers && discovery.declined.length)
+            host.retain(describeDiscoveryBlockers(discovery));
 
-        if (carriedCount(carry)) host.retain(describeCarried(carry));
+          if (carriedCount(carry)) host.retain(describeCarried(carry));
+        }
       }
     }
   }
@@ -669,6 +570,22 @@ async function runReview(
     return outcome(reason, false);
   };
 
+  /** the report prepared for a correction turn that was refused for usage. */
+  let refused: string | undefined;
+
+  /** a correction that returned no reply; a usage refusal is the stop reason and keeps its report for the runtime that continues. */
+  const unanswered = (incomplete: string): ReviewOutcome => {
+    if (refused === undefined) return stopped(incomplete);
+
+    const outcome = stopped('the correction turn ran out of usage');
+
+    host.retain(
+      `Correction report prepared for the refused turn, which the previous runtime may not have read:\n${refused}`,
+    );
+
+    return outcome;
+  };
+
   /** both passes use the same screened commit for context. */
   let pushed: string | undefined;
 
@@ -808,8 +725,18 @@ async function runReview(
         return checkCorrectionInputs(snapshot, read, inputs);
       };
 
-      const correct: ReviewHost['turn'] = async (correction, delivered) => {
-        if (!context || tip) return host.turn(correction, delivered);
+      const send = async (correction: Correction, delivered?: () => void) => {
+        correction.continues = !!host.correctionExhausted;
+        const answer = await host.turn(correction, delivered);
+
+        if (typeof answer !== 'object') return answer;
+
+        refused = correction.report;
+        host.correctionExhausted?.(answer, correction);
+      };
+
+      const correct: typeof send = async (correction, delivered) => {
+        if (!context || tip) return send(correction, delivered);
 
         let refusal: { error: unknown } | undefined;
 
@@ -828,7 +755,7 @@ async function runReview(
           }
         };
 
-        const answer = await host.turn(correction, delivered);
+        const answer = await send(correction, delivered);
 
         if (refusal) throw refusal.error;
 
@@ -850,7 +777,7 @@ async function runReview(
             correctionPrompt({ targets: files, failures: fresh }),
           )) === undefined
         )
-          return stopped(incomplete);
+          return unanswered(incomplete);
 
         snapshot = await read(snapshot.texts);
         failures = await check(snapshot);
@@ -1301,7 +1228,11 @@ async function runReview(
         nonBlocking += correcting.length - sentBlockers.length + count;
       }
 
-      if (answer === undefined) return stopped(incomplete);
+      if (answer === undefined) {
+        if (refused !== undefined && carried) deferred!.listed = true;
+
+        return unanswered(incomplete);
+      }
 
       let declined =
         !conflict && sentBlockers.length
