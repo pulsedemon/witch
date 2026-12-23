@@ -3,7 +3,7 @@ import type { ControlOutcome } from '../../persistence/control.js';
 import { briefReviewers } from './brief-parts.js';
 import type { ReviewRetry, Routed } from '../runtime/routing.js';
 import type { RetainedReview } from './retained-review.js';
-import type { ReviewHost } from './review-run.js';
+import type { ReviewHost } from './review-host.js';
 import { interruptibleRead } from './review-files.js';
 import {
   describeDiscoveryBlockers,

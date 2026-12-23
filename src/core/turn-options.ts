@@ -1,0 +1,33 @@
+import type { TurnNotice } from './conversation-output.js';
+import type { TurnPlacement } from './handoff.js';
+import type { ReviewReport } from './review/review-continuation.js';
+
+export interface TurnOptions extends TurnNotice {
+  placement?: TurnPlacement;
+  /** after setup, cancel dispatch for a superseding switch or review, or input a retry must yield to. */
+  canDispatch?: () => boolean;
+  delivered?: () => void;
+  /** takes the batch out of the saved queue when publishing its row. */
+  showing?: (row: string) => void;
+  /** the agent never read the prompt, before the unread prompts go back to the queue. */
+  unsent?: () => void;
+  queued?: boolean;
+  /** a turn Witch composed, such as a /review correction, adds no user row and doesn't title the conversation. */
+  silent?: 'correction' | 'reports';
+  continuation?: 'review' | 'task';
+  /** the turn continues its repair's or feedback batch's /review, whose binding a read dropped for a moved commit still confirms. */
+  bound?: true;
+  /** a requested review's correction, whose usage refusal leaves the conversation unhalted so delivery can switch runtimes. */
+  continues?: boolean;
+  /** a repair or /review continuation refused before native input, with the ownership check's error when it threw. `moved` marks a blocked repair whose pull request head changed, which spends no attempt. */
+  refused?: (error: string, moved?: boolean) => void;
+  checkTip?: () => Promise<string | undefined>;
+  report?: ReviewReport;
+  /** saved images the turn sends as they are, as a handoff's continuation resends its unfinished turn's. */
+  images?: readonly string[];
+}
+
+export type CompactOptions = Pick<
+  TurnOptions,
+  'queued' | 'bound' | 'continues' | 'placement'
+>;

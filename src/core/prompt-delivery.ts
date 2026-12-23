@@ -38,7 +38,6 @@ import {
   type ReviewContinuation,
 } from './review/review-continuation.js';
 import type { RetainedReview } from './review/retained-review.js';
-import type { FileReviews, ReviewRequest } from './review/review-run.js';
 import { ReviewStreak } from './review/review-streak.js';
 import type { MergeContinuation } from './repository/merge-continuation.js';
 import type { PullRequestRepair } from './repository/pr-repair.js';
@@ -47,7 +46,6 @@ import { shellCommand, skillCall } from './prompts.js';
 import {
   heldAnswer,
   QueueComposer,
-  type ComposerHost,
   joining,
   nextTurn,
   reviewInputWaiting,
@@ -59,41 +57,12 @@ import {
 } from './queue.js';
 import { steerPrompt } from './runtime/submission.js';
 import { confirmed } from './runtime/balancing.js';
+import type { DeliveryHost } from './delivery-host.js';
 import type { RuntimeSwitch } from './runtime-switch.js';
 import type { SessionLink } from './session-link.js';
 import type { Snapshot } from './snapshot.js';
 import type { ConversationRecord } from './state.js';
 import type { TurnRunner } from './turn-runner.js';
-
-interface DeliveryHost extends ComposerHost {
-  task(): Promise<unknown> | undefined;
-
-  opening(): boolean;
-
-  closed(): boolean;
-
-  cancelled(): boolean;
-
-  stopAsked(): boolean;
-
-  replied(): boolean;
-
-  halted(): boolean;
-
-  userRow(text: string, images?: string[], id?: string): () => void;
-
-  report(error: unknown): void;
-
-  operate(operation: () => Promise<void>): Promise<void>;
-
-  reviews: Pick<
-    FileReviews,
-    'request' | 'requested' | 'takeRequest' | 'active'
-  >;
-
-  /** the requested review reports its outcome even when it never ran. */
-  review(argument: string, request: ReviewRequest): Promise<boolean>;
-}
 
 export class PromptDelivery {
   readonly composer: QueueComposer;
@@ -545,6 +514,7 @@ export class PromptDelivery {
       this.reviewStep = { turn: reviewOrigin(pending.batch, continuation) };
 
     this.pendingCapture = undefined;
+    let exhausted: TurnResult | undefined;
 
     try {
       const result = await runRequestedReview(
@@ -553,7 +523,14 @@ export class PromptDelivery {
         reviewAtPublishedHead(pending),
         captured,
         (options) => this.host.review(request.argument, options),
+        // the review publishes idle before the switch takes the queue
+        this.repair.reviewBinding()
+          ? undefined
+          : () => (this.reviewStep ??= {}),
       );
+
+      // no switch holds the queue once a stop has won.
+      if (result.exhausted && this.host.cancelled()) this.host.failed(true);
 
       if (
         this.host.cancelled() ||
@@ -576,6 +553,7 @@ export class PromptDelivery {
         continuation.limit = true;
 
       this.parkReview(continuation);
+      ({ exhausted } = result);
     } finally {
       if (this.reviewStep) this.reviewStep.turn = undefined;
 
@@ -587,7 +565,30 @@ export class PromptDelivery {
       }
     }
 
-    return this.continueReview(continuation);
+    if (!exhausted) return this.continueReview(continuation);
+
+    /** before activation, and again after a memory decision, since the checkout can leave the requesting branch meanwhile. */
+    const bound = async () => {
+      const lost =
+        (await this.checkReviewBinding(continuation)) ?? this.revokedReview();
+
+      if (lost && this.continuing === continuation)
+        this.dropReviewRequest(lost);
+
+      return this.continuing === continuation;
+    };
+
+    await this.runtimes.continueAfterExhaustion(exhausted, {
+      phase: 'initial',
+      current: () =>
+        !this.automaticHeld &&
+        this.continuing === continuation &&
+        !this.revokedReview(),
+      prepare: bound,
+      recheck: bound,
+    });
+
+    return true;
   }
 
   private parkReview(continuation: BoundReview) {
