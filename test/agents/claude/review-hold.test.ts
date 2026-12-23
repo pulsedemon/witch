@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { symlink, writeFile } from 'node:fs/promises';
+import { mkdir, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { test, vi } from 'vitest';
@@ -34,6 +34,8 @@ async function reviewed(
   const plan = join(cwd, 'plan.md');
   await writeFile(plan, 'plan\n');
   await symlink(plan, join(cwd, 'alias.md'));
+  const memory = join(cwd, 'memory');
+  await mkdir(memory);
 
   const state: {
     hold?: ReviewHold;
@@ -58,6 +60,7 @@ async function reviewed(
     lookup,
     checkoutReady,
     () => !!state.settling,
+    [memory],
   );
 
   const decide = async (
@@ -84,7 +87,7 @@ async function reviewed(
   const call = (name: string, input: object, directory?: string) =>
     decide('tool', name, input, directory);
 
-  return { cwd, plan, state, warned, call, decide };
+  return { cwd, plan, memory, state, warned, call, decide };
 }
 
 const refused = (decision: Decision['hookSpecificOutput']) => {
@@ -116,6 +119,47 @@ test('outside a turn an edit to a held file is refused under every spelling and 
   assert.equal(await r.call('Write', { file_path: 'new.md' }), undefined);
   assert.equal(await r.call('Read', { file_path: r.plan }), undefined);
   assert.equal(r.warned.length, 2);
+});
+
+test("a prompt turn's shell commands and edits outside memory are refused, and its reads and memory edits run", async () => {
+  const r = await reviewed();
+  r.state.hold = { ...r.state.hold!, prompt: true };
+  r.state.turnOpen = true;
+
+  const reading = (decision: Decision['hookSpecificOutput']) => {
+    assert.equal(decision?.permissionDecision, 'deny');
+
+    assert.equal(
+      decision.permissionDecisionReason,
+      'A /review is still running, so this turn can read and answer but not write. Edits outside memory and every shell command are refused until it ends. Take this work up again on a later prompt.',
+    );
+  };
+
+  reading(await r.call('Edit', { file_path: r.plan }));
+  reading(await r.call('Write', { file_path: 'other.ts', content: 'x' }));
+  reading(await r.call('Bash', { command: 'true' }));
+  reading(await r.decide('skillShell', 'Bash', { command: 'true' }));
+  assert.deepEqual(r.warned, []);
+
+  assert.equal(
+    await r.call('Write', { file_path: join(r.memory, 'note.md') }),
+    undefined,
+  );
+
+  assert.equal(await r.call('Read', { file_path: r.plan }), undefined);
+  assert.equal(r.warned.length, 2);
+});
+
+test("a prompt turn's hold on a review with no live target refuses nothing from a run of Claude Code's own", async () => {
+  const r = await reviewed();
+  r.state.hold = { names: [], paths: [], prompt: true };
+  assert.equal(await r.call('Bash', { command: 'true' }), undefined);
+  assert.equal(await r.call('Edit', { file_path: r.plan }), undefined);
+
+  assert.equal(
+    await r.decide('skillShell', 'Bash', { command: 'true' }),
+    undefined,
+  );
 });
 
 test('outside a turn every shell command is refused, its retry included, and a WebSocket monitor runs', async () => {

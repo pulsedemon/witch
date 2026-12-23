@@ -81,7 +81,7 @@ export class ClaudeCommands {
   private launchable(): void {
     const hold = this.processes?.held?.();
 
-    if (hold)
+    if (hold?.names.length)
       throw new Error(
         `A /review is reading ${hold.names.join(', ')}. Launch this familiar once it ends, since its command could change those files after the review reads them again.`,
       );

@@ -1,5 +1,5 @@
 import { realpath } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { resolve, sep } from 'node:path';
 import type {
   HookCallback,
   HookCallbackMatcher,
@@ -58,7 +58,8 @@ const whileWanted = <T>(
  * keeps a running /review's files as its reviewers read them. a call no turn owns, which only a run Claude Code
  * started on its own makes, is refused until the review ends when it edits one of them or runs a shell command. the
  * review's correction turn edits freely, but a shell command it launches in the background, and a Monitor command,
- * is refused. a foreground command Claude Code moves to the background later is not caught.
+ * is refused. a foreground command Claude Code moves to the background later is not caught. a turn answering a
+ * prompt sent while the reviewers run reads freely, and its shell commands and edits outside memory are refused.
  */
 export function reviewHold(
   held: () => ReviewHold | undefined,
@@ -68,6 +69,7 @@ export function reviewHold(
   lookup = canonical,
   checkoutReady?: SessionOptions['checkoutReady'],
   memorySettling?: SessionOptions['memorySettling'],
+  memoryDirectories: readonly string[] = [],
 ): { tool: HookCallback; skillShell: HookCallback } {
   const busy =
     'Witch is updating this checkout. Wait for it to finish before using tools.';
@@ -77,6 +79,9 @@ export function reviewHold(
 
   const waiting = ({ names }: ReviewHold) =>
     `A /review is reading ${names.join(', ')}. Edits to those files and every shell command are refused until it ends. Leave the files and the checked-out commit as they are, and take this work up again on a later prompt.`;
+
+  const reading =
+    'A /review is still running, so this turn can read and answer but not write. Edits outside memory and every shell command are refused until it ends. Take this work up again on a later prompt.';
 
   const foreground = ({ names }: ReviewHold) =>
     `Run this command in the foreground. A /review reads ${names.join(', ')} again when this turn ends, and a command still running then could change them.`;
@@ -101,7 +106,19 @@ export function reviewHold(
       // read after the lookups, so the call answers to the hold in force by then, and to none once it was released
       const hold = held();
 
-      if (!hold || turnOpen()) return undefined;
+      if (!hold) return undefined;
+
+      if (turnOpen()) {
+        if (!hold.prompt) return undefined;
+
+        const directories = await Promise.all(memoryDirectories.map(lookup));
+
+        return paths?.every((path) =>
+          directories.some((directory) => path.startsWith(directory + sep)),
+        )
+          ? undefined
+          : reading;
+      }
 
       // a cancelled call never ran its lookups to the end, so it stays refused
       return !paths || paths.some((path) => hold.paths.includes(path))
@@ -111,7 +128,10 @@ export function reviewHold(
 
     const hold = held()!;
 
-    if (!turnOpen()) return waiting(hold);
+    // a prompt turn's hold on a review with no live target holds nothing from a run of Claude Code's own
+    if (!turnOpen()) return hold.names.length ? waiting(hold) : undefined;
+
+    if (hold.prompt) return reading;
 
     return name === 'Monitor' || background.safeParse(input).success
       ? foreground(hold)
@@ -166,8 +186,10 @@ export function reviewHold(
         : answer;
     },
     skillShell: async (input) => {
-      if (input.hook_event_name !== 'PreSkillShellCommand' || turnOpen())
-        return {};
+      if (input.hook_event_name !== 'PreSkillShellCommand') return {};
+
+      if (turnOpen())
+        return held()?.prompt ? deny('PreSkillShellCommand', reading) : {};
 
       if (checkoutReady && !(await checkoutReady()))
         return deny('PreSkillShellCommand', busy);
@@ -176,7 +198,9 @@ export function reviewHold(
 
       const hold = held();
 
-      return hold ? deny('PreSkillShellCommand', waiting(hold)) : {};
+      return hold?.names.length
+        ? deny('PreSkillShellCommand', waiting(hold))
+        : {};
     },
   };
 }
@@ -205,6 +229,7 @@ export function toolGuards(
       canonical,
       options.checkoutReady,
       options.memorySettling,
+      options.memoryDirectories,
     );
 
   const guard = hold?.tool ?? warnings;
