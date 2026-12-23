@@ -186,7 +186,7 @@ test('a steered spell Claude Code cancels is not announced, and sending it again
   }
 });
 
-test('a steered spell an interrupt reports still queued comes back unread unannounced, and its rerun after reconnecting is announced', async () => {
+test('a spell cancelled in the queue is announced only when it runs after reconnecting', async () => {
   const f = await background();
 
   try {

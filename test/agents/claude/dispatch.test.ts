@@ -292,7 +292,7 @@ test('a Claude steer that never reaches stdin is refused without an unread dupli
 });
 
 for (const queued of [true, false])
-  test(`interrupting between Claude frames recovers the context only when still queued (${queued})`, async (t) => {
+  test(`interrupting between Claude frames recovers the context only on confirmed cancellation (${queued})`, async (t) => {
     const { session, cwd } = await fixture(undefined, 'hold-initial');
     t.onTestFinished(() => session.close());
     await session.shell('printf alpha');
@@ -412,4 +412,55 @@ test('a dispatch permission check that throws fails the turn unsent and frees th
   } finally {
     await session.close();
   }
+});
+
+test('a prompt started after the receipt stays with Claude while cancelled steers return once in submission order', async (t) => {
+  const f = await background();
+  t.onTestFinished(() => f.session.close());
+  const first = await f.steer('first');
+  const survivor = await f.steer('already running');
+  const last = await f.steer('last');
+
+  await writeFile(
+    join(f.cwd, 'receipt.json'),
+    JSON.stringify({
+      still_queued: [survivor],
+      cancelled: [last, first],
+    }),
+  );
+
+  let output = '';
+
+  f.child.stdout.on('data', (chunk: Buffer) => {
+    output += chunk.toString();
+  });
+
+  await f.session.interrupt();
+  const result = await f.turn;
+  await f.child.finished;
+
+  const frames = output
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+
+  const receipt = frames.findIndex((frame) =>
+    frame.response?.response?.still_queued?.includes(survivor),
+  );
+
+  assert.ok(receipt >= 0);
+
+  assert.ok(
+    frames
+      .slice(receipt + 1)
+      .some(
+        (frame) =>
+          frame.type === 'command_lifecycle' &&
+          frame.command_uuid === survivor &&
+          frame.state === 'started',
+      ),
+  );
+
+  assert.deepEqual(result.unread, ['first', 'last']);
+  assert.equal(f.session.closed, true);
 });

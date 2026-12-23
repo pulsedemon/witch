@@ -44,7 +44,7 @@ export interface Turn {
   idle: boolean;
   answer?: string;
   compaction?: true;
-  exhausting?: boolean;
+  recovering?: boolean;
   mixedMemory?: true;
 }
 
@@ -261,22 +261,28 @@ function unreadRecords(
   return unreadContext.length ? { unreadContext } : {};
 }
 
+export function hasPendingInputs(turn: Turn): boolean {
+  return [...turn.inputs.values()].some(({ pending }) => pending);
+}
+
 export function unreadInput(
   turn: Turn,
-  queued: readonly string[],
+  cancelled: readonly string[],
 ): Pick<
   TurnResult,
   'unread' | 'unreadContext' | 'inputUnread' | 'contextUnread'
 > {
-  if (queued.includes(reportInput(turn)!)) reportsUnread(turn);
+  if (cancelled.includes(reportInput(turn)!)) reportsUnread(turn);
 
   return {
-    unread: queued.flatMap((uuid) => turn.inputs.get(uuid)?.prompt ?? []),
-    ...(turn.context && queued.includes(turn.context)
+    unread: [...turn.inputs].flatMap(([uuid, { prompt }]) =>
+      prompt !== undefined && cancelled.includes(uuid) ? [prompt] : [],
+    ),
+    ...(turn.context && cancelled.includes(turn.context)
       ? { contextUnread: true }
       : {}),
-    ...(queued.includes(turn.initialInput!) ? { inputUnread: true } : {}),
-    ...unreadRecords(turn, (uuid) => queued.includes(uuid)),
+    ...(cancelled.includes(turn.initialInput!) ? { inputUnread: true } : {}),
+    ...unreadRecords(turn, (uuid) => cancelled.includes(uuid)),
   };
 }
 
@@ -292,12 +298,12 @@ export function awaitingContextReceipt(turn: Turn): boolean {
 
 export function interruptResult(
   turn: Turn,
-  queued: readonly string[],
+  cancelled: readonly string[],
 ): TurnResult {
   return {
     status: 'interrupted',
     text: turn.messages.text,
-    ...unreadInput(turn, queued),
+    ...unreadInput(turn, cancelled),
     ...(awaitingContextReceipt(turn) && unwrittenInput(turn)),
   };
 }
@@ -330,15 +336,21 @@ export function unwrittenInput(
 export async function recoverInput(
   turn: Turn,
   input: InputQueue<SDKUserMessage>,
-  interrupt: Query['interrupt'],
+  interrupt: (turn: Turn) => ReturnType<Query['interrupt']>,
 ): Promise<TurnResult> {
   try {
     await input.flush();
-    const receipt = await interrupt();
-    const unread = unreadInput(turn, receipt?.still_queued ?? []);
+    const receipt = await interrupt(turn);
+    const unread = unreadInput(turn, receipt?.cancelled ?? []);
     const inputUnread = unread.inputUnread;
 
-    if (!inputUnread && !turn.result) throw new Error(unknownInput);
+    if (!inputUnread && !turn.result)
+      return {
+        status: 'failed',
+        text: turn.messages.text,
+        error: unknownInput,
+        ...unread,
+      };
 
     return {
       ...(inputUnread
@@ -386,7 +398,7 @@ function reportInput(turn: Turn): string | undefined {
   return turn.context ?? turn.initialInput;
 }
 
-/** reports whose receipt is unconfirmed are unread when the message carrying them was unsent or still queued. */
+/** reports whose receipt is unconfirmed are unread when the message carrying them was unsent or confirmed cancelled. */
 function reportsUnread(turn: Turn): void {
   if (turn.initialReportDelivery === 'unconfirmed')
     turn.initialReportDelivery = 'unread';
@@ -500,7 +512,12 @@ export function acknowledgeInput(
 
   input.pending = false;
 
-  if (delivery !== 'consumed' && !turn.interrupted && !input.contextOnly)
+  if (
+    delivery !== 'consumed' &&
+    !turn.interrupted &&
+    !input.contextOnly &&
+    !(turn.recovering && state === 'cancelled')
+  )
     turn.inputError ??= `Claude ${state} a prompt`;
 
   return true;

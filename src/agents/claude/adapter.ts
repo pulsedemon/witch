@@ -182,8 +182,8 @@ class ClaudeSession implements AgentSession {
   private readonly runInputs = new RunInputs((uuids) =>
     this.input.withdraw(({ uuid }) => uuids.has(uuid)).map(({ uuid }) => uuid),
   );
-  private readonly interruptReceipt = () =>
-    this.runInputs.reports.interrupt(this.query);
+  private readonly interruptReceipt = (turn: turns.Turn) =>
+    this.runInputs.reports.interrupt(this.query, turn);
   private readonly native = new turns.NativeRun();
   private compaction?: ClaudeCompaction;
   private readonly context: ClaudeContext;
@@ -870,32 +870,30 @@ class ClaudeSession implements AgentSession {
     if (
       turn.idle &&
       turn.held &&
-      (!this.messageLifecycle ||
-        ![...turn.inputs.values()].some(({ pending }) => pending))
-    ) {
-      await turn.finished.promise;
+      (!this.messageLifecycle || !turns.hasPendingInputs(turn))
+    )
+      return turn.finished.promise.then(() => {});
 
-      return;
-    }
-
-    // the receipt covers only inputs written before the interrupt; a stopped SDK may never finish dispatch
+    // a stopped SDK can leave the dispatch of the last input pending.
     await Promise.race([this.input.flush(), turn.finished.promise]);
 
-    if (this.turn !== turn || this.closed) {
-      await turn.finished.promise;
+    if (this.turn !== turn || this.closed || turn.recovering)
+      return turn.finished.promise.then(() => {});
 
-      return;
-    }
-
+    // Claude can acknowledge cancellation and go idle before the receipt identifies what to retry.
+    turn.recovering = true;
     let receipt;
 
     try {
-      receipt = await this.interruptReceipt();
+      receipt = await this.interruptReceipt(turn);
     } catch (error) {
+      turn.recovering = false;
+
       // the SDK rejects once closed, and when the CLI dies with the interrupt pending
       if (!this.closed && !this.child?.exited) {
         if (turns.awaitingContextReceipt(turn))
           this.finish(turn, turns.interruptResult(turn, []));
+        else this.finishIdle(turn);
 
         throw error;
       }
@@ -905,15 +903,17 @@ class ClaudeSession implements AgentSession {
       return;
     }
 
-    const queued = receipt?.still_queued ?? [];
+    turn.recovering = false;
+    const cancelled = receipt?.cancelled ?? [];
+    const close = cancelled.length || receipt?.still_queued.length;
 
-    // the CLI would run what it still holds after this turn, outside any turn
-    if (queued.length) void this.markClosed().catch(() => {});
+    if (close) void this.markClosed().catch(() => {});
 
-    if (queued.length || turns.awaitingContextReceipt(turn))
-      this.finish(turn, turns.interruptResult(turn, queued));
+    if (close || turns.awaitingContextReceipt(turn))
+      this.finish(turn, turns.interruptResult(turn, cancelled));
+    else this.finishIdle(turn);
 
-    if (queued.length) this.query.close();
+    if (close) this.query.close();
 
     await turn.finished.promise;
   }
@@ -1294,7 +1294,8 @@ class ClaudeSession implements AgentSession {
       if (limit) this.options.onEvent({ type: 'exhausted', limit });
 
       if (success) this.rateLimit.clear();
-      else if (limit && turn) void this.recoverBackgroundInput(turn);
+      else if (limit && turn && !turn.interrupted)
+        void this.recoverBackgroundInput(turn);
 
       return;
     }
@@ -1335,7 +1336,7 @@ class ClaudeSession implements AgentSession {
   }
 
   private async recoverBackgroundInput(turn: turns.Turn): Promise<void> {
-    turn.exhausting = true;
+    turn.recovering = true;
 
     const result = await turns.recoverInput(
       turn,
@@ -1348,8 +1349,6 @@ class ClaudeSession implements AgentSession {
       this.finish(turn, result);
       this.query.close();
     }
-
-    turn.exhausting = false;
   }
 
   private report(update: Usage): void {
@@ -1441,11 +1440,10 @@ class ClaudeSession implements AgentSession {
       (turn.idle || (!this.native.lifecycle && !this.projection.holding)) &&
       (turn.result || turn.inputError !== undefined) &&
       !turn.held &&
-      !turn.exhausting &&
+      !turn.recovering &&
       !turns.awaitingContextReceipt(turn) &&
       !this.compacting &&
-      (!this.messageLifecycle ||
-        ![...turn.inputs.values()].some(({ pending }) => pending))
+      (!this.messageLifecycle || !turns.hasPendingInputs(turn))
     ) {
       if (!this.native.lifecycle && !this.reportedMissingLifecycle) {
         this.reportedMissingLifecycle = true;

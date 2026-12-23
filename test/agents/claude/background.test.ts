@@ -12,7 +12,8 @@ import {
   launcher,
   working,
 } from '../../fixtures/claude-adapter.js';
-import { appears, settled, until, within } from '../../fixtures/within.js';
+import { shellGate } from '../../fixtures/shell-gate.js';
+import { settled, written, within } from '../../fixtures/within.js';
 import {
   background,
   lifecycle,
@@ -34,13 +35,7 @@ async function commandReply(f: Awaited<ReturnType<typeof background>>) {
   const prompt = `!${command}\n\nReply without running it again.`;
   const record = `<bash-input>${command}</bash-input>\n<bash-stdout>command-output\n</bash-stdout><bash-stderr></bash-stderr>`;
   assert.equal(await f.session.steer(prompt, { command }), true);
-  let uuid = '';
-
-  await until('command reply input', async () => {
-    uuid = (await f.inputs())[1]?.uuid ?? '';
-
-    return !!uuid;
-  });
+  const uuid = (await f.child.inputs(2))[1]!.uuid!;
 
   assert.deepEqual((await f.inputs())[1]!.message.content, [
     { type: 'text', text: record },
@@ -71,8 +66,8 @@ test('without session state a result finishes the turn and reports missing track
     });
 
     const next = f.session.send('next');
-    await until('next input', async () => (await f.inputs()).length === 2);
-    await f.emit(result('Second answer.', [(await f.inputs())[1]!.uuid!]));
+    const uuid = (await f.child.inputs(2))[1]!.uuid!;
+    await f.emit(result('Second answer.', [uuid]));
 
     assert.deepEqual(await within(next, 2000, 'next result'), {
       status: 'completed',
@@ -100,8 +95,8 @@ test('a session state received between turns makes subsequent results wait for i
     await f.emit(state('running'));
     const next = f.session.send('next');
     const isSettled = settled(next);
-    await until('next input', async () => (await f.inputs()).length === 2);
-    await f.emit(result('Second answer.', [(await f.inputs())[1]!.uuid!]));
+    const uuid = (await f.child.inputs(2))[1]!.uuid!;
+    await f.emit(result('Second answer.', [uuid]));
     assert.equal(isSettled(), false);
     await f.emit(state('idle'));
 
@@ -237,8 +232,7 @@ test("a prompt sent while Claude Code runs on its own settles on its own result,
     await f.emit(state('running'));
     const next = f.session.send('next');
     const isSettled = settled(next);
-    await until('next input', async () => (await f.inputs()).length === 2);
-    const uuid = (await f.inputs())[1]!.uuid!;
+    const uuid = (await f.child.inputs(2))[1]!.uuid!;
     // as captured, the run's own result names no input
     await f.emit(lifecycle(uuid, 'queued'), result('Brewed.'), state('idle'));
     assert.equal(isSettled(), false);
@@ -429,7 +423,7 @@ test('a workflow can hold a normal turn beyond the shutdown budget', async () =>
 });
 
 for (const commandFirst of [false, true])
-  test(`without session state a held command finishing ${commandFirst ? 'before' : 'after'} the last holder sends its reply once`, async () => {
+  test(`without session state a held command finishing ${commandFirst ? 'before' : 'after'} the last holder sends its reply once`, async (t) => {
     const f = await background(false);
 
     try {
@@ -444,15 +438,20 @@ for (const commandFirst of [false, true])
         result('Initial answer.', [f.initial]),
       );
 
-      const command =
-        "printf 'once\\n' >> executions; touch command-started; while [ ! -e command-release ]; do sleep 0.02; done; printf output";
+      const gate = await shellGate(f.cwd);
+      t.onTestFinished(gate.close);
+      const log = join(f.cwd, 'executions');
 
+      const command =
+        "printf 'once\\n' >> executions; read -r answer <go; printf output";
+
+      await writeFile(log, '');
       assert.equal(await f.session.steer('command reply', { command }), true);
-      await appears(join(f.cwd, 'command-started'), 'shell start');
+      await written(log, async () => (await readFile(log, 'utf8')).length > 0);
 
       if (commandFirst) {
-        await writeFile(join(f.cwd, 'command-release'), '');
-        await until('reply input', async () => (await f.inputs()).length === 2);
+        gate.release();
+        await f.child.inputs(2);
       }
 
       await f.emit({
@@ -468,11 +467,10 @@ for (const commandFirst of [false, true])
 
       if (!commandFirst) {
         assert.equal((await f.inputs()).length, 1);
-        await writeFile(join(f.cwd, 'command-release'), '');
-        await until('reply input', async () => (await f.inputs()).length === 2);
+        gate.release();
       }
 
-      const input = (await f.inputs())[1]!;
+      const input = (await f.child.inputs(2))[1]!;
 
       assert.match(
         JSON.stringify(input.message.content),
@@ -917,9 +915,7 @@ test('an interrupt after the idle gap recovers only native-unread prompts', asyn
       ['initial', 'consumed A', 'unread B'],
     );
 
-    await until('closure notification', () =>
-      f.events.some((event) => event.type === 'closed'),
-    );
+    await f.received((event) => event.type === 'closed');
   } finally {
     await f.session.close();
   }
@@ -949,7 +945,7 @@ test('an interrupt after admission cannot overtake accepted input', async () => 
 
     const wire = (await jsonLines(join(f.cwd, 'wire.jsonl'))) as {
       type: string;
-      request?: { subtype: string };
+      request?: { subtype: string; cancel_queued?: boolean };
       message?: { content: string };
     }[];
 
@@ -967,13 +963,14 @@ test('an interrupt after admission cannot overtake accepted input', async () => 
       'accepted input must precede the receipt snapshot',
     );
 
+    assert.equal(wire[interrupt]!.request!.cancel_queued, true);
     assert.equal((await f.inputs()).length, 2);
   } finally {
     await f.session.close();
   }
 });
 
-test('an interrupt receipt retains the text of already consumed input', async () => {
+test('a started prompt that survives the interrupt is never replayed', async () => {
   const f = await background();
 
   try {
@@ -988,7 +985,7 @@ test('an interrupt receipt retains the text of already consumed input', async ()
     await within(f.session.interrupt(), 2000, 'consumed input receipt');
     const outcome = await f.turn;
     assert.equal(outcome.status, 'interrupted');
-    assert.deepEqual(outcome.unread, ['consumed but receipt-listed']);
+    assert.deepEqual(outcome.unread, []);
     assert.equal(f.session.closed, true);
     assert.equal((await f.inputs()).length, 2);
   } finally {
@@ -1417,8 +1414,7 @@ for (const namesReport of [true, false]) {
     try {
       const receipt = f.session.steerReport!('cancelled report');
       const finished = settled(receipt);
-      await until('report input', async () => (await f.inputs()).length === 2);
-      const uuid = (await f.inputs())[1]!.uuid!;
+      const uuid = (await f.child.inputs(2))[1]!.uuid!;
       await f.emit(lifecycle(uuid, 'cancelled'));
       assert.equal(finished(), false);
 
@@ -1443,12 +1439,7 @@ test('closing Claude leaves a file review the SDK took without a receipt unconfi
 
   try {
     const receipt = f.session.steerReport!('pending review');
-
-    await until(
-      'SDK took the report',
-      async () => (await f.inputs()).length === 2,
-    );
-
+    await f.child.inputs(2);
     await f.session.close();
     assert.equal(await receipt, 'unconfirmed');
   } finally {
@@ -1456,19 +1447,14 @@ test('closing Claude leaves a file review the SDK took without a receipt unconfi
   }
 });
 
-test('Escape returns only reports named in the interrupt receipt as unread', async () => {
+test('Escape returns only confirmed cancellations even when the lifecycle arrives at idle', async () => {
   const f = await background();
 
   try {
     const held = f.session.steerReport!('held report');
     const unknown = f.session.steerReport!('unconfirmed report');
-
-    await until(
-      'both reports reach Claude',
-      async () => (await f.inputs()).length === 3,
-    );
-
-    const uuid = (await f.inputs())[1]!.uuid!;
+    const uuid = (await f.child.inputs(3))[1]!.uuid!;
+    await f.emit(state('idle'));
     await writeFile(join(f.cwd, 'receipt.json'), JSON.stringify([uuid]));
     await f.session.interrupt();
     assert.equal(await held, 'unread');
