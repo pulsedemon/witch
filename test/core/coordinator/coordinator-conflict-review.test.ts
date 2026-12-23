@@ -1224,7 +1224,8 @@ test('a discovery correction that only makes the target executable stops the rep
 
   assert.equal(corrections.length, 1);
   assert.equal(rounds.length, 1);
-  assert.match(result, /file mode.*fresh review/);
+  assert.match(result, /a correction changed a target’s file mode/);
+  assert.doesNotMatch(result, /fresh review/);
   assert.doesNotMatch(prompt, /SHA-256/);
 });
 

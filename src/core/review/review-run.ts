@@ -467,9 +467,6 @@ async function runReview(
     return changed;
   };
 
-  const modeChange =
-    'a correction changed a target’s file mode. Screen the inputs again and request a fresh review.';
-
   let repairReferences: Awaited<ReturnType<typeof checkRepairTree>> | undefined;
 
   const check = async (
@@ -592,9 +589,15 @@ async function runReview(
     return outcome(reason, false);
   };
 
-  /** keeps any pending verification's numbered blockers, which deferred cleanup would list only beside a decline. */
-  const modeStop = (): ReviewOutcome => {
-    const outcome = stopped(modeChange);
+  /** keeps any pending verification's numbered blockers, which deferred cleanup would list only beside a decline. feedback and repair continuations direct their own next step. */
+  const modeStop = (
+    reason = 'a correction changed a target’s file mode',
+  ): ReviewOutcome => {
+    const outcome = stopped(
+      feedback || conflict
+        ? reason
+        : `${reason}. Screen the inputs again and request a fresh review.`,
+    );
 
     if (host.requested && verification?.blockers.length) {
       host.retain(describeDiscoveryBlockers(verification));
@@ -704,7 +707,9 @@ async function runReview(
       if (number === 1 && host.screen)
         checkScreen(host.screen, root, cwd, git, snapshot);
 
-      if (modesChanged(snapshot)) return modeStop();
+      // every correction's own result was compared already
+      if (modesChanged(snapshot))
+        return modeStop('a target’s file mode changed after the correction');
 
       if (correctionTargets && !same(snapshot.texts, correctionTargets))
         throw new CheckoutChanged();
