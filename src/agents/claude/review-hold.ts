@@ -111,7 +111,16 @@ export function reviewHold(
       if (turnOpen()) {
         if (!hold.prompt) return undefined;
 
-        const directories = await Promise.all(memoryDirectories.map(lookup));
+        const memory = await whileWanted(
+          Promise.all(memoryDirectories.map(lookup)),
+          () => !held()?.prompt,
+          signal,
+        );
+
+        if (!held()?.prompt) return undefined;
+
+        // a file not created yet keeps its path as written, so it is matched against the directories as written too
+        const directories = [...(memory ?? []), ...memoryDirectories];
 
         return paths?.every((path) =>
           directories.some((directory) => path.startsWith(directory + sep)),

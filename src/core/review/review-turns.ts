@@ -44,7 +44,7 @@ interface Window {
 }
 
 const reading =
-  "A /review is still running. This turn can read and answer, but leave the working tree and the checked-out commit unchanged until Witch reports the review's outcome: a change stops the review. Take up edits and commands on a later prompt.";
+  "A /review is still running. This turn can read and answer, but leave the working tree and the checked-out commit unchanged until Witch reports the review's outcome: a change to a reviewed file stops the review. Take up edits and commands on a later prompt.";
 
 /** the turns that run inside a /review's operation: its corrections, and the user's prompts while its reviewers run. */
 export class ReviewTurns {

@@ -36,6 +36,8 @@ async function reviewed(
   await symlink(plan, join(cwd, 'alias.md'));
   const memory = join(cwd, 'memory');
   await mkdir(memory);
+  const linked = join(cwd, 'memory-link');
+  await symlink(memory, linked);
 
   const state: {
     hold?: ReviewHold;
@@ -60,7 +62,7 @@ async function reviewed(
     lookup,
     checkoutReady,
     () => !!state.settling,
-    [memory],
+    [linked],
   );
 
   const decide = async (
@@ -148,6 +150,17 @@ test("a prompt turn's shell commands and edits outside memory are refused, and i
 
   assert.equal(await r.call('Read', { file_path: r.plan }), undefined);
   assert.equal(r.warned.length, 2);
+});
+
+test("a prompt turn's new note is allowed in a memory directory configured through a link", async () => {
+  const r = await reviewed();
+  r.state.hold = { ...r.state.hold!, prompt: true };
+  r.state.turnOpen = true;
+
+  assert.equal(
+    await r.call('Write', { file_path: join(r.cwd, 'memory-link', 'new.md') }),
+    undefined,
+  );
 });
 
 test("a prompt turn's hold on a review with no live target refuses nothing from a run of Claude Code's own", async () => {
