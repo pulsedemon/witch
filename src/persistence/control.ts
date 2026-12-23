@@ -379,13 +379,17 @@ async function touchRequest(inbox: string, identity: string | undefined) {
  */
 async function removeExchange(
   directory: string,
-  id: string,
+  request: ControlRequest,
   parts: readonly ('inbox' | 'replies')[],
   {
     openFirst = false,
     abandoned,
   }: { openFirst?: boolean; abandoned?: AbortSignal } = {},
 ): Promise<void> {
+  const { id } = request;
+  // keep the arbitration marker until neither side can still take the request.
+  const paths = request.version === 2 ? [...parts, '.'] : parts;
+
   if (process.platform === 'linux') {
     const directories: FileHandle[] = [];
     let removed = 0;
@@ -398,7 +402,7 @@ async function removeExchange(
     };
 
     try {
-      for (const part of parts) {
+      for (const part of paths) {
         const handle = await openWithoutSymlinks(
           join(directory, part),
           directoryFlags,
@@ -431,7 +435,7 @@ async function removeExchange(
       `${id}.json`,
       String(directoryFlags | noFollowAny),
       openFirst ? '1' : '0',
-      ...parts,
+      ...paths,
     ],
     // settings such as `PERL5OPT=-T` would break it
     { env: {} },
@@ -440,6 +444,29 @@ async function removeExchange(
   if (abandoned) releaseOnAbort(running.child, abandoned);
 
   await running;
+}
+
+function createExclusive(path: string) {
+  return openWithoutSymlinks(
+    path,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
+    0o600,
+  );
+}
+
+function alreadyExists(error: unknown): undefined {
+  if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+}
+
+/** if replies moves, both sides can create the reply. only the winner in the mailbox root may dispatch or confirm withdrawal. */
+async function createMarker(path: string): Promise<boolean> {
+  const file = await createExclusive(path).catch(alreadyExists);
+
+  if (!file) return false;
+
+  await file.close();
+
+  return true;
 }
 
 function sameFile(a: Stats, b: Stats | undefined): boolean {
@@ -474,7 +501,8 @@ const removalWindow = 1000;
 
 /**
  * with a `signal`, abandoning the request stops every further step except cleanup, and its deadline is checked between them.
- * an `arbitrated` request goes to the task mailbox's host as version 2: at its deadline the client either withdraws it, throwing `ControlWithdrawn`, or finds the host has it and waits `controlWindow` more.
+ * an `arbitrated` request uses version 2 of the task mailbox protocol. at the deadline, the client throws `ControlWithdrawn` on a successful withdrawal or waits another `controlWindow` for an existing reply.
+ * if the host took the request in another replies directory, the client reports an unknown result immediately.
  * `validated` runs once, synchronously, when the reply this returns has passed validation and before the mailbox cleanup that precedes the return.
  * `bounded` fails a mailbox file request that hasn't settled by the exchange's last limit, which an await alone never reaches when the request blocks in libuv's threadpool.
  */
@@ -577,7 +605,7 @@ export async function callControl(
     const lapse = window();
 
     // each part as it opens, so a missing replies directory can't keep the inbox entry
-    const removal = removeExchange(mailbox, request.id, ['inbox', 'replies'], {
+    const removal = removeExchange(mailbox, request, ['inbox', 'replies'], {
       abandoned: abandoned.signal,
     });
 
@@ -585,34 +613,19 @@ export async function callControl(
     abandoned.abort();
   };
 
-  /** returns only when the host already holds the request. */
   const withdraw = async (): Promise<void> => {
-    try {
-      // the close is chained to the open, so an open that outlasts the cutoff still closes
-      await bound(
-        openWithoutSymlinks(
-          reply,
-          constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
-          0o600,
-        ).then((marker) => marker.close()),
+    if (!(await bound(createMarker(reply)))) return;
+
+    const won = await bound(createMarker(join(mailbox, `${request.id}.json`)));
+
+    if (!won && Date.now() < expiry(request))
+      throw new Error(
+        'The host may have taken the request in another replies directory.',
       );
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return;
 
-      throw error;
-    }
-
-    const present = await bound(files.lstat(inbox)).then(
-      () => true,
-      (error: unknown) => {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
-
-        throw error;
-      },
-    );
-
-    // past this time the host may be expiring a handled exchange, whose reply it removes first
-    const safe = present && Date.now() < expiry(request);
+    const present = await bound(files.lstat(inbox)).catch(missing);
+    // expiry removes the reply first, so the inbox alone can survive a handled request.
+    const safe = won && present && Date.now() < expiry(request);
     await clean();
 
     if (safe) throw new ControlWithdrawn();
@@ -878,41 +891,46 @@ export class ControlHost {
     this.timer.unref();
   }
 
-  private expire(id: string): Promise<void> {
-    return removeExchange(this.directory, id, ['replies', 'inbox'], {
+  private expire(request: ControlRequest): Promise<void> {
+    return removeExchange(this.directory, request, ['replies', 'inbox'], {
       openFirst: true,
     });
   }
 
-  /** creates the request's reply file, which only one of this host and a withdrawing client can win; `undefined` when the client did, or already cleaned up. */
-  private async take(id: string): Promise<FileHandle | undefined> {
-    let file: FileHandle;
+  private async take(request: ControlRequest): Promise<FileHandle | undefined> {
+    const name = `${request.id}.json`;
+
+    const file = await createExclusive(
+      join(this.directory, 'replies', name),
+    ).catch(alreadyExists);
+
+    if (!file) return;
+
+    let won: boolean;
+    let present: Stats | undefined;
 
     try {
-      file = await openWithoutSymlinks(
-        join(this.directory, 'replies', `${id}.json`),
-        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
-        0o600,
+      won = await createMarker(join(this.directory, name));
+
+      present = await files
+        .lstat(join(this.directory, 'inbox', name))
+        .catch(missing);
+    } catch (error) {
+      // reopening the reply would fail with EEXIST and leave the client waiting.
+      await this.reply(
+        request.id,
+        { kind: 'error', message: errorMessage(error) },
+        file,
       );
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return undefined;
 
-      throw error;
+      return;
     }
 
-    try {
-      await files.lstat(join(this.directory, 'inbox', `${id}.json`));
+    if (won && present) return file;
 
-      return file;
-    } catch (error) {
-      await file.close();
+    await file.close();
 
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-
-      await this.expire(id);
-
-      return undefined;
-    }
+    if (!present) await this.expire(request);
   }
 
   /** resolves to the earliest time it must look again at a request it leaves answered; a request it starts is looked at again when its handler settles. */
@@ -1042,7 +1060,7 @@ export class ControlHost {
 
     if (Date.now() < expiry(request)) return expiry(request);
 
-    this.expireAnswered(id);
+    this.expireAnswered(request);
   }
 
   private envelope(
@@ -1071,8 +1089,10 @@ export class ControlHost {
   }
 
   /** a stalled cleanup holds only its own entry, which stays known until it settles; a failure backs off like a failed read. */
-  private expireAnswered(id: string): void {
-    const expiring = this.expire(id)
+  private expireAnswered(request: ControlRequest): void {
+    const { id } = request;
+
+    const expiring = this.expire(request)
       .then(
         () => {
           this.known.delete(id);
@@ -1129,13 +1149,13 @@ export class ControlHost {
     let taken: FileHandle | undefined;
     exchange.handled = Date.now();
 
+    if (request.version === 2) {
+      taken = await this.take(request);
+
+      if (!taken) return;
+    }
+
     try {
-      if (request.version === 2) {
-        taken = await this.take(id);
-
-        if (!taken) return;
-      }
-
       // one reading of the clock decides a taken request, so a deadline passing in between can't turn not-handled into an error
       if (taken && Date.now() >= request.deadline) outcome = notHandled;
       else {
@@ -1155,7 +1175,7 @@ export class ControlHost {
     if (Date.now() >= expiry(request)) {
       this.slow?.(controlTiming(exchange, request, 'expired'));
       await taken?.close();
-      await this.expire(id);
+      await this.expire(request);
 
       return;
     }
@@ -1172,14 +1192,9 @@ export class ControlHost {
     taken?: FileHandle,
     exchange?: Exchange,
   ): Promise<void> {
-    // a fresh descriptor cannot follow a redirected parent or overwrite an existing file.
     const file =
       taken ??
-      (await openWithoutSymlinks(
-        join(this.directory, 'replies', `${id}.json`),
-        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
-        0o600,
-      ));
+      (await createExclusive(join(this.directory, 'replies', `${id}.json`)));
 
     try {
       // the final newline marks a complete reply while clients can observe a partial write.
