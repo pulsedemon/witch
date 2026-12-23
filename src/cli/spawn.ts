@@ -293,12 +293,7 @@ async function submodules(worktree: string) {
   const components = new Set(links.flat());
   const rootDevice = (await stat(worktree, { bigint: true })).dev;
   const outer = dirname(worktree);
-
-  const roots =
-    (await stat(outer, { bigint: true })).dev === rootDevice
-      ? [worktree, outer]
-      : [worktree];
-
+  const outside = (await stat(outer, { bigint: true })).dev === rootDevice;
   const directories: string[] = [];
 
   const volumes = new Map<
@@ -308,19 +303,30 @@ async function submodules(worktree: string) {
 
   // a hook can remove the gitlink and all its parents. let the volume compare the names even then, from any writable
   // directory on it, since the hook can also leave the slot root read-only.
-  const names = async (device: bigint, places: string[]) => {
+  const names = async (
+    device: bigint,
+    first: string[],
+    deeper: () => Promise<string[]>,
+  ) => {
     const known = volumes.get(device);
 
     if (known) return known;
 
-    const probe = async (index: number): Promise<string> =>
-      mkdtemp(join(places[index]!, '.witch-names-')).catch((error: unknown) => {
-        if (index === places.length - 1) throw error;
+    const probe = async (
+      places: string[],
+      index: number,
+      last: () => Promise<string>,
+    ): Promise<string> =>
+      index === places.length
+        ? last()
+        : mkdtemp(join(places[index]!, '.witch-names-')).catch(() =>
+            probe(places, index + 1, last),
+          );
 
-        return probe(index + 1);
-      });
+    const directory = await probe(first, 0, async () =>
+      probe(await deeper(), 0, () => mkdtemp(join(first[0]!, '.witch-names-'))),
+    );
 
-    const directory = await probe(0);
     directories.push(directory);
     const inodes = new Map<string, bigint>();
 
@@ -340,11 +346,77 @@ async function submodules(worktree: string) {
     return volume;
   };
 
+  let gitlinks: Promise<Set<string>> | undefined;
+
+  /** the slot's gitlink directories by identity, which an alias on a case-insensitive volume shares. */
+  const linked = () =>
+    (gitlinks ??= (async () => {
+      const found = new Set<string>();
+
+      for (const path of paths) {
+        const info = await lstat(
+          Buffer.concat([
+            Buffer.from(`${worktree}/`),
+            Buffer.from(path, 'latin1'),
+          ]),
+          { bigint: true },
+        ).catch(() => undefined);
+
+        if (info) found.add(`${info.dev}:${info.ino}`);
+      }
+
+      return found;
+    })());
+
+  /** directories past `from` along `parts` on `device`, short of any gitlink, for when `from` is read-only. */
+  const along = async (
+    from: string,
+    parts: string[],
+    start: number,
+    device: bigint,
+  ) => {
+    const places = [from];
+    const gitlink = await linked();
+
+    for (let index = start; index < parts.length; index++) {
+      const bytes = Buffer.from(parts[index]!, 'latin1');
+
+      if (
+        !isUtf8(bytes) ||
+        links.some(
+          (link) =>
+            link.length <= index + 1 &&
+            link.every((part, at) => parts[at] === part),
+        )
+      )
+        break;
+
+      const at = join(places.at(-1)!, bytes.toString());
+      const found = await lstat(at, { bigint: true }).catch(() => undefined);
+
+      if (
+        !found?.isDirectory() ||
+        found.dev !== device ||
+        gitlink.has(`${found.dev}:${found.ino}`)
+      )
+        break;
+
+      places.push(at);
+    }
+
+    return places.slice(1);
+  };
+
   const check: Boundary = async (path) => {
     let candidates = links;
     let parent: string | undefined = worktree;
-    let volume = await names(rootDevice, roots);
     const parts = path.toString('latin1').split('/');
+
+    let volume = await names(
+      rootDevice,
+      outside ? [worktree, outer] : [worktree],
+      () => along(worktree, parts, 0, rootDevice),
+    );
 
     for (const [index, part] of parts.entries()) {
       const bytes = Buffer.from(part, 'latin1');
@@ -372,27 +444,12 @@ async function submodules(worktree: string) {
         parent = join(parent, name);
         const directory = await unlessGone(lstat(parent, { bigint: true }));
 
-        if (directory?.isDirectory()) {
+        if (directory?.isDirectory())
           // a mount's root can be read-only while a directory further along the path on it is writable
-          const places = [parent];
-
-          for (const next of parts.slice(index + 1)) {
-            if (volumes.has(directory.dev)) break;
-
-            const bytes = Buffer.from(next, 'latin1');
-
-            if (!isUtf8(bytes)) break;
-
-            const at = join(places.at(-1)!, bytes.toString());
-            const found = await unlessGone(lstat(at, { bigint: true }));
-
-            if (!found?.isDirectory() || found.dev !== directory.dev) break;
-
-            places.push(at);
-          }
-
-          volume = await names(directory.dev, places);
-        } else parent = undefined;
+          volume = await names(directory.dev, [parent], () =>
+            along(parent!, parts, index + 1, directory.dev),
+          );
+        else parent = undefined;
       } else parent = undefined;
     }
 
@@ -402,7 +459,7 @@ async function submodules(worktree: string) {
   return { check, directories };
 }
 
-/** removes what seed leaves out from a directory copy. find prints each match in hex so names that aren't UTF-8 stay exact. */
+/** removes what seed leaves out from a directory copy. one od per batch of matches hex-encodes them, so names that aren't UTF-8 stay exact. */
 async function prune(run: Run, main: string, source: string, target: string) {
   const found = await run(
     'find',
@@ -414,23 +471,11 @@ async function prune(run: Run, main: string, source: string, target: string) {
       '-name',
       '.godot',
       '-o',
-      '-name',
-      '.git',
-      '-type',
-      'f',
-      '-o',
       '-iname',
       '.git',
       '!',
       '-type',
       'd',
-      '-exec',
-      '/bin/sh',
-      '-c',
-      'test -f "${1%/*}/.git"',
-      'find',
-      '{}',
-      ';',
       '-o',
       '-name',
       'pyvenv.cfg',
@@ -439,12 +484,12 @@ async function prune(run: Run, main: string, source: string, target: string) {
       '-exec',
       '/bin/sh',
       '-c',
-      'for match; do hex=$(printf %s "$match" | od -An -v -tx1) && hex=$(printf %s "$hex" | tr -d " \\n") && [ -n "$hex" ] && printf "%s\\n" "$hex" || exit 1; done',
+      'printf "%s\\0" "$@" | od -An -v -tx1',
       'find',
       '{}',
       '+',
     ],
-    // hex doubles each match, so the default buffer would hold half the listing
+    // od writes about three characters a byte, more than the default buffer holds for a large listing
     { cwd: main, timeout: 60_000, maxBuffer: 256 * 1024 * 1024 },
   ).catch(async (error: unknown) => {
     await rm(target, { recursive: true, force: true });
@@ -452,23 +497,53 @@ async function prune(run: Run, main: string, source: string, target: string) {
     throw error;
   });
 
-  const leftovers = found.stdout
-    .split('\n')
-    .filter(Boolean)
-    .map((hex) => {
-      const match = Buffer.from(hex, 'hex');
-      const slash = match.lastIndexOf('/');
+  const listing = Buffer.from(found.stdout.replace(/\s/g, ''), 'hex');
+  const matches: Buffer[] = [];
 
-      return match.subarray(slash + 1).equals(Buffer.from('.godot'))
-        ? match
-        : match.subarray(0, slash);
-    });
+  for (
+    let start = 0, end;
+    (end = listing.indexOf(0, start)) >= 0;
+    start = end + 1
+  )
+    matches.push(listing.subarray(start, end));
+
+  const prefix = Buffer.from(`${source}/`);
+  const leftovers: Buffer[] = [];
+
+  for (const match of matches) {
+    const slash = match.lastIndexOf('/');
+    const name = match.subarray(slash + 1).toString();
+    const directory = match.subarray(0, slash);
+
+    if (name === '.godot') leftovers.push(match);
+    else if (name === 'pyvenv.cfg') leftovers.push(directory);
+    else {
+      // a .git spelling or link counts where the directory's .git resolves to a file. the copy answers after the source
+      // moved, and the source where a failed copy never got that far
+      const copy = Buffer.concat([
+        Buffer.from(target),
+        directory.subarray(prefix.length - 1),
+      ]);
+
+      for (const at of [copy, directory])
+        if (
+          (
+            await stat(Buffer.concat([at, Buffer.from('/.git')])).catch(
+              () => undefined,
+            )
+          )?.isFile()
+        ) {
+          leftovers.push(directory);
+
+          break;
+        }
+    }
+  }
 
   const plans = [...planDirectories.plans, planDirectories.ledgers].map(
     (plan) => Buffer.from(join(main, plan)),
   );
 
-  const prefix = Buffer.from(`${source}/`);
   const stuck: string[] = [];
 
   for (const leftover of [...leftovers, ...plans])
