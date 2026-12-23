@@ -26,7 +26,12 @@ import { record } from '../../fixtures/store.js';
 import { within } from '../../fixtures/within.js';
 import { git } from '../../fixtures/git.js';
 import { repositoryRead } from '../../fixtures/repository.js';
-import { mergedOrigin, pullRequest, withGit } from '../../fixtures/merged.js';
+import {
+  mergedOrigin,
+  pullRequest,
+  refreshStep,
+  withGit,
+} from '../../fixtures/merged.js';
 
 const kept =
   "#7 merged, but feat/x's last commit isn't the one it merged, so it stays.";
@@ -706,7 +711,7 @@ test('a merge cleanup reports the shared rebuild waiting notice and its complete
     builder = refreshInstall(install, 'main', async (_, args) => {
       calls.push(args);
 
-      if (args[0] === 'build') {
+      if (args[2] === 'exec') {
         entered.resolve();
         await release.promise;
       }
@@ -726,7 +731,7 @@ test('a merge cleanup reports the shared rebuild waiting notice and its complete
     assert.equal(await builder, rebuilt);
     assert.equal(await cleanup, true);
     assert.deepEqual(notices(coordinator).slice(-2), [waiting, rebuilt]);
-    assert.deepEqual(calls, [['install', '--frozen-lockfile'], ['build']]);
+    assert.deepEqual(calls.map(refreshStep), ['install', 'build']);
     assert.equal(coordinator.snapshot.phase, 'idle');
   } finally {
     release.resolve();

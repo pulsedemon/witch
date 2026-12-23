@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { chmod, mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { PullRequest } from '../../src/core/repository/pull-requests.js';
@@ -5,6 +6,28 @@ import { quote } from '../../src/shell.js';
 import { git, identity } from './git.js';
 import { execute } from './merged-environment.js';
 import { scratch } from './scratch.js';
+
+export function refreshStep(args: string[]) {
+  if (args[0] === 'install') {
+    assert.deepEqual(args, ['install', '--frozen-lockfile']);
+
+    return 'install';
+  }
+
+  assert.match(args[4]!, /^dist\.source-\w{8}\/source\/scripts\/build\.mjs$/);
+
+  assert.deepEqual(args, [
+    '--dir',
+    '..',
+    'exec',
+    'node',
+    args[4],
+    'dist',
+    '--refresh',
+  ]);
+
+  return 'build';
+}
 
 export const write = async (path: string, text: string) => {
   await mkdir(dirname(path), { recursive: true });

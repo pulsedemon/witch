@@ -1185,7 +1185,7 @@ test('a separate inherited finding cannot hide a later staging failure', async (
     m,
     () => {
       const stage = vi
-        .spyOn(expanded, 'committedReviewContext')
+        .spyOn(expanded, 'stageCommit')
         .mockRejectedValueOnce(new Error('staging failed'));
 
       t.onTestFinished(() => stage.mockRestore());

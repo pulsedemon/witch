@@ -1,9 +1,9 @@
+import { Buffer } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import console from 'node:console';
-import { constants, lstatSync, realpathSync } from 'node:fs';
+import { constants, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import {
-  access,
   chmod,
   copyFile,
   mkdir,
@@ -57,6 +57,44 @@ function buildOutput(requested) {
     throw new Error(`Refusing to replace build output at ${requested}`);
 
   return output;
+}
+
+function refreshOutput() {
+  if (
+    process.argv.length !== 4 ||
+    process.argv[2] !== 'dist' ||
+    process.argv[3] !== '--refresh'
+  )
+    throw new Error('Usage: node scripts/build.mjs dist --refresh');
+
+  const root = realpathSync.native(process.cwd());
+  const temporary = dirname(repository);
+
+  if (
+    basename(repository) !== 'source' ||
+    !/^dist\.source-\w{8}$/.test(basename(temporary)) ||
+    dirname(temporary) !== root
+  )
+    throw new Error('Refusing to refresh outside the install snapshot');
+
+  // only the install guard can authorize replacing an unmarked dist.
+  const index = execFileSync(
+    'git',
+    ['rev-parse', '--path-format=absolute', '--git-path', 'index'],
+    { encoding: 'utf8', stdio: 'pipe' },
+  ).replace(/\n$/, '');
+
+  const lock = index + '.lock';
+  const entry = lstatSync(lock, { throwIfNoEntry: false });
+
+  if (
+    !entry?.isFile() ||
+    entry.size !== Buffer.byteLength(temporary) ||
+    readFileSync(lock, 'utf8') !== temporary
+  )
+    throw new Error('Refusing to refresh without the install guard');
+
+  return join(root, 'dist');
 }
 
 const execute = (module, args) =>
@@ -121,7 +159,12 @@ const defer = (signal) => {
 };
 
 try {
-  const output = buildOutput(resolve(process.argv[2] ?? dist));
+  const refreshing = process.argv.slice(2).includes('--refresh');
+
+  const output = refreshing
+    ? refreshOutput()
+    : buildOutput(resolve(process.argv[2] ?? dist));
+
   await mkdir(dirname(output), { recursive: true });
   // unlike mkdtemp, mkdir gives the directory dist's usual mode
   const directory = `${output}.build-${randomBytes(4).toString('hex')}`;
@@ -150,12 +193,22 @@ try {
     // macOS takes the process name from the executable, even through a symlink.
     const runtime = join(staging, 'witch');
     await copyFile(process.execPath, runtime, constants.COPYFILE_FICLONE);
-    await access(runtime, constants.X_OK);
+
+    // a dynamically linked Node can lose its libraries when copied away from its install.
+    try {
+      execFileSync(runtime, ['--version']);
+    } catch (error) {
+      throw new Error(
+        `The copied Node runtime cannot start.\n${error.message}`,
+        { cause: error },
+      );
+    }
   }
 
   await writeFile(
     join(staging, buildIdName),
-    `${await buildId(staging, repository)}\n`,
+    // a refresh hashes the install's checked-out lockfile, as a manual build there does.
+    `${await buildId(staging, refreshing ? dirname(output) : repository)}\n`,
   );
 
   for (const signal of buildSignals) process.on(signal, defer);

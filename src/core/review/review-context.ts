@@ -8,11 +8,7 @@ import { gone, unlessGone } from '../../persistence/json.js';
 import { openWithoutSymlinks } from '../../persistence/open-file.js';
 import { gitIn, outsideRepository } from '../repository/checkout-git.js';
 import type { RetainedReview } from './retained-review.js';
-import {
-  committedReviewContext,
-  gitRecords,
-  reviewTip,
-} from './expanded-review.js';
+import { stageCommit, gitRecords, reviewTip } from './expanded-review.js';
 import {
   contextBudget,
   contextWriter,
@@ -648,11 +644,12 @@ export function reviewContext({
     },
     async stage(snapshot: Snapshot, track: (finished: Promise<void>) => void) {
       if (tip)
-        return committedReviewContext(
+        return stageCommit(
           root,
           tip,
           destination,
           signal,
+          { kind: 'committed review context' },
           track,
         ).catch(failed);
 

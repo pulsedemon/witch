@@ -245,12 +245,12 @@ async function expanding(
     fault === 'switch during context staging' ||
     fault === 'interrupted Git context staging'
   ) {
-    const stage = expandedReview.committedReviewContext;
+    const stage = expandedReview.stageCommit;
     const remove = files.rm;
     t.onTestFinished(() => releaseContext.resolve());
 
     const staging = vi
-      .spyOn(expandedReview, 'committedReviewContext')
+      .spyOn(expandedReview, 'stageCommit')
       .mockImplementation(async (...args) => {
         if (phase === 0) return stage(...args);
 
@@ -1478,11 +1478,12 @@ test('committed context streams a tree larger than the command buffer and preser
   const tip = await run('commit-tree', tree, '-p', 'HEAD', '-m', 'large tree');
   const stage = join(await scratch('review-tree-'), 'commit');
 
-  await expandedReview.committedReviewContext(
+  await expandedReview.stageCommit(
     cwd,
     tip,
     stage,
     new AbortController().signal,
+    { kind: 'committed review context' },
   );
 
   assert.deepEqual(await files.readdir(stage), ['binary', 'run']);
