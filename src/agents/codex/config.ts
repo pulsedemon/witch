@@ -9,7 +9,17 @@ export async function readConfig(
   cwd: string,
 ): Promise<Record<string, unknown>> {
   return configuration.parse(
-    await rpc.request('config/read', { cwd, includeLayers: false }),
+    await rpc.request(
+      'config/read',
+      { cwd, includeLayers: false },
+      {
+        deadline: {
+          milliseconds: 10_000,
+          message: 'Codex config/read timed out.',
+          optionalReply: true,
+        },
+      },
+    ),
   ).config;
 }
 
@@ -26,7 +36,7 @@ export function withoutMcp(
         ([name, value]) => {
           const server = object.parse(value);
 
-          // disabled servers still need a valid transport; config/read's null options are not TOML overrides.
+          // disabled servers need a transport. TOML overrides cannot contain null options.
           return [
             name,
             {
