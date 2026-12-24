@@ -532,6 +532,95 @@ test('local policy validates pins and shows the available default and when local
   }
 });
 
+test('the policy page offers local capacity fallback only for work routing would give it', () => {
+  const page = (
+    connected: Parameters<typeof routingView>[1],
+    families: Record<string, string> = defaultPolicy.families,
+    work: Policy['work'] = {},
+  ) => {
+    const view = routingView(
+      { agents: [], models: [], latest: {} },
+      connected,
+      () => true,
+    );
+
+    return delegationPage(
+      { ...defaultPolicy, families, work },
+      view.catalog,
+      {},
+      view.installed,
+      0,
+    );
+  };
+
+  const coder = 'qwen/qwen3-coder-next';
+  const withQwen = { ...defaultPolicy.families, local: 'qwen' };
+
+  for (const [connected, families, expected] of [
+    [
+      { local: [coder] },
+      defaultPolicy.families,
+      'only explicit requests for read-only work, since no downloaded model can take it without a name. Serve Qwen3.5 4B for routine investigations, or Qwen4 35B or Laguna for all read-only work',
+    ],
+    [
+      { local: [coder] },
+      withQwen,
+      'only explicit requests for read-only work, since LM Studio is not serving',
+    ],
+    [
+      { local: [coder] },
+      { ...defaultPolicy.families, local: coder },
+      `only explicit requests for read-only work, since ${coder} names a model, not a family`,
+    ],
+    [
+      { local: ['qwen3.5-4b-mlx'] },
+      defaultPolicy.families,
+      'explicit requests and can take routine investigations without a rule when hosted capacity runs out',
+    ],
+    [
+      { local: ['qwen/qwen4-35b-a3b'], localPressure: 'critical' },
+      defaultPolicy.families,
+      'only explicit requests for read-only work, since macOS reports critical memory pressure',
+    ],
+    [
+      { local: ['qwen/qwen4-35b-a3b'] },
+      defaultPolicy.families,
+      'explicit requests and can take read-only work without a rule when hosted capacity runs out',
+    ],
+  ] as const)
+    assert.ok(
+      page(connected, families).includes(`local takes ${expected}`),
+      `${JSON.stringify([connected, families.local])}: ${page(connected, families)}`,
+    );
+
+  // saved rules and memory pressure narrow capacity fallback
+  for (const [connected, work, expected] of [
+    [
+      { local: ['qwen/qwen4-35b-a3b'] },
+      { review: 'claude' },
+      'explicit requests and can take planning, routine investigations, and strong investigations without a rule when hosted capacity runs out',
+    ],
+    [
+      { local: ['qwen3.5-4b-mlx'] },
+      { investigation: 'claude' },
+      'only explicit requests for read-only work, since no downloaded model can take review without a name. Serve Qwen4 35B or Laguna',
+    ],
+    [
+      { local: ['qwen/qwen4-35b-a3b'] },
+      { review: 'claude', planning: 'claude', investigation: 'claude' },
+      'only explicit requests for read-only work, since saved rules place that work',
+    ],
+    [
+      { local: ['qwen/qwen3-coder-next'], localPressure: 'warning' },
+      {},
+      'only explicit requests for read-only work, since no downloaded model can take it without a name. Serve Qwen3.5 4B, since larger models take fallback only once macOS memory pressure drops',
+    ],
+  ] as const) {
+    const text = page(connected, defaultPolicy.families, work);
+    assert.ok(text.includes(`local takes ${expected}`), text);
+  }
+});
+
 test('the policy page names a familiar-only runtime as a shift destination only when one is installed', () => {
   const destination =
     /When no eligible runtime has verified unreserved included usage, work other than implementation can move to opencode ahead of another runtime's credits or protected allowance; an unpinned request at a tier opencode has no family for takes those credits first\./;

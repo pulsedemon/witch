@@ -101,7 +101,7 @@ test('a local model takes read-only work by name or rule, without effort or a ho
     }),
     {
       refused:
-        'local runs only qwen/qwen4-35b-a3b, poolside/laguna-s-2.1 and qwen3.5-4b-mlx, the models Witch lists for LM Studio',
+        'local runs only qwen/qwen4-35b-a3b, poolside/laguna-s-2.1, qwen3.5-4b-mlx and qwen/qwen3-coder-next, the models Witch lists for LM Studio',
     },
   );
 });
@@ -176,7 +176,7 @@ test('an unpinned local rule follows discovery, but explicit choices never switc
     ),
     {
       refused:
-        'local runs only qwen/qwen4-35b-a3b, poolside/laguna-s-2.1 and qwen3.5-4b-mlx, the models Witch lists for LM Studio',
+        'local runs only qwen/qwen4-35b-a3b, poolside/laguna-s-2.1, qwen3.5-4b-mlx and qwen/qwen3-coder-next, the models Witch lists for LM Studio',
     },
   );
 });
@@ -496,5 +496,57 @@ test('local fills the first eligible dropped seat and only uncovered seats stay 
   assert.deepEqual(
     result.dropped?.map(({ runtime }) => runtime),
     ['claude'],
+  );
+});
+
+test('a model without an alias routes by its exact id when named or pinned', () => {
+  const coder = 'qwen/qwen3-coder-next';
+  const view = routingView(conversational, { local: [coder] }, () => true);
+
+  assert.deepEqual(
+    askLocal(
+      { work: 'review', named: { runtime: 'local', model: coder } },
+      view,
+    ),
+    {
+      routes: [{ runtime: 'local', model: coder, reason: 'named explicitly' }],
+    },
+  );
+
+  const pinned = askLocal(
+    {
+      work: 'investigation',
+      policy: {
+        ...defaultPolicy,
+        efforts: {},
+        work: { investigation: `local:${coder}` },
+      },
+    },
+    view,
+  );
+
+  assert.ok('routes' in pinned, JSON.stringify(pinned));
+
+  assert.deepEqual(
+    pinned.routes.map(({ runtime, model }) => ({ runtime, model })),
+    [{ runtime: 'local', model: coder }],
+  );
+
+  assert.deepEqual(
+    askLocal(
+      {
+        work: 'investigation',
+        policy: {
+          ...defaultPolicy,
+          efforts: {},
+          work: { investigation: 'local' },
+        },
+      },
+      view,
+    ),
+    {
+      refused:
+        'no suitable local model is available for investigation. Name a model or serve Qwen3.5 4B, Qwen4 35B or Laguna',
+    },
   );
 });

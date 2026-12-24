@@ -5,6 +5,7 @@ import {
   defaultPolicy,
   policyFamily,
   family,
+  localCapacityModel,
   missing,
   missingFamily,
   readOnlyRefusal,
@@ -175,6 +176,40 @@ export function delegationPage(
 
   const familiarOnly = hostedFamiliars(catalog).join(' or ');
 
+  // what capacity fallback can give local, from the check routing makes
+  const capacity = (
+    [
+      ['reviews', 'review'],
+      ['planning', 'planning'],
+      ['routine investigations', 'investigation'],
+      ['strong investigations', 'investigation', 'strong'],
+    ] as const
+  ).map(([label, kind, tier]) => ({
+    label,
+    placed: localCapacityModel(policy, catalog, kind, tier),
+  }));
+
+  const takes = capacity.filter(({ placed }) => !('refused' in placed));
+
+  // a model refusal says more than a rule, and routine investigations need the least
+  const refusals = capacity.flatMap(({ placed }) =>
+    'refused' in placed ? [placed] : [],
+  );
+
+  const routine = capacity[2]?.placed;
+
+  const why =
+    (routine && 'refused' in routine && !routine.rule ? routine : undefined) ??
+    refusals.find((refusal) => !refusal.rule) ??
+    refusals[0];
+
+  const localFallback =
+    takes.length === capacity.length
+      ? 'explicit requests and can take read-only work without a rule when hosted capacity runs out'
+      : takes.length > 0
+        ? `explicit requests and can take ${new Intl.ListFormat('en').format(takes.map(({ label }) => label))} without a rule when hosted capacity runs out`
+        : `only explicit requests for read-only work, since ${why?.refused ?? ''}`;
+
   return [
     `With no rule, review requests a familiar on every runtime that drives conversations; other work ${policy.shiftAt === null ? 'is not moved for capacity' : 'balances remaining allowance, reset timing and active workload where their readings are known'}. Explicit rules set the intended placement.`,
     '',
@@ -188,7 +223,7 @@ export function delegationPage(
     ...families,
     ...(installed.includes('local')
       ? [
-          `local takes ${policy.shiftAt === null ? 'only explicit requests for read-only work' : 'explicit requests and can take read-only work without a rule when hosted capacity runs out'}. It takes no effort setting and uses no account.`,
+          `local takes ${policy.shiftAt === null ? 'only explicit requests for read-only work' : localFallback}. It takes no effort setting and uses no account.`,
         ]
       : []),
     ...Object.entries(catalog.unavailable ?? {}).map(

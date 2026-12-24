@@ -165,10 +165,17 @@ const underPressure = (catalog: Catalog) =>
   catalog.localPressure === 'warning' || catalog.localPressure === 'critical';
 
 /** Keep rule validation and actual routing consistent when discovery has no suitable default. */
-export function missingFamily(runtime: string, kind: Work): string {
-  return runtime === 'local'
-    ? `no suitable local model is available for ${kind}. Name a model or serve Qwen4 35B or Laguna`
-    : `no family is set for ${runtime}`;
+export function missingFamily(
+  runtime: string,
+  kind: Work,
+  tier?: Tier,
+): string {
+  if (runtime !== 'local') return `no family is set for ${runtime}`;
+
+  // a routine investigation is the one bare local rule the 4B model can take
+  return kind === 'investigation' && tier !== 'strong'
+    ? `no suitable local model is available for ${kind}. Name a model or serve Qwen3.5 4B, Qwen4 35B or Laguna`
+    : `no suitable local model is available for ${kind}. Name a model or serve Qwen4 35B or Laguna`;
 }
 
 /** Unpinned local investigations can use a smaller model. Do not infer a saved preference or downgrade a review. */
@@ -193,6 +200,45 @@ export function policyFamily(
     return 'qwen-small';
 
   return ['qwen', 'laguna'].find((name) => available?.[name]);
+}
+
+/** the model capacity fallback can give local for this work, or why it can't, with rule set when a saved work rule is why. */
+export function localCapacityModel(
+  policy: Policy,
+  catalog: Catalog,
+  kind: Work,
+  tier?: Tier,
+): { model: string } | { refused: string; rule?: true } {
+  if (policy.work[kind] !== undefined)
+    return { refused: 'saved rules place that work', rule: true };
+
+  if (catalog.localPressure === 'critical')
+    return { refused: 'macOS reports critical memory pressure' };
+
+  const preferred = policyFamily('local', policy, catalog, kind, tier);
+
+  // under warning pressure only the 4B model takes fallback, and only investigations
+  if (!preferred)
+    return {
+      refused: underPressure(catalog)
+        ? kind === 'investigation'
+          ? 'no downloaded model can take it without a name. Serve Qwen3.5 4B, since larger models take fallback only once macOS memory pressure drops'
+          : `macOS reports memory pressure, and larger models take fallback for ${kind} only once it drops`
+        : kind === 'investigation' && tier !== 'strong'
+          ? 'no downloaded model can take it without a name. Serve Qwen3.5 4B for routine investigations, or Qwen4 35B or Laguna for all read-only work'
+          : `no downloaded model can take ${tier === 'strong' ? 'strong ' : ''}${kind} without a name. Serve Qwen4 35B or Laguna`,
+    };
+
+  const resolved = family('local', preferred, catalog);
+
+  if ('refused' in resolved) return resolved;
+
+  return underPressure(catalog) &&
+    resolved.model !== catalog.latest.local?.['qwen-small']
+    ? {
+        refused: `macOS reports memory pressure and ${preferred} is larger than Qwen3.5 4B`,
+      }
+    : resolved;
 }
 
 /** a name with a version names one model, as does an unversioned id listed by a runtime without aliases; any other name is a family, which resolves to its newest model. */
@@ -691,7 +737,7 @@ function placement({
       const preferred = policyFamily(id, policy, catalog, work, tier);
 
       if (id === 'local') {
-        if (!preferred) return { refused: missingFamily(id, work) };
+        if (!preferred) return { refused: missingFamily(id, work, tier) };
 
         const resolved = family(id, preferred, catalog);
 
@@ -751,7 +797,7 @@ function placement({
         }
       }
 
-      if (!preferred) return { refused: missingFamily(id, work) };
+      if (!preferred) return { refused: missingFamily(id, work, tier) };
 
       const resolved = family(id, preferred, catalog);
 
@@ -1026,27 +1072,18 @@ function placement({
 
   const localFallback = (from: string) => {
     if (
-      policy.work[work] !== undefined ||
       policy.shiftAt === null ||
       work === 'implementation' ||
       sitOut.includes('local') ||
       !installed.includes('local') ||
       !familiarOnly.includes('local') ||
-      catalog.localPressure === 'critical'
+      'refused' in localCapacityModel(policy, catalog, work, tier)
     )
       return;
 
     const local = place('local', `no hosted capacity for ${from}'s ${work}`);
 
-    if ('refused' in local) return;
-
-    if (
-      underPressure(catalog) &&
-      local.model !== catalog.latest.local?.['qwen-small']
-    )
-      return;
-
-    return { ...local, from };
+    return 'refused' in local ? undefined : { ...local, from };
   };
 
   if (rule === 'both') {
