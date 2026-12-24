@@ -769,8 +769,14 @@ export function transcriptContext(
         item.kind === 'tool',
     );
 
+  // a titled user row is a command an agent asked Witch to run
+  const fromUser = (row: DisplayItem) => row.kind === 'user' && !row.title;
+
   const texts = rows.map((item) => {
     const body = item.reportRun === undefined ? item.text : '';
+
+    if (item.kind === 'user' && item.title)
+      return `${item.title} asked Witch to run: ${body}`;
 
     if (item.kind === 'user') {
       const images =
@@ -836,7 +842,7 @@ export function transcriptContext(
       );
   };
 
-  const request = rows.findIndex((row) => row.kind === 'user');
+  const request = rows.findIndex(fromUser);
 
   const asksForReply = (text: string) => {
     const prose = text.replace(
@@ -863,7 +869,7 @@ export function transcriptContext(
   for (let index = rows.length - 1; index >= 0; index--) {
     const row = rows[index]!;
 
-    if (row.kind === 'user') {
+    if (fromUser(row)) {
       questions.set(index, anchor);
 
       if (!replies[index]) anchor = undefined;
@@ -963,7 +969,7 @@ export function transcriptContext(
   const reserved = reserveResults();
 
   for (const [index, row] of rows.entries()) {
-    if (row.kind !== 'user' || index === request) continue;
+    if (!fromUser(row) || index === request) continue;
 
     const question = questions.get(index);
 

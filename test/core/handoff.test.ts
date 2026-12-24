@@ -1341,3 +1341,83 @@ test('a full carry budget reports the omitted prior summary', async () => {
     ),
   );
 });
+
+const cost = (text: string) => text.length + 2;
+
+const agentReview: DisplayItem = {
+  id: 'review',
+  kind: 'user',
+  title: 'claude',
+  text: '/review a.ts',
+  cwd: '/w',
+};
+
+test('an agent-requested /review is credited to its agent and leaves the request slot to the user', () => {
+  const request = 'Migrate the store and keep the schema stable. '.repeat(4);
+  const rows = [{ ...items[0]!, text: request }, agentReview];
+  const context = transcriptContext(rows, cost(`User: ${request}`) + 10);
+  assert.ok(context.includes(`User: ${request}`));
+  assert.ok(!context.includes('User: /review a.ts'));
+
+  assert.ok(
+    transcriptContext(rows, 1000).includes(
+      'claude asked Witch to run: /review a.ts',
+    ),
+  );
+});
+
+test('an agent-requested /review between a question and its reply keeps them paired', () => {
+  const question = 'Should I deploy the migration to staging now?';
+  const reply = 'Yes, proceed.';
+
+  const context = transcriptContext(
+    [
+      { ...items[1]!, text: question },
+      agentReview,
+      { ...items[0]!, text: reply },
+    ],
+    cost(`User: ${reply}`) + cost(`claude: ${question}`),
+  );
+
+  inOrder(context, `claude: ${question}`, `User: ${reply}`);
+});
+
+test('an older reply keeps its question ahead of a later agent-requested /review', () => {
+  const question = 'Should I refactor the store module?';
+
+  const reply =
+    'Yes, proceed with the refactor and keep the public API unchanged.';
+
+  const request = 'Then run the tests.';
+
+  const context = transcriptContext(
+    [
+      { ...items[1]!, text: question },
+      { ...items[0]!, id: 'reply', text: reply },
+      agentReview,
+      { ...items[0]!, text: request },
+    ],
+    cost(`User: ${request}`) +
+      cost(`claude: ${question}`) +
+      cost(`User: ${reply}`),
+  );
+
+  inOrder(context, `claude: ${question}`, `User: ${reply}`, `User: ${request}`);
+});
+
+test('a typed /review keeps the request slot under a limited budget', () => {
+  const older = 'Migrate the store and keep the schema stable. '.repeat(4);
+  const typed = 'User: /review a.ts';
+  const done = 'Started.';
+
+  const context = transcriptContext(
+    [
+      { ...items[0]!, id: 'older', text: older },
+      { ...items[0]!, text: '/review a.ts' },
+      { ...items[1]!, text: done },
+    ],
+    cost(typed) + 10,
+  );
+
+  assert.ok(context.includes(typed));
+});
