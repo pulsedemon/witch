@@ -216,6 +216,23 @@ const retries = {
   'retry-then-completion': true,
 };
 
+/** the MCP servers Codex lists, where a findings server names the endpoint the thread's config gave it. */
+export function mcpStatuses(file) {
+  if (!existsSync(file('answer-tools.json'))) return [];
+
+  const witch = existsSync(file('connect.json'))
+    ? JSON.parse(readFileSync(file('connect.json'), 'utf8')).params.config
+        ?.mcp_servers?.witch
+    : undefined;
+
+  return JSON.parse(readFileSync(file('answer-tools.json'), 'utf8')).map(
+    (server) =>
+      server.httpUrl === 'findings'
+        ? { ...server, httpUrl: witch?.url }
+        : server,
+  );
+}
+
 /** a review thread whose config names the findings server calls it, with the item events Codex sends around each call. */
 async function callCodexFindings(notify, file) {
   const server = JSON.parse(readFileSync(file('connect.json'), 'utf8')).params
@@ -236,10 +253,14 @@ async function callCodexFindings(notify, file) {
       arguments: input,
     };
 
-    const event = (method) =>
-      notify(method, { threadId: 'native-thread', turnId: 'turn-1', item });
+    const event = (method, more) =>
+      notify(method, {
+        threadId: 'native-thread',
+        turnId: 'turn-1',
+        item: { ...item, ...more },
+      });
 
-    event('item/started');
+    event('item/started', { status: 'inProgress' });
 
     const response = await globalThis.fetch(server.url, {
       method: 'POST',
@@ -252,8 +273,14 @@ async function callCodexFindings(notify, file) {
       }),
     });
 
-    appendFileSync(file('tool-replies.jsonl'), `${await response.text()}\n`);
-    event('item/completed');
+    const text = await response.text();
+    appendFileSync(file('tool-replies.jsonl'), `${text}\n`);
+
+    // a rejected call completes too, with the reason in place of the acknowledgement
+    event('item/completed', {
+      status: 'completed',
+      result: { content: JSON.parse(text).result.content },
+    });
   }
 }
 

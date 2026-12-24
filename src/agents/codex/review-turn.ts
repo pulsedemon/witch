@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { findingsAcknowledgement } from '../../core/review/findings-tool.js';
 import type { AgentEvent, TurnResult } from '../types.js';
 
 /** what a review turn records about which turn Codex started, answered and completed. */
@@ -15,7 +16,7 @@ export interface ReviewTurn {
   reviewInitialModel?: string;
   /** the model each findings tool call started on, by item ID, which a later reroute doesn't change. */
   reviewCallModels?: Map<string, string | undefined>;
-  /** the completed findings tool calls of this turn. */
+  /** the findings tool calls of this turn that Witch's tool acknowledged. */
   reviewReports?: { arguments: unknown; model?: string }[];
   /** the last message per turn that Codex repeats in its completion summary. */
   summaries?: Map<string, CompletedMessage>;
@@ -278,9 +279,13 @@ const findingsCall = z.object({
   server: z.literal('witch'),
   tool: z.literal('report_findings'),
   arguments: z.unknown(),
+  status: z.string().optional(),
+  result: z
+    .object({ content: z.array(z.object({ text: z.unknown() }).passthrough()) })
+    .nullish(),
 });
 
-/** records a findings tool call at its start and, once it completes, with the model it started on. */
+/** records a findings tool call at its start and, once Witch's tool acknowledged it, with the model it started on. */
 export function recordReviewCall(
   turn: ReviewTurn,
   item: Record<string, unknown>,
@@ -300,6 +305,15 @@ export function recordReviewCall(
 
     return;
   }
+
+  // a call that failed or that the tool rejected carries no acknowledgement
+  if (
+    call.data.status !== 'completed' ||
+    !call.data.result?.content.some(
+      ({ text }) => text === findingsAcknowledgement,
+    )
+  )
+    return;
 
   (turn.reviewReports ??= []).push({
     arguments: call.data.arguments,

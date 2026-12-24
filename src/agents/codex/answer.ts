@@ -13,6 +13,8 @@ const servers = z.object({
   data: z.array(
     z.object({
       name: z.string(),
+      httpUrl: z.string().nullish(),
+      environmentId: z.string().nullish(),
       runtimeStatus: z.string().nullish(),
       tools: object,
     }),
@@ -136,14 +138,14 @@ export async function answerConfiguration(
 }
 
 /**
- * a thread exposes no MCP tools. with Witch's findings tool, that server alone may be enabled, and it may list only
- * `report_findings`, or nothing yet while it starts.
+ * a thread exposes no MCP tools. with Witch's findings tool, the `witch` server alone may be enabled, at that
+ * tool's endpoint for the whole thread, and it may list only `report_findings`, or nothing yet while it starts.
  */
 export async function checkNoMcpTools(
   rpc: JsonRpc,
   threadId: string,
   holder: string,
-  findings?: unknown,
+  findings?: { url: string },
 ) {
   for await (const data of pages(
     rpc,
@@ -154,7 +156,9 @@ export async function checkNoMcpTools(
     if (
       data.some((server) =>
         findings && server.name === 'witch'
-          ? Object.keys(server.tools).some((tool) => tool !== 'report_findings')
+          ? server.httpUrl !== findings.url ||
+            server.environmentId != null ||
+            Object.keys(server.tools).some((tool) => tool !== 'report_findings')
           : server.runtimeStatus !== 'disabled' ||
             Object.keys(server.tools).length > 0,
       )

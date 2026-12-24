@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { SDKRateLimitInfo } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
+import { findingsAcknowledgement } from '../../core/review/findings-tool.js';
 import { mergeCasts } from '../familiar-report.js';
 import type { FamiliarProgress } from '../familiar-report.js';
 import { errorMessage } from '../../errors.js';
@@ -48,6 +49,31 @@ const rateLimitEvent = z.object({
 });
 
 const tool = z.object({ id: z.string(), name: z.string(), input: z.unknown() });
+
+/** a user frame's content, whose tool results name the tool call they answer. */
+const userFrame = z.object({
+  message: z.object({ content: z.array(z.unknown()) }),
+});
+
+const toolResult = z.object({
+  type: z.literal('tool_result'),
+  tool_use_id: z.string(),
+  is_error: z.boolean().optional(),
+  content: z.unknown(),
+});
+
+/** whether a tool result's content, a string or text blocks, holds Witch's acknowledgement. */
+function acknowledgement(content: unknown): boolean {
+  return Array.isArray(content)
+    ? content.some(
+        (block) =>
+          typeof block === 'object' &&
+          block !== null &&
+          'text' in block &&
+          block.text === findingsAcknowledgement,
+      )
+    : content === findingsAcknowledgement;
+}
 
 const castContent = z.object({
   message: z.object({ content: z.array(z.unknown()) }),
@@ -145,8 +171,13 @@ export class ClaudeTask {
   private latest?: Answer;
   private readonly denials: string[] = [];
   private draftModel?: string;
-  /** each findings tool call of the latest turn with the model of the message that made it. */
-  private reportCalls: { input: unknown; model?: string }[] = [];
+  /** each findings tool call of the latest turn, with the model of the message that made it and whether Witch's tool acknowledged it. */
+  private reportCalls: {
+    id: string;
+    input: unknown;
+    model?: string;
+    acknowledged: boolean;
+  }[] = [];
   /** the latest turn has ended, so its calls stay for the wrapper's lookup until the next turn opens. */
   private reportsClosed = false;
   private resultCount = 0;
@@ -329,8 +360,10 @@ export class ClaudeTask {
 
             if (use.name === findingsToolClaudeName)
               this.reportCalls.push({
+                id: use.id,
                 input: use.input,
                 model: reportedModel(model),
+                acknowledged: false,
               });
 
             this.activity = claudeTitle(use.name, use.input, this.cwd).title;
@@ -349,6 +382,18 @@ export class ClaudeTask {
         if (text) {
           this.draft = text;
           this.draftModel = observed;
+        }
+      } else if (message.type === 'user') {
+        for (const block of userFrame.safeParse(value).data?.message.content ??
+          []) {
+          const found = toolResult.safeParse(block).data;
+
+          const call = this.reportCalls.find(
+            ({ id }) => id === found?.tool_use_id,
+          );
+
+          if (call && !found?.is_error && acknowledgement(found?.content))
+            call.acknowledged = true;
         }
       } else if (message.type === 'result') {
         const finished = result.parse(value);
@@ -429,10 +474,10 @@ export class ClaudeTask {
     return this.resultCount;
   }
 
-  /** the model of the message whose findings tool call had these arguments, from the latest turn. */
+  /** the model of the message whose findings tool call Witch's tool acknowledged with these arguments, from the latest turn. */
   reportModel(input: unknown): string | undefined {
-    return this.reportCalls.findLast((call) =>
-      isDeepStrictEqual(call.input, input),
+    return this.reportCalls.findLast(
+      (call) => call.acknowledged && isDeepStrictEqual(call.input, input),
     )?.model;
   }
 

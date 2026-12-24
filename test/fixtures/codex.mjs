@@ -6,6 +6,7 @@ import {
   refreshOnExit,
   scriptedQuestion,
   firstTurnReroute,
+  mcpStatuses,
   reviewAnswer,
   resendTurn,
   turns,
@@ -518,12 +519,7 @@ for await (const line of lines) {
   if (discovery(request, configuration, reply, reject)) continue;
 
   if (request.method === 'mcpServerStatus/list') {
-    reply({
-      data: existsSync(file('answer-tools.json'))
-        ? JSON.parse(readFileSync(file('answer-tools.json'), 'utf8'))
-        : [],
-      nextCursor: null,
-    });
+    reply({ data: mcpStatuses(file), nextCursor: null });
 
     continue;
   }

@@ -312,8 +312,10 @@ export async function launch(
     ['```json', JSON.stringify({ findings }), '```'].join('\n');
 
   if (fault?.startsWith('report-tool-')) {
-    const server = (name: string, tools: string[]) => ({
+    const server = (name: string, tools: string[], httpUrl?: string) => ({
       name,
+      httpUrl: httpUrl ?? (name === 'witch' ? 'findings' : null),
+      environmentId: null,
       authStatus: 'unsupported',
       runtimeStatus: 'connected',
       resources: [],
@@ -329,11 +331,16 @@ export async function launch(
     const listed =
       fault === 'report-tool-extra'
         ? [server('witch', ['report_findings', 'write'])]
-        : fault === 'report-tool-other-server'
-          ? [server('witch', ['report_findings']), server('unreal', ['write'])]
-          : fault === 'report-tool-listed'
-            ? [server('witch', ['report_findings'])]
-            : [];
+        : fault === 'report-tool-wrong-endpoint'
+          ? [server('witch', ['report_findings'], 'http://127.0.0.1:1/mcp')]
+          : fault === 'report-tool-other-server'
+            ? [
+                server('witch', ['report_findings']),
+                server('unreal', ['write']),
+              ]
+            : fault === 'report-tool-listed'
+              ? [server('witch', ['report_findings'])]
+              : [];
 
     await writeFile(
       join(checkout, 'answer-tools.json'),

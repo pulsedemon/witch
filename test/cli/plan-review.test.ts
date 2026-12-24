@@ -301,8 +301,12 @@ test('a Codex plan review passes the MCP check with the findings server listed a
   });
 });
 
-for (const fault of ['report-tool-extra', 'report-tool-other-server'] as const)
-  test(`a Codex plan review fails when its MCP listing holds more than the findings tool (${fault})`, async (t) => {
+for (const fault of [
+  'report-tool-extra',
+  'report-tool-other-server',
+  'report-tool-wrong-endpoint',
+] as const)
+  test(`a Codex plan review fails when its MCP listing holds more than the findings tool at its endpoint (${fault})`, async (t) => {
     const { outcome } = await launch(t, 'codex', fault);
     const result = await outcome(1);
     assert.equal(result.status, 'failed');

@@ -214,7 +214,7 @@ export async function runClaudeFamiliar(
   let registered = false;
   let activeTask: ClaudeTask | undefined;
   let tool: FindingsTool | undefined;
-  /** the answer of the findings call accepted in the latest native turn, which a turn without a call clears. */
+  /** the answer of the latest findings call Witch's tool accepted, which a later turn's call replaces. */
   let reported: { text: string; model: string | undefined } | undefined;
   let seenResults = 0;
 
@@ -372,10 +372,12 @@ export async function runClaudeFamiliar(
         seenResults = task.results;
         const taken = tool.take();
 
-        reported = taken && {
-          text: taken.answer,
-          model: task.reportModel(taken.arguments),
-        };
+        // a later turn without a call, such as a background repeat of the reply, keeps the report
+        if (taken)
+          reported = {
+            text: taken.answer,
+            model: task.reportModel(taken.arguments),
+          };
       }
 
       if (!awaitingResult || !task.hasResult) return;

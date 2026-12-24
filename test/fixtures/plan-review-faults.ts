@@ -9,6 +9,7 @@ export type Fault =
   | 'report-tool-listed'
   | 'report-tool-extra'
   | 'report-tool-other-server'
+  | 'report-tool-wrong-endpoint'
   | 'empty-reply'
   | 'send-deadline'
   | 'edited'

@@ -289,7 +289,25 @@ if (findingsServer && existsSync('review-tool-calls.json'))
       }),
     });
 
-    appendFileSync('tool-replies.jsonl', `${await response.text()}\n`);
+    const text = await response.text();
+    appendFileSync('tool-replies.jsonl', `${text}\n`);
+    const { isError, content } = JSON.parse(text).result;
+
+    emit({
+      type: 'user',
+      session_id,
+      message: {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: `report-${index}`,
+            is_error: isError === true,
+            content,
+          },
+        ],
+      },
+    });
   }
 
 if (mode !== 'claude-unreported-model')
@@ -411,6 +429,19 @@ if (
       result: '',
       permission_denials: [],
     });
+}
+
+// a background task finishing starts a turn that repeats the reply, with no tool call
+if (existsSync('review-background-turn.txt')) {
+  const text = readFileSync('review-background-turn.txt', 'utf8');
+
+  emit({
+    type: 'assistant',
+    session_id,
+    message: { model: responseModel, content: [{ type: 'text', text }] },
+  });
+
+  emit({ ...result, result: text, permission_denials: [] });
 }
 
 if (mode === 'nonzero') process.exitCode = 2;

@@ -4,6 +4,7 @@ import {
   checkLateReviewAnswer,
   readReviewMessage,
   recordReviewAnswer,
+  recordReviewCall,
   reviewCompletes,
 } from '../../../src/agents/codex/review-turn.js';
 import type { ReviewTurn } from '../../../src/agents/codex/review-turn.js';
@@ -107,4 +108,81 @@ test('a Codex completion must repeat the last summarized message', () => {
   const silent: ReviewTurn = { id: 'turn', reviewAnswers: new Map() };
   recordReviewAnswer(silent, message('Thinking.', 'commentary'));
   assert.equal(reviewCompletes(silent, completed([])), true);
+});
+
+const args = { findings: [{ file: 'plan.md', line: 1 }] };
+
+const call = (id: string, more: Record<string, unknown> = {}) => ({
+  type: 'mcpToolCall',
+  id,
+  server: 'witch',
+  tool: 'report_findings',
+  arguments: args,
+  ...more,
+});
+
+const acknowledged = {
+  status: 'completed',
+  result: { content: [{ type: 'text', text: 'Recorded.' }] },
+};
+
+test('a findings call keeps the model it started on, and only an acknowledged call is a report', () => {
+  const turn: ReviewTurn = { id: 'turn-1', reviewInitialModel: 'first-model' };
+
+  const record = (method: string, id: string, more = {}) =>
+    recordReviewCall(turn, call(id, more), id, 'turn-1', method);
+
+  record('item/started', 'call-1');
+  turn.reviewModels = new Map([['turn-1', 'rerouted-model']]);
+
+  // the retry has the same arguments, and fails or is rejected before it is recorded
+  for (const id of ['call-2', 'call-3']) record('item/started', id);
+
+  record('item/completed', 'call-2', {
+    status: 'failed',
+    result: null,
+  });
+
+  record('item/completed', 'call-3', {
+    status: 'completed',
+    result: {
+      content: [{ type: 'text', text: 'the finding is past the end' }],
+    },
+  });
+
+  record('item/completed', 'call-1', acknowledged);
+
+  assert.deepEqual(turn.reviewReports, [
+    { arguments: args, model: 'first-model' },
+  ]);
+});
+
+test('a call from another server, tool or turn is not a report', () => {
+  const turn: ReviewTurn = { id: 'turn-1', reviewInitialModel: 'model' };
+
+  recordReviewCall(
+    turn,
+    call('a', { ...acknowledged, server: 'other' }),
+    'a',
+    'turn-1',
+    'item/completed',
+  );
+
+  recordReviewCall(
+    turn,
+    call('b', { ...acknowledged, tool: 'write' }),
+    'b',
+    'turn-1',
+    'item/completed',
+  );
+
+  recordReviewCall(
+    turn,
+    call('c', acknowledged),
+    'c',
+    'turn-2',
+    'item/completed',
+  );
+
+  assert.equal(turn.reviewReports, undefined);
 });

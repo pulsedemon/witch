@@ -851,6 +851,9 @@ for (const [name, resend] of [
 
     assert.equal(await f.closed, 0, f.output());
     assert.equal(await readFile(f.report, 'utf8'), fenced);
+    // the full report shows the reviewer's own message beside the accepted block
+    assert.match(f.output(), /No structured findings\./);
+    assert.ok(f.output().includes(fenced));
 
     assert.equal(
       (await f.served()).filter(({ path }) => path.endsWith('/prompt')).length,

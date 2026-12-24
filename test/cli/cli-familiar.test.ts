@@ -880,55 +880,59 @@ test('a hooked Claude reviewer with strict MCP config answers while stdin stays 
   assert.equal(f.updates().at(-1)!.progress.status, 'completed');
 });
 
-test('a registered Claude file reviewer saves its accepted findings call, with the findings server in its launch', async ({
-  onTestFinished,
-}) => {
-  const call = {
-    findings: [
+const reviewerCall = {
+  findings: [
+    { file: 'plan.md', line: 1, blocking: true, summary: 'a', correction: 'b' },
+  ],
+};
+
+for (const [name, background] of [
+  [
+    'saves its accepted findings call, with the findings server in its launch',
+    false,
+  ],
+  [
+    'keeps its accepted findings call through a later turn that only repeats its reply',
+    true,
+  ],
+] as const)
+  test(`a registered Claude file reviewer ${name}`, async ({
+    onTestFinished,
+  }) => {
+    const f = await claudeFamiliar(
+      'success',
+      async ({ action }) =>
+        action.kind === 'familiar-register'
+          ? {
+              kind: 'familiar-registered',
+              readOnlyReview: true,
+              reviewTargets: ['plan.md'],
+            }
+          : { kind: 'familiar-updated' },
+      undefined,
+      [],
       {
-        file: 'plan.md',
-        line: 1,
-        blocking: true,
-        summary: 'what is wrong',
-        correction: 'the minimal fix',
+        files: {
+          'review-reply.txt': 'Full review.',
+          'review-tool-calls.json': JSON.stringify([reviewerCall]),
+          ...(background && { 'review-background-turn.txt': 'Done.' }),
+        },
       },
-    ],
-  };
+    );
 
-  const f = await claudeFamiliar(
-    'success',
-    async ({ action }) =>
-      action.kind === 'familiar-register'
-        ? {
-            kind: 'familiar-registered',
-            readOnlyReview: true,
-            reviewTargets: ['plan.md'],
-          }
-        : { kind: 'familiar-updated' },
-    undefined,
-    [],
-    {
-      files: {
-        'review-reply.txt': 'Full review.',
-        'review-tool-calls.json': JSON.stringify([call]),
-      },
-    },
-  );
+    onTestFinished(f.close);
+    assert.equal(await f.closed, 0, f.output().stderr);
 
-  onTestFinished(f.close);
-  assert.equal(await f.closed, 0, f.output().stderr);
+    assert.equal(
+      await readFile(join(f.root, 'report.txt'), 'utf8'),
+      ['```json', JSON.stringify(reviewerCall), '```'].join('\n'),
+    );
 
-  assert.equal(
-    await readFile(join(f.root, 'report.txt'), 'utf8'),
-    ['```json', JSON.stringify(call), '```'].join('\n'),
-  );
-
-  const { argv, input } = await f.launch();
-  const { mcpServers } = JSON.parse(argv[argv.indexOf('--mcp-config') + 1]!);
-  assert.deepEqual(Object.keys(mcpServers), ['witch']);
-  assert.ok(argv.includes('mcp__witch__report_findings'));
-  assert.equal(input.length, 1);
-});
+    const { argv } = await f.launch();
+    const { mcpServers } = JSON.parse(argv[argv.indexOf('--mcp-config') + 1]!);
+    assert.deepEqual(Object.keys(mcpServers), ['witch']);
+    assert.ok(argv.includes('mcp__witch__report_findings'));
+  });
 
 test('a lean familiar starts Claude with hooks, MCP servers and slash commands off', async () => {
   const f = await claudeFamiliar('repeat-turn', undefined, undefined, [

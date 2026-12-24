@@ -115,25 +115,38 @@ test('Claude attributes saved text to the model that supplied it before a model 
   assert.equal(task.closed(0, null).model, 'answer-model');
 });
 
+const reportCall = (id: string, model: string, input: unknown) => ({
+  ...read,
+  message: {
+    model,
+    content: [
+      {
+        type: 'tool_use',
+        id,
+        name: 'mcp__witch__report_findings',
+        input,
+      },
+    ],
+  },
+});
+
+const toolResult = (id: string, content: unknown, isError = false) => ({
+  type: 'user',
+  session_id: 'review',
+  message: {
+    role: 'user',
+    content: [
+      { type: 'tool_result', tool_use_id: id, content, is_error: isError },
+    ],
+  },
+});
+
 test('a findings call keeps the model of the message that made it through a later model change and the turn result, until the next turn begins', () => {
   const task = new ClaudeTask('/work', () => {});
   const input = { findings: [{ file: 'plan.md', line: 1 }] };
   task.message(init);
-
-  task.message({
-    ...read,
-    message: {
-      model: 'calling-model',
-      content: [
-        {
-          type: 'tool_use',
-          id: 'report-1',
-          name: 'mcp__witch__report_findings',
-          input,
-        },
-      ],
-    },
-  });
+  task.message(reportCall('report-1', 'calling-model', input));
+  task.message(toolResult('report-1', [{ type: 'text', text: 'Recorded.' }]));
 
   task.message({
     ...read,
@@ -157,6 +170,20 @@ test('a findings call keeps the model of the message that made it through a late
   });
 
   assert.equal(task.reportModel(input), undefined);
+});
+
+test('a retry of the same findings arguments that the tool never acknowledged leaves the earlier acknowledged call its model', () => {
+  const task = new ClaudeTask('/work', () => {});
+  const input = { findings: [{ file: 'plan.md', line: 1 }] };
+  task.message(init);
+  task.message(reportCall('report-1', 'first-model', input));
+  task.message(toolResult('report-1', 'Recorded.'));
+  task.message(reportCall('report-2', 'retry-model', input));
+  task.message(toolResult('report-2', 'MCP server unavailable', true));
+  task.message(reportCall('report-3', 'rejected-model', input));
+  task.message(toolResult('report-3', 'the finding is past the end'));
+  task.message(success);
+  assert.equal(task.reportModel(input), 'first-model');
 });
 
 test('the answer is the latest successful non-empty result and leaves out native errors and unfinished text', () => {
