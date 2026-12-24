@@ -1,3 +1,4 @@
+import type { WorkPhase } from '../runtime/balancing.js';
 import { isFamiliarAction } from '../../agents/familiar-report.js';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
@@ -29,6 +30,8 @@ import {
   checkTaskTake,
   emptySnapshot,
   isReviewAction,
+  type FailureSource,
+  type Failure,
   type ClaimOwner,
   type CoordinationAction,
   type CoordinationSnapshot,
@@ -82,31 +85,6 @@ import type { Activation, LedgerView, RequestState } from './activation.js';
 
 /** lock holders and process exits change no file, so the tick rereads them this often. */
 const rereadInterval = 60_000;
-
-type FailureSource =
-  | 'presence'
-  | 'selection'
-  | 'control'
-  | 'familiar-control'
-  | 'project'
-  | 'peer-admission'
-  | 'peer-lock'
-  | 'queued-writes'
-  | 'ledger'
-  | 'handover'
-  | 'discovery'
-  | 'merge-events'
-  | 'peer-requests'
-  | 'pauses'
-  | 'merge-publish'
-  | 'control-timing';
-
-interface Failure {
-  message: string;
-  /** the operation ran out of its own deadline: it is retried, and isn't shown as coordination being down. */
-  expired: boolean;
-}
-
 /** how long activation waits for other sessions' ledger writes, since a failure here fails the conversation's opening. */
 const activationBudget = 10_000;
 
@@ -167,6 +145,9 @@ export class SessionCoordination {
   private host!: ControlHost;
   private familiarHost!: ControlHost;
   private live?: () => AgentSession | undefined;
+  requestPhase?: (
+    phase: WorkPhase,
+  ) => Extract<ControlOutcome, { kind: 'phase' }>;
   requestReview?: RequestReview;
   /** answers `--route` outside the serialized claim queue, so background claim work doesn't delay it. */
   router?: ReturnType<typeof router>;
@@ -197,6 +178,7 @@ export class SessionCoordination {
   private ledger?: LedgerView;
   private failures = new Map<FailureSource, Failure>();
   private turn?: SelectionScope;
+  private phaseAllowed = false;
   private cancellations = new Map<string, SelectionScope>();
   private claimReleases = new Set<string>();
   /** suggestions left in an earlier project, by claim id; the rest of the conversation's claims stay. */
@@ -678,7 +660,8 @@ export class SessionCoordination {
     this.writes.queue({ conversation, kind: 'resume', pauses });
   }
 
-  beginTurn(turn: string, familiarLaunch = false): void {
+  beginTurn(turn: string, familiarLaunch = false, phaseAllowed = false): void {
+    this.phaseAllowed = phaseAllowed;
     const active = this.admit();
     this.familiarLaunch.begin(familiarLaunch);
 
@@ -1147,6 +1130,20 @@ export class SessionCoordination {
       });
 
     const action = request.action;
+
+    if (action.kind === 'phase') {
+      this.admit(request);
+
+      if (
+        request.version !== 2 ||
+        !this.phaseAllowed ||
+        !this.requestPhase ||
+        action.turn !== this.turn?.turn
+      )
+        throw new Error('A phase change requires the current user turn.');
+
+      return Promise.resolve(this.requestPhase(action.phase));
+    }
 
     if (action.kind === 'launch-familiar')
       return this.familiarLaunch.request(

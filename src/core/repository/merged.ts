@@ -31,16 +31,19 @@ import { refreshInstall } from './install-refresh.js';
 import type { installNotices, InstallProgress } from './install-refresh.js';
 import { InterruptedRebuild } from './shared-rebuild.js';
 import {
-  baseHeadProblem,
+  checkBaseHead,
   baseTracking,
   branchRemote,
   deletePullRequestBranch,
   deleting,
   headRetention,
   keepsBaseTracking,
+  canPrune,
+  sharedHeadProblem,
+  RetryHeadLookup,
   waitForHeadDeletion,
 } from './head-retention.js';
-import type { BaseTracking } from './head-retention.js';
+import type { BaseTracking, HeadCheck } from './head-retention.js';
 import { removePlans } from './merged-plans.js';
 import type { PlanRemoval } from './merged-plans.js';
 import type { Conversation } from '../state.js';
@@ -60,6 +63,7 @@ export interface MergeCleanup {
   /** retain the remote used before policy lookup so a resumed cleanup cannot adopt a replacement. */
   remote?: { name: string; url: string };
   baseTracking?: BaseTracking;
+  retained?: { upstream: string; tip: string };
   unset?: string;
   plans?: PlanRemoval;
   pull?: CheckoutProgress;
@@ -87,16 +91,7 @@ export type CleanupResult =
 export async function runMergeCleanup(
   pullRequest: PullRequest,
   progress: MergeCleanup,
-  {
-    store,
-    memory,
-    conversation: { id, cwd },
-    install,
-    signal,
-    closing,
-    notice,
-    installNotice,
-  }: {
+  options: {
     store: StateStore;
     memory: Memory;
     conversation: Conversation;
@@ -104,9 +99,13 @@ export async function runMergeCleanup(
     signal: AbortSignal;
     closing?: AbortSignal;
     notice(text: string): void;
+
+    rebuilding?(): void;
     installNotice: ReturnType<typeof installNotices>;
   },
 ): Promise<CleanupResult> {
+  const { store, memory, install, signal, notice } = options;
+  const { id, cwd } = options.conversation;
   delete progress.deferred;
 
   try {
@@ -136,17 +135,18 @@ export async function runMergeCleanup(
       (await memory.scopePaths(cwd)).project ===
         (await memory.scopePaths(install)).project
     ) {
+      options.rebuilding?.();
       const refresh: InstallProgress = (progress.install ??= {});
 
       const text = await refreshInstall(install, pullRequest.base, undefined, {
         signal,
-        closing,
+        closing: options.closing,
         progress: refresh,
         held: () => peerTurnIn(store, id, install, signal),
         notice,
       });
 
-      installNotice(
+      options.installNotice(
         pullRequest.base,
         text,
         refresh.built ? 'built' : refresh.retrying ? 'failed' : 'skipped',
@@ -374,6 +374,12 @@ export async function cleanUpMerge(
 
     return result ?? deferred();
   } catch (error) {
+    if (error instanceof RetryHeadLookup) {
+      progress.deferred = error.message;
+
+      return 'retry';
+    }
+
     if (error === signal?.reason && progress.switchHead) {
       const reconcile = AbortSignal.timeout(1000);
 
@@ -416,39 +422,6 @@ async function pullBase(
     throw new Error(`the checkout left ${base} or changed during the fetch`);
 }
 
-interface HeadRemote {
-  upstream?: string;
-  tracking?: string;
-  merges?: string;
-  /** a same-repository, non-default head can be cleaned up while its remote tip is unchanged */
-  eligible: boolean;
-  /** why the retention policy couldn't be read */
-  unread: string;
-  problem?: string;
-}
-
-type HeadCheck = HeadRemote | { baseTracking: true; reason?: string };
-
-async function checkBaseHead(
-  git: Git,
-  request: PullRequest,
-  progress: MergeCleanup,
-  signal?: AbortSignal,
-  wait = false,
-): Promise<Extract<HeadCheck, { baseTracking: true }>> {
-  return {
-    baseTracking: true,
-    reason: await baseHeadProblem(
-      git,
-      request,
-      progress.cwd!,
-      progress.baseTracking!,
-      signal,
-      wait,
-    ),
-  };
-}
-
 /**
  * the merged branch's remote copy once GitHub had its chance to delete it. an unqualified fetch reads the checked-out
  * branch's remote, so a checkout off the merged branch names `remote`.
@@ -463,6 +436,7 @@ async function headRemote(
   remote?: string,
 ): Promise<HeadCheck> {
   const { branch } = pullRequest;
+  delete progress.retained;
   const original = await branchRemote(git, branch, remote).catch(stopped);
 
   if (
@@ -514,13 +488,13 @@ async function headRemote(
     return (
       await git(
         'for-each-ref',
-        '--format=%(upstream:short)%09%(upstream:track)%09%(upstream:remoteref)',
+        '--format=%(upstream:short)%09%(upstream:track)%09%(upstream:remoteref)%09%(upstream)',
         `refs/heads/${branch}`,
       ).catch(stopped)
     ).split('\t');
   };
 
-  let [upstream, tracking, merges] = await track();
+  let [upstream, tracking, merges, ref] = await track();
 
   const onRemote = () =>
     !!upstream && merges === `refs/heads/${branch}` && tracking !== '[gone]';
@@ -542,7 +516,7 @@ async function headRemote(
     retention !== undefined && retention.defaultBranch !== branch;
 
   // GitHub can delete the branch, or someone push to it, while the lookup runs
-  if (onRemote()) [upstream, tracking, merges] = await track();
+  if (onRemote()) [upstream, tracking, merges, ref] = await track();
 
   while (
     (!eligible || retention?.deletes) &&
@@ -550,7 +524,12 @@ async function headRemote(
     deleting(pullRequest)
   ) {
     await waitForHeadDeletion(signal);
-    [upstream, tracking, merges] = await track();
+    [upstream, tracking, merges, ref] = await track();
+  }
+
+  if (eligible && onRemote() && !tracking && original && ref) {
+    progress.retained = { upstream: ref, tip: pullRequest.commit };
+    problem = await sharedHeadProblem(git, pullRequest, original);
   }
 
   return { upstream, tracking, merges, eligible, unread, problem };
@@ -699,6 +678,19 @@ async function clean(
 
   if (progress.moved && (await blocked())) return;
 
+  if (
+    progress.moved &&
+    !progress.deleted &&
+    progress.retained &&
+    progress.remote
+  ) {
+    const problem = await sharedHeadProblem(git, pullRequest, progress.remote);
+
+    if (problem) return keepBranch(pullRequest, problem, progress);
+
+    if (await blocked()) return;
+  }
+
   if (!progress.moved) {
     const result = await leaveBranch(
       git,
@@ -762,7 +754,7 @@ async function clean(
         const reason = await deletePullRequestBranch(
           git,
           pullRequest,
-          progress.baseTracking,
+          progress,
         );
 
         if (reason) return keepBranch(pullRequest, reason, progress);
@@ -801,7 +793,7 @@ async function clean(
 
   await pruneMerged(
     git,
-    base,
+    pullRequest,
     progress,
     policy,
     `#${number} merged: ${pulled}, deleted branch ${branch}${removed}${kept && ` (${kept})`}, but could not list other merged branches`,
@@ -1209,7 +1201,7 @@ async function cleanLeft(
           const reason = await deletePullRequestBranch(
             git,
             pullRequest,
-            progress.baseTracking,
+            progress,
           );
 
           if (reason) return keepBranch(pullRequest, reason);
@@ -1318,7 +1310,7 @@ async function reconcileCleanup(
 
 async function pruneMerged(
   git: Git,
-  base: string,
+  request: PullRequest,
   progress: MergeCleanup,
   policy: () => ReturnType<typeof headRetention>,
   unlisted: string,
@@ -1330,7 +1322,7 @@ async function pruneMerged(
   await reconcilePruning(git, progress, signal);
 
   const readBranches = () =>
-    mergedBranches(git, base, progress.pull!.head!, pruned);
+    mergedBranches(git, request.base, progress.pull!.head!, pruned);
 
   let refs = await readBranches().catch(failing(unlisted, signal));
 
@@ -1397,7 +1389,7 @@ async function pruneMerged(
     try {
       if (
         retaining &&
-        (await git('rev-parse', '--verify', upstream)) !== head
+        !(await canPrune(git, request, progress.remote!, name, head, upstream))
       ) {
         delete progress.pruning;
 

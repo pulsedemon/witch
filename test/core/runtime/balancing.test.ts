@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import type { AccountReading } from '../../../src/agents/types.js';
+import { automaticEffort } from '../../../src/core/runtime/routing.js';
 import { initialSnapshot } from '../../../src/core/snapshot.js';
 import {
   alternatives,
+  phaseTarget,
   included,
   otherWork,
   placement,
@@ -283,4 +285,105 @@ test('below reserve only a 25% gain in allowance per worker pays for switching',
   const resetting = { ...enough, claude: { limits: [week(60, 42)] } };
   assert.ok(!decide(resetting, fable, demand)?.target);
   assert.deepEqual(decide(resetting, astra, demand)?.target, opus);
+});
+
+test('planning prefers Fable with room, falls back to Opus and excludes stale and refused accounts', () => {
+  const source = { agent: 'claude', id: 'claude-sonnet-5' };
+
+  const plan = (account: AccountReading) =>
+    phaseTarget(
+      'plan',
+      { ...snapshot, accounts: { claude: account } },
+      source,
+      now,
+    );
+
+  assert.deepEqual(plan(claude(10)), fable);
+  assert.deepEqual(plan(pressure), opus);
+
+  assert.deepEqual(
+    phaseTarget(
+      'plan',
+      { ...snapshot, accounts: { claude: pressure } },
+      fable,
+      now,
+    ),
+    opus,
+  );
+
+  assert.equal(plan({ limits: [week(10, 168, old)] }), undefined);
+
+  assert.equal(
+    phaseTarget(
+      'plan',
+      { ...snapshot, accounts: { codex: codex(10, false) } },
+      { agent: 'codex', id: 'gpt-6-sol' },
+      now,
+    ),
+    undefined,
+  );
+});
+
+test('automatic effort respects the selected model and a supported manual level', () => {
+  const catalog = {
+    ...snapshot,
+    models: [{ ...astra, label: astra.id, efforts: ['low', 'medium', 'high'] }],
+  };
+
+  assert.equal(automaticEffort(catalog, 'codex', astra.id, 'strong'), 'high');
+
+  assert.equal(
+    automaticEffort(catalog, 'codex', astra.id, 'standard'),
+    'medium',
+  );
+
+  assert.equal(automaticEffort(catalog, 'codex', astra.id, 'cheap'), 'low');
+
+  assert.equal(
+    automaticEffort(catalog, 'codex', astra.id, 'strong', 'medium'),
+    'medium',
+  );
+
+  assert.equal(
+    automaticEffort(snapshot, 'claude', fable.id, 'strong'),
+    undefined,
+  );
+
+  const current = { ...catalog, accounts: { codex: codex(5) } };
+
+  assert.deepEqual(
+    phaseTarget('plan', current, { ...astra, effort: 'medium' }, now),
+    { ...astra, effort: 'high' },
+  );
+
+  assert.equal(
+    phaseTarget('plan', current, { ...astra, effort: 'high' }, now),
+    undefined,
+  );
+});
+
+test('a phase lists its tier model ahead of comparable ones even near the reserve', () => {
+  const near = { ...snapshot, accounts: { codex: codex(95) } };
+
+  assert.deepEqual(
+    alternatives(near, { agent: 'claude', id: 'claude-sonnet-5' }, 'plan')[0]
+      ?.id,
+    astra.id,
+  );
+});
+
+test('a phase gives a comparable fallback its phase effort', () => {
+  const listed = {
+    ...snapshot,
+    models: snapshot.models.map((model) => ({
+      ...model,
+      efforts: ['low', 'medium', 'high'],
+    })),
+  };
+
+  const fallback = alternatives(listed, opus, 'execute').filter(
+    ({ id }) => id === astra.id,
+  );
+
+  assert.deepEqual(fallback, [{ ...astra, effort: 'medium' }]);
 });

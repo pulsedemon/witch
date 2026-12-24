@@ -71,6 +71,7 @@ const actionOptions = [
   'pause-status',
   'route',
   'ownership',
+  'phase',
   'launch-familiar',
 ] as const;
 
@@ -288,6 +289,9 @@ function controlAction(
     case 'pause-status':
       return { kind: 'pause-status', pause: values['pause-status'] };
 
+    case 'phase':
+      return { kind: 'phase', phase: values.phase, turn: values['phase-turn'] };
+
     case 'launch-familiar':
       return {
         kind: 'launch-familiar',
@@ -416,6 +420,7 @@ export function parseCommand(args = process.argv.slice(2)) {
     'message',
     'to',
     'of',
+    'phase-turn',
     'named',
     'tier',
     'sit-out',
@@ -517,6 +522,10 @@ export function parseCommand(args = process.argv.slice(2)) {
     throw new Error('--selection requires --recommend.');
 
   const asking = values.ask !== undefined || values.answer !== undefined;
+
+  if ((values.phase !== undefined) !== (values['phase-turn'] !== undefined))
+    throw new Error('--phase and --phase-turn must be supplied together.');
+
   const launching = values['launch-familiar'] !== undefined;
 
   if (asking && values.message === undefined)
@@ -719,6 +728,9 @@ function describe(outcome: ControlOutcome): string {
           : [`Visibility: ${outcome.private ? 'private' : 'public'}`]),
         ...(outcome.reason ? [`Reason: ${oneLine(outcome.reason)}`] : []),
       ].join('\n');
+
+    case 'phase':
+      return outcome.decision + ': ' + outcome.reason;
 
     case 'preview':
       return [

@@ -14,6 +14,15 @@ const session = z.object({
   model: z.string(),
   modelBeforeFallback: z.string().optional(),
   requestedModel: z.string().optional(),
+  automatic: z
+    .object({
+      priorModel: z.string(),
+      /** the phase's effort, which a reconnect applies in place of the saved one, even when absent. */
+      effort: z.string().optional(),
+      /** the model Witch applied, which a turn's reroute can hide behind the displayed one. */
+      model: z.string().optional(),
+    })
+    .optional(),
   /** a newer /model can apply while the previous choice's turn is settling. */
   nextTurnChoice: z.string().optional(),
   hasHistory: z.boolean(),
@@ -275,12 +284,13 @@ export function clearConversationContext(
 ): void {
   const previous = record.sessions[record.agent];
 
-  const model =
-    info?.modelBeforeFallback ||
-    previous?.modelBeforeFallback ||
-    info?.model ||
-    previous?.model ||
-    '';
+  const model = previous?.automatic
+    ? previous.automatic.priorModel
+    : info?.modelBeforeFallback ||
+      previous?.modelBeforeFallback ||
+      info?.model ||
+      previous?.model ||
+      '';
 
   record.sessions = {
     [record.agent]: {
@@ -288,7 +298,9 @@ export function clearConversationContext(
       model,
       requestedModel: previous?.requestedModel ?? (model || undefined),
       nextTurnChoice: previous?.nextTurnChoice,
-      effort: previous?.effort ?? sessionEffort(info, model),
+      effort: previous?.automatic
+        ? previous.effort
+        : (previous?.effort ?? sessionEffort(info, model)),
       contextWindow: previous?.contextWindow ?? info?.contextWindow,
       hasHistory: false,
     },
@@ -549,7 +561,9 @@ export function createConversation(
         ? {
             [agent]: {
               id: '',
-              model: stored.model,
+              model: stored.automatic
+                ? stored.automatic.priorModel
+                : stored.model,
               requestedModel: stored.requestedModel,
               hasHistory: false,
               ...(stored.effort ? { effort: stored.effort } : {}),

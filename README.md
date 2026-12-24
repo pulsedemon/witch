@@ -45,6 +45,10 @@ Witch can use local models for [read-only work when hosted capacity runs out](do
 
 A named model, pinned rule or saved family takes precedence and must be available. Use `/delegation family local laguna` to set a preference. Earlier versions could save Qwen when you changed an unrelated setting. Run `/delegation family local clear` to remove the saved preference even while LM Studio is offline. Pinned rules stay in place. Local launches take no effort setting.
 
+Use `/delegation` to see the settings Witch sends for each local model. Set one or more values by model ID, even while LM Studio is offline. For example, `/delegation local qwen/qwen3-coder-next temperature 0.7 top_p 0.8 top_k 20 repeat 1.05 tokens 4096 seconds 480` changes the next launch. Omitted settings keep their values. Use `/delegation local qwen/qwen3-coder-next clear` to restore that model’s defaults.
+
+The [model defaults](src/agents/local/models.ts) limit each response in tokens and the whole run in seconds from the first prompt, including tool calls and a findings resend. The familiar fails and names the limit if a response is truncated, exceeds the token cap or the run times out. A complete response at exactly the cap is accepted. Sampling fields Witch leaves unset use LM Studio’s settings.
+
 Turn off [Just in Time Model Loading](https://lmstudio.ai/docs/developer/core/server/settings) in LM Studio’s Server Settings and keep it off while using local familiars. Otherwise an expired instance can reload with a shorter context after Witch checks it. Witch reads `~/.lmstudio/.internal/http-server-config.json` to verify that JIT is off for port 1234. If it cannot confirm both settings, local work is unavailable. Witch finds [downloaded models](https://lmstudio.ai/docs/developer/rest/list) even when they are unloaded.
 
 Witch checks the model’s context before starting opencode and again before each prompt. Existing instances keep their idle settings. When a load is needed, Witch uses `lms` on PATH to request 131072 tokens or the model’s lower limit and a [ten-minute idle timeout](https://lmstudio.ai/docs/developer/core/ttl-and-auto-evict). Each inference request to the loaded model resets its idle timer. At a macOS memory warning only the 4B model may start cold. Critical pressure blocks all new loads.
@@ -77,7 +81,7 @@ Agents delegate work through the [familiar reporting path](docs/rules.md#native-
 
 Witch asks every Codex and Claude Code session it opens for a conversation to run under [automatic review](docs/rules.md#automatic-review): the runtime's own reviewer decides what would otherwise ask you, and Witch forwards the requests the runtime still delivers to it. It is the only mode, with nothing to choose or save. A Claude session in `default` or `acceptEdits` moves to `auto`. A Claude session in another mode keeps it, as does a Codex session configured for another approval policy, sandbox or profile. `/permissions` shows what the live session confirmed, who reviews its requests and how it differs from what Witch asked.
 
-When you authorize edits, Witch's agents fix small flaws they find in the same pull request, even outside the request's scope. They respect explicit requests for a narrow change, leave code claimed by another session to its owner and make no edits for review-only requests. [nativePrompt](src/core/prompts.ts) owns that rule and the precedence of Witch's rules over conflicting user-global rules, project instructions and spell instructions. Native system and developer instructions and permission requirements still come first.
+When you authorize edits, Witch's agents fix small flaws they find in the same pull request, even outside the request's scope. They respect explicit requests for a narrow change, leave code claimed by another session to its owner and make no edits for review-only requests. [witchInstructions](src/core/prompts.ts) owns that rule and the precedence of Witch's rules over conflicting user-global rules, project instructions and spell instructions. Native system and developer instructions and permission requirements still come first.
 
 Witch automatically repairs conversations, prompt history, spawned worktrees' Git links and shared-memory paths the next time it starts after a directory moves on the same volume. If Witch can't verify the move, such as after a copy to another volume, run the startup notice's `--recover-directory` command from the new location to preview the repair. Check the proposed changes, then repeat the command with `--apply` to make them.
 
@@ -203,7 +207,7 @@ Check these native interfaces when upgrading a runtime. Some are experimental or
 | opencode | `XDG_DATA_HOME` and `OPENROUTER_API_KEY` on `serve`                          | A familiar's server on its own database, with the stored key.                |
 | opencode | `GET /api/location`                                                          | The project directory a familiar's file tools reach.                         |
 | opencode | `POST /api/session`, `/api/session/:id/model`, `/api/session/:id/prompt`     | A familiar's session, model, variant and prompt.                             |
-| opencode | The built-in `lmstudio` provider's discovery of `127.0.0.1:1234`             | A local familiar's models, with no provider configuration.                   |
+| opencode | The built-in `lmstudio` provider and `providers.lmstudio.body`               | Model discovery, sampling and the response token limit.                      |
 | opencode | LM Studio `/api/v1/models`, `lms ls`, `lms load`, `lms ps`                   | Downloads, loaded instances, context length and idle timeout.                |
 | opencode | `GET /api/event` `session.*` events                                          | A familiar's progress, answer and end.                                       |
 | opencode | `session.execution.failed` error `type` and `status`                         | A refusal for credits.                                                       |
@@ -214,7 +218,13 @@ Check these native interfaces when upgrading a runtime. Some are experimental or
 
 The Claude recording verifies that a result waits for native idle. Its result also acknowledges the original and steered inputs, so scripted fixtures remain responsible for isolating pending-input lifecycle acknowledgements.
 
-Dependabot opens one weekly pull request that bumps the Claude and Codex pins, and a separate one for `@opencode/cli`, which `native:check` doesn't cover: take that one after a live opencode familiar passes on it and, with `HOME` set to a disposable directory whose `.local/share/opencode/opencode.db` holds several synthetic OpenRouter credentials and `XDG_DATA_HOME` unset, `pnpm exec opencode auth export --standalone` run from the bump checkout still marks active the one [storedKey](src/agents/opencode/connection.ts) reads for that home. To take the native-runtimes pull request:
+Dependabot opens one weekly pull request that bumps the Claude and Codex pins, and a separate one for `@opencode/cli`, which `native:check` doesn't cover. Before taking the opencode update, run these checks with the proposed pin:
+
+1. Run a live OpenRouter familiar and confirm it succeeds.
+2. Run a [local familiar](#local-familiars) with distinctive sampling settings and a small response cap in a disposable Witch state directory. Confirm the settings and cap in LM Studio’s request log. Request an answer longer than the cap and verify that a truncated step (`session.step.ended` with `finish: "length"`) fails the familiar with a token-limit report.
+3. Set `HOME` to a disposable directory whose `.local/share/opencode/opencode.db` holds several synthetic OpenRouter credentials and unset `XDG_DATA_HOME`. Run `pnpm exec opencode auth export --standalone` from the bump checkout and verify that it marks active the credential [storedKey](src/agents/opencode/connection.ts) reads for that home.
+
+To take the native-runtimes pull request:
 
 1. ci runs typecheck, the replays and the schema guard in [native-pins.test.ts](test/agents/native-pins.test.ts). When the guard fails, `pnpm native:schema`, run with `WITCH_CODEX_EXECUTABLE` unset, writes the pinned Codex's experimental schema over `test/fixtures/native/codex/protocol.schema.json`; compare the diff with the interface table above.
 2. Install dependencies in both the bump branch checkout and a separate checkout of `main`. Set `main_checkout` to the path of the `main` checkout. From the bump branch, run `pnpm native:check --runtime "$runtime" --previous-root "$main_checkout" --out "$(mktemp -d -p "$TMPDIR")/check" --allow-account-usage` once with `runtime=claude` and once with `runtime=codex`.

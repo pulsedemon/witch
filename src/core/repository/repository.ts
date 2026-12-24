@@ -111,7 +111,7 @@ export async function statusEnv(
   return (await statusSettings(run, cwd)).env;
 }
 
-function configEnv(): NodeJS.ProcessEnv {
+export function configEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
   // GIT_CONFIG redirects git config alone, hiding settings other Git commands use.
   delete env.GIT_CONFIG;
@@ -815,7 +815,7 @@ export class RepositoryWatch {
         'view',
         ...(selector === undefined ? [] : [selector]),
         '--json',
-        'number,state,statusCheckRollup,url,headRefName,headRefOid,baseRefName,mergeable,mergeStateStatus,reviewDecision,isDraft,mergedAt',
+        'number,state,statusCheckRollup,url,isCrossRepository,headRefName,headRefOid,baseRefName,mergeable,mergeStateStatus,reviewDecision,isDraft,mergedAt',
       ],
       { cwd: this.cwd, timeout: 30_000, signal },
     );

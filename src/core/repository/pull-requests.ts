@@ -38,6 +38,8 @@ export const pullRequestSchema = z.object({
 
 export type PullRequest = z.infer<typeof pullRequestSchema> & {
   staleChecks?: string[];
+  /** its branch is in another repository. */
+  fork?: true;
 };
 
 /** the fields `gh pr view` and GitHub's GraphQL API name a pull request with. */
@@ -86,6 +88,7 @@ const pullRequestView = gitHubPullRequestFields.extend({
   mergeStateStatus: z.string().nullish(),
   reviewDecision: z.string().nullish(),
   isDraft: z.boolean().nullish(),
+  isCrossRepository: z.boolean().nullish(),
   mergedAt: z.string().nullish(),
   statusCheckRollup: z
     .array(
@@ -111,13 +114,17 @@ const pullRequestView = gitHubPullRequestFields.extend({
 });
 
 /**
- * reads the `gh pr view` fields number, state, statusCheckRollup, url, headRefName, headRefOid, baseRefName, mergeable,
- * mergeStateStatus, reviewDecision, isDraft and mergedAt.
+ * reads the `gh pr view` fields number, state, statusCheckRollup, url, isCrossRepository, headRefName, headRefOid,
+ * baseRefName, mergeable, mergeStateStatus, reviewDecision, isDraft and mergedAt.
  */
 export function parsePullRequest(json: string): PullRequest {
   const view = pullRequestView.parse(JSON.parse(json));
   const { state, mergeable, mergedAt, statusCheckRollup } = view;
-  const pullRequest = fromGitHub(view);
+
+  const pullRequest: PullRequest = {
+    ...fromGitHub(view),
+    ...(view.isCrossRepository ? { fork: true } : {}),
+  };
 
   if (state !== 'OPEN')
     return mergedAt ? { ...pullRequest, mergedAt } : pullRequest;
