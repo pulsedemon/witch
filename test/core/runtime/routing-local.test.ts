@@ -101,7 +101,7 @@ test('a local model takes read-only work by name or rule, without effort or a ho
     }),
     {
       refused:
-        'local runs only qwen/qwen4-35b-a3b, poolside/laguna-s-2.1 and qwen3.5-4b-mlx, the models Witch lists for LM Studio',
+        'local runs only qwen/qwen4-35b-a3b, poolside/laguna-s-2.1, qwen3.5-4b-mlx and qwen/qwen3-coder-next, the models Witch lists for LM Studio',
     },
   );
 });
@@ -176,7 +176,7 @@ test('an unpinned local rule follows discovery, but explicit choices never switc
     ),
     {
       refused:
-        'local runs only qwen/qwen4-35b-a3b, poolside/laguna-s-2.1 and qwen3.5-4b-mlx, the models Witch lists for LM Studio',
+        'local runs only qwen/qwen4-35b-a3b, poolside/laguna-s-2.1, qwen3.5-4b-mlx and qwen/qwen3-coder-next, the models Witch lists for LM Studio',
     },
   );
 });
