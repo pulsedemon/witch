@@ -320,7 +320,7 @@ for (const [mode, expected] of [
 
 for (const [mode, expected, nextWord] of [
   ['approval', 'word0261', 'word0262'],
-  ['transcript', 'word0331', 'word0332'],
+  ['transcript', 'word0351', 'word0352'],
 ] as const) {
   test(`${mode} diff positions ignore gutters and padding inside a wrapped source line`, async () => {
     const code = Array.from(
