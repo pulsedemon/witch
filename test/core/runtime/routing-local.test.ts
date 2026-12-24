@@ -531,4 +531,22 @@ test('a model without an alias routes by its exact id when named or pinned', () 
     pinned.routes.map(({ runtime, model }) => ({ runtime, model })),
     [{ runtime: 'local', model: coder }],
   );
+
+  assert.deepEqual(
+    askLocal(
+      {
+        work: 'investigation',
+        policy: {
+          ...defaultPolicy,
+          efforts: {},
+          work: { investigation: 'local' },
+        },
+      },
+      view,
+    ),
+    {
+      refused:
+        'no suitable local model is available for investigation. Name a model or serve Qwen3.5 4B, Qwen4 35B or Laguna',
+    },
+  );
 });

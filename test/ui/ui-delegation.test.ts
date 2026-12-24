@@ -536,6 +536,7 @@ test('the policy page offers local capacity fallback only for work routing would
   const page = (
     connected: Parameters<typeof routingView>[1],
     families: Record<string, string> = defaultPolicy.families,
+    work: Policy['work'] = {},
   ) => {
     const view = routingView(
       { agents: [], models: [], latest: {} },
@@ -544,7 +545,7 @@ test('the policy page offers local capacity fallback only for work routing would
     );
 
     return delegationPage(
-      { ...defaultPolicy, families },
+      { ...defaultPolicy, families, work },
       view.catalog,
       {},
       view.installed,
@@ -559,7 +560,7 @@ test('the policy page offers local capacity fallback only for work routing would
     [
       { local: [coder] },
       defaultPolicy.families,
-      'only explicit requests for read-only work, since no suitable local model is available for investigation. Name a model or serve Qwen4 35B or Laguna',
+      'only explicit requests for read-only work, since no downloaded model can take it without a name. Serve Qwen3.5 4B for routine investigations, or Qwen4 35B or Laguna for all read-only work',
     ],
     [
       { local: [coder] },
@@ -591,6 +592,33 @@ test('the policy page offers local capacity fallback only for work routing would
       page(connected, families).includes(`local takes ${expected}`),
       `${JSON.stringify([connected, families.local])}: ${page(connected, families)}`,
     );
+
+  // saved rules and memory pressure narrow capacity fallback
+  for (const [connected, work, expected] of [
+    [
+      { local: ['qwen/qwen4-35b-a3b'] },
+      { review: 'claude' },
+      'explicit requests and can take planning, routine investigations, and strong investigations without a rule when hosted capacity runs out',
+    ],
+    [
+      { local: ['qwen3.5-4b-mlx'] },
+      { investigation: 'claude' },
+      'only explicit requests for read-only work, since no downloaded model can take review without a name. Serve Qwen4 35B or Laguna',
+    ],
+    [
+      { local: ['qwen/qwen4-35b-a3b'] },
+      { review: 'claude', planning: 'claude', investigation: 'claude' },
+      'only explicit requests for read-only work, since saved rules place that work',
+    ],
+    [
+      { local: ['qwen/qwen3-coder-next'], localPressure: 'warning' },
+      {},
+      'only explicit requests for read-only work, since no downloaded model can take it without a name. Serve Qwen3.5 4B, since larger models take fallback only once macOS memory pressure drops',
+    ],
+  ] as const) {
+    const text = page(connected, defaultPolicy.families, work);
+    assert.ok(text.includes(`local takes ${expected}`), text);
+  }
 });
 
 test('the policy page names a familiar-only runtime as a shift destination only when one is installed', () => {
