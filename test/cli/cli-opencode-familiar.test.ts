@@ -21,7 +21,6 @@ import { promisify } from 'node:util';
 import { onTestFinished, test } from 'vitest';
 import type { FamiliarAction } from '../../src/agents/familiar-report.js';
 import { stopDeadline, terminateChild } from '../../src/agents/shutdown.js';
-import { startupDeadlineMs } from '../../src/cli/familiar-run.js';
 import type { ControlRequest } from '../../src/persistence/control.js';
 import { openLocked, tryOpenLocked } from '../../src/persistence/lock.js';
 import { ps } from '../../src/persistence/process.js';
@@ -30,6 +29,7 @@ import { orderedCleanup } from '../fixtures/cleanup.js';
 import { cliDeadlineHook } from '../fixtures/cli-deadline.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { notifyOnPost, openFamiliarHost } from '../fixtures/familiar-host.js';
+import { opencodeHooks } from '../fixtures/opencode-hooks.js';
 import { opencodeHome, studioHome } from '../fixtures/opencode-home.js';
 import { scratch } from '../fixtures/scratch.js';
 import { killFixtureGroup } from '../fixtures/shell-gate.js';
@@ -43,12 +43,6 @@ import { exists, within, written } from '../fixtures/within.js';
 
 const model = 'z-ai/glm-5.3-flash';
 const localModel = 'qwen/qwen4-35b-a3b';
-
-const clientSetup = `import { appendFileSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
-const { OpencodeClient } = await import(new URL('./agents/opencode/client.js', pathToFileURL(process.argv[1])));
-const client = OpencodeClient.prototype;
-const trace = event => appendFileSync('opencode-startup', event + '\\n');`;
 
 /** the runner's environment less the variables a Git hook sets, which would point Git at the runner's repository. */
 const withoutGit = Object.fromEntries(
@@ -118,137 +112,7 @@ async function fixture(
   );
 
   await chmod(executable, 0o700);
-  const preload: string[] = options.witch ? [...hostPollHook] : [];
-
-  const addHook = async (name: string, source: string) => {
-    const hook = join(root, `${name}.mjs`);
-    await writeFile(hook, source);
-    preload.push('--import', hook);
-  };
-
-  if (options.mode === 'reject-usage')
-    preload.push(
-      '--import',
-      new URL('../fixtures/reject-usage.mjs', import.meta.url).href,
-    );
-
-  if (options.local)
-    preload.push(
-      '--import',
-      new URL('../fixtures/lm-studio.mjs', import.meta.url).href,
-    );
-
-  if (options.processReport) {
-    preload.push('--import', cliDeadlineHook('reply-validated'));
-
-    await addHook(
-      'process-report',
-      `${clientSetup}
-globalThis.familiarTrace = trace;
-const { location } = client;
-client.location = function (signal) {
-  trace('request');
-  return location.call(this, signal);
-};
-`,
-    );
-  }
-
-  if (options.mode === 'spawn-error') {
-    await addHook(
-      'missing-cwd',
-      `import childProcess from 'node:child_process';
-import { syncBuiltinESMExports } from 'node:module';
-const spawn = childProcess.spawn;
-childProcess.spawn = (command, args, options) => {
-  if (Array.isArray(args) && args.includes('serve')) options = { ...options, cwd: options.cwd + '/absent' };
-  return spawn(command, args, options);
-};
-syncBuiltinESMExports();
-`,
-    );
-  }
-
-  if (options.mode === 'silent' || options.mode === 'selection-session') {
-    await writeFile(join(work, 'startup-stalled'), '');
-
-    await addHook(
-      'startup-deadline',
-      `import { watch } from 'node:fs';
-const timeout = globalThis.setTimeout;
-const cancel = globalThis.clearTimeout;
-globalThis.setTimeout = (callback, milliseconds, ...rest) => {
-  if (milliseconds !== ${startupDeadlineMs}) return timeout(callback, milliseconds, ...rest);
-  globalThis.setTimeout = timeout;
-  const gate = watch('startup-stalled', { persistent: false }, () => {
-    gate.close();
-    callback(...rest);
-  });
-  globalThis.clearTimeout = (handle) => {
-    if (handle !== gate) return cancel(handle);
-    gate.close();
-    globalThis.clearTimeout = cancel;
-  };
-  return gate;
-};
-`,
-    );
-  }
-
-  if (options.mode?.startsWith('selection-')) {
-    // order delivery at the wrapper. writes to the two server connections can arrive in either order
-    await addHook(
-      'selection',
-      `${clientSetup}
-import { setImmediate as nextTurn } from 'node:timers/promises';
-const { listen, setModel, prompt } = client;
-const mode = ${JSON.stringify(options.mode)};
-const selection = Promise.withResolvers();
-client.listen = function (receive, signal) {
-  return listen.call(this, event => {
-    if (event.type !== 'session.model.selected') return receive(event);
-    selection.resolve(() => {
-      trace('selection');
-      receive(event);
-      if (mode === 'selection-session') setImmediate(() => appendFileSync('startup-stalled', 'ready'));
-    });
-  }, signal);
-};
-client.setModel = async function (...args) {
-  await setModel.apply(this, args);
-  const deliver = await selection.promise;
-  if (mode === 'selection-first') {
-    deliver();
-    await nextTurn();
-  } else setImmediate(deliver);
-  trace('response');
-};
-client.prompt = function (...args) {
-  trace('prompt');
-  return prompt.apply(this, args);
-};
-`,
-    );
-  }
-
-  if (options.mode === 'stop-timeout') {
-    // leave the server alive and expire each wait that terminateChild arms after signaling it
-    await addHook(
-      'stop-timeout',
-      `import { ChildProcess } from 'node:child_process';
-const { kill } = ChildProcess.prototype;
-ChildProcess.prototype.kill = function (signal) {
-  if (!this.spawnargs.includes('serve')) return kill.call(this, signal);
-  const timeout = globalThis.setTimeout;
-  globalThis.setTimeout = (callback, milliseconds, ...args) => {
-    globalThis.setTimeout = timeout;
-    return setImmediate(callback, ...args);
-  };
-  return true;
-};
-`,
-    );
-  }
+  const preload = await opencodeHooks(root, options);
 
   // apart from the wrapper's TMPDIR, as Witch's state root is from session scratch; the wrapper creates it
   const homes =
@@ -321,6 +185,7 @@ ChildProcess.prototype.kill = function (signal) {
         : []),
       '--import',
       cliDeadlineHook('inbox-posted'),
+      ...(options.witch ? hostPollHook : []),
       ...preload,
       cli,
       '--control-dir',
@@ -538,13 +403,14 @@ test('an opencode familiar runs its prompt on a read-only agent at the routed mo
   });
 });
 
-test('a local familiar runs on LM Studio with no key, effort or request body', async () => {
+test('a local familiar uses the model defaults without a key or effort', async () => {
   // no stored key, which a local launch never reads
   const f = await fixture({ local: true, mode: 'no-key' });
   assert.equal(await f.closed, 0, f.output());
   assert.equal(await readFile(f.report, 'utf8'), 'The probe word is ember.');
   assert.equal(f.actions('familiar-register')[0]!.runtime, 'local');
   assert.equal(await exists(join(f.homes, 'usage.jsonl')), false);
+  assert.equal(await exists(join(dirname(f.homes), 'delegation')), false);
 
   assert.deepEqual(await f.studioCalls(), [
     'GET /api/v1/models',
@@ -561,7 +427,20 @@ test('a local familiar runs on LM Studio with no key, effort or request body', a
   const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT!);
   assert.equal(config.model, `lmstudio/${localModel}`);
   assert.deepEqual(config.agents.title, { model: `lmstudio/${localModel}` });
-  assert.equal(config.providers, undefined);
+
+  assert.deepEqual(config.providers, {
+    lmstudio: {
+      body: {
+        temperature: 1,
+        top_p: 0.95,
+        top_k: 20,
+        repeat_penalty: 1,
+        max_completion_tokens: 8192,
+      },
+    },
+  });
+
+  assert.match(config.agents.witch.system, /read-only/);
 
   assert.deepEqual(config.agents.witch.permissions, [
     { action: '*', resource: '*', effect: 'deny' },
@@ -578,6 +457,110 @@ test('a local familiar runs on LM Studio with no key, effort or request body', a
     report: 'The probe word is ember.',
   });
 });
+
+async function localPolicy(homes: string) {
+  const directory = join(dirname(homes), 'delegation');
+  await mkdir(directory);
+
+  await writeFile(
+    join(directory, 'local.json'),
+    JSON.stringify({
+      [localModel]: {
+        temperature: 0.65,
+        top_p: 0.87,
+        top_k: 23,
+        repeat: 1.08,
+        tokens: 7,
+        seconds: 73,
+      },
+    }),
+  );
+}
+
+test('a truncated local response fails even when opencode continues to success', async () => {
+  const f = await fixture({
+    local: true,
+    mode: 'local-length',
+    homes: localPolicy,
+  });
+
+  assert.equal(await f.closed, 1, f.output());
+  const { env } = await f.launch();
+
+  assert.deepEqual(
+    JSON.parse(env.OPENCODE_CONFIG_CONTENT!).providers.lmstudio.body,
+    {
+      temperature: 0.65,
+      top_p: 0.87,
+      top_k: 23,
+      repeat_penalty: 1.08,
+      max_completion_tokens: 7,
+    },
+  );
+
+  const { progress } = f.actions('familiar-update').at(-1)!;
+  assert.equal(progress.status, 'failed');
+  assert.match(progress.report!, /7-token response limit/);
+  assert.equal(await readFile(f.report, 'utf8'), progress.report);
+});
+
+test.for(['partial-length', 'partial-output', 'partial-reasoning'])(
+  'a length finish or an over-cap counter fails with incomplete token counts (%s)',
+  async (mode) => {
+    const f = await fixture({ local: true, mode });
+    assert.equal(await f.closed, 1, f.output());
+    assert.match(await readFile(f.report, 'utf8'), /8192-token response limit/);
+  },
+);
+
+test('a local findings resend counts reasoning toward its own response limit', async () => {
+  const f = await fixture({
+    local: true,
+    homes: localPolicy,
+    reviewTargets: ['plan.md'],
+    files: {
+      'review-reply.txt': 'No findings block.',
+      'review-resend.txt': '```json\n{"findings":[]}\n```',
+    },
+  });
+
+  assert.equal(await f.closed, 1, f.output());
+
+  assert.equal(
+    (await f.served()).filter(({ path }) => path.endsWith('/prompt')).length,
+    2,
+  );
+
+  assert.match(await readFile(f.report, 'utf8'), /7-token response limit/);
+});
+
+test('the saved local run deadline stops an unresponsive server with a failed report', async ({
+  signal,
+}) => {
+  const f = await fixture({ local: true, mode: 'hang', homes: localPolicy });
+  await f.prompted(signal);
+  await writeFile(join(f.work, 'deadline-gate'), 'expire');
+  assert.equal(await f.closed, 1, f.output());
+  const { progress } = f.actions('familiar-update').at(-1)!;
+  assert.equal(progress.status, 'failed');
+  assert.match(progress.report!, /73-second run limit/);
+  assert.equal(await readFile(f.report, 'utf8'), progress.report);
+  assert.ok(gone((await f.launch()).pid));
+});
+
+test.for([
+  'late-succeeded',
+  'late-failed',
+  'late-interrupted',
+  'late-refused-prompt',
+])(
+  'a local result past the cutoff reports the deadline before the timer runs (%s)',
+  async (mode) => {
+    const f = await fixture({ local: true, mode, homes: localPolicy });
+    assert.equal(await f.closed, 1, f.output());
+    assert.match(await readFile(f.report, 'utf8'), /73-second run limit/);
+  },
+);
 
 test('an expired instance cannot silently produce a local review with a replacement model', async () => {
   for (const jit of [true, false]) {

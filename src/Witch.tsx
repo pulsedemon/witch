@@ -217,7 +217,7 @@ export async function runWitch(
     coordinator.notice(errorMessage(error), { save: false });
 
   const stopWake = keepAwake(coordinator, jobs, warn);
-  const policy = await DelegationStore.open(join(store.root, 'delegation'));
+  const policy = await DelegationStore.forRoot(store.root);
   timing.mark('delegation');
 
   // resolved as the wrapper resolves it, so both compare the same path
