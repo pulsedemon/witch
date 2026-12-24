@@ -8,6 +8,7 @@ import type {
 import { ConversationOutput } from '../../src/core/conversation-output.js';
 import {
   handoff,
+  HandoffReplies,
   interruptedFamiliarContext,
   transcriptContext,
   transcriptLimit,
@@ -1420,4 +1421,54 @@ test('a typed /review keeps the request slot under a limited budget', () => {
   );
 
   assert.ok(context.includes(typed));
+});
+
+test('a later agent-requested /review takes no room from a carried question, its approval or newer progress', () => {
+  const question = 'Deploy the migration to staging now?';
+  const reply = 'Yes, proceed.';
+  const progress = 'Deploying the migration to staging.';
+
+  const context = transcriptContext(
+    [
+      { ...items[1]!, id: 'question', text: question },
+      { ...items[0]!, text: reply },
+      { ...items[1]!, text: progress },
+      agentReview,
+    ],
+    cost(`User: ${reply}`) +
+      cost(`claude: ${question}`) +
+      cost(`claude: ${progress}`) +
+      2,
+    new Map([['question', { length: question.length }]]),
+  );
+
+  inOrder(
+    context,
+    `claude: ${question}`,
+    `User: ${reply}`,
+    `claude: ${progress}`,
+  );
+});
+
+test('an approval stripped across an agent-requested /review keeps its saved images while balancing', () => {
+  const context = transcriptContext(
+    [
+      { ...items[2]!, text: 'Deploy to staging?', reportRun: 'report' },
+      agentReview,
+      {
+        ...items[0]!,
+        text: 'Yes. Use the attached diagram. [Image #1]',
+        images: ['/tmp/diagram.png'],
+      },
+    ],
+    1000,
+    new Map(),
+    new HandoffReplies([], record('c', '/w', 'claude')),
+  );
+
+  assert.ok(
+    context.includes(
+      'User (saved images: ["/tmp/diagram.png"]): Use the attached diagram. [Image #1]',
+    ),
+  );
 });

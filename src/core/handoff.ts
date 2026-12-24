@@ -770,22 +770,24 @@ export function transcriptContext(
     );
 
   // a titled user row is a command an agent asked Witch to run
+  const command = (row: DisplayItem) => row.kind === 'user' && !!row.title;
   const fromUser = (row: DisplayItem) => row.kind === 'user' && !row.title;
+
+  const userText = (item: DisplayItem, body: string) => {
+    const images =
+      balancing && item.images?.length
+        ? ` (saved images: ${JSON.stringify(item.images)})`
+        : '';
+
+    return `User${images}: ${body}`;
+  };
 
   const texts = rows.map((item) => {
     const body = item.reportRun === undefined ? item.text : '';
 
-    if (item.kind === 'user' && item.title)
-      return `${item.title} asked Witch to run: ${body}`;
+    if (command(item)) return `${item.title} asked Witch to run: ${body}`;
 
-    if (item.kind === 'user') {
-      const images =
-        balancing && item.images?.length
-          ? ` (saved images: ${JSON.stringify(item.images)})`
-          : '';
-
-      return `User${images}: ${body}`;
-    }
+    if (item.kind === 'user') return userText(item, body);
 
     if (item.kind === 'assistant')
       return `${item.title ?? 'Assistant'}: ${body}`;
@@ -920,7 +922,7 @@ export function transcriptContext(
       return;
     }
 
-    const remaining = 'User: ' + rest;
+    const remaining = userText(rows[index]!, rest);
     resultTexts[index] = remaining;
 
     if (index === request) fillTruncating([index], resultTexts);
@@ -933,7 +935,7 @@ export function transcriptContext(
     for (let index = 0; index < request; index++) {
       const result = resultTexts[index];
 
-      if (result === undefined) continue;
+      if (result === undefined || command(rows[index]!)) continue;
 
       const length = result.length + 2;
       const available = room() + 2 - reserved;
@@ -999,7 +1001,16 @@ export function transcriptContext(
       resultTexts[index] !== undefined,
   );
 
-  fillTruncating(remaining, resultTexts);
+  // an agent's command takes only the room every other row leaves
+  fillTruncating(
+    remaining.filter((index) => !command(rows[index]!)),
+    resultTexts,
+  );
+
+  fill(
+    remaining.filter((index) => command(rows[index]!)),
+    resultTexts,
+  );
 
   if (balancing)
     balancing.questionIncluded =
