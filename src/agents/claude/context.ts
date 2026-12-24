@@ -129,8 +129,14 @@ export class ClaudeContext {
   }
 
   async configure(): Promise<void> {
-    if (!this.context)
-      this.observe(await this.query.getContextUsage({ detail: 'summary' }));
+    if (!this.context) {
+      try {
+        this.observe(await this.query.getContextUsage({ detail: 'summary' }));
+      } catch {
+        // an unread window must not fail the model or effort write that cleared the sample
+        return;
+      }
+    }
 
     const sample = this.context;
 

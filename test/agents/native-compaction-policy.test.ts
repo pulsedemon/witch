@@ -164,6 +164,23 @@ test('Claude lets a failing usage publish reach its caller and keeps a failed co
   assert.equal(published, false);
 });
 
+test('Claude skips the compaction policy when its context read fails instead of failing the write', async () => {
+  let applied = 0;
+
+  const policy = new ClaudeContext(() => ({
+    getContextUsage: async () => {
+      throw new Error('read failed');
+    },
+    getSettings: async () => ({ sources: [] }),
+    applyFlagSettings: async () => {
+      applied += 1;
+    },
+  }));
+
+  await policy.configure();
+  assert.equal(applied, 0);
+});
+
 test("a usage publish that throws in Claude's background context read leaves no unhandled rejection and a usable session", async () => {
   const unhandled: unknown[] = [];
   const record = (reason: unknown) => unhandled.push(reason);
