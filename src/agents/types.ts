@@ -442,6 +442,8 @@ export interface TurnResult {
   final?: string;
   /** Codex only: a completed answer and its observed model from the dispatched review turn. */
   reviewAnswer?: { text: string; model?: string };
+  /** Codex only: the findings tool calls the dispatched review turn completed, each with the model it started on. */
+  reviewReports?: { arguments: unknown; model?: string }[];
   error?: string;
   nativeErrorCode?: string;
   /** steered prompts the agent will never read, reported on interruption or a failed turn. */
@@ -738,8 +740,10 @@ export interface SessionOptions {
    * `SessionLink.connect` is the only production caller that sets it; peer answers, reviewers and lean sessions never run under it.
    */
   autoReview?: true;
-  /** Codex only: starts the thread with no MCP server and every spell disabled, and fails if it can't list the spells or Codex still exposes a server. */
+  /** Codex only: starts the thread with no MCP server but `findingsTool` and every spell disabled, and fails if it can't list the spells or Codex still exposes another server. */
   lean?: boolean;
+  /** Codex only: Witch's findings tool, the one MCP server a lean thread keeps. */
+  findingsTool?: { url: string; authorization: string };
   /** Codex only: require isolated review permissions and keep the control mailbox private. */
   reviewControlDirectory?: string;
   reviewDenied?: readonly string[];

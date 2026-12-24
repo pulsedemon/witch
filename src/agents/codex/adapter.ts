@@ -58,6 +58,7 @@ import {
   readReviewMessage,
   readReviewReroute,
   recordReviewAnswer,
+  recordReviewCall,
   recordReviewStart,
   reviewCompletes,
   reviewTurnResult,
@@ -313,14 +314,15 @@ export class CodexSession implements AgentSession {
     );
 
     this.automaticCompaction = automaticCompaction;
-    const { answer, lean } = this.options;
+    const { answer, lean, findingsTool } = this.options;
 
     // a thread under automatic review took its reply as the line arrived, ahead of any notification behind it
     if (!this.permissions) this.updateInfo(started);
 
     const holder = answer ? 'a peer answer' : lean && 'a familiar';
 
-    if (holder) await checkNoMcpTools(this.rpc, this.info.id, holder);
+    if (holder)
+      await checkNoMcpTools(this.rpc, this.info.id, holder, findingsTool);
 
     this.connected = true;
     this.publishContext();
@@ -1065,6 +1067,14 @@ export class CodexSession implements AgentSession {
           (this.turn ?? this.reviewed)?.completedMessages?.has(id)
         )
           throw new Error('Codex changed a completed review message.');
+
+        if (
+          type === 'mcpToolCall' &&
+          this.options.reviewControlDirectory &&
+          this.turn &&
+          data.threadId === this.info.id
+        )
+          recordReviewCall(this.turn, item, id, data.turnId, message.method);
 
         if (type === 'contextCompaction') {
           const turn = this.turn;

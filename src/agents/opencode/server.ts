@@ -29,6 +29,7 @@ const inherited = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE'];
 export function familiarConfig(
   model: string,
   provider: Pick<FamiliarProvider, 'id' | 'body' | 'system'>,
+  findings?: { url: string; authorization: string },
 ) {
   const reference = `${provider.id}/${model}`;
 
@@ -40,14 +41,36 @@ export function familiarConfig(
     ...(provider.body && {
       providers: { [provider.id]: { body: provider.body } },
     }),
+    // served by the wrapper over loopback, since a server the sandboxed opencode spawned couldn't read Witch's install
+    ...(findings && {
+      mcp: {
+        servers: {
+          witch: {
+            type: 'remote',
+            url: findings.url,
+            headers: { Authorization: findings.authorization },
+            oauth: false,
+          },
+        },
+      },
+    }),
     agents: {
       [agent]: {
         mode: 'primary',
         model: reference,
-        ...(provider.system && { system: provider.system }),
+        ...(provider.system && {
+          system: findings
+            ? `${provider.system} For this review Witch also gives you report_findings: return your findings through it.`
+            : provider.system,
+        }),
         permissions: [
           { action: '*', resource: '*', effect: 'deny' },
-          ...['read', 'grep', 'glob'].map((action) => ({
+          ...[
+            'read',
+            'grep',
+            'glob',
+            ...(findings ? ['witch_report_findings'] : []),
+          ].map((action) => ({
             action,
             resource: '*',
             effect: 'allow',
@@ -230,6 +253,7 @@ export async function startServer({
   provider,
   denied,
   signal,
+  findings,
 }: {
   executable: string;
   cwd: string;
@@ -238,6 +262,7 @@ export async function startServer({
   provider: FamiliarProvider;
   denied: readonly string[];
   signal: AbortSignal;
+  findings?: { url: string; authorization: string };
 }): Promise<OpencodeServer> {
   // before the home exists, so a provider that can't be reached leaves nothing to remove
   const reach = provider.environment();
@@ -276,7 +301,7 @@ export async function startServer({
             ...reach,
             OPENCODE_PASSWORD: password,
             OPENCODE_CONFIG_CONTENT: JSON.stringify(
-              familiarConfig(model, provider),
+              familiarConfig(model, provider, findings),
             ),
           },
           // the server inherits the lock, so its home stays while it lives, whatever becomes of this wrapper

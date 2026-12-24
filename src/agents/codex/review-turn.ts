@@ -13,6 +13,10 @@ export interface ReviewTurn {
   >;
   reviewModels?: Map<string, string>;
   reviewInitialModel?: string;
+  /** the model each findings tool call started on, by item ID, which a later reroute doesn't change. */
+  reviewCallModels?: Map<string, string | undefined>;
+  /** the completed findings tool calls of this turn. */
+  reviewReports?: { arguments: unknown; model?: string }[];
   /** the last message per turn that Codex repeats in its completion summary. */
   summaries?: Map<string, CompletedMessage>;
   /** every completed message by item ID, which a repeat cannot change. */
@@ -270,6 +274,42 @@ export function checkLateReviewAnswer(
     );
 }
 
+const findingsCall = z.object({
+  server: z.literal('witch'),
+  tool: z.literal('report_findings'),
+  arguments: z.unknown(),
+});
+
+/** records a findings tool call at its start and, once it completes, with the model it started on. */
+export function recordReviewCall(
+  turn: ReviewTurn,
+  item: Record<string, unknown>,
+  id: string,
+  turnId: unknown,
+  method: string,
+): void {
+  const call = findingsCall.safeParse(item);
+
+  if (!call.success || typeof turnId !== 'string' || turnId !== turn.id) return;
+
+  if (method !== 'item/completed') {
+    (turn.reviewCallModels ??= new Map()).set(
+      id,
+      turn.reviewModels?.get(turnId) ?? turn.reviewInitialModel,
+    );
+
+    return;
+  }
+
+  (turn.reviewReports ??= []).push({
+    arguments: call.data.arguments,
+    model:
+      turn.reviewCallModels?.get(id) ??
+      turn.reviewModels?.get(turnId) ??
+      turn.reviewInitialModel,
+  });
+}
+
 /** a completed review returns its captured answer once Codex reported starting the dispatched turn; reviewCompletes matched its completion. */
 export function reviewTurnResult(
   turn: ReviewTurn,
@@ -285,13 +325,15 @@ export function reviewTurnResult(
     };
 
   const answer = turn.reviewAnswers?.get(turn.id!);
+  const reviewReports = turn.reviewReports;
 
-  return (
-    answer && {
-      ...result,
-      reviewAnswer: { text: answer.text, model: answer.model },
-    }
-  );
+  if (!answer && !reviewReports) return;
+
+  return {
+    ...result,
+    ...(answer && { reviewAnswer: { text: answer.text, model: answer.model } }),
+    ...(reviewReports && { reviewReports }),
+  };
 }
 
 /** whether a completion ends the review turn, which Witch must already know, and agrees with the turn's last answer. */

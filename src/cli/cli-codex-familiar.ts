@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { open } from 'node:fs/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CodexAdapter, type CodexSession } from '../agents/codex/adapter.js';
 import { matchingEffort, withEffort } from '../agents/familiar-requests.js';
@@ -29,11 +30,13 @@ import {
   saveCheckpoint,
   startupDeadlineMs,
   watchSuspension,
+  startReviewTool,
 } from './familiar-run.js';
 import { questionReply } from '../core/prompts.js';
 import type { ControlBinding } from '../persistence/control.js';
 import { elapsed } from '../ui/status/elapsed.js';
 import type { PlanReview } from './plan-review.js';
+import type { FindingsTool } from '../core/review/findings-tool.js';
 import { findingsResend } from '../core/review/review.js';
 import { interruptibleRead } from '../core/review/review-files.js';
 
@@ -335,6 +338,9 @@ export async function runCodexFamiliar(
   /** the latest turn's final message, separate from the accumulated report. */
   let answer = '';
   let answerModel: string | undefined;
+  let tool: FindingsTool | undefined;
+  /** the latest answer came from an accepted findings tool call. */
+  let fromTool = false;
   let status: FamiliarProgress['status'] = 'failed';
   let exhausted = false;
   let nativeErrorCode: string | undefined;
@@ -364,6 +370,8 @@ export async function runCodexFamiliar(
         registration.reviewModel,
         registration.verificationBlockers,
       );
+
+    tool = await startReviewTool(review, registration);
 
     // expiry cancels report setup and startup and prevents dispatch
     startup = setTimeout(() => {
@@ -471,6 +479,10 @@ export async function runCodexFamiliar(
         cwd: prepared?.cwd ?? process.cwd(),
         memoryDirectories: [],
         lean,
+        findingsTool: tool && {
+          url: tool.url,
+          authorization: tool.authorization,
+        },
         reviewControlDirectory,
         reviewDenied: denied,
         signal: abort.signal,
@@ -506,8 +518,15 @@ export async function runCodexFamiliar(
       nativeErrorCode = result.nativeErrorCode;
 
       if (readOnlyReview) {
-        answer = result.reviewAnswer?.text ?? '';
-        answerModel = result.reviewAnswer?.model;
+        const taken = tool?.take();
+        fromTool = !!taken;
+        answer = taken?.answer ?? result.reviewAnswer?.text ?? '';
+
+        answerModel = taken
+          ? result.reviewReports?.findLast((call) =>
+              isDeepStrictEqual(call.arguments, taken.arguments),
+            )?.model
+          : result.reviewAnswer?.model;
 
         if (status === 'completed') {
           if (!answer) failure ??= 'Codex completed without a final answer.';
@@ -610,6 +629,8 @@ export async function runCodexFamiliar(
         nativeErrorCode &&
         `Codex error code: ${nativeErrorCode}`,
       failure,
+      // the saved answer is the accepted call, which the native report doesn't show
+      fromTool && !review && status === 'completed' && answer,
       stopped && failure !== stoppedBeforeTurn && 'Codex familiar stopped.',
       suspension(),
     ]
@@ -642,6 +663,7 @@ export async function runCodexFamiliar(
   } finally {
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
+    await tool?.close();
     await closeReport(file);
   }
 }

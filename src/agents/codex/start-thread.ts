@@ -32,7 +32,7 @@ export async function startThread(
     config: {
       ...answer?.config,
       ...(isolated && {
-        ...withoutMcp(await readConfig(rpc, cwd)),
+        ...withoutMcp(await readConfig(rpc, cwd), options.findingsTool),
         ...(await withoutSpells(rpc, cwd)),
       }),
       ...review?.config,

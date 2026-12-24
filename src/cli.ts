@@ -88,7 +88,7 @@ Delegated tasks (use the familiar prefix supplied in the current Witch context):
                       report a native Claude task as a familiar; read its prompt from stdin
   --familiar-codex <name> --report-file <file> [--lean] -- <native app-server options>
                       report a Codex task as a familiar; read its prompt from stdin
-  --lean              start a Claude or Codex familiar without MCP servers or the spell catalog
+  --lean              start a Claude or Codex familiar without the spell catalog or any MCP server but a review's findings tool
                       Codex disables every spell. Claude runs without hooks. Plan reviews use this mode automatically.
   --opencode-homes <dir> --familiar-opencode <name> --report-file <file> -- --model <model> [--effort <effort>]
                       report a read-only opencode task on an OpenRouter model as a familiar; read its prompt from stdin.

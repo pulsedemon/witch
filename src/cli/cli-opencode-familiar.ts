@@ -40,8 +40,10 @@ import {
   startupDeadlineMs,
   stdinPrompt,
   watchSuspension,
+  startReviewTool,
 } from './familiar-run.js';
 import type { PlanReview } from './plan-review.js';
+import type { FindingsTool } from '../core/review/findings-tool.js';
 import { findingsResend } from '../core/review/review.js';
 
 /** the wrapper owns the server, agent and permissions. a familiar chooses only a model `provider` lists and its variant. */
@@ -161,8 +163,13 @@ function providerFamiliar(provider: FamiliarProvider) {
     let creditRefused = false as boolean;
     /** a reasoning-only message supersedes earlier text but contributes no text of its own. */
     let answer: { message?: string; texts: string[] } = { texts: [] };
+    let tool: FindingsTool | undefined;
+    /** the answer of the findings call accepted in the latest run, which a run without one leaves unset. */
+    let reported: string | undefined;
 
     const answerText = () => {
+      if (reported !== undefined) return reported;
+
       const text = answer.texts.join('\n\n');
 
       return text.trim() ? text : '';
@@ -231,6 +238,8 @@ function providerFamiliar(provider: FamiliarProvider) {
           registration.reviewModel,
           registration.verificationBlockers,
         );
+
+      tool = await startReviewTool(review, registration);
 
       timer = setTimeout(
         () =>
@@ -306,6 +315,7 @@ function providerFamiliar(provider: FamiliarProvider) {
         provider: local ? { ...provider, body: local.body } : provider,
         denied: [control, ...denied],
         signal: abort.signal,
+        findings: tool && { url: tool.url, authorization: tool.authorization },
       });
 
       const { child, exit, client } = server;
@@ -560,6 +570,7 @@ function providerFamiliar(provider: FamiliarProvider) {
 
       reports.push(progress);
       await duringRun(ended.promise);
+      reported = tool?.take()?.answer;
       const text = answerText();
 
       const resend =
@@ -572,6 +583,7 @@ function providerFamiliar(provider: FamiliarProvider) {
       if (resend) {
         status = 'failed';
         answer = { texts: [] };
+        reported = undefined;
         ended = Promise.withResolvers<void>();
         await verify();
         checkDeadline?.();
@@ -579,6 +591,7 @@ function providerFamiliar(provider: FamiliarProvider) {
         // the stream can finish the resend before its POST returns. only an earlier failure should end the wait
         void client.prompt(session, resend, abort.signal).catch(ended.reject);
         await duringRun(ended.promise);
+        reported = tool?.take()?.answer;
       }
     } catch (error) {
       checkDeadline?.();
@@ -592,6 +605,8 @@ function providerFamiliar(provider: FamiliarProvider) {
       await server?.stop().catch((error: unknown) => {
         failure ??= `Could not stop opencode: ${errorMessage(error)}`;
       });
+
+      await tool?.close();
     }
 
     try {
