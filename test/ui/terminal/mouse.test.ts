@@ -7,6 +7,7 @@ import type { Cell, Pointer } from '../../../src/ui/terminal/mouse.js';
 import {
   MouseInput,
   captureMouse,
+  followVisibility,
   releaseMouse,
   usePointer,
 } from '../../../src/ui/terminal/mouse.js';
@@ -273,36 +274,37 @@ test('a visibility state other than 2 counts as visible', () => {
   assert.deepEqual(visible, [false, true, true]);
 });
 
-test('a bracketed paste reaches Ink whole, reports inside it included, and reports after it still parse', () => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+test('a hidden pane holds animations and asks for its visibility every 2 seconds until a report shows it', () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   const found = input();
-  const visible: boolean[] = [];
-  found.mouse.on('visible', (shown: boolean) => visible.push(shown));
-  const paste = `\u001b[200~a\u001b[?999;2n${press}\u001b[201~`;
+  const asked: string[] = [];
+  const held: boolean[] = [];
 
-  for (const chunk of [paste.slice(0, 3), paste.slice(3, -3), paste.slice(-3)])
-    found.source.emit('data', chunk);
+  const stop = followVisibility(
+    found.mouse,
+    (data) => asked.push(data),
+    (hold) => held.push(hold),
+  );
 
-  found.source.emit('data', '\u001b[?999;2n' + press + release);
-  vi.advanceTimersByTime(100);
-  assert.equal(found.read.join(''), paste);
-  assert.deepEqual(visible, [false]);
-  assert.deepEqual(found.pointer, pair);
-});
+  try {
+    found.source.emit('data', '\u001b[?999;2n');
+    vi.advanceTimersByTime(1999);
+    assert.deepEqual(asked, []);
+    vi.advanceTimersByTime(2001);
+    assert.deepEqual(asked, ['\u001b[?998n', '\u001b[?998n']);
+    found.source.emit('data', '\u001b[?999;1n');
+    vi.advanceTimersByTime(10_000);
+    assert.equal(asked.length, 2);
+    assert.deepEqual(held, [true, false]);
+    found.source.emit('data', '\u001b[?999;2n');
+  } finally {
+    stop();
+  }
 
-test('a paste marker whose prefix expired before its end still opens or closes the paste Ink reads', () => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-  const found = input();
-  const visible: boolean[] = [];
-  found.mouse.on('visible', (shown: boolean) => visible.push(shown));
-  found.source.emit('data', '\u001b[200');
-  vi.advanceTimersByTime(30);
-  found.source.emit('data', '~a\u001b[?999;2n\u001b[201');
-  vi.advanceTimersByTime(30);
-  found.source.emit('data', '~\u001b[?999;2n' + press + release);
-  assert.equal(found.read.join(''), '\u001b[200~a\u001b[?999;2n\u001b[201~');
-  assert.deepEqual(visible, [false]);
-  assert.deepEqual(found.pointer, pair);
+  vi.advanceTimersByTime(10_000);
+  assert.equal(asked.length, 2);
+  found.source.emit('data', '\u001b[?999;1n');
+  assert.deepEqual(held, [true, false, true]);
 });
 
 test('non-mouse escape sequences pass through unchanged', () => {

@@ -43,7 +43,12 @@ import { StateStore } from './persistence/store.js';
 import { App } from './ui/App.js';
 import { Graphics } from './ui/transcript/images.js';
 import { clickTarget } from './ui/links.js';
-import { MouseInput, captureMouse, releaseMouse } from './ui/terminal/mouse.js';
+import {
+  MouseInput,
+  captureMouse,
+  followVisibility,
+  releaseMouse,
+} from './ui/terminal/mouse.js';
 import { holdAnimations } from './ui/useTick.js';
 import type { Cell, Pointer } from './ui/terminal/mouse.js';
 import { Screen, recorded } from './ui/terminal/screen.js';
@@ -309,7 +314,7 @@ export async function runWitch(
   };
 
   stdin.on('hover', hover);
-  stdin.on('visible', (visible: boolean) => holdAnimations(!visible));
+  followVisibility(stdin, (data) => process.stdout.write(data), holdAnimations);
 
   stdin.on('pointer', (pointer: Pointer, cell: Cell) => {
     hover(cell);

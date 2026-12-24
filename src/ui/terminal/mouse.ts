@@ -9,18 +9,17 @@ import type { ElementMetrics } from 'ink';
  */
 export const captureMouse = '\u001b[?1003h\u001b[?1006h\u001b[?2033h';
 export const releaseMouse = '\u001b[?2033l\u001b[?1006l\u001b[?1003l';
+/** asks for one visibility report. */
+const askVisibility = '\u001b[?998n';
+/** how often a pane held as hidden asks again, so a report lost to a split read or taken from pasted text can't hold it. */
+const recheckVisibility = 2000;
 /** how long after a press another on its cell still counts with it, as a double or triple click. */
 const repeatWithin = 500;
-
-const report =
-  // eslint-disable-next-line no-control-regex
-  /\u001b\[<(\d+);(\d+);(\d+)([Mm])|\u001b\[\?999;(\d+)n|\u001b\[20([01])~/g;
-
-const pasteStart = '\u001b[200~';
-const pasteEnd = '\u001b[201~';
+// eslint-disable-next-line no-control-regex
+const report = /\u001b\[<(\d+);(\d+);(\d+)([Mm])|\u001b\[\?999;(\d+)n/g;
 // reject each Escape run once to keep non-mouse input linear
 // eslint-disable-next-line no-control-regex
-const partial = /(?<!\u001b)\u001b+\[?$|\u001b\[(?:[<?][\d;]*|2\d{0,2})$/;
+const partial = /(?<!\u001b)\u001b+\[?$|\u001b\[[<?][\d;]*$/;
 
 export interface Cell {
   /** zero-based cell. */
@@ -51,7 +50,6 @@ interface Source {
  * vertical wheel steps emit `wheel` with the row delta (-1 up, 1 down) and cell.
  * other reports emit `hover` with the cell and whether no button is held.
  * visibility reports emit `visible` with whether the pane may be seen, which any state but 2, not visible, allows.
- * a bracketed paste reaches Ink whole, so pasted bytes that look like a report stay text.
  * ambiguous escape prefixes wait 20 ms for mouse input before reaching Ink.
  */
 export class MouseInput extends EventEmitter {
@@ -63,9 +61,6 @@ export class MouseInput extends EventEmitter {
   /** the cell still eligible for a click on release. */
   private pressed: Cell | undefined;
   private lastPress: { cell: Cell; at: number; count: number } | undefined;
-  private pasting = false;
-  /** the end of what Ink read, where a paste marker's expired prefix waits for the rest that Ink still joins to it. */
-  private forwarded = '';
 
   constructor(private readonly source: Source) {
     super();
@@ -88,8 +83,6 @@ export class MouseInput extends EventEmitter {
       clearTimeout(this.escapeTimer);
       this.escapeTimer = undefined;
       this.pending = '';
-      this.pasting = false;
-      this.forwarded = '';
     }
 
     this.source.setRawMode(mode);
@@ -101,11 +94,6 @@ export class MouseInput extends EventEmitter {
 
   unref(): void {
     this.source.unref();
-  }
-
-  private forward(text: string): void {
-    this.text += text;
-    this.forwarded = (this.forwarded + text).slice(-pasteStart.length);
   }
 
   private cancelPress(): void {
@@ -122,7 +110,7 @@ export class MouseInput extends EventEmitter {
     if (this.pending && !/[<?]/.test(this.pending)) {
       this.escapeTimer = setTimeout(() => {
         this.escapeTimer = undefined;
-        this.forward(this.pending);
+        this.text += this.pending;
         this.pending = '';
         this.emit('readable');
       }, 20);
@@ -133,31 +121,14 @@ export class MouseInput extends EventEmitter {
     data = data.slice(0, data.length - this.pending.length);
     let end = 0;
 
-    for (const marker of [pasteStart, pasteEnd])
-      for (let split = 1; split < marker.length; split++)
-        if (
-          this.forwarded.endsWith(marker.slice(0, split)) &&
-          data.startsWith(marker.slice(split))
-        )
-          this.pasting = marker === pasteStart;
-
     for (const match of data.matchAll(report)) {
-      const [, code, x, y, kind, visibility, paste] = match;
-
-      // the paste markers and everything between them stay in the text Ink reads
-      if (paste) {
-        this.pasting = paste === '0';
-
-        continue;
-      }
-
-      if (this.pasting) continue;
-
-      this.forward(data.slice(end, match.index));
+      this.text += data.slice(end, match.index);
       end = match.index + match[0].length;
 
       // the keys before a report reach Ink first, so a Cmd+C after a drag in the same read copies what it selected
       if (this.text) this.emit('readable');
+
+      const [, code, x, y, kind, visibility] = match;
 
       if (visibility) {
         this.emit('visible', visibility !== '2');
@@ -215,10 +186,41 @@ export class MouseInput extends EventEmitter {
       }
     }
 
-    this.forward(data.slice(end));
+    this.text += data.slice(end);
 
     if (this.text) this.emit('readable');
   }
+}
+
+/** holds animations while the terminal reports the pane hidden, asking again until it reports the pane visible. */
+export function followVisibility(
+  input: MouseInput,
+  write: (data: string) => void,
+  hold: (held: boolean) => void,
+): () => void {
+  let recheck: ReturnType<typeof setInterval> | undefined;
+
+  const stop = () => {
+    clearInterval(recheck);
+    recheck = undefined;
+  };
+
+  const visible = (shown: boolean) => {
+    hold(!shown);
+    stop();
+
+    if (shown) return;
+
+    recheck = setInterval(() => write(askVisibility), recheckVisibility);
+    recheck.unref();
+  };
+
+  input.on('visible', visible);
+
+  return () => {
+    input.off('visible', visible);
+    stop();
+  };
 }
 
 function useMouse<T extends unknown[]>(
