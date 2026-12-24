@@ -439,3 +439,119 @@ test('peer answers from the ledger get their own role and join the model and day
     ]);
   }
 });
+
+test('opencode totals count measured steps by model and run end, with independent cost coverage', async () => {
+  const root = await scratch('opencode-usage-');
+  const state = join(root, 'custom');
+  const directory = join(state, 'opencode');
+  await mkdir(directory, { recursive: true });
+
+  const row = {
+    at: inside(10),
+    model: 'alpha',
+    requests: 3,
+    uncached: 15,
+    write: 5,
+    read: 20,
+    output: 13,
+    thinking: 3,
+    unmeasured: 0,
+    missingCosts: 0,
+    usd: 0.04,
+  };
+
+  const empty = {
+    ...row,
+    requests: 0,
+    uncached: 0,
+    write: 0,
+    read: 0,
+    output: 0,
+    thinking: 0,
+    usd: 0,
+  };
+
+  await writeFile(
+    join(directory, 'usage.jsonl'),
+    [
+      JSON.stringify({ ...row, at: before }),
+      JSON.stringify({ at: inside(9), model: 'bad' }),
+      '{"at":"cut',
+      JSON.stringify(row),
+      JSON.stringify({ ...empty, unmeasured: 2, missingCosts: 1, usd: 0.01 }),
+      JSON.stringify({
+        ...empty,
+        model: 'beta',
+        requests: 1,
+        uncached: 10,
+        usd: 0.001,
+      }),
+      JSON.stringify({ ...empty, model: 'gamma', requests: 1, uncached: 5 }),
+      JSON.stringify({ ...empty, model: 'none' }),
+      JSON.stringify({ ...empty, model: 'delta', unmeasured: 1, usd: 0.009 }),
+      JSON.stringify({ ...empty, model: 'delta', unmeasured: 1, usd: 0.001 }),
+    ].join('\n'),
+  );
+
+  const { stdout } = await execute(
+    process.execPath,
+    [
+      '--import',
+      import.meta.resolve('tsx'),
+      script,
+      '--state-dir',
+      state,
+      '--since',
+      '2026-11-10',
+    ],
+    { env: { ...process.env, HOME: root, TZ: 'UTC' } },
+  );
+
+  const rows = stdout
+    .split('\n')
+    .map((line) => line.trim().replace(/\s+/g, ' '));
+
+  for (const expected of [
+    'opencode alpha 3 15 5 20 13 23% 50%',
+    'opencode beta 1 10 0 0 0 - 0%',
+    'opencode familiar 5 30 5 20 13 23% 36%',
+    '2026-11-20 opencode 5 30 5 20 13 23% 36%',
+    'alpha $0.05 1 2 1',
+    'beta <$0.01 0 0 0',
+    'gamma $0.00 0 0 0',
+    'none - 0 0 1',
+    'delta $0.01 0 2 2',
+  ])
+    assert.ok(rows.includes(expected), stdout);
+
+  assert.doesNotMatch(stdout, /bad/);
+});
+
+test('an unreadable opencode ledger is reported and the other totals still print', async () => {
+  const root = await scratch('opencode-unreadable-');
+  const state = join(root, 'custom');
+  await mkdir(state, { recursive: true });
+  await writeFile(join(state, 'opencode'), '');
+
+  await writeFile(
+    join(state, 'peer-answer-usage.jsonl'),
+    `\n${answer(inside(10), 'claude', 'claude-o', 40)}`,
+  );
+
+  const { stdout, stderr } = await execute(
+    process.execPath,
+    [
+      '--import',
+      import.meta.resolve('tsx'),
+      script,
+      '--state-dir',
+      state,
+      '--since',
+      '2026-11-10',
+    ],
+    { env: { ...process.env, HOME: root, TZ: 'UTC' } },
+  );
+
+  assert.match(stderr, /could not read opencode\/usage\.jsonl: ENOTDIR/);
+  assert.match(stdout, /claude peer answer +1 +10 +20 +70 +40 /);
+});

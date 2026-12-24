@@ -1,5 +1,6 @@
 /** the scripted fault a plan review test launches the wrapper with. */
 export type Fault =
+  | 'reject-usage'
   | 'malformed'
   | 'drifted-keys'
   | 'empty-reply'

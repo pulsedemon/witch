@@ -142,7 +142,7 @@ function stall(stage) {
 
 function run() {
   if (local && mode === 'local-expired') {
-    // The verified instance expires just before inference. With JIT the server
+    // the verified instance expires just before inference. with JIT the server
     // could silently substitute a short-context model and return a valid answer.
     const config = `${process.env.HOME}/.lmstudio/.internal/http-server-config.json`;
 
@@ -158,6 +158,69 @@ function run() {
       return;
     }
   }
+
+  const first = {
+    assistantMessageID: 'msg_1',
+    tokens: { input: 7, output: 3, reasoning: 1, cache: { read: 5, write: 2 } },
+    cost: 0.01,
+  };
+
+  if (mode === 'usage' || local) {
+    if (prompts === 1) {
+      emit('session.step.ended', { ...first, sessionID: 'ses_other' });
+      emit('session.usage.updated', first);
+      emit('session.step.ended', first);
+
+      emit('session.step.ended', {
+        ...first,
+        tokens: {
+          input: 3,
+          output: 1,
+          reasoning: 0,
+          cache: { read: 3, write: 0 },
+        },
+      });
+    } else {
+      emit('session.step.ended', {
+        assistantMessageID: 'msg_3',
+        tokens: {
+          input: 5,
+          output: 6,
+          reasoning: 2,
+          cache: { read: 12, write: 3 },
+        },
+        cost: 0.02,
+      });
+    }
+  }
+
+  if (mode === 'partial') {
+    emit('session.step.failed', { cost: 0.001 });
+    emit('session.step.failed', { cost: 'unknown', tokens: 'unknown' });
+
+    emit('session.step.ended', {
+      cost: 0,
+      tokens: {
+        input: 0,
+        output: 0,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+    });
+
+    emit('session.step.ended', {
+      tokens: {
+        input: 0,
+        output: 4,
+        reasoning: 2,
+        cache: { read: 0, write: 0 },
+      },
+    });
+  }
+
+  if (mode === 'failed') emit('session.step.failed', first);
+
+  if (mode === 'stop-after-step') emit('session.step.ended', first);
 
   // a second prompt asks the reviewer to resend its findings
   if (prompts > 1) {
@@ -190,6 +253,8 @@ function run() {
     id: 'call_1',
     input: { path: `${process.cwd()}/notes.txt` },
   });
+
+  if (mode === 'stop-after-step') return;
 
   emit('session.text.ended', {
     assistantMessageID: 'msg_1',

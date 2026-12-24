@@ -29,6 +29,41 @@ import { exists, within, written } from '../fixtures/within.js';
 const signaled = (path: string, signal: AbortSignal) =>
   written(path, async () => (await readFile(path)).length > 0, signal);
 
+test('an opencode usage write failure preserves the settled review receipt', async (t) => {
+  const { errors, receipt, outcome, stdout, updates } = await launch(
+    t,
+    'opencode',
+    'reject-usage',
+  );
+
+  const stderr = await errors(0);
+  const saved = await readFile(receipt, 'utf8');
+
+  assert.ok(
+    stderr.includes(`usage write refused after ${JSON.stringify(saved)}`),
+    stderr,
+  );
+
+  const staged = updates.at(-1);
+  assert.equal(staged?.status, 'completed');
+  assert.equal(staged.report, saved);
+
+  assert.deepEqual(await outcome(0), {
+    planSha256,
+    runtime: 'opencode',
+    model: model.opencode,
+    status: 'completed',
+    findings: [finding],
+  });
+
+  assert.equal(
+    stdout()
+      .split('\n')
+      .findLast((line) => line.startsWith('{')),
+    saved,
+  );
+});
+
 for (const runtime of ['claude', 'codex', 'opencode', 'local'] as const) {
   test(`${runtime} reviews the frozen draft with read-only settings and reports validated findings`, async (t) => {
     const { checkout, outcome, receipt, stdout, root } = await launch(

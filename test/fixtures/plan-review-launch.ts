@@ -534,12 +534,13 @@ export async function launch(
     WITCH_FAMILIAR_FIXTURE: claudeMode,
   };
 
-  // Every local case needs the child-only LM Studio preload, including ordinary fault cases.
+  // every local case needs the child-only LM Studio preload, including ordinary fault cases.
   const child: Wrapper =
     runtime !== 'local' &&
     fault &&
     !probe &&
     !deadline &&
+    fault !== 'reject-usage' &&
     fault !== 'stopped' &&
     fault !== 'host-lost'
       ? reviewInProcess(args, cwd, env)
@@ -550,6 +551,9 @@ export async function launch(
             cliDeadlineHook('inbox-posted'),
             ...(runtime === 'local'
               ? ['--import', fixture('lm-studio.mjs')]
+              : []),
+            ...(fault === 'reject-usage'
+              ? ['--import', fixture('reject-usage.mjs')]
               : []),
             ...(probe ? ['--import', fixture('plan-review-probe.mjs')] : []),
             ...(deadline ? ['--import', cliDeadlineHook(deadline)] : []),
@@ -696,7 +700,7 @@ function reviewInProcess(
       opencodeHomes,
     } = parseCommand(args).familiar!;
 
-    // Never let an in-process fixture reach the developer's LM Studio server.
+    // never let an in-process fixture reach the developer's LM Studio server.
     assert.ok(
       runtime !== 'local',
       'Local plan reviews need the LM Studio preload.',
