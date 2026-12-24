@@ -56,7 +56,8 @@ import {
   usePointer,
 } from './terminal/mouse.js';
 import type { Cell } from './terminal/mouse.js';
-import { transcriptViewport } from './transcript/viewport.js';
+import { scrollTarget, transcriptViewport } from './transcript/viewport.js';
+import type { TranscriptViewport } from './transcript/viewport.js';
 import { visibleRows } from './transcript/visible-rows.js';
 import { useSelection } from './useSelection.js';
 import { Activity } from './status/Activity.js';
@@ -83,6 +84,14 @@ import { wrapSourceLines } from './wrap.js';
 const unwatched = () => () => {};
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const queueRowLimit = 4096;
+
+/** rows the reminder and the pinned diff header take above the transcript. */
+function reservedRows({
+  pinned,
+  header,
+}: Pick<TranscriptViewport, 'pinned' | 'header'>): number {
+  return Number(pinned) + Number(header !== undefined);
+}
 
 /** bound the text Ink measures on every redraw. Ink clips the marker and prompt together. */
 function queuedPrompt(prompt: string, width: number) {
@@ -511,6 +520,7 @@ export function App({
 
   const {
     pinned,
+    header,
     newMessages,
     queueRows,
     height: transcriptHeight,
@@ -569,16 +579,13 @@ export function App({
 
   /** scrolls from the latest position, so two page keys in one read move two pages. */
   const scrollBy = (rows: number, page = false) => {
-    const { top, maxTop, height } = viewport(topRef.current, seenRef.current);
-
-    const next = Math.min(
-      maxTop,
-      Math.max(0, top + rows * (page ? height : 1)),
-    );
+    const current = viewport(topRef.current, seenRef.current);
+    const { top, followTop } = current;
+    const next = scrollTarget(current, rows, page);
 
     // an anchored view can reach the bottom after output shrinks without resuming follow mode
-    if (next !== top || (next === maxTop && topRef.current !== null))
-      setTop(next === maxTop ? null : (transcript.anchorAt(next) ?? null));
+    if (next !== top || (next === followTop && topRef.current !== null))
+      setTop(next === followTop ? null : (transcript.anchorAt(next) ?? null));
 
     return next !== top;
   };
@@ -643,7 +650,7 @@ export function App({
 
       return {
         ...current,
-        originShift: Number(current.pinned) - Number(pinned),
+        originShift: reservedRows(current) - reservedRows({ pinned, header }),
       };
     },
     scrollBy,
@@ -1187,6 +1194,7 @@ export function App({
             Earlier messages shown here are outside the agent's context.
           </Text>
         )}
+        {header !== undefined && <Text wrap="truncate-end">{header}</Text>}
         <Box ref={transcriptBox} height={transcriptHeight} overflow="hidden">
           <Text>
             {state.items.length
