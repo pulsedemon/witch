@@ -243,7 +243,7 @@ export function delegationPage(
     ] as const
   ).map(([label, kind, tier]) => ({
     label,
-    placed: localCapacityModel(policy, catalog, kind, tier),
+    placed: localCapacityModel(policy, catalog, kind, tier, accounts, now),
   }));
 
   const takes = capacity.filter(({ placed }) => !('refused' in placed));

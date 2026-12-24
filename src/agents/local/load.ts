@@ -129,18 +129,16 @@ type Rows = Awaited<ReturnType<typeof downloadRows>>;
  */
 export async function coldRefusals(
   models: readonly string[],
-  signal?: AbortSignal,
+  signal: AbortSignal,
   host: LocalHost = localHost,
 ): Promise<Record<string, string>> {
   if (!models.length) return {};
 
-  const wait = AbortSignal.any([
-    ...(signal ? [signal] : []),
-    AbortSignal.timeout(localListWait),
-  ]);
-
   try {
-    const rows = await interruptibleRead(() => downloadRows(host, wait), wait);
+    const rows = await interruptibleRead(
+      () => downloadRows(host, signal),
+      signal,
+    );
 
     return Object.fromEntries(
       models.flatMap((model) => {

@@ -2,7 +2,11 @@ import { nativeExecutable } from '../../agents/executable.js';
 import { checkLocalConnection } from '../../agents/local/connection.js';
 import { coldRefusals } from '../../agents/local/load.js';
 import { localHost, type MemoryPressure } from '../../agents/local/host.js';
-import { localFamilies, localServer } from '../../agents/local/models.js';
+import {
+  localFamilies,
+  localListWait,
+  localServer,
+} from '../../agents/local/models.js';
 import {
   checkOpencodeConnection,
   opencodeConnected,
@@ -73,6 +77,8 @@ export async function checkConnections(
   // Give the optional probe its own budget starting alongside discovery.
   const deadline = AbortSignal.timeout(500);
   const wait = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  // discovery and the cold-launch check share one budget, so a stalled CLI can't hold back the OpenRouter result
+  const budget = AbortSignal.timeout(localListWait);
 
   const pressure = interruptibleRead(
     () => localHost.pressure(wait),
@@ -90,12 +96,21 @@ export async function checkConnections(
 
   const localPressure = local?.models.length ? await pressure : undefined;
 
+  // only the automatic cheap lookup reads a cold launch's refusal, and only while pressure is normal
+  const cold =
+    localPressure === 'normal'
+      ? (local?.cold.filter((id) => id === localFamilies.coder) ?? [])
+      : [];
+
   return {
     opencode,
     local: local?.models,
     localRefused: local && {
       ...local.refused,
-      ...(await coldRefusals(local.cold, signal)),
+      ...(await coldRefusals(
+        cold,
+        signal ? AbortSignal.any([signal, budget]) : budget,
+      )),
     },
     localPressure,
   };

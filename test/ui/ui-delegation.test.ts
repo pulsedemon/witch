@@ -888,6 +888,26 @@ test('the page names the automatic cheap investigation exception only while rout
   }
 });
 
+test('the page says local takes no capacity work while its usage refusal stands', () => {
+  const view = routingView(
+    { agents: [], models: [], latest: {} },
+    { opencode: true, local: ['qwen3.5-4b-mlx'], localPressure: 'normal' },
+    () => true,
+  );
+
+  const page = (accounts: Parameters<typeof delegationPage>[2]) =>
+    delegationPage(defaultPolicy, view.catalog, accounts, view.installed, 0);
+
+  assert.match(page({}), /can take routine investigations without a rule/);
+
+  const ranOut = page({
+    local: { limits: [], exhausted: [{ at: 0, balance: null }] },
+  });
+
+  assert.doesNotMatch(ranOut, /can take/);
+  assert.match(ranOut, /local ran out of usage/);
+});
+
 test('a stored policy keeps the default review effort of each runtime it does not set', async () => {
   const directory = `${await scratch('witch-delegation-')}/delegation`;
   const store = await DelegationStore.open(directory);

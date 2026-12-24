@@ -232,13 +232,19 @@ export function localCapacityModel(
   policy: Policy,
   catalog: Catalog,
   kind: Work,
-  tier?: Tier,
+  tier: Tier | undefined,
+  accounts: Readonly<Record<string, AccountReading>>,
+  now: number,
 ): { model: string } | { refused: string; rule?: true } {
   if (policy.work[kind] !== undefined)
     return { refused: 'saved rules place that work', rule: true };
 
   if (catalog.localPressure === 'critical')
     return { refused: 'macOS reports critical memory pressure' };
+
+  const out = outOfUsage('local', accounts.local, undefined, now);
+
+  if (out) return { refused: out };
 
   const preferred = policyFamily('local', policy, catalog, kind, tier);
 
@@ -1162,7 +1168,8 @@ function placement({
       sitOut.includes('local') ||
       !installed.includes('local') ||
       !familiarOnly.includes('local') ||
-      'refused' in localCapacityModel(policy, catalog, work, tier)
+      'refused' in
+        localCapacityModel(policy, catalog, work, tier, accounts, now)
     )
       return;
 

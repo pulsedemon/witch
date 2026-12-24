@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { errorMessage } from '../../errors.js';
 import { localServer } from './models.js';
@@ -60,10 +61,23 @@ export const localHost: LocalHost = {
   },
 
   async run(args, signal) {
-    try {
-      const { stdout } = await execute('lms', args, { cwd: homedir(), signal });
+    const options = { cwd: homedir(), signal };
 
-      return stdout;
+    try {
+      try {
+        return (await execute('lms', args, options)).stdout;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+
+        // a familiar's shell can lack the PATH entry LM Studio's installer adds elsewhere
+        return (
+          await execute(
+            join(homedir(), '.lmstudio', 'bin', 'lms'),
+            args,
+            options,
+          )
+        ).stdout;
+      }
     } catch (error) {
       signal.throwIfAborted();
 

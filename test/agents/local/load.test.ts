@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import * as files from 'node:fs/promises';
 import { join } from 'node:path';
 import { beforeEach, onTestFinished, test, vi } from 'vitest';
+import { localHost } from '../../../src/agents/local/host.js';
 import {
   coldRefusals,
   ensureLoaded,
@@ -139,16 +140,36 @@ test('a cold launch is refused up front when the CLI is missing or its inventory
   );
 
   const stalled = new AbortController();
-  vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(stalled.signal);
 
   const pending = coldRefusals(
     [model],
-    signal,
+    stalled.signal,
     host(() => new Promise(() => {})),
   );
 
   stalled.abort(new Error('timed out'));
   assert.deepEqual(await pending, { [model]: 'timed out' });
+});
+
+test("the CLI runs from LM Studio's install directory when PATH lacks it, and a missing CLI says so", async () => {
+  const bin = await scratch('witch-path-');
+  vi.stubEnv('PATH', bin);
+
+  await assert.rejects(
+    localHost.run(['ls'], signal),
+    /Install lms and put it on PATH/,
+  );
+
+  const install = join(await studioHome(), '.lmstudio', 'bin');
+  await files.mkdir(install, { recursive: true });
+  await files.writeFile(join(install, 'lms'), '#!/bin/sh\necho "$@"\n');
+  await files.chmod(join(install, 'lms'), 0o755);
+  vi.stubEnv('HOME', join(install, '..', '..'));
+
+  assert.equal(
+    (await localHost.run(['ls', '--json'], signal)).trim(),
+    'ls --json',
+  );
 });
 
 test('JIT cannot start a cold load or bypass verification after a settings change', async () => {

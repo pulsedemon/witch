@@ -198,46 +198,77 @@ test('a stalled pressure probe cannot withhold either connection result', async 
   }
 });
 
-test('a cold model keeps its listing and carries the CLI refusal beside the loaded-instance ones', async () => {
+const coder = 'qwen/qwen3-coder-next';
+
+/** discovery lists these, with `cold` loaded on demand, and the CLI behaving as `run` says. */
+async function connections(
+  cold: string[],
+  pressure: 'normal' | 'warning',
+  run: () => Promise<string>,
+) {
   vi.spyOn(hosted, 'checkOpencodeConnection').mockResolvedValue(true);
-  vi.spyOn(localHost, 'pressure').mockResolvedValue('normal');
+  vi.spyOn(localHost, 'pressure').mockResolvedValue(pressure);
 
   vi.spyOn(discovery, 'checkLocalConnection').mockResolvedValue({
-    models: [qwen, laguna],
-    refused: { [laguna]: 'context too short' },
-    cold: [qwen],
+    models: [qwen, coder],
+    refused: { [qwen]: 'context too short' },
+    cold,
   });
 
-  const run = vi
-    .spyOn(localHost, 'run')
-    .mockRejectedValue(
-      new Error('A cold local launch needs the LM Studio CLI.'),
-    );
+  const spy = vi.spyOn(localHost, 'run').mockImplementation(run);
 
-  const result = await checkConnections();
-  assert.deepEqual(result.local, [qwen, laguna]);
+  return { result: await checkConnections(), calls: spy.mock.calls.length };
+}
+
+test('a cold Coder keeps its listing and carries the CLI refusal beside the loaded-instance ones', async () => {
+  const { result, calls } = await connections([coder], 'normal', async () => {
+    throw new Error('A cold local launch needs the LM Studio CLI.');
+  });
+
+  assert.deepEqual(result.local, [qwen, coder]);
 
   assert.deepEqual(result.localRefused, {
-    [laguna]: 'context too short',
-    [qwen]: 'A cold local launch needs the LM Studio CLI.',
+    [qwen]: 'context too short',
+    [coder]: 'A cold local launch needs the LM Studio CLI.',
   });
 
-  assert.equal(run.mock.calls.length, 1);
+  assert.equal(calls, 1);
 });
 
-test('no cold model means no CLI call', async () => {
-  vi.spyOn(hosted, 'checkOpencodeConnection').mockResolvedValue(true);
-  vi.spyOn(localHost, 'pressure').mockResolvedValue('normal');
+test('the CLI is asked only for a cold Coder under normal pressure', async () => {
+  for (const [cold, pressure] of [
+    [[], 'normal'],
+    [[qwen], 'normal'],
+    [[coder], 'warning'],
+  ] as const) {
+    const { result, calls } = await connections(
+      [...cold],
+      pressure,
+      async () => {
+        throw new Error('unreachable');
+      },
+    );
 
-  vi.spyOn(discovery, 'checkLocalConnection').mockResolvedValue({
-    models: [qwen],
-    refused: {},
-    cold: [],
-  });
+    assert.deepEqual(result.localRefused, { [qwen]: 'context too short' });
+    assert.equal(calls, 0);
+    vi.restoreAllMocks();
+  }
+});
 
-  const run = vi.spyOn(localHost, 'run');
-  assert.deepEqual((await checkConnections()).localRefused, {});
-  assert.equal(run.mock.calls.length, 0);
+test('a stalled CLI inventory cannot hold back the connection result', async () => {
+  const budget = new AbortController();
+
+  vi.spyOn(AbortSignal, 'timeout')
+    .mockReturnValueOnce(new AbortController().signal)
+    .mockReturnValueOnce(budget.signal);
+
+  const pending = connections([coder], 'normal', () => new Promise(() => {}));
+  await vi.waitFor(() => assert.ok(vi.mocked(localHost.run).mock.calls.length));
+  budget.abort(new Error('budget spent'));
+  const { result } = await pending;
+  assert.equal(result.opencode, true);
+  assert.deepEqual(result.local, [qwen, coder]);
+  assert.equal(result.localRefused?.[coder], 'budget spent');
 });
 
 test('availability counts unloaded language models outside the routing allowlist and clears on a failed read', async () => {
