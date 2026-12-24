@@ -44,6 +44,7 @@ import { App } from './ui/App.js';
 import { Graphics } from './ui/transcript/images.js';
 import { clickTarget } from './ui/links.js';
 import { MouseInput, captureMouse, releaseMouse } from './ui/terminal/mouse.js';
+import { holdAnimations } from './ui/useTick.js';
 import type { Cell, Pointer } from './ui/terminal/mouse.js';
 import { Screen, recorded } from './ui/terminal/screen.js';
 import { watchTerminal } from './ui/terminal/terminal.js';
@@ -308,6 +309,7 @@ export async function runWitch(
   };
 
   stdin.on('hover', hover);
+  stdin.on('visible', (visible: boolean) => holdAnimations(!visible));
 
   stdin.on('pointer', (pointer: Pointer, cell: Cell) => {
     hover(cell);

@@ -3,16 +3,19 @@ import { useEffect, useInsertionEffect, useLayoutEffect, useRef } from 'react';
 import { useStdin, useStdout } from 'ink';
 import type { ElementMetrics } from 'ink';
 
-/** button reports and all motion, with SGR coordinates. Shift+drag still selects text natively. */
-export const captureMouse = '\u001b[?1003h\u001b[?1006h';
-export const releaseMouse = '\u001b[?1006l\u001b[?1003l';
+/**
+ * button reports and all motion, with SGR coordinates, and whether the pane can be seen, which an unfocused split still
+ * can. Shift+drag still selects text natively.
+ */
+export const captureMouse = '\u001b[?1003h\u001b[?1006h\u001b[?2033h';
+export const releaseMouse = '\u001b[?2033l\u001b[?1006l\u001b[?1003l';
 /** how long after a press another on its cell still counts with it, as a double or triple click. */
 const repeatWithin = 500;
 // eslint-disable-next-line no-control-regex
-const report = /\u001b\[<(\d+);(\d+);(\d+)([Mm])/g;
+const report = /\u001b\[<(\d+);(\d+);(\d+)([Mm])|\u001b\[\?999;([12])n/g;
 // reject each Escape run once to keep non-mouse input linear
 // eslint-disable-next-line no-control-regex
-const partial = /(?<!\u001b)\u001b+\[?$|\u001b\[<[\d;]*$/;
+const partial = /(?<!\u001b)\u001b+\[?$|\u001b\[[<?][\d;]*$/;
 
 export interface Cell {
   /** zero-based cell. */
@@ -42,6 +45,7 @@ interface Source {
  * or motion with no button held cancelled the press.
  * vertical wheel steps emit `wheel` with the row delta (-1 up, 1 down) and cell.
  * other reports emit `hover` with the cell and whether no button is held.
+ * visibility reports emit `visible` with whether the pane may be seen.
  * ambiguous escape prefixes wait 20 ms for mouse input before reaching Ink.
  */
 export class MouseInput extends EventEmitter {
@@ -99,7 +103,7 @@ export class MouseInput extends EventEmitter {
     let data = this.pending + chunk;
     this.pending = partial.exec(data)?.[0] ?? '';
 
-    if (this.pending && !this.pending.includes('<')) {
+    if (this.pending && !/[<?]/.test(this.pending)) {
       this.escapeTimer = setTimeout(() => {
         this.escapeTimer = undefined;
         this.text += this.pending;
@@ -120,7 +124,14 @@ export class MouseInput extends EventEmitter {
       // the keys before a report reach Ink first, so a Cmd+C after a drag in the same read copies what it selected
       if (this.text) this.emit('readable');
 
-      const [, code, x, y, kind] = match;
+      const [, code, x, y, kind, visibility] = match;
+
+      if (visibility) {
+        this.emit('visible', visibility === '1');
+
+        continue;
+      }
+
       // without the Shift, Alt and Ctrl bits; Ghostty reports Cmd+click as a plain click
       const button = Number(code) & ~0b11100;
       const cell = { column: Number(x) - 1, row: Number(y) - 1 };

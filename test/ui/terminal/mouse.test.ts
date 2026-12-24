@@ -249,6 +249,21 @@ test('stalled prefix progress expires at its renewed deadline', () => {
   noMouse(found);
 });
 
+test('visibility reports leave the input as visible events, whole or split across reads', () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const found = input();
+  const visible: boolean[] = [];
+  found.mouse.on('visible', (shown: boolean) => visible.push(shown));
+  found.source.emit('data', 'a\u001b[?999;2nb');
+
+  for (const byte of '\u001b[?999;1n') found.source.emit('data', byte);
+
+  vi.advanceTimersByTime(100);
+  assert.deepEqual(found.read, ['a', 'b']);
+  assert.deepEqual(visible, [false, true]);
+  noMouse(found);
+});
+
 test('non-mouse escape sequences pass through unchanged', () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
@@ -257,6 +272,8 @@ test('non-mouse escape sequences pass through unchanged', () => {
     '\u001b[D',
     '\u001b[27u',
     '\u001b[99;9u',
+    // Ink's reply to its Kitty keyboard query starts like a visibility report
+    '\u001b[?1u',
     '\u001b[200~first\nsecond\u001b[201~',
   ]) {
     const found = input();
@@ -577,13 +594,13 @@ test('raw mode reaches the terminal', () => {
   assert.deepEqual(source.raw, [true, false]);
 });
 
-test('capturing the mouse asks for all motion, in SGR coordinates, and releasing it ends every mode capture began', () => {
+test('capturing the mouse asks for all motion, in SGR coordinates, and visibility reports, and releasing it ends every mode capture began', () => {
   const modes = (sequence: string, end: 'h' | 'l') =>
     [...sequence.matchAll(/\?(\d+)([hl])/g)]
       .filter(([, , kind]) => kind === end)
       .map(([, mode]) => mode)
       .sort();
 
-  assert.deepEqual(modes(captureMouse, 'h'), ['1003', '1006']);
+  assert.deepEqual(modes(captureMouse, 'h'), ['1003', '1006', '2033']);
   assert.deepEqual(modes(releaseMouse, 'l'), modes(captureMouse, 'h'));
 });

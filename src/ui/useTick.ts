@@ -4,10 +4,11 @@ import { useEffect, useState } from 'react';
 export const tickMs = 50;
 const listeners = new Set<(tick: number) => void>();
 let timer: ReturnType<typeof setTimeout> | undefined;
+let held = false;
 const current = () => Math.floor(Date.now() / tickMs);
 
 function wait() {
-  if (timer !== undefined || !listeners.size) return;
+  if (timer !== undefined || !listeners.size || held) return;
 
   timer = setTimeout(
     () => {
@@ -20,6 +21,23 @@ function wait() {
     },
     tickMs - (Date.now() % tickMs),
   );
+}
+
+/** a pane the terminal reports hidden holds every animation on its frame, since nobody sees the frames it would pay for. */
+export function holdAnimations(hold: boolean): void {
+  if (hold === held) return;
+
+  held = hold;
+  clearTimeout(timer);
+  timer = undefined;
+
+  if (hold) return;
+
+  const tick = current();
+
+  for (const listener of listeners) listener(tick);
+
+  wait();
 }
 
 function subscribe(listener: (tick: number) => void) {

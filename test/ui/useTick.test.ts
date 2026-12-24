@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createElement, useState } from 'react';
 import { Box, Text } from 'ink';
 import { test, vi } from 'vitest';
-import { useTick } from '../../src/ui/useTick.js';
+import { holdAnimations, useTick } from '../../src/ui/useTick.js';
 import { show } from '../fixtures/ui.js';
 import { until } from '../fixtures/within.js';
 
@@ -75,4 +75,34 @@ test('animation clocks share one timer, retain their cadence and resume at curre
   }
 
   await until('unmount stops the timer', () => vi.getTimerCount() === 0);
+});
+
+test('a hidden pane holds every clock without a timer, and showing it again resumes at the current time', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  vi.setSystemTime(100_000);
+  const ui = show(createElement(Clock, { every: 1, active: true }));
+  let later: ReturnType<typeof show> | undefined;
+
+  try {
+    await until('the clock starts', () => ui.text() === '1:2000');
+    holdAnimations(true);
+    assert.equal(vi.getTimerCount(), 0);
+    vi.advanceTimersByTime(500);
+    assert.equal(ui.text(), '1:2000');
+    later = show(createElement(Clock, { every: 2, active: true }));
+
+    await until(
+      'a clock mounted while hidden',
+      () => later!.text() === '2:1005',
+    );
+
+    assert.equal(vi.getTimerCount(), 0);
+    holdAnimations(false);
+    await until('the clock resumes', () => ui.text() === '1:2010');
+    assert.equal(vi.getTimerCount(), 1);
+  } finally {
+    holdAnimations(false);
+    later?.unmount();
+    ui.unmount();
+  }
 });
