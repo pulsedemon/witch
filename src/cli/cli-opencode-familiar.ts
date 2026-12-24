@@ -151,7 +151,6 @@ function providerFamiliar(provider: FamiliarProvider) {
     let usage: OpencodeUsage | undefined;
     /** when the run's last execution ended, which dates its usage record. */
     let runEnded: Date | undefined;
-    let idle: { ended: Date | undefined; steps: number } | undefined;
     let server: OpencodeServer | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let registered = false;
@@ -578,9 +577,6 @@ function providerFamiliar(provider: FamiliarProvider) {
         await verify();
         checkDeadline?.();
         abort.signal.throwIfAborted();
-        // a resend that adds no step leaves the run dated by the first response
-        idle = usage && { ended: runEnded, steps: usage.steps };
-        runEnded = undefined;
         // the stream can finish the resend before its POST returns. only an earlier failure should end the wait
         void client.prompt(session, resend, abort.signal).catch(ended.reject);
         await duringRun(ended.promise);
@@ -590,10 +586,7 @@ function providerFamiliar(provider: FamiliarProvider) {
 
       if (!stopped) failure ??= errorMessage(error);
     } finally {
-      runEnded ??=
-        (idle && usage?.steps === idle.steps ? idle.ended : undefined) ??
-        new Date();
-
+      runEnded ??= new Date();
       clearTimeout(timer);
       abort.abort();
 

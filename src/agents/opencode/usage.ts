@@ -87,11 +87,6 @@ export class OpencodeUsage {
     usd: 0,
   };
 
-  /** steps that reached the totals, measured or not. */
-  get steps(): number {
-    return this.totals.requests + this.totals.unmeasured;
-  }
-
   constructor(
     private readonly session: string,
     private readonly runtime: 'opencode' | 'local',

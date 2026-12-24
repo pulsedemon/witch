@@ -408,9 +408,6 @@ const server = createServer((request, response) => {
 
       prompts++;
 
-      // before the response and any event, so the wrapper can't end the run ahead of it
-      if (stage === 'resend') writeFileSync('resend-at', String(Date.now()));
-
       if (mode === `pending-${stage}`) return run();
 
       if (mode === `refused-${stage}`) {

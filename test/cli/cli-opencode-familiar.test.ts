@@ -545,8 +545,6 @@ test('a local findings resend counts reasoning toward its own response limit', a
   );
 
   assert.match(await readFile(f.report, 'utf8'), /7-token response limit/);
-  // the aborted resend is dated by its own end, not the first response's
-  assert.ok((await sinceResend(f)) >= 0);
 });
 
 test('the saved local run deadline stops an unresponsive server with a failed report', async ({
@@ -741,17 +739,6 @@ test('overlapping local wrappers serialize through verification and load once', 
   assert.deepEqual(await second.studioCalls(), [list, list]);
 });
 
-/** the ledger row's end less the moment the fixture received the resend, in ms */
-async function sinceResend(f: { work: string; homes: string }) {
-  const resentAt = Number(await readFile(join(f.work, 'resend-at'), 'utf8'));
-
-  const { at } = JSON.parse(
-    await readFile(join(f.homes, 'usage.jsonl'), 'utf8'),
-  );
-
-  return Date.parse(at) - resentAt;
-}
-
 async function usage(homes: string) {
   const { at, ...record } = JSON.parse(
     await readFile(join(homes, 'usage.jsonl'), 'utf8'),
@@ -886,11 +873,6 @@ test.for(['prompt', 'resend'])(
       (await readFile(f.report, 'utf8')).includes(`503: ${stage} refused`),
       f.output(),
     );
-
-    if (stage === 'resend') {
-      // a refused resend adds no step, so the run keeps the first response's end
-      assert.ok((await sinceResend(f)) <= 0);
-    }
   },
 );
 
