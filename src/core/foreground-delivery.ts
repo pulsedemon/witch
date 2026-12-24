@@ -11,7 +11,12 @@ import type { Pending } from './queue.js';
 import { confirmed, type WorkPhase } from './runtime/balancing.js';
 import { shellCommand, skillCall } from './prompts.js';
 import { answers } from './queue.js';
-import { PhaseIneligible, PhaseSuperseded } from './runtime/selection.js';
+import { reportsModel } from './runtime/models.js';
+import {
+  PhaseIneligible,
+  PhaseSuperseded,
+  selectedModel,
+} from './runtime/selection.js';
 import { steerPrompt } from './runtime/submission.js';
 
 export class ForegroundDelivery {
@@ -117,7 +122,7 @@ export class ForegroundDelivery {
       return {
         kind: 'phase',
         decision: 'continue',
-        reason: `Keeping ${source.info.model} for ${phase}.`,
+        reason: `Keeping ${selectedModel(source, this.host.current().sessions[source.info.agent])} for ${phase}.`,
       };
 
     this.pendingPhase = {
@@ -234,7 +239,12 @@ export class ForegroundDelivery {
 
       await this.host.operate(async () => {
         const choice = this.runtimes.phaseChoice(phase);
-        const before = source.info.model;
+
+        const before = selectedModel(
+          source,
+          conversation.sessions[source.info.agent],
+        );
+
         const beforeEffort = source.info.effort ?? source.info.nativeEffort;
         let dispatchable = current;
 
@@ -246,7 +256,10 @@ export class ForegroundDelivery {
               current,
             );
 
-            if (this.link.session !== source || source.info.model !== target)
+            if (
+              this.link.session !== source ||
+              !reportsModel(source.info.model, target)
+            )
               return;
 
             // input that won while the selection was saving runs on the model it interrupted. a stop keeps the
@@ -275,7 +288,7 @@ export class ForegroundDelivery {
             }
 
             // a balancing move closes the source, and the destination's placement confirms its own usage
-            if (from !== target)
+            if (!reportsModel(from, target))
               dispatchable = () =>
                 current() &&
                 (this.link.session !== source ||

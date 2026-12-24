@@ -8,7 +8,16 @@ import { harness } from '../../fixtures/review-harness.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { models } from '../../fixtures/coordinator-exhaustion.js';
 
-async function setup(t: TestContext, startCodex = false, realMemory = false) {
+async function setup(
+  t: TestContext,
+  startCodex = false,
+  realMemory = false,
+  /** `long` starts on a manual `[1m]` pick that the fixture reports bare, with the 1M window it runs on. */
+  {
+    long = false,
+    on = 'executor',
+  }: { long?: boolean; on?: 'executor' | 'planner' } = {},
+) {
   const listed = (ids: string[]) =>
     models(ids).map((m) => ({
       ...m,
@@ -23,7 +32,7 @@ async function setup(t: TestContext, startCodex = false, realMemory = false) {
 
   const h = await harness(
     t,
-    { usage: { account, contextWindow: 200000 } },
+    { usage: { account, contextWindow: long ? 1_000_000 : 200000 } },
     realMemory ? coordinationFixture : undefined,
   );
 
@@ -52,7 +61,8 @@ async function setup(t: TestContext, startCodex = false, realMemory = false) {
   const planner = agent === codex ? astra : fable,
     executor = agent === codex ? sol : sonnet;
 
-  await c.selectModel({ agent: agent.id, id: executor });
+  const start = on === 'planner' ? planner : executor;
+  await c.selectModel({ agent: agent.id, id: long ? start + '[1m]' : start });
   await c.send('setup');
   c.accountUsage.report('claude', account);
   c.accountUsage.report('codex', ca);
@@ -69,13 +79,15 @@ for (const mode of [
   'pressure',
   'replan',
   'codex',
+  '1m',
 ])
   test(`automatic phase transition with ${mode}`, async (t) => {
     const { h, c, claude, codex, agent, planner, executor, astra } =
-      await setup(t, mode === 'codex');
+      await setup(t, mode === 'codex', false, { long: mode === '1m' });
 
     const seen: (string | undefined)[] = [],
-      decisions: string[] = [];
+      decisions: string[] = [],
+      saved: (string | undefined)[] = [];
 
     if (mode === 'pressure') {
       codex.catalog.splice(1);
@@ -108,6 +120,7 @@ for (const mode of [
 
     agent.onSend = async () => {
       seen.push(c.snapshot.native?.model);
+      saved.push(c.snapshot.conversation?.sessions.claude?.automatic?.model);
 
       const phase =
         seen.length === 1 || (mode === 'replan' && seen.length === 3)
@@ -198,6 +211,16 @@ for (const mode of [
     else if (mode === 'replan')
       assert.deepEqual(seen, [executor, planner, executor, planner, executor]);
     else assert.deepEqual(seen, [executor, planner, executor]);
+
+    // a 1M switch that Claude reports by its bare id still continues, and a reconnect still asks for the 1M id
+    if (mode === '1m') {
+      assert.deepEqual(claude.selections.slice(-2), [
+        [planner + '[1m]', 'high'],
+        [executor + '[1m]', 'medium'],
+      ]);
+
+      assert.deepEqual(saved, [undefined, planner + '[1m]', executor + '[1m]']);
+    }
   });
 
 test('a new design decision under Claude pressure uses Astra then Sol with the execution effort', async (t) => {
@@ -395,3 +418,135 @@ test('a phase effort is never saved as the user pin, and /clear returns to the e
   assert.equal(stored()?.model, executor);
   assert.equal(stored()?.effort, undefined);
 });
+
+const request = async (
+  h: Awaited<ReturnType<typeof setup>>['h'],
+  agent: Awaited<ReturnType<typeof setup>>['claude'],
+  phase: 'plan' | 'execute',
+) => {
+  const turn = agent.inputs
+    .at(-1)
+    ?.context?.match(/--phase-turn ([a-f0-9-]+)/)?.[1];
+
+  assert.ok(turn);
+
+  const reply = await callControl(
+    await h.binding(),
+    { kind: 'phase', turn, phase },
+    undefined,
+    undefined,
+    true,
+  );
+
+  assert.equal(reply.kind, 'phase');
+
+  return reply.decision;
+};
+
+for (const form of ['bare', 'suffixed'] as const)
+  test(`an effort-only plan phase on a 1M session reported ${form} keeps its single [1m] id and continues`, async (t) => {
+    const { h, c, claude, codex, planner } = await setup(t, false, false, {
+      long: true,
+      on: 'planner',
+    });
+
+    claude.onSend = async (prompt) => {
+      if (prompt.includes('plan phase')) return;
+
+      const { session } = claude.sessions.at(-1)!;
+
+      // a launched `[1m]` session reports the suffix; a switched one reports the bare id
+      if (form === 'suffixed') {
+        const info = Object.getOwnPropertyDescriptor(session, 'info')!.get!;
+
+        Object.defineProperty(session, 'info', {
+          get: () => ({ ...info.call(session), model: planner + '[1m]' }),
+        });
+      }
+
+      // the live reading alone is exhausted once the selection applies, as an expired window would be
+      const selectModel = session.selectModel.bind(session);
+
+      session.selectModel = async (...args) => {
+        await selectModel(...args);
+        const usage = session.usage;
+
+        Object.defineProperty(session, 'usage', {
+          get: () => ({
+            ...usage,
+            account: {
+              limits: [{ window: '7D', percent: 100, observedAt: Date.now() }],
+            },
+          }),
+        });
+      };
+
+      assert.equal(await request(h, claude, 'plan'), 'yield');
+    };
+
+    await c.send('plan only');
+    assert.deepEqual(claude.selections.at(-1), [planner + '[1m]', 'high']);
+    assert.match(claude.inputs.at(-1)!.prompt, /plan phase/);
+    assert.equal(codex.inputs.length, 0);
+    assert.equal(c.snapshot.phase, 'idle');
+  });
+
+for (const where of ['selection', 'save'] as const)
+  test(`new input during a 1M phase ${where} puts the 1M id back`, async (t) => {
+    const { h, c, claude, planner, executor } = await setup(t, false, false, {
+      long: true,
+    });
+
+    let sending: Promise<void> | undefined;
+    let interrupted = false;
+
+    const interrupt = () => {
+      if (interrupted) return;
+
+      interrupted = true;
+      sending = c.send('new direction');
+    };
+
+    claude.onSend = async (prompt) => {
+      if (prompt.includes('Continue') || prompt === 'new direction') return;
+
+      const { session } = claude.sessions.at(-1)!;
+      const selectModel = session.selectModel.bind(session);
+
+      if (where === 'selection')
+        session.selectModel = async (model, ...rest) => {
+          await selectModel(model, ...rest);
+
+          if (model === planner + '[1m]') interrupt();
+        };
+      else {
+        const internal = c as unknown as { save(): Promise<void> };
+        const save = internal.save.bind(c);
+
+        internal.save = async () => {
+          if (
+            c.snapshot.conversation?.sessions.claude?.automatic?.model ===
+            planner + '[1m]'
+          )
+            interrupt();
+
+          await save();
+        };
+      }
+
+      assert.equal(await request(h, claude, 'plan'), 'yield');
+    };
+
+    await c.send('plan and implement');
+    await sending;
+    const models = claude.selections.map(([model]) => model);
+    assert.deepEqual(models.slice(-2), [planner + '[1m]', executor + '[1m]']);
+
+    // a rollback leaves no automatic choice behind, and a restore saves the 1M id the reconnect asks for
+    assert.equal(
+      c.snapshot.conversation?.sessions.claude?.automatic?.model,
+      where === 'save' ? executor + '[1m]' : undefined,
+    );
+
+    assert.ok(!claude.inputs.some(({ prompt }) => /plan phase/.test(prompt)));
+  });

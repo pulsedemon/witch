@@ -32,6 +32,15 @@ export function modelEffort(
     : (selection.effort ?? kept);
 }
 
+/** Claude names a 1M selection with a `[1m]` suffix, which a mid-session switch's reports leave off. */
+export function longContext(model: string): string {
+  return model.endsWith('[1m]') ? model : `${model}[1m]`;
+}
+
+export function reportsModel(reported: string, id: string): boolean {
+  return id === reported || id === longContext(reported);
+}
+
 export function modelKey(model: Pick<ModelChoice, 'agent' | 'id'>): string {
   return `${model.agent}:${model.id}`;
 }
