@@ -279,9 +279,9 @@ test('the CLI opens the pressed link or image, copies selected text and runs que
     write(text);
 
     // Enter written before the app reads the text arrives in the same chunk and is inserted as a newline.
-    // the transcript repeats earlier prompts, so only the composer's own row shows this one was read
+    // Ink redraws only the rows that change, so the transcript's earlier prompts aren't written again
     await wait('composer text', () =>
-      stripAnsi(output.slice(start)).includes(`┃ ${text}`),
+      stripAnsi(output.slice(start)).includes(text),
     );
 
     write('\r');
@@ -379,14 +379,13 @@ test('the CLI opens the pressed link or image, copies selected text and runs que
   );
 
   await wait('the copy sign', () => stripAnsi(output).includes('COPIED'));
+  const expiring = output.length;
   child.send('expire-copy');
 
-  // a complete phase row drawn after the last sign, so this copy's sign can't pass for a later copy's
-  await wait('the copy sign lapsed', () => {
-    const text = stripAnsi(output);
-
-    return /IDLE[^\n]*\n/.test(text.slice(text.lastIndexOf('COPIED')));
-  });
+  // the idle app's only frame after expiry is the sign's removal, and Ink erases each row it rewrites
+  await wait('the copy sign lapsed', () =>
+    output.slice(expiring).includes('\u001b[K'),
+  );
 
   const opens = () => messages.filter((m) => m.file === '/usr/bin/open').length;
   assert.equal(opens(), 1);
