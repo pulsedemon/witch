@@ -734,7 +734,7 @@ test('local replaces the refused Codex seat when both hosted runtimes have since
   await workers[1]!.publish('failed', 'Insufficient credits.', {});
   await workers[1]!.exit(1);
   const replacement = await Promise.race([registerRound(2), reviewing]);
-  assert.ok(typeof replacement !== 'boolean', h.notices().join('\n'));
+  assert.ok(typeof replacement === 'object', h.notices().join('\n'));
   assert.deepEqual(names(h.rounds[1]!), ['local']);
 
   assert.match(

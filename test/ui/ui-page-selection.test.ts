@@ -810,6 +810,6 @@ test('a request that covers recovery before the next frame blocks copying the re
     assert.ok(ui.text().includes('rm -rf build'), ui.text());
     assert.deepEqual(copied, []);
   } finally {
-    ui.unmount();
+    await change(ui.unmount);
   }
 });

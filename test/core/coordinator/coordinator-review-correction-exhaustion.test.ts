@@ -10,7 +10,7 @@ import {
   runRequestedReview,
   type ReviewContinuation,
 } from '../../../src/core/review/review-continuation.js';
-import type { PendingCapture } from '../../../src/core/review/request-binding.js';
+import type * as binding from '../../../src/core/review/request-binding.js';
 import { RuntimeSwitch } from '../../../src/core/runtime-switch.js';
 import { TurnRunner } from '../../../src/core/turn-runner.js';
 import { callControl } from '../../../src/persistence/control.js';
@@ -26,8 +26,14 @@ import {
   setup as repair,
 } from '../../fixtures/pr-repair.js';
 import {
-  setup,
+  correction,
   feedbackBatch,
+  holdSwitchForMemory,
+  prepared,
+  refused,
+  reports,
+  setup,
+  usageStop,
   setupFeedback,
   setupRepair,
 } from '../../fixtures/review-exhaustion.js';
@@ -39,26 +45,6 @@ import {
   settled,
   target,
 } from '../../fixtures/review-harness.js';
-
-const correction = 'Witch review:';
-const usageStop = 'the correction turn ran out of usage';
-const prepared = 'Correction report prepared for the refused turn';
-
-/** Claude requests a review whose reviewers report one finding, then is refused for usage in the correction turn. */
-async function refused(t: Parameters<typeof setup>[0], blocking = true) {
-  const h = await setup(t);
-  h.claude.exhaust = (prompt) => prompt.startsWith(correction);
-
-  h.state.outcome = (round, { runtime }) =>
-    round === 1 && runtime === 'claude'
-      ? { findings: [{ line: 5, blocking }] }
-      : {};
-
-  return h;
-}
-
-const reports = (input: { familiarReports?: readonly string[] }) =>
-  (input.familiarReports ?? []).join('\n');
 
 test('a refused blocker correction of a patch review continues on Codex through credits, and the fresh review settles the final contents', async (t) => {
   const h = await refused(t);
@@ -177,7 +163,7 @@ test('a refused blocker correction of a patch review continues on Codex through 
 });
 
 test('a refused correction of non-blocking findings carries its report without a patch', async (t) => {
-  const h = await refused(t, false);
+  const h = await refused(t, { blocking: false });
   await h.coordinator.send('Work');
   await settled(h);
   assert.equal(h.codex.inputs.length, 1);
@@ -363,20 +349,6 @@ test('a checkout that leaves the requesting branch during the refused correction
   assert.ok(reports(h.claude.inputs.at(-1)!).includes(usageStop));
 });
 
-function holdSwitchForMemory(h: Awaited<ReturnType<typeof setup>>) {
-  const { session, options } = h.claude.sessions.at(-1)!;
-  const close = session.close.bind(session);
-
-  vi.spyOn(session, 'close').mockImplementationOnce(async (stop) => {
-    await writeFile(
-      join(options.memoryDirectories[1]!, 'late.md'),
-      'late note',
-    );
-
-    await close(stop);
-  });
-}
-
 test('a checkout that leaves the requesting branch during a memory decision stops the retried switch', async (t) => {
   const h = await setup(t, true);
   h.claude.exhaust = (prompt) => prompt.startsWith(correction);
@@ -497,15 +469,6 @@ test('a refused final correction lists each deferred finding and excluded declin
     assert.equal(text().split(once).length - 1, 1, once);
 });
 
-test('a typed review whose correction is refused stops without a switch', async (t) => {
-  const h = await refused(t);
-  assert.equal(await h.coordinator.review('plan.md'), false);
-  await settled(h);
-  assert.equal(h.codex.inputs.length, 0);
-  assert.equal(h.coordinator.snapshot.conversation!.agent, 'claude');
-  assert.ok(h.notices().some((line) => /round 1 did not complete/.test(line)));
-});
-
 test('a correction that fails without a usage refusal still drops the continuation', async (t) => {
   const h = await refused(t);
   h.claude.exhaust = undefined;
@@ -574,7 +537,7 @@ test.for(['failed-check', 'blocked-merge'] as const)(
 );
 
 async function offerCorrection(
-  origin: Omit<PendingCapture, 'read' | 'capture'>,
+  origin: Omit<binding.PendingCapture, 'read' | 'capture'>,
 ) {
   const continuation: ReviewContinuation = {
     argument: 'plan.md',

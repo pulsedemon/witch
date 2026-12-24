@@ -34,7 +34,12 @@ import {
 } from './runtime/models.js';
 import { comparable, resolve } from './runtime/routing.js';
 import { evidenceAt } from './runtime/shared-usage.js';
-import { agentLabel, waitWhile, type Snapshot } from './snapshot.js';
+import {
+  agentLabel,
+  holdsForNativeRun,
+  waitWhile,
+  type Snapshot,
+} from './snapshot.js';
 import type { ConversationRecord } from './state.js';
 import {
   activeRefusals,
@@ -300,6 +305,18 @@ export class RuntimeSwitch {
     return this.pending?.background === true;
   }
 
+  /** Claude closes the source after confirming unread input. the switch takes the refusal from the parked review at preparation. */
+  closingReviewSource(refusal?: TurnResult): boolean {
+    const request = this.pending;
+
+    return !!(
+      request?.background &&
+      request.source?.closed &&
+      request.source === this.host.session() &&
+      (refusal ? unreadAfterBackgroundExhaustion(refusal) : request.review)
+    );
+  }
+
   get backgroundSettled(): Promise<void> | undefined {
     return this.backgroundPending ? this.pending!.finished.promise : undefined;
   }
@@ -389,7 +406,7 @@ export class RuntimeSwitch {
     if (this.host.snapshot().phase === 'idle' && this.deferBackground(request))
       return false;
 
-    return this.run(request);
+    return this.run(request, request.review?.recheck);
   }
 
   private request(background: boolean, limit?: ExhaustedLimit): PendingSwitch {
@@ -444,6 +461,22 @@ export class RuntimeSwitch {
       this.host.failed(true);
   }
 
+  get reviewSwitchWaiting(): boolean {
+    return (
+      !!this.pending?.review && this.pending.waiting && !this.pending.background
+    );
+  }
+
+  async resumeReview(): Promise<boolean> {
+    const request = this.pending;
+
+    if (!request?.review || !request.waiting) return false;
+
+    request.waiting = false;
+
+    return this.run(request, request.review.recheck);
+  }
+
   private async run(
     request: PendingSwitch,
     prepare?: () => Promise<boolean>,
@@ -457,6 +490,13 @@ export class RuntimeSwitch {
           this.host.cancelled())
       )
         return false;
+
+      // a native run can take the source during the checkout read. retry that read on delivery's next wake.
+      if (request.review?.recheck && holdsForNativeRun(this.host.snapshot())) {
+        request.waiting = true;
+
+        return false;
+      }
 
       return await this.attempt(request);
     } finally {
@@ -1141,7 +1181,7 @@ export class RuntimeSwitch {
     });
   }
 
-  /** a requested review resumes through prompt delivery after activation, with its own instruction and report. */
+  /** a review resumes through prompt delivery after activation, with its own instruction and report. */
   continueAfterExhaustion(
     result: TurnResult,
     review?: PendingSwitch['review'] & { prepare(): Promise<boolean> },
@@ -1225,8 +1265,11 @@ export class RuntimeSwitch {
     this.hopped = false;
     request.recovering = false;
 
-    if (request.background) this.host.changed();
-    else await this.run(request, request.review?.recheck);
+    // delivery owns the queue while the recovery retry rechecks the checkout.
+    if (request.review?.recheck) request.waiting = true;
+
+    if (request.background || request.waiting) this.host.changed();
+    else await this.run(request);
   }
 
   private commandsBlock(request: PendingSwitch): boolean {
