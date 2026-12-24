@@ -16,7 +16,10 @@ beforeEach(async () => {
   });
 });
 
-const { checkLocalConnection } = discovery;
+const listed = async (
+  ...args: Parameters<typeof discovery.checkLocalConnection>
+) => (await discovery.checkLocalConnection(...args))?.models;
+
 const qwen = 'qwen/qwen4-35b-a3b';
 const laguna = 'poolside/laguna-s-2.1';
 
@@ -47,9 +50,50 @@ test('discovery includes downloaded but unloaded models with JIT disabled', asyn
       [qwen, laguna],
     ],
   ] as const)
+    assert.deepEqual(await listed(undefined, serving([...ids])), wanted);
+});
+
+test('discovery records why a launch would refuse a listed model, and nothing when it would load or reuse it', async () => {
+  const row = (instances: object[]) => ({
+    type: 'llm',
+    key: qwen,
+    max_context_length: 262_144,
+    loaded_instances: instances,
+  });
+
+  const listing = (...rows: object[]) =>
+    (async () => Response.json({ models: rows })) as typeof fetch;
+
+  const instance = (id: string, context_length?: number) => ({
+    id,
+    config: { context_length },
+  });
+
+  for (const [rows, refused] of [
+    [[row([])], {}],
+    [[row([instance(qwen, 131_072)])], {}],
+    [
+      [row([instance(qwen, 4_096)])],
+      {
+        [qwen]: `LM Studio reports 4096 context tokens for ${qwen}. Reload it under that ID with at least 131072 tokens when idle.`,
+      },
+    ],
+    [
+      [row([instance('my-qwen', 131_072)])],
+      {
+        [qwen]: `LM Studio reports an unknown number of context tokens for ${qwen}. Reload it under that ID with at least 131072 tokens when idle.`,
+      },
+    ],
+    [
+      [row([]), row([])],
+      {
+        [qwen]: `LM Studio could not confirm the loaded instances of ${qwen}.`,
+      },
+    ],
+  ] as const)
     assert.deepEqual(
-      await checkLocalConnection(undefined, serving([...ids])),
-      wanted,
+      await discovery.checkLocalConnection(undefined, listing(...rows)),
+      { models: [qwen], refused },
     );
 });
 
@@ -71,34 +115,22 @@ test('discovery requires an explicit JIT opt-out for the configured port', async
     'not JSON',
   ]) {
     await writeFile(config, body);
-
-    assert.deepEqual(
-      await checkLocalConnection(undefined, serving([qwen])),
-      [],
-    );
+    assert.deepEqual(await listed(undefined, serving([qwen])), []);
   }
 });
 
 test('a bad, stopped or redirecting server cannot retain a previous local route', async () => {
-  assert.deepEqual(await checkLocalConnection(undefined, serving([qwen])), [
-    qwen,
-  ]);
+  assert.deepEqual(await listed(undefined, serving([qwen])), [qwen]);
+  assert.deepEqual(await listed(undefined, serving([qwen], 500)), []);
 
   assert.deepEqual(
-    await checkLocalConnection(undefined, serving([qwen], 500)),
-    [],
-  );
-
-  assert.deepEqual(
-    await checkLocalConnection(undefined, async () =>
-      Response.json({ bad: true }),
-    ),
+    await listed(undefined, async () => Response.json({ bad: true })),
     [],
   );
 
   let redirect: RequestRedirect | undefined;
 
-  const result = await checkLocalConnection(undefined, async (_, init) => {
+  const result = await listed(undefined, async (_, init) => {
     redirect = init?.redirect;
 
     throw new TypeError('redirect');
@@ -111,13 +143,9 @@ test('a bad, stopped or redirecting server cannot retain a previous local route'
 test('a cancelled older probe cannot return a snapshot after a newer one', async () => {
   const abort = new AbortController();
   const reply = Promise.withResolvers<Response>();
-  const pending = checkLocalConnection(abort.signal, () => reply.promise);
+  const pending = listed(abort.signal, () => reply.promise);
   abort.abort();
-
-  assert.deepEqual(await checkLocalConnection(undefined, serving([laguna])), [
-    laguna,
-  ]);
-
+  assert.deepEqual(await listed(undefined, serving([laguna])), [laguna]);
   reply.resolve(Response.json({ models: [{ type: 'llm', key: qwen }] }));
   assert.equal(await pending, undefined);
 });
@@ -126,7 +154,7 @@ test('an already-aborted caller gets no answer and sends no request', async () =
   let asked = 0;
 
   assert.equal(
-    await checkLocalConnection(AbortSignal.abort(), async () => {
+    await listed(AbortSignal.abort(), async () => {
       asked++;
 
       return new Response('{}');
@@ -138,7 +166,7 @@ test('an already-aborted caller gets no answer and sends no request', async () =
 });
 
 test('a stalled pressure probe cannot withhold either connection result', async () => {
-  const reply = Promise.withResolvers<readonly string[]>();
+  const reply = Promise.withResolvers<discovery.LocalDiscovery>();
   const pressure = Promise.withResolvers<'warning'>();
   const deadline = new AbortController();
   vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal);
@@ -154,14 +182,14 @@ test('a stalled pressure probe cannot withhold either connection result', async 
   try {
     assert.equal(probe.mock.calls.length, 1);
     deadline.abort();
-    reply.resolve([qwen]);
+    reply.resolve({ models: [qwen], refused: {} });
     const result = await pending;
     assert.equal(result.opencode, true);
     assert.deepEqual(result.local, [qwen]);
     pressure.resolve('warning');
     assert.equal(result.localPressure, undefined);
   } finally {
-    reply.resolve([qwen]);
+    reply.resolve({ models: [qwen], refused: {} });
     pressure.resolve('warning');
     await pending;
   }

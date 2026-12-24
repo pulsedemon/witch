@@ -818,6 +818,60 @@ test('the policy page names a familiar-only runtime as a shift destination only 
   );
 });
 
+test('the page names the automatic cheap investigation exception only while routing would take it', () => {
+  const coder = 'qwen/qwen3-coder-next';
+
+  const page = (
+    connected: Partial<Parameters<typeof routingView>[1]>,
+    policy: Policy = defaultPolicy,
+  ) => {
+    const view = routingView(
+      { agents: [], models: [], latest: {} },
+      { opencode: true, local: [coder], localPressure: 'normal', ...connected },
+      () => true,
+    );
+
+    return delegationPage(policy, view.catalog, {}, view.installed, 0);
+  };
+
+  const exception =
+    /^Automatic cheap investigations are the exception: they run on Qwen3 Coder Next first while macOS memory pressure is normal\.$/m;
+
+  const planning =
+    /Automatic planning at the cheap tier starts on opencode unless it ran out or a current reading shows it can't spend, and so does automatic investigation when Qwen3 Coder Next can't take it\./;
+
+  const taken = page({});
+  assert.match(taken, exception);
+  assert.match(taken, planning);
+  assert.match(page({ opencode: false }), exception);
+
+  for (const [connected, policy] of [
+    [{ localPressure: 'warning' }, defaultPolicy],
+    [{ localPressure: undefined }, defaultPolicy],
+    [
+      { localRefused: { [coder]: 'LM Studio could not confirm it.' } },
+      defaultPolicy,
+    ],
+    [{ local: ['qwen/qwen4-35b-a3b'] }, defaultPolicy],
+    [
+      { local: [coder, 'qwen/qwen4-35b-a3b'] },
+      {
+        ...defaultPolicy,
+        families: { ...defaultPolicy.families, local: 'qwen' },
+      },
+    ],
+  ] as const) {
+    const kept = page(connected, policy);
+    assert.doesNotMatch(kept, exception);
+    assert.doesNotMatch(kept, planning);
+
+    assert.match(
+      kept,
+      /Automatic planning and investigation at the cheap tier start on opencode/,
+    );
+  }
+});
+
 test('a stored policy keeps the default review effort of each runtime it does not set', async () => {
   const directory = `${await scratch('witch-delegation-')}/delegation`;
   const store = await DelegationStore.open(directory);

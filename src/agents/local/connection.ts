@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { interruptibleRead } from '../../core/review/review-files.js';
+import { instanceState } from './instances.js';
 import { localListWait, localModels, localServer } from './models.js';
 
 const listing = z.object({
@@ -84,25 +85,41 @@ export async function localDownloads(
   return models;
 }
 
+/** The allowlisted models LM Studio lists, in allowlist order, and why a launch would refuse each one's loaded instances. */
+export interface LocalDiscovery {
+  models: readonly string[];
+  refused: Readonly<Record<string, string>>;
+}
+
 /** A fresh intersection in allowlist order. Only a caller that ended the wait gets no answer. */
 export async function checkLocalConnection(
   signal?: AbortSignal,
   request: typeof fetch = fetch,
-): Promise<readonly string[] | undefined> {
+): Promise<LocalDiscovery | undefined> {
   if (signal?.aborted) return undefined;
 
   const deadline = AbortSignal.timeout(localListWait);
   const wait = signal ? AbortSignal.any([signal, deadline]) : deadline;
 
   try {
-    const models = await localDownloads(request, wait);
+    const listed = await localDownloads(request, wait);
     wait.throwIfAborted();
-    const available = new Set(models.map(({ key }) => key));
+    const available = new Set(listed.map(({ key }) => key));
 
-    return localModels
+    const models = localModels
       .filter(({ id }) => available.has(id))
       .map(({ id }) => id);
+
+    const refused = Object.fromEntries(
+      models.flatMap((id) => {
+        const state = instanceState(listed, id);
+
+        return 'refused' in state ? [[id, state.refused]] : [];
+      }),
+    );
+
+    return { models, refused };
   } catch {
-    return signal?.aborted ? undefined : [];
+    return signal?.aborted ? undefined : { models: [], refused: {} };
   }
 }

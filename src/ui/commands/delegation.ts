@@ -11,6 +11,7 @@ import {
   policyFamily,
   family,
   localCapacityModel,
+  localLookupModel,
   missing,
   missingFamily,
   readOnlyRefusal,
@@ -226,6 +227,7 @@ export function delegationPage(
   );
 
   const familiarOnly = hostedFamiliars(catalog).join(' or ');
+  const lookup = localLookupModel(policy, catalog);
 
   // what capacity fallback can give local, from the check routing makes
   const capacity = (
@@ -275,6 +277,11 @@ export function delegationPage(
     ...(installed.includes('local')
       ? [
           `local takes ${policy.shiftAt === null ? 'only explicit requests for read-only work' : localFallback}. It takes no effort setting and uses no account.`,
+          ...(lookup
+            ? [
+                `Automatic cheap investigations are the exception: they run on ${modelName(catalog, 'local', lookup)} first while macOS memory pressure is normal.`,
+              ]
+            : []),
         ]
       : []),
     ...Object.entries(catalog.unavailable ?? {}).map(
@@ -287,7 +294,9 @@ export function delegationPage(
         : `At ${policy.shiftAt}% usage, protect the remaining allowance for active coordinators. Unknown activity keeps that protection. Usable credits keep a runtime's own work; shifted model rules use a comparable model.${familiarOnly ? ` When no eligible runtime has verified unreserved included usage, work other than implementation can move to ${familiarOnly} ahead of another runtime's credits or protected allowance; an unpinned request at a tier ${familiarOnly} has no family for takes those credits first.` : ''}`,
       ...(familiarOnly
         ? [
-            `Automatic planning and investigation at the cheap tier start on ${familiarOnly} unless it ran out or a current reading shows it can't spend.`,
+            lookup
+              ? `Automatic planning at the cheap tier starts on ${familiarOnly} unless it ran out or a current reading shows it can't spend, and so does automatic investigation when ${modelName(catalog, 'local', lookup)} can't take it.`
+              : `Automatic planning and investigation at the cheap tier start on ${familiarOnly} unless it ran out or a current reading shows it can't spend.`,
             ...(policy.shiftAt === null || policy.work.review !== undefined
               ? []
               : [

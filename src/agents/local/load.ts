@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { interruptibleRead } from '../../core/review/review-files.js';
 import { tryOpenLocked } from '../../persistence/lock.js';
 import { localDownloads } from './connection.js';
+import { instanceState } from './instances.js';
 import {
   inventoryCommand,
   localHost,
@@ -14,20 +15,6 @@ import {
   type LocalHost,
 } from './host.js';
 import { localFamilies, localListWait } from './models.js';
-
-/** LM Studio's on-demand context can truncate a familiar's prompt without warning. */
-export const localContext = 131_072;
-const tokens = z.number().int().positive();
-
-const configuration = z.object({
-  max_context_length: tokens.nullish(),
-  loaded_instances: z.array(
-    z.object({
-      id: z.string(),
-      config: z.object({ context_length: tokens.nullish() }).nullish(),
-    }),
-  ),
-});
 
 const idleSeconds = 600;
 
@@ -47,48 +34,21 @@ const running = z.array(
   }),
 );
 
-/** Only an explicitly empty instance list permits a load. A custom ID cannot establish what opencode will use. */
 async function inspect(
   model: string,
   signal: AbortSignal,
   request: typeof fetch,
   minimum = 0,
 ) {
-  const models = await localDownloads(request, signal);
-  const rows = models.filter(({ key }) => key === model);
-
-  if (!rows.length)
-    throw new Error(
-      `LM Studio has not downloaded ${model}; run \`lms get ${model}\``,
-    );
-
-  const parsed = configuration.safeParse(rows[0]);
-
-  if (rows.length !== 1 || !parsed.success)
-    throw new Error(
-      `LM Studio could not confirm the loaded instances of ${model}.`,
-    );
-
-  const { max_context_length, loaded_instances } = parsed.data;
-
-  const wanted = Math.max(
+  const state = instanceState(
+    await localDownloads(request, signal),
+    model,
     minimum,
-    Math.min(localContext, max_context_length ?? localContext),
   );
 
-  if (!loaded_instances.length) return { loaded: false, wanted };
+  if ('refused' in state) throw new Error(state.refused);
 
-  const matching = loaded_instances.filter(({ id }) => id === model);
-
-  const context =
-    matching.length === 1 ? matching[0]!.config?.context_length : undefined;
-
-  if (!context || context < wanted)
-    throw new Error(
-      `LM Studio reports ${context ?? 'an unknown number of'} context tokens for ${model}. Reload it under that ID with at least ${wanted} tokens when idle.`,
-    );
-
-  return { loaded: true, wanted };
+  return state;
 }
 
 /** Check the selected instance without loading or replacing anything, even before a format resend. */

@@ -61,6 +61,8 @@ const familiarOnlyRuntimes: readonly FamiliarOnlyRuntime[] = [
 export interface Connections {
   readonly opencode?: boolean;
   readonly local?: readonly string[];
+  /** why a launch would refuse a listed model's loaded instances, which only automatic placement avoids. */
+  readonly localRefused?: Readonly<Record<string, string>>;
   readonly localPressure?: MemoryPressure;
 }
 
@@ -78,12 +80,17 @@ export async function checkConnections(
 
   const [opencode, local] = await Promise.all([
     checkOpencodeConnection(signal).catch(() => false),
-    checkLocalConnection(signal).catch(() => []),
+    checkLocalConnection(signal).catch(() => ({ models: [], refused: {} })),
   ]);
 
-  const localPressure = local?.length ? await pressure : undefined;
+  const localPressure = local?.models.length ? await pressure : undefined;
 
-  return { opencode, local, localPressure };
+  return {
+    opencode,
+    local: local?.models,
+    localRefused: local?.refused,
+    localPressure,
+  };
 }
 
 /** OpenRouter remembers a positive check. LM Studio may have stopped or changed models since the last one. */
@@ -188,6 +195,7 @@ export function routingView(
 
   const catalog: Catalog = {
     localPressure: connected.localPressure,
+    localRefused: connected.localRefused,
     models: [
       ...snapshot.models,
       ...familiarOnly.flatMap(({ id: agent, models }) =>
