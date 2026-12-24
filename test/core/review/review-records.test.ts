@@ -1,21 +1,21 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { constants } from 'node:fs';
+import { promises as files } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import {
   mkdir,
-  open,
   readdir,
   readFile,
   symlink,
   utimes,
   writeFile,
 } from 'node:fs/promises';
-import { join } from 'node:path';
-import { test } from 'vitest';
+import { basename, dirname, join } from 'node:path';
+import { test, vi } from 'vitest';
 import {
   pruneReviewRecords,
   ReviewLog,
-  reviewPrefix,
+  recordDirectory,
 } from '../../../src/core/review/review-records.js';
 import { unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { harness } from '../../fixtures/review-harness.js';
@@ -73,25 +73,35 @@ test('pruning a missing records directory does nothing', async () => {
   );
 });
 
-test('a records directory that cannot be made leaves the review in staging with a notice', async () => {
-  const root = await scratch('witch-review-records-');
-  await writeFile(join(root, 'reviews'), 'not a directory');
-  const notices: string[] = [];
+for (const kind of ['a file', 'read-only', 'a symbolic link'] as const)
+  test(`a records root that is ${kind} leaves the review in staging with a notice`, async () => {
+    const root = await scratch('witch-review-records-');
+    const records = join(root, 'reviews');
+    const staging = join(root, 'staging');
+    await mkdir(staging);
 
-  const placed = await reviewPrefix({
-    staging: join(root, 'staging'),
-    records: join(root, 'reviews'),
-    notice: (text: string) => notices.push(text),
+    if (kind === 'a file') await writeFile(records, 'not a directory');
+
+    if (kind === 'read-only') await mkdir(records, { mode: 0o500 });
+
+    if (kind === 'a symbolic link') {
+      await mkdir(join(root, 'elsewhere'));
+      await symlink(join(root, 'elsewhere'), records);
+    }
+
+    const notices: string[] = [];
+
+    const { staged, recorded } = await recordDirectory(
+      { staging, records, notice: (text: string) => notices.push(text) },
+      new AbortController().signal,
+    );
+
+    assert.equal(recorded, false);
+    assert.equal(dirname(staged), staging);
+    assert.match(basename(staged), /^review-/);
+    assert.equal(notices.length, 1);
+    assert.match(notices[0]!, /^This review keeps no record: /);
   });
-
-  assert.deepEqual(placed, {
-    prefix: join(root, 'staging', 'review-'),
-    recorded: false,
-  });
-
-  assert.equal(notices.length, 1);
-  assert.match(notices[0]!, /^This review keeps no record: EEXIST/);
-});
 
 test('a summary that cannot be written becomes one notice and leaves the review to finish', async () => {
   const root = await scratch('witch-review-records-');
@@ -110,29 +120,87 @@ test('a summary that cannot be written becomes one notice and leaves the review 
   assert.match(notices[0]!, /^The review's summary wasn't kept: ENOENT/);
 });
 
-test('a stop ends the wait for a summary write that stalls', async () => {
+test('a FIFO at the summary path fails the write at once instead of holding it', async () => {
   const root = await scratch('witch-review-records-');
-  // appending to a FIFO with no reader blocks until one opens it
   execFileSync('/usr/bin/mkfifo', [join(root, 'summary.txt')]);
-  const stop = new AbortController();
+  const notices: string[] = [];
 
   const log = new ReviewLog({
-    notice: () => {},
-    lifetime: { signal: stop.signal },
+    notice: (text: string) => notices.push(text),
+    lifetime: { signal: new AbortController().signal },
   });
 
   log.open(root, true);
   log.add('Review round 1');
-  const settling = log.settled();
-  stop.abort();
-  await settling;
+  await log.settled();
+  assert.equal(notices.length, 1);
+  assert.match(notices[0]!, /^The review's summary wasn't kept: /);
+});
 
-  const reader = await open(
-    join(root, 'summary.txt'),
-    constants.O_RDONLY | constants.O_NONBLOCK,
-  );
+for (const when of ['during', 'before'] as const)
+  test(`a stop ${when} the wait ends it for a summary write that stalls`, async () => {
+    const root = await scratch('witch-review-records-');
+    const summary = join(root, 'summary.txt');
+    const open = files.open;
 
-  await reader.close();
+    const stalled = vi
+      .spyOn(files, 'open')
+      .mockImplementation(((path: string, ...rest: never[]) =>
+        String(path) === summary
+          ? new Promise(() => {})
+          : open(path, ...rest)) as typeof open);
+
+    try {
+      const stop = new AbortController();
+
+      const log = new ReviewLog({
+        notice: () => {},
+        lifetime: { signal: stop.signal },
+      });
+
+      log.open(root, true);
+      log.add('Review round 1');
+
+      if (when === 'before') stop.abort();
+
+      const settling = log.settled();
+
+      if (when === 'during') stop.abort();
+
+      await settling;
+    } finally {
+      stalled.mockRestore();
+    }
+  });
+
+test('a stop releases a records root setup that stalls', async () => {
+  const root = await scratch('witch-review-records-');
+  const records = join(root, 'reviews');
+  const mkdir = files.mkdir;
+
+  const stalled = vi
+    .spyOn(files, 'mkdir')
+    .mockImplementation(((path: string, ...rest: never[]) =>
+      String(path) === records
+        ? new Promise(() => {})
+        : mkdir(path, ...rest)) as typeof mkdir);
+
+  syncBuiltinESMExports();
+
+  try {
+    const stop = new AbortController();
+
+    const placing = recordDirectory(
+      { staging: root, records, notice: () => {} },
+      stop.signal,
+    );
+
+    stop.abort();
+    await assert.rejects(placing, { name: 'AbortError' });
+  } finally {
+    stalled.mockRestore();
+    syncBuiltinESMExports();
+  }
 });
 
 test('a typed review writes in its record, which keeps its summary and the path its notice names', async (t) => {

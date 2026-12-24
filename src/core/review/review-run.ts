@@ -29,7 +29,7 @@ import {
   gitDirectories,
   reviewContext,
 } from './review-context.js';
-import { ReviewLog, reviewPrefix } from './review-records.js';
+import { recordDirectory, ReviewLog } from './review-records.js';
 import { contextBudget, ExpandedReviewRefusal } from './review-staging.js';
 import { stagedTargets } from './staged-targets.js';
 import type { ReviewExpansion } from './expanded-review.js';
@@ -418,8 +418,7 @@ async function runReview(
   };
 
   let author = producer();
-  const { prefix, recorded } = await bounded(() => reviewPrefix(host));
-  const staged = await interruptibleDirectory(prefix, signal);
+  const { staged, recorded } = await recordDirectory(host, signal);
   const directory = await bounded(() => realpath(staged));
   log.open(directory, recorded);
 
@@ -861,7 +860,7 @@ async function runReview(
               ...(retry && { retry }),
             },
             signal,
-            context ? directory : cwd,
+            context ? copies : cwd,
             context?.denied,
           ),
         );

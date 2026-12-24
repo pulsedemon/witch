@@ -61,8 +61,11 @@ const run = async (h: Harness, ...args: string[]) =>
   (await git('-C', h.cwd, ...author, ...args)).stdout.trim();
 
 /** the plan committed on the requesting branch, with `other` at the same commit, so a switch leaves the same paths and bytes in place. */
-async function committed(t: Parameters<typeof harness>[0]) {
-  const h = await harness(t);
+async function committed(
+  t: Parameters<typeof harness>[0],
+  createFixture?: Parameters<typeof harness>[2],
+) {
+  const h = await harness(t, {}, createFixture);
   await run(h, 'add', 'plan.md');
   await run(h, 'commit', '--quiet', '-m', 'base');
   await run(h, 'branch', 'other');
@@ -448,8 +451,11 @@ test("a request whose branch can't be read at admission does not run and says so
   );
 });
 
-test('patch and typed Git reviews route from the staging directory with the checkout denied', async (t) => {
-  const h = await committed(t);
+test('patch and typed Git reviews route from the staging directory with the checkout denied, also when they keep records', async (t) => {
+  const h = await committed(t, (register) =>
+    unitCoordinationFixture(register, undefined, { records: true }),
+  );
+
   const route = h.coordination.router!;
   const launched: (string | undefined)[] = [];
 

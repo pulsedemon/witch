@@ -154,7 +154,8 @@ export async function runWitch(
     keep: scratchResume !== undefined,
   });
 
-  await pruneReviewRecords(store.reviewRecords);
+  // in the background, so a stalled read of an old record can't hold up startup
+  void pruneReviewRecords(store.reviewRecords);
   // outside scratch too: an agent that could write a familiar server's home could plant config the server then runs.
   // the wrapper creates it, so a failure there stops an opencode familiar and not this startup
   const opencodeHomes = join(store.root, 'opencode');

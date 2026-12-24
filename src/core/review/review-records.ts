@@ -1,41 +1,58 @@
-import { appendFile, lstat, mkdir, readdir, rm } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, mkdir, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { errorMessage } from '../../errors.js';
 import { processRunning } from '../../persistence/instance.js';
+import { openWithoutSymlinks } from '../../persistence/open-file.js';
 import type { ReviewHost } from './review-host.js';
+import { interruptibleDirectory, interruptibleRead } from './review-files.js';
 
 /** how long a review's record outlives the Witch that ran it. */
 const reviewRecordDays = 30;
 
-/** the names `reviewPrefix` gives, with the owner's pid and mkdtemp's six-character suffix, so pruning never removes anything else. */
+/** the names `recordDirectory` gives, with the owner's pid and mkdtemp's six-character suffix, so pruning never removes anything else. */
 const recordName =
   /^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z-(\d+)-review-[A-Za-z0-9]{6}$/;
 
 /**
  * a review writes its briefs and reports in its record when the host keeps records, so late reports land there too.
- * a records directory that can't be made leaves the review in staging, as a host without records has it.
+ * a record that can't be made, or a records root that isn't a real directory, which pruning would skip, leaves the
+ * review in staging, as a host without records has it.
  */
-export async function reviewPrefix(
+export async function recordDirectory(
   host: Pick<ReviewHost, 'staging' | 'records' | 'notice'>,
+  signal: AbortSignal,
   now = new Date(),
-): Promise<{ prefix: string; recorded: boolean }> {
-  const staged = { prefix: join(host.staging, 'review-'), recorded: false };
+): Promise<{ staged: string; recorded: boolean }> {
+  const { records } = host;
 
-  if (!host.records) return staged;
+  if (records)
+    try {
+      await interruptibleRead(
+        () => mkdir(records, { recursive: true, mode: 0o700 }),
+        signal,
+      );
 
-  try {
-    await mkdir(host.records, { recursive: true, mode: 0o700 });
-  } catch (error) {
-    host.notice(`This review keeps no record: ${errorMessage(error)}`);
+      if (
+        !(await interruptibleRead(() => lstat(records), signal)).isDirectory()
+      )
+        throw new Error(`${records} is not a directory`);
 
-    return staged;
-  }
+      const stamp = now.toISOString().replace(/[:.]/g, '-');
+      const prefix = join(records, `${stamp}-${process.pid}-review-`);
 
-  const stamp = now.toISOString().replace(/[:.]/g, '-');
+      return {
+        staged: await interruptibleDirectory(prefix, signal),
+        recorded: true,
+      };
+    } catch (error) {
+      signal.throwIfAborted();
+      host.notice(`This review keeps no record: ${errorMessage(error)}`);
+    }
 
   return {
-    prefix: join(host.records, `${stamp}-${process.pid}-review-`),
-    recorded: true,
+    staged: await interruptibleDirectory(join(host.staging, 'review-'), signal),
+    recorded: false,
   };
 }
 
@@ -62,9 +79,9 @@ export class ReviewLog {
     if (!directory) return;
 
     this.writes = this.writes.then(() =>
-      appendFile(join(directory, 'summary.txt'), `${line}\n`, {
-        mode: 0o600,
-      }).catch((error: unknown) => (this.failure ??= error)),
+      append(join(directory, 'summary.txt'), `${line}\n`).catch(
+        (error: unknown) => (this.failure ??= error),
+      ),
     );
   }
 
@@ -73,7 +90,10 @@ export class ReviewLog {
     const { signal } = this.host.lifetime;
     const stopped = Promise.withResolvers<void>();
     const stop = () => stopped.resolve();
-    signal.addEventListener('abort', stop, { once: true });
+
+    if (signal.aborted) stop();
+    else signal.addEventListener('abort', stop, { once: true });
+
     await Promise.race([this.writes, stopped.promise]);
     signal.removeEventListener('abort', stop);
 
@@ -86,8 +106,30 @@ export class ReviewLog {
   }
 }
 
+/** a FIFO or link planted at the summary path fails at once instead of holding the write, and with it Witch's exit. */
+async function append(file: string, text: string): Promise<void> {
+  const handle = await openWithoutSymlinks(
+    file,
+    constants.O_WRONLY |
+      constants.O_APPEND |
+      constants.O_CREAT |
+      constants.O_NONBLOCK,
+    0o600,
+  );
+
+  try {
+    if (!(await handle.stat()).isFile())
+      throw new Error(`${file} is not a regular file`);
+
+    await handle.write(text);
+  } finally {
+    await handle.close();
+  }
+}
+
 /**
- * removes records whose newest entry changed more than `reviewRecordDays` ago, leaving those a live process owns.
+ * removes records whose newest entry changed more than `reviewRecordDays` ago, leaving those whose saved pid is live,
+ * even when another process reuses it.
  * one that can't be read or removed waits for the next start.
  */
 export async function pruneReviewRecords(
