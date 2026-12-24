@@ -237,7 +237,7 @@ export function watchUpstream(
   let running = false;
   let warned: string | undefined;
 
-  // automatic work runs at idle and fails a usage switch that finds the phase taken
+  // automatic work runs at idle, and taking the phase during a usage switch's checkout check fails the switch
   const waiting = () =>
     !coordinator.snapshot.conversation ||
     coordinator.snapshot.pendingCompaction ||

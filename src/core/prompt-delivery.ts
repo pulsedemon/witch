@@ -1201,12 +1201,8 @@ export class PromptDelivery {
 
           if (
             !(await this.runAutomatic(() => this.runtimes.continueBackground()))
-          ) {
-            // a switch that cleared without publishing left the queue's ownership stale
-            this.host.publish({});
-
+          )
             return;
-          }
 
           if (this.host.halted()) return;
 
