@@ -13,7 +13,6 @@ import {
   utimes,
   rename,
   rm,
-  rmdir,
   stat,
 } from 'node:fs/promises';
 import { basename, dirname, join, relative } from 'node:path';
@@ -47,6 +46,7 @@ import { lockedFiles, openLocked, tryOpenLocked } from '../persistence/lock.js';
 import { identifyProcess, runs } from '../persistence/process.js';
 import { StateStore } from '../persistence/store.js';
 import { oneLine } from '../ui/links.js';
+import { Seeded } from './seeded.js';
 
 interface Spawned {
   path: string;
@@ -206,7 +206,9 @@ export async function takePrompt(
 
 /** one spawn at a time fills a repository's slots, so none starts an agent in a worktree another is still seeding. */
 export async function spawnWorktrees(
-  ...[cwd, count, options]: Parameters<typeof fillSlots>
+  cwd: string,
+  count: number,
+  options: Parameters<typeof fillSlots>[2],
 ): ReturnType<typeof fillSlots> {
   const common = line(
     await options.run(
@@ -223,7 +225,14 @@ export async function spawnWorktrees(
   );
 
   try {
-    return await fillSlots(cwd, count, options);
+    const warn = (error: unknown) =>
+      process.stderr.write(
+        `witch: could not reclaim spawn staging: ${failure(error)}\n`,
+      );
+
+    await Seeded.reclaim(common, warn).catch(warn);
+
+    return await fillSlots(cwd, count, options, common, lock);
   } finally {
     await lock.close();
   }
@@ -239,6 +248,9 @@ const report = (spawned: Spawned, message: string) => {
  * osascript is the whole script.
  */
 function commandFailure(command: string, error: unknown): string {
+  if (error instanceof AggregateError)
+    return error.errors.map((each) => commandFailure(command, each)).join(', ');
+
   const { stdout, stderr, killed } = error as {
     stdout?: unknown;
     stderr?: unknown;
@@ -461,7 +473,8 @@ async function submodules(worktree: string) {
   return { check, directories };
 }
 
-/** a hook can own the reserved directory while spawn owns only individual entries under it. */
+/** return the candidate inside a copy, the copied descendant of a candidate such as a plan or ledger
+ * directory, or nothing for disjoint paths. the volume decides which spellings match. */
 async function copiedPart(slot: Buffer, candidate: Buffer, landing: Buffer) {
   let left = slot.length;
   let right = 0;
@@ -477,7 +490,7 @@ async function copiedPart(slot: Buffer, candidate: Buffer, landing: Buffer) {
     ]);
 
     if (!path.equals(copy)) {
-      // the volume decides which spellings coincide. two hard links are separate entries.
+      // two hard links are separate entries.
       const a = await unlessGone(lstat(path, { bigint: true }));
 
       if (!a || (!a.isDirectory() && a.nlink !== 1n)) return;
@@ -509,17 +522,6 @@ async function copiedPart(slot: Buffer, candidate: Buffer, landing: Buffer) {
   }
 }
 
-interface Seeded {
-  landings: Buffer[];
-  created: Set<string>;
-}
-
-async function directoryId(path: string | Buffer) {
-  const info = await unlessGone(lstat(path, { bigint: true }));
-
-  return info?.isDirectory() ? `${info.dev}:${info.ino}` : undefined;
-}
-
 /** removes what seed leaves out from a directory copy. one od per batch of matches hex-encodes them, so names that aren't UTF-8 stay exact. */
 async function prune(
   run: Run,
@@ -527,7 +529,7 @@ async function prune(
   source: string,
   target: string,
   slot: Buffer,
-  { landings, created }: Seeded,
+  copied: Seeded,
 ) {
   const stuck: string[] = [];
 
@@ -535,6 +537,7 @@ async function prune(
     stuck.push(failure(error));
   };
 
+  const { landings } = copied;
   const current = landings.slice(-1);
   const inside = (path: Buffer) => path.subarray(0, slot.length).equals(slot);
 
@@ -544,32 +547,23 @@ async function prune(
 
       if (!part) continue;
 
-      await rm(part, { recursive: true, force: true }).catch(record);
+      try {
+        copied.remove(part, record);
+      } catch (error) {
+        record(error);
+      }
 
       if (part.equals(resolved)) return true;
 
-      // a parent made for an individual copy can also hold files another writer added
-      for (
-        let end = part.lastIndexOf('/');
-        end >= resolved.length;
-        end = part.lastIndexOf('/', end - 1)
-      ) {
-        const directory = part.subarray(0, end);
-        const id = await directoryId(directory);
-
-        if (!id || !created.has(id)) break;
-
-        try {
-          await rmdir(directory);
-          created.delete(id);
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-
-          if (!gone(error) && code !== 'ENOTEMPTY' && code !== 'EEXIST')
-            record(error);
-
-          break;
-        }
+      try {
+        for (
+          let end = part.lastIndexOf('/');
+          end >= resolved.length;
+          end = part.lastIndexOf('/', end - 1)
+        )
+          if (!copied.remove(part.subarray(0, end), record, true)) break;
+      } catch (error) {
+        record(error);
       }
     }
 
@@ -813,22 +807,7 @@ async function seed(
       `${path} holds a submodule the worktree adds, so it wasn't copied`,
     );
 
-  const first = await mkdir(dirname(target), { recursive: true });
-
-  if (first)
-    for (let at = dirname(target); at !== dirname(first); at = dirname(at)) {
-      const id = await directoryId(at);
-
-      if (id) copied.created.add(id);
-    }
-
-  copied.landings.push(landing);
-
-  // node's copyFile can't clone on macOS, so cp -c does, and dependencies and assets cost no space until a copy changes
-  const copy = run('cp', ['-c', '-R', source, target], {
-    cwd: main,
-    timeout: 0,
-  });
+  const copy = copied.copy(run, main, source, landing);
 
   if (!path.endsWith('/')) {
     await copy;
@@ -836,7 +815,10 @@ async function seed(
     return;
   }
 
-  const pruned = () => prune(run, main, source, target, prefix, copied);
+  const pruned = async () => {
+    if (copied.landings.at(-1) === landing)
+      await prune(run, main, source, target, prefix, copied);
+  };
 
   // a failed copy still leaves what it got through, so the paths seed leaves out are removed from it either way
   await copy.then(pruned, async (error: unknown) => {
@@ -873,6 +855,8 @@ async function fillSlots(
     slots?: ReadonlyMap<number, string>;
     prompt?: string;
   },
+  common: string,
+  lock: FileHandle,
 ): Promise<{ base: string; slots: Spawned[] }> {
   const git = async (directory: string, ...args: string[]) =>
     (await run('git', args, { cwd: directory, timeout: 60_000 })).stdout;
@@ -964,16 +948,22 @@ async function fillSlots(
   };
 
   /**
-   * seeds a worktree this spawn added, then removes the copies its own rules don't ignore. a listed path is a copy by
-   * the file it names, not its spelling, since git and the filesystem can spell one name two ways.
+   * seeds a worktree this spawn added, then removes the copies its own rules don't ignore. git and the
+   * filesystem can spell one name two ways, so the scan selects candidates by identity.
    */
   const fill = async (spawned: Spawned) => {
     if (unread) report(spawned, `ignored files may be missing: ${unread}`);
 
-    const copied: Seeded = { landings: [], created: new Set() };
+    let copied: Seeded;
     let boundary: Awaited<ReturnType<typeof submodules>>;
 
     try {
+      copied = new Seeded(
+        await realpath(spawned.path, { encoding: 'buffer' }),
+        common,
+        lock,
+      );
+
       if (local.length) boundary = await submodules(spawned.path);
     } catch (error) {
       report(spawned, failure(error));
@@ -1034,8 +1024,10 @@ async function fillSlots(
     };
 
     const removed: string[] = [];
-    const tried = new Set<string>();
+    // git can spell a removed path differently from the filesystem report
+    const removedByGitName = new Map<string, boolean>();
     const warnings = new Set<string>();
+    const warn = (error: unknown) => warnings.add(failure(error));
 
     // a copy the worktree's effective ignore rules don't cover, such as a secret, could get committed.
     // what a post-checkout hook left untracked is listed too, and stays
@@ -1107,11 +1099,11 @@ async function fillSlots(
             doomed.push(...(holding.get(files[0]) ?? []));
         }
 
-        const fresh = doomed.filter((path) => !tried.has(path));
+        const fresh = doomed.filter((path) => !removedByGitName.has(path));
 
         if (!fresh.length) {
           // a name git's output respelled can answer to another file, which went in its place
-          const back = doomed.filter((path) => removed.includes(path));
+          const back = doomed.filter((path) => removedByGitName.get(path));
 
           if (back.length)
             warnings.add(`still listed after removal: ${back.join(', ')}`);
@@ -1120,16 +1112,16 @@ async function fillSlots(
         }
 
         for (const path of fresh) {
-          tried.add(path);
+          removedByGitName.set(path, false);
           const file = join(spawned.path, path);
 
           try {
             if (await unlessGone(lstat(file))) {
-              await rm(file, { recursive: true, force: true });
-              removed.push(path);
+              if (copied.remove(Buffer.from(file), warn, false, removed))
+                removedByGitName.set(path, true);
             } else warnings.add(`git lists ${path}, which names no file`);
           } catch (error) {
-            warnings.add(failure(error));
+            warn(error);
           }
         }
       }

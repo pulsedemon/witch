@@ -57,7 +57,7 @@ export async function recordDirectory(
 }
 
 /**
- * appends a review's round reviewers and outcome to its record's `summary.txt`, in order, in the background, so a
+ * appends a review's rounds and outcome to its record's `summary.txt`, in order, in the background, so a
  * stalled write holds neither the review nor queued work. a write still pending at exit or `/restart` is lost.
  */
 export class ReviewLog {

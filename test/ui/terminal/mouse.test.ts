@@ -7,6 +7,7 @@ import type { Cell, Pointer } from '../../../src/ui/terminal/mouse.js';
 import {
   MouseInput,
   captureMouse,
+  followVisibility,
   releaseMouse,
   usePointer,
 } from '../../../src/ui/terminal/mouse.js';
@@ -249,6 +250,71 @@ test('stalled prefix progress expires at its renewed deadline', () => {
   noMouse(found);
 });
 
+test('visibility reports leave the input as visible events, whole or split across reads', () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const found = input();
+  const visible: boolean[] = [];
+  found.mouse.on('visible', (shown: boolean) => visible.push(shown));
+  found.source.emit('data', 'a\u001b[?999;2nb');
+
+  for (const byte of '\u001b[?999;1n') found.source.emit('data', byte);
+
+  vi.advanceTimersByTime(100);
+  assert.deepEqual(found.read, ['a', 'b']);
+  assert.deepEqual(visible, [false, true]);
+  noMouse(found);
+});
+
+test('a visibility state other than 2 counts as visible', () => {
+  const found = input();
+  const visible: boolean[] = [];
+  found.mouse.on('visible', (shown: boolean) => visible.push(shown));
+  found.source.emit('data', '\u001b[?999;2n\u001b[?999;0n\u001b[?999;3n');
+  assert.deepEqual(found.read, []);
+  assert.deepEqual(visible, [false, true, true]);
+});
+
+test('visibility is asked every 2 seconds whatever the replies, and an unanswered question shows the pane', () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+  vi.setSystemTime(0);
+  const found = input();
+  const asked: number[] = [];
+  const held: boolean[] = [];
+
+  const stop = followVisibility(
+    found.mouse,
+    (data) => {
+      assert.equal(data, '\u001b[?998n');
+      asked.push(Date.now());
+    },
+    (hold) => held.push(hold),
+  );
+
+  const advance = (ms: number) => vi.advanceTimersByTime(ms);
+
+  try {
+    advance(2000);
+    advance(500);
+    found.source.emit('data', '\u001b[?999;2n');
+    advance(1500);
+    assert.deepEqual(asked, [2000, 4000]);
+    assert.deepEqual(held, [true]);
+    found.source.emit('data', '\u001b[?999;2n');
+    advance(2000);
+    assert.deepEqual(held, [true, true]);
+    advance(2000);
+    assert.deepEqual(held, [true, true, false]);
+    assert.deepEqual(asked, [2000, 4000, 6000, 8000]);
+  } finally {
+    stop();
+  }
+
+  advance(10_000);
+  assert.equal(asked.length, 4);
+  found.source.emit('data', '\u001b[?999;2n');
+  assert.deepEqual(held, [true, true, false]);
+});
+
 test('non-mouse escape sequences pass through unchanged', () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
@@ -257,6 +323,8 @@ test('non-mouse escape sequences pass through unchanged', () => {
     '\u001b[D',
     '\u001b[27u',
     '\u001b[99;9u',
+    // the terminal's reply to Ink's Kitty keyboard query starts like a visibility report
+    '\u001b[?1u',
     '\u001b[200~first\nsecond\u001b[201~',
   ]) {
     const found = input();
@@ -577,13 +645,13 @@ test('raw mode reaches the terminal', () => {
   assert.deepEqual(source.raw, [true, false]);
 });
 
-test('capturing the mouse asks for all motion, in SGR coordinates, and releasing it ends every mode capture began', () => {
+test('capturing the mouse asks for all motion, in SGR coordinates, and visibility reports, and releasing it ends every mode capture began', () => {
   const modes = (sequence: string, end: 'h' | 'l') =>
     [...sequence.matchAll(/\?(\d+)([hl])/g)]
       .filter(([, , kind]) => kind === end)
       .map(([, mode]) => mode)
       .sort();
 
-  assert.deepEqual(modes(captureMouse, 'h'), ['1003', '1006']);
+  assert.deepEqual(modes(captureMouse, 'h'), ['1003', '1006', '2033']);
   assert.deepEqual(modes(releaseMouse, 'l'), modes(captureMouse, 'h'));
 });

@@ -8,6 +8,7 @@ import type {
 import { ConversationOutput } from '../../src/core/conversation-output.js';
 import {
   handoff,
+  HandoffReplies,
   interruptedFamiliarContext,
   transcriptContext,
   transcriptLimit,
@@ -1339,6 +1340,162 @@ test('a full carry budget reports the omitted prior summary', async () => {
     conversation.handoff.summary!.startsWith(
       current + '\n\nThe prior handoff summary was omitted.',
     ),
+  );
+});
+
+const cost = (text: string) => text.length + 2;
+
+const agentReview: DisplayItem = {
+  id: 'review',
+  kind: 'user',
+  title: 'claude',
+  text: '/review a.ts',
+  cwd: '/w',
+};
+
+test('an agent-requested /review is credited to its agent and leaves the request slot to the user', () => {
+  const request = 'Migrate the store and keep the schema stable. '.repeat(4);
+  const rows = [{ ...items[0]!, text: request }, agentReview];
+  const context = transcriptContext(rows, cost(`User: ${request}`) + 10);
+  assert.ok(context.includes(`User: ${request}`));
+  assert.ok(!context.includes('User: /review a.ts'));
+
+  assert.ok(
+    transcriptContext(rows, 1000).includes(
+      'claude asked Witch to run: /review a.ts',
+    ),
+  );
+});
+
+test('an agent-requested /review between a question and its reply keeps them paired', () => {
+  const question = 'Should I deploy the migration to staging now?';
+  const reply = 'Yes, proceed.';
+
+  const context = transcriptContext(
+    [
+      { ...items[1]!, text: question },
+      agentReview,
+      { ...items[0]!, text: reply },
+      { ...items[1]!, id: 'progress', text: 'Deploying the migration now.' },
+    ],
+    cost(`User: ${reply}`) + cost(`claude: ${question}`),
+  );
+
+  inOrder(context, `claude: ${question}`, `User: ${reply}`);
+});
+
+test('an older reply keeps its question ahead of a later agent-requested /review', () => {
+  const question = 'Should I refactor the store module?';
+
+  const reply =
+    'Yes, proceed with the refactor and keep the public API unchanged.';
+
+  const request = 'Then run the tests.';
+
+  const context = transcriptContext(
+    [
+      { ...items[1]!, text: question },
+      { ...items[0]!, id: 'reply', text: reply },
+      agentReview,
+      { ...items[0]!, text: request },
+    ],
+    cost(`User: ${request}`) +
+      cost(`claude: ${question}`) +
+      cost(`User: ${reply}`),
+  );
+
+  inOrder(context, `claude: ${question}`, `User: ${reply}`, `User: ${request}`);
+});
+
+test('a typed /review keeps the request slot under a limited budget', () => {
+  const older = 'Migrate the store and keep the schema stable. '.repeat(4);
+  const typed = 'User: /review a.ts';
+  const done = 'Started.';
+
+  const context = transcriptContext(
+    [
+      { ...items[0]!, id: 'older', text: older },
+      { ...items[0]!, text: '/review a.ts' },
+      { ...items[1]!, text: done },
+    ],
+    cost(typed) + 10,
+  );
+
+  assert.ok(context.includes(typed));
+});
+
+test('a later agent-requested /review takes no room from a carried question, its approval or newer progress', () => {
+  const question = 'Deploy the migration to staging now?';
+  const reply = 'Yes, proceed.';
+  const progress = 'Deploying the migration to staging.';
+
+  const context = transcriptContext(
+    [
+      { ...items[1]!, id: 'question', text: question },
+      { ...items[0]!, text: reply },
+      { ...items[1]!, text: progress },
+      agentReview,
+    ],
+    cost(`User: ${reply}`) +
+      cost(`claude: ${question}`) +
+      cost(`claude: ${progress}`) +
+      2,
+    new Map([['question', { length: question.length }]]),
+  );
+
+  inOrder(
+    context,
+    `claude: ${question}`,
+    `User: ${reply}`,
+    `claude: ${progress}`,
+  );
+});
+
+test('an approval stripped across an agent-requested /review keeps its saved images only while the whole row fits', () => {
+  const stripped = (path: string, budget: number) =>
+    transcriptContext(
+      [
+        { ...items[2]!, text: 'Deploy to staging?', reportRun: 'report' },
+        agentReview,
+        {
+          ...items[0]!,
+          text: 'Yes. Keep the schema stable. [Image #1]',
+          images: [path],
+        },
+      ],
+      budget,
+      new Map(),
+      new HandoffReplies([], record('c', '/w', 'claude')),
+    );
+
+  const instruction = 'Keep the schema stable. [Image #1]';
+
+  assert.ok(
+    stripped('/tmp/a.png', 1000).includes(
+      `User (saved images: ["/tmp/a.png"]): ${instruction}`,
+    ),
+  );
+
+  const budget = cost(`User: ${instruction}`);
+  // a saved path longer than the room left
+  const tight = stripped(`/tmp/${'d'.repeat(60)}.png`, budget);
+  assert.ok(tight.includes(`User: ${instruction}`));
+});
+
+test('an oversized agent-requested /review leaves room for an older one that fits', () => {
+  const context = transcriptContext(
+    [
+      { ...items[0]!, text: 'Review the store.' },
+      agentReview,
+      { ...agentReview, id: 'long', text: `/review ${'src/a.ts '.repeat(15)}` },
+    ],
+    100,
+  );
+
+  inOrder(
+    context,
+    'User: Review the store.',
+    'claude asked Witch to run: /review a.ts',
   );
 });
 

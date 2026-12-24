@@ -4,13 +4,14 @@ import { RuntimeSwitch } from './runtime-switch.js';
 import { recoverHandoff } from './handoff.js';
 import { SessionLink, type LinkJobs } from './session-link.js';
 import { TurnRunner } from './turn-runner.js';
-import { PromptDelivery } from './prompt-delivery.js';
+import { PromptDelivery, type TypedReviewResult } from './prompt-delivery.js';
 import { FeedbackController } from './review/feedback-controller.js';
 import { PullRequestRepair } from './repository/pr-repair.js';
 import { Compaction } from './compaction.js';
 import { Attachments, unnumbered } from './attachments.js';
 import {
   agentLabel,
+  holdsForNativeRun,
   initialSnapshot,
   updatedSnapshot,
   type Snapshot,
@@ -50,6 +51,7 @@ import {
   type Activity,
 } from './activity.js';
 import type { ReviewDirectories, ReviewRequest } from './review/review-host.js';
+import type { TypedOptions } from './review/review-admission.js';
 import { FileReviews } from './review/review-run.js';
 import { Reviewers } from './review/reviewers.js';
 import { FamiliarLaunches } from './familiar-launches.js';
@@ -330,7 +332,7 @@ export class Coordinator {
         record: () => this.record,
         files: () => this.files!,
         exhausted: (session, limit) => {
-          if (this.delivery.automaticHeld || this.pauses.held || this.closed)
+          if (this.delivery.exhaustionHeld || this.pauses.held || this.closed)
             return;
 
           this.runtimes.backgroundExhausted(session, limit);
@@ -353,19 +355,26 @@ export class Coordinator {
       changes,
     );
 
+    const turnHost = {
+      ...this.sessionHost,
+      halted: this.halted,
+      report: (error: unknown) => this.report(error),
+      operate: (operation: () => Promise<void>) =>
+        this.operate('running', operation),
+      failed: (failed: boolean) => this.fail(failed),
+    };
+
     this.turns = new TurnRunner(
       {
-        ...this.sessionHost,
+        ...turnHost,
         files: () => this.files!,
         balance: this.runtimes.balance,
         conflict: () => this.conflict,
-        halted: this.halted,
         phasePending: () => this.delivery.foreground.phasePending,
         deliveryHeld: (joiningCompaction) =>
           this.delivery.holdsDelivery(joiningCompaction) ||
           this.runtimes.backgroundPending,
         display: this.output.display,
-        report: (error) => this.report(error),
         beginActivity: (kind, scope) => this.beginActivity(kind, scope),
         steerQueued: () => this.delivery.steerQueued(),
         prepareImages: (prompt) =>
@@ -373,8 +382,6 @@ export class Coordinator {
             this.attachments.resolve(prompt),
             this.files!,
           ),
-        operate: (operation) => this.operate('running', operation),
-        failed: (failed) => this.fail(failed),
         acceptMemory: (agent) =>
           !this.cancelled && this.runtimes.acceptMemory(agent),
       },
@@ -388,7 +395,7 @@ export class Coordinator {
 
     this.delivery = new PromptDelivery(
       {
-        ...this.sessionHost,
+        ...turnHost,
         record: () => this.record,
         current: () => this.current(),
         files: () => this.files,
@@ -396,11 +403,7 @@ export class Coordinator {
         opening: () => this.opening,
         stopAsked: () => this.stoppedStart === this.nativeStarts,
         replied: () => this.replied,
-        halted: this.halted,
-        failed: (failed) => this.fail(failed),
         userRow: this.output.userRow,
-        report: (error) => this.report(error),
-        operate: (operation) => this.operate('running', operation),
         reviews: this.fileReviews,
         review: (argument, request) => this.review(argument, request),
       },
@@ -884,10 +887,11 @@ export class Coordinator {
     this.editorCancellation?.abort();
     this.cleanupStops.stop();
     this.link.checkout.cancel();
-    const stoppingReview = this.fileReviews.stop(new NativeStop(stop));
+    const reason = new NativeStop(stop);
+    this.delivery.stopTyped(reason);
 
     const results = await Promise.allSettled([
-      stoppingReview,
+      this.fileReviews.stop(reason),
       (this.cleanupStops.active || this.fileReviews.active) &&
         this.link.settlement.reached(this.task),
       this.coordination?.endTurn(),
@@ -1026,29 +1030,33 @@ export class Coordinator {
     );
   }
 
+  review(argument: string): Promise<TypedReviewResult>;
+  review(argument: string, request: ReviewRequest): Promise<boolean>;
   async review(argument: string, request?: ReviewRequest) {
     const record = this.current();
 
-    return this.fileReviews.run(argument, {
-      conversation: record,
-      requested: request !== undefined,
-      coordination: this.coordination,
-      reviewers: this.delivery.reviewTurns.reviewers(this.reviewers),
-      ...this.directories,
-      agents: this.snapshot.agents,
-      models: () => this.snapshot.models,
-      notice: this.notice,
-      display: this.output.display,
-      contextCleanup: () => this.turns.reports.contextCleanup(record.id),
-      retainedReport: (...report) =>
-        this.delivery.familiarReport(record, ...report),
-      ...request,
-      retain:
-        request?.retain ?? ((text) => this.turns.retain(record.id, [text])),
-      turn: (...turn) => this.delivery.reviewTurns.correction(...turn),
-      operate: (rounds) => this.delivery.reviewTurns.operation(rounds),
-      idle: () => !this.snapshot.error && this.snapshot.phase === 'idle',
-    });
+    const run = (options: Partial<ReviewRequest> & TypedOptions) =>
+      this.fileReviews.run(argument, {
+        conversation: record,
+        requested: request !== undefined,
+        coordination: this.coordination,
+        reviewers: this.delivery.reviewTurns.reviewers(this.reviewers),
+        ...this.directories,
+        agents: this.snapshot.agents,
+        models: () => this.snapshot.models,
+        notice: this.notice,
+        display: this.output.display,
+        contextCleanup: () => this.turns.reports.contextCleanup(record.id),
+        retainedReport: (...report) =>
+          this.delivery.familiarReport(record, ...report),
+        turn: (...turn) => this.delivery.reviewTurns.correction(...turn),
+        operate: (rounds) => this.delivery.reviewTurns.operation(rounds),
+        retain: (text) => this.turns.retain(record.id, [text]),
+        ...options,
+        idle: () => !this.snapshot.error && this.snapshot.phase === 'idle',
+      });
+
+    return request ? run(request) : this.delivery.typedReview(argument, run);
   }
 
   async restoreMemory(path: string, revision: string): Promise<void> {
@@ -1244,9 +1252,7 @@ export class Coordinator {
     pending: NonNullable<Snapshot['pendingMemory']>,
     operation: () => Promise<void>,
   ): Promise<void> {
-    const running = () =>
-      this.snapshot.phase === 'idle' &&
-      (!!this.snapshot.nativeRunning || !!this.snapshot.sourceReserved);
+    const running = () => holdsForNativeRun(this.snapshot);
 
     if (this.snapshot.pendingMemory)
       throw new Refusal('Another memory edit or restore is already waiting');

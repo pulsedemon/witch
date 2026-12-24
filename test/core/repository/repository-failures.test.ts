@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { test, vi } from 'vitest';
+import { test } from 'vitest';
 import { RepositoryWatch } from '../../../src/core/repository/repository.js';
 import { view } from '../../fixtures/repository.js';
+import { onChange, unlessAborted } from '../../fixtures/within.js';
 
 /** a watch on branch `main` whose every `gh` call gets what `gh` returns now. */
 function watching(gh: (args: string[]) => string) {
@@ -116,23 +117,30 @@ test('only a read that found no pull request marks the branch as having none', a
   }
 });
 
-test('a branch whose first pull request read has not answered is not marked as having none, and a detached HEAD is', async () => {
+test('a branch whose first pull request read has not answered is not marked as having none, and a detached HEAD is', async (t) => {
   let head = 'main';
   let answer!: (error: Error) => void;
+  const asked = Promise.withResolvers<void>();
 
   const watch = new RepositoryWatch('/work', (command) =>
     command === 'gh'
-      ? new Promise((_, reject) => (answer = reject))
+      ? new Promise((_, reject) => {
+          answer = reject;
+          asked.resolve();
+        })
       : Promise.resolve({ stdout: `# branch.head ${head}\n` }),
   );
 
   try {
-    await vi.waitFor(() => assert.ok(watch.snapshot && answer));
+    await unlessAborted(asked.promise, t.signal);
+    await onChange(watch.subscribe, () => !!watch.snapshot, t.signal);
     assert.equal(watch.snapshot?.pullRequestAbsent, undefined);
     answer(rejection('no pull requests found', 1));
 
-    await vi.waitFor(() =>
-      assert.equal(watch.snapshot?.pullRequestAbsent, true),
+    await onChange(
+      watch.subscribe,
+      () => watch.snapshot?.pullRequestAbsent === true,
+      t.signal,
     );
 
     head = '(detached)';

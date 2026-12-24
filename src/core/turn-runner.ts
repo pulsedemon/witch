@@ -223,6 +223,7 @@ export class TurnRunner {
       pending(): boolean;
 
       inputWaiting(): boolean;
+      throughHold?: true;
       review?: ReviewBatch;
       repair?: Repair;
       refused: (error: string) => void;
@@ -526,6 +527,7 @@ export class TurnRunner {
       reviewPrompt,
       continuation,
       bound,
+      throughHold,
       continues,
       review,
       repair,
@@ -818,6 +820,9 @@ export class TurnRunner {
                 ) ?? (headChanged() ? headMoved : undefined))
               : undefined;
 
+          // the user's typed review checks past an earlier Escape's hold; a new Escape cancels it instead
+          const heldBack = () => !throughHold && checking.aborted;
+
           const checked = async () => {
             // the checkout can change while the receipt lookup is pending.
             if (
@@ -828,16 +833,16 @@ export class TurnRunner {
               return false;
 
             const tip =
-              options.checkTip && !over() && !checking.aborted
+              options.checkTip && !over() && !heldBack()
                 ? await options.checkTip()
                 : undefined;
 
             const refusal = tip ?? lost();
 
-            if (refusal !== undefined && !over() && !checking.aborted)
+            if (refusal !== undefined && !over() && !heldBack())
               refused?.(refusal);
 
-            return refusal === undefined && !over() && !checking.aborted;
+            return refusal === undefined && !over() && !heldBack();
           };
 
           const needsCheck = options.checkTip || (bound && owned);
@@ -923,7 +928,7 @@ export class TurnRunner {
               const beforeContext = reserved?.beforeContext;
 
               const dispatch = () => {
-                if (unavailable() || (bound && checking.aborted)) return false;
+                if (unavailable() || (bound && heldBack())) return false;
 
                 const why = lost();
 

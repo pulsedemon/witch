@@ -164,3 +164,40 @@ export function firstDestinationSend(
     return session;
   });
 }
+
+export const correction = 'Witch review:';
+export const usageStop = 'the correction turn ran out of usage';
+export const prepared = 'Correction report prepared for the refused turn';
+
+/** Claude requests a review whose reviewers report one finding, then is refused for usage in the correction turn. */
+export async function refused(
+  t: Parameters<typeof setup>[0],
+  { blocking = true, memory = false } = {},
+) {
+  const h = await setup(t, memory);
+  h.claude.exhaust = (prompt) => prompt.startsWith(correction);
+
+  h.state.outcome = (round, { runtime }) =>
+    round === 1 && runtime === 'claude'
+      ? { findings: [{ line: 5, blocking }] }
+      : {};
+
+  return h;
+}
+
+export const reports = (input: { familiarReports?: readonly string[] }) =>
+  (input.familiarReports ?? []).join('\n');
+
+export function holdSwitchForMemory(h: Awaited<ReturnType<typeof setup>>) {
+  const { session, options } = h.claude.sessions.at(-1)!;
+  const close = session.close.bind(session);
+
+  vi.spyOn(session, 'close').mockImplementationOnce(async (stop) => {
+    await writeFile(
+      join(options.memoryDirectories[1]!, 'late.md'),
+      'late note',
+    );
+
+    await close(stop);
+  });
+}

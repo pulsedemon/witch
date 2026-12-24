@@ -797,17 +797,25 @@ export function transcriptContext(
         item.kind === 'tool',
     );
 
+  // a titled user row is a command an agent asked Witch to run
+  const command = (row: DisplayItem) => row.kind === 'user' && !!row.title;
+  const fromUser = (row: DisplayItem) => row.kind === 'user' && !row.title;
+
+  const userText = (item: DisplayItem, body: string) => {
+    const images =
+      balancing && item.images?.length
+        ? ` (saved images: ${JSON.stringify(item.images)})`
+        : '';
+
+    return `User${images}: ${body}`;
+  };
+
   const texts = rows.map((item) => {
     const body = item.reportRun === undefined ? item.text : '';
 
-    if (item.kind === 'user') {
-      const images =
-        balancing && item.images?.length
-          ? ` (saved images: ${JSON.stringify(item.images)})`
-          : '';
+    if (command(item)) return `${item.title} asked Witch to run: ${body}`;
 
-      return `User${images}: ${body}`;
-    }
+    if (item.kind === 'user') return userText(item, body);
 
     if (item.kind === 'assistant')
       return `${item.title ?? 'Assistant'}: ${body}`;
@@ -864,7 +872,7 @@ export function transcriptContext(
       );
   };
 
-  const request = rows.findIndex((row) => row.kind === 'user');
+  const request = rows.findIndex(fromUser);
 
   const asksForReply = (text: string) => {
     const prose = text.replace(
@@ -872,11 +880,37 @@ export function transcriptContext(
       (url) => (/[?？]$/u.test(url) ? '?' : ' '),
     );
 
+    // a fenced example asks nothing; a fence closes only on its own character, at least as long
+    const unfenced = prose
+      .replace(
+        /^ {0,3}(([`~])\2{2,})[^\n]*(?:\n[\s\S]*?)?(?:\n {0,3}\1\2*[ \t]*(?=\n|$)|$(?![\s\S]))/gmu,
+        ' ',
+      )
+      .replace(/```[\s\S]*?(?:```|$)/gu, ' ');
+
+    // a cue inside inline code is an example, though the answer after a cue can be quoted as code
+    const cues = unfenced.replace(/`[^`\n]*`/gu, (code) =>
+      'x'.repeat(code.length),
+    );
+
     return (
-      // a `?` in code, such as `port ?? 3000`, asks nothing; a reply directive can quote its answer as code
-      /[?？]/u.test(prose.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/gu, ' ')) ||
-      /\breply\s+(?:with\s+)?["'“‘`*_~]*(?:yes|no)(?![\p{L}\p{N}])/iu.test(
-        prose,
+      // a `?` in code, such as `port ?? 3000`, asks nothing
+      /[?？]/u.test(unfenced.replace(/`[^`\n]*`/gu, ' ')) ||
+      // a directive names any answer the queue accepts as a reply
+      [...cues.matchAll(/\breply\s+(?:with\s+)?/giu)].some(
+        ({ 0: cue, index }) => {
+          if (/\b(?:not|never)\s+$|n['’]t\s+$/iu.test(cues.slice(0, index)))
+            return false;
+
+          // unwrap the quoting around the answer; an answer list such as yes/no names its first answer
+          const answer = unfenced
+            .slice(index + cue.length)
+            .split('\n')[0]!
+            .replace(/["'“”‘’`*_~]/gu, '')
+            .split('/')[0]!;
+
+          return !!openingReply(answer, true);
+        },
       )
     );
   };
@@ -888,7 +922,7 @@ export function transcriptContext(
   for (let index = rows.length - 1; index >= 0; index--) {
     const row = rows[index]!;
 
-    if (row.kind === 'user') {
+    if (fromUser(row)) {
       const text = row.text.trim();
 
       // a phase transfer reads replies as an arriving prompt is, except that with no question before it a
@@ -923,7 +957,7 @@ export function transcriptContext(
     if (request < 0) return '';
 
     const start = rows.findIndex(
-      (row, index) => row.kind === 'user' && !replies[index],
+      (row, index) => fromUser(row) && !replies[index],
     );
 
     // a bare approval right after a plan the transcript carries binds to that plan
@@ -958,7 +992,7 @@ export function transcriptContext(
         // an older answer that is nothing but a reply loses its meaning without its question
         unboundReplies.add(index);
       else if (
-        row.kind === 'user' ||
+        fromUser(row) ||
         (row.kind === 'assistant' &&
           row.reportRun === undefined &&
           row.text.trim())
@@ -1001,7 +1035,9 @@ export function transcriptContext(
       return;
     }
 
-    const remaining = 'User: ' + rest;
+    // saved image paths go only where the whole row fits, so truncation spends the room on the instruction
+    const full = userText(rows[index]!, rest);
+    const remaining = full.length <= available ? full : 'User: ' + rest;
     resultTexts[index] = remaining;
 
     if (index === request) fillTruncating([index], resultTexts);
@@ -1014,7 +1050,7 @@ export function transcriptContext(
     for (let index = 0; index < request; index++) {
       const result = resultTexts[index];
 
-      if (result === undefined) continue;
+      if (result === undefined || command(rows[index]!)) continue;
 
       const length = result.length + 2;
       const available = room() + 2 - reserved;
@@ -1052,7 +1088,7 @@ export function transcriptContext(
   const reserved = reserveResults();
 
   for (const [index, row] of rows.entries()) {
-    if (phase || row.kind !== 'user' || index === request) continue;
+    if (phase || !fromUser(row) || index === request) continue;
 
     const question = questions.get(index);
 
@@ -1082,7 +1118,15 @@ export function transcriptContext(
       resultTexts[index] !== undefined,
   );
 
-  fillTruncating(remaining, resultTexts);
+  // an agent's command takes only the room every other row leaves
+  fillTruncating(
+    remaining.filter((index) => !command(rows[index]!)),
+    resultTexts,
+  );
+
+  for (const index of remaining)
+    if (command(rows[index]!) && resultTexts[index]!.length <= room())
+      keep(index, resultTexts[index]);
 
   if (balancing)
     balancing.questionIncluded =
