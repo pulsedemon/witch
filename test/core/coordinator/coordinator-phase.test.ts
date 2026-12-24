@@ -447,6 +447,25 @@ const request = async (
   return reply.decision;
 };
 
+/** a launched `[1m]` session reports the suffix until a write switches it, after which Claude reports the bare id. */
+const reportSuffixUntilWrite = (session: AgentSession, model: string) => {
+  const info = Object.getOwnPropertyDescriptor(session, 'info')!.get!;
+  const selectModel = session.selectModel.bind(session);
+  let written = false;
+
+  session.selectModel = async (...args) => {
+    await selectModel(...args);
+    written = true;
+  };
+
+  Object.defineProperty(session, 'info', {
+    get: () => ({
+      ...info.call(session),
+      ...(!written && { model: model + '[1m]' }),
+    }),
+  });
+};
+
 for (const form of ['bare', 'suffixed'] as const)
   test(`an effort-only plan phase on a 1M session reported ${form} keeps its single [1m] id and continues`, async (t) => {
     const { h, c, claude, codex, planner } = await setup(t, false, false, {
@@ -459,14 +478,7 @@ for (const form of ['bare', 'suffixed'] as const)
 
       const { session } = claude.sessions.at(-1)!;
 
-      // a launched `[1m]` session reports the suffix; a switched one reports the bare id
-      if (form === 'suffixed') {
-        const info = Object.getOwnPropertyDescriptor(session, 'info')!.get!;
-
-        Object.defineProperty(session, 'info', {
-          get: () => ({ ...info.call(session), model: planner + '[1m]' }),
-        });
-      }
+      if (form === 'suffixed') reportSuffixUntilWrite(session, planner);
 
       // the live reading alone is exhausted once the selection applies, as an expired window would be
       const selectModel = session.selectModel.bind(session);
@@ -721,13 +733,7 @@ for (const form of ['bare', 'suffixed'] as const)
 
       const { session } = claude.sessions.at(-1)!;
 
-      if (form === 'suffixed') {
-        const info = Object.getOwnPropertyDescriptor(session, 'info')!.get!;
-
-        Object.defineProperty(session, 'info', {
-          get: () => ({ ...info.call(session), model: planner + '[1m]' }),
-        });
-      }
+      if (form === 'suffixed') reportSuffixUntilWrite(session, planner);
 
       // the turn reads the window again before it starts, and finds it smaller
       const contextUsage = session.contextUsage.bind(session);
@@ -759,67 +765,38 @@ test('a bare Claude report names the model and its [1m] id', () => {
 });
 
 test.each([
-  ['a read 1M window and no saved selection', 1_000_000, {}, 'm'],
+  ['no saved selection', {}, 'm'],
+  ['a saved 1M pick', { requestedModel: 'm[1m]' }, 'm[1m]'],
   [
-    'a read capped window over a saved 1M pick',
-    900000,
-    { requestedModel: 'm[1m]' },
-    'm[1m]',
-  ],
-  [
-    'a read smaller window over a saved manual maximum alone',
-    200000,
+    'a saved manual maximum alone, which does not select [1m]',
     { contextWindow: 'maximum', requestedModel: 'm' },
     'm',
   ],
   [
-    'a read smaller window over a bare automatic selection that kept an older 1M pick',
-    200000,
+    'a bare automatic selection that kept an older 1M pick',
     { requestedModel: 'm[1m]', automatic: { priorModel: 'm', model: 'm' } },
     'm',
   ],
   [
-    'no read window over a saved 1M pick',
-    undefined,
-    { requestedModel: 'm[1m]' },
-    'm[1m]',
-  ],
-  [
-    'no read window over a saved manual maximum alone',
-    undefined,
-    { contextWindow: 'maximum' },
-    'm',
-  ],
-  [
-    'no read window over a bare automatic selection that kept an older 1M pick',
-    undefined,
-    { requestedModel: 'm[1m]', automatic: { priorModel: 'm', model: 'm' } },
-    'm',
-  ],
-  [
-    'no read window over a 1M automatic selection',
-    undefined,
+    'a 1M automatic selection',
     { requestedModel: 'm', automatic: { priorModel: 'm', model: 'm[1m]' } },
     'm[1m]',
   ],
   [
-    'no read window over an automatic record without a model, which reconnect resumes by the stored one',
-    undefined,
+    'an automatic record without a model, which reconnect resumes by the stored one',
     { model: 'm', requestedModel: 'm[1m]', automatic: { priorModel: 'm' } },
     'm',
   ],
   [
-    'no read window after a fallback',
-    undefined,
+    'a fallback over a saved 1M pick',
     { requestedModel: 'm[1m]', modelBeforeFallback: 'x' },
     'm',
   ],
 ])(
   'the id that reselects a bare Claude session with %s',
-  (_name, window, saved, expected) => {
+  (_name, saved, expected) => {
     const session = {
       info: { agent: 'claude', model: 'm' },
-      usage: { contextWindow: window },
     } as unknown as AgentSession;
 
     assert.equal(
