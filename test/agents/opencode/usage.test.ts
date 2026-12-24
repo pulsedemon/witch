@@ -9,7 +9,7 @@ import {
 import { scratch } from '../../fixtures/scratch.js';
 
 const ended = new Date('2026-11-20T23:59:00.000Z');
-const record = new OpencodeUsage('ses_1').record('model', ended);
+const record = new OpencodeUsage('ses_1', 'opencode').record('model', ended);
 
 test('records append to a new or existing ledger, each on its own line', async () => {
   const homes = await scratch('usage-ledger-');

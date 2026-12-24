@@ -7,7 +7,7 @@ const count = z.number().int().nonnegative();
 const usd = z.number().nonnegative().finite();
 export const usageFile = 'usage.jsonl';
 
-export const usageRecord = z.object({
+const measured = {
   at: z.string(),
   model: z.string(),
   requests: count,
@@ -17,9 +17,18 @@ export const usageRecord = z.object({
   output: count,
   thinking: count,
   unmeasured: count,
-  missingCosts: count,
-  usd,
-});
+};
+
+/** a local run costs nothing, so its row has no cost fields and a report that predates it skips the row. rows from before `runtime` existed are opencode's. */
+export const usageRecord = z.union([
+  z.object({
+    ...measured,
+    runtime: z.literal('opencode').default('opencode'),
+    missingCosts: count,
+    usd,
+  }),
+  z.object({ ...measured, runtime: z.literal('local') }),
+]);
 
 // opencode fills absent provider counters with zeros.
 const tokens = z
@@ -53,7 +62,10 @@ export class OpencodeUsage {
     usd: 0,
   };
 
-  constructor(private readonly session: string) {}
+  constructor(
+    private readonly session: string,
+    private readonly runtime: 'opencode' | 'local',
+  ) {}
 
   add(data: unknown): void {
     const result = step.safeParse(data);
@@ -82,7 +94,12 @@ export class OpencodeUsage {
 
   /** `ended` dates the run, so publication and the append can't move it to the next day. */
   record(model: string, ended: Date): z.infer<typeof usageRecord> {
-    return { at: ended.toISOString(), model, ...this.totals };
+    const at = ended.toISOString();
+    const { usd, missingCosts, ...tokens } = this.totals;
+
+    return this.runtime === 'local'
+      ? { at, runtime: 'local', model, ...tokens }
+      : { at, runtime: 'opencode', model, ...tokens, missingCosts, usd };
   }
 }
 
