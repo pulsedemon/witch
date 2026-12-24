@@ -11,6 +11,8 @@ export const cliOptions = {
   preview: { type: 'string' },
   'preview-status': { type: 'boolean' },
   'preview-close': { type: 'string' },
+  phase: { type: 'string' },
+  'phase-turn': { type: 'string' },
   review: { type: 'string' },
   outgoing: { type: 'string' },
   'expanded-base': { type: 'string' },

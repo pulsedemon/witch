@@ -14,6 +14,7 @@ export interface ModelChoice extends Model {
 export type ModelSelection = Pick<ModelChoice, 'agent' | 'id'> & {
   effort?: string;
   contextWindow?: ContextWindowChoice;
+  automatic?: boolean;
 };
 
 export function modelEffort(

@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto';
+import type { PhaseResume } from './turn-options.js';
+import { applyModel, phaseChoice } from './runtime/selection.js';
 import type {
   AgentSession,
   ExhaustedLimit,
@@ -22,16 +23,16 @@ import { ChoiceRecord } from './runtime/choice-record.js';
 import { alone } from './queue.js';
 import {
   alternatives,
+  otherRuntime,
+  phaseModels,
+  phaseSelection,
+  type WorkPhase,
   confirmed,
   otherWork,
   placement,
 } from './runtime/balancing.js';
 import { refreshWait } from './runtime/router.js';
-import {
-  modelEffort,
-  modelName,
-  type ModelSelection,
-} from './runtime/models.js';
+import { modelName, type ModelSelection } from './runtime/models.js';
 import { comparable, resolve } from './runtime/routing.js';
 import { evidenceAt } from './runtime/shared-usage.js';
 import { agentLabel, waitWhile, type Snapshot } from './snapshot.js';
@@ -82,6 +83,8 @@ export interface SwitchHost {
     options?: {
       images?: readonly string[];
       canDispatch?: () => boolean;
+      workPhase?: WorkPhase;
+      silent?: 'phase';
     },
   ): Promise<TurnResult>;
 
@@ -115,6 +118,7 @@ export interface SwitchHost {
 }
 
 interface PendingSwitch {
+  phaseResume?: PhaseResume;
   conversation: ConversationRecord;
   sourceAgent: string;
   prepared?: PreparedSummary;
@@ -223,13 +227,14 @@ export class RuntimeSwitch {
         session: AgentSession,
       ) => Promise<ConversationRecord['sessions'][string]>,
     ) => Promise<void>,
+    current?: () => boolean,
   ): Promise<void> {
     const live = this.host.session();
     let retained = false;
 
     try {
       await change(async (session) => {
-        const selected = await this.applyModel(session, selection);
+        const selected = await this.applyModel(session, selection, current);
 
         if (this.host.cancelled() || session.closed)
           throw new Refusal('Model change canceled', true);
@@ -470,32 +475,29 @@ export class RuntimeSwitch {
     }
   }
 
-  private async applyModel(session: AgentSession, selection: ModelSelection) {
-    const { agent, id } = selection;
+  private async applyModel(
+    session: AgentSession,
+    selection: ModelSelection,
+    current?: () => boolean,
+  ) {
     this.selecting = true;
 
     try {
-      await session.checkModel?.(id);
-
-      await session.selectModel(
-        id,
-        modelEffort(selection, this.host.snapshot().models),
-        selection.contextWindow,
+      return await applyModel(
+        this.host,
+        session,
+        selection,
+        this.choices.has(selection),
+        current,
       );
     } finally {
       this.selecting = false;
     }
+  }
 
-    return {
-      ...this.host.conversation().sessions[agent]!,
-      model: session.info.model,
-      requestedModel: id,
-      nextTurnChoice: this.choices.has(selection) ? randomUUID() : undefined,
-      effort: session.info.effort,
-      ...(session.info.contextWindow && {
-        contextWindow: session.info.contextWindow,
-      }),
-    };
+  phaseChoice(phase: WorkPhase) {
+    if (!this.holdPlacement(this.host.conversation().activity, true))
+      return phaseChoice(this.host, phase);
   }
 
   private async bounded<T>(read: Promise<T>): Promise<T | undefined> {
@@ -510,7 +512,7 @@ export class RuntimeSwitch {
     }
   }
 
-  private holdPlacement(own?: Activity): string | undefined {
+  private holdPlacement(own?: Activity, phase = false): string | undefined {
     const host = this.host;
     const conversation = host.conversation();
     const snapshot = host.snapshot();
@@ -525,8 +527,9 @@ export class RuntimeSwitch {
       return 'A queued command or slash-prefixed prompt needs this runtime.';
 
     if (
-      this.pending ||
-      this.hopped ||
+      (this.pending &&
+        !(phase && this.continuing && this.pending.phaseResume)) ||
+      (!phase && this.hopped) ||
       this.awaitingRecovery ||
       (conversation.activity && conversation.activity !== own) ||
       snapshot.pendingModel ||
@@ -535,7 +538,10 @@ export class RuntimeSwitch {
       snapshot.pendingCompaction ||
       snapshot.sourceReserved ||
       snapshot.requests.length ||
-      this.backgroundBusy
+      (phase && own && snapshot.phase === 'running'
+        ? taskActivity(snapshot).running ||
+          (conversation.agent !== 'codex' && host.session()?.backgroundActive)
+        : this.backgroundBusy)
     )
       return 'The current runtime still owns pending work.';
   }
@@ -544,6 +550,8 @@ export class RuntimeSwitch {
   readonly balance = async (
     prompts: readonly string[],
     run: (placement?: TurnPlacement) => Promise<TurnResult | undefined>,
+    phase?: WorkPhase,
+    currentPhase?: () => boolean,
   ): Promise<TurnResult | undefined> => {
     const host = this.host;
     const conversation = host.conversation();
@@ -571,8 +579,6 @@ export class RuntimeSwitch {
         }),
       );
 
-    const candidates = alternatives(host.snapshot(), from);
-
     const hold = (own?: Activity) =>
       pending
         ? 'A handoff already chose this runtime.'
@@ -585,8 +591,14 @@ export class RuntimeSwitch {
       host.snapshot().phase === 'error' ||
       !!host.snapshot().recovery;
 
-    const stopped = () => interrupted() || host.halted();
-    const other = candidates[0]?.agent;
+    const stopped = () =>
+      interrupted() || host.halted() || currentPhase?.() === false;
+
+    const ordinary = phase ? undefined : alternatives(host.snapshot(), from);
+
+    const other = ordinary
+      ? ordinary[0]?.agent
+      : otherRuntime(host.snapshot(), from);
 
     const reads =
       other && !hold() && !stopped()
@@ -605,6 +617,7 @@ export class RuntimeSwitch {
     if (stopped()) return;
 
     const demand = reads?.[0] && otherWork(reads[0], agent);
+    const candidates = ordinary ?? alternatives(host.snapshot(), from, phase);
     const attempted = new Set<string>();
 
     while (true) {
@@ -678,7 +691,11 @@ export class RuntimeSwitch {
               dirty = true;
             }),
           select: async (session, choice) => {
-            const selected = await this.applyModel(session, choice);
+            const selected = await this.applyModel(
+              session,
+              phase ? { ...choice, automatic: true } : choice,
+            );
+
             const { initialUsage } = session;
 
             if (
@@ -700,6 +717,7 @@ export class RuntimeSwitch {
         target,
         {
           balancing: replies,
+          phase,
           ready,
           stillRequested: () => !!(destination ? verified() : reason()),
         },
@@ -982,6 +1000,7 @@ export class RuntimeSwitch {
       ? () => {
           if (
             this.pending !== request ||
+            request.phaseResume?.current() === false ||
             request.review?.current() === false ||
             host.snapshot().error ||
             unavailable ||
@@ -1063,9 +1082,20 @@ export class RuntimeSwitch {
             if (continuing && stillRequested?.() === false)
               return { status: 'interrupted', text: '' };
 
-            const result = await host.send(prompt, kind, options);
+            const resume = continuing && request?.phaseResume;
+
+            const result = resume
+              ? await host.send(resume.prompt, kind, {
+                  ...options,
+                  workPhase: resume.phase,
+                  silent: 'phase',
+                  images: resume.images,
+                })
+              : await host.send(prompt, kind, options);
 
             if (continuing) this.continuation = result;
+
+            if (resume) resume.result = result;
 
             return result;
           } finally {
@@ -1116,9 +1146,12 @@ export class RuntimeSwitch {
         summarize: !workers && !request && !host.snapshot().sourceReserved,
         workers,
         prepared: prepared ?? request?.prepared,
-        continueTask: request?.review
-          ? false
-          : request?.background || undefined,
+        phase: request?.phaseResume?.phase,
+        continueTask: request?.phaseResume
+          ? true
+          : request?.review
+            ? false
+            : request?.background || undefined,
         ready: request
           ? () => stillRequested?.() === true && !this.deferBackground(request)
           : undefined,
@@ -1145,6 +1178,7 @@ export class RuntimeSwitch {
   continueAfterExhaustion(
     result: TurnResult,
     review?: PendingSwitch['review'] & { prepare(): Promise<boolean> },
+    phaseResume?: PhaseResume,
   ): Promise<boolean> {
     const request = unreadAfterBackgroundExhaustion(result)
       ? this.backgroundPending
@@ -1159,12 +1193,13 @@ export class RuntimeSwitch {
     }
 
     request.review = review;
+    request.phaseResume = phaseResume;
 
     return this.run(request, review?.prepare);
   }
 
   /** runs a switch the memory decision held once `recovering` succeeds and leaves the conversation idle. */
-  async recovered(recovering: Promise<void>): Promise<void> {
+  async recovered(recovering: Promise<void>): Promise<TurnResult | undefined> {
     const manual = this.manualRecovery;
     const request = this.pending;
 
@@ -1226,7 +1261,8 @@ export class RuntimeSwitch {
     request.recovering = false;
 
     if (request.background) this.host.changed();
-    else await this.run(request, request.review?.recheck);
+    else if (await this.run(request, request.review?.recheck))
+      return request.phaseResume?.result;
   }
 
   private commandsBlock(request: PendingSwitch): boolean {
@@ -1322,7 +1358,8 @@ export class RuntimeSwitch {
 
     if (this.deferBackground(request)) return;
 
-    const destinations = others.map((id) => this.destination(agent, id));
+    const phase = request.phaseResume?.phase;
+    const destinations = others.map((id) => this.destination(agent, id, phase));
     const chosen = destinations.find((choice) => 'selection' in choice);
     const from = agentLabel(this.host.snapshot().agents, agent);
 
@@ -1338,7 +1375,10 @@ export class RuntimeSwitch {
       return;
     }
 
-    await this.handoff(chosen.selection, request);
+    await this.handoff(
+      phase ? { ...chosen.selection, automatic: true } : chosen.selection,
+      request,
+    );
 
     if (request.destinationRefusal) {
       this.stop();
@@ -1411,10 +1451,23 @@ export class RuntimeSwitch {
     };
   }
 
-  /** match the source model after checking the destination account. */
-  private destination(from: string, to: string): Destination {
-    const { agents, models, latest } = this.host.snapshot();
+  /** a phase move tries its tier's models first, then the source model's match at the phase effort, after checking the destination account, credits included. */
+  private destination(
+    from: string,
+    to: string,
+    phase?: WorkPhase,
+  ): Destination {
+    const snapshot = this.host.snapshot();
+    const { agents, models, latest } = snapshot;
     const name = agentLabel(agents, to);
+
+    const preferred = phaseModels(snapshot, to, phase).find(
+      (id) => 'capacity' in this.destinationCapacity(to, id),
+    );
+
+    if (preferred)
+      return { selection: phaseSelection(snapshot, to, preferred, phase) };
+
     const model = this.host.conversation().sessions[from]?.model;
     const family = model && comparable(from, model, to);
 
@@ -1437,6 +1490,6 @@ export class RuntimeSwitch {
 
     if ('refused' in resolved) return { reason: resolved.refused };
 
-    return { selection: { agent: to, id: resolved.model } };
+    return { selection: phaseSelection(snapshot, to, resolved.model, phase) };
   }
 }

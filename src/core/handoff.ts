@@ -1,3 +1,4 @@
+import type { WorkPhase } from './runtime/balancing.js';
 import type { Activity } from './activity.js';
 import type { AgentSession, Subagent, TurnResult } from '../agents/types.js';
 import { NativeStopTimeout } from '../agents/shutdown.js';
@@ -67,6 +68,7 @@ export interface PreparedSummary {
 }
 
 interface HandoffOptions {
+  phase?: WorkPhase;
   prepared?: PreparedSummary;
   balancing?: HandoffReplies;
   /** false skips asking the source, which usage exhaustion leaves unable to answer. */
@@ -304,6 +306,7 @@ export async function handoff(
   selection: ModelSelection,
   {
     balancing,
+    phase,
     summarize = !balancing,
     continueTask,
     ready,
@@ -340,7 +343,28 @@ export async function handoff(
     const { items } = host.snapshot();
     const context = items.slice(contextStart(items));
 
-    if (
+    if (phase) {
+      summary = transcriptContext(
+        context,
+        transcriptLimit,
+        undefined,
+        balancing,
+        true,
+      );
+
+      if (!summary) {
+        const reason =
+          'The phase handoff cannot retain the task directions and approvals.';
+
+        if (!balancing) throw new Refusal(reason);
+
+        host.notice(reason);
+
+        return;
+      }
+
+      fallback = false;
+    } else if (
       !prepared &&
       context.some((item) => item.kind === 'user' && !item.unread)
     ) {
@@ -410,7 +434,7 @@ export async function handoff(
       canConnect = () => {
         if (ready?.() === false) return false;
 
-        transcript(host.snapshot().items);
+        if (!phase) transcript(host.snapshot().items);
 
         return balancing.check();
       };
@@ -581,9 +605,12 @@ export async function handoff(
           ...staged,
           model: selected.model,
           requestedModel: selected.requestedModel,
+          automatic: selected.automatic,
           nextTurnChoice: selected.nextTurnChoice,
           effort: selected.effort,
-          contextWindow: selected.contextWindow ?? staged.contextWindow,
+          contextWindow: selected.automatic
+            ? selected.contextWindow
+            : (selected.contextWindow ?? staged.contextWindow),
         }
       : selected;
 
@@ -759,6 +786,7 @@ export function transcriptContext(
   budget = transcriptLimit,
   carriedRows: ReadonlyMap<string, { length: number }> = new Map(),
   balancing?: HandoffOptions['balancing'],
+  phase = false,
 ): string {
   const rows = items
     .toReversed()
@@ -853,10 +881,7 @@ export function transcriptContext(
     );
   };
 
-  const replies = rows.map((row) =>
-    row.kind === 'user' ? openingReply(row.text.trim()) : undefined,
-  );
-
+  const replies: (string | undefined)[] = [];
   let anchor: number | 'unavailable' | undefined;
   const questions = new Map<number, number | 'unavailable' | undefined>();
 
@@ -864,6 +889,16 @@ export function transcriptContext(
     const row = rows[index]!;
 
     if (row.kind === 'user') {
+      const text = row.text.trim();
+
+      // a phase transfer reads replies as an arriving prompt is, except that with no question before it a
+      // leading "No", as in "No production changes.", is a direction
+      replies[index] =
+        openingReply(
+          text,
+          phase && (anchor !== undefined || !/^no(?:pe)?\b/iu.test(text)),
+        ) ?? (phase && /^approved[.!]?$/iu.test(text) ? text : undefined);
+
       questions.set(index, anchor);
 
       if (!replies[index]) anchor = undefined;
@@ -882,9 +917,61 @@ export function transcriptContext(
     }
   }
 
+  const unboundReplies = new Set<number>();
+
+  if (phase) {
+    if (request < 0) return '';
+
+    const start = rows.findIndex(
+      (row, index) => row.kind === 'user' && !replies[index],
+    );
+
+    // a bare approval right after a plan the transcript carries binds to that plan
+    const approvesPlan = (index: number) =>
+      /^approved[.!]?$/iu.test(rows[index]!.text.trim()) &&
+      rows.slice(index + 1).find((row) => row.kind !== 'tool')?.kind ===
+        'assistant' &&
+      rows.slice(index + 1).find((row) => row.kind !== 'tool')?.reportRun ===
+        undefined;
+
+    const unbound = (index: number) => {
+      const question = questions.get(index);
+
+      return (
+        !!replies[index] &&
+        typeof question !== 'number' &&
+        !(question === undefined && approvesPlan(index))
+      );
+    };
+
+    // only replies after the latest standalone request bind the active task to their question
+    for (const index of questions.keys())
+      if ((start < 0 || index < start) && unbound(index)) return '';
+
+    // an approval can authorize a plan from any earlier turn, so every direction and answer travels whole
+    for (const [index, row] of rows.entries())
+      if (
+        row.kind === 'user' &&
+        unbound(index) &&
+        openingReply(row.text.trim()) === row.text.trim()
+      )
+        // an older answer that is nothing but a reply loses its meaning without its question
+        unboundReplies.add(index);
+      else if (
+        row.kind === 'user' ||
+        (row.kind === 'assistant' &&
+          row.reportRun === undefined &&
+          row.text.trim())
+      )
+        keep(index);
+
+    if (room() < 0) return '';
+  }
+
   // the incoming reply travels as native input, so it isn't among the rows that reserve their question below.
   if (
     balancing &&
+    !phase &&
     typeof anchor === 'number' &&
     texts[anchor]!.length <= room()
   )
@@ -895,7 +982,7 @@ export function transcriptContext(
   const carried = (index: number) => carriedRows.has(rows[index]!.id);
 
   const resultTexts = rows.map((row, index) => {
-    if (kept.has(index)) return;
+    if (kept.has(index) || unboundReplies.has(index)) return;
 
     const prefix = carriedRows.get(row.id);
 
@@ -945,25 +1032,27 @@ export function transcriptContext(
     return reserved;
   };
 
-  if (latestQuestion === 'unavailable' && replies[request]) {
-    omitAnswer(request, room());
-  } else if (typeof latestQuestion !== 'number' || kept.has(latestQuestion)) {
-    if (request !== -1) fillTruncating([request]);
-  } else if (
-    texts[request]!.length + texts[latestQuestion]!.length + 2 <=
-    room() - (carried(latestQuestion) ? reserveResults() : 0)
-  ) {
-    fill([request, latestQuestion]);
-  } else if (replies[request]) {
-    omitAnswer(request, room());
-  } else {
-    fillTruncating([request]);
+  if (!phase) {
+    if (latestQuestion === 'unavailable' && replies[request]) {
+      omitAnswer(request, room());
+    } else if (typeof latestQuestion !== 'number' || kept.has(latestQuestion)) {
+      if (request !== -1) fillTruncating([request]);
+    } else if (
+      texts[request]!.length + texts[latestQuestion]!.length + 2 <=
+      room() - (carried(latestQuestion) ? reserveResults() : 0)
+    ) {
+      fill([request, latestQuestion]);
+    } else if (replies[request]) {
+      omitAnswer(request, room());
+    } else {
+      fillTruncating([request]);
+    }
   }
 
   const reserved = reserveResults();
 
   for (const [index, row] of rows.entries()) {
-    if (row.kind !== 'user' || index === request) continue;
+    if (phase || row.kind !== 'user' || index === request) continue;
 
     const question = questions.get(index);
 

@@ -73,6 +73,9 @@ import { sameProject } from './answer-project.js';
 interface TurnHost {
   balance: RuntimeSwitch['balance'];
 
+  /** the turn yielded to a phase change, so the user's task stays unfinished until its continuation settles. */
+  phasePending(): boolean;
+
   conversation(): ConversationRecord;
 
   workspace(): Workspace;
@@ -136,6 +139,8 @@ export class TurnRunner {
   steerable?: { pending: Promise<boolean>[]; taken: boolean };
   /** steers into the user's own turn in flight; the turn records its images only after their rows are shown. */
   private directSteers?: Promise<boolean>[];
+  /** the prompt row of the last ordinary user turn, where its images and steers start; not saved across restarts. */
+  lastPrompt?: { conversation: string; row: string };
   /** the turn in flight replies to a `!` command, so the prompts queued behind it wait for a later turn. */
   answeringCommand = false;
   private readonly pendingContext = new Map<string, string[]>();
@@ -387,7 +392,12 @@ export class TurnRunner {
       if (kind === 'answer' || options.reviewPrompt !== undefined)
         return await run();
 
-      return await this.host.balance(queued ? input : [], run);
+      return await this.host.balance(
+        queued ? input : [],
+        run,
+        options.workPhase,
+        options.workPhase ? options.canDispatch : undefined,
+      );
     } catch (error) {
       this.host.report(error);
     } finally {
@@ -403,6 +413,7 @@ export class TurnRunner {
     const scope = await this.memory.scopePaths(this.host.conversation().cwd);
 
     const held = () =>
+      (options.workPhase && options.canDispatch?.() === false) ||
       options.requests?.some(({ project }) => project !== scope.project) ||
       options.placement?.canStart() === false ||
       (options.queued && this.host.deliveryHeld());
@@ -414,6 +425,19 @@ export class TurnRunner {
       (await this.connectForTurn(scope));
 
     if (!session) return;
+
+    if (options.workPhase) {
+      const currentPhase = options.canDispatch;
+
+      options = {
+        ...options,
+        images: options.placement ? options.images : undefined,
+        canDispatch: () =>
+          currentPhase?.() !== false &&
+          !this.host.deliveryHeld() &&
+          session === this.link.session,
+      };
+    }
 
     const usage = session.info.hasHistory
       ? await session.contextUsage()
@@ -498,6 +522,7 @@ export class TurnRunner {
       queued = false,
       requests,
       silent,
+      workPhase,
       reviewPrompt,
       continuation,
       bound,
@@ -566,12 +591,30 @@ export class TurnRunner {
         ? unsentInput()
         : { status: 'interrupted' as const, text: '' };
 
+    // a hold that vetoes a phase before any native write leaves it to resume when delivery reopens
+    if (
+      workPhase &&
+      session &&
+      !session.closed &&
+      !this.host.cancelled() &&
+      canDispatch?.() === false
+    )
+      return unsentInput();
+
     if (!session || over()) return interrupted();
 
     const command = kind === 'turn' ? shellCommand(prompt) : undefined;
     const typed = queued && command === undefined;
 
-    if (!answer) this.coordination?.beginTurn(activity.id, typed);
+    const phases =
+      !!workPhase ||
+      (typed &&
+        ordinary &&
+        reviewPrompt === undefined &&
+        !conversation.sessions[activity.agent]?.nextTurnChoice);
+
+    if (!answer)
+      this.coordination?.beginTurn(activity.id, typed || !!workPhase, phases);
 
     let batch: PeerAnswerBatch | undefined;
     const direct: Promise<boolean>[] = [];
@@ -616,6 +659,10 @@ export class TurnRunner {
           reviewPrompt,
           command: resent ? undefined : command,
           familiarCommand: familiarCommand(session, this.coordination),
+          phaseCommand:
+            phases && this.coordination
+              ? `${this.coordination.commandPrefixes().control} --phase-turn ${activity.id} --phase`
+              : undefined,
           familiarLaunchCommand: this.coordination?.familiarLaunchCommand(
             activity.id,
           ),
@@ -890,14 +937,19 @@ export class TurnRunner {
               };
 
               const submission =
-                pendingHandoff || choice
+                pendingHandoff || choice || workPhase
                   ? turnSubmission(
                       files,
                       session,
                       placement,
                       dispatch,
                       turnContext === undefined ? 'input' : 'context',
-                      { submitted: join, choice, beforeContext },
+                      {
+                        submitted: join,
+                        choice,
+                        beforeContext,
+                        phase: !!workPhase,
+                      },
                     )
                   : undefined;
 
@@ -1047,12 +1099,22 @@ export class TurnRunner {
                 .slice(start)
                 .flatMap((item) => (item.kind === 'user' && item.images) || []);
 
+        this.lastPrompt =
+          start < 0
+            ? undefined
+            : { conversation: conversation.id, row: row.id };
+
         conversation.lastTurn = {
           id: activity.id,
-          status: result.status,
+          status: this.host.phasePending() ? 'interrupted' : result.status,
           ...(sent.length ? { images: sent } : {}),
         };
-      } else if (
+      } else if (workPhase && !back && conversation.lastTurn)
+        // the yielding turn left the user's task to this continuation, whose outcome a later handoff reads
+        conversation.lastTurn.status = this.host.phasePending()
+          ? 'interrupted'
+          : result.status;
+      else if (
         continuation === 'task' &&
         !back &&
         result.status === 'completed' &&
@@ -1093,7 +1155,8 @@ export class TurnRunner {
 
       if (
         (kind === 'turn' || steerable?.taken) &&
-        result.status === 'completed'
+        result.status === 'completed' &&
+        !this.host.phasePending()
       )
         this.host.publish({ completedTurn: activity.id });
 
@@ -1120,11 +1183,20 @@ export class TurnRunner {
 
   private async compactActivity(
     read: MemoryScope | undefined,
-    { queued, bound, continues, placement, reviewPrompt }: CompactOptions,
+    {
+      queued,
+      bound,
+      continues,
+      placement,
+      reviewPrompt,
+      workPhase,
+      canDispatch,
+    }: CompactOptions,
   ): Promise<TurnResult> {
     const { activity, scope } = await this.host.beginActivity('turn', read);
 
     const admitted = () =>
+      (!workPhase || canDispatch?.() !== false) &&
       placement?.canStart(activity) !== false &&
       (!queued || !this.host.deliveryHeld(true));
 
@@ -1140,6 +1212,7 @@ export class TurnRunner {
           placement,
           admitted,
           'compact',
+          { phase: !!workPhase },
         ),
     );
 

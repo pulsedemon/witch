@@ -180,6 +180,7 @@ function fixture(
     {
       ...host,
       balance: (_, run) => run(),
+      phasePending: () => false,
       conversation: host.record,
       workspace: () => workspace as unknown as Workspace,
       conflict: none,

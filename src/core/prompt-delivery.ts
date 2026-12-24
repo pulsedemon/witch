@@ -40,7 +40,7 @@ import { ReviewTurns, type QueuedTurn } from './review/review-turns.js';
 import type { MergeContinuation } from './repository/merge-continuation.js';
 import type { PullRequestRepair } from './repository/pr-repair.js';
 import { unbound } from './repository/review-ownership.js';
-import { shellCommand, skillCall } from './prompts.js';
+import { ForegroundDelivery } from './foreground-delivery.js';
 import {
   heldAnswer,
   QueueComposer,
@@ -54,7 +54,6 @@ import {
   without,
   type Pending,
 } from './queue.js';
-import { steerPrompt } from './runtime/submission.js';
 import { confirmed } from './runtime/balancing.js';
 import type { DeliveryHost } from './delivery-host.js';
 import { recoveryNotice } from './memory-settlement.js';
@@ -101,10 +100,10 @@ export class PromptDelivery {
   private readonly openConversation = () => this.host.record()?.id;
   /** bumped by every drop, so a continuation that a stop or /clear overtook during its checks never dispatches. */
   private reviewEpoch = 0;
-
+  readonly foreground: ForegroundDelivery;
   constructor(
     private readonly host: DeliveryHost,
-    private readonly attachments: Attachments,
+    attachments: Attachments,
     private readonly link: SessionLink,
     private readonly turns: TurnRunner,
     private readonly runtimes: RuntimeSwitch,
@@ -115,6 +114,18 @@ export class PromptDelivery {
     private readonly merges: MergeContinuation,
     private readonly coordination?: SessionCoordination,
   ) {
+    this.foreground = new ForegroundDelivery(
+      host,
+      link,
+      turns,
+      runtimes,
+      attachments,
+      () => this.automaticHeld || !!this.admissions,
+      () => this.automaticReady(),
+      (ordinary) => this.steerable(ordinary),
+      () => this.recordQueue(),
+    );
+
     this.composer = new QueueComposer(host, (resume) => {
       const restored = this.restoredQueue;
       this.restoredQueue = false;
@@ -143,8 +154,10 @@ export class PromptDelivery {
       },
     );
 
-    if (coordination)
+    if (coordination) {
+      coordination.requestPhase = this.foreground.requestPhase;
       coordination.requestReview = this.requestReview.bind(this);
+    }
   }
 
   get admitted(): Promise<unknown> {
@@ -333,6 +346,7 @@ export class PromptDelivery {
       );
 
     this.host.reviews.request(argument, !!origin.expansion, evidence, agent);
+    this.foreground.cancelPhase();
     const admission = this.captureReview(origin, deadline);
 
     // a stop during the hold's publication dropped the request, and its aborted capture refuses admission
@@ -813,6 +827,7 @@ export class PromptDelivery {
   }
 
   interrupted(options: AgentStopOptions): Promise<void> {
+    this.foreground.cancelPhase();
     const owner = this.host.record()?.id;
     const checked = this.reviewPreflights.get(owner)?.checked;
     const deadline = stopDeadline(options.deadline);
@@ -920,6 +935,7 @@ export class PromptDelivery {
     // counted before the pause releases, so the automatic work its release wakes can't run ahead of this prompt
     this.admissions++;
     this.pauses.resumeForPrompt();
+    this.foreground.cancelPhase(true);
     const arriving = { prompt };
     this.arriving.push(arriving);
     const record = this.host.record();
@@ -938,7 +954,7 @@ export class PromptDelivery {
             this.host.snapshot().queue,
             this.host.snapshot().skills,
           ) &&
-          (await this.steer(arriving, true));
+          (await this.foreground.steer(arriving, true));
 
         this.arriving = without(this.arriving, [arriving]);
 
@@ -1021,75 +1037,6 @@ export class PromptDelivery {
     );
   }
 
-  /** `direct` marks a prompt the user just sent, rather than one leaving the queue. */
-  private async steer(entry: Pending, direct = false): Promise<boolean> {
-    const { prompt } = entry;
-    const move = this.host.record()?.handoff;
-
-    if (
-      this.runtimes.backgroundPending ||
-      (move?.balanced &&
-        (!move.activated || move.unsubmitted || move.submission))
-    )
-      return false;
-
-    const session = this.link.session;
-    const turn = this.turns.steerable;
-    const command = shellCommand(prompt);
-    const skill = skillCall(prompt, this.host.snapshot().skills);
-    const ordinary = direct && command === undefined && !skill;
-
-    if (!session || !this.steerable(ordinary)) return false;
-
-    // the turn can settle meanwhile and let a Witch-started turn begin, which must not take a prompt sent before it
-    const moved = () =>
-      !this.steerable(ordinary) ||
-      this.turns.steerable !== turn ||
-      this.link.session !== session;
-
-    // everything steered in, `!` commands too, follows the context resent after a compaction no hook restored
-    if (this.turns.contextResent) {
-      while (this.turns.contextResent) await this.turns.contextResent;
-
-      if (moved()) return false;
-    }
-
-    if (
-      command !== undefined &&
-      (this.host.reviews.active || !this.host.replied())
-    )
-      return false;
-
-    const ids = command === undefined ? this.attachments.resolve(prompt) : [];
-    let images: string[] | undefined;
-
-    if (ids.length) {
-      // a failure leaves the prompt queued, and its own turn reports it
-      images = await this.attachments
-        .prepare(ids, this.host.files()!)
-        .catch(() => undefined);
-
-      if (!images || moved()) return false;
-    }
-
-    const steering = steerPrompt({
-      files: this.host.files()!,
-      entry,
-      session,
-      moved,
-      images,
-      skill,
-      command,
-      record: () => this.recordQueue(),
-      show: (id) => this.host.userRow(prompt, images, id),
-      report: (error) => this.host.report(error),
-    });
-
-    if (command === undefined || move?.balanced) this.turns.steered(steering);
-
-    return steering;
-  }
-
   private steerable(ordinary = false): boolean {
     const { phase, answering, queue, sourceReserved } = this.host.snapshot();
 
@@ -1170,7 +1117,8 @@ export class PromptDelivery {
       !this.runtimes.backgroundPending &&
       !(
         this.automaticReady() &&
-        (this.turns.reports.pending.length > 0 ||
+        (this.foreground.parkedPhase ||
+          this.turns.reports.pending.length > 0 ||
           this.answerReady() ||
           this.reviewWaiting ||
           this.repair.ready() ||
@@ -1261,6 +1209,12 @@ export class PromptDelivery {
         if (!this.host.snapshot().queue.length) {
           if (!this.automaticReady()) return;
 
+          if (this.foreground.parkedPhase) {
+            await this.foreground.resumeParked();
+
+            continue;
+          }
+
           const answers = `answer ${this.answerable().join(' ')}`;
           let ran: boolean;
           const nextReport = this.turns.reports.pending[0];
@@ -1313,6 +1267,10 @@ export class PromptDelivery {
           this.host.operate(turn),
         );
 
+        if (this.foreground.phasePending)
+          await this.foreground.runPhases(result);
+        else this.foreground.finish();
+
         if (result?.status === 'failed' && !result.exhausted)
           this.runtimes.stop();
 
@@ -1333,6 +1291,7 @@ export class PromptDelivery {
         tried.clear();
       }
     } finally {
+      this.foreground.finish();
       this.draining = undefined;
       draining.resolve();
 
@@ -1461,7 +1420,7 @@ export class PromptDelivery {
         async () => {
           const follower = taken[next++]!;
 
-          if (!(await this.steer(follower))) return false;
+          if (!(await this.foreground.steer(follower))) return false;
 
           this.taken = without(this.taken, [follower]);
           this.saveQueue();

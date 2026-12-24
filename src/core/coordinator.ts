@@ -191,15 +191,22 @@ export class Coordinator {
     changed: () => this.delivery.drainAfter(),
     run: (merge) => this.turns.continueAfterMerge(merge),
   });
-  private readonly runtimes: RuntimeSwitch = new RuntimeSwitch({
+  private readonly sessionHost = {
     conversation: () => this.current(),
     workspace: () => this.workspace!,
     snapshot: () => this.snapshot,
+    cancelled: () => this.cancelled,
+    closed: () => this.closed,
+    save: () => this.save(),
+    publish: (update: Partial<Snapshot>) => this.publish(update),
+    notice: this.notice,
+    persist: (operation: Promise<void>) => this.persist(operation),
+  };
+  private readonly runtimes: RuntimeSwitch = new RuntimeSwitch({
+    ...this.sessionHost,
     memory: () => this.memory,
     coordination: () => this.coordination,
     usage: () => this.accountUsage,
-    cancelled: () => this.cancelled,
-    closed: () => this.closed,
     session: () => this.link.session,
     reviewPending: () => !!this.fileReviews.requested,
     retainReviewers: () => this.reviewers.retain(this.current().id),
@@ -213,9 +220,6 @@ export class Coordinator {
       this.link.connect(choice?.agent, undefined, choice, ready, pendingMemory),
     disconnect: (quiesced) =>
       this.link.disconnect({ keepQuestions: true, quiesced }),
-    save: () => this.save(),
-    publish: (update) => this.publish(update),
-    notice: this.notice,
     operate: (operation) => this.operate('switching', operation),
     failed: (failed) => this.fail(failed),
     halted: this.halted,
@@ -321,13 +325,10 @@ export class Coordinator {
 
     this.link = new SessionLink(
       {
-        conversation: () => this.current(),
+        ...this.sessionHost,
         reviewHold: () => this.delivery.reviewTurns.hold(),
         record: () => this.record,
         files: () => this.files!,
-        workspace: () => this.workspace!,
-        snapshot,
-        cancelled: () => this.cancelled,
         exhausted: (session, limit) => {
           if (this.delivery.automaticHeld || this.pauses.held || this.closed)
             return;
@@ -339,12 +340,8 @@ export class Coordinator {
         stopAsked: () => this.stoppedStart === this.nativeStarts,
         turnOpen: () => this.turns.turnOpen,
         unlistedRunStarted: (conversation) => this.runs.forget(conversation),
-        publish: (update) => this.publish(update),
         subscribe: this.subscribe,
         output: this.output,
-        notice: this.notice,
-        save: () => this.save(),
-        persist: (operation) => this.persist(operation),
         retain: (id, context) => this.turns.retain(id, context),
         addAnswerUsage: (...usage) => this.store.addAnswerUsage(...usage),
       },
@@ -358,23 +355,17 @@ export class Coordinator {
 
     this.turns = new TurnRunner(
       {
-        conversation: () => this.current(),
-        workspace: () => this.workspace!,
+        ...this.sessionHost,
         files: () => this.files!,
         balance: this.runtimes.balance,
-        snapshot,
         conflict: () => this.conflict,
-        cancelled: () => this.cancelled,
         halted: this.halted,
+        phasePending: () => this.delivery.foreground.phasePending,
         deliveryHeld: (joiningCompaction) =>
           this.delivery.holdsDelivery(joiningCompaction) ||
           this.runtimes.backgroundPending,
-        publish: (update) => this.publish(update),
         display: this.output.display,
-        notice: this.notice,
         report: (error) => this.report(error),
-        save: () => this.save(),
-        persist: (operation) => this.persist(operation),
         beginActivity: (kind, scope) => this.beginActivity(kind, scope),
         steerQueued: () => this.delivery.steerQueued(),
         prepareImages: (prompt) =>
@@ -397,26 +388,19 @@ export class Coordinator {
 
     this.delivery = new PromptDelivery(
       {
-        snapshot,
+        ...this.sessionHost,
         record: () => this.record,
         current: () => this.current(),
         files: () => this.files,
         task: () => this.task,
         opening: () => this.opening,
-        closed: () => this.closed,
-        cancelled: () => this.cancelled,
         stopAsked: () => this.stoppedStart === this.nativeStarts,
         replied: () => this.replied,
         halted: this.halted,
         failed: (failed) => this.fail(failed),
-        publish: (update) => this.publish(update),
-        persist: (operation) => this.persist(operation),
-        save: () => this.save(),
         userRow: this.output.userRow,
         report: (error) => this.report(error),
         operate: (operation) => this.operate('running', operation),
-        notice: this.notice,
-        workspace: () => this.workspace!,
         reviews: this.fileReviews,
         review: (argument, request) => this.review(argument, request),
       },
@@ -671,7 +655,7 @@ export class Coordinator {
     return this.delivery.reviewFollowUpActive;
   }
 
-  /** without an agent, continues on this conversation's agent, model and effort. */
+  /** without an agent, continues on this conversation's agent and its saved model and effort from before any automatic phase change. */
   async newConversation(agent?: string): Promise<void> {
     await this.operate('starting', async () => {
       const source = this.current();
@@ -767,6 +751,8 @@ export class Coordinator {
 
     if (selection.agent !== this.current().agent)
       this.catalog.installed(selection.agent);
+
+    this.delivery.foreground.cancelPhase();
 
     return this.runtimes.choose(selection, () => this.route(selection));
   }
@@ -955,7 +941,7 @@ export class Coordinator {
     if (response.decision === 'cancel') await this.interrupt();
   }
 
-  recoverMemory(decision: 'accept' | 'discard' | 'keep'): Promise<void> {
+  async recoverMemory(decision: 'accept' | 'discard' | 'keep'): Promise<void> {
     const { recovery } = this.snapshot;
 
     const apply = async () => {
@@ -965,7 +951,12 @@ export class Coordinator {
 
     const run = () => this.link.settlement.exclusive(apply);
 
-    return this.runtimes.recovered(this.operate('editing', run, 'recovery'));
+    const resumed = await this.runtimes.recovered(
+      this.operate('editing', run, 'recovery'),
+    );
+
+    if (resumed) await this.delivery.foreground.runPhases(resumed);
+    else await this.delivery.foreground.resumeParked();
   }
 
   async memoryView() {
