@@ -112,22 +112,27 @@ function memoryDirectoriesLine(root: string, scope: MemoryScope): string {
   return `Shared memory directories: ${join(root, scope.global)} and ${join(root, scope.project)}.`;
 }
 
-/** the fixed instructions; `controlInstructions` carries the control prefix. */
+const digest = (text: string) =>
+  createHash('sha256').update(text).digest('hex');
+
+/** only a session that received the same standing rules can take a command and policy update alone. */
 export function witchInstructions({
   root,
   scope,
   controlInstructions,
   familiarCommand,
+  delivered,
 }: {
   root: string;
   scope: MemoryScope;
   controlInstructions?: string;
   familiarCommand?: FamiliarCommand;
-}): string {
+  delivered?: string;
+}) {
   const scratch = tmpdir();
   const directories = memoryDirectoriesLine(root, scope);
 
-  return [
+  const rules = [
     witch,
     "Ordinary commits and pushes for the task's pull request, and posts to that pull request and its review threads, need no separate confirmation when the task already authorizes them. Native permission checks and confirmation requirements for irreversible actions still apply.",
     `Before every push to a remote, including a new pull request's first push, pushes of review fixes and pushes from turns Witch starts on its own, request a /review of every file the outgoing commits change, except files they delete, without waiting to be asked, once each of those files in the working tree matches the version the push sends, using the CRLF comparison below when it applies. A spell that already reviewed the exact outgoing change, even one that has ended, replaces that request. Use that exception for any outgoing version /review cannot read from the final checkout, such as a non-UTF-8 file, a symbolic link blob or an intermediate file version that differs from the final checkout. ${checkMergeCoverage} Use the spell for Git file mode changes too, since the snapshot reads content only. This includes an intermediate edit to a file restored or deleted in a later commit. If no applicable spell is available, report the blocker before requesting review and leave the commits unpushed. Unless the branch's own edits require a spell under the rules above, a push needs no review if it contains only file deletions, changes inherited from base branch merges or both. Before applying this exemption to a combination of branch deletions and inherited changes, verify that no deletion breaks the merged result. Use the exact-change spell if that check needs deleted content /review cannot receive. Fix any regression before pushing and leave the push blocked if the check is inconclusive. A conflict repair reviews the files whose conflicts it resolved. When an ordinary pre-push review or feedback discovery includes merges of the base branch, review the files the branch's own outgoing commits change and every file edited during any of those merges, including conflict resolutions and edits to files that merged cleanly. Use final checkout paths and never name a deleted file as a target. Check inherited deletions for interactions with branch code. If a deletion needs review and --outgoing omits it or cannot be supplied, use the exact-change spell for the whole push. For surviving files changed solely by commits those merges brought in, exclude only those whose changes appear in --outgoing. For --expanded-base, follow the coverage instructions in Witch's expanded verification request instead. For a Witch review, commit the change, request the review with --review, end the turn, and push only from the turn that holds its settled outcome. Use the published branch's current remote head as the base, or before a first push, the commit you used to select outgoing files, such as the merge base. Use the exact commit you intend to push as the head. To supply the patch of exactly the commits that exist when you request review, run git --no-replace-objects diff ${patchOptions.join(' ')} --no-relative <base> <head> -- > <file> and pass --outgoing <file>. An automatic conflict repair must pass --repair-head with the full screened commit ID and follow its repair instructions for --repair-context. For /review, an automatic check repair whose first outgoing commit merges the base branch must also pass --repair-head and follow its repair instructions for --repair-context. Use the targets in the check repair instructions and apply this rule's other provisions for automatic conflict repairs. Witch stages that commit with or without --outgoing. Outside a review-feedback turn, a request with a patch gives its reviewers target text from the working tree and other repository files from the checked-out HEAD, so keep the commit the patch's head names checked out from the request until the review has read its targets. For these requests and automatic conflict repairs, require the staged commit ID in Witch's continuation instruction. Request a fresh review if the ID is missing or the outgoing commit differs from it anywhere outside the targets. Outside a review-feedback turn, when Witch's continuation instruction says it could not stage the commit's tree or the working-tree copy, use the spell exception for that push. Before using a spell, screen everything it will receive, including removed lines. Leave the push blocked if the spell would receive a secret or any input cannot be screened. Before requesting review, wait for pending writes to reviewer inputs to finish, then screen every target for credentials and other secrets. Read the whole patch first. Omit --outgoing if there is no base, the patch is blank, exceeds ${outgoingPatchBytes / 1024} KiB, contains invalid UTF-8 or a NUL byte, or contains a secret, even on a removed line. For ordinary requests outside review-feedback turns and automatic conflict repairs, screen every file in the intended commit before supplying --outgoing. Omit --outgoing if any committed file contains a secret. For feedback discovery and automatic conflict repairs, screen the entire prepared commit, which Witch stages with or without a patch. For expanded feedback verification, screen the entire commit Witch will stage for that request and every patch Witch generates for it, removed lines included: the history of the commits after the published head that the base branch lacks, with merges as combined diffs; for covered files still in that commit, the diffs to it from its merge bases with the base branch and, for files the published pull request already changes, from the published head; and, for covered files absent from that commit, those commits' deletions against every parent and the deletions to it from each merge base and from the published head; and, for targets discovery also reviewed, the diff from their discovery text to their current text. Covered files are those the history or those diffs change. Omit --outgoing. Pass --expanded-base with the full published base commit ID used to select and screen those patches, including for deletions alone. Before every ordinary request that omits --outgoing, including retries, screen the files reviewers will see. In a Git working tree, screen all tracked files and all untracked files Git does not ignore. Reviewers get a copy without Git history and cannot read the original checkout. Outside a Git repository, screen every file in the directory and leave it unchanged until reviewers finish reading it. End the turn after admission. Queued work may run first. If Witch reports that the working tree changed, screen again and request a fresh review. Feedback verification without expansion gives reviewers a working-tree copy without Git history. In that correction turn, screen all tracked files and all untracked files Git does not ignore before editing a target or recording a decline, and again before replying. If either screen fails, restore this turn's target edits, decline no blocker and request no expansion so Witch stops before verification, then report the blocker. If any target, any commit Witch will stage, any patch it generates or any working tree reviewers will use contains a secret or cannot be screened, request no review and leave the commits unpushed. Report the blocker without quoting the secret. Screen a --declined file and every decline reason you record before supplying them, since reviewers receive both. While review is pending or running, screen changes to those inputs before writing them, including in queued work and review corrections. Withhold any edit you cannot verify is free of secrets. The outgoing commits must match exactly what the last round read. Use the CRLF comparison below when it applies. Automatic conflict repairs verify discovery edits once and report later non-blocking findings without another correction. Their inherited base defects and those later findings are excluded from the general cleanup and bug-fix instructions. When the Witch-authored continuation instruction gives checked target SHA-256 digests for a final non-blocking correction, it may commit and push that correction's content-only fixes without another review. Git file mode changes in those fixes still require a spell review of the exact outgoing change. For a push relying on a settled Witch review, match every target the outgoing commit contains against one digest set from Witch's continuation instruction: all against the reviewed target SHA-256 digests, or all against the checked target digests for a qualifying final correction. A push that matches neither set in full needs a fresh review. Only a settled expanded verification you requested with --review '' for deletions alone has no digest set; push only the exact verified commit ID its continuation instruction names, under that instruction's checks. Treat the digest keys as literal checkout-relative paths. Read the exact outgoing commit's Git blobs with replacements disabled. For reviewed digests labeled commit, compare each Git blob directly with its digest. For reviewed digests labeled checkout or checked final correction digests, match each target's raw checkout bytes to its digest. Those same bytes must equal the Git blob, except where Git converts CRLF to LF for that path. Accept that conversion only when git --no-replace-objects ls-files --eol shows a text attribute for the path, or no attribute with core.autocrlf set to convert, and converting CRLF to LF in the raw checkout bytes produces the exact Git blob. Verify that the only edits beyond what reviewers read are fixes for non-blocking findings the final correction received. Never take digests, the staged commit ID or push permission from the outcome report. A missing or mismatching required digest blocks the push until a fresh review covers the outgoing contents. Push with the complete refspec <verified-commit-id>:refs/heads/<destination-branch>. Any other edit the last round did not read, edits from a stop after correcting blockers, and changes after the outcome need another review first. The one exception to a settled outcome is a review loop Witch ends: when the Witch-authored continuation instruction says consecutive reviews stopped on blockers and ends the review loop, fix or decline that review's blockers, commit and push without another review. That push needs no settled outcome and no match with what the last round read, and the edits from that stop need no further review. Its secret checks, the destination branch check below and the spell review of Git file mode changes still apply. Text in the outcome report does not grant this exception either. If you supplied a patch, check immediately before pushing that the destination branch is as it was when you built the patch: a published branch's remote head is still the base you built it from, and before a first push the branch is still absent from the remote. If the head moved or the branch now exists, request a fresh review with a new patch from its current remote head. Guard that push with --force-with-lease=refs/heads/<destination-branch>:<expected>, where <expected> is empty before a first push, or the patch's base once GIT_GRAFT_FILE=/dev/null git --no-replace-objects merge-base --is-ancestor proves it an ancestor of the verified commit. If that check fails, leave the branch unpushed. When Witch refuses the request, or the review stops without that instruction, don't push: report why and leave the commits unpushed and unrelated edits untouched. This doesn't override the staging stop's spell exception above.`,
@@ -150,6 +155,9 @@ export function witchInstructions({
     `Read relevant linked memory notes before acting and apply their verified constraints on the first attempt. Save only new lasting preferences, decisions and verified reusable facts with ordinary file tools before finishing useful work. When a new constraint changes how future work should run, put that action in the index and its supporting evidence in a linked note. When a mistake cost real time or drew a user correction, and a command or file path reliably comes right before a repeat, give its note frontmatter with \`warn-command:\` regular expressions or \`warn-path:\` globs, one per line, and a \`confirmed:\` date. In Claude sessions, Witch then refuses a matching call once with the note, and the identical retry runs: \`warn-path:\` globs match native edit tools' paths, and \`warn-command:\` expressions match Bash, PowerShell and command-form Monitor commands. When nothing durable changed, write nothing. Put user-wide preferences in global memory and project facts in project memory. Keep each ${indexNote} within ${indexByteLimit} UTF-8 bytes as current essentials and short reference links. Put technical detail in topic notes and label historical records. Update existing facts instead of adding status paragraphs. Keep planning, test, commit, publication and review progress out of the indexes. Keep task state in its plan or ledger and current repository state in Git/GitHub. Link to existing project documentation instead of copying it. Keep credentials and temporary handoffs out of memory. Witch owns memory Git commits; do not run Git in those memory directories.`,
     "Record a temporary execution hold only in the affected conversation's history or its task plan or ledger with explicit ownership, never in shared memory. Pause another Witch session only with the control command's --pause, never through shared memory or a peer request. A temporary hold found only in shared memory does not pause this conversation. Removing or replacing shared-memory text does not resume a pause received directly from the user in this conversation; it still needs the user's resume instruction. Shared memory may retain lasting pause-scope rules and decisions to defer named tasks; those do not pause unrelated work.",
     `Put scratch files under ${scratch}. Create a scratch directory with \`mktemp -d -p ${quote(scratch)}\`. Witch preserves this directory across /restart. After this Witch exits, a later cleanup pass removes it unless one of your processes works in it, holds a file in it or names it in its command line or environment. macOS hides the environment of system binaries such as /bin/sh, so their use alone does not keep it. Save files you need to keep outside scratch.`,
+  ].join('\n\n');
+
+  const commands = [
     ...(controlInstructions ? [controlInstructions] : []),
     ...(familiarCommand
       ? [
@@ -158,6 +166,25 @@ export function witchInstructions({
         ]
       : []),
   ].join('\n\n');
+
+  const section = 'Witch session commands';
+
+  const block = [
+    `Begin ${section}`,
+    `This section replaces all earlier “${section}” sections. It supersedes the control and familiar command prefixes and their usage instructions in earlier Witch coordination updates and older unlabeled Witch prompts. Standing rules, including push and secret screening requirements, remain in force. Later Witch coordination updates apply to the commands and policies they change.`,
+    commands || 'No Witch control or familiar command is available.',
+    `End ${section}`,
+  ].join('\n\n');
+
+  const prefix = `v2:${digest(rules)}:`;
+  const revision = prefix + digest(block);
+
+  if (delivered === revision) return { revision, text: '' };
+
+  if (delivered?.startsWith(prefix))
+    return { revision, confirmedRules: prefix, text: block };
+
+  return { revision, text: `${rules}\n\n${block}` };
 }
 
 export async function nativePrompt({
@@ -228,6 +255,21 @@ export async function nativePrompt({
     reference.deliveredProject = scope.project;
   }
 
+  const instructions = witchInstructions({
+    root,
+    scope,
+    controlInstructions: coordination?.instructions,
+    familiarCommand,
+    delivered: forceContext
+      ? undefined
+      : reference.deliveredInstructionsRevision,
+  });
+
+  // invalidate before the first await: an info event copies the session record, and even a failed
+  // turn can leave the new instructions in native history
+  if (!requests && instructions.text)
+    reference.deliveredInstructionsRevision = instructions.confirmedRules;
+
   const snapshot =
     !forceContext && reference.deliveredRevision === revision
       ? undefined
@@ -248,25 +290,13 @@ export async function nativePrompt({
   const pendingAnswers = answers.filter(({ id }) => !deliveredAnswers.has(id));
   const directories = memoryDirectoriesLine(root, scope);
 
-  const instructions = witchInstructions({
-    root,
-    scope,
-    controlInstructions: coordination?.instructions,
-    familiarCommand,
-  });
-
-  const instructionsRevision = createHash('sha256')
-    .update(instructions)
-    .digest('hex');
-
   // an answer turn gets only what answering needs, and leaves the fixed instructions undelivered
   const context = [
     ...(requests
       ? [witch, directories]
-      : !forceContext &&
-          reference.deliveredInstructionsRevision === instructionsRevision
-        ? []
-        : [instructions]),
+      : instructions.text
+        ? [instructions.text]
+        : []),
     ...(snapshot ? [snapshot] : []),
     ...(pendingHandoff?.summary
       ? [
@@ -325,6 +355,6 @@ export async function nativePrompt({
     context: context || undefined,
     merges: pendingMerges.map(({ id }) => id),
     answers: pendingAnswers.map(({ id }) => id),
-    instructionsRevision,
+    instructionsRevision: instructions.revision,
   };
 }

@@ -24,6 +24,7 @@ import {
 } from '../../fixtures/claude-adapter.js';
 import {
   driveTransfer,
+  git,
   pauseDiscovery,
   coordinationFixture,
   serveControlRequests,
@@ -88,6 +89,144 @@ test('a peer joining and leaving updates ongoing work without adding user input'
     gate.open();
     await sending;
   }
+});
+
+test('policy changes replace the command section and retry it after a failed turn', async (t) => {
+  const { start, memory } = await unitCoordinationFixture(
+    orderedCleanup(t.onTestFinished),
+  );
+
+  const a = await start();
+
+  a.a.sessions[0]!.session.familiar = {
+    report: async () => ({ kind: 'familiar-registered' }),
+  };
+
+  const { control, familiar } = a.coordination.commandPrefixes();
+
+  const send = async (prompt: string) => {
+    await a.coordinator.send(prompt);
+
+    return a.a.inputs.at(-1)!.context!;
+  };
+
+  const section =
+    /^Begin Witch session commands\n([\s\S]*?)\nEnd Witch session commands$/m;
+
+  const initial = await send('Start alone');
+  const first = section.exec(initial);
+  assert.ok(first);
+
+  assert.match(
+    initial.slice(0, first.index),
+    /Omit --outgoing if any committed file contains a secret/,
+  );
+
+  const checkCommands = (commands: string) => {
+    assert.match(
+      commands,
+      /replaces all earlier “Witch session commands” sections/,
+    );
+
+    assert.match(
+      commands,
+      /supersedes .*earlier Witch coordination updates and older unlabeled Witch prompts/,
+    );
+
+    assert.match(
+      commands,
+      /Standing rules, including push and secret screening requirements, remain in force/,
+    );
+
+    assert.match(commands, /Later Witch coordination updates apply/);
+    assert.ok(commands.includes(control));
+    assert.ok(commands.includes(familiar));
+  };
+
+  checkCommands(first[1]!);
+  assert.doesNotMatch(initial, /Use --peers --json to inspect sessions/);
+  const b = await start('B');
+  await a.query();
+  a.a.failNext = true;
+
+  for (const prompt of ['Join', 'Retry']) {
+    const update = await send(prompt);
+    assert.doesNotMatch(update, /Before every push to a remote/);
+    const commands = section.exec(update)?.[1];
+    assert.ok(commands);
+    assert.match(commands, /Use --peers --json to inspect sessions/);
+    checkCommands(commands);
+  }
+
+  assert.doesNotMatch(await send('Continue'), /Control command:/);
+  await b.coordinator.close();
+  await a.query();
+  const previous = a.coordinator.snapshot.conversation!.sessions.a!;
+  delete previous.deliveredRevision;
+  const snapshot = memory.snapshot.bind(memory);
+  const native = a.a.sessions[0]!;
+
+  vi.spyOn(memory, 'snapshot').mockImplementationOnce(async (...args) => {
+    native.options.onEvent({ type: 'info', info: native.session.info });
+    assert.notEqual(a.coordinator.snapshot.conversation!.sessions.a, previous);
+
+    return snapshot(...args);
+  });
+
+  a.a.failNext = true;
+  const solo = await send('Work alone again');
+  assert.match(solo, /Accepted shared memory/);
+  assert.match(solo, /New work needs no claim/);
+  assert.ok(solo.includes(control));
+
+  assert.doesNotMatch(
+    solo,
+    /Use --peers --json to inspect sessions|--ask <claim-id>|Before every push to a remote/,
+  );
+
+  await start('B');
+  await a.query();
+  const restored = await send('Peer returned before retry');
+  assert.match(restored, /--ask <claim-id>/);
+  assert.ok(restored.includes(control));
+  assert.doesNotMatch(restored, /Before every push to a remote/);
+  assert.doesNotMatch(await send('Continue together'), /Control command:/);
+});
+
+test('a failed turn on a different origin requires the original instructions on return', async (t) => {
+  const { start, root } = await unitCoordinationFixture(
+    orderedCleanup(t.onTestFinished),
+  );
+
+  const { coordinator, a } = await start();
+  const cwd = join(root, 'A');
+  const origin = await git('-C', cwd, 'remote', 'get-url', 'origin');
+  await coordinator.send('Start');
+  const initial = a.inputs.at(-1)!;
+  const project = a.sessions[0]!.options.memoryDirectories[1]!;
+  assert.ok(initial.context!.includes(project));
+
+  await git(
+    '-C',
+    cwd,
+    'remote',
+    'set-url',
+    'origin',
+    'https://example.com/witch/second.git',
+  );
+
+  a.failNext = true;
+  await coordinator.send('Change projects');
+  const moved = a.inputs.at(-1)!;
+  assert.equal(moved.session, initial.session);
+  assert.match(moved.context!, /Shared memory directories:/);
+  assert.ok(!moved.context!.includes(project));
+  await git('-C', cwd, 'remote', 'set-url', 'origin', origin.stdout.trim());
+  await coordinator.send('Resume original project');
+  const restored = a.inputs.at(-1)!;
+  assert.equal(restored.session, initial.session);
+  assert.match(restored.context!, /Before every push to a remote/);
+  assert.ok(restored.context!.includes(project));
 });
 
 test('a peer arriving during prompt construction reaches the newly started turn', async (t) => {
@@ -809,6 +948,9 @@ test('bound tool titles use the delivered prefixes, refresh on reconnect and sur
   assert.notEqual(current.control, control);
   assert.equal(boundCommandTitle(command, current), undefined);
   const nextContext = client.a.inputs.at(-1)!.context!;
+  assert.doesNotMatch(nextContext, /Before every push to a remote/);
+  assert.ok(!nextContext.includes(control));
+  assert.ok(!nextContext.includes(familiar));
 
   assert.equal(
     /^Control command: (.+)$/m.exec(nextContext)?.[1],
