@@ -520,6 +520,11 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     rule,
+    /rather than scoped-out work to file\. Before the draft freezes, when verified blocking findings from two rounds trace to one design choice in it, including a blocker that reverses a correction an earlier round led to, don't correct each finding: replace that choice, or cut the part of the plan that needs it when the request is met without it, and record the decision with its reason in the brief\. From the second round on/,
+  );
+
+  assert.match(
+    rule,
     /launch only on a newly returned route that has no reviewer in this round, and in this round don't relaunch one that failed, stopped or was interrupted/,
   );
 
