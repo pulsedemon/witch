@@ -11,6 +11,9 @@ overrides:
   '@babel/cli>glob': ^14.0.6
 
 patchedDependencies:
+  fs-ext@2.1.1:
+    hash: c070e3607e26aa03d49197d061b4b332b959fe1c40764c57348fe4772f234b77
+    path: patches/fs-ext@2.1.1.patch
   ink@8.0.0:
     hash: d94e7f790a31b1aec79c4b40274c30bebb8f962006c55e214f68c8f9ebb1fa1c
     path: patches/ink@8.0.0.patch
@@ -48,7 +51,7 @@ importers:
         version: 8.1.0
       fs-ext:
         specifier: 2.1.1
-        version: 2.1.1
+        version: 2.1.1(patch_hash=c070e3607e26aa03d49197d061b4b332b959fe1c40764c57348fe4772f234b77)
       ink:
         specifier: 8.0.0
         version: 8.0.0(patch_hash=d94e7f790a31b1aec79c4b40274c30bebb8f962006c55e214f68c8f9ebb1fa1c)(@types/react@19.3.0)(react@19.3.0)
@@ -3506,7 +3509,7 @@ snapshots:
 
   fresh@2.0.0: {}
 
-  fs-ext@2.1.1:
+  fs-ext@2.1.1(patch_hash=c070e3607e26aa03d49197d061b4b332b959fe1c40764c57348fe4772f234b77):
     dependencies:
       nan: 2.30.0
 
