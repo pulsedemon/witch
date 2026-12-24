@@ -110,14 +110,14 @@ export async function applyModel(
 
 /**
  * the id that reselects the session's model at the window it runs on, which a bare Claude report can't name.
- * a known live window decides; the saved `maximum` counts only while it describes this same unfallen model.
+ * a known live window decides; with none read, the `[1m]` id Witch last selected counts while no fallback has replaced it.
  */
 export function selectedModel(
   session: AgentSession,
   saved:
     | Pick<
         ConversationRecord['sessions'][string],
-        'contextWindow' | 'model' | 'modelBeforeFallback'
+        'automatic' | 'requestedModel' | 'modelBeforeFallback'
       >
     | undefined,
 ): string {
@@ -129,9 +129,9 @@ export function selectedModel(
 
   const maximum =
     live === undefined
-      ? saved?.contextWindow === 'maximum' &&
-        saved.model === model &&
-        !saved.modelBeforeFallback &&
+      ? (saved?.automatic?.model ?? saved?.requestedModel) ===
+          longContext(model) &&
+        !saved?.modelBeforeFallback &&
         !modelBeforeFallback
       : live >= 1_000_000;
 

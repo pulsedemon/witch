@@ -259,15 +259,7 @@ export class ForegroundDelivery {
               current,
             );
 
-            if (
-              this.link.session !== source ||
-              !reportsModel(
-                source.info.model,
-                target,
-                source.usage.contextWindow,
-              )
-            )
-              return;
+            if (this.link.session !== source) return;
 
             // input that won while the selection was saving runs on the model it interrupted. a stop keeps the
             // saved phase model, since a restore would be refused after changing only the live session
@@ -293,6 +285,16 @@ export class ForegroundDelivery {
 
               return;
             }
+
+            // a window below the selected one can't carry the continuation
+            if (
+              !reportsModel(
+                source.info.model,
+                target,
+                source.usage.contextWindow,
+              )
+            )
+              return;
 
             // a balancing move closes the source, and the destination's placement confirms its own usage
             if (from !== target)

@@ -37,7 +37,7 @@ export function longContext(model: string): string {
   return model.endsWith('[1m]') ? model : `${model}[1m]`;
 }
 
-/** whether `reported` is `id`; a bare report names a `[1m]` id only on a window that is 1M or still unread. */
+/** whether `reported` is `id`; a bare report names a `[1m]` id only on a read window of 1M or more. */
 export function reportsModel(
   reported: string,
   id: string,
@@ -46,7 +46,8 @@ export function reportsModel(
   return (
     id === reported ||
     (id === longContext(reported) &&
-      (window === undefined || window >= 1_000_000))
+      window !== undefined &&
+      window >= 1_000_000)
   );
 }
 

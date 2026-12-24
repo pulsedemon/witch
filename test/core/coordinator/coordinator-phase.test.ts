@@ -7,6 +7,9 @@ import assert from 'node:assert/strict';
 import { harness } from '../../fixtures/review-harness.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { models } from '../../fixtures/coordinator-exhaustion.js';
+import { reportsModel } from '../../../src/core/runtime/models.js';
+import { selectedModel } from '../../../src/core/runtime/selection.js';
+import type { AgentSession } from '../../../src/agents/types.js';
 
 async function setup(
   t: TestContext,
@@ -492,7 +495,11 @@ for (const form of ['bare', 'suffixed'] as const)
     assert.equal(c.snapshot.phase, 'idle');
   });
 
-for (const where of ['selection', 'save'] as const)
+for (const [where, smaller] of [
+  ['selection', false],
+  ['save', false],
+  ['save of a target that Claude reports on a smaller window', true],
+] as const)
   test(`new input during a 1M phase ${where} puts the 1M id back`, async (t) => {
     const { h, c, claude, planner, executor } = await setup(t, false, false, {
       long: true,
@@ -513,6 +520,17 @@ for (const where of ['selection', 'save'] as const)
 
       const { session } = claude.sessions.at(-1)!;
       const selectModel = session.selectModel.bind(session);
+
+      if (smaller)
+        session.selectModel = async (model, ...rest) => {
+          await selectModel(model, ...rest);
+          const usage = session.usage;
+
+          if (model === planner + '[1m]')
+            Object.defineProperty(session, 'usage', {
+              get: () => ({ ...usage, contextWindow: 200000 }),
+            });
+        };
 
       if (where === 'selection')
         session.selectModel = async (model, ...rest) => {
@@ -546,7 +564,7 @@ for (const where of ['selection', 'save'] as const)
     // a rollback leaves no automatic choice behind, and a restore saves the 1M id the reconnect asks for
     assert.equal(
       c.snapshot.conversation?.sessions.claude?.automatic?.model,
-      where === 'save' ? executor + '[1m]' : undefined,
+      where === 'selection' ? undefined : executor + '[1m]',
     );
 
     assert.ok(!claude.inputs.some(({ prompt }) => /plan phase/.test(prompt)));
@@ -596,3 +614,65 @@ test('a saved maximum window does not make a phase select the 1M id on a session
   assert.equal(claude.selections.at(-1)![0], planner);
   assert.match(claude.inputs.at(-1)!.prompt, /plan phase/);
 });
+
+test('a bare Claude report names a [1m] id only on a read window of 1M or more', () => {
+  assert.equal(reportsModel('m', 'm'), true);
+  assert.equal(reportsModel('m[1m]', 'm[1m]', 200000), true);
+  assert.equal(reportsModel('m', 'm[1m]', 1_000_000), true);
+  assert.equal(reportsModel('m', 'm[1m]', 200000), false);
+  assert.equal(reportsModel('m', 'm[1m]'), false);
+  assert.equal(reportsModel('m', 'other[1m]', 1_000_000), false);
+});
+
+test.each([
+  ['a read 1M window', 1_000_000, {}, 'm[1m]'],
+  [
+    'a read smaller window over a saved 1M pick',
+    200000,
+    { requestedModel: 'm[1m]' },
+    'm',
+  ],
+  [
+    'no read window over a saved 1M pick',
+    undefined,
+    { requestedModel: 'm[1m]' },
+    'm[1m]',
+  ],
+  [
+    'no read window over a saved manual maximum alone',
+    undefined,
+    { contextWindow: 'maximum' },
+    'm',
+  ],
+  [
+    'no read window over a bare automatic selection that kept an older 1M pick',
+    undefined,
+    { requestedModel: 'm[1m]', automatic: { priorModel: 'm', model: 'm' } },
+    'm',
+  ],
+  [
+    'no read window over a 1M automatic selection',
+    undefined,
+    { requestedModel: 'm', automatic: { priorModel: 'm', model: 'm[1m]' } },
+    'm[1m]',
+  ],
+  [
+    'no read window after a fallback',
+    undefined,
+    { requestedModel: 'm[1m]', modelBeforeFallback: 'x' },
+    'm',
+  ],
+])(
+  'the id that reselects a bare Claude session with %s',
+  (_name, window, saved, expected) => {
+    const session = {
+      info: { agent: 'claude', model: 'm' },
+      usage: { contextWindow: window },
+    } as unknown as AgentSession;
+
+    assert.equal(
+      selectedModel(session, saved as Parameters<typeof selectedModel>[1]),
+      expected,
+    );
+  },
+);
