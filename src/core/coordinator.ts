@@ -51,6 +51,7 @@ import {
   type Activity,
 } from './activity.js';
 import type { ReviewDirectories, ReviewRequest } from './review/review-host.js';
+import type { TypedOptions } from './review/review-admission.js';
 import { FileReviews } from './review/review-run.js';
 import { Reviewers } from './review/reviewers.js';
 import { FamiliarLaunches } from './familiar-launches.js';
@@ -894,10 +895,11 @@ export class Coordinator {
     this.editorCancellation?.abort();
     this.cleanupStops.stop();
     this.link.checkout.cancel();
-    const stoppingReview = this.fileReviews.stop(new NativeStop(stop));
+    const reason = new NativeStop(stop);
+    this.delivery.stopTyped(reason);
 
     const results = await Promise.allSettled([
-      stoppingReview,
+      this.fileReviews.stop(reason),
       (this.cleanupStops.active || this.fileReviews.active) &&
         this.link.settlement.reached(this.task),
       this.coordination?.endTurn(),
@@ -1036,7 +1038,7 @@ export class Coordinator {
   async review(argument: string, request?: ReviewRequest) {
     const record = this.current();
 
-    const run = (options: Partial<ReviewRequest>) =>
+    const run = (options: Partial<ReviewRequest> & TypedOptions) =>
       this.fileReviews.run(argument, {
         conversation: record,
         requested: request !== undefined,
@@ -1050,11 +1052,10 @@ export class Coordinator {
         contextCleanup: () => this.turns.reports.contextCleanup(record.id),
         retainedReport: (...report) =>
           this.delivery.familiarReport(record, ...report),
-        ...options,
-        retain:
-          options.retain ?? ((text) => this.turns.retain(record.id, [text])),
         turn: (...turn) => this.delivery.reviewTurns.correction(...turn),
         operate: (rounds) => this.delivery.reviewTurns.operation(rounds),
+        retain: (text) => this.turns.retain(record.id, [text]),
+        ...options,
         idle: () => !this.snapshot.error && this.snapshot.phase === 'idle',
       });
 

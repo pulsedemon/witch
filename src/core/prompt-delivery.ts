@@ -29,7 +29,6 @@ import {
   runRequestedReview,
   type ReviewContinuation,
 } from './review/review-continuation.js';
-import type { ReviewRequest } from './review/review-host.js';
 import type { RetainedReview } from './review/retained-review.js';
 import { ReviewStreak } from './review/review-streak.js';
 import { ReviewTurns, type QueuedTurn } from './review/review-turns.js';
@@ -93,6 +92,7 @@ export class PromptDelivery {
   );
   private readonly admission: ReviewAdmission;
   readonly requestReview: ReviewAdmission['request'];
+  readonly typedReview: ReviewAdmission['typed'];
   /** the drain owns the queue through reconciliation, even after the turn that can request a successor ends. */
   private reviewStep?: { turn?: ReviewOrigin };
   private readonly openConversation = () => this.host.record()?.id;
@@ -154,6 +154,7 @@ export class PromptDelivery {
     );
 
     this.requestReview = this.admission.request;
+    this.typedReview = this.admission.typed;
 
     if (coordination) coordination.requestReview = this.requestReview;
   }
@@ -315,8 +316,12 @@ export class PromptDelivery {
       deadline: stopDeadline(options.deadline),
     });
 
-    this.admission.stopTyped(stop);
+    this.stopTyped(stop);
     this.dropRequested(why, argument, stop);
+  }
+
+  stopTyped(reason: Error): void {
+    this.admission.stopTyped(reason);
   }
 
   private dropRequested(
@@ -328,10 +333,11 @@ export class PromptDelivery {
     const continuing = this.continuing;
     this.continuing = undefined;
 
-    if (this.runtimes.reviewSwitchWaiting) {
+    // a refusal the drain hasn't taken yet still holds the queue for the switch
+    if (continuing?.refusal || this.runtimes.reviewSwitchWaiting)
       this.relinquished = true;
-      this.runtimes.haltExhaustion();
-    }
+
+    if (this.runtimes.reviewSwitchWaiting) this.runtimes.haltExhaustion();
 
     this.reviewPreflights.stop(this.host.record()?.id, stop, why);
     const report = (error: unknown) => this.host.report(error);
@@ -396,60 +402,14 @@ export class PromptDelivery {
     return this.automaticReady() && !this.host.snapshot().queue.length;
   }
 
-  async typedReview(
-    argument: string,
-    run: (
-      options: Partial<Pick<ReviewRequest, 'retain' | 'correctionExhausted'>>,
-    ) => Promise<boolean>,
-  ): Promise<TypedReviewResult> {
-    if (!this.admission.canBindTyped()) return run({});
+  parkTyped(review: BoundReview): void {
+    this.parkReview(review);
 
-    const { id, stopped, binding } = await this.admission.typedBinding();
-
-    if (stopped.aborted) return false;
-
-    if (!binding || !this.admission.canBindTyped()) return run({});
-
-    let parked: BoundReview | undefined;
-    let settled: boolean;
-
-    try {
-      settled = await run({
-        retain: (text) => {
-          if (parked) parked.outcome.push(text);
-          else this.turns.retain(id, [text]);
-        },
-        correctionExhausted: (refusal, { instruction }) => {
-          parked = {
-            argument,
-            binding,
-            typed: true,
-            outcome: [],
-            handoff: { kind: 'correction', instruction },
-            refusal,
-          };
-
-          this.parkReview(parked);
-
-          // an explicit review can follow an earlier Escape without a prompt between them.
-          if (!stopped.aborted) {
-            this.automaticHeld = false;
-            this.relinquished = false;
-          }
-        },
-      });
-    } finally {
-      if (
-        parked &&
-        this.continuing === parked &&
-        (this.host.cancelled() || this.host.halted())
-      ) {
-        this.dropReviewRequest('the work was stopped');
-        this.host.failed(true);
-      }
+    // an explicit review can follow an earlier Escape without a prompt between them.
+    if (!this.host.cancelled()) {
+      this.automaticHeld = false;
+      this.relinquished = false;
     }
-
-    return parked && this.continuing === parked ? 'parked' : settled;
   }
 
   private async runReviewRequest(): Promise<boolean> {
@@ -797,6 +757,7 @@ export class PromptDelivery {
     // dropping a parked review can publish idle before an earlier admission finishes.
     if (
       waitingForUsage ||
+      this.admission.readingTyped ||
       this.deferred ||
       (this.admissions && holdsForNativeRun(this.host.snapshot())) ||
       (this.reviewFollowUpActive && phase === 'idle')

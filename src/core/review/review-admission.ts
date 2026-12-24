@@ -5,7 +5,7 @@ import type { ReviewCarried } from '../coordination/coordination-state.js';
 import type { ConversationPauses } from '../coordination/conversation-pauses.js';
 import type { DeliveryHost } from '../delivery-host.js';
 import { recoveryNotice } from '../memory-settlement.js';
-import type { PromptDelivery } from '../prompt-delivery.js';
+import type { PromptDelivery, TypedReviewResult } from '../prompt-delivery.js';
 import type { PullRequestRepair } from '../repository/pr-repair.js';
 import type { SessionLink } from '../session-link.js';
 import type { TurnRunner } from '../turn-runner.js';
@@ -14,17 +14,26 @@ import type { FeedbackController } from './feedback-controller.js';
 import {
   captureRequest,
   readRequestBinding,
+  type BoundReview,
   type PendingCapture,
+  type RequestBinding,
   type ReviewOrigin,
 } from './request-binding.js';
 import type { ReviewContinuation } from './review-continuation.js';
 import { interruptibleRead } from './review-files.js';
+import type { ReviewHost } from './review-host.js';
 import { ReviewCaptures } from './review-lifetime.js';
+import { reviewNames } from './review.js';
+
+/** a typed review's overrides of the coordinator's review host, which must follow its defaults. */
+export type TypedOptions = Partial<
+  Pick<ReviewHost, 'operate' | 'turn' | 'retain' | 'correctionExhausted'>
+>;
 
 export class ReviewAdmission {
   pending?: PendingCapture & { resumed?: true };
   readonly captures = new ReviewCaptures();
-  private typedStop = new AbortController();
+  private typedStop?: AbortController;
 
   constructor(
     private readonly host: DeliveryHost,
@@ -35,6 +44,8 @@ export class ReviewAdmission {
     private readonly pauses: ConversationPauses,
     private readonly delivery: Pick<
       PromptDelivery,
+      | 'reviewTurns'
+      | 'parkTyped'
       | 'automaticHeld'
       | 'dropReviewRequest'
       | 'holdPromptDelivery'
@@ -45,29 +56,88 @@ export class ReviewAdmission {
     private readonly continuing: () => ReviewContinuation | undefined,
   ) {}
 
+  get readingTyped(): boolean {
+    return !!this.typedStop;
+  }
+
   stopTyped(reason: Error): void {
-    this.typedStop.abort(reason);
-    this.typedStop = new AbortController();
+    this.typedStop?.abort(reason);
   }
 
-  /** let operate refuse a busy command before Git can outlast the operation. */
-  canBindTyped(): boolean {
-    const { phase, sourceReserved } = this.host.snapshot();
+  readonly typed = async (
+    argument: string,
+    run: (options: TypedOptions) => Promise<boolean>,
+  ): Promise<TypedReviewResult> => {
+    // an argument naming no file only shows usage, so it reads no checkout
+    if (
+      !reviewNames(argument).some(Boolean) ||
+      this.continuing() ||
+      this.host.reviews.requested ||
+      this.feedback.reviewBinding() ||
+      this.repair.reviewBinding()
+    )
+      return run({});
 
-    return (
-      phase === 'idle' &&
-      !sourceReserved &&
-      !this.continuing() &&
-      !this.host.reviews.requested &&
-      !this.feedback.reviewBinding() &&
-      !this.repair.reviewBinding()
-    );
-  }
-
-  async typedBinding() {
     const { id, cwd } = this.host.current();
-    const stopped = this.typedStop.signal;
+    const { reviewTurns } = this.delivery;
+    let binding: RequestBinding | undefined;
+    let parked: BoundReview | undefined;
+    let settled: boolean;
 
+    try {
+      settled = await run({
+        operate: (rounds) =>
+          reviewTurns.operation(async () => {
+            if (this.host.cancelled()) return;
+
+            const stop = (this.typedStop = new AbortController());
+
+            try {
+              binding = await this.typedBinding(id, cwd, stop.signal);
+            } finally {
+              this.typedStop = undefined;
+            }
+
+            if (!stop.signal.aborted) await rounds();
+          }),
+        turn: (correction, delivered) => {
+          // a failed binding leaves the review local, including any usage refusal.
+          correction.continues = !!binding;
+
+          return reviewTurns.correction(correction, delivered);
+        },
+        retain: (text) => {
+          if (parked) parked.outcome.push(text);
+          else this.turns.retain(id, [text]);
+        },
+        correctionExhausted: (refusal, { instruction }) => {
+          parked = {
+            argument,
+            binding,
+            typed: true,
+            outcome: [],
+            handoff: { kind: 'correction', instruction },
+            refusal,
+          };
+
+          this.delivery.parkTyped(parked);
+        },
+      });
+    } finally {
+      if (
+        parked &&
+        this.continuing() === parked &&
+        (this.host.cancelled() || this.host.halted())
+      ) {
+        this.delivery.dropReviewRequest('the work was stopped');
+        this.host.failed(true);
+      }
+    }
+
+    return parked && this.continuing() === parked ? 'parked' : settled;
+  };
+
+  private typedBinding(id: string, cwd: string, stopped: AbortSignal) {
     const { signal, value, cleanup } = captureRead(
       (git) => readRequestBinding(cwd, git),
       AbortSignal.timeout(controlWindow - replyMargin),
@@ -78,11 +148,7 @@ export class ReviewAdmission {
     const { failed, settled } = this.cleanupNotices(id);
     void cleanup.catch(failed).finally(settled);
 
-    const binding = await interruptibleRead(() => value, signal).catch(
-      () => undefined,
-    );
-
-    return { id, stopped, binding };
+    return interruptibleRead(() => value, signal).catch(() => undefined);
   }
 
   private cleanupNotices(id: string) {
