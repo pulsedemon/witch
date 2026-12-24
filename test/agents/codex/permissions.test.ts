@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { test, vi } from 'vitest';
+import { CodexSession } from '../../../src/agents/codex/adapter.js';
 import type { RpcMessage } from '../../../src/agents/codex/json-rpc.js';
 import { close, fixture } from '../../fixtures/codex-adapter.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { eventLog } from '../../fixtures/within.js';
+import { eventLog, unlessAborted } from '../../fixtures/within.js';
 
 const automatic = {
   permissions: ':workspace',
@@ -24,7 +25,7 @@ const incomplete = 'Codex did not report complete permission settings.';
 const leftOut = (reason: string) =>
   `Witch's settings were left out when the thread opened: ${reason}`;
 
-/** a model whose window differs from the configured one, so choosing another model reloads the thread. */
+/** switching to the unlisted model-b changes the window from known to unknown, forcing a reload. */
 const reloading = {
   model: 'model-a',
   automaticCompaction: true,
@@ -313,7 +314,7 @@ test('a directory Witch asked for is listed as writable only when Codex reports 
   }
 });
 
-test('a workspace root counts as writable only under the :workspace profile', async () => {
+test('Witch excludes directories reported solely as workspace roots under a custom profile', async () => {
   const f = await open({
     permissionScript: {
       mismatch: {
@@ -325,11 +326,11 @@ test('a workspace root counts as writable only under the :workspace profile', as
 
   try {
     const { roots, restrictions } = f.state()!;
-    // the thread's directory and the roots the sandbox names are Codex's report; the workspace roots only fill in a
-    // profile entry that `mine` may not have
+    // Codex reports the thread directory and the sandbox's /explicit root independently of the workspace roots.
     assert.ok(roots!.includes(f.cwd));
     assert.ok(roots!.includes('/explicit'));
 
+    // `mine` need not grant access to the workspace roots
     for (const directory of ['/shared/global', '/shared/project'])
       assert.ok(!roots!.includes(directory), `${directory} is listed`);
 
@@ -371,6 +372,46 @@ test('an external sandbox that enables the network says so', async () => {
   }
 });
 
+test('an unanswered config/read for automatic compaction stops the open before thread/start', async ({
+  signal,
+}) => {
+  const sent = eventLog<RpcMessage>();
+  const stop = new AbortController();
+  const closing = vi.spyOn(CodexSession.prototype, 'close');
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+  try {
+    const opening = fixture(undefined, {
+      ...reloading,
+      permissionScript: { mute: ['config/read'] },
+      onClient: sent.record,
+      signal: stop.signal,
+    });
+
+    void opening.catch(() => {});
+    await sent.received((message) => message.method === 'config/read', signal);
+    await vi.advanceTimersByTimeAsync(9_999);
+    assert.equal(closing.mock.calls.length, 0);
+    vi.advanceTimersByTime(1);
+    vi.useRealTimers();
+
+    await assert.rejects(
+      unlessAborted(opening, signal),
+      /Codex config\/read timed out/,
+    );
+
+    assert.equal(closing.mock.calls.length, 1);
+
+    assert.ok(
+      !sent.events.some((message) => message.method === 'thread/start'),
+    );
+  } finally {
+    vi.useRealTimers();
+    closing.mockRestore();
+    stop.abort();
+  }
+});
+
 for (const [method, reason] of [
   ['config/read', 'Witch could not read the Codex configuration.'],
   [
@@ -382,33 +423,38 @@ for (const [method, reason] of [
     'Witch could not verify Codex managed requirements.',
   ],
 ] as const)
-  test(`an unanswered ${method} ends as a reason after its deadline instead of holding the connect`, async () => {
+  test(`an unanswered ${method} ends as a reason after its deadline instead of holding the connect`, async ({
+    signal,
+  }) => {
+    const stop = new AbortController();
+    const sent = eventLog<RpcMessage>();
+    const replies = eventLog<RpcMessage>();
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
+    const opening = fixture(undefined, {
+      autoReview: true,
+      permissionScript: { mute: [method] },
+      onClient: sent.record,
+      onServer: replies.record,
+      signal: stop.signal,
+    });
+
+    const finished = opening.catch(() => {});
+
     try {
-      const sent = eventLog<RpcMessage>();
-      const replies = eventLog<RpcMessage>();
-
-      const opening = fixture(undefined, {
-        autoReview: true,
-        permissionScript: { mute: [method] },
-        onClient: sent.record,
-        onServer: replies.record,
-      });
-
       // the other two reads are answered before the clock moves, so only this one is still open at its deadline
       for (const read of discovery.filter((name) => name !== method)) {
-        await sent.received((m) => m.method === read, read);
+        await sent.received((m) => m.method === read, signal);
         const { id } = sent.events.find((m) => m.method === read)!;
-        await replies.received((m) => m.id === id, `${read} reply`);
+        await replies.received((m) => m.id === id, signal);
       }
 
-      await sent.received((message) => message.method === method, method);
+      await sent.received((message) => message.method === method, signal);
       await vi.advanceTimersByTimeAsync(9_999);
       assert.ok(!sent.events.some((m) => m.method === 'thread/start'));
       await vi.advanceTimersByTimeAsync(1);
       vi.useRealTimers();
-      const f = await opening;
+      const f = await unlessAborted(opening, signal);
 
       try {
         const [start] = sent.events.filter((m) => m.method === 'thread/start');
@@ -425,6 +471,8 @@ for (const [method, reason] of [
       }
     } finally {
       vi.useRealTimers();
+      stop.abort();
+      await finished;
     }
   });
 
@@ -468,7 +516,7 @@ for (const [name, options] of [
   ['that is lean', { lean: true }],
   ['that reviews', { reviewControlDirectory: '/review/control' }],
 ] as const)
-  test(`a Codex session ${name} reads nothing, asks for nothing and reports no permission state`, async () => {
+  test(`a Codex session ${name} skips automatic review discovery and overrides and reports no permission state`, async () => {
     const f = await open(options);
 
     try {

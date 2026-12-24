@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
 import { brief } from '../../../src/core/review/review.js';
-import { git } from '../../fixtures/coordination.js';
+import { git, unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { identity } from '../../fixtures/git.js';
 import {
   harness,
@@ -11,6 +11,7 @@ import {
   requestAndContinue,
   resolved,
 } from '../../fixtures/review-harness.js';
+import { exists, written } from '../../fixtures/within.js';
 
 const changed = 'the outgoing change';
 const corrected = 'The corrected line.';
@@ -23,12 +24,17 @@ const reviewGit =
 /** a patch review of `plan.md` at the given length, whose only outgoing change is line 15 and whose patch Git built. */
 async function patchReview(t: Parameters<typeof harness>[0], length: number) {
   const lines = Array.from({ length }, (_, index) => `line ${index + 1}`);
-  const h = await harness(t, { plan: `${lines.join('\n')}\n` });
+
+  const h = await harness(t, { plan: `${lines.join('\n')}\n` }, (register) =>
+    unitCoordinationFixture(register, undefined, { records: true }),
+  );
+
   const run = reviewGit(h.cwd);
   await run('add', 'plan.md');
   await run('commit', '-m', 'base');
   await h.setLines({ 15: changed });
   await run('commit', '-am', 'change line 15');
+  const head = (await run('rev-parse', 'HEAD')).stdout.trim();
   const discovery = await readFile(join(h.cwd, 'plan.md'), 'utf8');
 
   const { stdout: patch } = await run(
@@ -52,13 +58,37 @@ async function patchReview(t: Parameters<typeof harness>[0], length: number) {
         : {}
       : resolved('line 15 was corrected');
 
-  // left uncommitted, so the staged commit keeps the text discovery read
-  h.corrections.push(() => h.setLines({ 15: corrected }));
+  // left uncommitted, so the staged commit keeps the text discovery read. the empty commit moves `HEAD` past the commit the record names
+  h.corrections.push(async () => {
+    await h.setLines({ 15: corrected });
+    await run('commit', '--allow-empty', '-m', 'during correction');
+  });
+
   await requestAndContinue(h, patch);
   assert.match(reported(h), /settled: round 2 found no blockers/);
+  const [record] = await readdir(h.f.store.reviewRecords);
+  const directory = join(h.f.store.reviewRecords, record!);
+  const file = join(directory, 'summary.txt');
+  const summary = () => readFile(file, 'utf8');
+  await written(directory, () => exists(file), t.signal);
+
+  await written(
+    file,
+    async () => (await summary()).includes('settled:'),
+    t.signal,
+  );
+
+  assert.deepEqual(
+    (await summary())
+      .split('\n')
+      .filter((line) => line.includes('staged commit')),
+    [
+      `Review round 1 · staged commit ${head}`,
+      `Review round 2 · staged commit ${head}`,
+    ],
+  );
 
   return {
-    h,
     discovery,
     patch,
     staged,
