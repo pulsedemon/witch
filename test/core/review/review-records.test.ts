@@ -19,6 +19,7 @@ import {
 } from '../../../src/core/review/review-records.js';
 import { unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { harness } from '../../fixtures/review-harness.js';
+import { descriptorPath } from '../../fixtures/descriptor-path.js';
 import { scratch } from '../../fixtures/scratch.js';
 
 const day = 24 * 60 * 60 * 1000;
@@ -106,17 +107,17 @@ for (const kind of ['a file', 'read-only', 'a symbolic link'] as const)
 test('a summary that cannot be written becomes one notice and leaves the review to finish', async () => {
   const root = await scratch('witch-review-records-');
   const notices: string[] = [];
-
-  const log = new ReviewLog({
-    notice: (text: string) => notices.push(text),
-    lifetime: { signal: new AbortController().signal },
-  });
-
+  const log = new ReviewLog({ notice: (text: string) => notices.push(text) });
   log.open(join(root, 'gone'), true);
   log.add('Review round 1');
   log.add('Witch ran /review plan.md: settled');
-  await log.settled();
-  assert.equal(notices.length, 1);
+
+  // the writes run in the background, so report once one has failed
+  await vi.waitFor(() => {
+    log.report();
+    assert.equal(notices.length, 1);
+  });
+
   assert.match(notices[0]!, /^The review's summary wasn't kept: ENOENT/);
 });
 
@@ -124,54 +125,45 @@ test('a FIFO at the summary path fails the write at once instead of holding it',
   const root = await scratch('witch-review-records-');
   execFileSync('/usr/bin/mkfifo', [join(root, 'summary.txt')]);
   const notices: string[] = [];
-
-  const log = new ReviewLog({
-    notice: (text: string) => notices.push(text),
-    lifetime: { signal: new AbortController().signal },
-  });
-
+  const log = new ReviewLog({ notice: (text: string) => notices.push(text) });
   log.open(root, true);
   log.add('Review round 1');
-  await log.settled();
-  assert.equal(notices.length, 1);
+
+  // the writes run in the background, so report once one has failed
+  await vi.waitFor(() => {
+    log.report();
+    assert.equal(notices.length, 1);
+  });
+
   assert.match(notices[0]!, /^The review's summary wasn't kept: /);
 });
 
-for (const when of ['during', 'before'] as const)
-  test(`a stop ${when} the wait ends it for a summary write that stalls`, async () => {
-    const root = await scratch('witch-review-records-');
-    const summary = join(root, 'summary.txt');
-    const open = files.open;
+test('a typed review whose summary write stalls still finishes', async (t) => {
+  const h = await harness(t, {}, (register) =>
+    unitCoordinationFixture(register, undefined, { records: true }),
+  );
 
-    const stalled = vi
-      .spyOn(files, 'open')
-      .mockImplementation(((path: string, ...rest: never[]) =>
-        String(path) === summary
-          ? new Promise(() => {})
-          : open(path, ...rest)) as typeof open);
+  const reached = Promise.withResolvers<void>();
+  // the unit fixture already wraps `open`, and a second spy on it would replace that wrapper
+  const opening = vi.spyOn(files, 'open');
+  const previous = opening.getMockImplementation()!;
 
-    try {
-      const stop = new AbortController();
+  opening.mockImplementation(((path: string, ...rest: never[]) => {
+    if (!descriptorPath(String(path)).endsWith('/summary.txt'))
+      return previous(path, ...rest);
 
-      const log = new ReviewLog({
-        notice: () => {},
-        lifetime: { signal: stop.signal },
-      });
+    reached.resolve();
 
-      log.open(root, true);
-      log.add('Review round 1');
+    return new Promise(() => {});
+  }) as typeof previous);
 
-      if (when === 'before') stop.abort();
-
-      const settling = log.settled();
-
-      if (when === 'during') stop.abort();
-
-      await settling;
-    } finally {
-      stalled.mockRestore();
-    }
-  });
+  try {
+    assert.equal(await h.coordinator.review('plan.md'), true);
+    await reached.promise;
+  } finally {
+    opening.mockImplementation(previous);
+  }
+});
 
 test('a stop releases a records root setup that stalls', async () => {
   const root = await scratch('witch-review-records-');
@@ -214,6 +206,12 @@ test('a typed review writes in its record, which keeps its summary and the path 
   assert.equal(others.length, 0);
   assert.match(record!, new RegExp(`-${process.pid}-review-`));
   const kept = join(records, record!);
+  const summary = join(kept, 'summary.txt');
+
+  // the summary is appended in the background
+  await vi.waitFor(async () =>
+    assert.match(await readFile(summary, 'utf8'), /Witch ran \/review/),
+  );
 
   assert.deepEqual((await readdir(kept)).sort(), [
     'round-1-brief.md',
@@ -221,7 +219,7 @@ test('a typed review writes in its record, which keeps its summary and the path 
   ]);
 
   assert.match(
-    await readFile(join(kept, 'summary.txt'), 'utf8'),
+    await readFile(summary, 'utf8'),
     /^Review round 1 · full: claude:claude-opus-5-5, codex:gpt-6\.1-sol\nWitch ran \/review plan\.md: settled: round 1 found no blockers[^\n]*\n$/,
   );
 

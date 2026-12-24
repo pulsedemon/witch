@@ -651,12 +651,15 @@ for (const interrupt of [false, true]) {
       assert.equal(h.rounds.length, 2);
       const [record] = await readdir(h.f.store.reviewRecords);
 
-      assert.match(
-        await readFile(
-          join(h.f.store.reviewRecords, record!, 'summary.txt'),
-          'utf8',
+      // the summary is appended in the background
+      await vi.waitFor(async () =>
+        assert.match(
+          await readFile(
+            join(h.f.store.reviewRecords, record!, 'summary.txt'),
+            'utf8',
+          ),
+          /^Review round 1 · full: claude:[^,]+, opencode:[^\n]+\nReview round 1 · codex:codex-2-big high replaces opencode after a credit refusal for brief 1\n/,
         ),
-        /^Review round 1 · full: claude:[^,]+, opencode:[^\n]+\nReview round 1 · codex:codex-2-big high replaces opencode after a credit refusal for brief 1\n/,
       );
 
       if (interrupt) {

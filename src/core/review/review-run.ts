@@ -293,7 +293,7 @@ async function runReviewCommand(
       return undefined;
     });
 
-    await log.settled();
+    log.report();
   });
 
   if (host.lifetime.signal.aborted || !host.idle()) return false;

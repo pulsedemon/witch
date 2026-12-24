@@ -56,17 +56,16 @@ export async function recordDirectory(
   };
 }
 
-/** appends a review's round reviewers and outcome to its record's `summary.txt`, in order. */
+/**
+ * appends a review's round reviewers and outcome to its record's `summary.txt`, in order, in the background, so a
+ * stalled write holds neither the review nor queued work. a write still pending at exit or `/restart` is lost.
+ */
 export class ReviewLog {
   private directory?: string;
   private writes: Promise<unknown> = Promise.resolve();
   private failure?: unknown;
 
-  constructor(
-    private readonly host: Pick<ReviewHost, 'notice'> & {
-      lifetime: Pick<ReviewHost['lifetime'], 'signal'>;
-    },
-  ) {}
+  constructor(private readonly host: Pick<ReviewHost, 'notice'>) {}
 
   /** a review in staging gets no summary, since exit removes it. */
   open(directory: string, recorded: boolean): void {
@@ -85,19 +84,12 @@ export class ReviewLog {
     );
   }
 
-  /** a summary that can't be written says so and leaves the review's result alone. a stop doesn't wait for a stalled write. */
-  async settled(): Promise<void> {
-    const { signal } = this.host.lifetime;
-    const stopped = Promise.withResolvers<void>();
-    const stop = () => stopped.resolve();
-
-    if (signal.aborted) stop();
-    else signal.addEventListener('abort', stop, { once: true });
-
-    await Promise.race([this.writes, stopped.promise]);
-    signal.removeEventListener('abort', stop);
-
-    if (this.failure !== undefined && !signal.aborted)
+  /**
+   * notices a write that has already failed, called while the review still holds its conversation, since a later
+   * notice could land in another conversation's transcript. a write that fails after this goes unreported.
+   */
+  report(): void {
+    if (this.failure !== undefined)
       this.host.notice(
         `The review's summary wasn't kept: ${errorMessage(this.failure)}`,
       );
@@ -121,7 +113,8 @@ async function append(file: string, text: string): Promise<void> {
     if (!(await handle.stat()).isFile())
       throw new Error(`${file} is not a regular file`);
 
-    await handle.write(text);
+    // unlike `write`, `writeFile` finishes a short write or rejects
+    await handle.writeFile(text);
   } finally {
     await handle.close();
   }
