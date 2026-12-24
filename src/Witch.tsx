@@ -243,8 +243,9 @@ export async function runWitch(
   // straight to the terminal, since the link screen would read image data as printed text
   const graphics = new Graphics((data) => process.stdout.write(data), staging);
 
-  /** frees the images while the alternate screen that holds them is still active. */
+  /** frees the images while the alternate screen that holds them is still active, and ends reports Ink can't read after. */
   const unmount = () => {
+    process.stdout.write(releaseMouse);
     graphics.release();
     application.unmount();
   };
@@ -314,7 +315,12 @@ export async function runWitch(
   };
 
   stdin.on('hover', hover);
-  followVisibility(stdin, (data) => process.stdout.write(data), holdAnimations);
+
+  const stopVisibility = followVisibility(
+    stdin,
+    (data) => process.stdout.write(data),
+    holdAnimations,
+  );
 
   stdin.on('pointer', (pointer: Pointer, cell: Cell) => {
     hover(cell);
@@ -411,6 +417,7 @@ export async function runWitch(
     .catch(() => {});
 
   await application.waitUntilExit();
+  stopVisibility();
   stopMerges();
   build?.close();
   stopConflicts();

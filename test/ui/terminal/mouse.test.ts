@@ -274,37 +274,45 @@ test('a visibility state other than 2 counts as visible', () => {
   assert.deepEqual(visible, [false, true, true]);
 });
 
-test('a hidden pane holds animations and asks for its visibility every 2 seconds until a report shows it', () => {
-  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+test('visibility is asked every 2 seconds whatever the replies, and an unanswered question shows the pane', () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+  vi.setSystemTime(0);
   const found = input();
-  const asked: string[] = [];
+  const asked: number[] = [];
   const held: boolean[] = [];
 
   const stop = followVisibility(
     found.mouse,
-    (data) => asked.push(data),
+    (data) => {
+      assert.equal(data, '\u001b[?998n');
+      asked.push(Date.now());
+    },
     (hold) => held.push(hold),
   );
 
+  const advance = (ms: number) => vi.advanceTimersByTime(ms);
+
   try {
+    advance(2000);
+    advance(500);
     found.source.emit('data', '\u001b[?999;2n');
-    vi.advanceTimersByTime(1999);
-    assert.deepEqual(asked, []);
-    vi.advanceTimersByTime(2001);
-    assert.deepEqual(asked, ['\u001b[?998n', '\u001b[?998n']);
-    found.source.emit('data', '\u001b[?999;1n');
-    vi.advanceTimersByTime(10_000);
-    assert.equal(asked.length, 2);
-    assert.deepEqual(held, [true, false]);
+    advance(1500);
+    assert.deepEqual(asked, [2000, 4000]);
+    assert.deepEqual(held, [true]);
     found.source.emit('data', '\u001b[?999;2n');
+    advance(2000);
+    assert.deepEqual(held, [true, true]);
+    advance(2000);
+    assert.deepEqual(held, [true, true, false]);
+    assert.deepEqual(asked, [2000, 4000, 6000, 8000]);
   } finally {
     stop();
   }
 
-  vi.advanceTimersByTime(10_000);
-  assert.equal(asked.length, 2);
-  found.source.emit('data', '\u001b[?999;1n');
-  assert.deepEqual(held, [true, false, true]);
+  advance(10_000);
+  assert.equal(asked.length, 4);
+  found.source.emit('data', '\u001b[?999;2n');
+  assert.deepEqual(held, [true, true, false]);
 });
 
 test('non-mouse escape sequences pass through unchanged', () => {
