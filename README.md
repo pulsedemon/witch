@@ -31,9 +31,13 @@ If installation fails with only `ELIFECYCLE`, run `corepack pnpm install --repor
 
 On macOS the launcher runs the copy of Node built into `dist/witch`, so process tools show `witch`. Run `pnpm build && pnpm install:cli` once to update an existing launcher, passing its path to `install:cli` for a custom destination. Rebuild with `pnpm build` after upgrading Node or replacing its linked libraries.
 
+#### Sign in
+
 The install includes the pinned versions of Claude Code, Codex and opencode. Sign in once with `pnpm exec codex login` and `node_modules/@anthropic-ai/claude-agent-sdk/../claude-agent-sdk-<platform>/claude auth login`, where `<platform>` is like `darwin-arm64`. Native installs share these logins.
 
 Connecting OpenRouter authorizes Witch to send task context for every familiar it routes there, including plan and code reviews, without asking again for each launch. Choose "ZDR only" for "All other models" in OpenRouter's privacy settings and connect with `pnpm exec opencode auth login`. Witch then offers opencode for familiar launches that meet [its launch requirements](docs/rules.md#witch-commands-and-compaction).
+
+#### Local familiars
 
 For local familiars, install [LM Studio](https://lmstudio.ai), start its server with `lms server start` and download a [supported model](src/agents/local/models.ts) with `lms get`. Witch uses the pinned opencode with LM Studio at `127.0.0.1:1234` without a hosted key or account. Check your server configuration if you need inference to stay on this Mac.
 
@@ -47,7 +51,11 @@ Witch checks the model’s context before starting opencode and again before eac
 
 Witch launches that share a state directory use a per-model lock to serialize active preparation requests. If a load request fails or is canceled, LM Studio may still be loading the model after Witch releases the lock. Check the outcome in LM Studio before retrying to avoid a second load. Witch never sends an explicit unload. If an instance is too small or only a custom ID is loaded, wait until it is idle, then reload it under its model key with the required context. Other clients can change the model after a check.
 
+#### Editor and GitHub
+
 VS Code handles file links other than images and memory editing, which needs it at `/Applications/Visual Studio Code.app`, and a signed-in `gh` adds the branch's pull request to the status line, or one whose branch the checkout left, when HEAD is detached or Witch confirms the checked-out branch has none, and no conflict is cached, and lets Witch clean up after it merges.
+
+#### Updates and moves
 
 After changes to the Witch checkout, rerun `pnpm build`. Use `/restart` to load the new build into a running conversation. A built Witch shows `UPDATE AVAILABLE` at the right of its top row, when that row has room, once its checkout holds a build with different output or a different lockfile. When a built Witch finishes cleaning up after a merge into Witch's own repository, it also pulls and rebuilds this checkout, if this one sits on the base branch with nothing staged, modified or conflicted and the branch already contains its upstream or can fast-forward to it. If another Witch is rebuilding this checkout, the conversation waits for and reports that rebuild's result. Other checkout work skips the refresh with a notice.
 
