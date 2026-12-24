@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { constants } from 'node:fs';
 import * as files from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, onTestFinished, test, vi } from 'vitest';
 import { localHost } from '../../../src/agents/local/host.js';
@@ -100,6 +101,14 @@ test('a canonical warm instance suffices even beside an unrelated or custom inst
   assert.deepEqual(f.redirects, ['error', 'error']);
 });
 
+/** LM Studio's own CLI, which a cold launch needs whatever PATH a shell has. */
+async function installLms() {
+  const bin = join(homedir(), '.lmstudio', 'bin');
+  await files.mkdir(bin, { recursive: true });
+  await files.writeFile(join(bin, 'lms'), '#!/bin/sh\n');
+  await files.chmod(join(bin, 'lms'), 0o755);
+}
+
 test('a cold launch is refused up front when the CLI is missing or its inventory names no single exact download', async () => {
   const rows = (...keys: string[]) =>
     JSON.stringify(keys.map((modelKey) => ({ type: 'llm', modelKey, path })));
@@ -110,6 +119,9 @@ test('a cold launch is refused up front when the CLI is missing or its inventory
   });
 
   assert.deepEqual(await coldRefusals([], signal, host(assert.fail)), {});
+  const missing = await coldRefusals([model], signal, host(assert.fail));
+  assert.match(missing[model] ?? '', /needs LM Studio's own CLI at/);
+  await installLms();
 
   assert.deepEqual(
     await coldRefusals(

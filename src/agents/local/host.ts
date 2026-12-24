@@ -34,6 +34,9 @@ export function runStudio(
   return host.run([command, ...endpoint, ...args], signal);
 }
 
+/** where LM Studio's installer puts its CLI, whatever PATH a shell has. */
+export const lmsInstall = () => join(homedir(), '.lmstudio', 'bin', 'lms');
+
 /** macOS reports dispatch memory-pressure flags. An unavailable reading leaves routing based on the task. */
 export const localHost: LocalHost = {
   async pressure(signal) {
@@ -70,13 +73,7 @@ export const localHost: LocalHost = {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
 
         // a familiar's shell can lack the PATH entry LM Studio's installer adds elsewhere
-        return (
-          await execute(
-            join(homedir(), '.lmstudio', 'bin', 'lms'),
-            args,
-            options,
-          )
-        ).stdout;
+        return (await execute(lmsInstall(), args, options)).stdout;
       }
     } catch (error) {
       signal.throwIfAborted();

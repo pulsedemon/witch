@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir } from 'node:fs/promises';
+import { access, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
@@ -11,6 +11,7 @@ import { localDownloads } from './connection.js';
 import { instanceState } from './instances.js';
 import {
   inventoryCommand,
+  lmsInstall,
   localHost,
   runStudio,
   type LocalHost,
@@ -124,8 +125,9 @@ function exactPath(rows: Rows, model: string) {
 type Rows = Awaited<ReturnType<typeof downloadRows>>;
 
 /**
- * Why a cold launch of each model would stop before loading it: `lms` can't run, or its inventory doesn't name
- * one exact download. Reads the inventory the launch reads, so a stalled or failing CLI refuses every model asked.
+ * Why a cold launch of each model would stop before loading it: LM Studio's own `lms` is missing, which is the
+ * only binary every familiar shell finds, or its inventory doesn't name one exact download. Reads the inventory
+ * the launch reads, so a stalled or failing CLI refuses every model asked.
  */
 export async function coldRefusals(
   models: readonly string[],
@@ -135,6 +137,23 @@ export async function coldRefusals(
   if (!models.length) return {};
 
   try {
+    const installed = await interruptibleRead(
+      () =>
+        access(lmsInstall(), constants.X_OK).then(
+          () => true,
+          () => false,
+        ),
+      signal,
+    );
+
+    if (!installed)
+      return Object.fromEntries(
+        models.map((model) => [
+          model,
+          `A cold launch needs LM Studio's own CLI at ${lmsInstall()}.`,
+        ]),
+      );
+
     const rows = await interruptibleRead(
       () => downloadRows(host, signal),
       signal,

@@ -228,8 +228,9 @@ export function delegationPage(
 
   const familiarOnly = hostedFamiliars(catalog).join(' or ');
 
+  // an unreadable local policy fails the wrapper before it prepares any model
   const lookup =
-    ruleFor(policy, 'investigation') === 'auto'
+    ruleFor(policy, 'investigation') === 'auto' && typeof local !== 'string'
       ? localLookupModel(policy, catalog, accounts, now)
       : undefined;
 

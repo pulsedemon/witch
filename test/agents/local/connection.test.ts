@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
+import { chmod, mkdir, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, onTestFinished, test, vi } from 'vitest';
 import * as discovery from '../../../src/agents/local/connection.js';
@@ -215,6 +216,10 @@ async function connections(
     cold,
   });
 
+  const bin = join(homedir(), '.lmstudio', 'bin');
+  await mkdir(bin, { recursive: true });
+  await writeFile(join(bin, 'lms'), '#!/bin/sh\n');
+  await chmod(join(bin, 'lms'), 0o755);
   const spy = vi.spyOn(localHost, 'run').mockImplementation(run);
 
   return { result: await checkConnections(), calls: spy.mock.calls.length };
