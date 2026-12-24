@@ -370,11 +370,13 @@ export async function runClaudeFamiliar(
 
       if (tool && task.results !== seenResults) {
         seenResults = task.results;
-        const taken = tool.take();
-        const model = taken && task.reportModel(taken.arguments);
 
-        // a later turn without a confirmed call, such as a background repeat of the reply, keeps the report
-        if (taken && model) reported = { text: taken.answer, model };
+        // the newest call the native turn confirmed wins, and a later turn without one, such as a background repeat of the reply, keeps it
+        for (const call of tool.take()) {
+          const model = task.reportModel(call.receipt);
+
+          if (model) reported = { text: call.answer, model };
+        }
       }
 
       if (!awaitingResult || !task.hasResult) return;

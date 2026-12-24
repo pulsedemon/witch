@@ -240,6 +240,15 @@ export function mcpStatuses(file) {
   );
 }
 
+/** whether the findings call at this index lost its reply, as the marker lists, or every call when it is empty. */
+const lost = (file, index) => {
+  if (!existsSync(file('review-tool-lost.txt'))) return false;
+
+  const listed = readFileSync(file('review-tool-lost.txt'), 'utf8').trim();
+
+  return !listed || listed.split(',').includes(String(index));
+};
+
 /** a review thread whose config names the findings server calls it, with the item events Codex sends around each call. */
 async function callCodexFindings(notify, file) {
   const [name, server] = findingsServer(file) ?? [];
@@ -285,7 +294,7 @@ async function callCodexFindings(notify, file) {
     // a rejected call completes too, with the reason in place of the acknowledgement
     event(
       'item/completed',
-      existsSync(file('review-tool-lost.txt'))
+      lost(file, index)
         ? { status: 'failed', result: null }
         : {
             status: 'completed',

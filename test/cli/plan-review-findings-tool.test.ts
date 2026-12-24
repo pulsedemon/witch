@@ -45,7 +45,7 @@ for (const runtime of ['claude', 'codex', 'opencode', 'local'] as const) {
         fault === 'report-tool-retry' ? [true, false] : [false],
       );
 
-      assert.equal(replies.at(-1).content[0].text, 'Recorded.');
+      assert.match(replies.at(-1).content[0].text, /^Recorded\./);
     });
   }
 }
@@ -63,6 +63,32 @@ for (const runtime of ['claude', 'codex', 'opencode', 'local'] as const)
     });
 
     assert.deepEqual(await followUps(runtime, checkout), []);
+  });
+
+for (const runtime of ['claude', 'codex', 'opencode', 'local'] as const)
+  test(`the ${runtime} reviewer keeps its confirmed findings call when a later call is recorded but its reply is lost`, async (t) => {
+    const { outcome } = await launch(t, runtime, 'report-tool-lost-later');
+
+    assert.deepEqual(await outcome(0), {
+      planSha256,
+      runtime,
+      model: model[runtime],
+      status: 'completed',
+      findings: [finding],
+    });
+  });
+
+for (const runtime of ['claude', 'codex', 'opencode', 'local'] as const)
+  test(`the ${runtime} reviewer keeps a different acknowledged report over an identical resubmission whose reply is lost`, async (t) => {
+    const { outcome } = await launch(t, runtime, 'report-tool-lost-duplicate');
+
+    assert.deepEqual(await outcome(0), {
+      planSha256,
+      runtime,
+      model: model[runtime],
+      status: 'completed',
+      findings: [{ ...finding, summary: 'a different report' }],
+    });
   });
 
 test('a Claude plan review launches with the findings tool as its only MCP server', async (t) => {

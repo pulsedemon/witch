@@ -250,6 +250,15 @@ if (mode === 'claude-failed-then-success')
     permission_denials: [],
   });
 
+/** whether the findings call at this index lost its reply, as the marker lists, or every call when it is empty. */
+const lost = (index) => {
+  if (!existsSync('review-tool-lost.txt')) return false;
+
+  const listed = readFileSync('review-tool-lost.txt', 'utf8').trim();
+
+  return !listed || listed.split(',').includes(String(index));
+};
+
 // a reviewer given the findings tool calls it before its final message, as the model would
 const findingsServer = argv.includes('--mcp-config')
   ? JSON.parse(argv[argv.indexOf('--mcp-config') + 1]).mcpServers.witch
@@ -294,7 +303,7 @@ if (findingsServer && existsSync('review-tool-calls.json'))
     const { isError, content } = JSON.parse(text).result;
 
     // a lost reply leaves the call without its result
-    if (!existsSync('review-tool-lost.txt'))
+    if (!lost(index))
       emit({
         type: 'user',
         session_id,

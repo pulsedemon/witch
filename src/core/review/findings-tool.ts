@@ -6,8 +6,16 @@ import { errorMessage } from '../../errors.js';
 import { findingsInputSchema, structuredAnswer } from './review.js';
 
 export const findingsToolName = 'report_findings';
-/** the tool's answer to an accepted call, which a runtime's own record of the call carries back to Witch. */
-export const findingsAcknowledgement = 'Recorded.';
+/** how the tool's answer to an accepted call begins; the whole answer is that call's receipt. */
+const findingsAcknowledgement = 'Recorded.';
+
+/** the receipt in a piece of a runtime's own record of a tool answer, if it is one. */
+export function findingsReceipt(text: unknown): string | undefined {
+  return typeof text === 'string' && text.startsWith(findingsAcknowledgement)
+    ? text
+    : undefined;
+}
+
 /** the largest request body the tool reads. */
 const maxBody = 1_048_576;
 
@@ -21,8 +29,8 @@ export interface FindingsTool {
   url: string;
   /** the `Authorization` header value every request must carry. */
   authorization: string;
-  /** the fenced answer and raw arguments of the last call accepted since the previous take. */
-  take(): { answer: string; arguments: unknown } | undefined;
+  /** every call accepted since the previous take, oldest first, each with the receipt the tool answered it with, since a reply can be lost after the tool recorded its call. */
+  take(): { answer: string; receipt: string }[];
 
   close(): Promise<void>;
 }
@@ -42,7 +50,8 @@ export async function startFindingsTool(
     io: 'input',
   });
 
-  let accepted: { answer: string; arguments: unknown } | undefined;
+  let accepted: { answer: string; receipt: string }[] = [];
+  let count = 0;
 
   const failure = (text: string) => ({
     isError: true,
@@ -56,9 +65,10 @@ export async function startFindingsTool(
 
       if (reason !== undefined) return failure(reason);
 
-      accepted = { answer, arguments: input };
+      const receipt = `${findingsAcknowledgement} Receipt ${++count}.`;
+      accepted.push({ answer, receipt });
 
-      return { content: [{ type: 'text', text: findingsAcknowledgement }] };
+      return { content: [{ type: 'text', text: receipt }] };
     } catch (error) {
       // arguments Node parsed can still be too deep for JSON.stringify
       return failure(
@@ -169,7 +179,7 @@ export async function startFindingsTool(
     authorization,
     take() {
       const taken = accepted;
-      accepted = undefined;
+      accepted = [];
 
       return taken;
     },

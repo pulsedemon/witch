@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { findingsAcknowledgement } from '../../core/review/findings-tool.js';
+import { findingsReceipt } from '../../core/review/findings-tool.js';
 import type { AgentEvent, TurnResult } from '../types.js';
 
 /** what a review turn records about which turn Codex started, answered and completed. */
@@ -16,8 +16,8 @@ export interface ReviewTurn {
   reviewInitialModel?: string;
   /** the model each findings tool call started on, by item ID, which a later reroute doesn't change. */
   reviewCallModels?: Map<string, string | undefined>;
-  /** the findings tool calls of this turn that Witch's tool acknowledged. */
-  reviewReports?: { arguments: unknown; model?: string }[];
+  /** the findings tool calls of this turn that Witch's tool answered with a receipt, by that receipt. */
+  reviewReports?: { receipt: string; model: string }[];
   /** the last message per turn that Codex repeats in its completion summary. */
   summaries?: Map<string, CompletedMessage>;
   /** every completed message by item ID, which a repeat cannot change. */
@@ -278,7 +278,6 @@ export function checkLateReviewAnswer(
 const findingsCall = z.object({
   server: z.string(),
   tool: z.literal('report_findings'),
-  arguments: z.unknown(),
   status: z.string().optional(),
   result: z
     .object({ content: z.array(z.object({ text: z.unknown() }).passthrough()) })
@@ -313,22 +312,18 @@ export function recordReviewCall(
     return;
   }
 
-  // a call that failed or that the tool rejected carries no acknowledgement
-  if (
-    call.data.status !== 'completed' ||
-    !call.data.result?.content.some(
-      ({ text }) => text === findingsAcknowledgement,
-    )
-  )
-    return;
+  // a call that failed or that the tool rejected carries no receipt
+  const receipt =
+    call.data.status === 'completed'
+      ? call.data.result?.content
+          .map(({ text }) => findingsReceipt(text))
+          .find(Boolean)
+      : undefined;
 
-  (turn.reviewReports ??= []).push({
-    arguments: call.data.arguments,
-    model:
-      turn.reviewCallModels?.get(id) ??
-      turn.reviewModels?.get(turnId) ??
-      turn.reviewInitialModel,
-  });
+  // a call Witch saw complete without its start has no known model
+  const model = turn.reviewCallModels?.get(id);
+
+  if (receipt && model) (turn.reviewReports ??= []).push({ receipt, model });
 }
 
 /** a completed review returns its captured answer once Codex reported starting the dispatched turn; reviewCompletes matched its completion. */

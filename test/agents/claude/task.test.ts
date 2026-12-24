@@ -146,7 +146,10 @@ test('a findings call keeps the model of the message that made it through a late
   const input = { findings: [{ file: 'plan.md', line: 1 }] };
   task.message(init);
   task.message(reportCall('report-1', 'calling-model', input));
-  task.message(toolResult('report-1', [{ type: 'text', text: 'Recorded.' }]));
+
+  task.message(
+    toolResult('report-1', [{ type: 'text', text: 'Recorded. Receipt 1.' }]),
+  );
 
   task.message({
     ...read,
@@ -157,8 +160,8 @@ test('a findings call keeps the model of the message that made it through a late
   });
 
   task.message(success);
-  assert.equal(task.reportModel(input), 'calling-model');
-  assert.equal(task.reportModel({ findings: [] }), undefined);
+  assert.equal(task.reportModel('Recorded. Receipt 1.'), 'calling-model');
+  assert.equal(task.reportModel('Recorded. Receipt 2.'), undefined);
   assert.equal(task.results, 1);
 
   task.message({
@@ -169,21 +172,23 @@ test('a findings call keeps the model of the message that made it through a late
     },
   });
 
-  assert.equal(task.reportModel(input), undefined);
+  assert.equal(task.reportModel('Recorded. Receipt 1.'), undefined);
 });
 
-test('a retry of the same findings arguments that the tool never acknowledged leaves the earlier acknowledged call its model', () => {
+test('a call is credited to its own receipt, so a retry the tool recorded but whose reply never arrived leaves the earlier call its model', () => {
   const task = new ClaudeTask('/work', () => {});
   const input = { findings: [{ file: 'plan.md', line: 1 }] };
   task.message(init);
   task.message(reportCall('report-1', 'first-model', input));
-  task.message(toolResult('report-1', 'Recorded.'));
+  task.message(toolResult('report-1', 'Recorded. Receipt 1.'));
   task.message(reportCall('report-2', 'retry-model', input));
   task.message(toolResult('report-2', 'MCP server unavailable', true));
   task.message(reportCall('report-3', 'rejected-model', input));
   task.message(toolResult('report-3', 'the finding is past the end'));
+  task.message(reportCall('report-4', 'lost-model', input));
   task.message(success);
-  assert.equal(task.reportModel(input), 'first-model');
+  assert.equal(task.reportModel('Recorded. Receipt 1.'), 'first-model');
+  assert.equal(task.reportModel('Recorded. Receipt 2.'), undefined);
 });
 
 test('the answer is the latest successful non-empty result and leaves out native errors and unfinished text', () => {

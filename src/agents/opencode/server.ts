@@ -60,7 +60,7 @@ export function familiarConfig(
         model: reference,
         ...(provider.system && {
           system: findings
-            ? `${provider.system} For this review Witch also gives you report_findings: return your findings through it.`
+            ? `${provider.system} Witch also gives you a report_findings tool for this review. The review prompt says when to use it.`
             : provider.system,
         }),
         permissions: [

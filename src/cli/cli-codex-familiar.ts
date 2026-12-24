@@ -1,7 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { open } from 'node:fs/promises';
-import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CodexAdapter, type CodexSession } from '../agents/codex/adapter.js';
 import { matchingEffort, withEffort } from '../agents/familiar-requests.js';
@@ -518,24 +517,20 @@ export async function runCodexFamiliar(
       nativeErrorCode = result.nativeErrorCode;
 
       if (readOnlyReview) {
-        const taken = tool?.take();
+        let confirmed: { answer: string; model: string } | undefined;
 
-        // the native turn must confirm the call and identify its model, or the fenced answer stands
-        const calledModel =
-          taken &&
-          result.reviewReports?.findLast((call) =>
-            isDeepStrictEqual(call.arguments, taken.arguments),
+        // the newest call the native turn confirmed and named a model for wins, or the fenced answer stands
+        for (const call of tool?.take() ?? []) {
+          const model = result.reviewReports?.find(
+            ({ receipt }) => receipt === call.receipt,
           )?.model;
 
-        fromTool = !!(taken && calledModel);
+          if (model) confirmed = { answer: call.answer, model };
+        }
 
-        answer =
-          taken && calledModel
-            ? taken.answer
-            : (result.reviewAnswer?.text ?? '');
-
-        answerModel =
-          taken && calledModel ? calledModel : result.reviewAnswer?.model;
+        fromTool = !!confirmed;
+        answer = confirmed?.answer ?? result.reviewAnswer?.text ?? '';
+        answerModel = confirmed?.model ?? result.reviewAnswer?.model;
 
         if (status === 'completed') {
           if (!answer) failure ??= 'Codex completed without a final answer.';
@@ -637,9 +632,9 @@ export async function runCodexFamiliar(
       status === 'failed' &&
         nativeErrorCode &&
         `Codex error code: ${nativeErrorCode}`,
-      failure,
       // the saved answer is the accepted call, which the native report doesn't show
-      fromTool && !review && status === 'completed' && answer,
+      fromTool && !review && answer,
+      failure,
       stopped && failure !== stoppedBeforeTurn && 'Codex familiar stopped.',
       suspension(),
     ]

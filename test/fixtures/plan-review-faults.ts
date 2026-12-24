@@ -9,6 +9,8 @@ export type Fault =
   | 'report-tool-listed'
   | 'report-tool-collision'
   | 'report-tool-lost'
+  | 'report-tool-lost-later'
+  | 'report-tool-lost-duplicate'
   | 'report-tool-extra'
   | 'report-tool-other-server'
   | 'report-tool-wrong-endpoint'

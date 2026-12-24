@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { isDeepStrictEqual } from 'node:util';
 import { writeSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { dirname, parse } from 'node:path';
@@ -45,7 +44,7 @@ import {
 } from './familiar-run.js';
 import type { PlanReview } from './plan-review.js';
 import {
-  findingsAcknowledgement,
+  findingsReceipt,
   type FindingsTool,
 } from '../core/review/findings-tool.js';
 import { findingsResend } from '../core/review/review.js';
@@ -170,8 +169,8 @@ function providerFamiliar(provider: FamiliarProvider) {
     let tool: FindingsTool | undefined;
     /** the answer of the findings call accepted in the latest run, which a run without one leaves unset. */
     let accepted: string | undefined;
-    /** the arguments of each findings call the stream showed the tool acknowledging, since the tool records a call before its reply can be lost. */
-    const acknowledged: unknown[] = [];
+    /** the receipts the stream showed the tool answering with, since the tool records a call before its reply can be lost. */
+    const receipts = new Set<string>();
 
     const nativeText = () => {
       const text = answer.texts.join('\n\n');
@@ -181,14 +180,8 @@ function providerFamiliar(provider: FamiliarProvider) {
 
     const answerText = () => accepted ?? nativeText();
 
-    const accept = () => {
-      const taken = tool?.take();
-
-      return taken &&
-        acknowledged.some((input) => isDeepStrictEqual(input, taken.arguments))
-        ? taken.answer
-        : undefined;
-    };
+    const accept = () =>
+      tool?.take().findLast((call) => receipts.has(call.receipt))?.answer;
 
     const fail = (error: unknown) => {
       failure ??= errorMessage(error);
@@ -376,7 +369,6 @@ function providerFamiliar(provider: FamiliarProvider) {
       if (overlap) throw new Error(overlap);
 
       const names = new Map<string, string>();
-      const inputs = new Map<string, unknown>();
       const connected = Promise.withResolvers<void>();
       const selected = Promise.withResolvers<void>();
       let session: string | null = null;
@@ -427,18 +419,15 @@ function providerFamiliar(provider: FamiliarProvider) {
             return;
 
           case 'session.tool.success':
-            if (
-              event.data.content.some(
-                ({ text }) => text === findingsAcknowledgement,
-              )
-            )
-              acknowledged.push(inputs.get(event.data.id));
+            for (const { text } of event.data.content) {
+              const receipt = findingsReceipt(text);
+
+              if (receipt) receipts.add(receipt);
+            }
 
             return;
 
           case 'session.tool.called':
-            inputs.set(event.data.id, event.data.input);
-
             progress = {
               ...progress,
               tools: (progress.tools ?? 0) + 1,
@@ -612,7 +601,7 @@ function providerFamiliar(provider: FamiliarProvider) {
         status = 'failed';
         answer = { texts: [] };
         accepted = undefined;
-        acknowledged.length = 0;
+        receipts.clear();
         ended = Promise.withResolvers<void>();
         await verify();
         checkDeadline?.();

@@ -116,7 +116,7 @@ const interactionBlocker =
 
 /** how a reviewer returns findings. runtimes prefix the tool's name, as in `mcp__witch__report_findings`. */
 export const findingsDelivery =
-  'Call the report_findings tool, which your runtime may name with a prefix, with the findings in this shape, and if it reports an error, fix them and call it again. Without that tool, end your final answer with them as this fenced json block and write nothing after it';
+  'Call the report_findings tool, which your runtime may name with a prefix, with the findings in this shape, and if it reports an error, fix them and call it again. If you have no such tool, or a call gets no acknowledgement, end your final answer with them as this fenced json block and write nothing after it';
 
 export const findingsFormat = [
   '```json',
@@ -138,7 +138,7 @@ export function resendRequest(
   return [
     'Witch could not use your findings block:',
     invalid,
-    'Resend your findings in exactly this shape, with a review target in each file, what is wrong in summary and the minimal fix in correction. Read and change nothing, and report only the findings, through the report_findings tool when you have it and otherwise as the fenced block.',
+    'Resend your findings in exactly this shape, with a review target in each file, what is wrong in summary and the minimal fix in correction. Read and change nothing, and report only the findings, through the report_findings tool when you have it and it acknowledges the call, and otherwise as the fenced block.',
     ...(verificationBlockers === undefined
       ? [findingsFormat]
       : [

@@ -123,7 +123,7 @@ const call = (id: string, more: Record<string, unknown> = {}) => ({
 
 const acknowledged = {
   status: 'completed',
-  result: { content: [{ type: 'text', text: 'Recorded.' }] },
+  result: { content: [{ type: 'text', text: 'Recorded. Receipt 1.' }] },
 };
 
 test('a findings call keeps the model it started on, and only an acknowledged call is a report', () => {
@@ -153,7 +153,7 @@ test('a findings call keeps the model it started on, and only an acknowledged ca
   record('item/completed', 'call-1', acknowledged);
 
   assert.deepEqual(turn.reviewReports, [
-    { arguments: args, model: 'first-model' },
+    { receipt: 'Recorded. Receipt 1.', model: 'first-model' },
   ]);
 });
 
@@ -193,25 +193,46 @@ test('a call from another server, tool or turn is not a report', () => {
 test('a findings call is recorded under the name the findings server took, and a configured server of the usual name is not it', () => {
   const turn: ReviewTurn = { id: 'turn-1', reviewInitialModel: 'model' };
 
-  recordReviewCall(
-    turn,
-    call('a', { ...acknowledged, server: 'witch' }),
-    'a',
-    'turn-1',
-    'item/completed',
-    'witch_2',
-  );
+  const record = (id: string, server: string, method: string) =>
+    recordReviewCall(
+      turn,
+      call(id, { ...acknowledged, server }),
+      id,
+      'turn-1',
+      method,
+      'witch_2',
+    );
 
+  for (const [id, server] of [
+    ['a', 'witch'],
+    ['b', 'witch_2'],
+  ] as const) {
+    record(id, server, 'item/started');
+    record(id, server, 'item/completed');
+  }
+
+  assert.deepEqual(turn.reviewReports, [
+    { receipt: 'Recorded. Receipt 1.', model: 'model' },
+  ]);
+});
+
+test('a call that completes without a recorded start, or whose start had no known model, is not credited to the model current at completion', () => {
+  const turn: ReviewTurn = { id: 'turn-1' };
+
+  const record = (id: string, method: string) =>
+    recordReviewCall(
+      turn,
+      call(id, acknowledged),
+      id,
+      'turn-1',
+      method,
+      'witch',
+    );
+
+  // call a never started, and call b started before any model was known
+  record('b', 'item/started');
+  turn.reviewModels = new Map([['turn-1', 'rerouted-model']]);
+  record('a', 'item/completed');
+  record('b', 'item/completed');
   assert.equal(turn.reviewReports, undefined);
-
-  recordReviewCall(
-    turn,
-    call('b', { ...acknowledged, server: 'witch_2' }),
-    'b',
-    'turn-1',
-    'item/completed',
-    'witch_2',
-  );
-
-  assert.deepEqual(turn.reviewReports, [{ arguments: args, model: 'model' }]);
 });

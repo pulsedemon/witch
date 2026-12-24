@@ -140,6 +140,15 @@ function stall(stage) {
   return true;
 }
 
+/** whether the findings call at this index lost its reply, as the marker lists, or every call when it is empty. */
+const lost = (index) => {
+  if (!existsSync('review-tool-lost.txt')) return false;
+
+  const listed = readFileSync('review-tool-lost.txt', 'utf8').trim();
+
+  return !listed || listed.split(',').includes(String(index));
+};
+
 /** a reviewer given the findings tool calls it before its final message, as the model would. */
 async function callFindings(calls) {
   const server = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT ?? '{}').mcp
@@ -172,7 +181,7 @@ async function callFindings(calls) {
     const { result } = JSON.parse(text);
 
     // a rejected call fails and a lost reply never arrives, so neither succeeds
-    if (!result.isError && !existsSync('review-tool-lost.txt'))
+    if (!result.isError && !lost(index))
       emit('session.tool.success', {
         id: `report-${index}`,
         content: result.content,

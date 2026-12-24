@@ -369,10 +369,20 @@ export async function launch(
     fault === 'report-tool-retry' ||
     fault === 'report-tool-empty' ||
     fault === 'report-tool-listed' ||
-    fault === 'report-tool-collision';
+    fault === 'report-tool-collision' ||
+    fault === 'report-tool-lost-later' ||
+    fault === 'report-tool-lost-duplicate';
 
   if (fault === 'report-tool-lost')
     await writeFile(join(checkout, 'review-tool-lost.txt'), '');
+
+  // the second call is valid and recorded, but only the first reaches the reviewer
+  if (fault === 'report-tool-lost-later')
+    await writeFile(join(checkout, 'review-tool-lost.txt'), '1');
+
+  // a different report B is acknowledged, then a resubmission of the first report A is recorded but its reply is lost
+  if (fault === 'report-tool-lost-duplicate')
+    await writeFile(join(checkout, 'review-tool-lost.txt'), '2');
 
   if (reportsByTool || fault === 'report-tool-lost')
     await writeFile(
@@ -399,6 +409,21 @@ export async function launch(
               : finding,
           ],
         },
+        ...(fault === 'report-tool-lost-duplicate'
+          ? [
+              { findings: [{ ...finding, summary: 'a different report' }] },
+              { findings: [finding] },
+            ]
+          : []),
+        ...(fault === 'report-tool-lost-later'
+          ? [
+              {
+                findings: [
+                  { ...finding, summary: 'from a call whose reply was lost' },
+                ],
+              },
+            ]
+          : []),
       ]),
     );
 

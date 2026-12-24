@@ -1,7 +1,6 @@
-import { isDeepStrictEqual } from 'node:util';
 import type { SDKRateLimitInfo } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import { findingsAcknowledgement } from '../../core/review/findings-tool.js';
+import { findingsReceipt } from '../../core/review/findings-tool.js';
 import { mergeCasts } from '../familiar-report.js';
 import type { FamiliarProgress } from '../familiar-report.js';
 import { errorMessage } from '../../errors.js';
@@ -62,17 +61,16 @@ const toolResult = z.object({
   content: z.unknown(),
 });
 
-/** whether a tool result's content, a string or text blocks, holds Witch's acknowledgement. */
-function acknowledgement(content: unknown): boolean {
-  return Array.isArray(content)
-    ? content.some(
-        (block) =>
-          typeof block === 'object' &&
-          block !== null &&
-          'text' in block &&
-          block.text === findingsAcknowledgement,
-      )
-    : content === findingsAcknowledgement;
+/** the findings receipt in a tool result's content, a string or text blocks. */
+function receiptIn(content: unknown): string | undefined {
+  if (!Array.isArray(content)) return findingsReceipt(content);
+
+  for (const block of content)
+    if (typeof block === 'object' && block !== null && 'text' in block) {
+      const receipt = findingsReceipt(block.text);
+
+      if (receipt) return receipt;
+    }
 }
 
 const castContent = z.object({
@@ -171,13 +169,8 @@ export class ClaudeTask {
   private latest?: Answer;
   private readonly denials: string[] = [];
   private draftModel?: string;
-  /** each findings tool call of the latest turn, with the model of the message that made it and whether Witch's tool acknowledged it. */
-  private reportCalls: {
-    id: string;
-    input: unknown;
-    model?: string;
-    acknowledged: boolean;
-  }[] = [];
+  /** each findings tool call of the latest turn, with the model of the message that made it and the receipt Witch's tool answered it with. */
+  private reportCalls: { id: string; model?: string; receipt?: string }[] = [];
   /** the latest turn has ended, so its calls stay for the wrapper's lookup until the next turn opens. */
   private reportsClosed = false;
   private resultCount = 0;
@@ -361,9 +354,7 @@ export class ClaudeTask {
             if (use.name === findingsToolClaudeName)
               this.reportCalls.push({
                 id: use.id,
-                input: use.input,
                 model: reportedModel(model),
-                acknowledged: false,
               });
 
             this.activity = claudeTitle(use.name, use.input, this.cwd).title;
@@ -392,8 +383,8 @@ export class ClaudeTask {
             ({ id }) => id === found?.tool_use_id,
           );
 
-          if (call && !found?.is_error && acknowledgement(found?.content))
-            call.acknowledged = true;
+          if (call && !found?.is_error)
+            call.receipt = receiptIn(found?.content);
         }
       } else if (message.type === 'result') {
         const finished = result.parse(value);
@@ -474,11 +465,9 @@ export class ClaudeTask {
     return this.resultCount;
   }
 
-  /** the model of the message whose findings tool call Witch's tool acknowledged with these arguments, from the latest turn. */
-  reportModel(input: unknown): string | undefined {
-    return this.reportCalls.findLast(
-      (call) => call.acknowledged && isDeepStrictEqual(call.input, input),
-    )?.model;
+  /** the model of the message whose findings tool call got this receipt, from the latest turn. */
+  reportModel(receipt: string): string | undefined {
+    return this.reportCalls.find((call) => call.receipt === receipt)?.model;
   }
 
   /** whether this task's session has returned a result. */

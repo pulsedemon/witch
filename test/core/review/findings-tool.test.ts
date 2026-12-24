@@ -101,20 +101,22 @@ test('a request without the run token gets 401 and a notification gets 202', asy
   );
 });
 
-test('an accepted call answers Recorded. and take returns its fenced answer once', async () => {
+test('an accepted call answers with a receipt, and take returns its fenced answer and that receipt once', async () => {
   await using tool = await started();
   const args = { findings: [finding] };
   const reply = JSON.parse((await rpc(tool, call(1, args))).body).result;
   assert.equal(reply.isError, undefined);
-  assert.equal(reply.content[0].text, 'Recorded.');
+  assert.match(reply.content[0].text, /^Recorded\./);
   const taken = tool.take();
 
-  assert.deepEqual(taken, {
-    answer: structuredAnswer(JSON.stringify(args)),
-    arguments: args,
-  });
+  assert.deepEqual(taken, [
+    {
+      answer: structuredAnswer(JSON.stringify(args)),
+      receipt: reply.content[0].text,
+    },
+  ]);
 
-  assert.equal(tool.take(), undefined);
+  assert.deepEqual(tool.take(), []);
 });
 
 test('a rejected call reports the reason and records nothing, and a later valid call is the one taken', async () => {
@@ -123,19 +125,36 @@ test('a rejected call reports the reason and records nothing, and a later valid 
   const rejected = JSON.parse((await rpc(tool, call(1, wrongFile))).body);
   assert.equal(rejected.result.isError, true);
   assert.match(rejected.result.content[0].text, /other\.md/);
-  assert.equal(tool.take(), undefined);
+  assert.deepEqual(tool.take(), []);
   const args = { findings: [finding] };
   await rpc(tool, call(2, args));
-  assert.deepEqual(tool.take()?.arguments, args);
+
+  assert.deepEqual(
+    tool.take().at(-1)?.answer,
+    structuredAnswer(JSON.stringify(args)),
+  );
 });
 
-test('a call the check accepts is held until the next call replaces it', async () => {
+test('every accepted call is held, oldest first, and an identical resubmission gets its own receipt', async () => {
   await using tool = await started();
   const first = { findings: [finding] };
   const second = { findings: [{ ...finding, line: 4 }] };
-  await rpc(tool, call(1, first));
-  await rpc(tool, call(2, second));
-  assert.deepEqual(tool.take()?.arguments, second);
+  const replies: string[] = [];
+
+  for (const [id, args] of [first, second, first].entries())
+    replies.push(
+      JSON.parse((await rpc(tool, call(id, args))).body).result.content[0].text,
+    );
+
+  assert.equal(new Set(replies).size, 3);
+
+  assert.deepEqual(
+    tool.take().map(({ answer, receipt }) => [answer, receipt]),
+    [first, second, first].map((args, i) => [
+      structuredAnswer(JSON.stringify(args)),
+      replies[i],
+    ]),
+  );
 });
 
 const raw = (tool: { url: string; authorization: string }, body: string) =>
@@ -162,10 +181,14 @@ test('arguments nested too deep to serialize get an error result and leave the t
   ).result;
 
   assert.equal(reply.isError, true);
-  assert.equal(tool.take(), undefined);
+  assert.deepEqual(tool.take(), []);
   const args = { findings: [finding] };
   await rpc(tool, call(2, args));
-  assert.deepEqual(tool.take()?.arguments, args);
+
+  assert.deepEqual(
+    tool.take().at(-1)?.answer,
+    structuredAnswer(JSON.stringify(args)),
+  );
 });
 
 /** the status a request earns from its headers alone, which declare a body the client never sends. */
@@ -196,10 +219,18 @@ test('a request is refused on its headers, before any body is read, when it lack
   assert.equal(await refusal(tool, tool.authorization, 1_100_000), 413);
   const args = { findings: [finding] };
   await rpc(tool, call(1, args));
-  assert.deepEqual(tool.take()?.arguments, args);
+
+  assert.deepEqual(
+    tool.take().at(-1)?.answer,
+    structuredAnswer(JSON.stringify(args)),
+  );
 });
 
 test('the delivery sentence names the tool and the fenced fallback', () => {
   assert.match(findingsDelivery, /report_findings tool/);
-  assert.match(findingsDelivery, /fenced json block/);
+
+  assert.match(
+    findingsDelivery,
+    /call gets no acknowledgement.*fenced json block/,
+  );
 });

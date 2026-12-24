@@ -442,8 +442,8 @@ export interface TurnResult {
   final?: string;
   /** Codex only: a completed answer and its observed model from the dispatched review turn. */
   reviewAnswer?: { text: string; model?: string };
-  /** Codex only: the findings tool calls the dispatched review turn completed, each with the model it started on. */
-  reviewReports?: { arguments: unknown; model?: string }[];
+  /** Codex only: the findings tool calls of the dispatched review turn that Witch's tool answered with a receipt, each with the model it started on. */
+  reviewReports?: { receipt: string; model: string }[];
   error?: string;
   nativeErrorCode?: string;
   /** steered prompts the agent will never read, reported on interruption or a failed turn. */

@@ -462,7 +462,12 @@ test('the verifier requests a resend when a findings-only reply omits its verdic
   assert.equal(resend(undefined, reply), undefined);
   const prompt = resend('routed', reply)!;
   assert.match(prompt, /"verdicts"/);
-  assert.match(prompt, /through the report_findings tool when you have it/);
+
+  assert.match(
+    prompt,
+    /tool when you have it and it acknowledges the call, and otherwise as the fenced block/,
+  );
+
   assert.equal(resend('routed', reply), undefined);
 
   assert.equal(
