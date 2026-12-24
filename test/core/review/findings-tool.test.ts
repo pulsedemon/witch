@@ -137,6 +137,53 @@ test('a call the check accepts is held until the next call replaces it', async (
   assert.deepEqual(tool.take()?.arguments, second);
 });
 
+const raw = (tool: { url: string; authorization: string }, body: string) =>
+  fetch(tool.url, {
+    method: 'POST',
+    headers: {
+      authorization: tool.authorization,
+      'content-type': 'application/json',
+    },
+    body,
+  });
+
+test('arguments nested too deep to serialize get an error result and leave the tool running', async () => {
+  await using tool = await started();
+  const deep = '['.repeat(10_000) + ']'.repeat(10_000);
+
+  const reply = JSON.parse(
+    await (
+      await raw(
+        tool,
+        `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"report_findings","arguments":{"findings":${deep}}}}`,
+      )
+    ).text(),
+  ).result;
+
+  assert.equal(reply.isError, true);
+  assert.equal(tool.take(), undefined);
+  const args = { findings: [finding] };
+  await rpc(tool, call(2, args));
+  assert.deepEqual(tool.take()?.arguments, args);
+});
+
+test('a request is refused before its body is read when it lacks the token, or when its body is over the limit', async () => {
+  await using tool = await started();
+  const oversized = JSON.stringify({ pad: 'x'.repeat(1_100_000) });
+
+  const unauthorized = await fetch(tool.url, {
+    method: 'POST',
+    headers: { authorization: 'Bearer wrong' },
+    body: oversized,
+  });
+
+  assert.equal(unauthorized.status, 401);
+  assert.equal((await raw(tool, oversized)).status, 413);
+  const args = { findings: [finding] };
+  await rpc(tool, call(1, args));
+  assert.deepEqual(tool.take()?.arguments, args);
+});
+
 test('the delivery sentence names the tool and the fenced fallback', () => {
   assert.match(findingsDelivery, /report_findings tool/);
   assert.match(findingsDelivery, /fenced json block/);

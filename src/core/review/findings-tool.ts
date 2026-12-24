@@ -1,10 +1,15 @@
 import { randomBytes } from 'node:crypto';
-import { createServer } from 'node:http';
+import { createServer, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { z } from 'zod';
+import { errorMessage } from '../../errors.js';
 import { findingsInputSchema, structuredAnswer } from './review.js';
 
 export const findingsToolName = 'report_findings';
+/** the tool's answer to an accepted call, which a runtime's own record of the call carries back to Witch. */
+export const findingsAcknowledgement = 'Recorded.';
+/** the largest request body the tool reads. */
+const maxBody = 1_048_576;
 
 const request = z.object({
   id: z.union([z.string(), z.number()]).optional(),
@@ -39,43 +44,76 @@ export async function startFindingsTool(
 
   let accepted: { answer: string; arguments: unknown } | undefined;
 
+  const failure = (text: string) => ({
+    isError: true,
+    content: [{ type: 'text', text }],
+  });
+
   const call = (input: unknown) => {
-    const answer = structuredAnswer(JSON.stringify(input));
-    const reason = check(answer);
+    try {
+      const answer = structuredAnswer(JSON.stringify(input));
+      const reason = check(answer);
 
-    if (reason !== undefined)
-      return { isError: true, content: [{ type: 'text', text: reason }] };
+      if (reason !== undefined) return failure(reason);
 
-    accepted = { answer, arguments: input };
+      accepted = { answer, arguments: input };
 
-    return { content: [{ type: 'text', text: 'Recorded.' }] };
+      return { content: [{ type: 'text', text: findingsAcknowledgement }] };
+    } catch (error) {
+      // arguments Node parsed can still be too deep for JSON.stringify
+      return failure(
+        `Witch could not read your findings: ${errorMessage(error)}`,
+      );
+    }
   };
 
-  const server = createServer((req, res) => {
-    let body = '';
-    req.setEncoding('utf8');
+  const reply = (res: ServerResponse, status: number) =>
+    res.writeHead(status, { connection: 'close' }).end();
 
-    req.on('data', (chunk: string) => {
-      body += chunk;
+  const server = createServer((req, res) => {
+    // refuse before reading a body, so a request without the token or with an oversized body buffers nothing
+    if (req.headers.authorization !== authorization) {
+      reply(res, 401);
+
+      return;
+    }
+
+    if (req.method !== 'POST') {
+      reply(res, 405);
+
+      return;
+    }
+
+    if (Number(req.headers['content-length']) > maxBody) {
+      reply(res, 413);
+
+      return;
+    }
+
+    const chunks: Buffer[] = [];
+    let size = 0;
+
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+
+      if (size > maxBody) {
+        chunks.length = 0;
+        reply(res, 413);
+        req.destroy();
+
+        return;
+      }
+
+      chunks.push(chunk);
     });
 
     req.on('end', () => {
-      if (req.headers.authorization !== authorization) {
-        res.writeHead(401).end();
-
-        return;
-      }
-
-      if (req.method !== 'POST') {
-        res.writeHead(405).end();
-
-        return;
-      }
+      if (size > maxBody) return;
 
       let message: z.infer<typeof request>;
 
       try {
-        message = request.parse(JSON.parse(body));
+        message = request.parse(JSON.parse(Buffer.concat(chunks).toString()));
       } catch {
         res.writeHead(400).end();
 
