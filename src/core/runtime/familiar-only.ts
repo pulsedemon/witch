@@ -1,5 +1,6 @@
 import { nativeExecutable } from '../../agents/executable.js';
 import { checkLocalConnection } from '../../agents/local/connection.js';
+import { coldRefusals } from '../../agents/local/load.js';
 import { localHost, type MemoryPressure } from '../../agents/local/host.js';
 import { localFamilies, localServer } from '../../agents/local/models.js';
 import {
@@ -61,7 +62,7 @@ const familiarOnlyRuntimes: readonly FamiliarOnlyRuntime[] = [
 export interface Connections {
   readonly opencode?: boolean;
   readonly local?: readonly string[];
-  /** why a launch would refuse a listed model, which only the automatic cheap lookup avoids. */
+  /** why a launch would refuse a listed model, loaded instances and cold launch alike, which only the automatic cheap lookup avoids. */
   readonly localRefused?: Readonly<Record<string, string>>;
   readonly localPressure?: MemoryPressure;
 }
@@ -80,7 +81,11 @@ export async function checkConnections(
 
   const [opencode, local] = await Promise.all([
     checkOpencodeConnection(signal).catch(() => false),
-    checkLocalConnection(signal).catch(() => ({ models: [], refused: {} })),
+    checkLocalConnection(signal).catch(() => ({
+      models: [],
+      refused: {},
+      cold: [],
+    })),
   ]);
 
   const localPressure = local?.models.length ? await pressure : undefined;
@@ -88,7 +93,10 @@ export async function checkConnections(
   return {
     opencode,
     local: local?.models,
-    localRefused: local?.refused,
+    localRefused: local && {
+      ...local.refused,
+      ...(await coldRefusals(local.cold, signal)),
+    },
     localPressure,
   };
 }

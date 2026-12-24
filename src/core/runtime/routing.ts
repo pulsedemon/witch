@@ -152,7 +152,7 @@ export interface Catalog {
   /** runtimes that run read-only familiars on their listed models. */
   familiarOnly?: readonly string[];
   localPressure?: MemoryPressure;
-  /** why a launch would refuse a served local model, by model. Only the automatic cheap lookup reads it; named models, rules and capacity fallback get the launch's own error. */
+  /** why a launch would refuse a served local model, by model, loaded instances and cold launch alike. Only the automatic cheap lookup reads it; named models, rules and capacity fallback get the launch's own error. */
   localRefused?: Readonly<Record<string, string>>;
   /** installed runtimes routing can't offer, each with why and what would change it. */
   unavailable?: Readonly<Record<string, string>>;
@@ -206,12 +206,14 @@ export function policyFamily(
 
 /**
  * The model an automatic cheap investigation runs on locally, when a launch would accept it. Qwen3 Coder Next
- * answered such lookups as accurately as the hosted cheap models, so they run here first. A saved local family or
- * unknown memory pressure leaves them where they were, and so does an instance the launch check would refuse.
+ * answered such lookups as accurately as the hosted cheap models, so they run here first. A saved local family,
+ * memory pressure other than normal, local out of usage, or a launch check that would refuse leaves them where they were.
  */
 export function localLookupModel(
   policy: Policy,
   catalog: Catalog,
+  accounts: Readonly<Record<string, AccountReading>>,
+  now: number,
 ): string | undefined {
   const coder = catalog.latest.local?.coder;
 
@@ -219,7 +221,8 @@ export function localLookupModel(
     catalog.familiarOnly?.includes('local') &&
     policy.families.local === undefined &&
     catalog.localPressure === 'normal' &&
-    catalog.localRefused?.[coder] === undefined
+    catalog.localRefused?.[coder] === undefined &&
+    !outOfUsage('local', accounts.local, undefined, now)
     ? coder
     : undefined;
 }
@@ -738,8 +741,7 @@ function placement({
     work === 'investigation' &&
     tier === 'cheap' &&
     installed.includes('local') &&
-    localLookupModel(policy, catalog) !== undefined &&
-    !spent('local');
+    localLookupModel(policy, catalog, accounts, now) !== undefined;
 
   /** the model each runtime places its own share on, which a share keeps naming after capacity moves or drops it. */
   const ownModels = new Map<string, string>();

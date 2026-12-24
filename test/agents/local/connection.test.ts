@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdir, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { beforeEach, onTestFinished, test, vi } from 'vitest';
 import * as discovery from '../../../src/agents/local/connection.js';
@@ -8,23 +7,9 @@ import { localHost } from '../../../src/agents/local/host.js';
 import * as hosted from '../../../src/agents/opencode/connection.js';
 import { checkConnections } from '../../../src/core/runtime/familiar-only.js';
 import { studioHome } from '../../fixtures/opencode-home.js';
-import { scratch } from '../../fixtures/scratch.js';
-
-/** A PATH holding an executable `lms`, or an empty one. */
-async function lmsOnPath(present: boolean) {
-  const bin = await scratch('witch-lms-');
-
-  if (present) {
-    await writeFile(join(bin, 'lms'), '#!/bin/sh\n');
-    await chmod(join(bin, 'lms'), 0o755);
-  }
-
-  vi.stubEnv('PATH', bin);
-}
 
 beforeEach(async () => {
   vi.stubEnv('HOME', await studioHome());
-  await lmsOnPath(true);
 
   onTestFinished(() => {
     vi.unstubAllEnvs();
@@ -68,77 +53,7 @@ test('discovery includes downloaded but unloaded models with JIT disabled', asyn
     assert.deepEqual(await listed(undefined, serving([...ids])), wanted);
 });
 
-test('discovery refuses a cold launch only when lms is missing from PATH', async () => {
-  const listing = (async () =>
-    Response.json({
-      models: [
-        {
-          type: 'llm',
-          key: qwen,
-          max_context_length: 262_144,
-          loaded_instances: [],
-        },
-        {
-          type: 'llm',
-          key: laguna,
-          max_context_length: 262_144,
-          loaded_instances: [
-            { id: laguna, config: { context_length: 131_072 } },
-          ],
-        },
-      ],
-    })) as typeof fetch;
-
-  await lmsOnPath(false);
-
-  assert.deepEqual(await discovery.checkLocalConnection(undefined, listing), {
-    models: [qwen, laguna],
-    refused: { [qwen]: 'A cold local launch needs the LM Studio CLI on PATH.' },
-  });
-
-  await lmsOnPath(true);
-
-  assert.deepEqual(await discovery.checkLocalConnection(undefined, listing), {
-    models: [qwen, laguna],
-    refused: {},
-  });
-});
-
-test('discovery resolves a relative PATH entry from the home directory the launch runs in', async () => {
-  const cold = (async () =>
-    Response.json({
-      models: [
-        {
-          type: 'llm',
-          key: qwen,
-          max_context_length: 262_144,
-          loaded_instances: [],
-        },
-      ],
-    })) as typeof fetch;
-
-  const bin = join(homedir(), 'bin');
-  await mkdir(bin);
-  await writeFile(join(bin, 'lms'), '#!/bin/sh\n');
-  await chmod(join(bin, 'lms'), 0o755);
-
-  for (const [path, refused] of [
-    ['bin', {}],
-    [
-      'elsewhere',
-      { [qwen]: 'A cold local launch needs the LM Studio CLI on PATH.' },
-    ],
-  ] as const) {
-    vi.stubEnv('PATH', path);
-
-    assert.deepEqual(await discovery.checkLocalConnection(undefined, cold), {
-      models: [qwen],
-      refused,
-    });
-  }
-});
-
-test('discovery records why a launch would refuse a listed model, and nothing when it would load or reuse it', async () => {
+test('discovery records why a launch would refuse a listed model and which ones it would load rather than reuse', async () => {
   const row = (instances: object[]) => ({
     type: 'llm',
     key: qwen,
@@ -154,31 +69,34 @@ test('discovery records why a launch would refuse a listed model, and nothing wh
     config: { context_length },
   });
 
-  for (const [rows, refused] of [
-    [[row([])], {}],
-    [[row([instance(qwen, 131_072)])], {}],
+  for (const [rows, refused, cold] of [
+    [[row([])], {}, [qwen]],
+    [[row([instance(qwen, 131_072)])], {}, []],
     [
       [row([instance(qwen, 4_096)])],
       {
         [qwen]: `LM Studio reports 4096 context tokens for ${qwen}. Reload it under that ID with at least 131072 tokens when idle.`,
       },
+      [],
     ],
     [
       [row([instance('my-qwen', 131_072)])],
       {
         [qwen]: `LM Studio reports an unknown number of context tokens for ${qwen}. Reload it under that ID with at least 131072 tokens when idle.`,
       },
+      [],
     ],
     [
       [row([]), row([])],
       {
         [qwen]: `LM Studio could not confirm the loaded instances of ${qwen}.`,
       },
+      [],
     ],
   ] as const)
     assert.deepEqual(
       await discovery.checkLocalConnection(undefined, listing(...rows)),
-      { models: [qwen], refused },
+      { models: [qwen], refused, cold },
     );
 });
 
@@ -267,17 +185,59 @@ test('a stalled pressure probe cannot withhold either connection result', async 
   try {
     assert.equal(probe.mock.calls.length, 1);
     deadline.abort();
-    reply.resolve({ models: [qwen], refused: {} });
+    reply.resolve({ models: [qwen], refused: {}, cold: [] });
     const result = await pending;
     assert.equal(result.opencode, true);
     assert.deepEqual(result.local, [qwen]);
     pressure.resolve('warning');
     assert.equal(result.localPressure, undefined);
   } finally {
-    reply.resolve({ models: [qwen], refused: {} });
+    reply.resolve({ models: [qwen], refused: {}, cold: [] });
     pressure.resolve('warning');
     await pending;
   }
+});
+
+test('a cold model keeps its listing and carries the CLI refusal beside the loaded-instance ones', async () => {
+  vi.spyOn(hosted, 'checkOpencodeConnection').mockResolvedValue(true);
+  vi.spyOn(localHost, 'pressure').mockResolvedValue('normal');
+
+  vi.spyOn(discovery, 'checkLocalConnection').mockResolvedValue({
+    models: [qwen, laguna],
+    refused: { [laguna]: 'context too short' },
+    cold: [qwen],
+  });
+
+  const run = vi
+    .spyOn(localHost, 'run')
+    .mockRejectedValue(
+      new Error('A cold local launch needs the LM Studio CLI.'),
+    );
+
+  const result = await checkConnections();
+  assert.deepEqual(result.local, [qwen, laguna]);
+
+  assert.deepEqual(result.localRefused, {
+    [laguna]: 'context too short',
+    [qwen]: 'A cold local launch needs the LM Studio CLI.',
+  });
+
+  assert.equal(run.mock.calls.length, 1);
+});
+
+test('no cold model means no CLI call', async () => {
+  vi.spyOn(hosted, 'checkOpencodeConnection').mockResolvedValue(true);
+  vi.spyOn(localHost, 'pressure').mockResolvedValue('normal');
+
+  vi.spyOn(discovery, 'checkLocalConnection').mockResolvedValue({
+    models: [qwen],
+    refused: {},
+    cold: [],
+  });
+
+  const run = vi.spyOn(localHost, 'run');
+  assert.deepEqual((await checkConnections()).localRefused, {});
+  assert.equal(run.mock.calls.length, 0);
 });
 
 test('availability counts unloaded language models outside the routing allowlist and clears on a failed read', async () => {

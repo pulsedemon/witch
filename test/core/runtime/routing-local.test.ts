@@ -592,6 +592,19 @@ test('an automatic cheap lookup runs on Qwen3 Coder Next when a launch would acc
       view(connected),
     );
 
+  const ranOut = lookup({
+    accounts: {
+      local: { limits: [], exhausted: [{ at: now, balance: null }] },
+    },
+  });
+
+  assert.ok('routes' in ranOut, JSON.stringify(ranOut));
+
+  assert.deepEqual(
+    ranOut.routes.map(({ runtime }) => runtime),
+    ['opencode'],
+  );
+
   for (const connected of [{}, { opencode: false }]) {
     const decided = lookup({}, connected);
     assert.ok('routes' in decided, JSON.stringify(decided));

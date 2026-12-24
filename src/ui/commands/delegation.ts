@@ -230,7 +230,7 @@ export function delegationPage(
 
   const lookup =
     ruleFor(policy, 'investigation') === 'auto'
-      ? localLookupModel(policy, catalog)
+      ? localLookupModel(policy, catalog, accounts, now)
       : undefined;
 
   // what capacity fallback can give local, from the check routing makes

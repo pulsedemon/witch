@@ -824,6 +824,7 @@ test('the page names the automatic cheap investigation exception only while rout
   const page = (
     connected: Partial<Parameters<typeof routingView>[1]>,
     policy: Policy = defaultPolicy,
+    accounts: Parameters<typeof delegationPage>[2] = {},
   ) => {
     const view = routingView(
       { agents: [], models: [], latest: {} },
@@ -831,7 +832,7 @@ test('the page names the automatic cheap investigation exception only while rout
       () => true,
     );
 
-    return delegationPage(policy, view.catalog, {}, view.installed, 0);
+    return delegationPage(policy, view.catalog, accounts, view.installed, 0);
   };
 
   const exception =
@@ -845,6 +846,13 @@ test('the page names the automatic cheap investigation exception only while rout
   assert.match(taken, planning);
   assert.doesNotMatch(taken, /only explicit requests/);
   assert.match(page({ opencode: false }), exception);
+
+  const ranOut = page({}, defaultPolicy, {
+    local: { limits: [], exhausted: [{ at: 0, balance: null }] },
+  });
+
+  assert.doesNotMatch(ranOut, exception);
+  assert.doesNotMatch(ranOut, planning);
 
   for (const [connected, policy] of [
     [{ localPressure: 'warning' }, defaultPolicy],

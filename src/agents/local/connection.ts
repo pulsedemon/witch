@@ -1,7 +1,6 @@
-import { constants } from 'node:fs';
-import { access, readFile, stat } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { delimiter, join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { z } from 'zod';
 import { interruptibleRead } from '../../core/review/review-files.js';
 import { instanceState } from './instances.js';
@@ -86,30 +85,14 @@ export async function localDownloads(
   return models;
 }
 
-/** Whether `lms` resolves as the launch finds it: from the home directory it runs in, which also anchors relative PATH entries. */
-async function lmsOnPath(signal: AbortSignal) {
-  for (const entry of (process.env.PATH ?? '').split(delimiter)) {
-    const path = join(resolve(homedir(), entry), 'lms');
-
-    try {
-      if (!(await interruptibleRead(() => stat(path), signal)).isFile())
-        continue;
-
-      await interruptibleRead(() => access(path, constants.X_OK), signal);
-
-      return true;
-    } catch {
-      signal.throwIfAborted();
-    }
-  }
-
-  return false;
-}
-
-/** The allowlisted models LM Studio lists, in allowlist order, and why a launch would refuse each one. */
+/**
+ * The allowlisted models LM Studio lists, in allowlist order, why a launch would refuse each one's loaded
+ * instances, and which ones a launch would load rather than reuse.
+ */
 export interface LocalDiscovery {
   models: readonly string[];
   refused: Readonly<Record<string, string>>;
+  cold: readonly string[];
 }
 
 /** A fresh intersection in allowlist order. Only a caller that ended the wait gets no answer. */
@@ -133,25 +116,18 @@ export async function checkLocalConnection(
 
     const states = models.map((id) => [id, instanceState(listed, id)] as const);
 
-    const noCli =
-      states.some(([, state]) => !('refused' in state) && !state.loaded) &&
-      !(await lmsOnPath(wait));
-
     const refused = Object.fromEntries(
-      states.flatMap(([id, state]) => {
-        const why =
-          'refused' in state
-            ? state.refused
-            : !state.loaded && noCli
-              ? 'A cold local launch needs the LM Studio CLI on PATH.'
-              : undefined;
-
-        return why ? [[id, why]] : [];
-      }),
+      states.flatMap(([id, state]) =>
+        'refused' in state ? [[id, state.refused]] : [],
+      ),
     );
 
-    return { models, refused };
+    const cold = states.flatMap(([id, state]) =>
+      'loaded' in state && !state.loaded ? [id] : [],
+    );
+
+    return { models, refused, cold };
   } catch {
-    return signal?.aborted ? undefined : { models: [], refused: {} };
+    return signal?.aborted ? undefined : { models: [], refused: {}, cold: [] };
   }
 }

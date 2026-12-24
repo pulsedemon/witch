@@ -4,6 +4,7 @@ import * as files from 'node:fs/promises';
 import { join } from 'node:path';
 import { beforeEach, onTestFinished, test, vi } from 'vitest';
 import {
+  coldRefusals,
   ensureLoaded,
   prepareLocal,
   verifyLoaded,
@@ -96,6 +97,58 @@ test('a canonical warm instance suffices even beside an unrelated or custom inst
   await verifyLoaded(model, signal, f.request);
   assert.deepEqual(f.calls, []);
   assert.deepEqual(f.redirects, ['error', 'error']);
+});
+
+test('a cold launch is refused up front when the CLI is missing or its inventory names no single exact download', async () => {
+  const rows = (...keys: string[]) =>
+    JSON.stringify(keys.map((modelKey) => ({ type: 'llm', modelKey, path })));
+
+  const host = (run: () => Promise<string>) => ({
+    pressure: async () => 'normal' as const,
+    run,
+  });
+
+  assert.deepEqual(await coldRefusals([], signal, host(assert.fail)), {});
+
+  assert.deepEqual(
+    await coldRefusals(
+      [model],
+      signal,
+      host(async () => rows(model)),
+    ),
+    {},
+  );
+
+  const ambiguous = await coldRefusals(
+    [model],
+    signal,
+    host(async () => rows(model, model)),
+  );
+
+  assert.match(ambiguous[model] ?? '', /Cannot identify one exact path/);
+
+  assert.deepEqual(
+    await coldRefusals(
+      [model],
+      signal,
+      host(async () => {
+        throw new Error('A cold local launch needs the LM Studio CLI.');
+      }),
+    ),
+    { [model]: 'A cold local launch needs the LM Studio CLI.' },
+  );
+
+  const stalled = new AbortController();
+  vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(stalled.signal);
+
+  const pending = coldRefusals(
+    [model],
+    signal,
+    host(() => new Promise(() => {})),
+  );
+
+  stalled.abort(new Error('timed out'));
+  assert.deepEqual(await pending, { [model]: 'timed out' });
 });
 
 test('JIT cannot start a cold load or bypass verification after a settings change', async () => {

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { interruptibleRead } from '../../core/review/review-files.js';
+import { errorMessage } from '../../errors.js';
 import { tryOpenLocked } from '../../persistence/lock.js';
 import { localDownloads } from './connection.js';
 import { instanceState } from './instances.js';
@@ -97,13 +98,12 @@ async function inventory(
   }
 }
 
+async function downloadRows(host: LocalHost, signal: AbortSignal) {
+  return downloads.safeParse(await inventory(host, signal, 'ls')).data;
+}
+
 /** lms --exact matches a downloaded path, which can differ from the model key. */
-async function downloadPath(
-  model: string,
-  host: LocalHost,
-  signal: AbortSignal,
-) {
-  const rows = downloads.safeParse(await inventory(host, signal, 'ls')).data;
+function exactPath(rows: Rows, model: string) {
   const matches = rows?.filter((row) => row.modelKey === model);
   const match = matches?.[0];
 
@@ -119,6 +119,45 @@ async function downloadPath(
     );
 
   return match.path;
+}
+
+type Rows = Awaited<ReturnType<typeof downloadRows>>;
+
+/**
+ * Why a cold launch of each model would stop before loading it: `lms` can't run, or its inventory doesn't name
+ * one exact download. Reads the inventory the launch reads, so a stalled or failing CLI refuses every model asked.
+ */
+export async function coldRefusals(
+  models: readonly string[],
+  signal?: AbortSignal,
+  host: LocalHost = localHost,
+): Promise<Record<string, string>> {
+  if (!models.length) return {};
+
+  const wait = AbortSignal.any([
+    ...(signal ? [signal] : []),
+    AbortSignal.timeout(localListWait),
+  ]);
+
+  try {
+    const rows = await interruptibleRead(() => downloadRows(host, wait), wait);
+
+    return Object.fromEntries(
+      models.flatMap((model) => {
+        try {
+          exactPath(rows, model);
+
+          return [];
+        } catch (error) {
+          return [[model, errorMessage(error)]];
+        }
+      }),
+    );
+  } catch (error) {
+    return Object.fromEntries(
+      models.map((model) => [model, errorMessage(error)]),
+    );
+  }
 }
 
 /** A suitable instance can be reused even when pressure rules out a new load. */
@@ -195,7 +234,7 @@ export async function ensureLoaded(
 
   if (initial.loaded) return;
 
-  const path = await downloadPath(model, host, signal);
+  const path = exactPath(await downloadRows(host, signal), model);
   // During inventory another client may load the model or memory pressure may rise.
   const { loaded, wanted } = await inspectForLoad(model, signal, request, host);
 
