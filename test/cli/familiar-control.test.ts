@@ -520,7 +520,7 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     rule,
-    /rather than scoped-out work to file\. Before the draft freezes, when verified blocking findings from two rounds trace to one design choice in it, including a blocker that reverses a correction an earlier round led to, don't correct each finding: replace that choice, or cut the part of the plan that needs it when the request is met without it, and record the decision with its reason in the brief\. From the second round on/,
+    /rather than scoped-out work to file\. Before the draft freezes, when verified blocking findings from two rounds trace to one design choice in it, including a blocker that reverses a correction an earlier round led to, don't correct each finding: replace that choice, or cut the part of the plan that needs it when the request is met without it, and record the decision with its reason in the brief\. When the user made that choice, or replacing or cutting it needs a product or scope decision, ask the user before changing the plan\. From the second round on/,
   );
 
   assert.match(
