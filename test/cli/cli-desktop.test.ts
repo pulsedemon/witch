@@ -279,9 +279,9 @@ test('the CLI opens the pressed link or image, copies selected text and runs que
     write(text);
 
     // Enter written before the app reads the text arrives in the same chunk and is inserted as a newline.
-    // Ink redraws only the rows that change, so the transcript's earlier prompts aren't written again
+    // the transcript rewrites earlier prompts when it moves, so only the composer row, ending in its border, shows this one was read
     await wait('composer text', () =>
-      stripAnsi(output.slice(start)).includes(text),
+      new RegExp(`${text} *┃`).test(stripAnsi(output.slice(start))),
     );
 
     write('\r');
@@ -381,10 +381,17 @@ test('the CLI opens the pressed link or image, copies selected text and runs que
   await wait('the copy sign', () => stripAnsi(output).includes('COPIED'));
   const expiring = output.length;
   child.send('expire-copy');
+  // the phase row is the frame's top row, which Ink rewrites right after moving up the frame's 29 lower rows,
+  // ending the rewrite with a line feed; only a whole rewrite shows what the row holds now
+  // eslint-disable-next-line no-control-regex
+  const phaseRow = /\u001b\[29A\u001b\[\d+G\u001b\[K([^\n]*)\n/g;
 
-  // the idle app's only frame after expiry is the sign's removal, and Ink erases each row it rewrites
   await wait('the copy sign lapsed', () =>
-    output.slice(expiring).includes('\u001b[K'),
+    [...output.slice(expiring).matchAll(phaseRow)].some(([, row]) => {
+      const text = stripAnsi(row!).trim();
+
+      return text !== '' && !text.includes('COPIED');
+    }),
   );
 
   const opens = () => messages.filter((m) => m.file === '/usr/bin/open').length;
