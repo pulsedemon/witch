@@ -697,13 +697,13 @@ export class RuntimeSwitch {
           (host.session() === source && source?.info.model === id));
 
       let dirty = false;
-      let destination: AgentSession | undefined;
+      let destinationSession: AgentSession | undefined;
 
       const eligible = () =>
-        !!destination &&
-        host.session() === destination &&
+        !!destinationSession &&
+        host.session() === destinationSession &&
         host.snapshot().accounts[target.agent]?.identity === identity &&
-        confirmed(host.snapshot(), destination, target, Date.now());
+        confirmed(host.snapshot(), destinationSession, target, Date.now());
 
       const verified = (own?: Activity) =>
         eligible() ? reason(own) : undefined;
@@ -729,7 +729,7 @@ export class RuntimeSwitch {
             )
               throw new Refusal('The destination usage read timed out.');
 
-            destination = session;
+            destinationSession = session;
 
             if (!verified())
               throw new Refusal(
@@ -744,7 +744,7 @@ export class RuntimeSwitch {
           balancing: replies,
           phase,
           ready,
-          stillRequested: () => !!(destination ? verified() : reason()),
+          stillRequested: () => !!(destinationSession ? verified() : reason()),
         },
       );
 
@@ -771,12 +771,12 @@ export class RuntimeSwitch {
         host.conversation() === conversation &&
         conversation.handoff === move.state &&
         !this.pending &&
-        host.session() === destination;
+        host.session() === destinationSession;
 
       const subscribe = (notify: () => void) => {
         const unsubscribe = host.subscribe(notify);
 
-        const unwatch = destination?.onBackgroundSettled?.(() => {
+        const unwatch = destinationSession?.onBackgroundSettled?.(() => {
           notify();
         });
 
@@ -1150,20 +1150,20 @@ export class RuntimeSwitch {
 
           const { agents, models } = host.snapshot();
           const from = agentLabel(agents, request.sourceAgent);
-          const destination = agentLabel(agents, selection.agent);
+          const destinationLabel = agentLabel(agents, selection.agent);
           this.hopped = true;
 
           if (!readyToContinue) {
             if (!unavailable)
               host.notice(
-                `The conversation is active on ${destination}. Continuation stopped.`,
+                `The conversation is active on ${destinationLabel}. Continuation stopped.`,
               );
 
             return;
           }
 
           host.notice(
-            `${describeExhaustion(from, request.limit, Date.now())}. Continuing on ${destination} · ${modelName({ models }, selection.agent, selection.id)}: ${capacity}`,
+            `${describeExhaustion(from, request.limit, Date.now())}. Continuing on ${destinationLabel} · ${modelName({ models }, selection.agent, selection.id)}: ${capacity}`,
           );
         },
       },

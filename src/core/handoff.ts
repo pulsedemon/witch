@@ -896,23 +896,24 @@ export function transcriptContext(
     return (
       // a `?` in code, such as `port ?? 3000`, asks nothing
       /[?？]/u.test(unfenced.replace(/`[^`\n]*`/gu, ' ')) ||
-      // a directive names any answer the queue accepts as a reply
+      // a directive names any answer the queue accepts as a reply, or a bare approval
       [...cues.matchAll(/\breply\s+(?:with\s+)?/giu)].some(
         ({ 0: cue, index }) => {
           if (/\b(?:not|never)\s+$|n['’]t\s+$/iu.test(cues.slice(0, index)))
             return false;
 
-          // the answer can be quoted, emphasized or bracketed and ends at any space or punctuation, as in "yes/no"
-          // or "yes，"; a bracketed answer, unlike "the last reply (yes) is logged", directs only from a clause start
-          const answer =
-            /^["'“”‘’`*_~]*(?<bracket>[([])?["'“”‘’`*_~]*(?:yes|no(?:pe)?|ok(?:ay)?|sure|go ahead|proceed|do it)(?=$|[\s\p{P}`~])/iu.exec(
-              unfenced.slice(index + cue.length),
-            );
+          // "the reply" or "the last reply" names a past reply
+          if (
+            /\b(?:the|a|an|this|that|my|your|our|their|his|her|its|last|first|previous|earlier|each|every)\s+$/iu.test(
+              cues.slice(0, index),
+            )
+          )
+            return false;
 
-          return (
-            !!answer &&
-            (!answer.groups!.bracket ||
-              /(?:^|[.!?;:([]\s*)$/u.test(cues.slice(0, index)))
+          // the answer can be quoted, emphasized or bracketed; what follows it must end the directive, so "reply (yes)
+          // is a recorded value" and "reply approved the change" describe a reply instead of asking for one
+          return /^["'“”‘’`*_~]*[([]?["'“”‘’`*_~]*(?:yes|no(?:pe)?|ok(?:ay)?|sure|go ahead|proceed|do it|approved)["'“”‘’`*_~)\]]*(?:\s*$|\s*\n|(?![)\]"'”’`*_~])[\p{P}~]|\s+(?:to|if|when|and|or|so|for|once|before|after|then|please|here|below|now)\b)/iu.test(
+            unfenced.slice(index + cue.length),
           );
         },
       )
