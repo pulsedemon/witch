@@ -149,3 +149,11 @@ export function waitWhile(
     });
   });
 }
+
+export function holdsForNativeRun({
+  phase,
+  nativeRunning,
+  sourceReserved,
+}: Snapshot): boolean {
+  return phase === 'idle' && (!!nativeRunning || !!sourceReserved);
+}

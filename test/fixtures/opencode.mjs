@@ -12,7 +12,7 @@ import { Buffer } from 'node:buffer';
 import { createServer } from 'node:http';
 import process from 'node:process';
 
-const [mode] = process.argv.slice(2);
+const mode = process.argv[2].replace(/^late-/, '');
 const authorization = `Basic ${Buffer.from(`opencode:${process.env.OPENCODE_PASSWORD}`).toString('base64')}`;
 const streams = new Set();
 const session = 'ses_fixture';
@@ -165,9 +165,38 @@ function run() {
     cost: 0.01,
   };
 
+  if (mode === 'local-length')
+    emit('session.step.ended', {
+      ...first,
+      finish: 'length',
+      tokens: { ...first.tokens, output: 0, reasoning: 7 },
+    });
+
+  if (mode === 'partial-length')
+    emit('session.step.ended', {
+      ...first,
+      finish: 'length',
+      tokens: { output: 8192 },
+    });
+
+  if (mode === 'partial-output' || mode === 'partial-reasoning')
+    emit('session.step.ended', {
+      ...first,
+      finish: 'stop',
+      tokens:
+        mode === 'partial-output'
+          ? { output: 8193 }
+          : { output: 'unknown', reasoning: 8193 },
+    });
+
   if (mode === 'usage' || local) {
     if (prompts === 1) {
-      emit('session.step.ended', { ...first, sessionID: 'ses_other' });
+      emit('session.step.ended', {
+        ...first,
+        sessionID: 'ses_other',
+        finish: 'length',
+      });
+
       emit('session.usage.updated', first);
       emit('session.step.ended', first);
 
@@ -234,6 +263,12 @@ function run() {
     });
 
     emit('session.execution.succeeded');
+
+    return;
+  }
+
+  if (mode === 'interrupted') {
+    emit('session.execution.interrupted', { reason: 'cancelled' });
 
     return;
   }
@@ -396,7 +431,7 @@ const server = createServer((request, response) => {
 
 server.listen(0, '127.0.0.1', () => {
   if (mode === 'silent') {
-    writeFileSync('startup-stalled', 'ready');
+    writeFileSync('deadline-gate', 'ready');
 
     return;
   }

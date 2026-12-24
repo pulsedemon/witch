@@ -1,10 +1,12 @@
 import type { Coordinator } from '../../core/coordinator.js';
 import type { WitchCommand } from './commands.js';
 
+export type CommandResult = boolean | 'parked';
+
 type Execute = (
   command: WitchCommand,
   active: () => boolean,
-) => Promise<boolean>;
+) => Promise<CommandResult>;
 
 interface Batch {
   commands: readonly WitchCommand[];
@@ -99,25 +101,21 @@ export class CommandBatches {
       while (this.batches.length) {
         const batch = this.batches[0]!;
         const active = () => this.batches[0] === batch;
-        let success = false;
+        let result: CommandResult = false;
 
         try {
-          success = await batch.execute(batch.commands[batch.next]!, active);
+          result = await batch.execute(batch.commands[batch.next]!, active);
         } catch (error) {
           this.coordinator.report(error);
         }
 
         if (!active()) continue;
 
-        if (!success) {
-          this.cancel();
+        if (result) batch.next++;
 
-          continue;
-        }
-
-        batch.next++;
-
-        if (batch.next === batch.commands.length) {
+        // a parked review needs every batch's delivery hold released before switching.
+        if (result !== true) this.cancel();
+        else if (batch.next === batch.commands.length) {
           this.batches.shift();
           batch.release();
         }

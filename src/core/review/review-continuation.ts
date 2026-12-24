@@ -22,6 +22,9 @@ import { stopLimit } from './review-streak.js';
 export interface ReviewContinuation {
   argument: string;
   outcome: string[];
+  typed?: true;
+  /** the command batch must release delivery before the switch can start. */
+  refusal?: TurnResult;
   binding?: RequestBinding;
   reviewed?: ReviewedTargets;
   correctionDigests?: TargetDigests;
@@ -199,6 +202,7 @@ export function continuationInstruction(
     expansion,
     verification,
     limit,
+    typed,
     deferred,
     handoff,
     stagingFailed,
@@ -213,8 +217,9 @@ export function continuationInstruction(
   const correction = handoff?.kind === 'correction' ? handoff : undefined;
   const published = retry?.checkout?.published ? retry.checkout : undefined;
 
-  let instruction =
-    'Continue the task that requested /review, using its outcome in the attached report.';
+  let instruction = typed
+    ? 'Continue the /review the user typed, using its outcome in the attached report.'
+    : 'Continue the task that requested /review, using its outcome in the attached report.';
 
   if (retry)
     instruction +=
@@ -228,9 +233,16 @@ export function continuationInstruction(
     instruction +=
       ' Another review is already pending. Leave its changes unpushed and end this turn for that review to run.';
   else if (correction) {
-    instruction += ` The report holds the correction report prepared for that turn, and the previous runtime may have applied part of it. ${repair ? 'First run the live gh pr view check in the repair instruction below. Stop unless it passes. Only then check the working files and commits.' : 'Check the working files and commits first.'} Then carry out that turn's instruction, quoted at the end, with ${review || repair ? 'these' : 'two'} changes: its reply requirements no longer apply, and neither does any clause against starting a review.`;
+    instruction += ` The report holds the correction report prepared for that turn, and the previous runtime may have applied part of it. ${repair ? 'First run the live gh pr view check in the repair instruction below. Stop unless it passes. Only then check the working files and commits.' : 'Check the working files and commits first.'} Then carry out that turn's instruction, quoted at the end.`;
+    instruction += ' Its reply requirements no longer apply.';
 
-    if (review || repair) {
+    if (!typed)
+      instruction += ' Neither does any clause against starting a review.';
+
+    if (typed)
+      instruction +=
+        ' Once the corrections are done, tell the user what you fixed and declined, and that the stopped review did not re-review the corrections. It authorizes no push. The push review rule still applies to any push.';
+    else if (review || repair) {
       instruction += review
         ? ' If a verified blocker requires an authorized edit outside the targets or removal of a target, stop. A discovery correction records this under "expand". This stopped review cannot provide expanded verification. Make no further edit, leave the batch unpushed and record the affected findings as blocked with the reason.'
         : ' This turn is the repair continuation. For verified repair blockers only, make authorized fixes even outside the targets. Override any instruction to defer those fixes to the continuation or decline them solely because they fall outside the targets. Keep all inheritance and authorization checks.';

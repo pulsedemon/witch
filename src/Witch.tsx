@@ -44,7 +44,13 @@ import { StateStore } from './persistence/store.js';
 import { App } from './ui/App.js';
 import { Graphics } from './ui/transcript/images.js';
 import { clickTarget } from './ui/links.js';
-import { MouseInput, captureMouse, releaseMouse } from './ui/terminal/mouse.js';
+import {
+  MouseInput,
+  captureMouse,
+  followVisibility,
+  releaseMouse,
+} from './ui/terminal/mouse.js';
+import { holdAnimations } from './ui/useTick.js';
 import type { Cell, Pointer } from './ui/terminal/mouse.js';
 import { Screen, recorded } from './ui/terminal/screen.js';
 import { watchTerminal } from './ui/terminal/terminal.js';
@@ -218,7 +224,7 @@ export async function runWitch(
     coordinator.notice(errorMessage(error), { save: false });
 
   const stopWake = keepAwake(coordinator, jobs, warn);
-  const policy = await DelegationStore.open(join(store.root, 'delegation'));
+  const policy = await DelegationStore.forRoot(store.root);
   timing.mark('delegation');
 
   // resolved as the wrapper resolves it, so both compare the same path
@@ -238,8 +244,9 @@ export async function runWitch(
   // straight to the terminal, since the link screen would read image data as printed text
   const graphics = new Graphics((data) => process.stdout.write(data), staging);
 
-  /** frees the images while the alternate screen that holds them is still active. */
+  /** frees the images while the alternate screen that holds them is still active, and ends reports Ink can't read after. */
   const unmount = () => {
+    process.stdout.write(releaseMouse);
     graphics.release();
     application.unmount();
   };
@@ -311,6 +318,12 @@ export async function runWitch(
 
   stdin.on('hover', hover);
 
+  const stopVisibility = followVisibility(
+    stdin,
+    (data) => process.stdout.write(data),
+    holdAnimations,
+  );
+
   stdin.on('pointer', (pointer: Pointer, cell: Cell) => {
     hover(cell);
 
@@ -366,6 +379,8 @@ export async function runWitch(
       stdout: recorded(process.stdout, screen),
       onRender: stdin.onRender,
       alternateScreen: true,
+      // rewrites only the rows that changed, so an animation frame sends its own rows instead of the whole screen
+      incrementalRendering: true,
       exitOnCtrlC: false,
       kittyKeyboard: {
         flags: ['disambiguateEscapeCodes', 'reportAssociatedText'],
@@ -373,6 +388,9 @@ export async function runWitch(
     },
   );
 
+  // Screen forgets every cell on a resize, and Ink skips the rows a wider or taller frame keeps, so their links would lose
+  // their targets. clearing first, ahead of Ink's own listener, makes the resized frame a full one
+  process.stdout.prependListener('resize', () => application.clear());
   process.stdout.write(captureMouse);
   // a closed terminal fails every write and may send SIGHUP; whichever comes first stops a running Claude `!`
   // command before anything awaits
@@ -401,6 +419,7 @@ export async function runWitch(
     .catch(() => {});
 
   await application.waitUntilExit();
+  stopVisibility();
   stopMerges();
   build?.close();
   stopConflicts();

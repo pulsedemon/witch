@@ -8,7 +8,7 @@ import { modelKey, modelTarget } from '../../core/runtime/models.js';
 import { agentLabel } from '../../core/snapshot.js';
 import type { CoordinationSnapshot } from '../../core/coordination/coordination-state.js';
 import { errorMessage } from '../../errors.js';
-import { CommandBatches } from './command-batches.js';
+import { CommandBatches, type CommandResult } from './command-batches.js';
 import { commands } from './commands.js';
 import type { WitchCommand, CommandName } from './commands.js';
 import type { View } from './choices.js';
@@ -243,7 +243,7 @@ export function useCommandViews({
   const executeCommand = async (
     { name, argument }: WitchCommand,
     active: () => boolean,
-  ): Promise<boolean> => {
+  ): Promise<CommandResult> => {
     switch (name) {
       case 'new':
         await leave(() => coordinator.newConversation(argument || undefined));

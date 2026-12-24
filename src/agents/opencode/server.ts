@@ -28,7 +28,7 @@ const inherited = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE'];
  */
 export function familiarConfig(
   model: string,
-  provider: Pick<FamiliarProvider, 'id' | 'body'>,
+  provider: Pick<FamiliarProvider, 'id' | 'body' | 'system'>,
 ) {
   const reference = `${provider.id}/${model}`;
 
@@ -44,6 +44,7 @@ export function familiarConfig(
       [agent]: {
         mode: 'primary',
         model: reference,
+        ...(provider.system && { system: provider.system }),
         permissions: [
           { action: '*', resource: '*', effect: 'deny' },
           ...['read', 'grep', 'glob'].map((action) => ({

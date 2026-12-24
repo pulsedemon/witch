@@ -2,31 +2,26 @@ import { dirname } from 'node:path';
 import { joinStops, NativeStop, stopDeadline } from '../agents/shutdown.js';
 import type { AgentStopOptions, TurnResult } from '../agents/types.js';
 import { errorMessage } from '../errors.js';
-import { replyMargin } from '../persistence/control.js';
-import { controlWindow } from '../persistence/control-window.js';
 import { captureExpandedCheckout } from './review/expanded-review.js';
 import {
-  captureRequest,
   dispatchCheck,
   expandedReview,
   reviewAtPublishedHead,
   reviewCheckoutLost,
   reviewOrigin,
   type BoundReview,
-  type PendingCapture,
   type ReviewOrigin,
 } from './review/request-binding.js';
 import {
   droppedLines,
-  ReviewCaptures,
+  reviewDescription,
   ReviewPreflights,
 } from './review/review-lifetime.js';
-import { interruptibleRead } from './review/review-files.js';
+import { ReviewAdmission } from './review/review-admission.js';
 import type { Attachments } from './attachments.js';
 import { deliverFamiliarReport } from './familiar-report-delivery.js';
 import type { Compaction } from './compaction.js';
 import type { SessionCoordination } from './coordination/coordination.js';
-import type { ReviewCarried } from './coordination/coordination-state.js';
 import type { ConversationPauses } from './coordination/conversation-pauses.js';
 import type { FeedbackController } from './review/feedback-controller.js';
 import {
@@ -57,13 +52,14 @@ import {
 import { steerPrompt } from './runtime/submission.js';
 import { confirmed } from './runtime/balancing.js';
 import type { DeliveryHost } from './delivery-host.js';
-import { recoveryNotice } from './memory-settlement.js';
 import type { FamiliarReport } from './report-inbox.js';
 import type { RuntimeSwitch } from './runtime-switch.js';
 import type { SessionLink } from './session-link.js';
-import type { Snapshot } from './snapshot.js';
+import { holdsForNativeRun, type Snapshot } from './snapshot.js';
 import type { ConversationRecord } from './state.js';
 import type { TurnRunner } from './turn-runner.js';
+
+export type TypedReviewResult = boolean | 'parked';
 
 export class PromptDelivery {
   readonly composer: QueueComposer;
@@ -94,12 +90,13 @@ export class PromptDelivery {
   private readonly reviewPreflights = new ReviewPreflights((id, text) =>
     this.turns.retain(id, [text]),
   );
-  private pendingCapture?: PendingCapture & { resumed?: true };
-  private readonly reviewCaptures = new ReviewCaptures();
+  private readonly admission: ReviewAdmission;
+  readonly requestReview: ReviewAdmission['request'];
+  readonly typedReview: ReviewAdmission['typed'];
   /** the drain owns the queue through reconciliation, even after the turn that can request a successor ends. */
   private reviewStep?: { turn?: ReviewOrigin };
   private readonly openConversation = () => this.host.record()?.id;
-  /** bumped by every drop, so a continuation that a stop or /clear overtook during its checks never dispatches. */
+  /** a drop during a requested review prevents its continuation from dispatching. */
   private reviewEpoch = 0;
 
   constructor(
@@ -143,8 +140,23 @@ export class PromptDelivery {
       },
     );
 
-    if (coordination)
-      coordination.requestReview = this.requestReview.bind(this);
+    this.admission = new ReviewAdmission(
+      host,
+      turns,
+      link,
+      feedback,
+      repair,
+      pauses,
+      this,
+      this.reviewControl,
+      () => this.reviewStep?.turn,
+      () => this.continuing,
+    );
+
+    this.requestReview = this.admission.request;
+    this.typedReview = this.admission.typed;
+
+    if (coordination) coordination.requestReview = this.requestReview;
   }
 
   get admitted(): Promise<unknown> {
@@ -186,7 +198,7 @@ export class PromptDelivery {
     return !!(
       this.reviewStep?.turn ||
       this.continuing?.handoff ||
-      this.pendingCapture?.priorOutcome
+      this.admission.pending?.priorOutcome
     );
   }
 
@@ -269,136 +281,17 @@ export class PromptDelivery {
     this.settledStart = start;
     this.reviewTurns.wake();
 
-    if ((outcome === 'unfinished' || unreported) && !this.turns.turnOpen)
-      this.dropReviewRequest('a native run did not finish');
-  }
+    if (this.turns.turnOpen || (!unreported && outcome !== 'unfinished'))
+      return;
 
-  /** records the session agent's `--review` request, from a turn or a native run outside one, which runs after that work and the queued prompts. */
-  requestReview(
-    argument: string,
-    deadline = Date.now() + controlWindow,
-    evidence: ReviewCarried = {},
-  ): Promise<void> {
-    const { phase, recovery } = this.host.snapshot();
+    if (
+      unreported &&
+      this.continuing &&
+      this.runtimes.closingReviewSource(this.continuing.refusal)
+    )
+      return;
 
-    if (!this.host.opening() && phase === 'recovery' && recovery)
-      throw new Error(recoveryNotice(recovery));
-
-    if (this.host.opening() || (phase !== 'idle' && phase !== 'running'))
-      throw new Error(
-        `Witch can't take a /review request while ${this.host.opening() ? 'a conversation opens' : phase}.`,
-      );
-
-    // a source reservation alone holds delivery but runs no agent that could ask
-    if (!this.turns.turnOpen && !this.host.snapshot().nativeRunning)
-      throw new Error(
-        'Request a /review during a turn or a native run. Witch drops requests that outlive one.',
-      );
-
-    if (this.pauses.held)
-      throw new Error(
-        "A peer paused this conversation, so Witch can't take a /review request until it resumes.",
-      );
-
-    // a request taken now would run only after the user's next, unrelated prompt. a native run outside a turn answers only for a stop aimed at it, not one a peer's resume already lifted
-    const stopped = this.turns.turnOpen
-      ? this.host.cancelled()
-      : this.host.stopAsked();
-
-    if (this.automaticHeld || stopped || this.host.halted())
-      throw new Error(
-        "Witch holds automatic work until your user's next prompt, so it can't take a /review request now.",
-      );
-
-    if (this.continuing?.expansion)
-      throw new Error(
-        "A finished /review waits to continue with expanded targets, so Witch can't take another request until it has.",
-      );
-
-    const conflict = this.repair.conflictReview(evidence);
-    const batch = this.feedback.reviewRequester();
-    const turn = this.reviewStep?.turn;
-    // a usage handoff connects its destination before the conversation names it
-    const agent = this.link.session?.info.agent ?? this.host.current().agent;
-
-    const origin: ReviewOrigin =
-      batch && turn?.batch === batch ? turn : { batch, conflict };
-
-    if (Date.now() + replyMargin >= deadline)
-      throw new Error('The control request ran out of time to capture HEAD.');
-
-    if (!batch && !origin.conflict && this.link.session?.shellRunning)
-      throw new Error(
-        'Wait for the running ! command to finish, screen the inputs again and request a fresh review.',
-      );
-
-    this.host.reviews.request(argument, !!origin.expansion, evidence, agent);
-    const admission = this.captureReview(origin, deadline);
-
-    // a stop during the hold's publication dropped the request, and its aborted capture refuses admission
-    if (!this.pendingCapture) return admission;
-
-    this.feedback.reviewRequested();
-    this.repair.reviewRequested();
-    this.host.notice(`Pending: /review ${argument}`);
-    this.drainAfter();
-
-    return admission;
-  }
-
-  private captureReview(from: ReviewOrigin, deadline: number) {
-    const { batch, expansion, conflict } = from;
-    const { argument, outgoingPatch } = this.host.reviews.requested!;
-    const tipped = !!batch || !!conflict || outgoingPatch !== undefined;
-    const { cwd, id } = this.host.current();
-    const stop = new AbortController();
-
-    const { timeout, signal, value, cleanup, timedOut } = captureRequest(
-      { cwd, tipped, deadline },
-      stop.signal,
-      batch || conflict
-        ? undefined
-        : { argument, control: this.reviewControl()! },
-    );
-
-    const inbox = this.turns.reports.begin(id);
-
-    const failed = (error: unknown) =>
-      this.turns.reports.notice(
-        inbox,
-        `Review HEAD cleanup failed: ${errorMessage(error)}`,
-      );
-
-    this.reviewCaptures.track(id, cleanup, failed, () =>
-      this.turns.reports.end(inbox),
-    );
-
-    const admitted = interruptibleRead(async () => {
-      const bound = await (expansion ? value : value.catch(() => undefined));
-      signal.throwIfAborted();
-
-      if (expansion) await this.feedback.prepareVerification(batch!, signal);
-
-      return bound;
-    }, signal).catch((error: unknown) => {
-      if (this.pendingCapture?.capture === stop) {
-        if (!expansion && timeout.aborted && !stop.signal.aborted)
-          return timedOut();
-
-        this.dropReviewRequest(
-          `its prepared commit could not be bound: ${errorMessage(error)}`,
-        );
-      }
-
-      throw error;
-    });
-
-    const captured = admitted.catch(() => undefined);
-    this.pendingCapture = { ...from, capture: stop, read: captured };
-    // queued work must wait until the screen and HEAD are bound
-    void captured.finally(this.holdPromptDelivery());
-
-    return admitted.then(() => {});
+    this.dropRequested('a native run did not finish');
   }
 
   /** a pause stops work as Escape does, so the waiting /review it would restart goes too; its delivery hold stays the pause's. */
@@ -406,7 +299,7 @@ export class PromptDelivery {
     const owner = this.host.record()?.id;
     const checked = this.reviewPreflights.get(owner)?.checked;
     const deadline = stopDeadline();
-    const captures = this.reviewCaptures.stopping(owner, deadline);
+    const captures = this.admission.captures.stopping(owner, deadline);
     this.dropReviewRequest('a peer paused the work', undefined, { deadline });
 
     return joinStops([checked, captures, stop({ deadline })]);
@@ -415,34 +308,55 @@ export class PromptDelivery {
   /** a request that hasn't started, or a finished review's continuation, doesn't outlive the work that asked for it, so it can't run after an unrelated prompt. */
   dropReviewRequest(
     why: string,
-    argument = this.host.reviews.takeRequest()?.argument,
+    argument?: string,
     options: AgentStopOptions = {},
+  ): void {
+    const stop = new NativeStop({
+      ...options,
+      deadline: stopDeadline(options.deadline),
+    });
+
+    this.stopTyped(stop);
+    this.dropRequested(why, argument, stop);
+  }
+
+  stopTyped(reason: Error): void {
+    this.admission.stopTyped(reason);
+  }
+
+  private dropRequested(
+    why: string,
+    argument = this.host.reviews.takeRequest()?.argument,
+    stop = new NativeStop({ deadline: stopDeadline() }),
   ): void {
     this.reviewEpoch++;
     const continuing = this.continuing;
     this.continuing = undefined;
 
-    const stop = new NativeStop({
-      ...options,
-      deadline: stopDeadline(options.deadline),
-    });
+    // a refusal the drain hasn't taken yet leaves the source exhausted, so the queue and reports wait for the user
+    if (continuing?.refusal || this.runtimes.reviewSwitchWaiting) {
+      this.relinquished = true;
+      this.automaticHeld = true;
+    }
+
+    if (this.runtimes.reviewSwitchWaiting) this.runtimes.haltExhaustion();
 
     this.reviewPreflights.stop(this.host.record()?.id, stop, why);
     const report = (error: unknown) => this.host.report(error);
 
     if (continuing) this.endReview(undefined).catch(report);
 
-    const priorOutcome = this.pendingCapture?.priorOutcome;
+    const priorOutcome = this.admission.pending?.priorOutcome;
 
     if (argument !== undefined) {
-      this.pendingCapture?.capture.abort(stop);
-      this.pendingCapture = undefined;
+      this.admission.pending?.capture.abort(stop);
+      this.admission.pending = undefined;
       this.repair.reviewDropped();
       this.feedback.reviewDropped().catch(report);
     }
 
     const record = this.host.record();
-    const dropped = droppedLines(why, argument, continuing?.argument);
+    const dropped = droppedLines(why, argument, continuing);
 
     if (!dropped.length || !record || this.host.closed()) return;
 
@@ -490,6 +404,15 @@ export class PromptDelivery {
     return this.automaticReady() && !this.host.snapshot().queue.length;
   }
 
+  dropHeldSwitch(): void {
+    if (this.runtimes.backgroundPending) this.runtimes.haltExhaustion();
+  }
+
+  /** a typed correction's background refusal still starts its switch under an earlier Escape's hold. */
+  get exhaustionHeld(): boolean {
+    return this.automaticHeld && !this.admission.typedCorrecting;
+  }
+
   private async runReviewRequest(): Promise<boolean> {
     if (this.continuing) return this.continueReview(this.continuing);
 
@@ -499,7 +422,7 @@ export class PromptDelivery {
 
     const record = this.host.record();
     const epoch = this.reviewEpoch;
-    const pending = this.pendingCapture;
+    const pending = this.admission.pending;
     // the request stays pending through this read, so a stop, a pause or a prompt meanwhile still finds it
     const captured = await pending?.read;
 
@@ -541,7 +464,7 @@ export class PromptDelivery {
     if (pending?.priorOutcome)
       this.reviewStep = { turn: reviewOrigin(pending.batch, continuation) };
 
-    this.pendingCapture = undefined;
+    this.admission.pending = undefined;
     let exhausted: TurnResult | undefined;
 
     try {
@@ -596,6 +519,16 @@ export class PromptDelivery {
 
     if (!exhausted) return this.continueReview(continuation);
 
+    return this.switchReview(continuation, exhausted, pending?.resumed);
+  }
+
+  private async switchReview(
+    continuation: BoundReview,
+    exhausted: TurnResult,
+    resumed = false,
+  ): Promise<boolean> {
+    if (this.continuing !== continuation) return false;
+
     /** before activation, and again after a memory decision, since the checkout can leave the requesting branch meanwhile. */
     const bound = async () => {
       const lost =
@@ -609,9 +542,9 @@ export class PromptDelivery {
 
     await this.runtimes.continueAfterExhaustion(exhausted, {
       // a successor shares the first switch even if memory recovery started a new drain
-      phase: pending?.resumed ? 'resumed' : 'initial',
+      phase: resumed ? 'resumed' : 'initial',
       current: () =>
-        !this.automaticHeld &&
+        (continuation.typed || !this.automaticHeld) &&
         this.continuing === continuation &&
         !this.revokedReview(),
       prepare: bound,
@@ -621,7 +554,7 @@ export class PromptDelivery {
     return true;
   }
 
-  private parkReview(continuation: BoundReview) {
+  parkReview(continuation: BoundReview): void {
     this.feedback.reviewParked();
     this.repair.reviewParked();
     this.continuing = continuation;
@@ -629,9 +562,17 @@ export class PromptDelivery {
 
   /** recheck the binding after delivery holds, since a stop or /clear can drop the continuation. a queued prompt can restore the branch or claim, so the binding is judged only once the queue has drained. */
   private async continueReview(continuation: BoundReview): Promise<boolean> {
-    if (!this.automaticTurnReady()) return false;
+    const { typed } = continuation;
 
-    const { argument, handoff } = continuation;
+    const ready = () =>
+      typed
+        ? this.automaticReady(true) &&
+          (this.relinquished || !this.host.snapshot().queue.length)
+        : this.automaticTurnReady();
+
+    if (!ready()) return false;
+
+    const { handoff } = continuation;
 
     const lost =
       (await this.checkReviewBinding(continuation)) ?? this.revokedReview();
@@ -639,7 +580,7 @@ export class PromptDelivery {
     if (this.continuing !== continuation) return true;
 
     // an operation begun during the read, such as /clear, drops the continuation itself once it has forgotten the old inbox
-    if (!this.automaticTurnReady()) return false;
+    if (!ready()) return false;
 
     const { id, cwd } = this.host.current();
 
@@ -647,7 +588,7 @@ export class PromptDelivery {
       this.continuing = undefined;
       this.turns.reports.retain(id, reviewReport(continuation));
 
-      if (lost) this.stopNotice(argument, lost);
+      if (lost) this.stopNotice(continuation, lost);
 
       await this.endReview(undefined);
 
@@ -661,7 +602,7 @@ export class PromptDelivery {
     const expanded = expandedReview(continuation);
     const control = expanded ? this.reviewControl() : undefined;
     const check = dispatchCheck(continuation, cwd, control);
-    const waiting = this.pendingCapture;
+    const waiting = this.admission.pending;
     this.reviewStep = { turn: reviewOrigin(review, continuation) };
     let attempt: Awaited<ReturnType<TurnRunner['continueReview']>> | undefined;
 
@@ -670,32 +611,41 @@ export class PromptDelivery {
         checkTip:
           check &&
           (() => this.reviewPreflights.run(id, check, this.openConversation)),
-        pending: () => !!this.host.reviews.requested,
-        inputWaiting: () =>
-          reviewInputWaiting(this.host.snapshot(), this.arriving),
+        pending: () => !continuation.typed && !!this.host.reviews.requested,
+        inputWaiting: () => {
+          const { queue, skills } = this.host.snapshot();
+          // a queue Escape returned waits for the user, not for the typed review
+          const waiting = typed && this.relinquished ? [] : queue;
+
+          return reviewInputWaiting({ queue: waiting, skills }, this.arriving);
+        },
+        ...(typed && { throughHold: true }),
         review,
         repair: review ? undefined : this.repair.reviewBinding(),
-        refused: (error) => this.stopNotice(argument, error || unbound),
+        refused: (error) => this.stopNotice(continuation, error || unbound),
       });
     } finally {
       if (this.reviewStep) this.reviewStep.turn = undefined;
 
       // a turn can request its next review before exhausting. a request already waiting belongs to other work.
       if (
-        this.pendingCapture &&
-        this.pendingCapture !== waiting &&
+        this.admission.pending &&
+        this.admission.pending !== waiting &&
         (handoff || attempt?.exhausted)
       )
-        this.pendingCapture.resumed = true;
+        this.admission.pending.resumed = true;
 
       if (attempt?.recompose) this.parkReview(continuation);
       else if (!attempt?.exhausted)
-        await this.endReview(attempt?.result, !!this.pendingCapture?.expansion);
+        await this.endReview(
+          attempt?.result,
+          !!this.admission.pending?.expansion,
+        );
     }
 
     if (attempt.exhausted) {
       const { exhausted, started } = attempt;
-      const pending = this.pendingCapture;
+      const pending = this.admission.pending;
       const successor = review && pending?.batch === review;
 
       if (successor) {
@@ -703,7 +653,7 @@ export class PromptDelivery {
         await this.endReview(undefined, !!pending.expansion);
 
         if (
-          this.pendingCapture === pending &&
+          this.admission.pending === pending &&
           this.feedback.reviewBinding() !== review
         )
           this.dropReviewRequest('the feedback batch already settled');
@@ -716,7 +666,7 @@ export class PromptDelivery {
         phase: handoff ? 'resumed' : 'initial',
         current: () =>
           !this.automaticHeld &&
-          this.pendingCapture === pending &&
+          this.admission.pending === pending &&
           (successor || this.continuing === continuation) &&
           this.feedback.reviewBinding() === review &&
           !this.revokedReview(),
@@ -749,16 +699,16 @@ export class PromptDelivery {
     return true;
   }
 
-  private stopNotice(argument: string, why: string): void {
+  private stopNotice(review: ReviewContinuation, why: string): void {
     const record = this.host.record();
 
     if (record)
       this.turns.retain(record.id, [
-        `Witch stopped the requested /review before its continuation: ${why}`,
+        `Witch stopped ${reviewDescription(review)} before its continuation: ${why}`,
       ]);
 
     this.host.notice(
-      `Witch stopped /review ${argument} before its continuation: ${why}`,
+      `Witch stopped /review ${review.argument} before its continuation: ${why}`,
     );
   }
 
@@ -816,14 +766,20 @@ export class PromptDelivery {
     const owner = this.host.record()?.id;
     const checked = this.reviewPreflights.get(owner)?.checked;
     const deadline = stopDeadline(options.deadline);
-    const captures = this.reviewCaptures.stopping(owner, deadline);
+    const { captures: all } = this.admission;
+
+    const captures = this.host.closed()
+      ? all.closing(deadline)
+      : all.stopping(owner, deadline);
+
     const { phase, waitingForUsage } = this.host.snapshot();
 
     // dropping a parked review can publish idle before an earlier admission finishes.
     if (
       waitingForUsage ||
+      this.admission.readingTyped ||
       this.deferred ||
-      (this.admissions && this.holdsForNativeRun()) ||
+      (this.admissions && holdsForNativeRun(this.host.snapshot())) ||
       (this.reviewFollowUpActive && phase === 'idle')
     )
       this.relinquished = true;
@@ -858,7 +814,7 @@ export class PromptDelivery {
       if (
         this.deferred !== deferred ||
         this.deliveryHeld ||
-        this.holdsForNativeRun()
+        holdsForNativeRun(this.host.snapshot())
       )
         return;
 
@@ -877,12 +833,6 @@ export class PromptDelivery {
     // a drain still unwinding would drop this wake, as it does any other
     if (this.draining) void this.draining.promise.then(replay);
     else replay();
-  }
-
-  private holdsForNativeRun(): boolean {
-    const { phase, nativeRunning, sourceReserved } = this.host.snapshot();
-
-    return phase === 'idle' && (!!nativeRunning || !!sourceReserved);
   }
 
   /** publishes, since the composer reads the queue's ownership from the snapshot. */
@@ -911,7 +861,7 @@ export class PromptDelivery {
     const halts = this.halts;
     const reports = this.reports;
     const reserved = this.host.snapshot().sourceReserved;
-    const held = this.holdsForNativeRun();
+    const held = holdsForNativeRun(this.host.snapshot());
     this.automaticHeld = false;
     this.relinquished = false;
     this.feedback.resume();
@@ -965,7 +915,10 @@ export class PromptDelivery {
 
     if (!steered && !(during && this.host.halted())) {
       // a hold that outlives the run that held this prompt replays it on release
-      if (this.holdsForNativeRun() || (held && this.deliveryHeld))
+      if (
+        holdsForNativeRun(this.host.snapshot()) ||
+        (held && this.deliveryHeld)
+      )
         this.defer({ submission: halts });
 
       const since = held ? reports : this.reports;
@@ -1001,7 +954,11 @@ export class PromptDelivery {
 
       this.host.publish({});
 
-      if (this.deferred && !this.deliveryHeld && !this.holdsForNativeRun())
+      if (
+        this.deferred &&
+        !this.deliveryHeld &&
+        !holdsForNativeRun(this.host.snapshot())
+      )
         this.replayDeferred();
       else this.drainAfter(true);
     };
@@ -1146,10 +1103,10 @@ export class PromptDelivery {
     if (record && !this.host.opening() && this.host.files()?.closed === false)
       this.turns.reports.showNotices(record.id);
 
-    if (this.runtimes.backgroundPending) {
+    if (this.backgroundFirst) {
       if (!this.backgroundSwitchReady()) return;
     } else if (this.deliveryHeld || this.host.halted()) return;
-    else if (this.holdsForNativeRun()) {
+    else if (holdsForNativeRun(this.host.snapshot())) {
       if (!this.deferred) this.defer({});
 
       return;
@@ -1169,7 +1126,7 @@ export class PromptDelivery {
       !this.host.snapshot().queue.length &&
       !this.runtimes.backgroundPending &&
       !(
-        this.automaticReady() &&
+        this.automaticReady(!!this.continuing?.typed) &&
         (this.turns.reports.pending.length > 0 ||
           this.answerReady() ||
           this.reviewWaiting ||
@@ -1208,13 +1165,21 @@ export class PromptDelivery {
     draining.catch((error: unknown) => this.host.report(error));
   }
 
+  /** an unread correction must attach its report to the same switch the background refusal queued. */
+  private get backgroundFirst(): boolean {
+    return !this.continuing?.refusal && this.runtimes.backgroundPending;
+  }
+
   private backgroundSwitchReady(): boolean {
     return (
       !this.runtimes.backgroundBusy &&
       !this.runtimes.awaitingRecovery &&
       !this.pauses.held &&
       !this.host.snapshot().error &&
-      this.idleForAutomaticWork(() => this.host.current().id)
+      this.idleForAutomaticWork(
+        () => this.host.current().id,
+        !!this.continuing?.typed,
+      )
     );
   }
 
@@ -1231,7 +1196,7 @@ export class PromptDelivery {
 
     try {
       while (this.host.snapshot().phase === 'idle') {
-        if (this.runtimes.backgroundPending) {
+        if (this.backgroundFirst) {
           if (!this.backgroundSwitchReady()) return;
 
           if (!(await this.runtimes.continueBackground())) {
@@ -1248,7 +1213,7 @@ export class PromptDelivery {
 
         if (this.deliveryHeld) return;
 
-        if (this.holdsForNativeRun()) {
+        if (holdsForNativeRun(this.host.snapshot())) {
           if (!this.deferred) this.defer({});
 
           return;
@@ -1258,14 +1223,40 @@ export class PromptDelivery {
 
         if (this.deferred) this.defer(undefined);
 
-        if (!this.host.snapshot().queue.length) {
-          if (!this.automaticReady()) return;
+        const review = this.continuing;
+
+        if (review?.refusal || this.runtimes.reviewSwitchWaiting) {
+          await this.runAutomatic(() => {
+            if (!review?.refusal) return this.runtimes.resumeReview();
+
+            const { refusal } = review;
+            delete review.refusal;
+
+            return this.switchReview(review, refusal);
+          });
+
+          if (this.host.halted()) return;
+
+          continue;
+        }
+
+        const queued = this.host.snapshot().queue.length > 0;
+        const typed = !!this.continuing?.typed;
+
+        if (!queued || (typed && this.relinquished)) {
+          // the user's typed review continues through an earlier Escape's hold, and ahead of a queue Escape returned to the user
+          if (!this.automaticReady(typed)) return;
 
           const answers = `answer ${this.answerable().join(' ')}`;
           let ran: boolean;
           const nextReport = this.turns.reports.pending[0];
 
-          if (nextReport && attemptedReport !== nextReport) {
+          if (
+            !queued &&
+            !this.automaticHeld &&
+            nextReport &&
+            attemptedReport !== nextReport
+          ) {
             attemptedReport = nextReport;
 
             await this.host.operate(async () => {
@@ -1277,7 +1268,7 @@ export class PromptDelivery {
             });
 
             ran = this.turns.reports.pending[0] !== nextReport;
-          } else if (this.answerReady() && !tried.has(answers)) {
+          } else if (!queued && this.answerReady() && !tried.has(answers)) {
             tried.add(answers);
             ran = await this.runAutomatic(() => this.turns.answerPeers());
           } else if (!tried.has('review') && this.reviewWaiting) {
@@ -1397,7 +1388,8 @@ export class PromptDelivery {
     return run().finally(() => this.host.publish({ automatic: false }));
   }
 
-  automaticReady(): boolean {
+  /** `typed` lets the user's typed review through an earlier Escape's hold. */
+  automaticReady(typed = false): boolean {
     const record = this.host.record();
 
     return (
@@ -1406,17 +1398,20 @@ export class PromptDelivery {
       !this.host.snapshot().requests.length &&
       !!record &&
       // an admission rechecks this before dispatch, so a native run that started meanwhile holds it too
-      !this.holdsForNativeRun() &&
-      this.idleForAutomaticWork(() => record.id)
+      !holdsForNativeRun(this.host.snapshot()) &&
+      this.idleForAutomaticWork(() => record.id, typed)
     );
   }
 
-  private idleForAutomaticWork(conversation: () => string): boolean {
+  private idleForAutomaticWork(
+    conversation: () => string,
+    typed = false,
+  ): boolean {
     return (
       this.host.snapshot().phase === 'idle' &&
       !this.host.task() &&
       !this.admissions &&
-      !this.automaticHeld &&
+      (typed || !this.automaticHeld) &&
       !this.host.opening() &&
       !this.host.closed() &&
       // a pause the first read missed would otherwise let automatic work through
