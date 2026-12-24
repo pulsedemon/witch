@@ -264,6 +264,47 @@ test('visibility reports leave the input as visible events, whole or split acros
   noMouse(found);
 });
 
+test('a visibility state other than 2 counts as visible', () => {
+  const found = input();
+  const visible: boolean[] = [];
+  found.mouse.on('visible', (shown: boolean) => visible.push(shown));
+  found.source.emit('data', '\u001b[?999;2n\u001b[?999;0n\u001b[?999;3n');
+  assert.deepEqual(found.read, []);
+  assert.deepEqual(visible, [false, true, true]);
+});
+
+test('a bracketed paste reaches Ink whole, reports inside it included, and reports after it still parse', () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const found = input();
+  const visible: boolean[] = [];
+  found.mouse.on('visible', (shown: boolean) => visible.push(shown));
+  const paste = `\u001b[200~a\u001b[?999;2n${press}\u001b[201~`;
+
+  for (const chunk of [paste.slice(0, 3), paste.slice(3, -3), paste.slice(-3)])
+    found.source.emit('data', chunk);
+
+  found.source.emit('data', '\u001b[?999;2n' + press + release);
+  vi.advanceTimersByTime(100);
+  assert.equal(found.read.join(''), paste);
+  assert.deepEqual(visible, [false]);
+  assert.deepEqual(found.pointer, pair);
+});
+
+test('a paste marker whose prefix expired before its end still opens or closes the paste Ink reads', () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const found = input();
+  const visible: boolean[] = [];
+  found.mouse.on('visible', (shown: boolean) => visible.push(shown));
+  found.source.emit('data', '\u001b[200');
+  vi.advanceTimersByTime(30);
+  found.source.emit('data', '~a\u001b[?999;2n\u001b[201');
+  vi.advanceTimersByTime(30);
+  found.source.emit('data', '~\u001b[?999;2n' + press + release);
+  assert.equal(found.read.join(''), '\u001b[200~a\u001b[?999;2n\u001b[201~');
+  assert.deepEqual(visible, [false]);
+  assert.deepEqual(found.pointer, pair);
+});
+
 test('non-mouse escape sequences pass through unchanged', () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
@@ -272,7 +313,7 @@ test('non-mouse escape sequences pass through unchanged', () => {
     '\u001b[D',
     '\u001b[27u',
     '\u001b[99;9u',
-    // Ink's reply to its Kitty keyboard query starts like a visibility report
+    // the terminal's reply to Ink's Kitty keyboard query starts like a visibility report
     '\u001b[?1u',
     '\u001b[200~first\nsecond\u001b[201~',
   ]) {
