@@ -835,7 +835,7 @@ test('the page names the automatic cheap investigation exception only while rout
   };
 
   const exception =
-    /^Automatic cheap investigations also run on Qwen3 Coder Next first while macOS memory pressure is normal\.$/m;
+    /^Automatic cheap investigations also run on Qwen3 Coder Next first while macOS memory pressure is normal, whether or not hosted capacity has run out\.$/m;
 
   const planning =
     /Automatic planning at the cheap tier starts on opencode unless it ran out or a current reading shows it can't spend, and so does automatic investigation when Qwen3 Coder Next can't take it\./;

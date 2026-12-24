@@ -1,9 +1,9 @@
-import { readFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { interruptibleRead } from '../../core/review/review-files.js';
-import { launchable } from '../executable.js';
 import { instanceState } from './instances.js';
 import { localListWait, localModels, localServer } from './models.js';
 
@@ -86,6 +86,26 @@ export async function localDownloads(
   return models;
 }
 
+/** Whether `lms` resolves as the launch finds it: from the home directory it runs in, which also anchors relative PATH entries. */
+async function lmsOnPath(signal: AbortSignal) {
+  for (const entry of (process.env.PATH ?? '').split(delimiter)) {
+    const path = join(resolve(homedir(), entry), 'lms');
+
+    try {
+      if (!(await interruptibleRead(() => stat(path), signal)).isFile())
+        continue;
+
+      await interruptibleRead(() => access(path, constants.X_OK), signal);
+
+      return true;
+    } catch {
+      signal.throwIfAborted();
+    }
+  }
+
+  return false;
+}
+
 /** The allowlisted models LM Studio lists, in allowlist order, and why a launch would refuse each one. */
 export interface LocalDiscovery {
   models: readonly string[];
@@ -111,19 +131,22 @@ export async function checkLocalConnection(
       .filter(({ id }) => available.has(id))
       .map(({ id }) => id);
 
-    const cli = (process.env.PATH ?? '')
-      .split(delimiter)
-      .some((directory) => directory && launchable(join(directory, 'lms')));
+    const states = models.map((id) => [id, instanceState(listed, id)] as const);
+
+    const noCli =
+      states.some(([, state]) => !('refused' in state) && !state.loaded) &&
+      !(await lmsOnPath(wait));
 
     const refused = Object.fromEntries(
-      models.flatMap((id) => {
-        const state = instanceState(listed, id);
+      states.flatMap(([id, state]) => {
+        const why =
+          'refused' in state
+            ? state.refused
+            : !state.loaded && noCli
+              ? 'A cold local launch needs the LM Studio CLI on PATH.'
+              : undefined;
 
-        if ('refused' in state) return [[id, state.refused]];
-
-        return state.loaded || cli
-          ? []
-          : [[id, 'A cold local launch needs the LM Studio CLI on PATH.']];
+        return why ? [[id, why]] : [];
       }),
     );
 

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { chmod, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, onTestFinished, test, vi } from 'vitest';
 import * as discovery from '../../../src/agents/local/connection.js';
@@ -101,6 +102,40 @@ test('discovery refuses a cold launch only when lms is missing from PATH', async
     models: [qwen, laguna],
     refused: {},
   });
+});
+
+test('discovery resolves a relative PATH entry from the home directory the launch runs in', async () => {
+  const cold = (async () =>
+    Response.json({
+      models: [
+        {
+          type: 'llm',
+          key: qwen,
+          max_context_length: 262_144,
+          loaded_instances: [],
+        },
+      ],
+    })) as typeof fetch;
+
+  const bin = join(homedir(), 'bin');
+  await mkdir(bin);
+  await writeFile(join(bin, 'lms'), '#!/bin/sh\n');
+  await chmod(join(bin, 'lms'), 0o755);
+
+  for (const [path, refused] of [
+    ['bin', {}],
+    [
+      'elsewhere',
+      { [qwen]: 'A cold local launch needs the LM Studio CLI on PATH.' },
+    ],
+  ] as const) {
+    vi.stubEnv('PATH', path);
+
+    assert.deepEqual(await discovery.checkLocalConnection(undefined, cold), {
+      models: [qwen],
+      refused,
+    });
+  }
 });
 
 test('discovery records why a launch would refuse a listed model, and nothing when it would load or reuse it', async () => {

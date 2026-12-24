@@ -266,7 +266,7 @@ export function delegationPage(
       : takes.length > 0
         ? `explicit requests and can take ${new Intl.ListFormat('en').format(takes.map(({ label }) => label))} without a rule when hosted capacity runs out`
         : lookup
-          ? `explicit requests for read-only work, and no work without a rule when hosted capacity runs out, since ${why?.refused ?? ''}`
+          ? `explicit requests for read-only work, and hosted-capacity fallback takes no work without a rule, since ${why?.refused ?? ''}`
           : `only explicit requests for read-only work, since ${why?.refused ?? ''}`;
 
   return [
@@ -285,7 +285,7 @@ export function delegationPage(
           `local takes ${policy.shiftAt === null ? `${lookup ? '' : 'only '}explicit requests for read-only work` : localFallback}. It takes no effort setting and uses no account.`,
           ...(lookup
             ? [
-                `Automatic cheap investigations also run on ${modelName(catalog, 'local', lookup)} first while macOS memory pressure is normal.`,
+                `Automatic cheap investigations also run on ${modelName(catalog, 'local', lookup)} first while macOS memory pressure is normal, whether or not hosted capacity has run out.`,
               ]
             : []),
         ]
