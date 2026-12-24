@@ -29,6 +29,7 @@ import {
   gitDirectories,
   reviewContext,
 } from './review-context.js';
+import { recordDirectory, ReviewLog } from './review-records.js';
 import { contextBudget, ExpandedReviewRefusal } from './review-staging.js';
 import { stagedTargets } from './staged-targets.js';
 import type { ReviewExpansion } from './expanded-review.js';
@@ -278,17 +279,21 @@ async function runReviewCommand(
   host: ReviewHost,
 ): Promise<boolean> {
   let outcome: ReviewOutcome | undefined;
+  const log = new ReviewLog(host);
 
   await host.operate(async () => {
-    outcome = await runReview(argument, host).catch((error: unknown) => {
+    outcome = await runReview(argument, host, log).catch((error: unknown) => {
       if (isReviewAbort(error, host.lifetime.signal)) return undefined;
 
       if (!(error instanceof ExpandedReviewRefusal)) throw error;
 
       host.notice(`Review stopped: ${errorMessage(error)}`);
+      log.add(`Review stopped: ${errorMessage(error)}`);
 
       return undefined;
     });
+
+    log.report();
   });
 
   if (host.lifetime.signal.aborted || !host.idle()) return false;
@@ -315,6 +320,7 @@ async function runReviewCommand(
 async function runReview(
   argument: string,
   host: ReviewHost,
+  log: ReviewLog,
 ): Promise<ReviewOutcome | undefined> {
   const { conversation, coordination, feedback, conflict, lifetime } = host;
   const { signal, workerSignal } = lifetime;
@@ -412,13 +418,16 @@ async function runReview(
   };
 
   let author = producer();
-
-  const staged = await interruptibleDirectory(
-    join(host.staging, 'review-'),
-    signal,
-  );
-
+  const { staged, recorded } = await recordDirectory(host, signal);
   const directory = await bounded(() => realpath(staged));
+  log.open(directory, recorded);
+
+  // checkout copies stay in staging, which a later start sweeps if this process dies mid-pass
+  const copying = recorded
+    ? await interruptibleDirectory(join(host.staging, 'review-'), signal)
+    : staged;
+
+  const copies = await bounded(() => realpath(copying));
   const run = randomBytes(4).toString('hex');
 
   const verifyDirectories = async () => {
@@ -548,9 +557,9 @@ async function runReview(
   let nonBlocking = 0;
 
   const outcome = (stop: string, ok: boolean): ReviewOutcome => {
-    host.summary(
-      `Witch ran /review ${argument}: ${stop} · ${counted(rounds, 'round')} · ${counted(blockers, 'blocker')} sent for correction · ${verification?.declined.length ?? 0} declined · ${counted(nonBlocking, 'non-blocking finding')} sent · ${counted(known.length, 'mechanical failure')} ${ok ? (known.length === 1 ? 'remains' : 'remain') : 'at the last completed check'} · reports in ${directory}`,
-    );
+    const summary = `Witch ran /review ${argument}: ${stop} · ${counted(rounds, 'round')} · ${counted(blockers, 'blocker')} sent for correction · ${verification?.declined.length ?? 0} declined · ${counted(nonBlocking, 'non-blocking finding')} sent · ${counted(known.length, 'mechanical failure')} ${ok ? (known.length === 1 ? 'remains' : 'remain') : 'at the last completed check'} · reports in ${directory}`;
+    host.summary(summary);
+    log.add(summary);
 
     // a stopped review can still report which commit supplied its context
     if (pushed && rounds)
@@ -669,7 +678,7 @@ async function runReview(
         root,
         git,
         control,
-        directory,
+        directory: copies,
         number,
         tip,
         feedback: !!feedback,
@@ -851,7 +860,7 @@ async function runReview(
               ...(retry && { retry }),
             },
             signal,
-            context ? directory : cwd,
+            context ? copies : cwd,
             context?.denied,
           ),
         );
@@ -953,8 +962,13 @@ async function runReview(
         `Review round ${number} · ${scope}: ${routes.map(label).join(', ')}${split}`,
       );
 
+      log.add(
+        `Review round ${number} · ${scope}: ${routes.map((route) => `${route.runtime}:${route.model} ${route.effort ?? ''}`.trim()).join(', ')}${split}`,
+      );
+
       const launchOptions = {
         label,
+        logged: (line: string) => log.add(line),
         directory,
         round: number,
         run,

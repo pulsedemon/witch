@@ -52,6 +52,8 @@ export interface ReviewRequest {
   };
 }
 
+export type ReviewDirectories = Pick<ReviewHost, 'staging' | 'records'>;
+
 export interface ReviewHost extends Omit<ReviewRequest, 'finalCorrection'> {
   conversation: ConversationRecord;
 
@@ -74,8 +76,11 @@ export interface ReviewHost extends Omit<ReviewRequest, 'finalCorrection'> {
     | undefined;
   reviewers: Pick<Reviewers, 'run'>;
 
-  /** where the brief and reports go; app startup passes one outside agent scratch. */
+  /** where reviews keep per-pass checkout copies, and their briefs and reports when no `records` is set; app startup passes one outside agent scratch. */
   staging: string;
+
+  /** where each review stages its briefs and reports and appends its summary, kept across exits; without one, reviews stage in `staging`. */
+  records?: string;
 
   agents: Snapshot['agents'];
 

@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFile, rename, symlink, writeFile } from 'node:fs/promises';
+import {
+  readdir,
+  readFile,
+  rename,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test, vi } from 'vitest';
 import {
@@ -14,7 +20,7 @@ import * as checks from '../../../src/core/review/review-checks.js';
 import { callControl } from '../../../src/persistence/control.js';
 import type { ControlOutcome } from '../../../src/persistence/control.js';
 import { TurnGate } from '../../fixtures/agent.js';
-import { git } from '../../fixtures/coordination.js';
+import { git, unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { when } from '../../fixtures/coordinator.js';
 import {
   claudeRoute,
@@ -55,8 +61,11 @@ const run = async (h: Harness, ...args: string[]) =>
   (await git('-C', h.cwd, ...author, ...args)).stdout.trim();
 
 /** the plan committed on the requesting branch, with `other` at the same commit, so a switch leaves the same paths and bytes in place. */
-async function committed(t: Parameters<typeof harness>[0]) {
-  const h = await harness(t);
+async function committed(
+  t: Parameters<typeof harness>[0],
+  createFixture?: Parameters<typeof harness>[2],
+) {
+  const h = await harness(t, {}, createFixture);
   await run(h, 'add', 'plan.md');
   await run(h, 'commit', '--quiet', '-m', 'base');
   await run(h, 'branch', 'other');
@@ -442,8 +451,11 @@ test("a request whose branch can't be read at admission does not run and says so
   );
 });
 
-test('patch and typed Git reviews route from the staging directory with the checkout denied', async (t) => {
-  const h = await committed(t);
+test('patch and typed Git reviews route from the staging directory with the checkout denied, also when they keep records', async (t) => {
+  const h = await committed(t, (register) =>
+    unitCoordinationFixture(register, undefined, { records: true }),
+  );
+
   const route = h.coordination.router!;
   const launched: (string | undefined)[] = [];
 
@@ -600,7 +612,11 @@ for (const interrupt of [false, true]) {
       : 'a credit refusal returns only the handed-over seat to Codex in the same review',
     async (t) => {
       installOpencode(t);
-      const { h, registerRound } = await gatedReviewers(t, []);
+
+      const { h, registerRound } = await gatedReviewers(t, [], (register) =>
+        unitCoordinationFixture(register, undefined, { records: true }),
+      );
+
       const policy = await codexOverHalf(h);
 
       h.coordination.router = router(
@@ -633,6 +649,18 @@ for (const interrupt of [false, true]) {
       await replacement.workers[0]!.exit();
       assert.equal(await reviewing, !interrupt);
       assert.equal(h.rounds.length, 2);
+      const [record] = await readdir(h.f.store.reviewRecords);
+
+      // the summary is appended in the background
+      await vi.waitFor(async () =>
+        assert.match(
+          await readFile(
+            join(h.f.store.reviewRecords, record!, 'summary.txt'),
+            'utf8',
+          ),
+          /^Review round 1 · full: claude:[^,]+, opencode:[^\n]+\nReview round 1 · codex:codex-2-big high replaces opencode after a credit refusal for brief 1\n/,
+        ),
+      );
 
       if (interrupt) {
         const { name } = replacement.workers[0]!;
