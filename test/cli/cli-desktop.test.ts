@@ -13,6 +13,7 @@ import { scratch } from '../fixtures/scratch.js';
 import { onChange, unlessAborted, within } from '../fixtures/within.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { Screen } from '../../src/ui/terminal/screen.js';
+import { escapeRegExp } from '../../src/regexp.js';
 import { turnFrame } from '../fixtures/codex-adapter.js';
 import { writeMarker } from '../fixtures/codex-markers.js';
 import { png } from '../fixtures/png.js';
@@ -281,7 +282,9 @@ test('the CLI opens the pressed link or image, copies selected text and runs que
     // Enter written before the app reads the text arrives in the same chunk and is inserted as a newline.
     // the transcript rewrites earlier prompts when it moves, so only the composer row, ending in its border, shows this one was read
     await wait('composer text', () =>
-      new RegExp(`${text} *┃`).test(stripAnsi(output.slice(start))),
+      new RegExp(`${escapeRegExp(text)} *┃`).test(
+        stripAnsi(output.slice(start)),
+      ),
     );
 
     write('\r');
@@ -378,20 +381,32 @@ test('the CLI opens the pressed link or image, copies selected text and runs que
     expected,
   );
 
-  await wait('the copy sign', () => stripAnsi(output).includes('COPIED'));
+  // the phase row is the frame's top row, which Ink rewrites right after moving up the frame's 29 lower rows,
+  // from the first column that changed to a line feed, keeping the cells left of that column
+  // eslint-disable-next-line no-control-regex
+  const phaseRow = /\u001b\[29A\u001b\[(\d+)G\u001b\[K([^\n]*)\n/g;
+
+  const phaseRows = (text: string) =>
+    [...text.matchAll(phaseRow)].map(([, column, row]) => ({
+      column: Number(column),
+      text: stripAnsi(row!),
+    }));
+
+  const drawnSign = () =>
+    phaseRows(output).findLast(({ text }) => text.includes('COPIED'));
+
+  await wait('the copy sign', drawnSign);
+  const drawn = drawnSign()!;
+  const sign = drawn.column + drawn.text.indexOf('COPIED');
   const expiring = output.length;
   child.send('expire-copy');
-  // the phase row is the frame's top row, which Ink rewrites right after moving up the frame's 29 lower rows,
-  // ending the rewrite with a line feed; only a whole rewrite shows what the row holds now
-  // eslint-disable-next-line no-control-regex
-  const phaseRow = /\u001b\[29A\u001b\[\d+G\u001b\[K([^\n]*)\n/g;
 
+  // a rewrite starting right of the sign would leave it on screen
   await wait('the copy sign lapsed', () =>
-    [...output.slice(expiring).matchAll(phaseRow)].some(([, row]) => {
-      const text = stripAnsi(row!).trim();
-
-      return text !== '' && !text.includes('COPIED');
-    }),
+    phaseRows(output.slice(expiring)).some(
+      ({ column, text }) =>
+        column <= sign && text.trim() !== '' && !text.includes('COPIED'),
+    ),
   );
 
   const opens = () => messages.filter((m) => m.file === '/usr/bin/open').length;
