@@ -47,6 +47,23 @@ test('single-line tool titles fit the viewport while expansion retains the full 
   assert.ok(layout.render([ordinary], 83, new Map()).lines.length > 2);
 });
 
+test('a user row is headed You unless it names the agent that asked for it', () => {
+  const row = {
+    id: 'u',
+    kind: 'user',
+    text: '/review plan.md',
+    cwd: '/work',
+  } as const;
+
+  const heading = (item: DisplayItem) =>
+    stripAnsi(
+      new TranscriptLayout().render([item], 80, new Map()).lines.at(0)!,
+    );
+
+  assert.equal(heading(row), 'You');
+  assert.equal(heading({ ...row, title: 'claude' }), 'claude');
+});
+
 test('an expanded title change invalidates an appended tool output cache', () => {
   let items = applyDisplayUpdate([], {
     id: 't',

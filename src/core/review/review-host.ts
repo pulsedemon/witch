@@ -1,4 +1,5 @@
 import type { TurnResult } from '../../agents/types.js';
+import type { ReviewCarried } from '../coordination/coordination-state.js';
 import type { SessionCoordination } from '../coordination/coordination.js';
 import type { ConflictReview } from '../repository/pr-repair.js';
 import type { ModelChoice } from '../runtime/models.js';
@@ -19,7 +20,14 @@ import type {
 } from './review.js';
 import type { Reviewers } from './reviewers.js';
 
+export type RequestedReview = Pick<
+  ReviewCarried,
+  'declined' | 'outgoingPatch' | 'expandedBase'
+> & { agent: string };
+
 export interface ReviewRequest {
+  /** the agent that asked, which a usage handoff before the run doesn't change. */
+  requester?: string;
   declined?: string;
   outgoingPatch?: string;
   conflict?: ConflictReview;

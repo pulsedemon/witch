@@ -355,6 +355,13 @@ test('a queued second review keeps its own outcome after the interrupted follow-
   assert.deepEqual(h.codex.inputs[0]!.familiarReports, [reported(h)]);
   assert.doesNotMatch(h.codex.inputs[1]!.prompt, /already pending/);
   assert.notDeepEqual(h.codex.inputs[1]!.familiarReports, [reported(h)]);
+
+  // the second review ran on Codex, but Claude asked for it
+  const titles = h.coordinator.snapshot.items
+    .filter((item) => item.text === '/review plan.md')
+    .map((item) => item.title);
+
+  assert.deepEqual(titles, ['claude', 'claude']);
 });
 
 test('a request from a native run hands off its available context without a user row', async (t) => {

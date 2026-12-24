@@ -8,7 +8,7 @@ import {
   stopDeadline,
 } from '../../agents/shutdown.js';
 import type { AgentStopOptions, ReviewHold } from '../../agents/types.js';
-import type { ReviewHost } from './review-host.js';
+import type { RequestedReview, ReviewHost } from './review-host.js';
 import { ReviewLifetime } from './review-lifetime.js';
 import { errorMessage } from '../../errors.js';
 import type { ReviewCarried } from '../coordination/coordination-state.js';
@@ -94,7 +94,7 @@ import { untitled } from '../state.js';
 export class FileReviews {
   private current?: ReviewLifetime;
   private retained = new Set<ReviewLifetime>();
-  private pending?: ReviewCarried & { argument: string };
+  private pending?: RequestedReview & { argument: string };
 
   constructor(
     private readonly failed: (error: unknown) => void,
@@ -150,6 +150,7 @@ export class FileReviews {
     argument: string,
     expanding: boolean,
     { declined, outgoingPatch, expandedBase }: ReviewCarried,
+    agent: string,
   ): void {
     if (this.active)
       throw new Error(
@@ -174,7 +175,7 @@ export class FileReviews {
     if (!(expanding && argument === '') && !reviewNames(argument).some(Boolean))
       throw new Error('Name the files to review.');
 
-    this.pending = { argument, declined, outgoingPatch, expandedBase };
+    this.pending = { argument, agent, declined, outgoingPatch, expandedBase };
   }
 
   takeRequest() {
@@ -407,6 +408,7 @@ async function runReview(
     id: randomUUID(),
     kind: 'user',
     text: `/review ${argument}`,
+    ...(host.requester && { title: host.requester }),
     cwd,
   });
 

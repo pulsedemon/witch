@@ -193,10 +193,11 @@ function prepare(
   const tool = item.kind === 'tool';
   const expanded = expansion !== 'closed';
 
+  // a user row with a title is a command the agent asked Witch to run
   const title =
-    item.kind === 'user'
+    item.kind === 'user' && !item.title
       ? colors.hex(accent).bold('You')
-      : item.kind === 'assistant'
+      : item.kind === 'user' || item.kind === 'assistant'
         ? colors.whiteBright.bold(item.title ?? 'Assistant')
         : tool
           ? // a failure's mark stays full red in its dim row

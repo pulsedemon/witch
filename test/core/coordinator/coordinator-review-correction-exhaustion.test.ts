@@ -588,7 +588,10 @@ async function offerCorrection(
 
   const result = await runRequestedReview(
     continuation,
-    origin.expansion ? { expandedBase: 'base' } : {},
+    {
+      agent: 'claude',
+      ...(origin.expansion && { expandedBase: 'base' }),
+    },
     {
       ...origin,
       read: Promise.resolve(captured),
