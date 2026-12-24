@@ -1,5 +1,6 @@
 import type { PhaseResume } from './turn-options.js';
 import { applyModel, phaseChoice } from './runtime/selection.js';
+import { destination, destinationCapacity } from './runtime/destination.js';
 import type {
   AgentSession,
   ExhaustedLimit,
@@ -24,8 +25,6 @@ import { alone } from './queue.js';
 import {
   alternatives,
   otherRuntime,
-  phaseModels,
-  phaseSelection,
   type WorkPhase,
   confirmed,
   otherWork,
@@ -33,8 +32,6 @@ import {
 } from './runtime/balancing.js';
 import { refreshWait } from './runtime/router.js';
 import { modelName, type ModelSelection } from './runtime/models.js';
-import { comparable, resolve } from './runtime/routing.js';
-import { evidenceAt } from './runtime/shared-usage.js';
 import {
   agentLabel,
   holdsForNativeRun,
@@ -42,17 +39,7 @@ import {
   type Snapshot,
 } from './snapshot.js';
 import type { ConversationRecord } from './state.js';
-import {
-  activeRefusals,
-  creditCapacity,
-  currentLimits,
-  describeExhaustion,
-  describeReading,
-  headroom,
-  includedPermission,
-  limitsFor,
-  type AccountUsage,
-} from './runtime/usage.js';
+import { describeExhaustion, type AccountUsage } from './runtime/usage.js';
 
 export interface SwitchHost {
   conversation(): ConversationRecord;
@@ -146,8 +133,6 @@ interface PendingSwitch {
   /** the limit the source ran into, when its adapter named one. */
   limit?: ExhaustedLimit;
 }
-
-type Destination = { selection: ModelSelection } | { reason: string };
 
 /** manual and capacity-driven moves share the transactional session switch. */
 export class RuntimeSwitch {
@@ -1055,7 +1040,8 @@ export class RuntimeSwitch {
             return false;
           }
 
-          const current = this.destinationCapacity(
+          const current = destinationCapacity(
+            this.host.snapshot(),
             selection.agent,
             selection.id,
           );
@@ -1401,7 +1387,17 @@ export class RuntimeSwitch {
     if (this.deferBackground(request)) return;
 
     const phase = request.phaseResume?.phase;
-    const destinations = others.map((id) => this.destination(agent, id, phase));
+
+    const destinations = others.map((id) =>
+      destination(
+        this.host.snapshot(),
+        this.host.conversation(),
+        agent,
+        id,
+        phase,
+      ),
+    );
+
     const chosen = destinations.find((choice) => 'selection' in choice);
     const from = agentLabel(this.host.snapshot().agents, agent);
 
@@ -1441,97 +1437,5 @@ export class RuntimeSwitch {
     this.host.notice(
       `${describeExhaustion(label, limit, Date.now(), true)}. The conversation stays on ${label}.`,
     );
-  }
-
-  /** the selected model must have included usage or credit capacity each time it could take over. */
-  private destinationCapacity(
-    to: string,
-    target: string | undefined,
-  ): { capacity: string } | { reason: string } {
-    const { accounts, agents } = this.host.snapshot();
-    const now = Date.now();
-    const name = agentLabel(agents, to);
-    const account = accounts[to];
-    const limits = limitsFor(account, target);
-    const mark = activeRefusals(account, target, now)[0];
-    const allowed = includedPermission(account, now);
-    const room = !mark && (allowed ?? headroom(limits, 100, now));
-    const credits = creditCapacity(account, now);
-
-    if (!room && (mark || credits !== 'available')) {
-      if (allowed === false && !mark)
-        return {
-          reason: `${name} allows no included usage and has no verified usable credits`,
-        };
-
-      if (!limits.length && account?.funding?.kind === 'unavailable')
-        return { reason: `${name} reports no usage limits` };
-
-      const unseen =
-        mark && limits.some((limit) => evidenceAt(limit) <= mark.at);
-
-      if (!currentLimits(limits, now) || unseen)
-        return {
-          reason: mark
-            ? `${name} has no reading since it ran out`
-            : `${name} has no current reading`,
-        };
-
-      if (account?.funding && credits === 'unknown')
-        return { reason: `${name}'s credits can't be verified` };
-
-      return {
-        reason: `${describeReading(name, account, now, limits)} has no room${mark ? ' since it ran out' : ''}`,
-      };
-    }
-
-    return {
-      capacity:
-        allowed === true
-          ? `${name} allows included usage`
-          : `${describeReading(name, account, now, limits)} has ${room ? 'room' : 'usable credits'}`,
-    };
-  }
-
-  /** a phase move tries its tier's models first, then the source model's match at the phase effort, after checking the destination account, credits included. */
-  private destination(
-    from: string,
-    to: string,
-    phase?: WorkPhase,
-  ): Destination {
-    const snapshot = this.host.snapshot();
-    const { agents, models, latest } = snapshot;
-    const name = agentLabel(agents, to);
-
-    const preferred = phaseModels(snapshot, to, phase).find(
-      (id) => 'capacity' in this.destinationCapacity(to, id),
-    );
-
-    if (preferred)
-      return { selection: phaseSelection(snapshot, to, preferred, phase) };
-
-    const model = this.host.conversation().sessions[from]?.model;
-    const family = model && comparable(from, model, to);
-
-    const resolved = family
-      ? resolve(to, family, { models, latest })
-      : undefined;
-
-    const target = resolved && 'model' in resolved ? resolved.model : undefined;
-    const capacity = this.destinationCapacity(to, target);
-
-    if ('reason' in capacity) return capacity;
-
-    if (!models.some(({ agent }) => agent === to))
-      return { reason: `${name} lists no models` };
-
-    if (!resolved)
-      return {
-        reason: `${name} has no model comparable to ${model ? modelName({ models }, from, model) : 'the current one'}`,
-      };
-
-    if ('refused' in resolved) return { reason: resolved.refused };
-
-    return { selection: phaseSelection(snapshot, to, resolved.model, phase) };
   }
 }
