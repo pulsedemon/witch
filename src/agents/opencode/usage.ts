@@ -30,6 +30,18 @@ export const usageRecord = z.union([
   z.object({ ...measured, runtime: z.literal('local') }),
 ]);
 
+const reported = ({
+  input,
+  output,
+  reasoning,
+  cache,
+}: {
+  input: number;
+  output: number;
+  reasoning: number;
+  cache: { read: number; write: number };
+}) => input + output + reasoning + cache.read + cache.write > 0;
+
 // opencode fills absent provider counters with zeros.
 const tokens = z
   .object({
@@ -38,10 +50,23 @@ const tokens = z
     reasoning: count,
     cache: z.object({ read: count, write: count }),
   })
-  .refine(
-    ({ input, output, reasoning, cache }) =>
-      input + output + reasoning + cache.read + cache.write > 0,
-  );
+  .refine(reported);
+
+/** the counters a local step still has when others are missing, which the wrapper's token cap already reads. */
+const partial = z.object({
+  tokens: z
+    .object({
+      input: count.catch(0),
+      output: count.catch(0),
+      reasoning: count.catch(0),
+      cache: z
+        .object({ read: count.catch(0), write: count.catch(0) })
+        .catch({ read: 0, write: 0 }),
+    })
+    .refine(reported)
+    .optional()
+    .catch(undefined),
+});
 
 const step = z.object({
   sessionID: z.string(),
@@ -72,7 +97,8 @@ export class OpencodeUsage {
 
     if (!result.success || result.data.sessionID !== this.session) return;
 
-    const { cost, tokens } = result.data;
+    const { cost } = result.data;
+    let { tokens } = result.data;
     const totals = this.totals;
 
     if (cost === undefined) totals.missingCosts++;
@@ -81,7 +107,13 @@ export class OpencodeUsage {
     if (!tokens) {
       totals.unmeasured++;
 
-      return;
+      // a local step keeps the counters it has, and the unmeasured mark shows the total runs low
+      tokens =
+        this.runtime === 'local'
+          ? partial.safeParse(data).data?.tokens
+          : undefined;
+
+      if (!tokens) return;
     }
 
     totals.requests++;

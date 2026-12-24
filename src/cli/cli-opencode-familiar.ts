@@ -477,9 +477,10 @@ function providerFamiliar(provider: FamiliarProvider) {
 
       const listening = client
         .listen(receive, abort.signal, (data) => {
-          if (!local) return usage?.add(data);
-
           usage?.add(data);
+
+          if (!local) return;
+
           checkDeadline?.();
           const cap = local.body.max_completion_tokens;
           const step = localStep.safeParse(data);
