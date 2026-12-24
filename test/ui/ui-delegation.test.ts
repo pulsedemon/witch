@@ -532,6 +532,29 @@ test('local policy validates pins and shows the available default and when local
   }
 });
 
+test('the policy page offers no capacity fallback when local serves only a model that needs a name', () => {
+  const view = routingView(
+    { agents: [], models: [], latest: {} },
+    { local: ['qwen/qwen3-coder-next'] },
+    () => true,
+  );
+
+  const page = delegationPage(
+    defaultPolicy,
+    view.catalog,
+    {},
+    view.installed,
+    0,
+  );
+
+  assert.match(
+    page,
+    /local takes only explicit requests for read-only work, since no downloaded model can take it without a name/,
+  );
+
+  assert.doesNotMatch(page, /local.*hosted capacity runs out/);
+});
+
 test('the policy page names a familiar-only runtime as a shift destination only when one is installed', () => {
   const destination =
     /When no eligible runtime has verified unreserved included usage, work other than implementation can move to opencode ahead of another runtime's credits or protected allowance; an unpinned request at a tier opencode has no family for takes those credits first\./;

@@ -188,7 +188,7 @@ export function delegationPage(
     ...families,
     ...(installed.includes('local')
       ? [
-          `local takes ${policy.shiftAt === null ? 'only explicit requests for read-only work' : 'explicit requests and can take read-only work without a rule when hosted capacity runs out'}. It takes no effort setting and uses no account.`,
+          `local takes ${policy.shiftAt === null ? 'only explicit requests for read-only work' : policyFamily('local', policy, catalog, 'investigation') === undefined ? 'only explicit requests for read-only work, since no downloaded model can take it without a name' : 'explicit requests and can take read-only work without a rule when hosted capacity runs out'}. It takes no effort setting and uses no account.`,
         ]
       : []),
     ...Object.entries(catalog.unavailable ?? {}).map(
