@@ -259,7 +259,7 @@ export async function coordinationFixture(
       undefined,
       coordination,
       undefined,
-      staging,
+      { staging, records: store.reviewRecords },
       workspaceFamiliarExecutable,
     );
 

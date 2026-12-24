@@ -161,7 +161,7 @@ const coordinator = new Coordinator(
   undefined,
   coordination,
   undefined,
-  staging,
+  { staging },
   worker === 'workspace'
     ? nativeExecutable('claude', { environment: {} })
     : undefined,

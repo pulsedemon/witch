@@ -52,6 +52,8 @@ export interface ReviewRequest {
   };
 }
 
+export type ReviewDirectories = Pick<ReviewHost, 'staging' | 'records'>;
+
 export interface ReviewHost extends Omit<ReviewRequest, 'finalCorrection'> {
   conversation: ConversationRecord;
 
@@ -76,6 +78,9 @@ export interface ReviewHost extends Omit<ReviewRequest, 'finalCorrection'> {
 
   /** where the brief and reports go; app startup passes one outside agent scratch. */
   staging: string;
+
+  /** where each finished or stopped review's record is kept; without one, nothing outlives the staging directory. */
+  records?: string;
 
   agents: Snapshot['agents'];
 

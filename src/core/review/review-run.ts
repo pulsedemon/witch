@@ -29,6 +29,7 @@ import {
   gitDirectories,
   reviewContext,
 } from './review-context.js';
+import { keepReviewRecord } from './review-records.js';
 import { contextBudget, ExpandedReviewRefusal } from './review-staging.js';
 import { stagedTargets } from './staged-targets.js';
 import type { ReviewExpansion } from './expanded-review.js';
@@ -264,6 +265,8 @@ interface ReviewOutcome {
   /** the mechanical failures at the last check. */
   remaining: number;
   directory: string;
+  /** each round's reviewers and the summary, for the review's record. */
+  log: string[];
   reviewed?: ReviewedTargets;
   correctionDigests?: TargetDigests;
   expansion?: ReviewExpansion;
@@ -290,6 +293,8 @@ async function runReviewCommand(
       return undefined;
     });
   });
+
+  if (outcome) await keepReviewRecord(host, outcome);
 
   if (host.lifetime.signal.aborted || !host.idle()) return false;
 
@@ -546,11 +551,12 @@ async function runReview(
   let rounds = 0;
   let blockers = 0;
   let nonBlocking = 0;
+  const log: string[] = [];
 
   const outcome = (stop: string, ok: boolean): ReviewOutcome => {
-    host.summary(
-      `Witch ran /review ${argument}: ${stop} · ${counted(rounds, 'round')} · ${counted(blockers, 'blocker')} sent for correction · ${verification?.declined.length ?? 0} declined · ${counted(nonBlocking, 'non-blocking finding')} sent · ${counted(known.length, 'mechanical failure')} ${ok ? (known.length === 1 ? 'remains' : 'remain') : 'at the last completed check'} · reports in ${directory}`,
-    );
+    const summary = `Witch ran /review ${argument}: ${stop} · ${counted(rounds, 'round')} · ${counted(blockers, 'blocker')} sent for correction · ${verification?.declined.length ?? 0} declined · ${counted(nonBlocking, 'non-blocking finding')} sent · ${counted(known.length, 'mechanical failure')} ${ok ? (known.length === 1 ? 'remains' : 'remain') : 'at the last completed check'} · reports in ${directory}`;
+    host.summary(summary);
+    log.push(summary);
 
     // a stopped review can still report which commit supplied its context
     if (pushed && rounds)
@@ -573,6 +579,7 @@ async function runReview(
       nonBlocking,
       remaining: known.length,
       directory,
+      log,
     };
   };
 
@@ -951,6 +958,10 @@ async function runReview(
 
       host.notice(
         `Review round ${number} · ${scope}: ${routes.map(label).join(', ')}${split}`,
+      );
+
+      log.push(
+        `Review round ${number} · ${scope}: ${routes.map((route) => `${route.runtime}:${route.model} ${route.effort ?? ''}`.trim()).join(', ')}${split}`,
       );
 
       const launchOptions = {
