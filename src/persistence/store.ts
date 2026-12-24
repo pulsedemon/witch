@@ -187,6 +187,11 @@ export class StateStore {
 
   private constructor(readonly root: string) {}
 
+  /** where `/review` keeps each review's record across exits, outside agent scratch for the same reason as `staging/`. */
+  get reviewRecords(): string {
+    return join(this.root, 'reviews');
+  }
+
   static async open(root: string): Promise<StateStore> {
     await mkdir(conversationsPath(root), { recursive: true, mode: 0o700 });
 

@@ -25,6 +25,7 @@ import { watchConflicts } from './core/repository/pr-repair.js';
 import { RepositoryWatch } from './core/repository/repository.js';
 import { WorkTreeChanges } from './core/repository/work-tree-changes.js';
 import { watchFeedback } from './core/review/feedback-watch.js';
+import { pruneReviewRecords } from './core/review/review-records.js';
 import { watchClaimed } from './core/repository/claimed-pull-requests.js';
 import { keepAwake } from './core/jobs/wake.js';
 import { Memory, memoryRepository } from './memory/memory.js';
@@ -148,11 +149,13 @@ export async function runWitch(
     await instanceDirectory(join(store.root, 'changes')),
   );
 
-  // outside scratch for the same reason; kept across `/restart`, since a saved review notice names its reports
+  // outside scratch for the same reason; kept across `/restart`, since a review that keeps no record names its reports here
   const staging = await instanceDirectory(join(store.root, 'staging'), {
     keep: scratchResume !== undefined,
   });
 
+  // in the background, so a stalled read of an old record can't hold up startup
+  void pruneReviewRecords(store.reviewRecords);
   // outside scratch too: an agent that could write a familiar server's home could plant config the server then runs.
   // the wrapper creates it, so a failure there stops an opencode familiar and not this startup
   const opencodeHomes = join(store.root, 'opencode');
@@ -192,7 +195,7 @@ export async function runWitch(
     undefined,
     coordination,
     changes,
-    staging,
+    { staging, records: store.reviewRecords },
     workspaceFamiliarExecutable(),
   );
 

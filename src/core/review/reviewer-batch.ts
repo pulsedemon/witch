@@ -156,6 +156,9 @@ export async function runReviewers(
   parts: number,
   options: Parameters<typeof briefReviewers>[2] & {
     label(route: Routed): string;
+
+    /** adds a line to the review's record summary. */
+    logged(line: string): void;
   },
   routeReview: (retry: ReviewRetry) => Promise<ControlOutcome>,
   verifyDirectories: () => Promise<void>,
@@ -254,6 +257,10 @@ export async function runReviewers(
 
   host.notice(
     `Review round ${options.round} · ${options.label(replacement)} replaces opencode after a credit refusal`,
+  );
+
+  options.logged(
+    `Review round ${options.round} · ${`${replacement.runtime}:${replacement.model} ${replacement.effort ?? ''}`.trim()} replaces opencode after a credit refusal for brief ${[...new Set(refused.map((index) => Math.floor(index / width) + 1))].join(', ')}`,
   );
 
   lifetime.signal.throwIfAborted();

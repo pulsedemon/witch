@@ -49,7 +49,7 @@ import {
   startActivity,
   type Activity,
 } from './activity.js';
-import type { ReviewRequest } from './review/review-host.js';
+import type { ReviewDirectories, ReviewRequest } from './review/review-host.js';
 import { FileReviews } from './review/review-run.js';
 import { Reviewers } from './review/reviewers.js';
 import { FamiliarLaunches } from './familiar-launches.js';
@@ -274,11 +274,11 @@ export class Coordinator {
     private readonly editFile = editInVSCode,
     readonly coordination?: SessionCoordination,
     changes?: WorkTreeChanges,
-    /** where `/review` and image conversion stage files; app startup passes one outside agent scratch, and omitting it means `tmpdir()`. */
-    private readonly staging = tmpdir(),
+    /** where `/review` and image conversion stage files, and where `/review` keeps records; startup places both outside agent scratch. */
+    private readonly directories: ReviewDirectories = { staging: tmpdir() },
     workspaceFamiliarExecutable?: string,
   ) {
-    this.attachments = new Attachments(staging);
+    this.attachments = new Attachments(directories.staging);
     const snapshot = () => this.snapshot;
 
     if (coordination && workspaceFamiliarExecutable) {
@@ -1043,7 +1043,7 @@ export class Coordinator {
       requested: request !== undefined,
       coordination: this.coordination,
       reviewers: this.delivery.reviewTurns.reviewers(this.reviewers),
-      staging: this.staging,
+      ...this.directories,
       agents: this.snapshot.agents,
       models: () => this.snapshot.models,
       notice: this.notice,

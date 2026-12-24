@@ -428,19 +428,27 @@ export async function requestAndContinue(
 }
 
 /** reviewers whose wrappers wait on a fifo, so each one's terminal update and process exit can be released separately. */
-export async function gatedReviewers(t: TestContext, routes: ReviewerRoute[]) {
-  const h = await harness(t, {
-    processCommand: ({ name }) => {
-      writeFileSync(join(h.rounds.at(-1)!.cwd, name + '.pid'), '');
-      const gate = quote(name + '.exit');
+export async function gatedReviewers(
+  t: TestContext,
+  routes: ReviewerRoute[],
+  createFixture?: Parameters<typeof harness>[2],
+) {
+  const h = await harness(
+    t,
+    {
+      processCommand: ({ name }) => {
+        writeFileSync(join(h.rounds.at(-1)!.cwd, name + '.pid'), '');
+        const gate = quote(name + '.exit');
 
-      return `mkfifo ${gate} || exit
+        return `mkfifo ${gate} || exit
 exec 3<> ${gate}
 echo $$ > ${quote(name + '.pid')}
 read -r code <&3
 exit "$code"`;
+      },
     },
-  });
+    createFixture,
+  );
 
   h.state.routes = () => routes;
   h.coordination.ownFamiliars = h.coordinator.reviewers;

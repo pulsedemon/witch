@@ -146,7 +146,7 @@ export async function fixture(
     editFile,
     undefined,
     changes,
-    staging,
+    { staging },
   );
 
   prepare?.(a, b);
