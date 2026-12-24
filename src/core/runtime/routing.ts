@@ -195,6 +195,32 @@ export function policyFamily(
   return ['qwen', 'laguna'].find((name) => available?.[name]);
 }
 
+/** the model capacity fallback can give unpinned local work, or why it can't place any. */
+export function localCapacityModel(
+  policy: Policy,
+  catalog: Catalog,
+  kind: Work,
+  tier?: Tier,
+): { model: string } | { refused: string } {
+  if (catalog.localPressure === 'critical')
+    return { refused: 'macOS reports critical memory pressure' };
+
+  const preferred = policyFamily('local', policy, catalog, kind, tier);
+
+  if (!preferred) return { refused: missingFamily('local', kind) };
+
+  const resolved = family('local', preferred, catalog);
+
+  if ('refused' in resolved) return resolved;
+
+  return underPressure(catalog) &&
+    resolved.model !== catalog.latest.local?.['qwen-small']
+    ? {
+        refused: `macOS reports memory pressure and ${preferred} is larger than Qwen3.5 4B`,
+      }
+    : resolved;
+}
+
 /** a name with a version names one model, as does an unversioned id listed by a runtime without aliases; any other name is a family, which resolves to its newest model. */
 function exact(runtime: string, name: string, catalog: Catalog): boolean {
   return (
@@ -1032,21 +1058,13 @@ function placement({
       sitOut.includes('local') ||
       !installed.includes('local') ||
       !familiarOnly.includes('local') ||
-      catalog.localPressure === 'critical'
+      'refused' in localCapacityModel(policy, catalog, work, tier)
     )
       return;
 
     const local = place('local', `no hosted capacity for ${from}'s ${work}`);
 
-    if ('refused' in local) return;
-
-    if (
-      underPressure(catalog) &&
-      local.model !== catalog.latest.local?.['qwen-small']
-    )
-      return;
-
-    return { ...local, from };
+    return 'refused' in local ? undefined : { ...local, from };
   };
 
   if (rule === 'both') {

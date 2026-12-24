@@ -5,6 +5,7 @@ import {
   defaultPolicy,
   policyFamily,
   family,
+  localCapacityModel,
   missing,
   missingFamily,
   readOnlyRefusal,
@@ -175,6 +176,38 @@ export function delegationPage(
 
   const familiarOnly = hostedFamiliars(catalog).join(' or ');
 
+  // what capacity fallback can give local, from the check routing makes. routine
+  // investigations need the least, so their refusal says why none fit
+  const routine = {
+    label: 'routine investigations',
+    placed: localCapacityModel(policy, catalog, 'investigation'),
+  };
+
+  const capacity = [
+    {
+      label: 'reviews',
+      placed: localCapacityModel(policy, catalog, 'review'),
+    },
+    {
+      label: 'planning',
+      placed: localCapacityModel(policy, catalog, 'planning'),
+    },
+    routine,
+    {
+      label: 'strong investigations',
+      placed: localCapacityModel(policy, catalog, 'investigation', 'strong'),
+    },
+  ];
+
+  const takes = capacity.filter(({ placed }) => !('refused' in placed));
+
+  const localFallback =
+    takes.length === capacity.length
+      ? 'explicit requests and can take read-only work without a rule when hosted capacity runs out'
+      : 'refused' in routine.placed
+        ? `only explicit requests for read-only work, since ${routine.placed.refused}`
+        : `explicit requests and can take ${takes.map(({ label }) => label).join(' and ')} without a rule when hosted capacity runs out`;
+
   return [
     `With no rule, review requests a familiar on every runtime that drives conversations; other work ${policy.shiftAt === null ? 'is not moved for capacity' : 'balances remaining allowance, reset timing and active workload where their readings are known'}. Explicit rules set the intended placement.`,
     '',
@@ -188,7 +221,7 @@ export function delegationPage(
     ...families,
     ...(installed.includes('local')
       ? [
-          `local takes ${policy.shiftAt === null ? 'only explicit requests for read-only work' : policyFamily('local', policy, catalog, 'investigation') === undefined ? 'only explicit requests for read-only work, since no downloaded model can take it without a name' : 'explicit requests and can take read-only work without a rule when hosted capacity runs out'}. It takes no effort setting and uses no account.`,
+          `local takes ${policy.shiftAt === null ? 'only explicit requests for read-only work' : localFallback}. It takes no effort setting and uses no account.`,
         ]
       : []),
     ...Object.entries(catalog.unavailable ?? {}).map(

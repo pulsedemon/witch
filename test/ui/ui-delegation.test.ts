@@ -532,27 +532,65 @@ test('local policy validates pins and shows the available default and when local
   }
 });
 
-test('the policy page offers no capacity fallback when local serves only a model that needs a name', () => {
-  const view = routingView(
-    { agents: [], models: [], latest: {} },
-    { local: ['qwen/qwen3-coder-next'] },
-    () => true,
-  );
+test('the policy page offers local capacity fallback only for work routing would give it', () => {
+  const page = (
+    connected: Parameters<typeof routingView>[1],
+    families: Record<string, string> = defaultPolicy.families,
+  ) => {
+    const view = routingView(
+      { agents: [], models: [], latest: {} },
+      connected,
+      () => true,
+    );
 
-  const page = delegationPage(
-    defaultPolicy,
-    view.catalog,
-    {},
-    view.installed,
-    0,
-  );
+    return delegationPage(
+      { ...defaultPolicy, families },
+      view.catalog,
+      {},
+      view.installed,
+      0,
+    );
+  };
 
-  assert.match(
-    page,
-    /local takes only explicit requests for read-only work, since no downloaded model can take it without a name/,
-  );
+  const coder = 'qwen/qwen3-coder-next';
+  const withQwen = { ...defaultPolicy.families, local: 'qwen' };
 
-  assert.doesNotMatch(page, /local.*hosted capacity runs out/);
+  for (const [connected, families, expected] of [
+    [
+      { local: [coder] },
+      defaultPolicy.families,
+      'only explicit requests for read-only work, since no suitable local model is available for investigation. Name a model or serve Qwen4 35B or Laguna',
+    ],
+    [
+      { local: [coder] },
+      withQwen,
+      'only explicit requests for read-only work, since LM Studio is not serving',
+    ],
+    [
+      { local: [coder] },
+      { ...defaultPolicy.families, local: coder },
+      `only explicit requests for read-only work, since ${coder} names a model, not a family`,
+    ],
+    [
+      { local: ['qwen3.5-4b-mlx'] },
+      defaultPolicy.families,
+      'explicit requests and can take routine investigations without a rule when hosted capacity runs out',
+    ],
+    [
+      { local: ['qwen/qwen4-35b-a3b'], localPressure: 'critical' },
+      defaultPolicy.families,
+      'only explicit requests for read-only work, since macOS reports critical memory pressure',
+    ],
+    [
+      { local: ['qwen/qwen4-35b-a3b'] },
+      defaultPolicy.families,
+      'explicit requests and can take read-only work without a rule when hosted capacity runs out',
+    ],
+  ] as const)
+    assert.ok(
+      page(connected, families).includes(`local takes ${expected}`),
+      `${JSON.stringify([connected, families.local])}: ${page(connected, families)}`,
+    );
 });
 
 test('the policy page names a familiar-only runtime as a shift destination only when one is installed', () => {

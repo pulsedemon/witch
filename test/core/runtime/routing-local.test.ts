@@ -498,3 +498,37 @@ test('local fills the first eligible dropped seat and only uncovered seats stay 
     ['claude'],
   );
 });
+
+test('a model without an alias routes by its exact id when named or pinned', () => {
+  const coder = 'qwen/qwen3-coder-next';
+  const view = routingView(conversational, { local: [coder] }, () => true);
+
+  assert.deepEqual(
+    askLocal(
+      { work: 'review', named: { runtime: 'local', model: coder } },
+      view,
+    ),
+    {
+      routes: [{ runtime: 'local', model: coder, reason: 'named explicitly' }],
+    },
+  );
+
+  const pinned = askLocal(
+    {
+      work: 'investigation',
+      policy: {
+        ...defaultPolicy,
+        efforts: {},
+        work: { investigation: `local:${coder}` },
+      },
+    },
+    view,
+  );
+
+  assert.ok('routes' in pinned, JSON.stringify(pinned));
+
+  assert.deepEqual(
+    pinned.routes.map(({ runtime, model }) => ({ runtime, model })),
+    [{ runtime: 'local', model: coder }],
+  );
+});
