@@ -237,9 +237,11 @@ export function watchUpstream(
   let running = false;
   let warned: string | undefined;
 
+  // automatic work runs at idle and fails a usage switch that finds the phase taken
   const waiting = () =>
     !coordinator.snapshot.conversation ||
     coordinator.snapshot.pendingCompaction ||
+    !!coordinator.snapshot.automatic ||
     !!busy(coordinator);
 
   const said = (text: string, warning?: true) => {

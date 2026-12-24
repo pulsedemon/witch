@@ -73,7 +73,7 @@ export interface Snapshot {
   reasonedAt?: number;
   /** a Witch-started turn answering peer requests holds the phase. */
   answering?: boolean;
-  /** Witch is admitting, running or reconciling a turn it started itself: a peer answer, a repair or review feedback. */
+  /** Witch is running work it started itself: a peer answer, a review, a repair, review feedback, a merge continuation or a usage switch. */
   automatic?: boolean;
   /** a Witch-started turn handling review feedback holds the phase. */
   reviewing?: boolean;

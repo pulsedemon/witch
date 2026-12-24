@@ -601,6 +601,43 @@ test('a turn that starts during the reads gets no write beside it, and the check
   assert.deepEqual(phases, ['running', 'idle', 'cleaning', 'idle']);
 });
 
+test("while Witch's automatic work runs at idle no Git command starts, and the check runs once it ends", async (t) => {
+  const { checkout, snapshot } = await published();
+  const repository = standIn(await snapshot());
+  const { coordinator, publish, said } = conversation(t, { automatic: true });
+  const calls = recording(t);
+  t.onTestFinished(watchUpstream(repository, coordinator, checkout, calls));
+  await tick();
+  assert.equal(calls.count(), 0);
+  publish({ automatic: false });
+  await said(tracks);
+  assert.equal(await upstream(checkout), 'origin/feat/x');
+});
+
+test('automatic work that starts during the reads gets no write beside it, and the check runs again once it ends', async (t) => {
+  const { checkout, snapshot } = await published();
+  const repository = standIn(await snapshot());
+  const { coordinator, phases, publish, said } = conversation(t);
+  let began = false;
+
+  const calls = recording(t, (args) => {
+    if (began || args[3] !== ownRead[3]) return;
+
+    began = true;
+    publish({ automatic: true });
+  });
+
+  t.onTestFinished(watchUpstream(repository, coordinator, checkout, calls));
+  await calls.settled(1, ...ownRead);
+  await tick();
+  assert.equal(calls.settledCalls(...writeTracking).length, 0);
+  assert.deepEqual(phases, []);
+  publish({ automatic: false });
+  await said(tracks);
+  assert.equal(calls.settledCalls(...ownRead).length, 3);
+  assert.deepEqual(phases, ['cleaning', 'idle']);
+});
+
 test('reads that a turn overtook count for nothing, so a ref its fetch publishes is set once it ends', async (t) => {
   const { checkout, snapshot } = await published();
   const head = await commit(checkout);
