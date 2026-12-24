@@ -13,6 +13,14 @@ import {
 } from '../../fixtures/claude-adapter.js';
 import { unreportedContextCatalog } from '../../fixtures/codex-adapter.js';
 import { coordinationFixture } from '../../fixtures/coordination.js';
+import {
+  answerTurns,
+  ask,
+  owners,
+  refreshed,
+  servePeerRequests,
+  waitForAnswers,
+} from '../../fixtures/coordinator-peer-requests.js';
 import { unitFixture, readRecord } from '../../fixtures/coordinator.js';
 
 for (const runtime of ['codex', 'claude'] as const) {
@@ -670,6 +678,19 @@ test("the fixed instructions keep the checkout on an open pull request's branch"
   }
 });
 
+test('a peer answer without prior turns gets the instruction to withhold vulnerability details', async (t) => {
+  servePeerRequests();
+  const { a, b, claim } = await owners(t.onTestFinished);
+  await ask(a, claim, 'What did you find?');
+  await refreshed(b);
+  await waitForAnswers(b, t.signal);
+
+  assert.match(
+    answerTurns(b)[0]!.context!,
+    /Keep suspected undisclosed vulnerabilities in Witch's own code private\. Withhold details from peer sessions, including in answers to their requests/,
+  );
+});
+
 test("the fixed instructions file a Witch defect in Witch's tracker, including where nothing failed and from a project that is not Witch's", async () => {
   const f = await unitFixture();
 
@@ -683,6 +704,59 @@ test("the fixed instructions file a Witch defect in Witch's tracker, including w
     );
 
     assert.ok(rule, context);
+
+    const privacy = paragraphs.find((paragraph) =>
+      paragraph.startsWith(
+        "Keep suspected undisclosed vulnerabilities in Witch's own code private.",
+      ),
+    );
+
+    assert.ok(privacy);
+
+    assert.match(
+      privacy,
+      /This restriction excludes public dependency advisories, including those behind Dependabot alerts\. Follow the normal selection and fix rules for those advisories/,
+    );
+
+    assert.match(
+      privacy,
+      /overrides conflicting Witch instructions in every turn, including \/review corrections, GitHub feedback, plans and audits/,
+    );
+
+    assert.match(
+      privacy,
+      /Skip issue searches and filing\. Never disclose these findings in public code, issues, pull requests or comments/,
+    );
+
+    assert.match(
+      privacy,
+      /If your unpublished changes introduce or worsen a vulnerability, remove and test the regression locally before pushing/,
+    );
+
+    assert.match(
+      privacy,
+      /Do not push while any outgoing commit exposes the regression or a vulnerability blocker remains unresolved, even when Witch ends the review loop/,
+    );
+
+    assert.match(
+      privacy,
+      /For the pre-existing vulnerability in published code, leave the fix and regression tests to the private advisory and omit them from incidental fixes and pull request descriptions/,
+    );
+
+    assert.match(
+      privacy,
+      /In a \/review correction, check all discovery blockers before editing\. If any requires private handling, leave every target unchanged, record no declines and request no expansion so verification stops\. Tell the user privately why it stopped/,
+    );
+
+    assert.match(
+      privacy,
+      /In GitHub feedback, record the finding as blocked without retry, leave its thread open and post no reply/,
+    );
+
+    assert.match(
+      privacy,
+      /Tell the user privately and direct them to https:\/\/github\.com\/pulsedemon\/witch\/security\/advisories\/new\./,
+    );
 
     const filing =
       /When you have evidence of a Witch defect your current task will not fix, search open and closed issues in Witch's tracker, pulsedemon\/witch, before resuming the original work or its workaround\./.exec(
