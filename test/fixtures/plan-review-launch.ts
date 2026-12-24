@@ -311,44 +311,104 @@ export async function launch(
   const block = (findings: unknown[]) =>
     ['```json', JSON.stringify({ findings }), '```'].join('\n');
 
+  if (fault?.startsWith('report-tool-')) {
+    const server = (name: string, tools: string[]) => ({
+      name,
+      authStatus: 'unsupported',
+      runtimeStatus: 'connected',
+      resources: [],
+      resourceTemplates: [],
+      tools: Object.fromEntries(
+        tools.map((tool) => [
+          tool,
+          { name: tool, inputSchema: { type: 'object' } },
+        ]),
+      ),
+    });
+
+    const listed =
+      fault === 'report-tool-extra'
+        ? [server('witch', ['report_findings', 'write'])]
+        : fault === 'report-tool-other-server'
+          ? [server('witch', ['report_findings']), server('unreal', ['write'])]
+          : fault === 'report-tool-listed'
+            ? [server('witch', ['report_findings'])]
+            : [];
+
+    await writeFile(
+      join(checkout, 'answer-tools.json'),
+      JSON.stringify(listed),
+    );
+  }
+
+  const reportsByTool =
+    fault === 'report-tool' ||
+    fault === 'report-tool-retry' ||
+    fault === 'report-tool-empty' ||
+    fault === 'report-tool-listed';
+
+  if (reportsByTool)
+    await writeFile(
+      join(checkout, 'review-tool-calls.json'),
+      JSON.stringify([
+        ...(fault === 'report-tool-retry'
+          ? [
+              {
+                findings: [
+                  {
+                    file: finding.file,
+                    line: finding.line,
+                    blocking: true,
+                    summary: finding.summary,
+                  },
+                ],
+              },
+            ]
+          : []),
+        { findings: [finding] },
+      ]),
+    );
+
   const replyText =
     fault === 'malformed' || fault === 'send-deadline'
       ? 'No structured findings.'
-      : fault === 'empty-reply'
+      : fault === 'empty-reply' || fault === 'report-tool-empty'
         ? ''
-        : // a denied first turn would otherwise get a resend request for these keys
-          fault === 'drifted-keys' ||
-            fault === 'claude-denied' ||
-            fault === 'claude-failed-then-success'
-          ? `Full review.\n${block([{ file: finding.file, line: finding.line, blocking: true, issue: finding.summary, evidence: 'plan.md:1', suggestion: finding.correction }])}`
-          : [
-              '```json',
-              JSON.stringify({
-                findings:
-                  fault === 'past-end'
-                    ? [
-                        { ...finding, line: 3 },
-                        { ...finding, line: 4 },
-                      ]
-                    : fault === 'extra-key'
-                      ? [finding, { field: 'x', ...finding, line: 2 }]
-                      : [
-                          fault === 'foreign-file'
-                            ? {
-                                ...finding,
-                                file: 'docs/plans/probe.md',
-                                line: 999,
-                              }
-                            : fault === 'nested-draft'
-                              ? { ...finding, file: draftFile }
-                              : fault === 'whole-plan' ||
-                                  fault === 'trailing-failure'
-                                ? { ...finding, line: 0 }
-                                : finding,
-                        ],
-              }),
-              '```',
-            ].join('\n');
+        : reportsByTool
+          ? 'Full review. The findings went through the tool.'
+          : // a denied first turn would otherwise get a resend request for these keys
+            fault === 'drifted-keys' ||
+              fault === 'claude-denied' ||
+              fault === 'claude-failed-then-success'
+            ? `Full review.\n${block([{ file: finding.file, line: finding.line, blocking: true, issue: finding.summary, evidence: 'plan.md:1', suggestion: finding.correction }])}`
+            : [
+                '```json',
+                JSON.stringify({
+                  findings:
+                    fault === 'past-end'
+                      ? [
+                          { ...finding, line: 3 },
+                          { ...finding, line: 4 },
+                        ]
+                      : fault === 'extra-key'
+                        ? [finding, { field: 'x', ...finding, line: 2 }]
+                        : [
+                            fault === 'foreign-file'
+                              ? {
+                                  ...finding,
+                                  file: 'docs/plans/probe.md',
+                                  line: 999,
+                                }
+                              : fault === 'nested-draft'
+                                ? { ...finding, file: draftFile }
+                                : fault === 'whole-plan' ||
+                                    fault === 'trailing-failure'
+                                  ? { ...finding, line: 0 }
+                                  : finding,
+                          ],
+                }),
+                '```',
+              ].join('\n');
 
   if (fault === 'drifted-keys' || fault === 'send-deadline')
     await writeFile(join(checkout, 'review-resend.txt'), block([finding]));

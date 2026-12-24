@@ -250,6 +250,48 @@ if (mode === 'claude-failed-then-success')
     permission_denials: [],
   });
 
+// a reviewer given the findings tool calls it before its final message, as the model would
+const findingsServer = argv.includes('--mcp-config')
+  ? JSON.parse(argv[argv.indexOf('--mcp-config') + 1]).mcpServers.witch
+  : undefined;
+
+if (findingsServer && existsSync('review-tool-calls.json'))
+  for (const [index, input] of JSON.parse(
+    readFileSync('review-tool-calls.json', 'utf8'),
+  ).entries()) {
+    emit({
+      type: 'assistant',
+      session_id,
+      message: {
+        model: responseModel,
+        content: [
+          {
+            type: 'tool_use',
+            id: `report-${index}`,
+            name: 'mcp__witch__report_findings',
+            input,
+          },
+        ],
+      },
+    });
+
+    const response = await globalThis.fetch(findingsServer.url, {
+      method: 'POST',
+      headers: {
+        ...findingsServer.headers,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: index,
+        method: 'tools/call',
+        params: { name: 'report_findings', arguments: input },
+      }),
+    });
+
+    appendFileSync('tool-replies.jsonl', `${await response.text()}\n`);
+  }
+
 if (mode !== 'claude-unreported-model')
   emit({
     type: 'assistant',

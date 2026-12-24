@@ -12,6 +12,7 @@ import {
 } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
+import { findingsDelivery } from '../../src/core/review/review.js';
 import * as json from '../../src/persistence/json.js';
 import {
   assertTerminalAnswer,
@@ -183,7 +184,13 @@ for (const runtime of ['claude', 'codex', 'opencode', 'local'] as const) {
           ({ action, effect }: { action: string; effect: string }) =>
             `${effect} ${action}`,
         ),
-        ['deny *', 'allow read', 'allow grep', 'allow glob'],
+        [
+          'deny *',
+          'allow read',
+          'allow grep',
+          'allow glob',
+          'allow witch_report_findings',
+        ],
       );
 
       prompt = served[2].body.text;
@@ -226,8 +233,93 @@ for (const runtime of ['claude', 'codex', 'opencode', 'local'] as const) {
     assert.deepEqual(more, []);
     assert.match(request!, /findings\.0\.summary/);
     assert.match(request!, /"summary":"what is wrong"/);
+    assert.match(request!, /through the report_findings tool when you have it/);
   });
 }
+
+for (const runtime of ['claude', 'codex', 'opencode', 'local'] as const) {
+  for (const fault of [
+    'report-tool',
+    'report-tool-retry',
+    'report-tool-empty',
+  ] as const) {
+    test(`the ${runtime} reviewer's accepted findings call completes the review (${fault})`, async (t) => {
+      const { checkout, outcome } = await launch(t, runtime, fault);
+
+      assert.deepEqual(await outcome(0), {
+        planSha256,
+        runtime,
+        model: model[runtime],
+        status: 'completed',
+        findings: [finding],
+      });
+
+      assert.deepEqual(await followUps(runtime, checkout), []);
+
+      const replies = (
+        await readFile(join(checkout, 'tool-replies.jsonl'), 'utf8')
+      )
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line).result);
+
+      assert.deepEqual(
+        replies.map((reply) => reply.isError === true),
+        fault === 'report-tool-retry' ? [true, false] : [false],
+      );
+
+      assert.equal(replies.at(-1).content[0].text, 'Recorded.');
+    });
+  }
+}
+
+test('a Claude plan review launches with the findings tool as its only MCP server', async (t) => {
+  const { checkout, outcome } = await launch(t, 'claude', 'report-tool');
+  await outcome(0);
+
+  const { argv } = JSON.parse(
+    await readFile(join(checkout, 'launched.json'), 'utf8'),
+  );
+
+  const { mcpServers } = JSON.parse(argv[argv.indexOf('--mcp-config') + 1]);
+  assert.deepEqual(Object.keys(mcpServers), ['witch']);
+  assert.match(mcpServers.witch.url, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
+  assert.match(mcpServers.witch.headers.Authorization, /^Bearer \S+$/);
+  assert.ok(argv.includes('--strict-mcp-config'));
+  assert.ok(argv.includes('mcp__witch__report_findings'));
+});
+
+test('a Codex plan review passes the MCP check with the findings server listed alone', async (t) => {
+  const { outcome } = await launch(t, 'codex', 'report-tool-listed');
+
+  assert.deepEqual(await outcome(0), {
+    planSha256,
+    runtime: 'codex',
+    model: model.codex,
+    status: 'completed',
+    findings: [finding],
+  });
+});
+
+for (const fault of ['report-tool-extra', 'report-tool-other-server'] as const)
+  test(`a Codex plan review fails when its MCP listing holds more than the findings tool (${fault})`, async (t) => {
+    const { outcome } = await launch(t, 'codex', fault);
+    const result = await outcome(1);
+    assert.equal(result.status, 'failed');
+    assert.match(result.reason, /Codex exposed MCP tools/);
+  });
+
+test('the Codex plan review prompt asks for the findings through the tool', async (t) => {
+  const { checkout, outcome } = await launch(t, 'codex', 'drifted-keys');
+  await outcome(0);
+
+  const [first] = (await readFile(join(checkout, 'prompts.jsonl'), 'utf8'))
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line) as { text: string }[]);
+
+  assert.ok(first![0]!.text.includes(findingsDelivery));
+});
 
 for (const runtime of ['claude', 'codex', 'opencode'] as const) {
   for (const [fault, reason] of [

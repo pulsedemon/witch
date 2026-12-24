@@ -1,5 +1,11 @@
 import process from 'node:process';
-import { closeSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  closeSync,
+  existsSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
 import { marker } from './native-markers.mjs';
 import { setInterval } from 'node:timers';
 
@@ -210,9 +216,51 @@ const retries = {
   'retry-then-completion': true,
 };
 
+/** a review thread whose config names the findings server calls it, with the item events Codex sends around each call. */
+async function callCodexFindings(notify, file) {
+  const server = JSON.parse(readFileSync(file('connect.json'), 'utf8')).params
+    .config?.mcp_servers?.witch;
+
+  if (!server || !existsSync(file('review-tool-calls.json'))) return;
+
+  const calls = JSON.parse(
+    readFileSync(file('review-tool-calls.json'), 'utf8'),
+  );
+
+  for (const [index, input] of calls.entries()) {
+    const item = {
+      type: 'mcpToolCall',
+      id: `report-${index}`,
+      server: 'witch',
+      tool: 'report_findings',
+      arguments: input,
+    };
+
+    const event = (method) =>
+      notify(method, { threadId: 'native-thread', turnId: 'turn-1', item });
+
+    event('item/started');
+
+    const response = await globalThis.fetch(server.url, {
+      method: 'POST',
+      headers: { ...server.http_headers, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: index,
+        method: 'tools/call',
+        params: { name: 'report_findings', arguments: input },
+      }),
+    });
+
+    appendFileSync(file('tool-replies.jsonl'), `${await response.text()}\n`);
+    event('item/completed');
+  }
+}
+
 /** a plan review's answer and completion, with the fault its mode names. */
-export function reviewAnswer(context) {
+export async function reviewAnswer(context) {
   const { mode, threadId, text, notify, send, finish, file } = context;
+  await callCodexFindings(notify, file);
   const fault = reviewEnvelope(mode, threadId);
 
   if (fault) send(fault);

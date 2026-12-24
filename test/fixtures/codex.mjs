@@ -1218,7 +1218,7 @@ for await (const line of lines) {
 
         finish('completed');
       } else {
-        reviewAnswer({
+        await reviewAnswer({
           mode,
           threadId: mainThreadId,
           text: readFileSync(file('review-reply.txt'), 'utf8'),

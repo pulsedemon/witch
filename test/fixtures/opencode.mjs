@@ -140,7 +140,38 @@ function stall(stage) {
   return true;
 }
 
-function run() {
+/** a reviewer given the findings tool calls it before its final message, as the model would. */
+async function callFindings(calls) {
+  const server = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT ?? '{}').mcp
+    ?.servers?.witch;
+
+  if (!server || !existsSync(calls)) return;
+
+  for (const [index, input] of JSON.parse(
+    readFileSync(calls, 'utf8'),
+  ).entries()) {
+    emit('session.tool.input.started', {
+      id: `report-${index}`,
+      name: 'witch_report_findings',
+    });
+
+    const reply = await globalThis.fetch(server.url, {
+      method: 'POST',
+      headers: { ...server.headers, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: index,
+        method: 'tools/call',
+        params: { name: 'report_findings', arguments: input },
+      }),
+    });
+
+    appendFileSync('tool-replies.jsonl', `${await reply.text()}\n`);
+    emit('session.tool.called', { id: `report-${index}`, input });
+  }
+}
+
+async function run() {
   if (local && mode === 'local-expired') {
     // the verified instance expires just before inference. with JIT the server
     // could silently substitute a short-context model and return a valid answer.
@@ -254,6 +285,7 @@ function run() {
   // a second prompt asks the reviewer to resend its findings
   if (prompts > 1) {
     emit('session.execution.started');
+    await callFindings('review-resend-tool-calls.json');
 
     emit('session.text.ended', {
       assistantMessageID: 'msg_3',
@@ -297,6 +329,8 @@ function run() {
   });
 
   // the model can end its turn on a message that holds only reasoning
+  await callFindings('review-tool-calls.json');
+
   if (mode === 'reasoning-only')
     emit('session.reasoning.ended', {
       assistantMessageID: 'msg_2',

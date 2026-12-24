@@ -29,7 +29,7 @@ test('a round whose brief fits, or that has no target to read from a file, keeps
 });
 
 test('an oversized round shows each copied target in one brief and every other target in all', () => {
-  // 7,000 bytes hold the ignored target and one copied target, 8,000 hold a second copied one
+  // 7,000 bytes hold the ignored target and one copied target, 9,000 hold a second copied one
   const limit = 7_000;
   const briefs = briefParts(input, copied, limit);
   assert.equal(briefs.length, 3);
@@ -45,7 +45,7 @@ test('an oversized round shows each copied target in one brief and every other t
     assert.equal(showing(briefs, letter), 1);
 
   assert.equal(showing(briefs, 'i'), 3);
-  assert.equal(briefParts(input, copied, 8_000).length, 2);
+  assert.equal(briefParts(input, copied, 9_000).length, 2);
 });
 
 test('a round no split brings under the limit keeps the one brief', () => {
