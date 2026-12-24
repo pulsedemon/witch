@@ -253,7 +253,6 @@ function run() {
 
   // a second prompt asks the reviewer to resend its findings
   if (prompts > 1) {
-    writeFileSync('resend-at', String(Date.now()));
     emit('session.execution.started');
 
     emit('session.text.ended', {
@@ -408,6 +407,9 @@ const server = createServer((request, response) => {
       if (stall(stage)) return;
 
       prompts++;
+
+      // before the response and any event, so the wrapper can't end the run ahead of it
+      if (stage === 'resend') writeFileSync('resend-at', String(Date.now()));
 
       if (mode === `pending-${stage}`) return run();
 

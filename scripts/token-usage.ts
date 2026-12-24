@@ -586,7 +586,7 @@ const local = new Map<
 for (const record of await ledger(
   join('opencode', usageFile),
   usageRecord.parse,
-  0,
+  Number.NEGATIVE_INFINITY,
 )) {
   const { model, at, requests, unmeasured, runtime } = record;
 
