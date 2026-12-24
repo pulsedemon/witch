@@ -1450,25 +1450,50 @@ test('a later agent-requested /review takes no room from a carried question, its
   );
 });
 
-test('an approval stripped across an agent-requested /review keeps its saved images while balancing', () => {
-  const context = transcriptContext(
-    [
-      { ...items[2]!, text: 'Deploy to staging?', reportRun: 'report' },
-      agentReview,
-      {
-        ...items[0]!,
-        text: 'Yes. Use the attached diagram. [Image #1]',
-        images: ['/tmp/diagram.png'],
-      },
-    ],
-    1000,
-    new Map(),
-    new HandoffReplies([], record('c', '/w', 'claude')),
-  );
+test('an approval stripped across an agent-requested /review keeps its saved images only while the whole row fits', () => {
+  const stripped = (path: string, budget: number) =>
+    transcriptContext(
+      [
+        { ...items[2]!, text: 'Deploy to staging?', reportRun: 'report' },
+        agentReview,
+        {
+          ...items[0]!,
+          text: 'Yes. Keep the schema stable. [Image #1]',
+          images: [path],
+        },
+      ],
+      budget,
+      new Map(),
+      new HandoffReplies([], record('c', '/w', 'claude')),
+    );
+
+  const instruction = 'Keep the schema stable. [Image #1]';
 
   assert.ok(
-    context.includes(
-      'User (saved images: ["/tmp/diagram.png"]): Use the attached diagram. [Image #1]',
+    stripped('/tmp/a.png', 1000).includes(
+      `User (saved images: ["/tmp/a.png"]): ${instruction}`,
     ),
+  );
+
+  const budget = cost(`User: ${instruction}`);
+  // a saved path longer than the room left
+  const tight = stripped(`/tmp/${'d'.repeat(60)}.png`, budget);
+  assert.ok(tight.includes(`User: ${instruction}`));
+});
+
+test('an oversized agent-requested /review leaves room for an older one that fits', () => {
+  const context = transcriptContext(
+    [
+      { ...items[0]!, text: 'Review the store.' },
+      agentReview,
+      { ...agentReview, id: 'long', text: `/review ${'src/a.ts '.repeat(15)}` },
+    ],
+    100,
+  );
+
+  inOrder(
+    context,
+    'User: Review the store.',
+    'claude asked Witch to run: /review a.ts',
   );
 });

@@ -922,7 +922,9 @@ export function transcriptContext(
       return;
     }
 
-    const remaining = userText(rows[index]!, rest);
+    // saved image paths go only where the whole row fits, so truncation spends the room on the instruction
+    const full = userText(rows[index]!, rest);
+    const remaining = full.length <= available ? full : 'User: ' + rest;
     resultTexts[index] = remaining;
 
     if (index === request) fillTruncating([index], resultTexts);
@@ -1007,10 +1009,9 @@ export function transcriptContext(
     resultTexts,
   );
 
-  fill(
-    remaining.filter((index) => command(rows[index]!)),
-    resultTexts,
-  );
+  for (const index of remaining)
+    if (command(rows[index]!) && resultTexts[index]!.length <= room())
+      keep(index, resultTexts[index]);
 
   if (balancing)
     balancing.questionIncluded =
