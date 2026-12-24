@@ -131,6 +131,7 @@ test.for([
   'Staging is ready. Reply [yes] to deploy.',
   'Staging is ready. Reply yes…',
   'Staging is ready. Reply yes。',
+  'Reply yes，then I will run the staging checks.',
 ])(
   'a phase transfer refuses a reply when a hidden report directive (%s) supersedes the visible question',
   (text) => {
@@ -144,6 +145,24 @@ test.for([
     assert.equal(transcriptContext(rows, 400, undefined, undefined, true), '');
   },
 );
+
+test('a phase transfer keeps the visible question when a hidden report mentions a past bracketed reply', () => {
+  const rows = [
+    { ...items[0]!, id: 'u1', text: 'Plan the deploy' },
+    { ...items[1]!, id: 'a1', text: 'Deploy to production?' },
+    {
+      ...items[2]!,
+      id: 'r',
+      reportRun: 'worker',
+      text: 'The last reply (yes) is in the audit log.',
+    },
+    { ...items[0]!, id: 'u2', text: 'Yes.' },
+  ];
+
+  const context = transcriptContext(rows, 400, undefined, undefined, true);
+  assert.match(context, /Deploy to production\?/);
+  assert.match(context, /User: Yes\./);
+});
 
 test('a phase transfer refuses a reply with trailing directions whose question cannot travel', () => {
   const rows = [

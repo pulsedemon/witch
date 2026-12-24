@@ -902,16 +902,18 @@ export function transcriptContext(
           if (/\b(?:not|never)\s+$|n['’]t\s+$/iu.test(cues.slice(0, index)))
             return false;
 
-          // unwrap the quoting and brackets around the answer and read any sentence end as a period; an answer
-          // list such as yes/no names its first answer
-          const answer = unfenced
-            .slice(index + cue.length)
-            .split('\n')[0]!
-            .replace(/["'“”‘’`*_~()[\]]/gu, '')
-            .replace(/[…。！．]/gu, '.')
-            .split('/')[0]!;
+          // the answer can be quoted, emphasized or bracketed and ends at any space or punctuation, as in "yes/no"
+          // or "yes，"; a bracketed answer, unlike "the last reply (yes) is logged", directs only from a clause start
+          const answer =
+            /^["'“”‘’`*_~]*(?<bracket>[([])?["'“”‘’`*_~]*(?:yes|no(?:pe)?|ok(?:ay)?|sure|go ahead|proceed|do it)(?=$|[\s\p{P}`~])/iu.exec(
+              unfenced.slice(index + cue.length),
+            );
 
-          return !!openingReply(answer, true);
+          return (
+            !!answer &&
+            (!answer.groups!.bracket ||
+              /(?:^|[.!?;:([]\s*)$/u.test(cues.slice(0, index)))
+          );
         },
       )
     );
