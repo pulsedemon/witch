@@ -577,6 +577,8 @@ function providerFamiliar(provider: FamiliarProvider) {
         await verify();
         checkDeadline?.();
         abort.signal.throwIfAborted();
+        // an aborted resend is dated by its own end, not the first response's
+        runEnded = undefined;
         // the stream can finish the resend before its POST returns. only an earlier failure should end the wait
         void client.prompt(session, resend, abort.signal).catch(ended.reject);
         await duringRun(ended.promise);

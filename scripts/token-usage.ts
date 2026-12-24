@@ -716,7 +716,7 @@ if (local.size) {
       'runs',
       'input',
       'output',
-      'steps without tokens',
+      'steps with incomplete tokens',
       'runs without tokens',
       'OpenRouter-equivalent USD',
     ],
@@ -727,14 +727,14 @@ if (local.size) {
       count(totals.output),
       count(totals.unmeasured),
       count(totals.emptyRuns),
-      rate === undefined
+      rate === undefined || !(totals.input + totals.output)
         ? '-'
         : `$${((totals.input + totals.output) * rate).toFixed(4)}`,
     ]),
   );
 
   console.log(
-    `\nLocal rows carry no OpenRouter charge. The estimate prices their recorded tokens at z-ai/glm-5.3-flash's observed blended rate over the runs in the whole ledger with a positive cost and complete telemetry (${rate === undefined ? 'no qualifying run' : `${usd(rate * 1e6)} per million tokens`}). The subscription runtimes are outside it.`,
+    `\nLocal rows carry no OpenRouter charge. The estimate prices their recorded tokens at z-ai/glm-5.3-flash's observed blended rate over the runs in the whole ledger with a positive cost and no unmeasured steps or missing costs (${rate === undefined ? 'no qualifying run' : `${usd(rate * 1e6)} per million tokens`}). The subscription runtimes are outside it.`,
   );
 }
 

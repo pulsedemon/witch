@@ -253,6 +253,7 @@ function run() {
 
   // a second prompt asks the reviewer to resend its findings
   if (prompts > 1) {
+    writeFileSync('resend-at', String(Date.now()));
     emit('session.execution.started');
 
     emit('session.text.ended', {

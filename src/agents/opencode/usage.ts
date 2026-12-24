@@ -52,7 +52,7 @@ const tokens = z
   })
   .refine(reported);
 
-/** the counters a local step still has when others are missing, which the wrapper's token cap already reads. */
+/** the counters a local step still has when others are missing. */
 const partial = z.object({
   tokens: z
     .object({

@@ -644,6 +644,7 @@ test('local runs join the token tables and price at the whole ledger rate of the
     },
     { at: inside(11), ...localRow, requests: 1, uncached: 2000, output: 400 },
     { at: inside(12), ...localRow },
+    { at: inside(12), ...localRow, model: 'qwen/qwen3.5-4b' },
     { at: before, ...localRow, requests: 1, uncached: 99999, output: 99999 },
   ];
 
@@ -655,6 +656,7 @@ test('local runs join the token tables and price at the whole ledger rate of the
     'local qwen/qwen3-coder-next 3 8K 0 2K 1K 0% 20%',
     'local familiar 3 8K 0 2K 1K 0% 20%',
     'qwen/qwen3-coder-next 3 10K 1K 2 1 $0.0068',
+    'qwen/qwen3.5-4b 1 0 0 0 1 -',
     'z-ai/glm-5.3-flash <$0.01 0 0 0',
   ])
     assert.ok(rows.includes(expected), stdout);

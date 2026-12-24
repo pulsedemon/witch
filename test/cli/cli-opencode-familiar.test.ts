@@ -551,6 +551,10 @@ test('a local findings resend counts reasoning toward its own response limit', a
   );
 
   assert.match(await readFile(f.report, 'utf8'), /7-token response limit/);
+  // the aborted resend is dated by its own end, not the first response's
+  const resentAt = Number(await readFile(join(f.work, 'resend-at'), 'utf8'));
+  const row = JSON.parse(await readFile(join(f.homes, 'usage.jsonl'), 'utf8'));
+  assert.ok(Date.parse(row.at) >= resentAt);
 });
 
 test('the saved local run deadline stops an unresponsive server with a failed report', async ({
