@@ -269,6 +269,7 @@ test('release aborts a running conversion, drops queued loads, and writes nothin
   const writes: string[] = [];
   const graphics = new Graphics((data) => writes.push(data));
   const conversions: Parameters<typeof childProcess.execFile>[] = [];
+  const converting = Promise.withResolvers<void>();
 
   t.onTestFinished(() => {
     vi.restoreAllMocks();
@@ -280,6 +281,8 @@ test('release aborts a running conversion, drops queued loads, and writes nothin
     if (conversions.push(call) > 1)
       call[3]?.(new Error('converted after release'), '', '');
 
+    converting.resolve();
+
     return new childProcess.ChildProcess();
   });
 
@@ -287,7 +290,7 @@ test('release aborts a running conversion, drops queued loads, and writes nothin
   syncBuiltinESMExports();
   graphics.rows(gif, '/', 80);
   graphics.rows(queued, '/', 80);
-  await vi.waitFor(() => assert.ok(conversions[0]));
+  await converting.promise;
   graphics.release();
   const [, args, options, finish] = conversions[0]!;
   assert.equal(options?.signal?.aborted, true);
@@ -371,6 +374,7 @@ test('a view while a check is reading the file queues another check, so a file c
   const writes: string[] = [];
   const graphics = new Graphics((data) => writes.push(data));
   const conversions: Parameters<typeof childProcess.execFile>[] = [];
+  const converting = Promise.withResolvers<void>();
 
   t.onTestFinished(() => {
     vi.restoreAllMocks();
@@ -385,6 +389,7 @@ test('a view while a check is reading the file queues another check, so a file c
       return execute(...call);
 
     conversions.push(call);
+    converting.resolve();
 
     return new childProcess.ChildProcess();
   });
@@ -394,7 +399,7 @@ test('a view while a check is reading the file queues another check, so a file c
   await loaded(graphics);
   await writeFile(path, 'half written');
   graphics.rows(path, directory, 100);
-  await vi.waitFor(() => assert.ok(conversions[0]));
+  await converting.promise;
   await writeFile(path, second);
   writes.length = 0;
   graphics.rows(path, directory, 100);
@@ -412,6 +417,7 @@ test('a view during a reload that succeeds sends the changed file once and frees
   const writes: string[] = [];
   const graphics = new Graphics((data) => writes.push(data));
   const conversions: Parameters<typeof childProcess.execFile>[] = [];
+  const converting = Promise.withResolvers<void>();
 
   t.onTestFinished(() => {
     vi.restoreAllMocks();
@@ -426,6 +432,7 @@ test('a view during a reload that succeeds sends the changed file once and frees
       return execute(...call);
 
     conversions.push(call);
+    converting.resolve();
 
     return new childProcess.ChildProcess();
   });
@@ -435,7 +442,7 @@ test('a view during a reload that succeeds sends the changed file once and frees
   await loaded(graphics);
   await writeFile(path, 'not yet a PNG');
   graphics.rows(path, directory, 100);
-  await vi.waitFor(() => assert.ok(conversions[0]));
+  await converting.promise;
   writes.length = 0;
   graphics.rows(path, directory, 100);
   const [, args, , finish] = conversions[0]!;
