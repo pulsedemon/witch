@@ -128,7 +128,10 @@ export class ForegroundDelivery {
     this.pendingPhase = {
       phase,
       source,
-      from: source.info.model,
+      from: selectedModel(
+        source,
+        this.host.current().sessions[source.info.agent],
+      ),
       target: target.id,
       generation: this.phaseGeneration,
     };
@@ -258,7 +261,11 @@ export class ForegroundDelivery {
 
             if (
               this.link.session !== source ||
-              !reportsModel(source.info.model, target)
+              !reportsModel(
+                source.info.model,
+                target,
+                source.usage.contextWindow,
+              )
             )
               return;
 
@@ -288,7 +295,7 @@ export class ForegroundDelivery {
             }
 
             // a balancing move closes the source, and the destination's placement confirms its own usage
-            if (!reportsModel(from, target))
+            if (from !== target)
               dispatchable = () =>
                 current() &&
                 (this.link.session !== source ||

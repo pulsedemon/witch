@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import type { AgentSession, ContextWindowChoice } from '../../agents/types.js';
+import type { AgentSession } from '../../agents/types.js';
 import { Refusal } from '../../errors.js';
 import type { SwitchHost } from '../runtime-switch.js';
+import type { ConversationRecord } from '../state.js';
 import { phaseRoom, phaseTarget, type WorkPhase } from './balancing.js';
 import {
   longContext,
   modelEffort,
-  reportsModel,
   row,
   type ModelSelection,
 } from './models.js';
@@ -51,7 +51,7 @@ export async function applyModel(
 
   if (
     current &&
-    !reportsModel(session.info.model, id) &&
+    selectedModel(session, previous) !== id &&
     (session.usage.account?.identity !==
       host.snapshot().accounts[agent]?.identity ||
       !phaseRoom(session.usage.account, selection, Date.now()) ||
@@ -108,20 +108,34 @@ export async function applyModel(
   };
 }
 
-/** the id that reselects the session's model at the window it runs on, which a bare Claude report can't name. */
+/**
+ * the id that reselects the session's model at the window it runs on, which a bare Claude report can't name.
+ * a known live window decides; the saved `maximum` counts only while it describes this same unfallen model.
+ */
 export function selectedModel(
   session: AgentSession,
-  saved: { contextWindow?: ContextWindowChoice } | undefined,
+  saved:
+    | Pick<
+        ConversationRecord['sessions'][string],
+        'contextWindow' | 'model' | 'modelBeforeFallback'
+      >
+    | undefined,
 ): string {
-  const { agent, model } = session.info;
-  const current = session.usage.contextWindow;
+  const { agent, model, modelBeforeFallback } = session.info;
 
-  return agent === 'claude' &&
-    (saved?.contextWindow === 'maximum' ||
-      model.endsWith('[1m]') ||
-      (current !== undefined && current >= 1_000_000))
-    ? longContext(model)
-    : model;
+  if (agent !== 'claude' || model.endsWith('[1m]')) return model;
+
+  const live = session.usage.contextWindow;
+
+  const maximum =
+    live === undefined
+      ? saved?.contextWindow === 'maximum' &&
+        saved.model === model &&
+        !saved.modelBeforeFallback &&
+        !modelBeforeFallback
+      : live >= 1_000_000;
+
+  return maximum ? longContext(model) : model;
 }
 
 export function phaseChoice(

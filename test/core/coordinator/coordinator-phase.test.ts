@@ -12,11 +12,12 @@ async function setup(
   t: TestContext,
   startCodex = false,
   realMemory = false,
-  /** `long` starts on a manual `[1m]` pick that the fixture reports bare, with the 1M window it runs on. */
+  /** `long` starts on a manual `[1m]` pick that the fixture reports bare, with the 1M window it runs on unless `window` says otherwise. */
   {
     long = false,
     on = 'executor',
-  }: { long?: boolean; on?: 'executor' | 'planner' } = {},
+    window = long ? 1_000_000 : 200000,
+  }: { long?: boolean; on?: 'executor' | 'planner'; window?: number } = {},
 ) {
   const listed = (ids: string[]) =>
     models(ids).map((m) => ({
@@ -32,7 +33,7 @@ async function setup(
 
   const h = await harness(
     t,
-    { usage: { account, contextWindow: long ? 1_000_000 : 200000 } },
+    { usage: { account, contextWindow: window } },
     realMemory ? coordinationFixture : undefined,
   );
 
@@ -550,3 +551,48 @@ for (const where of ['selection', 'save'] as const)
 
     assert.ok(!claude.inputs.some(({ prompt }) => /plan phase/.test(prompt)));
   });
+
+test('a [1m] phase target that Claude reports on a smaller window does not continue', async (t) => {
+  const { h, c, claude, planner } = await setup(t, false, false, {
+    long: true,
+  });
+
+  claude.onSend = async (prompt) => {
+    if (prompt.includes('plan phase')) return;
+
+    const { session } = claude.sessions.at(-1)!;
+    const selectModel = session.selectModel.bind(session);
+
+    session.selectModel = async (...args) => {
+      await selectModel(...args);
+      const usage = session.usage;
+
+      Object.defineProperty(session, 'usage', {
+        get: () => ({ ...usage, contextWindow: 200000 }),
+      });
+    };
+
+    assert.equal(await request(h, claude, 'plan'), 'yield');
+  };
+
+  await c.send('plan only');
+  assert.deepEqual(claude.selections.at(-1)![0], planner + '[1m]');
+  assert.ok(!claude.inputs.some(({ prompt }) => /plan phase/.test(prompt)));
+});
+
+test('a saved maximum window does not make a phase select the 1M id on a session that runs on less', async (t) => {
+  const { h, c, claude, planner } = await setup(t, false, false, {
+    long: true,
+    window: 200000,
+  });
+
+  claude.onSend = async (prompt) => {
+    if (prompt.includes('plan phase')) return;
+
+    assert.equal(await request(h, claude, 'plan'), 'yield');
+  };
+
+  await c.send('plan only');
+  assert.equal(claude.selections.at(-1)![0], planner);
+  assert.match(claude.inputs.at(-1)!.prompt, /plan phase/);
+});
