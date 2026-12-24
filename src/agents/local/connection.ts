@@ -1,8 +1,9 @@
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { z } from 'zod';
 import { interruptibleRead } from '../../core/review/review-files.js';
+import { launchable } from '../executable.js';
 import { instanceState } from './instances.js';
 import { localListWait, localModels, localServer } from './models.js';
 
@@ -85,7 +86,7 @@ export async function localDownloads(
   return models;
 }
 
-/** The allowlisted models LM Studio lists, in allowlist order, and why a launch would refuse each one's loaded instances. */
+/** The allowlisted models LM Studio lists, in allowlist order, and why a launch would refuse each one. */
 export interface LocalDiscovery {
   models: readonly string[];
   refused: Readonly<Record<string, string>>;
@@ -110,11 +111,19 @@ export async function checkLocalConnection(
       .filter(({ id }) => available.has(id))
       .map(({ id }) => id);
 
+    const cli = (process.env.PATH ?? '')
+      .split(delimiter)
+      .some((directory) => directory && launchable(join(directory, 'lms')));
+
     const refused = Object.fromEntries(
       models.flatMap((id) => {
         const state = instanceState(listed, id);
 
-        return 'refused' in state ? [[id, state.refused]] : [];
+        if ('refused' in state) return [[id, state.refused]];
+
+        return state.loaded || cli
+          ? []
+          : [[id, 'A cold local launch needs the LM Studio CLI on PATH.']];
       }),
     );
 

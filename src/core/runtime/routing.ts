@@ -152,7 +152,7 @@ export interface Catalog {
   /** runtimes that run read-only familiars on their listed models. */
   familiarOnly?: readonly string[];
   localPressure?: MemoryPressure;
-  /** why a launch would refuse a served local model's loaded instances, by model. Only automatic placement reads it, since a named model or rule gets the launch's own error. */
+  /** why a launch would refuse a served local model, by model. Only the automatic cheap lookup reads it; named models, rules and capacity fallback get the launch's own error. */
   localRefused?: Readonly<Record<string, string>>;
   /** installed runtimes routing can't offer, each with why and what would change it. */
   unavailable?: Readonly<Record<string, string>>;

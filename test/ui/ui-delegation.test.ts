@@ -835,7 +835,7 @@ test('the page names the automatic cheap investigation exception only while rout
   };
 
   const exception =
-    /^Automatic cheap investigations are the exception: they run on Qwen3 Coder Next first while macOS memory pressure is normal\.$/m;
+    /^Automatic cheap investigations also run on Qwen3 Coder Next first while macOS memory pressure is normal\.$/m;
 
   const planning =
     /Automatic planning at the cheap tier starts on opencode unless it ran out or a current reading shows it can't spend, and so does automatic investigation when Qwen3 Coder Next can't take it\./;
@@ -843,6 +843,7 @@ test('the page names the automatic cheap investigation exception only while rout
   const taken = page({});
   assert.match(taken, exception);
   assert.match(taken, planning);
+  assert.doesNotMatch(taken, /only explicit requests/);
   assert.match(page({ opencode: false }), exception);
 
   for (const [connected, policy] of [
@@ -853,6 +854,13 @@ test('the page names the automatic cheap investigation exception only while rout
       defaultPolicy,
     ],
     [{ local: ['qwen/qwen4-35b-a3b'] }, defaultPolicy],
+    [
+      {},
+      {
+        ...defaultPolicy,
+        work: { ...defaultPolicy.work, investigation: 'codex' },
+      },
+    ],
     [
       { local: [coder, 'qwen/qwen4-35b-a3b'] },
       {

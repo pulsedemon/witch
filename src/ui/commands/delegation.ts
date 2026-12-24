@@ -227,7 +227,11 @@ export function delegationPage(
   );
 
   const familiarOnly = hostedFamiliars(catalog).join(' or ');
-  const lookup = localLookupModel(policy, catalog);
+
+  const lookup =
+    ruleFor(policy, 'investigation') === 'auto'
+      ? localLookupModel(policy, catalog)
+      : undefined;
 
   // what capacity fallback can give local, from the check routing makes
   const capacity = (
@@ -261,7 +265,9 @@ export function delegationPage(
       ? 'explicit requests and can take read-only work without a rule when hosted capacity runs out'
       : takes.length > 0
         ? `explicit requests and can take ${new Intl.ListFormat('en').format(takes.map(({ label }) => label))} without a rule when hosted capacity runs out`
-        : `only explicit requests for read-only work, since ${why?.refused ?? ''}`;
+        : lookup
+          ? `explicit requests for read-only work, and no work without a rule when hosted capacity runs out, since ${why?.refused ?? ''}`
+          : `only explicit requests for read-only work, since ${why?.refused ?? ''}`;
 
   return [
     `With no rule, review requests a familiar on every runtime that drives conversations; other work ${policy.shiftAt === null ? 'is not moved for capacity' : 'balances remaining allowance, reset timing and active workload where their readings are known'}. Explicit rules set the intended placement.`,
@@ -276,10 +282,10 @@ export function delegationPage(
     ...families,
     ...(installed.includes('local')
       ? [
-          `local takes ${policy.shiftAt === null ? 'only explicit requests for read-only work' : localFallback}. It takes no effort setting and uses no account.`,
+          `local takes ${policy.shiftAt === null ? `${lookup ? '' : 'only '}explicit requests for read-only work` : localFallback}. It takes no effort setting and uses no account.`,
           ...(lookup
             ? [
-                `Automatic cheap investigations are the exception: they run on ${modelName(catalog, 'local', lookup)} first while macOS memory pressure is normal.`,
+                `Automatic cheap investigations also run on ${modelName(catalog, 'local', lookup)} first while macOS memory pressure is normal.`,
               ]
             : []),
         ]

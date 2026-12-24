@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
+import { chmod, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { beforeEach, onTestFinished, test, vi } from 'vitest';
 import * as discovery from '../../../src/agents/local/connection.js';
@@ -7,9 +7,23 @@ import { localHost } from '../../../src/agents/local/host.js';
 import * as hosted from '../../../src/agents/opencode/connection.js';
 import { checkConnections } from '../../../src/core/runtime/familiar-only.js';
 import { studioHome } from '../../fixtures/opencode-home.js';
+import { scratch } from '../../fixtures/scratch.js';
+
+/** A PATH holding an executable `lms`, or an empty one. */
+async function lmsOnPath(present: boolean) {
+  const bin = await scratch('witch-lms-');
+
+  if (present) {
+    await writeFile(join(bin, 'lms'), '#!/bin/sh\n');
+    await chmod(join(bin, 'lms'), 0o755);
+  }
+
+  vi.stubEnv('PATH', bin);
+}
 
 beforeEach(async () => {
   vi.stubEnv('HOME', await studioHome());
+  await lmsOnPath(true);
 
   onTestFinished(() => {
     vi.unstubAllEnvs();
@@ -51,6 +65,42 @@ test('discovery includes downloaded but unloaded models with JIT disabled', asyn
     ],
   ] as const)
     assert.deepEqual(await listed(undefined, serving([...ids])), wanted);
+});
+
+test('discovery refuses a cold launch only when lms is missing from PATH', async () => {
+  const listing = (async () =>
+    Response.json({
+      models: [
+        {
+          type: 'llm',
+          key: qwen,
+          max_context_length: 262_144,
+          loaded_instances: [],
+        },
+        {
+          type: 'llm',
+          key: laguna,
+          max_context_length: 262_144,
+          loaded_instances: [
+            { id: laguna, config: { context_length: 131_072 } },
+          ],
+        },
+      ],
+    })) as typeof fetch;
+
+  await lmsOnPath(false);
+
+  assert.deepEqual(await discovery.checkLocalConnection(undefined, listing), {
+    models: [qwen, laguna],
+    refused: { [qwen]: 'A cold local launch needs the LM Studio CLI on PATH.' },
+  });
+
+  await lmsOnPath(true);
+
+  assert.deepEqual(await discovery.checkLocalConnection(undefined, listing), {
+    models: [qwen, laguna],
+    refused: {},
+  });
 });
 
 test('discovery records why a launch would refuse a listed model, and nothing when it would load or reuse it', async () => {
