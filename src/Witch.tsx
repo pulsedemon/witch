@@ -375,6 +375,9 @@ export async function runWitch(
     },
   );
 
+  // Screen forgets every cell on a resize, and Ink skips the rows a wider or taller frame keeps, so their links would lose
+  // their targets. clearing first, ahead of Ink's own listener, makes the resized frame a full one
+  process.stdout.prependListener('resize', () => application.clear());
   process.stdout.write(captureMouse);
   // a closed terminal fails every write and may send SIGHUP; whichever comes first stops a running Claude `!`
   // command before anything awaits
