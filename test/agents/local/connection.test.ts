@@ -206,6 +206,7 @@ async function connections(
   cold: string[],
   pressure: 'normal' | 'warning',
   run: () => Promise<string>,
+  lookup = true,
 ) {
   vi.spyOn(hosted, 'checkOpencodeConnection').mockResolvedValue(true);
   vi.spyOn(localHost, 'pressure').mockResolvedValue(pressure);
@@ -222,7 +223,10 @@ async function connections(
   await chmod(join(bin, 'lms'), 0o755);
   const spy = vi.spyOn(localHost, 'run').mockImplementation(run);
 
-  return { result: await checkConnections(), calls: spy.mock.calls.length };
+  return {
+    result: await checkConnections(undefined, lookup),
+    calls: spy.mock.calls.length,
+  };
 }
 
 test('a cold Coder keeps its listing and carries the CLI refusal beside the loaded-instance ones', async () => {
@@ -258,6 +262,20 @@ test('the CLI is asked only for a cold Coder under normal pressure', async () =>
     assert.equal(calls, 0);
     vi.restoreAllMocks();
   }
+});
+
+test('a check made without the lookup never asks the CLI about a cold Coder', async () => {
+  const { result, calls } = await connections(
+    [coder],
+    'normal',
+    async () => {
+      throw new Error('unreachable');
+    },
+    false,
+  );
+
+  assert.deepEqual(result.localRefused, { [qwen]: 'context too short' });
+  assert.equal(calls, 0);
 });
 
 test('a stalled CLI inventory cannot hold back the connection result', async () => {

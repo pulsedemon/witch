@@ -71,8 +71,10 @@ export interface Connections {
   readonly localPressure?: MemoryPressure;
 }
 
+/** `lookup` asks for the cold launch check that only an automatic cheap investigation reads. */
 export async function checkConnections(
   signal?: AbortSignal,
+  lookup = true,
 ): Promise<Connections> {
   // Give the optional probe its own budget starting alongside discovery.
   const deadline = AbortSignal.timeout(500);
@@ -96,9 +98,8 @@ export async function checkConnections(
 
   const localPressure = local?.models.length ? await pressure : undefined;
 
-  // only the automatic cheap lookup reads a cold launch's refusal, and only while pressure is normal
   const cold =
-    localPressure === 'normal'
+    lookup && localPressure === 'normal'
       ? (local?.cold.filter((id) => id === localFamilies.coder) ?? [])
       : [];
 

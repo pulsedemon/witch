@@ -163,7 +163,7 @@ test('a cold launch is refused up front when the CLI is missing or its inventory
   assert.deepEqual(await pending, { [model]: 'timed out' });
 });
 
-test("the CLI runs from LM Studio's install directory when PATH lacks it, and a missing CLI says so", async () => {
+test("the CLI runs from LM Studio's install directory before PATH, and a missing CLI says so", async () => {
   const bin = await scratch('witch-path-');
   vi.stubEnv('PATH', bin);
 
@@ -172,15 +172,26 @@ test("the CLI runs from LM Studio's install directory when PATH lacks it, and a 
     /Install lms and put it on PATH/,
   );
 
-  const install = join(await studioHome(), '.lmstudio', 'bin');
-  await files.mkdir(install, { recursive: true });
-  await files.writeFile(join(install, 'lms'), '#!/bin/sh\necho "$@"\n');
-  await files.chmod(join(install, 'lms'), 0o755);
-  vi.stubEnv('HOME', join(install, '..', '..'));
+  const stub = async (directory: string, label: string) => {
+    await files.mkdir(directory, { recursive: true });
+
+    await files.writeFile(
+      join(directory, 'lms'),
+      `#!/bin/sh\necho "${label}$@"\n`,
+    );
+
+    await files.chmod(join(directory, 'lms'), 0o755);
+  };
+
+  await stub(bin, 'path ');
+  assert.equal((await localHost.run(['ls'], signal)).trim(), 'path ls');
+  const home = await studioHome();
+  await stub(join(home, '.lmstudio', 'bin'), 'install ');
+  vi.stubEnv('HOME', home);
 
   assert.equal(
     (await localHost.run(['ls', '--json'], signal)).trim(),
-    'ls --json',
+    'install ls --json',
   );
 });
 

@@ -68,12 +68,12 @@ export const localHost: LocalHost = {
 
     try {
       try {
-        return (await execute('lms', args, options)).stdout;
+        // first, so the cold launch check and the launch run one binary whatever PATH each shell has
+        return (await execute(lmsInstall(), args, options)).stdout;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
 
-        // a familiar's shell can lack the PATH entry LM Studio's installer adds elsewhere
-        return (await execute(lmsInstall(), args, options)).stdout;
+        return (await execute('lms', args, options)).stdout;
       }
     } catch (error) {
       signal.throwIfAborted();

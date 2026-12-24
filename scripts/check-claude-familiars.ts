@@ -225,7 +225,7 @@ coordination.router = router(
   coordinator,
   await DelegationStore.open(join(root, 'state/delegation')),
   (deadline) => coordination.routingDemand(deadline),
-  checkConnections,
+  (lookup) => checkConnections(undefined, lookup),
 );
 
 const application = render(

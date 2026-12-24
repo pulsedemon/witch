@@ -921,3 +921,50 @@ test('a policy that cannot be read refuses the route in the transcript as well a
     ),
   );
 });
+
+test('a cheap investigation asks for the cold lookup check and keeps its hosted route when local.json is unreadable, and other work never asks', async (t) => {
+  const f = await start(t.onTestFinished);
+  const coder = 'qwen/qwen3-coder-next';
+  const asked: boolean[] = [];
+
+  const route = (
+    read: () => Promise<Record<string, never>>,
+    action: Record<string, unknown>,
+  ) => {
+    f.coordination.router = router(
+      f.coordinator,
+      { read: async () => policy, local: { read } },
+      (deadline) => f.coordination.routingDemand(deadline),
+      async (lookup) => {
+        asked.push(lookup);
+
+        return {
+          opencode: true,
+          local: [coder],
+          localPressure: 'normal' as const,
+        };
+      },
+    );
+
+    return f.route(action);
+  };
+
+  const lookup = { work: 'investigation', tier: 'cheap' };
+  const readable = await route(async () => ({}), lookup);
+  assert.ok(readable.kind === 'route', JSON.stringify(readable));
+
+  assert.deepEqual(
+    readable.routes.map(({ runtime, model }) => `${runtime} ${model}`),
+    [`local ${coder}`],
+  );
+
+  const broken = await route(async () => {
+    throw new Error('local.json is unreadable.');
+  }, lookup);
+
+  assert.ok(broken.kind === 'route', JSON.stringify(broken));
+  assert.ok(broken.routes.every(({ runtime }) => runtime !== 'local'));
+  await route(async () => ({}), { work: 'investigation' });
+  await route(async () => ({}), { work: 'implementation', tier: 'cheap' });
+  assert.deepEqual(asked, [true, true, false, false]);
+});
