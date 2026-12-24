@@ -292,14 +292,14 @@ export class ForegroundDelivery {
             }
 
             // a balancing move closes the source, and the destination's placement confirms its own usage.
-            // the window is read again as the turn starts, so the source must still cover the one it had at dispatch
+            // the window is read again as the turn starts, and a read one that fell below the window the phase was requested on stops it
             const placed = () => this.link.session !== source;
 
             const covers = () =>
               reportsModel(source.info.model, target) &&
               (source.info.agent !== 'claude' ||
-                (source.usage.contextWindow !== undefined &&
-                  source.usage.contextWindow >= (window ?? 0)));
+                source.usage.contextWindow === undefined ||
+                source.usage.contextWindow >= (window ?? 0));
 
             dispatchable =
               from === target

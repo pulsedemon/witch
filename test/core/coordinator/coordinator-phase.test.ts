@@ -615,6 +615,35 @@ test('a 1M pick on a window capped below 1M keeps the [1m] id through a phase an
   assert.match(claude.inputs.at(-1)!.prompt, /plan phase/);
 });
 
+test('a phase whose window stays unread after the switch still continues', async (t) => {
+  const { h, c, claude, planner } = await setup(t, false, false, {
+    long: true,
+  });
+
+  claude.onSend = async (prompt) => {
+    if (prompt.includes('plan phase')) return;
+
+    const { session } = claude.sessions.at(-1)!;
+    const selectModel = session.selectModel.bind(session);
+
+    // the switch clears the reading and the read that follows fails
+    session.selectModel = async (...args) => {
+      await selectModel(...args);
+      const usage = session.usage;
+
+      Object.defineProperty(session, 'usage', {
+        get: () => ({ ...usage, contextWindow: undefined }),
+      });
+    };
+
+    assert.equal(await request(h, claude, 'plan'), 'yield');
+  };
+
+  await c.send('plan only');
+  assert.equal(claude.selections.at(-1)![0], planner + '[1m]');
+  assert.match(claude.inputs.at(-1)!.prompt, /plan phase/);
+});
+
 for (const form of ['bare', 'suffixed'] as const)
   test(`an effort-only phase whose window shrinks as the turn starts does not continue, reported ${form}`, async (t) => {
     const { h, c, claude, planner } = await setup(t, false, false, {
