@@ -640,6 +640,7 @@ test('local runs join the token tables and price at the whole ledger rate of the
       uncached: 6000,
       read: 2000,
       output: 600,
+      unmeasured: 1,
     },
     { at: inside(11), ...localRow, requests: 1, uncached: 2000, output: 400 },
     { at: inside(12), ...localRow },
@@ -653,7 +654,7 @@ test('local runs join the token tables and price at the whole ledger rate of the
   for (const expected of [
     'local qwen/qwen3-coder-next 3 8K 0 2K 1K 0% 20%',
     'local familiar 3 8K 0 2K 1K 0% 20%',
-    'qwen/qwen3-coder-next 3 10K 1K 1 $0.0068',
+    'qwen/qwen3-coder-next 3 10K 1K 1 1 $0.0068',
     'z-ai/glm-5.3-flash <$0.01 0 0 0',
   ])
     assert.ok(rows.includes(expected), stdout);
@@ -674,12 +675,12 @@ test('local runs join the token tables and price at the whole ledger rate of the
   const bare = await run(unpriced);
 
   assert.ok(
-    bare.rows.includes('qwen/qwen3-coder-next 3 10K 1K 1 -'),
+    bare.rows.includes('qwen/qwen3-coder-next 3 10K 1K 1 1 -'),
     bare.stdout,
   );
 
   assert.ok(
-    bare.rows.some((row) => row.includes('(no priced run yet)')),
+    bare.rows.some((row) => row.includes('(no qualifying run)')),
     bare.stdout,
   );
 });

@@ -574,7 +574,13 @@ const referenceRate = { usd: 0, tokens: 0 };
 
 const local = new Map<
   string,
-  { runs: number; emptyRuns: number; input: number; output: number }
+  {
+    runs: number;
+    emptyRuns: number;
+    unmeasured: number;
+    input: number;
+    output: number;
+  }
 >();
 
 for (const record of await ledger(
@@ -609,11 +615,13 @@ for (const record of await ledger(
     const totals = local.get(model) ?? {
       runs: 0,
       emptyRuns: 0,
+      unmeasured: 0,
       input: 0,
       output: 0,
     };
 
     totals.runs++;
+    totals.unmeasured += unmeasured;
     totals.input += record.uncached + record.write + record.read;
     totals.output += record.output;
 
@@ -708,6 +716,7 @@ if (local.size) {
       'runs',
       'input',
       'output',
+      'steps without tokens',
       'runs without tokens',
       'OpenRouter-equivalent USD',
     ],
@@ -716,6 +725,7 @@ if (local.size) {
       count(totals.runs),
       count(totals.input),
       count(totals.output),
+      count(totals.unmeasured),
       count(totals.emptyRuns),
       rate === undefined
         ? '-'
@@ -724,7 +734,7 @@ if (local.size) {
   );
 
   console.log(
-    `\nLocal rows carry no OpenRouter charge. The estimate prices their recorded tokens at z-ai/glm-5.3-flash's observed blended rate across the whole ledger (${rate === undefined ? 'no priced run yet' : `${usd(rate * 1e6)} per million tokens`}). The subscription runtimes are outside it.`,
+    `\nLocal rows carry no OpenRouter charge. The estimate prices their recorded tokens at z-ai/glm-5.3-flash's observed blended rate over the runs in the whole ledger with a positive cost and complete telemetry (${rate === undefined ? 'no qualifying run' : `${usd(rate * 1e6)} per million tokens`}). The subscription runtimes are outside it.`,
   );
 }
 
