@@ -644,6 +644,71 @@ test('a phase whose window stays unread after the switch still continues', async
   assert.match(claude.inputs.at(-1)!.prompt, /plan phase/);
 });
 
+test('an effort-only phase on a natively 1M session with a bare selection writes the bare id', async (t) => {
+  const { h, c, claude, planner } = await setup(t, false, false, {
+    on: 'planner',
+    window: 1_000_000,
+  });
+
+  claude.onSend = async (prompt) => {
+    if (prompt.includes('plan phase')) return;
+
+    assert.equal(await request(h, claude, 'plan'), 'yield');
+  };
+
+  await c.send('plan only');
+  assert.deepEqual(claude.selections.at(-1), [planner, 'high']);
+  assert.match(claude.inputs.at(-1)!.prompt, /plan phase/);
+});
+
+test('a native 1M window carries to the phase model of a bare selection as its [1m] id', async (t) => {
+  const { h, c, claude, planner } = await setup(t, false, false, {
+    window: 1_000_000,
+  });
+
+  claude.onSend = async (prompt) => {
+    if (prompt.includes('plan phase')) return;
+
+    assert.equal(await request(h, claude, 'plan'), 'yield');
+  };
+
+  await c.send('plan only');
+  assert.equal(claude.selections.at(-1)![0], planner + '[1m]');
+  assert.match(claude.inputs.at(-1)!.prompt, /plan phase/);
+});
+
+test('a phase that Claude reports on another model is not announced or continued', async (t) => {
+  const { h, c, claude } = await setup(t);
+
+  claude.onSend = async (prompt) => {
+    if (prompt.includes('plan phase')) return;
+
+    const { session } = claude.sessions.at(-1)!;
+    const info = Object.getOwnPropertyDescriptor(session, 'info')!.get!;
+    const selectModel = session.selectModel.bind(session);
+
+    session.selectModel = async (...args) => {
+      await selectModel(...args);
+
+      Object.defineProperty(session, 'info', {
+        get: () => ({ ...info.call(session), model: 'claude-other' }),
+      });
+    };
+
+    assert.equal(await request(h, claude, 'plan'), 'yield');
+  };
+
+  await c.send('plan only');
+
+  assert.ok(
+    !c.snapshot.items.some(
+      ({ kind, text }) => kind === 'notice' && text.startsWith('Changed '),
+    ),
+  );
+
+  assert.ok(!claude.inputs.some(({ prompt }) => /plan phase/.test(prompt)));
+});
+
 for (const form of ['bare', 'suffixed'] as const)
   test(`an effort-only phase whose window shrinks as the turn starts does not continue, reported ${form}`, async (t) => {
     const { h, c, claude, planner } = await setup(t, false, false, {
@@ -694,7 +759,7 @@ test('a bare Claude report names the model and its [1m] id', () => {
 });
 
 test.each([
-  ['a read 1M window', 1_000_000, {}, 'm[1m]'],
+  ['a read 1M window and no saved selection', 1_000_000, {}, 'm'],
   [
     'a read capped window over a saved 1M pick',
     900000,

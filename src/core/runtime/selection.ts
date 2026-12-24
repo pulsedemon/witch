@@ -51,6 +51,7 @@ export async function applyModel(
 
   if (
     current &&
+    id !== session.info.model &&
     selectedModel(session, previous) !== id &&
     (session.usage.account?.identity !==
       host.snapshot().accounts[agent]?.identity ||
@@ -109,8 +110,8 @@ export async function applyModel(
 }
 
 /**
- * the id that reselects the session's model at the window it runs on, which a bare Claude report can't name.
- * the `[1m]` id a reconnect would apply counts while no fallback has replaced it, and so does a native window of 1M.
+ * the id that reselects the session's model at the window it was selected at, which a bare Claude report can't name.
+ * the `[1m]` id a reconnect would apply counts while no fallback has replaced it.
  */
 export function selectedModel(
   session: AgentSession,
@@ -129,14 +130,11 @@ export function selectedModel(
     ? (saved.automatic.model ?? saved.model)
     : saved?.requestedModel;
 
-  const kept =
-    chosen === longContext(model) &&
+  return chosen === longContext(model) &&
     !saved?.modelBeforeFallback &&
-    !modelBeforeFallback;
-
-  const native = (session.usage.contextWindow ?? 0) >= 1_000_000;
-
-  return kept || native ? longContext(model) : model;
+    !modelBeforeFallback
+    ? chosen
+    : model;
 }
 
 export function phaseChoice(
@@ -161,10 +159,12 @@ export function phaseChoice(
   )
     return;
 
-  // a session already at 1M keeps 1M on the phase model's `[1m]` form, even when only the effort changes
+  // a session selected at 1M keeps 1M on the phase model's `[1m]` form, even when only the effort changes.
+  // a native 1M window carries over only to another model, since a bare same-model write keeps Claude's cached reading
   if (
     agent === 'claude' &&
-    selectedModel(session, conversation.sessions[agent]).endsWith('[1m]')
+    (selectedModel(session, conversation.sessions[agent]).endsWith('[1m]') ||
+      (choice.id !== id && (session.usage.contextWindow ?? 0) >= 1_000_000))
   )
     return { ...choice, automatic: true, id: longContext(choice.id) };
 

@@ -291,6 +291,8 @@ export class ForegroundDelivery {
               return;
             }
 
+            if (!reportsModel(source.info.model, target)) return;
+
             // a balancing move closes the source, and the destination's placement confirms its own usage.
             // the window is read again as the turn starts, and a read one that fell below the window the phase was requested on stops it
             const placed = () => this.link.session !== source;
