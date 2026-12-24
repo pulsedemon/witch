@@ -3,16 +3,22 @@ import { useEffect, useInsertionEffect, useLayoutEffect, useRef } from 'react';
 import { useStdin, useStdout } from 'ink';
 import type { ElementMetrics } from 'ink';
 
-/** button reports and all motion, with SGR coordinates. Shift+drag still selects text natively. */
-export const captureMouse = '\u001b[?1003h\u001b[?1006h';
-export const releaseMouse = '\u001b[?1006l\u001b[?1003l';
+/**
+ * button reports and all motion, with SGR coordinates, and whether the pane can be seen, which an unfocused split still
+ * can. Shift+drag still selects text natively.
+ */
+export const captureMouse = '\u001b[?1003h\u001b[?1006h\u001b[?2033h';
+export const releaseMouse = '\u001b[?2033l\u001b[?1006l\u001b[?1003l';
+/** asks for one visibility report. */
+const askVisibility = '\u001b[?998n';
+const recheckVisibility = 2000;
 /** how long after a press another on its cell still counts with it, as a double or triple click. */
 const repeatWithin = 500;
 // eslint-disable-next-line no-control-regex
-const report = /\u001b\[<(\d+);(\d+);(\d+)([Mm])/g;
+const report = /\u001b\[<(\d+);(\d+);(\d+)([Mm])|\u001b\[\?999;(\d+)n/g;
 // reject each Escape run once to keep non-mouse input linear
 // eslint-disable-next-line no-control-regex
-const partial = /(?<!\u001b)\u001b+\[?$|\u001b\[<[\d;]*$/;
+const partial = /(?<!\u001b)\u001b+\[?$|\u001b\[[<?][\d;]*$/;
 
 export interface Cell {
   /** zero-based cell. */
@@ -42,6 +48,7 @@ interface Source {
  * or motion with no button held cancelled the press.
  * vertical wheel steps emit `wheel` with the row delta (-1 up, 1 down) and cell.
  * other reports emit `hover` with the cell and whether no button is held.
+ * visibility reports emit `visible` with whether the pane may be seen, which any state but 2, not visible, allows.
  * ambiguous escape prefixes wait 20 ms for mouse input before reaching Ink.
  */
 export class MouseInput extends EventEmitter {
@@ -99,7 +106,7 @@ export class MouseInput extends EventEmitter {
     let data = this.pending + chunk;
     this.pending = partial.exec(data)?.[0] ?? '';
 
-    if (this.pending && !this.pending.includes('<')) {
+    if (this.pending && !/[<?]/.test(this.pending)) {
       this.escapeTimer = setTimeout(() => {
         this.escapeTimer = undefined;
         this.text += this.pending;
@@ -120,7 +127,14 @@ export class MouseInput extends EventEmitter {
       // the keys before a report reach Ink first, so a Cmd+C after a drag in the same read copies what it selected
       if (this.text) this.emit('readable');
 
-      const [, code, x, y, kind] = match;
+      const [, code, x, y, kind, visibility] = match;
+
+      if (visibility) {
+        this.emit('visible', visibility !== '2');
+
+        continue;
+      }
+
       // without the Shift, Alt and Ctrl bits; Ghostty reports Cmd+click as a plain click
       const button = Number(code) & ~0b11100;
       const cell = { column: Number(x) - 1, row: Number(y) - 1 };
@@ -175,6 +189,38 @@ export class MouseInput extends EventEmitter {
 
     if (this.text) this.emit('readable');
   }
+}
+
+/**
+ * holds animations while the terminal reports the pane hidden. it asks every 2 seconds, so the next answer corrects a
+ * report lost to a split read or taken from pasted text, and a pane whose terminal leaves a question unanswered shows.
+ */
+export function followVisibility(
+  input: MouseInput,
+  write: (data: string) => void,
+  hold: (held: boolean) => void,
+): () => void {
+  let answered = true;
+
+  const visible = (shown: boolean) => {
+    answered = true;
+    hold(!shown);
+  };
+
+  const recheck = setInterval(() => {
+    if (!answered) hold(false);
+
+    answered = false;
+    write(askVisibility);
+  }, recheckVisibility);
+
+  recheck.unref();
+  input.on('visible', visible);
+
+  return () => {
+    input.off('visible', visible);
+    clearInterval(recheck);
+  };
 }
 
 function useMouse<T extends unknown[]>(
