@@ -852,11 +852,37 @@ export function transcriptContext(
       (url) => (/[?？]$/u.test(url) ? '?' : ' '),
     );
 
+    // a fenced example asks nothing; a fence closes only on its own character, at least as long
+    const unfenced = prose
+      .replace(
+        /^ {0,3}(([`~])\2{2,})[^\n]*(?:\n[\s\S]*?)?(?:\n {0,3}\1\2*[ \t]*(?=\n|$)|$(?![\s\S]))/gmu,
+        ' ',
+      )
+      .replace(/```[\s\S]*?(?:```|$)/gu, ' ');
+
+    // a cue inside inline code is an example, though the answer after a cue can be quoted as code
+    const cues = unfenced.replace(/`[^`\n]*`/gu, (code) =>
+      'x'.repeat(code.length),
+    );
+
     return (
-      // a `?` in code, such as `port ?? 3000`, asks nothing; a reply directive can quote its answer as code
-      /[?？]/u.test(prose.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/gu, ' ')) ||
-      /\breply\s+(?:with\s+)?["'“‘`*_~]*(?:yes|no)(?![\p{L}\p{N}])/iu.test(
-        prose,
+      // a `?` in code, such as `port ?? 3000`, asks nothing
+      /[?？]/u.test(unfenced.replace(/`[^`\n]*`/gu, ' ')) ||
+      // a directive names any answer the queue accepts as a reply
+      [...cues.matchAll(/\breply\s+(?:with\s+)?/giu)].some(
+        ({ 0: cue, index }) => {
+          if (/\b(?:not|never)\s+$|n['’]t\s+$/iu.test(cues.slice(0, index)))
+            return false;
+
+          // unwrap the quoting around the answer; an answer list such as yes/no names its first answer
+          const answer = unfenced
+            .slice(index + cue.length)
+            .split('\n')[0]!
+            .replace(/["'“”‘’`*_~]/gu, '')
+            .split('/')[0]!;
+
+          return !!openingReply(answer, true);
+        },
       )
     );
   };

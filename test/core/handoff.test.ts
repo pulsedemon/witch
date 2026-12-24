@@ -1376,6 +1376,7 @@ test('an agent-requested /review between a question and its reply keeps them pai
       { ...items[1]!, text: question },
       agentReview,
       { ...items[0]!, text: reply },
+      { ...items[1]!, id: 'progress', text: 'Deploying the migration now.' },
     ],
     cost(`User: ${reply}`) + cost(`claude: ${question}`),
   );
