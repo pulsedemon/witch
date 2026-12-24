@@ -71,6 +71,30 @@ test('an unfinished native run that drops a parked typed refusal keeps the queue
   assert.equal(h.coordinator.snapshot.queueOwned, false);
 });
 
+test('an unfinished native run that drops a parked typed refusal holds its report for the next prompt', async (t) => {
+  const h = await refused(t);
+  const emit = h.claude.sessions.at(-1)!.options.onEvent;
+  const release = h.coordinator.holdPromptDelivery();
+
+  try {
+    assert.equal(await h.coordinator.review('plan.md'), 'parked');
+    emit({ type: 'running', running: true });
+  } finally {
+    release();
+  }
+
+  const sent = h.claude.inputs.length;
+  emit({ type: 'running', running: false, run: 'unfinished' });
+  await settled(h);
+  assert.equal(h.claude.inputs.length, sent);
+  assert.equal(h.codex.inputs.length, 0);
+  await h.coordinator.send('Next');
+  await settled(h);
+  const next = h.claude.inputs.at(-1)!;
+  assert.equal(next.prompt, 'Next');
+  assert.ok(reports(next).includes(h.correctionReports()[0]!));
+});
+
 test('a typed review hands the refused correction to Codex once without requesting another review', async (t) => {
   const h = await refused(t);
   assert.equal(await typed(h), 'parked');
@@ -281,18 +305,24 @@ test('Escape releases a typed review and its queue before checkout cleanup', asy
     assert.equal(await reviewing, false);
     assert.equal(interrupted.mock.calls.length, 1);
     native.resolve();
-    await stopping;
+    release.reject(new Error('checkout cleanup failed'));
+    // the stop joins the cleanup and reports its failure
+    await assert.rejects(stopping, /checkout cleanup failed/);
     await settled(h);
     assert.equal(h.rounds.length, 0);
     assert.equal(h.claude.inputs.length, 0);
     assert.equal(h.codex.inputs.length, 0);
     assert.equal(h.coordinator.snapshot.queueOwned, false);
 
-    assert.deepEqual(
-      h.coordinator.unqueue(h.coordinator.snapshot.conversation!.id, 'Queued'),
-      ['Queued'],
+    await h.coordinator['delivery'].familiarReport(
+      h.coordinator.snapshot.conversation!,
+      'scout',
+      'found it',
+      new AbortController().signal,
+      'Familiar report',
     );
 
+    // the next typed review continues through the hold, which keeps the queue and the report for the user
     assert.equal(await typed(h), 'parked');
     await settled(h);
 
@@ -300,55 +330,88 @@ test('Escape releases a typed review and its queue before checkout cleanup', asy
       h.codex.inputs.map(({ purpose }) => purpose),
       ['review-continuation'],
     );
+
+    assert.deepEqual(h.coordinator.snapshot.queue, ['Queued']);
+    assert.equal(h.coordinator.snapshot.queueOwned, false);
+
+    assert.ok(
+      ![...h.claude.inputs, ...h.codex.inputs].some((input) =>
+        reports(input).includes('found it'),
+      ),
+    );
   } finally {
     native.resolve();
     release.reject(new Error('checkout cleanup failed'));
   }
-
-  await when(h.coordinator, () =>
-    h.notices().includes('Review HEAD cleanup failed: checkout cleanup failed'),
-  );
 });
 
-test('an unread typed correction keeps its report through the exhausted source exit', async (t) => {
+for (const escaped of [false, true])
+  test(`an unread typed correction keeps its report through the exhausted source exit${escaped ? ' after an Escape' : ''}`, async (t) => {
+    const h = await refused(t);
+
+    // an earlier Escape holds automatic work, but not the typed review's background refusal
+    if (escaped) await h.coordinator.interrupt();
+
+    const { session, options } = h.claude.sessions.at(-1)!;
+    const send = session.send.bind(session);
+
+    vi.spyOn(session, 'send').mockImplementationOnce(async (...args) => {
+      const result = await send(...args);
+      options.onEvent({ type: 'running', running: true });
+      options.onEvent({ type: 'exhausted', limit: result.limit });
+      await session.close();
+
+      return {
+        ...result,
+        inputUnread: true,
+        limit: undefined,
+        familiarReportDelivery: 'unread',
+      };
+    });
+
+    const release = h.coordinator.holdPromptDelivery();
+    const reviewing = h.coordinator.review('plan.md');
+
+    await when(h.coordinator, () =>
+      h.notices().some((line) => line.includes(usageStop)),
+    );
+
+    options.onEvent({ type: 'closed' });
+    assert.equal(await reviewing, 'parked');
+    await settled(h);
+    assert.equal(h.codex.inputs.length, 0);
+    release();
+    await settled(h);
+
+    assert.deepEqual(
+      h.codex.inputs.map(({ purpose }) => purpose),
+      ['review-continuation'],
+    );
+
+    checkOutcome(h, h.codex.inputs[0]!);
+  });
+
+test('a background refusal taken through an Escape hold switches nothing when the correction completes', async (t) => {
   const h = await refused(t);
+  await h.coordinator.interrupt();
+  h.claude.exhaust = () => false;
   const { session, options } = h.claude.sessions.at(-1)!;
   const send = session.send.bind(session);
 
   vi.spyOn(session, 'send').mockImplementationOnce(async (...args) => {
-    const result = await send(...args);
-    options.onEvent({ type: 'running', running: true });
-    options.onEvent({ type: 'exhausted', limit: result.limit });
-    await session.close();
+    options.onEvent({ type: 'exhausted', limit: { window: '7D' } });
 
-    return {
-      ...result,
-      inputUnread: true,
-      limit: undefined,
-      familiarReportDelivery: 'unread',
-    };
+    return send(...args);
   });
 
-  const release = h.coordinator.holdPromptDelivery();
-  const reviewing = h.coordinator.review('plan.md');
-
-  await when(h.coordinator, () =>
-    h.notices().some((line) => line.includes(usageStop)),
-  );
-
-  options.onEvent({ type: 'closed' });
-  assert.equal(await reviewing, 'parked');
+  await typed(h);
   await settled(h);
+  assert.equal(h.coordinator['runtimes'].backgroundPending, false);
+  await h.coordinator.send('Next');
+  await settled(h);
+  assert.equal(h.coordinator.snapshot.conversation!.agent, 'claude');
+  assert.equal(h.claude.inputs.at(-1)!.prompt, 'Next');
   assert.equal(h.codex.inputs.length, 0);
-  release();
-  await settled(h);
-
-  assert.deepEqual(
-    h.codex.inputs.map(({ purpose }) => purpose),
-    ['review-continuation'],
-  );
-
-  checkOutcome(h, h.codex.inputs[0]!);
 });
 
 test('queued input waits for the typed switch to recheck the checkout after memory recovery', async (t) => {

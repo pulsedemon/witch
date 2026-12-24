@@ -492,11 +492,7 @@ export class RuntimeSwitch {
         return false;
 
       // a native run can take the source during the checkout read. retry that read on delivery's next wake.
-      if (
-        request.review?.recheck &&
-        !request.background &&
-        holdsForNativeRun(this.host.snapshot())
-      ) {
+      if (request.review?.recheck && holdsForNativeRun(this.host.snapshot())) {
         request.waiting = true;
 
         return false;

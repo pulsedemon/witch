@@ -34,6 +34,7 @@ export class ReviewAdmission {
   pending?: PendingCapture & { resumed?: true };
   readonly captures = new ReviewCaptures();
   private typedStop?: AbortController;
+  private correcting = false;
 
   constructor(
     private readonly host: DeliveryHost,
@@ -45,7 +46,8 @@ export class ReviewAdmission {
     private readonly delivery: Pick<
       PromptDelivery,
       | 'reviewTurns'
-      | 'parkTyped'
+      | 'parkReview'
+      | 'dropHeldSwitch'
       | 'automaticHeld'
       | 'dropReviewRequest'
       | 'holdPromptDelivery'
@@ -58,6 +60,10 @@ export class ReviewAdmission {
 
   get readingTyped(): boolean {
     return !!this.typedStop;
+  }
+
+  get typedCorrecting(): boolean {
+    return this.correcting && !this.host.cancelled();
   }
 
   stopTyped(reason: Error): void {
@@ -100,11 +106,15 @@ export class ReviewAdmission {
 
             if (!stop.signal.aborted) await rounds();
           }),
-        turn: (correction, delivered) => {
+        turn: async (correction, delivered) => {
           // a failed binding leaves the review local, including any usage refusal.
-          correction.continues = !!binding;
+          correction.continues = this.correcting = !!binding;
 
-          return reviewTurns.correction(correction, delivered);
+          try {
+            return await reviewTurns.correction(correction, delivered);
+          } finally {
+            this.correcting = false;
+          }
         },
         retain: (text) => {
           if (parked) parked.outcome.push(text);
@@ -120,7 +130,7 @@ export class ReviewAdmission {
             refusal,
           };
 
-          this.delivery.parkTyped(parked);
+          this.delivery.parkReview(parked);
         },
       });
     } finally {
@@ -132,6 +142,10 @@ export class ReviewAdmission {
         this.delivery.dropReviewRequest('the work was stopped');
         this.host.failed(true);
       }
+
+      // a background refusal taken through an earlier Escape's hold serves only a parked correction
+      if (!parked && this.delivery.automaticHeld)
+        this.delivery.dropHeldSwitch();
     }
 
     return parked && this.continuing() === parked ? 'parked' : settled;
@@ -144,9 +158,9 @@ export class ReviewAdmission {
       stopped,
     );
 
-    // Escape releases the command immediately. Git cleanup can still fail after the stop deadline.
+    // the abort releases the command at once; a stop or shutdown joins the Git cleanup until its deadline
     const { failed, settled } = this.cleanupNotices(id);
-    void cleanup.catch(failed).finally(settled);
+    this.captures.track(id, cleanup, failed, settled);
 
     return interruptibleRead(() => value, signal).catch(() => undefined);
   }

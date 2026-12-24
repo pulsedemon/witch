@@ -331,7 +331,7 @@ export class Coordinator {
         snapshot,
         cancelled: () => this.cancelled,
         exhausted: (session, limit) => {
-          if (this.delivery.automaticHeld || this.pauses.held || this.closed)
+          if (this.delivery.exhaustionHeld || this.pauses.held || this.closed)
             return;
 
           this.runtimes.backgroundExhausted(session, limit);

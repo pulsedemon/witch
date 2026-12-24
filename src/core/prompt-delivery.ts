@@ -333,9 +333,11 @@ export class PromptDelivery {
     const continuing = this.continuing;
     this.continuing = undefined;
 
-    // a refusal the drain hasn't taken yet still holds the queue for the switch
-    if (continuing?.refusal || this.runtimes.reviewSwitchWaiting)
+    // a refusal the drain hasn't taken yet leaves the source exhausted, so the queue and reports wait for the user
+    if (continuing?.refusal || this.runtimes.reviewSwitchWaiting) {
       this.relinquished = true;
+      this.automaticHeld = true;
+    }
 
     if (this.runtimes.reviewSwitchWaiting) this.runtimes.haltExhaustion();
 
@@ -402,14 +404,13 @@ export class PromptDelivery {
     return this.automaticReady() && !this.host.snapshot().queue.length;
   }
 
-  parkTyped(review: BoundReview): void {
-    this.parkReview(review);
+  dropHeldSwitch(): void {
+    if (this.runtimes.backgroundPending) this.runtimes.haltExhaustion();
+  }
 
-    // an explicit review can follow an earlier Escape without a prompt between them.
-    if (!this.host.cancelled()) {
-      this.automaticHeld = false;
-      this.relinquished = false;
-    }
+  /** a typed correction's background refusal still starts its switch under an earlier Escape's hold. */
+  get exhaustionHeld(): boolean {
+    return this.automaticHeld && !this.admission.typedCorrecting;
   }
 
   private async runReviewRequest(): Promise<boolean> {
@@ -543,7 +544,7 @@ export class PromptDelivery {
       // a successor shares the first switch even if memory recovery started a new drain
       phase: resumed ? 'resumed' : 'initial',
       current: () =>
-        !this.automaticHeld &&
+        (continuation.typed || !this.automaticHeld) &&
         this.continuing === continuation &&
         !this.revokedReview(),
       prepare: bound,
@@ -553,7 +554,7 @@ export class PromptDelivery {
     return true;
   }
 
-  private parkReview(continuation: BoundReview) {
+  parkReview(continuation: BoundReview): void {
     this.feedback.reviewParked();
     this.repair.reviewParked();
     this.continuing = continuation;
@@ -561,7 +562,15 @@ export class PromptDelivery {
 
   /** recheck the binding after delivery holds, since a stop or /clear can drop the continuation. a queued prompt can restore the branch or claim, so the binding is judged only once the queue has drained. */
   private async continueReview(continuation: BoundReview): Promise<boolean> {
-    if (!this.automaticTurnReady()) return false;
+    const { typed } = continuation;
+
+    const ready = () =>
+      typed
+        ? this.automaticReady(true) &&
+          (this.relinquished || !this.host.snapshot().queue.length)
+        : this.automaticTurnReady();
+
+    if (!ready()) return false;
 
     const { handoff } = continuation;
 
@@ -571,7 +580,7 @@ export class PromptDelivery {
     if (this.continuing !== continuation) return true;
 
     // an operation begun during the read, such as /clear, drops the continuation itself once it has forgotten the old inbox
-    if (!this.automaticTurnReady()) return false;
+    if (!ready()) return false;
 
     const { id, cwd } = this.host.current();
 
@@ -603,8 +612,14 @@ export class PromptDelivery {
           check &&
           (() => this.reviewPreflights.run(id, check, this.openConversation)),
         pending: () => !continuation.typed && !!this.host.reviews.requested,
-        inputWaiting: () =>
-          reviewInputWaiting(this.host.snapshot(), this.arriving),
+        inputWaiting: () => {
+          const { queue, skills } = this.host.snapshot();
+          // a queue Escape returned waits for the user, not for the typed review
+          const waiting = typed && this.relinquished ? [] : queue;
+
+          return reviewInputWaiting({ queue: waiting, skills }, this.arriving);
+        },
+        ...(typed && { throughHold: true }),
         review,
         repair: review ? undefined : this.repair.reviewBinding(),
         refused: (error) => this.stopNotice(continuation, error || unbound),
@@ -751,7 +766,12 @@ export class PromptDelivery {
     const owner = this.host.record()?.id;
     const checked = this.reviewPreflights.get(owner)?.checked;
     const deadline = stopDeadline(options.deadline);
-    const captures = this.admission.captures.stopping(owner, deadline);
+    const { captures: all } = this.admission;
+
+    const captures = this.host.closed()
+      ? all.closing(deadline)
+      : all.stopping(owner, deadline);
+
     const { phase, waitingForUsage } = this.host.snapshot();
 
     // dropping a parked review can publish idle before an earlier admission finishes.
@@ -1106,7 +1126,7 @@ export class PromptDelivery {
       !this.host.snapshot().queue.length &&
       !this.runtimes.backgroundPending &&
       !(
-        this.automaticReady() &&
+        this.automaticReady(!!this.continuing?.typed) &&
         (this.turns.reports.pending.length > 0 ||
           this.answerReady() ||
           this.reviewWaiting ||
@@ -1156,7 +1176,10 @@ export class PromptDelivery {
       !this.runtimes.awaitingRecovery &&
       !this.pauses.held &&
       !this.host.snapshot().error &&
-      this.idleForAutomaticWork(() => this.host.current().id)
+      this.idleForAutomaticWork(
+        () => this.host.current().id,
+        !!this.continuing?.typed,
+      )
     );
   }
 
@@ -1217,14 +1240,23 @@ export class PromptDelivery {
           continue;
         }
 
-        if (!this.host.snapshot().queue.length) {
-          if (!this.automaticReady()) return;
+        const queued = this.host.snapshot().queue.length > 0;
+        const typed = !!this.continuing?.typed;
+
+        if (!queued || (typed && this.relinquished)) {
+          // the user's typed review continues through an earlier Escape's hold, and ahead of a queue Escape returned to the user
+          if (!this.automaticReady(typed)) return;
 
           const answers = `answer ${this.answerable().join(' ')}`;
           let ran: boolean;
           const nextReport = this.turns.reports.pending[0];
 
-          if (nextReport && attemptedReport !== nextReport) {
+          if (
+            !queued &&
+            !this.automaticHeld &&
+            nextReport &&
+            attemptedReport !== nextReport
+          ) {
             attemptedReport = nextReport;
 
             await this.host.operate(async () => {
@@ -1236,7 +1268,7 @@ export class PromptDelivery {
             });
 
             ran = this.turns.reports.pending[0] !== nextReport;
-          } else if (this.answerReady() && !tried.has(answers)) {
+          } else if (!queued && this.answerReady() && !tried.has(answers)) {
             tried.add(answers);
             ran = await this.runAutomatic(() => this.turns.answerPeers());
           } else if (!tried.has('review') && this.reviewWaiting) {
@@ -1356,7 +1388,8 @@ export class PromptDelivery {
     return run().finally(() => this.host.publish({ automatic: false }));
   }
 
-  automaticReady(): boolean {
+  /** `typed` lets the user's typed review through an earlier Escape's hold. */
+  automaticReady(typed = false): boolean {
     const record = this.host.record();
 
     return (
@@ -1366,16 +1399,19 @@ export class PromptDelivery {
       !!record &&
       // an admission rechecks this before dispatch, so a native run that started meanwhile holds it too
       !holdsForNativeRun(this.host.snapshot()) &&
-      this.idleForAutomaticWork(() => record.id)
+      this.idleForAutomaticWork(() => record.id, typed)
     );
   }
 
-  private idleForAutomaticWork(conversation: () => string): boolean {
+  private idleForAutomaticWork(
+    conversation: () => string,
+    typed = false,
+  ): boolean {
     return (
       this.host.snapshot().phase === 'idle' &&
       !this.host.task() &&
       !this.admissions &&
-      !this.automaticHeld &&
+      (typed || !this.automaticHeld) &&
       !this.host.opening() &&
       !this.host.closed() &&
       // a pause the first read missed would otherwise let automatic work through

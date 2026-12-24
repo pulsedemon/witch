@@ -119,15 +119,23 @@ export class ReviewCaptures {
   }
 
   stopping(id: string | undefined, deadline: number) {
-    const captures = [...this.owners].filter(([, owner]) => owner === id);
+    return this.join(
+      [...this.owners].flatMap(([cleanup, owner]) =>
+        owner === id ? [cleanup] : [],
+      ),
+      deadline,
+    );
+  }
 
-    for (const [cleanup] of captures) this.joined.add(cleanup);
+  /** shutdown joins the cleanup of every conversation, including one left while its cleanup ran. */
+  closing(deadline: number) {
+    return this.join([...this.owners.keys()], deadline);
+  }
 
-    if (captures.length)
-      return beforeDeadline(
-        joinStops(captures.map(([cleanup]) => cleanup)),
-        deadline,
-      );
+  private join(captures: Promise<void>[], deadline: number) {
+    for (const cleanup of captures) this.joined.add(cleanup);
+
+    if (captures.length) return beforeDeadline(joinStops(captures), deadline);
   }
 }
 
