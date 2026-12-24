@@ -84,7 +84,7 @@ export type Routed = Choice & {
   reason: string;
   /** the runtime passed over when capacity moves the work. */
   from?: string;
-  /** the reasoning effort a review familiar starts with. */
+  /** the reasoning effort for this placement, when supported. */
   effort?: string;
 };
 
@@ -110,7 +110,7 @@ export const reviewSeatAt = 50;
 export const reviewCreditFloor = 1;
 
 /** families of comparable capability, per each catalog's own descriptions; a pinned rule's shift lands on a runtime's first listed family, and `--tier` tries a row in order, the policy family first when the row lists it, then the weaker rows on a runtime the tier leaves out. */
-const tiers: Readonly<
+export const tiers: Readonly<
   Record<Tier, Readonly<Record<string, readonly string[]>>>
 > = {
   strong: { claude: ['opus', 'fable'], codex: ['astra'] },
@@ -418,6 +418,26 @@ function reading(
 /** the ranked levels, weakest first; a level outside them, as opencode's `none`, only ever matches exactly. */
 const levels = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 
+export function automaticEffort(
+  catalog: Catalog,
+  runtime: string,
+  model: string,
+  tier: Tier,
+  pinned?: string,
+) {
+  const listed = row(runtime, model.replace(/\[1m\]$/, ''), catalog)?.efforts;
+
+  if (!listed?.length) return;
+
+  if (pinned && listed.includes(pinned)) return pinned;
+
+  const wanted = { strong: 'high', standard: 'medium', cheap: 'low' }[tier];
+
+  return levels
+    .slice(0, levels.indexOf(wanted) + 1)
+    .findLast((level) => listed.includes(level));
+}
+
 /** a model without a catalog row keeps `wanted`, since an unlisted model or a failed catalog read leaves nothing to check it against. */
 function reviewEffort(
   runtime: string,
@@ -466,7 +486,31 @@ export function missing(runtime: string, catalog: Catalog): string {
 export function route(input: Parameters<typeof placement>[0]): Route {
   const decided = placement(input);
 
-  if (input.work !== 'review' || 'refused' in decided) return decided;
+  if ('refused' in decided) return decided;
+
+  if (input.work !== 'review') {
+    const tier =
+      input.tier ??
+      (input.work === 'planning'
+        ? 'strong'
+        : input.work === 'implementation'
+          ? 'standard'
+          : undefined);
+
+    if (tier)
+      for (const placed of decided.routes) {
+        const effort = automaticEffort(
+          input.catalog,
+          placed.runtime,
+          placed.model,
+          tier,
+        );
+
+        if (effort) placed.effort = effort;
+      }
+
+    return decided;
+  }
 
   const routes: Routed[] = [];
 
@@ -729,7 +773,7 @@ function placement({
         return tier && 'model' in resolved
           ? {
               ...resolved,
-              note: `the policy pins ${pinned}; the ${tier} tier does not apply`,
+              note: `the policy pins ${pinned}; the ${tier} tier ${work === 'review' ? 'does not apply' : 'does not choose the model'}`,
             }
           : resolved;
       }

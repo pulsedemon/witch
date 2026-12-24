@@ -674,7 +674,8 @@ export interface AgentSession {
   selectModel(
     model: string,
     effort?: string | null,
-    contextWindow?: ContextWindowChoice,
+    /** `null` restores the native window with no override. */
+    contextWindow?: ContextWindowChoice | null,
   ): Promise<void>;
 
   /** refuses a new choice the runtime would accept now and fail at the next turn; restoring a model the session already ran skips it. */

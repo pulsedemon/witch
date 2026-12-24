@@ -393,7 +393,7 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     input.context!,
-    /--tier <strong\|standard\|cheap> when no model is named\. For planning, implementation and investigation, judge the tier from the work/,
+    /--tier <strong\|standard\|cheap> when no model is named\. Use strong for planning and hard debugging, standard for implementation and routine investigation, and cheap for mechanical work and lookups/,
   );
 
   assert.match(
