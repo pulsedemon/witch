@@ -149,7 +149,7 @@ export async function runWitch(
     await instanceDirectory(join(store.root, 'changes')),
   );
 
-  // outside scratch for the same reason; kept across `/restart`, since a saved review notice names its reports
+  // outside scratch for the same reason; kept across `/restart`, since a review that keeps no record names its reports here
   const staging = await instanceDirectory(join(store.root, 'staging'), {
     keep: scratchResume !== undefined,
   });

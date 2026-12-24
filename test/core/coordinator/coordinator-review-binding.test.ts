@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFile, rename, symlink, writeFile } from 'node:fs/promises';
+import {
+  readdir,
+  readFile,
+  rename,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test, vi } from 'vitest';
 import {
@@ -14,7 +20,7 @@ import * as checks from '../../../src/core/review/review-checks.js';
 import { callControl } from '../../../src/persistence/control.js';
 import type { ControlOutcome } from '../../../src/persistence/control.js';
 import { TurnGate } from '../../fixtures/agent.js';
-import { git } from '../../fixtures/coordination.js';
+import { git, unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { when } from '../../fixtures/coordinator.js';
 import {
   claudeRoute,
@@ -600,7 +606,11 @@ for (const interrupt of [false, true]) {
       : 'a credit refusal returns only the handed-over seat to Codex in the same review',
     async (t) => {
       installOpencode(t);
-      const { h, registerRound } = await gatedReviewers(t, []);
+
+      const { h, registerRound } = await gatedReviewers(t, [], (register) =>
+        unitCoordinationFixture(register, undefined, { records: true }),
+      );
+
       const policy = await codexOverHalf(h);
 
       h.coordination.router = router(
@@ -633,6 +643,15 @@ for (const interrupt of [false, true]) {
       await replacement.workers[0]!.exit();
       assert.equal(await reviewing, !interrupt);
       assert.equal(h.rounds.length, 2);
+      const [record] = await readdir(h.f.store.reviewRecords);
+
+      assert.match(
+        await readFile(
+          join(h.f.store.reviewRecords, record!, 'summary.txt'),
+          'utf8',
+        ),
+        /^Review round 1 · full: claude:[^,]+, opencode:[^\n]+\nReview round 1 · codex:codex-2-big high replaces opencode after a credit refusal for brief 1\n/,
+      );
 
       if (interrupt) {
         const { name } = replacement.workers[0]!;
