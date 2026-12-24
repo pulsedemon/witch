@@ -371,6 +371,7 @@ test('an opencode familiar runs its prompt on a read-only agent at the routed mo
     ],
   );
 
+  assert.equal(JSON.parse(env.OPENCODE_CONFIG_CONTENT!).mcp, undefined);
   assert.equal(env.OPENROUTER_API_KEY, 'stored-key');
   // a data directory of the launch's own, where no stored automation waits for the server to run it
   assert.equal(env.XDG_DATA_HOME, join(env.XDG_CONFIG_HOME!, 'data'));
@@ -829,6 +830,33 @@ test('an opencode file reviewer that drifts from the finding keys saves valid fi
   assert.deepEqual(more, []);
   assert.match(request!, /findings\.0\.summary/);
 });
+
+const finding = { file: 'plan.md', line: 1, blocking: true, summary: 'a' };
+const findingsCall = { findings: [{ ...finding, correction: 'b' }] };
+const fenced = ['```json', JSON.stringify(findingsCall), '```'].join('\n');
+
+for (const [name, resend] of [
+  ['saves its accepted findings call and sends no resend', false],
+  ['draws one resend whose run can use the findings tool', true],
+] as const)
+  test(`an opencode file reviewer that ${name}`, async () => {
+    const f = await fixture({
+      reviewTargets: ['plan.md'],
+      files: {
+        'review-reply.txt': 'No structured findings.',
+        [resend ? 'review-resend-tool-calls.json' : 'review-tool-calls.json']:
+          JSON.stringify([findingsCall]),
+      },
+    });
+
+    assert.equal(await f.closed, 0, f.output());
+    assert.equal(await readFile(f.report, 'utf8'), fenced);
+
+    assert.equal(
+      (await f.served()).filter(({ path }) => path.endsWith('/prompt')).length,
+      resend ? 2 : 1,
+    );
+  });
 
 test('a completed resend supplies the final answer while its POST response stays open', async () => {
   const valid = '```json\n{"findings":[]}\n```';
