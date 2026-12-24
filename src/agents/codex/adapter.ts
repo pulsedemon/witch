@@ -208,6 +208,7 @@ export class CodexSession implements AgentSession {
   private stopUntil?: number;
   private reportedStopTimeout = false;
   private connected = false;
+  private findings?: { url: string; name: string };
   private readonly permissions?: CodexPermissions;
   private readonly settings: CodexModelSettings;
   /** model and effort retain Codex settings across reroutes; Witch's requested window survives failed reloads. */
@@ -306,7 +307,7 @@ export class CodexSession implements AgentSession {
   async initialize(): Promise<void> {
     await initializeRpc(this.rpc);
 
-    const { started, automaticCompaction } = await startThread(
+    const { started, automaticCompaction, findings } = await startThread(
       this.rpc,
       this.options,
       this.contextCatalog,
@@ -314,15 +315,15 @@ export class CodexSession implements AgentSession {
     );
 
     this.automaticCompaction = automaticCompaction;
-    const { answer, lean, findingsTool } = this.options;
+    this.findings = findings;
+    const { answer, lean } = this.options;
 
     // a thread under automatic review took its reply as the line arrived, ahead of any notification behind it
     if (!this.permissions) this.updateInfo(started);
 
     const holder = answer ? 'a peer answer' : lean && 'a familiar';
 
-    if (holder)
-      await checkNoMcpTools(this.rpc, this.info.id, holder, findingsTool);
+    if (holder) await checkNoMcpTools(this.rpc, this.info.id, holder, findings);
 
     this.connected = true;
     this.publishContext();
@@ -1070,11 +1071,17 @@ export class CodexSession implements AgentSession {
 
         if (
           type === 'mcpToolCall' &&
-          this.options.reviewControlDirectory &&
           this.turn &&
           data.threadId === this.info.id
         )
-          recordReviewCall(this.turn, item, id, data.turnId, message.method);
+          recordReviewCall(
+            this.turn,
+            item,
+            id,
+            data.turnId,
+            message.method,
+            this.findings?.name,
+          );
 
         if (type === 'contextCompaction') {
           const turn = this.turn;

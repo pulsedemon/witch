@@ -312,9 +312,13 @@ export async function launch(
     ['```json', JSON.stringify({ findings }), '```'].join('\n');
 
   if (fault?.startsWith('report-tool-')) {
-    const server = (name: string, tools: string[], httpUrl?: string) => ({
+    const server = (
+      name: string,
+      tools: string[],
+      httpUrl?: string | null,
+    ) => ({
       name,
-      httpUrl: httpUrl ?? (name === 'witch' ? 'findings' : null),
+      httpUrl: httpUrl === undefined && name === 'witch' ? 'findings' : httpUrl,
       environmentId: null,
       authStatus: 'unsupported',
       runtimeStatus: 'connected',
@@ -340,21 +344,37 @@ export async function launch(
               ]
             : fault === 'report-tool-listed'
               ? [server('witch', ['report_findings'])]
-              : [];
+              : fault === 'report-tool-collision'
+                ? [
+                    { ...server('witch', [], null), runtimeStatus: 'disabled' },
+                    server('witch_2', ['report_findings'], 'findings'),
+                  ]
+                : [];
 
     await writeFile(
       join(checkout, 'answer-tools.json'),
       JSON.stringify(listed),
     );
+
+    // a configured stdio server already holds the findings server's usual name
+    if (fault === 'report-tool-collision')
+      await writeFile(
+        join(checkout, 'config.json'),
+        JSON.stringify({ mcp_servers: { witch: { command: 'configured' } } }),
+      );
   }
 
   const reportsByTool =
     fault === 'report-tool' ||
     fault === 'report-tool-retry' ||
     fault === 'report-tool-empty' ||
-    fault === 'report-tool-listed';
+    fault === 'report-tool-listed' ||
+    fault === 'report-tool-collision';
 
-  if (reportsByTool)
+  if (fault === 'report-tool-lost')
+    await writeFile(join(checkout, 'review-tool-lost.txt'), '');
+
+  if (reportsByTool || fault === 'report-tool-lost')
     await writeFile(
       join(checkout, 'review-tool-calls.json'),
       JSON.stringify([
@@ -372,7 +392,13 @@ export async function launch(
               },
             ]
           : []),
-        { findings: [finding] },
+        {
+          findings: [
+            fault === 'report-tool-lost'
+              ? { ...finding, summary: 'from a call whose reply was lost' }
+              : finding,
+          ],
+        },
       ]),
     );
 

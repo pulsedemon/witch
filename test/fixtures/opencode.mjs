@@ -166,8 +166,17 @@ async function callFindings(calls) {
       }),
     });
 
-    appendFileSync('tool-replies.jsonl', `${await reply.text()}\n`);
+    const text = await reply.text();
+    appendFileSync('tool-replies.jsonl', `${text}\n`);
     emit('session.tool.called', { id: `report-${index}`, input });
+    const { result } = JSON.parse(text);
+
+    // a rejected call fails and a lost reply never arrives, so neither succeeds
+    if (!result.isError && !existsSync('review-tool-lost.txt'))
+      emit('session.tool.success', {
+        id: `report-${index}`,
+        content: result.content,
+      });
   }
 }
 

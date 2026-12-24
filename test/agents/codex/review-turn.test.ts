@@ -130,7 +130,7 @@ test('a findings call keeps the model it started on, and only an acknowledged ca
   const turn: ReviewTurn = { id: 'turn-1', reviewInitialModel: 'first-model' };
 
   const record = (method: string, id: string, more = {}) =>
-    recordReviewCall(turn, call(id, more), id, 'turn-1', method);
+    recordReviewCall(turn, call(id, more), id, 'turn-1', method, 'witch');
 
   record('item/started', 'call-1');
   turn.reviewModels = new Map([['turn-1', 'rerouted-model']]);
@@ -166,6 +166,7 @@ test('a call from another server, tool or turn is not a report', () => {
     'a',
     'turn-1',
     'item/completed',
+    'witch',
   );
 
   recordReviewCall(
@@ -174,6 +175,7 @@ test('a call from another server, tool or turn is not a report', () => {
     'b',
     'turn-1',
     'item/completed',
+    'witch',
   );
 
   recordReviewCall(
@@ -182,7 +184,34 @@ test('a call from another server, tool or turn is not a report', () => {
     'c',
     'turn-2',
     'item/completed',
+    'witch',
   );
 
   assert.equal(turn.reviewReports, undefined);
+});
+
+test('a findings call is recorded under the name the findings server took, and a configured server of the usual name is not it', () => {
+  const turn: ReviewTurn = { id: 'turn-1', reviewInitialModel: 'model' };
+
+  recordReviewCall(
+    turn,
+    call('a', { ...acknowledged, server: 'witch' }),
+    'a',
+    'turn-1',
+    'item/completed',
+    'witch_2',
+  );
+
+  assert.equal(turn.reviewReports, undefined);
+
+  recordReviewCall(
+    turn,
+    call('b', { ...acknowledged, server: 'witch_2' }),
+    'b',
+    'turn-1',
+    'item/completed',
+    'witch_2',
+  );
+
+  assert.deepEqual(turn.reviewReports, [{ arguments: args, model: 'model' }]);
 });

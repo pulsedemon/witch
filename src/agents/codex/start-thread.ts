@@ -3,7 +3,7 @@ import { answerConfiguration } from './answer.js';
 import { CodexCompactionPolicy } from './compaction-policy.js';
 import type { readContextCatalog } from './compaction-policy.js';
 import { withoutSpells } from './spells.js';
-import { readConfig, withoutMcp } from './config.js';
+import { findingsServerName, readConfig, withoutMcp } from './config.js';
 import {
   requireReadOnlySession,
   reviewPermissionSettings,
@@ -21,8 +21,16 @@ export async function startThread(
   const { cwd, effort, memoryDirectories, model } = options;
   const input = options.answer;
   const answer = input && (await answerConfiguration(rpc, cwd, input));
-  const isolated = !answer && options.lean;
   const review = reviewPermissionSettings(options);
+
+  const source =
+    !answer && options.lean ? await readConfig(rpc, cwd) : undefined;
+
+  const findings = source &&
+    options.findingsTool && {
+      ...options.findingsTool,
+      name: findingsServerName(source),
+    };
 
   const base = {
     cwd,
@@ -31,8 +39,8 @@ export async function startThread(
     // in the thread's config, so app-server's own children stay unmarked
     config: {
       ...answer?.config,
-      ...(isolated && {
-        ...withoutMcp(await readConfig(rpc, cwd), options.findingsTool),
+      ...(source && {
+        ...withoutMcp(source, findings),
         ...(await withoutSpells(rpc, cwd)),
       }),
       ...review?.config,
@@ -86,5 +94,5 @@ export async function startThread(
 
   if (answer) requireReadOnlySession(started, answer.permissions, 'answer');
 
-  return { started, automaticCompaction };
+  return { started, automaticCompaction, findings };
 }

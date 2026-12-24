@@ -922,12 +922,10 @@ for (const [name, background] of [
 
     onTestFinished(f.close);
     assert.equal(await f.closed, 0, f.output().stderr);
-
-    assert.equal(
-      await readFile(join(f.root, 'report.txt'), 'utf8'),
-      ['```json', JSON.stringify(reviewerCall), '```'].join('\n'),
-    );
-
+    const fenced = ['```json', JSON.stringify(reviewerCall), '```'].join('\n');
+    assert.equal(await readFile(join(f.root, 'report.txt'), 'utf8'), fenced);
+    // the published row shows the findings too, not only the saved file
+    assert.ok(f.updates().at(-1)!.progress.report?.includes(fenced));
     const { argv } = await f.launch();
     const { mcpServers } = JSON.parse(argv[argv.indexOf('--mcp-config') + 1]!);
     assert.deepEqual(Object.keys(mcpServers), ['witch']);

@@ -215,7 +215,7 @@ export async function runClaudeFamiliar(
   let activeTask: ClaudeTask | undefined;
   let tool: FindingsTool | undefined;
   /** the answer of the latest findings call Witch's tool accepted, which a later turn's call replaces. */
-  let reported: { text: string; model: string | undefined } | undefined;
+  let reported: { text: string; model: string } | undefined;
   let seenResults = 0;
 
   const reports = new FamiliarReports(binding, run, (error) => {
@@ -371,13 +371,10 @@ export async function runClaudeFamiliar(
       if (tool && task.results !== seenResults) {
         seenResults = task.results;
         const taken = tool.take();
+        const model = taken && task.reportModel(taken.arguments);
 
-        // a later turn without a call, such as a background repeat of the reply, keeps the report
-        if (taken)
-          reported = {
-            text: taken.answer,
-            model: task.reportModel(taken.arguments),
-          };
+        // a later turn without a confirmed call, such as a background repeat of the reply, keeps the report
+        if (taken && model) reported = { text: taken.answer, model };
       }
 
       if (!awaitingResult || !task.hasResult) return;
@@ -536,6 +533,17 @@ export async function runClaudeFamiliar(
       );
     }
 
+    // the saved answer is the accepted call, which the native report doesn't show
+    const withFindings = (progress: FamiliarProgress): FamiliarProgress =>
+      !review && reported && settled
+        ? {
+            ...progress,
+            report: [progress.report, answer].filter(Boolean).join('\n\n'),
+          }
+        : progress;
+
+    terminal = withFindings(terminal);
+
     if (review) {
       const settled = await settlePlanReview(
         file,
@@ -559,7 +567,7 @@ export async function runClaudeFamiliar(
 
           terminal = await saveFinalReport(
             file!,
-            closed(stopped ?? null),
+            withFindings(closed(stopped ?? null)),
             answer,
           );
         } else {
@@ -576,13 +584,6 @@ export async function runClaudeFamiliar(
 
       receiptAvailable = reportAvailable(file);
     }
-
-    // the saved answer is the accepted call, which the native report doesn't show
-    if (!review && reported && settled && terminal.status === 'completed')
-      terminal = {
-        ...terminal,
-        report: [terminal.report, answer].filter(Boolean).join('\n\n'),
-      };
 
     const savedPath = receiptAvailable ? `\n\nSaved report: ${reportFile}` : '';
     process.stdout.write(`${terminal.report ?? ''}${savedPath}\n`);

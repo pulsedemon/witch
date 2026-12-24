@@ -519,14 +519,23 @@ export async function runCodexFamiliar(
 
       if (readOnlyReview) {
         const taken = tool?.take();
-        fromTool = !!taken;
-        answer = taken?.answer ?? result.reviewAnswer?.text ?? '';
 
-        answerModel = taken
-          ? result.reviewReports?.findLast((call) =>
-              isDeepStrictEqual(call.arguments, taken.arguments),
-            )?.model
-          : result.reviewAnswer?.model;
+        // the native turn must confirm the call and identify its model, or the fenced answer stands
+        const calledModel =
+          taken &&
+          result.reviewReports?.findLast((call) =>
+            isDeepStrictEqual(call.arguments, taken.arguments),
+          )?.model;
+
+        fromTool = !!(taken && calledModel);
+
+        answer =
+          taken && calledModel
+            ? taken.answer
+            : (result.reviewAnswer?.text ?? '');
+
+        answerModel =
+          taken && calledModel ? calledModel : result.reviewAnswer?.model;
 
         if (status === 'completed') {
           if (!answer) failure ??= 'Codex completed without a final answer.';

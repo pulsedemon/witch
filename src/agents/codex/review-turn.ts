@@ -276,7 +276,7 @@ export function checkLateReviewAnswer(
 }
 
 const findingsCall = z.object({
-  server: z.literal('witch'),
+  server: z.string(),
   tool: z.literal('report_findings'),
   arguments: z.unknown(),
   status: z.string().optional(),
@@ -292,10 +292,17 @@ export function recordReviewCall(
   id: string,
   turnId: unknown,
   method: string,
+  server: string | undefined,
 ): void {
   const call = findingsCall.safeParse(item);
 
-  if (!call.success || typeof turnId !== 'string' || turnId !== turn.id) return;
+  if (
+    !call.success ||
+    call.data.server !== server ||
+    typeof turnId !== 'string' ||
+    turnId !== turn.id
+  )
+    return;
 
   if (method !== 'item/completed') {
     (turn.reviewCallModels ??= new Map()).set(

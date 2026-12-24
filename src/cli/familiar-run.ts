@@ -30,7 +30,7 @@ import type { ControlBinding, ControlResult } from '../persistence/control.js';
 import { elapsed } from '../ui/status/elapsed.js';
 import type { PlanReview } from './plan-review.js';
 
-/** the findings tool a registered reviewer reports through, checked as its resend is, or none for an ordinary familiar. */
+/** the findings tool a registered reviewer reports through, checked as its resend is, or none for an ordinary familiar or when loopback can't bind, which leaves the fenced report. */
 export async function startReviewTool(
   review: PlanReview | undefined,
   {
@@ -52,9 +52,13 @@ export async function startReviewTool(
         verificationBlockers,
       ));
 
-  return check
-    ? startFindingsTool(verificationBlockers !== undefined, check)
-    : undefined;
+  if (!check) return;
+
+  try {
+    return await startFindingsTool(verificationBlockers !== undefined, check);
+  } catch {
+    return;
+  }
 }
 
 let hostGone = false;

@@ -23,13 +23,23 @@ export async function readConfig(
   ).config;
 }
 
+/** the name Witch's findings server takes, which no configured MCP server holds, since Codex merges same-named tables. */
+export function findingsServerName(source: Record<string, unknown>): string {
+  const configured = object.parse(source.mcp_servers ?? {});
+  let name = 'witch';
+
+  for (let index = 2; name in configured; index++) name = `witch_${index}`;
+
+  return name;
+}
+
 /**
  * Codex has no single switch for every MCP server, so each configured one is disabled by name.
- * `findings` adds Witch's findings tool, which replaces a configured server of the same name.
+ * `findings` adds Witch's findings tool under its own `name`.
  */
 export function withoutMcp(
   source: Record<string, unknown>,
-  findings?: { url: string; authorization: string },
+  findings?: { url: string; authorization: string; name: string },
 ): Record<string, unknown> {
   return {
     'features.apps': false,
@@ -55,7 +65,7 @@ export function withoutMcp(
         ),
       ),
       ...(findings && {
-        witch: {
+        [findings.name]: {
           url: findings.url,
           http_headers: { Authorization: findings.authorization },
         },

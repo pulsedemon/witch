@@ -216,14 +216,21 @@ const retries = {
   'retry-then-completion': true,
 };
 
+/** the thread's findings server, the one MCP server its config gives an endpoint, as its name and table. */
+function findingsServer(file) {
+  if (!existsSync(file('connect.json'))) return;
+
+  const servers = JSON.parse(readFileSync(file('connect.json'), 'utf8')).params
+    .config?.mcp_servers;
+
+  return Object.entries(servers ?? {}).find(([, table]) => table.http_headers);
+}
+
 /** the MCP servers Codex lists, where a findings server names the endpoint the thread's config gave it. */
 export function mcpStatuses(file) {
   if (!existsSync(file('answer-tools.json'))) return [];
 
-  const witch = existsSync(file('connect.json'))
-    ? JSON.parse(readFileSync(file('connect.json'), 'utf8')).params.config
-        ?.mcp_servers?.witch
-    : undefined;
+  const witch = findingsServer(file)?.[1];
 
   return JSON.parse(readFileSync(file('answer-tools.json'), 'utf8')).map(
     (server) =>
@@ -235,8 +242,7 @@ export function mcpStatuses(file) {
 
 /** a review thread whose config names the findings server calls it, with the item events Codex sends around each call. */
 async function callCodexFindings(notify, file) {
-  const server = JSON.parse(readFileSync(file('connect.json'), 'utf8')).params
-    .config?.mcp_servers?.witch;
+  const [name, server] = findingsServer(file) ?? [];
 
   if (!server || !existsSync(file('review-tool-calls.json'))) return;
 
@@ -248,7 +254,7 @@ async function callCodexFindings(notify, file) {
     const item = {
       type: 'mcpToolCall',
       id: `report-${index}`,
-      server: 'witch',
+      server: name,
       tool: 'report_findings',
       arguments: input,
     };
@@ -277,10 +283,15 @@ async function callCodexFindings(notify, file) {
     appendFileSync(file('tool-replies.jsonl'), `${text}\n`);
 
     // a rejected call completes too, with the reason in place of the acknowledgement
-    event('item/completed', {
-      status: 'completed',
-      result: { content: JSON.parse(text).result.content },
-    });
+    event(
+      'item/completed',
+      existsSync(file('review-tool-lost.txt'))
+        ? { status: 'failed', result: null }
+        : {
+            status: 'completed',
+            result: { content: JSON.parse(text).result.content },
+          },
+    );
   }
 }
 

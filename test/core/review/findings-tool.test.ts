@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { request as httpRequest } from 'node:http';
 import { test } from 'vitest';
 import {
   findingsDelivery,
@@ -167,18 +168,32 @@ test('arguments nested too deep to serialize get an error result and leave the t
   assert.deepEqual(tool.take()?.arguments, args);
 });
 
-test('a request is refused before its body is read when it lacks the token, or when its body is over the limit', async () => {
-  await using tool = await started();
-  const oversized = JSON.stringify({ pad: 'x'.repeat(1_100_000) });
+/** the status a request earns from its headers alone, which declare a body the client never sends. */
+const refusal = (
+  tool: { url: string; authorization: string },
+  authorization: string,
+  length: number,
+) =>
+  new Promise<number>((resolve, reject) => {
+    const request = httpRequest(
+      tool.url,
+      {
+        method: 'POST',
+        headers: { authorization, 'content-length': String(length) },
+      },
+      (response) => {
+        request.destroy();
+        resolve(response.statusCode!);
+      },
+    );
 
-  const unauthorized = await fetch(tool.url, {
-    method: 'POST',
-    headers: { authorization: 'Bearer wrong' },
-    body: oversized,
+    request.on('error', reject).flushHeaders();
   });
 
-  assert.equal(unauthorized.status, 401);
-  assert.equal((await raw(tool, oversized)).status, 413);
+test('a request is refused on its headers, before any body is read, when it lacks the token or declares a body over the limit', async () => {
+  await using tool = await started();
+  assert.equal(await refusal(tool, 'Bearer wrong', 1_100_000), 401);
+  assert.equal(await refusal(tool, tool.authorization, 1_100_000), 413);
   const args = { findings: [finding] };
   await rpc(tool, call(1, args));
   assert.deepEqual(tool.take()?.arguments, args);

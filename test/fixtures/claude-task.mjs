@@ -293,21 +293,23 @@ if (findingsServer && existsSync('review-tool-calls.json'))
     appendFileSync('tool-replies.jsonl', `${text}\n`);
     const { isError, content } = JSON.parse(text).result;
 
-    emit({
-      type: 'user',
-      session_id,
-      message: {
-        role: 'user',
-        content: [
-          {
-            type: 'tool_result',
-            tool_use_id: `report-${index}`,
-            is_error: isError === true,
-            content,
-          },
-        ],
-      },
-    });
+    // a lost reply leaves the call without its result
+    if (!existsSync('review-tool-lost.txt'))
+      emit({
+        type: 'user',
+        session_id,
+        message: {
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: `report-${index}`,
+              is_error: isError === true,
+              content,
+            },
+          ],
+        },
+      });
   }
 
 if (mode !== 'claude-unreported-model')

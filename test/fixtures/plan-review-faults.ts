@@ -7,6 +7,8 @@ export type Fault =
   | 'report-tool-retry'
   | 'report-tool-empty'
   | 'report-tool-listed'
+  | 'report-tool-collision'
+  | 'report-tool-lost'
   | 'report-tool-extra'
   | 'report-tool-other-server'
   | 'report-tool-wrong-endpoint'
