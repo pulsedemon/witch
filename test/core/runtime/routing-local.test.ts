@@ -499,7 +499,7 @@ test('local fills the first eligible dropped seat and only uncovered seats stay 
   );
 });
 
-test('a model without an alias routes by its exact id when named or pinned', () => {
+test('a local model routes by its exact id or its alias when named or pinned', () => {
   const coder = 'qwen/qwen3-coder-next';
   const view = routingView(conversational, { local: [coder] }, () => true);
 
@@ -549,4 +549,131 @@ test('a model without an alias routes by its exact id when named or pinned', () 
         'no suitable local model is available for investigation. Name a model or serve Qwen3.5 4B, Qwen4 35B or Laguna',
     },
   );
+
+  assert.deepEqual(resolve('local', 'coder', view.catalog), { model: coder });
+
+  for (const request of [
+    { named: { runtime: 'local', model: 'coder' } },
+    {
+      policy: {
+        ...defaultPolicy,
+        efforts: {},
+        work: { investigation: 'local:coder' },
+      },
+    },
+  ]) {
+    const aliased = askLocal({ work: 'investigation', ...request }, view);
+    assert.ok('routes' in aliased, JSON.stringify(aliased));
+
+    assert.deepEqual(
+      aliased.routes.map(({ runtime, model }) => ({ runtime, model })),
+      [{ runtime: 'local', model: coder }],
+    );
+  }
+});
+
+test('an automatic cheap lookup runs on Qwen3 Coder Next when a launch would accept it, and otherwise keeps its hosted route', () => {
+  const coder = 'qwen/qwen3-coder-next';
+  const reachable = { opencode: true, local: [coder, qwen] } as const;
+
+  const view = (connected: Partial<Parameters<typeof routingView>[1]>) =>
+    routingView(
+      conversational,
+      { ...reachable, localPressure: 'normal', ...connected },
+      () => true,
+    );
+
+  const lookup = (
+    request: Partial<Parameters<typeof route>[0]> = {},
+    connected: Partial<Parameters<typeof routingView>[1]> = {},
+  ) =>
+    askLocal(
+      { work: 'investigation', tier: 'cheap', ...request },
+      view(connected),
+    );
+
+  const ranOut = lookup({
+    accounts: {
+      local: { limits: [], exhausted: [{ at: now, balance: null }] },
+    },
+  });
+
+  assert.ok('routes' in ranOut, JSON.stringify(ranOut));
+
+  assert.deepEqual(
+    ranOut.routes.map(({ runtime }) => runtime),
+    ['opencode'],
+  );
+
+  for (const connected of [{}, { opencode: false }]) {
+    const decided = lookup({}, connected);
+    assert.ok('routes' in decided, JSON.stringify(decided));
+
+    assert.deepEqual(
+      decided.routes.map(({ runtime, model, reason }) => ({
+        runtime,
+        model,
+        reason,
+      })),
+      [
+        {
+          runtime: 'local',
+          model: coder,
+          reason:
+            'investigation at the cheap tier goes to local on Qwen3 Coder Next; local uses LM Studio at http://127.0.0.1:1234 without a hosted account',
+        },
+      ],
+    );
+  }
+
+  for (const [request, connected] of [
+    [{}, { localPressure: 'warning' }],
+    [{}, { localPressure: 'critical' }],
+    [{}, { localPressure: undefined }],
+    [{}, { local: [qwen] }],
+    [{}, { localRefused: { [coder]: 'LM Studio could not confirm it.' } }],
+    [
+      {
+        policy: {
+          ...defaultPolicy,
+          efforts: {},
+          families: { ...defaultPolicy.families, local: 'qwen' },
+        },
+      },
+      {},
+    ],
+    [{ work: 'planning' }, {}],
+  ] as const) {
+    const kept = lookup(request, connected);
+    assert.ok('routes' in kept, JSON.stringify(kept));
+
+    assert.deepEqual(
+      kept.routes.map(({ runtime }) => runtime),
+      ['opencode'],
+      JSON.stringify([request, connected]),
+    );
+  }
+
+  for (const request of [
+    { tier: 'standard' },
+    {
+      policy: {
+        ...defaultPolicy,
+        efforts: {},
+        work: { investigation: 'codex' },
+      },
+    },
+  ] as const) {
+    const kept = lookup(request);
+    assert.ok('routes' in kept, JSON.stringify(kept));
+
+    assert.ok(
+      kept.routes.every(({ runtime }) => runtime !== 'local'),
+      JSON.stringify(request),
+    );
+  }
+
+  const named = lookup({ named: { runtime: 'local', model: 'qwen' } });
+  assert.ok('routes' in named, JSON.stringify(named));
+  assert.equal(named.routes[0]?.model, qwen);
 });

@@ -818,6 +818,107 @@ test('the policy page names a familiar-only runtime as a shift destination only 
   );
 });
 
+test('the page names the automatic cheap investigation exception only while routing would take it', () => {
+  const coder = 'qwen/qwen3-coder-next';
+
+  const page = (
+    connected: Partial<Parameters<typeof routingView>[1]>,
+    policy: Policy = defaultPolicy,
+    accounts: Parameters<typeof delegationPage>[2] = {},
+    local?: string,
+  ) => {
+    const view = routingView(
+      { agents: [], models: [], latest: {} },
+      { opencode: true, local: [coder], localPressure: 'normal', ...connected },
+      () => true,
+    );
+
+    return delegationPage(
+      policy,
+      view.catalog,
+      accounts,
+      view.installed,
+      0,
+      local,
+    );
+  };
+
+  const exception =
+    /^Automatic cheap investigations also run on Qwen3 Coder Next first while macOS memory pressure is normal, whether or not hosted capacity has run out\.$/m;
+
+  const planning =
+    /Automatic planning at the cheap tier starts on opencode unless it ran out or a current reading shows it can't spend, and so does automatic investigation when Qwen3 Coder Next can't take it\./;
+
+  const taken = page({});
+  assert.match(taken, exception);
+  assert.match(taken, planning);
+  assert.doesNotMatch(taken, /only explicit requests/);
+  assert.match(page({ opencode: false }), exception);
+
+  const ranOut = page({}, defaultPolicy, {
+    local: { limits: [], exhausted: [{ at: 0, balance: null }] },
+  });
+
+  assert.doesNotMatch(ranOut, exception);
+  assert.doesNotMatch(ranOut, planning);
+  const unreadable = page({}, defaultPolicy, {}, 'unreadable');
+  assert.doesNotMatch(unreadable, exception);
+  assert.doesNotMatch(unreadable, planning);
+
+  for (const [connected, policy] of [
+    [{ localPressure: 'warning' }, defaultPolicy],
+    [{ localPressure: undefined }, defaultPolicy],
+    [
+      { localRefused: { [coder]: 'LM Studio could not confirm it.' } },
+      defaultPolicy,
+    ],
+    [{ local: ['qwen/qwen4-35b-a3b'] }, defaultPolicy],
+    [
+      {},
+      {
+        ...defaultPolicy,
+        work: { ...defaultPolicy.work, investigation: 'codex' },
+      },
+    ],
+    [
+      { local: [coder, 'qwen/qwen4-35b-a3b'] },
+      {
+        ...defaultPolicy,
+        families: { ...defaultPolicy.families, local: 'qwen' },
+      },
+    ],
+  ] as const) {
+    const kept = page(connected, policy);
+    assert.doesNotMatch(kept, exception);
+    assert.doesNotMatch(kept, planning);
+
+    assert.match(
+      kept,
+      /Automatic planning and investigation at the cheap tier start on opencode/,
+    );
+  }
+});
+
+test('the page says local takes no capacity work while its usage refusal stands', () => {
+  const view = routingView(
+    { agents: [], models: [], latest: {} },
+    { opencode: true, local: ['qwen3.5-4b-mlx'], localPressure: 'normal' },
+    () => true,
+  );
+
+  const page = (accounts: Parameters<typeof delegationPage>[2]) =>
+    delegationPage(defaultPolicy, view.catalog, accounts, view.installed, 0);
+
+  assert.match(page({}), /can take routine investigations without a rule/);
+
+  const ranOut = page({
+    local: { limits: [], exhausted: [{ at: 0, balance: null }] },
+  });
+
+  assert.doesNotMatch(ranOut, /can take/);
+  assert.match(ranOut, /local ran out of usage/);
+});
+
 test('a stored policy keeps the default review effort of each runtime it does not set', async () => {
   const directory = `${await scratch('witch-delegation-')}/delegation`;
   const store = await DelegationStore.open(directory);

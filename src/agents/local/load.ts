@@ -1,33 +1,22 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir } from 'node:fs/promises';
+import { access, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { interruptibleRead } from '../../core/review/review-files.js';
+import { errorMessage } from '../../errors.js';
 import { tryOpenLocked } from '../../persistence/lock.js';
 import { localDownloads } from './connection.js';
+import { instanceState } from './instances.js';
 import {
   inventoryCommand,
+  lmsInstall,
   localHost,
   runStudio,
   type LocalHost,
 } from './host.js';
 import { localFamilies, localListWait } from './models.js';
-
-/** LM Studio's on-demand context can truncate a familiar's prompt without warning. */
-export const localContext = 131_072;
-const tokens = z.number().int().positive();
-
-const configuration = z.object({
-  max_context_length: tokens.nullish(),
-  loaded_instances: z.array(
-    z.object({
-      id: z.string(),
-      config: z.object({ context_length: tokens.nullish() }).nullish(),
-    }),
-  ),
-});
 
 const idleSeconds = 600;
 
@@ -47,48 +36,21 @@ const running = z.array(
   }),
 );
 
-/** Only an explicitly empty instance list permits a load. A custom ID cannot establish what opencode will use. */
 async function inspect(
   model: string,
   signal: AbortSignal,
   request: typeof fetch,
   minimum = 0,
 ) {
-  const models = await localDownloads(request, signal);
-  const rows = models.filter(({ key }) => key === model);
-
-  if (!rows.length)
-    throw new Error(
-      `LM Studio has not downloaded ${model}; run \`lms get ${model}\``,
-    );
-
-  const parsed = configuration.safeParse(rows[0]);
-
-  if (rows.length !== 1 || !parsed.success)
-    throw new Error(
-      `LM Studio could not confirm the loaded instances of ${model}.`,
-    );
-
-  const { max_context_length, loaded_instances } = parsed.data;
-
-  const wanted = Math.max(
+  const state = instanceState(
+    await localDownloads(request, signal),
+    model,
     minimum,
-    Math.min(localContext, max_context_length ?? localContext),
   );
 
-  if (!loaded_instances.length) return { loaded: false, wanted };
+  if ('refused' in state) throw new Error(state.refused);
 
-  const matching = loaded_instances.filter(({ id }) => id === model);
-
-  const context =
-    matching.length === 1 ? matching[0]!.config?.context_length : undefined;
-
-  if (!context || context < wanted)
-    throw new Error(
-      `LM Studio reports ${context ?? 'an unknown number of'} context tokens for ${model}. Reload it under that ID with at least ${wanted} tokens when idle.`,
-    );
-
-  return { loaded: true, wanted };
+  return state;
 }
 
 /** Check the selected instance without loading or replacing anything, even before a format resend. */
@@ -137,13 +99,12 @@ async function inventory(
   }
 }
 
+async function downloadRows(host: LocalHost, signal: AbortSignal) {
+  return downloads.safeParse(await inventory(host, signal, 'ls')).data;
+}
+
 /** lms --exact matches a downloaded path, which can differ from the model key. */
-async function downloadPath(
-  model: string,
-  host: LocalHost,
-  signal: AbortSignal,
-) {
-  const rows = downloads.safeParse(await inventory(host, signal, 'ls')).data;
+function exactPath(rows: Rows, model: string) {
   const matches = rows?.filter((row) => row.modelKey === model);
   const match = matches?.[0];
 
@@ -159,6 +120,61 @@ async function downloadPath(
     );
 
   return match.path;
+}
+
+type Rows = Awaited<ReturnType<typeof downloadRows>>;
+
+/**
+ * Why a cold launch of each model would stop before loading it: LM Studio's own `lms` is missing, which is the
+ * only binary every familiar shell finds, or its inventory doesn't name one exact download. Reads the inventory
+ * the launch reads, so a stalled or failing CLI refuses every model asked.
+ */
+export async function coldRefusals(
+  models: readonly string[],
+  signal: AbortSignal,
+  host: LocalHost = localHost,
+): Promise<Record<string, string>> {
+  if (!models.length) return {};
+
+  try {
+    const installed = await interruptibleRead(
+      () =>
+        access(lmsInstall(), constants.X_OK).then(
+          () => true,
+          () => false,
+        ),
+      signal,
+    );
+
+    if (!installed)
+      return Object.fromEntries(
+        models.map((model) => [
+          model,
+          `A cold launch needs LM Studio's own CLI at ${lmsInstall()}.`,
+        ]),
+      );
+
+    const rows = await interruptibleRead(
+      () => downloadRows(host, signal),
+      signal,
+    );
+
+    return Object.fromEntries(
+      models.flatMap((model) => {
+        try {
+          exactPath(rows, model);
+
+          return [];
+        } catch (error) {
+          return [[model, errorMessage(error)]];
+        }
+      }),
+    );
+  } catch (error) {
+    return Object.fromEntries(
+      models.map((model) => [model, errorMessage(error)]),
+    );
+  }
 }
 
 /** A suitable instance can be reused even when pressure rules out a new load. */
@@ -235,7 +251,7 @@ export async function ensureLoaded(
 
   if (initial.loaded) return;
 
-  const path = await downloadPath(model, host, signal);
+  const path = exactPath(await downloadRows(host, signal), model);
   // During inventory another client may load the model or memory pressure may rise.
   const { loaded, wanted } = await inspectForLoad(model, signal, request, host);
 

@@ -235,7 +235,7 @@ export async function runWitch(
     coordinator,
     policy,
     (deadline) => coordination.routingDemand(deadline),
-    checkConnections,
+    (lookup) => checkConnections(undefined, lookup),
     undefined,
     checkLaunch,
   );

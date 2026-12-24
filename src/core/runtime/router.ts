@@ -14,6 +14,7 @@ import {
   routingView,
 } from './familiar-only.js';
 import type { Connections, LaunchCheck } from './familiar-only.js';
+import { localFamilies } from '../../agents/local/models.js';
 import { modelName } from './models.js';
 import { route, type ReviewRetry } from './routing.js';
 import type { Demand } from './demand.js';
@@ -27,9 +28,11 @@ export const refreshWait = 3000;
  */
 export function router(
   coordinator: Pick<Coordinator, 'snapshot' | 'accountUsage' | 'notice'>,
-  policy: Pick<DelegationStore, 'read'>,
+  policy: Pick<DelegationStore, 'read'> & {
+    local?: Pick<DelegationStore['local'], 'read'>;
+  },
   readDemand: (deadline: number) => Promise<Demand>,
-  checkConnection: () => Promise<Connections>,
+  checkConnection: (lookup: boolean) => Promise<Connections>,
   wait: () => Promise<unknown> = () =>
     delay(refreshWait, undefined, { ref: false }),
   checkLaunch?: LaunchCheck,
@@ -67,6 +70,16 @@ export function router(
     const current = await policy.read().catch(errorMessage);
 
     if (typeof current === 'string') return refuse(current);
+
+    if (!active()) return cancelled;
+
+    // the automatic cheap investigation is the only route that reads the cold launch check or the local policy file
+    const lookup = action.work === 'investigation' && action.tier === 'cheap';
+
+    // the local wrapper fails on an unreadable local.json, so the Coder lookup must stay on its hosted route
+    const unreadable = lookup
+      ? await policy.local?.read().then(() => undefined, errorMessage)
+      : undefined;
 
     if (!active()) return cancelled;
 
@@ -108,7 +121,7 @@ export function router(
             mark && { force: true, after: mark.at },
           );
         }),
-        checkConnection().then((value) => {
+        checkConnection(lookup).then((value) => {
           connected = value;
         }),
         launch &&
@@ -148,6 +161,15 @@ export function router(
     if (!active()) return cancelled;
 
     if (readingDemand) timeOut();
+
+    if (unreadable !== undefined)
+      connected = {
+        ...connected,
+        localRefused: {
+          ...connected.localRefused,
+          [localFamilies.coder!]: unreadable,
+        },
+      };
 
     const view = routingView(
       coordinator.snapshot,

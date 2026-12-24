@@ -11,6 +11,7 @@ import {
   policyFamily,
   family,
   localCapacityModel,
+  localLookupModel,
   missing,
   missingFamily,
   readOnlyRefusal,
@@ -227,6 +228,12 @@ export function delegationPage(
 
   const familiarOnly = hostedFamiliars(catalog).join(' or ');
 
+  // an unreadable local policy fails the wrapper before it prepares any model
+  const lookup =
+    ruleFor(policy, 'investigation') === 'auto' && typeof local !== 'string'
+      ? localLookupModel(policy, catalog, accounts, now)
+      : undefined;
+
   // what capacity fallback can give local, from the check routing makes
   const capacity = (
     [
@@ -237,7 +244,7 @@ export function delegationPage(
     ] as const
   ).map(([label, kind, tier]) => ({
     label,
-    placed: localCapacityModel(policy, catalog, kind, tier),
+    placed: localCapacityModel(policy, catalog, kind, tier, accounts, now),
   }));
 
   const takes = capacity.filter(({ placed }) => !('refused' in placed));
@@ -259,7 +266,9 @@ export function delegationPage(
       ? 'explicit requests and can take read-only work without a rule when hosted capacity runs out'
       : takes.length > 0
         ? `explicit requests and can take ${new Intl.ListFormat('en').format(takes.map(({ label }) => label))} without a rule when hosted capacity runs out`
-        : `only explicit requests for read-only work, since ${why?.refused ?? ''}`;
+        : lookup
+          ? `explicit requests for read-only work, and hosted-capacity fallback takes no work without a rule, since ${why?.refused ?? ''}`
+          : `only explicit requests for read-only work, since ${why?.refused ?? ''}`;
 
   return [
     `With no rule, review requests a familiar on every runtime that drives conversations; other work ${policy.shiftAt === null ? 'is not moved for capacity' : 'balances remaining allowance, reset timing and active workload where their readings are known'}. Explicit rules set the intended placement.`,
@@ -274,7 +283,14 @@ export function delegationPage(
     ...families,
     ...(installed.includes('local')
       ? [
-          `local takes ${policy.shiftAt === null ? 'only explicit requests for read-only work' : localFallback}. It takes no effort setting and uses no account.`,
+          typeof local === 'string'
+            ? `local cannot launch until its settings file reads: ${local}`
+            : `local takes ${policy.shiftAt === null ? `${lookup ? '' : 'only '}explicit requests for read-only work` : localFallback}. It takes no effort setting and uses no account.`,
+          ...(lookup
+            ? [
+                `Automatic cheap investigations also run on ${modelName(catalog, 'local', lookup)} first while macOS memory pressure is normal, whether or not hosted capacity has run out.`,
+              ]
+            : []),
         ]
       : []),
     ...Object.entries(catalog.unavailable ?? {}).map(
@@ -287,7 +303,9 @@ export function delegationPage(
         : `At ${policy.shiftAt}% usage, protect the remaining allowance for active coordinators. Unknown activity keeps that protection. Usable credits keep a runtime's own work; shifted model rules use a comparable model.${familiarOnly ? ` When no eligible runtime has verified unreserved included usage, work other than implementation can move to ${familiarOnly} ahead of another runtime's credits or protected allowance; an unpinned request at a tier ${familiarOnly} has no family for takes those credits first.` : ''}`,
       ...(familiarOnly
         ? [
-            `Automatic planning and investigation at the cheap tier start on ${familiarOnly} unless it ran out or a current reading shows it can't spend.`,
+            lookup
+              ? `Automatic planning at the cheap tier starts on ${familiarOnly} unless it ran out or a current reading shows it can't spend, and so does automatic investigation when ${modelName(catalog, 'local', lookup)} can't take it.`
+              : `Automatic planning and investigation at the cheap tier start on ${familiarOnly} unless it ran out or a current reading shows it can't spend.`,
             ...(policy.shiftAt === null || policy.work.review !== undefined
               ? []
               : [

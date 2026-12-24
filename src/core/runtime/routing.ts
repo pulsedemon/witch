@@ -152,6 +152,8 @@ export interface Catalog {
   /** runtimes that run read-only familiars on their listed models. */
   familiarOnly?: readonly string[];
   localPressure?: MemoryPressure;
+  /** why a launch would refuse a served local model, by model, loaded instances and cold launch alike. Only the automatic cheap lookup reads it; named models, rules and capacity fallback get the launch's own error. */
+  localRefused?: Readonly<Record<string, string>>;
   /** installed runtimes routing can't offer, each with why and what would change it. */
   unavailable?: Readonly<Record<string, string>>;
 }
@@ -202,18 +204,47 @@ export function policyFamily(
   return ['qwen', 'laguna'].find((name) => available?.[name]);
 }
 
+/**
+ * The model an automatic cheap investigation runs on locally, when a launch would accept it. Qwen3 Coder Next
+ * answered such lookups as accurately as the hosted cheap models, so they run here first. A saved local family,
+ * memory pressure other than normal, local out of usage, or a launch check that would refuse leaves them where they were.
+ */
+export function localLookupModel(
+  policy: Policy,
+  catalog: Catalog,
+  accounts: Readonly<Record<string, AccountReading>>,
+  now: number,
+): string | undefined {
+  const coder = catalog.latest.local?.coder;
+
+  return coder !== undefined &&
+    catalog.familiarOnly?.includes('local') &&
+    policy.families.local === undefined &&
+    catalog.localPressure === 'normal' &&
+    catalog.localRefused?.[coder] === undefined &&
+    !outOfUsage('local', accounts.local, undefined, now)
+    ? coder
+    : undefined;
+}
+
 /** the model capacity fallback can give local for this work, or why it can't, with rule set when a saved work rule is why. */
 export function localCapacityModel(
   policy: Policy,
   catalog: Catalog,
   kind: Work,
-  tier?: Tier,
+  tier: Tier | undefined,
+  accounts: Readonly<Record<string, AccountReading>>,
+  now: number,
 ): { model: string } | { refused: string; rule?: true } {
   if (policy.work[kind] !== undefined)
     return { refused: 'saved rules place that work', rule: true };
 
   if (catalog.localPressure === 'critical')
     return { refused: 'macOS reports critical memory pressure' };
+
+  const out = outOfUsage('local', accounts.local, undefined, now);
+
+  if (out) return { refused: out };
 
   const preferred = policyFamily('local', policy, catalog, kind, tier);
 
@@ -711,6 +742,13 @@ function placement({
       : undefined;
 
   const cheapOut = cheapest ? spent(cheapest) : (cheapLeftOut ?? '');
+
+  const lookup =
+    work === 'investigation' &&
+    tier === 'cheap' &&
+    installed.includes('local') &&
+    localLookupModel(policy, catalog, accounts, now) !== undefined;
+
   /** the model each runtime places its own share on, which a share keeps naming after capacity moves or drops it. */
   const ownModels = new Map<string, string>();
 
@@ -737,14 +775,16 @@ function placement({
       };
 
     const cheap = kind === 'auto' && !cheapOut ? cheapest : undefined;
+    const local = lookup && kind === 'auto';
 
-    const runtime =
-      cheap ??
-      (kind === 'same' || kind === 'auto'
-        ? base
-        : kind === 'other'
-          ? conversational.find((id) => id !== base)
-          : kind);
+    const runtime = local
+      ? 'local'
+      : (cheap ??
+        (kind === 'same' || kind === 'auto'
+          ? base
+          : kind === 'other'
+            ? conversational.find((id) => id !== base)
+            : kind));
 
     if (!runtime || !installed.includes(runtime))
       return {
@@ -778,7 +818,10 @@ function placement({
           : resolved;
       }
 
-      const preferred = policyFamily(id, policy, catalog, work, tier);
+      const preferred =
+        id === 'local' && local
+          ? 'coder'
+          : policyFamily(id, policy, catalog, work, tier);
 
       if (id === 'local') {
         if (!preferred) return { refused: missingFamily(id, work, tier) };
@@ -868,7 +911,11 @@ function placement({
         runtime,
         model: chosen.model,
         reason: [
-          cheap ? `${work} at the cheap tier goes to ${runtime}` : why,
+          local
+            ? `${work} at the cheap tier goes to ${runtime} on ${modelName(catalog, runtime, chosen.model)}`
+            : cheap
+              ? `${work} at the cheap tier goes to ${runtime}`
+              : why,
           cost(runtime),
           chosen.note,
         ]
@@ -1121,7 +1168,8 @@ function placement({
       sitOut.includes('local') ||
       !installed.includes('local') ||
       !familiarOnly.includes('local') ||
-      'refused' in localCapacityModel(policy, catalog, work, tier)
+      'refused' in
+        localCapacityModel(policy, catalog, work, tier, accounts, now)
     )
       return;
 
@@ -1340,7 +1388,8 @@ function placement({
 
   if ('refused' in placed && placed.out) placed = localFallback(base) ?? placed;
 
-  const fallback = rule === 'auto' && cheapOut ? `; ${cheapOut}` : '';
+  const fallback =
+    rule === 'auto' && cheapOut && !lookup ? `; ${cheapOut}` : '';
 
   return 'refused' in placed
     ? { refused: `${placed.refused}${fallback}` }

@@ -174,7 +174,7 @@ const route = router(
   coordinator,
   await DelegationStore.open(join(store.root, 'delegation')),
   (deadline) => coordination.routingDemand(deadline),
-  checkConnections,
+  (lookup) => checkConnections(undefined, lookup),
 );
 
 let routed: number | undefined;

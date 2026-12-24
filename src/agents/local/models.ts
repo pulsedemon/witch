@@ -59,6 +59,7 @@ export const localFamilies: Readonly<Record<string, string>> = {
   qwen: 'qwen/qwen4-35b-a3b',
   laguna: 'poolside/laguna-s-2.1',
   'qwen-small': 'qwen3.5-4b-mlx',
+  coder: 'qwen/qwen3-coder-next',
 };
 
 /** the opencode provider that serves every local model. */
