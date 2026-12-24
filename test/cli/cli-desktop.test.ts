@@ -401,11 +401,10 @@ test('the CLI opens the pressed link or image, copies selected text and runs que
   const expiring = output.length;
   child.send('expire-copy');
 
-  // a rewrite starting right of the sign would leave it on screen
+  // a rewrite starting right of the sign would leave it on screen; one at or left of it erases it, even when empty
   await wait('the copy sign lapsed', () =>
     phaseRows(output.slice(expiring)).some(
-      ({ column, text }) =>
-        column <= sign && text.trim() !== '' && !text.includes('COPIED'),
+      ({ column, text }) => column <= sign && !text.includes('COPIED'),
     ),
   );
 
