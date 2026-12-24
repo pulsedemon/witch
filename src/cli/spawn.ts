@@ -13,6 +13,7 @@ import {
   utimes,
   rename,
   rm,
+  rmdir,
   stat,
 } from 'node:fs/promises';
 import { basename, dirname, join, relative } from 'node:path';
@@ -257,6 +258,7 @@ function commandFailure(command: string, error: unknown): string {
   return `${command} ${killed === true ? 'timed out' : 'failed'}: ${oneLine(output)}`;
 }
 
+/** 'inside' includes the submodule itself, 'above' names an ancestor and undefined means neither. */
 type Boundary = (path: Buffer) => Promise<'inside' | 'above' | undefined>;
 
 /** only gitlinks matter, and the full index can exceed the command buffer. */
@@ -459,8 +461,148 @@ async function submodules(worktree: string) {
   return { check, directories };
 }
 
+/** a hook can own the reserved directory while spawn owns only individual entries under it. */
+async function copiedPart(slot: Buffer, candidate: Buffer, landing: Buffer) {
+  let left = slot.length;
+  let right = 0;
+
+  for (;;) {
+    left = candidate.indexOf('/', left);
+    right = landing.indexOf('/', right);
+    const path = left < 0 ? candidate : candidate.subarray(0, left);
+
+    const copy = Buffer.concat([
+      slot,
+      right < 0 ? landing : landing.subarray(0, right),
+    ]);
+
+    if (!path.equals(copy)) {
+      // the volume decides which spellings coincide. two hard links are separate entries.
+      const a = await unlessGone(lstat(path, { bigint: true }));
+
+      if (!a || (!a.isDirectory() && a.nlink !== 1n)) return;
+
+      const b = await unlessGone(lstat(copy, { bigint: true }));
+
+      if (a.dev !== b?.dev || a.ino !== b.ino) return;
+    }
+
+    if (right < 0) return candidate;
+
+    if (left < 0) {
+      const child = Buffer.concat([candidate, landing.subarray(right)]);
+
+      // the landing's parents were real directories when seed checked them
+      for (
+        let end = candidate.length;
+        end >= 0;
+        end = child.indexOf('/', end + 1)
+      )
+        if (!(await unlessGone(lstat(child.subarray(0, end))))?.isDirectory())
+          return;
+
+      return child;
+    }
+
+    left++;
+    right++;
+  }
+}
+
+interface Seeded {
+  landings: Buffer[];
+  created: Set<string>;
+}
+
+async function directoryId(path: string | Buffer) {
+  const info = await unlessGone(lstat(path, { bigint: true }));
+
+  return info?.isDirectory() ? `${info.dev}:${info.ino}` : undefined;
+}
+
 /** removes what seed leaves out from a directory copy. one od per batch of matches hex-encodes them, so names that aren't UTF-8 stay exact. */
-async function prune(run: Run, main: string, source: string, target: string) {
+async function prune(
+  run: Run,
+  main: string,
+  source: string,
+  target: string,
+  slot: Buffer,
+  { landings, created }: Seeded,
+) {
+  const stuck: string[] = [];
+
+  const record = (error: unknown) => {
+    stuck.push(failure(error));
+  };
+
+  const current = landings.slice(-1);
+  const inside = (path: Buffer) => path.subarray(0, slot.length).equals(slot);
+
+  const pruneCopies = async (resolved: Buffer, copies: Buffer[]) => {
+    for (const landing of copies) {
+      const part = await copiedPart(slot, resolved, landing).catch(record);
+
+      if (!part) continue;
+
+      await rm(part, { recursive: true, force: true }).catch(record);
+
+      if (part.equals(resolved)) return true;
+
+      // a parent made for an individual copy can also hold files another writer added
+      for (
+        let end = part.lastIndexOf('/');
+        end >= resolved.length;
+        end = part.lastIndexOf('/', end - 1)
+      ) {
+        const directory = part.subarray(0, end);
+        const id = await directoryId(directory);
+
+        if (!id || !created.has(id)) break;
+
+        try {
+          await rmdir(directory);
+          created.delete(id);
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+
+          if (!gone(error) && code !== 'ENOTEMPTY' && code !== 'EEXIST')
+            record(error);
+
+          break;
+        }
+      }
+    }
+
+    return false;
+  };
+
+  const remove = async (path: Buffer, reserved = false) => {
+    const slash = path.lastIndexOf('/');
+
+    const parent = await unlessGone(
+      realpath(path.subarray(0, slash), { encoding: 'buffer' }),
+    );
+
+    if (!parent) return;
+
+    const resolved = Buffer.concat([parent, path.subarray(slash)]);
+
+    if (!inside(resolved)) return;
+
+    if (await pruneCopies(resolved, reserved ? landings : current)) return;
+
+    // a hook's link stays, but individual copies may have landed through it
+    if (reserved && (await unlessGone(lstat(resolved)))?.isSymbolicLink()) {
+      const target = await unlessGone(
+        realpath(resolved, { encoding: 'buffer' }),
+      );
+
+      if (target && inside(target)) await pruneCopies(target, landings);
+    }
+  };
+
+  const root = Buffer.from(target);
+
   const found = await run(
     'find',
     [
@@ -492,7 +634,12 @@ async function prune(run: Run, main: string, source: string, target: string) {
     // od writes about three characters a byte, more than the default buffer holds for a large listing
     { cwd: main, timeout: 60_000, maxBuffer: 256 * 1024 * 1024 },
   ).catch(async (error: unknown) => {
-    await rm(target, { recursive: true, force: true });
+    await remove(root).catch(record);
+
+    if (stuck.length)
+      throw new Error(
+        `${failure(error)}, left in the copy: ${stuck.join(', ')}`,
+      );
 
     throw error;
   });
@@ -520,10 +667,7 @@ async function prune(run: Run, main: string, source: string, target: string) {
     else {
       // a .git spelling or link counts where the directory's .git resolves to a file. the copy answers after the source
       // moved, and the source where a failed copy never got that far
-      const copy = Buffer.concat([
-        Buffer.from(target),
-        directory.subarray(prefix.length - 1),
-      ]);
+      const copy = Buffer.concat([root, directory.subarray(prefix.length - 1)]);
 
       for (const at of [copy, directory])
         if (
@@ -544,26 +688,24 @@ async function prune(run: Run, main: string, source: string, target: string) {
     (plan) => Buffer.from(join(main, plan)),
   );
 
-  const stuck: string[] = [];
-
-  for (const leftover of [...leftovers, ...plans])
-    if (leftover.subarray(0, prefix.length).equals(prefix))
-      await rm(
-        Buffer.concat([
-          Buffer.from(target),
-          leftover.subarray(prefix.length - 1),
-        ]),
-        { recursive: true, force: true },
-      ).catch((error: unknown) => {
-        stuck.push(failure(error));
-      });
+  for (const [paths, reserved] of [
+    [leftovers, false],
+    [plans, true],
+  ] as const)
+    for (const path of paths)
+      if (path.subarray(0, prefix.length).equals(prefix))
+        await remove(
+          Buffer.concat([root, path.subarray(prefix.length - 1)]),
+          reserved,
+        ).catch(record);
 
   if (stuck.length) throw new Error(`left in the copy: ${stuck.join(', ')}`);
 }
 
 /**
- * clone an ignored path from the main checkout, skipping .godot, virtualenvs, plans, ledgers and destination submodules.
- * skip directories whose .git resolves to a file, even through a link. clones with their own .git directory come along.
+ * skip .godot entries and directories containing a pyvenv.cfg entry to avoid copying engine state and virtualenvs.
+ * skip directories whose .git resolves to a regular file. standalone clones keep their own .git. plans and ledgers belong to
+ * the original checkout. skip destination submodules and report a copy that would occupy an absent gitlink ancestor.
  * `copied` records where each copy lands, even if it fails partway through.
  */
 async function seed(
@@ -571,7 +713,7 @@ async function seed(
   main: string,
   worktree: string,
   path: string,
-  copied: string[],
+  copied: Seeded,
   boundary: Boundary | undefined,
 ): Promise<void> {
   const name = path.replace(/\/$/, '');
@@ -592,7 +734,7 @@ async function seed(
     !!(await stat(join(directory, '.git')).catch(() => undefined))?.isFile() ||
     !!(await lstat(join(directory, 'pyvenv.cfg')).catch(() => undefined));
 
-  // deleted since the listing; any other failure to look is reported
+  // the source can disappear after git lists it
   const listed = await unlessGone(lstat(source));
 
   if (!listed) return;
@@ -665,14 +807,22 @@ async function seed(
 
   if (resolved === 'inside') return;
 
-  // a copy would recreate the submodule inside it
+  // the copy would occupy an absent gitlink ancestor
   if (logical === 'above' || resolved === 'above')
     throw new Error(
       `${path} holds a submodule the worktree adds, so it wasn't copied`,
     );
 
-  await mkdir(dirname(target), { recursive: true });
-  copied.push(landing.toString());
+  const first = await mkdir(dirname(target), { recursive: true });
+
+  if (first)
+    for (let at = dirname(target); at !== dirname(first); at = dirname(at)) {
+      const id = await directoryId(at);
+
+      if (id) copied.created.add(id);
+    }
+
+  copied.landings.push(landing);
 
   // node's copyFile can't clone on macOS, so cp -c does, and dependencies and assets cost no space until a copy changes
   const copy = run('cp', ['-c', '-R', source, target], {
@@ -686,8 +836,16 @@ async function seed(
     return;
   }
 
+  const pruned = () => prune(run, main, source, target, prefix, copied);
+
   // a failed copy still leaves what it got through, so the paths seed leaves out are removed from it either way
-  await copy.finally(() => prune(run, main, source, target));
+  await copy.then(pruned, async (error: unknown) => {
+    await pruned().catch((left: unknown) => {
+      throw new Error(`${commandFailure('cp', error)}, ${failure(left)}`);
+    });
+
+    throw error;
+  });
 }
 
 /**
@@ -812,13 +970,13 @@ async function fillSlots(
   const fill = async (spawned: Spawned) => {
     if (unread) report(spawned, `ignored files may be missing: ${unread}`);
 
-    const landed: string[] = [];
+    const copied: Seeded = { landings: [], created: new Set() };
     let boundary: Awaited<ReturnType<typeof submodules>>;
 
     try {
       if (local.length) boundary = await submodules(spawned.path);
     } catch (error) {
-      report(spawned, commandFailure('ls-files', error));
+      report(spawned, failure(error));
 
       return;
     }
@@ -830,7 +988,7 @@ async function fillSlots(
           main,
           spawned.path,
           path,
-          landed,
+          copied,
           boundary?.check,
         ).catch((error: unknown) => {
           report(spawned, commandFailure('copy', error));
@@ -847,7 +1005,7 @@ async function fillSlots(
     const hidden = async () => {
       const above = new Set<string>();
 
-      for (const copy of landed) {
+      for (const copy of copied.landings.map(String)) {
         for (let at = dirname(copy); at !== '.'; at = dirname(at))
           above.add(at);
 
@@ -879,14 +1037,14 @@ async function fillSlots(
     const tried = new Set<string>();
     const warnings = new Set<string>();
 
-    // the worktree's ignore rules are the upstream's, so a copy they don't cover, such as a secret, could get committed.
+    // a copy the worktree's effective ignore rules don't cover, such as a secret, could get committed.
     // what a post-checkout hook left untracked is listed too, and stays
     try {
       // removing a copied .gitignore uncovers what it ignored, so the listing repeats while it finds a copy not yet tried
       for (;;) {
         const looked = new Map<string, Promise<string | undefined>>();
 
-        /** the files a worktree path and each directory above it name, nearest first; undefined where none can be seen. */
+        /** the device and inode identities of a worktree path and its ancestors, nearest first; undefined where lstat fails. */
         const named = (path: string) => {
           const files: Promise<string | undefined>[] = [];
 
@@ -909,7 +1067,7 @@ async function fillSlots(
         const copies = new Set<string>();
         const holding = new Map<string, string[]>();
 
-        for (const copy of landed) {
+        for (const copy of copied.landings.map(String)) {
           const [own, ...above] = await named(copy);
 
           if (!own) continue;
@@ -932,8 +1090,7 @@ async function fillSlots(
         );
 
         // git exits 0 when it can't read a directory, and a later pass can fall silent once an ignore rule covers it.
-        // only a directory above a copy can hide one: cp fills a copied directory from what it could read. any other
-        // is the hook's, and its warning is not about copies
+        // a hook can also leave unreadable directories unrelated to the copies
         const warning = oneLine(scan.stderr ?? '').trim();
 
         if (warning && (await hidden())) warnings.add(warning);
@@ -967,7 +1124,6 @@ async function fillSlots(
           const file = join(spawned.path, path);
 
           try {
-            // a name git's output can't carry, such as one that isn't UTF-8, addresses nothing
             if (await unlessGone(lstat(file))) {
               await rm(file, { recursive: true, force: true });
               removed.push(path);
