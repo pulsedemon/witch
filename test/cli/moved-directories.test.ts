@@ -15,7 +15,7 @@ import { notices } from '../fixtures/coordinator.js';
 import { record } from '../fixtures/store.js';
 import { scratch } from '../fixtures/scratch.js';
 import { seededMemory } from '../fixtures/seeded-memory.js';
-import { until } from '../fixtures/within.js';
+import { onChange } from '../fixtures/within.js';
 import { git } from '../fixtures/git.js';
 
 /** runs git for real and stands in for `pnpm` and `osascript`. */
@@ -97,11 +97,21 @@ for (const caseOnly of [false, true])
     await helper.publish();
     const agent = new FixtureAgent('a');
 
-    const first = new Coordinator(store, memory, [
-      { adapter: agent, executable: 'a' },
-    ]);
+    const session = () => {
+      const coordinator = new Coordinator(store, memory, [
+        { adapter: agent, executable: 'a' },
+      ]);
 
-    await first.initialize(at('w/main'));
+      // a second close returns before an in-flight close releases the conversation
+      let closing: Promise<void> | undefined;
+      const close = () => (closing ??= coordinator.close());
+      t.onTestFinished(close);
+
+      return { coordinator, close };
+    };
+
+    const first = session();
+    await first.coordinator.initialize(at('w/main'));
     await first.close();
     const head = await memory.resolve(accepted);
     await rm(at('w/gone'), { recursive: true });
@@ -110,9 +120,7 @@ for (const caseOnly of [false, true])
     if (caseOnly && !(await identify(at('w/main'))))
       t.skip('requires case-insensitive paths');
 
-    const coordinator = new Coordinator(store, memory, [
-      { adapter: agent, executable: 'a' },
-    ]);
+    const { coordinator, close } = session();
 
     try {
       await coordinator.initialize(at(main), { continue: true });
@@ -140,10 +148,11 @@ for (const caseOnly of [false, true])
       await git(at(worktree), 'status');
       await coordinator.send('after the move');
 
-      await until(
-        'the first turn after the move',
+      await onChange(
+        coordinator.subscribe,
         () =>
           agent.inputs.length === 1 && coordinator.snapshot.phase === 'idle',
+        t.signal,
       );
 
       for (const note of notes)
@@ -173,7 +182,7 @@ for (const caseOnly of [false, true])
         subjects.join('\n'),
       );
     } finally {
-      await coordinator.close();
+      await close();
     }
 
     const refs = await git(join(state, 'memory.git'), 'for-each-ref');
