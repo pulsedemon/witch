@@ -239,22 +239,24 @@ export function useSelection<Anchor>({
 
     if (height <= 0 || bodyWidth <= 0) return false;
 
-    const shownRows = Math.min(height, source.lines.length - first);
-    // a queued scroll can move the notice before Ink moves the content box
-    const origin = box.y + originShift;
-    const offset = Math.max(-1, Math.min(shownRows, row - origin));
+    const pressed = pressedAt.current && pointOf(pressedAt.current);
 
-    // a wheel already scrolled; a drag reaches the adjacent row its scroll will reveal
-    const selectedOffset =
-      pointer === 'wheel'
-        ? Math.max(0, Math.min(shownRows - 1, offset))
-        : offset;
+    if (pointer !== 'press' && !pressed) return false;
+
+    const offset = row - box.y - originShift;
+    const pastEdge = offset < 0 || offset >= height;
+    let selectedRow = first + offset;
+
+    if (pastEdge && pointer !== 'press') {
+      // dropping a pinned header can reveal two rows in one step.
+      if (pointer === 'drag') scrollBy(offset < 0 ? -1 : 1);
+
+      const live = viewport();
+      selectedRow = offset < 0 ? live.top : live.top + live.height - 1;
+    }
 
     const at = {
-      row: Math.max(
-        0,
-        Math.min(source.lines.length - 1, first + selectedOffset),
-      ),
+      row: Math.max(0, Math.min(source.lines.length - 1, selectedRow)),
       column: Math.max(0, Math.min(bodyWidth - 1, column - box.x)),
     };
 
@@ -268,7 +270,8 @@ export function useSelection<Anchor>({
         !sameBounds(frame.bounds, box) ||
         covers({ column, row }) ||
         offset < 0 ||
-        offset >= shownRows ||
+        offset >= height ||
+        selectedRow >= source.lines.length ||
         column >= box.x + bodyWidth ||
         !end
       )
@@ -319,17 +322,11 @@ export function useSelection<Anchor>({
       return false;
     }
 
-    if (!pressedAt.current || !pointOf(pressedAt.current) || !end) return false;
-
-    // rows of the box under short content are not past its bottom
-    const pastEdge = offset < 0 || row - origin >= height;
-
-    if (pastEdge && pointer !== 'wheel') scrollBy(offset < 0 ? -1 : 1);
+    if (!pressedAt.current || !pressed || !end) return false;
 
     const unit = pressedUnit.current;
-    const pressed = unit !== 'cell' && pointOf(pressedAt.current);
 
-    if (!pressed) {
+    if (unit === 'cell') {
       select(pressedAt.current, end);
 
       return pastEdge;

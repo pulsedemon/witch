@@ -1258,3 +1258,62 @@ test('a header holding inline code, bold or a link still draws bold and aligned'
   assert.equal(header!.lastIndexOf('│'), row!.lastIndexOf('│'));
   assert.equal(bodyCopy(text), 'code\tb\tl (https://example.com/x)\n1\t2\t3');
 });
+
+test('the sticky header names the diff file whose body holds a row, never its own wrapped header rows or a blank', () => {
+  const item: DisplayItem = {
+    id: 'edit',
+    kind: 'tool',
+    title: 'Edit',
+    text: 'body',
+    cwd: '/work',
+    done: true,
+    diff: [
+      {
+        path: '/work/a-long-directory/file.ts',
+        kind: 'update',
+        hunks: [{ oldStart: 1, newStart: 1, lines: [' alpha', '+beta'] }],
+      },
+      {
+        path: '/work/b.ts',
+        kind: 'add',
+        hunks: [{ oldStart: 0, newStart: 1, lines: ['+gamma'] }],
+      },
+    ],
+  };
+
+  const rendered = new TranscriptLayout().render(
+    [item],
+    20,
+    new Map([['edit', true]]),
+  );
+
+  const rows = rendered.lines.slice().map((row) => stripAnsi(row).trim());
+  const row = (text: string) => rows.findIndex((row) => row.includes(text));
+
+  const sticky = (at: number) =>
+    stripAnsi(rendered.stickyHeader(at) ?? '') || undefined;
+
+  const updated = row('Update');
+  const alpha = row('alpha');
+  // the header wraps at 20 columns, so its second row must not pin a copy of it
+  assert.ok(alpha - updated >= 2);
+
+  for (let at = 0; at < alpha; at++) assert.equal(sticky(at), undefined);
+
+  const first = '…/file.ts';
+
+  assert.ok(
+    rendered
+      .stickyHeader(alpha)!
+      .includes('vscode://file/work/a-long-directory/file.ts\u0007'),
+  );
+
+  assert.equal(sticky(alpha), first);
+  assert.equal(sticky(row('beta')), first);
+  assert.equal(rows[row('beta') + 1], '');
+  assert.equal(sticky(row('beta') + 1), undefined);
+  assert.equal(sticky(row('Create')), undefined);
+  assert.equal(sticky(row('gamma')), 'Create ./b.ts +1');
+  assert.equal(rows[row('gamma') + 1], '');
+  assert.equal(sticky(row('gamma') + 1), undefined);
+});
