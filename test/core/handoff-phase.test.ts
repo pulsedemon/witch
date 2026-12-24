@@ -125,21 +125,25 @@ test('a bare approval binds past an agent-requested command row to the plan', ()
   );
 });
 
-test('a phase transfer refuses a reply when a parenthesized directive in a hidden report supersedes the visible question', () => {
-  const rows = [
-    { ...items[0]!, id: 'u1', text: 'Plan the deploy' },
-    { ...items[1]!, id: 'a1', text: 'Deploy to production?' },
-    {
-      ...items[2]!,
-      id: 'r',
-      reportRun: 'worker',
-      text: 'Staging is ready (reply yes).',
-    },
-    { ...items[0]!, id: 'u2', text: 'Yes.' },
-  ];
+test.for([
+  'Staging is ready (reply yes).',
+  'Staging is ready. Reply (yes) to deploy.',
+  'Staging is ready. Reply [yes] to deploy.',
+  'Staging is ready. Reply yes…',
+  'Staging is ready. Reply yes。',
+])(
+  'a phase transfer refuses a reply when a hidden report directive (%s) supersedes the visible question',
+  (text) => {
+    const rows = [
+      { ...items[0]!, id: 'u1', text: 'Plan the deploy' },
+      { ...items[1]!, id: 'a1', text: 'Deploy to production?' },
+      { ...items[2]!, id: 'r', reportRun: 'worker', text },
+      { ...items[0]!, id: 'u2', text: 'Yes.' },
+    ];
 
-  assert.equal(transcriptContext(rows, 400, undefined, undefined, true), '');
-});
+    assert.equal(transcriptContext(rows, 400, undefined, undefined, true), '');
+  },
+);
 
 test('a phase transfer refuses a reply with trailing directions whose question cannot travel', () => {
   const rows = [

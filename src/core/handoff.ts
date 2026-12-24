@@ -902,11 +902,13 @@ export function transcriptContext(
           if (/\b(?:not|never)\s+$|n['’]t\s+$/iu.test(cues.slice(0, index)))
             return false;
 
-          // unwrap the quoting and brackets around the answer; an answer list such as yes/no names its first answer
+          // unwrap the quoting and brackets around the answer and read any sentence end as a period; an answer
+          // list such as yes/no names its first answer
           const answer = unfenced
             .slice(index + cue.length)
             .split('\n')[0]!
-            .replace(/["'“”‘’`*_~)\]]/gu, '')
+            .replace(/["'“”‘’`*_~()[\]]/gu, '')
+            .replace(/[…。！．]/gu, '.')
             .split('/')[0]!;
 
           return !!openingReply(answer, true);
