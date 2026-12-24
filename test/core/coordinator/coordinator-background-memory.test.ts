@@ -610,14 +610,16 @@ test('an error reported before a held prompt finishes admission keeps it queued 
 
   // a timed-out test's coordinator can outlive its test, so only this coordinator's admission takes the gate
   const { delivery } = f.coordinator as unknown as {
-    delivery: { steer(): Promise<boolean> };
+    delivery: { foreground: { steer(): Promise<boolean> } };
   };
 
-  const steer = vi.spyOn(delivery, 'steer').mockImplementationOnce(async () => {
-    await gate.promise;
+  const steer = vi
+    .spyOn(delivery.foreground, 'steer')
+    .mockImplementationOnce(async () => {
+      await gate.promise;
 
-    return false;
-  });
+      return false;
+    });
 
   await f.run();
   const sending = f.coordinator.send('During the run');
@@ -1156,14 +1158,16 @@ test('a prompt the run held whose admission ends under a delivery hold runs when
 
   // a timed-out test's coordinator can outlive its test, so only this coordinator's admission takes the gate
   const { delivery } = f.coordinator as unknown as {
-    delivery: { steer(): Promise<boolean> };
+    delivery: { foreground: { steer(): Promise<boolean> } };
   };
 
-  const steer = vi.spyOn(delivery, 'steer').mockImplementationOnce(async () => {
-    await gate.promise;
+  const steer = vi
+    .spyOn(delivery.foreground, 'steer')
+    .mockImplementationOnce(async () => {
+      await gate.promise;
 
-    return false;
-  });
+      return false;
+    });
 
   f.coordinator.report(new Error('Earlier'));
   await f.run();

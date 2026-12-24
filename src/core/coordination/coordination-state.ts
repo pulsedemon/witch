@@ -188,6 +188,11 @@ export const coordinationActionSchema = z.discriminatedUnion('kind', [
     message: z.string().trim().min(1),
   }),
   z.object({
+    kind: z.literal('phase'),
+    phase: z.enum(['plan', 'execute']),
+    turn: z.string().uuid(),
+  }),
+  z.object({
     kind: z.literal('route'),
     work,
     of: choiceSchema.optional(),
@@ -532,4 +537,28 @@ export function githubReference(
   const match = /^github:([^#]+)#(\d+)$/.exec(reference);
 
   return match ? { repository: match[1]!, number: match[2]! } : undefined;
+}
+
+export type FailureSource =
+  | 'presence'
+  | 'selection'
+  | 'control'
+  | 'familiar-control'
+  | 'project'
+  | 'peer-admission'
+  | 'peer-lock'
+  | 'queued-writes'
+  | 'ledger'
+  | 'handover'
+  | 'discovery'
+  | 'merge-events'
+  | 'peer-requests'
+  | 'pauses'
+  | 'merge-publish'
+  | 'control-timing';
+
+export interface Failure {
+  message: string;
+  /** the operation ran out of its own deadline: it is retried, and isn't shown as coordination being down. */
+  expired: boolean;
 }

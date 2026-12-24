@@ -377,13 +377,15 @@ export class CodexSession implements AgentSession {
     );
   }
 
+  /** `null` checks the reset to the launch window, which an omitted window would read as the current override. */
   canSelectModel(
     model: string,
-    contextWindow: ContextWindowChoice | undefined = this.native.contextWindow,
+    contextWindow: ContextWindowChoice | null = this.native.contextWindow ??
+      null,
   ): boolean {
     const reload = !!this.automaticCompaction?.requiresReload(
       model,
-      contextWindow,
+      contextWindow ?? undefined,
     );
 
     return (
@@ -402,14 +404,11 @@ export class CodexSession implements AgentSession {
   async selectModel(
     model: string,
     effort?: string | null,
-    contextWindow: ContextWindowChoice | undefined = this.native.contextWindow,
+    requested: ContextWindowChoice | null = this.native.contextWindow ?? null,
   ): Promise<void> {
-    const turn = this.turn;
+    const [turn, contextWindow] = [this.turn, requested ?? undefined];
 
-    if (
-      this.answers.busy ||
-      (turn && !this.canSelectModel(model, contextWindow))
-    )
+    if (this.answers.busy || (turn && !this.canSelectModel(model, requested)))
       throw new Error('Stop the current turn before changing models');
 
     if (!turn) {

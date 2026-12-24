@@ -512,7 +512,11 @@ export class SessionLink {
           stored?.hasHistory && stored.modelBeforeFallback && !selection
             ? stored
             : undefined,
-        model: selection?.id ?? stored?.requestedModel,
+        model:
+          selection?.id ??
+          (stored?.automatic
+            ? (stored.automatic.model ?? stored.model)
+            : stored?.requestedModel),
         contextWindow: selection?.contextWindow ?? stored?.contextWindow,
         effort: selection
           ? (modelEffort(
@@ -520,7 +524,9 @@ export class SessionLink {
               this.host.snapshot().models,
               stored?.effort,
             ) ?? undefined)
-          : stored?.effort,
+          : stored?.automatic
+            ? stored.automatic.effort
+            : stored?.effort,
         memoryDirectories: workspace.directories(scope),
         reviewHold: () => this.host.reviewHold(),
         checkoutReady: () =>

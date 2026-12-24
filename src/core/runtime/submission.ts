@@ -21,10 +21,12 @@ export function turnSubmission(
   ready: () => boolean,
   first: 'compact' | 'context' | 'input',
   {
+    phase,
     submitted,
     choice,
     beforeContext,
   }: {
+    phase?: boolean;
     submitted?: () => void;
     choice?: string;
     beforeContext?: SendOptions['canStart'];
@@ -37,7 +39,7 @@ export function turnSubmission(
       ? record.handoff
       : undefined;
 
-  if (!move && !choice) return {};
+  if (!move && !choice && !phase) return {};
 
   const thread = session.info.id;
   let publish: Awaited<ReturnType<typeof prepareSubmission>>;
@@ -48,6 +50,8 @@ export function turnSubmission(
       if (kind) first = kind;
 
       if (!ready()) return false;
+
+      if (!move && !choice) return true;
 
       if (move) move.submission = { id: randomUUID(), session: thread };
 
@@ -72,7 +76,15 @@ export function turnSubmission(
       return ready();
     },
     onWrite(kind) {
-      if (!move && kind !== 'input') return;
+      if (
+        phase &&
+        (!ready() ||
+          record.sessions[record.agent]?.id !== thread ||
+          session.info.id !== thread)
+      )
+        throw new Refusal('The task phase was superseded before delivery.');
+
+      if (!move && (!choice || kind !== 'input')) return;
 
       const reference = record.sessions[record.agent];
 

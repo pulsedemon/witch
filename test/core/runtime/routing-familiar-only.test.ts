@@ -378,6 +378,7 @@ test('the cheap tier sends read-only automatic work to opencode and keeps implem
   assert.deepEqual(ask({ work: 'investigation', tier: 'cheap' }), {
     runtime: 'opencode',
     model: 'z-ai/glm-5.3-flash',
+    effort: 'low',
     reason:
       'investigation at the cheap tier goes to opencode; opencode bills OpenRouter credits',
   });
@@ -408,6 +409,7 @@ test("the standard tier starts automatic work on its caller while nothing needs 
       {
         runtime: 'opencode',
         model,
+        effort: 'low',
         reason:
           'the policy sends investigation to opencode; opencode bills OpenRouter credits',
       },

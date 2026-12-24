@@ -747,3 +747,32 @@ test('a listed request removed before its read is acknowledged without dispatch 
     await host.close();
   }
 });
+
+test('a phase decision returns to its requesting turn over protocol 2', async () => {
+  const bound = await binding();
+  const turn = randomUUID();
+  const action = { kind: 'phase', turn, phase: 'execute' } as const;
+  const failures: unknown[] = [];
+
+  const host = await ControlHost.open(
+    bound.directory,
+    async (request) => {
+      assert.equal(request.version, 2);
+      assert.deepEqual(request.action, action);
+
+      return { kind: 'phase', decision: 'continue', reason: 'Already on Sol' };
+    },
+    (error) => failures.push(error),
+    undefined,
+    { arbitrated: true },
+  );
+
+  try {
+    const reply = await callControl(bound, action, undefined, undefined, true);
+    assert.equal(reply.kind, 'phase');
+    assert.equal(reply.decision, 'continue');
+    assert.deepEqual(failures, []);
+  } finally {
+    await host.close();
+  }
+});
