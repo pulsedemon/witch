@@ -364,6 +364,8 @@ export async function runWitch(
       stdout: recorded(process.stdout, screen),
       onRender: stdin.onRender,
       alternateScreen: true,
+      // rewrites only the rows that changed, so an animation frame sends its own rows instead of the whole screen
+      incrementalRendering: true,
       exitOnCtrlC: false,
       kittyKeyboard: {
         flags: ['disambiguateEscapeCodes', 'reportAssociatedText'],
