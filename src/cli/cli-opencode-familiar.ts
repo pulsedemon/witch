@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
+import { writeSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { parse } from 'node:path';
 import type { FamiliarProgress } from '../agents/familiar-report.js';
 import { withEffort } from '../agents/familiar-requests.js';
 import { nativeExecutable } from '../agents/executable.js';
 import type { OpencodeEvent } from '../agents/opencode/client.js';
+import { OpencodeUsage, saveUsage } from '../agents/opencode/usage.js';
 import { lmstudio, openrouter } from '../agents/opencode/providers.js';
 import type { FamiliarProvider } from '../agents/opencode/providers.js';
 import {
@@ -88,6 +90,8 @@ function providerArguments(
   return { model, effort };
 }
 
+const usageWaitMs = 500;
+
 export const opencodeArguments = (args: readonly string[]) =>
   providerArguments(openrouter, args);
 
@@ -112,6 +116,9 @@ function providerFamiliar(provider: FamiliarProvider) {
     const abort = new AbortController();
     let stopped = false;
     let failure: string | undefined;
+    let usage: OpencodeUsage | undefined;
+    /** when the run's last execution ended, which dates its usage record. */
+    let runEnded: Date | undefined;
     let server: OpencodeServer | undefined;
     let startup: ReturnType<typeof setTimeout> | undefined;
     let registered = false;
@@ -135,14 +142,18 @@ function providerFamiliar(provider: FamiliarProvider) {
     };
 
     const stopInput = () => {
-      // Plan reviews never read stdin. A blocked filesystem request may require execve with fd 0 intact.
+      // plan reviews never read stdin. a blocked filesystem request may require execve with fd 0 intact.
       if (!review) process.stdin.destroy();
     };
+
+    /** ends the usage save early when a stop lands during it. */
+    let interrupt: (() => void) | undefined;
 
     const stop = () => {
       stopped = true;
       stopInput();
       abort.abort();
+      interrupt?.();
     };
 
     const reports = new FamiliarReports(binding, run, (error) => {
@@ -230,7 +241,7 @@ function providerFamiliar(provider: FamiliarProvider) {
         );
 
       await provider.prepare?.(model, abort.signal, homes);
-      // The admitted checkout may have been replaced while waiting for the model lock.
+      // the admitted checkout may have been replaced while waiting for the model lock.
       await verifyDirectory();
       abort.signal.throwIfAborted();
 
@@ -356,6 +367,7 @@ function providerFamiliar(provider: FamiliarProvider) {
 
           case 'session.execution.succeeded':
             status = 'completed';
+            runEnded = new Date();
             ended.resolve();
 
             return;
@@ -365,6 +377,7 @@ function providerFamiliar(provider: FamiliarProvider) {
             outcome = message;
             // opencode also types an upstream 429 quota answer `provider.quota`
             creditRefused = type === 'provider.quota' && status === 402;
+            runEnded = new Date();
             ended.resolve();
 
             return;
@@ -372,6 +385,7 @@ function providerFamiliar(provider: FamiliarProvider) {
 
           case 'session.execution.interrupted':
             outcome = `opencode interrupted the run: ${event.data.reason}`;
+            runEnded = new Date();
             ended.resolve();
 
             return;
@@ -402,9 +416,11 @@ function providerFamiliar(provider: FamiliarProvider) {
 
       void closed.catch(() => {});
 
-      const listening = client.listen(receive, abort.signal).then(() => {
-        throw new Error('opencode closed its event stream during the run.');
-      });
+      const listening = client
+        .listen(receive, abort.signal, (data) => usage?.add(data))
+        .then(() => {
+          throw new Error('opencode closed its event stream during the run.');
+        });
 
       void listening.catch(() => {});
 
@@ -421,7 +437,7 @@ function providerFamiliar(provider: FamiliarProvider) {
         if (provider.verify)
           await duringRun(provider.verify(model, abort.signal));
 
-        // The startup timer has already ended on a resend. Bound the final checkout read as for receipt checks.
+        // the startup timer has already ended on a resend. bound the final checkout read as for receipt checks.
         if (prepared)
           await beforeDeadline(
             duringRun(verifyDirectory()),
@@ -438,6 +454,8 @@ function providerFamiliar(provider: FamiliarProvider) {
       };
 
       await verify();
+
+      if (provider === openrouter) usage = new OpencodeUsage(session);
 
       // a terminal event also confirms delivery when the prompt response stays open
       await duringRun(
@@ -468,6 +486,7 @@ function providerFamiliar(provider: FamiliarProvider) {
     } catch (error) {
       if (!stopped) failure ??= errorMessage(error);
     } finally {
+      runEnded ??= new Date();
       clearTimeout(startup);
       abort.abort();
 
@@ -518,6 +537,32 @@ function providerFamiliar(provider: FamiliarProvider) {
         reports: registered ? reports : undefined,
       });
     } finally {
+      if (usage && homes) {
+        const interrupted = new Promise<void>(
+          (resolve) => (interrupt = resolve),
+        );
+
+        // Witch kills the wrapper soon after a stop, and a review receipt waits on its exit
+        await beforeDeadline(
+          Promise.race([
+            saveUsage(homes, usage.record(model, runEnded)),
+            interrupted,
+          ]),
+          performance.now() + usageWaitMs,
+        ).catch((error: unknown) => {
+          const cause =
+            error instanceof NativeStopTimeout
+              ? 'the write did not finish in time'
+              : errorMessage(error);
+
+          try {
+            writeSync(2, `Could not save opencode usage: ${cause}\n`);
+          } catch {
+            // a settled review exits 0 even when its stderr reader has gone
+          }
+        });
+      }
+
       process.off('SIGINT', stop);
       process.off('SIGTERM', stop);
       await closeReport(file);

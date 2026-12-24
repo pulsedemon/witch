@@ -1,8 +1,11 @@
-// reports token use and spend from Claude Code and Codex logs and Witch's peer answer ledger since a local date, by model, role, day and session.
-import { readFile, stat } from 'node:fs/promises';
+// reports token use and spend from Claude Code and Codex logs and Witch's peer answer and opencode ledgers since a local date, by model, role, day and session.
+import { constants } from 'node:fs';
+import { open, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
 import { parseArgs } from 'node:util';
+import { usageFile, usageRecord } from '../src/agents/opencode/usage.js';
+import { errorMessage } from '../src/errors.js';
 import { absent, jsonl, lines } from './jsonl.js';
 
 const { values } = parseArgs({
@@ -32,7 +35,7 @@ const roles = [
 
 type Role = (typeof roles)[number];
 
-/** Claude's input and cache fields are disjoint; Codex input is normalized to match before it gets here. */
+/** Claude and opencode report disjoint input and cache counts. Codex input is normalized to match. */
 interface Tokens {
   requests: number;
   uncached: number;
@@ -387,18 +390,38 @@ interface AnswerRecord extends Tokens {
   model: string;
 }
 
-/** peer answers keep no native log, so Witch records them; a line a crash cut short is skipped. */
-async function answers(): Promise<AnswerRecord[]> {
-  const state = values['state-dir'] ?? join(homedir(), '.witch');
+const state = values['state-dir'] ?? join(homedir(), '.witch');
 
-  const text = await readFile(
-    join(state, 'peer-answer-usage.jsonl'),
-    'utf8',
-  ).catch(absent(''));
+/** opens nonblocking, so a FIFO at the path can't hold the report. */
+async function regularText(path: string): Promise<string> {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+
+  try {
+    if (!(await handle.stat()).isFile()) throw new Error('not a regular file');
+
+    return await handle.readFile('utf8');
+  } finally {
+    await handle.close();
+  }
+}
+
+/** a crash can leave a partial line before the next append. */
+async function ledger<T extends { at: string }>(
+  file: string,
+  parse: (value: unknown) => T,
+): Promise<T[]> {
+  const text = await regularText(join(state, file))
+    .catch(absent(''))
+    .catch((error: unknown) => {
+      // one unreadable ledger leaves the other sources' totals
+      console.error(`could not read ${file}: ${errorMessage(error)}`);
+
+      return '';
+    });
 
   return text.split('\n').flatMap((line) => {
     try {
-      const record = JSON.parse(line) as AnswerRecord;
+      const record = parse(JSON.parse(line));
 
       return Date.parse(record.at) >= since ? [record] : [];
     } catch {
@@ -524,13 +547,57 @@ for (const session of sessions)
     tally(byRole, `${session.runtime} ${session.role}`, tokens);
   }
 
-for (const { at, runtime, model, ...tokens } of await answers()) {
+for (const { at, runtime, model, ...tokens } of await ledger(
+  'peer-answer-usage.jsonl',
+  (value) => value as AnswerRecord,
+)) {
   tally(byModel, `${runtime} ${model}`, tokens);
   tally(byRole, `${runtime} peer answer`, tokens);
   tally(days, day(at, runtime), tokens);
 }
 
-const sorted = <K>(map: Map<K, Tokens>) =>
+const opencode = new Map<
+  string,
+  {
+    usd: number;
+    priced: number;
+    missingCosts: number;
+    unmeasured: number;
+    emptyRuns: number;
+  }
+>();
+
+for (const record of await ledger(
+  join('opencode', usageFile),
+  usageRecord.parse,
+)) {
+  const { model, at, requests, unmeasured, missingCosts } = record;
+
+  if (requests) {
+    tally(byModel, `opencode ${model}`, record);
+    tally(byRole, 'opencode familiar', record);
+    tally(days, day(at, 'opencode'), record);
+  }
+
+  const totals = opencode.get(model) ?? {
+    usd: 0,
+    priced: 0,
+    missingCosts: 0,
+    unmeasured: 0,
+    emptyRuns: 0,
+  };
+
+  totals.usd += record.usd;
+  totals.priced += requests + unmeasured - missingCosts;
+  totals.missingCosts += missingCosts;
+  totals.unmeasured += unmeasured;
+
+  if (!requests) totals.emptyRuns++;
+
+  opencode.set(model, totals);
+}
+
+const sorted = <K, V>(map: Map<K, V>) =>
   [...map].sort(([a], [b]) => String(a).localeCompare(String(b)));
 
 console.log(
@@ -552,6 +619,37 @@ print(
 console.log(
   "\noutside Witch includes Witch's own probe rollouts. peer answers have no USD estimate, count on the day they ended and leave out native compaction.",
 );
+
+/** rounds away the float noise of summed costs, so $0.009 and $0.001 make a full cent. */
+const cents = (usd: number) => Math.round(usd * 1e8) / 1e6;
+
+if (opencode.size) {
+  print(
+    'OpenCode familiar steps by model',
+    [
+      'model',
+      'USD',
+      'missing cost fields',
+      'steps without tokens',
+      'runs without tokens',
+    ],
+    sorted(opencode).map(([name, totals]) => [
+      name,
+      !totals.priced
+        ? '-'
+        : totals.usd > 0 && cents(totals.usd) < 1
+          ? '<$0.01'
+          : usd(totals.usd),
+      count(totals.missingCosts),
+      count(totals.unmeasured),
+      count(totals.emptyRuns),
+    ]),
+  );
+
+  console.log(
+    '\nOpenCode counts reported steps on the day the run ended, excluding titles and compaction. Costs can be estimates. Missing usage or prices can appear as $0.00. Zero reads leave provider cache support unverified.',
+  );
+}
 
 if (unrecorded)
   console.log(

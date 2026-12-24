@@ -127,10 +127,11 @@ export class OpencodeClient {
     await this.post(`/api/session/${session}/prompt`, { text }, signal);
   }
 
-  /** reads the event stream until it ends or `signal` aborts, passing each event a familiar reads to `receive`. */
+  /** reads the event stream until it ends or `signal` aborts, passing step end and failure payloads to `onStep` and each other event a familiar reads to `receive`. */
   async listen(
     receive: (event: OpencodeEvent) => void,
     signal: AbortSignal,
+    onStep?: (data: unknown) => void,
   ): Promise<void> {
     const response = await fetch(`${this.url}/api/event`, {
       headers: { authorization: this.authorization },
@@ -162,10 +163,19 @@ export class OpencodeClient {
 
         if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
         else if (!line && data.length) {
-          const event = JSON.parse(data.join('\n')) as { type?: unknown };
+          const event = JSON.parse(data.join('\n')) as {
+            type?: unknown;
+            data?: unknown;
+          };
+
           data = [];
 
-          if (typeof event.type === 'string' && read.has(event.type))
+          if (
+            event.type === 'session.step.ended' ||
+            event.type === 'session.step.failed'
+          )
+            onStep?.(event.data);
+          else if (typeof event.type === 'string' && read.has(event.type))
             receive(eventSchema.parse(event));
         }
       }
