@@ -115,6 +115,50 @@ test('Claude attributes saved text to the model that supplied it before a model 
   assert.equal(task.closed(0, null).model, 'answer-model');
 });
 
+test('a findings call keeps the model of the message that made it through a later model change and the turn result, until the next turn begins', () => {
+  const task = new ClaudeTask('/work', () => {});
+  const input = { findings: [{ file: 'plan.md', line: 1 }] };
+  task.message(init);
+
+  task.message({
+    ...read,
+    message: {
+      model: 'calling-model',
+      content: [
+        {
+          type: 'tool_use',
+          id: 'report-1',
+          name: 'mcp__witch__report_findings',
+          input,
+        },
+      ],
+    },
+  });
+
+  task.message({
+    ...read,
+    message: {
+      model: 'later-model',
+      content: [{ type: 'text', text: 'Done.' }],
+    },
+  });
+
+  task.message(success);
+  assert.equal(task.reportModel(input), 'calling-model');
+  assert.equal(task.reportModel({ findings: [] }), undefined);
+  assert.equal(task.results, 1);
+
+  task.message({
+    ...read,
+    message: {
+      model: 'later-model',
+      content: [{ type: 'text', text: 'Again.' }],
+    },
+  });
+
+  assert.equal(task.reportModel(input), undefined);
+});
+
 test('the answer is the latest successful non-empty result and leaves out native errors and unfinished text', () => {
   const review = new ClaudeTask('/work', () => {});
   review.message(init);
