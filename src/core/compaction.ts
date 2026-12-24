@@ -103,7 +103,7 @@ export function idleCompactionContext(
           coordination.commandPrefixes().control,
         ),
       familiarCommand: familiarCommand(session, coordination),
-    });
+    }).text;
   } catch {
     // a stale activation refuses the prefix; the native hook can't show a notice, so the compaction goes on unrestored
     return undefined;
