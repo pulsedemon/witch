@@ -409,7 +409,20 @@ test('a local familiar uses the model defaults without a key or effort', async (
   assert.equal(await f.closed, 0, f.output());
   assert.equal(await readFile(f.report, 'utf8'), 'The probe word is ember.');
   assert.equal(f.actions('familiar-register')[0]!.runtime, 'local');
-  assert.equal(await exists(join(f.homes, 'usage.jsonl')), false);
+
+  // the fixture's two steps for this session: input 7 and 3, cache read 5 and 3, cache write 2 and 0, output 3 and 1, reasoning 1 and 0
+  assert.deepEqual(await usage(f.homes), {
+    runtime: 'local',
+    model: localModel,
+    requests: 2,
+    uncached: 10,
+    read: 8,
+    write: 2,
+    output: 5,
+    thinking: 1,
+    unmeasured: 0,
+  });
+
   assert.equal(await exists(join(dirname(f.homes), 'delegation')), false);
 
   assert.deepEqual(await f.studioCalls(), [
@@ -742,6 +755,7 @@ test('partial step telemetry preserves independent costs and ignores malformed c
   assert.equal(await readFile(f.report, 'utf8'), 'The probe word is ember.');
 
   assert.deepEqual(await usage(f.homes), {
+    runtime: 'opencode',
     model,
     requests: 1,
     uncached: 0,
@@ -810,6 +824,7 @@ test('an opencode file reviewer that drifts from the finding keys saves valid fi
   assert.equal(await readFile(f.report, 'utf8'), valid);
 
   assert.deepEqual(await usage(f.homes), {
+    runtime: 'opencode',
     model,
     requests: 3,
     uncached: 15,

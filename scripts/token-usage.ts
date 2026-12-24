@@ -1,4 +1,4 @@
-// reports token use and spend from Claude Code and Codex logs and Witch's peer answer and opencode ledgers since a local date, by model, role, day and session.
+// reports token use and spend from Claude Code and Codex logs and Witch's peer answer and opencode ledgers, which also record local familiar runs, since a local date, by model, role, day and session.
 import { constants } from 'node:fs';
 import { open, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -409,6 +409,7 @@ async function regularText(path: string): Promise<string> {
 async function ledger<T extends { at: string }>(
   file: string,
   parse: (value: unknown) => T,
+  earliest = since,
 ): Promise<T[]> {
   const text = await regularText(join(state, file))
     .catch(absent(''))
@@ -423,7 +424,7 @@ async function ledger<T extends { at: string }>(
     try {
       const record = parse(JSON.parse(line));
 
-      return Date.parse(record.at) >= since ? [record] : [];
+      return Date.parse(record.at) >= earliest ? [record] : [];
     } catch {
       return [];
     }
@@ -567,16 +568,68 @@ const opencode = new Map<
   }
 >();
 
+// the hosted reference rate reads the whole ledger, since cheap lookups now run locally and leave few new hosted rows
+const reference = 'z-ai/glm-5.3-flash';
+const referenceRate = { usd: 0, tokens: 0 };
+
+const local = new Map<
+  string,
+  {
+    runs: number;
+    emptyRuns: number;
+    unmeasured: number;
+    input: number;
+    output: number;
+  }
+>();
+
 for (const record of await ledger(
   join('opencode', usageFile),
   usageRecord.parse,
+  Number.NEGATIVE_INFINITY,
 )) {
-  const { model, at, requests, unmeasured, missingCosts } = record;
+  const { model, at, requests, unmeasured, runtime } = record;
+
+  if (
+    runtime === 'opencode' &&
+    model === reference &&
+    !unmeasured &&
+    !record.missingCosts &&
+    record.usd > 0
+  ) {
+    referenceRate.usd += record.usd;
+
+    referenceRate.tokens +=
+      record.uncached + record.write + record.read + record.output;
+  }
+
+  if (Date.parse(at) < since) continue;
 
   if (requests) {
-    tally(byModel, `opencode ${model}`, record);
-    tally(byRole, 'opencode familiar', record);
-    tally(days, day(at, 'opencode'), record);
+    tally(byModel, `${runtime} ${model}`, record);
+    tally(byRole, `${runtime} familiar`, record);
+    tally(days, day(at, runtime), record);
+  }
+
+  if (runtime === 'local') {
+    const totals = local.get(model) ?? {
+      runs: 0,
+      emptyRuns: 0,
+      unmeasured: 0,
+      input: 0,
+      output: 0,
+    };
+
+    totals.runs++;
+    totals.unmeasured += unmeasured;
+    totals.input += record.uncached + record.write + record.read;
+    totals.output += record.output;
+
+    if (!requests) totals.emptyRuns++;
+
+    local.set(model, totals);
+
+    continue;
   }
 
   const totals = opencode.get(model) ?? {
@@ -588,8 +641,8 @@ for (const record of await ledger(
   };
 
   totals.usd += record.usd;
-  totals.priced += requests + unmeasured - missingCosts;
-  totals.missingCosts += missingCosts;
+  totals.priced += requests + unmeasured - record.missingCosts;
+  totals.missingCosts += record.missingCosts;
   totals.unmeasured += unmeasured;
 
   if (!requests) totals.emptyRuns++;
@@ -648,6 +701,40 @@ if (opencode.size) {
 
   console.log(
     '\nOpenCode counts reported steps on the day the run ended, excluding titles and compaction. Costs can be estimates. Missing usage or prices can appear as $0.00. Zero reads leave provider cache support unverified.',
+  );
+}
+
+if (local.size) {
+  const rate = referenceRate.tokens
+    ? referenceRate.usd / referenceRate.tokens
+    : undefined;
+
+  print(
+    'local familiar runs by model',
+    [
+      'model',
+      'runs',
+      'input',
+      'output',
+      'steps with incomplete tokens',
+      'runs without tokens',
+      'OpenRouter-equivalent USD',
+    ],
+    sorted(local).map(([name, totals]) => [
+      name,
+      count(totals.runs),
+      count(totals.input),
+      count(totals.output),
+      count(totals.unmeasured),
+      count(totals.emptyRuns),
+      rate === undefined || !(totals.input + totals.output)
+        ? '-'
+        : `$${((totals.input + totals.output) * rate).toFixed(4)}`,
+    ]),
+  );
+
+  console.log(
+    `\nLocal rows carry no OpenRouter charge. The estimate prices their recorded tokens at z-ai/glm-5.3-flash's observed blended rate over the runs in the whole ledger with a positive cost and no unmeasured steps or missing costs (${rate === undefined ? 'no qualifying run' : `${usd(rate * 1e6)} per million tokens`}). The subscription runtimes are outside it.`,
   );
 }
 

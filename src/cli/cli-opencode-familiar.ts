@@ -477,7 +477,9 @@ function providerFamiliar(provider: FamiliarProvider) {
 
       const listening = client
         .listen(receive, abort.signal, (data) => {
-          if (!local) return usage?.add(data);
+          usage?.add(data);
+
+          if (!local) return;
 
           checkDeadline?.();
           const cap = local.body.max_completion_tokens;
@@ -529,8 +531,7 @@ function providerFamiliar(provider: FamiliarProvider) {
       };
 
       await verify();
-
-      if (provider === openrouter) usage = new OpencodeUsage(session);
+      usage = new OpencodeUsage(session, provider.runtime);
 
       if (local) {
         // execution can begin while the prompt POST is still open.
