@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { writeSync } from 'node:fs';
 import { open } from 'node:fs/promises';
-import { parse } from 'node:path';
+import { dirname, parse } from 'node:path';
+import { z } from 'zod';
+import { localSettings } from '../agents/local/models.js';
+import { DelegationStore } from '../persistence/delegation.js';
 import type { FamiliarProgress } from '../agents/familiar-report.js';
 import { withEffort } from '../agents/familiar-requests.js';
 import { nativeExecutable } from '../agents/executable.js';
@@ -90,6 +93,35 @@ function providerArguments(
   return { model, effort };
 }
 
+async function localLaunch(homes: string, model: string) {
+  const overrides = await DelegationStore.readLocal(dirname(homes));
+
+  const { seconds, tokens, repeat, ...sampling } = localSettings(
+    model,
+    overrides,
+  );
+
+  return {
+    seconds,
+    body: {
+      ...sampling,
+      repeat_penalty: repeat,
+      max_completion_tokens: tokens,
+    },
+  };
+}
+
+const tokenCount = z.int().nonnegative().catch(0);
+
+const localStep = z.object({
+  sessionID: z.string(),
+  finish: z.string().optional().catch(undefined),
+  tokens: z
+    .object({ output: tokenCount, reasoning: tokenCount })
+    .optional()
+    .catch(undefined),
+});
+
 const usageWaitMs = 500;
 
 export const opencodeArguments = (args: readonly string[]) =>
@@ -120,7 +152,7 @@ function providerFamiliar(provider: FamiliarProvider) {
     /** when the run's last execution ended, which dates its usage record. */
     let runEnded: Date | undefined;
     let server: OpencodeServer | undefined;
-    let startup: ReturnType<typeof setTimeout> | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     let registered = false;
     let progress: FamiliarProgress = { status: 'running', tools: 0 };
     let status = 'failed' as TaskStatus;
@@ -148,8 +180,21 @@ function providerFamiliar(provider: FamiliarProvider) {
 
     /** ends the usage save early when a stop lands during it. */
     let interrupt: (() => void) | undefined;
+    let limitHit = false;
+    let checkDeadline: (() => void) | undefined;
+
+    const limit = (message: string) => {
+      if (abort.signal.aborted) return;
+
+      limitHit = true;
+      fail(new Error(message));
+    };
 
     const stop = () => {
+      checkDeadline?.();
+
+      if (limitHit) return;
+
       stopped = true;
       stopInput();
       abort.abort();
@@ -187,7 +232,7 @@ function providerFamiliar(provider: FamiliarProvider) {
           registration.verificationBlockers,
         );
 
-      startup = setTimeout(
+      timer = setTimeout(
         () =>
           fail(
             new Error(
@@ -240,6 +285,14 @@ function providerFamiliar(provider: FamiliarProvider) {
           "This familiar command names no directory for opencode's server. /restart Witch and launch the familiar with the command it gives then.",
         );
 
+      const local =
+        provider === lmstudio
+          ? await interruptibleRead(
+              () => localLaunch(homes, model),
+              abort.signal,
+            )
+          : undefined;
+
       await provider.prepare?.(model, abort.signal, homes);
       // the admitted checkout may have been replaced while waiting for the model lock.
       await verifyDirectory();
@@ -250,7 +303,7 @@ function providerFamiliar(provider: FamiliarProvider) {
         cwd,
         homes,
         model,
-        provider,
+        provider: local ? { ...provider, body: local.body } : provider,
         denied: [control, ...denied],
         signal: abort.signal,
       });
@@ -308,6 +361,12 @@ function providerFamiliar(provider: FamiliarProvider) {
           connected.resolve();
 
           return;
+        }
+
+        if (checkDeadline) {
+          checkDeadline();
+
+          if (abort.signal.aborted) return;
         }
 
         switch (event.type) {
@@ -417,7 +476,23 @@ function providerFamiliar(provider: FamiliarProvider) {
       void closed.catch(() => {});
 
       const listening = client
-        .listen(receive, abort.signal, (data) => usage?.add(data))
+        .listen(receive, abort.signal, (data) => {
+          if (!local) return usage?.add(data);
+
+          checkDeadline?.();
+          const cap = local.body.max_completion_tokens;
+          const step = localStep.safeParse(data);
+
+          if (!step.success || step.data.sessionID !== session) return;
+
+          const { finish, tokens } = step.data;
+
+          if (
+            finish === 'length' ||
+            (tokens && tokens.output + tokens.reasoning > cap)
+          )
+            limit(`Local familiar reached its ${cap}-token response limit.`);
+        })
         .then(() => {
           throw new Error('opencode closed its event stream during the run.');
         });
@@ -457,18 +532,38 @@ function providerFamiliar(provider: FamiliarProvider) {
 
       if (provider === openrouter) usage = new OpencodeUsage(session);
 
+      if (local) {
+        // execution can begin while the prompt POST is still open.
+        clearTimeout(timer);
+        const duration = local.seconds * 1000;
+        const cutoff = performance.now() + duration;
+
+        const timeout = () =>
+          limit(
+            `Local familiar reached its ${local.seconds}-second run limit.`,
+          );
+
+        checkDeadline = () => {
+          if (performance.now() >= cutoff) timeout();
+        };
+
+        timer = setTimeout(timeout, duration);
+      }
+
       // a terminal event also confirms delivery when the prompt response stays open
       await duringRun(
         client.prompt(session, prompt, abort.signal),
         ended.promise,
       );
 
-      clearTimeout(startup);
+      if (!local) clearTimeout(timer);
+
       reports.push(progress);
       await duringRun(ended.promise);
       const text = answerText();
 
       const resend =
+        !failure &&
         status === 'completed' &&
         (review
           ? review.resend(progress.model, text)
@@ -479,15 +574,19 @@ function providerFamiliar(provider: FamiliarProvider) {
         answer = { texts: [] };
         ended = Promise.withResolvers<void>();
         await verify();
+        checkDeadline?.();
+        abort.signal.throwIfAborted();
         // the stream can finish the resend before its POST returns. only an earlier failure should end the wait
         void client.prompt(session, resend, abort.signal).catch(ended.reject);
         await duringRun(ended.promise);
       }
     } catch (error) {
+      checkDeadline?.();
+
       if (!stopped) failure ??= errorMessage(error);
     } finally {
       runEnded ??= new Date();
-      clearTimeout(startup);
+      clearTimeout(timer);
       abort.abort();
 
       await server?.stop().catch((error: unknown) => {

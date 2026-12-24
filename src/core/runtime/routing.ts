@@ -44,7 +44,7 @@ const reviewEfforts: Readonly<Record<string, string>> = {
   opencode: 'high',
 };
 
-/** Defaults for older policies. Local has a dynamic default determined from the served models. */
+/** defaults for older policies. local has a dynamic default determined from the served models. */
 const familiarOnlyFamilies: Readonly<Record<string, string>> = {
   opencode: 'glm',
 };

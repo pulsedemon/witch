@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { readdirSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
+import { readFile, stat, writeFile } from 'node:fs/promises';
 import { createElement } from 'react';
 import { test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
@@ -30,6 +30,11 @@ const catalog: Catalog = {
     efforts: ['low', 'medium', 'high'],
   })),
   latest: { claude: { opus: 'claude-opus-5-5', sonnet: 'claude-sonnet-5-5' } },
+};
+
+const unsavedLocal = {
+  read: async () => ({}),
+  update: async () => assert.fail('Unexpected local settings update'),
 };
 
 const installed = ['claude', 'codex'];
@@ -407,6 +412,135 @@ test('the policy page shows the rule each kind of work follows when it has none'
   assert.match(page, /^investigation +auto$/m);
   assert.match(page, /^claude {2}high$/m);
   assert.match(page, /^codex {2}high$/m);
+});
+
+async function offlineDelegation() {
+  const root = await scratch('witch-delegation-');
+  const directory = `${root}/delegation`;
+  const store = await DelegationStore.forRoot(root);
+  const notices: string[] = [];
+
+  const change = (argument: string) =>
+    delegation(
+      argument,
+      store,
+      {
+        ...installedCoordinator(),
+        notice: (message) => void notices.push(message),
+      },
+      async () => ({ opencode: false, local: [] }),
+    );
+
+  return { root, directory, store, notices, change };
+}
+
+test('local settings merge offline and clear for one model without changing routing', async () => {
+  const { store, change } = await offlineDelegation();
+  const model = 'qwen/qwen3-coder-next';
+  await change('local qwen3.5-4b-mlx seconds 230');
+  await change(`local ${model} temperature 0 tokens 2500`);
+  const page = await change(`local ${model} repeat 1.05 tokens 4096`);
+
+  assert.match(
+    page!,
+    /qwen\/qwen3-coder-next +temperature 0 +top_p 0.95 +top_k 40 +tokens 4096 +seconds 600 +repeat 1.05/,
+  );
+
+  const saved = await store.local.read();
+
+  assert.deepEqual(saved[model], {
+    temperature: 0,
+    tokens: 4096,
+    repeat: 1.05,
+  });
+
+  const cleared = await change(`local ${model} clear`);
+
+  assert.match(
+    cleared!,
+    /qwen\/qwen3-coder-next +temperature 1 +top_p 0.95 +top_k 40 +tokens 8192 +seconds 600$/m,
+  );
+
+  assert.deepEqual(await store.read(), defaultPolicy);
+
+  assert.deepEqual(await store.local.read(), {
+    'qwen3.5-4b-mlx': { seconds: 230 },
+  });
+});
+
+test('rewriting policy.json from an older session preserves local settings', async () => {
+  const { root, store, change } = await offlineDelegation();
+  const model = 'qwen/qwen3-coder-next';
+  await change(`local ${model} tokens 1729`);
+
+  await writeFile(
+    `${root}/delegation/policy.json`,
+    JSON.stringify({ ...defaultPolicy, shiftAt: 75 }),
+  );
+
+  assert.deepEqual(await store.read(), {
+    ...defaultPolicy,
+    shiftAt: 75,
+  });
+
+  assert.deepEqual(await DelegationStore.readLocal(root), {
+    [model]: { tokens: 1729 },
+  });
+});
+
+test('repeating a local change neither rewrites it nor creates a routing policy', async () => {
+  const { directory, change } = await offlineDelegation();
+  const command = 'local qwen3.5-4b-mlx tokens 2345';
+  await change('local qwen3.5-4b-mlx clear');
+  assert.deepEqual(readdirSync(directory), ['policy.json.lock']);
+  await change(command);
+  const file = `${directory}/local.json`;
+  const original = await stat(file);
+  assert.match((await change(command))!, /tokens 2345/);
+  assert.equal((await stat(file)).ino, original.ino);
+  assert.ok(!readdirSync(directory).includes('policy.json'));
+});
+
+test('broken local settings leave routing available and refuse local changes', async () => {
+  const { directory, store, change, notices } = await offlineDelegation();
+  const file = `${directory}/local.json`;
+  await writeFile(file, '{');
+  assert.deepEqual(await store.read(), defaultPolicy);
+  const page = await change('shift 75');
+  assert.match(page!, /local\.json is unreadable/);
+  assert.doesNotMatch(page!, /temperature 1/);
+  assert.equal((await store.read()).shiftAt, 75);
+  assert.equal(await change('local qwen3.5-4b-mlx clear'), undefined);
+  assert.match(notices[0]!, /local\.json is unreadable/);
+  assert.equal(await readFile(file, 'utf8'), '{');
+});
+
+test('a bad local setting refuses the whole command', async () => {
+  const { store, change, notices } = await offlineDelegation();
+
+  for (const suffix of [
+    'seconds 0',
+    'seconds 86401',
+    'tokens 1.5',
+    'top_p 1.1',
+    'top_k 0',
+    'repeat NaN',
+    'temperature 0.5',
+    'unknown 1',
+    'tokens',
+  ]) {
+    assert.equal(
+      await change(`local qwen3.5-4b-mlx temperature 1 ${suffix}`),
+      undefined,
+      suffix,
+    );
+
+    assert.match(notices.pop()!, /Invalid|Unknown|Repeated/);
+  }
+
+  assert.equal(await change('local qwen tokens 4096'), undefined);
+  assert.match(notices.pop()!, /Unknown local model/);
+  assert.deepEqual(await store.local.read(), {});
 });
 
 test('family local clear restores discovery offline without dropping pinned rules', async () => {
@@ -798,7 +932,12 @@ test('/delegation names the missing OpenRouter connection when it refuses openco
   });
 
   const notices: string[] = [];
-  const policy = { read: async () => defaultPolicy, update: unsaved };
+
+  const policy = {
+    read: async () => defaultPolicy,
+    update: unsaved,
+    local: unsavedLocal,
+  };
 
   const coordinator = {
     snapshot: fake({ agents: [], models: [], latest: {} }).app.snapshot,
@@ -832,7 +971,13 @@ test("/delegation names the launch refusal for the conversation's directory when
   });
 
   const notices: string[] = [];
-  const policy = { read: async () => defaultPolicy, update: unsaved };
+
+  const policy = {
+    read: async () => defaultPolicy,
+    update: unsaved,
+    local: unsavedLocal,
+  };
+
   const { snapshot } = fake({ agents: [], models: [], latest: {} }).app;
   const cwd = '/holds/control';
 
@@ -873,7 +1018,12 @@ test('the policy page shows a usage reading that lands during the connection che
   }).app;
 
   const coordinator = { snapshot, notice: () => {} };
-  const policy = { read: async () => defaultPolicy, update: unsaved };
+
+  const policy = {
+    read: async () => defaultPolicy,
+    update: unsaved,
+    local: unsavedLocal,
+  };
 
   const page = await delegation('', policy, coordinator, async () => {
     // after the caller has started waiting on this check
@@ -904,6 +1054,7 @@ test('the policy page shows a runtime and a usage reading that land during the p
   const coordinator = { snapshot, notice: () => {} };
 
   const policy = {
+    local: unsavedLocal,
     read: async () => defaultPolicy,
     update: async <T extends Policy | string>(
       change: (policy: Policy) => T,
