@@ -598,10 +598,10 @@ test('a [1m] phase target that Claude reports on a smaller window does not conti
   assert.ok(!claude.inputs.some(({ prompt }) => /plan phase/.test(prompt)));
 });
 
-test('a saved maximum window does not make a phase select the 1M id on a session that runs on less', async (t) => {
+test('a 1M pick on a window capped below 1M keeps the [1m] id through a phase and continues', async (t) => {
   const { h, c, claude, planner } = await setup(t, false, false, {
     long: true,
-    window: 200000,
+    window: 900000,
   });
 
   claude.onSend = async (prompt) => {
@@ -611,25 +611,77 @@ test('a saved maximum window does not make a phase select the 1M id on a session
   };
 
   await c.send('plan only');
-  assert.equal(claude.selections.at(-1)![0], planner);
+  assert.equal(claude.selections.at(-1)![0], planner + '[1m]');
   assert.match(claude.inputs.at(-1)!.prompt, /plan phase/);
 });
 
-test('a bare Claude report names a [1m] id only on a read window of 1M or more', () => {
+for (const form of ['bare', 'suffixed'] as const)
+  test(`an effort-only phase whose window shrinks as the turn starts does not continue, reported ${form}`, async (t) => {
+    const { h, c, claude, planner } = await setup(t, false, false, {
+      long: true,
+      on: 'planner',
+    });
+
+    claude.onSend = async (prompt) => {
+      if (prompt.includes('plan phase')) return;
+
+      const { session } = claude.sessions.at(-1)!;
+
+      if (form === 'suffixed') {
+        const info = Object.getOwnPropertyDescriptor(session, 'info')!.get!;
+
+        Object.defineProperty(session, 'info', {
+          get: () => ({ ...info.call(session), model: planner + '[1m]' }),
+        });
+      }
+
+      // the turn reads the window again before it starts, and finds it smaller
+      const contextUsage = session.contextUsage.bind(session);
+
+      session.contextUsage = async () => {
+        const usage = session.usage;
+
+        Object.defineProperty(session, 'usage', {
+          get: () => ({ ...usage, contextWindow: 200000 }),
+        });
+
+        return contextUsage();
+      };
+
+      assert.equal(await request(h, claude, 'plan'), 'yield');
+    };
+
+    await c.send('plan only');
+    assert.deepEqual(claude.selections.at(-1), [planner + '[1m]', 'high']);
+    assert.ok(!claude.inputs.some(({ prompt }) => /plan phase/.test(prompt)));
+  });
+
+test('a bare Claude report names the model and its [1m] id', () => {
   assert.equal(reportsModel('m', 'm'), true);
-  assert.equal(reportsModel('m[1m]', 'm[1m]', 200000), true);
-  assert.equal(reportsModel('m', 'm[1m]', 1_000_000), true);
-  assert.equal(reportsModel('m', 'm[1m]', 200000), false);
-  assert.equal(reportsModel('m', 'm[1m]'), false);
-  assert.equal(reportsModel('m', 'other[1m]', 1_000_000), false);
+  assert.equal(reportsModel('m[1m]', 'm[1m]'), true);
+  assert.equal(reportsModel('m', 'm[1m]'), true);
+  assert.equal(reportsModel('m[1m]', 'm'), false);
+  assert.equal(reportsModel('m', 'other[1m]'), false);
 });
 
 test.each([
   ['a read 1M window', 1_000_000, {}, 'm[1m]'],
   [
-    'a read smaller window over a saved 1M pick',
-    200000,
+    'a read capped window over a saved 1M pick',
+    900000,
     { requestedModel: 'm[1m]' },
+    'm[1m]',
+  ],
+  [
+    'a read smaller window over a saved manual maximum alone',
+    200000,
+    { contextWindow: 'maximum', requestedModel: 'm' },
+    'm',
+  ],
+  [
+    'a read smaller window over a bare automatic selection that kept an older 1M pick',
+    200000,
+    { requestedModel: 'm[1m]', automatic: { priorModel: 'm', model: 'm' } },
     'm',
   ],
   [
@@ -655,6 +707,12 @@ test.each([
     undefined,
     { requestedModel: 'm', automatic: { priorModel: 'm', model: 'm[1m]' } },
     'm[1m]',
+  ],
+  [
+    'no read window over an automatic record without a model, which reconnect resumes by the stored one',
+    undefined,
+    { model: 'm', requestedModel: 'm[1m]', automatic: { priorModel: 'm' } },
+    'm',
   ],
   [
     'no read window after a fallback',

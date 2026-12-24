@@ -37,18 +37,9 @@ export function longContext(model: string): string {
   return model.endsWith('[1m]') ? model : `${model}[1m]`;
 }
 
-/** whether `reported` is `id`; a bare report names a `[1m]` id only on a read window of 1M or more. */
-export function reportsModel(
-  reported: string,
-  id: string,
-  window?: number,
-): boolean {
-  return (
-    id === reported ||
-    (id === longContext(reported) &&
-      window !== undefined &&
-      window >= 1_000_000)
-  );
+/** whether `reported` names `id`, which a bare report does for the model's `[1m]` id too. */
+export function reportsModel(reported: string, id: string): boolean {
+  return id === reported || id === longContext(reported);
 }
 
 export function modelKey(model: Pick<ModelChoice, 'agent' | 'id'>): string {

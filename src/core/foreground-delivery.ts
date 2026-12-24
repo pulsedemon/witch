@@ -38,6 +38,8 @@ export class ForegroundDelivery {
     /** the model the turn yielded on; a phase that moves off it needs included usage until its input is sent. */
     from: string;
     target: string;
+    /** the window the source had measured when the phase was requested, which the target must still cover. */
+    window?: number;
     generation: number;
   };
   private attemptedPhase?: WorkPhase;
@@ -133,6 +135,7 @@ export class ForegroundDelivery {
         this.host.current().sessions[source.info.agent],
       ),
       target: target.id,
+      window: source.usage.contextWindow,
       generation: this.phaseGeneration,
     };
 
@@ -217,7 +220,9 @@ export class ForegroundDelivery {
       !result.inputUnsent &&
       this.automaticReady()
     ) {
-      const { phase, source, from, target, generation } = this.pendingPhase;
+      const { phase, source, from, target, window, generation } =
+        this.pendingPhase;
+
       this.pendingPhase = undefined;
 
       const current = () =>
@@ -286,27 +291,29 @@ export class ForegroundDelivery {
               return;
             }
 
-            // a window below the selected one can't carry the continuation
-            if (
-              !reportsModel(
-                source.info.model,
-                target,
-                source.usage.contextWindow,
-              )
-            )
-              return;
+            // a balancing move closes the source, and the destination's placement confirms its own usage.
+            // the window is read again as the turn starts, so the source must still cover the one it had at dispatch
+            const placed = () => this.link.session !== source;
 
-            // a balancing move closes the source, and the destination's placement confirms its own usage
-            if (from !== target)
-              dispatchable = () =>
-                current() &&
-                (this.link.session !== source ||
-                  confirmed(
-                    this.host.snapshot(),
-                    source,
-                    { agent: source.info.agent, id: target },
-                    Date.now(),
-                  ));
+            const covers = () =>
+              reportsModel(source.info.model, target) &&
+              (source.info.agent !== 'claude' ||
+                (source.usage.contextWindow !== undefined &&
+                  source.usage.contextWindow >= (window ?? 0)));
+
+            dispatchable =
+              from === target
+                ? () => current() && (placed() || covers())
+                : () =>
+                    current() &&
+                    (placed() ||
+                      (covers() &&
+                        confirmed(
+                          this.host.snapshot(),
+                          source,
+                          { agent: source.info.agent, id: target },
+                          Date.now(),
+                        )));
 
             const effort = source.info.effort ?? source.info.nativeEffort;
 
@@ -354,7 +361,7 @@ export class ForegroundDelivery {
         !this.host.closed() &&
         !this.automaticReady()
       ) {
-        this.pendingPhase = { phase, source, from, target, generation };
+        this.pendingPhase = { phase, source, from, target, window, generation };
         this.parked = result;
         this.parkedForRecovery = recovering;
 

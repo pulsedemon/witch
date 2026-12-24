@@ -110,14 +110,14 @@ export async function applyModel(
 
 /**
  * the id that reselects the session's model at the window it runs on, which a bare Claude report can't name.
- * a known live window decides; with none read, the `[1m]` id Witch last selected counts while no fallback has replaced it.
+ * the `[1m]` id a reconnect would apply counts while no fallback has replaced it, and so does a native window of 1M.
  */
 export function selectedModel(
   session: AgentSession,
   saved:
     | Pick<
         ConversationRecord['sessions'][string],
-        'automatic' | 'requestedModel' | 'modelBeforeFallback'
+        'automatic' | 'model' | 'requestedModel' | 'modelBeforeFallback'
       >
     | undefined,
 ): string {
@@ -125,17 +125,18 @@ export function selectedModel(
 
   if (agent !== 'claude' || model.endsWith('[1m]')) return model;
 
-  const live = session.usage.contextWindow;
+  const chosen = saved?.automatic
+    ? (saved.automatic.model ?? saved.model)
+    : saved?.requestedModel;
 
-  const maximum =
-    live === undefined
-      ? (saved?.automatic?.model ?? saved?.requestedModel) ===
-          longContext(model) &&
-        !saved?.modelBeforeFallback &&
-        !modelBeforeFallback
-      : live >= 1_000_000;
+  const kept =
+    chosen === longContext(model) &&
+    !saved?.modelBeforeFallback &&
+    !modelBeforeFallback;
 
-  return maximum ? longContext(model) : model;
+  const native = (session.usage.contextWindow ?? 0) >= 1_000_000;
+
+  return kept || native ? longContext(model) : model;
 }
 
 export function phaseChoice(

@@ -153,7 +153,7 @@ export function confirmed(
   return (
     !session.closed &&
     session.info.agent === target.agent &&
-    reportsModel(session.info.model, target.id, session.usage.contextWindow) &&
+    reportsModel(session.info.model, target.id) &&
     live?.identity === shared?.identity &&
     included(live, target, now) &&
     included(shared, target, now)
