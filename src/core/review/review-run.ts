@@ -145,7 +145,6 @@ export class FileReviews {
     return this.pending;
   }
 
-  /** records the agent's request, or refuses with the reason. */
   request(
     argument: string,
     expanding: boolean,
@@ -1011,6 +1010,8 @@ async function runReview(
 
           try {
             if (staging) await bounded(() => staging);
+
+            if (tip) log.add(`Review round ${number} · staged commit ${tip}`);
 
             // a target or checked reference replaced, removed or edited before or during staging would otherwise go unseen
             if (feedback && !tip) await beforeCorrection();
