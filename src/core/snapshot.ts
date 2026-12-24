@@ -19,6 +19,7 @@ export interface TimedSubagent extends Subagent {
 
 export interface Snapshot {
   phase: Phase;
+  cleaningTitle?: 'rebuilding' | 'setting upstream';
   /** when the current or last uninterrupted working period began, in epoch milliseconds. */
   activityStartedAt: number;
   conversation?: Conversation;

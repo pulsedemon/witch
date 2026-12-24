@@ -439,7 +439,7 @@ export function sessionWorking(
   );
 }
 
-/** whether Witch itself is at work: `sessionWorking`, or merge cleanup or closing, which start no agent jobs. */
+/** whether Witch itself is at work: `sessionWorking`, or a cleaning operation or closing, which start no agent jobs. */
 export function witchWorking(
   snapshot: Pick<
     Snapshot,
