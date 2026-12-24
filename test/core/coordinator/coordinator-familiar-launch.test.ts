@@ -644,6 +644,7 @@ test('the request view grants the fixed workspace preset and its report reaches 
   assert.deepEqual(settings.env, {
     CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP: '1',
     CLAUDE_CODE_NO_MODEL_FALLBACK: '1',
+    CLAUDE_CODE_PROMPT_CACHE_TTL: '5m',
     CLAUDE_CODE_SILENT_TURN_REMINDER: '0',
   });
 
