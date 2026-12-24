@@ -345,6 +345,40 @@ test('Escape releases a typed review and its queue before checkout cleanup', asy
   }
 });
 
+/** a typed correction whose source runs out in the background and exits with the correction unread, switched once delivery resumes. */
+async function exitExhaustedSource(h: RefusedReview) {
+  const { session, options } = h.claude.sessions.at(-1)!;
+  const send = session.send.bind(session);
+
+  vi.spyOn(session, 'send').mockImplementationOnce(async (...args) => {
+    const result = await send(...args);
+    options.onEvent({ type: 'running', running: true });
+    options.onEvent({ type: 'exhausted', limit: result.limit });
+    await session.close();
+
+    return {
+      ...result,
+      inputUnread: true,
+      limit: undefined,
+      familiarReportDelivery: 'unread',
+    };
+  });
+
+  const release = h.coordinator.holdPromptDelivery();
+  const reviewing = h.coordinator.review('plan.md');
+
+  await when(h.coordinator, () =>
+    h.notices().some((line) => line.includes(usageStop)),
+  );
+
+  options.onEvent({ type: 'closed' });
+  assert.equal(await reviewing, 'parked');
+  await settled(h);
+  assert.equal(h.codex.inputs.length, 0);
+  release();
+  await settled(h);
+}
+
 for (const escaped of [false, true])
   test(`an unread typed correction keeps its report through the exhausted source exit${escaped ? ' after an Escape' : ''}`, async (t) => {
     const h = await refused(t);
@@ -352,36 +386,7 @@ for (const escaped of [false, true])
     // an earlier Escape holds automatic work, but not the typed review's background refusal
     if (escaped) await h.coordinator.interrupt();
 
-    const { session, options } = h.claude.sessions.at(-1)!;
-    const send = session.send.bind(session);
-
-    vi.spyOn(session, 'send').mockImplementationOnce(async (...args) => {
-      const result = await send(...args);
-      options.onEvent({ type: 'running', running: true });
-      options.onEvent({ type: 'exhausted', limit: result.limit });
-      await session.close();
-
-      return {
-        ...result,
-        inputUnread: true,
-        limit: undefined,
-        familiarReportDelivery: 'unread',
-      };
-    });
-
-    const release = h.coordinator.holdPromptDelivery();
-    const reviewing = h.coordinator.review('plan.md');
-
-    await when(h.coordinator, () =>
-      h.notices().some((line) => line.includes(usageStop)),
-    );
-
-    options.onEvent({ type: 'closed' });
-    assert.equal(await reviewing, 'parked');
-    await settled(h);
-    assert.equal(h.codex.inputs.length, 0);
-    release();
-    await settled(h);
+    await exitExhaustedSource(h);
 
     assert.deepEqual(
       h.codex.inputs.map(({ purpose }) => purpose),
@@ -390,6 +395,35 @@ for (const escaped of [false, true])
 
     checkOutcome(h, h.codex.inputs[0]!);
   });
+
+test("a typed correction's handoff after a background refusal checks the checkout only as automatic work", async (t) => {
+  const h = await refused(t);
+  const check = binding.reviewCheckoutLost;
+  const seen: string[] = [];
+
+  vi.spyOn(binding, 'reviewCheckoutLost').mockImplementation(
+    async (...args) => {
+      const { phase, automatic } = h.coordinator.snapshot;
+      seen.push(automatic ? `${phase}, automatic` : phase);
+
+      return check(...args);
+    },
+  );
+
+  await exitExhaustedSource(h);
+
+  // each check runs at idle, and an operation that takes the phase during a switch's check fails the switch
+  assert.deepEqual(seen, [
+    'idle, automatic',
+    'idle, automatic',
+    'idle, automatic',
+  ]);
+
+  assert.deepEqual(
+    h.codex.inputs.map(({ purpose }) => purpose),
+    ['review-continuation'],
+  );
+});
 
 test('a background refusal taken through an Escape hold switches nothing when the correction completes', async (t) => {
   const h = await refused(t);
