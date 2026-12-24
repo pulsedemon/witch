@@ -75,6 +75,7 @@ test('a request runs after its turn and the queued prompt, as the /review operat
   assert.equal(roundsWhenQueued, 0);
   assert.equal(h.rounds.length, 1);
   assert.equal(rows(h, '/review plan.md').length, 1);
+  assert.equal(rows(h, '/review plan.md')[0]!.title, 'claude');
 
   assert.deepEqual(
     h.claude.inputs.map(({ prompt }) => prompt.replace(continuation, '$1')),

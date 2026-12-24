@@ -318,6 +318,8 @@ export class PromptDelivery {
     const conflict = this.repair.conflictReview(evidence);
     const batch = this.feedback.reviewRequester();
     const turn = this.reviewStep?.turn;
+    // a usage handoff connects its destination before the conversation names it
+    const agent = this.link.session?.info.agent ?? this.host.current().agent;
 
     const origin: ReviewOrigin =
       batch && turn?.batch === batch ? turn : { batch, conflict };
@@ -330,7 +332,7 @@ export class PromptDelivery {
         'Wait for the running ! command to finish, screen the inputs again and request a fresh review.',
       );
 
-    this.host.reviews.request(argument, !!origin.expansion, evidence);
+    this.host.reviews.request(argument, !!origin.expansion, evidence, agent);
     const admission = this.captureReview(origin, deadline);
 
     // a stop during the hold's publication dropped the request, and its aborted capture refuses admission

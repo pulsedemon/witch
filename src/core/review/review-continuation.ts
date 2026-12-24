@@ -5,7 +5,6 @@ import {
   type ReviewVerification,
 } from './expanded-review.js';
 import type { SendOptions, TurnResult } from '../../agents/types.js';
-import type { ReviewCarried } from '../coordination/coordination-state.js';
 import {
   repairContinuation,
   repairReview,
@@ -15,7 +14,7 @@ import { reviewInstruction, type ReviewBatch } from './feedback-receipts.js';
 import type { PendingCapture, RequestBinding } from './request-binding.js';
 import type { ReviewedTargets, TargetDigests } from './review-files.js';
 import type { StagingKind } from './review-staging.js';
-import type { ReviewRequest } from './review-host.js';
+import type { RequestedReview, ReviewRequest } from './review-host.js';
 import { branchStop } from './review.js';
 import { stopLimit } from './review-streak.js';
 
@@ -83,7 +82,7 @@ export const reviewReport = ({
 /** keep the evidence with the continuation even when a review stops partway through. `switching` runs when a correction outside expanded verification is refused for usage, which leaves that refusal in `exhausted`. */
 export async function runRequestedReview(
   continuation: ReviewContinuation,
-  { declined, outgoingPatch, expandedBase }: ReviewCarried,
+  { declined, outgoingPatch, expandedBase, agent }: RequestedReview,
   pending: PendingCapture | undefined,
   captured: Awaited<PendingCapture['read']>,
   run: (options: ReviewRequest) => Promise<boolean>,
@@ -139,6 +138,7 @@ export async function runRequestedReview(
   let exhausted: TurnResult | undefined;
 
   const settled = await run({
+    requester: agent,
     declined,
     outgoingPatch,
     conflict,

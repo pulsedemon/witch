@@ -48,6 +48,44 @@ function held(h: Harness, signal?: AbortSignal) {
   return { running: running.promise, release: () => release.resolve() };
 }
 
+test('a typed review shows its command under You', async (t) => {
+  const h = await harness(t);
+  await h.coordinator.review('plan.md');
+
+  assert.deepEqual(
+    h.coordinator.snapshot.items
+      .filter((item) => item.text === '/review plan.md')
+      .map(({ kind, title }) => ({ kind, title })),
+    [{ kind: 'user', title: undefined }],
+  );
+});
+
+test('a review requested during connection credits Codex before the conversation switches from Claude', async (t) => {
+  const h = await setup(t);
+  await h.coordinator.send('First');
+  let source: string | undefined;
+
+  h.codex.beforeCheck = async () => {
+    h.codex.beforeCheck = undefined;
+    source = h.coordinator.snapshot.conversation!.agent;
+    await h.coordination.requestReview!('plan.md');
+  };
+
+  await h.coordinator.send('Next');
+  assert.equal(h.coordinator.snapshot.error, undefined);
+  await settled(h);
+  assert.equal(source, 'claude');
+
+  const rows = h.coordinator.snapshot.items.filter(
+    (item) => item.text === '/review plan.md',
+  );
+
+  assert.deepEqual(
+    rows.map((item) => item.title),
+    ['codex'],
+  );
+});
+
 test("a prompt sent while reviewers run is answered before the review's outcome, and the review settles", async (t) => {
   const h = await harness(t);
   const reviewers = held(h);
