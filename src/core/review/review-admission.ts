@@ -240,10 +240,10 @@ export class ReviewAdmission {
       );
 
     this.host.reviews.request(argument, !!origin.expansion, evidence, agent);
-    this.delivery.foreground.cancelPhase();
     const admission = this.captureReview(origin, deadline);
+    this.delivery.foreground.cancelPhase();
 
-    // a stop during the hold's publication dropped the request, and its aborted capture refuses admission
+    // a stop during the hold's or the phase cancellation's publication dropped the request, and its aborted capture refuses admission
     if (!this.pending) return admission;
 
     this.feedback.reviewRequested();
