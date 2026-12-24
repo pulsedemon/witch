@@ -19,7 +19,7 @@ export interface TurnOptions extends TurnNotice {
   continuation?: 'review' | 'task';
   /** the turn continues its repair's or feedback batch's /review, whose binding a read dropped for a moved commit still confirms. */
   bound?: true;
-  /** a requested review's correction, whose usage refusal leaves the conversation unhalted so delivery can switch runtimes. */
+  /** a correction whose usage refusal leaves delivery free to switch runtimes. */
   continues?: boolean;
   /** a repair or /review continuation refused before native input, with the ownership check's error when it threw. `moved` marks a blocked repair whose pull request head changed, which spends no attempt. */
   refused?: (error: string, moved?: boolean) => void;

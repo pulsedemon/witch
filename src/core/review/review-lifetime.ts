@@ -3,6 +3,7 @@ import { realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { errorMessage } from '../../errors.js';
 import { ReviewInputError } from './review-files.js';
+import type { ReviewContinuation } from './review-continuation.js';
 import type { ReviewHold } from '../../agents/types.js';
 
 /** the reason a conversation switch gives for dropping a review. */
@@ -67,18 +68,21 @@ export class ReviewPreflights extends Map<
   }
 }
 
+export const reviewDescription = ({ typed }: ReviewContinuation) =>
+  typed ? 'the /review the user typed' : 'the requested /review';
+
 /** the lines for a request that never ran and a continuation that never started. the agent's argument shows only in the transcript; the agent hears which request through its own context. */
 export const droppedLines = (
   why: string,
   argument: string | undefined,
-  continuing: string | undefined,
+  continuing: ReviewContinuation | undefined,
 ) => [
   ...(continuing === undefined
     ? []
     : [
         {
-          shown: `Witch did not continue after /review ${continuing}: ${why}`,
-          retained: `Witch did not continue after the requested /review: ${why}`,
+          shown: `Witch did not continue after /review ${continuing.argument}: ${why}`,
+          retained: `Witch did not continue after ${reviewDescription(continuing)}: ${why}`,
         },
       ]),
   ...(argument === undefined

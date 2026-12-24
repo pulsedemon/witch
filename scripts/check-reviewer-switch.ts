@@ -16,6 +16,7 @@ import type { AgentSession } from '../src/agents/types.js';
 import { controlPrefix } from '../src/cli/cli-control.js';
 import { Coordinator } from '../src/core/coordinator.js';
 import { SessionCoordination } from '../src/core/coordination/coordination.js';
+import type { TypedReviewResult } from '../src/core/prompt-delivery.js';
 import { JobWatch } from '../src/core/jobs/jobs.js';
 import { router } from '../src/core/runtime/router.js';
 import { checkConnections } from '../src/core/runtime/familiar-only.js';
@@ -220,7 +221,7 @@ async function sourceProcess() {
   return identity;
 }
 
-let review: Promise<boolean> | undefined;
+let review: Promise<TypedReviewResult> | undefined;
 let switching: Promise<void> | undefined;
 let sourceTurn: Promise<unknown> | undefined;
 
