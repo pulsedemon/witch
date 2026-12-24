@@ -961,12 +961,17 @@ export function transcriptContext(
     );
 
     // a bare approval right after a plan the transcript carries binds to that plan
-    const approvesPlan = (index: number) =>
-      /^approved[.!]?$/iu.test(rows[index]!.text.trim()) &&
-      rows.slice(index + 1).find((row) => row.kind !== 'tool')?.kind ===
-        'assistant' &&
-      rows.slice(index + 1).find((row) => row.kind !== 'tool')?.reportRun ===
-        undefined;
+    const approvesPlan = (index: number) => {
+      const plan = rows
+        .slice(index + 1)
+        .find((row) => row.kind !== 'tool' && !command(row));
+
+      return (
+        /^approved[.!]?$/iu.test(rows[index]!.text.trim()) &&
+        plan?.kind === 'assistant' &&
+        plan.reportRun === undefined
+      );
+    };
 
     const unbound = (index: number) => {
       const question = questions.get(index);

@@ -111,6 +111,20 @@ test('a phase transfer binds a bare approval to the plan before it', () => {
   );
 });
 
+test('a bare approval binds past an agent-requested command row to the plan', () => {
+  const rows = [
+    { ...items[0]!, id: 'u1', text: 'Plan only' },
+    { ...items[1]!, id: 'a1', text: 'Plan: keep the cache step last' },
+    { ...items[0]!, id: 'c', title: 'Review', text: '/review src/cache.ts' },
+    { ...items[0]!, id: 'u2', text: 'approved' },
+  ];
+
+  assert.match(
+    transcriptContext(rows, 400, undefined, undefined, true),
+    /keep the cache step last.*approved/s,
+  );
+});
+
 test('a phase transfer refuses a reply with trailing directions whose question cannot travel', () => {
   const rows = [
     { ...items[0]!, id: 'u1', text: 'Plan the cache' },
