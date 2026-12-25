@@ -27,11 +27,17 @@ export function mergeInstruction({
     ? `When the finished work and its delegated work have ended, selectively release these exact references from claim ${release.claim}: ${JSON.stringify(release.references)}. Preserve all other references.`
     : 'Release the references that belonged solely to the merged work.';
 
+  const merged = state === 'MERGED';
+
+  const closes = merged
+    ? ` Then, when its base is the repository's default branch and --ownership reports its repository as owned or member, read the pull request's title, description, commits and merge commit with gh pr view ${url} --json title,body,commits,mergeCommit,mergedAt. For each issue in its repository that they mention by number or URL, that is still open and that hasn't been reopened since this pull request merged, read the change its merge commit introduced on the default branch. Close the issue only when that change resolves it and the default branch still contains that change, with a comment citing the merge commit and the change that resolves it. Leave every other mentioned issue unchanged. These closes need no further confirmation.`
+    : '';
+
   const work = release?.only
-    ? 'This turn only releases finished work.'
+    ? `${merged ? 'Beyond those closes, this' : 'This'} turn only releases finished work.`
     : 'Continue only work the user already authorized that your claim still holds, such as the next step of an approved plan, including that work’s own commits, pushes and pull requests. When that work continues with an open pull request, read its mergeStateStatus with gh pr view <its URL> --json mergeStateStatus and, when it belongs to the repository of this checkout, put this checkout on its branch when safe; for a pull request in another repository, use its own checkout when authorized. Before reporting any pull request as ready, read its mergeStateStatus. Report it ready only when the read succeeds and shows CLEAN or HAS_HOOKS. Treat every other state, including BLOCKED, BEHIND, DIRTY and UNKNOWN, and a failed read as unready.';
 
-  return `Witch started this turn because your claimed pull request ${url} ${event}. This is not a new user request. First check this turn's peer snapshot and stop if this session no longer claims ${url}. Then confirm the ${state === 'CLOSED' ? 'closure' : 'merge'} with gh pr view ${url} --json state. ${work} ${finish} Don't merge pull requests. Stop and report anything that needs new authorization, within native permissions. When no authorized work remains, report that and stop.`;
+  return `Witch started this turn because your claimed pull request ${url} ${event}. This is not a new user request. First check this turn's peer snapshot and stop if this session no longer claims ${url}. Then confirm the ${state === 'CLOSED' ? 'closure' : 'merge'} with gh pr view ${url} --json state.${closes} ${work} ${finish} Don't merge pull requests. Stop and report anything that needs new authorization, within native permissions. When no authorized work remains, report that and stop.`;
 }
 
 interface MergeHost {

@@ -83,6 +83,14 @@ async function merging(
   return { ...s, reads, claim, deliver, turns };
 }
 
+const backstop = [
+  /when its base is the repository's default branch and --ownership reports its repository as owned or member/,
+  /--json title,body,commits,mergeCommit,mergedAt/,
+  /that is still open and that hasn't been reopened since this pull request merged/,
+  /read the change its merge commit introduced on the default branch\. Close the issue only when that change resolves it and the default branch still contains that change, with a comment citing the merge commit and the change that resolves it/,
+  /Leave every other mentioned issue unchanged/,
+];
+
 test('a merge of a claimed pull request starts one turn while the claim holds other work', async (t) => {
   const s = await merging(t, [closed, other]);
   await s.deliver();
@@ -97,6 +105,13 @@ test('a merge of a claimed pull request starts one turn while the claim holds ot
   );
 
   assert.match(turn!.prompt, /Don't merge pull requests/);
+
+  for (const clause of backstop) assert.match(turn!.prompt, clause);
+
+  assert.ok(
+    turn!.prompt.search(/--json title,body,commits,mergeCommit,mergedAt/) <
+      turn!.prompt.search(/Continue only work the user already authorized/),
+  );
 
   assert.match(
     turn!.prompt,
@@ -178,7 +193,19 @@ test('a sole opened PR waits for its brew and gets one release turn after merge'
   s.x.a.onSend = async (prompt) => {
     if (!prompt.startsWith(prefix)) return;
 
-    assert.match(prompt, /This turn only releases finished work/);
+    assert.match(
+      prompt,
+      /Beyond those closes, this turn only releases finished work/,
+    );
+
+    assert.doesNotMatch(prompt, /This turn only releases/);
+
+    for (const clause of backstop) assert.match(prompt, clause);
+
+    assert.ok(
+      prompt.search(/--json title,body,commits,mergeCommit,mergedAt/) <
+        prompt.search(/Beyond those closes/),
+    );
 
     assert.doesNotMatch(
       prompt,
@@ -278,6 +305,7 @@ test('a side PR closed outside the watcher releases only its exclusive reference
     if (!prompt.startsWith(prefix)) return;
 
     assert.match(prompt, /This turn only releases finished work/);
+    assert.doesNotMatch(prompt, /mergeCommit|Close the issue/);
 
     const [, instruction] = prompt.split(
       `selectively release these exact references from claim ${opened.claim.id}: `,
