@@ -182,7 +182,7 @@ test('no eligible destination leaves the refused correction report on the source
   assert.equal(h.codex.inputs.length, 0);
 
   assert.ok(
-    h.notices().some((line) => line.includes('no other runtime can continue')),
+    h.notices().some((line) => line.includes('no other model can continue')),
   );
 
   h.claude.exhaust = undefined;

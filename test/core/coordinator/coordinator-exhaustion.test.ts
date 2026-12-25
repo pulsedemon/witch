@@ -25,7 +25,8 @@ import {
   continuation,
   exhaustion,
   exhaustWithQueue,
-  models,
+  fableLimited,
+  fableUsedUp,
   reading,
 } from '../../fixtures/coordinator-exhaustion.js';
 
@@ -113,28 +114,6 @@ test('a destination whose included-usage denial is no longer current keeps the r
   }
 });
 
-/** a Claude labelled apart from its id, on Fable, whose exhausted turns report Fable's weekly limit without credits. */
-function fableLimited(claude: FixtureAgent) {
-  claude.label = 'Claude Code';
-  claude.catalog.push(...models(['claude-fable-5-2']));
-
-  claude.latest = async () => ({
-    opus: 'claude-opus-5-5',
-    sonnet: 'claude-sonnet-5-5',
-    fable: 'claude-fable-5-2',
-  });
-
-  claude.exhaustLimit = {
-    window: '7D',
-    model: 'Fable',
-    resetsAt: Math.floor(Date.now() / 1000) + 2 * 86_400 + 3 * 3600 + 1800,
-    credits: 'out of credits',
-  };
-}
-
-const fableUsedUp =
-  "Claude Code's Fable 7D limit is used up (resets in 2d3h; credits unavailable: out of credits)";
-
 test('a switch names the limit the source ran into', async () => {
   const { coordinator, claude } = await exhaustion(fableLimited);
 
@@ -213,7 +192,7 @@ test('a blocked switch names the limit too', async () => {
 
     assert.ok(
       notices(coordinator).includes(
-        `${fableUsedUp} and no other runtime can continue: codex 7D 100% has no room. The conversation stays on Claude Code.`,
+        `${fableUsedUp} and no other model can continue: codex 7D 100% has no room, Claude Code has no current reading. The conversation stays on Claude Code.`,
       ),
       notices(coordinator).join('\n'),
     );

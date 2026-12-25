@@ -427,7 +427,7 @@ test('no eligible destination leaves the outcome on the source without retrying 
   assert.equal(h.codex.inputs.length, 0);
 
   assert.ok(
-    h.notices().some((line) => line.includes('no other runtime can continue')),
+    h.notices().some((line) => line.includes('no other model can continue')),
   );
 
   await h.coordinator.send('Next');

@@ -239,17 +239,17 @@ export function continuationInstruction(
 
   if (retry)
     instruction +=
-      ' The previous runtime ran out of usage during this follow-up.';
+      ' The previous model ran out of usage during this follow-up.';
 
   if (correction)
     instruction +=
-      " The previous runtime ran out of usage during this review's correction turn, so the review stopped before settling.";
+      " The previous model ran out of usage during this review's correction turn, so the review stopped before settling.";
 
   if (pending)
     instruction +=
       ' Another review is already pending. Leave its changes unpushed and end this turn for that review to run.';
   else if (correction) {
-    instruction += ` The report holds the correction report prepared for that turn, and the previous runtime may have applied part of it. ${repair ? 'First run the live gh pr view check in the repair instruction below. Stop unless it passes. Only then check the working files and commits.' : 'Check the working files and commits first.'} Then carry out that turn's instruction, quoted at the end.`;
+    instruction += ` The report holds the correction report prepared for that turn, and the previous model may have applied part of it. ${repair ? 'First run the live gh pr view check in the repair instruction below. Stop unless it passes. Only then check the working files and commits.' : 'Check the working files and commits first.'} Then carry out that turn's instruction, quoted at the end.`;
     instruction += ' Its reply requirements no longer apply.';
 
     if (!typed)

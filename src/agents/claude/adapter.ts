@@ -511,7 +511,7 @@ class ClaudeSession implements AgentSession {
 
     const turn = this.beginTurn();
     turn.initialReportDelivery = unread.familiarReportDelivery;
-    this.backgroundEligible = purpose === 'user';
+    this.backgroundEligible = ['user', 'review-continuation'].includes(purpose);
     const stopped = this.process?.killed || this.child?.exited;
     let reports: readonly string[] | false | undefined;
 

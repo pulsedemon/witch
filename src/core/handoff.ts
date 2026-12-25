@@ -8,7 +8,7 @@ import type { ConversationStore } from '../persistence/store.js';
 import { readSubmission } from '../persistence/submission.js';
 import { familiarIdentity } from './familiars.js';
 import type { ModelSelection } from './runtime/models.js';
-import type { SwitchHost } from './runtime-switch.js';
+import type { SwitchHost } from './switch-host.js';
 import { clearDelivery, contextStart, stagedSession } from './state.js';
 import {
   answers,
@@ -303,6 +303,16 @@ export async function recoverHandoff(files: ConversationStore): Promise<void> {
   if (!move.activated) record.handoff = move.previous;
 }
 
+/** the last ordinary turn was interrupted or failed and no continuation has picked it up. */
+export function unfinishedTurn(conversation: ConversationRecord): boolean {
+  const { lastTurn } = conversation;
+
+  return (
+    !lastTurn?.continued &&
+    (lastTurn?.status === 'interrupted' || lastTurn?.status === 'failed')
+  );
+}
+
 export async function handoff(
   host: HandoffHost,
   selection: ModelSelection,
@@ -324,11 +334,7 @@ export async function handoff(
   const from = conversation.agent;
   const source = balancing && host.session();
   const lastTurn = conversation.lastTurn;
-
-  const resumeTurn =
-    !lastTurn?.continued &&
-    (lastTurn?.status === 'interrupted' || lastTurn?.status === 'failed');
-
+  const resumeTurn = unfinishedTurn(conversation);
   const unfinished = continueTask ?? resumeTurn;
   const previous = conversation.sessions[agent];
   let destinationSaved = false;
@@ -673,7 +679,7 @@ export async function handoff(
         'turn',
         {
           // only the interrupted task owns the last ordinary turn's images.
-          images: !review && resumeTurn ? lastTurn.images : undefined,
+          images: !review && resumeTurn ? lastTurn?.images : undefined,
           canDispatch: stillRequested,
         },
       );
