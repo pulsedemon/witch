@@ -306,11 +306,39 @@ const lookup = [
 export const answering = (settings: string) =>
   `[ "$*" = ${quote(lookup)} ] || exit 1\nprintf ${quote(settings)}`;
 
+/** a case arm answering `branch`'s open pr lookup with origin's tip and the count `action` prints, or `absent`. */
+const openPullsFor = (origin: string, branch: string, action: string) =>
+  `'api graphql --hostname github.test '*'ref(qualifiedName: $head) { target { oid } associatedPullRequests(first: 1, states: [OPEN]) { totalCount } }'*' -f owner=o -f name=r -f head=refs/heads/${branch} --jq .data.repository | if has("ref") and .ref == null then "absent" else .ref.target.oid, .ref.associatedPullRequests.totalCount end')
+  count=$(${action}) || exit
+  [ "$count" = absent ] || git --git-dir ${quote(origin)} rev-parse --verify ${quote(`refs/heads/${branch}`)} || exit
+  echo "$count"
+  exit ;;`;
+
+export function answeringOpenPulls(
+  origin: string,
+  actions: Record<string, string>,
+) {
+  const cases = Object.entries(actions).map(([branch, action]) =>
+    openPullsFor(origin, branch, action),
+  );
+
+  return `case "$*" in
+${cases.join('\n')}
+*) ${answering('false\nmain\nfalse\n')} ;;
+esac`;
+}
+
+/**
+ * a `gh` script answering feat/x's head lookup with `settings` and origin's tip, and its open pr lookup with
+ * `openPulls`.
+ */
 export function answeringHead(
   origin: string,
   settings = 'true\nmain\nfalse\n',
+  openPulls = 'echo 0',
 ) {
   return `case "$*" in
+  ${openPullsFor(origin, 'feat/x', openPulls)}
   *'ref(qualifiedName: $head)'*' -f head=refs/heads/feat/x '*) ;;
   *) exit 1 ;;
 esac

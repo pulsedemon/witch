@@ -1,9 +1,10 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { z } from 'zod';
 import { errorMessage } from '../../errors.js';
 import {
+  branchPresent,
   configValue,
   deleteDirectBranch,
+  refHead,
   unlessExit1,
 } from './checkout-git.js';
 import type { Git } from './checkout-git.js';
@@ -197,7 +198,7 @@ async function baseHeadProblem(
   binding: BaseTracking,
   signal?: AbortSignal,
   wait = false,
-): Promise<string | undefined> {
+): Promise<string | null | undefined> {
   const { branch, commit } = request;
 
   for (;;) {
@@ -230,13 +231,36 @@ async function baseHeadProblem(
     if (policy.head !== commit)
       return `${branch}'s remote branch has changed since`;
 
+    const lookup = await sharedHeadProblem(git, request, binding).catch(
+      (error: unknown) => {
+        if (error instanceof RetryHeadLookup) return error;
+
+        throw error;
+      },
+    );
+
+    if (lookup) {
+      if (!(await branchPresent(git, branch))) return null;
+
+      if (typeof lookup === 'string') return lookup;
+
+      // a newer commit keeps the branch whatever the lookup would say
+      if ((await refHead(git, branch)) !== commit)
+        return `${branch}'s last commit isn't the one it merged`;
+
+      throw lookup;
+    }
+
     if (!wait || !policy.deletes || !deleting(request)) return;
 
     await waitForHeadDeletion(signal);
   }
 }
 
-/** an ancestor of the merged base can still have an open pr against another base. */
+/**
+ * an ancestor of the merged base can still have an open pr against another base, and its remote branch can move after
+ * the fetch that set `upstream`.
+ */
 export async function canPrune(
   git: Git,
   request: PullRequest,
@@ -247,10 +271,17 @@ export async function canPrune(
 ) {
   if ((await git('rev-parse', '--verify', upstream)) !== head) return false;
 
-  return !(await hasOpenPullRequest(git, request, remote, name));
+  const onGitHub = await gitHubHead(git, request, remote, name);
+
+  return (
+    !onGitHub ||
+    (!onGitHub.open && (onGitHub.tip === null || onGitHub.tip === head))
+  );
 }
 
-export type HeadCheck = HeadRemote | { baseTracking: true; reason?: string };
+/** a base-tracking `reason` is null when a lookup saw the local branch gone, which leaves nothing to keep. */
+export type HeadCheck =
+  HeadRemote | { baseTracking: true; reason?: string | null };
 
 export async function checkBaseHead(
   git: Git,
@@ -280,7 +311,12 @@ export async function sharedHeadProblem(
   remote: BaseTracking,
 ) {
   try {
-    if (await hasOpenPullRequest(git, request, remote, request.branch))
+    const onGitHub = await gitHubHead(git, request, remote, request.branch);
+
+    if (onGitHub?.tip && onGitHub.tip !== request.commit)
+      return `${request.branch}'s remote branch has changed since`;
+
+    if (onGitHub?.open)
       return request.branch + ' still heads an open pull request';
   } catch (error) {
     git.signal?.throwIfAborted();
@@ -294,51 +330,50 @@ export async function sharedHeadProblem(
   return undefined;
 }
 
-async function hasOpenPullRequest(
+/** GitHub's tip of `name`, null once deleted, and whether an open pr heads it, or nothing for another repository. */
+async function gitHubHead(
   git: Git,
   request: PullRequest,
   remote: BaseTracking,
   name: string,
-) {
-  if (!matchesGitHub(remote.url, request)) return false;
+): Promise<{ tip: string | null; open: boolean } | undefined> {
+  if (!matchesGitHub(remote.url, request)) return undefined;
 
   const github = gitHubRepository(request.url)!;
+  const [owner, repo] = github.repository.split('/');
 
   const { stdout } = await runCommand(
     'gh',
     [
       'api',
+      'graphql',
       '--hostname',
       github.host,
-      '--method',
-      'GET',
-      `repos/${github.repository}/pulls`,
       '-f',
-      'state=open',
+      `query=query($owner: String!, $name: String!, $head: String!) { repository(owner: $owner, name: $name) { ref(qualifiedName: $head) { target { oid } associatedPullRequests(first: 1, states: [OPEN]) { totalCount } } } }`,
       '-f',
-      `head=${github.repository.split('/')[0]}:${name}`,
-      '--paginate',
-      '--slurp',
+      `owner=${owner}`,
+      '-f',
+      `name=${repo}`,
+      '-f',
+      `head=refs/heads/${name}`,
+      '--jq',
+      '.data.repository | if has("ref") and .ref == null then "absent" else .ref.target.oid, .ref.associatedPullRequests.totalCount end',
     ],
     { cwd: git.cwd, timeout: 30_000, signal: git.signal },
   );
 
-  const pull = z.object({
-    head: z.object({
-      ref: z.string(),
-      repo: z.object({ full_name: z.string() }),
-    }),
-  });
+  const [tip, count] = stdout.trim().split('\n');
 
-  const pages = z.array(z.array(pull)).min(1).parse(JSON.parse(stdout));
+  if (tip === 'absent') return { tip: null, open: false };
 
-  return pages
-    .flat()
-    .some(
-      ({ head }) =>
-        head.ref === name &&
-        head.repo.full_name.toLowerCase() === github.repository.toLowerCase(),
-    );
+  if (!/^[0-9a-f]{40}$/.test(tip ?? ''))
+    throw new Error('the head ref was unreadable');
+
+  if (!/^\d+$/.test(count ?? ''))
+    throw new Error('the open pull request count was unreadable');
+
+  return { tip: tip!, open: count !== '0' };
 }
 
 interface HeadRemote {

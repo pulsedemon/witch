@@ -37,9 +37,10 @@ import type {
 } from '../../../src/core/repository/repository.js';
 import type { Snapshot } from '../../../src/core/snapshot.js';
 import { openLocked } from '../../../src/persistence/lock.js';
+import { quote } from '../../../src/shell.js';
 import { git } from '../../fixtures/git.js';
 import {
-  answering,
+  answeringOpenPulls,
   write,
   branches,
   idle,
@@ -1106,23 +1107,25 @@ test('after the stop function runs, the write in flight finishes and no other ch
   assert.equal(await upstream(checkout), 'origin/feat/x');
 });
 
-test('cleanup keeps a retained branch with an open pr into another base', async () => {
-  const { checkout, other, root, tip } = await baseTrackingMerge();
+test('cleanup keeps a retained branch with an open pr into another base or a moved remote', async () => {
+  const { checkout, origin, other, root, tip } = await baseTrackingMerge();
   await git(checkout, 'branch', '--set-upstream-to=origin/feat/x');
+  const original = await git(checkout, 'rev-parse', 'main');
 
-  for (const name of ['pending', 'done']) {
+  for (const name of ['pending', 'done', 'gone', 'moved']) {
     await git(checkout, 'push', 'origin', `main:refs/heads/${name}`);
     await git(checkout, 'branch', '--track', name, `origin/${name}`);
   }
 
   await merge(other, 'feat/x', true);
 
-  const script = `case "$*" in
- "api --hostname github.test --method GET repos/o/r/pulls -f state=open -f head=o:feat/x --paginate --slurp") echo '[[]]' ;;
- "api --hostname github.test --method GET repos/o/r/pulls -f state=open -f head=o:pending --paginate --slurp") echo '[[{"head":{"ref":"pending","repo":{"full_name":"fork/r"}}}],[{"head":{"ref":"pending","repo":{"full_name":"o/r"}}}]]' ;;
- "api --hostname github.test --method GET repos/o/r/pulls -f state=open -f head=o:done --paginate --slurp") echo '[[{"head":{"ref":"done","repo":{"full_name":"fork/r"}}}]]' ;;
- *) ${answering('false\nmain\nfalse\n')} ;;
-esac`;
+  const script = answeringOpenPulls(origin, {
+    'feat/x': 'echo 0',
+    pending: 'echo 1',
+    done: 'echo 0',
+    gone: `git --git-dir ${quote(origin)} update-ref -d refs/heads/gone && echo absent`,
+    moved: `git --git-dir ${quote(origin)} update-ref refs/heads/moved ${tip} && echo 0`,
+  });
 
   const result = await withGh(root, script, () =>
     cleanUpMerge(checkout, { ...pullRequest(tip), url }, idle),
@@ -1130,10 +1133,12 @@ esac`;
 
   assert.deepEqual(result, {
     cleaned: true,
-    text: '#7 merged: switched to main and pulled, deleted branches feat/x and done.',
+    text: '#7 merged: switched to main and pulled, deleted branches feat/x, done and gone.',
   });
 
-  assert.deepEqual(await branches(checkout), ['main', 'pending']);
+  assert.deepEqual(await branches(checkout), ['main', 'moved', 'pending']);
+  assert.equal(await git(origin, 'rev-parse', 'done'), original);
+  assert.ok(!(await branches(origin)).includes('gone'));
   assert.equal(await upstream(checkout, 'pending'), 'origin/pending');
 });
 
@@ -1408,7 +1413,7 @@ for (const change of [
 
 for (const elsewhere of [false, true])
   test(`cleanup preserves a shared head and its plan${elsewhere ? ' after leaving the branch' : ''}`, async () => {
-    const { checkout, other, root, tip } = await baseTrackingMerge();
+    const { checkout, origin, other, root, tip } = await baseTrackingMerge();
     await git(checkout, 'branch', '--set-upstream-to=origin/feat/x');
     const plan = join(checkout, 'docs/superpowers/plans/x.md');
     await write(plan, 'git switch -c feat/x\n');
@@ -1416,11 +1421,7 @@ for (const elsewhere of [false, true])
     if (elsewhere) await git(checkout, 'switch', 'main');
 
     await merge(other, 'feat/x', true);
-
-    const script = `case "$*" in
- "api --hostname github.test --method GET repos/o/r/pulls -f state=open -f head=o:feat/x --paginate --slurp") echo '[[{"head":{"ref":"feat/x","repo":{"full_name":"o/r"}}}]]' ;;
- *) ${answering('false\nmain\nfalse\n')} ;;
-esac`;
+    const script = answeringOpenPulls(origin, { 'feat/x': 'echo 1' });
 
     const result = await withGh(root, script, () =>
       cleanUpMerge(checkout, { ...pullRequest(tip), url }, idle),
@@ -1440,9 +1441,17 @@ esac`;
     await stat(plan);
   });
 
-for (const mode of ['retry', 'resumed', 'advanced', 'advanced elsewhere'])
+const advance = `git update-ref ${own} main && echo 0`;
+
+for (const [mode, action] of [
+  ['lookup fails', 'exit 1'],
+  ['count is missing', 'echo'],
+  ['resumed', 'echo 1'],
+  ['advanced', advance],
+  ['advanced elsewhere', advance],
+] as const)
   test(`retained head cleanup protects the branch and plan when ${mode}`, async () => {
-    const { checkout, other, root, tip } = await baseTrackingMerge();
+    const { checkout, origin, other, root, tip } = await baseTrackingMerge();
     await git(checkout, 'branch', '--set-upstream-to=origin/feat/x');
     const plan = join(checkout, 'docs/superpowers/plans/x.md');
     await write(plan, 'git switch -c feat/x\n');
@@ -1464,23 +1473,14 @@ for (const mode of ['retry', 'resumed', 'advanced', 'advanced elsewhere'])
           }
         : {};
 
-    const action =
-      mode === 'retry'
-        ? 'exit 1'
-        : mode === 'resumed'
-          ? `echo '[[{"head":{"ref":"feat/x","repo":{"full_name":"o/r"}}}]]'`
-          : `git update-ref ${own} main && echo '[[]]'`;
-
-    const script = `case "$*" in
- *"head=o:feat/x "*) ${action} ;;
- *) ${answering('false\nmain\nfalse\n')} ;;
-esac`;
+    const script = answeringOpenPulls(origin, { 'feat/x': action });
 
     const cleanup = withGh(root, script, () =>
       cleanUpMerge(checkout, { ...pullRequest(tip), url }, idle, { progress }),
     );
 
-    if (mode === 'retry') assert.equal(await cleanup, 'retry');
+    if (mode === 'lookup fails' || mode === 'count is missing')
+      assert.equal(await cleanup, 'retry');
     else if (mode === 'resumed')
       assert.deepEqual(await cleanup, {
         cleaned: false,

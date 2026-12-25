@@ -286,13 +286,13 @@ const arrived = (
 /**
  * what a merged pull request leaves in the checkout at `cwd`: switches to the base and brings it up to date, or detaches
  * at the base's remote branch in a linked worktree, while the base is held, rebased or bisected in one, or while it is
- * symbolic. it deletes the branch and its gitignored plans with their gitignored ledgers, and prunes unused merged
- * branches with gone upstreams. when the repository retains its own merged heads, it also prunes branches at their own
- * upstream tip on the head's remote, excluding the base and default branch. a checkout that left the branch stays where
- * it is: it loses the branch with its config and plans, and on the base it is fast-forwarded. returns a sentence saying
- * what it did, and whether it deleted the merged branch or moved the checkout or the base, `'edited'` when a status read
- * between its steps finds tracked changes, `'changed'` when the checkout moved during the cleanup, went back onto the
- * branch or left its recorded switch, or nothing when another Witch is updating it or `blocked` says one is working in it.
+ * symbolic. it deletes the branch and its gitignored plans with their gitignored ledgers unless GitHub reports the
+ * branch as an open pr's head, and prunes unused merged branches with gone upstreams. when the repository retains its
+ * own merged heads, it also prunes branches at their own upstream tip on the head's remote, excluding the base, the
+ * default branch and open pr heads. a checkout that left the branch stays where it is and fast-forwards if on the base.
+ * returns a sentence saying what it did, with `cleaned` false when the branch stays and otherwise whether it deleted the
+ * merged branch or moved the checkout or the base, `'edited'` for tracked edits, `'changed'` for checkout changes,
+ * `'retry'` for deferred checks, or nothing when cleanup has to wait.
  */
 export async function cleanUpMerge(
   cwd: string,
@@ -404,7 +404,8 @@ export async function cleanUpMerge(
 const failing =
   (did: string, signal?: AbortSignal) =>
   (error: unknown): never => {
-    if (error === signal?.reason) throw error;
+    if (error === signal?.reason || error instanceof RetryHeadLookup)
+      throw error;
 
     throw new Error(`${did}: ${errorMessage(error).trim()}`, { cause: error });
   };
@@ -720,15 +721,16 @@ async function clean(
     const stopped = stopping(pullRequest, signal);
 
     if (progress.baseTracking) {
-      const remote = await checkBaseHead(
+      const { reason } = await checkBaseHead(
         git,
         pullRequest,
         progress,
         signal,
       ).catch(stopped);
 
-      if (remote.reason)
-        return keepBranch(pullRequest, remote.reason, progress);
+      // an absence is recorded before the peer check, so resumeCheck keeps a branch recreated since
+      if (reason === null) progress.deleted = [branch];
+      else if (reason) return keepBranch(pullRequest, reason, progress);
 
       if (await blocked()) return;
     }
