@@ -551,7 +551,7 @@ test('the fixed instructions keep authorized pr maintenance through its completi
 
     assert.match(
       rule,
-      /In a description for any other base, refer to those issues without closing keywords, and, once that pull request merges and a parent pull request you're authorized to maintain has its change on its published head, carry them into that parent's description, as plain references until the receiving pull request targets the default branch, where they become Closes #<n>\. For a parent another session owns, tell the user which issue references it still needs, since only its owner edits its description\./,
+      /In a description for any other base, refer to those issues without closing keywords, and, once that pull request merges and a parent pull request you're authorized to maintain has its change on its published head, carry them into that parent's description, as plain references until the receiving pull request targets the default branch, where each issue in that pull request's repository becomes Closes #<n> and any other keeps its full reference\. For a parent another session owns, tell the user which issue references it still needs, since only its owner edits its description\./,
     );
 
     assert.match(

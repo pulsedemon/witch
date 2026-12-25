@@ -144,7 +144,7 @@ test('a conflict on the claimed pull request starts one repair turn per head and
   );
 
   assert.match(repair!.prompt, /Don't merge or edit the pull request/);
-  assert.match(repair!.prompt, /pull request, except to remove the Closes/);
+  assert.match(repair!.prompt, /remove, before pushing, the Closes line/);
   assert.doesNotMatch(repair!.context ?? '', /Witch confirmed on GitHub/);
 
   assert.ok(

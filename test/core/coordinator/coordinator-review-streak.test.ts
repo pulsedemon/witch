@@ -272,7 +272,7 @@ test.for(['conflict', 'check'] as const)(
     for (const guard of [
       / its head commit is no longer [0-9a-f]{40} or its base branch is no longer main\. Push only the repair: /,
       /Witch's instruction above ends the review loop for this repair, within the scope it states\./,
-      /Don't merge or edit the pull request/,
+      /Don't merge or edit the pull request, except to remove, before pushing, the Closes line of an issue the head you push no longer resolves, and don't release the task/,
     ])
       assert.match(third, guard);
 
