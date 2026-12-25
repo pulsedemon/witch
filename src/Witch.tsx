@@ -21,6 +21,7 @@ import { StartupTiming } from './core/startup-timing.js';
 import { JobWatch, jobCheckpointSchema } from './core/jobs/jobs.js';
 import { watchUpstream } from './core/repository/branch-upstream.js';
 import { watchBuild } from './core/repository/build-watch.js';
+import { pendingRefreshNotice } from './core/repository/install-refresh.js';
 import { watchMerges } from './core/repository/merge-watch.js';
 import { watchConflicts } from './core/repository/pr-repair.js';
 import { RepositoryWatch } from './core/repository/repository.js';
@@ -419,7 +420,12 @@ export async function runWitch(
       conversation: handedOver,
       timing,
     })
-    // initialize shows its own failure
+    .then(async () => {
+      const stale = install && (await pendingRefreshNotice(install));
+
+      if (stale) coordinator.notice(stale, { save: false });
+    })
+    // initialize shows its own failure, and an install outside Git records no refresh
     .catch(() => {});
 
   await application.waitUntilExit();

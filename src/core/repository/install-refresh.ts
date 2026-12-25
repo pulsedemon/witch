@@ -60,6 +60,9 @@ export interface InstallProgress {
 
 const pendingPrefix = 'witch-refresh-pending.';
 
+const pendingRecord = (name: string) =>
+  name.startsWith(pendingPrefix) && !name.endsWith('.tmp');
+
 /** cleanup and the timer can encounter the same failure, with any number of busy ticks in between. */
 export function installNotices(notice: (text: string) => void) {
   const failures = new Map<string, string>();
@@ -127,14 +130,8 @@ export async function retryDue(
   signal?: AbortSignal,
 ): Promise<string | undefined> {
   const directory = await gitDirectory(root, signal);
-  const names = await readdir(directory);
 
-  if (
-    !names.some(
-      (name) => name.startsWith(pendingPrefix) && !name.endsWith('.tmp'),
-    )
-  )
-    return undefined;
+  if (!(await readdir(directory)).some(pendingRecord)) return undefined;
 
   const { env, filtersDisabled } = await statusSettings(
     (command, args, options) =>
@@ -166,6 +163,19 @@ export async function retryDue(
     return undefined;
 
   return (await upstreamCommit(git, status.branch)) ? status.branch : undefined;
+}
+
+/**
+ * a record stays while its refresh runs or waits to retry, so a Witch that starts beside one can be on the build from
+ * before it. a stop after the build swaps `dist` also leaves the record, beside the new build.
+ */
+export async function pendingRefreshNotice(
+  root: string,
+): Promise<string | undefined> {
+  if (!(await readdir(await gitDirectory(root))).some(pendingRecord))
+    return undefined;
+
+  return `A rebuild of Witch's checkout at ${root} is pending, so this Witch can be running the build from before it. If that rebuild changes Witch, UPDATE AVAILABLE shows in the top row; run /restart again then.`;
 }
 
 /**
