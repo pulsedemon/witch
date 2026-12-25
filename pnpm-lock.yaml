@@ -15,7 +15,7 @@ patchedDependencies:
     hash: c070e3607e26aa03d49197d061b4b332b959fe1c40764c57348fe4772f234b77
     path: patches/fs-ext@2.1.1.patch
   ink@8.0.0:
-    hash: 802593af6147e167074061bdb91fdf1d0dc9701db54060541799d20b1eb64357
+    hash: 223b55e9924110856aa3666d25490e868d7caf75488cde9752cd3b19cb6acce0
     path: patches/ink@8.0.0.patch
 
 importers:
@@ -54,7 +54,7 @@ importers:
         version: 2.1.1(patch_hash=c070e3607e26aa03d49197d061b4b332b959fe1c40764c57348fe4772f234b77)
       ink:
         specifier: 8.0.0
-        version: 8.0.0(patch_hash=802593af6147e167074061bdb91fdf1d0dc9701db54060541799d20b1eb64357)(@types/react@19.3.0)(react@19.3.0)
+        version: 8.0.0(patch_hash=223b55e9924110856aa3666d25490e868d7caf75488cde9752cd3b19cb6acce0)(@types/react@19.3.0)(react@19.3.0)
       linkify-it:
         specifier: 5.0.2
         version: 5.0.2
@@ -3605,7 +3605,7 @@ snapshots:
     optionalDependencies:
       '@types/react': 19.3.0
 
-  ink@8.0.0(patch_hash=802593af6147e167074061bdb91fdf1d0dc9701db54060541799d20b1eb64357)(@types/react@19.3.0)(react@19.3.0):
+  ink@8.0.0(patch_hash=223b55e9924110856aa3666d25490e868d7caf75488cde9752cd3b19cb6acce0)(@types/react@19.3.0)(react@19.3.0):
     dependencies:
       '@alcalzone/ansi-tokenize': 0.3.1
       ansi-escapes: 7.3.0
