@@ -8,6 +8,10 @@ type Execute = (
   active: () => boolean,
 ) => Promise<CommandResult>;
 
+/** a command as its user retries it: the name, then any argument. */
+export const commandText = ({ name, argument }: WitchCommand): string =>
+  `/${name}${argument ? ` ${argument}` : ''}`;
+
 interface Batch {
   commands: readonly WitchCommand[];
   next: number;
@@ -69,7 +73,8 @@ export class CommandBatches {
     if (!this.running) void this.drain();
   }
 
-  cancel(notice = true): void {
+  /** ends every batch and returns the commands that never ran, the running one first. */
+  cancel(notice = true): WitchCommand[] {
     for (const release of this.navigation) release();
 
     this.navigation.clear();
@@ -82,11 +87,13 @@ export class CommandBatches {
 
     if (notice && commands.length)
       this.coordinator.notice(
-        `Commands canceled. Retry explicitly: ${commands.map(({ name, argument }) => `/${name}${argument ? ` ${argument}` : ''}`).join('; ')}`,
+        `Commands canceled. Retry explicitly: ${commands.map(commandText).join('; ')}`,
         { save: false },
       );
 
     for (const batch of batches) batch.release();
+
+    return commands;
   }
 
   close(): void {
