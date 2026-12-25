@@ -222,8 +222,8 @@ export class ReviewAdmission {
         "A finished /review waits to continue with expanded targets, so Witch can't take another request until it has.",
       );
 
-    const conflict = this.repair.conflictReview(evidence);
     const batch = this.feedback.reviewRequester();
+    const conflict = this.repair.conflictReview(evidence, !!batch);
     const turn = this.origin();
     // a usage handoff connects its destination before the conversation names it
     const agent = this.link.session?.info.agent ?? this.host.current().agent;
@@ -234,7 +234,11 @@ export class ReviewAdmission {
     if (Date.now() + replyMargin >= deadline)
       throw new Error('The control request ran out of time to capture HEAD.');
 
-    if (!batch && !origin.conflict && this.link.session?.shellRunning)
+    if (
+      !batch &&
+      (!origin.conflict || origin.conflict.push) &&
+      this.link.session?.shellRunning
+    )
       throw new Error(
         'Wait for the running ! command to finish, screen the inputs again and request a fresh review.',
       );
