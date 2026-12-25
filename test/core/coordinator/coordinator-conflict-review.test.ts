@@ -871,7 +871,7 @@ test.for(['current', 'stale'] as const)(
     assert.equal(rounds.length, 1);
     assert.equal(corrections.length, 0);
     assert.match(result, /second reviewer failed/);
-    assert.doesNotMatch(result, /settled: round|stale label/);
+    assert.doesNotMatch(result, /settled: round/);
     assert.equal(result.includes(inherited.inherited!), state === 'current');
 
     if (state === 'stale') {
@@ -879,12 +879,17 @@ test.for(['current', 'stale'] as const)(
 
       assert.doesNotMatch(
         result,
-        /Inherited from the merged base|division by zero/,
+        /Inherited from the merged base|division by zero|stale label/,
       );
     } else {
       assert.match(
         result,
         /Inherited from the merged base: .*division by zero/,
+      );
+
+      assert.match(
+        result,
+        /Non-blocking finding from a completed reviewer: - ratio\.js:1: stale label/,
       );
     }
   },

@@ -676,6 +676,33 @@ test('a reviewer that fails, stops, exits non-zero, reports another model or wri
   assert.equal(h.notice('Review finished'), undefined);
 });
 
+test("a typed review a failed reviewer stops names its reports and keeps the completed reviewer's findings out of the next prompt", async (t) => {
+  const h = await harness(t);
+
+  h.state.outcome = (_round, { runtime }) =>
+    runtime === 'claude'
+      ? {
+          findings: [
+            { line: 4, blocking: true, summary: 'the guard is missing' },
+          ],
+        }
+      : { status: 'failed' };
+
+  assert.equal(await h.coordinator.review('plan.md'), false);
+  assert.match(h.notice('Review stopped')!, / · reports in /);
+  await h.coordinator.send('next');
+
+  await until(
+    'the next prompt',
+    () => h.claude.inputs.some(({ prompt }) => prompt === 'next'),
+    500,
+  );
+
+  const { context } = h.claude.inputs.find(({ prompt }) => prompt === 'next')!;
+  assert.match(context!, /Witch ran \/review plan\.md: /);
+  assert.doesNotMatch(context!, /the guard is missing/);
+});
+
 test('every failed reviewer in a round is named in the stop notice', async (t) => {
   const h = await harness(t);
 

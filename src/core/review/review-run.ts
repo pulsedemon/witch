@@ -61,7 +61,6 @@ import {
   repairCorrections,
   reviewDiff,
   type Correction,
-  type DiscoveryBlockers,
   type FileReview,
   type Texts,
 } from './review.js';
@@ -78,6 +77,11 @@ import {
   verifyReviewDirectories,
   type RetainedReview,
 } from './retained-review.js';
+import {
+  outstandingVerdicts,
+  retainDiscovery,
+  retainVerification,
+} from './stopped-round.js';
 import type { Reviewer } from './reviewers.js';
 import {
   collectReviewerBatch,
@@ -1111,41 +1115,10 @@ async function runReview(
 
       let findings = reviews.flatMap((review) => review.findings);
       const sentBlockers = findings.filter(({ blocking }) => blocking);
-      const discovery = verification;
 
-      const outstanding = discovery
-        ? reviews
-            .flatMap((review) => review.verdicts)
-            .filter(
-              ({ blocker, verdict }) =>
-                verdict === 'blocking' ||
-                (verdict === 'declined' &&
-                  !discovery.declined.some(
-                    ({ finding }) =>
-                      finding === discovery.blockers[blocker - 1],
-                  )),
-            )
+      const outstanding = verification
+        ? outstandingVerdicts(verification, reviews)
         : [];
-
-      const retainVerification = (
-        discovery: DiscoveryBlockers,
-        incomplete: boolean,
-      ) => {
-        if (!host.requested) return;
-
-        for (const finding of findings) host.retain(describeFinding(finding));
-
-        if (incomplete || outstanding.length) {
-          host.retain(describeDiscoveryBlockers(discovery));
-
-          if (host.deferred) host.deferred.reportedBlockers = true;
-        }
-
-        for (const { blocker, verdict, evidence } of outstanding)
-          host.retain(
-            `Verification for blocker ${blocker}: ${verdict === 'declined' ? 'no decline was recorded' : evidence}`,
-          );
-      };
 
       if (failed.length) {
         const diagnostics = failed
@@ -1161,7 +1134,7 @@ async function runReview(
               )
               .join('; ');
 
-        if (!verification && !findings.some((finding) => finding.inherited))
+        if (!verification && !findings.length)
           return stopped(reason, diagnostics);
 
         const stale = same((await read()).texts, checkedOut)
@@ -1178,8 +1151,9 @@ async function runReview(
         );
 
         if (!stale && !signal.aborted) {
-          if (verification) retainVerification(verification, true);
-          else repairCorrections(findings, false, host.retain);
+          if (verification)
+            retainVerification(host, verification, findings, reviews, true);
+          else retainDiscovery(host, findings);
         }
 
         return outcome;
@@ -1217,7 +1191,7 @@ async function runReview(
         // each reviewer gives its own verdict on a numbered blocker
         const unresolved = new Set(outstanding.map(({ blocker }) => blocker));
         host.blockerStop?.(sentBlockers.length + unresolved.size);
-        retainVerification(verification, false);
+        retainVerification(host, verification, findings, reviews, false);
 
         return outcome;
       }
