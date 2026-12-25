@@ -18,6 +18,7 @@ import {
   selectedModel,
 } from './runtime/selection.js';
 import { steerPrompt } from './runtime/submission.js';
+import { runningOnItsOwn } from './coordination/coordination-state.js';
 
 export class ForegroundDelivery {
   constructor(
@@ -53,6 +54,8 @@ export class ForegroundDelivery {
    */
   private planOrigin?: { conversation: string; row: string; first?: string };
   private planRequested = false;
+  /** a phase request came from a native run outside any Witch turn, which is still running or whose phase is parked. */
+  private runPhase = false;
   /** a yielded turn that settled under a delivery hold, resumed once delivery reopens. */
   private parked?: TurnResult;
   private parkedForRecovery = false;
@@ -90,6 +93,7 @@ export class ForegroundDelivery {
 
     this.parked = undefined;
     this.parkedForRecovery = false;
+    this.runPhase = false;
 
     if (this.pendingPhase) {
       this.host.notice(`Canceled pending ${this.pendingPhase.phase} switch.`);
@@ -103,8 +107,6 @@ export class ForegroundDelivery {
     const source = this.link.session;
     const pending = this.pendingPhase;
 
-    if (phase === 'plan') this.planRequested = true;
-
     if (pending && pending.phase !== phase)
       throw new Error('End this turn before requesting another phase.');
 
@@ -115,13 +117,20 @@ export class ForegroundDelivery {
         reason: `Switching to ${pending.target}.`,
       };
 
+    // a run the agent started itself after the turn has no Witch turn open
+    const afterTurn = !this.turns.turnOpen;
+
     if (
       !source ||
       this.host.cancelled() ||
       this.held() ||
-      this.host.snapshot().phase !== 'running'
+      !(afterTurn
+        ? runningOnItsOwn(this.host.snapshot())
+        : this.host.snapshot().phase === 'running')
     )
       throw new Error('This turn can no longer change phase.');
+
+    if (phase === 'plan') this.planRequested = true;
 
     const target =
       phase !== this.chain?.latest &&
@@ -138,6 +147,8 @@ export class ForegroundDelivery {
       ...this.chain,
       latest: phase,
     };
+
+    this.runPhase ||= afterTurn;
 
     if (!target)
       return {
@@ -158,6 +169,9 @@ export class ForegroundDelivery {
       generation: this.phaseGeneration,
     };
 
+    // parked, the phase waits for the run to complete instead of a turn's result
+    if (afterTurn) this.parked = { status: 'completed', text: '' };
+
     this.host.notice(
       `Pending ${phase} switch to ${target.id} after this turn.`,
     );
@@ -171,6 +185,24 @@ export class ForegroundDelivery {
 
   get phasePending() {
     return !!this.pendingPhase;
+  }
+
+  /**
+   * a native run ended. `completed` holds only for a reported completion with no Witch turn open; any other end cancels
+   * a phase requested from a run the agent started itself. returns whether a phase is parked for the drain to resume.
+   */
+  runEnded(completed: boolean): boolean {
+    if (!this.runPhase) return false;
+
+    if (!completed) this.cancelPhase();
+
+    // a chain that continued must not reach the next turn, and finish() leaves a parked phase alone
+    this.finish();
+
+    // a parked phase stays armed so a later run that ends unfinished still cancels it
+    if (!this.parked) this.runPhase = false;
+
+    return this.parkedPhase;
   }
 
   /** a new request that asked for no phase starts other work, so a later execution doesn't carry the earlier plan's images. */
@@ -236,6 +268,7 @@ export class ForegroundDelivery {
   async resumeParked(): Promise<void> {
     const result = this.parked;
     this.parked = undefined;
+    this.runPhase = false;
 
     if (this.parkedForRecovery && this.pendingPhase && this.link.session)
       this.pendingPhase.source = this.link.session;

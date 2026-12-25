@@ -178,7 +178,8 @@ export class SessionCoordination {
   private ledger?: LedgerView;
   private failures = new Map<FailureSource, Failure>();
   private turn?: SelectionScope;
-  private phaseAllowed = false;
+  /** the latest turn offered the phase command; a run the native agent starts on its own after it may still use it. */
+  private phaseTurn?: string;
   private cancellations = new Map<string, SelectionScope>();
   private claimReleases = new Set<string>();
   /** suggestions left in an earlier project, by claim id; the rest of the conversation's claims stay. */
@@ -661,7 +662,7 @@ export class SessionCoordination {
   }
 
   beginTurn(turn: string, familiarLaunch = false, phaseAllowed = false): void {
-    this.phaseAllowed = phaseAllowed;
+    this.phaseTurn = phaseAllowed ? turn : undefined;
     const active = this.admit();
     this.familiarLaunch.begin(familiarLaunch);
 
@@ -684,6 +685,9 @@ export class SessionCoordination {
   }
 
   private revokeTurn(turn?: string): void {
+    // an id-less revoke (a stop, deactivation, or a project change during a turn) ends phase access too
+    if (turn === undefined) this.phaseTurn = undefined;
+
     if (this.turn && (turn === undefined || this.turn.turn === turn)) {
       this.familiarLaunch.revoke();
       this.cancellations.set(this.turn.turn, this.turn);
@@ -1136,9 +1140,8 @@ export class SessionCoordination {
 
       if (
         request.version !== 2 ||
-        !this.phaseAllowed ||
         !this.requestPhase ||
-        action.turn !== this.turn?.turn
+        action.turn !== this.phaseTurn
       )
         throw new Error('A phase change requires the current user turn.');
 

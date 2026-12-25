@@ -295,6 +295,13 @@ export class PromptDelivery {
     this.settledStart = start;
     this.reviewTurns.wake();
 
+    // the run's second call, once nativeRunning goes false, carries no news for a phase
+    if (
+      (outcome || unreported) &&
+      this.foreground.runEnded(outcome === 'completed' && !this.turns.turnOpen)
+    )
+      this.drainAfter();
+
     if (this.turns.turnOpen || (!unreported && outcome !== 'unfinished'))
       return;
 
