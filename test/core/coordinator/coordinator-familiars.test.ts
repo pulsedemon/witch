@@ -324,7 +324,7 @@ test('a reported familiar stands in for its brew while it runs and retitles obse
         description: 'review',
         status: 'running',
         startedAt: 0,
-        familiar: worker.id,
+        familiars: [worker.id],
       },
     });
 
@@ -335,7 +335,7 @@ test('a reported familiar stands in for its brew while it runs and retitles obse
         description: 'review',
         status: 'running',
         startedAt: 0,
-        familiar: worker.id,
+        familiars: [worker.id],
       },
     });
 
@@ -427,7 +427,7 @@ test('a reported familiar stands in for its brew while it runs and retitles obse
         description: 'review',
         status: 'failed',
         startedAt: 0,
-        familiar: worker.id,
+        familiars: [worker.id],
       },
     });
 
@@ -445,7 +445,7 @@ test('a reported familiar stands in for its brew while it runs and retitles obse
   }
 });
 
-test('a command behind its running familiar adds no brew row of its own, from its listing to its exit or its session closing', async () => {
+test('a command that launched a familiar adds a brew row of its own only when it fails or stops after that familiar completed', async () => {
   const { coordinator, a } = await unitFixture();
   const emit = a.sessions[0]!.options.onEvent;
 
@@ -455,33 +455,40 @@ test('a command behind its running familiar adds no brew row of its own, from it
       subagent: { id, name: id, kind: '', runtime: 'codex', run: id, status },
     });
 
-  const command = (id: string, status: TaskStatus, familiar: string) =>
+  const command = (id: string, status: TaskStatus, ...familiars: string[]) =>
     emit({
       type: 'command',
-      command: { id, description: id, status, startedAt: 0, familiar },
+      command: { id, description: id, status, startedAt: 0, familiars },
     });
 
   try {
-    familiar('exits', 'running');
-    familiar('closes', 'running');
+    for (const id of ['exits', 'reports', 'closes', 'done'])
+      familiar(id, 'running');
+
     // codex lists a command once its turn ends, which can follow its familiar's registration
     command('exiting', 'running', 'exits');
+    command('reporting', 'running', 'reports');
     command('closing', 'running', 'closes');
+    command('outliving', 'running', 'done');
 
     assert.deepEqual(taskActivity(coordinator.snapshot), {
-      familiars: 2,
+      familiars: 4,
       brews: 0,
       running: true,
     });
 
+    // an exit can end its familiar, or follow that familiar's last report
     command('exiting', 'failed', 'exits');
     familiar('exits', 'failed');
+    familiar('reports', 'failed');
+    command('reporting', 'failed', 'reports');
+    familiar('done', 'completed');
     // a command listed after its familiar ended is a brew from the start
     command('later', 'running', 'exits');
 
     assert.deepEqual(
       brews(coordinator.snapshot).map(({ id }) => id),
-      ['later'],
+      ['outliving', 'later'],
     );
 
     await coordinator.close();
@@ -490,14 +497,67 @@ test('a command behind its running familiar adds no brew row of its own, from it
       coordinator.snapshot.items.flatMap(({ title }) =>
         title?.startsWith('Brew') ? [title] : [],
       ),
-      ['Brew started  later', 'Brew stopped  later'],
+      ['Brew stopped  outliving'],
     );
   } finally {
     await coordinator.close();
   }
 });
 
-test("a closing native connection's command end reaches its listed command, so the familiar it shows as adds the only end row", async () => {
+test('a command that launched several familiars shows as a brew only while none of them runs, and completes without a row', async () => {
+  const { coordinator, a } = await unitFixture();
+  const emit = a.sessions[0]!.options.onEvent;
+
+  const familiar = (id: string, status: TaskStatus) =>
+    emit({
+      type: 'subagent',
+      subagent: { id, name: id, kind: '', runtime: 'codex', run: id, status },
+    });
+
+  const script = (status: TaskStatus, ...familiars: string[]) =>
+    emit({
+      type: 'command',
+      command: {
+        id: 'script',
+        description: 'script',
+        status,
+        startedAt: 0,
+        familiars,
+      },
+    });
+
+  const shown = () => brews(coordinator.snapshot).map(({ id }) => id);
+
+  try {
+    familiar('first', 'running');
+    familiar('second', 'running');
+    script('running', 'first', 'second');
+    familiar('second', 'completed');
+    // the earlier familiar still runs
+    assert.deepEqual(shown(), []);
+    familiar('first', 'completed');
+    assert.deepEqual(shown(), ['script']);
+    // a familiar whose marker came first can register after the others ended
+    familiar('late', 'running');
+    script('running', 'late', 'first', 'second');
+    assert.deepEqual(shown(), []);
+    familiar('late', 'completed');
+    assert.deepEqual(shown(), ['script']);
+    // its familiars' rows already show the work ending
+    script('completed', 'late', 'first', 'second');
+
+    assert.deepEqual(
+      coordinator.snapshot.items.flatMap(({ title }) =>
+        title?.startsWith('Brew') ? [title] : [],
+      ),
+      [],
+    );
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test("a command whose stop its closing native connection drops adds no end row beside its familiar's", async () => {
   const { coordinator, a } = await unitFixture();
   const current = a.sessions[0]!;
   const emit = current.options.onEvent;
@@ -514,7 +574,7 @@ test("a closing native connection's command end reaches its listed command, so t
     id: 'hosting',
     description: 'hosting',
     startedAt: 0,
-    familiar: familiar.id,
+    familiars: [familiar.id],
   };
 
   try {
@@ -522,8 +582,8 @@ test("a closing native connection's command end reaches its listed command, so t
     emit({ type: 'command', command: { ...command, status: 'running' } });
     // Claude marks its session closed before its commands report their stop
     await current.session.close();
-    emit({ type: 'command', command: { ...command, status: 'stopped' } });
     emit({ type: 'subagent', subagent: { ...familiar, status: 'stopped' } });
+    emit({ type: 'command', command: { ...command, status: 'stopped' } });
     emit({ type: 'closed' });
 
     assert.deepEqual(

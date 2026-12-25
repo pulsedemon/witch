@@ -936,7 +936,7 @@ test('a Claude background command registers after the parent turn and closes onl
     );
 
     assert.equal(
-      events.filter((e) => e.type === 'command' && e.command.familiar).length,
+      events.filter((e) => e.type === 'command' && e.command.familiars).length,
       1,
     );
 
@@ -1207,7 +1207,7 @@ test('completed foreground tasks release their state while active tasks can stil
   assert.equal(f.owner['entries'].size, 0);
 });
 
-test('one background command registers each familiar whose marker appears in its output, names the latest and ends before them', async () => {
+test('one background command registers each familiar whose marker appears in its output and names them all', async () => {
   const f = commands();
   const second = randomUUID();
   f.start();
@@ -1240,12 +1240,12 @@ test('one background command registers each familiar whose marker appears in its
     'familiar-registered',
   );
 
+  const named = f.familiars().map(({ id }) => id);
   await f.owner.close();
   assert.deepEqual(f.stopped, ['review']);
 
-  assert.partialDeepStrictEqual(f.events.at(-3), {
-    type: 'command',
-    command: { status: 'stopped', familiar: f.familiars()[1]!.id },
+  assert.partialDeepStrictEqual(f.events.at(-1), {
+    command: { status: 'stopped', familiars: named },
   });
 
   assert.deepEqual(

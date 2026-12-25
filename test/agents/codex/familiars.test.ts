@@ -390,9 +390,9 @@ test('a command listed after its familiar registered shows as that familiar, the
 
     assert.deepEqual(
       f.events.flatMap((e) =>
-        e.type === 'command' ? [[e.command.status, e.command.familiar]] : [],
+        e.type === 'command' ? [[e.command.status, e.command.familiars]] : [],
       ),
-      [['running', `claude-familiar/${f.run}`]],
+      [['running', [`claude-familiar/${f.run}`]]],
     );
 
     assert.deepEqual(activity(), { familiars: 1, brews: 0, running: true });
@@ -1223,7 +1223,7 @@ test('a listed brew that exits while close is listing it keeps its native result
   }
 });
 
-test('a listed brew names the familiar launched last, reports its own exit once and leaves an unrelated background command visible', async () => {
+test('a listed brew names every familiar it launched, reports its own exit once and leaves an unrelated background command visible', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   const f = await reportedFixture();
   const earlier = randomUUID();
@@ -1241,7 +1241,12 @@ test('a listed brew names the familiar launched last, reports its own exit once 
     startedAt,
   };
 
-  const hosting = { ...review, familiar: `claude-familiar/${f.run}` };
+  const later = `claude-familiar/${f.run}`;
+
+  const hosting = {
+    ...review,
+    familiars: [`codex-familiar/${earlier}`, later],
+  };
 
   try {
     await f.emit(
@@ -1267,7 +1272,7 @@ test('a listed brew names the familiar launched last, reports its own exit once 
     );
 
     await f.emit(f.output(`${f.marker.replace(f.run, earlier)}${f.marker}`));
-    // the later marker registers first, and the earlier one must not take the brew over
+    // the later marker registers first, and the earlier one is still named once it registers
     await f.register();
 
     await f.session.familiar!.report(
@@ -1288,16 +1293,6 @@ test('a listed brew names the familiar launched last, reports its own exit once 
       },
     });
 
-    // the brew ends before the familiars its exit ends
-    assert.deepEqual(
-      f.events
-        .flatMap(({ type }) =>
-          type === 'command' || type === 'subagent' ? [type] : [],
-        )
-        .slice(-3),
-      ['command', 'subagent', 'subagent'],
-    );
-
     await f.session.close();
 
     assert.deepEqual(
@@ -1305,7 +1300,7 @@ test('a listed brew names the familiar launched last, reports its own exit once 
       [
         { ...review, status: 'running' },
         { ...server, status: 'running' },
-        { ...hosting, status: 'running' },
+        { ...review, status: 'running', familiars: [later] },
         { ...hosting, status: 'running' },
         { ...hosting, status: 'completed' },
         { ...server, status: 'stopped' },

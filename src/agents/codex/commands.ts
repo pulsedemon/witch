@@ -187,8 +187,7 @@ export class CodexCommands {
     entry.done = true;
 
     if (familiars.length) {
-      // the brew ends before its familiars, so one this exit ends still stands in for it.
-      // it keeps its native result until Witch asks for its termination: a shell can exit by itself while close still lists it
+      // the brew keeps its native result until Witch asks for its termination: a shell can exit by itself while close still lists it
       this.publish(
         entry,
         entry.terminating
@@ -231,21 +230,23 @@ export class CodexCommands {
     }
   }
 
-  /** reports a listed command under the familiar it launched last, by marker order. */
+  /** reports a listed command with the familiars it launched. */
   private publish(
     entry: Command,
     status: BackgroundCommand['status'] = 'running',
   ): void {
     if (!entry.command) return;
 
-    const familiar = admitted(entry.familiars).at(-1);
+    const familiars = admitted(entry.familiars).map(
+      ({ subagent }) => subagent.id,
+    );
 
     this.emit({
       type: 'command',
       command: {
         ...entry.command,
         status,
-        ...(familiar && { familiar: familiar.subagent.id }),
+        ...(familiars.length ? { familiars } : {}),
       },
     });
   }
@@ -349,7 +350,7 @@ export class CodexCommands {
     for (const [key, entry] of this.entries) {
       const familiars = admitted(entry.familiars);
 
-      // a brew that already reported its exit has ended; a live one stops before its familiars, as at its exit
+      // a brew that already reported its exit has ended
       if (!entry.done) this.publish(entry, 'stopped');
 
       for (const familiar of familiars) familiar.end('stopped');

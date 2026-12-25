@@ -885,7 +885,7 @@ test('the sidebar lists running brews above the familiars, each with its time an
         status: 'running',
         startedAt: Date.now(),
       },
-      { ...brew(1), familiar: 'a' },
+      { ...brew(1), familiars: ['a'] },
     ],
     subagents: [familiar('a', 'map code')],
   });

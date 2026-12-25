@@ -972,14 +972,9 @@ export class SessionLink {
       if (this.live(agent) || finishing)
         host.output.background(event, conversation.cwd);
     } else if (event.type === 'command') {
-      const running = event.command.status === 'running';
+      if (event.command.status === 'running') this.independentWrites++;
 
-      if (running) this.independentWrites++;
-
-      // a closing session can still end its listed commands. a dropped end would leave a command behind its familiar
-      // to stop as a brew once that familiar's end applied, adding a second end row
-      if (this.live(agent) || !running)
-        host.output.background(event, conversation.cwd);
+      if (this.live(agent)) host.output.background(event, conversation.cwd);
     } else if (event.type === 'running') {
       const live = this.live(agent);
 
