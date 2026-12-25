@@ -14,10 +14,12 @@ import {
   composerReady,
   draft,
   settle,
+  CTRL_P,
   ENTER,
+  TAB,
   UP,
 } from '../fixtures/ui.js';
-import { until, within } from '../fixtures/within.js';
+import { onChange, until, within } from '../fixtures/within.js';
 
 const cases: [string, WitchCommand[] | undefined][] = [
   ['/compact', [{ name: 'compact', argument: '' }]],
@@ -608,6 +610,100 @@ test('unsafe queued-message merging retains native shell boundaries until an exp
     await c.close();
   }
 });
+
+test.each(['pending', 'canceled'])(
+  '/jobs stops a worker only while its command is active (model batch %s)',
+  async (state) => {
+    const { app, coordinator } = fake({});
+    const entered = Promise.withResolvers<void>();
+    const finished = Promise.withResolvers<void>();
+
+    coordinator.selectModel = async () => {
+      entered.resolve();
+      await finished.promise;
+    };
+
+    const stopped: number[] = [];
+
+    const job = {
+      group: 61,
+      generation: 12,
+      command: 'private-review',
+      cpu: 0,
+      startedAt: Date.now(),
+    };
+
+    const ui = show(
+      createElement(App, {
+        coordinator: app,
+        onExit() {},
+        jobs: {
+          list: async () => [job],
+          stop: async ({ generation }) => {
+            stopped.push(generation);
+          },
+        },
+      }),
+    );
+
+    try {
+      await composerReady(ui);
+      await submit(ui, '/model b:b-model');
+      await within(entered.promise, 3000, 'active model command');
+      // the composer takes no input while tools have focus, so a retry route through it would fail
+      ui.stdin.write(TAB);
+
+      await ui.rendered('tool focus', () =>
+        ui.text().includes('ESC LEAVE TOOLS'),
+      );
+
+      ui.stdin.write(`${CTRL_P}jobs${ENTER}`);
+      await ui.rendered('live job', () => ui.text().includes('private-review'));
+
+      if (state === 'canceled') {
+        finished.reject(new Error('model failed'));
+
+        await onChange(
+          coordinator.subscribe,
+          () => !coordinator.snapshot.commandsPending,
+          'batch canceled',
+        );
+      }
+
+      ui.stdin.write(ENTER);
+
+      if (state === 'canceled') {
+        await ui.rendered('the refusal page', () =>
+          ui
+            .text()
+            .includes(
+              'The /jobs command was canceled. Press Ctrl+P and choose /jobs to stop the job.',
+            ),
+        );
+
+        assert.deepEqual(stopped, []);
+        ui.stdin.write(`${CTRL_P}jobs${ENTER}`);
+
+        await ui.rendered('Jobs again', () =>
+          ui.text().includes('private-review'),
+        );
+
+        ui.stdin.write(ENTER);
+      }
+
+      await ui.rendered(
+        'Jobs dismissed',
+        () => !ui.text().includes('private-review'),
+      );
+
+      assert.deepEqual(stopped, [12]);
+      assert.equal(coordinator.snapshot.commandsPending, state === 'pending');
+    } finally {
+      finished.resolve();
+      ui.unmount();
+    }
+  },
+);
 
 test('a parked review cancels only the unrun commands across all waiting batches', async () => {
   const { app, coordinator, calls } = fake({});

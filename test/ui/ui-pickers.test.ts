@@ -1373,54 +1373,6 @@ test('Escape releases review and navigation holds before a pending model refresh
   }
 });
 
-test('/jobs can stop a worker before the current model command finishes', async () => {
-  const { app, coordinator } = fake({});
-  const entered = Promise.withResolvers<void>();
-  const finished = Promise.withResolvers<void>();
-
-  coordinator.selectModel = async () => {
-    entered.resolve();
-    await finished.promise;
-  };
-
-  const stopped: number[] = [];
-
-  const job = {
-    group: 61,
-    generation: 12,
-    command: 'private-review',
-    cpu: 0,
-    startedAt: Date.now(),
-  };
-
-  const ui = show(
-    createElement(App, {
-      coordinator: app,
-      onExit() {},
-      jobs: {
-        list: async () => [job],
-        stop: async ({ generation }) => {
-          stopped.push(generation);
-        },
-      },
-    }),
-  );
-
-  try {
-    await submitCommand(ui, '/model b:b-model');
-    await within(entered.promise, 3000, 'active model command');
-    ui.stdin.write(`${CTRL_P}jobs${ENTER}`);
-    await until('live job', () => ui.text().includes('private-review'));
-    ui.stdin.write(ENTER);
-    await until('job stopped during model command', () => stopped.length > 0);
-    assert.deepEqual(stopped, [12]);
-    assert.ok(coordinator.snapshot.commandsPending);
-  } finally {
-    finished.resolve();
-    ui.unmount();
-  }
-});
-
 const familiarApproval = { ...approval, id: 'familiar/run/r1' };
 
 test.each([
