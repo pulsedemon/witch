@@ -46,36 +46,10 @@ import {
 } from './snapshot.js';
 import type { ConversationRecord } from './state.js';
 import { describeExhaustion } from './runtime/usage.js';
+import type { PendingSwitch } from './pending-switch.js';
 import type { SwitchHost } from './switch-host.js';
 
 const fallbackPrompt = 'Continue the task where it stopped.';
-
-interface PendingSwitch {
-  phaseResume?: PhaseResume;
-  conversation: ConversationRecord;
-  sourceAgent: string;
-  prepared?: PreparedSummary;
-  source: AgentSession | undefined;
-  stopWatchingBackground?: () => void;
-  background: boolean;
-  review?: {
-    phase: 'initial' | 'resumed';
-    current(): boolean;
-
-    /** runs again before a switch retried after memory recovery, during which the checkout can change. */
-    recheck?(): Promise<boolean>;
-  };
-  recovering: boolean;
-  moving: boolean;
-  destinationRefusal?: { limit?: ExhaustedLimit };
-  /** the refused runtime continued on another model, so its queue keeps draining. */
-  fellBack?: true;
-  waiting: boolean;
-  revision: number;
-  finished: PromiseWithResolvers<void>;
-  /** the limit the source ran into, when its adapter named one. */
-  limit?: ExhaustedLimit;
-}
 
 /** manual and capacity-driven moves share the transactional session switch. */
 export class RuntimeSwitch {
@@ -118,17 +92,13 @@ export class RuntimeSwitch {
     const record =
       (this.manualRecovery?.selection === selection &&
         this.manualRecovery.record) ||
-      new ChoiceRecord(
-        `${agentLabel(host.snapshot().agents, selection.agent)} · ${modelName(host.snapshot(), selection.agent, selection.id)}${effort}`,
-        (text) => {
-          if (host.closed() || host.conversation() !== conversation)
-            return false;
+      new ChoiceRecord(`${this.named(selection)}${effort}`, (text) => {
+        if (host.closed() || host.conversation() !== conversation) return false;
 
-          host.notice(text);
+        host.notice(text);
 
-          return true;
-        },
-      );
+        return true;
+      });
 
     this.choices.set(selection, record);
 
@@ -1195,7 +1165,13 @@ export class RuntimeSwitch {
     this.hopped = true;
 
     // a switch that ended meanwhile resumes nothing, and its queue stays held
-    if (host.cancelled() || !gate.current()) return;
+    if (host.cancelled() || !gate.current()) {
+      host.notice(
+        `The conversation is active on ${this.named(selection)}. Continuation stopped${gate.unavailable ? ` because ${gate.unavailable}` : ''}.`,
+      );
+
+      return;
+    }
 
     request.fellBack = true;
     host.failed(false);
@@ -1216,17 +1192,23 @@ export class RuntimeSwitch {
     return request.background || undefined;
   }
 
+  /** the runtime and model a switch lands on, as its notices name them. */
+  private named({ agent, id }: ModelSelection): string {
+    const snapshot = this.host.snapshot();
+
+    return `${agentLabel(snapshot.agents, agent)} · ${modelName(snapshot, agent, id)}`;
+  }
+
   /** names the limit that ran out and where the conversation continues. */
   private announce(
     request: PendingSwitch,
     selection: ModelSelection,
     capacity: string | undefined,
   ): void {
-    const { agents, models } = this.host.snapshot();
-    const from = agentLabel(agents, request.sourceAgent);
+    const from = agentLabel(this.host.snapshot().agents, request.sourceAgent);
 
     this.host.notice(
-      `${describeExhaustion(from, request.limit, Date.now())}. Continuing on ${agentLabel(agents, selection.agent)} · ${modelName({ models }, selection.agent, selection.id)}: ${capacity}`,
+      `${describeExhaustion(from, request.limit, Date.now())}. Continuing on ${this.named(selection)}: ${capacity}`,
     );
   }
 
@@ -1383,7 +1365,7 @@ export class RuntimeSwitch {
     );
   }
 
-  /** refreshes the other runtimes' usage, then hands off to the best qualifying one or posts why none can continue. */
+  /** refreshes the other runtimes' usage, then hands off to the best qualifying one, falls back to another model of the refused runtime, or posts why none can continue. */
   private async move(
     stopped: Promise<void>,
     request: PendingSwitch,

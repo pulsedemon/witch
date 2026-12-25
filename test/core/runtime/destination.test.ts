@@ -68,7 +68,7 @@ test('a refused Fable continues on Opus at the pinned effort', () => {
   );
 });
 
-test('a full model window moves on to the next family at that tier default effort', () => {
+test("a full model window moves on to the next family at that tier's default effort", () => {
   const claude = refusedFable(50, {
     modelLimits: [{ ...week(100), model: 'Opus' }],
   });

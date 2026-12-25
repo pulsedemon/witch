@@ -205,6 +205,41 @@ test('the model it falls back to running out too stops at one hop with a blocker
   }
 });
 
+test('a fallback model that runs out of room while it is selected stops and says why', async () => {
+  const { coordinator, claude, codex } = await exhaustion(onlyClaudeHasRoom);
+  const gate = new TurnGate();
+
+  try {
+    await coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-fable-5-2',
+    });
+
+    liveReading(claude, 10);
+    const { sending } = await exhaustWithQueue(coordinator, claude, gate);
+    claude.beforeCheck = async () => liveReading(claude, 100);
+    gate.open();
+    await sending;
+    assert.deepEqual(prompts(claude), ['First']);
+    assert.equal(codex.inputs.length, 0);
+
+    assert.equal(
+      coordinator.snapshot.conversation!.sessions.claude!.model,
+      'claude-opus-5-5',
+    );
+
+    assert.ok(
+      notices(coordinator).includes(
+        'The conversation is active on Claude Code · Opus 5.5. Continuation stopped because Claude Code 7D 100% has no room.',
+      ),
+      notices(coordinator).join('\n'),
+    );
+  } finally {
+    gate.open();
+    await coordinator.close();
+  }
+});
+
 test('a prompt whose pre-turn compaction hits a model limit reaches another model of the session once', async () => {
   const { coordinator, claude, codex } = await exhaustion(onlyClaudeHasRoom);
 
