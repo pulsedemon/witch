@@ -8,6 +8,7 @@ export const turnRate = 15;
 const listeners = new Map<(now: number) => void, number>();
 let timer: ReturnType<typeof setTimeout> | undefined;
 let held = false;
+let deadline = 0;
 // whole milliseconds times a rate stay exact, so a step boundary never floors to the step before it
 const stepAt = (now: number, rate: number) => Math.floor((now * rate) / 1000);
 
@@ -17,22 +18,24 @@ function notify() {
   for (const listener of listeners.keys()) listener(now);
 }
 
+/** the fastest clock's next step. slower clocks read theirs on its wakes, so they add no frames of their own. */
+function due(now: number) {
+  const rate = Math.max(...listeners.values());
+
+  return Math.ceil(((stepAt(now, rate) + 1) * 1000) / rate);
+}
+
 function wait() {
   if (timer !== undefined || !listeners.size || held) return;
 
   const now = Date.now();
-
-  const next = Math.min(
-    ...[...listeners.values()].map((rate) =>
-      Math.ceil(((stepAt(now, rate) + 1) * 1000) / rate),
-    ),
-  );
+  deadline = due(now);
 
   timer = setTimeout(() => {
     timer = undefined;
     notify();
     wait();
-  }, next - now);
+  }, deadline - now);
 }
 
 /** a pane the terminal reports hidden holds every animation on its frame, since nobody sees the frames it would pay for. */
@@ -49,17 +52,25 @@ export function holdAnimations(hold: boolean): void {
   wait();
 }
 
+/** moves a pending wake earlier when the clocks now need one sooner. a wake already due keeps its time, so no step is skipped. */
+function reschedule() {
+  if (timer !== undefined && due(Date.now()) < deadline) {
+    clearTimeout(timer);
+    timer = undefined;
+  }
+
+  wait();
+}
+
 function subscribe(listener: (now: number) => void, rate: number) {
   listeners.set(listener, rate);
-  // a faster rate than the timer was set for must wake it sooner
-  clearTimeout(timer);
-  timer = undefined;
-  wait();
+  reschedule();
 
   return () => {
     listeners.delete(listener);
 
-    if (!listeners.size) {
+    if (listeners.size) reschedule();
+    else {
       clearTimeout(timer);
       timer = undefined;
     }

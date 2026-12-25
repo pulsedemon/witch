@@ -120,28 +120,92 @@ test('the pentacle and its half-rate spinner wake the timer together, 15 times a
     ),
   );
 
-  const wakes: number[] = [];
-
   try {
     await until('both clocks', () => ui.text() === '15:1500\n7.5:750');
 
-    while (Date.now() < 101_000) {
-      vi.advanceTimersToNextTimer();
-      wakes.push(Date.now() - 100_000);
-    }
-
     // a step that starts between milliseconds wakes on the next one
-    assert.deepEqual(
-      wakes,
-      [
-        67, 134, 200, 267, 334, 400, 467, 534, 600, 667, 734, 800, 867, 934,
-        1000,
-      ],
-    );
+    for (const wake of [
+      67, 134, 200, 267, 334, 400, 467, 534, 600, 667, 734, 800, 867, 934, 1000,
+    ]) {
+      vi.advanceTimersToNextTimer();
+      assert.equal(Date.now() - 100_000, wake);
+    }
 
     await until(
       'both clocks after a second',
       () => ui.text() === '15:1515\n7.5:757',
+    );
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('a slower clock beside a 20 Hz one reads its steps on the faster wakes and adds none', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  vi.setSystemTime(100_000);
+
+  const ui = show(
+    createElement(
+      Box,
+      { flexDirection: 'column' },
+      createElement(Clock, { rate: 20, active: true }),
+      createElement(Clock, { rate: turnRate, active: true }),
+    ),
+  );
+
+  try {
+    await until('both clocks', () => ui.text() === '20:2000\n15:1500');
+
+    for (let wake = 1; wake <= 20; wake++) {
+      vi.advanceTimersToNextTimer();
+      assert.equal(Date.now() - 100_000, wake * 50);
+    }
+
+    await until(
+      'both clocks after a second',
+      () => ui.text() === '20:2020\n15:1515',
+    );
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('a clock that stops hands the remaining slower clock its own next wake', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  vi.setSystemTime(100_000);
+  let stop!: () => void;
+
+  function Clocks() {
+    const [fast, setFast] = useState(true);
+    stop = () => setFast(false);
+
+    return createElement(
+      Box,
+      { flexDirection: 'column' },
+      createElement(Clock, { rate: 20, active: fast }),
+      createElement(Clock, { rate: turnRate, active: true }),
+    );
+  }
+
+  const ui = show(createElement(Clocks));
+
+  try {
+    await until('both clocks', () => ui.text() === '20:2000\n15:1500');
+    vi.advanceTimersByTime(60);
+    await until('the faster clock', () => ui.text() === '20:2001\n15:1500');
+    stop();
+
+    await until(
+      'the faster clock stops',
+      () => ui.text() === 'paused 20:2001\n15:1500',
+    );
+
+    vi.advanceTimersToNextTimer();
+    assert.equal(Date.now() - 100_000, 67);
+
+    await until(
+      'the slower clock steps',
+      () => ui.text() === 'paused 20:2001\n15:1501',
     );
   } finally {
     ui.unmount();
