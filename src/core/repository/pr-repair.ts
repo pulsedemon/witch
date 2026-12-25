@@ -136,7 +136,7 @@ function checkSteps(pullRequest: MergeTarget, initial: boolean) {
     `Confirm that the checkout is still on ${branch} at that ID. Stop and leave the branch unpushed if either check fails. Repeat the checks and verification for every new tip. Use only the verified ID for review and push.`,
     "Only then apply the push review rule's exemptions.",
     `A later turn of this repair stops unless the pull request head is still ${commit}, so publish the whole repair in one push. While any part of it still needs a commit or a review, push none of it, not even a commit a settled review covers.`,
-    'For a tip without a base merge, follow the ordinary push review rule and push without force.',
+    'For a tip without a base merge, follow the ordinary push review rule and push without force, as a fast-forward only. When the review used --outgoing, guard that fast-forward with the --force-with-lease that rule requires.',
     'For a tip containing a base merge, use these push safeguards even when no review is required. Complete any required review before pushing.',
     pushRepair(pullRequest, 'verified tip'),
     `If review is required, choose its mode by the first outgoing commit. If it does not merge ${base}, request ordinary review without --repair-head. The push review rule governs that review in full, its final correction digest exception included. If it merges ${base}, review every file the repair edits, including files edited during any base merge, under the following repair instructions, which bind only a repair that starts with that merge.`,
