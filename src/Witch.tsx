@@ -304,6 +304,8 @@ export async function runWitch(
     repository.readPullRequestByUrl(url, signal),
   );
 
+  coordinator.repair.setLive(repository);
+
   const build =
     buildFile && loadedBuild ? watchBuild(buildFile, loadedBuild) : undefined;
 

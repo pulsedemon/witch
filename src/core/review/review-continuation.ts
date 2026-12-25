@@ -107,7 +107,7 @@ export async function runRequestedReview(
   if (!continuation.binding || (tipped && !tip)) {
     outcome.push(
       tipped && !tip
-        ? `Witch could not capture the ${batch ? 'prepared commit for the feedback review' : conflict ? 'screened repair commit' : 'checked-out commit for the patch review'}.`
+        ? `Witch could not capture the ${batch ? 'prepared commit for the feedback review' : conflict ? 'screened --repair-head commit' : 'checked-out commit for the patch review'}.`
         : !captured
           ? 'Witch could not capture the screened working tree. Screen the inputs again and request a fresh review.'
           : "Witch could not read the requesting checkout's branch.",
@@ -133,7 +133,16 @@ export async function runRequestedReview(
 
   if (conflict && tip !== conflict.head) {
     outcome.push(
-      'The captured HEAD differs from the screened repair commit. Request a fresh review.',
+      'The captured HEAD differs from the screened --repair-head commit. Request a fresh review.',
+    );
+
+    return { settled: false, blockers: 0 };
+  }
+
+  // the pull request was chosen from Witch's last read, which can trail a branch switch
+  if (conflict?.push && continuation.binding.head !== conflict.push.ref) {
+    outcome.push(
+      "The request's checkout was not on the pull request's branch. Request a fresh review.",
     );
 
     return { settled: false, blockers: 0 };

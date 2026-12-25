@@ -1,61 +1,42 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import {
-  chmod,
-  mkdir,
-  readFile,
-  rename,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
+import { chmod, mkdir, readFile, rename, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { applyPatch, parsePatch, reversePatch } from 'diff';
-import { test, vi, type TestContext } from 'vitest';
+import { test, vi } from 'vitest';
 import {
   repairContinuation,
   repairInstruction,
 } from '../../../src/core/repository/pr-repair.js';
 import * as expanded from '../../../src/core/review/expanded-review.js';
-import type { FileReview, Finding } from '../../../src/core/review/review.js';
+import type { Finding } from '../../../src/core/review/review.js';
 import { callControl } from '../../../src/persistence/control.js';
+import {
+  branches,
+  checkMerge,
+  file,
+  inherited,
+  json,
+  merge,
+  merged,
+  review,
+  source,
+  type Report,
+} from '../../fixtures/conflict-review.js';
 import { git } from '../../fixtures/coordination.js';
-import { when } from '../../fixtures/coordinator.js';
 import { identity } from '../../fixtures/git.js';
 import {
   blockedPrefix,
   checkPrefix,
-  failing,
   repairPrefix,
   setup,
 } from '../../fixtures/pr-repair.js';
-import {
-  claudeRoute,
-  codexRoute,
-  follow,
-  resolved,
-  reviewedDigests,
-} from '../../fixtures/review-harness.js';
+import { resolved, reviewedDigests } from '../../fixtures/review-harness.js';
 import { pullRequest } from '../../fixtures/repository.js';
 import { scratch } from '../../fixtures/scratch.js';
 
-const file = 'ratio.js';
 const ref = 'refs/heads/feat/x';
-
-const source = (label: string, divisor: string) =>
-  `const label = "${label}";\n\n\n\n\nconst divisor = ${divisor};\nexport const ratio = 12 / divisor;\n`;
-
-const merged = source('both', '0');
-
-const inherited: Finding = {
-  file,
-  line: 7,
-  blocking: false,
-  summary: 'division by zero',
-  correction: 'guard the divisor',
-  inherited:
-    'the merged base already divides by 0 + 0 independently of the label',
-};
 
 const label: Finding = {
   file,
@@ -64,265 +45,6 @@ const label: Finding = {
   summary: 'stale label',
   correction: 'use the combined label',
 };
-
-async function branches(t: TestContext, baseText: string, large = false) {
-  const s = await setup(t);
-
-  const at = async (...args: string[]) =>
-    (await git('-C', s.cwd, ...identity, ...args)).stdout;
-
-  const write = (name: string, text: string) =>
-    writeFile(join(s.cwd, name), text);
-
-  const head = async () => (await at('rev-parse', 'HEAD')).trim();
-
-  const commit = async (message: string) => {
-    await at('add', '.');
-    await at('commit', '-m', message);
-
-    return head();
-  };
-
-  const padding = large ? '// ' + 'x'.repeat(512 * 1024) + '\n' : '';
-
-  const client = (limit: number) =>
-    `import { scale } from "./helper.js";\nconst limit = ${limit};\nexport const result = 12 / (scale - limit);\n`;
-
-  if (large) await write('client.js', client(2));
-
-  await write('helper.js', padding + 'export const scale = 1;\n');
-  await write(file, source('original', '2'));
-  await commit('common ancestor');
-  await at('branch', 'base');
-
-  if (large) await write('client.js', client(3));
-
-  await write(file, source('feature', '2'));
-  const published = await commit('feature label');
-  await at('switch', 'base');
-  await write(file, baseText);
-  await write('helper.js', padding + 'export const scale = 3;\n');
-  const base = await commit('change divisor on base');
-  await at('switch', 'feat/x');
-
-  const patch = (from: string, to: string, ...options: string[]) =>
-    at(
-      '--no-replace-objects',
-      'diff',
-      '--patch',
-      '--text',
-      '--no-ext-diff',
-      '--no-textconv',
-      '--no-color',
-      '--no-renames',
-      '--ignore-submodules=none',
-      '--no-relative',
-      ...options,
-      from,
-      to,
-      '--',
-    );
-
-  const compare = async (role: string, from: string, to: string) =>
-    `${role} ${from} ${to}\n${await patch(from, to, '--unified=0')}`;
-
-  return { s, at, write, head, commit, patch, compare, base, published };
-}
-
-async function merge(t: TestContext, baseDivisor = '0 + 0', large = false) {
-  const m = await branches(t, source('main', baseDivisor), large);
-  const { at, write, commit } = m;
-  await assert.rejects(at('merge', '--no-edit', 'base'), { code: 1 });
-  assert.equal(await at('diff', '--name-only', '--diff-filter=U'), file + '\n');
-  await write(file, merged);
-  const tip = await commit('resolve label');
-
-  return {
-    ...m,
-    prefix: repairPrefix,
-    tip,
-    outgoingPatch: await m.patch(m.published, tip),
-    repairContext: await m.compare('merged-base', m.base, tip),
-  };
-}
-
-async function checkMerge(
-  t: TestContext,
-  baseDivisor: string,
-  fixed: string,
-  mergeFirst = true,
-) {
-  const m = await branches(t, source('original', baseDivisor));
-  const { at, write, head, commit, patch, compare, base, published } = m;
-
-  if (mergeFirst) await at('merge', '--no-ff', '--no-edit', base);
-
-  const parent = await head();
-  await write(file, fixed);
-  const tip = await commit('fix the check');
-
-  return {
-    ...m,
-    prefix: checkPrefix,
-    tip,
-    outgoingPatch: await patch(published, tip),
-    repairContext: mergeFirst
-      ? (await compare('merged-base', base, parent)) +
-        (await compare('first-parent', parent, tip)) +
-        (await compare('latest-base', base, tip))
-      : await compare('first-parent', published, tip),
-  };
-}
-
-type Merge = Awaited<ReturnType<typeof merge>>;
-
-type Report = { findings: Finding[]; verdicts?: FileReview['verdicts'] };
-
-const json = (value: unknown) => '```json\n' + JSON.stringify(value) + '\n```';
-
-async function review(
-  m: Merge,
-  report: (brief: string, round: number) => Report | Promise<Report>,
-  {
-    files = file,
-    repairHead = m.tip,
-    repairContext = m.repairContext,
-    outgoingPatch = m.outgoingPatch,
-    correct,
-    declined,
-    reply,
-    failRound,
-    drift,
-  }: {
-    files?: string;
-    repairHead?: string;
-    repairContext?: string | null;
-    outgoingPatch?: string | null;
-    correct?: string;
-    declined?: string;
-    reply?: string;
-    failRound?: 1 | 2;
-    drift?: string;
-  } = {},
-) {
-  const { s, write } = m;
-
-  const rounds: {
-    brief: string;
-    prepared: string;
-    helper: string;
-    targets?: readonly string[];
-    blockers?: number;
-  }[] = [];
-
-  s.x.coordination.router = async () => ({
-    kind: 'route',
-    routes:
-      failRound === rounds.length + 1
-        ? [claudeRoute, codexRoute]
-        : [claudeRoute],
-  });
-
-  s.c.reviewers.run = async ({
-    cwd,
-    reviewers,
-    targets,
-    verificationBlockers,
-  }) => {
-    const path = /< '([^']+)'$/.exec(reviewers[0]!.command)![1]!;
-    const brief = await readFile(path, 'utf8');
-
-    rounds.push({
-      brief,
-      prepared: await readFile(join(cwd, file), 'utf8'),
-      helper: await readFile(join(cwd, 'helper.js'), 'utf8'),
-      targets,
-      blockers: verificationBlockers,
-    });
-
-    const answer = await report(brief, rounds.length);
-
-    return reviewers.map((reviewer, index) =>
-      index === 0
-        ? {
-            code: 0,
-            status: 'completed',
-            model: reviewer.route!.model,
-            report: json(answer),
-          }
-        : {
-            code: 1,
-            status: 'failed',
-            model: reviewer.route!.model,
-            report: 'second reviewer failed',
-          },
-    );
-  };
-
-  s.x.a.reply = (prompt) => {
-    if (!prompt.startsWith('Witch review:')) return;
-
-    if (reply !== undefined) return reply;
-
-    if (correct === undefined) return json({ declined: [], screened: {} });
-
-    return json({
-      declined: [],
-      screened: { [files]: createHash('sha256').update(correct).digest('hex') },
-    });
-  };
-
-  const binding = await s.x.binding();
-  const inputs = s.x.a.inputs;
-  const continuation = () => inputs.find((i) => i.prompt.startsWith(follow));
-  const helper = await readFile(join(s.cwd, 'helper.js'), 'utf8');
-
-  s.x.a.onSend = async (prompt) => {
-    if (prompt.startsWith(m.prefix)) {
-      const result = await callControl(binding, {
-        kind: 'review-repair',
-        files,
-        declined,
-        repairHead,
-        repairContext: repairContext ?? undefined,
-        outgoingPatch: outgoingPatch ?? undefined,
-      });
-
-      assert.equal(result.kind, 'review', JSON.stringify(result));
-      await write('helper.js', 'temporary edit\n');
-
-      if (drift) await write(file, drift);
-    } else if (prompt.startsWith('Witch review:') && correct !== undefined) {
-      await write(files, correct);
-    } else if (prompt.startsWith(follow)) await write('helper.js', helper);
-  };
-
-  const fields = { commit: m.published, base: 'base' };
-  s.observe(m.prefix === checkPrefix ? failing(s, fields) : s.read(fields));
-
-  await when(
-    s.c,
-    () =>
-      !!s.c.snapshot.error ||
-      (s.c.snapshot.phase === 'idle' &&
-        !s.c.snapshot.automatic &&
-        !!continuation()),
-  );
-
-  assert.ifError(s.c.snapshot.error);
-  const outcome = continuation()!;
-
-  const corrections = inputs.filter((i) =>
-    i.prompt.startsWith('Witch review:'),
-  );
-
-  return {
-    rounds,
-    corrections,
-    prompt: outcome.prompt,
-    result: outcome.familiarReports!.join('\n'),
-  };
-}
 
 test('repair links see only regular files and their directories in the screened commit', async (t) => {
   const m = await merge(t);
@@ -818,7 +540,7 @@ test('a check repair reconstructs the merge from its staged blob and leaves the 
 
   assert.match(
     brief,
-    /Review the initial merge result even when a later check fix changes the same target\. Start with the prepared commit's exact Git blob for the target\. Reverse the first-parent diffs after the initial merge, newest first\./,
+    /Review the initial merge result even when a later commit changes the same target\. Start with the prepared commit's exact Git blob for the target\. Reverse the first-parent diffs after the initial merge, newest first\./,
   );
 
   const fix = /^first-parent [^\n]+\n([\s\S]+?)^latest-base /m.exec(brief)?.[1];
@@ -867,6 +589,36 @@ test('a check repair that supplies a screened head without merging the base firs
   const { rounds, corrections, result } = await review(m, () => ({
     findings: [],
   }));
+
+  assert.deepEqual(rounds, []);
+  assert.deepEqual(corrections, []);
+
+  assert.match(
+    result,
+    /The repair must start with a two-parent merge onto the published head\./,
+  );
+});
+
+test('a check repair that commits its fix before merging the base stops before reviewers launch', async (t) => {
+  const m = await branches(t, source('original', '0 + 0'));
+  await m.write(file, source('fixed', '2'));
+  const fix = await m.commit('fix the check');
+  await m.at('merge', '--no-ff', '--no-edit', m.base);
+  const tip = await m.head();
+
+  // the comparisons the repair steps build for this history, so only its order stops the review
+  const { rounds, corrections, result } = await review(
+    {
+      ...m,
+      prefix: checkPrefix,
+      tip,
+      outgoingPatch: await m.patch(m.published, tip),
+      repairContext:
+        (await m.compare('first-parent', fix, tip)) +
+        (await m.compare('merged-base', m.base, tip)),
+    },
+    () => ({ findings: [] }),
+  );
 
   assert.deepEqual(rounds, []);
   assert.deepEqual(corrections, []);

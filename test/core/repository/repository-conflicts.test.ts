@@ -62,6 +62,103 @@ function conflictWatch(options: {
   return { watch, reads };
 }
 
+const older = { sha: 'c1', parents: ['c0'] };
+
+test.for([
+  [
+    'the tip of the base branch is on it',
+    'c0',
+    { behind: 0, ahead: 0, commits: [] },
+    true,
+  ],
+  [
+    'an older tip that first parents reach is on the base branch',
+    'c0',
+    {
+      behind: 0,
+      ahead: 3,
+      commits: [
+        { sha: 't1', parents: ['p'] },
+        older,
+        { sha: 'm2', parents: ['c1', 't1'] },
+      ],
+    },
+    true,
+  ],
+  [
+    'a topic tip that only a second parent reaches is not on the base branch',
+    't0',
+    {
+      behind: 0,
+      ahead: 2,
+      commits: [
+        { sha: 'c0', parents: ['p'] },
+        { sha: 'm1', parents: ['c0', 't0'] },
+      ],
+    },
+    false,
+  ],
+  [
+    'a commit with history the base lacks is not on the base branch',
+    'c0',
+    { behind: 1, ahead: 1, commits: [older] },
+    false,
+  ],
+] as const)('%s', async ([, commit, comparison, expected], t) => {
+  const { watch, reads } = conflictWatch({
+    answer: () => ({}),
+    tip: () => JSON.stringify(comparison),
+  });
+
+  t.onTestFinished(() => watch.close());
+
+  assert.equal(
+    await watch.onBase(
+      { url: 'https://github.com/o/r/pull/4', base: 'release/next' },
+      commit,
+      new AbortController().signal,
+    ),
+    expected,
+  );
+
+  assert.deepEqual(
+    reads.tips.map((args) => args.slice(0, 4)),
+    [
+      [
+        'api',
+        '--hostname',
+        'github.com',
+        `repos/o/r/compare/${commit}...heads/release%2Fnext`,
+      ],
+    ],
+  );
+});
+
+test.for([
+  [
+    'a failed base branch comparison',
+    () => new Error('gh failed'),
+    /gh failed/,
+  ],
+  [
+    'a comparison that returns fewer commits than the base is ahead',
+    () => JSON.stringify({ behind: 0, ahead: 2, commits: [older] }),
+    /GitHub returned 1 of the 2 commits main has past c0\./,
+  ],
+] as const)('%s rejects', async ([, tip, reason], t) => {
+  const { watch } = conflictWatch({ answer: () => ({}), tip });
+  t.onTestFinished(() => watch.close());
+
+  await assert.rejects(
+    watch.onBase(
+      { url: 'https://github.com/o/r/pull/4', base: 'main' },
+      'c0',
+      new AbortController().signal,
+    ),
+    reason,
+  );
+});
+
 test('an inconclusive read preserves the conflict and its base tip, and a mergeable or closed read clears them', async () => {
   vi.useFakeTimers({
     toFake: ['setInterval', 'clearInterval', 'Date'],
@@ -93,7 +190,7 @@ test('an inconclusive read preserves the conflict and its base tip, and a mergea
         'api',
         '--hostname',
         'github.com',
-        'repos/o/r/commits/develop',
+        'repos/o/r/commits/heads/develop',
         '--jq',
         '.sha',
       ],
@@ -127,6 +224,20 @@ test('an inconclusive read preserves the conflict and its base tip, and a mergea
   } finally {
     watch.close();
   }
+});
+
+test('the base tip lookup names a branch, with a # in its name encoded', async (t) => {
+  const { watch, reads } = conflictWatch({
+    answer: () => ({ mergeable: 'CONFLICTING', baseRefName: 'release#next' }),
+  });
+
+  t.onTestFinished(() => watch.close());
+  await firstRead(watch);
+
+  assert.deepEqual(
+    reads.tips.map((args) => args[3]),
+    ['repos/o/r/commits/heads/release%23next'],
+  );
 });
 
 test('confirmed absence clears the branch conflict and reveals the followed pull request', async (t) => {

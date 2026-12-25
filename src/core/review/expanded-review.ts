@@ -66,6 +66,19 @@ const historyGit =
     return stdout.replace(/\n$/, '');
   };
 
+/** `commit` when the checkout holds it as a commit, or an empty string. */
+const localCommit = (git: ReturnType<typeof historyGit>, commit: string) =>
+  unlessExit1(
+    git(
+      'rev-parse',
+      '--verify',
+      '--quiet',
+      '--end-of-options',
+      `${commit}^{commit}`,
+    ),
+    '',
+  );
+
 const literalGit = (cwd: string, signal?: AbortSignal) => {
   const git = gitIn(cwd, signal, 'C');
 
@@ -606,9 +619,10 @@ async function matchDiff(
   }
 }
 
-export async function checkRepairComparisons(
+/** the last merged commit. a repair starts with its merge, and a push can commit before it. */
+async function matchComparisons(
   root: string,
-  { published, head, context }: ConflictReview,
+  { published, head, context, push }: ConflictReview,
   outgoing: string | undefined,
   signal: AbortSignal,
 ) {
@@ -616,15 +630,24 @@ export async function checkRepairComparisons(
 
   const invalid = () =>
     new ExpandedReviewRefusal(
-      'The repair must start with a two-parent merge onto the published head.',
+      push
+        ? 'The push must hold a two-parent merge on a first-parent history from the published head.'
+        : 'The repair must start with a two-parent merge onto the published head.',
     );
 
   if (!repairHead.safeParse(published).success) throw invalid();
+
+  // a push's published head is Witch's read of the pull request, which can name a commit pushed since the last fetch
+  if ((await localCommit(git, published)) !== published)
+    throw new ExpandedReviewRefusal(
+      'The checkout does not have the published head.',
+    );
 
   const history = await git(...repairHistory, `${published}..${head}`, '--');
   let previous = published;
   let base: string | undefined;
   let lastMerge: string | undefined;
+  const merged: string[] = [];
 
   let remaining: Buffer | undefined =
     context === undefined ? undefined : Buffer.from(context);
@@ -650,7 +673,7 @@ export async function checkRepairComparisons(
   for (const row of history.split('\n')) {
     const [commit, first, second, extra] = row.split(' ');
 
-    if (!commit || first !== previous || extra || (!base && !second))
+    if (!commit || first !== previous || extra || (!push && !base && !second))
       throw invalid();
 
     if (previous !== published || outgoing === undefined)
@@ -659,6 +682,7 @@ export async function checkRepairComparisons(
     if (second) {
       base = second;
       lastMerge = commit;
+      merged.push(second);
       await compare('merged-base', second, commit);
     }
 
@@ -666,6 +690,24 @@ export async function checkRepairComparisons(
   }
 
   if (!base || previous !== head) throw invalid();
+
+  // GitHub confirms only the last merged commit, so each earlier one must be an older tip of the same branch
+  for (const earlier of push ? merged : []) {
+    if (earlier === base) continue;
+
+    const rows = await git(
+      'rev-list',
+      '--first-parent',
+      '--parents',
+      `${earlier}..${base}`,
+      '--',
+    );
+
+    if (rows.split('\n').at(-1)?.split(' ')[1] !== earlier)
+      throw new ExpandedReviewRefusal(
+        `The push merges ${earlier}, which is not on the first-parent history of the last merged commit ${base}.`,
+      );
+  }
 
   if (lastMerge !== head) await compare('latest-base', base, head);
 
@@ -687,6 +729,33 @@ export async function checkRepairComparisons(
         'The outgoing repair patch does not match Git.',
       );
   }
+
+  return base;
+}
+
+/** checks the requester's comparisons and patch against Git, then a push's pull request against GitHub. */
+export async function checkRepairComparisons(
+  root: string,
+  review: ConflictReview,
+  outgoing: string | undefined,
+  signal: AbortSignal,
+) {
+  const { published, push } = review;
+
+  const merged = await matchComparisons(root, review, outgoing, signal).catch(
+    (error: unknown) => {
+      if (!push || !(error instanceof ExpandedReviewRefusal)) throw error;
+
+      // the requester built its inputs from its own read of the remote head
+      throw new ExpandedReviewRefusal(
+        `${error.message} Witch compared from published head ${published}, its read of the pull request when the review was requested.`,
+      );
+    },
+  );
+
+  const reason = await push?.confirm(merged, signal);
+
+  if (reason) throw new ExpandedReviewRefusal(reason);
 }
 
 export async function* gitRecords(
@@ -1210,16 +1279,7 @@ export async function expandedTargets(
       'The published base changed after screening.',
     );
 
-  const base = await unlessExit1(
-    git(
-      'rev-parse',
-      '--verify',
-      '--quiet',
-      '--end-of-options',
-      `${publishedBase}^{commit}`,
-    ),
-    '',
-  );
+  const base = await localCommit(git, publishedBase);
 
   if (base !== publishedBase)
     throw new ExpandedReviewRefusal(
