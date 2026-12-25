@@ -3,6 +3,7 @@ import { test, vi } from 'vitest';
 import { watchConflicts } from '../../../src/core/repository/pr-repair.js';
 import { RepositoryWatch } from '../../../src/core/repository/repository.js';
 import { statusLines } from '../../../src/ui/status/status-rows.js';
+import { TurnGate } from '../../fixtures/agent.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { git, unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { until, within } from '../../fixtures/within.js';
@@ -364,4 +365,121 @@ test('a status failure during the fresh GitHub read cannot restore cached confli
     stopRepository();
     watch.close();
   }
+});
+
+test('a stopped conflict repair runs again at each base tip not yet attempted until one completes', async (t) => {
+  const s = await setup(t);
+  const { url } = s.pullRequest();
+
+  /** a repair admitted at `tip` and stopped, with the stop's hold cleared by a prompt. */
+  const stopAt = async (tip: string) => {
+    const gate = new TurnGate();
+    s.x.a.gate = gate;
+    s.observe(s.read({}, undefined, tip));
+    await within(gate.entered, 5000, 'repair');
+    await s.c.interrupt();
+    await s.idle();
+    s.x.a.gate = undefined;
+    await s.c.send('next prompt');
+    await s.idle();
+  };
+
+  await stopAt('f00');
+  assert.equal(s.repairs().length, 1, 'the same base tip');
+  s.observe({ ...s.read(), conflict: { pullRequest: s.pullRequest() } });
+  await s.quiet();
+  assert.equal(s.repairs().length, 1, 'a read without a base tip');
+  await stopAt('f01');
+  assert.equal(s.repairs().length, 2);
+  s.observe(s.read());
+  await s.quiet();
+  assert.equal(s.repairs().length, 2, 'back at the first tip');
+
+  assert.deepEqual((await s.record()).conflictRepairs, [
+    { url, commit: head(1), base: 'main', baseTip: 'f00' },
+    { url, commit: head(1), base: 'main', baseTip: 'f01' },
+  ]);
+
+  s.observe(s.read({}, undefined, 'f02'));
+  await s.afterAutomatic(() => s.repairs().length === 3);
+
+  assert.match(
+    s.repairs()[2]!.prompt,
+    /conflicts with main, whose tip was f02\./,
+  );
+
+  assert.deepEqual((await s.record()).conflictRepairs, [
+    { url, commit: head(1), base: 'main' },
+  ]);
+
+  s.observe(s.read({}, undefined, 'f03'));
+  await s.c.send('another prompt');
+  await s.idle();
+  assert.equal(s.repairs().length, 3, 'completed at an earlier tip');
+});
+
+test('a retry refused before native input gives back only its own attempt', async (t) => {
+  const s = await setup(t);
+  const gate = new TurnGate();
+  s.x.a.gate = gate;
+  s.observe(s.read());
+  await within(gate.entered, 5000, 'repair');
+  await s.c.interrupt();
+  await s.idle();
+  s.x.a.gate = undefined;
+  await s.c.send('next prompt');
+  await s.idle();
+  const moved = s.read({}, undefined, 'f01');
+  s.losePullRequestBeforeInput(moved);
+  s.observe(moved);
+
+  await s.afterAutomatic(() =>
+    s.notices().some((text) => text.startsWith("Witch didn't repair")),
+  );
+
+  assert.equal(s.repairs().length, 1);
+
+  assert.deepEqual((await s.record()).conflictRepairs, [
+    { url: s.pullRequest().url, commit: head(1), base: 'main', baseTip: 'f00' },
+  ]);
+});
+
+test('a conflict repair that completes before its coordination cleanup fails is recorded as done', async (t) => {
+  const s = await setup(t);
+  const coordination = s.x.coordination;
+  const endTurn = coordination.endTurn.bind(coordination);
+
+  vi.spyOn(coordination, 'endTurn').mockImplementationOnce(async (turn) => {
+    await endTurn(turn);
+
+    throw new Error('cleanup failed');
+  });
+
+  s.observe(s.read());
+  await s.afterAutomatic(() => s.c.snapshot.error === 'cleanup failed');
+
+  assert.deepEqual((await s.record()).conflictRepairs, [
+    { url: s.pullRequest().url, commit: head(1), base: 'main' },
+  ]);
+});
+
+test('a conflict repair cut off by a restart before its base tip could be read runs again once a read names one', async (t) => {
+  const s = await setup(t);
+  const unread = { ...s.read(), conflict: { pullRequest: s.pullRequest() } };
+  const gate = new TurnGate();
+  s.x.a.gate = gate;
+  s.observe(unread);
+  await within(gate.entered, 5000, 'repair');
+  const reopened = await s.restart();
+  const { coordinator: c, a } = reopened;
+  s.observe(unread, reopened);
+  await s.quiet(c);
+  assert.equal(a.inputs.length, 0, 'another read without a base tip');
+  s.observe(s.read(), reopened);
+  await s.afterAutomatic(() => a.inputs.length === 1, c);
+  assert.match(a.inputs[0]!.prompt, /conflicts with main, whose tip was f00\./);
+
+  assert.deepEqual((await s.record(reopened)).conflictRepairs, [
+    { url: s.pullRequest().url, commit: head(1), base: 'main' },
+  ]);
 });
