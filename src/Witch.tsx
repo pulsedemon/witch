@@ -455,7 +455,7 @@ export async function runWitch(
     restore();
     const id = coordinator.snapshot.conversation?.id ?? handedOver;
     // the replacement keeps this pid, so `-w` would never end the hold; any other exit ends it
-    stopWake();
+    await stopWake();
 
     process.execve!(
       process.execPath,

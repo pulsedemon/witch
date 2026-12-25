@@ -21,10 +21,13 @@ const caffeinate = (pid: number) =>
     detached: true,
   });
 
+/** how long a stop waits for the signalled holder to exit before giving up on reaping it. */
+const stopWaitMs = 1000;
+
 /**
  * keeps the system and display awake while Witch has work, including jobs, through one `caffeinate` per instance.
  * `-w` ends the hold when Witch's pid exits. unexpected holder exits are reported, not retried; the notice returns
- * when a conversation loads without it.
+ * when a conversation loads without it. the returned stop settles once the holder has exited, or after `stopWaitMs`.
  */
 export function keepAwake(
   coordinator: Pick<Coordinator, 'snapshot' | 'subscribe'>,
@@ -35,8 +38,8 @@ export function keepAwake(
     pid = process.pid,
     launch = caffeinate,
   }: WakeOptions = {},
-): () => void {
-  if (platform !== 'darwin') return () => {};
+): () => Promise<void> {
+  if (platform !== 'darwin') return async () => {};
 
   let holder: ChildProcess | undefined;
   let working = false;
@@ -44,12 +47,17 @@ export function keepAwake(
   let lost: Error | undefined;
   let reported: Conversation | undefined;
 
+  /** the holder it signalled, if one was running. */
   const release = () => {
     const retiring = holder;
     holder = undefined;
 
     // a child whose spawn failed has no pid until its error arrives, so a kill before then has no valid target
-    if (retiring && running(retiring)) retiring.kill();
+    if (!retiring || !running(retiring)) return;
+
+    retiring.kill();
+
+    return retiring;
   };
 
   const lose = (reason: string, options?: ErrorOptions) => {
@@ -134,9 +142,21 @@ export function keepAwake(
   const unsubscribeJobs = jobs.subscribe(update);
   update();
 
-  return () => {
+  return async () => {
     unsubscribe();
     unsubscribeJobs();
-    release();
+    const retiring = release();
+
+    if (!retiring) return;
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    // libuv reaps the holder before `exit`; an image that replaces this one before then never does, leaving a zombie
+    await Promise.race([
+      new Promise((resolve) => retiring.once('exit', resolve)),
+      new Promise((resolve) => (timer = setTimeout(resolve, stopWaitMs))),
+    ]);
+
+    clearTimeout(timer);
   };
 }

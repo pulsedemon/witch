@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { running } from '../../../src/agents/shutdown.js';
 import { JobWatch } from '../../../src/core/jobs/jobs.js';
 import type { Row } from '../../../src/core/jobs/jobs.js';
@@ -141,7 +142,7 @@ async function fixture(
   const failures: Error[] = [];
   const rows: Row[] = [];
   const watch = jobWatch(rows);
-  let stop = () => {};
+  let stop = async () => {};
 
   return {
     coordinator,
@@ -192,7 +193,7 @@ async function fixture(
       return stop;
     },
     async close() {
-      stop();
+      await stop();
       watch.close();
       await reap();
       await coordinator.close();
@@ -228,9 +229,10 @@ test('a working session holds one wake child and an idle one holds none', async 
     assert.deepEqual(wake.holders[2]!.signals, ['SIGTERM']);
     wake.familiar('running');
     assert.equal(wake.holders.length, 4);
-    stop();
-    stop();
-    await within(wake.holders[3]!.closed, 5000, 'the fourth holder');
+    await stop();
+    // settled only after the exit, which is when libuv has reaped it
+    assert.equal(wake.holders[3]!.child.signalCode, 'SIGTERM');
+    await stop();
     assert.deepEqual(wake.holders[3]!.signals, ['SIGTERM']);
     assert.deepEqual(wake.failures, []);
     wake.familiar('completed');
@@ -310,7 +312,7 @@ test.each<{
   },
 );
 
-test('a startup failure is kept once on first load and reported in a later conversation', () => {
+test('a startup failure is kept once on first load and reported in a later conversation', async () => {
   const coordinator = snapshotCoordinator();
   assert.equal(coordinator.snapshot.phase, 'starting');
   assert.equal(coordinator.snapshot.conversation, undefined);
@@ -376,7 +378,7 @@ test('a startup failure is kept once on first load and reported in a later conve
 
     assert.equal(launches, 1);
   } finally {
-    stop();
+    await stop();
   }
 });
 
@@ -392,12 +394,56 @@ test('a holder that never spawned is not signalled', async () => {
     const stop = wake.start();
     wake.familiar('running');
     wake.familiar('completed');
-    stop();
+    await stop();
     await within(wake.holders[0]!.closed, 5000, 'the failed spawn');
     assert.deepEqual(wake.holders[0]!.signals, []);
     assert.deepEqual(wake.failures, []);
   } finally {
     await wake.close();
+  }
+});
+
+test("a holder stopped before a restart's execve is not left a zombie under the replacement", async () => {
+  const { stdout } = await promisify(execFile)(
+    process.execPath,
+    [
+      '--import',
+      import.meta.resolve('tsx'),
+      join(import.meta.dirname, '../../fixtures/wake-restart.mts'),
+    ],
+    { cwd: await scratch('witch-wake-restart-'), timeout: 20_000 },
+  );
+
+  assert.equal(stdout, 'holder gone\n');
+});
+
+test('a stop gives up on a holder that ignores its signal', async () => {
+  const stubborn = Object.assign(new EventEmitter(), {
+    pid: 5004343,
+    exitCode: null,
+    signalCode: null,
+    kill: () => true,
+    unref: () => {},
+  }) as unknown as ChildProcess;
+
+  vi.useFakeTimers();
+
+  try {
+    const stop = keepAwake(
+      { snapshot: initialSnapshot([]), subscribe: () => () => {} },
+      { live: true, subscribe: () => () => {} },
+      assert.fail,
+      { platform: 'darwin', launch: () => stubborn },
+    );
+
+    let settled = false;
+    const stopped = stop().then(() => (settled = true));
+    await vi.advanceTimersByTimeAsync(999);
+    assert.equal(settled, false);
+    await vi.advanceTimersByTimeAsync(1);
+    await stopped;
+  } finally {
+    vi.useRealTimers();
   }
 });
 
@@ -483,7 +529,7 @@ test('a failure reported after closing began leaves the wake child held', async 
     assert.deepEqual(holders[1]!.signals, []);
     assert.ok(running(holders[1]!.child));
   } finally {
-    stop();
+    await stop();
     await reap();
   }
 });
@@ -506,7 +552,7 @@ test('automatic work holds an idle session', async () => {
     coordinator.publish({ automatic: false });
     assert.deepEqual(holders[1]!.signals, ['SIGTERM']);
   } finally {
-    stop();
+    await stop();
     await reap();
   }
 });
