@@ -805,3 +805,29 @@ test.each([
     );
   },
 );
+
+for (const phased of [false, true])
+  test(`/clear after a manual 1M pick${phased ? ' and a phase change' : ''} selects the [1m] id`, async (t) => {
+    const { h, c, claude, executor } = await setup(t, false, false, {
+      long: true,
+    });
+
+    if (phased)
+      claude.onSend = async (prompt) => {
+        if (prompt.includes('plan phase')) return;
+
+        assert.equal(await request(h, claude, 'plan'), 'yield');
+      };
+
+    if (phased) {
+      await c.send('plan only');
+
+      assert.equal(
+        c.snapshot.conversation?.sessions.claude?.automatic?.priorModel,
+        executor + '[1m]',
+      );
+    }
+
+    await c.clear();
+    assert.equal(claude.selections.at(-1)![0], executor + '[1m]');
+  });

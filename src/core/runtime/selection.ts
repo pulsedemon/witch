@@ -29,9 +29,12 @@ export async function applyModel(
 
   // a refusal fallback's model is transient, so /clear returns to the one before it. a runtime's first visit
   // has no prior choice, and an empty model lets /clear start on its native default
+  // a live phase keeps the window the session was selected at, which its bare report can't name. a staged handoff
+  // has no live session of this runtime yet, so it keeps the saved model
   const priorModel = previous
     ? previous.modelBeforeFallback ||
       session.info.modelBeforeFallback ||
+      (current && selectedModel(session, previous)) ||
       previous.model ||
       session.info.model
     : '';
