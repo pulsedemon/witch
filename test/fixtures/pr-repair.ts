@@ -53,6 +53,7 @@ export async function setup(t: TestContext, name = 'A') {
   const read = (
     fields: Partial<PullRequest> = {},
     kept?: PullRequest,
+    baseTip = 'f00',
   ): Repository => {
     const current = pullRequest(fields);
     const conflict = current.mergeable === 'CONFLICTING' ? current : kept;
@@ -61,9 +62,7 @@ export async function setup(t: TestContext, name = 'A') {
       commit: current.commit,
       pullRequest: current,
       pullRequestProject: project,
-      ...(conflict
-        ? { conflict: { pullRequest: conflict, baseTip: 'f00' } }
-        : {}),
+      ...(conflict ? { conflict: { pullRequest: conflict, baseTip } } : {}),
     });
   };
 

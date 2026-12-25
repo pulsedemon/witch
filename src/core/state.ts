@@ -135,9 +135,14 @@ export const conversationRecordSchema = conversationSchema.extend({
       feedbackStateSchema.transform((state) => [state]),
     ])
     .optional(),
-  // each pull request head and base an automatic conflict repair was started for, so none is repaired twice
+  // each pull request head and base an automatic conflict repair was started for. a base tip, null when it couldn't be
+  // read, marks a turn that didn't complete: it covers that tip and reads that name none, so a new tip tries it again
   conflictRepairs: z
-    .array(pullRequestSchema.pick({ url: true, commit: true, base: true }))
+    .array(
+      pullRequestSchema
+        .pick({ url: true, commit: true, base: true })
+        .extend({ baseTip: z.string().nullable().optional() }),
+    )
     .optional(),
   // each pull request and base an automatic blocked-merge repair was started for
   blockedRepairs: z

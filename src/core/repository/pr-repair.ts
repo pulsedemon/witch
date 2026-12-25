@@ -234,6 +234,35 @@ const conflictKey = ({
 }: Pick<PullRequest, 'url' | 'commit' | 'base'>) =>
   JSON.stringify(['conflict', url, commit, base]);
 
+type ConflictReceipt = NonNullable<
+  ConversationRecord['conflictRepairs']
+>[number];
+
+/** a receipt whose base tip is set, or null when it couldn't be read, covers only that tip and reads that name none. */
+const attempted = (receipt: ConflictReceipt, conflict: Conflict) =>
+  conflictKey(receipt) === conflictKey(conflict.pullRequest) &&
+  (receipt.baseTip === undefined ||
+    conflict.baseTip === undefined ||
+    receipt.baseTip === conflict.baseTip);
+
+/** a completed conflict repair covers its head and base at every tip, so one receipt without a tip replaces its attempts. */
+export function completeConflictRepair(
+  record: ConversationRecord,
+  { pullRequest, failed, blocked }: Repair,
+): void {
+  if (failed || blocked) return;
+
+  const { url, commit, base } = pullRequest;
+  const key = conflictKey(pullRequest);
+
+  record.conflictRepairs = [
+    ...(record.conflictRepairs ?? []).filter(
+      (entry) => conflictKey(entry) !== key,
+    ),
+    { url, commit, base },
+  ];
+}
+
 /** without the head: a required result that never arrives would otherwise have every base advance merged. */
 const blockedKey = ({ url, base }: Pick<PullRequest, 'url' | 'base'>) =>
   JSON.stringify(['blocked', url, base]);
@@ -310,8 +339,8 @@ interface RepairHost {
 /**
  * one automatic turn per conflicting head and base of the pull request this session claims, one per head for the
  * checks that failed on it since its last repair, and one per base for a merge GitHub blocks though the reported checks
- * pass. attempted keys are saved on the record; a refused ownership check declines a key until the user's next prompt
- * or another conversation.
+ * pass. attempted keys are saved on the record, and a conflict repair whose turn didn't complete is tried again at a
+ * new base tip; a refused ownership check declines a key until the user's next prompt or another conversation.
  */
 export class PullRequestRepair {
   private repository?: Repository;
@@ -377,13 +406,10 @@ export class PullRequestRepair {
     if (conflicting && (!this.refresh || repository.commit !== current.commit))
       return;
 
-    const recorded = [
-      ...(record.conflictRepairs ?? []).map(conflictKey),
-      ...(record.blockedRepairs ?? []).map(blockedKey),
-    ];
+    const blocked = (record.blockedRepairs ?? []).map(blockedKey);
 
     const open = (key: string) =>
-      !this.declined.has(key) && !recorded.includes(key);
+      !this.declined.has(key) && !blocked.includes(key);
 
     const failed = current.failed?.filter((check) => {
       const receipt = checkReceipt(current, check);
@@ -395,7 +421,8 @@ export class PullRequestRepair {
     });
 
     const repair: Repair | undefined = conflicting
-      ? open(conflictKey(conflict.pullRequest))
+      ? !this.declined.has(conflictKey(conflict.pullRequest)) &&
+        !record.conflictRepairs?.some((saved) => attempted(saved, conflict))
         ? {
             owner: record.id,
             claim: claim.id,
@@ -486,6 +513,7 @@ export class PullRequestRepair {
     }
 
     const { url, commit, base } = repair.pullRequest;
+    let receipt: ConflictReceipt | undefined;
 
     if (repair.failed)
       (record.checkRepairs ??= []).push(
@@ -494,7 +522,10 @@ export class PullRequestRepair {
         ),
       );
     else if (repair.blocked) (record.blockedRepairs ??= []).push({ url, base });
-    else (record.conflictRepairs ??= []).push({ url, commit, base });
+    else {
+      receipt = { url, commit, base, baseTip: repair.baseTip ?? null };
+      (record.conflictRepairs ??= []).push(receipt);
+    }
 
     this.executing = repair;
 
@@ -506,8 +537,9 @@ export class PullRequestRepair {
           (entry) => !keys.includes(checkKey(entry)),
         );
 
+        // earlier attempts at other base tips stay
         record.conflictRepairs = record.conflictRepairs?.filter(
-          (entry) => !keys.includes(conflictKey(entry)),
+          (entry) => entry !== receipt,
         );
 
         record.blockedRepairs = record.blockedRepairs?.filter(
