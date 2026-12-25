@@ -29,7 +29,13 @@ import { git } from '../../fixtures/git.js';
 import { png } from '../../fixtures/png.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { withGit } from '../../fixtures/merged.js';
-import { until, within, written } from '../../fixtures/within.js';
+import {
+  eventually,
+  unlessAborted,
+  until,
+  within,
+  written,
+} from '../../fixtures/within.js';
 import {
   type Outcome,
   claudeRoute,
@@ -1427,17 +1433,21 @@ test('shutdown finishes when a retained file report has an outstanding native re
   let switching: Promise<void> | undefined;
 
   try {
-    await until('review dispatched', () => h.rounds.length === 1);
+    await eventually(
+      t.signal,
+      'review dispatched',
+      () => h.rounds.length === 1,
+    );
 
     switching = h.coordinator.selectModel({
       agent: 'codex',
       id: 'codex-model',
     });
 
-    await within(gate.entered, 5000, 'destination continuing');
+    await unlessAborted(gate.entered, t.signal);
     held.resolve();
-    await within(pending.promise, 5000, 'report waiting on the native runtime');
-    await within(h.coordinator.close(), 5000, 'close with outstanding receipt');
+    await unlessAborted(pending.promise, t.signal);
+    await unlessAborted(h.coordinator.close(), t.signal);
     assert.ok(h.codex.sessions.at(-1)!.session.closed);
   } finally {
     gate.open();
