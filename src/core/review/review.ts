@@ -954,7 +954,7 @@ export function correctionPrompt(
     (cause === 'outgoing' && blockers.length && !defers)
       ? [
           '',
-          `Non-blocking. Decline in one line each one that fails ${blockers.length ? 'the bar above.' : `this bar: ${findingBar}`} Fix each other one whose change is small and fits the review targets and the task's authorization. For any other, search open and closed issues in this repository first and reuse a match; otherwise create one issue naming the location, the finding and a checkable completion condition.`,
+          `Non-blocking. Decline in one line each one that fails ${blockers.length ? 'the bar above.' : `this bar: ${findingBar}`} Fix each other one whose change is small and fits the review targets and the task's authorization. For any other, first search open and closed issues in this repository by the files and symbols it cites as well as its wording, and reuse a match, reopening a closed one whose defect recurs. Otherwise create one issue naming the location, the finding and a checkable completion condition. Unmatched findings one change would fix together share one issue, as a checklist.`,
           ...(carries
             ? [
                 'Discovery reported the carried findings and declined the carried blockers as not caused by the outgoing change. Handle each as non-blocking. They cite the text discovery read, so locate and recheck each against the current text before editing.',

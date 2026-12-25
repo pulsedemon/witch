@@ -538,6 +538,27 @@ test('the fixed instructions keep authorized pr maintenance through its completi
     assert.equal(rules.length, 1);
     const rule = rules[0]!;
     assert.match(rule, /When the task authorizes ongoing PR maintenance/);
+
+    assert.match(
+      rule,
+      /When you write or update a pull request's description, first search its repository's open and closed issues by the files and symbols its change touches as well as its wording, and update the description to match/,
+    );
+
+    assert.match(
+      rule,
+      /In the description of a pull request into the default branch, put Closes #<n> for each open issue its change resolves, once the pushed head resolves it, including when only its checks or a later run can confirm the fix, and remove it for an issue the change no longer resolves, before you push the head that stops resolving it/,
+    );
+
+    assert.match(
+      rule,
+      /In a description for any other base, refer to those issues without closing keywords, and, once that pull request merges and a parent pull request you're authorized to maintain has a published head that still resolves them, carry them into that parent's description, as plain references until the receiving pull request targets the default branch, where each issue in that pull request's repository becomes Closes #<n> and any other keeps its full reference\. For a parent another session owns, tell the user which issue references it still needs, since only its owner edits its description\./,
+    );
+
+    assert.match(
+      rule,
+      /Name in the description each closed issue whose recurring defect the change fixes\./,
+    );
+
     assert.match(rule, /record its completion condition and remaining PRs/);
     assert.match(rule, /in the existing task plan or ledger/);
 
@@ -1022,7 +1043,7 @@ test('the fixed instructions audit follow-ups before handing back or releasing a
 
     assert.match(
       audit,
-      /Use the issue workflow below, creating one issue for each distinct concrete follow-up without a match and linking the source pull request or issue in it when there is one/,
+      /Use the issue workflow below, creating issues for the follow-ups without a match and linking the source pull request or issue in each when there is one/,
     );
 
     assert.match(
@@ -1183,15 +1204,24 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       workflow,
-      /Search its open and closed issues before every creation, including after repeated observations, retries or resumed conversations/,
+      /Search its open and closed issues by the files and symbols the evidence cites as well as its wording before every creation, including after repeated observations, retries or resumed conversations/,
     );
 
-    assert.match(workflow, /Reuse a matching issue\./);
+    assert.match(
+      workflow,
+      /Reuse a matching issue, reopening a closed one whose defect recurs\./,
+    );
+
     assert.doesNotMatch(workflow, /comment/);
 
     assert.match(
       workflow,
       /Otherwise create one issue stating the evidence, impact and a checkable completion condition/,
+    );
+
+    assert.match(
+      workflow,
+      /Unmatched items found together that one change would fix share one issue, as a checklist\./,
     );
 
     assert.match(

@@ -1148,7 +1148,8 @@ test('the instruction hands undone finding work to issues and resolves only sett
     /Just before resolving, re-read the thread[^.]*leave it open if a finding isn't among those posts/,
     /reopen it with unresolveReviewThread/,
     /can't be completed or confirmed, record the finding blocked naming the failed step, leave its thread open/,
-    /only create or comment on these issues and resolve or reopen these threads/,
+    /only create, comment on or reopen these issues and resolve or reopen these threads/,
+    /When a required issue search, creation, comment or reopening, or a thread mutation, can't be completed or confirmed, record the finding blocked/,
     /Add "retry": true to a blocked disposition when the step that failed[^.]*may succeed on a later attempt without new authorization or a decision/,
     /Leave it out when the finding needs new authorization, a product decision or anything else from the user, and record such a finding as blocked rather than leaving it out of the result\./,
   ])
