@@ -221,6 +221,7 @@ export class Coordinator {
     failed: (failed) => this.fail(failed),
     halted: this.halted,
     resumeSelection: (selection) => this.selectModel(selection),
+    changeModel: (selection, apply) => this.link.changeModel(selection, apply),
     prepareBackground: () => this.operate('switching', async () => {}),
     changed: () => this.delivery.drainAfter(),
     compactionOnly: (): boolean =>

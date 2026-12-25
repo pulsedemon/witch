@@ -1,0 +1,340 @@
+import assert from 'node:assert/strict';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { setImmediate } from 'node:timers';
+import { test } from 'vitest';
+import { TurnGate } from '../../fixtures/agent.js';
+import type { FixtureAgent } from '../../fixtures/agent.js';
+import { notices } from '../../fixtures/coordinator.js';
+import {
+  exhaustion,
+  exhaustWithQueue,
+  fableLimited,
+  fableUsedUp,
+  reading,
+} from '../../fixtures/coordinator-exhaustion.js';
+import { setup } from '../../fixtures/review-exhaustion.js';
+import { follow, settled } from '../../fixtures/review-harness.js';
+import { until } from '../../fixtures/within.js';
+
+const continued = 'Continue the task where it stopped.';
+const onOpus = `${fableUsedUp}. Continuing on Claude Code · Opus 5.5: Claude Code 7D 10% has room`;
+
+const alsoUsedUp =
+  "Claude Code's Fable 7D limit is also used up (resets in 2d3h; credits unavailable: out of credits). The conversation stays on Claude Code.";
+
+const prompts = (agent: FixtureAgent) =>
+  agent.inputs.map(({ prompt }) => prompt);
+
+/** a reading from the live session, as Claude's usage helper reports one. */
+function liveReading(claude: FixtureAgent, percent: number) {
+  claude.sessions.at(-1)!.options.onEvent({
+    type: 'usage',
+    usage: {
+      account: { limits: [{ window: '7D', percent, observedAt: Date.now() }] },
+    },
+  });
+}
+
+/** a Fable limit on a Claude whose window has room, beside a Codex that has none, with efforts listed for every model. */
+function onlyClaudeHasRoom(claude: FixtureAgent, codex: FixtureAgent) {
+  fableLimited(claude);
+
+  claude.catalog.splice(
+    0,
+    Infinity,
+    ...['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-fable-5-2'].map(
+      (id) => ({ id, label: id, efforts: ['medium', 'high'] }),
+    ),
+  );
+
+  codex.accountRead = reading(100);
+}
+
+test('a model limit with no other runtime continues on another model of the session before queued input', async () => {
+  const { coordinator, claude, codex } = await exhaustion(onlyClaudeHasRoom);
+  const gate = new TurnGate();
+
+  try {
+    await coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-fable-5-2',
+      effort: 'medium',
+    });
+
+    liveReading(claude, 10);
+    const sessions = claude.sessions.length;
+    const idleWithQueue: number[] = [];
+
+    coordinator.subscribe(() =>
+      setImmediate(() => {
+        const { phase, queue } = coordinator.snapshot;
+
+        if (phase === 'idle' && queue.length) idleWithQueue.push(queue.length);
+      }),
+    );
+
+    const { sending } = await exhaustWithQueue(coordinator, claude, gate);
+    gate.open();
+    await sending;
+    assert.deepEqual(prompts(claude), ['First', continued, 'Queued']);
+    assert.deepEqual(idleWithQueue, []);
+    assert.equal(claude.sessions.length, sessions);
+    assert.equal(codex.inputs.length, 0);
+    assert.equal(coordinator.snapshot.phase, 'idle');
+    assert.deepEqual(coordinator.snapshot.queue, []);
+    const saved = coordinator.snapshot.conversation!.sessions.claude!;
+    assert.equal(saved.model, 'claude-opus-5-5');
+
+    assert.deepEqual(saved.automatic, {
+      priorModel: 'claude-fable-5-2',
+      model: 'claude-opus-5-5',
+      effort: 'medium',
+    });
+
+    assert.ok(
+      notices(coordinator).includes(onOpus),
+      notices(coordinator).join('\n'),
+    );
+  } finally {
+    gate.open();
+    await coordinator.close();
+  }
+});
+
+test('a 1M conversation keeps its window on the model it falls back to', async () => {
+  const { coordinator, claude } = await exhaustion(onlyClaudeHasRoom);
+
+  try {
+    await coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-fable-5-2[1m]',
+    });
+
+    liveReading(claude, 10);
+    claude.exhaust = (prompt) => prompt === 'First';
+    await coordinator.send('First');
+    assert.deepEqual(prompts(claude), ['First', continued]);
+
+    assert.equal(
+      coordinator.snapshot.conversation!.sessions.claude!.automatic!.model,
+      'claude-opus-5-5[1m]',
+    );
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('a model limit during background work continues in the same session and accepts the notes it writes', async () => {
+  const { coordinator, claude, codex, store } =
+    await exhaustion(onlyClaudeHasRoom);
+
+  try {
+    await coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-fable-5-2',
+    });
+
+    await coordinator.send('Review schema changes');
+    liveReading(claude, 10);
+    const { options } = claude.sessions.at(-1)!;
+
+    claude.onSend = async (prompt) => {
+      if (prompt === continued)
+        await writeFile(
+          join(options.memoryDirectories[1]!, 'notes.md'),
+          'keep the unique index',
+        );
+    };
+
+    options.onEvent({ type: 'running', running: true });
+    options.onEvent({ type: 'exhausted', limit: claude.exhaustLimit });
+    options.onEvent({ type: 'running', running: false });
+
+    await until(
+      'the background continuation',
+      () => claude.inputs.length === 2 && coordinator.snapshot.phase === 'idle',
+    );
+
+    assert.deepEqual(prompts(claude), ['Review schema changes', continued]);
+    assert.equal(codex.inputs.length, 0);
+    assert.equal(coordinator.snapshot.recovery, undefined);
+
+    assert.equal(
+      (await store.records()).records.find(
+        ({ id }) => id === coordinator.snapshot.conversation!.id,
+      )!.activity,
+      undefined,
+    );
+
+    assert.ok(
+      notices(coordinator).includes(onOpus),
+      notices(coordinator).join('\n'),
+    );
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('the model it falls back to running out too stops at one hop with a blocker', async () => {
+  const { coordinator, claude, codex } = await exhaustion(onlyClaudeHasRoom);
+
+  try {
+    await coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-fable-5-2',
+    });
+
+    liveReading(claude, 10);
+    claude.exhaust = (prompt) => prompt === 'First' || prompt === continued;
+    await coordinator.send('First');
+    assert.deepEqual(prompts(claude), ['First', continued]);
+    assert.equal(codex.inputs.length, 0);
+
+    assert.equal(
+      coordinator.snapshot.conversation!.sessions.claude!.model,
+      'claude-opus-5-5',
+    );
+
+    assert.ok(
+      notices(coordinator).includes(alsoUsedUp),
+      notices(coordinator).join('\n'),
+    );
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('a prompt whose pre-turn compaction hits a model limit reaches another model of the session once', async () => {
+  const { coordinator, claude, codex } = await exhaustion(onlyClaudeHasRoom);
+
+  try {
+    await coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-fable-5-2',
+    });
+
+    liveReading(claude, 10);
+    claude.turnUsage = { context: 80 };
+    await coordinator.send('Seed');
+    claude.exhaustCompaction = true;
+    await coordinator.send('Migrate the store');
+    // the refused compaction, then the one the same full session needs on the model it fell back to
+    assert.equal(claude.compactions.length, 2);
+    assert.deepEqual(prompts(claude), ['Seed', 'Migrate the store']);
+    assert.equal(codex.inputs.length, 0);
+    assert.deepEqual(coordinator.snapshot.queue, []);
+
+    assert.equal(
+      coordinator.snapshot.conversation!.sessions.claude!.model,
+      'claude-opus-5-5',
+    );
+
+    assert.ok(
+      notices(coordinator).includes(onOpus),
+      notices(coordinator).join('\n'),
+    );
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('a prompt the fallback model also refuses does not hop again', async () => {
+  const { coordinator, claude, codex } = await exhaustion(onlyClaudeHasRoom);
+  const gate = new TurnGate();
+
+  try {
+    await coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-fable-5-2',
+    });
+
+    liveReading(claude, 10);
+    const { sending } = await exhaustWithQueue(coordinator, claude, gate);
+    claude.exhaust = (prompt) => prompt === 'First' || prompt === 'Queued';
+    gate.open();
+    await sending;
+    assert.deepEqual(prompts(claude), ['First', continued, 'Queued']);
+    assert.equal(codex.inputs.length, 0);
+
+    assert.equal(
+      coordinator.snapshot.conversation!.sessions.claude!.model,
+      'claude-opus-5-5',
+    );
+
+    assert.ok(
+      notices(coordinator).includes(alsoUsedUp),
+      notices(coordinator).join('\n'),
+    );
+  } finally {
+    gate.open();
+    await coordinator.close();
+  }
+});
+
+test('a second background refusal during the fallback continuation ends at one hop', async () => {
+  const { coordinator, claude, codex } = await exhaustion(onlyClaudeHasRoom);
+
+  try {
+    await coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-fable-5-2',
+    });
+
+    await coordinator.send('Review schema changes');
+    liveReading(claude, 10);
+    const { onEvent } = claude.sessions.at(-1)!.options;
+
+    claude.onSend = async (prompt) => {
+      if (prompt !== continued) return;
+
+      onEvent({ type: 'running', running: true });
+      onEvent({ type: 'exhausted', limit: claude.exhaustLimit });
+      onEvent({ type: 'running', running: false });
+    };
+
+    onEvent({ type: 'running', running: true });
+    onEvent({ type: 'exhausted', limit: claude.exhaustLimit });
+    onEvent({ type: 'running', running: false });
+
+    await until(
+      'the second refusal',
+      () =>
+        notices(coordinator).includes(alsoUsedUp) &&
+        coordinator.snapshot.phase === 'idle',
+    );
+
+    assert.deepEqual(prompts(claude), ['Review schema changes', continued]);
+    assert.equal(codex.inputs.length, 0);
+
+    assert.equal(
+      coordinator.snapshot.conversation!.sessions.claude!.model,
+      'claude-opus-5-5',
+    );
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('a model limit during a review follow-up resends it on another model of the session', async (t) => {
+  const h = await setup(t);
+  let refusals = 0;
+  h.codex.accountRead = reading(100);
+  liveReading(h.claude, 10);
+  h.claude.exhaust = (prompt) => prompt.startsWith(follow) && !refusals++;
+  await h.coordinator.send('Work');
+  await settled(h);
+  assert.equal(h.codex.inputs.length, 0);
+
+  const followUps = h.claude.inputs.filter(
+    ({ purpose }) => purpose === 'review-continuation',
+  );
+
+  assert.equal(followUps.length, 2);
+  assert.match(followUps[1]!.prompt, /The previous model ran out of usage/);
+
+  assert.equal(
+    h.coordinator.snapshot.conversation!.sessions.claude!.model,
+    'claude-opus-5-5',
+  );
+});

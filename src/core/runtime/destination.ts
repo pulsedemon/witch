@@ -1,8 +1,14 @@
 import { agentLabel, type Snapshot } from '../snapshot.js';
 import type { ConversationRecord } from '../state.js';
 import { phaseModels, phaseSelection, type WorkPhase } from './balancing.js';
-import { modelName, type ModelSelection } from './models.js';
-import { comparable, resolve } from './routing.js';
+import { longContext, modelName, type ModelSelection } from './models.js';
+import {
+  automaticEffort,
+  comparable,
+  resolve,
+  tier,
+  tiers,
+} from './routing.js';
 import { evidenceAt } from './shared-usage.js';
 import {
   activeRefusals,
@@ -103,4 +109,57 @@ export function destination(
   if ('refused' in resolved) return { reason: resolved.refused };
 
   return { selection: phaseSelection(snapshot, to, resolved.model, phase) };
+}
+
+/**
+ * the refused model's tier leads, then the others from strongest down. a model limit names a family,
+ * so none of the refused model's family counts.
+ */
+export function otherModel(
+  snapshot: Snapshot,
+  { agent, id, long }: { agent: string; id: string; long: boolean },
+  pinned?: string,
+): Destination {
+  const { agents, models, latest } = snapshot;
+  const parts = id.replace(/\[1m\]$/, '').split('-');
+  const rows = tier.options.filter((row) => tiers[row][agent]);
+
+  const own = rows.find((row) =>
+    tiers[row][agent]!.some((family) => parts.includes(family)),
+  );
+
+  const ordered = own ? [own, ...rows.filter((row) => row !== own)] : rows;
+  let reason: string | undefined;
+
+  for (const row of ordered)
+    for (const family of tiers[row][agent]!) {
+      if (parts.includes(family)) continue;
+
+      const match = resolve(agent, family, { models, latest });
+
+      if (!('model' in match)) continue;
+
+      const capacity = destinationCapacity(snapshot, agent, match.model);
+
+      if ('reason' in capacity) {
+        reason ??= capacity.reason;
+
+        continue;
+      }
+
+      const effort = automaticEffort(snapshot, agent, match.model, row, pinned);
+
+      return {
+        selection: {
+          agent,
+          id: long ? longContext(match.model) : match.model,
+          automatic: true,
+          ...(effort && { effort }),
+        },
+      };
+    }
+
+  return {
+    reason: reason ?? `${agentLabel(agents, agent)} lists no other model`,
+  };
 }

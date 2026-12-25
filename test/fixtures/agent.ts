@@ -361,6 +361,7 @@ export class FixtureAgent implements AgentAdapter {
             text: '',
             error: 'Usage limit reached',
             exhausted: true,
+            ...(this.exhaustLimit && { limit: this.exhaustLimit }),
           };
         }
 

@@ -617,7 +617,7 @@ async function runReview(
     const outcome = stopped('the correction turn ran out of usage');
 
     host.retain(
-      `Correction report prepared for the refused turn, which the previous runtime may not have read:\n${refused}`,
+      `Correction report prepared for the refused turn, which the previous model may not have read:\n${refused}`,
     );
 
     return outcome;

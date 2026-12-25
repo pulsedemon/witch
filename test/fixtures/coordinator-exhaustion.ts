@@ -23,6 +23,28 @@ export const reading =
 export const models = (ids: string[]) =>
   ids.map((id) => ({ id, label: id, efforts: [] }));
 
+/** a Claude labelled apart from its id, on Fable, whose exhausted turns report Fable's weekly limit without credits. */
+export function fableLimited(claude: FixtureAgent) {
+  claude.label = 'Claude Code';
+  claude.catalog.push(...models(['claude-fable-5-2']));
+
+  claude.latest = async () => ({
+    opus: 'claude-opus-5-5',
+    sonnet: 'claude-sonnet-5-5',
+    fable: 'claude-fable-5-2',
+  });
+
+  claude.exhaustLimit = {
+    window: '7D',
+    model: 'Fable',
+    resetsAt: Math.floor(Date.now() / 1000) + 2 * 86_400 + 3 * 3600 + 1800,
+    credits: 'out of credits',
+  };
+}
+
+export const fableUsedUp =
+  "Claude Code's Fable 7D limit is used up (resets in 2d3h; credits unavailable: out of credits)";
+
 /** sends `First`, which runs out of usage, with `Queued` waiting behind it. */
 export async function exhaustWithQueue(
   coordinator: Coordinator,

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { AgentSession } from '../../agents/types.js';
 import { Refusal } from '../../errors.js';
-import type { SwitchHost } from '../runtime-switch.js';
+import type { SwitchHost } from '../switch-host.js';
 import type { ConversationRecord } from '../state.js';
 import { phaseRoom, phaseTarget, type WorkPhase } from './balancing.js';
 import {
@@ -140,6 +140,22 @@ export function selectedModel(
     : model;
 }
 
+/**
+ * a Claude session selected at 1M keeps 1M on the next model's `[1m]` form, even when only the effort changes.
+ * a native 1M window carries over only to another model, since a bare same-model write keeps Claude's cached reading.
+ */
+export function keepsLongContext(
+  session: AgentSession,
+  saved: Parameters<typeof selectedModel>[1],
+  toAnotherModel: boolean,
+): boolean {
+  return (
+    session.info.agent === 'claude' &&
+    (selectedModel(session, saved).endsWith('[1m]') ||
+      (toAnotherModel && (session.usage.contextWindow ?? 0) >= 1_000_000))
+  );
+}
+
 export function phaseChoice(
   host: SwitchHost,
   phase: WorkPhase,
@@ -162,13 +178,7 @@ export function phaseChoice(
   )
     return;
 
-  // a session selected at 1M keeps 1M on the phase model's `[1m]` form, even when only the effort changes.
-  // a native 1M window carries over only to another model, since a bare same-model write keeps Claude's cached reading
-  if (
-    agent === 'claude' &&
-    (selectedModel(session, conversation.sessions[agent]).endsWith('[1m]') ||
-      (choice.id !== id && (session.usage.contextWindow ?? 0) >= 1_000_000))
-  )
+  if (keepsLongContext(session, conversation.sessions[agent], choice.id !== id))
     return { ...choice, automatic: true, id: longContext(choice.id) };
 
   if (choice.id === id) return { ...choice, automatic: true };
