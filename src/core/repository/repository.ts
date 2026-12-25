@@ -13,6 +13,7 @@ import {
   checksExpected,
   parsePullRequest,
   readBaseTip,
+  readOnBase,
 } from './pull-requests.js';
 import type { PullRequest } from './pull-requests.js';
 
@@ -882,6 +883,15 @@ export class RepositoryWatch {
 
   readPullRequestByUrl(url: string, signal: AbortSignal): Promise<PullRequest> {
     return this.view(url, signal);
+  }
+
+  /** whether `commit` was a tip of `pullRequest`'s base branch on GitHub. */
+  onBase(
+    pullRequest: Pick<PullRequest, 'url' | 'base'>,
+    commit: string,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    return readOnBase(this.run, this.cwd, pullRequest, commit, signal);
   }
 
   /** the URLs of the issues the pull request at `url` closes. */
