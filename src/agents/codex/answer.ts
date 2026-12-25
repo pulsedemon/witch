@@ -11,7 +11,13 @@ type Answer = NonNullable<SessionOptions['answer']>;
 
 const servers = z.object({
   data: z.array(
-    z.object({ runtimeStatus: z.string().nullish(), tools: object }),
+    z.object({
+      name: z.string(),
+      httpUrl: z.string().nullish(),
+      environmentId: z.string().nullish(),
+      runtimeStatus: z.string().nullish(),
+      tools: object,
+    }),
   ),
   nextCursor: z.string().nullish(),
 });
@@ -131,10 +137,15 @@ export async function answerConfiguration(
   return { config, approvalPolicy: 'never', ephemeral: true, permissions };
 }
 
+/**
+ * a thread exposes no MCP tools. with Witch's findings tool, the server of its name alone may be enabled, at that
+ * tool's endpoint for the whole thread, and it may list only `report_findings`, or nothing yet while it starts.
+ */
 export async function checkNoMcpTools(
   rpc: JsonRpc,
   threadId: string,
   holder: string,
+  findings?: { url: string; name: string },
 ) {
   for await (const data of pages(
     rpc,
@@ -143,10 +154,13 @@ export async function checkNoMcpTools(
     servers,
   ))
     if (
-      data.some(
-        (server) =>
-          server.runtimeStatus !== 'disabled' ||
-          Object.keys(server.tools).length > 0,
+      data.some((server) =>
+        findings && server.name === findings.name
+          ? server.httpUrl !== findings.url ||
+            server.environmentId != null ||
+            Object.keys(server.tools).some((tool) => tool !== 'report_findings')
+          : server.runtimeStatus !== 'disabled' ||
+            Object.keys(server.tools).length > 0,
       )
     )
       throw new Error(`Codex exposed MCP tools to ${holder}.`);

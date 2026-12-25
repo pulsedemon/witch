@@ -943,7 +943,12 @@ test('failed checks on the claimed pull request start one repair turn per head a
 
   assert.match(
     repair!.prompt,
-    /When another cause is outside the change, fix it here or match it to an existing open or closed issue, filing one .* when none matches, and only once that's settled rerun that check's failed jobs\./,
+    /When another cause is outside the change, fix it here or match it to an existing open or closed issue by the files and symbols it involves as well as its wording, reopening a closed match whose defect recurs, filing one .* when none matches, and only once that's settled rerun that check's failed jobs\./,
+  );
+
+  assert.match(
+    repair!.prompt,
+    /Unmatched outside causes found together that one change would fix share one issue\./,
   );
 
   assert.ok(s.notices().includes('Repairing failed checks on #7: verify.'));
@@ -1414,6 +1419,11 @@ test.for([
         ? 'push without force'
         : 'merge only when main has advanced again',
       rule,
+      ...(kind === 'check'
+        ? [
+            'match it to an open or closed issue by the files and symbols it involves as well as its wording, reopening a closed match whose defect recurs and filing one issue for the unmatched causes one change would fix, before rerunning',
+          ]
+        : []),
     ])
       assert.ok(continuation.includes(expected), expected);
 

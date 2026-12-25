@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Text } from 'ink';
 import { elapsed } from './elapsed.js';
 import { accent, colors, piped } from '../theme.js';
-import { tickMs, useTick } from '../useTick.js';
+import { turnRate, useTick } from '../useTick.js';
 
 const verbs = [
   'CONJURING',
@@ -16,6 +16,7 @@ const verbs = [
 ];
 
 const frames = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
+const spinRate = turnRate / 2;
 
 /** the row above the composer while the agent works, since a model can think for many seconds before it shows anything. */
 export function Activity({
@@ -34,14 +35,18 @@ export function Activity({
   /** the native agent started the run itself, so Escape can't stop it */
   own?: boolean;
 }) {
+  // the labels read the wall clock while rendering, which the React Compiler would cache
+  'use no memo';
+
   const [verb] = useState(
     () => verbs[Math.floor(Math.random() * verbs.length)]!,
   );
 
-  const step = useTick(2);
+  const step = useTick(spinRate);
   const [start] = useState(step);
-  const now = step * 2 * tickMs;
-  const frame = frames[(step - start) % frames.length];
+  const now = Date.now();
+  // a wall clock set back behind the first step would otherwise index before the first frame
+  const frame = frames[Math.max(0, step - start) % frames.length];
 
   return (
     <Text wrap="truncate-end">
@@ -51,10 +56,7 @@ export function Activity({
         colors.dim(own ? 'ON ITS OWN' : 'ESC TO INTERRUPT'),
         ...(quietSince === undefined
           ? []
-          : [
-              // the clock ticks behind an update that just arrived
-              colors.dim(`QUIET ${elapsed(Math.max(0, now - quietSince))}`),
-            ]),
+          : [colors.dim(`QUIET ${elapsed(Math.max(0, now - quietSince))}`)]),
         ...(reasonedAt === undefined
           ? []
           : [

@@ -1,5 +1,6 @@
 import type { SDKRateLimitInfo } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
+import { findingsReceipt } from '../../core/review/findings-tool.js';
 import { mergeCasts } from '../familiar-report.js';
 import type { FamiliarProgress } from '../familiar-report.js';
 import { errorMessage } from '../../errors.js';
@@ -48,6 +49,30 @@ const rateLimitEvent = z.object({
 
 const tool = z.object({ id: z.string(), name: z.string(), input: z.unknown() });
 
+/** a user frame's content, whose tool results name the tool call they answer. */
+const userFrame = z.object({
+  message: z.object({ content: z.array(z.unknown()) }),
+});
+
+const toolResult = z.object({
+  type: z.literal('tool_result'),
+  tool_use_id: z.string(),
+  is_error: z.boolean().optional(),
+  content: z.unknown(),
+});
+
+/** the findings receipt in a tool result's content, a string or text blocks. */
+function receiptIn(content: unknown): string | undefined {
+  if (!Array.isArray(content)) return findingsReceipt(content);
+
+  for (const block of content)
+    if (typeof block === 'object' && block !== null && 'text' in block) {
+      const receipt = findingsReceipt(block.text);
+
+      if (receipt) return receipt;
+    }
+}
+
 const castContent = z.object({
   message: z.object({ content: z.array(z.unknown()) }),
 });
@@ -67,6 +92,8 @@ const result = z.object({
   ),
 });
 
+/** Claude names an MCP tool `mcp__<server>__<tool>`; Witch's findings tool is the `witch` server's. */
+export const findingsToolClaudeName = 'mcp__witch__report_findings';
 const settingsRequest = 'witch-settings';
 /** settings name a 1M-context model with its `[1m]` suffix, while the API names the model it ran without one. */
 const contextless = (model: string) => model.replace(/\[1m\]$/, '');
@@ -142,6 +169,11 @@ export class ClaudeTask {
   private latest?: Answer;
   private readonly denials: string[] = [];
   private draftModel?: string;
+  /** each findings tool call of the latest turn, with the model of the message that made it and the receipt Witch's tool answered it with. */
+  private reportCalls: { id: string; model?: string; receipt?: string }[] = [];
+  /** the latest turn has ended, so its calls stay for the wrapper's lookup until the next turn opens. */
+  private reportsClosed = false;
+  private resultCount = 0;
   /** the current turn's latest text, its report if the turn ends without a result. */
   private draft = '';
   private success = false;
@@ -297,6 +329,11 @@ export class ClaudeTask {
           message: { model, content },
         } = assistant.parse(value);
 
+        if (this.reportsClosed) {
+          this.reportCalls = [];
+          this.reportsClosed = false;
+        }
+
         const observed = reportedModel(model);
 
         const changed =
@@ -313,6 +350,13 @@ export class ClaudeTask {
             if (this.tools.has(use.id)) continue;
 
             this.tools.add(use.id);
+
+            if (use.name === findingsToolClaudeName)
+              this.reportCalls.push({
+                id: use.id,
+                model: reportedModel(model),
+              });
+
             this.activity = claudeTitle(use.name, use.input, this.cwd).title;
             this.emit(this.progress());
           }
@@ -330,6 +374,18 @@ export class ClaudeTask {
           this.draft = text;
           this.draftModel = observed;
         }
+      } else if (message.type === 'user') {
+        for (const block of userFrame.safeParse(value).data?.message.content ??
+          []) {
+          const found = toolResult.safeParse(block).data;
+
+          const call = this.reportCalls.find(
+            ({ id }) => id === found?.tool_use_id,
+          );
+
+          if (call && !found?.is_error)
+            call.receipt = receiptIn(found?.content);
+        }
       } else if (message.type === 'result') {
         const finished = result.parse(value);
 
@@ -337,6 +393,8 @@ export class ClaudeTask {
           throw new Error('Claude returned a success result without a report.');
 
         this.receivedResult = true;
+        this.resultCount++;
+        this.reportsClosed = true;
         this.success = finished.subtype === 'success' && !finished.is_error;
 
         const denials = finished.permission_denials.map(
@@ -400,6 +458,16 @@ export class ClaudeTask {
   /** review uses the latest successful result once its turn closes, even if it is empty. */
   get latestAnswer() {
     return this.open ? undefined : this.latest;
+  }
+
+  /** how many results this task's session has returned. */
+  get results(): number {
+    return this.resultCount;
+  }
+
+  /** the model of the message whose findings tool call got this receipt, from the latest turn. */
+  reportModel(receipt: string): string | undefined {
+    return this.reportCalls.find((call) => call.receipt === receipt)?.model;
   }
 
   /** whether this task's session has returned a result. */

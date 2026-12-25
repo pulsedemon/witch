@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { findingsReceipt } from '../../core/review/findings-tool.js';
 import type { AgentEvent, TurnResult } from '../types.js';
 
 /** what a review turn records about which turn Codex started, answered and completed. */
@@ -13,6 +14,10 @@ export interface ReviewTurn {
   >;
   reviewModels?: Map<string, string>;
   reviewInitialModel?: string;
+  /** the model each findings tool call started on, by item ID, which a later reroute doesn't change. */
+  reviewCallModels?: Map<string, string | undefined>;
+  /** the findings tool calls of this turn that Witch's tool answered with a receipt, by that receipt. */
+  reviewReports?: { receipt: string; model: string }[];
   /** the last message per turn that Codex repeats in its completion summary. */
   summaries?: Map<string, CompletedMessage>;
   /** every completed message by item ID, which a repeat cannot change. */
@@ -270,6 +275,57 @@ export function checkLateReviewAnswer(
     );
 }
 
+const findingsCall = z.object({
+  server: z.string(),
+  tool: z.literal('report_findings'),
+  status: z.string().optional(),
+  result: z
+    .object({ content: z.array(z.object({ text: z.unknown() }).passthrough()) })
+    .nullish(),
+});
+
+/** records a findings tool call at its start and, once Witch's tool acknowledged it, with the model it started on. */
+export function recordReviewCall(
+  turn: ReviewTurn,
+  item: Record<string, unknown>,
+  id: string,
+  turnId: unknown,
+  method: string,
+  server: string | undefined,
+): void {
+  const call = findingsCall.safeParse(item);
+
+  if (
+    !call.success ||
+    call.data.server !== server ||
+    typeof turnId !== 'string' ||
+    turnId !== turn.id
+  )
+    return;
+
+  if (method !== 'item/completed') {
+    (turn.reviewCallModels ??= new Map()).set(
+      id,
+      turn.reviewModels?.get(turnId) ?? turn.reviewInitialModel,
+    );
+
+    return;
+  }
+
+  // a call that failed or that the tool rejected carries no receipt
+  const receipt =
+    call.data.status === 'completed'
+      ? call.data.result?.content
+          .map(({ text }) => findingsReceipt(text))
+          .find(Boolean)
+      : undefined;
+
+  // a call Witch saw complete without its start has no known model
+  const model = turn.reviewCallModels?.get(id);
+
+  if (receipt && model) (turn.reviewReports ??= []).push({ receipt, model });
+}
+
 /** a completed review returns its captured answer once Codex reported starting the dispatched turn; reviewCompletes matched its completion. */
 export function reviewTurnResult(
   turn: ReviewTurn,
@@ -285,13 +341,15 @@ export function reviewTurnResult(
     };
 
   const answer = turn.reviewAnswers?.get(turn.id!);
+  const reviewReports = turn.reviewReports;
 
-  return (
-    answer && {
-      ...result,
-      reviewAnswer: { text: answer.text, model: answer.model },
-    }
-  );
+  if (!answer && !reviewReports) return;
+
+  return {
+    ...result,
+    ...(answer && { reviewAnswer: { text: answer.text, model: answer.model } }),
+    ...(reviewReports && { reviewReports }),
+  };
 }
 
 /** whether a completion ends the review turn, which Witch must already know, and agrees with the turn's last answer. */

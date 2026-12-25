@@ -2,7 +2,7 @@ import type { AccountReading, AgentSession } from '../../agents/types.js';
 import { agentLabel, type Snapshot } from '../snapshot.js';
 import { capacity } from './capacity.js';
 import { demandText, type Demand } from './demand.js';
-import { modelName, type ModelSelection } from './models.js';
+import { modelName, reportsModel, type ModelSelection } from './models.js';
 import {
   automaticEffort,
   comparableFamilies,
@@ -153,7 +153,7 @@ export function confirmed(
   return (
     !session.closed &&
     session.info.agent === target.agent &&
-    session.info.model === target.id &&
+    reportsModel(session.info.model, target.id) &&
     live?.identity === shared?.identity &&
     included(live, target, now) &&
     included(shared, target, now)

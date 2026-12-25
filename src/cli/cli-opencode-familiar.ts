@@ -40,8 +40,13 @@ import {
   startupDeadlineMs,
   stdinPrompt,
   watchSuspension,
+  startReviewTool,
 } from './familiar-run.js';
 import type { PlanReview } from './plan-review.js';
+import {
+  findingsReceipt,
+  type FindingsTool,
+} from '../core/review/findings-tool.js';
 import { findingsResend } from '../core/review/review.js';
 
 /** the wrapper owns the server, agent and permissions. a familiar chooses only a model `provider` lists and its variant. */
@@ -161,12 +166,22 @@ function providerFamiliar(provider: FamiliarProvider) {
     let creditRefused = false as boolean;
     /** a reasoning-only message supersedes earlier text but contributes no text of its own. */
     let answer: { message?: string; texts: string[] } = { texts: [] };
+    let tool: FindingsTool | undefined;
+    /** the answer of the findings call accepted in the latest run, which a run without one leaves unset. */
+    let accepted: string | undefined;
+    /** the receipts the stream showed the tool answering with, since the tool records a call before its reply can be lost. */
+    const receipts = new Set<string>();
 
-    const answerText = () => {
+    const nativeText = () => {
       const text = answer.texts.join('\n\n');
 
       return text.trim() ? text : '';
     };
+
+    const answerText = () => accepted ?? nativeText();
+
+    const accept = () =>
+      tool?.take().findLast((call) => receipts.has(call.receipt))?.answer;
 
     const fail = (error: unknown) => {
       failure ??= errorMessage(error);
@@ -231,6 +246,8 @@ function providerFamiliar(provider: FamiliarProvider) {
           registration.reviewModel,
           registration.verificationBlockers,
         );
+
+      tool = await startReviewTool(review, registration);
 
       timer = setTimeout(
         () =>
@@ -306,6 +323,7 @@ function providerFamiliar(provider: FamiliarProvider) {
         provider: local ? { ...provider, body: local.body } : provider,
         denied: [control, ...denied],
         signal: abort.signal,
+        findings: tool && { url: tool.url, authorization: tool.authorization },
       });
 
       const { child, exit, client } = server;
@@ -397,6 +415,15 @@ function providerFamiliar(provider: FamiliarProvider) {
 
           case 'session.tool.input.started':
             names.set(event.data.id, event.data.name);
+
+            return;
+
+          case 'session.tool.success':
+            for (const { text } of event.data.content) {
+              const receipt = findingsReceipt(text);
+
+              if (receipt) receipts.add(receipt);
+            }
 
             return;
 
@@ -561,6 +588,7 @@ function providerFamiliar(provider: FamiliarProvider) {
 
       reports.push(progress);
       await duringRun(ended.promise);
+      accepted = accept();
       const text = answerText();
 
       const resend =
@@ -573,6 +601,8 @@ function providerFamiliar(provider: FamiliarProvider) {
       if (resend) {
         status = 'failed';
         answer = { texts: [] };
+        accepted = undefined;
+        receipts.clear();
         ended = Promise.withResolvers<void>();
         await verify();
         checkDeadline?.();
@@ -580,6 +610,7 @@ function providerFamiliar(provider: FamiliarProvider) {
         // the stream can finish the resend before its POST returns. only an earlier failure should end the wait
         void client.prompt(session, resend, abort.signal).catch(ended.reject);
         await duringRun(ended.promise);
+        accepted = accept();
       }
     } catch (error) {
       checkDeadline?.();
@@ -593,6 +624,8 @@ function providerFamiliar(provider: FamiliarProvider) {
       await server?.stop().catch((error: unknown) => {
         failure ??= `Could not stop opencode: ${errorMessage(error)}`;
       });
+
+      await tool?.close();
     }
 
     try {
@@ -616,7 +649,8 @@ function providerFamiliar(provider: FamiliarProvider) {
         // no reset: the retry time a 402 carries only waits out requests in flight, and a low balance refuses again after it
         ...(status === 'failed' && creditRefused && { exhausted: {} }),
         report: [
-          text,
+          nativeText(),
+          accepted,
           outcome,
           failure,
           stopped && 'opencode familiar stopped.',

@@ -27,6 +27,10 @@ const eventSchema = z.discriminatedUnion('type', [
     name: z.string(),
   }),
   sessionEvent('session.tool.called', { id: z.string(), input: z.unknown() }),
+  sessionEvent('session.tool.success', {
+    id: z.string(),
+    content: z.array(z.record(z.string(), z.unknown())),
+  }),
   sessionEvent('session.text.ended', {
     assistantMessageID: z.string(),
     text: z.string(),

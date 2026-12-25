@@ -411,7 +411,8 @@ export class FixtureAgent implements AgentAdapter {
 
         info = {
           ...info,
-          model,
+          // the pinned Claude CLI reports a mid-session `[1m]` switch by its bare id
+          model: this.id === 'claude' ? model.replace(/\[1m\]$/, '') : model,
           effort: effort === undefined ? info.effort : (effort ?? undefined),
           ...((contextWindow ?? info.contextWindow) && {
             contextWindow: contextWindow ?? info.contextWindow,

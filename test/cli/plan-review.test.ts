@@ -183,7 +183,13 @@ for (const runtime of ['claude', 'codex', 'opencode', 'local'] as const) {
           ({ action, effect }: { action: string; effect: string }) =>
             `${effect} ${action}`,
         ),
-        ['deny *', 'allow read', 'allow grep', 'allow glob'],
+        [
+          'deny *',
+          'allow read',
+          'allow grep',
+          'allow glob',
+          'allow witch_report_findings',
+        ],
       );
 
       prompt = served[2].body.text;
@@ -212,8 +218,7 @@ for (const runtime of ['claude', 'codex', 'opencode', 'local'] as const) {
       findings: [finding],
     });
 
-    assert.equal(json.writeJson, write);
-
+    // a local review always runs in its own process, so only the others can leak the spy
     if (runtime === 'local')
       assert.deepEqual(
         (await readFile(join(checkout, 'studio-calls'), 'utf8'))
@@ -221,11 +226,13 @@ for (const runtime of ['claude', 'codex', 'opencode', 'local'] as const) {
           .split('\n'),
         Array(3).fill('GET /api/v1/models'),
       );
+    else assert.equal(json.writeJson, write);
 
     const [request, ...more] = await followUps(runtime, checkout);
     assert.deepEqual(more, []);
     assert.match(request!, /findings\.0\.summary/);
     assert.match(request!, /"summary":"what is wrong"/);
+    assert.match(request!, /through the report_findings tool when you have it/);
   });
 }
 

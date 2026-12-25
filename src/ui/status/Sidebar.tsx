@@ -15,10 +15,12 @@ import { pentacle } from './pentacle.js';
 import { columns, rows, sidebarWidth } from './sidebar-layout.js';
 import { accent, accentDim, piped } from '../theme.js';
 import { Tooltip } from '../Tooltip.js';
-import { useTick } from '../useTick.js';
+import { turnRate, useTick } from '../useTick.js';
 
 /** turned a little, so the pentacle shows its depth at rest. */
 const restAngle = 0.45;
+/** radians a second while it spins. */
+const turnSpeed = 1.5;
 
 /** retain the last complete entries and reserve a count row when any are hidden. */
 function fit<T>(
@@ -87,7 +89,7 @@ export function Sidebar({
     () => activity.active,
   );
 
-  const tick = useTick(1, spinning);
+  const tick = useTick(turnRate, spinning);
   const [turn, setTurn] = useState({ spinning, from: tick });
 
   if (turn.spinning !== spinning) setTurn({ spinning, from: tick });
@@ -95,7 +97,7 @@ export function Sidebar({
   // wherever work stopped it, the pentacle returns to its rest angle, since edge on it reads as a line
   const angle =
     spinning && turn.spinning
-      ? restAngle + (tick - turn.from) * 0.075
+      ? restAngle + ((tick - turn.from) * turnSpeed) / turnRate
       : restAngle;
 
   const [now, setNow] = useState(Date.now);

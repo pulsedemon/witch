@@ -747,6 +747,8 @@ for await (const line of lines) {
     if (
       (request.subtype === 'get_settings' &&
         existsSync(join(process.cwd(), 'reject-settings'))) ||
+      (request.subtype === 'get_context_usage' &&
+        existsSync(join(process.cwd(), 'reject-context'))) ||
       (request.subtype === 'set_model' &&
         existsSync(join(process.cwd(), 'reject-model'))) ||
       (request.subtype === 'apply_flag_settings' &&

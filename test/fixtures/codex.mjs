@@ -6,6 +6,7 @@ import {
   refreshOnExit,
   scriptedQuestion,
   firstTurnReroute,
+  mcpStatuses,
   reviewAnswer,
   resendTurn,
   turns,
@@ -518,12 +519,7 @@ for await (const line of lines) {
   if (discovery(request, configuration, reply, reject)) continue;
 
   if (request.method === 'mcpServerStatus/list') {
-    reply({
-      data: existsSync(file('answer-tools.json'))
-        ? JSON.parse(readFileSync(file('answer-tools.json'), 'utf8'))
-        : [],
-      nextCursor: null,
-    });
+    reply({ data: mcpStatuses(file), nextCursor: null });
 
     continue;
   }
@@ -1218,7 +1214,7 @@ for await (const line of lines) {
 
         finish('completed');
       } else {
-        reviewAnswer({
+        await reviewAnswer({
           mode,
           threadId: mainThreadId,
           text: readFileSync(file('review-reply.txt'), 'utf8'),

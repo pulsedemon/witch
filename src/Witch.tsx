@@ -91,6 +91,8 @@ export async function runWitch(
     jobs: handedJobs,
   }: Handover,
 ) {
+  // a listener stops SIGUSR1 from opening Node's inspector, whose notice goes straight to the terminal and breaks the frame
+  process.on('SIGUSR1', () => {});
   const timing = new StartupTiming();
   timing.mark('modules');
   let store: StateStore;
@@ -449,11 +451,12 @@ export async function runWitch(
   if (restarting) {
     // the replacement takes over this pid's snapshot directory, so no snapshot operation here may still be running
     await changes.settled();
+    // the replacement keeps this pid, so `-w` would never end the hold; any other exit ends it. awaited before restore
+    // so its writes and execve stay synchronous, leaving a closed stdout no turn to raise EPIPE
+    await stopWake();
     // execve fires no exit event; the replacement resets job reports and resumes scratch and staging
     restore();
     const id = coordinator.snapshot.conversation?.id ?? handedOver;
-    // the replacement keeps this pid, so `-w` would never end the hold; any other exit ends it
-    stopWake();
 
     process.execve!(
       process.execPath,
