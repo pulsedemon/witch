@@ -149,24 +149,35 @@ test('an unread ! command reply gives back the context it carried', async () => 
   const { coordinator, cwd } = await claudeCoordinator('hold-initial');
   const file = join(cwd, 'held.json');
 
+  /** returns the command's reply frame as the fixture held it. */
   const interrupted = async (command: string) => {
     await writeFile(file, '');
     const turn = coordinator.send(`!${command}`);
+    let held = '';
 
-    await written(file, async () =>
-      (await readFile(file, 'utf8')).includes(`<bash-input>${command}`),
-    );
+    await written(file, async () => {
+      held = await readFile(file, 'utf8');
+
+      return held.includes(`<bash-input>${command}`);
+    });
 
     await within(coordinator.interrupt(), 5000, 'interrupt');
     await within(turn, 5000, 'turn');
     await coordinator['delivery'].drained;
+
+    return held;
   };
 
   try {
     await coordinator.initialize(cwd);
     await interrupted('echo first-output');
-    // its reply carries the first command's record as context
-    await interrupted('echo second-output');
+
+    assert.ok(
+      (await interrupted('echo second-output')).includes(
+        '<bash-input>echo first-output',
+      ),
+    );
+
     // the fixture holds this turn open, so it is never awaited
     void coordinator.send('next prompt');
     const inputs = join(cwd, 'inputs.jsonl');
