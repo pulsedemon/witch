@@ -1203,3 +1203,35 @@ test('a phase request is refused with no run open and after another turn begins'
     /A phase change requires the current user turn\./,
   );
 });
+
+test('a continue decision from a run the agent starts leaves the next turn free to switch', async (t) => {
+  const { c, claude, executor, planTurn, request, options, startRun } =
+    await afterPlanning(t);
+
+  await startRun();
+  await c.send('next task');
+  assert.equal(c.snapshot.queue.length, 1);
+  const reply = await request(planTurn, 'execute');
+  assert.equal(reply.kind === 'phase' && reply.decision, 'continue');
+  let next: string | undefined;
+
+  claude.onSend = async (prompt) => {
+    if (prompt !== 'next task') return;
+
+    const turn = claude.inputs
+      .at(-1)
+      ?.context?.match(/--phase-turn ([a-f0-9-]+)/)?.[1];
+
+    const asked = await request(turn, 'execute');
+    next = asked.kind === 'phase' ? asked.decision : asked.kind;
+  };
+
+  options.onEvent({ type: 'running', running: false, run: 'completed' });
+
+  await until('the execute continuation', () =>
+    claude.inputs.at(-1)!.prompt.includes('execute phase'),
+  );
+
+  assert.equal(next, 'yield');
+  assert.equal(c.snapshot.native?.model, executor);
+});
