@@ -398,6 +398,7 @@ export class TurnRunner {
         run,
         options.workPhase,
         options.workPhase ? options.canDispatch : undefined,
+        options.phaseOrigin,
       );
     } catch (error) {
       this.host.report(error);
