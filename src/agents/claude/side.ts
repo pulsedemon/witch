@@ -21,6 +21,8 @@ export const promptless = {
   settingSources: ['user', 'project', 'local'],
   persistSession: false,
   settings: { disableAllHooks: true },
+  // leaving it unset prints a deprecation warning; the command line suits a setting with no credential
+  settingsDelivery: 'argv',
   strictMcpConfig: true,
   mcpServers: {},
 } satisfies Options;
