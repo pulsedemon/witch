@@ -1,10 +1,13 @@
 import type { ReviewHold, TurnResult } from '../../agents/types.js';
+import { errorMessage } from '../../errors.js';
 import type { Workspace } from '../../memory/workspace.js';
 import { settleMemory } from '../memory-settlement.js';
 import type { SessionLink } from '../session-link.js';
+import type { Snapshot } from '../snapshot.js';
 import type { ConversationRecord } from '../state.js';
 import type { TurnRunner } from '../turn-runner.js';
 import type { Correction } from './review.js';
+import type { Unsettled } from './review-host.js';
 import { ExpandedReviewRefusal } from './review-staging.js';
 import type { Reviewers } from './reviewers.js';
 
@@ -16,6 +19,8 @@ export interface ReviewTurnsHost {
   cancelled(): boolean;
 
   halted(): boolean;
+
+  snapshot(): Pick<Snapshot, 'phase'>;
 
   /** sets whether a failed turn holds the queue for the composer. */
   failed(failed: boolean): void;
@@ -39,8 +44,8 @@ export interface QueuedTurn {
 /** one reviewer wait of one review. */
 interface Window {
   token: object;
-  /** a prompt turn delivered its input and did not settle, so the window takes no other and its review stops. */
-  unsettled: boolean;
+  /** set once a prompt turn delivered its input and did not settle, so the window takes no other and its review stops with it. */
+  refusal?: string;
 }
 
 const reading =
@@ -103,7 +108,7 @@ export class ReviewTurns {
 
   /** runs the reviewers while the user's queued prompts go to the agent as turns; settles after its last such turn, and refuses when one delivered and did not settle. */
   private async during<T>(reviewers: () => Promise<T>): Promise<T> {
-    const window = this.token && { token: this.token, unsettled: false };
+    const window: Window | undefined = this.token && { token: this.token };
     this.window = window;
     this.wake();
     let result: T;
@@ -118,13 +123,11 @@ export class ReviewTurns {
 
     // a stop reports its own reason
     if (
-      window?.unsettled &&
+      window?.refusal &&
       !this.host.cancelled() &&
       this.token === window.token
     )
-      throw new ExpandedReviewRefusal(
-        'a prompt sent during the review did not settle',
-      );
+      throw new ExpandedReviewRefusal(window.refusal);
 
     return result;
   }
@@ -166,7 +169,7 @@ export class ReviewTurns {
       !!window &&
       window === this.window &&
       window.token === this.token &&
-      !window.unsettled
+      !window.refusal
     );
   }
 
@@ -185,18 +188,28 @@ export class ReviewTurns {
 
     if (!delivered) return false;
 
-    if (await this.settled(result)) return true;
+    const refusal = 'a prompt sent during the review did not settle';
 
-    window.unsettled = true;
+    try {
+      const done = await this.settled(result);
+
+      if (done && !('unsettled' in done)) return true;
+
+      window.refusal = done ? `${refusal}: ${done.unsettled}` : refusal;
+    } catch (error) {
+      window.refusal = `${refusal}: ${errorMessage(error)}`;
+
+      throw error;
+    }
 
     return false;
   }
 
-  /** the review's correction turn: its final answer once it and its memory publication settle, or the usage refusal of a correction whose review continues elsewhere. */
+  /** the review's correction turn: its final answer once it and its memory publication settle, what kept a completed turn from settling, or the usage refusal of a correction whose review continues elsewhere. */
   async correction(
     { instruction, report, check, continues }: Correction,
     delivered?: () => void,
-  ): Promise<string | TurnResult | undefined> {
+  ): Promise<string | TurnResult | Unsettled | undefined> {
     const turn = await this.turns.run(instruction, 'correction', {
       silent: 'correction',
       delivered,
@@ -213,33 +226,59 @@ export class ReviewTurns {
 
     const done = await this.settled(turn);
 
-    return done && (done.final ?? done.text);
+    return done && ('unsettled' in done ? done : (done.final ?? done.text));
   }
 
-  /** the turn's result once it completed and its memory publication settled. */
+  /** the turn's result once it completed and its memory publication settled, or what kept a completed turn from settling. */
   private async settled(
     done: TurnResult | undefined,
-  ): Promise<TurnResult | undefined> {
-    if (
-      done?.status !== 'completed' ||
-      this.host.cancelled() ||
-      this.host.halted() ||
-      this.host.conversation().activity
-    )
-      return;
+  ): Promise<TurnResult | Unsettled | undefined> {
+    if (done?.status !== 'completed') return;
+
+    const unsettled = await this.unsettled();
+
+    return unsettled ? { unsettled } : done;
+  }
+
+  /** publishes a completed turn's memory unless something already holds it, and names what kept the turn from settling. */
+  private async unsettled(): Promise<string | undefined> {
+    const { host } = this;
+    const unsaved = 'memory notes were left unsaved';
+
+    /** a close asks a stop too, so its phase is read first. */
+    const stopped = () =>
+      host.snapshot().phase === 'closing'
+        ? 'Witch is closing'
+        : host.cancelled()
+          ? 'a stop was asked'
+          : host.halted()
+            ? 'a failure or error is unresolved'
+            : undefined;
+
+    const before = stopped() ?? (host.conversation().activity && unsaved);
+
+    if (before) return before;
 
     const settled = await this.link.settlement.run((beside) =>
-      settleMemory(this.host.workspace(), beside),
+      settleMemory(host.workspace(), beside),
     );
 
-    if (!settled) return;
-
-    const { recovery, failure } = settled;
-
-    if (failure) this.host.notice(`Memory publication failed: ${failure}`);
+    if (settled?.failure)
+      host.notice(`Memory publication failed: ${settled.failure}`);
 
     // a stop or error during memory settlement also ends the review.
-    if (!recovery && !failure && !this.host.cancelled() && !this.host.halted())
-      return done;
+    const after = stopped();
+
+    if (after) return after;
+
+    // settlement is off outside a close only when the native session's shutdown is unconfirmed
+    if (!settled) return 'a failure or error is unresolved';
+
+    if (settled.failure) return 'memory publication failed';
+
+    if (settled.recovery)
+      return settled.recovery.kind === 'conflict'
+        ? "memory notes conflict with another conversation's"
+        : unsaved;
   }
 }
