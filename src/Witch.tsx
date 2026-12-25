@@ -91,6 +91,8 @@ export async function runWitch(
     jobs: handedJobs,
   }: Handover,
 ) {
+  // a listener stops SIGUSR1 from opening Node's inspector, whose notice goes straight to the terminal and breaks the frame
+  process.on('SIGUSR1', () => {});
   const timing = new StartupTiming();
   timing.mark('modules');
   let store: StateStore;
