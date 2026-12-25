@@ -64,6 +64,8 @@ export interface MergeCleanup {
   remote?: { name: string; url: string };
   baseTracking?: BaseTracking;
   retained?: { upstream: string; tip: string };
+  /** the merged branch's remote, read before its config goes. a base pushed by commit ID tracks nothing and pulls from it. */
+  baseRemote?: string;
   unset?: string;
   plans?: PlanRemoval;
   pull?: CheckoutProgress;
@@ -417,8 +419,9 @@ async function pullBase(
   git: Git,
   base: string,
   progress?: CheckoutProgress,
+  remote?: string,
 ): Promise<void> {
-  if (!(await fastForward(git, base, progress)))
+  if (!(await fastForward(git, base, progress, undefined, remote)))
     throw new Error(`the checkout left ${base} or changed during the fetch`);
 }
 
@@ -783,7 +786,8 @@ async function clean(
     // fetch again on the base, which can track a different remote
     progress.pull ??= { head: progress.switchHead };
 
-    if (!progress.pull.done) await pullBase(git, base, progress.pull);
+    if (!progress.pull.done)
+      await pullBase(git, base, progress.pull, progress.baseRemote);
   } catch (error) {
     failing(
       `#${number} merged: ${moved} and deleted branch ${branch}${removed}${kept && ` (${kept})`}, but ${base} didn't fast-forward`,
@@ -895,6 +899,10 @@ async function leaveBranch(
     '--git-common-dir',
   ).catch(stopped);
 
+  const remoteName = await configValue(git, `branch.${branch}.remote`).catch(
+    stopped,
+  );
+
   // a linked worktree never takes the base, which would leave the main checkout unable to switch back to it. the main
   // checkout detaches only while the base is held, rebased or bisected in a worktree, or symbolic, and keeps that
   // decision, so a retry after it lets go still detaches
@@ -920,9 +928,7 @@ async function leaveBranch(
         `refs/heads/${base}`,
       ).catch(stopped);
 
-      progress.detached =
-        upstream ||
-        `${await configValue(git, `branch.${branch}.remote`).catch(stopped)}/${base}`;
+      progress.detached = upstream || `${remoteName}/${base}`;
     }
   }
 
@@ -956,8 +962,7 @@ async function leaveBranch(
     upstream &&
     upstreamRemote &&
     upstreamRemote !== '.' &&
-    upstreamRemote !==
-      (await configValue(git, `branch.${branch}.remote`).catch(stopped))
+    upstreamRemote !== remoteName
   )
     await fetchRemote(git, upstreamRemote).catch(stopped);
 
@@ -990,9 +995,7 @@ async function leaveBranch(
 
   if (progress.detached) {
     progress.detached =
-      local && upstream
-        ? upstreamName!
-        : `${await configValue(git, `branch.${branch}.remote`).catch(stopped)}/${base}`;
+      local && upstream ? upstreamName! : `${remoteName}/${base}`;
 
     const targetRef =
       local && upstream
@@ -1019,8 +1022,9 @@ async function leaveBranch(
     }
 
     // a stacked pull request's base can exist only on the merged branch's remote, and the switch creates it from there
-    if (!current)
-      created = `refs/remotes/${await configValue(git, `branch.${branch}.remote`).catch(stopped)}/${base}`;
+    if (!current) created = `refs/remotes/${remoteName}/${base}`;
+
+    progress.baseRemote = remoteName === '.' ? undefined : remoteName;
 
     progress.switchHead =
       current ?? (await commitAt(git, `${created}^{commit}`).catch(stopped));
@@ -1128,6 +1132,8 @@ async function cleanLeft(
     const name = await configValue(git, `branch.${branch}.remote`).catch(
       stopped,
     );
+
+    progress.baseRemote = name === '.' ? undefined : name;
 
     let remote = await headRemote(
       git,
@@ -1253,7 +1259,7 @@ async function cleanLeft(
     try {
       progress.baseHead ??= await git('rev-parse', `refs/heads/${base}`);
       // new progress on each run: the base may have moved since an interrupted one, and --ff-only refuses anything else
-      await pullBase(git, base);
+      await pullBase(git, base, undefined, progress.baseRemote);
     } catch (error) {
       failing(
         `#${number} merged: ${did()}${removed}${kept && ` (${kept})`}, but ${base} didn't fast-forward`,

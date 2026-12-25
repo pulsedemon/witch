@@ -190,9 +190,8 @@ export async function fastForward(
   base: string,
   progress: CheckoutProgress = {},
   fetched?: FetchedUpstream,
+  remote?: string,
 ): Promise<boolean> {
-  if (!fetched) await fetchRemote(git);
-
   const left = (status: Repository) =>
     status.branch !== base ||
     changed(status) ||
@@ -202,8 +201,14 @@ export async function fastForward(
 
   if (left(before) || !before.commit) return false;
 
+  // a base pushed by commit ID tracks nothing, so it takes the copy on the remote its caller names
+  const from = before.upstream ? undefined : remote;
+  const upstream = from ? `refs/remotes/${from}/${base}` : `${base}@{upstream}`;
+
+  if (!fetched) await fetchRemote(git, ...(from ? ['--', from] : []));
+
   const target =
-    fetched?.target ?? (await commitAt(git, `${base}@{upstream}^{commit}`));
+    fetched?.target ?? (await commitAt(git, `${upstream}^{commit}`));
 
   const head = before.commit;
   const ahead = target !== head && (await isAncestor(git, target, head));
@@ -635,14 +640,7 @@ async function privateCheckout(
     return exists;
   };
 
-  return {
-    working,
-    prepare,
-    disabled,
-    root,
-    tree,
-    run,
-  };
+  return { working, prepare, disabled, root, tree, run };
 }
 
 /** preparing can veto before Git takes ref locks. defer prepared until the published index matches the files. */
