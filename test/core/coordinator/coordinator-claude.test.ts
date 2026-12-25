@@ -145,6 +145,50 @@ test('a held ! command interrupted before Claude Code read it runs once', async 
   }
 });
 
+test('an unread ! command reply gives back the context it carried', async () => {
+  const { coordinator, cwd } = await claudeCoordinator('hold-initial');
+  const file = join(cwd, 'held.json');
+
+  const interrupted = async (command: string) => {
+    await writeFile(file, '');
+    const turn = coordinator.send(`!${command}`);
+
+    await written(file, async () =>
+      (await readFile(file, 'utf8')).includes(`<bash-input>${command}`),
+    );
+
+    await within(coordinator.interrupt(), 5000, 'interrupt');
+    await within(turn, 5000, 'turn');
+    await coordinator['delivery'].drained;
+  };
+
+  try {
+    await coordinator.initialize(cwd);
+    await interrupted('echo first-output');
+    // its reply carries the first command's record as context
+    await interrupted('echo second-output');
+    // the fixture holds this turn open, so it is never awaited
+    void coordinator.send('next prompt');
+    const inputs = join(cwd, 'inputs.jsonl');
+
+    await written(inputs, async () =>
+      (await readFile(inputs, 'utf8')).includes('next prompt'),
+    );
+
+    const { context } = await typedSend(cwd);
+
+    for (const output of ['first-output', 'second-output'])
+      assert.equal(
+        context.split(
+          `<bash-input>echo ${output}</bash-input>\n<bash-stdout>${output}\n</bash-stdout>`,
+        ).length,
+        2,
+      );
+  } finally {
+    await coordinator.close();
+  }
+});
+
 for (const [entry, route, failures] of [
   ['initial', 'reconnect', 1],
   ['initial', 'switch', 1],
