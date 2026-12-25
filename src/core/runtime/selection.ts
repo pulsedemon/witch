@@ -2,8 +2,14 @@ import { randomUUID } from 'node:crypto';
 import type { AgentSession } from '../../agents/types.js';
 import { Refusal } from '../../errors.js';
 import type { SwitchHost } from '../runtime-switch.js';
+import type { ConversationRecord } from '../state.js';
 import { phaseRoom, phaseTarget, type WorkPhase } from './balancing.js';
-import { modelEffort, row, type ModelSelection } from './models.js';
+import {
+  longContext,
+  modelEffort,
+  row,
+  type ModelSelection,
+} from './models.js';
 
 /** refused before any native change, so the turn can still run on the current model. */
 export class PhaseIneligible extends Refusal {}
@@ -23,9 +29,12 @@ export async function applyModel(
 
   // a refusal fallback's model is transient, so /clear returns to the one before it. a runtime's first visit
   // has no prior choice, and an empty model lets /clear start on its native default
+  // a live phase keeps the window the session was selected at, which its bare report can't name. a staged handoff
+  // has no live session of this runtime yet, so it keeps the saved model
   const priorModel = previous
     ? previous.modelBeforeFallback ||
       session.info.modelBeforeFallback ||
+      (current && selectedModel(session, previous)) ||
       previous.model ||
       session.info.model
     : '';
@@ -46,7 +55,7 @@ export async function applyModel(
   if (
     current &&
     id !== session.info.model &&
-    id !== session.info.model + '[1m]' &&
+    selectedModel(session, previous) !== id &&
     (session.usage.account?.identity !==
       host.snapshot().accounts[agent]?.identity ||
       !phaseRoom(session.usage.account, selection, Date.now()) ||
@@ -54,7 +63,7 @@ export async function applyModel(
   )
     throw new PhaseIneligible('The phase change is no longer eligible.');
 
-  const before = session.info.model;
+  const before = selectedModel(session, previous);
   // Codex can't clear an effort, so a rollback with no override restores the native one explicitly
   const beforeEffort = session.info.effort ?? session.info.nativeEffort;
   const beforeWindow = session.info.contextWindow;
@@ -103,6 +112,34 @@ export async function applyModel(
   };
 }
 
+/**
+ * the id that reselects the session's model at the window it was selected at, which a bare Claude report can't name.
+ * the `[1m]` id a reconnect would apply counts while no fallback has replaced it.
+ */
+export function selectedModel(
+  session: AgentSession,
+  saved:
+    | Pick<
+        ConversationRecord['sessions'][string],
+        'automatic' | 'model' | 'requestedModel' | 'modelBeforeFallback'
+      >
+    | undefined,
+): string {
+  const { agent, model, modelBeforeFallback } = session.info;
+
+  if (agent !== 'claude' || model.endsWith('[1m]')) return model;
+
+  const chosen = saved?.automatic
+    ? (saved.automatic.model ?? saved.model)
+    : saved?.requestedModel;
+
+  return chosen === longContext(model) &&
+    !saved?.modelBeforeFallback &&
+    !modelBeforeFallback
+    ? chosen
+    : model;
+}
+
 export function phaseChoice(
   host: SwitchHost,
   phase: WorkPhase,
@@ -125,21 +162,21 @@ export function phaseChoice(
   )
     return;
 
+  // a session selected at 1M keeps 1M on the phase model's `[1m]` form, even when only the effort changes.
+  // a native 1M window carries over only to another model, since a bare same-model write keeps Claude's cached reading
+  if (
+    agent === 'claude' &&
+    (selectedModel(session, conversation.sessions[agent]).endsWith('[1m]') ||
+      (choice.id !== id && (session.usage.contextWindow ?? 0) >= 1_000_000))
+  )
+    return { ...choice, automatic: true, id: longContext(choice.id) };
+
   if (choice.id === id) return { ...choice, automatic: true };
 
   // a phase model never shrinks the window the conversation runs on
-  const manual = conversation.sessions[agent]?.contextWindow;
-  const current = session.usage.contextWindow;
-
-  if (agent === 'claude') {
-    // a session already at 1M, by id or natively, keeps 1M on the phase model's `[1m]` form
-    if (
-      manual === 'maximum' ||
-      id.endsWith('[1m]') ||
-      (current !== undefined && current >= 1_000_000)
-    )
-      return { ...choice, automatic: true, id: choice.id + '[1m]' };
-  } else {
+  if (agent !== 'claude') {
+    const manual = conversation.sessions[agent]?.contextWindow;
+    const current = session.usage.contextWindow;
     const windows = row(agent, choice.id, snapshot)?.contextWindows;
     const capacity = manual === 'maximum' ? windows?.maximum : windows?.default;
 
