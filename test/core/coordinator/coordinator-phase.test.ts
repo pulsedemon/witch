@@ -1182,7 +1182,9 @@ test('an execute request from a run that ends unfinished is canceled', async (t)
 });
 
 test('a phase request is refused with no run open and after another turn begins', async (t) => {
-  const { c, request, planTurn, startRun, options } = await afterPlanning(t);
+  const { c, claude, request, planTurn, startRun, options } =
+    await afterPlanning(t);
+
   const idle = await request(planTurn, 'execute');
   assert.equal(idle.kind, 'error');
 
@@ -1195,6 +1197,13 @@ test('a phase request is refused with no run open and after another turn begins'
   options.onEvent({ type: 'running', running: false, run: 'completed' });
   await until('the run end', () => c.snapshot.nativeRunning === false);
   await c.send('unrelated request');
+
+  // send returns once the prompt is queued behind a running drain, before its turn begins
+  await until(
+    'the unrelated turn',
+    () => claude.inputs.at(-1)!.prompt === 'unrelated request',
+  );
+
   const later = await request(planTurn, 'execute');
   assert.equal(later.kind, 'error');
 
