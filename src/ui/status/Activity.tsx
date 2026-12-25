@@ -35,13 +35,16 @@ export function Activity({
   /** the native agent started the run itself, so Escape can't stop it */
   own?: boolean;
 }) {
+  // the labels read the wall clock while rendering, which the React Compiler would cache
+  'use no memo';
+
   const [verb] = useState(
     () => verbs[Math.floor(Math.random() * verbs.length)]!,
   );
 
   const step = useTick(spinRate);
   const [start] = useState(step);
-  const now = (step * 1000) / spinRate;
+  const now = Date.now();
   const frame = frames[(step - start) % frames.length];
 
   return (
