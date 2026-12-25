@@ -5,6 +5,7 @@ import { png } from '../../fixtures/png.js';
 import { test, type TestContext } from 'vitest';
 import assert from 'node:assert/strict';
 import { notices } from '../../fixtures/coordinator.js';
+import { until } from '../../fixtures/within.js';
 import { harness } from '../../fixtures/review-harness.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { models } from '../../fixtures/coordinator-exhaustion.js';
@@ -1094,3 +1095,152 @@ for (const [name, { turns, decisions, moved }] of Object.entries(recoveries))
       );
     }
   });
+
+/** plans on the planner model and returns startRun, which opens the agent's own run the way a reviewer's report starts one after the turn. */
+async function afterPlanning(t: TestContext) {
+  const f = await setup(t);
+  const { h, c, claude, planner, executor } = f;
+  const seen: (string | undefined)[] = [];
+  let planTurn: string | undefined;
+
+  const request = async (turn: string | undefined, phase: 'plan' | 'execute') =>
+    callControl(
+      await h.binding(),
+      { kind: 'phase', turn: turn!, phase },
+      undefined,
+      undefined,
+      true,
+    );
+
+  claude.onSend = async (prompt) => {
+    seen.push(c.snapshot.native?.model);
+
+    const turn = claude.inputs
+      .at(-1)
+      ?.context?.match(/--phase-turn ([a-f0-9-]+)/)?.[1];
+
+    if (prompt === 'plan only') {
+      const reply = await request(turn, 'plan');
+      assert.equal(reply.kind === 'phase' && reply.decision, 'yield');
+    } else if (prompt.includes('plan phase')) planTurn = turn;
+  };
+
+  await c.send('plan only');
+  assert.deepEqual(seen, [executor, planner]);
+  assert.ok(planTurn);
+  const { options } = claude.sessions.at(-1)!;
+
+  const startRun = async () => {
+    options.onEvent({ type: 'running', running: true });
+    await until('the run', () => c.snapshot.nativeRunning === true);
+  };
+
+  return {
+    ...f,
+    seen,
+    planTurn,
+    sent: claude.inputs.length,
+    request,
+    options,
+    startRun,
+  };
+}
+
+test('an execute request from a run the agent starts after the planning turn switches once that run completes', async (t) => {
+  const { claude, executor, seen, sent, planTurn, request, options, startRun } =
+    await afterPlanning(t);
+
+  await startRun();
+  const reply = await request(planTurn, 'execute');
+  assert.equal(reply.kind === 'phase' && reply.decision, 'yield');
+  assert.equal(claude.inputs.length, sent);
+  options.onEvent({ type: 'running', running: false, run: 'completed' });
+
+  await until('the execute continuation', () =>
+    claude.inputs.at(-1)!.prompt.includes('execute phase'),
+  );
+
+  assert.equal(seen.at(-1), executor);
+  assert.equal(claude.inputs.length, sent + 1);
+});
+
+test('an execute request from a run that ends unfinished is canceled', async (t) => {
+  const { c, claude, planner, sent, request, planTurn, options, startRun } =
+    await afterPlanning(t);
+
+  await startRun();
+  const reply = await request(planTurn, 'execute');
+  assert.equal(reply.kind === 'phase' && reply.decision, 'yield');
+  options.onEvent({ type: 'running', running: false, run: 'unfinished' });
+
+  await until('the cancellation', () =>
+    notices(c).includes('Canceled pending execute switch.'),
+  );
+
+  assert.equal(claude.inputs.length, sent);
+  assert.equal(c.snapshot.native?.model, planner);
+});
+
+test('a phase request is refused with no run open and after another turn begins', async (t) => {
+  const { c, claude, request, planTurn, startRun, options } =
+    await afterPlanning(t);
+
+  const idle = await request(planTurn, 'execute');
+  assert.equal(idle.kind, 'error');
+
+  assert.match(
+    idle.kind === 'error' ? idle.message : '',
+    /This turn can no longer change phase\./,
+  );
+
+  await startRun();
+  options.onEvent({ type: 'running', running: false, run: 'completed' });
+  await until('the run end', () => c.snapshot.nativeRunning === false);
+  await c.send('unrelated request');
+
+  // send returns once the prompt is queued behind a running drain, before its turn begins
+  await until(
+    'the unrelated turn',
+    () => claude.inputs.at(-1)!.prompt === 'unrelated request',
+  );
+
+  const later = await request(planTurn, 'execute');
+  assert.equal(later.kind, 'error');
+
+  assert.match(
+    later.kind === 'error' ? later.message : '',
+    /A phase change requires the current user turn\./,
+  );
+});
+
+test('a continue decision from a run the agent starts leaves the next turn free to switch', async (t) => {
+  const { c, claude, executor, planTurn, request, options, startRun } =
+    await afterPlanning(t);
+
+  await startRun();
+  await c.send('next task');
+  assert.equal(c.snapshot.queue.length, 1);
+  const reply = await request(planTurn, 'execute');
+  assert.equal(reply.kind === 'phase' && reply.decision, 'continue');
+  let next: string | undefined;
+
+  claude.onSend = async (prompt) => {
+    if (prompt !== 'next task') return;
+
+    const turn = claude.inputs
+      .at(-1)
+      ?.context?.match(/--phase-turn ([a-f0-9-]+)/)?.[1];
+
+    const asked = await request(turn, 'execute');
+    next = asked.kind === 'phase' ? asked.decision : asked.kind;
+  };
+
+  options.onEvent({ type: 'running', running: false, run: 'completed' });
+
+  await until('the execute continuation', () =>
+    claude.inputs.at(-1)!.prompt.includes('execute phase'),
+  );
+
+  assert.equal(next, 'yield');
+  assert.equal(c.snapshot.native?.model, executor);
+});

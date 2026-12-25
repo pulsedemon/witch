@@ -17,7 +17,10 @@ import type {
 import { unreadAfterBackgroundExhaustion } from '../agents/types.js';
 import { errorMessage, Refusal } from '../errors.js';
 import { endActivity, type Activity } from './activity.js';
-import { taskActivity } from './coordination/coordination-state.js';
+import {
+  runningOnItsOwn,
+  taskActivity,
+} from './coordination/coordination-state.js';
 import {
   handoff,
   HandoffReplies,
@@ -483,7 +486,8 @@ export class RuntimeSwitch {
       snapshot.pendingCompaction ||
       snapshot.sourceReserved ||
       snapshot.requests.length ||
-      (phase && own && snapshot.phase === 'running'
+      (phase &&
+      ((own && snapshot.phase === 'running') || runningOnItsOwn(snapshot))
         ? taskActivity(snapshot).running ||
           (conversation.agent !== 'codex' && host.session()?.backgroundActive)
         : this.backgroundBusy)
