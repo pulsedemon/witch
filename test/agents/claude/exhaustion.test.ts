@@ -403,6 +403,36 @@ test('background work from an automatic review does not switch the parent runtim
   }
 });
 
+test('background work after a /review continuation reports its exhaustion', async () => {
+  const f = await background();
+
+  try {
+    await f.emit(idle);
+    await f.turn;
+
+    const continued = f.session.send('review', {
+      purpose: 'review-continuation',
+    });
+
+    const uuid = (await f.child.inputs(2))[1]!.uuid!;
+    await f.emit(lifecycle(uuid, 'started'), result('Reviewed.', [uuid]), idle);
+    await continued;
+    await f.emit(state('running'), limit(), failed, idle);
+
+    assert.deepEqual(
+      f.events.filter((event) => event.type === 'exhausted'),
+      [
+        {
+          type: 'exhausted',
+          limit: { window: '7D', resetsAt: week.resetsAt },
+        },
+      ],
+    );
+  } finally {
+    await f.session.close();
+  }
+});
+
 test('a fresh connection cannot switch from an unsolicited background rejection', async () => {
   const f = await scriptedFixture('background');
   const { events, emit } = f;
