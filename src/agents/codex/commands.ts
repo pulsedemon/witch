@@ -187,16 +187,6 @@ export class CodexCommands {
     entry.done = true;
 
     if (familiars.length) {
-      // the brew keeps its native result until Witch asks for its termination: a shell can exit by itself while close still lists it
-      this.publish(
-        entry,
-        entry.terminating
-          ? 'stopped'
-          : item.status === 'completed'
-            ? 'completed'
-            : 'failed',
-      );
-
       const stopped =
         this.closing ||
         entry.interrupted ||
@@ -217,6 +207,16 @@ export class CodexCommands {
           failure,
         );
       }
+
+      // the brew keeps its native result until Witch asks for its termination: a shell can exit by itself while close still lists it
+      this.publish(
+        entry,
+        entry.terminating
+          ? 'stopped'
+          : item.status === 'completed'
+            ? 'completed'
+            : 'failed',
+      );
 
       // the parent reads a real exit from Codex's record, and once read its process id can be reused.
       // codex never lists an exited record, so skipping terminal collection also spares a list read
@@ -350,10 +350,10 @@ export class CodexCommands {
     for (const [key, entry] of this.entries) {
       const familiars = admitted(entry.familiars);
 
+      for (const familiar of familiars) familiar.end('stopped');
+
       // a brew that already reported its exit has ended
       if (!entry.done) this.publish(entry, 'stopped');
-
-      for (const familiar of familiars) familiar.end('stopped');
 
       // an ended plan review stays until the stream closes, since a buffered record can still contradict its exit
       if (!entry.done || !familiars.some(({ planReview }) => planReview))

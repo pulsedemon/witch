@@ -105,17 +105,11 @@ export function updateBackgroundActivity(
           ({ id }) => id !== command.id,
         ),
       },
-      // its familiars' rows cover a command that launched any: a familiar's wrapper exits with that familiar's result a
-      // moment after its last report. only a failure or stop after they all completed adds a row
-      rows:
-        !familiars.length ||
-        (command.status !== 'completed' &&
-          state.subagents.every(
-            ({ id, status }) =>
-              status === 'completed' || !familiars.includes(id),
-          ))
-          ? [brewRow(`Brew ${command.status}`, command.status === 'failed')]
-          : [],
+      // a command that launched familiars leaves its end to their rows: a familiar's wrapper exits a moment after its
+      // last report, and that exit can't be told from the end of a script that outlived its familiars
+      rows: familiars.length
+        ? []
+        : [brewRow(`Brew ${command.status}`, command.status === 'failed')],
     };
   }
 

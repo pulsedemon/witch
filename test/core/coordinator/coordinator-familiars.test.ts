@@ -436,16 +436,19 @@ test('a reported familiar stands in for its brew while it runs and retitles obse
       ['server'],
     );
 
-    assert.partialDeepStrictEqual(coordinator.snapshot.items.at(-1), {
-      title: 'Brew failed  review',
-      failed: true,
-    });
+    // its familiar's rows cover its end
+    assert.equal(
+      coordinator.snapshot.items.some(({ title }) =>
+        title?.startsWith('Brew failed'),
+      ),
+      false,
+    );
   } finally {
     await coordinator.close();
   }
 });
 
-test('a command that launched a familiar adds a brew row of its own only when it fails or stops after that familiar completed', async () => {
+test('a command that launched a familiar adds no start or end row of its own, whichever of the two ends first or when its session closes', async () => {
   const { coordinator, a } = await unitFixture();
   const emit = a.sessions[0]!.options.onEvent;
 
@@ -497,7 +500,7 @@ test('a command that launched a familiar adds a brew row of its own only when it
       coordinator.snapshot.items.flatMap(({ title }) =>
         title?.startsWith('Brew') ? [title] : [],
       ),
-      ['Brew stopped  outliving'],
+      [],
     );
   } finally {
     await coordinator.close();
