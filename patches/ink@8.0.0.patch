@@ -228,3 +228,26 @@ index 10a94568e2e9fc005dd383babf36456cb31ef572..9e868b58976f7ed60901550bfcf143c3
          return {
              output: generatedOutput,
              height: output.length,
+diff --git a/build/render-node-to-output.js b/build/render-node-to-output.js
+index 6f48cd03d15de0f56aed72978579acea84f473ee..b3b3de7e126b27e8c7ad137bd4c49116ce386f20 100644
+--- a/build/render-node-to-output.js
++++ b/build/render-node-to-output.js
+@@ -1,7 +1,7 @@
+-import widestLine from 'widest-line';
+ import indentString from 'indent-string';
+ import Yoga from 'yoga-layout';
+ import wrapText from './wrap-text.js';
++import measureText from './measure-text.js';
+ import getMaxWidth from './get-max-width.js';
+ import squashTextNodes from './squash-text-nodes.js';
+ import renderBorder from './render-border.js';
+@@ -88,7 +88,8 @@ const renderNodeToOutput = (node, output, options) => {
+     if (node.nodeName === 'ink-text') {
+         let text = squashTextNodes(node);
+         if (text.length > 0) {
+-            const currentWidth = widestLine(text);
++            // layout already cached this text's width, so a frame doesn't segment every line again
++            const currentWidth = measureText(text).width;
+             const maxWidth = getMaxWidth(yogaNode);
+             if (currentWidth > maxWidth) {
+                 const textWrap = node.style.textWrap ?? 'wrap';
