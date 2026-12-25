@@ -483,3 +483,76 @@ test('a conflict repair cut off by a restart before its base tip could be read r
     { url: s.pullRequest().url, commit: head(1), base: 'main' },
   ]);
 });
+
+const stalled = (local: string) =>
+  `Witch didn't repair the conflict on #7: the checkout is at ${local}, not the pull request head ${head(1)}, after an earlier repair attempt. Push or undo its local commits with a prompt.`;
+
+test('a conflict repair stopped after its merge commit is reported once as the base advances, and not repeated', async (t) => {
+  const s = await setup(t);
+  const gate = new TurnGate();
+  s.x.a.gate = gate;
+  s.observe(s.read());
+  await within(gate.entered, 5000, 'repair');
+  s.observe({ ...s.read(), commit: head(9) });
+  await s.c.interrupt();
+  await s.idle();
+  s.x.a.gate = undefined;
+  s.observe({ ...s.read({}, undefined, 'f01'), commit: head(9) });
+  await s.c.send('next prompt');
+  await s.afterAutomatic(() => s.notices().includes(stalled(head(9))));
+  s.observe({ ...s.read({}, undefined, 'f02'), commit: head(9) });
+  await s.c.send('another prompt');
+  await s.idle();
+  assert.equal(s.repairs().length, 1);
+
+  assert.equal(
+    s.notices().filter((text) => text.startsWith("Witch didn't repair")).length,
+    1,
+  );
+});
+
+test("a repair's review and a read from before its push are not reported as a stalled repair", async (t) => {
+  const s = await setup(t);
+  const reviewing = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const follow = 'Continue the task that requested /review';
+
+  vi.spyOn(s.c, 'review').mockImplementation(async () => {
+    reviewing.resolve();
+    await finish.promise;
+
+    return true;
+  });
+
+  s.x.a.onSend = async (prompt) => {
+    if (prompt.startsWith(repairPrefix)) {
+      await s.requestReview();
+      s.observe({ ...s.read(), commit: head(9) });
+    }
+  };
+
+  s.observe(s.read());
+  await reviewing.promise;
+  assert.equal(s.c.repair.ready(), false, 'while its review runs');
+  let reads = 0;
+
+  s.c.repair.setRefresh(async () => {
+    reads++;
+    s.observe(s.read({ commit: head(9), mergeable: 'MERGEABLE' }));
+  });
+
+  finish.resolve();
+
+  await s.afterAutomatic(() =>
+    s.x.a.inputs.some(({ prompt }) => prompt.startsWith(follow)),
+  );
+
+  await s.quiet();
+  assert.equal(reads, 1, 'the read from before the push');
+
+  assert.ok(
+    !s.notices().some((text) => text.startsWith("Witch didn't repair")),
+  );
+
+  assert.equal(s.repairs().length, 1);
+});

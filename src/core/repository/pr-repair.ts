@@ -430,7 +430,8 @@ export class PullRequestRepair {
 
   /**
    * a conflict goes first, then failed checks, then a blocked merge. the latest read must still conflict at the recorded
-   * head, so a conflict kept through an `UNKNOWN` read isn't repaired.
+   * head, so a conflict kept through an `UNKNOWN` read isn't repaired. a checkout off that head after an attempt that is
+   * no longer running or under review is `stalled`, the reason the repair can't run again.
    */
   private candidate() {
     const owned = this.owned();
@@ -446,8 +447,24 @@ export class PullRequestRepair {
       current.url === conflict.pullRequest.url &&
       current.commit === conflict.pullRequest.commit;
 
-    if (conflicting && (!this.refresh || repository.commit !== current.commit))
-      return;
+    if (conflicting && !this.refresh) return;
+
+    let stalled: string | undefined;
+
+    if (conflicting && repository.commit !== current.commit) {
+      const key = conflictKey(conflict.pullRequest);
+
+      if (
+        !repository.commit ||
+        this.executing ||
+        this.reviewBinding() ||
+        this.declined.has(key) ||
+        !record.conflictRepairs?.some((saved) => conflictKey(saved) === key)
+      )
+        return;
+
+      stalled = `the checkout is at ${repository.commit}, not the pull request head ${current.commit}, after an earlier repair attempt. Push or undo its local commits with a prompt.`;
+    }
 
     const blocked = (record.blockedRepairs ?? []).map(blockedKey);
 
@@ -464,8 +481,9 @@ export class PullRequestRepair {
     });
 
     const repair: Repair | undefined = conflicting
-      ? !this.declined.has(conflictKey(conflict.pullRequest)) &&
-        !record.conflictRepairs?.some((saved) => attempted(saved, conflict))
+      ? stalled ||
+        (!this.declined.has(conflictKey(conflict.pullRequest)) &&
+          !record.conflictRepairs?.some((saved) => attempted(saved, conflict)))
         ? {
             owner: record.id,
             claim: claim.id,
@@ -493,6 +511,7 @@ export class PullRequestRepair {
         record,
         id: JSON.stringify([repairKeys(repair), repair.pullRequest.commit]),
         repair,
+        stalled,
       };
   }
 
@@ -548,9 +567,11 @@ export class PullRequestRepair {
     if (!latest) return false;
 
     repair = latest.repair;
+    // only after the fresh read: one from before a repair's push still shows the head it replaced
+    const reason = refusal ?? latest.stalled;
 
-    if (refusal !== undefined) {
-      this.decline(record, repair, refusal);
+    if (reason !== undefined) {
+      this.decline(record, repair, reason);
 
       return false;
     }
