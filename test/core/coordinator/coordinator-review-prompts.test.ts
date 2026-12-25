@@ -4,6 +4,7 @@ import { NativeStopTimeout } from '../../../src/agents/shutdown.js';
 import type { TurnResult } from '../../../src/agents/types.js';
 import type { Workspace } from '../../../src/memory/workspace.js';
 import { ReviewTurns } from '../../../src/core/review/review-turns.js';
+import type { ReviewTurnsHost } from '../../../src/core/review/review-turns.js';
 import type { ConversationRecord } from '../../../src/core/state.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { git } from '../../fixtures/coordination.js';
@@ -437,10 +438,13 @@ test("a prompt sent while a typed /review's reviewers run waits for it", async (
   assert.ok(h.notice('Review finished'));
 });
 
-/** a ReviewTurns over stand-ins, with the prompt turns it started. */
-function turns() {
+/** a ReviewTurns over stand-ins, with the prompt turns it started; `settle` stands in for a turn's memory publication and `result` is what each turn returns. */
+function turns(
+  host: Partial<ReviewTurnsHost> = {},
+  settle: () => Promise<unknown> = async () => ({}),
+  result: TurnResult = { status: 'completed', text: '' },
+) {
   const state = { ready: true, ran: [] as string[], operations: 0 };
-  const completed: TurnResult = { status: 'completed', text: '' };
 
   const reviewTurns = new ReviewTurns(
     {
@@ -448,6 +452,7 @@ function turns() {
       workspace: () => ({ isDirty: async () => false }) as Workspace,
       cancelled: () => false,
       halted: () => false,
+      snapshot: () => ({ phase: 'running' }),
       failed: () => {},
       notice: () => {},
       report: (error) => {
@@ -458,9 +463,10 @@ function turns() {
         await operation();
       },
       held: () => undefined,
+      ...host,
     },
-    { run: async () => completed },
-    { settlement: { run: async () => ({}) } } as never,
+    { run: async () => result },
+    { settlement: { run: settle } } as never,
     {
       ready: () => state.ready,
       run: async () => {
@@ -468,7 +474,7 @@ function turns() {
         state.ready = false;
         state.ran.push(`review ${state.operations}`);
 
-        return { delivered: true, result: completed };
+        return { delivered: true, result };
       },
     },
   );
@@ -535,4 +541,124 @@ test('a prompt held while a prompt turn could not start is answered on the next 
     reviewers.resolve('done');
     await running;
   });
+});
+
+const unsaved = 'memory notes were left unsaved';
+const unpublished = async () => assert.fail('memory was published');
+
+const unsettled: [string, string, ...Parameters<typeof turns>][] = [
+  [
+    'a stop that also failed the turn',
+    'a stop was asked',
+    { cancelled: () => true, halted: () => true },
+    unpublished,
+  ],
+  [
+    'an error',
+    'a failure or error is unresolved',
+    { halted: () => true },
+    unpublished,
+  ],
+  [
+    'notes its turn left unsaved',
+    unsaved,
+    { conversation: () => ({ activity: {} }) as ConversationRecord },
+    unpublished,
+  ],
+  [
+    'notes its publication left unsaved',
+    unsaved,
+    {},
+    async () => ({ recovery: { kind: 'pending' } }),
+  ],
+  [
+    'a close, which also asks a stop',
+    'Witch is closing',
+    { cancelled: () => true, snapshot: () => ({ phase: 'closing' }) },
+    unpublished,
+  ],
+  [
+    'settlement turned off with no error published',
+    'a failure or error is unresolved',
+    {},
+    async () => undefined,
+  ],
+];
+
+for (const [condition, reason, ...stand] of unsettled)
+  test(`a completed correction turn names ${condition} as what kept it from settling`, async () => {
+    const { reviewTurns } = turns(...stand);
+
+    assert.deepEqual(
+      await reviewTurns.correction({ instruction: '', report: '' }),
+      { unsettled: reason },
+    );
+  });
+
+for (const [ended, status] of [
+  ['failed', 'failed'],
+  ['was interrupted', 'interrupted'],
+] as const)
+  test(`a correction turn that replied and ${ended} names nothing that kept it from settling`, async () => {
+    const { reviewTurns } = turns({}, unpublished, {
+      status,
+      text: 'replied',
+      final: 'replied',
+    });
+
+    assert.equal(
+      await reviewTurns.correction({ instruction: '', report: '' }),
+      undefined,
+    );
+  });
+
+test('a correction turn whose memory settlement throws fails with that error', async () => {
+  const stuck = new Error('memory is stuck in a rebase');
+
+  const { reviewTurns } = turns({}, async () => {
+    throw stuck;
+  });
+
+  await assert.rejects(
+    reviewTurns.correction({ instruction: '', report: '' }),
+    stuck,
+  );
+});
+
+/** a review's reviewer wait, during which the stand-in queue's one prompt goes as a turn. */
+const reviewerWait = (reviewTurns: ReviewTurns) =>
+  reviewTurns.operation(async () => {
+    await reviewTurns
+      .reviewers({ run: async () => tick() } as never)
+      .run({} as never);
+  });
+
+test('a completed prompt turn stops the review with what kept it from settling', async () => {
+  const { reviewTurns } = turns({}, async () => ({
+    recovery: { kind: 'conflict' },
+  }));
+
+  await assert.rejects(reviewerWait(reviewTurns), {
+    message:
+      "a prompt sent during the review did not settle: memory notes conflict with another conversation's",
+  });
+});
+
+test('a prompt turn whose memory settlement throws stops the review with that error and still reports it', async () => {
+  const stuck = new Error('memory is stuck in a rebase');
+  const reported: unknown[] = [];
+
+  const { reviewTurns } = turns(
+    { report: (error) => reported.push(error) },
+    async () => {
+      throw stuck;
+    },
+  );
+
+  await assert.rejects(reviewerWait(reviewTurns), {
+    message:
+      'a prompt sent during the review did not settle: memory is stuck in a rebase',
+  });
+
+  assert.deepEqual(reported, [stuck]);
 });

@@ -50,8 +50,8 @@ function launch(
     else requests.record(message);
   });
 
-  const reached = (name: string) =>
-    markers.received((event) => event === name, name);
+  const reached = (name: string, signal?: AbortSignal) =>
+    markers.received((event) => event === name, signal ?? name);
 
   return Object.assign(child, {
     reached,
@@ -72,16 +72,20 @@ function launch(
       return latest()!;
     },
     /** wait for the first append before subscribing to the file's inode. reconnects share the log. */
-    async inputs(count: number) {
-      await reached('inputs.jsonl');
+    async inputs(count: number, signal?: AbortSignal) {
+      await reached('inputs.jsonl', signal);
       const path = join(cwd, 'inputs.jsonl');
       let messages: SDKUserMessage[] = [];
 
-      await written(path, async () => {
-        messages = (await jsonLines(path)) as SDKUserMessage[];
+      await written(
+        path,
+        async () => {
+          messages = (await jsonLines(path)) as SDKUserMessage[];
 
-        return messages.length >= count;
-      });
+          return messages.length >= count;
+        },
+        signal,
+      );
 
       assert.equal(messages.length, count);
 
@@ -297,7 +301,7 @@ export function frameWriter(
     let wake = null as NodeJS.ErrnoException | null;
 
     try {
-      // the directory watcher can miss the rename on macOS, so the marker file and IPC wake the child too.
+      // the child wakes on this message as well as on the append `writeMarker` just made.
       // it reads each frame file once, so a failed wake only matters when the barrier below fails too.
       if (child.connected)
         await new Promise<void>((resolve) => {

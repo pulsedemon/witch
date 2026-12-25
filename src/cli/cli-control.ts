@@ -247,6 +247,7 @@ function controlAction(
           summary: values.summary,
           aliases: values.alias,
         },
+        ...(values['runner-up'] && { runnersUp: values['runner-up'] }),
       };
 
     case 'release':
@@ -417,6 +418,7 @@ export function parseCommand(args = process.argv.slice(2)) {
     'with-claim',
     'reference',
     'selection',
+    'runner-up',
     'message',
     'to',
     'of',
@@ -520,6 +522,9 @@ export function parseCommand(args = process.argv.slice(2)) {
 
   if (values.recommend === undefined && values.selection !== undefined)
     throw new Error('--selection requires --recommend.');
+
+  if (values.recommend === undefined && values['runner-up'])
+    throw new Error('--runner-up requires --recommend.');
 
   const asking = values.ask !== undefined || values.answer !== undefined;
 

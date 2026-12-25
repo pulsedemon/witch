@@ -15,7 +15,7 @@ import {
 } from './codex-turns.mjs';
 import { peerAnswer } from './peer-answer.mjs';
 import { discovery, replyOpened } from './codex-permissions.mjs';
-import { marker, watchMarkerWrites } from './native-markers.mjs';
+import { marker } from './native-markers.mjs';
 import { clearInterval, setInterval, setTimeout } from 'node:timers';
 import process from 'node:process';
 import readline from 'node:readline';
@@ -372,8 +372,6 @@ const scriptedFrames = [
   'compaction',
   'initial-account',
 ].includes(mode);
-
-if (scriptedFrames || process.channel || familiar) watchMarkerWrites();
 
 if (scriptedFrames)
   void (async () => {

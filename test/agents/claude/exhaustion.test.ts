@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { scriptedFixture } from '../../fixtures/claude-adapter.js';
 import { writeMarker } from '../../fixtures/codex-markers.js';
-import { within } from '../../fixtures/within.js';
+import { unlessAborted, within } from '../../fixtures/within.js';
 import {
   background,
   lifecycle,
@@ -333,17 +333,19 @@ test('unverified waiting input stays failed without a speculative replay', async
   }
 });
 
-test('an exit with unverified waiting input keeps its end reason and stderr without naming usage', async () => {
-  const f = await background();
+test('an exit with unverified waiting input keeps its end reason and stderr without naming usage', async ({
+  signal,
+}) => {
+  const f = await background(true, signal);
 
   try {
     await f.emit(idle);
     await f.turn;
     await f.emit(state('running'));
     const next = f.session.send('uncertain request');
-    await f.child.inputs(2);
+    await f.child.inputs(2, signal);
     await writeMarker(f.cwd, 'exit-now');
-    const outcome = await within(next, 3000, 'exit with unverified input');
+    const outcome = await unlessAborted(next, signal);
     assert.equal(outcome.status, 'failed');
 
     assert.match(

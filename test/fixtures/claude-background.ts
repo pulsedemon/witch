@@ -57,7 +57,7 @@ export async function runInit(
   return { ...init, session_id, user_message_uuids };
 }
 
-export async function background(sessionState = true) {
+export async function background(sessionState = true, signal?: AbortSignal) {
   const { events, record, received } = eventLog<AgentEvent>();
   let listener: ((event: AgentEvent) => void) | undefined;
 
@@ -74,6 +74,7 @@ export async function background(sessionState = true) {
     f.cwd,
     (name) => events.some(reportsMarker(name)),
     f.child,
+    signal,
   );
 
   let completions = 0;
@@ -88,6 +89,7 @@ export async function background(sessionState = true) {
     sessionState
       ? reportsMarker('result-1')
       : (e) => e.type === 'text' && e.text === 'Working.',
+    signal,
   );
 
   const inputs = async () =>
@@ -104,14 +106,18 @@ export async function background(sessionState = true) {
     assert.equal(await f.session.steer(text, options), true);
     let uuid = '';
 
-    await written(join(f.cwd, 'inputs.jsonl'), async () => {
-      uuid =
-        (await inputs())
-          .slice(before)
-          .find((input) => input.message.content === text)?.uuid ?? '';
+    await written(
+      join(f.cwd, 'inputs.jsonl'),
+      async () => {
+        uuid =
+          (await inputs())
+            .slice(before)
+            .find((input) => input.message.content === text)?.uuid ?? '';
 
-      return !!uuid;
-    });
+        return !!uuid;
+      },
+      signal,
+    );
 
     return uuid;
   };
