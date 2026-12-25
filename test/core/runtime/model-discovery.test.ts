@@ -7,7 +7,10 @@ import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import { ClaudeAdapter } from '../../../src/agents/claude/adapter.js';
+import { aliases, modelsOf } from '../../../src/agents/claude/models.js';
 import { CodexAdapter } from '../../../src/agents/codex/adapter.js';
+import { row } from '../../../src/core/runtime/models.js';
+import { resolve } from '../../../src/core/runtime/routing.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { within } from '../../fixtures/within.js';
 import { untimed } from '../../fixtures/limits.js';
@@ -264,6 +267,68 @@ test('the latest Claude models ignore native model pins', async (t) => {
   assert.equal(probe.envs[0]!.ANTHROPIC_MODEL, undefined);
   assert.equal(probe.envs[0]!.PATH, process.env.PATH);
   assert.equal(probe.children[0]!.closed, true);
+});
+
+test('a Claude family listed only by full id names its newest version, and a reported alias keeps its model', () => {
+  const info = (value: string, resolvedModel = value) => ({
+    value,
+    resolvedModel,
+    displayName: value,
+    description: '',
+  });
+
+  assert.deepEqual(
+    aliases([
+      info('default', 'claude-opus-5-5'),
+      info('haiku', 'claude-haiku-5-5'),
+      info('claude-haiku-4-5-20251001'),
+      info('claude-fable-5-9'),
+      info('claude-fable-5-10[1m]', 'claude-fable-5-10'),
+      info('claude-fable-5'),
+      info('claude-opus-4-20250514'),
+      info('claude-opus-4-1-20250101'),
+      info('claude-opus-4-1-20250805'),
+      info('claude-sonnet-4-5-20250929'),
+      info('claude-sonnet-4-5'),
+    ]),
+    {
+      fable: 'claude-fable-5-10',
+      haiku: 'claude-haiku-5-5',
+      opus: 'claude-opus-4-1-20250805',
+      sonnet: 'claude-sonnet-4-5',
+    },
+  );
+});
+
+test('a Claude 1M row routes its family to the bare id, which finds the row, whether it names no resolved model or a suffixed one', () => {
+  const listed = [
+    {
+      value: 'claude-fable-5-2[1m]',
+      displayName: 'Fable',
+      description: '',
+      supportedEffortLevels: ['high' as const],
+    },
+    {
+      value: 'claude-opus-5-5[1m]',
+      resolvedModel: 'claude-opus-5-5[1m]',
+      displayName: 'Opus',
+      description: '',
+      supportedEffortLevels: ['low' as const],
+    },
+  ];
+
+  const catalog = {
+    models: modelsOf(listed).map((model) => ({ ...model, agent: 'claude' })),
+    latest: { claude: aliases(listed) },
+  };
+
+  for (const [family, model, efforts] of [
+    ['fable', 'claude-fable-5-2', ['high']],
+    ['opus', 'claude-opus-5-5', ['low']],
+  ] as const) {
+    assert.deepEqual(resolve('claude', family, catalog), { model });
+    assert.deepEqual(row('claude', model, catalog)?.efforts, efforts);
+  }
 });
 
 for (const agent of ['claude', 'codex']) {
