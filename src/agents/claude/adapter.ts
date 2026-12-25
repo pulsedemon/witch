@@ -152,6 +152,7 @@ class ClaudeSession implements AgentSession {
   });
   private readonly query: Query;
   private readonly usageReader: ClaudeUsage;
+  readonly readAccountUsage = () => this.usageReader.poll();
   private readonly reading: Promise<void>;
   private registered = Promise.resolve();
   private child?: ChildExit;
@@ -1366,8 +1367,6 @@ class ClaudeSession implements AgentSession {
   }
 
   private readUsage(): Promise<void> | undefined {
-    if (this.options.answer) return;
-
     // onEvent is the session's only reporting channel, so a failure of its own has nowhere to go
     void this.contextUsage().catch(() => {});
 
@@ -1461,7 +1460,7 @@ class ClaudeSession implements AgentSession {
         turns.idleResult(turn, this.rateLimit.rejection(turn, this.info.model)),
       );
 
-      void this.readUsage();
+      if (!this.options.answer) void this.readUsage();
     }
   }
 

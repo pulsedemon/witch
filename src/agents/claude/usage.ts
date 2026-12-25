@@ -270,7 +270,8 @@ interface Helper {
 /** periodic account reads use a separate stdin queue so they cannot hold up conversation controls. */
 export class ClaudeUsage {
   private timer?: ReturnType<typeof setTimeout>;
-  private busy = false;
+  /** settles when the read in flight ends. */
+  private reading?: PromiseWithResolvers<void>;
   private requested = false;
   private closed = false;
   private helper?: Helper;
@@ -292,8 +293,23 @@ export class ClaudeUsage {
     clearTimeout(this.timer);
     this.timer = undefined;
 
-    if (this.busy) this.requested = true;
+    if (this.reading) this.requested = true;
     else return this.read('main');
+  }
+
+  /** joins the read in flight or brings the next poll forward. a read still unanswered after 30 s is left to finish on its own. */
+  poll(): Promise<void> {
+    if (!this.reading) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+      void this.read('usage');
+    }
+
+    return this.reading
+      ? beforeDeadline(this.reading.promise, performance.now() + 30_000).catch(
+          () => {},
+        )
+      : Promise.resolve();
   }
 
   close(options: AgentStopOptions = {}): Promise<void> {
@@ -308,9 +324,9 @@ export class ClaudeUsage {
   }
 
   private async read(source: UsageSource): Promise<void> {
-    if (this.closed || this.busy) return;
+    if (this.closed || this.reading) return;
 
-    this.busy = true;
+    const reading = (this.reading = Promise.withResolvers<void>());
 
     try {
       const stream = source === 'main' ? this.main : await this.connect();
@@ -323,7 +339,8 @@ export class ClaudeUsage {
     } catch {
       // a failed optional read leaves the last valid snapshot visible until another refresh
     } finally {
-      this.busy = false;
+      this.reading = undefined;
+      reading.resolve();
 
       if (this.requested) {
         this.requested = false;

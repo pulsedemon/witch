@@ -198,6 +198,8 @@ export class FixtureAgent implements AgentAdapter {
     previous: AccountReading,
   ) => Promise<AccountReading>;
   readonly accountReads: ModelDiscoveryOptions[] = [];
+  /** gives the sessions it connects a live account read, which reports its result as a `usage` event. */
+  sessionRead?: () => Promise<AccountReading>;
   /** set to give the runtime family aliases, as Claude's adapter has. */
   latest?: (options: ModelDiscoveryOptions) => Promise<Record<string, string>>;
 
@@ -304,6 +306,7 @@ export class FixtureAgent implements AgentAdapter {
       !closed && !!turn && !shell && (this.takesModel || replied());
 
     const readers = this.compactionReaders;
+    const { sessionRead } = this;
 
     const session: AgentSession = {
       checkoutStopped,
@@ -339,6 +342,12 @@ export class FixtureAgent implements AgentAdapter {
         !shell &&
         (!turn || ((this.takesModel || replied()) && !this.reloads.has(model))),
       contextUsage: async () => usage.context,
+      ...(sessionRead && {
+        readAccountUsage: async () => {
+          usage = { ...usage, account: await sessionRead() };
+          options.onEvent({ type: 'usage', usage });
+        },
+      }),
       compact: async (canStart, onWrite) => {
         const attempt = beginPlacement();
 
