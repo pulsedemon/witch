@@ -1,10 +1,18 @@
 import assert from 'node:assert/strict';
-import { link, unlink, writeFile } from 'node:fs/promises';
+import { link, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { test, vi } from 'vitest';
 import { PromptDelivery } from '../../../src/core/prompt-delivery.js';
+import { main } from '../../../src/memory/names.js';
+import { Workspace } from '../../../src/memory/workspace.js';
+import { TurnGate } from '../../fixtures/agent.js';
+import {
+  coordinationFixture,
+  unitCoordinationFixture,
+} from '../../fixtures/coordination.js';
 import { when } from '../../fixtures/coordinator.js';
+import { exists, within, written } from '../../fixtures/within.js';
 import {
   followUps,
   harness,
@@ -579,8 +587,11 @@ test('a final correction that trades one mechanical failure for another keeps on
 });
 
 /** a /review whose correction declines its one blocker, with a self-started run that starts as the correction's memory settles. */
-async function overlappedCorrection(t: Parameters<typeof harness>[0]) {
-  const h = await harness(t);
+async function overlappedCorrection(
+  t: Parameters<typeof harness>[0],
+  createFixture?: Parameters<typeof harness>[2],
+) {
+  const h = await harness(t, undefined, createFixture);
   const { settlement } = h.coordinator['link'];
   const run = settlement.run.bind(settlement);
   const waiting = Promise.withResolvers<void>();
@@ -641,4 +652,105 @@ test('an error reported while a correction waits for a self-started run keeps it
   running(false);
   await reviewing.catch(() => {});
   assert.equal(h.rounds.length, 1);
+
+  assert.equal(
+    h.notice('Review stopped'),
+    'Review stopped: round 1 did not complete: a failure or error is unresolved',
+  );
+});
+
+test('a close while a correction waits for a self-started run records that Witch was closing', async (t) => {
+  const { h, reviewing } = await overlappedCorrection(t, (register) =>
+    unitCoordinationFixture(register, undefined, { records: true }),
+  );
+
+  await h.coordinator.close();
+  await reviewing.catch(() => {});
+  const [record] = await readdir(h.f.store.reviewRecords);
+  const directory = join(h.f.store.reviewRecords, record!);
+  const file = join(directory, 'summary.txt');
+  const summary = () => readFile(file, 'utf8');
+  // the summary is appended in the background
+  await written(directory, () => exists(file), t.signal);
+
+  await written(
+    file,
+    async () => (await summary()).includes('did not complete'),
+    t.signal,
+  );
+
+  assert.match(
+    await summary(),
+    /^Witch ran \/review plan\.md: round 1 did not complete: Witch is closing · /m,
+  );
+});
+
+test('a publication conflict after a correction stops the review and names the conflict', async (t) => {
+  const h = await harness(t, undefined, coordinationFixture);
+
+  h.state.outcome = (round, { runtime }) =>
+    round === 1 && runtime === 'claude'
+      ? {
+          findings: [{ line: 5, blocking: true, summary: 'remember:mine' }],
+        }
+      : {};
+
+  h.corrections.push(() => h.setLines({ 5: 'fixed five' }));
+  const gate = new TurnGate();
+  h.claude.gate = gate;
+  const reviewing = h.coordinator.review('plan.md');
+  await within(gate.entered, 3000, 'the correction turn');
+  await h.publishOutside('theirs');
+  gate.open();
+  assert.equal(await reviewing, false);
+  assert.equal(h.rounds.length, 1);
+  assert.equal(h.coordinator.snapshot.recovery?.kind, 'conflict');
+  assert.equal(h.notice('Review finished'), undefined);
+
+  assert.equal(
+    h.notice('Review stopped'),
+    "Review stopped: round 1 did not complete: memory notes conflict with another conversation's",
+  );
+
+  assert.equal(
+    await h.f.memory.read(
+      main,
+      `${(await h.f.memory.scopePaths(h.cwd)).project}/notes.md`,
+    ),
+    'theirs',
+  );
+
+  await h.coordinator.recoverMemory('keep');
+  await h.coordinator.send('after');
+
+  assert.match(
+    h.claude.inputs.at(-1)!.context!,
+    /Witch ran \/review plan\.md: round 1 did not complete: memory notes conflict with another conversation's · 1 round · 1 blocker sent for correction · /,
+  );
+});
+
+test("a final turn's memory publication failure fails the review and names the failure", async (t) => {
+  const h = await harness(t, undefined, coordinationFixture);
+
+  h.state.outcome = (_round, { runtime }) =>
+    runtime === 'claude'
+      ? { findings: [{ line: 7, blocking: false, summary: 'remember:seven' }] }
+      : {};
+
+  h.corrections.push(async () => {
+    vi.spyOn(Workspace.prototype, 'publish').mockRejectedValueOnce(
+      new Error('remote refused'),
+    );
+  });
+
+  assert.equal(await h.coordinator.review('plan.md'), false);
+  assert.equal(h.correctionPrompts().length, 1);
+  assert.ok(h.notice('Memory publication failed: remote refused'));
+
+  assert.equal(
+    h.notice('Review stopped'),
+    'Review stopped: round 1 did not complete: memory publication failed',
+  );
+
+  assert.equal(h.notice('Review finished'), undefined);
 });

@@ -62,6 +62,11 @@ export interface ReviewRequest {
 
 export type ReviewDirectories = Pick<ReviewHost, 'staging' | 'records'>;
 
+/** what kept a completed turn from settling. */
+export interface Unsettled {
+  unsettled: string;
+}
+
 export interface ReviewHost extends Omit<ReviewRequest, 'finalCorrection'> {
   conversation: ConversationRecord;
 
@@ -115,11 +120,11 @@ export interface ReviewHost extends Omit<ReviewRequest, 'finalCorrection'> {
     review: RetainedReview,
   ): Promise<void>;
 
-  /** runs a silent correction turn and returns its reply, or its usage refusal when `correction.continues`; undefined when it or its memory publication didn't settle. `delivered` runs once the agent has the prompt. */
+  /** runs a silent correction turn and returns its reply, or its usage refusal when `correction.continues`; what kept a completed turn from settling, and undefined when the turn didn't complete. `delivered` runs once the agent has the prompt. */
   turn(
     correction: Correction,
     delivered?: () => void,
-  ): Promise<string | TurnResult | undefined>;
+  ): Promise<string | TurnResult | Unsettled | undefined>;
 
   /** runs the rounds as one operation in the running phase. */
   operate(rounds: () => Promise<void>): Promise<void>;
