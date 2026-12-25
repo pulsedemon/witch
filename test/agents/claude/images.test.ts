@@ -3,6 +3,7 @@ import { access, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
 import { content, fixture, jsonLines } from '../../fixtures/claude-adapter.js';
+import { writeMarker } from '../../fixtures/codex-markers.js';
 import { until, within } from '../../fixtures/within.js';
 
 const block = (media_type: string, data: string) => ({
@@ -116,7 +117,7 @@ test("a prompt or spell steered with an image goes as blocks, the spell named on
     assert.deepEqual(await jsonLines(steered), expected);
 
     for (const file of ['allow-report', 'allow-idle'])
-      await writeFile(join(cwd, file), 'yes');
+      await writeMarker(cwd, file);
 
     assert.equal((await within(turn, 2000, 'turn')).status, 'completed');
   } finally {

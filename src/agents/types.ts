@@ -17,7 +17,7 @@ export interface Model {
   id: string;
   label: string;
   efforts: string[];
-  /** the concrete model an alias row runs. */
+  /** the concrete model the row runs. */
   resolved?: string;
   contextWindows?: { default: number; maximum: number };
 }
@@ -785,7 +785,7 @@ export interface AgentAdapter {
     previous: AccountReading,
   ): Promise<AccountReading>;
 
-  /** each family alias's current concrete model, read past native model pins. */
+  /** each family's current concrete model, read past native model pins. */
   latest?(options: ModelDiscoveryOptions): Promise<Record<string, string>>;
 
   /** cancellation rejects with an `Error` named `AbortError`. */
