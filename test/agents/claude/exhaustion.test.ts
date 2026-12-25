@@ -342,7 +342,7 @@ test('an exit with unverified waiting input keeps its end reason and stderr with
     await f.emit(state('running'));
     const next = f.session.send('uncertain request');
     await f.child.inputs(2);
-    await writeFile(join(f.cwd, 'exit-now'), '');
+    await writeMarker(f.cwd, 'exit-now');
     const outcome = await within(next, 3000, 'exit with unverified input');
     assert.equal(outcome.status, 'failed');
 
