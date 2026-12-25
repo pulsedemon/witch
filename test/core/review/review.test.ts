@@ -16,6 +16,7 @@ import {
   brief,
   committedReference,
   correctionPrompt,
+  findingsDelivery,
   findingsResend,
   parseFileReview,
   parseFindings,
@@ -459,7 +460,14 @@ test('the verifier requests a resend when a findings-only reply omits its verdic
 
   assert.equal(resend('other', reply), undefined);
   assert.equal(resend(undefined, reply), undefined);
-  assert.match(resend('routed', reply)!, /"verdicts"/);
+  const prompt = resend('routed', reply)!;
+  assert.match(prompt, /"verdicts"/);
+
+  assert.match(
+    prompt,
+    /tool when you have it and it acknowledges the call, and otherwise as the fenced block/,
+  );
+
   assert.equal(resend('routed', reply), undefined);
 
   assert.equal(
@@ -658,6 +666,7 @@ test('verification brief carries the checked text, correction diff, blockers and
 
   assert.match(diffed, /^- plan\.md$/m);
   assert.match(diffed, /^- docs\/b\.md$/m);
+  assert.ok(diffed.includes(findingsDelivery));
   assert.match(diffed, /^````diff\n@@ -1 \+1,2 @@\n-a\n\+b\n\+```\n````$/m);
 
   assert.match(

@@ -23,31 +23,53 @@ export async function readConfig(
   ).config;
 }
 
-/** Codex has no single switch for every MCP server, so each configured one is disabled by name. */
+/** the name Witch's findings server takes, which no configured MCP server holds, since Codex merges same-named tables. */
+export function findingsServerName(source: Record<string, unknown>): string {
+  const configured = object.parse(source.mcp_servers ?? {});
+  let name = 'witch';
+
+  for (let index = 2; name in configured; index++) name = `witch_${index}`;
+
+  return name;
+}
+
+/**
+ * Codex has no single switch for every MCP server, so each configured one is disabled by name.
+ * `findings` adds Witch's findings tool under its own `name`.
+ */
 export function withoutMcp(
   source: Record<string, unknown>,
+  findings?: { url: string; authorization: string; name: string },
 ): Record<string, unknown> {
   return {
     'features.apps': false,
     'features.plugins': false,
     'features.skill_mcp_dependency_install': false,
-    mcp_servers: Object.fromEntries(
-      Object.entries(object.parse(source.mcp_servers ?? {})).map(
-        ([name, value]) => {
-          const server = object.parse(value);
+    mcp_servers: {
+      ...Object.fromEntries(
+        Object.entries(object.parse(source.mcp_servers ?? {})).map(
+          ([name, value]) => {
+            const server = object.parse(value);
 
-          // disabled servers need a transport. TOML overrides cannot contain null options.
-          return [
-            name,
-            {
-              ...(typeof server.command === 'string'
-                ? { command: server.command }
-                : { url: server.url }),
-              enabled: false,
-            },
-          ];
-        },
+            // disabled servers need a transport. TOML overrides cannot contain null options.
+            return [
+              name,
+              {
+                ...(typeof server.command === 'string'
+                  ? { command: server.command }
+                  : { url: server.url }),
+                enabled: false,
+              },
+            ];
+          },
+        ),
       ),
-    ),
+      ...(findings && {
+        [findings.name]: {
+          url: findings.url,
+          http_headers: { Authorization: findings.authorization },
+        },
+      }),
+    },
   };
 }

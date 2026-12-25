@@ -140,7 +140,56 @@ function stall(stage) {
   return true;
 }
 
-function run() {
+/** whether the findings call at this index lost its reply, as the marker lists, or every call when it is empty. */
+const lost = (index) => {
+  if (!existsSync('review-tool-lost.txt')) return false;
+
+  const listed = readFileSync('review-tool-lost.txt', 'utf8').trim();
+
+  return !listed || listed.split(',').includes(String(index));
+};
+
+/** a reviewer given the findings tool calls it before its final message, as the model would. */
+async function callFindings(calls) {
+  const server = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT ?? '{}').mcp
+    ?.servers?.witch;
+
+  if (!server || !existsSync(calls)) return;
+
+  for (const [index, input] of JSON.parse(
+    readFileSync(calls, 'utf8'),
+  ).entries()) {
+    emit('session.tool.input.started', {
+      id: `report-${index}`,
+      name: 'witch_report_findings',
+    });
+
+    const reply = await globalThis.fetch(server.url, {
+      method: 'POST',
+      headers: { ...server.headers, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: index,
+        method: 'tools/call',
+        params: { name: 'report_findings', arguments: input },
+      }),
+    });
+
+    const text = await reply.text();
+    appendFileSync('tool-replies.jsonl', `${text}\n`);
+    emit('session.tool.called', { id: `report-${index}`, input });
+    const { result } = JSON.parse(text);
+
+    // a rejected call fails and a lost reply never arrives, so neither succeeds
+    if (!result.isError && !lost(index))
+      emit('session.tool.success', {
+        id: `report-${index}`,
+        content: result.content,
+      });
+  }
+}
+
+async function run() {
   if (local && mode === 'local-expired') {
     // the verified instance expires just before inference. with JIT the server
     // could silently substitute a short-context model and return a valid answer.
@@ -254,6 +303,7 @@ function run() {
   // a second prompt asks the reviewer to resend its findings
   if (prompts > 1) {
     emit('session.execution.started');
+    await callFindings('review-resend-tool-calls.json');
 
     emit('session.text.ended', {
       assistantMessageID: 'msg_3',
@@ -297,6 +347,8 @@ function run() {
   });
 
   // the model can end its turn on a message that holds only reasoning
+  await callFindings('review-tool-calls.json');
+
   if (mode === 'reasoning-only')
     emit('session.reasoning.ended', {
       assistantMessageID: 'msg_2',

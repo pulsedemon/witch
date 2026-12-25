@@ -2,7 +2,11 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { open } from 'node:fs/promises';
 import { familiarEnvironment } from '../agents/claude/familiar-environment.js';
-import { ClaudeTask, taskInput } from '../agents/claude/task.js';
+import {
+  ClaudeTask,
+  findingsToolClaudeName,
+  taskInput,
+} from '../agents/claude/task.js';
 import type { FamiliarProgress } from '../agents/familiar-report.js';
 import { withEffort } from '../agents/familiar-requests.js';
 import { nativeExecutable } from '../agents/executable.js';
@@ -23,9 +27,11 @@ import {
   startupDeadlineMs,
   stdinPrompt,
   watchSuspension,
+  startReviewTool,
 } from './familiar-run.js';
 import type { PlanReview } from './plan-review.js';
 import { interruptibleRead } from '../core/review/review-files.js';
+import type { FindingsTool } from '../core/review/findings-tool.js';
 import { findingsResend } from '../core/review/review.js';
 import type { ControlBinding } from '../persistence/control.js';
 import { elapsed } from '../ui/status/elapsed.js';
@@ -127,6 +133,23 @@ export function claudeArguments(
   ];
 }
 
+/** the arguments that give a reviewer Witch's findings tool, the one MCP server a lean Claude keeps. */
+export function findingsToolArguments({
+  url,
+  authorization,
+}: Pick<FindingsTool, 'url' | 'authorization'>): string[] {
+  return [
+    '--mcp-config',
+    JSON.stringify({
+      mcpServers: {
+        witch: { type: 'http', url, headers: { Authorization: authorization } },
+      },
+    }),
+    '--allowedTools',
+    findingsToolClaudeName,
+  ];
+}
+
 export async function runClaudeFamiliar(
   binding: ControlBinding,
   name: string,
@@ -190,6 +213,10 @@ export async function runClaudeFamiliar(
   const suspension = watchSuspension();
   let registered = false;
   let activeTask: ClaudeTask | undefined;
+  let tool: FindingsTool | undefined;
+  /** the answer of the latest findings call Witch's tool accepted, which a later turn's call replaces. */
+  let reported: { text: string; model: string } | undefined;
+  let seenResults = 0;
 
   const reports = new FamiliarReports(binding, run, (error) => {
     activeTask?.failed(error.message);
@@ -237,6 +264,14 @@ export async function runClaudeFamiliar(
       );
 
     awaitingResult ||= !!resendFindings;
+
+    tool = await startReviewTool(review, {
+      reviewTargets,
+      reviewCitationDirectory,
+      verificationBlockers,
+    });
+
+    if (tool) argv.push(...findingsToolArguments(tool));
 
     if (review)
       startup = setTimeout(() => {
@@ -333,10 +368,21 @@ export async function runClaudeFamiliar(
 
       if (reviewing && task.hasFailure) terminate('SIGTERM');
 
+      if (tool && task.results !== seenResults) {
+        seenResults = task.results;
+
+        // the newest call the native turn confirmed wins, and a later turn without one, such as a background repeat of the reply, keeps it
+        for (const call of tool.take()) {
+          const model = task.reportModel(call.receipt);
+
+          if (model) reported = { text: call.answer, model };
+        }
+      }
+
       if (!awaitingResult || !task.hasResult) return;
 
       awaitingResult = false;
-      const latest = task.latestAnswer;
+      const latest = task.latestAnswer && (reported ?? task.latestAnswer);
 
       // a stop or a stream failure already terminates the child; a denied tool fails the review whatever the reply says
       const resend =
@@ -462,7 +508,8 @@ export async function runClaudeFamiliar(
     );
 
     let receiptAvailable: boolean;
-    const result = reviewing ? task.latestAnswer : undefined;
+    const settled = reviewing ? task.latestAnswer : undefined;
+    const result = settled && (reported ?? settled);
     const answer = reviewing ? (result?.text ?? '') : task.answer;
 
     if (reviewing && terminal.status === 'completed') {
@@ -488,6 +535,17 @@ export async function runClaudeFamiliar(
       );
     }
 
+    // the saved answer is the accepted call, which the native report doesn't show
+    const withFindings = (progress: FamiliarProgress): FamiliarProgress =>
+      !review && reported && settled
+        ? {
+            ...progress,
+            report: [progress.report, answer].filter(Boolean).join('\n\n'),
+          }
+        : progress;
+
+    terminal = withFindings(terminal);
+
     if (review) {
       const settled = await settlePlanReview(
         file,
@@ -511,7 +569,7 @@ export async function runClaudeFamiliar(
 
           terminal = await saveFinalReport(
             file!,
-            closed(stopped ?? null),
+            withFindings(closed(stopped ?? null)),
             answer,
           );
         } else {
@@ -586,6 +644,7 @@ export async function runClaudeFamiliar(
     clearTimeout(unsent);
     clearTimeout(escalation);
     clearTimeout(drain);
+    await tool?.close();
     process.off('SIGINT', interrupt);
     process.off('SIGTERM', stop);
     await closeReport(file);

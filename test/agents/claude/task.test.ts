@@ -115,6 +115,82 @@ test('Claude attributes saved text to the model that supplied it before a model 
   assert.equal(task.closed(0, null).model, 'answer-model');
 });
 
+const reportCall = (id: string, model: string, input: unknown) => ({
+  ...read,
+  message: {
+    model,
+    content: [
+      {
+        type: 'tool_use',
+        id,
+        name: 'mcp__witch__report_findings',
+        input,
+      },
+    ],
+  },
+});
+
+const toolResult = (id: string, content: unknown, isError = false) => ({
+  type: 'user',
+  session_id: 'review',
+  message: {
+    role: 'user',
+    content: [
+      { type: 'tool_result', tool_use_id: id, content, is_error: isError },
+    ],
+  },
+});
+
+test('a findings call keeps the model of the message that made it through a later model change and the turn result, until the next turn begins', () => {
+  const task = new ClaudeTask('/work', () => {});
+  const input = { findings: [{ file: 'plan.md', line: 1 }] };
+  task.message(init);
+  task.message(reportCall('report-1', 'calling-model', input));
+
+  task.message(
+    toolResult('report-1', [{ type: 'text', text: 'Recorded. Receipt 1.' }]),
+  );
+
+  task.message({
+    ...read,
+    message: {
+      model: 'later-model',
+      content: [{ type: 'text', text: 'Done.' }],
+    },
+  });
+
+  task.message(success);
+  assert.equal(task.reportModel('Recorded. Receipt 1.'), 'calling-model');
+  assert.equal(task.reportModel('Recorded. Receipt 2.'), undefined);
+  assert.equal(task.results, 1);
+
+  task.message({
+    ...read,
+    message: {
+      model: 'later-model',
+      content: [{ type: 'text', text: 'Again.' }],
+    },
+  });
+
+  assert.equal(task.reportModel('Recorded. Receipt 1.'), undefined);
+});
+
+test('a call is credited to its own receipt, so a retry the tool recorded but whose reply never arrived leaves the earlier call its model', () => {
+  const task = new ClaudeTask('/work', () => {});
+  const input = { findings: [{ file: 'plan.md', line: 1 }] };
+  task.message(init);
+  task.message(reportCall('report-1', 'first-model', input));
+  task.message(toolResult('report-1', 'Recorded. Receipt 1.'));
+  task.message(reportCall('report-2', 'retry-model', input));
+  task.message(toolResult('report-2', 'MCP server unavailable', true));
+  task.message(reportCall('report-3', 'rejected-model', input));
+  task.message(toolResult('report-3', 'the finding is past the end'));
+  task.message(reportCall('report-4', 'lost-model', input));
+  task.message(success);
+  assert.equal(task.reportModel('Recorded. Receipt 1.'), 'first-model');
+  assert.equal(task.reportModel('Recorded. Receipt 2.'), undefined);
+});
+
 test('the answer is the latest successful non-empty result and leaves out native errors and unfinished text', () => {
   const review = new ClaudeTask('/work', () => {});
   review.message(init);

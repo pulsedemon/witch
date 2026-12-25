@@ -67,6 +67,16 @@ const verificationSchema = findingsSchema.extend({
   ),
 });
 
+/** the zod schema a findings report must match, which the findings tool also publishes as its input schema. */
+export function findingsInputSchema(verification: boolean) {
+  return verification ? verificationSchema : findingsSchema;
+}
+
+/** a findings payload in the fenced json block the report parsers read. */
+export function structuredAnswer(json: string): string {
+  return `\`\`\`json\n${json}\n\`\`\``;
+}
+
 export interface FileReview {
   findings: Finding[];
   verdicts: z.infer<typeof verificationSchema>['verdicts'];
@@ -104,6 +114,10 @@ export const findingLines =
 const interactionBlocker =
   'A tracking issue cannot excuse a broken interaction outside the targets if the outgoing change or a review edit caused it or made it worse.';
 
+/** how a reviewer returns findings. runtimes prefix the tool's name, as in `mcp__witch__report_findings`. */
+export const findingsDelivery =
+  'Call the report_findings tool, which your runtime may name with a prefix, with the findings in this shape, and if it reports an error, fix them and call it again. If you have no such tool, or a call gets no acknowledgement, end your final answer with them as this fenced json block and write nothing after it';
+
 export const findingsFormat = [
   '```json',
   '{"findings":[{"file":"path","line":1,"blocking":true,"summary":"what is wrong","correction":"the minimal fix"}]}',
@@ -124,7 +138,7 @@ export function resendRequest(
   return [
     'Witch could not use your findings block:',
     invalid,
-    'Resend your findings in exactly this shape, with a review target in each file, what is wrong in summary and the minimal fix in correction. Read and change nothing, and reply with only the fenced block.',
+    'Resend your findings in exactly this shape, with a review target in each file, what is wrong in summary and the minimal fix in correction. Read and change nothing, and report only the findings, through the report_findings tool when you have it and it acknowledges the call, and otherwise as the fenced block.',
     ...(verificationBlockers === undefined
       ? [findingsFormat]
       : [
@@ -135,6 +149,21 @@ export function resendRequest(
   ].join('\n');
 }
 
+/** why a file reviewer's answer fails the findings check `/review` applies to its report, or undefined when it passes. */
+export function findingsCheck(
+  files: readonly string[],
+  cwd: string,
+  verificationBlockers?: number,
+) {
+  return (answer: string): string | undefined => {
+    const result = parseFileReview(answer, cwd, files, {
+      verificationBlockers,
+    });
+
+    return 'invalid' in result ? result.invalid : undefined;
+  };
+}
+
 /** a file reviewer's `resendRequest` for its first answer that fails the findings check `/review` applies to its report. */
 export function findingsResend(
   files: readonly string[],
@@ -143,18 +172,17 @@ export function findingsResend(
   verificationBlockers?: number,
 ) {
   let asked = false;
+  const check = findingsCheck(files, cwd, verificationBlockers);
 
   return (model: string | undefined, answer: string) => {
     if (asked || !answer || !reviewModel || model !== reviewModel) return;
 
-    const findings = parseFileReview(answer, cwd, files, {
-      verificationBlockers,
-    });
+    const invalid = check(answer);
 
-    if (!('invalid' in findings)) return;
+    if (invalid === undefined) return;
 
     asked = true;
-    const prompt = resendRequest(findings.invalid, verificationBlockers);
+    const prompt = resendRequest(invalid, verificationBlockers);
 
     return `If the original brief requested inheritance evidence, preserve it in the "inherited" field on non-blocking findings as an exception to the exact shape below.\n${prompt}`;
   };
@@ -1372,7 +1400,7 @@ export function brief({
           'For each decline marked "claimed cause only", check its reason against the patch and review edits. Add "causeOnly": true to its declined verdict only if the sole ground is that neither introduced or worsened the defect. Omit the field if a user decision, a tracking issue or any other ground also applies. Report numbered blockers only in verdicts. Preserve the field on any format resend.',
         ]
       : []),
-    `End your report with a fenced json block in ${optionalField ? `this shape with the optional ${optionalField} field` : 'exactly this shape'}, using the paths ${expanded ? 'with frozen text above or listed as deleted' : 'listed above'}:`,
+    `${findingsDelivery}, in ${optionalField ? `this shape with the optional ${optionalField} field` : 'exactly this shape'}, using the paths ${expanded ? 'with frozen text above or listed as deleted' : 'listed above'}:`,
     '',
     verification?.blockers.length ? verificationFormat : findingsFormat,
   ].join('\n');
@@ -1432,7 +1460,7 @@ export function reviewerArguments(
   return reviewers[runtime](model, effort);
 }
 
-/** the familiar wrapper command for one routed reviewer, read-only and lean: no MCP server or spell catalog, every spell disabled on Codex, and no hooks on Claude. */
+/** the familiar wrapper command for one routed reviewer, read-only and lean: no spell catalog and no MCP server but Witch's findings tool, every spell disabled on Codex, and no hooks on Claude. */
 export function reviewerCommand({
   prefix,
   route,

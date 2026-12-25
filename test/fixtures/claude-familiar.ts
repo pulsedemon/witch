@@ -41,6 +41,7 @@ export async function claudeFamiliar(
     positional = [] as string[],
     discardStdout = false,
     manualEscalation = false,
+    files = {} as Record<string, string>,
   } = {},
 ) {
   // setup can outlive a timed-out test while the host is opening
@@ -58,6 +59,9 @@ export async function claudeFamiliar(
   await chmod(join(root, 'bin/claude'), 0o700);
 
   if (existing) await writeFile(join(root, 'report.txt'), existing);
+
+  for (const [name, text] of Object.entries(files))
+    await writeFile(join(root, name), text);
 
   const binding = {
     directory: join(root, 'control'),

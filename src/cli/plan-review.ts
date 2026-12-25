@@ -23,6 +23,7 @@ import type { ReviewReceiptFile } from '../core/review/review-files.js';
 import {
   findingBar,
   findingLines,
+  findingsDelivery,
   findingsFormat,
   lineCount,
   parseFindings,
@@ -156,14 +157,15 @@ export function createPlanReview(
     resend(model: string | undefined, answer: string) {
       if (first !== undefined || !answer || model !== input.model) return;
 
-      const findings = parse(answer);
+      const invalid = check(answer);
 
-      if (!('invalid' in findings)) return;
+      if (invalid === undefined) return;
 
       first = answer;
 
-      return resendRequest(findings.invalid);
+      return resendRequest(invalid);
     },
+    check,
     finish(progress: FamiliarProgress, answer: string) {
       const findings =
         progress.status === 'completed'
@@ -267,7 +269,7 @@ export function createPlanReview(
       "An existing defect that the plan neither causes, worsens nor depends on, and that the request doesn't ask to fix, is not blocking.",
       "An obligation the brief lists as carried by the author's standing instructions is a finding only when a step contradicts it, not when the plan omits it.",
       findingLines,
-      'Your final answer is the complete report. End it with this fenced JSON shape and write nothing after it:',
+      `Your final answer is the complete report. ${findingsDelivery}, in this shape:`,
       findingsFormat,
       '',
       'Review brief:',
@@ -293,6 +295,13 @@ export function createPlanReview(
           invalid: `after one request to resend the findings block: ${findings.invalid}`,
         }
       : findings;
+  }
+
+  /** why an answer fails the plan review's findings check, or undefined when it passes. */
+  function check(answer: string): string | undefined {
+    const findings = parse(answer);
+
+    return 'invalid' in findings ? findings.invalid : undefined;
   }
 
   function parse(answer: string) {
