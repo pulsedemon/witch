@@ -708,7 +708,7 @@ for (const killed of [true, false]) {
   );
 }
 
-test('local replaces the refused Codex seat when both hosted runtimes have since run out', async (t) => {
+test('a credit refusal stops the review when Codex has since run out, and a served local model takes no seat', async (t) => {
   installOpencode(t);
   vi.stubEnv('WITCH_LOCAL_EXECUTABLE', process.execPath);
   const { h, registerRound } = await gatedReviewers(t, []);
@@ -724,26 +724,26 @@ test('local replaces the refused Codex seat when both hosted runtimes have since
   const reviewing = h.coordinator.review('plan.md');
   const { workers } = await registerRound(1);
   assert.deepEqual(names(h.rounds[0]!), ['claude', 'opencode']);
-  const clean = 'Report.\n\n```json\n{"findings":[]}\n```';
-  await workers[0]!.publish('completed', clean);
-  await workers[0]!.exit();
 
-  for (const id of ['claude', 'codex'])
-    h.coordinator.accountUsage.exhausted(id, h.cwd);
-
-  await workers[1]!.publish('failed', 'Insufficient credits.', {});
-  await workers[1]!.exit(1);
-  const replacement = await Promise.race([registerRound(2), reviewing]);
-  assert.ok(typeof replacement === 'object', h.notices().join('\n'));
-  assert.deepEqual(names(h.rounds[1]!), ['local']);
-
-  assert.match(
-    h.notice('Routed review to local')!,
-    /passing over Codex for capacity/i,
+  await workers[0]!.publish(
+    'completed',
+    'Report.\n\n```json\n{"findings":[]}\n```',
   );
 
-  assert.doesNotMatch(h.notices().join('\n'), /Left Codex out of review/i);
-  await replacement.workers[0]!.publish('completed', clean);
-  await replacement.workers[0]!.exit();
-  assert.equal(await reviewing, true);
+  await workers[0]!.exit();
+  h.coordinator.accountUsage.exhausted('codex', h.cwd);
+  await workers[1]!.publish('failed', 'Insufficient credits.', {});
+  await workers[1]!.exit(1);
+
+  // a second launch means another reviewer took the refused seat
+  assert.equal(
+    await Promise.race([registerRound(2), reviewing]),
+    false,
+    h.notices().join('\n'),
+  );
+
+  assert.match(
+    h.notice('Route refused')!,
+    /codex ran out of usage.*the round already used claude and opencode$/,
+  );
 });
