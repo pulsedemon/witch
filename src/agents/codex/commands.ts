@@ -134,7 +134,7 @@ export class CodexCommands {
     const key = `${threadId}/${itemId}`;
 
     if (message.method === 'item/started') {
-      // a repeated start keeps the command's familiar association
+      // a repeated start keeps the familiars the command launched
       if (this.entries.has(key)) return;
 
       this.entries.set(key, {
