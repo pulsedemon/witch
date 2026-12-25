@@ -95,7 +95,7 @@ export class ClaudeContext {
         ...(capacity.success
           ? {
               contextWindow: capacity.data,
-              // Claude Code lists no `[1m]` ids, so the 1M form of a model that runs below 1M is spelled from its id
+              // the 1M form of a model that runs below 1M is spelled from its id, whether or not the model list carries it
               longContext:
                 model && capacity.data < 1_000_000 && !model.endsWith('[1m]')
                   ? `${model}[1m]`
@@ -129,14 +129,8 @@ export class ClaudeContext {
   }
 
   async configure(): Promise<void> {
-    if (!this.context) {
-      try {
-        this.observe(await this.query.getContextUsage({ detail: 'summary' }));
-      } catch {
-        // an unread window must not fail the model or effort write that cleared the sample
-        return;
-      }
-    }
+    if (!this.context)
+      this.observe(await this.query.getContextUsage({ detail: 'summary' }));
 
     const sample = this.context;
 

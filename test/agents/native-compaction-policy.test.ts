@@ -164,23 +164,6 @@ test('Claude lets a failing usage publish reach its caller and keeps a failed co
   assert.equal(published, false);
 });
 
-test('Claude skips the compaction policy when its context read fails instead of failing the write', async () => {
-  let applied = 0;
-
-  const policy = new ClaudeContext(() => ({
-    getContextUsage: async () => {
-      throw new Error('read failed');
-    },
-    getSettings: async () => ({ sources: [] }),
-    applyFlagSettings: async () => {
-      applied += 1;
-    },
-  }));
-
-  await policy.configure();
-  assert.equal(applied, 0);
-});
-
 test("a usage publish that throws in Claude's background context read leaves no unhandled rejection and a usable session", async () => {
   const unhandled: unknown[] = [];
   const record = (reason: unknown) => unhandled.push(reason);
@@ -210,6 +193,23 @@ test("a usage publish that throws in Claude's background context read leaves no 
     assert.equal((await session.send('hello')).status, 'completed');
   } finally {
     process.off('unhandledRejection', record);
+    await session.close();
+  }
+});
+
+test('Claude finishes a model write when its context read fails, and the next send stays unsent', async () => {
+  const f = await launcher();
+  const session = await f.connect({ automaticCompaction: true });
+
+  try {
+    await writeFile(join(f.cwd, 'reject-context'), '');
+    await session.selectModel('claude-other');
+    assert.equal(session.info.model, 'claude-other');
+    const result = await session.send('hello');
+    assert.equal(result.status, 'failed');
+    assert.equal(result.inputUnsent, true);
+    assert.deepEqual(await jsonLines(join(f.cwd, 'inputs.jsonl')), []);
+  } finally {
     await session.close();
   }
 });

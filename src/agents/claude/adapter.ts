@@ -485,7 +485,9 @@ class ClaudeSession implements AgentSession {
 
     await this.contextUsage();
 
-    if (this.options.automaticCompaction) await this.context.configure();
+    // the write has applied, so an unread window waits for the next send, which fails on the same read
+    if (this.options.automaticCompaction)
+      await this.context.configure().catch(() => undefined);
   }
 
   async send(prompt: string, options: SendOptions = {}): Promise<TurnResult> {
