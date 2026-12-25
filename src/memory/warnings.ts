@@ -109,30 +109,39 @@ export function warningContext(
 ): { text: string; refuse: boolean } | undefined {
   const slow = new Set<string>();
 
-  /** the trigger's result, or false after reporting one that ran past the limit. */
+  /** the trigger's result, or false after reporting one that ran past the limit twice. */
   const within = (
     note: WarningNote,
     kind: string,
     pattern: string,
     test: () => boolean,
   ) => {
-    try {
-      return trigger.runInNewContext(
-        { test },
-        { timeout: triggerMilliseconds },
-      ) as boolean;
-    } catch (error) {
-      if (
-        (error as NodeJS.ErrnoException).code !== 'ERR_SCRIPT_EXECUTION_TIMEOUT'
-      )
-        throw error;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let result: boolean | undefined;
 
-      slow.add(
-        `Memory note ${note.path} has a ${kind} ${pattern} that ran past ${triggerMilliseconds} ms on this call and was skipped. Simplify or remove it.`,
-      );
+      try {
+        trigger.runInNewContext(
+          { test: () => (result = test()) },
+          { timeout: triggerMilliseconds },
+        );
+      } catch (error) {
+        if (
+          (error as NodeJS.ErrnoException).code !==
+          'ERR_SCRIPT_EXECUTION_TIMEOUT'
+        )
+          throw error;
+      }
 
-      return false;
+      // the vm timeout's watchdog thread checks its timer before its stop signal, so when a busy machine schedules it late
+      // it times out a trigger that already returned. a second try covers a stall that cut the trigger off
+      if (result !== undefined) return result;
     }
+
+    slow.add(
+      `Memory note ${note.path} has a ${kind} ${pattern} that ran past ${triggerMilliseconds} ms on this call and was skipped. Simplify or remove it.`,
+    );
+
+    return false;
   };
 
   const warnings = notes
