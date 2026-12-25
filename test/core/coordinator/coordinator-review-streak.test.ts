@@ -297,7 +297,7 @@ test.for(['conflict', 'check'] as const)(
 
     assert.match(
       third,
-      /If Witch explicitly ends the review loop and its stated exception covers the entire push, follow that instruction without another review\. Otherwise, push only the exact reviewed repair: after committing any later edits, request fresh review of the whole repair and push none of it until that review settles\./,
+      /If Witch explicitly ends the review loop and its stated exception covers the entire push, follow that instruction without another review\. Otherwise, push only the exact reviewed repair: after committing any later edits, request fresh review of the whole repair and push none of it until the whole repair satisfies the push review rule\./,
     );
 
     // a check repair aborts a conflicting merge, so only the conflict continuation says what later resolutions do to the loop end
