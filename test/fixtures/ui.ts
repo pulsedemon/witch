@@ -5,6 +5,7 @@ import { createElement, useSyncExternalStore } from 'react';
 import type { ReactElement } from 'react';
 import stripAnsi from 'strip-ansi';
 import { vi } from 'vitest';
+import { brews } from '../../src/core/background-activity.js';
 import type { Coordinator } from '../../src/core/coordinator.js';
 import type { Snapshot } from '../../src/core/snapshot.js';
 import { initialSnapshot } from '../../src/core/snapshot.js';
@@ -139,7 +140,7 @@ export function SidebarView({
     createElement(Sidebar, {
       height,
       activity: coordinator.pentacle,
-      brews: state.backgroundCommands,
+      brews: brews(state),
       subagents: state.subagents,
       peers: coordination?.peers,
     }),

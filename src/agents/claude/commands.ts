@@ -252,7 +252,7 @@ export class ClaudeCommands {
   private publish(entry: Command): void {
     if (!entry.background) return;
 
-    const [familiar] = admitted(entry.familiars);
+    const familiar = admitted(entry.familiars).at(-1);
 
     this.emit({
       type: 'command',
@@ -284,6 +284,8 @@ export class ClaudeCommands {
     }
 
     entry.status = status;
+    // before its familiars end, so one this exit ends still stands in for the command and only one end row shows
+    this.publish(entry);
 
     const failure = [
       'Claude did not confirm a successful zero exit for the plan review command.',
@@ -299,8 +301,6 @@ export class ClaudeCommands {
           : status,
         failure,
       );
-
-    this.publish(entry);
 
     if (!entry.background) this.entries.delete(entry.id);
   }

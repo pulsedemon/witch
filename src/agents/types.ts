@@ -290,6 +290,7 @@ export interface Subagent {
 /** a command the native agent left running in the background; a running event starts it, a later one with another status ends it, and a repeated start changes nothing. */
 export interface BackgroundCommand {
   id: string;
+  /** the familiar the command launched last. the command shows as that familiar while it runs and as a brew otherwise, so an exit that ends both reports the command's end first. */
   familiar?: string;
   /** what the agent said it's for, or the command when it said nothing. */
   description: string;

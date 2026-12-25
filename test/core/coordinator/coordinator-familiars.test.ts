@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test, vi } from 'vitest';
 import { FamiliarRun } from '../../../src/agents/familiar-requests.js';
+import type { TaskStatus } from '../../../src/agents/types.js';
+import { brews } from '../../../src/core/background-activity.js';
+import { taskActivity } from '../../../src/core/coordination/coordination-state.js';
 import { transcriptLimit } from '../../../src/core/handoff.js';
 import { reviewDirectory } from '../../../src/core/review/review-files.js';
 import type { Snapshot } from '../../../src/core/snapshot.js';
@@ -279,7 +282,7 @@ for (const pending of ['none', 'activated', 'other-source'] as const) {
   });
 }
 
-test('a reported familiar replaces its brew and retitles observed identity without duplicating reports', async () => {
+test('a reported familiar stands in for its brew while it runs and retitles observed identity without duplicating reports', async () => {
   const { coordinator, a } = await unitFixture();
   const emit = a.sessions[0]!.options.onEvent;
 
@@ -336,11 +339,9 @@ test('a reported familiar replaces its brew and retitles observed identity witho
       },
     });
 
-    assert.deepEqual(
-      coordinator.snapshot.backgroundCommands.map((command) => command.id),
-      ['server'],
-    );
-
+    const shown = () => brews(coordinator.snapshot).map(({ id }) => id);
+    assert.deepEqual(shown(), ['server']);
+    assert.equal(taskActivity(coordinator.snapshot).brews, 1);
     const start = coordinator.snapshot.subagents[0]!.rows.start;
     const startedAt = coordinator.snapshot.subagents[0]!.startedAt;
 
@@ -413,6 +414,123 @@ test('a reported familiar replaces its brew and retitles observed identity witho
         item.title?.startsWith('Brew became familiar'),
       ).length,
       1,
+    );
+
+    // a script that launched the familiar can keep running after it
+    assert.deepEqual(shown(), ['review-command', 'server']);
+    assert.equal(taskActivity(coordinator.snapshot).brews, 2);
+
+    emit({
+      type: 'command',
+      command: {
+        id: 'review-command',
+        description: 'review',
+        status: 'failed',
+        startedAt: 0,
+        familiar: worker.id,
+      },
+    });
+
+    assert.deepEqual(
+      coordinator.snapshot.backgroundCommands.map(({ id }) => id),
+      ['server'],
+    );
+
+    assert.partialDeepStrictEqual(coordinator.snapshot.items.at(-1), {
+      title: 'Brew failed  review',
+      failed: true,
+    });
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test('a command behind its running familiar adds no brew row of its own, from its listing to its exit or its session closing', async () => {
+  const { coordinator, a } = await unitFixture();
+  const emit = a.sessions[0]!.options.onEvent;
+
+  const familiar = (id: string, status: TaskStatus) =>
+    emit({
+      type: 'subagent',
+      subagent: { id, name: id, kind: '', runtime: 'codex', run: id, status },
+    });
+
+  const command = (id: string, status: TaskStatus, familiar: string) =>
+    emit({
+      type: 'command',
+      command: { id, description: id, status, startedAt: 0, familiar },
+    });
+
+  try {
+    familiar('exits', 'running');
+    familiar('closes', 'running');
+    // codex lists a command once its turn ends, which can follow its familiar's registration
+    command('exiting', 'running', 'exits');
+    command('closing', 'running', 'closes');
+
+    assert.deepEqual(taskActivity(coordinator.snapshot), {
+      familiars: 2,
+      brews: 0,
+      running: true,
+    });
+
+    command('exiting', 'failed', 'exits');
+    familiar('exits', 'failed');
+    // a command listed after its familiar ended is a brew from the start
+    command('later', 'running', 'exits');
+
+    assert.deepEqual(
+      brews(coordinator.snapshot).map(({ id }) => id),
+      ['later'],
+    );
+
+    await coordinator.close();
+
+    assert.deepEqual(
+      coordinator.snapshot.items.flatMap(({ title }) =>
+        title?.startsWith('Brew') ? [title] : [],
+      ),
+      ['Brew started  later', 'Brew stopped  later'],
+    );
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test("a closing native connection's command end reaches its listed command, so the familiar it shows as adds the only end row", async () => {
+  const { coordinator, a } = await unitFixture();
+  const current = a.sessions[0]!;
+  const emit = current.options.onEvent;
+
+  const familiar = {
+    id: 'codex-familiar/hosted',
+    run: 'hosted',
+    name: 'hosted',
+    kind: '',
+    runtime: 'codex',
+  };
+
+  const command = {
+    id: 'hosting',
+    description: 'hosting',
+    startedAt: 0,
+    familiar: familiar.id,
+  };
+
+  try {
+    emit({ type: 'subagent', subagent: { ...familiar, status: 'running' } });
+    emit({ type: 'command', command: { ...command, status: 'running' } });
+    // Claude marks its session closed before its commands report their stop
+    await current.session.close();
+    emit({ type: 'command', command: { ...command, status: 'stopped' } });
+    emit({ type: 'subagent', subagent: { ...familiar, status: 'stopped' } });
+    emit({ type: 'closed' });
+
+    assert.deepEqual(
+      coordinator.snapshot.items.flatMap(({ title }) =>
+        title && /^(Brew|Familiar) stopped/.test(title) ? [title] : [],
+      ),
+      ['Familiar stopped  hosted  codex'],
     );
   } finally {
     await coordinator.close();

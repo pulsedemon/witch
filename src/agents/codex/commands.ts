@@ -41,6 +41,8 @@ interface Command {
   interrupted?: boolean;
   done?: boolean;
   exited?: boolean;
+  /** Witch asked Codex to terminate it. */
+  terminating?: boolean;
   command?: BackgroundCommand;
   line: MarkerLine;
   familiars: FamiliarSlot[];
@@ -66,7 +68,7 @@ const backgroundList = z.object({
   nextCursor: z.string().nullish(),
 });
 
-/** one native command owns its brew or reported familiar, including after its turn ends. */
+/** one native command owns its brew and the familiars it reports, including after its turn ends. */
 export class CodexCommands {
   get active(): boolean {
     return [...this.entries.values()].some((entry) => !entry.done);
@@ -185,6 +187,17 @@ export class CodexCommands {
     entry.done = true;
 
     if (familiars.length) {
+      // the brew ends before its familiars, so one this exit ends still stands in for it.
+      // it keeps its native result until Witch asks for its termination: a shell can exit by itself while close still lists it
+      this.publish(
+        entry,
+        entry.terminating
+          ? 'stopped'
+          : item.status === 'completed'
+            ? 'completed'
+            : 'failed',
+      );
+
       const stopped =
         this.closing ||
         entry.interrupted ||
@@ -212,17 +225,29 @@ export class CodexCommands {
 
       if (!entry.exited) void this.collect(entry);
     } else {
-      if (entry.command)
-        this.emit({
-          type: 'command',
-          command: {
-            ...entry.command,
-            status: status === 'completed' ? 'completed' : 'failed',
-          },
-        });
+      this.publish(entry, status === 'completed' ? 'completed' : 'failed');
 
       if (!entry.familiars.length) this.entries.delete(key);
     }
+  }
+
+  /** reports a listed command under the familiar it launched last, by marker order. */
+  private publish(
+    entry: Command,
+    status: BackgroundCommand['status'] = 'running',
+  ): void {
+    if (!entry.command) return;
+
+    const familiar = admitted(entry.familiars).at(-1);
+
+    this.emit({
+      type: 'command',
+      command: {
+        ...entry.command,
+        status,
+        ...(familiar && { familiar: familiar.subagent.id }),
+      },
+    });
   }
 
   output(params: unknown): void {
@@ -295,16 +320,7 @@ export class CodexCommands {
           prefix && cleanup ? { prefix, cleanup } : undefined,
         );
       },
-      (run) => {
-        if (entry.command)
-          this.emit({
-            type: 'command',
-            command: {
-              ...entry.command,
-              familiar: run.subagent.id,
-            },
-          });
-      },
+      () => this.publish(entry),
     );
   }
 
@@ -333,13 +349,10 @@ export class CodexCommands {
     for (const [key, entry] of this.entries) {
       const familiars = admitted(entry.familiars);
 
-      for (const familiar of familiars) familiar.end('stopped');
+      // a brew that already reported its exit has ended; a live one stops before its familiars, as at its exit
+      if (!entry.done) this.publish(entry, 'stopped');
 
-      if (!familiars.length && entry.command)
-        this.emit({
-          type: 'command',
-          command: { ...entry.command, status: 'stopped' },
-        });
+      for (const familiar of familiars) familiar.end('stopped');
 
       // an ended plan review stays until the stream closes, since a buffered record can still contradict its exit
       if (!entry.done || !familiars.some(({ planReview }) => planReview))
@@ -378,6 +391,8 @@ export class CodexCommands {
   private async terminate(entry: Command): Promise<void> {
     // a real exit can be recorded while the list read is pending; its record is the parent's to read
     if (!(await this.listed(entry)) || this.stopped || entry.exited) return;
+
+    entry.terminating = true;
 
     const result = await this.rpc.request(
       'thread/backgroundTerminals/terminate',
@@ -442,8 +457,7 @@ export class CodexCommands {
         entry.threadId === threadId &&
         entry.ended &&
         !entry.done &&
-        !entry.command &&
-        !admitted(entry.familiars).length,
+        !entry.command,
     );
 
     if (!candidates.length) return;
@@ -465,7 +479,6 @@ export class CodexCommands {
           description === undefined ||
           this.entries.get(id) !== entry ||
           entry.command ||
-          admitted(entry.familiars).length ||
           entry.done
         )
           continue;
@@ -477,7 +490,7 @@ export class CodexCommands {
           startedAt: entry.startedAt,
         };
 
-        this.emit({ type: 'command', command: entry.command });
+        this.publish(entry);
       }
     } catch (error) {
       if (!this.stopped && !this.closing)

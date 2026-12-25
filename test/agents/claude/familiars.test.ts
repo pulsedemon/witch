@@ -1207,7 +1207,7 @@ test('completed foreground tasks release their state while active tasks can stil
   assert.equal(f.owner['entries'].size, 0);
 });
 
-test('one background command registers each familiar whose marker appears in its output', async () => {
+test('one background command registers each familiar whose marker appears in its output, names the latest and ends before them', async () => {
   const f = commands();
   const second = randomUUID();
   f.start();
@@ -1242,6 +1242,11 @@ test('one background command registers each familiar whose marker appears in its
 
   await f.owner.close();
   assert.deepEqual(f.stopped, ['review']);
+
+  assert.partialDeepStrictEqual(f.events.at(-3), {
+    type: 'command',
+    command: { status: 'stopped', familiar: f.familiars()[1]!.id },
+  });
 
   assert.deepEqual(
     f.familiars().map(({ name, status }) => [name, status]),

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { AgentEvent } from '../agents/types.js';
+import type { AgentEvent, BackgroundCommand } from '../agents/types.js';
 import type { Snapshot } from './snapshot.js';
 import { updateFamiliar } from './familiars.js';
 import { castRow } from './spells.js';
@@ -17,18 +17,43 @@ export function stoppedActivity(
   state: BackgroundState,
   owned: (id: string) => boolean,
 ): BackgroundEvent[] {
+  const stopped = (command: BackgroundCommand): BackgroundEvent => ({
+    type: 'command',
+    command: { ...command, status: 'stopped' },
+  });
+
   return [
+    // a command behind its running familiar stops first, so it adds no end row beside that familiar's
+    ...state.backgroundCommands
+      .filter((command) => !isBrew(command, state.subagents))
+      .map(stopped),
     ...state.subagents
       .filter(({ id, status }) => status === 'running' && !owned(id))
       .map((subagent): BackgroundEvent => ({
         type: 'subagent',
         subagent: { ...subagent, status: 'stopped' },
       })),
-    ...state.backgroundCommands.map((command): BackgroundEvent => ({
-      type: 'command',
-      command: { ...command, status: 'stopped' },
-    })),
+    ...brews(state).map(stopped),
   ];
+}
+
+/** the background commands that show as brews: a command shows as its familiar while that familiar runs. */
+export function brews(
+  state: Pick<Snapshot, 'subagents' | 'backgroundCommands'>,
+): BackgroundCommand[] {
+  return state.backgroundCommands.filter((command) =>
+    isBrew(command, state.subagents),
+  );
+}
+
+function isBrew(
+  { familiar }: BackgroundCommand,
+  subagents: Snapshot['subagents'],
+): boolean {
+  return (
+    !familiar ||
+    !subagents.some(({ id, status }) => id === familiar && status === 'running')
+  );
 }
 
 export function updateBackgroundActivity(
@@ -72,10 +97,18 @@ export function updateBackgroundActivity(
   }
 
   const { command } = event;
-  const listed = state.backgroundCommands.some(({ id }) => id === command.id);
 
-  if (command.familiar) {
-    if (!listed) return;
+  const index = state.backgroundCommands.findIndex(
+    ({ id }) => id === command.id,
+  );
+
+  const previous = state.backgroundCommands[index];
+
+  const brewRow = (title: string, failed = false) =>
+    taskRow(cwd, randomUUID(), [title, command.description], '', failed);
+
+  if (command.status !== 'running') {
+    if (!previous) return;
 
     return {
       state: {
@@ -83,34 +116,27 @@ export function updateBackgroundActivity(
           ({ id }) => id !== command.id,
         ),
       },
-      rows: [
-        taskRow(cwd, randomUUID(), [
-          'Brew became familiar',
-          command.description,
-        ]),
-      ],
+      // a command still behind its running familiar ends with that familiar's row
+      rows: isBrew({ ...previous, ...command }, state.subagents)
+        ? [brewRow(`Brew ${command.status}`, command.status === 'failed')]
+        : [],
     };
   }
 
-  const running = command.status === 'running';
+  if (!previous)
+    return {
+      state: { backgroundCommands: [...state.backgroundCommands, command] },
+      rows: isBrew(command, state.subagents) ? [brewRow('Brew started')] : [],
+    };
 
-  if (running === listed) return;
+  if (!command.familiar || previous.familiar === command.familiar) return;
 
+  // the command stays listed after its familiar ends, since a script can keep running or launch another
   return {
     state: {
-      backgroundCommands: running
-        ? [...state.backgroundCommands, command]
-        : state.backgroundCommands.filter(({ id }) => id !== command.id),
+      backgroundCommands: state.backgroundCommands.with(index, command),
     },
-    rows: [
-      taskRow(
-        cwd,
-        randomUUID(),
-        [`Brew ${running ? 'started' : command.status}`, command.description],
-        '',
-        command.status === 'failed',
-      ),
-    ],
+    rows: previous.familiar ? [] : [brewRow('Brew became familiar')],
   };
 }
 
