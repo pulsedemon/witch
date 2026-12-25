@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { access, chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, test, vi } from 'vitest';
 import stripAnsi from 'strip-ansi';
 import { fileURLToPath } from 'node:url';
 import { CodexAdapter } from '../../../src/agents/codex/adapter.js';
 import { unreportedContextCatalog } from '../../fixtures/codex-adapter.js';
+import { writeMarker } from '../../fixtures/codex-markers.js';
 import type { RpcMessage } from '../../../src/agents/codex/json-rpc.js';
 import type {
   BackgroundCommand,
@@ -15,7 +16,6 @@ import type {
 } from '../../../src/agents/types.js';
 import { Coordinator } from '../../../src/core/coordinator.js';
 import { identifyProcess } from '../../../src/persistence/process.js';
-import { writeJson } from '../../../src/persistence/json.js';
 import { StateStore } from '../../../src/persistence/store.js';
 import { TranscriptLayout } from '../../../src/ui/transcript/transcript-layout.js';
 import { TurnGate } from '../../fixtures/agent.js';
@@ -379,7 +379,7 @@ describe('Codex brew events keep the coordinator active after its reply', () => 
       let sequence = 0;
 
       const write = (name: string, value: unknown) =>
-        writeJson(join(cwd, name), value);
+        writeMarker(cwd, name, value);
 
       const emit = (...frames: RpcMessage[]) =>
         write(`events-${++sequence}.json`, frames);
@@ -480,7 +480,7 @@ describe('Codex brew events keep the coordinator active after its reply', () => 
         assert.equal(coordinator.pentacle.active, true);
 
         if (loss) {
-          await writeFile(join(cwd, 'exit'), '');
+          await writeMarker(cwd, 'exit');
 
           await until(
             'the stopped brew',
@@ -532,7 +532,7 @@ describe('Codex brew events keep the coordinator active after its reply', () => 
 
         assert.equal(coordinator.pentacle.active, false);
       } finally {
-        await writeFile(join(cwd, 'release'), '');
+        await writeMarker(cwd, 'release');
         await coordinator.close();
       }
     });
