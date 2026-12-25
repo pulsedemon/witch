@@ -46,7 +46,7 @@ export function modelKey(model: Pick<ModelChoice, 'agent' | 'id'>): string {
   return `${model.agent}:${model.id}`;
 }
 
-/** the model's own row first, then an alias row that resolves to it, with `default` last. */
+/** the model's own row first, then a row that resolves to it, with `default` last. */
 export function row(
   runtime: string,
   model: string,

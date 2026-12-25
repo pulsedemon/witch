@@ -1141,12 +1141,10 @@ async function runReview(
           if (host.deferred) host.deferred.reportedBlockers = true;
         }
 
-        for (const { blocker, verdict, evidence } of outstanding) {
-          const detail =
-            verdict === 'declined' ? 'no decline was recorded' : evidence;
-
-          host.retain(`Verification for blocker ${blocker}: ${detail}`);
-        }
+        for (const { blocker, verdict, evidence } of outstanding)
+          host.retain(
+            `Verification for blocker ${blocker}: ${verdict === 'declined' ? 'no decline was recorded' : evidence}`,
+          );
       };
 
       if (failed.length) {
@@ -1216,7 +1214,9 @@ async function runReview(
       if (verification && (sentBlockers.length || outstanding.length)) {
         const reason = 'verification found unresolved or new blockers';
         const outcome = stopped(reason, `${reason} · reports in ${directory}`);
-        host.blockerStop?.();
+        // each reviewer gives its own verdict on a numbered blocker
+        const unresolved = new Set(outstanding.map(({ blocker }) => blocker));
+        host.blockerStop?.(sentBlockers.length + unresolved.size);
         retainVerification(verification, false);
 
         return outcome;
@@ -1470,7 +1470,7 @@ async function runReview(
 
       if (declined.length < sentBlockers.length && unchanged) {
         const outcome = stopped('the blockers were not applied');
-        host.blockerStop?.();
+        host.blockerStop?.(sentBlockers.length - declined.length);
 
         if (host.requested && !host.deferred?.discovery.declined.length)
           host.retain(describeDiscoveryBlockers(verification));

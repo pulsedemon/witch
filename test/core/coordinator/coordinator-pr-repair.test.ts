@@ -270,7 +270,7 @@ test('a repair waits for the running and queued user turns, and a prompt sent du
   );
 });
 
-test('a stopped repair holds automatic turns until the next prompt and is never repeated', async (t) => {
+test('a stopped repair holds automatic turns until the next prompt and is not repeated at the same base tip', async (t) => {
   const s = await setup(t);
   const gate = new TurnGate();
   s.x.a.gate = gate;
@@ -315,7 +315,7 @@ test('a failed repair keeps the queue for the composer and its head attempted', 
   assert.equal(s.c.repair.ready(), false);
 });
 
-test('restarting a conflict repair keeps its head and base attempted while a new head or base still repairs', async (t) => {
+test('restarting a conflict repair keeps its head, base and base tip attempted while a new head or base still repairs', async (t) => {
   const s = await setup(t);
   const { read } = s;
   const gate = new TurnGate();
@@ -340,7 +340,7 @@ test('restarting a conflict repair keeps its head and base attempted while a new
   const { url } = s.pullRequest();
 
   assert.deepEqual((await s.record(reopened)).conflictRepairs, [
-    { url, commit: head(1), base: 'main' },
+    { url, commit: head(1), base: 'main', baseTip: 'f00' },
     { url, commit: head(2), base: 'main' },
     { url, commit: head(2), base: 'release' },
   ]);
