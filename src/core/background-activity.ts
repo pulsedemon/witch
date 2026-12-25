@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import type { AgentEvent } from '../agents/types.js';
+import { isDeepStrictEqual } from 'node:util';
+import type { AgentEvent, BackgroundCommand } from '../agents/types.js';
 import type { Snapshot } from './snapshot.js';
 import { updateFamiliar } from './familiars.js';
 import { castRow } from './spells.js';
@@ -29,6 +30,18 @@ export function stoppedActivity(
       command: { ...command, status: 'stopped' },
     })),
   ];
+}
+
+/** the background commands that show as brews: a command shows as its familiars while any of them runs. */
+export function brews(
+  state: Pick<Snapshot, 'subagents' | 'backgroundCommands'>,
+): BackgroundCommand[] {
+  return state.backgroundCommands.filter(
+    ({ familiars }) =>
+      !state.subagents.some(
+        ({ id, status }) => status === 'running' && familiars?.includes(id),
+      ),
+  );
 }
 
 export function updateBackgroundActivity(
@@ -72,10 +85,19 @@ export function updateBackgroundActivity(
   }
 
   const { command } = event;
-  const listed = state.backgroundCommands.some(({ id }) => id === command.id);
 
-  if (command.familiar) {
-    if (!listed) return;
+  const index = state.backgroundCommands.findIndex(
+    ({ id }) => id === command.id,
+  );
+
+  const previous = state.backgroundCommands[index];
+  const { familiars = [] } = { ...previous, ...command };
+
+  const brewRow = (title: string, failed = false) =>
+    taskRow(cwd, randomUUID(), [title, command.description], '', failed);
+
+  if (command.status !== 'running') {
+    if (!previous) return;
 
     return {
       state: {
@@ -83,34 +105,33 @@ export function updateBackgroundActivity(
           ({ id }) => id !== command.id,
         ),
       },
-      rows: [
-        taskRow(cwd, randomUUID(), [
-          'Brew became familiar',
-          command.description,
-        ]),
-      ],
+      // a command that launched familiars leaves its end to their rows: a familiar's wrapper exits a moment after its
+      // last report, and that exit can't be told from the end of a script that outlived its familiars
+      rows: familiars.length
+        ? []
+        : [brewRow(`Brew ${command.status}`, command.status === 'failed')],
     };
   }
 
-  const running = command.status === 'running';
+  if (!previous)
+    return {
+      state: { backgroundCommands: [...state.backgroundCommands, command] },
+      // a command first listed after it launched familiars is covered by their rows
+      rows: familiars.length ? [] : [brewRow('Brew started')],
+    };
 
-  if (running === listed) return;
+  if (
+    !command.familiars?.length ||
+    isDeepStrictEqual(previous.familiars, command.familiars)
+  )
+    return;
 
+  // the command stays listed after its familiars end, since a script can keep running or launch another
   return {
     state: {
-      backgroundCommands: running
-        ? [...state.backgroundCommands, command]
-        : state.backgroundCommands.filter(({ id }) => id !== command.id),
+      backgroundCommands: state.backgroundCommands.with(index, command),
     },
-    rows: [
-      taskRow(
-        cwd,
-        randomUUID(),
-        [`Brew ${running ? 'started' : command.status}`, command.description],
-        '',
-        command.status === 'failed',
-      ),
-    ],
+    rows: previous.familiars?.length ? [] : [brewRow('Brew became familiar')],
   };
 }
 

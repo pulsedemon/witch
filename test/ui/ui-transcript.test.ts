@@ -27,6 +27,7 @@ import {
   mounted,
   wheelUp,
 } from '../fixtures/ui-transcript.js';
+import { codes, twoFileEdit } from '../fixtures/two-file-edit.js';
 
 const pendingEdit = {
   id: 'edit',
@@ -855,5 +856,92 @@ test('batched assistant Markdown preserves typing, selection and reading positio
     );
   } finally {
     ui.unmount();
+  }
+});
+
+const PAGE_UP = '\u001b[5~';
+const PAGE_DOWN = '\u001b[6~';
+
+/** writes `key` and waits for the frame it draws, which can match the last when a pinned header meets its own row. */
+async function press(ui: ReturnType<typeof mounted>['ui'], key: string) {
+  const drawn = ui.frames().length;
+  ui.stdin.write(key);
+  await until('the next frame', () => ui.frames().length > drawn);
+}
+
+test('a diff file header pins above the transcript while its body scrolls past', async () => {
+  const { app } = fake({
+    items: [
+      twoFileEdit,
+      { ...long, text: long.text.split('\n').slice(0, 30).join('\n') },
+    ],
+  });
+
+  const { ui } = mounted(app);
+
+  try {
+    await until('the latest rows', () => ui.text().includes('row 30'));
+    assert.ok(!ui.text().includes('Update ./'), 'nothing pins past the diff');
+    const pinned = new Set<string>();
+
+    while (!ui.text().includes('✓ Edit')) {
+      await press(ui, wheelUp);
+      const rows = ui.text().split('\n');
+      const at = rows.findIndex((row) => codes(row).length);
+
+      if (at === -1) continue;
+
+      const file = codes(rows[at]!)[0]!.charAt(0);
+      const header = `Update ./${file}.ts +30 -0`;
+      assert.ok(rows[at - 1]!.includes(header), `${header} above ${rows[at]}`);
+      assert.equal(rows.filter((row) => row.includes(header)).length, 1);
+
+      // a body row on the transcript's top row means the header above it is the pinned copy
+      if (!rows[at]!.includes(`${file}01`)) pinned.add(file);
+    }
+
+    assert.deepEqual([...pinned].sort(), ['a', 'b']);
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('Page Up and Page Down show every diff row while the file header pins and drops', async () => {
+  const every = ['a', 'b'].flatMap((file) =>
+    Array.from(
+      { length: 30 },
+      (_, index) => `${file}${String(index + 1).padStart(2, '0')}`,
+    ),
+  );
+
+  // heights put page boundaries on each side of the headers and the separator
+  for (const height of [20, 21, 22, 23]) {
+    const { app } = fake({ items: [twoFileEdit] });
+    const { ui } = mounted(app, 60, height);
+
+    try {
+      await until('the last diff row', () => ui.text().includes('b30'));
+
+      for (const [key, end] of [
+        [PAGE_UP, '✓ Edit'],
+        [PAGE_DOWN, 'b30'],
+      ] as const) {
+        const seen = new Set(codes(ui.text()));
+
+        do {
+          await press(ui, key);
+
+          for (const code of codes(ui.text())) seen.add(code);
+        } while (!ui.text().includes(end));
+
+        assert.deepEqual(
+          every.filter((code) => !seen.has(code)),
+          [],
+          `${key === PAGE_UP ? 'Page Up' : 'Page Down'} at ${height} rows`,
+        );
+      }
+    } finally {
+      ui.unmount();
+    }
   }
 });

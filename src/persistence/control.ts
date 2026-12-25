@@ -1,9 +1,12 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { constants, promises as files, watch } from 'node:fs';
 import type { FSWatcher, Stats } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
-import { join } from 'node:path';
+import type { Socket } from 'node:net';
+import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { z } from 'zod';
@@ -42,25 +45,35 @@ import { noFollowAny, openWithoutSymlinks } from './open-file.js';
 
 const execute = promisify(execFile);
 
+const directoryFlags =
+  constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NONBLOCK;
+
 const cleanup = `
-my ($directory, $name, $flags) = @ARGV;
+my ($directory, $name, $flags, $openFirst, @parts) = @ARGV;
 my @directories;
-for my $part ('replies', 'inbox') {
-  sysopen(my $handle, "$directory/$part", $flags)
-    or die "Cannot open $part: $!";
+sub remove {
+  for my $handle (splice(@directories)) {
+    chdir($handle) or die "Cannot enter mailbox directory: $!";
+    unlink($name) or $!{ENOENT} or die "Cannot remove control file: $!";
+    close($handle) or die "Cannot close mailbox directory: $!";
+  }
+}
+for my $part (@parts) {
+  my $handle;
+  if (!sysopen($handle, "$directory/$part", $flags)) {
+    next if $!{ENOENT} && !$openFirst;
+    die "Cannot open $part: $!";
+  }
   push @directories, $handle;
+  remove() unless $openFirst;
 }
-for my $handle (@directories) {
-  chdir($handle) or die "Cannot enter mailbox directory: $!";
-  unlink($name) or $!{ENOENT} or die "Cannot remove expired control file: $!";
-  close($handle) or die "Cannot close mailbox directory: $!";
-}
+remove();
 `;
 
 const idSchema = z.string().uuid();
 /** how often a waiting client touches its request, since macOS can drop a directory watch's events, as when another watch in the host's process opens or closes. */
 const renotify = 100;
-/** how soon a failed read retries, and how often an inbox without a watch is read. */
+/** retry delay after a failed pass or a pass without a watch. */
 const interval = 250;
 /** how long after a pass a watched inbox is read anyway: a macOS directory watch has stayed silent for two minutes while clients touched their requests. */
 const fallback = 1000;
@@ -105,6 +118,11 @@ const controlOutcomeSchema = z.discriminatedUnion('kind', [
     preview: previewStatusSchema.optional(),
     closed: z.boolean().optional(),
   }),
+  z.object({
+    kind: z.literal('phase'),
+    decision: z.enum(['yield', 'continue']),
+    reason: z.string(),
+  }),
   z.object({ kind: z.literal('review'), admitted: z.literal(true) }),
   z.object({ kind: z.literal('peers'), snapshot: coordinationSnapshotSchema }),
   z.object({
@@ -122,6 +140,8 @@ const controlOutcomeSchema = z.discriminatedUnion('kind', [
     kind: z.literal('selection'),
     selection: selectionStateSchema,
     snapshot: coordinationSnapshotSchema,
+    // at first position, the tasks of the project's ranking that no claim holds
+    ranking: z.array(z.string()).optional(),
   }),
   z.object({ kind: z.literal('selection-cancelled'), selection: idSchema }),
   z.object({
@@ -210,6 +230,252 @@ function read(file: string, protectedRead: boolean) {
     : readText(file).catch(missing);
 }
 
+function releaseOnAbort(child: ChildProcess, abandoned: AbortSignal) {
+  const release = () => {
+    child.unref();
+
+    for (const stream of [child.stdin, child.stdout, child.stderr])
+      (stream as Socket | null)?.unref();
+  };
+
+  if (abandoned.aborted) release();
+  else abandoned.addEventListener('abort', release, { once: true });
+}
+
+const inboxOperation = `
+use Fcntl qw(O_WRONLY O_CREAT O_EXCL);
+my ($operation, $temporary, $name) = @ARGV;
+chdir(STDIN) or die "Cannot enter inbox: $!";
+if ($operation eq "create") {
+  sysopen(my $file, $temporary, O_WRONLY | O_CREAT | O_EXCL, 0600)
+    or die "Cannot create temporary request: $!";
+  my ($dev, $ino) = stat($file) or die "Cannot identify temporary request: $!";
+  print "$dev:$ino";
+} elsif ($operation eq "publish") {
+  rename($temporary, $name) or die "Cannot publish request: $!";
+} else {
+  unlink($temporary) or die "Cannot remove temporary request: $!";
+}
+`;
+
+async function requestIdentity(file: FileHandle) {
+  const { dev, ino } = await file.stat({ bigint: true });
+
+  return `${dev}:${ino}`;
+}
+
+/** keep the rename and any cleanup in the directory we opened, even if the inbox path changes during the write. */
+async function publish(
+  inbox: string,
+  request: ControlRequest,
+  abandoned: AbortSignal,
+  proceed?: () => void,
+) {
+  if (request.version === 1) {
+    await writeJson(inbox, request, proceed);
+
+    return;
+  }
+
+  proceed?.();
+  const directory = await openWithoutSymlinks(dirname(inbox), directoryFlags);
+  const name = basename(inbox);
+
+  try {
+    const temporary = `${name}.${randomUUID()}.tmp`;
+    const linux = process.platform === 'linux';
+    const path = linux ? `/proc/self/fd/${directory.fd}` : dirname(inbox);
+    const pending = join(path, temporary);
+
+    // macOS has no /proc/self/fd. only the child changes its working directory.
+    const inInbox = async (operation: 'create' | 'publish' | 'remove') => {
+      const child = spawn(
+        '/usr/bin/perl',
+        ['-e', inboxOperation, operation, temporary, name],
+        { env: {}, stdio: [directory.fd, 'pipe', 'pipe'] },
+      );
+
+      releaseOnAbort(child, abandoned);
+      let identity = '';
+      let message = '';
+
+      child.stdout!.setEncoding('utf8').on('data', (chunk: string) => {
+        identity += chunk;
+      });
+
+      child.stderr!.setEncoding('utf8').on('data', (chunk: string) => {
+        message += chunk;
+      });
+
+      const [code] = await once(child, 'close');
+
+      if (code !== 0)
+        throw new Error(message.trim() || 'Cannot finish control request.');
+
+      return identity;
+    };
+
+    proceed?.();
+    const created = linux ? undefined : await inInbox('create');
+    let identity: string;
+    let file: FileHandle | undefined;
+
+    try {
+      proceed?.();
+
+      file = linux
+        ? await files.open(pending, 'wx', 0o600)
+        : await openWithoutSymlinks(
+            pending,
+            constants.O_WRONLY | constants.O_NONBLOCK,
+          );
+
+      try {
+        // the inbox path may now lead to another directory with the same temporary name.
+        identity = await requestIdentity(file);
+
+        if (created !== undefined && identity !== created)
+          throw new Error('The temporary control request was replaced.');
+
+        proceed?.();
+        await file.writeFile(`${JSON.stringify(request, null, 2)}\n`);
+        proceed?.();
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+
+      proceed?.();
+
+      if (linux) await files.rename(pending, join(path, name));
+      else await inInbox('publish');
+
+      return identity;
+    } catch (error) {
+      if (!linux) await inInbox('remove').catch(() => {});
+      else if (file) await files.unlink(pending).catch(() => {});
+
+      throw error;
+    }
+  } finally {
+    // a failed close cannot undo publication or change its outcome.
+    await directory.close().catch(() => {});
+  }
+}
+
+async function touchRequest(inbox: string, identity: string | undefined) {
+  const now = new Date();
+
+  if (identity === undefined) return files.lutimes(inbox, now, now);
+
+  const file = await openWithoutSymlinks(inbox, readFlags);
+
+  try {
+    if ((await requestIdentity(file)) !== identity)
+      throw new Error('The control request was replaced.');
+
+    await file.utimes(now, now);
+  } finally {
+    await file.close();
+  }
+}
+
+/**
+ * removes an exchange's files in `parts` order, stopping at the first failure; directory handles keep deletion inside the mailbox if a parent path is replaced.
+ * with `openFirst` every part's directory opens before any removal, otherwise each part is removed as its directory opens and a missing directory counts as removed. a macOS removal `abandoned` while it runs no longer holds the process open through its child.
+ */
+async function removeExchange(
+  directory: string,
+  request: ControlRequest,
+  parts: readonly ('inbox' | 'replies')[],
+  {
+    openFirst = false,
+    abandoned,
+  }: { openFirst?: boolean; abandoned?: AbortSignal } = {},
+): Promise<void> {
+  const { id } = request;
+  // keep the arbitration marker until neither side can still take the request.
+  const paths = request.version === 2 ? [...parts, '.'] : parts;
+
+  if (process.platform === 'linux') {
+    const directories: FileHandle[] = [];
+    let removed = 0;
+
+    const remove = async () => {
+      for (; removed < directories.length; removed++)
+        await files.rm(`/proc/self/fd/${directories[removed]!.fd}/${id}.json`, {
+          force: true,
+        });
+    };
+
+    try {
+      for (const part of paths) {
+        const handle = await openWithoutSymlinks(
+          join(directory, part),
+          directoryFlags,
+        ).catch((error: unknown) => {
+          if (openFirst || (error as NodeJS.ErrnoException).code !== 'ENOENT')
+            throw error;
+        });
+
+        if (!handle) continue;
+
+        directories.push(handle);
+
+        if (!openFirst) await remove();
+      }
+
+      await remove();
+    } finally {
+      await Promise.all(directories.map((handle) => handle.close()));
+    }
+
+    return;
+  }
+
+  const running = execute(
+    '/usr/bin/perl',
+    [
+      '-e',
+      cleanup,
+      directory,
+      `${id}.json`,
+      String(directoryFlags | noFollowAny),
+      openFirst ? '1' : '0',
+      ...paths,
+    ],
+    // settings such as `PERL5OPT=-T` would break it
+    { env: {} },
+  );
+
+  if (abandoned) releaseOnAbort(running.child, abandoned);
+
+  await running;
+}
+
+function createExclusive(path: string) {
+  return openWithoutSymlinks(
+    path,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
+    0o600,
+  );
+}
+
+function alreadyExists(error: unknown): undefined {
+  if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+}
+
+/** if replies moves, both sides can create the reply. only the winner in the mailbox root may dispatch or confirm withdrawal. */
+async function createMarker(path: string): Promise<boolean> {
+  const file = await createExclusive(path).catch(alreadyExists);
+
+  if (!file) return false;
+
+  await file.close();
+
+  return true;
+}
+
 function sameFile(a: Stats, b: Stats | undefined): boolean {
   return a.dev === b?.dev && a.ino === b.ino && a.birthtimeMs === b.birthtimeMs;
 }
@@ -242,7 +508,8 @@ const removalWindow = 1000;
 
 /**
  * with a `signal`, abandoning the request stops every further step except cleanup, and its deadline is checked between them.
- * an `arbitrated` request goes to the task mailbox's host as version 2: at its deadline the client either withdraws it, throwing `ControlWithdrawn`, or finds the host has it and waits `controlWindow` more.
+ * an `arbitrated` request uses version 2 of the task mailbox protocol. at the deadline, the client throws `ControlWithdrawn` on a successful withdrawal or waits another `controlWindow` for an existing reply.
+ * if the host took the request in another replies directory, the client reports an unknown result immediately.
  * `validated` runs once, synchronously, when the reply this returns has passed validation and before the mailbox cleanup that precedes the return.
  * `bounded` fails a mailbox file request that hasn't settled by the exchange's last limit, which an await alone never reaches when the request blocks in libuv's threadpool.
  */
@@ -275,22 +542,23 @@ export async function callControl(
     action,
   });
 
-  const inbox = join(binding.directory, 'inbox', `${request.id}.json`);
-  const reply = join(binding.directory, 'replies', `${request.id}.json`);
+  // macOS cleanup needs an absolute path after chdir and cannot traverse a missing component before `..`.
+  const mailbox = resolve(binding.directory);
+  const inbox = join(mailbox, 'inbox', `${request.id}.json`);
+  const reply = join(mailbox, 'replies', `${request.id}.json`);
   const last = deadline + (arbitrated ? controlWindow : 0);
-  let lapsed = false;
+  const cutoffReached = new AbortController();
 
   /** a lost request may still finish its own file operations; nothing after it runs. */
   const bound = <T>(step: Promise<T>): Promise<T> => {
     if (!bounded) return step;
 
-    step.catch(() => {});
     let timer: NodeJS.Timeout | undefined;
 
     const cutoff = new Promise<never>((_, reject) => {
       timer = setTimeout(
         () => {
-          lapsed = true;
+          cutoffReached.abort();
 
           reject(
             new ControlTimeoutError(
@@ -307,9 +575,11 @@ export async function callControl(
 
   const writing = Date.now();
 
-  await bound(writeJson(inbox, request, proceed)).catch((error: unknown) => {
+  const identity = await bound(
+    publish(inbox, request, cutoffReached.signal, proceed),
+  ).catch((error: unknown) => {
     // the write may have landed, so its outcome is as unknown as a lost reply's
-    if (lapsed) throw unknown(error);
+    if (cutoffReached.signal.aborted) throw unknown(error);
 
     if (signal?.aborted || error instanceof ControlTimeoutError) throw error;
 
@@ -321,49 +591,48 @@ export async function callControl(
   // a slow write spends the deadline before the host can see the request, so the failure says so
   const wrote = Date.now() - writing;
 
-  /** the inbox entry first, so the host can't take a request already reported withdrawn. */
+  /** the inbox entry first, so the host can't take a request already reported withdrawn. a version 1 call removes by path, as it reads its reply. */
   const clean = async () => {
-    const removal = (async () => {
-      await files.rm(inbox, { force: true });
-      await files.rm(reply, { force: true });
-    })();
-
     // a stalled or failed removal is abandoned to the host's expiry or scratch reclamation rather than changing the result
-    await Promise.race([
-      removal.catch(() => {}),
-      delay(removalWindow, undefined, { ref: false }),
-    ]);
-  };
+    const window = () => delay(removalWindow, undefined, { ref: false });
 
-  /** returns only when the host already holds the request. */
-  const withdraw = async (): Promise<void> => {
-    try {
-      const marker = await bound(
-        openWithoutSymlinks(
-          reply,
-          constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
-          0o600,
-        ),
-      );
+    if (!arbitrated) {
+      const removal = (async () => {
+        await files.rm(inbox, { force: true });
+        await files.rm(reply, { force: true });
+      })();
 
-      await bound(marker.close());
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return;
+      await Promise.race([removal.catch(() => {}), window()]);
 
-      throw error;
+      return;
     }
 
-    const present = await bound(files.lstat(inbox)).then(
-      () => true,
-      (error: unknown) => {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    const abandoned = new AbortController();
+    // armed before the macOS removal launches its child, which happens synchronously
+    const lapse = window();
 
-        throw error;
-      },
-    );
+    // each part as it opens, so a missing replies directory can't keep the inbox entry
+    const removal = removeExchange(mailbox, request, ['inbox', 'replies'], {
+      abandoned: abandoned.signal,
+    });
 
-    // past this time the host may be expiring a handled exchange, whose reply it removes first
-    const safe = present && Date.now() < expiry(request);
+    await Promise.race([removal.catch(() => {}), lapse]);
+    abandoned.abort();
+  };
+
+  const withdraw = async (): Promise<void> => {
+    if (!(await bound(createMarker(reply)))) return;
+
+    const won = await bound(createMarker(join(mailbox, `${request.id}.json`)));
+
+    if (!won && Date.now() < expiry(request))
+      throw new Error(
+        'The host may have taken the request in another replies directory.',
+      );
+
+    const present = await bound(files.lstat(inbox)).catch(missing);
+    // expiry removes the reply first, so the inbox alone can survive a handled request.
+    const safe = won && present && Date.now() < expiry(request);
     await clean();
 
     if (safe) throw new ControlWithdrawn();
@@ -382,7 +651,9 @@ export async function callControl(
         proceed?.();
 
         if (text?.endsWith('\n')) {
-          const result = replySchema.parse(JSON.parse(text));
+          const result = (arbitrated ? replySchema : controlResultSchema).parse(
+            JSON.parse(text),
+          );
 
           if (result.id !== request.id)
             throw new Error('Reply id does not match.');
@@ -400,7 +671,7 @@ export async function callControl(
           touched = performance.now();
 
           try {
-            await bound(files.lutimes(inbox, new Date(), new Date()));
+            await bound(touchRequest(inbox, identity));
           } catch (error) {
             if (
               (error as NodeJS.ErrnoException).code !== 'ENOENT' ||
@@ -445,7 +716,7 @@ function unknown(error: unknown) {
   );
 }
 
-/** reads its inbox on a change, when a handler settles, at an answered request's deadline, `interval` after a failed read, and after each completed pass, `fallback` later while watched and `interval` later while unwatched. */
+/** reads on changes, handler settlement and exchange expiry, with periodic scans in case a watch misses an event. */
 export class ControlHost {
   private watcher?: FSWatcher;
   private timer?: ReturnType<typeof setTimeout>;
@@ -456,7 +727,7 @@ export class ControlHost {
   private readonly expiring = new Map<string, Promise<void>>();
   /** each serial group takes one reply descriptor at a time. */
   private readonly busy = new Set<false | string>();
-  /** a corrected file can replace a rejection under the same ID between inbox scans. */
+  /** rereading every pending request can stall the queue for seconds. only a rejected entry can be corrected under the same ID. */
   private readonly known = new Map<
     string,
     | { request: ControlRequest; answered: boolean; exchange: Exchange }
@@ -496,7 +767,7 @@ export class ControlHost {
         this.poll('timer');
       });
     } catch {
-      // without a watch the inbox is read every `interval`
+      // without a watch subsequent scans use the shorter polling interval
     }
 
     this.poll('timer');
@@ -627,74 +898,46 @@ export class ControlHost {
     this.timer.unref();
   }
 
-  /** directory handles keep deletion inside the mailbox if a parent path is replaced. */
-  private async expire(id: string): Promise<void> {
-    if (process.platform === 'linux') {
-      const directories: FileHandle[] = [];
+  private expire(request: ControlRequest): Promise<void> {
+    return removeExchange(this.directory, request, ['replies', 'inbox'], {
+      openFirst: true,
+    });
+  }
 
-      try {
-        for (const part of ['replies', 'inbox'])
-          directories.push(
-            await openWithoutSymlinks(
-              join(this.directory, part),
-              constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NONBLOCK,
-            ),
-          );
+  private async take(request: ControlRequest): Promise<FileHandle | undefined> {
+    const name = `${request.id}.json`;
 
-        for (const handle of directories)
-          await files.rm(`/proc/self/fd/${handle.fd}/${id}.json`, {
-            force: true,
-          });
-      } finally {
-        await Promise.all(directories.map((handle) => handle.close()));
-      }
+    const file = await createExclusive(
+      join(this.directory, 'replies', name),
+    ).catch(alreadyExists);
+
+    if (!file) return;
+
+    let won: boolean;
+    let present: Stats | undefined;
+
+    try {
+      won = await createMarker(join(this.directory, name));
+
+      present = await files
+        .lstat(join(this.directory, 'inbox', name))
+        .catch(missing);
+    } catch (error) {
+      // reopening the reply would fail with EEXIST and leave the client waiting.
+      await this.reply(
+        request.id,
+        { kind: 'error', message: errorMessage(error) },
+        file,
+      );
 
       return;
     }
 
-    await execute('/usr/bin/perl', [
-      '-e',
-      cleanup,
-      this.directory,
-      `${id}.json`,
-      String(
-        constants.O_RDONLY |
-          constants.O_DIRECTORY |
-          constants.O_NONBLOCK |
-          noFollowAny,
-      ),
-    ]);
-  }
+    if (won && present) return file;
 
-  /** creates the request's reply file, which only one of this host and a withdrawing client can win; `undefined` when the client did, or already cleaned up. */
-  private async take(id: string): Promise<FileHandle | undefined> {
-    let file: FileHandle;
+    await file.close();
 
-    try {
-      file = await openWithoutSymlinks(
-        join(this.directory, 'replies', `${id}.json`),
-        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
-        0o600,
-      );
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return undefined;
-
-      throw error;
-    }
-
-    try {
-      await files.lstat(join(this.directory, 'inbox', `${id}.json`));
-
-      return file;
-    } catch (error) {
-      await file.close();
-
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-
-      await this.expire(id);
-
-      return undefined;
-    }
+    if (!present) await this.expire(request);
   }
 
   /** resolves to the earliest time it must look again at a request it leaves answered; a request it starts is looked at again when its handler settles. */
@@ -753,7 +996,7 @@ export class ControlHost {
 
       const [answered, listedFile] = await Promise.all([
         hasReply(),
-        // the client writes a temporary file and renames it here, so this is when its write began; 0 where the filesystem keeps none
+        // the temporary file's birth time includes the client's write before the rename
         files.lstat(path).then(observed, missing),
       ]);
 
@@ -824,7 +1067,7 @@ export class ControlHost {
 
     if (Date.now() < expiry(request)) return expiry(request);
 
-    this.expireAnswered(id);
+    this.expireAnswered(request);
   }
 
   private envelope(
@@ -853,8 +1096,10 @@ export class ControlHost {
   }
 
   /** a stalled cleanup holds only its own entry, which stays known until it settles; a failure backs off like a failed read. */
-  private expireAnswered(id: string): void {
-    const expiring = this.expire(id)
+  private expireAnswered(request: ControlRequest): void {
+    const { id } = request;
+
+    const expiring = this.expire(request)
       .then(
         () => {
           this.known.delete(id);
@@ -911,13 +1156,13 @@ export class ControlHost {
     let taken: FileHandle | undefined;
     exchange.handled = Date.now();
 
+    if (request.version === 2) {
+      taken = await this.take(request);
+
+      if (!taken) return;
+    }
+
     try {
-      if (request.version === 2) {
-        taken = await this.take(id);
-
-        if (!taken) return;
-      }
-
       // one reading of the clock decides a taken request, so a deadline passing in between can't turn not-handled into an error
       if (taken && Date.now() >= request.deadline) outcome = notHandled;
       else {
@@ -937,7 +1182,7 @@ export class ControlHost {
     if (Date.now() >= expiry(request)) {
       this.slow?.(controlTiming(exchange, request, 'expired'));
       await taken?.close();
-      await this.expire(id);
+      await this.expire(request);
 
       return;
     }
@@ -954,14 +1199,9 @@ export class ControlHost {
     taken?: FileHandle,
     exchange?: Exchange,
   ): Promise<void> {
-    // a fresh descriptor cannot follow a redirected parent or overwrite an existing file.
     const file =
       taken ??
-      (await openWithoutSymlinks(
-        join(this.directory, 'replies', `${id}.json`),
-        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
-        0o600,
-      ));
+      (await createExclusive(join(this.directory, 'replies', `${id}.json`)));
 
     try {
       // the final newline marks a complete reply while clients can observe a partial write.

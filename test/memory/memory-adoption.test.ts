@@ -380,8 +380,10 @@ test('a move that keeps losing to other clones gives up on main, so it never wai
   await save(workspace, { [`${key}/x.md`]: 'X.\n' });
   await workspace.publish();
   await git(copy, 'remote', 'add', 'origin', 'https://github.com/o/r.git');
+  const identity = await memory.resolve(main);
 
   workspace.publish = async () => ({
+    identity,
     paths: [`${key}/x.md`],
     diff: `+X. in ${key}/x.md`,
   });

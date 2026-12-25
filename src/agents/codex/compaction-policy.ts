@@ -8,6 +8,7 @@ import { nativeLaunch } from '../native-launch.js';
 import { watchChild } from '../stderr.js';
 import { stopDeadline, stopOptions, terminateChild } from '../shutdown.js';
 import type { JsonRpc } from './json-rpc.js';
+import type { OpenThread } from './permissions.js';
 import type {
   ContextWindowChoice,
   Model,
@@ -236,10 +237,12 @@ export class CodexCompactionPolicy {
     );
   }
 
+  /** `open` makes the reload's request; a thread under automatic review passes one that adds its overrides and takes the reply as it arrives. */
   async apply(
     info: SessionInfo,
     selection: CodexSelection,
     busy: boolean,
+    open: (request: OpenThread) => Promise<unknown> = (request) => request({}),
   ): Promise<unknown> {
     const { model, effort, contextWindow } = selection;
 
@@ -248,20 +251,24 @@ export class CodexCompactionPolicy {
     this.assertIdle(model, busy, contextWindow);
     await this.rpc.request('thread/unsubscribe', { threadId: info.id });
 
-    const response = await this.rpc.request(
-      info.hasHistory ? 'thread/resume' : 'thread/start',
-      {
-        ...this.base,
-        ...(!info.hasHistory ? { model } : {}),
-        config: {
-          ...this.base.config,
-          ...this.configuration(model, contextWindow),
-          ...(!info.hasHistory && effort
-            ? { model_reasoning_effort: effort }
-            : {}),
+    const response = await open((permissions, accept) =>
+      this.rpc.request(
+        info.hasHistory ? 'thread/resume' : 'thread/start',
+        {
+          ...this.base,
+          ...permissions,
+          ...(!info.hasHistory ? { model } : {}),
+          config: {
+            ...this.base.config,
+            ...this.configuration(model, contextWindow),
+            ...(!info.hasHistory && effort
+              ? { model_reasoning_effort: effort }
+              : {}),
+          },
+          ...(info.hasHistory ? { threadId: info.id, excludeTurns: true } : {}),
         },
-        ...(info.hasHistory ? { threadId: info.id, excludeTurns: true } : {}),
-      },
+        { accept },
+      ),
     );
 
     this.appliedWindow = this.window(model, contextWindow);

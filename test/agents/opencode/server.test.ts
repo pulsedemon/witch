@@ -4,7 +4,10 @@ import { mkdir, realpath, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { test } from 'vitest';
-import { withoutReads } from '../../../src/agents/opencode/server.js';
+import {
+  familiarConfig,
+  withoutReads,
+} from '../../../src/agents/opencode/server.js';
 import { scratch } from '../../fixtures/scratch.js';
 
 test.runIf(process.platform === 'darwin')(
@@ -45,3 +48,38 @@ test.runIf(process.platform === 'darwin')(
     assert.equal(await cat('beside'), 'open\n');
   },
 );
+
+test('the familiar config gives a review run the findings server, its permission and a system sentence, and others none of them', () => {
+  const provider = { id: 'lmstudio', system: 'You are read-only.' };
+  const findings = { url: 'http://127.0.0.1:9/mcp', authorization: 'Bearer t' };
+  const plain = familiarConfig('model-a', provider);
+  const review = familiarConfig('model-a', provider, findings);
+  assert.equal('mcp' in plain, false);
+  assert.equal(plain.agents.witch.system, 'You are read-only.');
+
+  assert.deepEqual(
+    plain.agents.witch.permissions.map(({ action }) => action),
+    ['*', 'read', 'grep', 'glob'],
+  );
+
+  assert.deepEqual(review.mcp, {
+    servers: {
+      witch: {
+        type: 'remote',
+        url: findings.url,
+        headers: { Authorization: findings.authorization },
+        oauth: false,
+      },
+    },
+  });
+
+  assert.deepEqual(
+    review.agents.witch.permissions.map(({ action }) => action),
+    ['*', 'read', 'grep', 'glob', 'witch_report_findings'],
+  );
+
+  assert.match(
+    review.agents.witch.system!,
+    /^You are read-only\. .*report_findings/,
+  );
+});

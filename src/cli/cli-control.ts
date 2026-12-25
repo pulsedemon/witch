@@ -71,6 +71,7 @@ const actionOptions = [
   'pause-status',
   'route',
   'ownership',
+  'phase',
   'launch-familiar',
 ] as const;
 
@@ -78,7 +79,7 @@ function bindingOf(values: {
   [name in (typeof bindingOptions)[number]]?: string;
 }) {
   return controlBindingSchema.parse({
-    directory: values['control-dir'] && resolve(values['control-dir']),
+    directory: values['control-dir'],
     conversation: values['control-conversation'],
     activation: values['control-activation'],
   });
@@ -165,6 +166,7 @@ function familiarMode(
     );
 
   const binding = bindingOf(values);
+  binding.directory = resolve(binding.directory);
   let reviewInput;
   let native = positionals;
 
@@ -245,6 +247,7 @@ function controlAction(
           summary: values.summary,
           aliases: values.alias,
         },
+        ...(values['runner-up'] && { runnersUp: values['runner-up'] }),
       };
 
     case 'release':
@@ -286,6 +289,9 @@ function controlAction(
 
     case 'pause-status':
       return { kind: 'pause-status', pause: values['pause-status'] };
+
+    case 'phase':
+      return { kind: 'phase', phase: values.phase, turn: values['phase-turn'] };
 
     case 'launch-familiar':
       return {
@@ -412,9 +418,11 @@ export function parseCommand(args = process.argv.slice(2)) {
     'with-claim',
     'reference',
     'selection',
+    'runner-up',
     'message',
     'to',
     'of',
+    'phase-turn',
     'named',
     'tier',
     'sit-out',
@@ -515,7 +523,14 @@ export function parseCommand(args = process.argv.slice(2)) {
   if (values.recommend === undefined && values.selection !== undefined)
     throw new Error('--selection requires --recommend.');
 
+  if (values.recommend === undefined && values['runner-up'])
+    throw new Error('--runner-up requires --recommend.');
+
   const asking = values.ask !== undefined || values.answer !== undefined;
+
+  if ((values.phase !== undefined) !== (values['phase-turn'] !== undefined))
+    throw new Error('--phase and --phase-turn must be supplied together.');
+
   const launching = values['launch-familiar'] !== undefined;
 
   if (asking && values.message === undefined)
@@ -718,6 +733,9 @@ function describe(outcome: ControlOutcome): string {
           : [`Visibility: ${outcome.private ? 'private' : 'public'}`]),
         ...(outcome.reason ? [`Reason: ${oneLine(outcome.reason)}`] : []),
       ].join('\n');
+
+    case 'phase':
+      return outcome.decision + ': ' + outcome.reason;
 
     case 'preview':
       return [

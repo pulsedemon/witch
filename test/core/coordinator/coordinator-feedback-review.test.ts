@@ -1115,7 +1115,7 @@ test('a continuation that read its outcome and then failed leaves no copy to sen
   const r = await requesting(t);
 
   const { turns } = r.x.c as unknown as {
-    turns: Pick<TurnRunner, 'continueReview' | 'pendingFamiliarReports'> & {
+    turns: Pick<TurnRunner, 'continueReview' | 'reports'> & {
       finishActivity(): Promise<void>;
     };
   };
@@ -1136,7 +1136,7 @@ test('a continuation that read its outcome and then failed leaves no copy to sen
   assert.ok(r.x.c.snapshot.error);
 
   assert.ok(
-    !turns.pendingFamiliarReports.some(({ text }) =>
+    !turns.reports.pending.some(({ text }) =>
       text.startsWith('Outcome of /review plan.md:'),
     ),
   );
@@ -1280,7 +1280,7 @@ test.for(['source', 'commit', 'html', 'html-comment', undefined])(
 test('an initial HEAD capture timeout reports late cleanup failure and reaches the missing-commit continuation', async (t) => {
   const r = await requesting(t);
   const { turns } = r.x.c as unknown as { turns: TurnRunner };
-  const notices = vi.spyOn(turns, 'reportNotice');
+  const notices = vi.spyOn(turns.reports, 'notice');
   const owner = r.x.c.snapshot.conversation!.id;
   const deadline = new AbortController();
   const cleanup = Promise.withResolvers<never>();
@@ -1478,7 +1478,8 @@ test('a late context removal failure reaches its original conversation', async (
   const owner = c.snapshot.conversation!.id;
   const remove = Promise.withResolvers<void>();
   const directory = join(c.snapshot.conversation!.cwd, 'checkout-1');
-  const finished = turns.reviewContextCleanup(owner)(remove.promise, directory);
+  const cleanup = turns.reports.contextCleanup(owner);
+  const finished = cleanup(remove.promise, directory);
   await c.newConversation('a');
   remove.reject(new Error('context removal fixture'));
   await finished;

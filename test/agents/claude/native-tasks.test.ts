@@ -6,6 +6,8 @@ import { test, vi } from 'vitest';
 import { ClaudeCommands } from '../../../src/agents/claude/commands.js';
 import type { AgentEvent } from '../../../src/agents/types.js';
 import { fixture, frameWriter } from '../../fixtures/claude-adapter.js';
+import { background, result, state } from '../../fixtures/claude-background.js';
+import { within } from '../../fixtures/within.js';
 
 test('a shell moved to the background becomes a brew timed from its task start', () => {
   vi.useFakeTimers({ toFake: ['Date'] });
@@ -396,5 +398,47 @@ test("Claude's background shells are commands from when the live set lists them,
     );
   } finally {
     await session.close();
+  }
+});
+
+test('a background command from a run Claude Code starts on its own is a brew until its notification', async () => {
+  const f = await background();
+
+  const brews = () =>
+    f.events.flatMap((e) => (e.type === 'command' ? [e.command.status] : []));
+
+  const task = { type: 'system', task_id: 'bench', run_id: '1' } as const;
+
+  try {
+    await f.emit(result('First answer.'), state('idle'));
+    await within(f.turn, 2000, 'first turn');
+
+    await f.emit(
+      state('running'),
+      {
+        ...task,
+        subtype: 'task_started',
+        task_type: 'local_bash',
+        is_backgrounded: true,
+        tool_use_id: 'bench-tool',
+        description: 'Run the benchmark',
+      },
+      result('Started.'),
+      state('idle'),
+    );
+
+    assert.deepEqual(brews(), ['running']);
+
+    await f.emit({
+      ...task,
+      subtype: 'task_notification',
+      status: 'completed',
+      output_file: '',
+      summary: 'Complete',
+    });
+
+    assert.deepEqual(brews(), ['running', 'completed']);
+  } finally {
+    await f.session.close();
   }
 });

@@ -16,6 +16,7 @@ import type { AgentSession } from '../src/agents/types.js';
 import { controlPrefix } from '../src/cli/cli-control.js';
 import { Coordinator } from '../src/core/coordinator.js';
 import { SessionCoordination } from '../src/core/coordination/coordination.js';
+import type { TypedReviewResult } from '../src/core/prompt-delivery.js';
 import { JobWatch } from '../src/core/jobs/jobs.js';
 import { router } from '../src/core/runtime/router.js';
 import { checkConnections } from '../src/core/runtime/familiar-only.js';
@@ -161,7 +162,7 @@ const coordinator = new Coordinator(
   undefined,
   coordination,
   undefined,
-  staging,
+  { staging },
   worker === 'workspace'
     ? nativeExecutable('claude', { environment: {} })
     : undefined,
@@ -173,7 +174,7 @@ const route = router(
   coordinator,
   await DelegationStore.open(join(store.root, 'delegation')),
   (deadline) => coordination.routingDemand(deadline),
-  checkConnections,
+  (lookup) => checkConnections(undefined, lookup),
 );
 
 let routed: number | undefined;
@@ -220,7 +221,7 @@ async function sourceProcess() {
   return identity;
 }
 
-let review: Promise<boolean> | undefined;
+let review: Promise<TypedReviewResult> | undefined;
 let switching: Promise<void> | undefined;
 let sourceTurn: Promise<unknown> | undefined;
 

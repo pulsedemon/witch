@@ -5,10 +5,13 @@ import { z } from 'zod';
 import { errorMessage } from '../../errors.js';
 import { replaceFile, unlessGone } from '../../persistence/json.js';
 import {
+  CheckoutBusy,
   changed,
   fastForward,
   fetchRemote,
   gitIn,
+  guardBuild,
+  pendingMerge,
   isFetchRefConflict,
   lockCheckout,
   read,
@@ -17,8 +20,10 @@ import {
   upstreamCommit,
 } from './checkout-git.js';
 import type { CheckoutProgress, Git } from './checkout-git.js';
+import { stageCommit } from '../review/expanded-review.js';
 import { runCommand } from './command.js';
 import { branchRemote } from './head-retention.js';
+import { installIsolated } from './isolated-install.js';
 import {
   parseStatus,
   statusArgs,
@@ -163,6 +168,78 @@ export async function retryDue(
   return (await upstreamCommit(git, status.branch)) ? status.branch : undefined;
 }
 
+/**
+ * dependency files that differ from `head`, or 'visible' when git status reports any of them. a fresh index ignores
+ * the checkout's assume-unchanged bits but preserves Git's text conversions.
+ */
+async function dependenciesChanged(
+  root: string,
+  directory: string,
+  head: string,
+  signal: AbortSignal,
+  closing?: AbortSignal,
+) {
+  const command = async (index: boolean, ...args: string[]) =>
+    (
+      await runCommand('git', args, {
+        cwd: root,
+        timeout: 60_000,
+        env: {
+          ...process.env,
+          ...(index && { GIT_INDEX_FILE: join(directory, 'index') }),
+          GIT_NO_REPLACE_OBJECTS: '1',
+          GIT_OPTIONAL_LOCKS: '0',
+          GIT_TERMINAL_PROMPT: '0',
+        },
+        signal,
+        ...(closing ? { release: closing } : {}),
+      })
+    ).stdout;
+
+  const git = (...args: string[]) => command(true, ...args);
+
+  await git(
+    '-c',
+    'core.ignoreStat=false',
+    '-c',
+    'core.splitIndex=false',
+    'read-tree',
+    '--no-sparse-checkout',
+    head,
+  );
+
+  const changed = await git(
+    'diff',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--name-only',
+    head,
+    '--',
+    'package.json',
+    'pnpm-lock.yaml',
+    'patches',
+    'pnpm-workspace.yaml',
+    '.npmrc',
+  );
+
+  const files = changed.split('\n').filter(Boolean);
+
+  if (
+    files.length &&
+    (await command(
+      false,
+      '--literal-pathspecs',
+      'status',
+      '--porcelain',
+      '--',
+      ...files,
+    ))
+  )
+    return 'visible';
+
+  return files;
+}
+
 /** rebuilds the checkout Witch runs from. a retry consumes an existing record, even when another Witch finishes first. */
 export async function refreshInstall(
   root: string,
@@ -221,6 +298,12 @@ export async function refreshInstall(
   });
 
   const pending = pendingFile(directory, base);
+
+  const hookFile = join(
+    directory,
+    'witch-refresh-hook.' + basename(pending).slice(pendingPrefix.length),
+  );
+
   const current = () => unlessGone(readFile(pending, 'utf8'));
   let settled = false;
 
@@ -313,6 +396,7 @@ export async function refreshInstall(
       if (
         status.branch !== base ||
         changed(status) ||
+        (checkout.done && !progress.built && (await pendingMerge(git))) ||
         (checkout.head &&
           status.commit !== checkout.head &&
           status.commit !== checkout.target)
@@ -371,7 +455,7 @@ export async function refreshInstall(
 
       if (!active || !target) {
         // an interrupted revision notice still belongs to the build that finished, but can't clear the new request
-        if (progress.built) return await report();
+        if (progress.built) return await report(checkout.head!);
 
         return active && !matches ? rebound : missing;
       }
@@ -379,52 +463,159 @@ export async function refreshInstall(
       // failed fast-forwards, installs and builds are terminal. a changed checkout or a stop still needs a retry.
       settled = true;
 
-      if (
-        !checkout.done &&
-        !(await fastForward(git, base, checkout, {
-          upstream: active.upstream,
-          target,
-        }))
-      ) {
-        settled = false;
-        const after = await read(git);
+      if (!checkout.done) {
+        const hook = await unlessGone(readFile(hookFile, 'utf8'));
 
-        return after.branch === base && after.upstream !== active.upstream
-          ? rebound
-          : moved;
+        // a fresh request can replace the generation without dispatching the previous commit's hook.
+        if (hook && hook === status.commit) {
+          checkout.phase = 'published';
+          checkout.target = status.commit;
+        }
+
+        let advanced: boolean;
+
+        try {
+          advanced = await fastForward(git, base, checkout, {
+            upstream: active.upstream,
+            target,
+          });
+        } catch (error) {
+          if (error instanceof CheckoutBusy) {
+            settled = false;
+
+            return busy;
+          }
+
+          throw error;
+        } finally {
+          // the timer starts its next attempt with a fresh progress object.
+          if (checkout.phase === 'published') {
+            settled = false;
+            await replaceFile(hookFile, checkout.target!);
+          } else if (hook !== undefined) await rm(hookFile, { force: true });
+        }
+
+        if (!advanced) {
+          settled = false;
+          const after = await read(git);
+
+          return after.branch === base && after.upstream !== active.upstream
+            ? rebound
+            : moved;
+        }
       }
 
-      if (!progress.installed) {
-        await run('pnpm', ['install', '--frozen-lockfile'], {
-          cwd: root,
+      const head = checkout.head!;
+
+      const staging = AbortSignal.any([
+        ...(signal ? [signal] : []),
+        ...(closing ? [closing] : []),
+      ]);
+
+      const stage = (directory: string) =>
+        stageCommit(lock.top, head, directory, staging, {
+          kind: 'build source',
+          ...(closing && { release: closing }),
+        });
+
+      const install = (cwd: string) =>
+        run('pnpm', ['install', '--frozen-lockfile'], {
+          cwd,
           timeout: 300_000,
           ...(signal ? { signal } : {}),
         });
 
+      if (!progress.installed) {
+        await installIsolated(lock.top, { stage, install, run, signal });
+        await install(root);
         progress.installed = true;
       }
 
       if (!progress.built) {
+        // the fast-forward is confirmed from here, so a stop needs no reconciling query
         building = true;
 
-        await run('pnpm', ['build'], {
-          cwd: root,
-          timeout: 300_000,
-          ...(signal ? { signal } : {}),
-          ...(closing ? { release: closing } : {}),
-          // the build defers SIGTERM across the two dist renames so a stop can't leave dist missing
-          killSignal: 'SIGTERM',
-          // a build member that outlives a stop keeps the checkout locked
-          locks: lock.handles(),
-        }).catch((error: unknown) => {
-          throw signal?.aborted ? signal.reason : error;
-        });
+        const result = await guardBuild(
+          git,
+          base,
+          head,
+          async (guard, snapshot) => {
+            const source = join(snapshot, 'source');
+            const cwd = join(lock.top, snapshot);
+
+            try {
+              await stage(join(lock.top, source));
+
+              const changed = await dependenciesChanged(
+                lock.top,
+                cwd,
+                head,
+                staging,
+                closing,
+              );
+
+              // the retry waits for a clean checkout, as with any edit git status reports
+              if (changed === 'visible') return 'moved';
+
+              // the live index hides these edits, so a retry would refuse them again. failing consumes the request.
+              if (changed.length)
+                throw new Error(
+                  `Git's index reports ${changed.join(', ')} unchanged, but the files differ from ${head.slice(0, 8)}.`,
+                );
+
+              staging.throwIfAborted();
+
+              // pnpm 10 checks patch mtimes relative to its process cwd. let Git check content
+              // and use --dir for the installed project's configuration and dependency state.
+              await run(
+                'pnpm',
+                [
+                  '--dir',
+                  '..',
+                  'exec',
+                  'node',
+                  join(source, 'scripts/build.mjs'),
+                  'dist',
+                  '--refresh',
+                ],
+                {
+                  cwd,
+                  timeout: 300_000,
+                  // a second install could pick up edits made after the frozen install.
+                  env: {
+                    ...process.env,
+                    npm_config_verify_deps_before_run: 'error',
+                    pnpm_config_verify_deps_before_run: 'error',
+                  },
+                  ...(signal ? { signal } : {}),
+                  ...(closing ? { release: closing } : {}),
+                  // the build defers SIGTERM across the two dist renames.
+                  killSignal: 'SIGTERM',
+                  locks: lock.handles(),
+                  checkout: guard,
+                },
+              );
+            } catch (error) {
+              throw signal?.aborted ? signal.reason : error;
+            }
+          },
+          closing,
+        );
 
         building = false;
+
+        if (result !== 'built') {
+          settled = false;
+
+          if (result === 'moved') delete progress.installed;
+
+          return result === 'busy' ? busy : moved;
+        }
+
         progress.built = true;
       }
 
-      return await report();
+      return await report(head);
     } catch (error) {
       failed = true;
 
@@ -446,9 +637,9 @@ export async function refreshInstall(
     }
   }
 
-  async function report(): Promise<RebuildResult> {
+  async function report(head: string): Promise<RebuildResult> {
     return {
-      text: `Rebuilt Witch at ${await git('rev-parse', '--short', 'HEAD')}, for its next start.`,
+      text: `Rebuilt Witch at ${await git('rev-parse', '--short', head)}, for its next start.`,
       built: true,
     };
   }

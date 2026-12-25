@@ -3,7 +3,11 @@ import { test } from 'vitest';
 import stringWidth from 'string-width';
 import stripAnsi from 'strip-ansi';
 import type { FileDiff } from '../../../src/agents/types.js';
-import { canExpandDiff, prepareDiff } from '../../../src/ui/transcript/diff.js';
+import {
+  canExpandDiff,
+  prepareDiff,
+  prepareDiffFiles,
+} from '../../../src/ui/transcript/diff.js';
 import { syntaxSpans } from '../../../src/ui/transcript/syntax.js';
 
 const prepareText = (...args: Parameters<typeof prepareDiff>) => {
@@ -1069,4 +1073,168 @@ test("a file whose lines were left out keeps its header, with Git's counts unles
     '',
     'Update ./run.sh +0 -0',
   ]);
+});
+
+test('each file body starts after its header and ends before the separator', () => {
+  const render = prepareDiffFiles(
+    [
+      {
+        path: '/work/a.ts',
+        kind: 'update',
+        hunks: [{ oldStart: 1, newStart: 1, lines: [' a', '-b', '+B'] }],
+      },
+      {
+        path: '/work/b.ts',
+        kind: 'add',
+        hunks: [{ oldStart: 0, newStart: 1, lines: ['+x', '+y'] }],
+      },
+    ],
+    '/work',
+  );
+
+  // source lines: a's header, three rows, the separator, b's header, two rows
+  const { lines, files } = render(30);
+  assert.equal(lines.length, 8);
+
+  assert.deepEqual(
+    files.map(({ header, start, end }) => [stripAnsi(header()), start, end]),
+    [
+      ['Update ./a.ts +1 -1', 1, 4],
+      ['Create ./b.ts +2', 6, 8],
+    ],
+  );
+});
+
+const pinnedFile = (path: string, movePath?: string): FileDiff => ({
+  path: `/work/${path}`,
+  movePath,
+  kind: 'update',
+  hunks: [{ oldStart: 1, newStart: 1, lines: ['-old', '+new'] }],
+});
+
+const directory = 'very-long-shared-directory';
+
+test('pinned headers keep the distinguishing parts of long paths and link to the full files', () => {
+  const paths = [
+    [`packages/${directory}/first.ts`, '…/first.ts'],
+    [`packages/${directory}/second.ts`, '…/second.ts'],
+    [`frontend/${directory}/index.ts`, '…/frontend/…/index.ts'],
+    [`backend/${directory}/index.ts`, '…/backend/…/index.ts'],
+  ] as const;
+
+  const render = prepareDiffFiles(
+    paths.map(([path]) => pinnedFile(path)),
+    '/work',
+  );
+
+  const { files } = render(40);
+
+  for (const [index, [path, label]] of paths.entries()) {
+    const header = files[index]!.header();
+    assert.equal(stripAnsi(header), `Update ${label} +1 -1`);
+    assert.ok(header.includes(`vscode://file/work/${path}\u0007`));
+  }
+});
+
+test('a compact move header retains both linked paths', () => {
+  const target = `/work/packages/${directory}/new.ts`;
+  const render = prepareDiffFiles([pinnedFile('old.ts', target)], '/work');
+  const header = render(30).files[0]!.header();
+  assert.equal(stripAnsi(header), 'Move ./old.ts → …/new.ts +1 -1');
+  assert.ok(header.includes('vscode://file/work/old.ts\u0007'));
+  assert.ok(header.includes(`vscode://file${target}\u0007`));
+});
+
+test('filenames wider than the pinned row retain their extensions', () => {
+  const stem = 'x'.repeat(44);
+  const names = [`${stem}.ts`, `${stem}.js`];
+
+  const render = prepareDiffFiles(
+    names.map((name) => pinnedFile(name)),
+    '/work',
+  );
+
+  const { files } = render(40);
+
+  for (const [index, name] of names.entries()) {
+    const header = files[index]!.header();
+    assert.equal(stringWidth(header), 40);
+    assert.ok(stripAnsi(header).endsWith(name.slice(-3)));
+    assert.ok(header.includes(`vscode://file/work/${name}\u0007`));
+  }
+});
+
+test('a narrow pinned header shortens distinguishing directories before dropping them', () => {
+  const paths = [
+    [
+      'packages/customer-portal-for-enterprise/index.ts',
+      '…/custom…rprise/index.ts',
+    ],
+    [
+      'packages/billing-portal-for-enterprise/index.ts',
+      '…/billin…rprise/index.ts',
+    ],
+  ] as const;
+
+  const { files } = prepareDiffFiles(
+    paths.map(([path]) => pinnedFile(path)),
+    '/work',
+  )(24);
+
+  for (const [index, [path, label]] of paths.entries()) {
+    assert.equal(stripAnsi(files[index]!.header()), label);
+
+    assert.ok(
+      files[index]!.header().includes(`vscode://file/work/${path}\u0007`),
+    );
+  }
+});
+
+test('a narrow move header shortens both linked paths around the arrow', () => {
+  const header = prepareDiffFiles(
+    [
+      pinnedFile(
+        'really-long-filename-old.ts',
+        '/work/really-long-filename-new.ts',
+      ),
+    ],
+    '/work',
+  )(24).files[0]!.header();
+
+  assert.equal(stripAnsi(header), 'rea…old.ts → real…new.ts');
+
+  for (const name of ['old', 'new'])
+    assert.ok(
+      header.includes(
+        `vscode://file/work/really-long-filename-${name}.ts\u0007`,
+      ),
+    );
+});
+
+test('a move too narrow for both paths names its destination', () => {
+  const header = prepareDiffFiles(
+    [pinnedFile('a.ts', '/work/b.ts')],
+    '/work',
+  )(4).files[0]!.header();
+
+  assert.equal(stripAnsi(header), 'b.ts');
+  assert.ok(header.includes('vscode://file/work/b.ts\u0007'));
+});
+
+test('a clipped pinned name drops a prefix that distinguishes nothing', () => {
+  const header = (path: string, width: number) =>
+    stripAnsi(
+      prepareDiffFiles([pinnedFile(path)], '/work')(width).files[0]!.header(),
+    );
+
+  // the extension, an ellipsis and a stem character fit only without ./
+  assert.equal(header('longer-than-window.markdown', 12), 'l…w.markdown');
+  const names = ['common1tail.ts', 'common2tail.ts'];
+
+  const shown = prepareDiffFiles(
+    names.map((name) => pinnedFile(`packages/${name}`)),
+    '/work',
+  )(14).files.map((file) => stripAnsi(file.header()));
+
+  assert.deepEqual(shown, names);
 });

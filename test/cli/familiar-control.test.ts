@@ -393,7 +393,7 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     input.context!,
-    /--tier <strong\|standard\|cheap> when no model is named\. For planning, implementation and investigation, judge the tier from the work/,
+    /--tier <strong\|standard\|cheap> when no model is named\. Use strong for planning and hard debugging, standard for implementation and routine investigation, and cheap for mechanical work and lookups/,
   );
 
   assert.match(
@@ -516,6 +516,11 @@ test('only a supporting session receives familiar instructions and the exact use
   assert.match(
     rule,
     /list in the brief the standing obligations your instructions already carry, such as claims, skills and the follow-up audit\. Until five review rounds of this plan, counted across revisions, have each left a verified blocking finding, resolve the verified blocking findings in the plan and let your applicable review rules decide any further rounds\. From then on, keep that draft unchanged, settled decisions included: finish the review under the return and completion rules below, then present it to the user, even when the task already authorizes carrying it out, with each verified finding these rules would otherwise have you put in the plan and its correction listed as unapplied\. Ask the user about each finding that overturns a user decision or needs a product or scope choice, including a split when the blockers fall in separate parts of the change and the evidence leaves that choice open, and apply its correction only on the user's answer\. Approving the plan approves the other listed corrections; they stay part of this plan's work rather than scoped-out work to file\./,
+  );
+
+  assert.match(
+    rule,
+    /rather than scoped-out work to file\. Before the draft freezes, when verified blocking findings from two rounds trace to one design choice in it, including a blocker that reverses a correction an earlier round led to, don't correct each finding: replace that choice, or cut the part of the plan that needs it when the request is met without it, and record the decision with its reason in the brief\. When replacing or cutting it would overturn a standing user decision or needs a product or scope decision the request, the rules and the evidence leave open, ask the user before changing the plan\. From the second round on/,
   );
 
   assert.match(

@@ -47,7 +47,13 @@ const readingSchema = z.object({
       z.object({ kind: z.literal('unavailable'), ...observation }),
     ])
     .optional(),
-  creditBalance: z.object({ amount: z.string(), ...observation }).optional(),
+  creditBalance: z
+    .object({
+      amount: z.string(),
+      displayDecimals: z.number().int().min(0).max(100).optional(),
+      ...observation,
+    })
+    .optional(),
   creditAccess: z
     .object({
       state: z.enum(['available', 'unavailable', 'unknown']),

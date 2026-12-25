@@ -38,6 +38,7 @@ export interface Status {
   account?: AccountReading;
   /** other runtimes in installed order. */
   others?: readonly Account[];
+  local?: string;
   /** epoch milliseconds. */
   openedAt?: number;
   cwd: string;
@@ -343,7 +344,7 @@ export function statusLines(
     [id.toUpperCase(), ...accountRows(reading, now, false)].join(' '),
   );
 
-  const first = (reset: boolean) => {
+  const first = (reset: boolean, includeLocal = true) => {
     const limits = status.account
       ? accountRows(status.account, now, reset).join(' ')
       : '';
@@ -354,6 +355,7 @@ export function statusLines(
       duration(now - (status.openedAt ?? now)),
       ...(limits ? [limits] : []),
       ...others,
+      ...(includeLocal && status.local ? [`LOCAL ${status.local}`] : []),
     ]);
   };
 
@@ -384,6 +386,9 @@ export function statusLines(
   ];
 
   if (funded) lines.splice(0, 1, ...wrapLines(compact, width, true));
+  else if (status.local && maxRows > 2 && stringWidth(compact) > width) {
+    lines.splice(0, 1, first(false, false), `LOCAL ${status.local}`);
+  }
 
   if (funded && lines.length > maxRows) {
     const pointer = wrapLines('Details: /delegation', width, true);

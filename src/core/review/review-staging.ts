@@ -8,13 +8,13 @@ export class ExpandedReviewRefusal extends Error {}
 export type StagingKind = 'committed review context' | 'working-tree copy';
 
 /** each check and each staged checkout has its own allowance. */
-export function contextBudget() {
+export function contextBudget(subject = 'staged review tree') {
   let remaining = 256 * 1024 * 1024;
 
   return (size: number) => {
     if (size > remaining)
       throw new ExpandedReviewRefusal(
-        'The staged review tree exceeds the 256 MiB limit.',
+        `The ${subject} exceeds the 256 MiB limit.`,
       );
 
     remaining -= size;
@@ -41,7 +41,7 @@ export function stagingFailure(
 
 export async function contextWriter(
   directory: string,
-  kind: StagingKind,
+  kind: StagingKind | 'build source',
   signal: AbortSignal,
 ) {
   signal.throwIfAborted();
@@ -62,7 +62,7 @@ export async function contextWriter(
     });
 
   const directories = new Set<string>();
-  const account = contextBudget();
+  const account = contextBudget(kind === 'build source' ? kind : undefined);
 
   return async (
     path: string,

@@ -270,7 +270,7 @@ test('a repair waits for the running and queued user turns, and a prompt sent du
   );
 });
 
-test('a stopped repair holds automatic turns until the next prompt and is never repeated', async (t) => {
+test('a stopped repair holds automatic turns until the next prompt and is not repeated at the same base tip', async (t) => {
   const s = await setup(t);
   const gate = new TurnGate();
   s.x.a.gate = gate;
@@ -315,7 +315,7 @@ test('a failed repair keeps the queue for the composer and its head attempted', 
   assert.equal(s.c.repair.ready(), false);
 });
 
-test('restarting a conflict repair keeps its head and base attempted while a new head or base still repairs', async (t) => {
+test('restarting a conflict repair keeps its head, base and base tip attempted while a new head or base still repairs', async (t) => {
   const s = await setup(t);
   const { read } = s;
   const gate = new TurnGate();
@@ -340,7 +340,7 @@ test('restarting a conflict repair keeps its head and base attempted while a new
   const { url } = s.pullRequest();
 
   assert.deepEqual((await s.record(reopened)).conflictRepairs, [
-    { url, commit: head(1), base: 'main' },
+    { url, commit: head(1), base: 'main', baseTip: 'f00' },
     { url, commit: head(2), base: 'main' },
     { url, commit: head(2), base: 'release' },
   ]);
@@ -943,7 +943,12 @@ test('failed checks on the claimed pull request start one repair turn per head a
 
   assert.match(
     repair!.prompt,
-    /When another cause is outside the change, fix it here or match it to an existing open or closed issue, filing one .* when none matches, and only once that's settled rerun that check's failed jobs\./,
+    /When another cause is outside the change, fix it here or match it to an existing open or closed issue by the files and symbols it involves as well as its wording, reopening a closed match whose defect recurs, filing one .* when none matches, and only once that's settled rerun that check's failed jobs\./,
+  );
+
+  assert.match(
+    repair!.prompt,
+    /Unmatched outside causes found together that one change would fix share one issue\./,
   );
 
   assert.ok(s.notices().includes('Repairing failed checks on #7: verify.'));
@@ -1409,11 +1414,16 @@ test.for([
       `${kind} repair on your existing task's pull request https://github.com/o/r/pull/7`,
       `stop if the pull request is no longer open, its head commit is no longer ${head(1)} or its base branch is no longer main.`,
       "Push only the repair: when an outgoing commit isn't part of it, such as one a queued prompt added, stop and leave the branch unpushed.",
-      "When the outcome is a refused review, or one left incomplete by anything but its blockers, report it and leave the repair unpushed, unless Witch's instruction above offers an exact-change spell review under the push review rule's staging exception.",
+      "When the outcome is a refused review, or one left incomplete by anything but its blockers or a correction turn's usage refusal that Witch's instruction above continues, report it and leave the repair unpushed, unless Witch's instruction above offers an exact-change spell review under the push review rule's staging exception.",
       kind === 'check'
         ? 'push without force'
         : 'merge only when main has advanced again',
       rule,
+      ...(kind === 'check'
+        ? [
+            'match it to an open or closed issue by the files and symbols it involves as well as its wording, reopening a closed match whose defect recurs and filing one issue for the unmatched causes one change would fix, before rerunning',
+          ]
+        : []),
     ])
       assert.ok(continuation.includes(expected), expected);
 

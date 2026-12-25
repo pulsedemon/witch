@@ -49,7 +49,7 @@ Agent control (use the prefix supplied in the current Witch context):
   --review <files>    ask Witch to run /review on these files after this turn
   --outgoing <file>   carry the outgoing patch into --review
   --expanded-base <sha> bind expanded feedback verification to the screened base
-  --repair-head <sha> bind a repair review to the screened commit
+  --repair-head <sha> bind a repair or base-merge review to the screened commit
   --repair-context <file>  supply screened merge and correction comparisons
   --declined <file>   carry earlier declined findings and reasons into --review
   --peers             list this project's sessions and reservations
@@ -64,6 +64,7 @@ Agent control (use the prefix supplied in the current Witch context):
   --select-next <turn> wait for this turn's next-task selection slot
   --recommend <ref>   reserve a recommendation and advance the queue
   --selection <id>    identify the selection for --recommend
+  --runner-up <ref>   rank a task after --recommend's for later choosers; repeatable
   --cancel-selection <id>  leave this turn's queue
   --ask <claim-id>    ask the owner of a claimed task; needs --message
   --answer <id>       answer a peer request; needs --message
@@ -88,7 +89,7 @@ Delegated tasks (use the familiar prefix supplied in the current Witch context):
                       report a native Claude task as a familiar; read its prompt from stdin
   --familiar-codex <name> --report-file <file> [--lean] -- <native app-server options>
                       report a Codex task as a familiar; read its prompt from stdin
-  --lean              start a Claude or Codex familiar without MCP servers or the spell catalog
+  --lean              start a Claude or Codex familiar without the spell catalog or any MCP server but a review's findings tool
                       Codex disables every spell. Claude runs without hooks. Plan reviews use this mode automatically.
   --opencode-homes <dir> --familiar-opencode <name> --report-file <file> -- --model <model> [--effort <effort>]
                       report a read-only opencode task on an OpenRouter model as a familiar; read its prompt from stdin.

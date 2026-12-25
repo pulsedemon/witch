@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
 import { onTestFinished, test, vi } from 'vitest';
 import { readOpencodeAccount } from '../../../src/agents/opencode/account.js';
+import { fundingText } from '../../../src/core/runtime/usage.js';
+import { SharedUsageStore } from '../../../src/persistence/account-usage.js';
+import { scratch } from '../../fixtures/scratch.js';
 
 const signal = new AbortController().signal;
 const stored = () => 'live-key';
@@ -69,7 +73,12 @@ test('the balance is what the account bought less what it used, read with the st
     ...evidence,
   });
 
-  assert.deepEqual(reading.creditBalance, { amount: '21.87', ...evidence });
+  assert.deepEqual(reading.creditBalance, {
+    amount: '21.868797574',
+    displayDecimals: 2,
+    ...evidence,
+  });
+
   assert.deepEqual(reading.creditAccess, { state: 'available', ...evidence });
 });
 
@@ -93,7 +102,8 @@ test('a spent key limit or budget denies spending, and a spent balance is unavai
 
   assert.equal(creditAccess?.state, 'available');
   assert.ok(funding?.kind === 'credits');
-  assert.equal(creditBalance?.amount, '0.00');
+  assert.equal(creditBalance?.amount, '0');
+  assert.equal(fundingText(funding, creditBalance), '0.00 credits');
   assert.equal(funding.available, false);
 });
 
@@ -106,4 +116,23 @@ test('a refused request, a malformed answer or no stored OpenRouter key gives no
     [() => undefined, openRouter(answered)],
   ] as const)
     await assert.rejects(readOpencodeAccount(signal, credentials, request));
+});
+
+test('sharing a balance below one dollar preserves its precision while displaying cents', async () => {
+  const { request } = openRouter({
+    credits: credits(1, 0.004),
+    key: key(null),
+  });
+
+  const reading = await readOpencodeAccount(signal, stored, request);
+
+  const store = new SharedUsageStore(
+    join(await scratch('openrouter-'), 'usage.json'),
+  );
+
+  await store.update(() => ({ opencode: reading }));
+  const { readings } = await store.read();
+  const { funding, creditBalance } = readings.opencode!;
+  assert.equal(creditBalance?.amount, '0.996');
+  assert.equal(fundingText(funding!, creditBalance), '1.00 credits');
 });

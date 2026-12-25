@@ -57,6 +57,8 @@ import {
   reserve,
   sameOwner,
 } from './claim-ledger.js';
+import { fresh, keep, ranked, rankingSchema, unclaimed } from './ranking.js';
+import type { Ranking } from './ranking.js';
 import type { StateStore } from './store.js';
 
 const ledgerSchema = z.discriminatedUnion('version', [
@@ -65,10 +67,18 @@ const ledgerSchema = z.discriminatedUnion('version', [
     version: z.literal(2),
     claims: z.array(taskClaimSchema),
     selections: z.array(selectionTicketSchema),
+    rankings: z.array(rankingSchema).optional(),
   }),
 ]);
 
-export type Ledger = { claims: TaskClaim[]; selections: SelectionTicket[] };
+export type Ledger = {
+  claims: TaskClaim[];
+  selections: SelectionTicket[];
+  rankings?: Ranking[];
+};
+
+/** a selection's state and, at first position, the tasks of its project's ranking that no claim holds. */
+export type SelectionOffer = SelectionState & { ranking?: string[] };
 
 // older Witches delete every .json batch before recording any of its writes
 const batchSuffix = '.batch';
@@ -140,6 +150,19 @@ function selection(
     throw new Error('This selection is no longer current.');
 
   return state;
+}
+
+function offered(
+  ledger: Ledger,
+  scope: SelectionScope,
+  id: string,
+): SelectionOffer {
+  const state = selection(ledger, scope, id);
+
+  const ranking =
+    state.position === 1 ? unclaimed(ledger, scope.owner.project) : [];
+
+  return ranking.length ? { ...state, ranking } : state;
 }
 
 function parties(
@@ -1141,13 +1164,13 @@ export class CoordinationStore {
     scope: SelectionScope,
     deadline: number,
     verify: Verify,
-  ): Promise<SelectionState> {
+  ): Promise<SelectionOffer> {
     return this.mutate(deadline, verify, (ledger) => {
       const existing = ledger.selections.find(
         (ticket) => ticket.owner.conversation === scope.owner.conversation,
       );
 
-      if (existing) return selection(ledger, scope, existing.id);
+      if (existing) return offered(ledger, scope, existing.id);
 
       const { suggestion } = ownEntries(
         ledger.claims,
@@ -1160,7 +1183,7 @@ export class CoordinationStore {
       const ticket = { ...scope, id: randomUUID() };
       ledger.selections.push(ticket);
 
-      return selection(ledger, scope, ticket.id);
+      return offered(ledger, scope, ticket.id);
     });
   }
 
@@ -1169,9 +1192,9 @@ export class CoordinationStore {
     id: string,
     deadline: number,
     verify: Verify,
-  ): Promise<SelectionState> {
+  ): Promise<SelectionOffer> {
     return this.mutate(deadline, verify, (ledger) =>
-      selection(ledger, scope, id),
+      offered(ledger, scope, id),
     );
   }
 
@@ -1182,8 +1205,16 @@ export class CoordinationStore {
     process: ProcessIdentity,
     deadline: number,
     verify: Verify,
+    runnersUp: readonly string[] = [],
   ): Promise<TaskClaim> {
     const normalized = claimInput(scope.owner, input);
+
+    const tasks = ranked(
+      scope.owner.project,
+      input.reference,
+      normalized.references,
+      runnersUp,
+    );
 
     return this.mutate(deadline, verify, (ledger) => {
       const recorded = ledger.claims.find(
@@ -1223,6 +1254,8 @@ export class CoordinationStore {
       ledger.selections = ledger.selections.filter(
         (ticket) => ticket.id !== id,
       );
+
+      keep(ledger, scope.owner.project, claim.createdAt, tasks);
 
       return claim;
     });
@@ -1273,6 +1306,8 @@ export class CoordinationStore {
     return {
       claims: ledger.claims,
       selections: ledger.version === 2 ? ledger.selections : [],
+      ...(ledger.version === 2 &&
+        ledger.rankings && { rankings: ledger.rankings }),
     };
   }
 
@@ -1319,6 +1354,7 @@ export class CoordinationStore {
 
     const [processes, opened, active] = await Promise.all(probes);
     const now = Date.now();
+    const rankings = fresh(ledger, now);
 
     return {
       claims: ledger.claims
@@ -1346,6 +1382,8 @@ export class CoordinationStore {
       selections: ledger.selections.filter((ticket) =>
         active.has(ticket.activation),
       ),
+      // after `selections`, as `read` has it: `mutate` rewrites the file when the two serialize differently
+      ...(rankings.length ? { rankings } : {}),
     };
   }
 

@@ -64,19 +64,31 @@ export async function prepareInput(
   active: () => boolean,
   recordHistory: () => void,
 ): Promise<readonly string[] | false> {
-  const { context, canStart, canInjectContext, onWrite } = options;
+  const { canStart, canInjectContext, onWrite } = options;
+  let { context } = options;
 
   if (context !== undefined) {
-    if ((canStart && !(await placement.wait(canStart))) || !active())
+    if (canStart && !(await placement.wait(() => canStart('context'))))
       return false;
 
-    if (
-      canInjectContext &&
-      (!(await placement.wait(canInjectContext)) ||
-        !active() ||
-        options.canDispatch?.() === false)
-    )
-      return false;
+    for (;;) {
+      if (!active()) return false;
+
+      if (canInjectContext && !(await placement.wait(canInjectContext)))
+        return false;
+
+      if (!active() || options.canDispatch?.() === false) return false;
+
+      const refresh = options.refreshContext?.();
+
+      if (!refresh) break;
+
+      const rebuilt = await placement.wait(() => refresh);
+
+      if (rebuilt === false) return false;
+
+      context = rebuilt;
+    }
 
     await rpc
       .request(
@@ -119,7 +131,7 @@ export async function prepareInput(
   return reports;
 }
 
-/** Codex bounds each context value at 4000 UTF-8 bytes. A Unicode scalar takes at most four. */
+/** Codex bounds each context value at 4000 UTF-8 bytes. a Unicode scalar takes at most four. */
 function reportContext(reports: readonly string[]) {
   if (!reports.length) return undefined;
 

@@ -1,3 +1,32 @@
+/** keep the build sources and index lock until the last writer closes Git's pipe, even if Witch exits. */
+export const holdIndex = `
+use Cwd qw(abs_path);
+use Fcntl qw(O_WRONLY O_CREAT O_EXCL);
+use File::Temp qw(tempdir);
+my $lock = shift;
+$SIG{TERM} = sub {};
+my $snapshot = tempdir('dist.source-XXXXXXXX', CLEANUP => 1);
+$| = 1;
+sub announce {
+  local $SIG{PIPE} = 'IGNORE';
+  print "$_[0]\\n" or exit 0;
+}
+my $path = abs_path($snapshot) // die "cannot resolve snapshot: $!";
+announce($snapshot);
+sysopen(my $file, $lock, O_WRONLY | O_CREAT | O_EXCL, 0600) or do {
+  if ($!{EEXIST}) { announce("index busy"); exit 0; }
+  die "cannot acquire index lock: $!";
+};
+if (syswrite($file, $path) != length($path)) {
+  unlink $lock;
+  die "cannot record the build snapshot: $!";
+}
+my $result = system { $ARGV[0] } @ARGV;
+unlink $lock or die "cannot release index lock: $!";
+exit 127 if $result == -1;
+exit (($result & 127) ? 128 + ($result & 127) : $result >> 8);
+`;
+
 /**
  * leads a command's process group and holds the lock descriptors it inherited until no other member of the group lives,
  * so a lock outlasts a Witch that exits or execs before its command stops. it writes a line to descriptor 3 when the

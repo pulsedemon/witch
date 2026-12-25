@@ -4,13 +4,14 @@ import { RuntimeSwitch } from './runtime-switch.js';
 import { recoverHandoff } from './handoff.js';
 import { SessionLink, type LinkJobs } from './session-link.js';
 import { TurnRunner } from './turn-runner.js';
-import { PromptDelivery } from './prompt-delivery.js';
+import { PromptDelivery, type TypedReviewResult } from './prompt-delivery.js';
 import { FeedbackController } from './review/feedback-controller.js';
 import { PullRequestRepair } from './repository/pr-repair.js';
 import { Compaction } from './compaction.js';
 import { Attachments, unnumbered } from './attachments.js';
 import {
   agentLabel,
+  holdsForNativeRun,
   initialSnapshot,
   updatedSnapshot,
   type Snapshot,
@@ -49,7 +50,9 @@ import {
   startActivity,
   type Activity,
 } from './activity.js';
-import { FileReviews, type ReviewRequest } from './review/review-run.js';
+import type { ReviewDirectories, ReviewRequest } from './review/review-host.js';
+import type { TypedOptions } from './review/review-admission.js';
+import { FileReviews } from './review/review-run.js';
 import { Reviewers } from './review/reviewers.js';
 import { FamiliarLaunches } from './familiar-launches.js';
 import { ModelCatalog, type ModelSelection } from './runtime/models.js';
@@ -155,50 +158,52 @@ export class Coordinator {
     changed: () => this.delivery.drainAfter(),
     notice: (text) => this.notice(text, { save: false }),
   });
-  readonly feedback = new FeedbackController({
+  private readonly pullRequestHost = {
     record: () => this.record,
     coordination: () => this.coordination,
+    ready: () => this.delivery.automaticTurnReady(),
+    queued: () => !!this.snapshot.queue.length,
+    notice: this.noticeWhileOpen,
+    changed: () => this.delivery.drainAfter(),
+    retain: (id: string, context: readonly string[]) =>
+      this.turns.retain(id, context),
+    interrupt: () => this.stopCurrent(),
+    dropReview: (why: string) => this.delivery.dropReviewRequest(why),
+  };
+  readonly feedback = new FeedbackController({
+    ...this.pullRequestHost,
     ready: () =>
-      this.delivery.automaticTurnReady() &&
+      this.pullRequestHost.ready() &&
       !this.delivery.answerReady() &&
       !this.repair.ready(),
     save: () => this.save(),
-    notice: this.noticeWhileOpen,
-    changed: () => this.delivery.drainAfter(),
     run: (batch) => this.turns.handleFeedback(batch),
-    interrupt: () => this.stopCurrent(),
-    dropReview: (why) => this.delivery.dropReviewRequest(why),
   });
   readonly repair = new PullRequestRepair({
-    record: () => this.record,
-    coordination: () => this.coordination,
-    ready: () => this.delivery.automaticTurnReady(),
-    queued: () => !!this.snapshot.queue.length,
-    notice: this.noticeWhileOpen,
-    changed: () => this.delivery.drainAfter(),
+    ...this.pullRequestHost,
     run: (repair, refused) => this.turns.repairPullRequest(repair, refused),
-    interrupt: () => this.stopCurrent(),
-    dropReview: (why) => this.delivery.dropReviewRequest(why),
   });
   readonly merges = new MergeContinuation({
-    record: () => this.record,
-    coordination: () => this.coordination,
-    ready: () => this.delivery.automaticTurnReady(),
-    queued: () => !!this.snapshot.queue.length,
+    ...this.pullRequestHost,
     canRelease: () => !taskActivity(this.snapshot).running,
-    notice: this.noticeWhileOpen,
-    changed: () => this.delivery.drainAfter(),
     run: (merge) => this.turns.continueAfterMerge(merge),
   });
-  private readonly runtimes: RuntimeSwitch = new RuntimeSwitch({
+  private readonly sessionHost = {
     conversation: () => this.current(),
     workspace: () => this.workspace!,
     snapshot: () => this.snapshot,
+    cancelled: () => this.cancelled,
+    closed: () => this.closed,
+    save: () => this.save(),
+    publish: (update: Partial<Snapshot>) => this.publish(update),
+    notice: this.notice,
+    persist: (operation: Promise<void>) => this.persist(operation),
+  };
+  private readonly runtimes: RuntimeSwitch = new RuntimeSwitch({
+    ...this.sessionHost,
     memory: () => this.memory,
     coordination: () => this.coordination,
     usage: () => this.accountUsage,
-    cancelled: () => this.cancelled,
-    closed: () => this.closed,
     session: () => this.link.session,
     reviewPending: () => !!this.fileReviews.requested,
     retainReviewers: () => this.reviewers.retain(this.current().id),
@@ -212,13 +217,11 @@ export class Coordinator {
       this.link.connect(choice?.agent, undefined, choice, ready, pendingMemory),
     disconnect: (quiesced) =>
       this.link.disconnect({ keepQuestions: true, quiesced }),
-    save: () => this.save(),
-    publish: (update) => this.publish(update),
-    notice: this.notice,
     operate: (operation) => this.operate('switching', operation),
     failed: (failed) => this.fail(failed),
     halted: this.halted,
     resumeSelection: (selection) => this.selectModel(selection),
+    changeModel: (selection, apply) => this.link.changeModel(selection, apply),
     prepareBackground: () => this.operate('switching', async () => {}),
     changed: () => this.delivery.drainAfter(),
     compactionOnly: (): boolean =>
@@ -273,11 +276,11 @@ export class Coordinator {
     private readonly editFile = editInVSCode,
     readonly coordination?: SessionCoordination,
     changes?: WorkTreeChanges,
-    /** where `/review` and image conversion stage files; app startup passes one outside agent scratch, and omitting it means `tmpdir()`. */
-    private readonly staging = tmpdir(),
+    /** where `/review` and image conversion stage files, and where `/review` keeps records; startup places both outside agent scratch. */
+    private readonly directories: ReviewDirectories = { staging: tmpdir() },
     workspaceFamiliarExecutable?: string,
   ) {
-    this.attachments = new Attachments(staging);
+    this.attachments = new Attachments(directories.staging);
     const snapshot = () => this.snapshot;
 
     if (coordination && workspaceFamiliarExecutable) {
@@ -320,15 +323,12 @@ export class Coordinator {
 
     this.link = new SessionLink(
       {
-        conversation: () => this.current(),
-        reviewHold: () => this.fileReviews.hold,
+        ...this.sessionHost,
+        reviewHold: () => this.delivery.reviewTurns.hold(),
         record: () => this.record,
         files: () => this.files!,
-        workspace: () => this.workspace!,
-        snapshot,
-        cancelled: () => this.cancelled,
         exhausted: (session, limit) => {
-          if (this.delivery.automaticHeld || this.pauses.held || this.closed)
+          if (this.delivery.exhaustionHeld || this.pauses.held || this.closed)
             return;
 
           this.runtimes.backgroundExhausted(session, limit);
@@ -338,12 +338,8 @@ export class Coordinator {
         stopAsked: () => this.stoppedStart === this.nativeStarts,
         turnOpen: () => this.turns.turnOpen,
         unlistedRunStarted: (conversation) => this.runs.forget(conversation),
-        publish: (update) => this.publish(update),
         subscribe: this.subscribe,
         output: this.output,
-        notice: this.notice,
-        save: () => this.save(),
-        persist: (operation) => this.persist(operation),
         retain: (id, context) => this.turns.retain(id, context),
         addAnswerUsage: (...usage) => this.store.addAnswerUsage(...usage),
       },
@@ -355,25 +351,26 @@ export class Coordinator {
       changes,
     );
 
+    const turnHost = {
+      ...this.sessionHost,
+      halted: this.halted,
+      report: (error: unknown) => this.report(error),
+      operate: (operation: () => Promise<void>) =>
+        this.operate('running', operation),
+      failed: (failed: boolean) => this.fail(failed),
+    };
+
     this.turns = new TurnRunner(
       {
-        conversation: () => this.current(),
-        workspace: () => this.workspace!,
+        ...turnHost,
         files: () => this.files!,
         balance: this.runtimes.balance,
-        snapshot,
         conflict: () => this.conflict,
-        cancelled: () => this.cancelled,
-        halted: this.halted,
+        phasePending: () => this.delivery.foreground.phasePending,
         deliveryHeld: (joiningCompaction) =>
           this.delivery.holdsDelivery(joiningCompaction) ||
           this.runtimes.backgroundPending,
-        publish: (update) => this.publish(update),
         display: this.output.display,
-        notice: this.notice,
-        report: (error) => this.report(error),
-        save: () => this.save(),
-        persist: (operation) => this.persist(operation),
         beginActivity: (kind, scope) => this.beginActivity(kind, scope),
         steerQueued: () => this.delivery.steerQueued(),
         prepareImages: (prompt) =>
@@ -381,8 +378,6 @@ export class Coordinator {
             this.attachments.resolve(prompt),
             this.files!,
           ),
-        operate: (operation) => this.operate('running', operation),
-        failed: (failed) => this.fail(failed),
         acceptMemory: (agent) =>
           !this.cancelled && this.runtimes.acceptMemory(agent),
       },
@@ -396,24 +391,15 @@ export class Coordinator {
 
     this.delivery = new PromptDelivery(
       {
-        snapshot,
+        ...turnHost,
         record: () => this.record,
         current: () => this.current(),
         files: () => this.files,
         task: () => this.task,
         opening: () => this.opening,
-        closed: () => this.closed,
-        cancelled: () => this.cancelled,
         stopAsked: () => this.stoppedStart === this.nativeStarts,
         replied: () => this.replied,
-        halted: this.halted,
-        publish: (update) => this.publish(update),
-        persist: (operation) => this.persist(operation),
-        save: () => this.save(),
         userRow: this.output.userRow,
-        report: (error) => this.report(error),
-        operate: (operation) => this.operate('running', operation),
-        notice: this.notice,
         reviews: this.fileReviews,
         review: (argument, request) => this.review(argument, request),
       },
@@ -564,7 +550,7 @@ export class Coordinator {
 
       if (!this.record) items.push(...this.snapshot.items);
 
-      this.turns.selectReportInbox(this.record?.id, files.record.id);
+      this.turns.reports.select(this.record?.id, files.record.id);
       this.files = files;
       this.record = files.record;
       this.feedback.activate();
@@ -620,15 +606,12 @@ export class Coordinator {
   draft = (id: string, text: string): void => this.composer.draft(id, text);
 
   reserveSource(): () => void {
-    if (
-      this.snapshot.sourceReserved ||
-      this.task ||
-      this.closed ||
-      this.snapshot.phase !== 'idle'
-    )
+    const { sourceReserved, phase, nativeRunning } = this.snapshot;
+
+    if (sourceReserved || this.task || this.closed || phase !== 'idle')
       throw new Refusal('The source is busy');
 
-    this.reservationStart = !this.snapshot.nativeRunning && this.nativeStarts;
+    this.reservationStart = !nativeRunning && this.nativeStarts;
     this.publish({ sourceReserved: true });
     let released = false;
 
@@ -668,7 +651,7 @@ export class Coordinator {
     return this.delivery.reviewFollowUpActive;
   }
 
-  /** without an agent, continues on this conversation's agent, model and effort. */
+  /** without an agent, continues on this conversation's agent and its saved model and effort from before any automatic phase change. */
   async newConversation(agent?: string): Promise<void> {
     await this.operate('starting', async () => {
       const source = this.current();
@@ -764,6 +747,8 @@ export class Coordinator {
 
     if (selection.agent !== this.current().agent)
       this.catalog.installed(selection.agent);
+
+    this.delivery.foreground.cancelPhase();
 
     return this.runtimes.choose(selection, () => this.route(selection));
   }
@@ -895,10 +880,11 @@ export class Coordinator {
     this.editorCancellation?.abort();
     this.cleanupStops.stop();
     this.link.checkout.cancel();
-    const stoppingReview = this.fileReviews.stop(new NativeStop(stop));
+    const reason = new NativeStop(stop);
+    this.delivery.stopTyped(reason);
 
     const results = await Promise.allSettled([
-      stoppingReview,
+      this.fileReviews.stop(reason),
       (this.cleanupStops.active || this.fileReviews.active) &&
         this.link.settlement.reached(this.task),
       this.coordination?.endTurn(),
@@ -953,18 +939,21 @@ export class Coordinator {
   }
 
   async recoverMemory(decision: 'accept' | 'discard' | 'keep'): Promise<void> {
-    const kind = this.snapshot.recovery?.kind;
+    const { recovery } = this.snapshot;
 
-    await this.runtimes.recovered(
-      this.operate(
-        'editing',
-        async () => {
-          await recoverMemory(this.workspace!, this.current(), kind, decision);
-          await this.save();
-        },
-        'recovery',
-      ),
+    const apply = async () => {
+      await recoverMemory(this.workspace!, this.current(), recovery!, decision);
+      await this.save();
+    };
+
+    const run = () => this.link.settlement.exclusive(apply);
+
+    const resumed = await this.runtimes.recovered(
+      this.operate('editing', run, 'recovery'),
     );
+
+    if (resumed) await this.delivery.foreground.runPhases(resumed);
+    else await this.delivery.foreground.resumeParked();
   }
 
   async memoryView() {
@@ -1009,10 +998,10 @@ export class Coordinator {
     return this.pauses.held;
   }
 
-  cleaning<T>(work: CleanupWork<T>) {
+  cleaning<T>(work: CleanupWork<T>, cleaningTitle?: Snapshot['cleaningTitle']) {
     let result: T;
 
-    return this.operate('cleaning', async () => {
+    return this.operate({ phase: 'cleaning', cleaningTitle }, async () => {
       result = await this.cleanupStops.run(this.cancelled, (signal, closing) =>
         work(signal, this.store, closing),
       );
@@ -1029,35 +1018,39 @@ export class Coordinator {
         signal,
         closing,
         notice: this.notice,
+        rebuilding: () => this.publish({ cleaningTitle: 'rebuilding' }),
         installNotice: this.installNotice,
       }),
     );
   }
 
+  review(argument: string): Promise<TypedReviewResult>;
+  review(argument: string, request: ReviewRequest): Promise<boolean>;
   async review(argument: string, request?: ReviewRequest) {
     const record = this.current();
 
-    return this.fileReviews.run(argument, {
-      conversation: record,
-      requested: request !== undefined,
-      coordination: this.coordination,
-      reviewers: this.reviewers,
-      staging: this.staging,
-      agents: this.snapshot.agents,
-      models: () => this.snapshot.models,
-      notice: this.notice,
-      display: this.output.display,
-      contextCleanup: () => this.turns.reviewContextCleanup(record.id),
-      retainedReport: (...report) =>
-        this.delivery.familiarReport(record, ...report),
-      ...request,
-      retain:
-        request?.retain ?? ((text) => this.turns.retain(record.id, [text])),
-      turn: (correction, delivered) =>
-        this.turns.reviewCorrection(correction, delivered),
-      operate: (rounds) => this.operate('running', rounds),
-      idle: () => !this.snapshot.error && this.snapshot.phase === 'idle',
-    });
+    const run = (options: Partial<ReviewRequest> & TypedOptions) =>
+      this.fileReviews.run(argument, {
+        conversation: record,
+        requested: request !== undefined,
+        coordination: this.coordination,
+        reviewers: this.delivery.reviewTurns.reviewers(this.reviewers),
+        ...this.directories,
+        agents: this.snapshot.agents,
+        models: () => this.snapshot.models,
+        notice: this.notice,
+        display: this.output.display,
+        contextCleanup: () => this.turns.reports.contextCleanup(record.id),
+        retainedReport: (...report) =>
+          this.delivery.familiarReport(record, ...report),
+        turn: (...turn) => this.delivery.reviewTurns.correction(...turn),
+        operate: (rounds) => this.delivery.reviewTurns.operation(rounds),
+        retain: (text) => this.turns.retain(record.id, [text]),
+        ...options,
+        idle: () => !this.snapshot.error && this.snapshot.phase === 'idle',
+      });
+
+    return request ? run(request) : this.delivery.typedReview(argument, run);
   }
 
   async restoreMemory(path: string, revision: string): Promise<void> {
@@ -1172,15 +1165,18 @@ export class Coordinator {
       throw new Refusal('Wait for the reserved source to finish');
   }
 
-  private async beginActivity(kind: Activity['kind'], scope?: MemoryScope) {
+  private async beginActivity(kind: Activity['kind'], read?: MemoryScope) {
     this.requireFreeSource();
     const record = this.current();
 
     if (kind !== 'memory-edit' && !this.cancelled)
       await this.link.checkout.enter(record.cwd);
 
-    const { root } = this.store;
-    const run = await startActivity(this.workspace!, record, kind, root, scope);
+    const run = await this.link.beginActivity(
+      kind,
+      () => startActivity(this.workspace!, record, kind, this.store.root, read),
+      () => this.cancelled || this.halted(),
+    );
 
     if (run.notice) this.notice(run.notice, { save: false });
 
@@ -1207,15 +1203,10 @@ export class Coordinator {
     return this.record;
   }
 
-  /** `run` settles the save of the native run counted then, which ends no turn. memory waits out a run the agent started on its own, and unsaved notes that run `overlapped` lose their activity, so recovery attributes them as manual. */
   private async settle(report?: string, run?: number): Promise<void> {
     if (this.closed || this.link.shutdownError) return;
 
-    if (this.snapshot.sourceReserved) {
-      this.publish({ phase: 'idle' });
-
-      return;
-    }
+    if (this.snapshot.sourceReserved) return this.publish({ phase: 'idle' });
 
     const conversation = this.current();
     const { notesRun } = conversation;
@@ -1238,11 +1229,13 @@ export class Coordinator {
       this.publish({
         phase: this.closed ? 'closing' : recovery ? 'recovery' : 'idle',
         recovery,
-        ...(run === undefined && {
-          requests: this.snapshot.requests.filter(
-            (request) => request.replyAsPrompt || request.survivesTurn,
-          ),
-        }),
+        // the run settlement ran beside can still be waiting on its requests
+        ...(run === undefined &&
+          !beside && {
+            requests: this.snapshot.requests.filter(
+              (request) => request.replyAsPrompt || request.survivesTurn,
+            ),
+          }),
         ...(error ? { error } : {}),
       });
     });
@@ -1253,9 +1246,7 @@ export class Coordinator {
     pending: NonNullable<Snapshot['pendingMemory']>,
     operation: () => Promise<void>,
   ): Promise<void> {
-    const running = () =>
-      this.snapshot.phase === 'idle' &&
-      (!!this.snapshot.nativeRunning || !!this.snapshot.sourceReserved);
+    const running = () => holdsForNativeRun(this.snapshot);
 
     if (this.snapshot.pendingMemory)
       throw new Refusal('Another memory edit or restore is already waiting');
@@ -1329,11 +1320,14 @@ export class Coordinator {
   }
 
   private async operate(
-    phase: Phase,
+    activity: Phase | Pick<Snapshot, 'phase' | 'cleaningTitle'>,
     operation: () => Promise<unknown>,
     expected: 'idle' | 'recovery' = 'idle',
     run?: number,
   ): Promise<void> {
+    const { phase, cleaningTitle } =
+      typeof activity === 'string' ? { phase: activity } : activity;
+
     if (phase !== 'switching') this.requireFreeSource();
 
     if (this.snapshot.phase !== expected) {
@@ -1356,7 +1350,7 @@ export class Coordinator {
 
     if (expected === 'idle' && phase !== 'cleaning') this.turnFailed = false;
 
-    this.publish({ phase, error: undefined });
+    this.publish({ phase, cleaningTitle, error: undefined });
 
     this.task = (async () => {
       let failure: unknown;

@@ -2,6 +2,7 @@ import { familiarOnlyIds } from '../../core/runtime/familiar-only.js';
 import type { Snapshot } from '../../core/snapshot.js';
 import { accountRows } from './status-rows.js';
 import type { Account, Status } from './status-rows.js';
+import { colors } from '../theme.js';
 import { wrapLines } from '../wrap.js';
 
 /** the text's width, which fits `  opencode · deepseek v4.1 flash · high` on one row; the pentacle centers in it, sized by `rows`, its shorter side. */
@@ -11,10 +12,14 @@ export const rows = 11;
 export const sidebarWidth = columns + 3;
 
 /** render once so sidebar placement and its height budget use identical rows. */
-function usageLines(accounts: readonly Account[], now: number): string[] {
+function usageLines(
+  accounts: readonly Account[],
+  now: number,
+  local?: string,
+): string[] {
   const label = Math.max(8, ...accounts.map(({ id }) => id.length + 1));
 
-  return accounts.flatMap(({ id, reading }) =>
+  const lines = accounts.flatMap(({ id, reading }) =>
     accountRows(reading, now, true).flatMap((line, index) =>
       wrapLines(line, columns - label, true).map(
         (part, continuation) =>
@@ -22,17 +27,22 @@ function usageLines(accounts: readonly Account[], now: number): string[] {
       ),
     ),
   );
+
+  if (local) lines.push('LOCAL'.padEnd(label) + local);
+
+  return lines;
 }
 
-/** every installed runtime's usage, and each familiar-only runtime's that has a reading, once any has reported, under the pentacle when it fits there and otherwise on the status line. */
+/** show LOCAL as soon as its check answers, even before the first account reading. usage moves to the status line when it cannot fit under the pentacle. */
 export function usagePlacement(
   snapshot: Pick<Snapshot, 'agents' | 'accounts' | 'native' | 'conversation'>,
   sidebar: boolean,
   height: number,
   now = Date.now(),
+  localAvailable?: boolean,
 ): {
   sidebar: readonly string[];
-  status: Pick<Status, 'account' | 'others'>;
+  status: Pick<Status, 'account' | 'others' | 'local'>;
 } {
   const readings = [
     ...snapshot.agents
@@ -46,7 +56,15 @@ export function usagePlacement(
   ];
 
   const accounts = readings.some(({ reading }) => reading) ? readings : [];
-  const lines = usageLines(accounts, now);
+
+  const local =
+    localAvailable === undefined
+      ? undefined
+      : localAvailable
+        ? colors.green('AVAILABLE')
+        : colors.red('UNAVAILABLE');
+
+  const lines = usageLines(accounts, now, local);
 
   if (sidebar && height >= rows + 1 + lines.length)
     return { sidebar: lines, status: {} };
@@ -56,6 +74,7 @@ export function usagePlacement(
   return {
     sidebar: [],
     status: {
+      local,
       account: live ? snapshot.accounts[live] : undefined,
       others: accounts.filter(({ id }) => id !== live),
     },

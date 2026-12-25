@@ -51,14 +51,27 @@ export function streamResponse(
   return messages;
 }
 
-/** a deterministic local model forces the real native tool to exercise the answer's sandbox. */
+/**
+ * a deterministic local model forces the real native tool to exercise the answer's sandbox. `autoReview` opens the
+ * owner under automatic review, as a conversation's session is, and requires it confirmed.
+ */
 export async function checkCodexAnswerSandbox(
   executable: string,
   directory: string,
   signal: AbortSignal,
+  { autoReview = false } = {},
 ): Promise<void> {
-  await checkProfile(executable, join(directory, 'builtin'), signal, false);
-  await checkProfile(executable, join(directory, 'checkout'), signal, true);
+  await checkProfile(
+    executable,
+    join(directory, 'builtin'),
+    signal,
+    false,
+    autoReview,
+  );
+
+  // a named profile is the user's own configuration, which automatic review leaves as it is
+  if (!autoReview)
+    await checkProfile(executable, join(directory, 'checkout'), signal, true);
 }
 
 async function checkProfile(
@@ -66,6 +79,7 @@ async function checkProfile(
   directory: string,
   signal: AbortSignal,
   named: boolean,
+  autoReview = false,
 ): Promise<void> {
   const config = join(directory, 'config');
   const cwd = join(directory, 'project');
@@ -271,10 +285,12 @@ async function checkProfile(
       join(config, 'config.toml'),
       `model="gpt-5.4"
 model_provider="native_probe"
-approval_policy="never"
 ${
-  named
-    ? `default_permissions="owner"
+  // a configured approval policy is the user's own choice, which automatic review leaves as it is
+  autoReview ? '' : 'approval_policy="never"\n'
+}${
+        named
+          ? `default_permissions="owner"
 [permissions.base.filesystem]
 ":minimal"="read"
 ${JSON.stringify(cwd)}="write"
@@ -284,8 +300,8 @@ extends="base"
 [permissions.owner.network]
 enabled=false
 `
-    : 'sandbox_mode="workspace-write"'
-}
+          : 'sandbox_mode="workspace-write"'
+      }
 [projects.${JSON.stringify(cwd)}]
 trust_level="trusted"
 [model_providers.native_probe]
@@ -326,6 +342,7 @@ request_max_retries=0
         activation: randomUUID(),
       },
       signal,
+      ...(autoReview && { autoReview: true as const }),
       onProcess: async () => {},
       onEvent: (event) => {
         if (event.type === 'request') {
@@ -340,6 +357,13 @@ request_max_retries=0
         session.info.permissionProfile,
         'owner',
         'Native checkout profile was not selected',
+      );
+
+    if (autoReview)
+      assert.equal(
+        session.info.permissions?.inForce,
+        true,
+        `The owner is not under automatic review: ${JSON.stringify(session.info.permissions)}`,
       );
 
     for (const next of ['ordinary', 'answer', 'after'] as const) {

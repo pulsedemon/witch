@@ -1127,7 +1127,7 @@ test('the instruction defers the push and result to the outcome of a required /r
   for (const direction of [
     /When the push review rule needs a \/review first, request it and end this turn without writing the result file\./,
     /from the turn that holds the outcome, re-check that the pull request is open, its branch is checked out and your claim still holds it, and push, reply and write the result there\./,
-    /A refused or incomplete review records the affected findings as blocked\./,
+    /A refused or incomplete review records the affected findings as blocked, unless a Witch-authored instruction continues it after a usage refusal in its correction turn\./,
   ])
     assert.match(prompt, direction);
 });
@@ -1148,7 +1148,8 @@ test('the instruction hands undone finding work to issues and resolves only sett
     /Just before resolving, re-read the thread[^.]*leave it open if a finding isn't among those posts/,
     /reopen it with unresolveReviewThread/,
     /can't be completed or confirmed, record the finding blocked naming the failed step, leave its thread open/,
-    /only create or comment on these issues and resolve or reopen these threads/,
+    /only create, comment on or reopen these issues and resolve or reopen these threads/,
+    /When a required issue search, creation, comment or reopening, or a thread mutation, can't be completed or confirmed, record the finding blocked/,
     /Add "retry": true to a blocked disposition when the step that failed[^.]*may succeed on a later attempt without new authorization or a decision/,
     /Leave it out when the finding needs new authorization, a product decision or anything else from the user, and record such a finding as blocked rather than leaving it out of the result\./,
   ])

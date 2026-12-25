@@ -21,6 +21,28 @@ export function useStatusTime(accounts: unknown): number {
   return now;
 }
 
+export function useLocalAvailability(
+  check: ((signal: AbortSignal) => Promise<boolean>) | undefined,
+  now: number,
+) {
+  const [available, setAvailable] = useState<boolean>();
+
+  useEffect(() => {
+    if (!check) return;
+
+    const controller = new AbortController();
+    const { signal } = controller;
+
+    void check(signal).then((value) => {
+      if (!signal.aborted) setAvailable(value);
+    });
+
+    return () => controller.abort();
+  }, [check, now]);
+
+  return available;
+}
+
 export function StatusLine({
   lines,
   padding,

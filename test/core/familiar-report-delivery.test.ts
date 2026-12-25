@@ -120,7 +120,6 @@ function fixture(
 
   const link = {
     session,
-    memoryOwner: () => () => true,
     live: () => session,
     connect: () => Promise.resolve(session),
     onCompacted: () => noop,
@@ -181,6 +180,7 @@ function fixture(
     {
       ...host,
       balance: (_, run) => run(),
+      phasePending: () => false,
       conversation: host.record,
       workspace: () => workspace as unknown as Workspace,
       conflict: none,
@@ -188,6 +188,7 @@ function fixture(
       display,
       beginActivity: (kind) =>
         Promise.resolve({
+          ownsWrites: () => true,
           activity: {
             id: String(++activities),
             agent: conversation.agent,
@@ -213,6 +214,7 @@ function fixture(
   const delivery = new PromptDelivery(
     {
       ...host,
+      failed: noop,
       task: none,
       opening: no,
       stopAsked: no,
@@ -220,8 +222,10 @@ function fixture(
       replied: no,
       userRow: () => noop,
       notice: noop,
+      workspace: () => workspace as unknown as Workspace,
       reviews: {
         active: false,
+        hold: undefined,
         request: noop,
         requested: undefined,
         takeRequest: () => undefined,
@@ -305,10 +309,10 @@ test('only deferred outcomes in a mixed batch carry the tag named in trusted con
   const ordinary = 'Outcome of /review a.ts:\nordinary';
   const second = 'Outcome of /review b.ts:\nsecond deferred';
   await f.report(async () => 'has stale targets', 'stale');
-  f.turns.retainReport(id, { text: first, deferred: true });
+  f.turns.reports.retain(id, { text: first, deferred: true });
   await f.report();
-  f.turns.retainReport(id, { text: ordinary });
-  f.turns.retainReport(id, { text: second, deferred: true });
+  f.turns.reports.retain(id, { text: ordinary });
+  f.turns.reports.retain(id, { text: second, deferred: true });
   await f.delivery.send('Read current reports.');
   const options = f.inputs[0]!.options!;
   const tag = deferredTag(options);
@@ -332,7 +336,7 @@ test('the compaction hook and fallback steer restore the tag on the dispatched r
   const gate = new TurnGate();
   claude.gate = gate;
 
-  turns.retainReport(coordinator.snapshot.conversation!.id, {
+  turns.reports.retain(coordinator.snapshot.conversation!.id, {
     text: report,
     deferred: true,
   });

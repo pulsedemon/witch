@@ -14,6 +14,7 @@ import type { MemoryScope } from '../memory/memory.js';
 import type { Workspace } from '../memory/workspace.js';
 import { nativeProcessKeys, processReports } from '../persistence/process.js';
 import type { ConversationStore, StateStore } from '../persistence/store.js';
+import type { Activity } from './activity.js';
 import { stoppedActivity } from './background-activity.js';
 import { interruptedFamiliarContext } from './handoff.js';
 import type { Coordinator } from './coordinator.js';
@@ -25,7 +26,7 @@ import {
   type ModelCatalog,
   type ModelSelection,
 } from './runtime/models.js';
-import type { Snapshot } from './snapshot.js';
+import { agentLabel, type Snapshot } from './snapshot.js';
 import { castRow } from './spells.js';
 import {
   agentDisplay,
@@ -37,7 +38,12 @@ import {
 import type { ConversationOutput } from './conversation-output.js';
 import type { AccountUsage } from './runtime/usage.js';
 import { idleCompactionContext } from './compaction.js';
-import { MemorySettlement, publishOnClose } from './memory-settlement.js';
+import {
+  MemorySettlement,
+  publishOnClose,
+  recoveryKey,
+  recoveryNotice,
+} from './memory-settlement.js';
 import { CheckoutUse } from './repository/checkout-git.js';
 import type { WorkTreeChanges } from './repository/work-tree-changes.js';
 
@@ -142,8 +148,34 @@ export class SessionLink {
     this.host.publish({ phase: 'error', error: this.unconfirmed.message });
   }
 
+  /** keep the admitted input until its writer finishes, without starting it after a stop. */
+  async beginActivity<T>(
+    kind: Activity['kind'],
+    setup: () => Promise<T>,
+    stopped: () => boolean,
+  ) {
+    const work = async () => {
+      const ownsWrites = this.memoryOwner();
+
+      return { ...(await setup()), ownsWrites };
+    };
+
+    if (kind === 'memory-edit' || !this.host.snapshot().nativeRunning)
+      return this.settlement.exclusive(work);
+
+    const result = await this.settlement.run(async (beside) => {
+      if (beside || stopped()) return;
+
+      return work();
+    });
+
+    if (result === undefined) throw new Refusal('Memory setup canceled');
+
+    return result;
+  }
+
   /** tracks independent writes through staging; later worktree edits cannot change the captured tree. */
-  memoryOwner(): () => boolean {
+  private memoryOwner(): () => boolean {
     const starts = this.independentWrites;
 
     const noBackgroundWriter = () => {
@@ -175,7 +207,7 @@ export class SessionLink {
 
   private readonly answerUsage = new Set<Promise<void>>();
   private readonly compactedListeners = new Set<() => undefined>();
-  /** the project memory the live session may write; native permissions are fixed at connect. */
+  /** the project whose memory directories the live session was granted at connect. */
   private sessionProject?: string;
   /** the failure to read file changes each conversation last posted, until a success, so a repeat in a row stays quiet. */
   private readonly changeFailures = new WeakMap<ConversationStore, string>();
@@ -480,7 +512,11 @@ export class SessionLink {
           stored?.hasHistory && stored.modelBeforeFallback && !selection
             ? stored
             : undefined,
-        model: selection?.id ?? stored?.requestedModel,
+        model:
+          selection?.id ??
+          (stored?.automatic
+            ? (stored.automatic.model ?? stored.model)
+            : stored?.requestedModel),
         contextWindow: selection?.contextWindow ?? stored?.contextWindow,
         effort: selection
           ? (modelEffort(
@@ -488,13 +524,25 @@ export class SessionLink {
               this.host.snapshot().models,
               stored?.effort,
             ) ?? undefined)
-          : stored?.effort,
+          : stored?.automatic
+            ? stored.automatic.effort
+            : stored?.effort,
         memoryDirectories: workspace.directories(scope),
         reviewHold: () => this.host.reviewHold(),
         checkoutReady: () =>
           this.connection === connection && this.checkout.ready(),
         memorySettling: () => this.settlement.active,
+        memoryRecovery: () => {
+          const { phase, recovery } = this.host.snapshot();
+
+          return this.connection === connection &&
+            phase === 'recovery' &&
+            recovery
+            ? { key: recoveryKey(recovery), notice: recoveryNotice(recovery) }
+            : undefined;
+        },
         automaticCompaction: true,
+        autoReview: true,
         signal: this.aborter.signal,
         onEvent: (event) => {
           if (event.type === 'exhausted') {
@@ -582,6 +630,14 @@ export class SessionLink {
       this.sessionProject = scope.project;
       recordSession(conversation, agent, session.info);
       await this.host.save();
+      const { permissions } = session.info;
+
+      // once per connect; the page follows later changes
+      if (permissions && !permissions.inForce)
+        this.host.notice(
+          `${agentLabel(this.host.snapshot().agents, agent)} does not run with the settings Witch asks for automatic review. ${[...(permissions.reviewer ? [permissions.reviewer] : []), ...permissions.restrictions].join(' ')} /permissions shows what is in force.`,
+          { warning: true, save: false },
+        );
 
       if (this.aborter.signal.aborted)
         throw new DOMException('Connection was interrupted', 'AbortError');

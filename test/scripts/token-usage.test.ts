@@ -439,3 +439,279 @@ test('peer answers from the ledger get their own role and join the model and day
     ]);
   }
 });
+
+test('opencode totals count measured steps by model and run end, with independent cost coverage', async () => {
+  const root = await scratch('opencode-usage-');
+  const state = join(root, 'custom');
+  const directory = join(state, 'opencode');
+  await mkdir(directory, { recursive: true });
+
+  const row = {
+    at: inside(10),
+    model: 'alpha',
+    requests: 3,
+    uncached: 15,
+    write: 5,
+    read: 20,
+    output: 13,
+    thinking: 3,
+    unmeasured: 0,
+    missingCosts: 0,
+    usd: 0.04,
+  };
+
+  const empty = {
+    ...row,
+    requests: 0,
+    uncached: 0,
+    write: 0,
+    read: 0,
+    output: 0,
+    thinking: 0,
+    usd: 0,
+  };
+
+  await writeFile(
+    join(directory, 'usage.jsonl'),
+    [
+      JSON.stringify({ ...row, at: before }),
+      JSON.stringify({ at: inside(9), model: 'bad' }),
+      '{"at":"cut',
+      JSON.stringify(row),
+      JSON.stringify({ ...empty, unmeasured: 2, missingCosts: 1, usd: 0.01 }),
+      JSON.stringify({
+        ...empty,
+        model: 'beta',
+        requests: 1,
+        uncached: 10,
+        usd: 0.001,
+      }),
+      JSON.stringify({ ...empty, model: 'gamma', requests: 1, uncached: 5 }),
+      JSON.stringify({ ...empty, model: 'none' }),
+      JSON.stringify({ ...empty, model: 'delta', unmeasured: 1, usd: 0.009 }),
+      JSON.stringify({ ...empty, model: 'delta', unmeasured: 1, usd: 0.001 }),
+    ].join('\n'),
+  );
+
+  const { stdout } = await execute(
+    process.execPath,
+    [
+      '--import',
+      import.meta.resolve('tsx'),
+      script,
+      '--state-dir',
+      state,
+      '--since',
+      '2026-11-10',
+    ],
+    { env: { ...process.env, HOME: root, TZ: 'UTC' } },
+  );
+
+  const rows = stdout
+    .split('\n')
+    .map((line) => line.trim().replace(/\s+/g, ' '));
+
+  for (const expected of [
+    'opencode alpha 3 15 5 20 13 23% 50%',
+    'opencode beta 1 10 0 0 0 - 0%',
+    'opencode familiar 5 30 5 20 13 23% 36%',
+    '2026-11-20 opencode 5 30 5 20 13 23% 36%',
+    'alpha $0.05 1 2 1',
+    'beta <$0.01 0 0 0',
+    'gamma $0.00 0 0 0',
+    'none - 0 0 1',
+    'delta $0.01 0 2 2',
+  ])
+    assert.ok(rows.includes(expected), stdout);
+
+  assert.doesNotMatch(stdout, /bad/);
+});
+
+test('local runs join the token tables and price at the whole ledger rate of the reference model, left out of the OpenCode USD table', async () => {
+  const glm = 'z-ai/glm-5.3-flash';
+  const coder = 'qwen/qwen3-coder-next';
+
+  const zeros = {
+    requests: 0,
+    uncached: 0,
+    read: 0,
+    write: 0,
+    output: 0,
+    thinking: 0,
+    unmeasured: 0,
+  };
+
+  const hosted = {
+    ...zeros,
+    runtime: 'opencode',
+    model: glm,
+    missingCosts: 0,
+    usd: 0,
+  };
+
+  const run = (state: string) =>
+    execute(
+      process.execPath,
+      [
+        '--import',
+        import.meta.resolve('tsx'),
+        script,
+        '--state-dir',
+        state,
+        '--since',
+        '2026-11-10',
+      ],
+      { env: { ...process.env, HOME: state, TZ: 'UTC' } },
+    ).then(({ stdout }) => ({
+      stdout,
+      rows: stdout.split('\n').map((line) => line.trim().replace(/\s+/g, ' ')),
+    }));
+
+  // each row starts with a newline and its `at`, as the wrapper appends it
+  const seed = async (state: string, rows: readonly unknown[]) => {
+    await mkdir(join(state, 'opencode'), { recursive: true });
+
+    await writeFile(
+      join(state, 'opencode', 'usage.jsonl'),
+      rows.map((row) => `\n${JSON.stringify(row)}`).join(''),
+    );
+  };
+
+  // 3,400 millionths of a dollar over 5,500 tokens
+  const reference = [
+    {
+      at: before,
+      ...hosted,
+      requests: 2,
+      uncached: 1000,
+      output: 100,
+      usd: 0.0004,
+    },
+    {
+      at: inside(9),
+      ...hosted,
+      requests: 3,
+      uncached: 3000,
+      read: 1000,
+      output: 400,
+      usd: 0.003,
+    },
+  ];
+
+  const left = [
+    {
+      at: before,
+      ...hosted,
+      requests: 2,
+      uncached: 900,
+      missingCosts: 1,
+      usd: 0.5,
+    },
+    {
+      at: before,
+      ...hosted,
+      requests: 1,
+      uncached: 900,
+      unmeasured: 1,
+      usd: 0.5,
+    },
+    { at: before, ...hosted, requests: 1, uncached: 900 },
+    {
+      at: before,
+      ...hosted,
+      model: 'moonshotai/kimi-k3.1-pro',
+      requests: 1,
+      uncached: 100,
+      usd: 0.5,
+    },
+  ];
+
+  const localRow = {
+    ...zeros,
+    runtime: 'local',
+    model: coder,
+  };
+
+  const locals = [
+    {
+      at: inside(10),
+      ...localRow,
+      requests: 2,
+      uncached: 6000,
+      read: 2000,
+      output: 600,
+      unmeasured: 2,
+    },
+    { at: inside(11), ...localRow, requests: 1, uncached: 2000, output: 400 },
+    { at: inside(12), ...localRow },
+    { at: inside(12), ...localRow, model: 'qwen/qwen3.5-4b' },
+    { at: before, ...localRow, requests: 1, uncached: 99999, output: 99999 },
+  ];
+
+  const priced = await scratch('local-usage-');
+  await seed(priced, [...left, ...reference, ...locals]);
+  const { stdout, rows } = await run(priced);
+
+  for (const expected of [
+    'local qwen/qwen3-coder-next 3 8K 0 2K 1K 0% 20%',
+    'local familiar 3 8K 0 2K 1K 0% 20%',
+    'qwen/qwen3-coder-next 3 10K 1K 2 1 $0.0068',
+    'qwen/qwen3.5-4b 1 0 0 0 1 -',
+    'z-ai/glm-5.3-flash <$0.01 0 0 0',
+  ])
+    assert.ok(rows.includes(expected), stdout);
+
+  assert.equal(
+    rows.filter((row) => row.startsWith('qwen/qwen3-coder-next ')).length,
+    1,
+    stdout,
+  );
+
+  assert.ok(
+    rows.some((row) => row.includes('($0.62 per million tokens)')),
+    stdout,
+  );
+
+  const unpriced = await scratch('local-unpriced-');
+  await seed(unpriced, [...left, ...locals]);
+  const bare = await run(unpriced);
+
+  assert.ok(
+    bare.rows.includes('qwen/qwen3-coder-next 3 10K 1K 2 1 -'),
+    bare.stdout,
+  );
+
+  assert.ok(
+    bare.rows.some((row) => row.includes('(no qualifying run)')),
+    bare.stdout,
+  );
+});
+
+test('an unreadable opencode ledger is reported and the other totals still print', async () => {
+  const root = await scratch('opencode-unreadable-');
+  const state = join(root, 'custom');
+  await mkdir(state, { recursive: true });
+  await writeFile(join(state, 'opencode'), '');
+
+  await writeFile(
+    join(state, 'peer-answer-usage.jsonl'),
+    `\n${answer(inside(10), 'claude', 'claude-o', 40)}`,
+  );
+
+  const { stdout, stderr } = await execute(
+    process.execPath,
+    [
+      '--import',
+      import.meta.resolve('tsx'),
+      script,
+      '--state-dir',
+      state,
+      '--since',
+      '2026-11-10',
+    ],
+    { env: { ...process.env, HOME: root, TZ: 'UTC' } },
+  );
+
+  assert.match(stderr, /could not read opencode\/usage\.jsonl: ENOTDIR/);
+  assert.match(stdout, /claude peer answer +1 +10 +20 +70 +40 /);
+});

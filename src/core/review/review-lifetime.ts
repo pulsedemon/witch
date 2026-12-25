@@ -3,6 +3,7 @@ import { realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { errorMessage } from '../../errors.js';
 import { ReviewInputError } from './review-files.js';
+import type { ReviewContinuation } from './review-continuation.js';
 import type { ReviewHold } from '../../agents/types.js';
 
 /** the reason a conversation switch gives for dropping a review. */
@@ -67,18 +68,21 @@ export class ReviewPreflights extends Map<
   }
 }
 
+export const reviewDescription = ({ typed }: ReviewContinuation) =>
+  typed ? 'the /review the user typed' : 'the requested /review';
+
 /** the lines for a request that never ran and a continuation that never started. the agent's argument shows only in the transcript; the agent hears which request through its own context. */
 export const droppedLines = (
   why: string,
   argument: string | undefined,
-  continuing: string | undefined,
+  continuing: ReviewContinuation | undefined,
 ) => [
   ...(continuing === undefined
     ? []
     : [
         {
-          shown: `Witch did not continue after /review ${continuing}: ${why}`,
-          retained: `Witch did not continue after the requested /review: ${why}`,
+          shown: `Witch did not continue after /review ${continuing.argument}: ${why}`,
+          retained: `Witch did not continue after ${reviewDescription(continuing)}: ${why}`,
         },
       ]),
   ...(argument === undefined
@@ -115,24 +119,32 @@ export class ReviewCaptures {
   }
 
   stopping(id: string | undefined, deadline: number) {
-    const captures = [...this.owners].filter(([, owner]) => owner === id);
+    return this.join(
+      [...this.owners].flatMap(([cleanup, owner]) =>
+        owner === id ? [cleanup] : [],
+      ),
+      deadline,
+    );
+  }
 
-    for (const [cleanup] of captures) this.joined.add(cleanup);
+  /** shutdown joins the cleanup of every conversation, including one left while its cleanup ran. */
+  closing(deadline: number) {
+    return this.join([...this.owners.keys()], deadline);
+  }
 
-    if (captures.length)
-      return beforeDeadline(
-        joinStops(captures.map(([cleanup]) => cleanup)),
-        deadline,
-      );
+  private join(captures: Promise<void>[], deadline: number) {
+    for (const cleanup of captures) this.joined.add(cleanup);
+
+    if (captures.length) return beforeDeadline(joinStops(captures), deadline);
   }
 }
 
-/** preservation stops the review loop and lets already launched reviewers finish with their staged inputs. */
+/** preservation stops the review loop and gives admitted reviewers up to five minutes to finish. */
 export class ReviewLifetime {
   private readonly workers = new AbortController();
   private readonly loop = new AbortController();
   private batch?: Promise<unknown>;
-  private reviewersStarted = false;
+  private reviewerExpiry?: AbortController;
   private isRetained = false;
   private cause?: string;
   private unsettled?: {
@@ -179,14 +191,16 @@ export class ReviewLifetime {
     return this.workers.signal;
   }
 
-  /** the round's reports stay unsettled until `acceptReports`. */
+  /** expiry stops the processes while completed reports can still reach the conversation. */
   beginReviewerLaunch(
     round: number,
     reviewers: readonly string[],
     directory: string,
-  ): void {
-    this.reviewersStarted = true;
+  ): AbortSignal {
+    this.reviewerExpiry = new AbortController();
     this.unsettled = { round, reviewers, directory };
+
+    return AbortSignal.any([this.workerSignal, this.reviewerExpiry.signal]);
   }
 
   acceptReports(): void {
@@ -214,18 +228,29 @@ export class ReviewLifetime {
     return batch.finally(() => {
       if (this.batch === batch) {
         this.batch = undefined;
-        this.reviewersStarted = false;
+        this.reviewerExpiry = undefined;
       }
     });
   }
 
   preserve(reason: Error): Promise<unknown> | undefined {
-    if (!this.batch || !this.reviewersStarted || this.signal.aborted) return;
+    const expiry = this.reviewerExpiry;
+
+    if (!this.batch || !expiry || this.signal.aborted) return;
 
     this.isRetained = true;
     this.loop.abort(reason);
+    const minutes = 5;
 
-    return this.batch;
+    const timer = setTimeout(
+      () =>
+        expiry.abort(
+          new Error(`Witch's ${minutes}-minute review retention limit expired`),
+        ),
+      minutes * 60_000,
+    );
+
+    return this.batch.finally(() => clearTimeout(timer));
   }
 
   async stop(reason: Error): Promise<void> {

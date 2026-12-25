@@ -250,6 +250,77 @@ if (mode === 'claude-failed-then-success')
     permission_denials: [],
   });
 
+/** whether the findings call at this index lost its reply, as the marker lists, or every call when it is empty. */
+const lost = (index) => {
+  if (!existsSync('review-tool-lost.txt')) return false;
+
+  const listed = readFileSync('review-tool-lost.txt', 'utf8').trim();
+
+  return !listed || listed.split(',').includes(String(index));
+};
+
+// a reviewer given the findings tool calls it before its final message, as the model would
+const findingsServer = argv.includes('--mcp-config')
+  ? JSON.parse(argv[argv.indexOf('--mcp-config') + 1]).mcpServers.witch
+  : undefined;
+
+if (findingsServer && existsSync('review-tool-calls.json'))
+  for (const [index, input] of JSON.parse(
+    readFileSync('review-tool-calls.json', 'utf8'),
+  ).entries()) {
+    emit({
+      type: 'assistant',
+      session_id,
+      message: {
+        model: responseModel,
+        content: [
+          {
+            type: 'tool_use',
+            id: `report-${index}`,
+            name: 'mcp__witch__report_findings',
+            input,
+          },
+        ],
+      },
+    });
+
+    const response = await globalThis.fetch(findingsServer.url, {
+      method: 'POST',
+      headers: {
+        ...findingsServer.headers,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: index,
+        method: 'tools/call',
+        params: { name: 'report_findings', arguments: input },
+      }),
+    });
+
+    const text = await response.text();
+    appendFileSync('tool-replies.jsonl', `${text}\n`);
+    const { isError, content } = JSON.parse(text).result;
+
+    // a lost reply leaves the call without its result
+    if (!lost(index))
+      emit({
+        type: 'user',
+        session_id,
+        message: {
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: `report-${index}`,
+              is_error: isError === true,
+              content,
+            },
+          ],
+        },
+      });
+  }
+
 if (mode !== 'claude-unreported-model')
   emit({
     type: 'assistant',
@@ -369,6 +440,19 @@ if (
       result: '',
       permission_denials: [],
     });
+}
+
+// a background task finishing starts a turn that repeats the reply, with no tool call
+if (existsSync('review-background-turn.txt')) {
+  const text = readFileSync('review-background-turn.txt', 'utf8');
+
+  emit({
+    type: 'assistant',
+    session_id,
+    message: { model: responseModel, content: [{ type: 'text', text }] },
+  });
+
+  emit({ ...result, result: text, permission_denials: [] });
 }
 
 if (mode === 'nonzero') process.exitCode = 2;

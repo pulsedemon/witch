@@ -1,14 +1,22 @@
+import {
+  localModels,
+  localOverrides,
+  localSettings,
+} from '../../agents/local/models.js';
 import type { AccountReading } from '../../agents/types.js';
 import { refreshWait } from '../../core/runtime/router.js';
 import {
-  automaticFamiliars,
+  hostedFamiliars,
   defaultPolicy,
   policyFamily,
   family,
+  localCapacityModel,
+  localLookupModel,
   missing,
   missingFamily,
   readOnlyRefusal,
   reviewSeatAt,
+  reviewCreditFloor,
   resolve,
   ruleFor,
   work,
@@ -29,14 +37,59 @@ import type { Catalog, Policy } from '../../core/runtime/routing.js';
 import type { Coordinator } from '../../core/coordinator.js';
 import { describeReading } from '../../core/runtime/usage.js';
 import { errorMessage } from '../../errors.js';
-import type { DelegationStore } from '../../persistence/delegation.js';
+import type {
+  DelegationStore,
+  LocalPolicy,
+  PolicyAccess,
+} from '../../persistence/delegation.js';
 
 const delegationUsage =
-  '/delegation <kind> <auto|same|other|both|runtime[:model or family]|clear>, /delegation family <runtime> <family>, /delegation family local clear, /delegation effort <runtime> <effort> or /delegation shift <1-100|off>';
+  '/delegation <kind> <auto|same|other|both|runtime[:model or family]|clear>, /delegation family <runtime> <family>, /delegation family local clear, /delegation local <model-id> <setting value ...|clear>, /delegation effort <runtime> <effort> or /delegation shift <1-100|off>';
 
 /** why a runtime isn't offered, as a sentence; a launch refusal already ends in a period. */
 const absent = (runtime: string, catalog: Catalog) =>
   missing(runtime, catalog).replace(/\.?$/, '.');
+
+function changeLocal(
+  argument: string,
+  saved: LocalPolicy,
+): LocalPolicy | string {
+  const [, model, third, ...rest] = argument.trim().split(/\s+/);
+
+  if (!model || !third) return `Use ${delegationUsage}.`;
+
+  if (!localModels.some(({ id }) => id === model))
+    return `Unknown local model: ${model}.`;
+
+  const local = { ...saved };
+
+  if (third === 'clear' && !rest.length) {
+    delete local[model];
+  } else {
+    const pairs = [third, ...rest];
+    const values: Record<string, number> = {};
+
+    for (let i = 0; i < pairs.length; i += 2) {
+      const key = pairs[i]!;
+
+      if (!Object.hasOwn(localOverrides.shape, key))
+        return `Unknown local setting: ${key}. Use ${Object.keys(localOverrides.shape).join(', ')}.`;
+
+      if (Object.hasOwn(values, key)) return `Repeated local setting: ${key}.`;
+
+      values[key] = Number(pairs[i + 1]);
+    }
+
+    const parsed = localOverrides.safeParse(values);
+
+    if (!parsed.success)
+      return `Invalid ${parsed.error.issues[0]!.path.join('.')}. ${parsed.error.issues[0]!.message}.`;
+
+    local[model] = { ...local[model], ...parsed.data };
+  }
+
+  return local;
+}
 
 /** the policy with one change from `/delegation`'s argument, or what is wrong with it. */
 export function changeDelegation(
@@ -135,6 +188,7 @@ export function delegationPage(
   accounts: Readonly<Record<string, AccountReading>>,
   installed: readonly string[],
   now: number,
+  local: LocalPolicy | string = {},
 ): string {
   const families = installed.map((runtime) => {
     const name = policyFamily(runtime, policy, catalog);
@@ -172,7 +226,47 @@ export function delegationPage(
       `${runtime} no reading`,
   );
 
-  const familiarOnly = automaticFamiliars(catalog).join(' or ');
+  const familiarOnly = hostedFamiliars(catalog).join(' or ');
+
+  // an unreadable local policy fails the wrapper before it prepares any model
+  const lookup =
+    ruleFor(policy, 'investigation') === 'auto' && typeof local !== 'string'
+      ? localLookupModel(policy, catalog, accounts, now)
+      : undefined;
+
+  /** what capacity fallback can give local, from the check routing makes. */
+  const capacityFor = (kind: 'planning' | 'investigation', tier?: 'strong') =>
+    localCapacityModel(policy, catalog, kind, tier, accounts, now);
+
+  const routine = capacityFor('investigation');
+
+  const capacity = [
+    { label: 'planning', placed: capacityFor('planning') },
+    { label: 'routine investigations', placed: routine },
+    {
+      label: 'strong investigations',
+      placed: capacityFor('investigation', 'strong'),
+    },
+  ];
+
+  const takes = capacity.filter(({ placed }) => !('refused' in placed));
+
+  // a model refusal says more than a rule, and routine investigations need the least
+  const refusals = capacity.flatMap(({ placed }) =>
+    'refused' in placed ? [placed] : [],
+  );
+
+  const why =
+    ('refused' in routine && !routine.rule ? routine : undefined) ??
+    refusals.find((refusal) => !refusal.rule) ??
+    refusals[0];
+
+  const localFallback =
+    takes.length > 0
+      ? `explicit requests and can take ${new Intl.ListFormat('en-GB').format(takes.map(({ label }) => label))} without a rule when hosted capacity runs out`
+      : lookup
+        ? `explicit requests for read-only work, and hosted-capacity fallback takes no work without a rule, since ${why?.refused ?? ''}`
+        : `only explicit requests for read-only work, since ${why?.refused ?? ''}`;
 
   return [
     `With no rule, review requests a familiar on every runtime that drives conversations; other work ${policy.shiftAt === null ? 'is not moved for capacity' : 'balances remaining allowance, reset timing and active workload where their readings are known'}. Explicit rules set the intended placement.`,
@@ -187,7 +281,14 @@ export function delegationPage(
     ...families,
     ...(installed.includes('local')
       ? [
-          'local requires an explicit name or rule for read-only work. It takes no effort setting and uses no account.',
+          typeof local === 'string'
+            ? `local cannot launch until its settings file reads: ${local}`
+            : `local takes ${policy.shiftAt === null ? `${lookup ? '' : 'only '}explicit requests for read-only work` : localFallback}. It takes no effort setting and uses no account.`,
+          ...(lookup
+            ? [
+                `Automatic cheap investigations also run on ${modelName(catalog, 'local', lookup)} first while macOS memory pressure is normal, whether or not hosted capacity has run out.`,
+              ]
+            : []),
         ]
       : []),
     ...Object.entries(catalog.unavailable ?? {}).map(
@@ -200,11 +301,13 @@ export function delegationPage(
         : `At ${policy.shiftAt}% usage, protect the remaining allowance for active coordinators. Unknown activity keeps that protection. Usable credits keep a runtime's own work; shifted model rules use a comparable model.${familiarOnly ? ` When no eligible runtime has verified unreserved included usage, work other than implementation can move to ${familiarOnly} ahead of another runtime's credits or protected allowance; an unpinned request at a tier ${familiarOnly} has no family for takes those credits first.` : ''}`,
       ...(familiarOnly
         ? [
-            `Automatic planning and investigation at the cheap tier start on ${familiarOnly} unless it ran out or a current reading shows it can't spend.`,
+            lookup
+              ? `Automatic planning at the cheap tier starts on ${familiarOnly} unless it ran out or a current reading shows it can't spend, and so does automatic investigation when ${modelName(catalog, 'local', lookup)} can't take it.`
+              : `Automatic planning and investigation at the cheap tier start on ${familiarOnly} unless it ran out or a current reading shows it can't spend.`,
             ...(policy.shiftAt === null || policy.work.review !== undefined
               ? []
               : [
-                  `A review with no rule gives ${familiarOnly} the seat of the conversational runtime with the highest usage at or over ${reviewSeatAt}% in the current windows that apply to the model its own review seat runs, counting one that ran out of usage or allows no included usage as full whatever its percentage, when the request sits out neither a conversational runtime nor ${familiarOnly}, another seat stays on a conversational runtime and ${familiarOnly} has a model at the request's tier, the standard tier when it names none, that runs the review effort, even from a runtime whose usable credits would keep its work, unless ${familiarOnly} ran out of usage or a current reading shows it can't spend; /delegation review both turns this off, and capacity shifts still apply.`,
+                  `A review with no rule gives ${familiarOnly} the seat of the conversational runtime with the highest usage at or over ${reviewSeatAt}% in the current windows that apply to the model its own review seat runs, counting one that ran out of usage or allows no included usage as full whatever its percentage, when the request sits out neither a conversational runtime nor ${familiarOnly}, another seat stays on a conversational runtime and ${familiarOnly} has a model at the request's tier, the standard tier when it names none, that runs the review effort, even from a runtime whose usable credits would keep its work, unless ${familiarOnly} ran out of usage, can't spend or has less than $${reviewCreditFloor} in current credits; /delegation review both turns this off, and capacity shifts still apply.`,
                 ]),
           ]
         : []),
@@ -214,6 +317,18 @@ export function delegationPage(
     ...hosted.map(
       (runtime) => `${runtime}  ${policy.efforts[runtime] ?? 'native setting'}`,
     ),
+    '',
+    'Local settings per model',
+    ...(typeof local === 'string'
+      ? [local]
+      : localModels.map(({ id }) =>
+          [
+            id,
+            ...Object.entries(localSettings(id, local)).map(
+              ([key, value]) => `${key} ${value}`,
+            ),
+          ].join('  '),
+        )),
     '',
     'Usage',
     ...usage,
@@ -225,7 +340,7 @@ export function delegationPage(
 /** the policy page after applying the argument's change, or `undefined` once a notice says why it was refused or `active` stopped holding before the change saved. */
 export async function delegation(
   argument: string,
-  policy: Pick<DelegationStore, 'read' | 'update'> | undefined,
+  policy: Pick<DelegationStore, 'read' | 'update' | 'local'> | undefined,
   coordinator: Pick<Coordinator, 'snapshot' | 'notice'>,
   checkConnection: (
     signal: AbortSignal,
@@ -249,15 +364,11 @@ export async function delegation(
 
   if (!active()) return;
 
-  let current = (await policy?.read()) ?? defaultPolicy;
-
-  if (argument) {
-    const change = (saved: Policy) => {
-      const { catalog, installed } = view();
-
-      return changeDelegation(argument, saved, catalog, installed);
-    };
-
+  const apply = async <T extends object>(
+    file: PolicyAccess<T> | undefined,
+    current: T,
+    change: (saved: T) => T | string,
+  ) => {
     const warn = (error: unknown) => {
       if (active())
         coordinator.notice(
@@ -270,9 +381,9 @@ export async function delegation(
     const checked = change(current);
 
     const changed =
-      typeof checked === 'string' || !policy
+      typeof checked === 'string' || !file
         ? checked
-        : await policy
+        : await file
             .update(change, () => !active(), warn)
             .catch((error) => {
               if (active()) throw error;
@@ -280,7 +391,7 @@ export async function delegation(
 
     if (!changed || !active()) return;
 
-    if (typeof changed === 'string' || !policy) {
+    if (typeof changed === 'string' || !file) {
       coordinator.notice(
         typeof changed === 'string'
           ? changed
@@ -291,7 +402,45 @@ export async function delegation(
       return;
     }
 
+    return changed;
+  };
+
+  let current = (await policy?.read()) ?? defaultPolicy;
+
+  if (!active()) return;
+
+  const editingLocal = /^local(?:\s|$)/.test(argument.trim());
+
+  if (argument && !editingLocal) {
+    const changed = await apply(policy, current, (saved) => {
+      const { catalog, installed } = view();
+
+      return changeDelegation(argument, saved, catalog, installed);
+    });
+
+    if (!changed) return;
+
     current = changed;
+  }
+
+  let local = (await policy?.local.read().catch(errorMessage)) ?? {};
+
+  if (!active()) return;
+
+  if (editingLocal) {
+    if (typeof local === 'string') {
+      coordinator.notice(local, { save: false });
+
+      return;
+    }
+
+    const changed = await apply(policy?.local, local, (saved) =>
+      changeLocal(argument, saved),
+    );
+
+    if (!changed) return;
+
+    local = changed;
   }
 
   const { catalog, installed } = view();
@@ -302,5 +451,6 @@ export async function delegation(
     coordinator.snapshot.accounts,
     installed,
     Date.now(),
+    local,
   );
 }

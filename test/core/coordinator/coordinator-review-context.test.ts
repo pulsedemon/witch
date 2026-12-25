@@ -38,7 +38,35 @@ import {
   target,
 } from '../../fixtures/review-harness.js';
 
-test.for(['listed file', 'ignored link', 'ignored citation'] as const)(
+const outsideGit: typeof unitCoordinationFixture = async (...args) => {
+  const fixture = await unitCoordinationFixture(...args);
+  await rename(join(fixture.root, 'A/.git'), join(fixture.root, 'metadata'));
+
+  return fixture;
+};
+
+async function commitFile(cwd: string, file: string) {
+  await git('-C', cwd, 'add', file);
+
+  await git(
+    '-C',
+    cwd,
+    '-c',
+    'user.name=f',
+    '-c',
+    'user.email=f@example.invalid',
+    'commit',
+    '-qm',
+    `add ${file}`,
+  );
+}
+
+test.for([
+  'listed file',
+  'ignored link',
+  'ignored citation',
+  'outside Git',
+] as const)(
   'a queued change stops mechanical correction before it edits the target (%s)',
   async (kind, t) => {
     const plan =
@@ -46,10 +74,15 @@ test.for(['listed file', 'ignored link', 'ignored citation'] as const)(
         ? 'See `guide.md:5`.\n'
         : 'Open [the guide](guide.md).\n';
 
-    const h = await harness(t, { plan });
+    const h = await harness(
+      t,
+      { plan },
+      kind === 'outside Git' ? outsideGit : undefined,
+    );
+
     const guide = join(h.cwd, 'guide.md');
 
-    if (kind !== 'listed file')
+    if (kind === 'ignored link' || kind === 'ignored citation')
       await writeFile(join(h.cwd, '.gitignore'), 'guide.md\n');
 
     await writeFile(guide, 'a\nb\nc\nd\ne\n');
@@ -202,6 +235,42 @@ test.for(['mechanical', 'findings'] as const)(
     assert.match(reported(h), /working tree changed.*fresh review/);
     assert.equal(h.correctionInputs().length, 0);
     assert.equal(await readFile(join(h.cwd, 'plan.md'), 'utf8'), plan);
+  },
+);
+
+test.for(['identical replacement', 'newly resolved link'] as const)(
+  'a patch review withholds a mechanical correction after a change during native setup (%s)',
+  async (change, t) => {
+    const plan = 'Read [guide](missing.md).\n';
+    const h = await harness(t, { plan });
+    await commitFile(h.cwd, 'plan.md');
+    const patch = await git('-C', h.cwd, 'show', '--format=', 'HEAD');
+    const file = join(h.cwd, 'plan.md');
+    const session = h.claude.sessions.at(-1)!.session;
+    const send = session.send.bind(session);
+    let changed = false;
+
+    session.send = async (prompt, options) => {
+      if (options?.purpose === 'review-correction') {
+        if (change === 'identical replacement') {
+          const replacement = join(h.cwd, 'replacement');
+          await writeFile(replacement, plan);
+          await rename(replacement, file);
+        } else await writeFile(join(h.cwd, 'missing.md'), 'Guide.\n');
+
+        changed = true;
+      }
+
+      return send(prompt, options);
+    };
+
+    h.corrections.push(() => h.setLines({ 1: 'Removed the broken link.' }));
+    await requestAndContinue(h, patch.stdout);
+    assert.ok(changed);
+    assert.equal(h.correctionInputs().length, 0);
+    assert.equal(h.rounds.length, 0);
+    assert.equal(await readFile(file, 'utf8'), plan);
+    assert.match(reported(h), /working tree changed.*fresh review/);
   },
 );
 
@@ -382,20 +451,7 @@ test('a removed file present only in history stays out of the copy and reviewer 
   const h = await harness(t);
   const privateFile = join(h.cwd, 'removed.txt');
   await writeFile(privateFile, 'synthetic history marker');
-  await git('-C', h.cwd, 'add', 'removed.txt');
-
-  await git(
-    '-C',
-    h.cwd,
-    '-c',
-    'user.name=f',
-    '-c',
-    'user.email=f@example.invalid',
-    'commit',
-    '-qm',
-    'record marker',
-  );
-
+  await commitFile(h.cwd, 'removed.txt');
   await writeFile(join(h.cwd, '.gitignore'), 'ignored.txt\n');
   await writeFile(join(h.cwd, 'ignored.txt'), 'ignored');
   await unlink(privateFile);
@@ -437,22 +493,54 @@ test('a named file in Git metadata cannot enter the brief through a link or its 
   );
 });
 
-test.for(['read', 'write'] as const)(
-  'a queued shell %s to a context file runs before review',
-  async (action, t) => {
-    const h = await harness(t);
-    const helper = join(h.cwd, 'helper');
+test.for([
+  ['read', 'in Git'],
+  ['write', 'in Git'],
+  ['read', 'outside Git'],
+  ['write', 'outside Git'],
+] as const)(
+  'a queued shell %s to a context file runs before review %s',
+  async ([action, location], t) => {
+    const h = await harness(
+      t,
+      {},
+      location === 'outside Git' ? outsideGit : undefined,
+    );
+
+    await mkdir(join(h.cwd, '.hidden'));
+    const path = '.hidden/helper';
+    const helper = join(h.cwd, path);
     await writeFile(helper, 'before');
     const session = h.claude.sessions.at(-1)!.session;
     const shell = session.shell.bind(session);
-    const command = action === 'read' ? 'cat helper' : 'printf after > helper';
 
-    session.shell = async (cmd, onWrite) => {
-      const result = spawnSync('/bin/sh', ['-c', cmd], { cwd: h.cwd });
-      assert.equal(result.status, 0);
+    const command =
+      action === 'read' ? `cat ${path}` : `printf after > ${path}`;
 
-      return shell(cmd, onWrite);
+    h.state.during = async () => {
+      const { cwd, reviewers, brief } = h.rounds[0]!;
+      assert.notEqual(cwd, h.cwd);
+      assert.equal(await readFile(join(cwd, path), 'utf8'), 'before');
+
+      assert.equal(
+        brief.includes('non-ignored untracked'),
+        location === 'in Git',
+      );
+
+      for (const { command } of reviewers)
+        assert.ok(command.includes(`--review-deny '${h.cwd}'`));
     };
+
+    session.shell = (cmd, onWrite, canDispatch) =>
+      shell(
+        cmd,
+        () => {
+          onWrite?.();
+          const result = spawnSync('/bin/sh', ['-c', cmd], { cwd: h.cwd });
+          assert.equal(result.status, 0);
+        },
+        canDispatch,
+      );
 
     h.claude.refuseSteer = true;
 
@@ -517,6 +605,77 @@ test('the working-tree copy has the target snapshot even if routing overwrites t
   assert.match(reported(h), /targets changed while reviewers read them/);
 });
 
+function blockLineFive(h: Awaited<ReturnType<typeof harness>>) {
+  h.state.outcome = (round, { runtime }) =>
+    round === 2
+      ? resolved('fixed')
+      : runtime === 'claude'
+        ? { findings: [{ line: 5, blocking: true }] }
+        : {};
+}
+
+test.for(['mechanical', 'discovery'] as const)(
+  'a %s correction that makes a target executable stops before the next round',
+  async (stage, t) => {
+    const mechanical = stage === 'mechanical';
+
+    const h = await harness(
+      t,
+      mechanical ? { plan: 'Read [guide](missing.md).\n' } : {},
+    );
+
+    const plan = join(h.cwd, 'plan.md');
+    await chmod(plan, 0o644);
+
+    if (!mechanical) blockLineFive(h);
+
+    h.corrections.push(async () => {
+      await h.setLines({ [mechanical ? 1 : 5]: 'fixed' });
+      await chmod(plan, 0o755);
+    });
+
+    await requestAndContinue(h);
+    assert.equal(h.correctionInputs().length, 1);
+    assert.equal(h.rounds.length, mechanical ? 0 : 1);
+    const report = reported(h);
+    assert.match(report, /changed a target’s file mode.*reports in /);
+    assert.equal(/Discovery blockers/.test(report), !mechanical);
+    assert.doesNotMatch(followUps(h)[0]!.prompt, /SHA-256/);
+  },
+);
+
+test('a mechanical correction before verification that makes a target executable keeps the discovery blockers', async (t) => {
+  const h = await harness(t);
+  const plan = join(h.cwd, 'plan.md');
+  await chmod(plan, 0o644);
+  blockLineFive(h);
+
+  h.corrections.push(
+    () => h.setLines({ 5: '[guide](missing.md)' }),
+    async () => {
+      await h.setLines({ 5: 'fixed' });
+      await chmod(plan, 0o755);
+    },
+  );
+
+  await requestAndContinue(h);
+  assert.equal(h.correctionInputs().length, 2);
+  assert.equal(h.rounds.length, 1);
+  const report = reported(h);
+  assert.match(report, /changed a target’s file mode/);
+  assert.equal(report.match(/Discovery blockers/g)?.length, 1);
+});
+
+test('a blocker correction that only changes a target mode stops as unapplied', async (t) => {
+  const h = await harness(t);
+  const plan = join(h.cwd, 'plan.md');
+  await chmod(plan, 0o644);
+  blockLineFive(h);
+  h.corrections.push(() => chmod(plan, 0o755));
+  await requestAndContinue(h);
+  assert.match(reported(h), /the blockers were not applied/);
+});
+
 test('mechanical corrections and verification use the corrected file named through a link', async (t) => {
   const h = await harness(t, {
     plan: ['[missing](missing.md)', ...target.slice(1)].join('\n') + '\n',
@@ -531,13 +690,7 @@ test('mechanical corrections and verification use the corrected file named throu
     () => h.setLines({ 5: 'fixed' }),
   );
 
-  h.state.outcome = (round, { runtime }) =>
-    round === 2
-      ? resolved('fixed')
-      : runtime === 'claude'
-        ? { findings: [{ line: 5, blocking: true }] }
-        : {};
-
+  blockLineFive(h);
   const seen: string[] = [];
 
   h.state.during = async () => {
@@ -560,14 +713,7 @@ test('a user shell command sent during correction waits for verification', async
   h.claude.replied = true;
   const gate = new TurnGate();
   h.claude.gate = gate;
-
-  h.state.outcome = (round, { runtime }) =>
-    round === 2
-      ? resolved('fixed')
-      : runtime === 'claude'
-        ? { findings: [{ line: 5, blocking: true }] }
-        : {};
-
+  blockLineFive(h);
   h.corrections.push(() => h.setLines({ 5: 'fixed' }));
   h.state.during = async () => assert.deepEqual(h.claude.shells, []);
   work.open();
@@ -711,15 +857,8 @@ test.for(['large', 'plan.md'])(
   },
 );
 
-test('outside Git the reviewer still reads the conversation directory', async (t) => {
-  const h = await harness(t, {}, async (...args) => {
-    const fixture = await unitCoordinationFixture(...args);
-    await rename(join(fixture.root, 'A/.git'), join(fixture.root, 'metadata'));
-
-    return fixture;
-  });
-
-  await requestAndContinue(h);
-  assert.match(reported(h), /settled: round 1/);
+test('a typed review outside Git still reads the conversation directory', async (t) => {
+  const h = await harness(t, {}, outsideGit);
+  assert.equal(await h.coordinator.review('plan.md'), true);
   assert.equal(h.rounds[0]!.cwd, h.cwd);
 });

@@ -12,7 +12,7 @@ import { Buffer } from 'node:buffer';
 import { createServer } from 'node:http';
 import process from 'node:process';
 
-const [mode] = process.argv.slice(2);
+const mode = process.argv[2].replace(/^late-/, '');
 const authorization = `Basic ${Buffer.from(`opencode:${process.env.OPENCODE_PASSWORD}`).toString('base64')}`;
 const streams = new Set();
 const session = 'ses_fixture';
@@ -110,11 +110,13 @@ const failures = {
     message: 'Insufficient credits',
     status: 402,
   },
-  'quota-reset': {
+  // OpenRouter's answer while earlier requests hold the credits, with its Retry-After
+  'quota-in-flight': {
     type: 'provider.quota',
-    message: 'Insufficient credits',
+    message:
+      'This request would exceed your available credits given your current in-flight requests. Retry after in-flight requests settle, or add credits.',
     status: 402,
-    retryAfterMs: 3_600_000,
+    retryAfterMs: 30_000,
   },
   // an upstream's quota answer that OpenRouter relays as 429
   'quota-429': {
@@ -138,9 +140,58 @@ function stall(stage) {
   return true;
 }
 
-function run() {
+/** whether the findings call at this index lost its reply, as the marker lists, or every call when it is empty. */
+const lost = (index) => {
+  if (!existsSync('review-tool-lost.txt')) return false;
+
+  const listed = readFileSync('review-tool-lost.txt', 'utf8').trim();
+
+  return !listed || listed.split(',').includes(String(index));
+};
+
+/** a reviewer given the findings tool calls it before its final message, as the model would. */
+async function callFindings(calls) {
+  const server = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT ?? '{}').mcp
+    ?.servers?.witch;
+
+  if (!server || !existsSync(calls)) return;
+
+  for (const [index, input] of JSON.parse(
+    readFileSync(calls, 'utf8'),
+  ).entries()) {
+    emit('session.tool.input.started', {
+      id: `report-${index}`,
+      name: 'witch_report_findings',
+    });
+
+    const reply = await globalThis.fetch(server.url, {
+      method: 'POST',
+      headers: { ...server.headers, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: index,
+        method: 'tools/call',
+        params: { name: 'report_findings', arguments: input },
+      }),
+    });
+
+    const text = await reply.text();
+    appendFileSync('tool-replies.jsonl', `${text}\n`);
+    emit('session.tool.called', { id: `report-${index}`, input });
+    const { result } = JSON.parse(text);
+
+    // a rejected call fails and a lost reply never arrives, so neither succeeds
+    if (!result.isError && !lost(index))
+      emit('session.tool.success', {
+        id: `report-${index}`,
+        content: result.content,
+      });
+  }
+}
+
+async function run() {
   if (local && mode === 'local-expired') {
-    // The verified instance expires just before inference. With JIT the server
+    // the verified instance expires just before inference. with JIT the server
     // could silently substitute a short-context model and return a valid answer.
     const config = `${process.env.HOME}/.lmstudio/.internal/http-server-config.json`;
 
@@ -157,9 +208,102 @@ function run() {
     }
   }
 
+  const first = {
+    assistantMessageID: 'msg_1',
+    tokens: { input: 7, output: 3, reasoning: 1, cache: { read: 5, write: 2 } },
+    cost: 0.01,
+  };
+
+  if (mode === 'local-length')
+    emit('session.step.ended', {
+      ...first,
+      finish: 'length',
+      tokens: { ...first.tokens, output: 0, reasoning: 7 },
+    });
+
+  if (mode === 'partial-length')
+    emit('session.step.ended', {
+      ...first,
+      finish: 'length',
+      tokens: { output: 8192 },
+    });
+
+  if (mode === 'partial-output' || mode === 'partial-reasoning')
+    emit('session.step.ended', {
+      ...first,
+      finish: 'stop',
+      tokens:
+        mode === 'partial-output'
+          ? { output: 8193 }
+          : { output: 'unknown', reasoning: 8193 },
+    });
+
+  if (mode === 'usage' || local) {
+    if (prompts === 1) {
+      emit('session.step.ended', {
+        ...first,
+        sessionID: 'ses_other',
+        finish: 'length',
+      });
+
+      emit('session.usage.updated', first);
+      emit('session.step.ended', first);
+
+      emit('session.step.ended', {
+        ...first,
+        tokens: {
+          input: 3,
+          output: 1,
+          reasoning: 0,
+          cache: { read: 3, write: 0 },
+        },
+      });
+    } else {
+      emit('session.step.ended', {
+        assistantMessageID: 'msg_3',
+        tokens: {
+          input: 5,
+          output: 6,
+          reasoning: 2,
+          cache: { read: 12, write: 3 },
+        },
+        cost: 0.02,
+      });
+    }
+  }
+
+  if (mode === 'partial') {
+    emit('session.step.failed', { cost: 0.001 });
+    emit('session.step.failed', { cost: 'unknown', tokens: 'unknown' });
+
+    emit('session.step.ended', {
+      cost: 0,
+      tokens: {
+        input: 0,
+        output: 0,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+    });
+
+    emit('session.step.ended', {
+      tokens: {
+        input: 0,
+        output: 4,
+        reasoning: 2,
+        cache: { read: 0, write: 0 },
+      },
+    });
+  }
+
+  if (mode === 'failed') emit('session.step.failed', first);
+
+  if (mode === 'stop-after-step') emit('session.step.ended', first);
+
   // a second prompt asks the reviewer to resend its findings
   if (prompts > 1) {
     emit('session.execution.started');
+    await callFindings('review-resend-tool-calls.json');
 
     emit('session.text.ended', {
       assistantMessageID: 'msg_3',
@@ -169,6 +313,12 @@ function run() {
     });
 
     emit('session.execution.succeeded');
+
+    return;
+  }
+
+  if (mode === 'interrupted') {
+    emit('session.execution.interrupted', { reason: 'cancelled' });
 
     return;
   }
@@ -189,12 +339,16 @@ function run() {
     input: { path: `${process.cwd()}/notes.txt` },
   });
 
+  if (mode === 'stop-after-step') return;
+
   emit('session.text.ended', {
     assistantMessageID: 'msg_1',
     text: 'Reading notes.',
   });
 
   // the model can end its turn on a message that holds only reasoning
+  await callFindings('review-tool-calls.json');
+
   if (mode === 'reasoning-only')
     emit('session.reasoning.ended', {
       assistantMessageID: 'msg_2',
@@ -329,7 +483,7 @@ const server = createServer((request, response) => {
 
 server.listen(0, '127.0.0.1', () => {
   if (mode === 'silent') {
-    writeFileSync('startup-stalled', 'ready');
+    writeFileSync('deadline-gate', 'ready');
 
     return;
   }

@@ -183,6 +183,8 @@ export class FixtureAgent implements AgentAdapter {
   turnUsage?: Usage;
   /** the compact-hook readers its sessions hold, newest last, which Claude's hook reads from the end. */
   readonly compactionReaders: (() => Promise<string | undefined>)[] = [];
+  /** what its sessions report of automatic review. */
+  permissions?: SessionInfo['permissions'];
   /** runs before a connect does anything else. */
   beforeConnect?: (options: SessionOptions) => Promise<void>;
   /** runs before checkModel decides. */
@@ -246,6 +248,7 @@ export class FixtureAgent implements AgentAdapter {
       hasHistory: true,
       effort: options.effort,
       ...(options.contextWindow && { contextWindow: options.contextWindow }),
+      ...(this.permissions && { permissions: this.permissions }),
     };
 
     options.onEvent({ type: 'info', info });
@@ -358,6 +361,7 @@ export class FixtureAgent implements AgentAdapter {
             text: '',
             error: 'Usage limit reached',
             exhausted: true,
+            ...(this.exhaustLimit && { limit: this.exhaustLimit }),
           };
         }
 
@@ -408,7 +412,8 @@ export class FixtureAgent implements AgentAdapter {
 
         info = {
           ...info,
-          model,
+          // the pinned Claude CLI reports a mid-session `[1m]` switch by its bare id
+          model: this.id === 'claude' ? model.replace(/\[1m\]$/, '') : model,
           effort: effort === undefined ? info.effort : (effort ?? undefined),
           ...((contextWindow ?? info.contextWindow) && {
             contextWindow: contextWindow ?? info.contextWindow,
@@ -418,8 +423,10 @@ export class FixtureAgent implements AgentAdapter {
       respond: (id, response) => {
         this.responses.push([id, response]);
       },
-      shell: async (command, onWrite): Promise<TurnResult> => {
+      shell: async (command, onWrite, canDispatch): Promise<TurnResult> => {
         if (closed) throw new Error('Session closed');
+
+        if (canDispatch?.() === false) return unsent;
 
         onWrite?.();
         this.shells.push(command);

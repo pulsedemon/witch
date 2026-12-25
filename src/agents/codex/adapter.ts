@@ -1,24 +1,19 @@
 import { AnswerTurn } from '../answer-turn.js';
-import {
-  answerConfiguration,
-  answerOptions,
-  checkNoMcpTools,
-  AnswerUsage,
-} from './answer.js';
-import { object, readConfig, withoutMcp } from './config.js';
+import { answerOptions, checkNoMcpTools, AnswerUsage } from './answer.js';
+import { startThread } from './start-thread.js';
+import { object } from './config.js';
 import { errorNoticeText } from './error-notice.js';
+import { CodexPermissions } from './permissions.js';
 import { CodexModelSettings } from './model-settings.js';
 import { readModels } from './models.js';
-import {
+import { readContextCatalog, withContextWindows } from './compaction-policy.js';
+import type {
   CodexCompactionPolicy,
-  readContextCatalog,
-  withContextWindows,
+  CodexSelection,
 } from './compaction-policy.js';
-import type { CodexSelection } from './compaction-policy.js';
 import {
+  permissionMode,
   permissionProfile,
-  requireReadOnlySession,
-  reviewPermissionSettings,
   sessionInfo,
   tokenUsage,
 } from './session-info.js';
@@ -63,6 +58,7 @@ import {
   readReviewMessage,
   readReviewReroute,
   recordReviewAnswer,
+  recordReviewCall,
   recordReviewStart,
   reviewCompletes,
   reviewTurnResult,
@@ -78,7 +74,7 @@ import {
   stopOptions,
   terminationReserveMs,
 } from '../shutdown.js';
-import { castIndex, readSpells, skillsOf, withoutSpells } from './spells.js';
+import { castIndex, readSpells, skillsOf } from './spells.js';
 import type {
   AgentAdapter,
   ReportDelivery,
@@ -212,6 +208,8 @@ export class CodexSession implements AgentSession {
   private stopUntil?: number;
   private reportedStopTimeout = false;
   private connected = false;
+  private findings?: { url: string; name: string };
+  private readonly permissions?: CodexPermissions;
   private readonly settings: CodexModelSettings;
   /** model and effort retain Codex settings across reroutes; Witch's requested window survives failed reloads. */
   private native: CodexSelection = { model: '' };
@@ -240,6 +238,13 @@ export class CodexSession implements AgentSession {
     this.answers = new AnswerTurn(options, connect);
     this.settings = new CodexModelSettings(rpc, () => this.info.id);
     this.answerUsage = options.answer ? new AnswerUsage() : undefined;
+    const { answer, autoReview, lean, reviewControlDirectory } = options;
+
+    // read-only sessions keep the settings their own launch names
+    if (autoReview && !answer && !lean && !reviewControlDirectory)
+      this.permissions = new CodexPermissions(rpc, options, (reply) =>
+        this.updateInfo(reply),
+      );
 
     this.info = {
       id: options.resume ?? '',
@@ -301,71 +306,24 @@ export class CodexSession implements AgentSession {
 
   async initialize(): Promise<void> {
     await initializeRpc(this.rpc);
-    const { cwd, effort, memoryDirectories, model } = this.options;
-    const input = this.options.answer;
-    const answer = input && (await answerConfiguration(this.rpc, cwd, input));
-    const isolated = !answer && this.options.lean;
-    const review = reviewPermissionSettings(this.options);
 
-    const base = {
-      cwd,
-      // an omitted selection restores the thread's saved workspace roots
-      runtimeWorkspaceRoots: [...new Set([cwd, ...memoryDirectories])],
-      // in the thread's config, so app-server's own children stay unmarked
-      config: {
-        ...answer?.config,
-        ...(isolated && {
-          ...withoutMcp(await readConfig(this.rpc, cwd)),
-          ...(await withoutSpells(this.rpc, cwd)),
-        }),
-        ...review?.config,
-        ...Object.fromEntries(
-          Object.entries(this.options.mark?.environment ?? {}).map(
-            ([key, value]) => [`shell_environment_policy.set.${key}`, value],
-          ),
-        ),
-      },
-    };
-
-    this.automaticCompaction = await CodexCompactionPolicy.read(
+    const { started, automaticCompaction, findings } = await startThread(
       this.rpc,
       this.options,
-      base,
       this.contextCatalog,
+      this.permissions,
     );
 
-    const parameters = {
-      ...answer,
-      ...review,
-      ...(answer && this.options.resume ? { excludeTurns: true } : {}),
-      ...base,
-      model,
-      config: {
-        ...base.config,
-        ...this.automaticCompaction?.configuration(model),
-        ...(!this.options.resume &&
-          effort && { model_reasoning_effort: effort }),
-      },
-      ...(this.options.resume ? { threadId: this.options.resume } : {}),
-    };
+    this.automaticCompaction = automaticCompaction;
+    this.findings = findings;
+    const { answer, lean } = this.options;
 
-    const started = await this.rpc.request(
-      this.options.resume
-        ? answer
-          ? 'thread/fork'
-          : 'thread/resume'
-        : 'thread/start',
-      parameters,
-    );
+    // a thread under automatic review took its reply as the line arrived, ahead of any notification behind it
+    if (!this.permissions) this.updateInfo(started);
 
-    if (review) requireReadOnlySession(started, review.permissions, 'review');
+    const holder = answer ? 'a peer answer' : lean && 'a familiar';
 
-    if (answer) requireReadOnlySession(started, answer.permissions, 'answer');
-
-    this.updateInfo(started);
-    const holder = answer ? 'a peer answer' : isolated && 'a familiar';
-
-    if (holder) await checkNoMcpTools(this.rpc, this.info.id, holder);
+    if (holder) await checkNoMcpTools(this.rpc, this.info.id, holder, findings);
 
     this.connected = true;
     this.publishContext();
@@ -422,13 +380,15 @@ export class CodexSession implements AgentSession {
     );
   }
 
+  /** `null` checks the reset to the launch window, which an omitted window would read as the current override. */
   canSelectModel(
     model: string,
-    contextWindow: ContextWindowChoice | undefined = this.native.contextWindow,
+    contextWindow: ContextWindowChoice | null = this.native.contextWindow ??
+      null,
   ): boolean {
     const reload = !!this.automaticCompaction?.requiresReload(
       model,
-      contextWindow,
+      contextWindow ?? undefined,
     );
 
     return (
@@ -447,14 +407,11 @@ export class CodexSession implements AgentSession {
   async selectModel(
     model: string,
     effort?: string | null,
-    contextWindow: ContextWindowChoice | undefined = this.native.contextWindow,
+    requested: ContextWindowChoice | null = this.native.contextWindow ?? null,
   ): Promise<void> {
-    const turn = this.turn;
+    const [turn, contextWindow] = [this.turn, requested ?? undefined];
 
-    if (
-      this.answers.busy ||
-      (turn && !this.canSelectModel(model, contextWindow))
-    )
+    if (this.answers.busy || (turn && !this.canSelectModel(model, requested)))
       throw new Error('Stop the current turn before changing models');
 
     if (!turn) {
@@ -539,17 +496,17 @@ export class CodexSession implements AgentSession {
       skill && this.spellIndex.find(({ name }) => name === skill.name)?.path;
 
     const turn = this.beginTurn();
-    const thread = this.info.id;
     const review = this.options.reviewControlDirectory;
 
     try {
       await this.settings.saved;
       await this.configureCompaction();
+      // a reload of a thread without history replaces it, and its ID
+      const thread = this.info.id;
       const active = () => this.active(turn);
 
-      const reports =
-        active() &&
-        (await prepareInput(
+      const prepare = (options: SendOptions) =>
+        prepareInput(
           this.rpc,
           thread,
           options,
@@ -557,7 +514,22 @@ export class CodexSession implements AgentSession {
           turn.placement,
           active,
           () => this.recordHistory(),
-        ));
+        );
+
+      let reports = active() && (await prepare(options));
+
+      if (reports !== false && options.context === undefined && active()) {
+        const refresh = options.refreshContext?.();
+
+        if (refresh) {
+          const context = await turn.placement.wait(() => refresh);
+
+          reports =
+            context !== false &&
+            active() &&
+            (await prepare({ ...options, context }));
+        }
+      }
 
       if (reports === false || !active() || options.canDispatch?.() === false) {
         if (this.turn === turn) this.finish('interrupted');
@@ -625,13 +597,16 @@ export class CodexSession implements AgentSession {
   }
 
   private async configureCompaction(): Promise<void> {
+    const { permissions } = this;
+
     const response = await this.automaticCompaction?.apply(
       this.info,
       this.native,
       this.backgroundActive,
+      permissions && ((request) => permissions.open(request)),
     );
 
-    if (response) this.updateInfo(response);
+    if (response && !permissions) this.updateInfo(response);
 
     this.publishContext();
   }
@@ -694,17 +669,19 @@ export class CodexSession implements AgentSession {
   }
 
   /** Codex records the command and its output in the thread, and its turn ends without a reply. */
-  async shell(command: string, onWrite?: () => void): Promise<TurnResult> {
+  async shell(
+    ...[command, onWrite, canDispatch]: Parameters<AgentSession['shell']>
+  ): Promise<TurnResult> {
     const turn = this.beginTurn();
     turn.command = command;
 
     try {
       await this.configureCompaction();
 
-      if (!this.active(turn)) {
+      if (!this.active(turn) || canDispatch?.() === false) {
         if (this.turn === turn) this.finish('interrupted');
 
-        return turn.finished.promise;
+        return { ...(await turn.finished.promise), inputUnsent: true };
       }
 
       await this.rpc.request(
@@ -888,7 +865,12 @@ export class CodexSession implements AgentSession {
   }
 
   private setInfo(info: SessionInfo): void {
-    this.info = { ...info, effortModel: this.native.model };
+    this.info = {
+      ...info,
+      effortModel: this.native.model,
+      ...(this.permissions && { permissions: this.permissions.state }),
+    };
+
     this.options.onEvent({ type: 'info', info: this.info });
   }
 
@@ -1012,13 +994,20 @@ export class CodexSession implements AgentSession {
           effort: nullishString.parse(settings.effort) ?? undefined,
         };
 
+        // false when a thread under automatic review got a notification that leaves its permission report as it was
+        const observed = this.permissions?.observe(settings);
+
         this.setInfo({
           ...this.info,
           model: this.native.model,
           nativeEffort: this.native.effort,
-          permissionProfile: permissionProfile(
-            settings.activePermissionProfile,
-          ),
+          // the mode and the profile belong to the report the page shows, and change only with it
+          ...(observed && { permissionMode: permissionMode(settings) }),
+          ...(observed !== false && {
+            permissionProfile: permissionProfile(
+              settings.activePermissionProfile,
+            ),
+          }),
         });
 
         this.settings.notified();
@@ -1079,6 +1068,20 @@ export class CodexSession implements AgentSession {
           (this.turn ?? this.reviewed)?.completedMessages?.has(id)
         )
           throw new Error('Codex changed a completed review message.');
+
+        if (
+          type === 'mcpToolCall' &&
+          this.turn &&
+          data.threadId === this.info.id
+        )
+          recordReviewCall(
+            this.turn,
+            item,
+            id,
+            data.turnId,
+            message.method,
+            this.findings?.name,
+          );
 
         if (type === 'contextCompaction') {
           const turn = this.turn;

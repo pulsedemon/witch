@@ -479,8 +479,8 @@ for (const mode of [
         if (mode === 'completed command') {
           const shell = session.shell.bind(session);
 
-          session.shell = async (command) => {
-            const result = await shell(command);
+          session.shell = async (...args) => {
+            const result = await shell(...args);
             await coordinator.interrupt();
 
             return result;

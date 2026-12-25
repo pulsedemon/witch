@@ -1,452 +1,30 @@
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
-import type { ChildProcessByStdio } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { on } from 'node:events';
 import { constants } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import {
-  chmod,
-  copyFile,
   mkdir,
   readdir,
   readFile,
+  stat,
   symlink,
   writeFile,
 } from 'node:fs/promises';
 import { dirname, join, parse } from 'node:path';
-import type { Readable, Writable } from 'node:stream';
 import { promisify } from 'node:util';
 import { onTestFinished, test } from 'vitest';
-import type { FamiliarAction } from '../../src/agents/familiar-report.js';
-import { stopDeadline, terminateChild } from '../../src/agents/shutdown.js';
-import { parseCommand } from '../../src/cli/cli-control.js';
-import { startupDeadlineMs } from '../../src/cli/familiar-run.js';
-import type { ControlRequest } from '../../src/persistence/control.js';
 import { openLocked, tryOpenLocked } from '../../src/persistence/lock.js';
 import { ps } from '../../src/persistence/process.js';
-import { quote } from '../../src/shell.js';
-import { orderedCleanup } from '../fixtures/cleanup.js';
-import { cliDeadlineHook } from '../fixtures/cli-deadline.js';
-import { compiledCli } from '../fixtures/compiled-cli.js';
-import { notifyOnPost, openFamiliarHost } from '../fixtures/familiar-host.js';
-import { opencodeHome, studioHome } from '../fixtures/opencode-home.js';
 import { scratch } from '../fixtures/scratch.js';
-import { killFixtureGroup } from '../fixtures/shell-gate.js';
-import {
-  gone,
-  hostLossBound,
-  hostPollHook,
-  standInHost,
-} from '../fixtures/stand-in-host.js';
+import { gone, hostLossBound, standInHost } from '../fixtures/stand-in-host.js';
 import { exists, within, written } from '../fixtures/within.js';
-
-const model = 'z-ai/glm-5.3-flash';
-const localModel = 'qwen/qwen4-35b-a3b';
-
-const clientSetup = `import { appendFileSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
-const { OpencodeClient } = await import(new URL('./agents/opencode/client.js', pathToFileURL(process.argv[1])));
-const client = OpencodeClient.prototype;
-const trace = event => appendFileSync('opencode-startup', event + '\\n');`;
-
-/** the runner's environment less the variables a Git hook sets, which would point Git at the runner's repository. */
-const withoutGit = Object.fromEntries(
-  Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')),
-);
-
-/** a wrapper launched beside a host that registers it, with the stand-in server and a working directory apart from Witch's control directory. */
-async function fixture(
-  options: {
-    mode?: string;
-    /** launches a local familiar, on LM Studio's provider, in place of an opencode one. */
-    local?: boolean;
-    jit?: boolean;
-    sharedHomes?: string;
-    processReport?: boolean;
-    /** runs the familiar from the directory holding Witch's control directory. */
-    inControl?: boolean;
-    /** registers it as a Witch-launched file reviewer of these targets. */
-    reviewTargets?: string[];
-    verificationBlockers?: number;
-    /** files written into the working directory before launch. */
-    files?: Record<string, string>;
-    /** lays out repositories around the working directory before launch; `root` holds it and the control directory. */
-    prepare?: (root: string, work: string) => Promise<void>;
-    /** variables the wrapper inherits on top of the fixture's. */
-    env?: Record<string, string>;
-    /** runs the wrapper inside a seatbelt sandbox that allows everything, as a native sandbox would hold it. */
-    sandboxed?: boolean;
-    /** registers it with this stand-in Witch, whose mailbox holds every progress update, or only the terminal one with `holdTerminal`. */
-    witch?: Awaited<ReturnType<typeof standInHost>>;
-    holdTerminal?: boolean;
-    /** launches with a familiar command from before Witch named a directory for the server's home. */
-    withoutHomes?: boolean;
-    /** lays out earlier launches' homes in the directory Witch names. */
-    homes?: (homes: string) => Promise<void>;
-  } = {},
-) {
-  // Vitest can finish a timed-out test while setup still awaits the control host
-  const cleanup = orderedCleanup(onTestFinished);
-  const finished = new AbortController();
-  cleanup(() => finished.abort());
-  const root = await scratch('opencode-familiar-');
-  const work = join(root, 'work');
-  const log = join(work, 'opencode-requests.jsonl');
-  const startup = join(work, 'opencode-startup');
-  await mkdir(work);
-  await writeFile(log, '');
-  await writeFile(startup, '');
-  await writeFile(join(work, 'notes.txt'), 'the probe word is ember\n');
-
-  for (const [name, text] of Object.entries(options.files ?? {}))
-    await writeFile(join(work, name), text);
-
-  await options.prepare?.(root, work);
-
-  const home = options.local
-    ? await studioHome(options.jit)
-    : await opencodeHome(options.mode === 'no-key' ? [] : undefined);
-
-  const server = join(root, 'opencode.mjs');
-  await copyFile(new URL('../fixtures/opencode.mjs', import.meta.url), server);
-  const executable = join(root, 'opencode');
-
-  await writeFile(
-    executable,
-    `#!/bin/sh\n: > opencode-started\nexec ${quote(process.execPath)} ${quote(server)} ${quote(options.mode ?? 'success')} "$@"\n`,
-  );
-
-  await chmod(executable, 0o700);
-  const preload: string[] = options.witch ? [...hostPollHook] : [];
-
-  const addHook = async (name: string, source: string) => {
-    const hook = join(root, `${name}.mjs`);
-    await writeFile(hook, source);
-    preload.push('--import', hook);
-  };
-
-  if (options.local)
-    preload.push(
-      '--import',
-      new URL('../fixtures/lm-studio.mjs', import.meta.url).href,
-    );
-
-  if (options.processReport) {
-    preload.push('--import', cliDeadlineHook('reply-validated'));
-
-    await addHook(
-      'process-report',
-      `${clientSetup}
-globalThis.familiarTrace = trace;
-const { location } = client;
-client.location = function (signal) {
-  trace('request');
-  return location.call(this, signal);
-};
-`,
-    );
-  }
-
-  if (options.mode === 'spawn-error') {
-    await addHook(
-      'missing-cwd',
-      `import childProcess from 'node:child_process';
-import { syncBuiltinESMExports } from 'node:module';
-const spawn = childProcess.spawn;
-childProcess.spawn = (command, args, options) => {
-  if (Array.isArray(args) && args.includes('serve')) options = { ...options, cwd: options.cwd + '/absent' };
-  return spawn(command, args, options);
-};
-syncBuiltinESMExports();
-`,
-    );
-  }
-
-  if (options.mode === 'silent' || options.mode === 'selection-session') {
-    await writeFile(join(work, 'startup-stalled'), '');
-
-    await addHook(
-      'startup-deadline',
-      `import { watch } from 'node:fs';
-const timeout = globalThis.setTimeout;
-const cancel = globalThis.clearTimeout;
-globalThis.setTimeout = (callback, milliseconds, ...rest) => {
-  if (milliseconds !== ${startupDeadlineMs}) return timeout(callback, milliseconds, ...rest);
-  globalThis.setTimeout = timeout;
-  const gate = watch('startup-stalled', { persistent: false }, () => {
-    gate.close();
-    callback(...rest);
-  });
-  globalThis.clearTimeout = (handle) => {
-    if (handle !== gate) return cancel(handle);
-    gate.close();
-    globalThis.clearTimeout = cancel;
-  };
-  return gate;
-};
-`,
-    );
-  }
-
-  if (options.mode?.startsWith('selection-')) {
-    // order delivery at the wrapper. writes to the two server connections can arrive in either order
-    await addHook(
-      'selection',
-      `${clientSetup}
-import { setImmediate as nextTurn } from 'node:timers/promises';
-const { listen, setModel, prompt } = client;
-const mode = ${JSON.stringify(options.mode)};
-const selection = Promise.withResolvers();
-client.listen = function (receive, signal) {
-  return listen.call(this, event => {
-    if (event.type !== 'session.model.selected') return receive(event);
-    selection.resolve(() => {
-      trace('selection');
-      receive(event);
-      if (mode === 'selection-session') setImmediate(() => appendFileSync('startup-stalled', 'ready'));
-    });
-  }, signal);
-};
-client.setModel = async function (...args) {
-  await setModel.apply(this, args);
-  const deliver = await selection.promise;
-  if (mode === 'selection-first') {
-    deliver();
-    await nextTurn();
-  } else setImmediate(deliver);
-  trace('response');
-};
-client.prompt = function (...args) {
-  trace('prompt');
-  return prompt.apply(this, args);
-};
-`,
-    );
-  }
-
-  if (options.mode === 'stop-timeout') {
-    // leave the server alive and expire each wait that terminateChild arms after signaling it
-    await addHook(
-      'stop-timeout',
-      `import { ChildProcess } from 'node:child_process';
-const { kill } = ChildProcess.prototype;
-ChildProcess.prototype.kill = function (signal) {
-  if (!this.spawnargs.includes('serve')) return kill.call(this, signal);
-  const timeout = globalThis.setTimeout;
-  globalThis.setTimeout = (callback, milliseconds, ...args) => {
-    globalThis.setTimeout = timeout;
-    return setImmediate(callback, ...args);
-  };
-  return true;
-};
-`,
-    );
-  }
-
-  // apart from the wrapper's TMPDIR, as Witch's state root is from session scratch; the wrapper creates it
-  const homes =
-    options.sharedHomes ?? join(await scratch('opencode-homes-'), 'opencode');
-
-  await options.homes?.(homes);
-  const decoy = join(root, 'decoy.json');
-  await writeFile(decoy, JSON.stringify({ mcp: {} }));
-  const report = join(root, 'report.txt');
-
-  const binding = {
-    directory: join(root, 'control', 'familiars'),
-    conversation: 'owner',
-    activation: randomUUID(),
-  };
-
-  const requests: ControlRequest[] = [];
-  const errors: unknown[] = [];
-  const cli = await compiledCli();
-  finished.signal.throwIfAborted();
-
-  const host = await openFamiliarHost(
-    binding.directory,
-    async (request) => {
-      requests.push(request);
-
-      await options.witch?.answer(
-        request,
-        request.action.kind === 'familiar-update' &&
-          (!options.holdTerminal ||
-            request.action.progress.status !== 'running'),
-      );
-
-      return request.action.kind === 'familiar-register'
-        ? {
-            kind: 'familiar-registered',
-            ...(options.witch && { host: options.witch.pid }),
-            ...(options.processReport && { processReport: true as const }),
-            ...(options.reviewTargets && {
-              readOnlyReview: true as const,
-              reviewTargets: options.reviewTargets,
-              reviewModel: options.local ? localModel : model,
-              ...(options.verificationBlockers !== undefined && {
-                verificationBlockers: options.verificationBlockers,
-              }),
-            }),
-          }
-        : { kind: 'familiar-updated' };
-    },
-    (error) => errors.push(error),
-  );
-
-  if (finished.signal.aborted) await host.close();
-
-  finished.signal.throwIfAborted();
-  const cwd = options.inControl ? join(root, 'control') : work;
-
-  const child = spawn(
-    options.sandboxed ? '/usr/bin/sandbox-exec' : process.execPath,
-    [
-      ...(options.sandboxed
-        ? ['-p', '(version 1)(allow default)', process.execPath]
-        : []),
-      '--import',
-      cliDeadlineHook('inbox-posted'),
-      ...preload,
-      cli,
-      '--control-dir',
-      binding.directory,
-      '--control-conversation',
-      binding.conversation,
-      '--control-activation',
-      binding.activation,
-      ...(options.withoutHomes ? [] : ['--opencode-homes', homes]),
-      options.local ? '--familiar-local' : '--familiar-opencode',
-      'investigation',
-      '--report-file',
-      report,
-      '--',
-      '--model',
-      ...(options.local ? [localModel] : [model, '--effort', 'high']),
-    ],
-    {
-      cwd,
-      // the server inherits this group, even if the wrapper dies before reporting its pid
-      detached: true,
-      env: {
-        ...withoutGit,
-        TMPDIR: root,
-        HOME: home,
-        [options.local
-          ? 'WITCH_LOCAL_EXECUTABLE'
-          : 'WITCH_OPENCODE_EXECUTABLE']: executable,
-        OPENCODE_CONFIG: decoy,
-        ...options.env,
-      },
-      stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
-    },
-  ) as ChildProcessByStdio<Writable, Readable, Readable>;
-
-  let output = '';
-  notifyOnPost(child, host);
-
-  const studio =
-    options.sharedHomes && on(child, 'message', { close: ['close'] });
-
-  const nextStudio = async () => {
-    assert.ok(studio);
-
-    for (;;) {
-      const event = await studio.next();
-      assert.ok(!event.done, output);
-      const message: unknown = event.value[0];
-
-      if (typeof message === 'string' && message.startsWith('studio:'))
-        return message.slice(7);
-    }
-  };
-
-  for (const stream of [child.stdout, child.stderr])
-    stream.on('data', (chunk: Buffer) => (output += chunk.toString()));
-
-  const closed = new Promise<number | null>((resolve) =>
-    child.once('close', resolve),
-  );
-
-  const stop = async () => {
-    try {
-      await terminateChild(
-        child,
-        closed.then(() => undefined),
-        stopDeadline(),
-      );
-    } finally {
-      await killFixtureGroup(child);
-    }
-  };
-
-  cleanup(async () => {
-    // the control host waits for held replies, even after the wrapper exits
-    options.witch?.release();
-
-    if (studio) {
-      await studio.return?.();
-
-      if (child.connected) child.send('release', () => {});
-    }
-
-    await stop().finally(() => host.close());
-    assert.deepEqual(errors, []);
-  });
-
-  child.stdin.end('Find the probe word.');
-
-  /** the stand-in ends each record with a newline, and a read can land before one is whole. */
-  const served = async () =>
-    (await readFile(log, 'utf8'))
-      .split('\n')
-      .slice(0, -1)
-      .map((line) => JSON.parse(line) as { path: string; body: unknown });
-
-  const actions = <K extends FamiliarAction['kind']>(kind: K) =>
-    requests.flatMap((request) =>
-      request.action.kind === kind
-        ? [request.action as Extract<FamiliarAction, { kind: K }>]
-        : [],
-    );
-
-  return {
-    root,
-    work,
-    homes,
-    report,
-    child,
-    closed,
-    actions,
-    served,
-    nextStudio,
-    studioCalls: async () =>
-      (await readFile(join(work, 'studio-calls'), 'utf8')).trim().split('\n'),
-    startup,
-    afterTeardown: cleanup,
-    output: () => output,
-    prompted: (signal: AbortSignal) =>
-      written(
-        log,
-        async () =>
-          (await served()).some(({ path }) => path.endsWith('/prompt')),
-        signal,
-      ),
-    launch: async () =>
-      JSON.parse(
-        await readFile(join(work, 'opencode-launch.json'), 'utf8'),
-      ) as {
-        pid: number;
-        env: Record<string, string>;
-        reads: string[];
-        /** whether the config home existed as the server started. */
-        home: boolean;
-        /** whether the server inherited a descriptor to the lock file beside its home. */
-        lockFile: boolean;
-      },
-  };
-}
+import {
+  fixture,
+  localModel,
+  model,
+  withoutGit,
+} from '../fixtures/opencode-familiar.js';
 
 test('an opencode familiar runs its prompt on a read-only agent at the routed model and variant and saves the final answer', async () => {
   const f = await fixture();
@@ -473,7 +51,9 @@ test('an opencode familiar runs its prompt on a read-only agent at the routed mo
   assert.equal(home, true);
   // the server inherited the lock file's descriptor; the orphaned server test shows the lock stays held
   assert.equal(lockFile, true);
-  assert.deepEqual(await readdir(f.homes), []);
+  assert.deepEqual(await readdir(f.homes), ['usage.jsonl']);
+  assert.equal((await stat(join(f.homes, 'usage.jsonl'))).mode & 0o777, 0o600);
+  assert.equal((await usage(f.homes)).requests, 0);
 
   assert.deepEqual(
     Object.keys(env)
@@ -490,6 +70,7 @@ test('an opencode familiar runs its prompt on a read-only agent at the routed mo
     ],
   );
 
+  assert.equal(JSON.parse(env.OPENCODE_CONFIG_CONTENT!).mcp, undefined);
   assert.equal(env.OPENROUTER_API_KEY, 'stored-key');
   // a data directory of the launch's own, where no stored automation waits for the server to run it
   assert.equal(env.XDG_DATA_HOME, join(env.XDG_CONFIG_HOME!, 'data'));
@@ -522,15 +103,31 @@ test('an opencode familiar runs its prompt on a read-only agent at the routed mo
   });
 });
 
-test('a local familiar runs on LM Studio with no key, effort or request body', async () => {
+test('a local familiar uses the model defaults without a key or effort', async () => {
   // no stored key, which a local launch never reads
   const f = await fixture({ local: true, mode: 'no-key' });
   assert.equal(await f.closed, 0, f.output());
   assert.equal(await readFile(f.report, 'utf8'), 'The probe word is ember.');
   assert.equal(f.actions('familiar-register')[0]!.runtime, 'local');
 
+  // the fixture's two steps for this session: input 7 and 3, cache read 5 and 3, cache write 2 and 0, output 3 and 1, reasoning 1 and 0
+  assert.deepEqual(await usage(f.homes), {
+    runtime: 'local',
+    model: localModel,
+    requests: 2,
+    uncached: 10,
+    read: 8,
+    write: 2,
+    output: 5,
+    thinking: 1,
+    unmeasured: 0,
+  });
+
+  assert.equal(await exists(join(dirname(f.homes), 'delegation')), false);
+
   assert.deepEqual(await f.studioCalls(), [
     'GET /api/v1/models',
+    'POST /api/v1/chat',
     'GET /api/v1/models',
   ]);
 
@@ -544,7 +141,20 @@ test('a local familiar runs on LM Studio with no key, effort or request body', a
   const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT!);
   assert.equal(config.model, `lmstudio/${localModel}`);
   assert.deepEqual(config.agents.title, { model: `lmstudio/${localModel}` });
-  assert.equal(config.providers, undefined);
+
+  assert.deepEqual(config.providers, {
+    lmstudio: {
+      body: {
+        temperature: 1,
+        top_p: 0.95,
+        top_k: 20,
+        repeat_penalty: 1,
+        max_completion_tokens: 8192,
+      },
+    },
+  });
+
+  assert.match(config.agents.witch.system, /read-only/);
 
   assert.deepEqual(config.agents.witch.permissions, [
     { action: '*', resource: '*', effect: 'deny' },
@@ -561,6 +171,110 @@ test('a local familiar runs on LM Studio with no key, effort or request body', a
     report: 'The probe word is ember.',
   });
 });
+
+async function localPolicy(homes: string) {
+  const directory = join(dirname(homes), 'delegation');
+  await mkdir(directory);
+
+  await writeFile(
+    join(directory, 'local.json'),
+    JSON.stringify({
+      [localModel]: {
+        temperature: 0.65,
+        top_p: 0.87,
+        top_k: 23,
+        repeat: 1.08,
+        tokens: 7,
+        seconds: 73,
+      },
+    }),
+  );
+}
+
+test('a truncated local response fails even when opencode continues to success', async () => {
+  const f = await fixture({
+    local: true,
+    mode: 'local-length',
+    homes: localPolicy,
+  });
+
+  assert.equal(await f.closed, 1, f.output());
+  const { env } = await f.launch();
+
+  assert.deepEqual(
+    JSON.parse(env.OPENCODE_CONFIG_CONTENT!).providers.lmstudio.body,
+    {
+      temperature: 0.65,
+      top_p: 0.87,
+      top_k: 23,
+      repeat_penalty: 1.08,
+      max_completion_tokens: 7,
+    },
+  );
+
+  const { progress } = f.actions('familiar-update').at(-1)!;
+  assert.equal(progress.status, 'failed');
+  assert.match(progress.report!, /7-token response limit/);
+  assert.equal(await readFile(f.report, 'utf8'), progress.report);
+});
+
+test.for(['partial-length', 'partial-output', 'partial-reasoning'])(
+  'a length finish or an over-cap counter fails with incomplete token counts (%s)',
+  async (mode) => {
+    const f = await fixture({ local: true, mode });
+    assert.equal(await f.closed, 1, f.output());
+    assert.match(await readFile(f.report, 'utf8'), /8192-token response limit/);
+  },
+);
+
+test('a local findings resend counts reasoning toward its own response limit', async () => {
+  const f = await fixture({
+    local: true,
+    homes: localPolicy,
+    reviewTargets: ['plan.md'],
+    files: {
+      'review-reply.txt': 'No findings block.',
+      'review-resend.txt': '```json\n{"findings":[]}\n```',
+    },
+  });
+
+  assert.equal(await f.closed, 1, f.output());
+
+  assert.equal(
+    (await f.served()).filter(({ path }) => path.endsWith('/prompt')).length,
+    2,
+  );
+
+  assert.match(await readFile(f.report, 'utf8'), /7-token response limit/);
+});
+
+test('the saved local run deadline stops an unresponsive server with a failed report', async ({
+  signal,
+}) => {
+  const f = await fixture({ local: true, mode: 'hang', homes: localPolicy });
+  await f.prompted(signal);
+  await writeFile(join(f.work, 'deadline-gate'), 'expire');
+  assert.equal(await f.closed, 1, f.output());
+  const { progress } = f.actions('familiar-update').at(-1)!;
+  assert.equal(progress.status, 'failed');
+  assert.match(progress.report!, /73-second run limit/);
+  assert.equal(await readFile(f.report, 'utf8'), progress.report);
+  assert.ok(gone((await f.launch()).pid));
+});
+
+test.for([
+  'late-succeeded',
+  'late-failed',
+  'late-interrupted',
+  'late-refused-prompt',
+])(
+  'a local result past the cutoff reports the deadline before the timer runs (%s)',
+  async (mode) => {
+    const f = await fixture({ local: true, mode, homes: localPolicy });
+    assert.equal(await f.closed, 1, f.output());
+    assert.match(await readFile(f.report, 'utf8'), /73-second run limit/);
+  },
+);
 
 test('an expired instance cannot silently produce a local review with a replacement model', async () => {
   for (const jit of [true, false]) {
@@ -580,6 +294,7 @@ test('an expired instance cannot silently produce a local review with a replacem
     } else {
       assert.deepEqual(await f.studioCalls(), [
         'GET /api/v1/models',
+        'POST /api/v1/chat',
         'GET /api/v1/models',
       ]);
 
@@ -637,10 +352,11 @@ for (const shortAt of [2, 3]) {
       resend ? 1 : 0,
     );
 
-    assert.deepEqual(
-      await f.studioCalls(),
-      Array(shortAt).fill('GET /api/v1/models'),
-    );
+    assert.deepEqual(await f.studioCalls(), [
+      'GET /api/v1/models',
+      'POST /api/v1/chat',
+      ...Array(shortAt - 1).fill('GET /api/v1/models'),
+    ]);
 
     assert.ok(await exists(join(f.work, 'opencode-stopped')));
   });
@@ -668,6 +384,7 @@ test('overlapping local wrappers serialize through verification and load once', 
   });
 
   const list = 'GET /api/v1/models';
+  const refresh = 'POST /api/v1/chat';
   const endpoint = '--host 127.0.0.1 --port 1234';
   const inventory = `lms ls ${endpoint} --json`;
   const path = 'vendor/local-mlx-4bit';
@@ -692,11 +409,11 @@ test('overlapping local wrappers serialize through verification and load once', 
   ]);
 
   assert.equal(await first.nextStudio(), list);
-  // The lock must still protect the read that verifies the load result.
+  // the lock must still protect the read that verifies the load result.
   second.child.send('retry');
   assert.equal(await second.nextStudio(), 'contended');
   first.child.send(listing(true));
-  // The next GET follows model selection, outside the lock.
+  // the next GET follows model selection, outside the lock.
   assert.equal(await first.nextStudio(), list);
 
   assert.equal(
@@ -707,6 +424,9 @@ test('overlapping local wrappers serialize through verification and load once', 
   second.child.send('retry');
   assert.equal(await second.nextStudio(), list);
   second.child.send(listing(true));
+  // the instance the first wrapper loaded is warm for the second, which restarts its idle timer.
+  assert.equal(await second.nextStudio(), refresh);
+  second.child.send({ output: [] });
   assert.equal(await second.nextStudio(), list);
   second.child.send(listing(true));
   first.child.send(listing(true));
@@ -723,7 +443,67 @@ test('overlapping local wrappers serialize through verification and load once', 
     list,
   ]);
 
-  assert.deepEqual(await second.studioCalls(), [list, list]);
+  assert.deepEqual(await second.studioCalls(), [list, refresh, list]);
+});
+
+async function usage(homes: string) {
+  const { at, ...record } = JSON.parse(
+    await readFile(join(homes, 'usage.jsonl'), 'utf8'),
+  );
+
+  assert.ok(Number.isFinite(Date.parse(at)));
+
+  return record;
+}
+
+test('partial step telemetry preserves independent costs and ignores malformed counters', async () => {
+  const f = await fixture({ mode: 'partial' });
+  assert.equal(await f.closed, 0, f.output());
+  assert.equal(await readFile(f.report, 'utf8'), 'The probe word is ember.');
+
+  assert.deepEqual(await usage(f.homes), {
+    runtime: 'opencode',
+    model,
+    requests: 1,
+    uncached: 0,
+    read: 0,
+    write: 0,
+    output: 6,
+    thinking: 2,
+    unmeasured: 3,
+    missingCosts: 2,
+    usd: 0.001,
+  });
+});
+
+test('a stopped familiar retains the measured step before the tool call', async () => {
+  const f = await fixture({ mode: 'stop-after-step' });
+  await f.tool;
+  f.child.kill('SIGTERM');
+  assert.equal(await f.closed, 130, f.output());
+  assert.equal((await usage(f.homes)).read, 5);
+});
+
+test('a rejected usage append leaves the published familiar answer intact', async () => {
+  const f = await fixture({ mode: 'reject-usage' });
+  assert.equal(await f.closed, 0, f.output());
+
+  assert.match(
+    f.output(),
+    /Could not save opencode usage: usage write refused/,
+  );
+
+  assert.ok(
+    f.output().includes('usage write refused after "The probe word is ember."'),
+    f.output(),
+  );
+
+  assert.equal(await readFile(f.report, 'utf8'), 'The probe word is ember.');
+
+  assert.equal(
+    f.actions('familiar-update').at(-1)?.progress.status,
+    'completed',
+  );
 });
 
 test('an opencode file reviewer that drifts from the finding keys saves valid findings after one resend request', async () => {
@@ -739,6 +519,7 @@ test('an opencode file reviewer that drifts from the finding keys saves valid fi
   });
 
   const f = await fixture({
+    mode: 'usage',
     reviewTargets: ['plan.md'],
     files: {
       'review-reply.txt': `Full review.\n${block({ file: 'plan.md', line: 1, blocking: true, issue: 'what is wrong', suggestion: 'the minimal fix' })}`,
@@ -749,6 +530,20 @@ test('an opencode file reviewer that drifts from the finding keys saves valid fi
   assert.equal(await f.closed, 0, f.output());
   assert.equal(await readFile(f.report, 'utf8'), valid);
 
+  assert.deepEqual(await usage(f.homes), {
+    runtime: 'opencode',
+    model,
+    requests: 3,
+    uncached: 15,
+    write: 5,
+    read: 20,
+    output: 13,
+    thinking: 3,
+    unmeasured: 0,
+    missingCosts: 0,
+    usd: 0.04,
+  });
+
   const [, request, ...more] = (await f.served())
     .filter(({ path }) => path.endsWith('/prompt'))
     .map(({ body }) => (body as { text: string }).text);
@@ -756,6 +551,36 @@ test('an opencode file reviewer that drifts from the finding keys saves valid fi
   assert.deepEqual(more, []);
   assert.match(request!, /findings\.0\.summary/);
 });
+
+const finding = { file: 'plan.md', line: 1, blocking: true, summary: 'a' };
+const findingsCall = { findings: [{ ...finding, correction: 'b' }] };
+const fenced = ['```json', JSON.stringify(findingsCall), '```'].join('\n');
+
+for (const [name, resend] of [
+  ['saves its accepted findings call and sends no resend', false],
+  ['draws one resend whose run can use the findings tool', true],
+] as const)
+  test(`an opencode file reviewer that ${name}`, async () => {
+    const f = await fixture({
+      reviewTargets: ['plan.md'],
+      files: {
+        'review-reply.txt': 'No structured findings.',
+        [resend ? 'review-resend-tool-calls.json' : 'review-tool-calls.json']:
+          JSON.stringify([findingsCall]),
+      },
+    });
+
+    assert.equal(await f.closed, 0, f.output());
+    assert.equal(await readFile(f.report, 'utf8'), fenced);
+    // the full report shows the reviewer's own message beside the accepted block
+    assert.match(f.output(), /No structured findings\./);
+    assert.ok(f.output().includes(fenced));
+
+    assert.equal(
+      (await f.served()).filter(({ path }) => path.endsWith('/prompt')).length,
+      resend ? 2 : 1,
+    );
+  });
 
 test('a completed resend supplies the final answer while its POST response stays open', async () => {
   const valid = '```json\n{"findings":[]}\n```';
@@ -832,6 +657,7 @@ test("a failed opencode run fails the familiar with opencode's error", async () 
   const f = await fixture({ mode: 'failed' });
   assert.equal(await f.closed, 1);
   assert.match(f.output(), /Rate limited by the provider/);
+  assert.equal((await usage(f.homes)).usd, 0.01);
   const { progress } = f.actions('familiar-update').at(-1)!;
   assert.equal(progress.status, 'failed');
   assert.equal(progress.exhausted, undefined);
@@ -884,20 +710,15 @@ test.for([
   },
 );
 
-test('out of credits marks all of opencode until the reset opencode gave', async () => {
-  const before = Date.now();
-  const f = await fixture({ mode: 'quota-reset' });
+test('a refusal for credits that requests in flight hold marks opencode with no reset, whatever retry time it gives', async () => {
+  const f = await fixture({ mode: 'quota-in-flight' });
   assert.equal(await f.closed, 1);
-  const after = Date.now();
   const { progress } = f.actions('familiar-update').at(-1)!;
   assert.equal(progress.status, 'failed');
-  assert.equal(progress.exhausted?.model, undefined);
-  const resetsAt = progress.exhausted?.resetsAt ?? 0;
-  assert.ok(resetsAt >= Math.ceil((before + 3_600_000) / 1000), `${resetsAt}`);
-  assert.ok(resetsAt <= Math.ceil((after + 3_600_000) / 1000), `${resetsAt}`);
+  assert.deepEqual(progress.exhausted, {});
 });
 
-test('out of credits without a retry time marks opencode with no reset', async () => {
+test('an insufficient-credits refusal marks opencode with no reset', async () => {
   const f = await fixture({ mode: 'quota' });
   assert.equal(await f.closed, 1);
   const { progress } = f.actions('familiar-update').at(-1)!;
@@ -1152,7 +973,13 @@ test('a launch removes the homes whose lock nothing holds and keeps the rest', a
 
   assert.deepEqual(
     (await readdir(f.homes)).sort(),
-    ['41-unrelated', held, `${held}.lock`, 'unrelated.lock'].sort(),
+    [
+      '41-unrelated',
+      held,
+      `${held}.lock`,
+      'unrelated.lock',
+      'usage.jsonl',
+    ].sort(),
   );
 });
 
@@ -1387,70 +1214,4 @@ test('the server is reported as the native child when Witch offers a process rep
   const [reported] = f.actions('familiar-process');
   assert.equal(reported!.child, (await f.launch()).pid);
   assert.equal(reported!.wrapper, f.child.pid);
-});
-
-test('opencode familiar mode takes only an allowlisted model and one of its variants', () => {
-  const parse = (...native: string[]) =>
-    parseCommand([
-      '--control-dir',
-      '/tmp/control',
-      '--control-conversation',
-      'owner',
-      '--control-activation',
-      randomUUID(),
-      '--familiar-opencode',
-      'review',
-      '--report-file',
-      'report.txt',
-      '--',
-      ...native,
-    ]).familiar;
-
-  assert.deepEqual(parse('--model', model, '--effort=max')?.args, [
-    '--model',
-    model,
-    '--effort=max',
-  ]);
-
-  for (const [native, refusal] of [
-    [
-      ['--model', 'qwen/qwen3.8-flash'],
-      /runs only z-ai\/glm-5\.3-flash, deepseek\/deepseek-v4\.1-flash, z-ai\/glm-5\.3 and moonshotai\/kimi-k3\.1-pro,/,
-    ],
-    [['--effort', 'high'], /requires --model/],
-    [['--effort', '--model', model], /option --effort requires a value/],
-    [['--model', model, '--effort', 'medium'], /lists no medium effort/],
-    [['--model', model, '--agent', 'build'], /cannot include --agent/],
-  ] as const)
-    assert.throws(() => parse(...native), { message: refusal });
-});
-
-test('local familiar mode takes only a listed model and no effort', () => {
-  const parse = (...native: string[]) =>
-    parseCommand([
-      '--control-dir',
-      '/tmp/control',
-      '--control-conversation',
-      'owner',
-      '--control-activation',
-      randomUUID(),
-      '--familiar-local',
-      'review',
-      '--report-file',
-      'report.txt',
-      '--',
-      ...native,
-    ]).familiar;
-
-  assert.equal(parse('--model', localModel)?.runtime, 'local');
-
-  for (const [native, refusal] of [
-    [
-      ['--model', model],
-      /local runs only .*the models Witch lists for LM Studio/,
-    ],
-    [['--model', localModel, '--effort', 'high'], /takes no effort setting/],
-    [['--model', localModel, '--agent', 'build'], /cannot include --agent/],
-  ] as const)
-    assert.throws(() => parse(...native), { message: refusal });
 });

@@ -18,7 +18,7 @@ try {
     async (_, args) => {
       calls.push(args);
 
-      if (args[0] === 'build') {
+      if (args[2] === 'exec') {
         process.send!({ kind: 'build' });
 
         await new Promise<void>((resolve, reject) => {

@@ -215,6 +215,7 @@ export async function launch(
     for (const name of [
       'codex.mjs',
       'codex-turns.mjs',
+      'codex-permissions.mjs',
       'peer-answer.mjs',
       'native-markers.mjs',
     ])
@@ -310,44 +311,162 @@ export async function launch(
   const block = (findings: unknown[]) =>
     ['```json', JSON.stringify({ findings }), '```'].join('\n');
 
+  if (fault?.startsWith('report-tool-')) {
+    const server = (
+      name: string,
+      tools: string[],
+      httpUrl?: string | null,
+    ) => ({
+      name,
+      httpUrl: httpUrl === undefined && name === 'witch' ? 'findings' : httpUrl,
+      environmentId: null,
+      authStatus: 'unsupported',
+      runtimeStatus: 'connected',
+      resources: [],
+      resourceTemplates: [],
+      tools: Object.fromEntries(
+        tools.map((tool) => [
+          tool,
+          { name: tool, inputSchema: { type: 'object' } },
+        ]),
+      ),
+    });
+
+    const listed =
+      fault === 'report-tool-extra'
+        ? [server('witch', ['report_findings', 'write'])]
+        : fault === 'report-tool-wrong-endpoint'
+          ? [server('witch', ['report_findings'], 'http://127.0.0.1:1/mcp')]
+          : fault === 'report-tool-other-server'
+            ? [
+                server('witch', ['report_findings']),
+                server('unreal', ['write']),
+              ]
+            : fault === 'report-tool-listed'
+              ? [server('witch', ['report_findings'])]
+              : fault === 'report-tool-collision'
+                ? [
+                    { ...server('witch', [], null), runtimeStatus: 'disabled' },
+                    server('witch_2', ['report_findings'], 'findings'),
+                  ]
+                : [];
+
+    await writeFile(
+      join(checkout, 'answer-tools.json'),
+      JSON.stringify(listed),
+    );
+
+    // a configured stdio server already holds the findings server's usual name
+    if (fault === 'report-tool-collision')
+      await writeFile(
+        join(checkout, 'config.json'),
+        JSON.stringify({ mcp_servers: { witch: { command: 'configured' } } }),
+      );
+  }
+
+  const reportsByTool =
+    fault === 'report-tool' ||
+    fault === 'report-tool-retry' ||
+    fault === 'report-tool-empty' ||
+    fault === 'report-tool-listed' ||
+    fault === 'report-tool-collision' ||
+    fault === 'report-tool-lost-later' ||
+    fault === 'report-tool-lost-duplicate';
+
+  if (fault === 'report-tool-lost')
+    await writeFile(join(checkout, 'review-tool-lost.txt'), '');
+
+  // the second call is valid and recorded, but only the first reaches the reviewer
+  if (fault === 'report-tool-lost-later')
+    await writeFile(join(checkout, 'review-tool-lost.txt'), '1');
+
+  // a different report B is acknowledged, then a resubmission of the first report A is recorded but its reply is lost
+  if (fault === 'report-tool-lost-duplicate')
+    await writeFile(join(checkout, 'review-tool-lost.txt'), '2');
+
+  if (reportsByTool || fault === 'report-tool-lost')
+    await writeFile(
+      join(checkout, 'review-tool-calls.json'),
+      JSON.stringify([
+        ...(fault === 'report-tool-retry'
+          ? [
+              {
+                findings: [
+                  {
+                    file: finding.file,
+                    line: finding.line,
+                    blocking: true,
+                    summary: finding.summary,
+                  },
+                ],
+              },
+            ]
+          : []),
+        {
+          findings: [
+            fault === 'report-tool-lost'
+              ? { ...finding, summary: 'from a call whose reply was lost' }
+              : finding,
+          ],
+        },
+        ...(fault === 'report-tool-lost-duplicate'
+          ? [
+              { findings: [{ ...finding, summary: 'a different report' }] },
+              { findings: [finding] },
+            ]
+          : []),
+        ...(fault === 'report-tool-lost-later'
+          ? [
+              {
+                findings: [
+                  { ...finding, summary: 'from a call whose reply was lost' },
+                ],
+              },
+            ]
+          : []),
+      ]),
+    );
+
   const replyText =
     fault === 'malformed' || fault === 'send-deadline'
       ? 'No structured findings.'
-      : fault === 'empty-reply'
+      : fault === 'empty-reply' || fault === 'report-tool-empty'
         ? ''
-        : // a denied first turn would otherwise get a resend request for these keys
-          fault === 'drifted-keys' ||
-            fault === 'claude-denied' ||
-            fault === 'claude-failed-then-success'
-          ? `Full review.\n${block([{ file: finding.file, line: finding.line, blocking: true, issue: finding.summary, evidence: 'plan.md:1', suggestion: finding.correction }])}`
-          : [
-              '```json',
-              JSON.stringify({
-                findings:
-                  fault === 'past-end'
-                    ? [
-                        { ...finding, line: 3 },
-                        { ...finding, line: 4 },
-                      ]
-                    : fault === 'extra-key'
-                      ? [finding, { field: 'x', ...finding, line: 2 }]
-                      : [
-                          fault === 'foreign-file'
-                            ? {
-                                ...finding,
-                                file: 'docs/plans/probe.md',
-                                line: 999,
-                              }
-                            : fault === 'nested-draft'
-                              ? { ...finding, file: draftFile }
-                              : fault === 'whole-plan' ||
-                                  fault === 'trailing-failure'
-                                ? { ...finding, line: 0 }
-                                : finding,
-                        ],
-              }),
-              '```',
-            ].join('\n');
+        : reportsByTool
+          ? 'Full review. The findings went through the tool.'
+          : // a denied first turn would otherwise get a resend request for these keys
+            fault === 'drifted-keys' ||
+              fault === 'claude-denied' ||
+              fault === 'claude-failed-then-success'
+            ? `Full review.\n${block([{ file: finding.file, line: finding.line, blocking: true, issue: finding.summary, evidence: 'plan.md:1', suggestion: finding.correction }])}`
+            : [
+                '```json',
+                JSON.stringify({
+                  findings:
+                    fault === 'past-end'
+                      ? [
+                          { ...finding, line: 3 },
+                          { ...finding, line: 4 },
+                        ]
+                      : fault === 'extra-key'
+                        ? [finding, { field: 'x', ...finding, line: 2 }]
+                        : [
+                            fault === 'foreign-file'
+                              ? {
+                                  ...finding,
+                                  file: 'docs/plans/probe.md',
+                                  line: 999,
+                                }
+                              : fault === 'nested-draft'
+                                ? { ...finding, file: draftFile }
+                                : fault === 'whole-plan' ||
+                                    fault === 'trailing-failure'
+                                  ? { ...finding, line: 0 }
+                                  : finding,
+                          ],
+                }),
+                '```',
+              ].join('\n');
 
   if (fault === 'drifted-keys' || fault === 'send-deadline')
     await writeFile(join(checkout, 'review-resend.txt'), block([finding]));
@@ -533,12 +652,13 @@ export async function launch(
     WITCH_FAMILIAR_FIXTURE: claudeMode,
   };
 
-  // Every local case needs the child-only LM Studio preload, including ordinary fault cases.
+  // every local case needs the child-only LM Studio preload, including ordinary fault cases.
   const child: Wrapper =
     runtime !== 'local' &&
     fault &&
     !probe &&
     !deadline &&
+    fault !== 'reject-usage' &&
     fault !== 'stopped' &&
     fault !== 'host-lost'
       ? reviewInProcess(args, cwd, env)
@@ -549,6 +669,9 @@ export async function launch(
             cliDeadlineHook('inbox-posted'),
             ...(runtime === 'local'
               ? ['--import', fixture('lm-studio.mjs')]
+              : []),
+            ...(fault === 'reject-usage'
+              ? ['--import', fixture('reject-usage.mjs')]
               : []),
             ...(probe ? ['--import', fixture('plan-review-probe.mjs')] : []),
             ...(deadline ? ['--import', cliDeadlineHook(deadline)] : []),
@@ -695,7 +818,7 @@ function reviewInProcess(
       opencodeHomes,
     } = parseCommand(args).familiar!;
 
-    // Never let an in-process fixture reach the developer's LM Studio server.
+    // never let an in-process fixture reach the developer's LM Studio server.
     assert.ok(
       runtime !== 'local',
       'Local plan reviews need the LM Studio preload.',

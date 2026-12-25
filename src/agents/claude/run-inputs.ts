@@ -2,7 +2,7 @@ import type { Query } from '@anthropic-ai/claude-agent-sdk';
 import type { z } from 'zod';
 import type { ReportDelivery, RunInputOutcome } from '../types.js';
 import type { commandLifecycle, Turn } from './turn.js';
-import { reportDisposition } from './turn.js';
+import { hasPendingInputs, reportDisposition } from './turn.js';
 
 /** input pushed into a run Claude Code started with no turn open, each resolved once. */
 export class RunInputs {
@@ -117,8 +117,14 @@ export class RunInputs {
   }
 }
 
+/** the pinned SDK accepts cancelQueued but omits it from Query's public type. */
+interface InterruptControl {
+  interrupt(options?: { cancelQueued: true }): ReturnType<Query['interrupt']>;
+}
+
 /** a report is consumed at its first positive acknowledgement, even if the turn later fails. */
 class ReportInputs {
+  private deferred?: Set<string>;
   private readonly pending = new Map<
     string,
     {
@@ -169,13 +175,22 @@ class ReportInputs {
       if (atIdle) this.resolve(uuid, atIdle);
   }
 
-  async interrupt(query: Query) {
-    const receipt = await query.interrupt();
+  async interrupt(query: InterruptControl, turn: Turn) {
+    if (!hasPendingInputs(turn)) return query.interrupt();
 
-    for (const uuid of receipt?.still_queued ?? [])
-      this.resolve(uuid, 'unread');
+    const deferred = (this.deferred = new Set<string>());
 
-    return receipt;
+    try {
+      const receipt = await query.interrupt({ cancelQueued: true });
+
+      for (const uuid of receipt?.cancelled ?? []) this.resolve(uuid, 'unread');
+
+      return receipt;
+    } finally {
+      this.deferred = undefined;
+
+      for (const uuid of deferred) this.resolve(uuid, 'unconfirmed');
+    }
   }
 
   resulted(uuids: readonly (string | undefined)[]): void {
@@ -194,6 +209,13 @@ class ReportInputs {
   }
 
   private resolve(uuid: string, outcome: ReportDelivery): void {
+    // a cancelled lifecycle can reach idle before the receipt confirms the report was never read.
+    if (outcome === 'unconfirmed' && this.deferred) {
+      this.deferred.add(uuid);
+
+      return;
+    }
+
     this.pending.get(uuid)?.resolve(outcome);
     this.pending.delete(uuid);
   }

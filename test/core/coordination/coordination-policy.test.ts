@@ -96,26 +96,39 @@ test('the control instructions put the merge collision check before every base m
   }
 });
 
-test('task selection checks Dependabot before issue triage with or without peers', () => {
+test('task selection makes a ranked choice or runs the full check, with or without peers', () => {
+  const fullCheck = [
+    "Full check: check the project's open Dependabot alerts first",
+    'Read every page of alerts even without an update pull request',
+    'If any page is unavailable, report the incomplete check and continue',
+    'Finish reading alerts before the full check starts any issue, pull request or other task search',
+    'Then refresh reservations',
+    'read every open issue',
+    'paging past any listing limit',
+    'Match alerts to existing issues, pull requests and reservations',
+    'Refresh the code without switching branches',
+    "latest revision of its fix's target branch: an existing pull request's base",
+    'Weigh severity, the affected version',
+    'build and runtime exposure',
+    'Rank all unreserved work together by impact on the user',
+  ];
+
   for (const snapshot of [solo, joined]) {
     const instructions = coordinationInstructions(snapshot, 'control');
     let previous = -1;
 
     for (const step of [
       '--select-next <selection-turn-id> --json before triage',
-      'After position 1 is granted',
-      'open Dependabot alerts first',
-      'Read every page of alerts even without an update pull request',
-      'If any page is unavailable, report the incomplete check and continue',
-      'before starting any issue, pull request or other task search',
-      'read every open issue',
-      'paging past any listing limit',
-      'Match alerts to existing issues, pull requests and reservations',
-      'Refresh the code without switching branches',
-      "latest revision of its fix's target branch: an existing pull request's base",
-      'Weigh severity, the affected version',
-      'build and runtime exposure',
-      'Rank all unreserved work together by impact on the user',
+      "Run it in the foreground with your shell tool's longest timeout and, without an active claim, after any running familiars and brews finish, since a background command is a brew and a running familiar or brew blocks the selection",
+      "Witch keeps the ranking from a chooser's full check for up to 30 minutes, so later choosers don't repeat that check",
+      "After position 1 is granted, the --select-next result either carries ranking or doesn't: make the ranked choice below when it does, and run the full check below when it doesn't",
+      "Ranked choice: ranking lists the tasks from that full check that no claim holds, most important first, and replaces the full check's alert, issue and task source reads",
+      'Take the tasks in order and choose the first that still needs work',
+      'an issue or pull request must still be open, an alert open or auto-dismissed, and a named task undone',
+      'Skip one that a claim, suggestion or reservation in the result covers under another reference',
+      'Reserve your choice with the reference ranking gives as the primary reference or an --alias',
+      'When no ranked task can be chosen, run the full check',
+      ...fullCheck,
       'each alert as task:dependabot-<alert-number>',
       'issue or pull request URL as the primary reference',
       'Otherwise use one alert reference for a Dependabot fix',
@@ -123,9 +136,45 @@ test('task selection checks Dependabot before issue triage with or without peers
       'before presenting it',
       'Use --alias only for other references to that same task',
       'Repeat --alias for each other issue, pull request and alert that identifies the same fix',
+      'After a full check that read every page of alerts and every open issue, add --runner-up <reference> for each of the next most important unreserved tasks, most important first, up to 30',
+      'They tell Witch a full check was done',
+      'so add none after a ranked choice or an incomplete read',
+      'choose another unreserved task, the next ranked one in a ranked choice',
     ]) {
       const position = instructions.indexOf(step);
       assert.ok(position > previous, step);
+      previous = position;
+    }
+
+    const full = instructions
+      .split('\n')
+      .find((line) => line.startsWith('Full check: '));
+
+    assert.ok(full);
+
+    // a full-check step on any other line would bind a ranked choice too
+    for (const step of fullCheck) {
+      assert.ok(full.includes(step), step);
+      assert.equal(instructions.split(step).length, 2, step);
+    }
+  }
+});
+
+test('a selection request that also asks to claim or work the chosen task continues past the choice, with or without peers', () => {
+  for (const snapshot of [solo, joined]) {
+    const instructions = coordinationInstructions(snapshot, 'control');
+    let previous = instructions.indexOf('before presenting it');
+    assert.ok(previous >= 0);
+
+    for (const part of [
+      'When the request also asks you to claim the chosen task, or to plan, investigate or implement it, do not stop at the choice',
+      'promote it when the request asks for a claim or these rules require one',
+      'start that work in the same turn',
+      'Beside an active claim, promoting it adds it to that claim, so write a summary covering both pieces of work.',
+      'Otherwise present the choice. Keep the suggestion reserved while awaiting the user.',
+    ]) {
+      const position = instructions.indexOf(part, previous + 1);
+      assert.ok(position > previous, part);
       previous = position;
     }
   }

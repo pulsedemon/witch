@@ -6,6 +6,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { ClaudeAdapter } from '../claude/adapter.js';
 import { CodexAdapter } from '../codex/adapter.js';
+import { nativeLaunch } from '../native-launch.js';
 import type { NativeRuntime } from './artifact.js';
 import type { AgentAdapter, AgentEvent, SessionOptions } from '../types.js';
 import { unlessGone } from '../../persistence/json.js';
@@ -21,8 +22,11 @@ export type VerificationLaunch = (
   signal?: AbortSignal,
 ) => ChildProcessWithoutNullStreams;
 
+// by its real path, as the app launches it: Codex started through its package's `..` path fails every turn
 const launch: VerificationLaunch = (command, args, cwd, env, signal) =>
-  spawn(command, args, { cwd, env, signal, stdio: 'pipe' });
+  nativeLaunch(command, (resolved) =>
+    spawn(resolved, args, { cwd, env, signal, stdio: 'pipe' }),
+  );
 
 export function sessionOptions(
   executable: string,
@@ -57,12 +61,18 @@ export async function verificationAdapter(
     mcp,
     ordinarySettings = false,
     allow = [],
+    sandbox = 'read-only',
   }: {
     start?: VerificationLaunch;
     mcp?: { command: string; args: string[] };
     ordinarySettings?: boolean;
     /** Claude permission rules; flag settings apply where untrusted project settings are ignored. */
     allow?: readonly string[];
+    /**
+     * Codex only. a configured read-only sandbox keeps automatic review off, so a session that may take it launches
+     * with the workspace profile as its default, or with `native`, which configures neither.
+     */
+    sandbox?: 'read-only' | 'workspace' | 'native';
   } = {},
 ): Promise<AgentAdapter> {
   const config = verificationHome(directory);
@@ -118,8 +128,11 @@ export async function verificationAdapter(
               'approval_policy="on-request"',
               '-c',
               'approvals_reviewer="user"',
-              '-c',
-              'sandbox_mode="read-only"',
+              ...(sandbox === 'read-only'
+                ? ['-c', 'sandbox_mode="read-only"']
+                : sandbox === 'workspace'
+                  ? ['-c', 'default_permissions=":workspace"']
+                  : []),
               '-c',
               'features.apps=false',
               '-c',

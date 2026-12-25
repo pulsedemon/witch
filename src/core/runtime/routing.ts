@@ -44,7 +44,7 @@ const reviewEfforts: Readonly<Record<string, string>> = {
   opencode: 'high',
 };
 
-/** Defaults for older policies. Local has a dynamic default determined from the served models. */
+/** defaults for older policies. local has a dynamic default determined from the served models. */
 const familiarOnlyFamilies: Readonly<Record<string, string>> = {
   opencode: 'glm',
 };
@@ -84,7 +84,7 @@ export type Routed = Choice & {
   reason: string;
   /** the runtime passed over when capacity moves the work. */
   from?: string;
-  /** the reasoning effort a review familiar starts with. */
+  /** the reasoning effort for this placement, when supported. */
   effort?: string;
 };
 
@@ -107,9 +107,10 @@ export function ruleFor(policy: Policy, kind: Work): string {
 
 /** the usage at which an unruled review hands the fullest conversational runtime's seat to a familiar-only runtime. */
 export const reviewSeatAt = 50;
+export const reviewCreditFloor = 1;
 
 /** families of comparable capability, per each catalog's own descriptions; a pinned rule's shift lands on a runtime's first listed family, and `--tier` tries a row in order, the policy family first when the row lists it, then the weaker rows on a runtime the tier leaves out. */
-const tiers: Readonly<
+export const tiers: Readonly<
   Record<Tier, Readonly<Record<string, readonly string[]>>>
 > = {
   strong: { claude: ['opus', 'fable'], codex: ['astra'] },
@@ -150,28 +151,33 @@ export interface Catalog {
   latest: Readonly<Record<string, Readonly<Record<string, string>>>>;
   /** runtimes that run read-only familiars on their listed models. */
   familiarOnly?: readonly string[];
-  /** familiar-only runtimes that take work only by name or rule, offered or not: no automatic placement, capacity shift or review seat lands on one, and no other route reports its state. */
-  explicitOnly?: readonly string[];
   localPressure?: MemoryPressure;
+  /** per-model refusals recorded before launch. only the automatic cheap lookup reads them, and only Qwen3 Coder Next's entry; named models, rules that select a runtime and capacity fallback defer to the launch. */
+  localRefused?: Readonly<Record<string, string>>;
   /** installed runtimes routing can't offer, each with why and what would change it. */
   unavailable?: Readonly<Record<string, string>>;
 }
 
-/** Explicit-only runtimes cannot inherit a seat, a capacity shift or a tier. */
-export function automaticFamiliars(catalog: Catalog): readonly string[] {
-  return (catalog.familiarOnly ?? []).filter(
-    (id) => !catalog.explicitOnly?.includes(id),
-  );
+/** ordinary shifts and tier preferences run before local fallback. */
+export function hostedFamiliars(catalog: Catalog): readonly string[] {
+  return (catalog.familiarOnly ?? []).filter((id) => id !== 'local');
 }
 
 const underPressure = (catalog: Catalog) =>
   catalog.localPressure === 'warning' || catalog.localPressure === 'critical';
 
 /** Keep rule validation and actual routing consistent when discovery has no suitable default. */
-export function missingFamily(runtime: string, kind: Work): string {
-  return runtime === 'local'
-    ? `no suitable local model is available for ${kind}. Name a model or serve Qwen4 35B or Laguna`
-    : `no family is set for ${runtime}`;
+export function missingFamily(
+  runtime: string,
+  kind: Work,
+  tier?: Tier,
+): string {
+  if (runtime !== 'local') return `no family is set for ${runtime}`;
+
+  // a routine investigation is the one bare local rule the 4B model can take
+  return kind === 'investigation' && tier !== 'strong'
+    ? `no suitable local model is available for ${kind}. Name a model or serve Qwen3.5 4B, Qwen4 35B or Laguna`
+    : `no suitable local model is available for ${kind}. Name a model or serve Qwen4 35B or Laguna`;
 }
 
 /** Unpinned local investigations can use a smaller model. Do not infer a saved preference or downgrade a review. */
@@ -196,6 +202,77 @@ export function policyFamily(
     return 'qwen-small';
 
   return ['qwen', 'laguna'].find((name) => available?.[name]);
+}
+
+/**
+ * the model an automatic cheap investigation runs on locally. Qwen3 Coder Next answered such lookups as accurately as
+ * the hosted cheap models, so they run here first. a saved local family, memory pressure other than normal, local out
+ * of usage, or a refusal for Coder in `catalog.localRefused` leaves them where they were. the launch can still fail.
+ */
+export function localLookupModel(
+  policy: Policy,
+  catalog: Catalog,
+  accounts: Readonly<Record<string, AccountReading>>,
+  now: number,
+): string | undefined {
+  const coder = catalog.latest.local?.coder;
+
+  return coder !== undefined &&
+    catalog.familiarOnly?.includes('local') &&
+    policy.families.local === undefined &&
+    catalog.localPressure === 'normal' &&
+    catalog.localRefused?.[coder] === undefined &&
+    !outOfUsage('local', accounts.local, undefined, now)
+    ? coder
+    : undefined;
+}
+
+/**
+ * the model capacity fallback can give local for this work, or why it can't, with rule set when a saved work rule is why.
+ * it never gives local a review: a local reviewer still working at its run limit ends failed, and one failed reviewer stops the round.
+ */
+export function localCapacityModel(
+  policy: Policy,
+  catalog: Catalog,
+  kind: 'planning' | 'investigation',
+  tier: Tier | undefined,
+  accounts: Readonly<Record<string, AccountReading>>,
+  now: number,
+): { model: string } | { refused: string; rule?: true } {
+  if (policy.work[kind] !== undefined)
+    return { refused: 'saved rules place that work', rule: true };
+
+  if (catalog.localPressure === 'critical')
+    return { refused: 'macOS reports critical memory pressure' };
+
+  const out = outOfUsage('local', accounts.local, undefined, now);
+
+  if (out) return { refused: out };
+
+  const preferred = policyFamily('local', policy, catalog, kind, tier);
+
+  // under warning pressure fallback needs the 4B model, which only investigations select without a saved family
+  if (!preferred)
+    return {
+      refused: underPressure(catalog)
+        ? kind === 'investigation'
+          ? 'no downloaded model can take it without a name. Serve Qwen3.5 4B, since larger models take fallback only once macOS memory pressure drops'
+          : `macOS reports memory pressure, and larger models take fallback for ${kind} only once it drops`
+        : kind === 'investigation' && tier !== 'strong'
+          ? 'no downloaded model can take it without a name. Serve Qwen3.5 4B for routine investigations, or Qwen4 35B or Laguna for planning and all investigations'
+          : `no downloaded model can take ${tier === 'strong' ? 'strong ' : ''}${kind} without a name. Serve Qwen4 35B or Laguna`,
+    };
+
+  const resolved = family('local', preferred, catalog);
+
+  if ('refused' in resolved) return resolved;
+
+  return underPressure(catalog) &&
+    resolved.model !== catalog.latest.local?.['qwen-small']
+    ? {
+        refused: `macOS reports memory pressure and ${preferred} is larger than Qwen3.5 4B`,
+      }
+    : resolved;
 }
 
 /** a name with a version names one model, as does an unversioned id listed by a runtime without aliases; any other name is a family, which resolves to its newest model. */
@@ -323,8 +400,7 @@ export function standing(
     );
 
   if (funding) {
-    const amount = creditBalance && Number(creditBalance.amount).toFixed(2);
-    const text = fundingText(funding, creditBalance, amount);
+    const text = fundingText(funding, creditBalance, 2);
     const observation = fundingObservation(funding, creditBalance);
     parts.push(current(observation, now) ? text : `${text}, not current`);
   }
@@ -376,6 +452,26 @@ function reading(
 /** the ranked levels, weakest first; a level outside them, as opencode's `none`, only ever matches exactly. */
 const levels = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 
+export function automaticEffort(
+  catalog: Catalog,
+  runtime: string,
+  model: string,
+  tier: Tier,
+  pinned?: string,
+) {
+  const listed = row(runtime, model.replace(/\[1m\]$/, ''), catalog)?.efforts;
+
+  if (!listed?.length) return;
+
+  if (pinned && listed.includes(pinned)) return pinned;
+
+  const wanted = { strong: 'high', standard: 'medium', cheap: 'low' }[tier];
+
+  return levels
+    .slice(0, levels.indexOf(wanted) + 1)
+    .findLast((level) => listed.includes(level));
+}
+
 /** a model without a catalog row keeps `wanted`, since an unlisted model or a failed catalog read leaves nothing to check it against. */
 function reviewEffort(
   runtime: string,
@@ -424,7 +520,31 @@ export function missing(runtime: string, catalog: Catalog): string {
 export function route(input: Parameters<typeof placement>[0]): Route {
   const decided = placement(input);
 
-  if (input.work !== 'review' || 'refused' in decided) return decided;
+  if ('refused' in decided) return decided;
+
+  if (input.work !== 'review') {
+    const tier =
+      input.tier ??
+      (input.work === 'planning'
+        ? 'strong'
+        : input.work === 'implementation'
+          ? 'standard'
+          : undefined);
+
+    if (tier)
+      for (const placed of decided.routes) {
+        const effort = automaticEffort(
+          input.catalog,
+          placed.runtime,
+          placed.model,
+          tier,
+        );
+
+        if (effort) placed.effort = effort;
+      }
+
+    return decided;
+  }
 
   const routes: Routed[] = [];
 
@@ -485,6 +605,12 @@ export function route(input: Parameters<typeof placement>[0]): Route {
   };
 }
 
+/** only a file review can retry a refused seat. unlike public sit-outs, these exclusions are mandatory. */
+export interface ReviewRetry {
+  seat: string;
+  used: readonly string[];
+}
+
 function placement({
   work,
   caller,
@@ -492,15 +618,17 @@ function placement({
   named,
   tier,
   policy,
-  installed,
+  installed: available,
   catalog,
   accounts,
   demand,
   now,
+  retry,
   sitOut = [],
 }: {
   /** runtimes whose routes `route` removes afterwards; a review that sits one out hands over no seat. */
   sitOut?: readonly string[];
+  retry?: ReviewRetry;
   work: Work;
   /** the runtime asking. */
   caller: string;
@@ -517,6 +645,15 @@ function placement({
   demand?: Demand;
   now: number;
 }): Route {
+  const installed = retry
+    ? available.filter((id) => !retry.used.includes(id))
+    : available;
+
+  /** why a retry has nowhere else to go, which no placement reports: it excludes the runtimes the round already used. */
+  const alreadyUsed =
+    retry &&
+    `the round already used ${new Intl.ListFormat('en-GB').format([...new Set(retry.used)])}`;
+
   const evidence = (runtime: string, model: string) => {
     const limits = limitsFor(accounts[runtime], model);
     const state = reading(runtime, accounts[runtime], model, now, limits);
@@ -542,10 +679,26 @@ function placement({
         current(funding, now)) ||
       (creditAccess?.state === 'unavailable' && current(creditAccess, now));
 
-    return (
-      outOfUsage(id, accounts[id], undefined, now) ||
-      (unfunded ? `${id} has no usable credits` : '')
-    );
+    const out = outOfUsage(id, accounts[id], undefined, now);
+
+    if (out) return out;
+
+    if (unfunded) return `${id} has no usable credits`;
+
+    const balance = accounts[id]?.creditBalance;
+
+    if (
+      id === 'opencode' &&
+      !named &&
+      work === 'review' &&
+      policy.work.review?.split(':')[0] !== id &&
+      balance &&
+      current(balance, now) &&
+      Number(balance.amount) < reviewCreditFloor
+    )
+      return `opencode has less than $${reviewCreditFloor} for an automatic review`;
+
+    return '';
   };
 
   if (named) {
@@ -577,7 +730,7 @@ function placement({
   const base = work === 'review' && of ? of.runtime : caller;
   const subject = `${work}${work === 'review' && of ? ` of ${of.runtime} work` : ''}`;
   // read-only automatic work at the cheap tier goes to a familiar-only runtime that has a cheap family, unless it ran out
-  const unprompted = automaticFamiliars(catalog);
+  const unprompted = hostedFamiliars(catalog);
 
   const cheapest =
     tier === 'cheap' && work !== 'implementation'
@@ -586,10 +739,8 @@ function placement({
         )
       : undefined;
 
-  const explicitOnly = catalog.explicitOnly ?? [];
-
   const unavailable = Object.entries(catalog.unavailable ?? {}).filter(
-    ([id]) => !explicitOnly.includes(id),
+    ([id]) => id !== 'local',
   );
 
   // a runtime the cheap tier would have preferred, left out of the catalog, says why
@@ -599,6 +750,13 @@ function placement({
       : undefined;
 
   const cheapOut = cheapest ? spent(cheapest) : (cheapLeftOut ?? '');
+
+  const lookup =
+    work === 'investigation' &&
+    tier === 'cheap' &&
+    installed.includes('local') &&
+    localLookupModel(policy, catalog, accounts, now) !== undefined;
+
   /** the model each runtime places its own share on, which a share keeps naming after capacity moves or drops it. */
   const ownModels = new Map<string, string>();
 
@@ -625,14 +783,16 @@ function placement({
       };
 
     const cheap = kind === 'auto' && !cheapOut ? cheapest : undefined;
+    const local = lookup && kind === 'auto';
 
-    const runtime =
-      cheap ??
-      (kind === 'same' || kind === 'auto'
-        ? base
-        : kind === 'other'
-          ? conversational.find((id) => id !== base)
-          : kind);
+    const runtime = local
+      ? 'local'
+      : (cheap ??
+        (kind === 'same' || kind === 'auto'
+          ? base
+          : kind === 'other'
+            ? conversational.find((id) => id !== base)
+            : kind));
 
     if (!runtime || !installed.includes(runtime))
       return {
@@ -661,15 +821,18 @@ function placement({
         return tier && 'model' in resolved
           ? {
               ...resolved,
-              note: `the policy pins ${pinned}; the ${tier} tier does not apply`,
+              note: `the policy pins ${pinned}; the ${tier} tier ${work === 'review' ? 'does not apply' : 'does not choose the model'}`,
             }
           : resolved;
       }
 
-      const preferred = policyFamily(id, policy, catalog, work, tier);
+      const preferred =
+        id === 'local' && local
+          ? 'coder'
+          : policyFamily(id, policy, catalog, work, tier);
 
       if (id === 'local') {
-        if (!preferred) return { refused: missingFamily(id, work) };
+        if (!preferred) return { refused: missingFamily(id, work, tier) };
 
         const resolved = family(id, preferred, catalog);
 
@@ -729,7 +892,7 @@ function placement({
         }
       }
 
-      if (!preferred) return { refused: missingFamily(id, work) };
+      if (!preferred) return { refused: missingFamily(id, work, tier) };
 
       const resolved = family(id, preferred, catalog);
 
@@ -756,7 +919,11 @@ function placement({
         runtime,
         model: chosen.model,
         reason: [
-          cheap ? `${work} at the cheap tier goes to ${runtime}` : why,
+          local
+            ? `${work} at the cheap tier goes to ${runtime} on ${modelName(catalog, runtime, chosen.model)}`
+            : cheap
+              ? `${work} at the cheap tier goes to ${runtime}`
+              : why,
           cost(runtime),
           chosen.note,
         ]
@@ -955,7 +1122,9 @@ function placement({
           : '';
 
     if (!selected) {
-      const reasons = blocked.join(', ') || 'no other runtime is installed';
+      const reasons =
+        [blocked.join(', '), alreadyUsed].filter(Boolean).join('; ') ||
+        'no other runtime is installed';
 
       return state.out || denial
         ? unable([denial, reasons].filter(Boolean).join('; '))
@@ -1002,11 +1171,30 @@ function placement({
 
   const rule = ruleFor(policy, work);
 
+  const localFallback = () => {
+    if (
+      policy.shiftAt === null ||
+      work === 'implementation' ||
+      work === 'review' ||
+      !installed.includes('local') ||
+      !familiarOnly.includes('local') ||
+      'refused' in
+        localCapacityModel(policy, catalog, work, tier, accounts, now)
+    )
+      return;
+
+    const local = place('local', `no hosted capacity for ${base}'s ${work}`);
+
+    return 'refused' in local ? undefined : { ...local, from: base };
+  };
+
   if (rule === 'both') {
     const placements: Routed[] = [];
     const dropped: { runtime: string; reason: string }[] = [];
 
     for (const runtime of conversational) {
+      if (retry && retry.seat !== runtime) continue;
+
       const placed = place(
         runtime,
         `${subject} requests a familiar on each runtime`,
@@ -1018,9 +1206,6 @@ function placement({
       else if (placed.out) dropped.push({ runtime, reason: placed.refused });
       else return placed;
     }
-
-    if (!placements.length)
-      return { refused: dropped.map(({ reason }) => reason).join('; ') };
 
     // an explicit `both` skips the handover, and so do a policy with shifts off and a request that sits out a conversational runtime, whose seat needs no other reviewer
     if (
@@ -1165,6 +1350,13 @@ function placement({
       (taken ? folded : routes).push(placed);
     }
 
+    // a retry places and drops nothing when its seat's runtime already reviews in the round
+    if (!routes.length)
+      return {
+        refused:
+          dropped.map(({ reason }) => reason).join('; ') || alreadyUsed || '',
+      };
+
     return {
       routes,
       ...(folded.length ? { folded } : {}),
@@ -1179,8 +1371,12 @@ function placement({
         : `${work} stays on ${caller}`
       : `the policy sends ${subject} to ${rule}`;
 
-  const placed = place(rule, why);
-  const fallback = rule === 'auto' && cheapOut ? `; ${cheapOut}` : '';
+  let placed = place(rule, why);
+
+  if ('refused' in placed && placed.out) placed = localFallback() ?? placed;
+
+  const fallback =
+    rule === 'auto' && cheapOut && !lookup ? `; ${cheapOut}` : '';
 
   return 'refused' in placed
     ? { refused: `${placed.refused}${fallback}` }

@@ -1,10 +1,5 @@
 import { turns } from './claude-turns.mjs';
-import {
-  checkMarkers,
-  marker,
-  once,
-  watchMarkerWrites,
-} from './native-markers.mjs';
+import { checkMarkers, marker, once } from './native-markers.mjs';
 import { peerAnswer } from './peer-answer.mjs';
 import { setInterval, clearInterval, setImmediate } from 'node:timers';
 import process from 'node:process';
@@ -24,8 +19,6 @@ import { URL } from 'node:url';
 // modes that a prompt can't reach come from the command line
 const mode = process.argv[2] ?? '';
 const sessionState = !process.argv.includes('--no-session-state');
-
-if (process.channel || mode === 'background') watchMarkerWrites();
 
 if (mode === 'ignore-term') {
   process.on('SIGTERM', () => {});
@@ -111,6 +104,19 @@ const commands = [
   ...(reloading ? [simplify] : []),
 ];
 
+/**
+ * `permissions.json` scripts the permission mode: `initial` is the mode at launch, `unreported` leaves it out of the
+ * initialize response, `init` is the mode each turn's init frame names, and `changes` answers each mode change in
+ * turn with an `error`, another `mode`, an `empty` reply, no status message (`silent`), no reply at all (`mute`) or
+ * one `held` until a test writes `release-mode`, after a status message for each mode in `before`. `late` is a mode a status message names as the settings are read,
+ * after the connect has considered the mode.
+ */
+const permissions = existsSync('permissions.json')
+  ? JSON.parse(readFileSync('permissions.json', 'utf8'))
+  : {};
+
+let permissionMode = permissions.initial ?? 'default';
+let modeChanges = 0;
 let initialization = 0;
 let model = 'claude-a';
 let appliedEffort = 'high';
@@ -422,24 +428,27 @@ const initSkills = new Map([
   ['repeat skills', ['advisor', 'advisor']],
 ]);
 
+function lifecycle(command_uuid, state) {
+  send({
+    type: 'command_lifecycle',
+    command_uuid,
+    state,
+    uuid: randomUUID(),
+    session_id,
+  });
+}
+
 /** acknowledges a pushed input and reports the init that starts its run. */
 const begin = (message) => {
   // Claude Code starts a pushed input before init advertises lifecycle acknowledgements
   if (mode === 'spell-user' || mode === 'background')
-    for (const state of ['queued', 'started'])
-      send({
-        type: 'command_lifecycle',
-        command_uuid: message.uuid,
-        state,
-        uuid: randomUUID(),
-        session_id,
-      });
+    for (const state of ['queued', 'started']) lifecycle(message.uuid, state);
 
   send({
     type: 'system',
     subtype: 'init',
     model,
-    permissionMode: 'default',
+    permissionMode: permissions.init ?? permissionMode,
     cwd: process.cwd(),
     session_id,
     tools: [],
@@ -526,6 +535,9 @@ for await (const line of lines) {
       }
 
       response = {
+        ...(!permissions.unreported && {
+          current_permission_mode: permissionMode,
+        }),
         commands,
         agents: [],
         output_style: 'default',
@@ -553,6 +565,50 @@ for await (const line of lines) {
           },
         ],
       };
+    }
+
+    if (request.subtype === 'set_permission_mode') {
+      const step = permissions.changes?.[modeChanges++] ?? {};
+      appendFileSync('modes.jsonl', `${JSON.stringify(request.mode)}\n`);
+      process.send?.(`mode-${modeChanges}`);
+
+      if (step.mute) continue;
+
+      for (const named of step.before ?? [])
+        task('status', { status: null, permissionMode: named });
+
+      if (step.error) {
+        send({
+          type: 'control_response',
+          response: {
+            subtype: 'error',
+            request_id: message.request_id,
+            error: step.error,
+          },
+        });
+
+        continue;
+      }
+
+      const confirm = () => {
+        permissionMode = step.mode ?? request.mode;
+
+        send({
+          type: 'control_response',
+          response: {
+            subtype: 'success',
+            request_id: message.request_id,
+            response: step.empty ? {} : { mode: permissionMode },
+          },
+        });
+
+        if (!step.silent) task('status', { status: null, permissionMode });
+      };
+
+      if (step.held) once('release-mode', confirm, true);
+      else confirm();
+
+      continue;
     }
 
     if (
@@ -676,9 +732,16 @@ for await (const line of lines) {
         behaviors: null,
       };
 
+    if (request.subtype === 'get_settings' && permissions.late) {
+      permissionMode = permissions.late;
+      task('status', { status: null, permissionMode });
+    }
+
     if (
       (request.subtype === 'get_settings' &&
         existsSync(join(process.cwd(), 'reject-settings'))) ||
+      (request.subtype === 'get_context_usage' &&
+        existsSync(join(process.cwd(), 'reject-context'))) ||
       (request.subtype === 'set_model' &&
         existsSync(join(process.cwd(), 'reject-model'))) ||
       (request.subtype === 'apply_flag_settings' &&
@@ -769,16 +832,27 @@ for await (const line of lines) {
         continue;
       }
 
-      if (mode === 'background' || (mode === 'hold-initial' && held.length)) {
-        response = {
-          still_queued: existsSync(join(process.cwd(), 'receipt.json'))
-            ? JSON.parse(
-                readFileSync(join(process.cwd(), 'receipt.json'), 'utf8'),
-              )
-            : [...held],
-        };
+      const interrupt = (uuids) =>
+        request.cancel_queued
+          ? { still_queued: [], cancelled: uuids }
+          : { still_queued: uuids };
 
-        if (!response.still_queued.length)
+      if (mode === 'background' || (mode === 'hold-initial' && held.length)) {
+        const queued = existsSync('receipt.json')
+          ? JSON.parse(readFileSync('receipt.json', 'utf8'))
+          : held;
+
+        response = Array.isArray(queued) ? interrupt(queued) : queued;
+
+        for (const uuid of response.cancelled ?? [])
+          lifecycle(uuid, 'cancelled');
+
+        if (existsSync('pause-interrupt')) {
+          process.send?.('receipt-ready');
+          await marker('release-interrupt');
+        }
+
+        if (!response.still_queued?.length && !response.cancelled?.length)
           setImmediate(() => {
             result({
               subtype: 'error_during_execution',
@@ -791,14 +865,14 @@ for await (const line of lines) {
             if (existsSync('hold-idle')) process.send?.('idle-held');
           });
       } else if (run.lastPrompt === 'reporting familiar' && held.length)
-        response = {
-          still_queued: mode === 'first-reply-read' ? held.slice(1) : held,
-        };
+        response = interrupt(
+          mode === 'first-reply-read' ? held.slice(1) : held,
+        );
       else if (run.lastPrompt === 'still queued')
         response = { still_queued: ['q-1'] };
       // the first steered prompt was folded in at a tool step, so the CLI still holds the rest
       else if (run.lastPrompt === 'steerable' && steered.length > 1)
-        response = { still_queued: steered.slice(1) };
+        response = interrupt(steered.slice(1));
       // after the reply Claude Code stops the familiar and idles, with no fresh result
       else if (run.lastPrompt === 'background familiar') {
         task('task_notification', {
@@ -823,6 +897,10 @@ for await (const line of lines) {
         response,
       },
     });
+
+    if (mode === 'background' && request.subtype === 'interrupt')
+      for (const uuid of response.still_queued ?? [])
+        lifecycle(uuid, 'started');
   } else if (message.type === 'user') {
     appendFileSync(join(process.cwd(), 'inputs.jsonl'), `${line}\n`);
 

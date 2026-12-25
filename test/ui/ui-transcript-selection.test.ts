@@ -7,11 +7,13 @@ import { advance, change, mount, write } from '../fixtures/ui-act.js';
 import type { Terminal } from '../fixtures/ui-act.js';
 import {
   CMD_C,
+  SHIFT_DOWN,
   first,
   long,
   mounted,
   wheelUp,
 } from '../fixtures/ui-transcript.js';
+import { codes, twoFileEdit } from '../fixtures/two-file-edit.js';
 
 beforeEach(() => {
   vi.useFakeTimers({
@@ -1373,4 +1375,100 @@ test('a drag held past the edge keeps one 50 ms interval, which a release, a hov
   }
 
   assert.equal(vi.getTimerCount(), 0);
+});
+
+const wheelDown = '\u001b[<65;10;10M';
+
+/** the screen row and column where `code` is drawn. */
+function cell(ui: Terminal, code: string): [number, number] {
+  const rows = ui.text().split('\n');
+  const row = rows.findIndex((text) => codes(text).includes(code));
+
+  return [rows[row]!.indexOf(code), row];
+}
+
+/** scrolls to the transcript's top, with the title on its first row. */
+async function toTop(ui: Terminal) {
+  await write(ui, wheelUp.repeat(100));
+  assert.ok(ui.text().includes('✓ Edit'));
+}
+
+test('Shift+Down keeps the moved end in view while the file header pins', async () => {
+  const { app } = fake({ items: [twoFileEdit] });
+  const { ui, copied } = await transcript(app);
+
+  try {
+    await toTop(ui);
+    await write(ui, click(...cell(ui, 'a01')) + click(...cell(ui, 'a01')));
+
+    for (let row = 2; row <= 30; row++) {
+      const code = `a${String(row).padStart(2, '0')}`;
+      const before = copied.length;
+      await write(ui, SHIFT_DOWN + CMD_C);
+      assert.equal(copied.length, before + 1, `a copy at ${code}`);
+      assert.equal(codes(copied.at(-1)!).at(-1), code);
+      assert.ok(codes(ui.text()).includes(code), `${code} in view`);
+    }
+
+    assert.ok(ui.text().split('\n')[1]!.includes('Update ./a.ts'));
+    assert.ok(!ui.text().includes('✓ Edit'));
+  } finally {
+    await change(ui.unmount);
+  }
+});
+
+test('a drag that scrolls the pinned header away in one read keeps its rows under the pointer', async () => {
+  const { app } = fake({ items: [twoFileEdit] });
+  const { ui, copied } = await transcript(app);
+
+  try {
+    await toTop(ui);
+    // one row down from the real header reveals a row at the bottom, so the top reaches a02 and steps back to a01
+    await write(ui, wheelDown.repeat(2) + wheelUp);
+    const rows = ui.text().split('\n');
+    const header = rows.findIndex((row) => row.includes('Update ./a.ts'));
+    const [, a01] = cell(ui, 'a01');
+    assert.equal(header, 1);
+    assert.equal(a01, header + 1);
+
+    // past the top edge scrolls the real header back, so a02's drawn row now holds a01 unless the origin moves
+    await write(
+      ui,
+      left('press', 30, a01 + 2) +
+        left('drag', 2, header) +
+        left('drag', 2, a01 + 1) +
+        left('release', 2, a01 + 1) +
+        CMD_C,
+    );
+
+    assert.deepEqual(codes(copied.at(-1)!), ['a02', 'a03']);
+  } finally {
+    await change(ui.unmount);
+  }
+});
+
+test('releasing an edge drag as the header drops copies both newly visible rows', async () => {
+  const { app } = fake({ items: [twoFileEdit] });
+  const { ui, copied } = await transcript(app);
+
+  try {
+    await toTop(ui);
+    await write(ui, wheelDown.repeat(30));
+    assert.equal(codes(ui.text())[0], 'a30');
+    assert.equal(codes(ui.text()).at(-1), 'b09');
+    const edge = cell(ui, 'b09')[1] + 1;
+
+    await write(
+      ui,
+      left('press', ...cell(ui, 'a30')) +
+        left('drag', 30, edge) +
+        left('release', 30, edge) +
+        CMD_C,
+    );
+
+    assert.equal(codes(ui.text()).at(-1), 'b11');
+    assert.deepEqual(codes(copied.at(-1)!).slice(-2), ['b10', 'b11']);
+  } finally {
+    await change(ui.unmount);
+  }
 });

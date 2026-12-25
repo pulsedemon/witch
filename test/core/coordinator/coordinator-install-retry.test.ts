@@ -18,6 +18,7 @@ import {
 } from '../../../src/core/repository/install-refresh.js';
 import { watchMerges } from '../../../src/core/repository/merge-watch.js';
 import type { MergeCleanup } from '../../../src/core/repository/merged.js';
+import { watchTerminal } from '../../../src/ui/terminal/terminal.js';
 import { FixtureAgent, TurnGate } from '../../fixtures/agent.js';
 import {
   activity,
@@ -35,8 +36,22 @@ import {
   stored,
 } from '../../fixtures/coordinator-peer-requests.js';
 import { git } from '../../fixtures/git.js';
-import { mergedOrigin, pullRequest, withGit } from '../../fixtures/merged.js';
+import {
+  mergedOrigin,
+  pullRequest,
+  refreshStep,
+  withGit,
+} from '../../fixtures/merged.js';
 import { exists, written } from '../../fixtures/within.js';
+
+async function checkRefresh(log: string) {
+  const commands = (await readFile(log, 'utf8')).trimEnd().split('\n');
+
+  assert.deepEqual(
+    commands.map((line) => refreshStep(line.split(' '))),
+    ['install', 'build'],
+  );
+}
 
 async function watched(register: RegisterCleanup, script = '') {
   const { coordinator, root, store, project, memory, a } = await fixture();
@@ -120,12 +135,7 @@ test('a running Witch rebuilds a recorded checkout as a cleaning operation once 
   ]);
 
   assert.equal(coordinator.snapshot.error, undefined);
-
-  assert.equal(
-    await readFile(calls, 'utf8'),
-    'install --frozen-lockfile\nbuild\n',
-  );
-
+  await checkRefresh(calls);
   assert.equal(await retryDue(install), undefined);
 });
 
@@ -207,12 +217,7 @@ test('merge cleanup and the timer leave an install with an active peer alone unt
   delete peer.record.activity;
   await peer.save(peer.record);
   await fire();
-
-  assert.equal(
-    await readFile(calls, 'utf8'),
-    'install --frozen-lockfile\nbuild\n',
-  );
-
+  await checkRefresh(calls);
   assert.equal(await retryDue(install), undefined);
 });
 
@@ -259,12 +264,7 @@ test('a self-started native run holds the install checkout until the peer report
 
   await fire();
   assert.equal(await git(install, 'rev-parse', 'HEAD'), next);
-
-  assert.equal(
-    await readFile(calls, 'utf8'),
-    'install --frozen-lockfile\nbuild\n',
-  );
-
+  await checkRefresh(calls);
   assert.equal(await retryDue(install), undefined);
 });
 
@@ -300,12 +300,7 @@ test('a command holds the checkout across turn completion, before and after Code
   });
 
   await fire();
-
-  assert.equal(
-    await readFile(calls, 'utf8'),
-    'install --frozen-lockfile\nbuild\n',
-  );
-
+  await checkRefresh(calls);
   assert.equal(await retryDue(install), undefined);
 });
 
@@ -344,12 +339,7 @@ test('a notification run keeps checkout access through native teardown even afte
   }
 
   await fire();
-
-  assert.equal(
-    await readFile(calls, 'utf8'),
-    'install --frozen-lockfile\nbuild\n',
-  );
-
+  await checkRefresh(calls);
   assert.equal(await retryDue(install), undefined);
 });
 
@@ -380,12 +370,7 @@ test('a failed close keeps the checkout until the native child actually exits', 
   }
 
   await fire();
-
-  assert.equal(
-    await readFile(calls, 'utf8'),
-    'install --frozen-lockfile\nbuild\n',
-  );
-
+  await checkRefresh(calls);
   assert.equal(await retryDue(install), undefined);
 });
 
@@ -453,12 +438,7 @@ test('a merge that joins an interrupted rebuild leaves the retry timer free to f
   assert.match(notices(coordinator).at(-1)!, /rebuild was interrupted/);
   assert.equal(await retryDue(install), 'main');
   await fire();
-
-  assert.equal(
-    await readFile(calls, 'utf8'),
-    'install --frozen-lockfile\nbuild\n',
-  );
-
+  await checkRefresh(calls);
   assert.equal(await retryDue(install), undefined);
 });
 
@@ -505,7 +485,7 @@ test('a notification arriving during a build cannot start a tool or skill shell 
   const during: unknown[] = [];
 
   await refreshInstall(project, 'main', async (_, args) => {
-    if (args[0] === 'build') during.push(...(await notify()));
+    if (args[2] === 'exec') during.push(...(await notify()));
 
     return { stdout: '' };
   });
@@ -543,7 +523,7 @@ test.each(['merge', 'build'])(
         if (
           stage === 'merge' &&
           args[0] === 'git' &&
-          args[1][0] === 'merge' &&
+          args[1].includes('merge') &&
           args[2].cwd === project
         )
           await hold();
@@ -553,9 +533,9 @@ test.each(['merge', 'build'])(
 
       const rebuild = () =>
         refreshInstall(project, 'main', async (_, args) => {
-          calls.push(args[0]!);
+          calls.push(refreshStep(args));
 
-          if (stage === 'build' && args[0] === 'build') await hold();
+          if (stage === 'build' && args[2] === 'exec') await hold();
 
           return { stdout: '' };
         });
@@ -694,17 +674,52 @@ test('an explicit prompt submitted during a retry after a failed turn runs when 
   assert.deepEqual(coordinator.snapshot.queue, []);
 });
 
+function recordTitles(coordinator: Coordinator, register: RegisterCleanup) {
+  const titles: string[] = [];
+
+  register(
+    watchTerminal(coordinator, undefined, (data) => {
+      if (data.startsWith('\u001b]2;Witch | '))
+        titles.push(data.split(' | ')[1]!);
+    }),
+  );
+
+  return titles;
+}
+
+test('resumed cleanup without a refresh keeps the cleaning title until idle', async (t) => {
+  const { coordinator, tip, install } = await watched(t.onTestFinished);
+  const titles = recordTitles(coordinator, t.onTestFinished);
+
+  await coordinator.cleanUpMerge(pullRequest(tip), install, {
+    result: { cleaned: false, text: 'already reported' },
+  });
+
+  assert.deepEqual(titles, ['idle', 'cleaning', 'idle']);
+});
+
 test('an install fetch failure at merge time leaves the conversation ready to retry', async (t) => {
   const { coordinator, tip, install, calls, fire } = await watched(
     t.onTestFinished,
   );
 
+  const titles = recordTitles(coordinator, t.onTestFinished);
   await git(install, 'config', 'remote.origin.uploadpack', 'false');
   assert.equal(await coordinator.cleanUpMerge(pullRequest(tip), install), true);
   assert.equal(coordinator.snapshot.error, undefined);
   assert.match(notices(coordinator).at(-1)!, /Witch will retry the fetch\./);
   const initial = notices(coordinator);
   await fire();
+
+  assert.deepEqual(titles, [
+    'idle',
+    'cleaning',
+    'rebuilding',
+    'idle',
+    'rebuilding',
+    'idle',
+  ]);
+
   const lock = await locks.tryOpenLocked(install, constants.O_RDONLY);
   assert.ok(lock);
 
@@ -808,12 +823,7 @@ process.exit(1);
   );
 
   await fire();
-
-  assert.equal(
-    await readFile(calls, 'utf8'),
-    'install --frozen-lockfile\nbuild\n',
-  );
-
+  await checkRefresh(calls);
   assert.equal(notices(coordinator).length, 2);
   assert.equal(await retryDue(install), undefined);
 });

@@ -22,6 +22,7 @@ import {
   merge,
   merged,
   pullRequest,
+  refreshStep,
   url,
   withGh,
   withGit,
@@ -391,8 +392,8 @@ if (process.cwd() === ${JSON.stringify(launcher)} && args.includes('fetch') && !
     (await readFile(commands, 'utf8'))
       .trim()
       .split('\n')
-      .map((line) => JSON.parse(line) as string[]),
-    [['install', '--frozen-lockfile'], ['build']],
+      .map((line) => refreshStep(JSON.parse(line) as string[])),
+    ['install', 'build'],
   );
 });
 

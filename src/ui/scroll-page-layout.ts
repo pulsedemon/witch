@@ -34,3 +34,12 @@ export function pageRowOf(lines: WrappedLines, anchor: PagePosition): number {
 
   return first + row;
 }
+
+export function pageTop(
+  lines: WrappedLines,
+  anchor: PagePosition,
+  rowCount: number,
+  height: number,
+) {
+  return Math.min(pageRowOf(lines, anchor), Math.max(0, rowCount - height));
+}

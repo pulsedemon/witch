@@ -1480,6 +1480,7 @@ test('recovery owns clipboard selection while an MCP request is pending', async 
       phase: 'recovery',
       recovery: {
         kind: 'pending',
+        identity: 'shown',
         root: '/work',
         paths: [],
         diff: '+memory recovery line',

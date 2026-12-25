@@ -172,6 +172,8 @@ interface FixtureOptions {
   jobs?: ConstructorParameters<typeof Coordinator>[3];
   workspaceFamiliarExecutable?: string;
   ownership?: Parameters<typeof SessionCoordination.open>[5];
+  /** reviews stage in the store's records, as `Witch.tsx` has them, instead of the per-start staging directory. */
+  records?: boolean;
 }
 
 export async function coordinationFixture(
@@ -186,6 +188,7 @@ export async function coordinationFixture(
     jobs,
     workspaceFamiliarExecutable,
     ownership,
+    records = false,
   }: FixtureOptions & { unit?: boolean } = {},
 ) {
   const root = await scratch('witch-coordination-');
@@ -259,7 +262,7 @@ export async function coordinationFixture(
       undefined,
       coordination,
       undefined,
-      staging,
+      { staging, ...(records && { records: store.reviewRecords }) },
       workspaceFamiliarExecutable,
     );
 

@@ -13,6 +13,7 @@ import { scratch } from '../fixtures/scratch.js';
 import { onChange, unlessAborted, within } from '../fixtures/within.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { Screen } from '../../src/ui/terminal/screen.js';
+import { escapeRegExp } from '../../src/regexp.js';
 import { turnFrame } from '../fixtures/codex-adapter.js';
 import { writeMarker } from '../fixtures/codex-markers.js';
 import { png } from '../fixtures/png.js';
@@ -279,9 +280,11 @@ test('the CLI opens the pressed link or image, copies selected text and runs que
     write(text);
 
     // Enter written before the app reads the text arrives in the same chunk and is inserted as a newline.
-    // the transcript repeats earlier prompts, so only the composer's own row shows this one was read
+    // the transcript rewrites earlier prompts when it moves, so only the composer row, ending in its border, shows this one was read
     await wait('composer text', () =>
-      stripAnsi(output.slice(start)).includes(`┃ ${text}`),
+      new RegExp(`${escapeRegExp(text)} *┃`).test(
+        stripAnsi(output.slice(start)),
+      ),
     );
 
     write('\r');
@@ -378,15 +381,32 @@ test('the CLI opens the pressed link or image, copies selected text and runs que
     expected,
   );
 
-  await wait('the copy sign', () => stripAnsi(output).includes('COPIED'));
+  // the phase row is the frame's top row, which Ink rewrites right after moving up the frame's 29 lower rows,
+  // from the first column that changed to a line feed, keeping the cells left of that column
+  // eslint-disable-next-line no-control-regex
+  const phaseRow = /\u001b\[29A\u001b\[(\d+)G\u001b\[K([^\n]*)\n/g;
+
+  const phaseRows = (text: string) =>
+    [...text.matchAll(phaseRow)].map(([, column, row]) => ({
+      column: Number(column),
+      text: stripAnsi(row!),
+    }));
+
+  const drawnSign = () =>
+    phaseRows(output).findLast(({ text }) => text.includes('COPIED'));
+
+  await wait('the copy sign', drawnSign);
+  const drawn = drawnSign()!;
+  const sign = drawn.column + drawn.text.indexOf('COPIED');
+  const expiring = output.length;
   child.send('expire-copy');
 
-  // a complete phase row drawn after the last sign, so this copy's sign can't pass for a later copy's
-  await wait('the copy sign lapsed', () => {
-    const text = stripAnsi(output);
-
-    return /IDLE[^\n]*\n/.test(text.slice(text.lastIndexOf('COPIED')));
-  });
+  // a rewrite starting right of the sign would leave it on screen; one at or left of it erases it, even when empty
+  await wait('the copy sign lapsed', () =>
+    phaseRows(output.slice(expiring)).some(
+      ({ column, text }) => column <= sign && !text.includes('COPIED'),
+    ),
+  );
 
   const opens = () => messages.filter((m) => m.file === '/usr/bin/open').length;
   assert.equal(opens(), 1);

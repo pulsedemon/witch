@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text } from 'ink';
 import type { Key } from 'ink';
 import { dirname, join } from 'node:path';
@@ -8,12 +8,17 @@ import { modelKey, modelTarget } from '../../core/runtime/models.js';
 import { agentLabel } from '../../core/snapshot.js';
 import type { CoordinationSnapshot } from '../../core/coordination/coordination-state.js';
 import { errorMessage } from '../../errors.js';
-import { CommandBatches } from './command-batches.js';
+import {
+  CommandBatches,
+  commandText,
+  type CommandResult,
+} from './command-batches.js';
 import { commands } from './commands.js';
 import type { WitchCommand, CommandName } from './commands.js';
 import type { View } from './choices.js';
 import { conversationLabel } from './conversations.js';
 import { delegation } from './delegation.js';
+import { permissionsPage } from './permissions.js';
 import { elapsed } from '../status/elapsed.js';
 import { helpText } from './help.js';
 import { Input } from '../input/Input.js';
@@ -23,11 +28,13 @@ import { markdown } from '../transcript/markdown.js';
 import { chooseModel } from './model-choice.js';
 import { coordinationText } from './peers.js';
 import { ScrollPage } from '../ScrollPage.js';
-import { pageStart } from '../scroll-page-layout.js';
+import { pageStart, pageTop } from '../scroll-page-layout.js';
 import type { PagePosition } from '../scroll-page-layout.js';
+import { useFrame } from '../terminal/mouse.js';
 import { piped } from '../theme.js';
 import { usePicker } from './usePicker.js';
 import { wrapSourceLines } from '../wrap.js';
+import type { WrappedLines } from '../wrap.js';
 
 export function useCommandViews({
   coordinator,
@@ -86,6 +93,38 @@ export function useCommandViews({
     setPageScroll(pageStart);
     setView(next);
   };
+
+  /** the open permissions page, which follows the live session: a later report from the runtime replaces its text. */
+  const permissionsOpen = useRef<View | undefined>(undefined);
+
+  /** the last restart warning: its page and lines, the rows frames have shown at one width and the lines shown in full. */
+  const restartWarning = useRef<
+    | {
+        page: View;
+        lines: readonly WarningLine[];
+        rows?: { width: number; seen: Set<number> };
+        shown: Set<number>;
+      }
+    | undefined
+  >(undefined);
+
+  const permissions = permissionsPage(coordinator.snapshot);
+
+  // through setView, which keeps the scroll position, and also while a request covers the page
+  useEffect(() => {
+    const shown = viewRef.current;
+
+    if (
+      shown !== permissionsOpen.current ||
+      shown.kind !== 'page' ||
+      shown.text === permissions
+    )
+      return;
+
+    const next = { ...shown, text: permissions };
+    permissionsOpen.current = next;
+    setView(next);
+  }, [permissions]);
 
   const [leaving, leavingRef, setLeaving] = useLiveState<string | undefined>(
     undefined,
@@ -222,7 +261,8 @@ export function useCommandViews({
   const executeCommand = async (
     { name, argument }: WitchCommand,
     active: () => boolean,
-  ): Promise<boolean> => {
+    seen: WarningSeen,
+  ): Promise<CommandResult> => {
     switch (name) {
       case 'new':
         await leave(() => coordinator.newConversation(argument || undefined));
@@ -335,6 +375,21 @@ export function useCommandViews({
         break;
       }
 
+      case 'permissions': {
+        const page: View = {
+          kind: 'page',
+          title: 'Permissions',
+          text: permissionsPage(coordinator.snapshot),
+          // a path is shown as it is, and Markdown would read `a*b*c` as emphasis
+          styled: true,
+        };
+
+        permissionsOpen.current = page;
+        openPage(page);
+
+        break;
+      }
+
       case 'review':
         return coordinator.review(argument);
 
@@ -362,11 +417,30 @@ export function useCommandViews({
 
         break;
 
-      case 'restart':
-        batches.cancel(false);
-        onRestart?.();
+      case 'restart': {
+        // the running /restart leads the commands that never ran
+        const [, ...dropped] = batches.cancel(false);
+        const stopping = stoppedByRestart(coordinator.snapshot);
+
+        if (onRestart && stopping.some(({ run }) => !seen.runs.has(run))) {
+          const lines = restartWarningLines(stopping, [
+            ...seen.unreported,
+            ...dropped,
+          ]);
+
+          const page: View = {
+            kind: 'page',
+            title: 'Restart',
+            text: lines.map(({ text }) => text).join('\n'),
+            styled: true,
+          };
+
+          restartWarning.current = { page, lines, shown: new Set() };
+          openPage(page);
+        } else onRestart?.();
 
         break;
+      }
 
       case 'exit':
         batches.cancel(false);
@@ -407,8 +481,25 @@ export function useCommandViews({
     }
   };
 
-  const submit = (input: readonly WitchCommand[]) =>
-    batches.submit(input, executeCommand, canNavigate);
+  /** a /restart is judged by what frames had shown of the last warning when it was sent, since a frame can show that page before a queued repeat runs. */
+  const submit = (input: readonly WitchCommand[]) => {
+    const warning = restartWarning.current;
+    const seen: WarningSeen = { runs: new Set(), unreported: new Set() };
+
+    warning?.lines.forEach((line, index) => {
+      const shown = warning.shown.has(index);
+
+      if ('run' in line && shown) seen.runs.add(line.run);
+
+      if (line.command && !shown) seen.unreported.add(line.command);
+    });
+
+    batches.submit(
+      input,
+      (command, active) => executeCommand(command, active, seen),
+      canNavigate,
+    );
+  };
 
   const command = (name: CommandName) => submit([{ name, argument: '' }]);
 
@@ -474,7 +565,113 @@ export function useCommandViews({
         { coversRequest: modelsOnly, coversChoice: modelsOnly },
       ),
     submit,
+    /** records what a frame shows of a restart warning, so what a request, another view or the page's edge hides never counts. */
+    drew: (
+      shown: View,
+      lines: WrappedLines,
+      width: number,
+      scroll: PagePosition,
+      height: number,
+    ) => {
+      const warning = restartWarning.current;
+
+      if (warning?.page !== shown) return;
+
+      // rows number one wrapping: kept while a request covers the page, started over at another width
+      if (warning.rows?.width !== width)
+        warning.rows = { width, seen: new Set() };
+
+      for (const line of shownLines(lines, scroll, height, warning.rows.seen))
+        warning.shown.add(line);
+    },
   };
+}
+
+/**
+ * the running brews and familiars a restart stops, each with what identifies its run: a brew's snapshot entry, which a
+ * replacement under the same id never shares, and a familiar's start row.
+ */
+function stoppedByRestart({
+  backgroundCommands,
+  subagents,
+}: Coordinator['snapshot']): { run: unknown; label: string }[] {
+  return [
+    ...backgroundCommands.map((brew) => ({
+      run: brew,
+      label: `brew ${oneLine(brew.description)}`,
+    })),
+    ...subagents
+      .filter(({ status }) => status === 'running')
+      .map(({ rows, name }) => ({
+        run: rows.start,
+        label: `familiar ${oneLine(name)}`,
+      })),
+  ];
+}
+
+/** a line of the restart warning's page, with the run it names or the dropped command it shows. */
+interface WarningLine {
+  text: string;
+  run?: unknown;
+  command?: WitchCommand;
+}
+
+/** what frames had shown of a restart warning: the runs a repeated /restart counts for, and the dropped commands it still owes a report. */
+interface WarningSeen {
+  runs: Set<unknown>;
+  unreported: Set<WitchCommand>;
+}
+
+/** the restart warning's page, shown as written: what a restart stops, how to go ahead and the commands it dropped. */
+function restartWarningLines(
+  stopping: readonly { run: unknown; label: string }[],
+  dropped: readonly WitchCommand[],
+): WarningLine[] {
+  return [
+    { text: 'A restart stops this running work:' },
+    ...stopping.map(({ run, label }) => ({ text: `  ${label}`, run })),
+    { text: '' },
+    {
+      text: 'To go ahead, close this page and run /restart again. It warns again for a brew or familiar this page has not shown.',
+    },
+    ...(dropped.length
+      ? [
+          { text: '' },
+          { text: 'These commands did not run:' },
+          // as typed, less terminal controls. only a command's first line is indented: a copy would carry any other indent into the argument
+          ...dropped.flatMap((command) =>
+            plain(commandText(command))
+              .split(/\r\n?|\n/)
+              .map((text, line) => ({
+                text: line ? text : `  ${text}`,
+                command,
+              })),
+          ),
+        ]
+      : []),
+  ];
+}
+
+/** adds the rows a frame shows of a page to `seen`, and returns the lines whose every row has been seen. */
+function shownLines(
+  lines: WrappedLines,
+  scroll: PagePosition,
+  height: number,
+  seen: Set<number>,
+): number[] {
+  const count = lines.reduce((rows, line) => rows + line.length, 0);
+  const top = pageTop(lines, scroll, count, height);
+
+  for (let row = top; row < Math.min(count, top + height); row++) seen.add(row);
+
+  let next = 0;
+
+  return lines.flatMap((line, index) => {
+    const first = next;
+    next += line.length;
+
+    return line.every((_, part) => seen.has(first + part)) ? [index] : [];
+  });
 }
 
 function pageContent(
@@ -560,6 +757,8 @@ export function CommandView({
 
   const pageRows =
     bodyHeight - pageHeading - pageHint - Number(bodyHeight >= 4);
+
+  useFrame(() => views.drew(view, pageLines, bodyWidth, pageScroll, pageRows));
 
   const page = (
     <ScrollPage

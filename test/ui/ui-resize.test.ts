@@ -279,7 +279,13 @@ for (const [mode, expected] of [
       mode === 'recovery'
         ? {
             phase: 'recovery',
-            recovery: { kind: 'pending', paths: [], root: '/m', diff: detail },
+            recovery: {
+              kind: 'pending',
+              identity: 'shown',
+              paths: [],
+              root: '/m',
+              diff: detail,
+            },
           }
         : { requests: [request] },
     );
@@ -314,7 +320,7 @@ for (const [mode, expected] of [
 
 for (const [mode, expected, nextWord] of [
   ['approval', 'word0261', 'word0262'],
-  ['transcript', 'word0331', 'word0332'],
+  ['transcript', 'word0351', 'word0352'],
 ] as const) {
   test(`${mode} diff positions ignore gutters and padding inside a wrapped source line`, async () => {
     const code = Array.from(
@@ -392,7 +398,7 @@ for (const covered of [false, true]) {
       ui.stdin.write('\u001b[6~');
 
       await until('shell command explanation', () =>
-        first().startsWith('finishes, unless the agent'),
+        first().startsWith('sandbox, and the agent then replies'),
       );
 
       const before = first();
@@ -418,7 +424,7 @@ for (const covered of [false, true]) {
         coordinator.publish({ requests: [] });
       }
 
-      await until('narrow paragraph', () => first() === 'agent finishes,');
+      await until('narrow paragraph', () => first() === 'without a sandbox,');
 
       assert.ok(
         ui
@@ -568,7 +574,7 @@ for (const [columns, rows, toolRows] of [
 test('a short terminal shows a command error instead of the gap below the tool window', async () => {
   const { app } = fake({
     error:
-      "nonexistent is not installed. Run pnpm install in Witch's checkout, and sign in through its native CLI once.",
+      'nonexistent is not installed. See Install in the Witch README to restore the agent and sign in.',
   });
 
   const ui = show(

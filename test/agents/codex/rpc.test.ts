@@ -265,12 +265,9 @@ test('a sparse notification after an account switch updates the new account in w
 
     const probe = probeAccountUsage(rpc, latest);
 
-    await write(
-      child,
-      rpc,
-      Buffer.from(
-        '{"id":2,"result":{"accountId":"new","rateLimits":{"primary":{"usedPercent":7,"windowDurationMins":60}}}}\n',
-      ),
+    child.stdout.emit(
+      'data',
+      '{"id":2,"result":{"accountId":"new","rateLimits":{"primary":{"usedPercent":7,"windowDurationMins":60}}}}\n',
     );
 
     const probed = await probe;
@@ -283,12 +280,9 @@ test('a sparse notification after an account switch updates the new account in w
 
     const funded = probeAccountUsage(rpc, probed);
 
-    await write(
-      child,
-      rpc,
-      Buffer.from(
-        '{"id":3,"result":{"accountId":"new","rateLimits":{"credits":{"hasCredits":true,"unlimited":false,"balance":"9"}}}}\n',
-      ),
+    child.stdout.emit(
+      'data',
+      '{"id":3,"result":{"accountId":"new","rateLimits":{"credits":{"hasCredits":true,"unlimited":false,"balance":"9"}}}}\n',
     );
 
     assert.equal((await funded).creditBalance?.amount, '9');

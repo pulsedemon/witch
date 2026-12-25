@@ -15,7 +15,7 @@ import {
 } from '../../../src/core/repository/shared-rebuild.js';
 import { openLocked } from '../../../src/persistence/lock.js';
 import { git } from '../../fixtures/git.js';
-import { merged } from '../../fixtures/merged.js';
+import { merged, refreshStep } from '../../fixtures/merged.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { within } from '../../fixtures/within.js';
@@ -123,7 +123,7 @@ test('a waiting process retains the failed attempt after a later rebuild succeed
   const joined = await waiter.result;
   assert.equal(joined.error, failed.error);
   assert.deepEqual(joined.calls, []);
-  assert.deepEqual(failed.calls, [['install', '--frozen-lockfile'], ['build']]);
+  assert.deepEqual(failed.calls.map(refreshStep), ['install', 'build']);
 });
 
 test('cancelling a waiter leaves the builder running and reports the original reason', async () => {
@@ -145,7 +145,7 @@ test('cancelling a waiter leaves the builder running and reports the original re
   assert.equal(result.text, rebuilt);
   assert.equal((await later.result).text, rebuilt);
   assert.deepEqual((await later.result).calls, []);
-  assert.deepEqual(result.calls, [['install', '--frozen-lockfile'], ['build']]);
+  assert.deepEqual(result.calls.map(refreshStep), ['install', 'build']);
 });
 
 test('an interrupted builder publishes interruption to its waiter', async () => {
@@ -383,7 +383,7 @@ test('failed attempt setup removes its receipt and permits another rebuild', asy
 });
 
 for (const mode of ['state', 'all', 'unpublished', 'all-unpublished'])
-  test(`a ${mode} removal failure releases waiters and permits a fresh attempt after recovery`, async () => {
+  test(`a removal failure releases waiters and permits a fresh attempt after recovery (${mode})`, async () => {
     const root = await scratch('witch-rebuild-removal-');
     const state = join(root, 'witch-rebuild.json');
     const sample = await open(join(root, 'sample'), 'w');
@@ -552,7 +552,7 @@ for (const mode of ['state', 'all', 'unpublished', 'all-unpublished'])
   });
 
 for (const point of ['initial', 'completion', 'receipt', 'lifetime'])
-  test(`a ${point} close failure preserves the operation error and releases every descriptor`, async () => {
+  test(`a close failure preserves the operation error and releases every descriptor (${point})`, async () => {
     const root = await scratch('witch-rebuild-close-');
     const actual = files.open;
     const handles: FileHandle[] = [];
@@ -714,7 +714,7 @@ for (const outcome of ['failure', 'cancel', 'success'])
           install,
           'main',
           async (_, args) => {
-            if (args[0] === 'build') {
+            if (args[2] === 'exec') {
               if (outcome === 'failure') throw reason;
 
               if (outcome === 'cancel') {

@@ -9,7 +9,10 @@ import { quote } from '../../src/shell.js';
 import { killFixtureGroup } from './shell-gate.js';
 
 /** EOF on an inherited pipe can precede the lock's final close. watch the guard itself, even after a release. */
-export function watchGuard(cwd: string) {
+export function watchGuard(
+  cwd: string,
+  matches = (child: ChildProcess) => child.spawnargs[2] === lockGuard,
+) {
   let guard: ChildProcess | undefined;
   const exit = Promise.withResolvers<void>();
 
@@ -19,7 +22,7 @@ export function watchGuard(cwd: string) {
       options: { cwd?: string };
     };
 
-    if (options.cwd !== cwd || child.spawnargs[2] !== lockGuard) return;
+    if (options.cwd !== cwd || !matches(child)) return;
 
     unsubscribe('tracing:child_process.spawn:start', observe);
     guard = child;

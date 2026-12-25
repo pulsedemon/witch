@@ -1,7 +1,12 @@
 import { nativeExecutable } from '../../agents/executable.js';
 import { checkLocalConnection } from '../../agents/local/connection.js';
+import { coldRefusals } from '../../agents/local/load.js';
 import { localHost, type MemoryPressure } from '../../agents/local/host.js';
-import { localFamilies, localServer } from '../../agents/local/models.js';
+import {
+  localFamilies,
+  localListWait,
+  localServer,
+} from '../../agents/local/models.js';
 import {
   checkOpencodeConnection,
   opencodeConnected,
@@ -29,8 +34,6 @@ interface FamiliarOnlyRuntime {
   restriction: string;
   /** what a run on it costs, for a route's reason. */
   cost: string;
-  /** takes work only by name or by a `/delegation` rule, never by automatic placement, a capacity shift or a review seat. */
-  explicit?: true;
 }
 
 const familiarOnlyRuntimes: readonly FamiliarOnlyRuntime[] = [
@@ -40,7 +43,7 @@ const familiarOnlyRuntimes: readonly FamiliarOnlyRuntime[] = [
     models: openrouter.models,
     latest: opencodeFamilies,
     unconnected:
-      'OpenRouter is not connected; run `pnpm exec opencode auth login`',
+      'OpenRouter is not connected. See Install in the Witch README to sign in.',
     checking:
       'the OpenRouter connection check has not finished; route again shortly',
     restriction: openrouter.restriction,
@@ -56,8 +59,6 @@ const familiarOnlyRuntimes: readonly FamiliarOnlyRuntime[] = [
     checking: 'the LM Studio check has not finished; route again shortly',
     restriction: lmstudio.restriction,
     cost: `local uses LM Studio at ${localServer} without a hosted account`,
-    // a local model is slower and weaker than a hosted one, so it never takes work the user didn't send it
-    explicit: true,
   },
 ];
 
@@ -65,15 +66,21 @@ const familiarOnlyRuntimes: readonly FamiliarOnlyRuntime[] = [
 export interface Connections {
   readonly opencode?: boolean;
   readonly local?: readonly string[];
+  /** per-model refusals recorded before launch. */
+  readonly localRefused?: Readonly<Record<string, string>>;
   readonly localPressure?: MemoryPressure;
 }
 
+/** `lookup` asks for the cold launch check that only an automatic cheap investigation reads. */
 export async function checkConnections(
   signal?: AbortSignal,
+  lookup = true,
 ): Promise<Connections> {
   // Give the optional probe its own budget starting alongside discovery.
   const deadline = AbortSignal.timeout(500);
   const wait = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  // discovery and the cold-launch check share one budget, so a stalled CLI can't hold back the OpenRouter result
+  const budget = AbortSignal.timeout(localListWait);
 
   const pressure = interruptibleRead(
     () => localHost.pressure(wait),
@@ -82,12 +89,32 @@ export async function checkConnections(
 
   const [opencode, local] = await Promise.all([
     checkOpencodeConnection(signal).catch(() => false),
-    checkLocalConnection(signal).catch(() => []),
+    checkLocalConnection(signal).catch(() => ({
+      models: [],
+      refused: {},
+      cold: [],
+    })),
   ]);
 
-  const localPressure = local?.length ? await pressure : undefined;
+  const localPressure = local?.models.length ? await pressure : undefined;
 
-  return { opencode, local, localPressure };
+  const cold =
+    lookup && localPressure === 'normal'
+      ? (local?.cold.filter((id) => id === localFamilies.coder) ?? [])
+      : [];
+
+  return {
+    opencode,
+    local: local?.models,
+    localRefused: local && {
+      ...local.refused,
+      ...(await coldRefusals(
+        cold,
+        signal ? AbortSignal.any([signal, budget]) : budget,
+      )),
+    },
+    localPressure,
+  };
 }
 
 /** OpenRouter remembers a positive check. LM Studio may have stopped or changed models since the last one. */
@@ -125,7 +152,6 @@ export function allowlistCatalog(runtime: string): Catalog {
     ),
     latest: Object.fromEntries(listed.map(({ id, latest }) => [id, latest])),
     familiarOnly: listed.map(({ id }) => id),
-    explicitOnly: listed.filter(({ explicit }) => explicit).map(({ id }) => id),
   };
 }
 
@@ -193,6 +219,7 @@ export function routingView(
 
   const catalog: Catalog = {
     localPressure: connected.localPressure,
+    localRefused: connected.localRefused,
     models: [
       ...snapshot.models,
       ...familiarOnly.flatMap(({ id: agent, models }) =>
@@ -213,7 +240,6 @@ export function routingView(
       ),
     },
     familiarOnly: familiarOnly.map(({ id }) => id),
-    explicitOnly: pinned.filter(({ explicit }) => explicit).map(({ id }) => id),
     unavailable: Object.fromEntries(
       pinned
         .filter((runtime) => !offered(runtime))

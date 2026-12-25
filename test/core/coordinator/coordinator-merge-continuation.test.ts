@@ -83,6 +83,17 @@ async function merging(
   return { ...s, reads, claim, deliver, turns };
 }
 
+const backstop = [
+  /when its base is the repository's default branch and --ownership reports its repository as owned or member/,
+  /--json title,body,mergeCommit,mergedAt/,
+  /that is still open and that hasn't been reopened since this pull request merged/,
+  /all its commit messages with gh api graphql --paginate over the pull request's commits connection, and the merge commit's message with gh api repos\/<owner>\/<repo>\/commits\/<mergeCommit oid>/,
+  /read the change this pull request landed on the default branch: the merge commit's change, or for a rebase merge every commit it landed, ending at the merge commit\. Close the issue only when that change resolves it and the default branch's current tip still resolves it/,
+  /skip the comment only when one already cites that merge commit and the change that resolves the issue; otherwise comment citing both\. Either way, confirm the issue closed; if it is still open, recheck immediately before closing it that it hasn't been reopened since this pull request merged, and skip the close if it has/,
+  /When its base is another branch, read its title, description and commit messages the same way and name the still-open issues its change resolves; when you still claim and may maintain its parent pull request, and that parent is open with a published head that still resolves them, carry them into the parent's description first, even in a turn that otherwise only releases\. Otherwise report them as pending references that parent's description must carry/,
+  /Leave every other mentioned issue unchanged/,
+];
+
 test('a merge of a claimed pull request starts one turn while the claim holds other work', async (t) => {
   const s = await merging(t, [closed, other]);
   await s.deliver();
@@ -97,6 +108,13 @@ test('a merge of a claimed pull request starts one turn while the claim holds ot
   );
 
   assert.match(turn!.prompt, /Don't merge pull requests/);
+
+  for (const clause of backstop) assert.match(turn!.prompt, clause);
+
+  assert.ok(
+    turn!.prompt.search(/--json title,body,mergeCommit,mergedAt/) <
+      turn!.prompt.search(/Continue only work the user already authorized/),
+  );
 
   assert.match(
     turn!.prompt,
@@ -178,7 +196,19 @@ test('a sole opened PR waits for its brew and gets one release turn after merge'
   s.x.a.onSend = async (prompt) => {
     if (!prompt.startsWith(prefix)) return;
 
-    assert.match(prompt, /This turn only releases finished work/);
+    assert.match(
+      prompt,
+      /Beyond those steps, this turn only releases finished work/,
+    );
+
+    assert.doesNotMatch(prompt, /This turn only releases/);
+
+    for (const clause of backstop) assert.match(prompt, clause);
+
+    assert.ok(
+      prompt.search(/--json title,body,mergeCommit,mergedAt/) <
+        prompt.search(/Beyond those steps/),
+    );
 
     assert.doesNotMatch(
       prompt,
@@ -278,6 +308,7 @@ test('a side PR closed outside the watcher releases only its exclusive reference
     if (!prompt.startsWith(prefix)) return;
 
     assert.match(prompt, /This turn only releases finished work/);
+    assert.doesNotMatch(prompt, /mergeCommit|Close the issue/);
 
     const [, instruction] = prompt.split(
       `selectively release these exact references from claim ${opened.claim.id}: `,

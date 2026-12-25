@@ -269,7 +269,7 @@ test(
       cleanup,
       first.prefix,
       f.root,
-      `--recommend https://github.com/acme/queue/issues/17 --selection ${chosen.selection.ticket.id} --summary 'Issue 17'`,
+      `--recommend ${issue(17)} --selection ${chosen.selection.ticket.id} --summary 'Issue 17' --runner-up ${issue(18)} --runner-up ${issue(19)}`,
     ).result;
 
     assert.equal(recommendation.outcome.kind, 'claimed');
@@ -281,6 +281,7 @@ test(
     waiting.poll();
     const ready = await granted(waiting.result);
     assert.equal(ready.selection.ticket.id, queuedSecond!.id);
+    assert.deepEqual(ready.ranking, [issue(18), issue(19)]);
 
     assert.deepEqual(
       ready.snapshot.peers.find((peer) => peer.claim)?.claim?.references,
@@ -293,6 +294,8 @@ test(
     last.poll();
     const final = await granted(last.result);
     assert.equal(final.selection.ticket.id, queuedThird!.id);
+    // the second session holds issue 18 by now
+    assert.deepEqual(final.ranking, [issue(19)]);
     await third.recommend(final.selection.ticket.id, 19);
     await third.finish();
 
@@ -731,6 +734,55 @@ test('selection commands validate bindings and action-specific arguments before 
         aliases: ['task:alias'],
       },
     },
+  );
+
+  assert.deepEqual(
+    action([
+      '--recommend',
+      'task:chosen',
+      '--selection',
+      ticket,
+      '--summary',
+      'Chosen task',
+      '--alias',
+      'task:alias',
+      '--runner-up',
+      'task:second',
+      '--runner-up',
+      issue(18),
+    ]),
+    {
+      kind: 'recommend',
+      selection: ticket,
+      input: {
+        reference: 'task:chosen',
+        summary: 'Chosen task',
+        aliases: ['task:alias'],
+      },
+      runnersUp: ['task:second', issue(18)],
+    },
+  );
+
+  assert.throws(
+    () => action(['--select-next', turn, '--runner-up', 'task:x']),
+    /--runner-up requires --recommend/,
+  );
+
+  assert.throws(
+    () =>
+      action([
+        '--recommend',
+        'task:x',
+        '--selection',
+        ticket,
+        '--summary',
+        'X',
+        ...Array.from({ length: 31 }, (_, index) => [
+          '--runner-up',
+          `task:${index}`,
+        ]).flat(),
+      ]),
+    /Rank at most 30 runners-up/,
   );
 
   for (const invalid of [

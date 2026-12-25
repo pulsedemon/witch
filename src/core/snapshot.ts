@@ -19,6 +19,7 @@ export interface TimedSubagent extends Subagent {
 
 export interface Snapshot {
   phase: Phase;
+  cleaningTitle?: 'rebuilding' | 'setting upstream';
   /** when the current or last uninterrupted working period began, in epoch milliseconds. */
   activityStartedAt: number;
   conversation?: Conversation;
@@ -47,7 +48,7 @@ export interface Snapshot {
   skills: readonly Skill[];
   /** the session's familiars and Witch's own reviewers in the order first listed; a turn drops the finished ones except plan reviews. */
   subagents: readonly TimedSubagent[];
-  /** the live session's running background commands, which Witch calls brews, in start order. */
+  /** the live session's running background commands in start order. `brews` picks the ones Witch shows as brews. */
   backgroundCommands: readonly BackgroundCommand[];
   agents: readonly { id: string; label: string; installed: boolean }[];
   native?: SessionInfo;
@@ -72,7 +73,7 @@ export interface Snapshot {
   reasonedAt?: number;
   /** a Witch-started turn answering peer requests holds the phase. */
   answering?: boolean;
-  /** Witch is admitting, running or reconciling a turn it started itself: a peer answer, a repair or review feedback. */
+  /** Witch is running work it started itself: a peer answer, a review, a repair, review feedback, a merge continuation or a usage switch. */
   automatic?: boolean;
   /** a Witch-started turn handling review feedback holds the phase. */
   reviewing?: boolean;
@@ -81,6 +82,10 @@ export interface Snapshot {
 }
 
 export interface Recovery {
+  /** identifies the pending edits or the main commit used for a conflict preview. */
+  identity?: string;
+  discardOnly?: boolean;
+  confirmDiscard?: boolean;
   kind: 'pending' | 'conflict';
   /** the conflicting paths; empty when the conflict has no single path. */
   paths: string[];
@@ -143,4 +148,12 @@ export function waitWhile(
       resolve();
     });
   });
+}
+
+export function holdsForNativeRun({
+  phase,
+  nativeRunning,
+  sourceReserved,
+}: Snapshot): boolean {
+  return phase === 'idle' && (!!nativeRunning || !!sourceReserved);
 }

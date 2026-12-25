@@ -16,6 +16,7 @@ import {
   brief,
   committedReference,
   correctionPrompt,
+  findingsDelivery,
   findingsResend,
   parseFileReview,
   parseFindings,
@@ -279,6 +280,36 @@ test('the verification diff includes deletions and leaves unchanged targets out'
   assert.equal(await reviewDiff(before, before, t.signal), '');
 });
 
+test('the verification diff cuts a very long unchanged line and keeps the changed ones', async (t) => {
+  const long = 'x'.repeat(1_050_000);
+
+  const diff = await reviewDiff(
+    { 'plan.md': `${long}\nold\n` },
+    { 'plan.md': `${long}\nnew\n` },
+    t.signal,
+  );
+
+  assert.ok(diff.length < 20_000);
+
+  assert.ok(
+    diff.includes(
+      `\n ${'x'.repeat(16_384)} … [1033616 more unchanged characters]\n-old\n+new\n`,
+    ),
+  );
+
+  // a line the marker would not shorten stays whole, and so does a changed line of any length
+  const edge = ` ${'y'.repeat(16_390)}`;
+  const changed = 'z'.repeat(40_000);
+
+  const kept = await reviewDiff(
+    { 'plan.md': `${edge.slice(1)}\n${changed}\n` },
+    { 'plan.md': `${edge.slice(1)}\n${changed}!\n` },
+    t.signal,
+  );
+
+  assert.ok(kept.includes(`\n${edge}\n-${changed}\n+${changed}!\n`));
+});
+
 test('an interrupted large replacement stops the verification diff', async (t) => {
   const text = (prefix: string) =>
     Array.from({ length: 4000 }, (_, index) => `${prefix} ${index}\n`).join('');
@@ -429,7 +460,14 @@ test('the verifier requests a resend when a findings-only reply omits its verdic
 
   assert.equal(resend('other', reply), undefined);
   assert.equal(resend(undefined, reply), undefined);
-  assert.match(resend('routed', reply)!, /"verdicts"/);
+  const prompt = resend('routed', reply)!;
+  assert.match(prompt, /"verdicts"/);
+
+  assert.match(
+    prompt,
+    /tool when you have it and it acknowledges the call, and otherwise as the fenced block/,
+  );
+
   assert.equal(resend('routed', reply), undefined);
 
   assert.equal(
@@ -628,6 +666,7 @@ test('verification brief carries the checked text, correction diff, blockers and
 
   assert.match(diffed, /^- plan\.md$/m);
   assert.match(diffed, /^- docs\/b\.md$/m);
+  assert.ok(diffed.includes(findingsDelivery));
   assert.match(diffed, /^````diff\n@@ -1 \+1,2 @@\n-a\n\+b\n\+```\n````$/m);
 
   assert.match(
@@ -700,7 +739,7 @@ test('both briefs show the requester-supplied patch and condition blockers on ca
 
     assert.match(
       text,
-      /Mark a finding blocking only when the target text would mislead or act wrongly and the outgoing change[^\n]* introduces the defect or makes it worse, even on an unchanged line\. Report every other real defect as non-blocking\. Say what edit causes each blocker in its summary\./,
+      /Mark a finding blocking only when the target text or an interaction with another file would mislead or act wrongly and the outgoing change[^\n]* introduces the defect or makes it worse, even on an unchanged line\. Report every other real defect as non-blocking\. Say what edit causes each blocker in its summary\./,
     );
   }
 
@@ -748,6 +787,120 @@ test('both briefs show the requester-supplied patch and condition blockers on ca
       /Outgoing patch supplied by the requester|Report a new blocker only when/,
     );
   }
+});
+
+test('a brief leaves staged targets out, whatever their length, and keeps every other target inline', () => {
+  const outgoingPatch = 'diff --git a/pkg/a.ts b/pkg/a.ts\n';
+
+  const input = (length: number) => ({
+    texts: { 'a.ts': 'x\n'.repeat(length), 'b.md': 'alpha\nbeta' },
+    known: [],
+    outgoingPatch,
+    citationDirectory: 'pkg',
+  });
+
+  const mixed = brief({ ...input(10), staged: ['a.ts'] });
+
+  assert.equal(
+    mixed.length,
+    brief({ ...input(100_000), staged: ['a.ts'] }).length,
+  );
+
+  assert.ok(
+    mixed.includes(
+      'The complete frozen text of each target listed next is the file at that path under "pkg" in the working directory. That file is the only source for it. Use the listed path in findings. Line numbers count from the file\'s first line.\n- a.ts\n\nThe blocks below hold the complete frozen text of the other targets and are the only source for it.',
+    ),
+  );
+
+  assert.ok(!mixed.includes('x\nx\n'));
+
+  assert.ok(
+    mixed.includes(
+      '\nb.md\n```\nalpha\nbeta\n```\nTarget has no final newline.\n',
+    ),
+  );
+
+  assert.ok(
+    mixed.includes(
+      'Outgoing patch supplied by the requester. It is the outgoing change. Use it to judge cause, and to see what changed in the targets read from files.\n```diff\n',
+    ),
+  );
+
+  assert.ok(
+    mixed.includes(
+      '\nReview the full text of every target shown in a block. In each target read from a file, review what the outgoing patch and any mechanical correction change in it. Read the file for the text around each change and for unchanged text a change depends on or affects.\n',
+    ),
+  );
+
+  const all = brief({ ...input(10), staged: ['a.ts', 'b.md'] });
+
+  assert.ok(
+    all.includes(
+      'The complete frozen text of each target is the file at its listed path under "pkg" in the working directory.',
+    ),
+  );
+
+  assert.ok(all.includes('\nTarget b.md has no final newline.\n'));
+  assert.ok(!all.includes('alpha'));
+  assert.ok(!all.includes('The blocks below'));
+  assert.ok(all.includes('\nIn each target read from a file, review what'));
+  // with no target left out
+  const inline = brief(input(10));
+
+  assert.ok(
+    inline.includes(
+      "\nThe blocks below hold the complete frozen target text and are the only source for it. Use the path above each block in findings. Line numbers count from each block's first line. Judging cause includes checking whether changes in the patch outside the targets break interactions with already-published code. Read other files for context.\n",
+    ),
+  );
+
+  assert.ok(inline.includes(`\na.ts\n\`\`\`\n${'x\n'.repeat(10)}\`\`\`\n`));
+
+  assert.ok(
+    inline.includes(
+      'Outgoing patch supplied by the requester. Use it only to judge cause.\n```diff\n',
+    ),
+  );
+
+  assert.ok(inline.includes('\nReview the full text of every file.\n'));
+  assert.ok(!inline.includes('is the file at'));
+});
+
+test('a brief of a split round shows its own targets and names the files of the rest', () => {
+  const texts = { 'a.ts': 'x\n', 'b.md': 'alpha\nbeta', 'c.ts': 'y\n' };
+  const input = { texts, known: [], citationDirectory: '', workingTree: true };
+  const one = brief({ ...input, part: ['a.ts'] });
+
+  assert.ok(
+    one.includes(
+      "The complete frozen text of each target listed next is the file at that path in the working directory. That file is the only source for it. Use the listed path in findings. Line numbers count from the file's first line.\n- b.md\n- c.ts\nTarget b.md has no final newline.\n\nThe blocks below hold the complete frozen text of the other targets and are the only source for it.",
+    ),
+  );
+
+  assert.ok(one.includes('\na.ts\n```\nx\n```\n'));
+  assert.ok(!one.includes('alpha'));
+
+  assert.ok(
+    one.includes(
+      '\nReview the full text of every target shown in a block. Other reviewers of this round review the full text of the targets read from files. Read one when your review depends on it.\n',
+    ),
+  );
+
+  const blockers = [
+    { file: 'b.md', line: 1, blocking: true, summary: 's', correction: 'c' },
+  ];
+
+  const verifying = brief({
+    ...input,
+    part: ['a.ts'],
+    verification: { blockers, declined: [], diff: '' },
+  });
+
+  // a verifier judges every blocker, including one in a target it reads from a file
+  assert.ok(verifying.includes('is the file at that path'));
+  assert.ok(verifying.includes('\n1. b.md:1'));
+  assert.ok(!verifying.includes('Other reviewers of this round'));
+  // every target shown is the brief an unsplit round gets
+  assert.equal(brief({ ...input, part: Object.keys(texts) }), brief(input));
 });
 
 test('both the brief and the correction report mark a patch without a final newline', () => {
@@ -1044,7 +1197,15 @@ test('the correction instruction carries the rules and the report carries the fi
     /^Non-blocking\. Decline in one line each one that fails the bar above\. Fix each other one whose change is small and fits the review targets and the task's authorization\./m,
   );
 
-  assert.match(instruction, /search open and closed issues/);
+  assert.match(
+    instruction,
+    /first search open and closed issues in this repository by the files and symbols it cites as well as its wording, and reuse a match, reopening a closed one whose defect recurs/,
+  );
+
+  assert.match(
+    instruction,
+    /Unmatched findings one change would fix together share one issue, as a checklist\./,
+  );
 
   assert.match(
     instruction,

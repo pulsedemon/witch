@@ -52,8 +52,6 @@ const askLocal = (
   });
 
 test('a local model takes read-only work by name or rule, without effort or a hosted account', () => {
-  assert.deepEqual(withLocal.catalog.explicitOnly, ['local']);
-
   for (const work of ['review', 'planning', 'investigation'] as const) {
     assert.deepEqual(
       askLocal({ work, named: { runtime: 'local', model: 'qwen' } }),
@@ -103,7 +101,7 @@ test('a local model takes read-only work by name or rule, without effort or a ho
     }),
     {
       refused:
-        'local runs only qwen/qwen4-35b-a3b, poolside/laguna-s-2.1 and qwen3.5-4b-mlx, the models Witch lists for LM Studio',
+        'local runs only qwen/qwen4-35b-a3b, poolside/laguna-s-2.1, qwen3.5-4b-mlx and qwen/qwen3-coder-next, the models Witch lists for LM Studio',
     },
   );
 });
@@ -178,7 +176,7 @@ test('an unpinned local rule follows discovery, but explicit choices never switc
     ),
     {
       refused:
-        'local runs only qwen/qwen4-35b-a3b, poolside/laguna-s-2.1 and qwen3.5-4b-mlx, the models Witch lists for LM Studio',
+        'local runs only qwen/qwen4-35b-a3b, poolside/laguna-s-2.1, qwen3.5-4b-mlx and qwen/qwen3-coder-next, the models Witch lists for LM Studio',
     },
   );
 });
@@ -200,7 +198,7 @@ test('a launch refusal overrides even a partial model listing', () => {
   );
 });
 
-test('no automatic placement, cheap tier, capacity shift or review seat lands on a local model', () => {
+test('hosted work stays hosted even when a usage window reads 100% without a refusal', () => {
   const full = (percent: number): AccountReading => ({
     limits: [{ window: '7D', percent, observedAt: now }],
   });
@@ -374,4 +372,325 @@ test('a small-only server supports lookups without silently taking a review', ()
         view,
       ),
   );
+});
+
+test('a low OpenRouter balance keeps both hosted reviewers, and a seat that runs out leaves the other reviewing alone', () => {
+  const accounts = {
+    claude: { limits: [{ window: '7D', percent: 60, observedAt: now }] },
+    codex: { limits: [{ window: '7D', percent: 10, observedAt: now }] },
+    opencode: {
+      limits: [],
+      creditBalance: { amount: '0.996', displayDecimals: 2, observedAt: now },
+    },
+  };
+
+  const hosted = askLocal({ work: 'review', accounts });
+  assert.ok('routes' in hosted);
+
+  assert.deepEqual(
+    hosted.routes.map((r) => r.runtime),
+    ['claude', 'codex'],
+  );
+
+  assert.match(hosted.dropped![0]!.reason, /less than \$1/);
+  const named = { runtime: 'opencode', model: 'z-ai/glm-5.3' };
+  const explicit = askLocal({ work: 'review', accounts, named });
+  assert.ok('routes' in explicit);
+  assert.deepEqual(explicit.routes, [{ ...named, reason: 'named explicitly' }]);
+  const exhausted = { limits: [], exhausted: [{ at: now, balance: null }] };
+
+  const funded = askLocal({
+    work: 'review',
+    accounts: {
+      ...accounts,
+      opencode: {
+        limits: [],
+        creditBalance: { amount: '1', displayDecimals: 2, observedAt: now },
+      },
+    },
+  });
+
+  assert.ok('routes' in funded);
+
+  assert.deepEqual(
+    funded.routes.map(({ runtime }) => runtime),
+    ['codex', 'opencode'],
+  );
+
+  const alone = askLocal({
+    work: 'review',
+    accounts: { ...accounts, claude: exhausted },
+  });
+
+  assert.ok('routes' in alone);
+
+  assert.deepEqual(
+    alone.routes.map((r) => [r.runtime, r.from, r.model]),
+    [['codex', undefined, 'gpt-6.1-sol']],
+  );
+
+  assert.deepEqual(
+    alone.folded?.map((r) => [r.runtime, r.from]),
+    [['codex', 'claude']],
+  );
+});
+
+test('only planning and investigations fall back to LM Studio after all hosted runtimes refuse usage', () => {
+  const exhausted = { limits: [], exhausted: [{ at: now, balance: null }] };
+  const accounts = { claude: exhausted, codex: exhausted, opencode: exhausted };
+
+  for (const work of ['planning', 'investigation'] as const) {
+    const result = askLocal({ work, accounts });
+    assert.ok('routes' in result, JSON.stringify(result));
+
+    assert.deepEqual(
+      result.routes.map((r) => r.model),
+      [qwen],
+    );
+  }
+
+  for (const work of ['review', 'implementation'] as const)
+    assert.ok('refused' in askLocal({ work, accounts }), work);
+
+  assert.ok(
+    'refused' in
+      askLocal({
+        work: 'planning',
+        accounts,
+        policy: { ...defaultPolicy, work: { planning: 'claude' } },
+      }),
+  );
+});
+
+test('a public sit-out keeps opencode when it is the only destination for a review rule', () => {
+  const exhausted = { limits: [], exhausted: [{ at: now, balance: null }] };
+
+  const result = askLocal({
+    work: 'review',
+    policy: { ...defaultPolicy, efforts: {}, work: { review: 'claude' } },
+    accounts: { claude: exhausted, codex: exhausted },
+    sitOut: ['opencode'],
+  });
+
+  assert.ok('routes' in result);
+
+  assert.deepEqual(
+    result.routes.map(({ runtime }) => runtime),
+    ['opencode'],
+  );
+});
+
+test('a review drops the seat of a runtime that ran out and never hands it to local', () => {
+  const result = askLocal({
+    work: 'review',
+    of: { runtime: 'claude', model: 'claude-opus-5-5' },
+    accounts: {
+      codex: { limits: [], exhausted: [{ at: now, balance: null }] },
+      opencode: {
+        limits: [],
+        creditBalance: { amount: '0.77', displayDecimals: 2, observedAt: now },
+      },
+    },
+  });
+
+  assert.ok('routes' in result);
+
+  assert.deepEqual(
+    result.routes.map(({ runtime, from }) => [runtime, from]),
+    [['claude', undefined]],
+  );
+
+  assert.deepEqual(
+    result.dropped?.map(({ runtime }) => runtime),
+    ['codex'],
+  );
+});
+
+test('a seat retry whose own runtime already reviews in the round is refused with the runtimes the round used', () => {
+  assert.deepEqual(
+    askLocal({
+      work: 'review',
+      retry: { seat: 'codex', used: ['codex', 'opencode'] },
+    }),
+    { refused: 'the round already used codex and opencode' },
+  );
+});
+
+test('a local model routes by its exact id or its alias when named or pinned', () => {
+  const coder = 'qwen/qwen3-coder-next';
+  const view = routingView(conversational, { local: [coder] }, () => true);
+
+  assert.deepEqual(
+    askLocal(
+      { work: 'review', named: { runtime: 'local', model: coder } },
+      view,
+    ),
+    {
+      routes: [{ runtime: 'local', model: coder, reason: 'named explicitly' }],
+    },
+  );
+
+  const pinned = askLocal(
+    {
+      work: 'investigation',
+      policy: {
+        ...defaultPolicy,
+        efforts: {},
+        work: { investigation: `local:${coder}` },
+      },
+    },
+    view,
+  );
+
+  assert.ok('routes' in pinned, JSON.stringify(pinned));
+
+  assert.deepEqual(
+    pinned.routes.map(({ runtime, model }) => ({ runtime, model })),
+    [{ runtime: 'local', model: coder }],
+  );
+
+  assert.deepEqual(
+    askLocal(
+      {
+        work: 'investigation',
+        policy: {
+          ...defaultPolicy,
+          efforts: {},
+          work: { investigation: 'local' },
+        },
+      },
+      view,
+    ),
+    {
+      refused:
+        'no suitable local model is available for investigation. Name a model or serve Qwen3.5 4B, Qwen4 35B or Laguna',
+    },
+  );
+
+  assert.deepEqual(resolve('local', 'coder', view.catalog), { model: coder });
+
+  for (const request of [
+    { named: { runtime: 'local', model: 'coder' } },
+    {
+      policy: {
+        ...defaultPolicy,
+        efforts: {},
+        work: { investigation: 'local:coder' },
+      },
+    },
+  ]) {
+    const aliased = askLocal({ work: 'investigation', ...request }, view);
+    assert.ok('routes' in aliased, JSON.stringify(aliased));
+
+    assert.deepEqual(
+      aliased.routes.map(({ runtime, model }) => ({ runtime, model })),
+      [{ runtime: 'local', model: coder }],
+    );
+  }
+});
+
+test('an automatic cheap lookup runs on Qwen3 Coder Next when a launch would accept it, and otherwise keeps its hosted route', () => {
+  const coder = 'qwen/qwen3-coder-next';
+  const reachable = { opencode: true, local: [coder, qwen] } as const;
+
+  const view = (connected: Partial<Parameters<typeof routingView>[1]>) =>
+    routingView(
+      conversational,
+      { ...reachable, localPressure: 'normal', ...connected },
+      () => true,
+    );
+
+  const lookup = (
+    request: Partial<Parameters<typeof route>[0]> = {},
+    connected: Partial<Parameters<typeof routingView>[1]> = {},
+  ) =>
+    askLocal(
+      { work: 'investigation', tier: 'cheap', ...request },
+      view(connected),
+    );
+
+  const ranOut = lookup({
+    accounts: {
+      local: { limits: [], exhausted: [{ at: now, balance: null }] },
+    },
+  });
+
+  assert.ok('routes' in ranOut, JSON.stringify(ranOut));
+
+  assert.deepEqual(
+    ranOut.routes.map(({ runtime }) => runtime),
+    ['opencode'],
+  );
+
+  for (const connected of [{}, { opencode: false }]) {
+    const decided = lookup({}, connected);
+    assert.ok('routes' in decided, JSON.stringify(decided));
+
+    assert.deepEqual(
+      decided.routes.map(({ runtime, model, reason }) => ({
+        runtime,
+        model,
+        reason,
+      })),
+      [
+        {
+          runtime: 'local',
+          model: coder,
+          reason:
+            'investigation at the cheap tier goes to local on Qwen3 Coder Next; local uses LM Studio at http://127.0.0.1:1234 without a hosted account',
+        },
+      ],
+    );
+  }
+
+  for (const [request, connected] of [
+    [{}, { localPressure: 'warning' }],
+    [{}, { localPressure: 'critical' }],
+    [{}, { localPressure: undefined }],
+    [{}, { local: [qwen] }],
+    [{}, { localRefused: { [coder]: 'LM Studio could not confirm it.' } }],
+    [
+      {
+        policy: {
+          ...defaultPolicy,
+          efforts: {},
+          families: { ...defaultPolicy.families, local: 'qwen' },
+        },
+      },
+      {},
+    ],
+    [{ work: 'planning' }, {}],
+  ] as const) {
+    const kept = lookup(request, connected);
+    assert.ok('routes' in kept, JSON.stringify(kept));
+
+    assert.deepEqual(
+      kept.routes.map(({ runtime }) => runtime),
+      ['opencode'],
+      JSON.stringify([request, connected]),
+    );
+  }
+
+  for (const request of [
+    { tier: 'standard' },
+    {
+      policy: {
+        ...defaultPolicy,
+        efforts: {},
+        work: { investigation: 'codex' },
+      },
+    },
+  ] as const) {
+    const kept = lookup(request);
+    assert.ok('routes' in kept, JSON.stringify(kept));
+
+    assert.ok(
+      kept.routes.every(({ runtime }) => runtime !== 'local'),
+      JSON.stringify(request),
+    );
+  }
+
+  const named = lookup({ named: { runtime: 'local', model: 'qwen' } });
+  assert.ok('routes' in named, JSON.stringify(named));
+  assert.equal(named.routes[0]?.model, qwen);
 });

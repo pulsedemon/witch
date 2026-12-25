@@ -14,6 +14,8 @@ import {
   stopDeadline,
 } from '../../../src/agents/shutdown.js';
 import type { AgentSession } from '../../../src/agents/types.js';
+import { callControl } from '../../../src/persistence/control.js';
+import type { ControlOutcome } from '../../../src/persistence/control.js';
 import {
   openReviewFile,
   snapshotTargets,
@@ -27,6 +29,7 @@ import {
   claudeRoute,
   codexRoute,
   gatedReview,
+  gatedReviewers,
   harness,
   settled,
   target,
@@ -476,7 +479,7 @@ test.for([
   'live steer',
   'replaced target',
 ] as const)(
-  'changed targets leave a historical artifact at dispatch for a %s',
+  'changed targets leave a historical artifact at dispatch (%s)',
   async (delivery, t) => {
     const { h, releaseReport } = await holdFileReview(t);
     const gate = new TurnGate();
@@ -666,6 +669,35 @@ test('a model switch during brief staging stops the review cleanly before launch
   }
 });
 
+test('a retained reviewer that never finishes releases the conversation after five minutes', async (t) => {
+  const { h, reviewing, workers } = await gatedReview(t, [codexRoute]);
+  const { name, pid, reportFile } = workers[0]!;
+  const { signal } = h.rounds[0]!;
+  const preserve = vi.spyOn(ReviewLifetime.prototype, 'preserve');
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+  try {
+    await h.coordinator.interrupt();
+    assert.equal(await reviewing, false);
+    vi.advanceTimersByTime(5 * 60_000 - 1);
+    assert.equal(signal.aborted, false);
+    process.kill(pid, 0);
+    vi.advanceTimersByTime(1);
+    assert.ok(signal.aborted);
+    await preserve.mock.results[0]!.value;
+  } finally {
+    vi.useRealTimers();
+    preserve.mockRestore();
+  }
+
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  const failure = `Review stopped: ${name} ended stopped: Witch's 5-minute review retention limit expired · killed by SIGTERM · report ${reportFile}`;
+  assert.ok(h.notices().includes(failure));
+  const previous = h.coordinator.snapshot.conversation!.id;
+  await h.coordinator.newConversation();
+  assert.notEqual(h.coordinator.snapshot.conversation!.id, previous);
+});
+
 test('a retained reviewer cannot preserve an unregistered wrapper from a later review', async (t) => {
   const { h, reviewing, workers } = await gatedReview(t, [claudeRoute]);
   const retained = workers[0]!;
@@ -683,6 +715,64 @@ test('a retained reviewer cannot preserve an unregistered wrapper from a later r
 
   await when(h.coordinator, () =>
     h.notices().includes(`File review received from ${retained.name}`),
+  );
+});
+
+test("a request after Escape stopped a review is admitted while its Codex reviewer still runs, and that reviewer's report still arrives", async (t) => {
+  const { h, registerRound } = await gatedReviewers(t, [codexRoute]);
+  const binding = await h.binding();
+  const replies: ControlOutcome[] = [];
+
+  h.claude.onSend = async (prompt) => {
+    if (prompt === 'Work' || prompt === 'Again')
+      replies.push(
+        await callControl(binding, { kind: 'review', files: 'plan.md' }),
+      );
+  };
+
+  const working = h.coordinator.send('Work');
+  const { workers } = await registerRound(1);
+  const worker = workers[0]!;
+  await h.coordinator.interrupt();
+  await working;
+  const gate = new TurnGate();
+  h.claude.gate = gate;
+  const again = h.coordinator.send('Again');
+  await gate.entered;
+
+  assert.match(
+    h.claude.inputs.at(-1)!.familiarReports!.join('\n'),
+    /^Outcome of \/review plan\.md:\nWitch ran \/review plan\.md: round 1 was stopped by an interruption/,
+  );
+
+  assert.equal(replies[1]?.kind === 'review' && replies[1].admitted, true);
+  process.kill(worker.pid, 0);
+  await h.coordinator.interrupt();
+  gate.open();
+  await again;
+
+  assert.ok(
+    h
+      .notices()
+      .includes('Witch did not run /review plan.md: the work was stopped'),
+  );
+
+  await worker.publish('completed', 'Clean.\n```json\n{"findings":[]}\n```');
+  await worker.exit();
+
+  await when(h.coordinator, () =>
+    h.notices().includes(`File review received from ${worker.name}`),
+  );
+
+  h.claude.gate = undefined;
+  await h.coordinator.send('Read the held report.');
+
+  assert.ok(
+    h.claude.inputs
+      .at(-1)!
+      .familiarReports?.some((report) =>
+        report.startsWith(`File review from ${worker.name}:`),
+      ),
   );
 });
 

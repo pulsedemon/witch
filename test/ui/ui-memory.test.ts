@@ -25,6 +25,8 @@ import {
   show,
   forgedLink,
   fake,
+  approval,
+  CTRL_P,
   openCommand,
   composerReady,
   draft,
@@ -231,7 +233,13 @@ test('the pending view ignores k and letters typed with Ctrl, Option or Cmd', as
 
   const { app, calls } = fake({
     phase: 'recovery',
-    recovery: { kind: 'pending', paths: [], diff: 'New file: x', root: '/m' },
+    recovery: {
+      kind: 'pending',
+      identity: 'shown',
+      paths: [],
+      diff: 'New file: x',
+      root: '/m',
+    },
   });
 
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
@@ -263,7 +271,13 @@ test('a recovery that appears while typing ignores keys for its first 500 ms', a
   const discardOnce = async (count: number) => {
     coordinator.publish({
       phase: 'recovery',
-      recovery: { kind: 'pending', paths: [], diff: 'New file: x', root: '/m' },
+      recovery: {
+        kind: 'pending',
+        identity: 'shown',
+        paths: [],
+        diff: 'New file: x',
+        root: '/m',
+      },
     });
 
     // the app batches snapshots on a 40 ms timer, which starts the guard once it renders the view
@@ -309,6 +323,7 @@ test('PageDown in the recovery view starts at the first row it hid', async () =>
     phase: 'recovery',
     recovery: {
       kind: 'pending',
+      identity: 'shown',
       paths: [],
       diff: Array.from({ length: 60 }, (_, n) => `+row ${n + 1}`).join('\n'),
       root: '/m',
@@ -338,6 +353,7 @@ test('PageDown in the recovery view starts at the first row it hid', async () =>
 test('entering a later recovery resets its page to the first row', async () => {
   const recovery = (label: string) => ({
     kind: 'pending' as const,
+    identity: 'shown',
     paths: [],
     diff: Array.from({ length: 60 }, (_, n) => `+${label} ${n + 1}`).join('\n'),
     root: '/m',
@@ -381,7 +397,13 @@ test('entering a later recovery resets its page to the first row', async () => {
 test('an error shows in the recovery view', async () => {
   const { app } = fake({
     phase: 'recovery',
-    recovery: { kind: 'pending', paths: [], diff: 'New file: x', root: '/m' },
+    recovery: {
+      kind: 'pending',
+      identity: 'shown',
+      paths: [],
+      diff: 'New file: x',
+      root: '/m',
+    },
     error: 'The publish failed for a reason.',
   });
 
@@ -503,7 +525,7 @@ test('/memory reads one commit even when main moves during the action', async ()
     // only the launch's connect report, no error from reading memory
     assert.equal(
       coordinator.snapshot.error,
-      "a is not installed. Run pnpm install in Witch's checkout, and sign in through its native CLI once.",
+      'a is not installed. See Install in the Witch README to restore the agent and sign in.',
     );
   } finally {
     ui.unmount();
@@ -1052,7 +1074,13 @@ test('Escape reaches the coordinator when recovery holds a model switch', async 
   const { app, calls } = fake({
     phase: 'recovery',
     pendingModel: { agent: 'codex', id: 'codex-model' },
-    recovery: { kind: 'pending', paths: [], diff: 'change', root: '/m' },
+    recovery: {
+      kind: 'pending',
+      identity: 'shown',
+      paths: [],
+      diff: 'change',
+      root: '/m',
+    },
   });
 
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
@@ -1086,7 +1114,13 @@ test('Escape in recovery cancels a switch held without a pending model, and the 
 
       coordinator.publish({
         phase: 'recovery',
-        recovery: { kind: 'pending', paths: [], diff: 'change', root: '/m' },
+        recovery: {
+          kind: 'pending',
+          identity: 'shown',
+          paths: [],
+          diff: 'change',
+          root: '/m',
+        },
       });
 
       return stopped.promise;
@@ -1121,5 +1155,214 @@ test('Escape in recovery cancels a switch held without a pending model, and the 
     assert.ok(!calls.some(([name]) => name === 'clear'));
   } finally {
     ui.unmount();
+  }
+});
+
+test('a delayed plain repeat cannot discard a replacement preview', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+  const recovery = {
+    kind: 'pending' as const,
+    identity: 'shown',
+    paths: [],
+    diff: 'original',
+    root: '/m',
+  };
+
+  const { app, coordinator, calls } = fake({ phase: 'recovery', recovery });
+  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+  try {
+    await until('original preview', () => ui.text().includes('original'));
+    vi.advanceTimersByTime(500);
+    ui.stdin.write('d');
+    await until('first discard', () => calls.length === 1);
+    coordinator.publish({ phase: 'editing' });
+
+    coordinator.publish({
+      phase: 'recovery',
+      recovery: { ...recovery, diff: 'replacement', discardOnly: true },
+    });
+
+    vi.advanceTimersByTime(40);
+    await until('new preview', () => ui.text().includes('ENTER ENABLE'));
+    vi.advanceTimersByTime(1000);
+    ui.stdin.write('d');
+    await settle();
+    assert.equal(calls.length, 1);
+    ui.stdin.write(ENTER);
+    await until('discard enabled', () => ui.text().includes('d DISCARD'));
+    assert.ok(!ui.text().includes('a ACCEPT'));
+    ui.stdin.write('a');
+    await settle();
+    ui.stdin.write('d');
+    await settle();
+
+    assert.deepEqual(calls, [
+      ['recoverMemory', 'discard'],
+      ['recoverMemory', 'discard'],
+    ]);
+  } finally {
+    ui.unmount();
+    vi.useRealTimers();
+  }
+});
+
+test('unchecked notes require a distinct confirmation before discard', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+  const { app, calls } = fake({
+    phase: 'recovery',
+    recovery: {
+      kind: 'pending',
+      identity: 'shown',
+      paths: [],
+      root: '/m',
+      diff: 'unreadable note',
+      discardOnly: true,
+      confirmDiscard: true,
+    },
+  });
+
+  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+  try {
+    await until('preview', () => ui.text().includes('unreadable note'));
+    vi.advanceTimersByTime(500);
+    assert.ok(!ui.text().includes('a ACCEPT'));
+    ui.stdin.write('a');
+    await settle();
+    ui.stdin.write('d');
+
+    await until('confirmation', () =>
+      ui.text().includes('y DISCARD INCLUDING'),
+    );
+
+    ui.stdin.write('d');
+    await settle();
+    assert.deepEqual(calls, []);
+    ui.resize(18, 5);
+    await settle();
+    assert.match(ui.text(), /RESIZE/);
+    assert.doesNotMatch(ui.text(), /y DISCARD/);
+    ui.stdin.write('y');
+    await settle();
+    assert.deepEqual(calls, []);
+    ui.resize(100, 12);
+    await settle();
+    assert.match(ui.text(), /y DISCARD INCLUDING UNCHECKED FILES/);
+    ui.stdin.write('y');
+    await settle();
+    assert.deepEqual(calls, [['recoverMemory', 'discard']]);
+  } finally {
+    ui.unmount();
+    vi.useRealTimers();
+  }
+});
+
+test('a request over recovery stays visible on Ctrl+P and takes Ctrl+C until the run ends', async () => {
+  const { app, coordinator, calls } = fake({
+    phase: 'recovery',
+    nativeRunning: true,
+    requests: [approval],
+    recovery: {
+      kind: 'pending',
+      identity: 'shown',
+      paths: [],
+      diff: 'New file: x',
+      root: '/m',
+    },
+  });
+
+  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+  try {
+    await until('the request', () => ui.text().includes(approval.title));
+    assert.match(ui.text(), /CTRL\+C CANCEL REQUEST/);
+    ui.stdin.write(CTRL_P);
+    await settle();
+    assert.ok(ui.text().includes(approval.title));
+    ui.stdin.write('\u0003');
+    await settle();
+    assert.deepEqual(calls, [['respond', approval.id, { decision: 'cancel' }]]);
+    coordinator.publish({ nativeRunning: false });
+    await until('the recovery', () => ui.text().includes('a ACCEPT'));
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('recovery takes no decision while a native run is active', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+  const { app, calls, coordinator } = fake({
+    phase: 'recovery',
+    nativeRunning: true,
+    recovery: {
+      kind: 'conflict',
+      paths: ['global/a.md'],
+      diff: 'conflicting note',
+      root: '/m',
+    },
+  });
+
+  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+  try {
+    await until('the waiting view', () =>
+      ui.text().includes('WAITING FOR THE NATIVE RUN'),
+    );
+
+    vi.advanceTimersByTime(500);
+    ui.stdin.write('k');
+    await settle();
+    assert.deepEqual(calls, []);
+    coordinator.publish({ nativeRunning: false });
+    vi.advanceTimersByTime(40);
+    await until('the choices', () => ui.text().includes('k KEEP MINE'));
+    vi.advanceTimersByTime(500);
+    ui.stdin.write('k');
+    await until('the keep', () => calls.length === 1);
+    assert.deepEqual(calls, [['recoverMemory', 'keep']]);
+  } finally {
+    ui.unmount();
+    vi.useRealTimers();
+  }
+});
+
+test('a cancel earlier in the same read stops a discard confirmation', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+  const { app, calls } = fake({
+    phase: 'recovery',
+    recovery: {
+      kind: 'pending',
+      identity: 'shown',
+      paths: [],
+      root: '/m',
+      diff: 'unreadable note',
+      discardOnly: true,
+      confirmDiscard: true,
+    },
+  });
+
+  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+  try {
+    await until('preview', () => ui.text().includes('unreadable note'));
+    vi.advanceTimersByTime(500);
+    ui.stdin.write('d');
+
+    await until('confirmation', () =>
+      ui.text().includes('y DISCARD INCLUDING'),
+    );
+
+    ui.stdin.write('n');
+    ui.stdin.write('y');
+    await settle();
+    assert.deepEqual(calls, []);
+  } finally {
+    ui.unmount();
+    vi.useRealTimers();
   }
 });

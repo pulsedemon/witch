@@ -1,3 +1,4 @@
+import type { WorkPhase } from './runtime/balancing.js';
 import type { Activity } from './activity.js';
 import type { AgentSession, Subagent, TurnResult } from '../agents/types.js';
 import { NativeStopTimeout } from '../agents/shutdown.js';
@@ -7,7 +8,7 @@ import type { ConversationStore } from '../persistence/store.js';
 import { readSubmission } from '../persistence/submission.js';
 import { familiarIdentity } from './familiars.js';
 import type { ModelSelection } from './runtime/models.js';
-import type { SwitchHost } from './runtime-switch.js';
+import type { SwitchHost } from './switch-host.js';
 import { clearDelivery, contextStart, stagedSession } from './state.js';
 import {
   answers,
@@ -67,6 +68,9 @@ export interface PreparedSummary {
 }
 
 interface HandoffOptions {
+  phase?: WorkPhase;
+  /** the prompt row the phase's task starts at, which bounds what its transcript must carry whole. */
+  origin?: string;
   prepared?: PreparedSummary;
   balancing?: HandoffReplies;
   /** false skips asking the source, which usage exhaustion leaves unable to answer. */
@@ -299,11 +303,23 @@ export async function recoverHandoff(files: ConversationStore): Promise<void> {
   if (!move.activated) record.handoff = move.previous;
 }
 
+/** the last ordinary turn was interrupted or failed and no continuation has picked it up. */
+export function unfinishedTurn(conversation: ConversationRecord): boolean {
+  const { lastTurn } = conversation;
+
+  return (
+    !lastTurn?.continued &&
+    (lastTurn?.status === 'interrupted' || lastTurn?.status === 'failed')
+  );
+}
+
 export async function handoff(
   host: HandoffHost,
   selection: ModelSelection,
   {
     balancing,
+    phase,
+    origin,
     summarize = !balancing,
     continueTask,
     ready,
@@ -318,11 +334,7 @@ export async function handoff(
   const from = conversation.agent;
   const source = balancing && host.session();
   const lastTurn = conversation.lastTurn;
-
-  const resumeTurn =
-    !lastTurn?.continued &&
-    (lastTurn?.status === 'interrupted' || lastTurn?.status === 'failed');
-
+  const resumeTurn = unfinishedTurn(conversation);
   const unfinished = continueTask ?? resumeTurn;
   const previous = conversation.sessions[agent];
   let destinationSaved = false;
@@ -340,7 +352,29 @@ export async function handoff(
     const { items } = host.snapshot();
     const context = items.slice(contextStart(items));
 
-    if (
+    if (phase) {
+      summary = transcriptContext(
+        context,
+        transcriptLimit,
+        undefined,
+        balancing,
+        true,
+        origin,
+      );
+
+      if (!summary) {
+        const reason =
+          'The phase handoff cannot retain the task directions and approvals.';
+
+        if (!balancing) throw new Refusal(reason);
+
+        host.notice(reason);
+
+        return;
+      }
+
+      fallback = false;
+    } else if (
       !prepared &&
       context.some((item) => item.kind === 'user' && !item.unread)
     ) {
@@ -410,7 +444,7 @@ export async function handoff(
       canConnect = () => {
         if (ready?.() === false) return false;
 
-        transcript(host.snapshot().items);
+        if (!phase) transcript(host.snapshot().items);
 
         return balancing.check();
       };
@@ -581,9 +615,12 @@ export async function handoff(
           ...staged,
           model: selected.model,
           requestedModel: selected.requestedModel,
+          automatic: selected.automatic,
           nextTurnChoice: selected.nextTurnChoice,
           effort: selected.effort,
-          contextWindow: selected.contextWindow ?? staged.contextWindow,
+          contextWindow: selected.automatic
+            ? selected.contextWindow
+            : (selected.contextWindow ?? staged.contextWindow),
         }
       : selected;
 
@@ -642,7 +679,7 @@ export async function handoff(
         'turn',
         {
           // only the interrupted task owns the last ordinary turn's images.
-          images: !review && resumeTurn ? lastTurn.images : undefined,
+          images: !review && resumeTurn ? lastTurn?.images : undefined,
           canDispatch: stillRequested,
         },
       );
@@ -753,12 +790,16 @@ export function interruptedFamiliarContext(
 /**
  * rebuild from the transcript when the source can't summarize or balancing skips the summary request.
  * the queue resends unread prompts. earlier user messages and their questions outrank recoverable tool output.
+ * a phase transfer carries its task whole, from the `origin` request on, or returns nothing, and earlier exchanges
+ * follow whole while they fit. with no known origin every agent reply belongs to the task.
  */
 export function transcriptContext(
   items: readonly DisplayItem[],
   budget = transcriptLimit,
   carriedRows: ReadonlyMap<string, { length: number }> = new Map(),
   balancing?: HandoffOptions['balancing'],
+  phase = false,
+  origin?: string,
 ): string {
   const rows = items
     .toReversed()
@@ -769,17 +810,25 @@ export function transcriptContext(
         item.kind === 'tool',
     );
 
+  // a titled user row is a command an agent asked Witch to run
+  const command = (row: DisplayItem) => row.kind === 'user' && !!row.title;
+  const fromUser = (row: DisplayItem) => row.kind === 'user' && !row.title;
+
+  const userText = (item: DisplayItem, body: string) => {
+    const images =
+      balancing && item.images?.length
+        ? ` (saved images: ${JSON.stringify(item.images)})`
+        : '';
+
+    return `User${images}: ${body}`;
+  };
+
   const texts = rows.map((item) => {
     const body = item.reportRun === undefined ? item.text : '';
 
-    if (item.kind === 'user') {
-      const images =
-        balancing && item.images?.length
-          ? ` (saved images: ${JSON.stringify(item.images)})`
-          : '';
+    if (command(item)) return `${item.title} asked Witch to run: ${body}`;
 
-      return `User${images}: ${body}`;
-    }
+    if (item.kind === 'user') return userText(item, body);
 
     if (item.kind === 'assistant')
       return `${item.title ?? 'Assistant'}: ${body}`;
@@ -836,7 +885,7 @@ export function transcriptContext(
       );
   };
 
-  const request = rows.findIndex((row) => row.kind === 'user');
+  const request = rows.findIndex(fromUser);
 
   const asksForReply = (text: string) => {
     const prose = text.replace(
@@ -844,26 +893,64 @@ export function transcriptContext(
       (url) => (/[?？]$/u.test(url) ? '?' : ' '),
     );
 
+    // a fenced example asks nothing; a fence closes only on its own character, at least as long
+    const unfenced = prose
+      .replace(
+        /^ {0,3}(([`~])\2{2,})[^\n]*(?:\n[\s\S]*?)?(?:\n {0,3}\1\2*[ \t]*(?=\n|$)|$(?![\s\S]))/gmu,
+        ' ',
+      )
+      .replace(/```[\s\S]*?(?:```|$)/gu, ' ');
+
+    // a cue inside inline code is an example, though the answer after a cue can be quoted as code
+    const cues = unfenced.replace(/`[^`\n]*`/gu, (code) =>
+      'x'.repeat(code.length),
+    );
+
     return (
-      // a `?` in code, such as `port ?? 3000`, asks nothing; a reply directive can quote its answer as code
-      /[?？]/u.test(prose.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/gu, ' ')) ||
-      /\breply\s+(?:with\s+)?["'“‘`*_~]*(?:yes|no)(?![\p{L}\p{N}])/iu.test(
-        prose,
+      // a `?` in code, such as `port ?? 3000`, asks nothing
+      /[?？]/u.test(unfenced.replace(/`[^`\n]*`/gu, ' ')) ||
+      // a directive names any answer the queue accepts as a reply, or a bare approval
+      [...cues.matchAll(/\breply\s+(?:with\s+)?/giu)].some(
+        ({ 0: cue, index }) => {
+          if (/\b(?:not|never)\s+$|n['’]t\s+$/iu.test(cues.slice(0, index)))
+            return false;
+
+          // "the reply" or "the last reply" names a past reply
+          if (
+            /\b(?:the|a|an|this|that|my|your|our|their|his|her|its|last|first|previous|earlier|each|every)\s+$/iu.test(
+              cues.slice(0, index),
+            )
+          )
+            return false;
+
+          // the answer can be quoted, emphasized or bracketed; what follows it must end the directive, so "reply (yes)
+          // is a recorded value" and "reply approved the change" describe a reply instead of asking for one
+          return /^["'“”‘’`*_~]*[([]?["'“”‘’`*_~]*(?:yes|no(?:pe)?|ok(?:ay)?|sure|go ahead|proceed|do it|approved)["'“”‘’`*_~)\]]*(?:\s*$|\s*\n|(?![)\]"'”’`*_~])[\p{P}~]|\s+(?:to|if|when|and|or|so|for|once|before|after|then|please|here|below|now)\b)/iu.test(
+            unfenced.slice(index + cue.length),
+          );
+        },
       )
     );
   };
 
-  const replies = rows.map((row) =>
-    row.kind === 'user' ? openingReply(row.text.trim()) : undefined,
-  );
-
+  const replies: (string | undefined)[] = [];
   let anchor: number | 'unavailable' | undefined;
   const questions = new Map<number, number | 'unavailable' | undefined>();
 
   for (let index = rows.length - 1; index >= 0; index--) {
     const row = rows[index]!;
 
-    if (row.kind === 'user') {
+    if (fromUser(row)) {
+      const text = row.text.trim();
+
+      // a phase transfer reads replies as an arriving prompt is, except that with no question before it a
+      // leading "No", as in "No production changes.", is a direction
+      replies[index] =
+        openingReply(
+          text,
+          phase && (anchor !== undefined || !/^no(?:pe)?\b/iu.test(text)),
+        ) ?? (phase && /^approved[.!]?$/iu.test(text) ? text : undefined);
+
       questions.set(index, anchor);
 
       if (!replies[index]) anchor = undefined;
@@ -882,9 +969,117 @@ export function transcriptContext(
     }
   }
 
+  const unboundReplies = new Set<number>();
+  // what a phase transfer leaves out of the exchanges that don't fit: everything but the user's directions
+  const withheld = new Set<number>();
+
+  if (phase) {
+    if (request < 0) return '';
+
+    const standalone = (index: number) =>
+      fromUser(rows[index]!) && !replies[index];
+
+    const start = rows.findIndex((_, index) => standalone(index));
+
+    // a bare approval right after a plan the transcript carries binds to that plan
+    const approvesPlan = (index: number) => {
+      const plan = rows
+        .slice(index + 1)
+        .find((row) => row.kind !== 'tool' && !command(row));
+
+      return (
+        /^approved[.!]?$/iu.test(rows[index]!.text.trim()) &&
+        plan?.kind === 'assistant' &&
+        plan.reportRun === undefined
+      );
+    };
+
+    const unbound = (index: number) => {
+      const question = questions.get(index);
+
+      return (
+        !!replies[index] &&
+        typeof question !== 'number' &&
+        !(question === undefined && approvesPlan(index))
+      );
+    };
+
+    // only replies after the latest standalone request bind the active task to their question
+    for (const index of questions.keys())
+      if ((start < 0 || index < start) && unbound(index)) return '';
+
+    const first = rows.findIndex(({ id }) => id === origin);
+    // rows run newest first, so the task is every row down to its opening request. a reply opens no task
+    const task = first >= 0 && standalone(first) ? first : rows.length;
+
+    const agentReply = (row: DisplayItem) =>
+      row.kind === 'assistant' &&
+      row.reportRun === undefined &&
+      !!row.text.trim();
+
+    // a reply before the task that the transcript can tie to its question or plan
+    const answered = (index: number) =>
+      index > task && !!replies[index] && !unbound(index);
+
+    // an approval can authorize a plan from any earlier turn of its task, so the task's directions and answers
+    // travel whole
+    for (const [index, row] of rows.entries())
+      if (
+        row.kind === 'user' &&
+        unbound(index) &&
+        openingReply(row.text.trim()) === row.text.trim()
+      )
+        // an older answer that is nothing but a reply loses its meaning without its question
+        unboundReplies.add(index);
+      else if (answered(index)) {
+        // the answer travels only with its exchange, so this holds room for what the reply directs beyond it
+        const rest = row.text.trim().slice(replies[index]!.length).trim();
+
+        if (rest) keep(index, userText(row, rest));
+      } else if (fromUser(row) || (index < task && agentReply(row)))
+        keep(index);
+
+    if (room() < 0) return '';
+
+    // what a row still needs to travel whole: all of it, or what the directions it already holds lack
+    const cost = (index: number) => {
+      const held = kept.get(index);
+
+      return held === undefined
+        ? texts[index]!.length + 2
+        : texts[index]!.length - held.length;
+    };
+
+    // earlier exchanges follow whole, newest first, until one doesn't fit, so nothing kept lacks what came after it
+    let reach = task + 1;
+    let exchange: number[] = [];
+
+    for (let index = reach; index < rows.length; index++) {
+      if (agentReply(rows[index]!) || answered(index)) exchange.push(index);
+
+      // an exchange ends at the standalone request that opened it, or at the oldest row
+      if (!standalone(index) && index < rows.length - 1) continue;
+
+      if (exchange.reduce((sum, member) => sum + cost(member), 0) > room() + 2)
+        break;
+
+      for (const member of exchange) {
+        size += cost(member);
+        kept.set(member, texts[member]!);
+      }
+
+      exchange = [];
+      reach = index + 1;
+    }
+
+    for (let index = reach; index < rows.length; index++)
+      if (!kept.has(index)) withheld.add(index);
+  }
+
   // the incoming reply travels as native input, so it isn't among the rows that reserve their question below.
   if (
     balancing &&
+    !phase &&
     typeof anchor === 'number' &&
     texts[anchor]!.length <= room()
   )
@@ -895,7 +1090,8 @@ export function transcriptContext(
   const carried = (index: number) => carriedRows.has(rows[index]!.id);
 
   const resultTexts = rows.map((row, index) => {
-    if (kept.has(index)) return;
+    if (kept.has(index) || unboundReplies.has(index) || withheld.has(index))
+      return;
 
     const prefix = carriedRows.get(row.id);
 
@@ -914,7 +1110,9 @@ export function transcriptContext(
       return;
     }
 
-    const remaining = 'User: ' + rest;
+    // saved image paths go only where the whole row fits, so truncation spends the room on the instruction
+    const full = userText(rows[index]!, rest);
+    const remaining = full.length <= available ? full : 'User: ' + rest;
     resultTexts[index] = remaining;
 
     if (index === request) fillTruncating([index], resultTexts);
@@ -927,7 +1125,7 @@ export function transcriptContext(
     for (let index = 0; index < request; index++) {
       const result = resultTexts[index];
 
-      if (result === undefined) continue;
+      if (result === undefined || command(rows[index]!)) continue;
 
       const length = result.length + 2;
       const available = room() + 2 - reserved;
@@ -945,25 +1143,27 @@ export function transcriptContext(
     return reserved;
   };
 
-  if (latestQuestion === 'unavailable' && replies[request]) {
-    omitAnswer(request, room());
-  } else if (typeof latestQuestion !== 'number' || kept.has(latestQuestion)) {
-    if (request !== -1) fillTruncating([request]);
-  } else if (
-    texts[request]!.length + texts[latestQuestion]!.length + 2 <=
-    room() - (carried(latestQuestion) ? reserveResults() : 0)
-  ) {
-    fill([request, latestQuestion]);
-  } else if (replies[request]) {
-    omitAnswer(request, room());
-  } else {
-    fillTruncating([request]);
+  if (!phase) {
+    if (latestQuestion === 'unavailable' && replies[request]) {
+      omitAnswer(request, room());
+    } else if (typeof latestQuestion !== 'number' || kept.has(latestQuestion)) {
+      if (request !== -1) fillTruncating([request]);
+    } else if (
+      texts[request]!.length + texts[latestQuestion]!.length + 2 <=
+      room() - (carried(latestQuestion) ? reserveResults() : 0)
+    ) {
+      fill([request, latestQuestion]);
+    } else if (replies[request]) {
+      omitAnswer(request, room());
+    } else {
+      fillTruncating([request]);
+    }
   }
 
   const reserved = reserveResults();
 
   for (const [index, row] of rows.entries()) {
-    if (row.kind !== 'user' || index === request) continue;
+    if (phase || !fromUser(row) || index === request) continue;
 
     const question = questions.get(index);
 
@@ -993,16 +1193,28 @@ export function transcriptContext(
       resultTexts[index] !== undefined,
   );
 
-  fillTruncating(remaining, resultTexts);
+  // an agent's command takes only the room every other row leaves
+  fillTruncating(
+    remaining.filter((index) => !command(rows[index]!)),
+    resultTexts,
+  );
+
+  for (const index of remaining)
+    if (command(rows[index]!) && resultTexts[index]!.length <= room())
+      keep(index, resultTexts[index]);
 
   if (balancing)
     balancing.questionIncluded =
       typeof anchor === 'number' && kept.get(anchor) === texts[anchor];
 
-  const omitted =
+  const omitted = [
+    withheld.size
+      ? " Agent replies and tool output from the oldest exchanges did not fit and are omitted, leaving only the user's directions from them."
+      : '',
     remaining.some((index) => !kept.has(index)) || skippedReplies.size
       ? ' Some transcript rows are omitted.'
-      : '';
+      : '',
+  ].join('');
 
   return [
     balancing

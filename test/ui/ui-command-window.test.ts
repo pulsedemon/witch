@@ -414,7 +414,13 @@ test('small approval and recovery views keep visible decisions and preserved scr
     coordinator.publish({
       requests: [],
       phase: 'recovery',
-      recovery: { kind: 'pending', paths: [], diff: '', root: '/work' },
+      recovery: {
+        kind: 'pending',
+        identity: 'shown',
+        paths: [],
+        diff: '',
+        root: '/work',
+      },
     });
 
     await until('ready recovery', () =>

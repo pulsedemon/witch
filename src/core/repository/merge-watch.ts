@@ -46,10 +46,52 @@ interface Merge {
   };
 }
 
+/** why Witch's own work on a checkout has to wait for the conversation. the notice ends every reason with its own period. */
+export function busy(
+  coordinator: Pick<Coordinator, 'snapshot' | 'coordination' | 'peerPaused'>,
+): string | undefined {
+  const {
+    phase,
+    error,
+    conversation,
+    nativeRunning,
+    sourceReserved,
+    queue,
+    automatic,
+  } = coordinator.snapshot;
+
+  if (error)
+    return `an error is showing: ${error.trim().replace(/\s+/g, ' ').replace(/\.$/, '')}`;
+
+  if (phase !== 'idle') return `the conversation's phase is ${phase}`;
+
+  // a usage switch checks the checkout at idle and fails if another operation still holds the phase when it starts
+  if (automatic)
+    return 'Witch is running an automatic step in the conversation';
+
+  if (coordinator.peerPaused) return 'a peer paused this conversation';
+
+  if (
+    coordinator.coordination &&
+    conversation &&
+    !coordinator.coordination.events.pauses(conversation.id)
+  )
+    return "Witch hasn't read this conversation's pauses yet";
+
+  if (nativeRunning) return 'the native agent is still running';
+
+  if (sourceReserved) return 'the source still owns a steered prompt';
+
+  if (queue.length) return 'a prompt is queued';
+
+  return undefined;
+}
+
 /**
  * each merged head keeps its own progress and retry schedule after the checkout leaves its branch.
- * cleanup waits for an idle, unpaused conversation and a checkout without staged changes, tracked modifications or
- * conflicts. recorded install retries use the same conversation checks but assess the install checkout independently.
+ * cleanup waits for an idle, unpaused conversation with no automatic work and a checkout without staged changes, tracked
+ * modifications or conflicts. recorded install retries use the same conversation checks but assess the install checkout
+ * independently.
  */
 export function watchMerges(
   repository: Pick<RepositoryWatch, 'snapshot' | 'subscribe' | 'unfollow'>,
@@ -80,35 +122,8 @@ export function watchMerges(
     return !conversation || phase === 'starting' || phase === 'closing';
   };
 
-  const gate = (status: Repository | undefined) => {
-    const { phase, error, conversation, nativeRunning, sourceReserved, queue } =
-      coordinator.snapshot;
-
-    // the notice ends every reason with its own period
-    if (error)
-      return `an error is showing: ${error.trim().replace(/\s+/g, ' ').replace(/\.$/, '')}`;
-
-    if (phase !== 'idle') return `the conversation's phase is ${phase}`;
-
-    if (coordinator.peerPaused) return 'a peer paused this conversation';
-
-    if (
-      coordination &&
-      conversation &&
-      !coordination.events.pauses(conversation.id)
-    )
-      return "Witch hasn't read this conversation's pauses yet";
-
-    if (nativeRunning) return 'the native agent is still running';
-
-    if (sourceReserved) return 'the source still owns a steered prompt';
-
-    if (queue.length) return 'a prompt is queued';
-
-    if (status && changed(status)) return editedState;
-
-    return undefined;
-  };
+  const gate = (status: Repository | undefined) =>
+    busy(coordinator) ?? (status && changed(status) ? editedState : undefined);
 
   const tell = (merge: Merge, { number }: PullRequest, reason: string) => {
     if (stopped || unsaveable() || merge.told?.has(reason)) return;
@@ -351,17 +366,19 @@ export function watchMerges(
 
       if (!base || !conversation || stopped || gate(undefined)) return;
 
-      const failure = await coordinator.cleaning((signal, store, closing) =>
-        retryRefresh(
-          install,
-          base,
-          signal,
-          (text) => coordinator.installNotice(base, text, 'built'),
-          {
-            held: () => peerTurnIn(store, conversation.id, install, signal),
-            closing,
-          },
-        ),
+      const failure = await coordinator.cleaning(
+        (signal, store, closing) =>
+          retryRefresh(
+            install,
+            base,
+            signal,
+            (text) => coordinator.installNotice(base, text, 'built'),
+            {
+              held: () => peerTurnIn(store, conversation.id, install, signal),
+              closing,
+            },
+          ),
+        'rebuilding',
       );
 
       if (failure && !stopped && !unsaveable())

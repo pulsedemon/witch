@@ -10,31 +10,58 @@ Witch drives the Codex and Claude Code versions it pins, signed in under your ow
 
 ## Install
 
-Install Node.js (the version in `package.json` `engines`), pnpm and Git 2.43 or newer. `pnpm install` brings the pinned Claude Code, Codex and opencode. Sign in once with `pnpm exec codex login` and `node_modules/@anthropic-ai/claude-agent-sdk/../claude-agent-sdk-<platform>/claude auth login`, where `<platform>` is like `darwin-arm64`. Native installs share these logins.
+For a [macOS package](docs/macos-package.md), follow its included README. To build one locally, use a clean checkout with the [build prerequisites](#install-from-a-checkout) and the official Node distribution with its license, install dependencies with `corepack pnpm install --frozen-lockfile`, then run `pnpm package:macos <parent>`. Choose an existing directory outside the checkout. The command prints the new directory for this Mac's architecture after verifying it.
+
+### Install from a checkout
+
+Install a Node.js version supported by [package.json](package.json), Git 2.43 or newer, Python 3 and the Xcode Command Line Tools. If `corepack` is missing (including on Node.js 26), [install Corepack](https://github.com/nodejs/corepack#installation). Lock observation requires macOS's `/usr/bin/perl` with its core `Fcntl` module.
+
+Use Corepack to run the project's pinned pnpm. Standalone pnpm can leave `fs-ext` without the `node-gyp` command it needs to compile. Run these commands from the Witch checkout.
+
+```sh
+corepack enable pnpm
+corepack pnpm install && pnpm build && pnpm install:cli
+```
+
+Witch runs `pnpm` directly for automatic updates and when `--spawn` sets up a worktree with a `pnpm-lock.yaml` file. Check that `command -v pnpm` and `command -v corepack` point into the same directory. If standalone pnpm takes precedence, move Corepack's directory ahead of it on `PATH` and check again.
+
+If installation fails with only `ELIFECYCLE`, run `corepack pnpm install --reporter=append-only` to see the failing script's output.
+
+`pnpm install:cli` writes the launcher to `~/.local/bin/witch` unless given another path. Put its directory on `PATH`.
+
+On macOS the launcher runs the copy of Node built into `dist/witch`, so process tools show `witch`. Run `pnpm build && pnpm install:cli` once to update an existing launcher, passing its path to `install:cli` for a custom destination. Rebuild with `pnpm build` after upgrading Node or replacing its linked libraries.
+
+#### Sign in
+
+The install includes the pinned versions of Claude Code, Codex and opencode. Sign in once with `pnpm exec codex login` and `node_modules/@anthropic-ai/claude-agent-sdk/../claude-agent-sdk-<platform>/claude auth login`, where `<platform>` is like `darwin-arm64`. Native installs share these logins.
 
 Connecting OpenRouter authorizes Witch to send task context for every familiar it routes there, including plan and code reviews, without asking again for each launch. Choose "ZDR only" for "All other models" in OpenRouter's privacy settings and connect with `pnpm exec opencode auth login`. Witch then offers opencode for familiar launches that meet [its launch requirements](docs/rules.md#witch-commands-and-compaction).
 
+#### Local familiars
+
 For local familiars, install [LM Studio](https://lmstudio.ai), start its server with `lms server start` and download a [supported model](src/agents/local/models.ts) with `lms get`. Witch uses the pinned opencode with LM Studio at `127.0.0.1:1234` without a hosted key or account. Check your server configuration if you need inference to stay on this Mac.
 
-Use an explicit name such as `--named local:qwen` or a rule such as `/delegation investigation local` to select local for read-only work. For routine investigations the bare rule prefers Qwen3.5 4B (`local:qwen-small`). Download that build with `lms get --mlx https://huggingface.co/lmstudio-community/Qwen3.5-4B-MLX-4bit`. Without a pin or saved family, planning and reviews require Qwen4 35B (`local:qwen`) or Laguna, in that order. Strong investigations have the same requirement unless macOS reports warning or critical memory pressure. At those levels, unpinned investigations prefer the 4B model when available.
+Witch can use local models for [planning and investigations when hosted capacity runs out](docs/rules.md#witch-commands-and-compaction). Use an explicit name such as `--named local:qwen` or a rule such as `/delegation investigation local` to select local for read-only work. For routine investigations the bare rule prefers Qwen3.5 4B (`local:qwen-small`). Download that build with `lms get --mlx https://huggingface.co/lmstudio-community/Qwen3.5-4B-MLX-4bit`. Qwen3 Coder Next has the alias `coder`: select it by name as `--named local:coder` or by a pinned rule such as `/delegation investigation local:coder`. Witch also sends it automatic cheap investigations, such as code searches, when it is downloaded, memory pressure is normal, no local family is saved, `delegation/local.json` reads, local has not run out of usage, and either it is not loaded and `~/.lmstudio/bin/lms ls` lists one exact download for it or exactly one loaded instance under its own ID has enough context. Download it with `lms get --mlx qwen/qwen3-coder-next`, which installs it under that key. For a request with no named model, pinned rule or saved family, planning and reviews require Qwen4 35B (`local:qwen`) or Laguna, in that order. Strong investigations have the same requirement unless macOS reports warning or critical memory pressure. At those levels, unpinned investigations prefer the 4B model when available.
 
 A named model, pinned rule or saved family takes precedence and must be available. Use `/delegation family local laguna` to set a preference. Earlier versions could save Qwen when you changed an unrelated setting. Run `/delegation family local clear` to remove the saved preference even while LM Studio is offline. Pinned rules stay in place. Local launches take no effort setting.
 
+Use `/delegation` to see the settings Witch sends for each local model. Set one or more values by model ID, even while LM Studio is offline. For example, `/delegation local qwen/qwen3-coder-next temperature 0.7 top_p 0.8 top_k 20 repeat 1.05 tokens 4096 seconds 480` changes the next launch. Omitted settings keep their values. Use `/delegation local qwen/qwen3-coder-next clear` to restore that model’s defaults.
+
+The [model defaults](src/agents/local/models.ts) limit each response in tokens and the whole run in seconds from the first prompt, including tool calls and a findings resend. The familiar fails and names the limit if a response is truncated, exceeds the token cap or the run times out. A complete response at exactly the cap is accepted. Sampling fields Witch leaves unset use LM Studio’s settings.
+
 Turn off [Just in Time Model Loading](https://lmstudio.ai/docs/developer/core/server/settings) in LM Studio’s Server Settings and keep it off while using local familiars. Otherwise an expired instance can reload with a shorter context after Witch checks it. Witch reads `~/.lmstudio/.internal/http-server-config.json` to verify that JIT is off for port 1234. If it cannot confirm both settings, local work is unavailable. Witch finds [downloaded models](https://lmstudio.ai/docs/developer/rest/list) even when they are unloaded.
 
-Witch checks the model’s context before starting opencode and again before each prompt. Existing instances keep their idle settings. When a load is needed, Witch uses `lms` on PATH to request 131072 tokens or the model’s lower limit and a [ten-minute idle timeout](https://lmstudio.ai/docs/developer/core/ttl-and-auto-evict). Each inference request to the loaded model resets its idle timer. At a macOS memory warning only the 4B model may start cold. Critical pressure blocks all new loads.
+Witch checks the model’s context before starting opencode and again before each prompt. Existing instances keep their idle settings. Before reusing one, Witch sends it a one-token request to restart its idle timer. If the request fails or gets no answer within 5 seconds, Witch reads the instance list again. An empty list sends the launch through the normal load checks. If the list still shows a suitable instance, a failed request stops the launch and an unanswered one lets the launch continue [without a confirmed restart](docs/rules.md#witch-commands-and-compaction). Any other list stops the launch, as does a list read that fails or gets no answer within 1.5 seconds. When a load is needed, Witch uses the `lms` CLI ([lookup order](docs/rules.md#witch-commands-and-compaction)) to request 131072 tokens or the model’s lower limit and a [ten-minute idle timeout](https://lmstudio.ai/docs/developer/core/ttl-and-auto-evict). Each inference request to the loaded model resets its idle timer. At a macOS memory warning only the 4B model may start cold. Critical pressure blocks all new loads.
 
 Witch launches that share a state directory use a per-model lock to serialize active preparation requests. If a load request fails or is canceled, LM Studio may still be loading the model after Witch releases the lock. Check the outcome in LM Studio before retrying to avoid a second load. Witch never sends an explicit unload. If an instance is too small or only a custom ID is loaded, wait until it is idle, then reload it under its model key with the required context. Other clients can change the model after a check.
 
+#### Editor and GitHub
+
 VS Code handles file links other than images and memory editing, which needs it at `/Applications/Visual Studio Code.app`, and a signed-in `gh` adds the branch's pull request to the status line, or one whose branch the checkout left, when HEAD is detached or Witch confirms the checked-out branch has none, and no conflict is cached, and lets Witch clean up after it merges.
 
-Lock observation requires macOS's `/usr/bin/perl` with its core `Fcntl` module. Installing the native dependency requires Python 3 and Xcode Command Line Tools.
+#### Updates and moves
 
-```sh
-pnpm install && pnpm build && pnpm install:cli
-```
-
-`pnpm install:cli` writes the launcher to `~/.local/bin/witch` unless given another path; put its directory on `PATH`. Rerun `pnpm build` after changes, and `/restart` loads the new build into a running Witch's conversation. A built Witch shows `UPDATE AVAILABLE` at the right of its top row, when that row has room, once its checkout holds a build with different output or a different lockfile. When a built Witch finishes cleaning up after a merge into Witch's own repository, it also pulls and rebuilds this checkout, if this one sits on the base branch with nothing staged, modified or conflicted and the branch already contains its upstream or can fast-forward to it. If another Witch is rebuilding this checkout, the conversation waits for and reports that rebuild's result. Other checkout work skips the refresh with a notice.
+After changes to the Witch checkout, rerun `pnpm build`. Use `/restart` to load the new build into a running conversation. A restart stops running brews and familiars, so while any run, `/restart` opens a page that names them instead of restarting. To go ahead, wait for that page, close it and run `/restart` again; it warns again for a brew or familiar the page has not shown. A built Witch shows `UPDATE AVAILABLE` at the right of its top row, when that row has room, once its checkout holds a build with different output or a different lockfile. When a built Witch finishes cleaning up after a merge into Witch's own repository, it also pulls and rebuilds this checkout, if this one sits on the base branch with nothing staged, modified or conflicted and the branch already contains its upstream or can fast-forward to it. If another Witch is rebuilding this checkout, the conversation waits for and reports that rebuild's result. Other checkout work skips the refresh with a notice.
 
 On macOS the installed launcher follows the Witch checkout when it moves on the same volume. A copy to another volume leaves the launcher on the original checkout; run `pnpm build && pnpm install:cli` from the copy to switch to it. Once the original's compiled entry is gone, or after a remount that renumbers the volume, the launcher names its missing target, and the same command from the new checkout repairs it. A launcher installed before this behavior keeps following only its recorded path until `pnpm install:cli` runs once. In each case, pass `pnpm install:cli` the launcher's path when it isn't the default, since it replaces only the path it writes.
 
@@ -52,7 +79,9 @@ Other Witch sessions and exclusive task claims are described under [session coor
 
 Agents delegate work through the [familiar reporting path](docs/rules.md#native-adapters-and-execution) on Claude, Codex, opencode or local, with native identity, activity and a saved report. `/delegation` configures work placement, model families, review familiars' effort and the coordinator reserve threshold.
 
-When you authorize edits, Witch's agents fix small flaws they find in the same pull request, even outside the request's scope. They respect explicit requests for a narrow change, leave code claimed by another session to its owner and make no edits for review-only requests. [nativePrompt](src/core/prompts.ts) owns that rule and the precedence of Witch's rules over conflicting user-global rules, project instructions and spell instructions. Native system and developer instructions and permission requirements still come first.
+Witch asks every Codex and Claude Code session it opens for a conversation to run under [automatic review](docs/rules.md#automatic-review): the runtime's own reviewer decides what would otherwise ask you, and Witch forwards the requests the runtime still delivers to it. It is the only mode, with nothing to choose or save. A Claude session in `default` or `acceptEdits` moves to `auto`. A Claude session in another mode keeps it, as does a Codex session configured for another approval policy, sandbox or profile. `/permissions` shows what the live session confirmed, who reviews its requests and how it differs from what Witch asked.
+
+When you authorize edits, Witch's agents fix small flaws they find in the same pull request, even outside the request's scope. They respect explicit requests for a narrow change, leave code claimed by another session to its owner and make no edits for review-only requests. [witchInstructions](src/core/prompts.ts) owns that rule and the precedence of Witch's rules over conflicting user-global rules, project instructions and spell instructions. Native system and developer instructions and permission requirements still come first.
 
 Witch automatically repairs conversations, prompt history, spawned worktrees' Git links and shared-memory paths the next time it starts after a directory moves on the same volume. If Witch can't verify the move, such as after a copy to another volume, run the startup notice's `--recover-directory` command from the new location to preview the repair. Check the proposed changes, then repeat the command with `--apply` to make them.
 
@@ -68,26 +97,30 @@ The lifecycle, recovery rules and scope are defined in the [rules](docs/rules.md
 
 ## Development
 
-Checks run on macOS or Ubuntu 24.04 ARM without a native agent login. Witch remains a macOS application. Use the Node version in [.nvmrc](.nvmrc); [package.json](package.json) pins pnpm and owns the development scripts. On macOS, install the [native build prerequisites](#install). On Ubuntu, install `build-essential`, `python3`, `git`, `perl`, `procps`, `zsh` and `lsof`.
+To verify a macOS package, use a disposable checkout. Run `pnpm build` and `pnpm install:cli <temporary-launcher>` there. Build a package with `pnpm package:macos <parent>` outside the checkout and move the resulting directory to check relocation. From the same disposable checkout, run `pnpm check:package <moved-package-root> <temporary-launcher>`. The check runs both installs with fixture agents, an isolated home and no Node or pnpm on PATH. It verifies the process name, restart, update detection, control and familiar commands, and the checkout build guard.
+
+Checks run on macOS or Ubuntu 24.04 ARM without a native agent login. Witch remains a macOS application. Use the Node version in [.nvmrc](.nvmrc) and check [Corepack's position on PATH](#install-from-a-checkout) after enabling pnpm. [package.json](package.json) defines the development scripts. On macOS, install the [native build prerequisites](#install-from-a-checkout). On Ubuntu, install `build-essential`, `python3`, `git`, `perl`, `procps`, `zsh` and `lsof`.
 
 Run checks as an ordinary user so permission assertions remain effective. On macOS, run them outside a native sandbox, since the opencode familiar tests apply a seatbelt profile of their own. Linux needs `/proc` mounted in the same PID namespace as the test processes. Give Linux containers an init process, such as Docker's `--init`, to reap orphaned test children. With nvm, run from the repository root:
 
 ```sh
 nvm install
 corepack enable pnpm
-pnpm install --frozen-lockfile
+corepack pnpm install --frozen-lockfile
 pnpm check
 ```
 
 Installing dependencies enables the [pre-commit hook](.husky/pre-commit). It selects staged paths and runs the applicable ESLint, Prettier and React Compiler checks on their working-tree contents. Fix reported errors, using `pnpm format` for formatting, then stage your fixes before retrying the commit. The [ci workflow](.github/workflows/ci.yml) runs the complete `pnpm check` on Linux.
 
-`pnpm check` also builds `dist`. Agents validating a checkout installed as `witch` must use a disposable copy unless an installed rebuild is authorized. Keep `TMPDIR` outside that copy so fixtures that model non-repositories do not inherit its Git identity. Running the app and native checks requires the [installation prerequisites](#install).
+`pnpm check` also builds `dist`. Agents validating a checkout installed as `witch` must use a disposable copy unless an installed rebuild is authorized. Keep `TMPDIR` outside that copy so fixtures that model non-repositories do not inherit its Git identity. Running the app and native checks requires the [installation prerequisites](#install-from-a-checkout).
 
 The CLI tests, the [desktop CLI test](test/cli/cli-desktop.test.ts) included, share one build per run through the same [build script](scripts/build.mjs), so the desktop test's startup deadline measures the compiled executable.
 
 `pnpm test` runs the suite with Vitest. [vitest.config.ts](vitest.config.ts) owns discovery, worker policy, global setup and the React compiler transform.
 
-An independent one-shot run that selects more files than its worker pool waits, and says so, while another such run of yours is running from any checkout that includes [the gate](test/fixtures/suite-gate.ts), since overlapping suites oversubscribe the machine and fail timing-sensitive tests. Watch runs, one-shot runs that select no more files than the worker pool and runs started by a test of a run holding the gate never wait.
+The [suite gate](test/fixtures/suite-gate.ts) keeps overlapping runs from overloading the machine and failing timing-sensitive tests. Its file cutoff is the smaller of the configured worker limit and a per-platform cap the gate sets.
+
+An independent one-shot run that selects more files than the cutoff prints a message and waits while another process of yours holds the same gate, even in another checkout. Watch runs and runs at or below the cutoff never wait. If a run holds the gate, any runs its tests start also skip the gate.
 
 Run a file or one of its named tests with Vitest:
 
@@ -109,6 +142,8 @@ Fixture edits rerun the selected watch set, including fixtures loaded only by sp
 Confirm before running `pnpm test:integration`: it runs real turns with your native logins and spends account usage. Set `WITCH_CODEX_MODEL` to choose its Codex model.
 
 `pnpm test:integration:codex-brews` checks native child brews with the pinned Codex and a localhost model fixture, without account usage, and retains its evidence under `TMPDIR`.
+
+`pnpm test:integration:permissions` checks [automatic review](docs/rules.md#automatic-review) against the pinned runtimes, in isolated native homes under `--out <new directory>`, which must be outside the temporary directories. On each runtime a session without it must ask before a write outside the workspace, and a session under it, in the same sandbox, must run the same write with no request reaching Witch; Codex must also report its reviewer's approval of that command. It also checks a Codex resume, a lean Codex session, which must attempt a write and be asked, and a peer answer's isolation, where a scripted local model makes the Codex answer attempt its write. Confirm its account usage before running it with `--allow-account-usage`.
 
 `pnpm test:integration:background-exhaustion` runs the real background-exhaustion acceptance check for [#882](https://github.com/pulsedemon/witch/issues/882). Confirm its account usage before running it with `--allow-account-usage`. Supply two concrete Claude model IDs, a healthy source and a separately refusable one; the check picks the Codex destination comparable to the refusal model. Preflight needs that Codex model to exist with a current reading below 100 percent for every window that applies to it, or verified usable credits; the handoff checks Codex's permission to use included allowance separately. Preflight also needs a current Claude limit that applies to the refusal model at or above 100 percent, and it cannot verify whether Claude will continue on paid extra usage. Native setup determines whether the source can run; its catalog and usage meter do not establish that. The command does not change account settings or exhaust healthy allowance. A native permission request or refused model change blocks staging.
 
@@ -149,6 +184,10 @@ Check these native interfaces when upgrading a runtime. Some are experimental or
 | Codex    | `runtimeWorkspaceRoots` on `thread/start`, `thread/resume` and `thread/fork` | Conversation and memory directory access.                                    |
 | Codex    | `approvalPolicy` and `approvalsReviewer`                                     | Show Codex's approval mode. The live check sets the reviewer to `user`.      |
 | Codex    | `permissions` and `activePermissionProfile`                                  | Select and verify read-only profiles for reviews and automatic peer answers. |
+| Codex    | `default_permissions` in a peer answer's thread config                       | Codex refuses to reload profiles that name no default.                       |
+| Codex    | `:workspace` with the `auto_review` reviewer on thread opens                 | Automatic review for a conversation's own thread.                            |
+| Codex    | `config/read`, `permissionProfile/list`, `configRequirements/read`           | Whether a thread may be asked for automatic review.                          |
+| Codex    | `sandbox`, `sandboxPolicy`, `runtimeWorkspaceRoots` and `environments`       | What a thread reports it can write without review.                           |
 | Codex    | `additionalContext` on `turn/start` and `turn/steer`                         | Deliver familiar reports separately from user input.                         |
 | Claude   | `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS`                                      | Native idle and turn completion.                                             |
 | Claude   | `usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET`                  | Session and account usage.                                                   |
@@ -156,6 +195,9 @@ Check these native interfaces when upgrading a runtime. Some are experimental or
 | Claude   | `getTaskOutput`                                                              | Background output, implemented but undeclared by the SDK.                    |
 | Claude   | `getSettings`, `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`                             | Preserve session flags while applying the automatic compaction limit.        |
 | Claude   | `get_settings` on a familiar's stream-json input                             | A lean familiar's launch effort.                                             |
+| Claude   | `setPermissionMode`, `current_permission_mode` in the initialize response    | Move a session to `auto`. The initialize field is outside the SDK types.     |
+| Claude   | `permissionMode` on status and init messages                                 | Report the session's permission mode.                                        |
+| Claude   | `askWhenAutoModeCannotCheck`, `defaultToNo`, `autoModeUnchecked`             | Requests that open on Decline, and calls auto mode could not check.          |
 | Claude   | A hook's `agent_id` as the task subagent's `task_id`                         | Native task subagent effort.                                                 |
 | opencode | `serve` with `OPENCODE_PASSWORD` Basic auth                                  | A familiar's private server.                                                 |
 | opencode | `OPENCODE_CONFIG_CONTENT` agents, `permissions` and `share`                  | The read-only familiar agent.                                                |
@@ -165,10 +207,10 @@ Check these native interfaces when upgrading a runtime. Some are experimental or
 | opencode | `XDG_DATA_HOME` and `OPENROUTER_API_KEY` on `serve`                          | A familiar's server on its own database, with the stored key.                |
 | opencode | `GET /api/location`                                                          | The project directory a familiar's file tools reach.                         |
 | opencode | `POST /api/session`, `/api/session/:id/model`, `/api/session/:id/prompt`     | A familiar's session, model, variant and prompt.                             |
-| opencode | The built-in `lmstudio` provider's discovery of `127.0.0.1:1234`             | A local familiar's models, with no provider configuration.                   |
-| opencode | LM Studio `/api/v1/models`, `lms ls`, `lms load`, `lms ps`                   | Downloads, loaded instances, context length and idle timeout.                |
+| opencode | The built-in `lmstudio` provider and `providers.lmstudio.body`               | Model discovery, sampling and the response token limit.                      |
+| opencode | LM Studio `/api/v1/models`, `/api/v1/chat`, `lms ls`, `lms load`, `lms ps`   | Downloads, loaded instances, context length and idle timeout.                |
 | opencode | `GET /api/event` `session.*` events                                          | A familiar's progress, answer and end.                                       |
-| opencode | `session.execution.failed` error `type`, `status` and `retryAfterMs`         | An out-of-credits refusal and its reset.                                     |
+| opencode | `session.execution.failed` error `type` and `status`                         | A refusal for credits.                                                       |
 
 ### Native protocol fixtures
 
@@ -176,12 +218,19 @@ Check these native interfaces when upgrading a runtime. Some are experimental or
 
 The Claude recording verifies that a result waits for native idle. Its result also acknowledges the original and steered inputs, so scripted fixtures remain responsible for isolating pending-input lifecycle acknowledgements.
 
-Dependabot opens one weekly pull request that bumps the Claude and Codex pins, and a separate one for `@opencode/cli`, which `native:check` doesn't cover: take that one after a live opencode familiar passes on it and, with `HOME` set to a disposable directory whose `.local/share/opencode/opencode.db` holds several synthetic OpenRouter credentials and `XDG_DATA_HOME` unset, `pnpm exec opencode auth export --standalone` run from the bump checkout still marks active the one [storedKey](src/agents/opencode/connection.ts) reads for that home. To take the native-runtimes pull request:
+Dependabot opens one weekly pull request that bumps the Claude and Codex pins, and a separate one for `@opencode/cli`, which `native:check` doesn't cover. Before taking the opencode update, run these checks with the proposed pin:
+
+1. Run a live OpenRouter familiar and confirm it succeeds.
+2. Run a [local familiar](#local-familiars) with distinctive sampling settings and a small response cap in a disposable Witch state directory. Confirm the settings and cap in LM Studio’s request log. Request an answer longer than the cap and verify that a truncated step (`session.step.ended` with `finish: "length"`) fails the familiar with a token-limit report.
+3. Set `HOME` to a disposable directory whose `.local/share/opencode/opencode.db` holds several synthetic OpenRouter credentials and unset `XDG_DATA_HOME`. Run `pnpm exec opencode auth export --standalone` from the bump checkout and verify that it marks active the credential [storedKey](src/agents/opencode/connection.ts) reads for that home.
+
+To take the native-runtimes pull request:
 
 1. ci runs typecheck, the replays and the schema guard in [native-pins.test.ts](test/agents/native-pins.test.ts). When the guard fails, `pnpm native:schema`, run with `WITCH_CODEX_EXECUTABLE` unset, writes the pinned Codex's experimental schema over `test/fixtures/native/codex/protocol.schema.json`; compare the diff with the interface table above.
 2. Install dependencies in both the bump branch checkout and a separate checkout of `main`. Set `main_checkout` to the path of the `main` checkout. From the bump branch, run `pnpm native:check --runtime "$runtime" --previous-root "$main_checkout" --out "$(mktemp -d -p "$TMPDIR")/check" --allow-account-usage` once with `runtime=claude` and once with `runtime=codex`.
-3. Recapture fixtures only when a replay or live check fails, as below.
-4. After merging, run `/restart` in each open Witch session; [native runtime versions](docs/rules.md#native-runtime-versions) says what a session that hasn't restarted can lose.
+3. From the bump branch, with the account usage confirmed, run `pnpm test:integration:permissions --out <new directory> --allow-account-usage`, with `--out` outside the temporary directories. Step 2 runs its answer checks without [automatic review](docs/rules.md#automatic-review) and the replays check only the request's shape, so this is the step that shows both pinned runtimes still apply it.
+4. Recapture fixtures only when a replay or live check fails, as below.
+5. After merging, run `/restart` in each open Witch session; [native runtime versions](docs/rules.md#native-runtime-versions) says what a session that hasn't restarted can lose.
 
 Before capturing new evidence, confirm the account usage. Create a task directory under Witch scratch with `mktemp -d -p "$TMPDIR"`. Generate both schema variants into new directories there with the pinned Codex, with `WITCH_CODEX_EXECUTABLE` unset:
 

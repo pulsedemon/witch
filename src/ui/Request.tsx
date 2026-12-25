@@ -21,12 +21,20 @@ import {
   prepareDiff,
 } from './transcript/diff.js';
 import { wrapLines, wrapSourceLines } from './wrap.js';
+import { textEnd } from './selection.js';
+import { useFrame } from './terminal/mouse.js';
 import { ScrollPage } from './ScrollPage.js';
-import { pageAnchorAt, pageRowOf, pageStart } from './scroll-page-layout.js';
+import {
+  pageAnchorAt,
+  pageRowOf,
+  pageStart,
+  pageTop,
+} from './scroll-page-layout.js';
 import type { PagePosition } from './scroll-page-layout.js';
 
 interface Props {
   request: UserRequest;
+  recovering?: boolean;
   preview?: PreviewPane;
   previewHandle?: RefObject<PreviewHandle | null>;
   active?: boolean;
@@ -46,9 +54,12 @@ const approvals = [
   { label: 'Cancel turn', decision: 'cancel' },
 ] as const;
 
-function approvalChoices(width: number, selection: number) {
+/** `first` is the first choice offered: 1 leaves Allow once out. */
+function approvalChoices(width: number, selection: number, first: number) {
   const labels = approvals
-    .map(({ label }, index) => `${index === selection ? '› ' : '  '}${label}`)
+    .flatMap(({ label }, index) =>
+      index < first ? [] : [`${index === selection ? '› ' : '  '}${label}`],
+    )
     .join('   ');
 
   if (wrapLines(labels, width).length === 1) return labels;
@@ -71,6 +82,7 @@ function questionHint({ multiple, options }: Question) {
 
 export function Request({
   request,
+  recovering = false,
   preview,
   previewHandle,
   width,
@@ -81,12 +93,19 @@ export function Request({
   current,
   active = true,
 }: Props) {
-  const [selection, selectionRef, setSelection] = useLiveState(0);
+  // a request the runtime marks decline-first opens on Decline and takes no single key that approves it
+  const declineFirst = request.kind === 'approval' && !!request.declineFirst;
+
+  const [selection, selectionRef, setSelection] = useLiveState(
+    declineFirst ? 1 : 0,
+  );
+
   const [questionIndex, questionIndexRef, setQuestionIndex] = useLiveState(0);
   // never rendered, so a ref alone carries answers between keys
   const answers = useRef<Record<string, string[]>>({});
   const answered = useRef(false);
-  const [scroll, setScroll] = useState<PagePosition>(pageStart);
+  const [scroll, scrollRef, setScroll] = useLiveState<PagePosition>(pageStart);
+  const pagedToBlank = useRef<PagePosition | undefined>(undefined);
   const followedSelection = useRef({ question: -1, option: -1 });
   const [error, setError] = useState('');
   const [full, setFull] = useState(false);
@@ -102,7 +121,12 @@ export function Request({
     ? 0
     : Math.min(3, Math.max(1, Math.floor(height / 4)));
 
-  const controlRows = approval ? 1 : inputHeight;
+  // a warning takes its rows with the choices, ahead of the heading, the hints and the body
+  const warningLines =
+    approval && request.warning ? wrapLines(request.warning, width) : [];
+
+  const warningRows = Math.min(warningLines.length, Math.max(0, height - 1));
+  const controlRows = approval ? 1 + warningRows : inputHeight;
   const headingRows = Number(height >= controlRows + 2);
   const errorLines = error ? wrapLines(error, width) : [];
 
@@ -111,27 +135,34 @@ export function Request({
     Math.max(0, height - controlRows - headingRows),
   );
 
-  const hints = [
-    ...(expandable ? [diffExpansionHint(full)] : []),
-    approval
-      ? piped([
-          '↑/↓ CHOOSE',
-          'ENTER CONFIRM',
-          'y ALLOW',
-          'n DECLINE',
-          'ESC DECLINE',
-          'CTRL+C STOP TURN',
-        ])
-      : question
-        ? questionHint(question)
-        : form
-          ? 'Enter a JSON object with the requested fields.'
-          : 'Click the URL, then press Enter when finished.',
-    ...(!approval ? [piped(['ESC DECLINE', 'CTRL+C STOP TURN'])] : []),
-  ].flatMap((line) => wrapLines(line, width));
+  const canAllowWithY = (first: number) => !declineFirst && first === 0;
+  const stopHint = recovering ? 'CTRL+C CANCEL REQUEST' : 'CTRL+C STOP TURN';
+
+  const requestHints = (first: number) =>
+    [
+      ...(expandable ? [diffExpansionHint(full)] : []),
+      approval
+        ? piped([
+            '↑/↓ CHOOSE',
+            'ENTER CONFIRM',
+            ...(canAllowWithY(first) ? ['y ALLOW'] : []),
+            'n DECLINE',
+            'ESC DECLINE',
+            stopHint,
+          ])
+        : question
+          ? questionHint(question)
+          : form
+            ? 'Enter a JSON object with the requested fields.'
+            : 'Click the URL, then press Enter when finished.',
+      ...(!approval ? [piped(['ESC DECLINE', stopHint])] : []),
+    ].flatMap((line) => wrapLines(line, width));
+
+  // reserve the shortcut’s space so paging cannot resize the page itself
+  const fullHints = requestHints(0);
 
   const hintRows = Math.min(
-    hints.length,
+    fullHints.length,
     Math.max(0, height - controlRows - headingRows - errorRows - 2),
   );
 
@@ -167,14 +198,34 @@ export function Request({
     ];
   }, [request, detail, fields, question, width, cwd, renderDiff]);
 
-  const allocation = previewLayout(
-    detailBudget,
-    lines.reduce((count, line) => count + line.length, 0),
-    width,
-    preview,
-  );
-
+  const rows = useMemo(() => lines.flat(), [lines]);
+  const allocation = previewLayout(detailBudget, rows.length, width, preview);
   const bodyHeight = allocation.body;
+
+  const firstChoiceAt = (position: PagePosition) => {
+    if (!warningLines.length) return 0;
+
+    if (warningRows < warningLines.length) return 1;
+
+    const top = pageTop(lines, position, rows.length, bodyHeight);
+
+    return rows
+      .slice(top, top + bodyHeight)
+      .some(({ text }) => textEnd(text) !== undefined)
+      ? 0
+      : 1;
+  };
+
+  const firstChoice = firstChoiceAt(scroll);
+  const hints = firstChoice ? requestHints(firstChoice) : fullHints;
+  const chosen = Math.max(firstChoice, selection);
+  const drawnFirstChoice = useRef(warningLines.length ? 1 : 0);
+
+  useFrame(() => {
+    drawnFirstChoice.current = firstChoice;
+
+    if (pagedToBlank.current === scroll) pagedToBlank.current = undefined;
+  });
 
   const selectedRow =
     question && options[selection] !== undefined
@@ -227,6 +278,13 @@ export function Request({
   useInput((input, key) => {
     if (!active || key.eventType === 'release') return;
 
+    // an independent run has no Witch turn to interrupt.
+    if (recovering && key.ctrl && input === 'c') {
+      if (current?.() ?? true) respond({ decision: 'cancel' });
+
+      return;
+    }
+
     if (key.ctrl && input === 'o' && expandable) {
       flushSync(() => {
         setFull((previous) => !previous);
@@ -250,20 +308,34 @@ export function Request({
 
     if (!count) return;
 
-    if (key.upArrow) setSelection(Math.max(0, selectionRef.current - 1));
+    // step from the drawn choice and any arrow keys since the last draw
+    const at = Math.max(drawnFirstChoice.current, selectionRef.current);
 
-    if (key.downArrow)
-      setSelection(Math.min(count - 1, selectionRef.current + 1));
+    const first = Math.max(
+      drawnFirstChoice.current,
+      firstChoiceAt(scrollRef.current),
+    );
+
+    if (key.upArrow || key.downArrow) {
+      const next = at + (key.upArrow ? -1 : 1);
+
+      if (next >= first && next < count) setSelection(next);
+    }
 
     if (approval) {
       const unmodified = !key.ctrl && !key.meta && !key.super;
 
-      if (unmodified && input === 'y') respond({ decision: 'accept' });
+      if (unmodified && input === 'y' && canAllowWithY(first))
+        respond({ decision: 'accept' });
 
       if (unmodified && input === 'n') respond({ decision: 'decline' });
 
-      if (key.return)
-        respond({ decision: approvals[selectionRef.current]!.decision });
+      if (key.return) {
+        // only explicit paging can select Decline before the replacement frame is drawn
+        if (at < first && pagedToBlank.current !== scrollRef.current) return;
+
+        respond({ decision: approvals[Math.max(first, at)]!.decision });
+      }
     }
   });
 
@@ -381,15 +453,35 @@ export function Request({
         height={bodyHeight}
         scroll={scroll}
         setScroll={setScroll}
+        setKeyboardScroll={(position) => {
+          const current = scrollRef.current;
+
+          const paging =
+            pagedToBlank.current === current || !firstChoiceAt(current);
+
+          pagedToBlank.current =
+            paging && firstChoiceAt(position) ? position : undefined;
+
+          setScroll(position);
+        }}
         previewHandle={previewHandle}
       />
       <Box height={hintRows} flexShrink={0} overflow="hidden">
         <Text dimColor>{hints.slice(0, hintRows).join('\n')}</Text>
       </Box>
       {approval ? (
-        <Box height={1} flexShrink={0}>
-          <Text wrap="truncate-end">{approvalChoices(width, selection)}</Text>
-        </Box>
+        <>
+          <Box height={warningRows} flexShrink={0} overflow="hidden">
+            <Text bold color="yellow">
+              {warningLines.slice(0, warningRows).join('\n')}
+            </Text>
+          </Box>
+          <Box height={1} flexShrink={0}>
+            <Text wrap="truncate-end">
+              {approvalChoices(width, chosen, firstChoice)}
+            </Text>
+          </Box>
+        </>
       ) : (
         <Input
           key={questionIndex}

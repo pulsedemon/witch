@@ -1,5 +1,11 @@
 import process from 'node:process';
-import { closeSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  closeSync,
+  existsSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
 import { marker } from './native-markers.mjs';
 import { setInterval } from 'node:timers';
 
@@ -210,9 +216,98 @@ const retries = {
   'retry-then-completion': true,
 };
 
+/** the thread's findings server, the one MCP server its config gives an endpoint, as its name and table. */
+function findingsServer(file) {
+  if (!existsSync(file('connect.json'))) return;
+
+  const servers = JSON.parse(readFileSync(file('connect.json'), 'utf8')).params
+    .config?.mcp_servers;
+
+  return Object.entries(servers ?? {}).find(([, table]) => table.http_headers);
+}
+
+/** the MCP servers Codex lists, where a findings server names the endpoint the thread's config gave it. */
+export function mcpStatuses(file) {
+  if (!existsSync(file('answer-tools.json'))) return [];
+
+  const witch = findingsServer(file)?.[1];
+
+  return JSON.parse(readFileSync(file('answer-tools.json'), 'utf8')).map(
+    (server) =>
+      server.httpUrl === 'findings'
+        ? { ...server, httpUrl: witch?.url }
+        : server,
+  );
+}
+
+/** whether the findings call at this index lost its reply, as the marker lists, or every call when it is empty. */
+const lost = (file, index) => {
+  if (!existsSync(file('review-tool-lost.txt'))) return false;
+
+  const listed = readFileSync(file('review-tool-lost.txt'), 'utf8').trim();
+
+  return !listed || listed.split(',').includes(String(index));
+};
+
+/** a review thread whose config names the findings server calls it, with the item events Codex sends around each call. */
+async function callCodexFindings(notify, file) {
+  const [name, server] = findingsServer(file) ?? [];
+
+  if (!server || !existsSync(file('review-tool-calls.json'))) return;
+
+  const calls = JSON.parse(
+    readFileSync(file('review-tool-calls.json'), 'utf8'),
+  );
+
+  for (const [index, input] of calls.entries()) {
+    const item = {
+      type: 'mcpToolCall',
+      id: `report-${index}`,
+      server: name,
+      tool: 'report_findings',
+      arguments: input,
+    };
+
+    const event = (method, more) =>
+      notify(method, {
+        threadId: 'native-thread',
+        turnId: 'turn-1',
+        item: { ...item, ...more },
+      });
+
+    event('item/started', { status: 'inProgress' });
+
+    const response = await globalThis.fetch(server.url, {
+      method: 'POST',
+      headers: { ...server.http_headers, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: index,
+        method: 'tools/call',
+        params: { name: 'report_findings', arguments: input },
+      }),
+    });
+
+    const text = await response.text();
+    appendFileSync(file('tool-replies.jsonl'), `${text}\n`);
+
+    // a rejected call completes too, with the reason in place of the acknowledgement
+    event(
+      'item/completed',
+      lost(file, index)
+        ? { status: 'failed', result: null }
+        : {
+            status: 'completed',
+            result: { content: JSON.parse(text).result.content },
+          },
+    );
+  }
+}
+
 /** a plan review's answer and completion, with the fault its mode names. */
-export function reviewAnswer(context) {
+export async function reviewAnswer(context) {
   const { mode, threadId, text, notify, send, finish, file } = context;
+  await callCodexFindings(notify, file);
   const fault = reviewEnvelope(mode, threadId);
 
   if (fault) send(fault);

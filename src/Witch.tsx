@@ -19,12 +19,14 @@ import { Coordinator } from './core/coordinator.js';
 import { SessionCoordination } from './core/coordination/coordination.js';
 import { StartupTiming } from './core/startup-timing.js';
 import { JobWatch, jobCheckpointSchema } from './core/jobs/jobs.js';
+import { watchUpstream } from './core/repository/branch-upstream.js';
 import { watchBuild } from './core/repository/build-watch.js';
 import { watchMerges } from './core/repository/merge-watch.js';
 import { watchConflicts } from './core/repository/pr-repair.js';
 import { RepositoryWatch } from './core/repository/repository.js';
 import { WorkTreeChanges } from './core/repository/work-tree-changes.js';
 import { watchFeedback } from './core/review/feedback-watch.js';
+import { pruneReviewRecords } from './core/review/review-records.js';
 import { watchClaimed } from './core/repository/claimed-pull-requests.js';
 import { keepAwake } from './core/jobs/wake.js';
 import { Memory, memoryRepository } from './memory/memory.js';
@@ -32,6 +34,7 @@ import { instanceDirectory } from './persistence/instance.js';
 import { writeJson } from './persistence/json.js';
 import { SharedUsageStore } from './persistence/account-usage.js';
 import { DelegationStore } from './persistence/delegation.js';
+import { localAvailable } from './agents/local/connection.js';
 import { checkConnections } from './core/runtime/familiar-only.js';
 import type { LaunchCheck } from './core/runtime/familiar-only.js';
 import { router } from './core/runtime/router.js';
@@ -41,7 +44,13 @@ import { StateStore } from './persistence/store.js';
 import { App } from './ui/App.js';
 import { Graphics } from './ui/transcript/images.js';
 import { clickTarget } from './ui/links.js';
-import { MouseInput, captureMouse, releaseMouse } from './ui/terminal/mouse.js';
+import {
+  MouseInput,
+  captureMouse,
+  followVisibility,
+  releaseMouse,
+} from './ui/terminal/mouse.js';
+import { holdAnimations } from './ui/useTick.js';
 import type { Cell, Pointer } from './ui/terminal/mouse.js';
 import { Screen, recorded } from './ui/terminal/screen.js';
 import { watchTerminal } from './ui/terminal/terminal.js';
@@ -82,6 +91,8 @@ export async function runWitch(
     jobs: handedJobs,
   }: Handover,
 ) {
+  // a listener stops SIGUSR1 from opening Node's inspector, whose notice goes straight to the terminal and breaks the frame
+  process.on('SIGUSR1', () => {});
   const timing = new StartupTiming();
   timing.mark('modules');
   let store: StateStore;
@@ -147,11 +158,13 @@ export async function runWitch(
     await instanceDirectory(join(store.root, 'changes')),
   );
 
-  // outside scratch for the same reason; kept across `/restart`, since a saved review notice names its reports
+  // outside scratch for the same reason; kept across `/restart`, since a review that keeps no record names its reports here
   const staging = await instanceDirectory(join(store.root, 'staging'), {
     keep: scratchResume !== undefined,
   });
 
+  // in the background, so a stalled read of an old record can't hold up startup
+  void pruneReviewRecords(store.reviewRecords);
   // outside scratch too: an agent that could write a familiar server's home could plant config the server then runs.
   // the wrapper creates it, so a failure there stops an opencode familiar and not this startup
   const opencodeHomes = join(store.root, 'opencode');
@@ -191,7 +204,7 @@ export async function runWitch(
     undefined,
     coordination,
     changes,
-    staging,
+    { staging, records: store.reviewRecords },
     workspaceFamiliarExecutable(),
   );
 
@@ -213,7 +226,7 @@ export async function runWitch(
     coordinator.notice(errorMessage(error), { save: false });
 
   const stopWake = keepAwake(coordinator, jobs, warn);
-  const policy = await DelegationStore.open(join(store.root, 'delegation'));
+  const policy = await DelegationStore.forRoot(store.root);
   timing.mark('delegation');
 
   // resolved as the wrapper resolves it, so both compare the same path
@@ -224,7 +237,7 @@ export async function runWitch(
     coordinator,
     policy,
     (deadline) => coordination.routingDemand(deadline),
-    checkConnections,
+    (lookup) => checkConnections(undefined, lookup),
     undefined,
     checkLaunch,
   );
@@ -233,8 +246,9 @@ export async function runWitch(
   // straight to the terminal, since the link screen would read image data as printed text
   const graphics = new Graphics((data) => process.stdout.write(data), staging);
 
-  /** frees the images while the alternate screen that holds them is still active. */
+  /** frees the images while the alternate screen that holds them is still active, and ends reports Ink can't read after. */
   const unmount = () => {
+    process.stdout.write(releaseMouse);
     graphics.release();
     application.unmount();
   };
@@ -283,11 +297,14 @@ export async function runWitch(
   const stopClaimed = watchClaimed(repository, coordinator, process.cwd());
   const stopMerges = watchMerges(repository, coordinator, install);
   const stopConflicts = watchConflicts(repository, coordinator);
+  const stopUpstream = watchUpstream(repository, coordinator, process.cwd());
   coordinator.merges.setRead((url) => repository.closingIssues(url));
 
   coordinator.merges.setStatus((url, signal) =>
     repository.readPullRequestByUrl(url, signal),
   );
+
+  coordinator.repair.setLive(repository);
 
   const build =
     buildFile && loadedBuild ? watchBuild(buildFile, loadedBuild) : undefined;
@@ -304,6 +321,12 @@ export async function runWitch(
   };
 
   stdin.on('hover', hover);
+
+  const stopVisibility = followVisibility(
+    stdin,
+    (data) => process.stdout.write(data),
+    holdAnimations,
+  );
 
   stdin.on('pointer', (pointer: Pointer, cell: Cell) => {
     hover(cell);
@@ -340,6 +363,7 @@ export async function runWitch(
       store={store}
       policy={policy}
       checkLaunch={checkLaunch}
+      checkLocal={localAvailable}
       onExit={shutdown}
       onRestart={restart}
       initialPrompt={prompt || undefined}
@@ -359,6 +383,8 @@ export async function runWitch(
       stdout: recorded(process.stdout, screen),
       onRender: stdin.onRender,
       alternateScreen: true,
+      // rewrites only the rows that changed, so an animation frame sends its own rows instead of the whole screen
+      incrementalRendering: true,
       exitOnCtrlC: false,
       kittyKeyboard: {
         flags: ['disambiguateEscapeCodes', 'reportAssociatedText'],
@@ -366,6 +392,9 @@ export async function runWitch(
     },
   );
 
+  // Screen forgets every cell on a resize, and Ink skips the rows a wider or taller frame keeps, so their links would lose
+  // their targets. clearing first, ahead of Ink's own listener, makes the resized frame a full one
+  process.stdout.prependListener('resize', () => application.clear());
   process.stdout.write(captureMouse);
   // a closed terminal fails every write and may send SIGHUP; whichever comes first stops a running Claude `!`
   // command before anything awaits
@@ -394,9 +423,11 @@ export async function runWitch(
     .catch(() => {});
 
   await application.waitUntilExit();
+  stopVisibility();
   stopMerges();
   build?.close();
   stopConflicts();
+  stopUpstream();
   stopFeedback();
   stopClaimed();
   stopCoordinationRepository();
@@ -422,11 +453,12 @@ export async function runWitch(
   if (restarting) {
     // the replacement takes over this pid's snapshot directory, so no snapshot operation here may still be running
     await changes.settled();
+    // the replacement keeps this pid, so `-w` would never end the hold; any other exit ends it. awaited before restore
+    // so its writes and execve stay synchronous, leaving a closed stdout no turn to raise EPIPE
+    await stopWake();
     // execve fires no exit event; the replacement resets job reports and resumes scratch and staging
     restore();
     const id = coordinator.snapshot.conversation?.id ?? handedOver;
-    // the replacement keeps this pid, so `-w` would never end the hold; any other exit ends it
-    stopWake();
 
     process.execve!(
       process.execPath,

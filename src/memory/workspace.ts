@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 import {
   lstat,
@@ -12,6 +13,7 @@ import { dirname, join, posix, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { errorMessage } from '../errors.js';
 import { escapeRegExp } from '../regexp.js';
+import { temporaryIndex } from './index-files.js';
 import {
   conflictCounts,
   mergeIndex,
@@ -29,7 +31,19 @@ interface CapturedNotes {
   readonly previous: string;
 }
 
+function previewText(bytes: Buffer): string {
+  if (isUtf8(bytes) && !bytes.includes(0)) return bytes.toString();
+
+  const escape = (byte: string) =>
+    '\\x' + byte.charCodeAt(0).toString(16).padStart(2, '0');
+
+  const escaped = bytes.toString('latin1').replace(/[^\n -~]|\\/g, escape);
+
+  return 'Binary or invalid UTF-8 content. Bytes shown as \\xNN.\n' + escaped;
+}
+
 export interface MemoryConflict {
+  identity: string;
   paths: string[];
   diff: string;
 }
@@ -179,13 +193,8 @@ export function repointText(
   return result + text.slice(cursor);
 }
 
-/** git's conflict list uses generated names; file/directory messages retain their original paths. */
-function mergeResult(output: Buffer): {
-  tree: string;
-  paths: string[];
-  entries: string[];
-  relocated: Map<string, string>;
-} {
+/** recover original paths from Git's file/directory messages when the conflict list uses generated names. */
+function mergeResult(output: Buffer) {
   const fields = output.toString('utf8').split('\0');
   const separator = fields.indexOf('', 1);
   const relocated = new Map<string, string>();
@@ -802,11 +811,11 @@ export class Workspace {
   /** settle commits in order so a decision about one conflict never consumes later accepted edits. */
   private async settleRefusal(
     base: string,
-    decision?: 'keep' | 'discard',
-  ): Promise<MemoryConflict | undefined> {
+    decision?: { action: 'keep' | 'discard'; revision: string },
+  ): Promise<{ conflict?: MemoryConflict; stale?: true }> {
     const head = await this.revision();
 
-    if (head === base) return;
+    if (head === base) return {};
 
     const commits = (
       await this.git([
@@ -827,25 +836,28 @@ export class Workspace {
 
       await this.git(['update-ref', this.refusalRef, head, base]);
 
-      return;
+      return {};
     }
 
     for (const snapshot of commits) {
       for (let attempt = 1; ; attempt++) {
         const latest = await this.latest();
+
+        if (decision && latest !== decision.revision) return { stale: true };
+
         let next = latest;
 
         if (
-          decision !== 'discard' &&
+          decision?.action !== 'discard' &&
           !(await this.isAncestor(snapshot, latest))
         ) {
           if (latest === base) next = snapshot;
-          else if (decision === 'keep')
+          else if (decision?.action === 'keep')
             next = await this.keptCommit(latest, base, snapshot);
           else {
             const applied = await this.applySnapshot(base, latest, snapshot);
 
-            if (typeof applied !== 'string') return applied;
+            if (typeof applied !== 'string') return { conflict: applied };
 
             next = applied;
           }
@@ -877,6 +889,8 @@ export class Workspace {
       decision = undefined;
       base = snapshot;
     }
+
+    return {};
   }
 
   /** merge Git objects so publication never checks out unrelated projects' files. */
@@ -898,25 +912,17 @@ export class Workspace {
 
       if (!resolved)
         return {
+          identity: latest,
           paths: [
             ...new Set(
               merged.paths.map((path) => merged.relocated.get(path) ?? path),
             ),
           ],
-          diff: await this.patch(base, snapshot),
+          diff: await this.patch([base, snapshot]),
         };
 
       const env = {
-        GIT_INDEX_FILE: resolve(
-          this.root,
-          (
-            await this.git([
-              'rev-parse',
-              '--git-path',
-              `witch-index-${randomUUID()}`,
-            ])
-          ).trim(),
-        ),
+        GIT_INDEX_FILE: await temporaryIndex(this.memory, this.root),
       };
 
       try {
@@ -981,7 +987,7 @@ export class Workspace {
     try {
       merged = await this.resolveStops();
 
-      if (!merged) return await this.rebaseConflict();
+      if (!merged) return await this.rebaseConflict(latest);
     } finally {
       if (!merged) await this.git(['rebase', '--abort']);
     }
@@ -992,7 +998,7 @@ export class Workspace {
   ): Promise<'published' | MemoryConflict> {
     const base = knownBase === undefined ? await this.refusalBase() : knownBase;
 
-    if (base) return (await this.settleRefusal(base)) ?? 'published';
+    if (base) return (await this.settleRefusal(base)).conflict ?? 'published';
 
     // git resolves main itself, sparing the usual case a process to read it first
     if (await this.isAncestor('HEAD', main)) return 'published';
@@ -1035,7 +1041,10 @@ export class Workspace {
   }
 
   /** once staged, later worktree writes cannot change the tree git writes from this index. */
-  async capture(ownsWrites = () => true): Promise<CapturedNotes | undefined> {
+  async capture(
+    ownsWrites = () => true,
+    env?: Record<string, string>,
+  ): Promise<CapturedNotes | undefined> {
     if (!ownsWrites() || !(await this.isDirty())) return;
 
     const files = await this.git(['ls-files', '--cached', '--others', '-z']);
@@ -1046,11 +1055,11 @@ export class Workspace {
     if (!ownsWrites()) return;
 
     const previous = await this.revision();
-    await this.git(['add', '--all', '--force', '--', '.']);
+    await this.git(['add', '--all', '--force', '--', '.'], { env });
 
     if (!ownsWrites()) return;
 
-    const tree = (await this.git(['write-tree'])).trim();
+    const tree = (await this.git(['write-tree'], { env })).trim();
 
     // notes reverted since the dirty check leave nothing to commit
     if (tree === (await this.git(['rev-parse', `${previous}^{tree}`])).trim())
@@ -1080,8 +1089,10 @@ export class Workspace {
   }
 
   /** the pending changes, with new files shown whole. */
-  async diff(): Promise<string> {
-    const tracked = await this.patch('HEAD');
+  async diff(notes?: CapturedNotes): Promise<string> {
+    if (notes) return this.patch([notes.previous, notes.tree]);
+
+    const tracked = await this.patch(['HEAD']);
 
     const untracked = (await this.git(['ls-files', '--others', '-z']))
       .split('\0')
@@ -1090,10 +1101,10 @@ export class Workspace {
     const additions = await Promise.all(
       untracked.map(
         async (file) =>
-          `New file: ${printable(file)}\n${await this.checkedPath(file).then(
-            (path) => readFile(path, 'utf8'),
-            (error: unknown) => printable(String(error)),
-          )}`,
+          `New file: ${printable(file)}\n${await this.checkedPath(file)
+            .then((path) => readFile(path))
+            .then(previewText)
+            .catch((error: unknown) => printable(String(error)))}`,
       ),
     );
 
@@ -1235,7 +1246,7 @@ export class Workspace {
   }
 
   /** the original branch can undo the commit that stopped replay. */
-  private async rebaseConflict(): Promise<MemoryConflict> {
+  private async rebaseConflict(latest: string): Promise<MemoryConflict> {
     const blocked = (await this.git(['rev-parse', 'REBASE_HEAD'])).trim();
     const replayed = await this.revision();
 
@@ -1246,20 +1257,27 @@ export class Workspace {
     );
 
     return {
+      identity: latest,
       paths: [...new Set(paths.map((path) => relocated.get(path) ?? path))],
-      diff: await this.patch(`${blocked}^`, blocked),
+      diff: await this.patch([`${blocked}^`, blocked]),
     };
   }
 
-  /** a unified diff; a user's diff.external would otherwise replace it. */
-  private patch(...revisions: string[]): Promise<string> {
-    return this.git([
+  /** show note bytes even when Git attributes mark them binary or supply a converter. */
+  async patch(revisions: string[], paths: string[] = []): Promise<string> {
+    const { stdout } = await this.memory.run(this.root, [
+      '--literal-pathspecs',
       'diff',
+      '--text',
       '--no-ext-diff',
+      '--no-textconv',
       '--no-prefix',
       ...revisions,
       '--',
+      ...paths,
     ]);
+
+    return previewText(stdout);
   }
 
   /** `git merge-tree` exits 1 for a conflicted merge it still reports. */
@@ -1279,18 +1297,28 @@ export class Workspace {
     await this.git(['clean', '-ffdx', '--quiet']);
   }
 
-  /** my side wins each conflicting change; every other change from both sides merges. */
-  async keepMine(): Promise<void> {
-    const refusal = await this.refusalBase();
+  /**
+   * keep takes our side of each conflict and merges all other changes from both sides. returns true once the decision
+   * applies, even if a later snapshot conflicts. false means a new publication or pending edits require a fresh preview.
+   */
+  async resolveConflict(
+    action: 'keep' | 'discard',
+    revision: string,
+  ): Promise<boolean> {
+    const base = await this.refusalBase();
 
-    if (refusal) {
-      await this.settleRefusal(refusal, 'keep');
+    if (base)
+      return !(await this.settleRefusal(base, { action, revision })).stale;
 
-      return;
-    }
+    if ((await this.isDirty()) || (await this.latest()) !== revision)
+      return false;
 
-    const commit = await this.keptCommit(await this.latest());
+    const commit =
+      action === 'keep' ? await this.keptCommit(revision) : revision;
+
     await this.git(['reset', '--hard', '--quiet', commit]);
+
+    return true;
   }
 
   private async keptCommit(
@@ -1309,17 +1337,7 @@ export class Workspace {
     const base =
       capturedBase ?? (await this.git(['merge-base', head, latest])).trim();
 
-    const index = resolve(
-      this.root,
-      (
-        await this.git([
-          'rev-parse',
-          '--git-path',
-          `witch-index-${randomUUID()}`,
-        ])
-      ).trim(),
-    );
-
+    const index = await temporaryIndex(this.memory, this.root);
     const env = { GIT_INDEX_FILE: index };
 
     try {
@@ -1394,18 +1412,6 @@ export class Workspace {
     } finally {
       await rm(index, { force: true });
     }
-  }
-
-  async discardMine(): Promise<void> {
-    const base = await this.refusalBase();
-
-    if (base) {
-      await this.settleRefusal(base, 'discard');
-
-      return;
-    }
-
-    await this.git(['reset', '--hard', '--quiet', main]);
   }
 
   async prepareNote(path: string): Promise<string> {

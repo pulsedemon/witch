@@ -10,6 +10,7 @@ import type { ConversationStore } from '../../persistence/store.js';
 import { prepareSubmission } from '../../persistence/submission.js';
 import { activate, type TurnPlacement } from '../handoff.js';
 import { ranCommand } from '../prompts.js';
+import { unsentInput } from '../turn-purposes.js';
 import { holdFollowers, type Pending } from '../queue.js';
 
 /** context and compaction choose the native session. only the request spends a shown batch. */
@@ -20,10 +21,12 @@ export function turnSubmission(
   ready: () => boolean,
   first: 'compact' | 'context' | 'input',
   {
+    phase,
     submitted,
     choice,
     beforeContext,
   }: {
+    phase?: boolean;
     submitted?: () => void;
     choice?: string;
     beforeContext?: SendOptions['canStart'];
@@ -36,14 +39,19 @@ export function turnSubmission(
       ? record.handoff
       : undefined;
 
-  if (!move && !choice) return {};
+  if (!move && !choice && !phase) return {};
 
   const thread = session.info.id;
   let publish: Awaited<ReturnType<typeof prepareSubmission>>;
 
   return {
-    async canStart() {
+    async canStart(kind) {
+      // compaction can turn a prompt-only send into a context injection.
+      if (kind) first = kind;
+
       if (!ready()) return false;
+
+      if (!move && !choice) return true;
 
       if (move) move.submission = { id: randomUUID(), session: thread };
 
@@ -68,7 +76,15 @@ export function turnSubmission(
       return ready();
     },
     onWrite(kind) {
-      if (!move && kind !== 'input') return;
+      if (
+        phase &&
+        (!ready() ||
+          record.sessions[record.agent]?.id !== thread ||
+          session.info.id !== thread)
+      )
+        throw new Refusal('The task phase was superseded before delivery.');
+
+      if (!move && (!choice || kind !== 'input')) return;
 
       const reference = record.sessions[record.agent];
 
@@ -123,16 +139,13 @@ export async function submitShell(
     { submitted: delivered },
   );
 
-  if (!canStart) {
-    delivered?.();
+  if (canStart && !(await canStart())) return unsentInput();
 
-    return session.shell(command);
-  }
-
-  if (!(await canStart()))
-    return { status: 'interrupted', text: '', inputUnsent: true };
-
-  return session.shell(command, () => onWrite!('input'));
+  return session.shell(
+    command,
+    onWrite ? () => onWrite('input') : delivered,
+    ready,
+  );
 }
 
 interface Steer {
@@ -179,7 +192,8 @@ export async function steerPrompt({
 
   if (!move?.balanced) {
     const retract = command === undefined ? undefined : show();
-    const accepted = await send();
+    // a listener can take a delivery hold as the command's row publishes
+    const accepted = !(retract && moved()) && (await send());
 
     if (!accepted) retract?.();
     else if (!retract) show();

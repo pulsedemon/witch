@@ -1,8 +1,10 @@
 import { aborted } from '../errors.js';
+import { replaceIndex } from '../memory/index-files.js';
 import { main } from '../memory/names.js';
 import type { Memory, MemoryScope } from '../memory/memory.js';
 import type { Workspace } from '../memory/workspace.js';
 import type { editInVSCode } from './editor.js';
+import { capturePending, pendingNotes } from './memory-settlement.js';
 import { memoryAttribution } from './prompts.js';
 import type { Recovery } from './snapshot.js';
 import type { ConversationRecord } from './state.js';
@@ -30,17 +32,22 @@ export async function memoryView(
   return { revision, scope, ...(linked ? { root: workspace.root } : {}) };
 }
 
-/** applies the user's recovery decision; discarding makes every native session reread memory. */
+/** stale decisions leave recovery to refresh the preview. only a completed discard invalidates memory delivery. */
 export async function recoverMemory(
   workspace: Workspace,
   conversation: ConversationRecord,
-  kind: Recovery['kind'] | undefined,
+  recovery: Recovery,
   decision: 'accept' | 'discard' | 'keep',
 ): Promise<void> {
-  if (kind === 'conflict') {
-    if (decision === 'keep') await workspace.keepMine();
-    else if (decision === 'discard') await workspace.discardMine();
-    else throw new Error('Keep your memory changes or discard them.');
+  if (recovery.kind === 'conflict') {
+    if (decision === 'accept')
+      throw new Error('Keep your memory changes or discard them.');
+
+    if (
+      !recovery.identity ||
+      !(await workspace.resolveConflict(decision, recovery.identity))
+    )
+      return;
   } else {
     if (decision === 'accept') {
       const activity =
@@ -60,26 +67,34 @@ export async function recoverMemory(
         return `chore(memory): recover ${actor} changes\n\n${memoryAttribution(origin ? conversation.id : 'manual', origin?.id ?? 'manual')}`;
       };
 
-      if (run?.refusalTree !== undefined) {
-        const notes = await workspace.capture(owns);
+      const { notes, staged, identity } = await capturePending(workspace);
 
-        if (notes) {
-          // a stale record after a crash cannot claim another tree or a second commit for the same refusal
-          const matches =
-            notes.tree === run.refusalTree &&
-            conversation.activity?.baseRevision === notes.previous &&
-            !(await workspace.refusalBase());
+      if (!notes || identity !== recovery.identity) return;
 
-          await workspace.commitCaptured(
-            notes,
-            message(matches ? run : undefined),
-            undefined,
-            matches,
-          );
-        }
-      } else await workspace.commit(message(activity ?? run), owns);
-    } else if (decision === 'discard') await workspace.discardPending();
-    else throw new Error('Accept these memory changes or discard them.');
+      const refusal =
+        notes.tree === run?.refusalTree &&
+        conversation.activity?.baseRevision === notes.previous &&
+        !(await workspace.refusalBase());
+
+      if (!owns() || !(await replaceIndex(workspace, staged, notes.tree)))
+        return;
+
+      await workspace.commitCaptured(
+        notes,
+        message(
+          run?.refusalTree !== undefined && !refusal
+            ? undefined
+            : (activity ?? run),
+        ),
+        owns,
+        refusal,
+      );
+    } else if (decision === 'discard') {
+      if ((await pendingNotes(workspace))?.identity !== recovery.identity)
+        return;
+
+      await workspace.discardPending();
+    } else throw new Error('Accept these memory changes or discard them.');
 
     delete conversation.activity;
     delete conversation.notesRun;

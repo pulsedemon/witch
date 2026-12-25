@@ -93,12 +93,14 @@ async function cancellable(
     child[name]!.once('end', () => (output[name] += decoder.end()));
   }
 
-  let inputFailure: unknown;
+  let inputFailure: { reason: unknown } | undefined;
 
   if (input) child.stdin!.on('error', () => {});
 
   const sent = input?.(child.stdin!, child.stdout!)
-    .catch((error: unknown) => (inputFailure = error))
+    .catch((reason: unknown) => {
+      inputFailure = { reason };
+    })
     .finally(() => child.stdin!.end());
 
   const { result, timedOut, stopped, error } = await finished;
@@ -120,7 +122,7 @@ async function cancellable(
 
   await sent;
 
-  if (inputFailure) throw inputFailure;
+  if (inputFailure) throw inputFailure.reason;
 
   return output;
 }
@@ -206,6 +208,11 @@ function cancellableProcess(
     WITCH_GUARD_ENV: JSON.stringify({ NODE_OPTIONS, WITCH_GUARD_ENV }),
   };
 
+  const descriptors = [
+    ...(options.locks ?? []).map(({ fd }) => fd),
+    ...(options.checkout ? [options.checkout.input] : []),
+  ];
+
   const child = guarded
     ? spawn(
         process.execPath,
@@ -216,7 +223,7 @@ function cancellableProcess(
             membershipQuery,
             command,
             args,
-            options.locks!.length + 1,
+            descriptors.length + 1,
             options.timeout,
             stopSignal,
           ]),
@@ -226,13 +233,7 @@ function cancellableProcess(
           env: guardEnv,
           detached: true,
           // the fourth pipe reports the command's own exit and the guard's timeout
-          stdio: [
-            'pipe',
-            'pipe',
-            'pipe',
-            'pipe',
-            ...options.locks!.map(({ fd }) => fd),
-          ],
+          stdio: ['pipe', 'pipe', 'pipe', 'pipe', ...descriptors],
         },
       )
     : spawn(command, args, {
@@ -342,6 +343,9 @@ function cancellableProcess(
         // the guard holds the locks and enforces the timeout from here, so nothing of the command may keep Witch running
         if (guarded) {
           clearTimeout(timer);
+
+          if (options.checkout) options.checkout.released = true;
+
           child.unref();
         }
 

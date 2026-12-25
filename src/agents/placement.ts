@@ -10,7 +10,7 @@ export class Placement {
     return this.ended;
   }
 
-  async wait(check: NonNullable<SendOptions['canStart']>): Promise<boolean> {
+  async wait<T>(check: () => T | Promise<T>): Promise<T | false> {
     if (this.ended) return false;
 
     this.pending = true;

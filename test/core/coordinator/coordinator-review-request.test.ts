@@ -37,6 +37,7 @@ import {
   resolved,
   settled,
   target,
+  queueBehindReview,
 } from '../../fixtures/review-harness.js';
 import { onChange } from '../../fixtures/within.js';
 
@@ -74,6 +75,7 @@ test('a request runs after its turn and the queued prompt, as the /review operat
   assert.equal(roundsWhenQueued, 0);
   assert.equal(h.rounds.length, 1);
   assert.equal(rows(h, '/review plan.md').length, 1);
+  assert.equal(rows(h, '/review plan.md')[0]!.title, 'claude');
 
   assert.deepEqual(
     h.claude.inputs.map(({ prompt }) => prompt.replace(continuation, '$1')),
@@ -709,13 +711,7 @@ async function pendingRequest(t: Parameters<typeof harness>[0]) {
 
 test('a prompt queued during the requested review runs before its follow-up turn', async (t) => {
   const { h, gate } = await requesting(t, 'plan.md');
-
-  h.state.during = () => {
-    void h.coordinator.send('during');
-
-    return Promise.resolve();
-  };
-
+  h.state.during = queueBehindReview(h, 'during');
   gate.open();
   await when(h.coordinator, () => followUps(h).length > 0);
   await settled(h);
@@ -732,9 +728,8 @@ test('Escape after the requested review and before its follow-up turn cancels th
 
   h.state.during = () => {
     h.claude.gate = later;
-    void h.coordinator.send('during');
 
-    return Promise.resolve();
+    return queueBehindReview(h, 'during')();
   };
 
   gate.open();

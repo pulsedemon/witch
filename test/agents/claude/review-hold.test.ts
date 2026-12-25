@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { symlink, writeFile } from 'node:fs/promises';
+import { mkdir, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { test, vi } from 'vitest';
@@ -8,6 +8,7 @@ import { ClaudeCommands } from '../../../src/agents/claude/commands.js';
 import {
   ownsCalls,
   reviewHold,
+  toolGuards,
 } from '../../../src/agents/claude/review-hold.js';
 import {
   acknowledgeInput,
@@ -34,6 +35,11 @@ async function reviewed(
   const plan = join(cwd, 'plan.md');
   await writeFile(plan, 'plan\n');
   await symlink(plan, join(cwd, 'alias.md'));
+  const memory = join(cwd, 'memory');
+  await mkdir(memory);
+  const linked = join(cwd, 'memory-link');
+  await symlink(memory, linked);
+  const project = join(cwd, 'project');
 
   const state: {
     hold?: ReviewHold;
@@ -58,6 +64,7 @@ async function reviewed(
     lookup,
     checkoutReady,
     () => !!state.settling,
+    [linked, project],
   );
 
   const decide = async (
@@ -84,7 +91,7 @@ async function reviewed(
   const call = (name: string, input: object, directory?: string) =>
     decide('tool', name, input, directory);
 
-  return { cwd, plan, state, warned, call, decide };
+  return { cwd, plan, memory, project, state, warned, call, decide };
 }
 
 const refused = (decision: Decision['hookSpecificOutput']) => {
@@ -116,6 +123,79 @@ test('outside a turn an edit to a held file is refused under every spelling and 
   assert.equal(await r.call('Write', { file_path: 'new.md' }), undefined);
   assert.equal(await r.call('Read', { file_path: r.plan }), undefined);
   assert.equal(r.warned.length, 2);
+});
+
+test("a prompt turn's shell commands and edits outside memory are refused, and its reads and memory edits run", async () => {
+  const r = await reviewed();
+  r.state.hold = { ...r.state.hold!, prompt: true };
+  r.state.turnOpen = true;
+
+  const reading = (decision: Decision['hookSpecificOutput']) => {
+    assert.equal(decision?.permissionDecision, 'deny');
+
+    assert.equal(
+      decision.permissionDecisionReason,
+      'While /review runs, this turn can read, answer, and edit memory. Edits outside memory and every shell command are refused until it ends. Take this work up again on a later prompt.',
+    );
+  };
+
+  reading(await r.call('Edit', { file_path: r.plan }));
+  reading(await r.call('Write', { file_path: 'other.ts', content: 'x' }));
+  reading(await r.call('Bash', { command: 'true' }));
+  reading(await r.decide('skillShell', 'Bash', { command: 'true' }));
+  assert.deepEqual(r.warned, []);
+
+  assert.equal(
+    await r.call('Write', { file_path: join(r.memory, 'note.md') }),
+    undefined,
+  );
+
+  assert.equal(await r.call('Read', { file_path: r.plan }), undefined);
+  assert.equal(r.warned.length, 2);
+});
+
+test("a prompt turn's new note must stay inside the resolved memory directory", async () => {
+  const r = await reviewed();
+  r.state.hold = { ...r.state.hold!, prompt: true };
+  r.state.turnOpen = true;
+  const root = join(r.cwd, 'memory-link');
+  await symlink(r.cwd, join(root, 'outside'));
+  await symlink(join(r.cwd, 'missing.md'), join(root, 'dangling.md'));
+
+  const write = (path: string) =>
+    r.call('Write', { file_path: join(root, path), content: 'note' });
+
+  assert.equal((await write('outside/new.md'))?.permissionDecision, 'deny');
+  assert.equal((await write('dangling.md'))?.permissionDecision, 'deny');
+  assert.deepEqual(r.warned, []);
+  assert.equal(await write('new.md'), undefined);
+  assert.equal(await write('folder/new.md'), undefined);
+});
+
+test('a prompt turn can write the first note in a missing project memory directory', async () => {
+  const r = await reviewed();
+  r.state.hold = { ...r.state.hold!, prompt: true };
+  r.state.turnOpen = true;
+
+  assert.equal(
+    await r.call('Write', {
+      file_path: join(r.project, 'new.md'),
+      content: 'note',
+    }),
+    undefined,
+  );
+});
+
+test("a prompt turn's hold on a review with no live target refuses nothing from a run of Claude Code's own", async () => {
+  const r = await reviewed();
+  r.state.hold = { names: [], paths: [], prompt: true };
+  assert.equal(await r.call('Bash', { command: 'true' }), undefined);
+  assert.equal(await r.call('Edit', { file_path: r.plan }), undefined);
+
+  assert.equal(
+    await r.decide('skillShell', 'Bash', { command: 'true' }),
+    undefined,
+  );
 });
 
 test('outside a turn every shell command is refused, its retry included, and a WebSocket monitor runs', async () => {
@@ -289,7 +369,7 @@ test('a context-only update taken after the result does not give the turn its ca
   assert.equal(ownsCalls(turn, true), true);
 });
 
-/** a command registry with one running command whose output carries a familiar's marker; `read` runs during each output read. */
+/** `read` runs during each output read of the command carrying the familiar's marker. */
 function familiarCommand(background: boolean, read: () => void) {
   const binding = {
     directory: '/control',
@@ -527,4 +607,140 @@ test('a session given a hold refuses through its registered hooks without spendi
   } finally {
     await s.agent.close();
   }
+});
+
+const retry =
+  ' Witch refused this call once to tell you. Repeat it if it still applies.';
+
+/** the main agent's tool guard in a session whose pending memory recovery is `state.pending`. */
+function recoveryGuard(memoryDirectories: string[] = []) {
+  const state: {
+    pending?: { key: object; notice: string };
+    settling?: boolean;
+  } = {};
+
+  const guards = toolGuards(
+    {
+      cwd: '/checkout',
+      memoryDirectories,
+      checkoutReady: () => true,
+      memorySettling: () => !!state.settling,
+      memoryRecovery: () => state.pending,
+    },
+    () => false,
+    [],
+  );
+
+  const call = async (
+    input: object = {},
+    signal = new AbortController().signal,
+  ) =>
+    (
+      (await guards.PreToolUse[0]!.hooks[0]!(
+        {
+          hook_event_name: 'PreToolUse',
+          cwd: '/checkout',
+          tool_name: 'Bash',
+          tool_input: { command: 'pwd' },
+          ...input,
+        } as never,
+        undefined,
+        { signal },
+      )) as { hookSpecificOutput?: object }
+    ).hookSpecificOutput;
+
+  const told = (reason: string, context?: object) => ({
+    hookEventName: 'PreToolUse',
+    ...context,
+    permissionDecision: 'deny',
+    permissionDecisionReason: reason,
+  });
+
+  return { state, call, told };
+}
+
+test('a pending memory recovery refuses one call with its notice, also when reported again after a decision fails, and another recovery one more', async () => {
+  const g = recoveryGuard();
+  const first = { key: {}, notice: 'Notes conflict.' };
+  assert.equal(await g.call(), undefined);
+  g.state.pending = first;
+  assert.deepEqual(await g.call(), g.told('Notes conflict.' + retry));
+  assert.equal(await g.call(), undefined);
+  g.state.pending = undefined;
+  assert.equal(await g.call(), undefined);
+  g.state.pending = { ...first };
+  assert.equal(await g.call(), undefined);
+  g.state.pending = { key: {}, notice: 'Notes conflict.' };
+  assert.deepEqual(await g.call(), g.told('Notes conflict.' + retry));
+  assert.equal(await g.call(), undefined);
+});
+
+test('a session told only of a memory recovery still refuses one call with its notice', async () => {
+  const pending = { key: {}, notice: 'Notes conflict.' };
+
+  const guards = toolGuards(
+    { cwd: '/checkout', memoryDirectories: [], memoryRecovery: () => pending },
+    () => false,
+    [],
+  );
+
+  const call = () =>
+    guards.PreToolUse[0]!.hooks[0]!(
+      {
+        hook_event_name: 'PreToolUse',
+        cwd: '/checkout',
+        tool_name: 'Bash',
+        tool_input: { command: 'pwd' },
+      } as never,
+      undefined,
+      { signal: new AbortController().signal },
+    );
+
+  assert.deepEqual(await call(), {
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: 'Notes conflict.' + retry,
+    },
+  });
+
+  assert.deepEqual(await call(), {});
+});
+
+test("a subagent's call and a cancelled call leave the recovery notice for the main agent's next call", async () => {
+  const g = recoveryGuard();
+  g.state.pending = { key: {}, notice: 'Notes conflict.' };
+  assert.equal(await g.call({ agent_id: 'subagent' }), undefined);
+  assert.equal(await g.call({}, AbortSignal.abort()), undefined);
+  assert.deepEqual(await g.call(), g.told('Notes conflict.' + retry));
+});
+
+test("the recovery notice follows another guard's refusal, and that call's retry runs", async () => {
+  const g = recoveryGuard();
+  g.state.pending = { key: {}, notice: 'Notes conflict.' };
+  g.state.settling = true;
+
+  assert.deepEqual(
+    await g.call(),
+    g.told(
+      'Witch is saving memory, which takes a moment. Retry this call.\n\nNotes conflict.',
+    ),
+  );
+
+  g.state.settling = false;
+  assert.equal(await g.call(), undefined);
+});
+
+test('a call refused with the recovery notice keeps the context its memory warning carries', async () => {
+  const memory = await scratch('witch-recovery-notice-memory-');
+  await writeFile(join(memory, 'bad.md'), '---\nwarn-command: ([bad\n---\n');
+  const g = recoveryGuard([memory]);
+  g.state.pending = { key: {}, notice: 'Notes conflict.' };
+
+  assert.deepEqual(
+    await g.call(),
+    g.told('Notes conflict.' + retry, {
+      additionalContext: `Memory note ${join(memory, 'bad.md')} has an invalid warn-command ([bad: Invalid regular expression: /([bad/: Unterminated character class. Fix or remove it.`,
+    }),
+  );
 });

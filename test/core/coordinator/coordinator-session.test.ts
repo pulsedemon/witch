@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { access, chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, test, vi } from 'vitest';
 import stripAnsi from 'strip-ansi';
 import { fileURLToPath } from 'node:url';
 import { CodexAdapter } from '../../../src/agents/codex/adapter.js';
 import { unreportedContextCatalog } from '../../fixtures/codex-adapter.js';
+import { writeMarker } from '../../fixtures/codex-markers.js';
 import type { RpcMessage } from '../../../src/agents/codex/json-rpc.js';
 import type {
   BackgroundCommand,
@@ -15,7 +16,6 @@ import type {
 } from '../../../src/agents/types.js';
 import { Coordinator } from '../../../src/core/coordinator.js';
 import { identifyProcess } from '../../../src/persistence/process.js';
-import { writeJson } from '../../../src/persistence/json.js';
 import { StateStore } from '../../../src/persistence/store.js';
 import { TranscriptLayout } from '../../../src/ui/transcript/transcript-layout.js';
 import { TurnGate } from '../../fixtures/agent.js';
@@ -27,7 +27,7 @@ import { fixture as integrationFixture } from '../../fixtures/coordinator.js';
 import { passThrough } from '../../fixtures/git.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { seededMemory } from '../../fixtures/seeded-memory.js';
-import { until, within } from '../../fixtures/within.js';
+import { eventually, until, within } from '../../fixtures/within.js';
 
 test('the pentacle follows foreground work and every running local task', async () => {
   const { coordinator, a, store, memory } = await fixture();
@@ -352,7 +352,7 @@ test("a familiar's name and kind arriving after its rows retitle them in place, 
 
 describe('Codex brew events keep the coordinator active after its reply', () => {
   for (const loss of [false, true])
-    test(loss ? 'process exit' : 'completion in a later turn', async () => {
+    test(loss ? 'process exit' : 'completion in a later turn', async (t) => {
       const root = await scratch('witch-codex-brews-');
       const cwd = join(root, 'project');
       await mkdir(cwd);
@@ -379,13 +379,13 @@ describe('Codex brew events keep the coordinator active after its reply', () => 
       let sequence = 0;
 
       const write = (name: string, value: unknown) =>
-        writeJson(join(cwd, name), value);
+        writeMarker(cwd, name, value);
 
       const emit = (...frames: RpcMessage[]) =>
         write(`events-${++sequence}.json`, frames);
 
       const appears = (name: string) =>
-        until(name, () =>
+        eventually(t.signal, name, () =>
           access(join(cwd, name)).then(
             () => true,
             () => false,
@@ -463,7 +463,8 @@ describe('Codex brew events keep the coordinator active after its reply', () => 
           },
         });
 
-        await until(
+        await eventually(
+          t.signal,
           'the admitted brew',
           () => coordinator.snapshot.backgroundCommands.length === 1,
         );
@@ -480,9 +481,10 @@ describe('Codex brew events keep the coordinator active after its reply', () => 
         assert.equal(coordinator.pentacle.active, true);
 
         if (loss) {
-          await writeFile(join(cwd, 'exit'), '');
+          await writeMarker(cwd, 'exit');
 
-          await until(
+          await eventually(
+            t.signal,
             'the stopped brew',
             () => coordinator.snapshot.backgroundCommands.length === 0,
           );
@@ -511,7 +513,12 @@ describe('Codex brew events keep the coordinator active after its reply', () => 
             },
           });
 
-          await until('the completed command', () => rows()[0]!.done === true);
+          await eventually(
+            t.signal,
+            'the completed command',
+            () => rows()[0]!.done === true,
+          );
+
           assert.equal(rows().length, 1);
           assert.equal(rows()[0]!.id, originalId);
           assert.equal(rows()[0]!.text, 'start\nend\n');
@@ -532,7 +539,7 @@ describe('Codex brew events keep the coordinator active after its reply', () => 
 
         assert.equal(coordinator.pentacle.active, false);
       } finally {
-        await writeFile(join(cwd, 'release'), '');
+        await writeMarker(cwd, 'release');
         await coordinator.close();
       }
     });

@@ -18,6 +18,7 @@ import {
   agentActive,
   runningOnItsOwn,
 } from '../core/coordination/coordination-state.js';
+import { brews } from '../core/background-activity.js';
 import { agentWorking, contextStart } from '../core/state.js';
 import { modelKey, modelName } from '../core/runtime/models.js';
 import type { StateStore } from '../persistence/store.js';
@@ -34,7 +35,7 @@ import { Preview } from './Preview.js';
 import type { PreviewHandle } from './Preview.js';
 import { usePreview } from './usePreview.js';
 import { previewLayout } from './preview-layout.js';
-import { Recovery } from './Recovery.js';
+import { Recovery, useDiscardPrompt } from './Recovery.js';
 import { pageStart } from './scroll-page-layout.js';
 import {
   canExpandDiff,
@@ -45,7 +46,6 @@ import type { Graphics } from './transcript/images.js';
 import { TranscriptLayout } from './transcript/transcript-layout.js';
 import type { ScrollAnchor } from './transcript/transcript-layout.js';
 import { linkify, oneLine, plain } from './links.js';
-import { useKeysReady } from './input/useKeysReady.js';
 import { useLiveState } from './useLiveState.js';
 import { useDrafts } from './input/useDrafts.js';
 import { usePromptHistory } from './input/usePromptHistory.js';
@@ -57,7 +57,8 @@ import {
   usePointer,
 } from './terminal/mouse.js';
 import type { Cell } from './terminal/mouse.js';
-import { transcriptViewport } from './transcript/viewport.js';
+import { scrollTarget, transcriptViewport } from './transcript/viewport.js';
+import type { TranscriptViewport } from './transcript/viewport.js';
 import { visibleRows } from './transcript/visible-rows.js';
 import { useSelection } from './useSelection.js';
 import { Activity } from './status/Activity.js';
@@ -68,7 +69,11 @@ import { Sidebar } from './status/Sidebar.js';
 import { sidebarWidth, usagePlacement } from './status/sidebar-layout.js';
 import { TooltipLayer } from './Tooltip.js';
 import type { delegation } from './commands/delegation.js';
-import { StatusLine, useStatusTime } from './status/StatusLine.js';
+import {
+  StatusLine,
+  useLocalAvailability,
+  useStatusTime,
+} from './status/StatusLine.js';
 import { statusFooter } from './status/status-rows.js';
 import { PhaseRow } from './status/PhaseRow.js';
 import { useToolFocus } from './transcript/useToolFocus.js';
@@ -80,6 +85,14 @@ import { wrapSourceLines } from './wrap.js';
 const unwatched = () => () => {};
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const queueRowLimit = 4096;
+
+/** rows the reminder and the pinned diff header take above the transcript. */
+function reservedRows({
+  pinned,
+  header,
+}: Pick<TranscriptViewport, 'pinned' | 'header'>): number {
+  return Number(pinned) + Number(header !== undefined);
+}
 
 /** bound the text Ink measures on every redraw. Ink clips the marker and prompt together. */
 function queuedPrompt(prompt: string, width: number) {
@@ -112,6 +125,10 @@ function queueMerges(
   );
 }
 
+/** a native run that asks during recovery holds the decisions that wait for it. */
+const requestCoversRecovery = (snapshot: Snapshot) =>
+  !!snapshot.nativeRunning && snapshot.requests.length > 0;
+
 export function App({
   coordinator,
   repository,
@@ -125,6 +142,7 @@ export function App({
   policy,
   checkConnection,
   checkLaunch,
+  checkLocal,
   copy,
 }: {
   coordinator: Coordinator;
@@ -144,6 +162,7 @@ export function App({
   checkConnection?: Parameters<typeof delegation>[3];
   /** why an opencode familiar can't start in a directory; without it, /delegation offers opencode whatever the conversation's directory. */
   checkLaunch?: Parameters<typeof delegation>[4];
+  checkLocal?: (signal: AbortSignal) => Promise<boolean>;
   onExit(): void;
 
   /** replaces Witch with a fresh one on this conversation; /restart does nothing without it. */
@@ -221,7 +240,8 @@ export function App({
   const height = Math.max(1, size.rows);
   const phaseRows = Number(height > 2);
   const statusTime = useStatusTime(state.accounts);
-  const usage = usagePlacement(state, sidebar, height, statusTime);
+  const local = useLocalAvailability(checkLocal, statusTime);
+  const usage = usagePlacement(state, sidebar, height, statusTime, local);
   // the compiler needs the native fallback's string type to memoize its consumers.
   const cwd = state.conversation?.cwd ?? String(process.cwd());
   const [top, topRef, setAnchor] = useLiveState<ScrollAnchor | null>(null);
@@ -363,12 +383,11 @@ export function App({
 
   const recovering = state.phase === 'recovery';
 
-  const request =
-    recovering ||
-    ((view.kind === 'picker' || view.kind === 'chat') && view.coversRequest)
-      ? undefined
-      : state.requests[0];
+  const requestHidden = recovering
+    ? !requestCoversRecovery(state)
+    : (view.kind === 'picker' || view.kind === 'chat') && view.coversRequest;
 
+  const request = requestHidden ? undefined : state.requests[0];
   const chat = view.kind === 'chat' && !request && !recovering;
   const toolHint = toolFocus.focused ? toolHintLines(bodyWidth, diffHint) : [];
 
@@ -502,6 +521,7 @@ export function App({
 
   const {
     pinned,
+    header,
     newMessages,
     queueRows,
     height: transcriptHeight,
@@ -560,16 +580,13 @@ export function App({
 
   /** scrolls from the latest position, so two page keys in one read move two pages. */
   const scrollBy = (rows: number, page = false) => {
-    const { top, maxTop, height } = viewport(topRef.current, seenRef.current);
-
-    const next = Math.min(
-      maxTop,
-      Math.max(0, top + rows * (page ? height : 1)),
-    );
+    const current = viewport(topRef.current, seenRef.current);
+    const { top, followTop } = current;
+    const next = scrollTarget(current, rows, page);
 
     // an anchored view can reach the bottom after output shrinks without resuming follow mode
-    if (next !== top || (next === maxTop && topRef.current !== null))
-      setTop(next === maxTop ? null : (transcript.anchorAt(next) ?? null));
+    if (next !== top || (next === followTop && topRef.current !== null))
+      setTop(next === followTop ? null : (transcript.anchorAt(next) ?? null));
 
     return next !== top;
   };
@@ -634,7 +651,7 @@ export function App({
 
       return {
         ...current,
-        originShift: Number(current.pinned) - Number(pinned),
+        originShift: reservedRows(current) - reservedRows({ pinned, header }),
       };
     },
     scrollBy,
@@ -848,14 +865,46 @@ export function App({
 
   // rechecked on every snapshot, since a hold can start and end between renders, and on every edit
   useEffect(giveBack, [state, draft]);
-  const recoveryReady = useKeysReady(state.phase === 'recovery');
+  const recovery = recovering ? state.recovery : undefined;
+  const [submitted, setSubmitted] = useState<typeof recovery>();
+
+  const [confirming, confirmingRef, setConfirming] = useLiveState<
+    { recovery: NonNullable<typeof recovery> } | undefined
+  >(undefined);
+
+  const confirmDiscard = !!recovery && confirming?.recovery === recovery;
+  const changed = !!submitted && submitted !== recovery;
+  const ready = useRef(false);
 
   useEffect(() => {
     if (state.phase === 'recovery') setPageScroll(pageStart);
   }, [state.phase]);
 
-  const recovery = recovering ? state.recovery : undefined;
+  useLayoutEffect(() => {
+    if (!recovery) {
+      if (state.phase !== 'editing') setSubmitted(undefined);
+
+      return;
+    }
+
+    ready.current = false;
+
+    const timer = setTimeout(() => {
+      ready.current = true;
+    }, 500);
+
+    return () => clearTimeout(timer);
+  }, [recovery, state.phase]);
+
   const conflict = recovery?.kind === 'conflict';
+  const waiting = !!recovery && !!state.nativeRunning;
+
+  const confirmation = useDiscardPrompt(
+    confirmDiscard && !waiting && !request ? confirming : undefined,
+    size,
+    bodyWidth,
+    bodyHeight,
+  );
 
   const pageLines = useMemo(() => {
     const root = recovery?.root ?? cwd;
@@ -901,8 +950,9 @@ export function App({
     if (key.eventType === 'release') return;
 
     if (key.ctrl && input === 'c') {
-      // a second Ctrl+C while closing quits without waiting for the agent; a request can outlive its turn into recovery
-      if (state.phase === 'closing' || state.phase === 'recovery') onExit();
+      if (recovering && request) return;
+
+      if (state.phase === 'closing' || recovering) onExit();
       else if (
         busy ||
         state.requests.length ||
@@ -927,7 +977,8 @@ export function App({
     if (selection.key(input, key)) return;
 
     if (request) {
-      if (key.ctrl && input === 'p') run(commandViews.showCommands(true));
+      if (!recovering && key.ctrl && input === 'p')
+        run(commandViews.showCommands(true));
 
       return;
     }
@@ -948,17 +999,54 @@ export function App({
         return;
       }
 
-      if (!recoveryReady || modified) return;
+      if (
+        !recovery ||
+        key.eventType === 'repeat' ||
+        modified ||
+        coordinator.snapshot.recovery !== recovery ||
+        coordinator.snapshot.nativeRunning
+      )
+        return;
 
-      const kind = recovery?.kind;
+      if (!ready.current) return;
 
-      if (input === 'd') run(coordinator.recoverMemory('discard'));
+      // plain terminals cannot distinguish a delayed repeat from a fresh press
+      if (changed) {
+        if (key.return) setSubmitted(undefined);
 
-      if (input === 'a' && kind === 'pending')
-        run(coordinator.recoverMemory('accept'));
+        return;
+      }
 
-      if (input === 'k' && kind === 'conflict')
-        run(coordinator.recoverMemory('keep'));
+      // a cancel and a new discard can arrive in one read before Ink redraws.
+      const pending = confirmingRef.current;
+      const confirmingDiscard = pending?.recovery === recovery;
+
+      if (confirmingDiscard) {
+        if (key.escape || input === 'n') setConfirming(undefined);
+
+        if (input !== 'y' || !confirmation?.accepts(pending)) return;
+      } else if (input === 'd' && recovery.confirmDiscard) {
+        setConfirming({ recovery });
+
+        return;
+      }
+
+      const decision =
+        confirmingDiscard || input === 'd'
+          ? 'discard'
+          : input === 'a' &&
+              recovery.kind === 'pending' &&
+              !recovery.discardOnly
+            ? 'accept'
+            : input === 'k' && recovery.kind === 'conflict'
+              ? 'keep'
+              : undefined;
+
+      if (decision) {
+        setConfirming(undefined);
+        setSubmitted(recovery);
+        run(coordinator.recoverMemory(decision));
+      }
 
       return;
     }
@@ -1032,6 +1120,7 @@ export function App({
       <Request
         key={request.id}
         request={request}
+        recovering={recovering}
         copy={copySelection}
         current={() =>
           currentConversation() &&
@@ -1050,12 +1139,17 @@ export function App({
   else if (state.phase === 'recovery') {
     body = (
       <Recovery
+        confirmation={confirmation?.hints}
+        waiting={waiting}
+        discardOnly={recovery?.discardOnly}
+        changed={changed}
         identity={recovery}
         copy={copySelection}
         current={() =>
           currentConversation() &&
           coordinator.snapshot.phase === 'recovery' &&
-          coordinator.snapshot.recovery === recovery
+          coordinator.snapshot.recovery === recovery &&
+          !requestCoversRecovery(coordinator.snapshot)
         }
         conflict={conflict}
         lines={pageLines}
@@ -1101,6 +1195,7 @@ export function App({
             Earlier messages shown here are outside the agent's context.
           </Text>
         )}
+        {header !== undefined && <Text wrap="truncate-end">{header}</Text>}
         <Box ref={transcriptBox} height={transcriptHeight} overflow="hidden">
           <Text>
             {state.items.length
@@ -1304,7 +1399,7 @@ export function App({
             <Sidebar
               height={height}
               activity={coordinator.pentacle}
-              brews={state.backgroundCommands}
+              brews={brews(state)}
               subagents={state.subagents}
               models={state.models}
               peers={coordination?.peers}

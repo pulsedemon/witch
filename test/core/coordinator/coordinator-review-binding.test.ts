@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFile, rename, symlink, writeFile } from 'node:fs/promises';
+import {
+  readdir,
+  readFile,
+  rename,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test, vi } from 'vitest';
 import {
@@ -14,15 +20,21 @@ import * as checks from '../../../src/core/review/review-checks.js';
 import { callControl } from '../../../src/persistence/control.js';
 import type { ControlOutcome } from '../../../src/persistence/control.js';
 import { TurnGate } from '../../fixtures/agent.js';
-import { git } from '../../fixtures/coordination.js';
+import { git, unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { when } from '../../fixtures/coordinator.js';
 import {
+  claudeRoute,
   followUps,
+  gatedReview,
+  gatedReviewers,
   harness,
   names,
   reported,
+  requestAndContinue,
+  resolved,
   reviewedDigests,
   settled,
+  queueBehindReview,
 } from '../../fixtures/review-harness.js';
 import { scratch } from '../../fixtures/scratch.js';
 
@@ -49,8 +61,11 @@ const run = async (h: Harness, ...args: string[]) =>
   (await git('-C', h.cwd, ...author, ...args)).stdout.trim();
 
 /** the plan committed on the requesting branch, with `other` at the same commit, so a switch leaves the same paths and bytes in place. */
-async function committed(t: Parameters<typeof harness>[0]) {
-  const h = await harness(t);
+async function committed(
+  t: Parameters<typeof harness>[0],
+  createFixture?: Parameters<typeof harness>[2],
+) {
+  const h = await harness(t, {}, createFixture);
   await run(h, 'add', 'plan.md');
   await run(h, 'commit', '--quiet', '-m', 'base');
   await run(h, 'branch', 'other');
@@ -206,10 +221,7 @@ test('restoring the outgoing blob after reviewers saw a working-tree edit requir
     outgoing,
   );
 
-  h.state.during = async () => {
-    void h.coordinator.send('restore');
-  };
-
+  h.state.during = queueBehindReview(h, 'restore');
   gate.open();
   await when(h.coordinator, () => followUps(h).length === 1);
   await settled(h);
@@ -290,12 +302,7 @@ test.for([
       outgoingPatch,
     );
 
-    h.state.during = () => {
-      void h.coordinator.send('during');
-
-      return Promise.resolve();
-    };
-
+    h.state.during = queueBehindReview(h, 'during');
     gate.open();
 
     await noticed(
@@ -353,13 +360,29 @@ test('a request runs when a queued prompt commits on its branch', async (t) => {
   assert.equal(h.rounds.length, 1);
 });
 
+test('a request from a detached HEAD runs when a queued prompt commits on top of it', async (t) => {
+  const h = await committed(t);
+  await run(h, 'switch', '--quiet', '--detach');
+
+  const gate = await request(h, {
+    queued: () => run(h, 'commit', '--quiet', '--allow-empty', '-m', 'more'),
+  });
+
+  await h.coordinator.send('queued');
+  gate.open();
+  await when(h.coordinator, () => followUps(h).length > 0);
+  await settled(h);
+  assert.equal(h.rounds.length, 1);
+});
+
 test('a request from a detached HEAD is dropped when a queued prompt checks out another commit', async (t) => {
   const h = await committed(t);
+  await run(h, 'commit', '--quiet', '--allow-empty', '-m', 'requesting');
   await run(h, 'switch', '--quiet', '--detach');
   const commit = await run(h, 'rev-parse', 'HEAD');
 
   const gate = await request(h, {
-    queued: () => run(h, 'commit', '--quiet', '--allow-empty', '-m', 'more'),
+    queued: () => run(h, 'switch', '--quiet', '--detach', 'HEAD~1'),
   });
 
   await h.coordinator.send('queued');
@@ -372,6 +395,28 @@ test('a request from a detached HEAD is dropped when a queued prompt checks out 
 
   await settled(h);
   assert.equal(h.rounds.length, 0);
+});
+
+test('a request from a detached HEAD continues after its correction turn commits the fix', async (t) => {
+  const h = await committed(t);
+  await run(h, 'switch', '--quiet', '--detach');
+  const commit = await run(h, 'rev-parse', 'HEAD');
+
+  h.state.outcome = (round, { runtime }) =>
+    round === 1
+      ? runtime === 'claude'
+        ? { findings: [{ line: 4, blocking: true }] }
+        : {}
+      : resolved('line 4 contains the corrected value');
+
+  h.corrections.push(async () => {
+    await h.setLines({ 4: 'corrected value' });
+    await run(h, 'commit', '--quiet', '--all', '-m', 'fix');
+  });
+
+  await requestAndContinue(h);
+  assert.equal(h.rounds.length, 2);
+  assert.notEqual(await run(h, 'rev-parse', 'HEAD'), commit);
 });
 
 test('a directory outside a Git work tree binds alone, so its review still runs', async () => {
@@ -406,8 +451,11 @@ test("a request whose branch can't be read at admission does not run and says so
   );
 });
 
-test('patch and typed Git reviews route from the staging directory with the checkout denied', async (t) => {
-  const h = await committed(t);
+test('patch and typed Git reviews route from the staging directory with the checkout denied, also when they keep records', async (t) => {
+  const h = await committed(t, (register) =>
+    unitCoordinationFixture(register, undefined, { records: true }),
+  );
+
   const route = h.coordination.router!;
   const launched: (string | undefined)[] = [];
 
@@ -428,16 +476,17 @@ test('patch and typed Git reviews route from the staging directory with the chec
   assert.deepEqual(launched.slice(1), [dirname(h.rounds[1]!.cwd)]);
 });
 
-test("a working-tree review from a directory where opencode can't launch keeps the seat opencode would take on its runtime", async (t) => {
-  // any launchable path installs opencode for routing, which never runs it here
+/** any launchable path installs opencode for routing, which never runs it here. */
+function installOpencode(t: Parameters<typeof harness>[0]) {
   vi.stubEnv('WITCH_OPENCODE_EXECUTABLE', process.execPath);
 
   t.onTestFinished(() => {
     vi.unstubAllEnvs();
   });
+}
 
-  const h = await harness(t);
-
+/** Codex over the mark at which an unruled review hands its seat to opencode, with the policy that routes it. */
+async function codexOverHalf(h: Harness) {
   // a versioned model on each fixture runtime, which a family resolves to and which runs the review effort
   for (const agent of [h.claude, h.codex])
     agent.catalog.splice(0, 2, {
@@ -452,11 +501,16 @@ test("a working-tree review from a directory where opencode can't launch keeps t
     limits: [{ window: '7D', percent: 60, observedAt: Date.now() }],
   });
 
-  const policy = {
+  return {
     ...defaultPolicy,
     families: { ...defaultPolicy.families, claude: 'big', codex: 'big' },
   };
+}
 
+test("a working-tree review from a directory where opencode can't launch keeps the seat opencode would take on its runtime", async (t) => {
+  installOpencode(t);
+  const h = await harness(t);
+  const policy = await codexOverHalf(h);
   const refused = "opencode can't start in this directory";
   const checked: string[] = [];
 
@@ -486,5 +540,210 @@ test("a working-tree review from a directory where opencode can't launch keeps t
   assert.deepEqual(
     checked,
     h.rounds.map(({ cwd }) => dirname(cwd)),
+  );
+});
+
+test('an opencode reviewer refused for credits marks opencode, so the next review route keeps its seat on Codex', async (t) => {
+  installOpencode(t);
+
+  const { h, reviewing, workers } = await gatedReview(t, [
+    claudeRoute,
+    { runtime: 'opencode', model: 'z-ai/glm-5.3', reason: 'test' },
+  ]);
+
+  await workers[1]!.publish(
+    'failed',
+    'This request would exceed your available credits given your current in-flight requests.',
+    {},
+  );
+
+  await Promise.all(workers.map(({ exit }) => exit()));
+  assert.equal(await reviewing, false);
+  await settled(h);
+  const policy = await codexOverHalf(h);
+
+  const outcome = await router(
+    h.coordinator,
+    { read: async () => policy },
+    (deadline) => h.coordination.routingDemand(deadline),
+    async () => ({ opencode: true }),
+  )({ kind: 'route', work: 'review' });
+
+  assert.ok(outcome.kind === 'route', JSON.stringify(outcome));
+
+  assert.deepEqual(
+    outcome.routes.map(({ runtime }) => runtime),
+    ['claude', 'codex'],
+  );
+
+  assert.deepEqual(outcome.dropped, [
+    { runtime: 'opencode', reason: 'opencode ran out of usage' },
+  ]);
+});
+
+test('Escape during routing preserves the incomplete round summary', async (t) => {
+  const h = await harness(t);
+  const entered = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<ControlOutcome>();
+
+  h.coordination.router = () => {
+    entered.resolve();
+
+    return reply.promise;
+  };
+
+  const reviewing = h.coordinator.review('plan.md');
+  await entered.promise;
+  await h.coordinator.interrupt();
+  assert.equal(await reviewing, false);
+  reply.resolve({ kind: 'error', message: 'late reply' });
+  await h.coordinator.send('next');
+
+  assert.match(
+    h.claude.inputs.at(-1)!.context!,
+    /round 1 did not complete · 0 rounds/,
+  );
+});
+
+for (const interrupt of [false, true]) {
+  test(
+    interrupt
+      ? 'Escape retains the replacement without attributing the credit refusal to it'
+      : 'a credit refusal returns only the handed-over seat to Codex in the same review',
+    async (t) => {
+      installOpencode(t);
+
+      const { h, registerRound } = await gatedReviewers(t, [], (register) =>
+        unitCoordinationFixture(register, undefined, { records: true }),
+      );
+
+      const policy = await codexOverHalf(h);
+
+      h.coordination.router = router(
+        h.coordinator,
+        { read: async () => policy },
+        (deadline) => h.coordination.routingDemand(deadline),
+        async () => ({ opencode: true }),
+      );
+
+      const reviewing = h.coordinator.review('plan.md');
+      const { workers, brief } = await registerRound(1);
+      assert.deepEqual(names(h.rounds[0]!), ['claude', 'opencode']);
+      const clean = 'Report.\n\n```json\n{"findings":[]}\n```';
+      await workers[0]!.publish('completed', clean);
+      await workers[1]!.publish('failed', 'Insufficient credits.', {});
+      await Promise.all([workers[0]!.exit(), workers[1]!.exit(1)]);
+      const replacement = await registerRound(2);
+      assert.deepEqual(names(h.rounds[1]!), ['codex']);
+      assert.equal(replacement.brief, brief);
+      assert.equal(h.rounds[1]!.cwd, h.rounds[0]!.cwd);
+
+      assert.match(
+        h.notices().join('\n'),
+        /Review round 1 · Codex · codex-2-big replaces opencode/i,
+      );
+
+      if (interrupt) await h.coordinator.interrupt();
+
+      await replacement.workers[0]!.publish('completed', clean);
+      await replacement.workers[0]!.exit();
+      assert.equal(await reviewing, !interrupt);
+      assert.equal(h.rounds.length, 2);
+      const [record] = await readdir(h.f.store.reviewRecords);
+
+      // the summary is appended in the background
+      await vi.waitFor(async () =>
+        assert.match(
+          await readFile(
+            join(h.f.store.reviewRecords, record!, 'summary.txt'),
+            'utf8',
+          ),
+          /^Review round 1 · full: claude:[^,]+, opencode:[^\n]+\nReview round 1 · codex:codex-2-big high replaces opencode after a credit refusal for brief 1\n/,
+        ),
+      );
+
+      if (interrupt) {
+        const { name } = replacement.workers[0]!;
+        await noticed(h, `File review received from ${name}`);
+        assert.equal(h.notice(`Review stopped: ${name}`), undefined);
+      }
+    },
+  );
+}
+
+for (const killed of [true, false]) {
+  test(
+    killed
+      ? 'a killed wrapper cannot turn its credit report into a retry'
+      : 'a failed peer prevents a credit retry',
+    async (t) => {
+      const { h, reviewing, workers } = await gatedReview(t, [
+        claudeRoute,
+        {
+          runtime: 'opencode',
+          model: 'z-ai/glm-5.3',
+          reason: 'test',
+          from: 'codex',
+        },
+      ]);
+
+      const peer = workers[0]!;
+      const refused = workers[1]!;
+      const clean = 'Report.\n\n```json\n{"findings":[]}\n```';
+
+      await peer.publish(
+        killed ? 'completed' : 'failed',
+        killed ? clean : 'crashed',
+      );
+
+      await refused.publish('failed', 'Insufficient credits.', {});
+      await peer.exit(killed ? 0 : 1);
+
+      if (killed) process.kill(refused.pid, 'SIGKILL');
+      else await refused.exit(1);
+
+      assert.equal(await reviewing, false);
+      assert.equal(h.actions.length, 1);
+    },
+  );
+}
+
+test('a credit refusal stops the review when Codex has since run out, and a served local model takes no seat', async (t) => {
+  installOpencode(t);
+  vi.stubEnv('WITCH_LOCAL_EXECUTABLE', process.execPath);
+  const { h, registerRound } = await gatedReviewers(t, []);
+  const policy = await codexOverHalf(h);
+
+  h.coordination.router = router(
+    h.coordinator,
+    { read: async () => policy },
+    (deadline) => h.coordination.routingDemand(deadline),
+    async () => ({ opencode: true, local: ['qwen/qwen4-35b-a3b'] }),
+  );
+
+  const reviewing = h.coordinator.review('plan.md');
+  const { workers } = await registerRound(1);
+  assert.deepEqual(names(h.rounds[0]!), ['claude', 'opencode']);
+
+  await workers[0]!.publish(
+    'completed',
+    'Report.\n\n```json\n{"findings":[]}\n```',
+  );
+
+  await workers[0]!.exit();
+  h.coordinator.accountUsage.exhausted('codex', h.cwd);
+  await workers[1]!.publish('failed', 'Insufficient credits.', {});
+  await workers[1]!.exit(1);
+
+  // a second launch means another reviewer took the refused seat
+  assert.equal(
+    await Promise.race([registerRound(2), reviewing]),
+    false,
+    h.notices().join('\n'),
+  );
+
+  assert.match(
+    h.notice('Route refused')!,
+    /codex ran out of usage.*the round already used claude and opencode$/,
   );
 });

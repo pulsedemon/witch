@@ -76,20 +76,32 @@ export function permissionProfile(value: unknown): string | undefined {
   return activePermissionProfile.parse(value)?.id;
 }
 
-export function sessionInfo(value: unknown, current: SessionInfo): SessionInfo {
-  const data = session.parse(value);
+const approval = session.pick({
+  approvalPolicy: true,
+  approvalsReviewer: true,
+});
+
+/** the approval mode as the top row shows it, from an open reply or a settings notification. */
+export function permissionMode(value: unknown): string {
+  const data = approval.parse(value);
 
   const policy =
     typeof data.approvalPolicy === 'string'
       ? data.approvalPolicy
       : JSON.stringify(data.approvalPolicy);
 
+  return `${policy}${data.approvalsReviewer ? ` / ${data.approvalsReviewer}` : ''}`;
+}
+
+export function sessionInfo(value: unknown, current: SessionInfo): SessionInfo {
+  const data = session.parse(value);
+
   return {
     ...current,
     id: data.thread.id,
     model: data.model,
     nativeEffort: data.reasoningEffort ?? undefined,
-    permissionMode: `${policy}${data.approvalsReviewer ? ` / ${data.approvalsReviewer}` : ''}`,
+    permissionMode: permissionMode(data),
     permissionProfile: data.activePermissionProfile?.id,
   };
 }

@@ -39,7 +39,7 @@ export interface ReviewExpansion {
   discovery: DiscoveryBlockers & { texts: Texts };
 }
 
-const reviewGitEnv = () => ({
+export const reviewGitEnv = () => ({
   ...process.env,
   LC_ALL: 'C',
   GIT_GRAFT_FILE: '/dev/null',
@@ -65,6 +65,19 @@ const historyGit =
 
     return stdout.replace(/\n$/, '');
   };
+
+/** `commit` when the checkout holds it as a commit, or an empty string. */
+const localCommit = (git: ReturnType<typeof historyGit>, commit: string) =>
+  unlessExit1(
+    git(
+      'rev-parse',
+      '--verify',
+      '--quiet',
+      '--end-of-options',
+      `${commit}^{commit}`,
+    ),
+    '',
+  );
 
 const literalGit = (cwd: string, signal?: AbortSignal) => {
   const git = gitIn(cwd, signal, 'C');
@@ -501,15 +514,30 @@ class GitBytes {
   }
 }
 
-function rawGit(root: string, args: readonly string[], signal: AbortSignal) {
+/** `release` gives a stop its own deadline even after an earlier stop without one. */
+type CommitSource = {
+  kind: 'committed review context' | 'build source';
+  release?: AbortSignal;
+};
+
+function rawGit(
+  root: string,
+  args: readonly string[],
+  signal: AbortSignal,
+  source?: CommitSource,
+) {
   const { input, output, finished, close } = streamCommand(
     'git',
     ['--no-replace-objects', ...args],
     {
       cwd: root,
-      env: reviewGitEnv(),
+      env:
+        source?.kind === 'build source'
+          ? { ...process.env, GIT_TERMINAL_PROMPT: '0' }
+          : reviewGitEnv(),
       timeout: 60_000,
       signal,
+      ...(source?.release && { release: source.release }),
     },
   );
 
@@ -591,9 +619,10 @@ async function matchDiff(
   }
 }
 
-export async function checkRepairComparisons(
+/** the last merged commit. a repair starts with its merge, and a push can commit before it. */
+async function matchComparisons(
   root: string,
-  { published, head, context }: ConflictReview,
+  { published, head, context, push }: ConflictReview,
   outgoing: string | undefined,
   signal: AbortSignal,
 ) {
@@ -601,15 +630,24 @@ export async function checkRepairComparisons(
 
   const invalid = () =>
     new ExpandedReviewRefusal(
-      'The repair must start with a two-parent merge onto the published head.',
+      push
+        ? 'The push must hold a two-parent merge on a first-parent history from the published head.'
+        : 'The repair must start with a two-parent merge onto the published head.',
     );
 
   if (!repairHead.safeParse(published).success) throw invalid();
+
+  // a push's published head is Witch's read of the pull request, which can name a commit pushed since the last fetch
+  if ((await localCommit(git, published)) !== published)
+    throw new ExpandedReviewRefusal(
+      'The checkout does not have the published head.',
+    );
 
   const history = await git(...repairHistory, `${published}..${head}`, '--');
   let previous = published;
   let base: string | undefined;
   let lastMerge: string | undefined;
+  const merged: string[] = [];
 
   let remaining: Buffer | undefined =
     context === undefined ? undefined : Buffer.from(context);
@@ -635,7 +673,7 @@ export async function checkRepairComparisons(
   for (const row of history.split('\n')) {
     const [commit, first, second, extra] = row.split(' ');
 
-    if (!commit || first !== previous || extra || (!base && !second))
+    if (!commit || first !== previous || extra || (!push && !base && !second))
       throw invalid();
 
     if (previous !== published || outgoing === undefined)
@@ -644,6 +682,7 @@ export async function checkRepairComparisons(
     if (second) {
       base = second;
       lastMerge = commit;
+      merged.push(second);
       await compare('merged-base', second, commit);
     }
 
@@ -651,6 +690,24 @@ export async function checkRepairComparisons(
   }
 
   if (!base || previous !== head) throw invalid();
+
+  // GitHub confirms only the last merged commit, so each earlier one must be an older tip of the same branch
+  for (const earlier of push ? merged : []) {
+    if (earlier === base) continue;
+
+    const rows = await git(
+      'rev-list',
+      '--first-parent',
+      '--parents',
+      `${earlier}..${base}`,
+      '--',
+    );
+
+    if (rows.split('\n').at(-1)?.split(' ')[1] !== earlier)
+      throw new ExpandedReviewRefusal(
+        `The push merges ${earlier}, which is not on the first-parent history of the last merged commit ${base}.`,
+      );
+  }
 
   if (lastMerge !== head) await compare('latest-base', base, head);
 
@@ -672,6 +729,33 @@ export async function checkRepairComparisons(
         'The outgoing repair patch does not match Git.',
       );
   }
+
+  return base;
+}
+
+/** checks the requester's comparisons and patch against Git, then a push's pull request against GitHub. */
+export async function checkRepairComparisons(
+  root: string,
+  review: ConflictReview,
+  outgoing: string | undefined,
+  signal: AbortSignal,
+) {
+  const { published, push } = review;
+
+  const merged = await matchComparisons(root, review, outgoing, signal).catch(
+    (error: unknown) => {
+      if (!push || !(error instanceof ExpandedReviewRefusal)) throw error;
+
+      // the requester built its inputs from its own read of the remote head
+      throw new ExpandedReviewRefusal(
+        `${error.message} Witch compared from published head ${published}, its read of the pull request when the review was requested.`,
+      );
+    },
+  );
+
+  const reason = await push?.confirm(merged, signal);
+
+  if (reason) throw new ExpandedReviewRefusal(reason);
 }
 
 export async function* gitRecords(
@@ -679,8 +763,9 @@ export async function* gitRecords(
   args: readonly string[],
   signal: AbortSignal,
   track?: (finished: Promise<void>) => void,
+  source?: CommitSource,
 ) {
-  const { input, output, finished, close } = rawGit(root, args, signal);
+  const { input, output, finished, close } = rawGit(root, args, signal, source);
   const stdout = new GitBytes(output[Symbol.asyncIterator]());
   track?.(finished);
   input.end();
@@ -711,6 +796,7 @@ async function* treeEntries(
   signal: AbortSignal,
   track?: (finished: Promise<void>) => void,
   paths: readonly string[] = [],
+  source?: CommitSource,
 ) {
   for await (const record of gitRecords(
     root,
@@ -723,6 +809,7 @@ async function* treeEntries(
     ],
     signal,
     track,
+    source,
   )) {
     const tab = record.indexOf('\t');
     const [mode = '', , oid = ''] = record.slice(0, tab).split(' ');
@@ -730,7 +817,7 @@ async function* treeEntries(
   }
 }
 
-const regular = (mode: string) => /^100(?:644|755)$/.test(mode);
+export const regular = (mode: string) => /^100(?:644|755)$/.test(mode);
 
 /** pin the original repair targets and the regular files visible beside them in both passes. */
 export async function checkRepairTree(
@@ -793,18 +880,15 @@ export async function checkRepairTree(
 }
 
 /** stage raw regular blobs without checkout filters, archive attributes or links outside the commit. */
-export async function committedReviewContext(
+export async function stageCommit(
   root: string,
   tip: string,
   directory: string,
   signal: AbortSignal,
+  source: CommitSource,
   track?: (finished: Promise<void>) => void,
 ) {
-  const write = await contextWriter(
-    directory,
-    'committed review context',
-    signal,
-  );
+  const write = await contextWriter(directory, source.kind, signal);
 
   await withGitBlobs(
     root,
@@ -815,6 +899,8 @@ export async function committedReviewContext(
         tip,
         signal,
         track,
+        [],
+        source,
       )) {
         if (!regular(mode)) continue;
 
@@ -823,6 +909,7 @@ export async function committedReviewContext(
       }
     },
     track,
+    source,
   );
 }
 
@@ -836,11 +923,13 @@ async function withGitBlobs<T>(
     ) => Promise<{ size: number; bytes: AsyncIterable<Buffer> }>,
   ) => Promise<T>,
   track?: (finished: Promise<void>) => void,
+  source: CommitSource = { kind: 'committed review context' },
 ): Promise<T> {
   const { input, output, finished, close } = rawGit(
     root,
     ['cat-file', '--batch'],
     signal,
+    source,
   );
 
   const stdout = new GitBytes(output[Symbol.asyncIterator]());
@@ -863,7 +952,7 @@ async function withGitBlobs<T>(
         size < 0
       )
         throw new ExpandedReviewRefusal(
-          `The committed review context could not read ${path}.`,
+          `The ${source.kind} could not read ${path}.`,
         );
 
       return { size, bytes: stdout.blob(size) };
@@ -1190,16 +1279,7 @@ export async function expandedTargets(
       'The published base changed after screening.',
     );
 
-  const base = await unlessExit1(
-    git(
-      'rev-parse',
-      '--verify',
-      '--quiet',
-      '--end-of-options',
-      `${publishedBase}^{commit}`,
-    ),
-    '',
-  );
+  const base = await localCommit(git, publishedBase);
 
   if (base !== publishedBase)
     throw new ExpandedReviewRefusal(

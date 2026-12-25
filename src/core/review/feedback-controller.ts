@@ -56,6 +56,9 @@ interface ReviewHost {
 
   run(batch: ReviewBatch): Promise<TurnResult | undefined>;
 
+  /** keeps context for conversation `id`'s next user-started turn. */
+  retain(id: string, context: readonly string[]): void;
+
   interrupt(): Promise<void>;
 
   /** drops the session agent's waiting /review request, telling it why. */
@@ -144,6 +147,7 @@ export class FeedbackController {
       if (this.running(batch))
         revoke(
           this.host,
+          batch,
           'Review handling stopped because its branch or task ownership changed.',
         );
     }

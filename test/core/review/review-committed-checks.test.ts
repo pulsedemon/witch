@@ -25,7 +25,7 @@ import {
 import {
   checkExpandedReviewBinding,
   checkRepairTree,
-  committedReviewContext,
+  stageCommit,
   expandedTargets,
 } from '../../../src/core/review/expanded-review.js';
 import { setup } from '../../fixtures/feedback-reviews.js';
@@ -950,7 +950,9 @@ test('staging and each repair check reject a blob larger than their remaining bu
 
   try {
     await assert.rejects(
-      committedReviewContext(root, commit, stage, signal),
+      stageCommit(root, commit, stage, signal, {
+        kind: 'committed review context',
+      }),
       /256 MiB limit/,
     );
 

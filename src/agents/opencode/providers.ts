@@ -15,13 +15,15 @@ export interface FamiliarProvider {
   restriction: string;
   /** fields opencode adds to the body of each request to the provider. */
   body?: Readonly<Record<string, unknown>>;
+  /** the familiar agent's system prompt, in place of opencode's coding agent prompt. */
+  system?: string;
   /** what the server's environment needs to reach the provider, read at each launch; throws when it can't be reached. */
   environment(): NodeJS.ProcessEnv;
 
   /** readies `model` at the provider before the server starts, where the provider doesn't do so itself on the first request. */
   prepare?(model: string, signal: AbortSignal, homes: string): Promise<void>;
 
-  /** Recheck the provider without changing its state immediately before each prompt. */
+  /** recheck the provider without changing its state immediately before each prompt. */
   verify?(model: string, signal: AbortSignal): Promise<void>;
 }
 
@@ -40,6 +42,8 @@ export const lmstudio: FamiliarProvider = {
   id: localProvider,
   models: localModels,
   restriction: 'the models Witch lists for LM Studio',
+  system:
+    'You are a read-only familiar working for Witch. Use only read, grep and glob. Report your findings or proposed changes in the requested format. Never edit files or run commands.',
   // opencode finds LM Studio's server on its default local port, which takes no key
   environment: () => ({}),
   prepare: prepareLocal,

@@ -17,7 +17,7 @@ export interface Model {
   id: string;
   label: string;
   efforts: string[];
-  /** the concrete model an alias row runs. */
+  /** the concrete model the row runs. */
   resolved?: string;
   contextWindows?: { default: number; maximum: number };
 }
@@ -50,6 +50,20 @@ export interface Cast {
   name: string;
 }
 
+/** what the runtime reports for a session Witch asked to run under automatic review. */
+export interface PermissionState {
+  /** whether the runtime's latest report has its automatic reviewer in force. */
+  inForce: boolean;
+  /** what runs without asking, a line for each kind of work. */
+  access: string[];
+  /** who answers a request that would ask. */
+  reviewer?: string;
+  /** Codex only: the directories it reports as writable without review. */
+  roots?: string[];
+  /** why automatic review is not in force, and what Witch could not verify. */
+  restrictions: string[];
+}
+
 export interface SessionInfo {
   id: string;
   agent: string;
@@ -58,6 +72,8 @@ export interface SessionInfo {
   modelBeforeFallback?: string;
   permissionMode: string;
   permissionProfile?: string;
+  /** set only on a session opened with `autoReview`. */
+  permissions?: PermissionState;
   hasHistory: boolean;
   /** the requested effort in force; undefined when none was requested. */
   effort?: string;
@@ -202,7 +218,11 @@ export interface AccountReading {
   /** when the runtime reported which model windows belong to the list, including an empty list. */
   modelLimitsObservedAt?: number;
   funding?: Funding;
-  creditBalance?: AccountObservation & { amount: string };
+  creditBalance?: AccountObservation & {
+    /** placement and refusal recovery need the balance before display rounding. */
+    amount: string;
+    displayDecimals?: number;
+  };
   /** permission to spend account credits, independent of model access. */
   creditAccess?: AccountObservation & {
     state: 'available' | 'unavailable' | 'unknown';
@@ -267,10 +287,11 @@ export interface Subagent {
   exhausted?: ExhaustedLimit;
 }
 
-/** a command the native agent left running in the background; a running event starts it, a later one with another status ends it, and a repeated start changes nothing. */
+/** a command the native agent left running in the background; a running event starts it, a later one with another status ends it, and a repeated start changes nothing but the familiars it names. */
 export interface BackgroundCommand {
   id: string;
-  familiar?: string;
+  /** the familiars the command launched. the command shows as them while any of them runs and as a brew otherwise. */
+  familiars?: string[];
   /** what the agent said it's for, or the command when it said nothing. */
   description: string;
   status: TaskStatus;
@@ -330,6 +351,10 @@ export const userRequestSchema = z.object({
   replyAsPrompt: z.boolean().optional(),
   /** the adapter resolves this request explicitly; settling a Witch turn keeps it. */
   survivesTurn: z.boolean().optional(),
+  /** the request opens on its decline choice and takes no one-key approval. */
+  declineFirst: z.boolean().optional(),
+  /** an approval's warning, shown on the rows the view has above the choices; Allow once needs all of it on screen. */
+  warning: z.string().optional(),
   schema: z.record(z.string(), z.unknown()).optional(),
   url: z.string().optional(),
 });
@@ -418,6 +443,8 @@ export interface TurnResult {
   final?: string;
   /** Codex only: a completed answer and its observed model from the dispatched review turn. */
   reviewAnswer?: { text: string; model?: string };
+  /** Codex only: the findings tool calls of the dispatched review turn that Witch's tool answered with a receipt, each with the model it started on. */
+  reviewReports?: { receipt: string; model: string }[];
   error?: string;
   nativeErrorCode?: string;
   /** steered prompts the agent will never read, reported on interruption or a failed turn. */
@@ -484,13 +511,15 @@ export interface SendOptions {
   context?: string;
   /** recheck after setup when the adapter writes context to history separately from the prompt. */
   canInjectContext?: () => Promise<boolean>;
-  /** read once after native setup. false cancels dispatch when a stop or an empty report-only batch overtakes it. */
+  /** undefined admits the first write synchronously. after compaction, await the rebuilt context or cancel on false. */
+  refreshContext?: () => Promise<string | false> | undefined;
+  /** recheck reports if compaction adds a context write after setup. false cancels dispatch. */
   familiarReports?:
     readonly string[] | (() => Promise<readonly string[] | false>);
   /** a working-tree check must still see changes made during the placement save. */
   reportsAfterPlacement?: boolean;
-  /** wait for durable placement before the first native write, including context injection. */
-  canStart?: () => boolean | Promise<boolean>;
+  /** wait for durable placement. Codex names the first write when it needs to inject context. */
+  canStart?: (first?: 'context') => boolean | Promise<boolean>;
   /** synchronous at the native write attempt, after all asynchronous setup and final admission checks. */
   onWrite?: (kind: 'context' | 'input' | 'compact') => void;
   /** runs after native setup, immediately before writing the turn's input. false leaves it unsent. */
@@ -571,8 +600,13 @@ export interface AgentSession {
   /**
    * runs a command the user typed after `!`, unsandboxed in the session's directory, and gives it and its output to
    * the agent without a reply. its output streams as tool events, the first marked `shell`.
+   * after setup, a false `canDispatch` leaves the command unsent. `onWrite` commits the execution attempt.
    */
-  shell(command: string, onWrite?: () => void): Promise<TurnResult>;
+  shell(
+    command: string,
+    onWrite?: () => void,
+    canDispatch?: SendOptions['canDispatch'],
+  ): Promise<TurnResult>;
 
   /**
    * adds the prompt to the turn in flight, which the agent reads at its next
@@ -643,7 +677,8 @@ export interface AgentSession {
   selectModel(
     model: string,
     effort?: string | null,
-    contextWindow?: ContextWindowChoice,
+    /** `null` restores the native window with no override. */
+    contextWindow?: ContextWindowChoice | null,
   ): Promise<void>;
 
   /** refuses a new choice the runtime would accept now and fail at the next turn; restoring a model the session already ran skips it. */
@@ -691,16 +726,25 @@ export interface SessionOptions {
   /** the effort to start with; omitted keeps the native default. */
   effort?: string;
   memoryDirectories: string[];
-  /** Claude only: the files a running /review reads, which a run outside a turn may not change. */
+  /** Claude only: the files a running /review reads, which a run outside a turn may not change. a prompt's turn may write only memory. */
   reviewHold?: () => ReviewHold | undefined;
   /** Claude only. a notification run must have checkout access before its first tool call. */
   checkoutReady?: () => boolean | Promise<boolean>;
   /** Claude only: whether Witch is settling memory, when a run outside a turn may not use tools. */
   memorySettling?: () => boolean;
+  /** Claude only: what the agent is told about the pending memory recovery, once while `key` stays the same object. a key that was replaced must not come back, or its notice repeats. */
+  memoryRecovery?: () => { key: object; notice: string } | undefined;
   /** owned conversations use Witch's policy; isolated probes and answers retain native defaults. */
   automaticCompaction?: true;
-  /** Codex only: starts the thread with no MCP server and every spell disabled, and fails if it can't list the spells or Codex still exposes a server. */
+  /**
+   * asks the runtime for its automatic reviewer, where the user's own runtime settings and the runtime allow it.
+   * `SessionLink.connect` is the only production caller that sets it; peer answers, reviewers and lean sessions never run under it.
+   */
+  autoReview?: true;
+  /** Codex only: starts the thread with no MCP server but `findingsTool` and every spell disabled, and fails if it can't list the spells or Codex still exposes another server. */
   lean?: boolean;
+  /** Codex only: Witch's findings tool, the one MCP server a lean thread keeps. */
+  findingsTool?: { url: string; authorization: string };
   /** Codex only: require isolated review permissions and keep the control mailbox private. */
   reviewControlDirectory?: string;
   reviewDenied?: readonly string[];
@@ -742,7 +786,7 @@ export interface AgentAdapter {
     previous: AccountReading,
   ): Promise<AccountReading>;
 
-  /** each family alias's current concrete model, read past native model pins. */
+  /** each family's current concrete model, read past native model pins. */
   latest?(options: ModelDiscoveryOptions): Promise<Record<string, string>>;
 
   /** cancellation rejects with an `Error` named `AbortError`. */
@@ -753,4 +797,6 @@ export interface AgentAdapter {
 export interface ReviewHold {
   names: readonly string[];
   paths: readonly string[];
+  /** the open turn answers a prompt the user sent while the reviewers run, so it may read and edit memory but nothing else. */
+  prompt?: true;
 }

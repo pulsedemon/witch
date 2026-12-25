@@ -1,10 +1,16 @@
 import type { Coordinator } from '../../core/coordinator.js';
 import type { WitchCommand } from './commands.js';
 
+export type CommandResult = boolean | 'parked';
+
 type Execute = (
   command: WitchCommand,
   active: () => boolean,
-) => Promise<boolean>;
+) => Promise<CommandResult>;
+
+/** a command as its user retries it: the name, then any argument. */
+export const commandText = ({ name, argument }: WitchCommand): string =>
+  `/${name}${argument ? ` ${argument}` : ''}`;
 
 interface Batch {
   commands: readonly WitchCommand[];
@@ -67,7 +73,8 @@ export class CommandBatches {
     if (!this.running) void this.drain();
   }
 
-  cancel(notice = true): void {
+  /** ends every batch and returns the commands that never ran, the running one first. */
+  cancel(notice = true): WitchCommand[] {
     for (const release of this.navigation) release();
 
     this.navigation.clear();
@@ -80,11 +87,13 @@ export class CommandBatches {
 
     if (notice && commands.length)
       this.coordinator.notice(
-        `Commands canceled. Retry explicitly: ${commands.map(({ name, argument }) => `/${name}${argument ? ` ${argument}` : ''}`).join('; ')}`,
+        `Commands canceled. Retry explicitly: ${commands.map(commandText).join('; ')}`,
         { save: false },
       );
 
     for (const batch of batches) batch.release();
+
+    return commands;
   }
 
   close(): void {
@@ -99,25 +108,21 @@ export class CommandBatches {
       while (this.batches.length) {
         const batch = this.batches[0]!;
         const active = () => this.batches[0] === batch;
-        let success = false;
+        let result: CommandResult = false;
 
         try {
-          success = await batch.execute(batch.commands[batch.next]!, active);
+          result = await batch.execute(batch.commands[batch.next]!, active);
         } catch (error) {
           this.coordinator.report(error);
         }
 
         if (!active()) continue;
 
-        if (!success) {
-          this.cancel();
+        if (result) batch.next++;
 
-          continue;
-        }
-
-        batch.next++;
-
-        if (batch.next === batch.commands.length) {
+        // a parked review needs every batch's delivery hold released before switching.
+        if (result !== true) this.cancel();
+        else if (batch.next === batch.commands.length) {
           this.batches.shift();
           batch.release();
         }

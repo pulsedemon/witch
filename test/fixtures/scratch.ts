@@ -40,6 +40,8 @@ async function open(): Promise<string> {
     // a run killed between a test's chmod and its restore leaves directories rm can't enter.
     // another process may be removing the same tree, so chmod's errors are ignored; rm reports what's left
     await execute('/bin/chmod', ['-R', 'u+rwx', dead]).catch(() => {});
+    // a test's immutable flag outlives a run that dies first, and rm can't unlink the file
+    await execute('/usr/bin/chflags', ['-R', 'nouchg', dead]).catch(() => {});
     await rm(dead, { recursive: true, force: true });
   }
 

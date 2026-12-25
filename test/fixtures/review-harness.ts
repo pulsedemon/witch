@@ -4,7 +4,8 @@ import { constants, writeFileSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { TestContext } from 'vitest';
-import type { Usage } from '../../src/agents/types.js';
+import { familiarRuntimeSchema } from '../../src/agents/familiar-runtime.js';
+import type { ExhaustedLimit, Usage } from '../../src/agents/types.js';
 import type {
   Reviewer,
   ReviewerResult,
@@ -23,7 +24,7 @@ import { when } from './coordinator.js';
 import { scratch } from './scratch.js';
 import { eventLog, written } from './within.js';
 
-type ReviewerRoute = Routed & { runtime: 'claude' | 'codex' };
+type ReviewerRoute = Routed & { runtime: 'claude' | 'codex' | 'opencode' };
 
 export const claudeRoute: ReviewerRoute = {
   runtime: 'claude',
@@ -120,7 +121,10 @@ export async function harness(
 
   const state: {
     routes: (round: number) => Routed[];
-    outcome: (round: number, reviewer: { runtime: string }) => Outcome;
+    outcome: (
+      round: number,
+      reviewer: { runtime: string; name: string },
+    ) => Outcome;
     /** a round's reviewers wait for this before reporting, when set. */
     hold?: Promise<void>;
     during?: () => Promise<void>;
@@ -187,6 +191,7 @@ export async function harness(
     return reviewers.map((reviewer, index) => {
       const outcome = state.outcome(rounds.length, {
         runtime: runtimeOf(reviewer),
+        name: reviewer.name,
       });
 
       const model = /'--model' '([^']+)'|'model="([^"]+)"'/.exec(
@@ -299,6 +304,21 @@ export async function harness(
 
 export const follow = 'Continue the task that requested /review';
 
+/** a `state.during` that sends `prompt` while the reviewers run and keeps it queued behind the review. unheld, it would be answered during the review. */
+export const queueBehindReview =
+  (
+    h: Pick<Awaited<ReturnType<typeof harness>>, 'coordinator'>,
+    prompt: string,
+  ) =>
+  () => {
+    const release = h.coordinator.holdPromptDelivery();
+    void h.coordinator.send(prompt);
+    // the reviewers return in this turn of the event loop, which closes their prompt window
+    setImmediate(release);
+
+    return Promise.resolve();
+  };
+
 export const idle = (h: Awaited<ReturnType<typeof harness>>) =>
   when(
     h.coordinator,
@@ -380,6 +400,7 @@ export async function requestAndContinue(
   h: Awaited<ReturnType<typeof harness>>,
   outgoingPatch?: string,
   admitted?: () => Promise<unknown>,
+  files = 'plan.md',
 ) {
   const binding = await h.binding();
   const count = followUps(h).length;
@@ -393,7 +414,7 @@ export async function requestAndContinue(
 
     reply = await callControl(binding, {
       kind: 'review',
-      files: 'plan.md',
+      files,
       outgoingPatch,
     });
 
@@ -406,32 +427,42 @@ export async function requestAndContinue(
   await settled(h);
 }
 
-/** each wrapper's terminal update and process exit can be released separately. */
-export async function gatedReview(t: TestContext, routes: ReviewerRoute[]) {
-  const h = await harness(t, {
-    processCommand: ({ name }) => {
-      writeFileSync(join(h.rounds.at(-1)!.cwd, name + '.pid'), '');
-      const gate = quote(name + '.exit');
+/** reviewers whose wrappers wait on a fifo, so each one's terminal update and process exit can be released separately. */
+export async function gatedReviewers(
+  t: TestContext,
+  routes: ReviewerRoute[],
+  createFixture?: Parameters<typeof harness>[2],
+) {
+  const h = await harness(
+    t,
+    {
+      processCommand: ({ name }) => {
+        writeFileSync(join(h.rounds.at(-1)!.cwd, name + '.pid'), '');
+        const gate = quote(name + '.exit');
 
-      return `mkfifo ${gate} || exit
+        return `mkfifo ${gate} || exit
 exec 3<> ${gate}
 echo $$ > ${quote(name + '.pid')}
-read -r _ <&3`;
+read -r code <&3
+exit "$code"`;
+      },
     },
-  });
+    createFixture,
+  );
 
   h.state.routes = () => routes;
   h.coordination.ownFamiliars = h.coordinator.reviewers;
   const binding = h.coordination.familiarBinding();
-  const reviewing = h.coordinator.review('plan.md');
 
   const registerRound = async (number: number) => {
     await h.waitForRound(number);
     const { reviewers, brief, cwd } = h.rounds[number - 1]!;
 
     const workers = await Promise.all(
-      reviewers.map(async ({ name, reportFile }, index) => {
-        const { runtime, model } = routes[index]!;
+      reviewers.map(async (reviewer) => {
+        const { name, reportFile, route } = reviewer;
+        const runtime = familiarRuntimeSchema.parse(runtimeOf(reviewer));
+        const model = route!.model;
         const run = randomUUID();
         let pid = 0;
         const file = join(cwd, name + '.pid');
@@ -456,8 +487,9 @@ read -r _ <&3`;
         assert.equal(registration.kind, 'familiar-registered');
 
         const publish = async (
-          status: 'completed' | 'stopped',
+          status: 'completed' | 'stopped' | 'failed',
           report: string,
+          exhausted?: ExhaustedLimit,
         ) => {
           await writeFile(reportFile, report);
 
@@ -465,7 +497,12 @@ read -r _ <&3`;
             kind: 'familiar-update',
             run,
             sequence: 1,
-            progress: { status, model, report },
+            progress: {
+              status,
+              model,
+              report,
+              ...(exhausted && { exhausted }),
+            },
           });
 
           assert.equal(reply.kind, 'familiar-updated');
@@ -477,8 +514,8 @@ read -r _ <&3`;
           pid,
           reportFile,
           publish,
-          exit: () =>
-            writeFile(join(cwd, name + '.exit'), '\n', {
+          exit: (code = 0) =>
+            writeFile(join(cwd, name + '.exit'), `${code}\n`, {
               flag: constants.O_WRONLY | constants.O_NONBLOCK,
             }),
         };
@@ -488,6 +525,13 @@ read -r _ <&3`;
     return { workers, brief };
   };
 
+  return { h, registerRound };
+}
+
+/** a typed review whose first round's reviewers are gated as in `gatedReviewers`. */
+export async function gatedReview(t: TestContext, routes: ReviewerRoute[]) {
+  const { h, registerRound } = await gatedReviewers(t, routes);
+  const reviewing = h.coordinator.review('plan.md');
   const { workers, brief } = await registerRound(1);
 
   return { h, reviewing, workers, brief, registerRound };

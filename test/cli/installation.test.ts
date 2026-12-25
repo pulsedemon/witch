@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import {
+  copyFile,
   cp,
   lstat,
   mkdir,
@@ -33,6 +34,9 @@ async function fixture() {
   await mkdir(dirname(entry), { recursive: true });
   await mkdir(dirname(launcher));
   await writeFile(entry, source, { mode: 0o755 });
+  const runtime = join(dirname(entry), 'witch');
+
+  if (process.platform === 'darwin') await copyFile(process.execPath, runtime);
 
   const install = (cwd = checkout) =>
     execute(
@@ -41,7 +45,7 @@ async function fixture() {
       { cwd },
     );
 
-  return { root, checkout, entry, launcher, install };
+  return { root, checkout, entry, launcher, install, runtime };
 }
 
 const sentinel =
@@ -106,7 +110,7 @@ test.skipIf(process.platform !== 'darwin')(
   },
 );
 
-test('launcher diagnoses a checkout it can not find, and a reinstall restores it', async () => {
+test('launcher diagnoses a checkout it cannot find, and a reinstall restores it', async () => {
   const { root, checkout, entry, launcher, install } = await fixture();
   const copy = join(root, 'copy');
   await cp(checkout, copy, { recursive: true });
@@ -136,3 +140,32 @@ test('installing refuses an unrelated regular file', async () => {
   await assert.rejects(install(), /Refusing to replace/);
   assert.equal(await readFile(launcher, 'utf8'), 'kept unrelated file');
 });
+
+test.skipIf(process.platform !== 'darwin')(
+  'the launcher starts witch without node on PATH and diagnoses a missing runtime',
+  async () => {
+    const { entry, runtime, install, launcher } = await fixture();
+
+    await writeFile(
+      entry,
+      `import('node:child_process').then(({execFileSync}) =>
+    process.stdout.write(execFileSync('/bin/ps', ['-p', String(process.pid), '-o', 'ucomm='])));`,
+    );
+
+    await install();
+
+    const { stdout } = await execute(launcher, [], {
+      env: { PATH: '/usr/bin:/bin' },
+    });
+
+    assert.equal(stdout.trim(), 'witch');
+    await rm(runtime);
+
+    await assert.rejects(
+      execute(launcher, []),
+      /missing or unusable runtime.*\nRun pnpm build/,
+    );
+
+    await assert.rejects(install(), /ENOENT.*dist\/witch/);
+  },
+);

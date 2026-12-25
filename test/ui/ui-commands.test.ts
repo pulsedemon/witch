@@ -609,6 +609,48 @@ test('unsafe queued-message merging retains native shell boundaries until an exp
   }
 });
 
+test('a parked review cancels only the unrun commands across all waiting batches', async () => {
+  const { app, coordinator, calls } = fake({});
+  const parked = Promise.withResolvers<'parked'>();
+  const waiting = Promise.withResolvers<void>();
+  const hold = coordinator.holdPromptDelivery;
+
+  coordinator.holdPromptDelivery = () => {
+    if (coordinator.snapshot.commandsPending) waiting.resolve();
+
+    return hold();
+  };
+
+  Object.assign(coordinator, { review: () => parked.promise });
+  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+  try {
+    await composerReady(ui);
+    await submit(ui, '/review plan.md /compact');
+    await submit(ui, '/clear');
+    await waiting.promise;
+    parked.resolve('parked');
+
+    await until(
+      'both holds released',
+      () => !coordinator.snapshot.commandsPending,
+    );
+
+    assert.ok(!calls.some(([name]) => name === 'compact' || name === 'clear'));
+
+    assert.ok(
+      calls.some(
+        ([name, text]) =>
+          name === 'notice' &&
+          text === 'Commands canceled. Retry explicitly: /compact; /clear',
+      ),
+    );
+  } finally {
+    parked.resolve('parked');
+    ui.unmount();
+  }
+});
+
 test('/review hands its files to the coordinator, and a failed review cancels the commands after it', async () => {
   const { app, coordinator, calls } = fake({});
   const results = [false, true];

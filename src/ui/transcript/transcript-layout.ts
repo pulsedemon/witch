@@ -2,7 +2,8 @@ import { wrapJoin } from '../selection.js';
 import wrapAnsi from 'wrap-ansi';
 import type { DisplayItem } from '../../core/state.js';
 import { appendedDisplayText } from '../../core/state.js';
-import { prepareDiff } from './diff.js';
+import { prepareDiffFiles } from './diff.js';
+import type { DiffFile } from './diff.js';
 import { markdown, markdownAppend } from './markdown.js';
 import { accent, colors } from '../theme.js';
 import { agentRow } from '../status/agent-activity.js';
@@ -43,7 +44,7 @@ interface Content {
   singleLine: boolean;
   complete: string[];
   tail: string[];
-  diff?: ReturnType<typeof prepareDiff>;
+  diff?: ReturnType<typeof prepareDiffFiles>;
   images: readonly string[];
   append?: Append;
 }
@@ -68,6 +69,15 @@ interface Block {
   drawn: readonly (number | undefined)[];
   /** the image version it was built for. */
   loads?: number;
+  /** each diff file's header and body as block rows. */
+  diffFiles: readonly DiffFile[];
+}
+
+interface Ending {
+  rows: Row[];
+  drawn: (number | undefined)[];
+  /** diff file bodies as indices into `rows`. */
+  files: DiffFile[];
 }
 
 function textRows(
@@ -104,8 +114,7 @@ function block(
   content: Content,
   viewport: Viewport,
   complete: Row[],
-  suffix: Row[],
-  drawn: readonly (number | undefined)[],
+  { rows: suffix, drawn, files }: Ending,
   provisional?: Block['provisional'],
 ): Block {
   const count = complete.length;
@@ -131,6 +140,11 @@ function block(
     row,
     lines: textRows(length, (index) => row(index)?.text),
     drawn,
+    diffFiles: files.map((file) => ({
+      ...file,
+      start: file.start + length - suffix.length,
+      end: file.end + length - suffix.length,
+    })),
   };
 }
 
@@ -179,10 +193,11 @@ function prepare(
   const tool = item.kind === 'tool';
   const expanded = expansion !== 'closed';
 
+  // a user row with a title is a command the agent asked Witch to run
   const title =
-    item.kind === 'user'
+    item.kind === 'user' && !item.title
       ? colors.hex(accent).bold('You')
-      : item.kind === 'assistant'
+      : item.kind === 'user' || item.kind === 'assistant'
         ? colors.whiteBright.bold(item.title ?? 'Assistant')
         : tool
           ? // a failure's mark stays full red in its dim row
@@ -225,7 +240,7 @@ function prepare(
 
   const diff =
     tool && expanded && item.diff?.length
-      ? prepareDiff(item.diff, item.cwd, expansion === 'full')
+      ? prepareDiffFiles(item.diff, item.cwd, expansion === 'full')
       : undefined;
 
   const complete = linked?.complete ?? assistant?.complete ?? [];
@@ -258,9 +273,10 @@ function ending(
   width: number,
   first: number,
   graphics: Graphics | undefined,
-): { rows: Row[]; drawn: (number | undefined)[] } {
+): Ending {
   const rendered = section(content.tail, width, false, first);
-  const diff = content.diff?.(width) ?? [];
+  const prepared = content.diff?.(width);
+  const diff = prepared?.lines ?? [];
 
   const images = graphics
     ? content.images.map((source) =>
@@ -291,8 +307,18 @@ function ending(
     },
   );
 
+  // the row each diff source line starts on
+  const firstRows = [rendered.rows.length];
+
+  for (const rows of diff) firstRows.push(firstRows.at(-1)! + rows.length);
+
   return {
     rows: ended,
+    files: (prepared?.files ?? []).map((file) => ({
+      ...file,
+      start: firstRows[file.start]!,
+      end: firstRows[file.end]!,
+    })),
     drawn: graphics
       ? content.images.map((source) => graphics.id(source, content.item.cwd))
       : [],
@@ -325,13 +351,7 @@ function wrap(
   const complete = section(content.complete, width, false, head.next);
   const end = ending(content, width, complete.next, graphics);
 
-  return block(
-    content,
-    viewport,
-    head.rows.concat(complete.rows),
-    end.rows,
-    end.drawn,
-  );
+  return block(content, viewport, head.rows.concat(complete.rows), end);
 }
 
 function extend(
@@ -427,7 +447,7 @@ function extend(
       graphics,
     );
 
-    return block(prepared, viewport, previous.complete, end.rows, end.drawn, {
+    return block(prepared, viewport, previous.complete, end, {
       heads,
       mode,
       rows,
@@ -461,7 +481,7 @@ function extend(
 
   const end = ending(prepared, width, complete.next, graphics);
 
-  return block(prepared, viewport, previous.complete, end.rows, end.drawn);
+  return block(prepared, viewport, previous.complete, end);
 }
 
 /** a later diff must not reverse the user's explicit open or closed choice. */
@@ -714,6 +734,21 @@ export class TranscriptLayout {
       }),
       blocks,
       starts,
+      /** the header of the diff file whose body holds `row`. */
+      stickyHeader(row: number): string | undefined {
+        const entry = positionAt(row);
+
+        if (!entry) return undefined;
+
+        const [item, start] = entry;
+
+        return rendered
+          .get(item)!
+          .diffFiles.find(
+            (file) => file.start <= row - start && row - start < file.end,
+          )
+          ?.header();
+      },
       joinBefore(row: number): string {
         const wrapped = wrappedOnto(row);
 

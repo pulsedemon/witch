@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { brews } from '../background-activity.js';
 import { previewDocumentSchema } from '../preview.js';
 import { gitHubCommit } from '../review/github-reviews.js';
 import { tier, work } from '../runtime/routing.js';
@@ -71,6 +72,9 @@ const choiceSchema = z.object({
 
 export const reviewDeclinesBytes = 64 * 1024;
 export const outgoingPatchBytes = 512 * 1024;
+/** how long a chooser's ranking is offered to later choosers, from its save. */
+export const rankingLifetime = 30 * 60_000;
+export const runnersUpLimit = 30;
 
 const patch = (label: string) =>
   z
@@ -160,6 +164,10 @@ export const coordinationActionSchema = z.discriminatedUnion('kind', [
     kind: z.literal('recommend'),
     selection: z.string().uuid(),
     input: claimInputSchema,
+    runnersUp: z
+      .array(z.string())
+      .max(runnersUpLimit, `Rank at most ${runnersUpLimit} runners-up.`)
+      .optional(),
   }),
   z.object({
     kind: z.literal('cancel-selection'),
@@ -186,6 +194,11 @@ export const coordinationActionSchema = z.discriminatedUnion('kind', [
     kind: z.literal('launch-familiar'),
     turn: z.string().uuid(),
     message: z.string().trim().min(1),
+  }),
+  z.object({
+    kind: z.literal('phase'),
+    phase: z.enum(['plan', 'execute']),
+    turn: z.string().uuid(),
   }),
   z.object({
     kind: z.literal('route'),
@@ -329,9 +342,13 @@ export function taskActivity(
   for (const { status } of snapshot?.subagents ?? [])
     if (status === 'running') familiars++;
 
-  const brews = snapshot?.backgroundCommands.length ?? 0;
+  const commands = snapshot ? brews(snapshot).length : 0;
 
-  return { familiars, brews, running: familiars > 0 || brews > 0 };
+  return {
+    familiars,
+    brews: commands,
+    running: familiars > 0 || commands > 0,
+  };
 }
 
 export function checkTaskTake(snapshot: Snapshot | undefined): void {
@@ -439,7 +456,7 @@ export function sessionWorking(
   );
 }
 
-/** whether Witch itself is at work: `sessionWorking`, or merge cleanup or closing, which start no agent jobs. */
+/** whether Witch itself is at work: `sessionWorking`, or a cleaning operation or closing, which start no agent jobs. */
 export function witchWorking(
   snapshot: Pick<
     Snapshot,
@@ -532,4 +549,28 @@ export function githubReference(
   const match = /^github:([^#]+)#(\d+)$/.exec(reference);
 
   return match ? { repository: match[1]!, number: match[2]! } : undefined;
+}
+
+export type FailureSource =
+  | 'presence'
+  | 'selection'
+  | 'control'
+  | 'familiar-control'
+  | 'project'
+  | 'peer-admission'
+  | 'peer-lock'
+  | 'queued-writes'
+  | 'ledger'
+  | 'handover'
+  | 'discovery'
+  | 'merge-events'
+  | 'peer-requests'
+  | 'pauses'
+  | 'merge-publish'
+  | 'control-timing';
+
+export interface Failure {
+  message: string;
+  /** the operation ran out of its own deadline: it is retried, and isn't shown as coordination being down. */
+  expired: boolean;
 }

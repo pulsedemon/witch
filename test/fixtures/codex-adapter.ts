@@ -47,7 +47,13 @@ export async function fixture(
     configuration,
     contextCatalog,
     contextWindow,
-  }: {
+    autoReview,
+    lean,
+    reviewControlDirectory,
+    permissionScript,
+  }: Pick<SessionOptions, 'autoReview' | 'lean' | 'reviewControlDirectory'> & {
+    /** written as the fixture's `permissions.json`. */
+    permissionScript?: Record<string, unknown>;
     effort?: string;
     resume?: string;
     mode?: string;
@@ -70,6 +76,9 @@ export async function fixture(
   const cwd = await scratch('witch-codex-');
 
   if (configuration) await writeJson(join(cwd, 'config.json'), configuration);
+
+  if (permissionScript)
+    await writeJson(join(cwd, 'permissions.json'), permissionScript);
 
   let child: ChildProcessWithoutNullStreams;
   const files = eventLog<string>();
@@ -105,6 +114,9 @@ export async function fixture(
   const session = await adapter.connect({
     cwd,
     executable: 'codex',
+    autoReview,
+    lean,
+    reviewControlDirectory,
     model,
     contextWindow,
     automaticCompaction,

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { chmod, readFile, writeFile } from 'node:fs/promises';
+import { chmod, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import type {
@@ -13,6 +13,7 @@ import type {
 import { CoordinationStore } from '../../src/persistence/coordination.js';
 import { ClaimConflict } from '../../src/persistence/claim-ledger.js';
 import { identifyProcess } from '../../src/persistence/process.js';
+import type { Ranking } from '../../src/persistence/ranking.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { record } from '../fixtures/store.js';
 import { scratch } from '../fixtures/scratch.js';
@@ -28,6 +29,17 @@ const input = (number: number) => ({
   reference: `https://github.com/acme/queue/issues/${number}`,
   summary: `Issue ${number}`,
 });
+
+const url = (number: number) => input(number).reference;
+
+const stored = async (file: string) =>
+  JSON.parse(await readFile(file, 'utf8')) as { rankings?: Ranking[] };
+
+/** the rankings `file` holds for `project`, of which a ledger keeps at most one. */
+const saved = async (file: string, project = 'project-p') =>
+  ((await stored(file)).rankings ?? []).filter(
+    (ranking) => ranking.project === project,
+  );
 
 async function fixture(register: RegisterCleanup) {
   const root = await scratch('witch-selection-');
@@ -55,8 +67,21 @@ async function fixture(register: RegisterCleanup) {
     file: join(root, 'coordination', 'claims.json'),
     begin: (scope: SelectionScope) =>
       store.beginSelection(scope, deadline(), verify),
-    recommend: (scope: SelectionScope, id: string, number: number) =>
-      store.recommend(scope, id, input(number), identity, deadline(), verify),
+    recommend: (
+      scope: SelectionScope,
+      id: string,
+      number: number,
+      runnersUp?: string[],
+    ) =>
+      store.recommend(
+        scope,
+        id,
+        input(number),
+        identity,
+        deadline(),
+        verify,
+        runnersUp,
+      ),
     claim: (scope: SelectionScope, number: number) =>
       store.claim(scope.owner, input(number), identity, deadline(), verify),
   };
@@ -830,4 +855,197 @@ test('a suggestion release never throws for an entry another owner holds or that
   assert.deepEqual(await f.store.claims(), [active, suggestion]);
   await f.store.releaseSuggestion(a.owner, suggestion.id, deadline(), verify);
   assert.deepEqual(await f.store.claims(), [active]);
+});
+
+test("a ranking reaches a session at first position without the tasks any claim holds, and a claim's task stays out after its release", async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const f = await fixture(cleanup);
+
+  const a = await f.scope('A'),
+    b = await f.scope('B'),
+    c = await f.scope('C'),
+    q = await f.scope('Q', 'project-q');
+
+  const first = await f.begin(a);
+  assert.equal('ranking' in first, false);
+  // b selects beside its own claim on a task the ranking will hold
+  await f.claim(b, 19);
+  const second = await f.begin(b);
+
+  await f.store.recommend(
+    a,
+    first.ticket.id,
+    { ...input(17), aliases: ['task:chosen'] },
+    f.identity,
+    deadline(),
+    verify,
+    [
+      url(18),
+      ' task:Flaky suite ',
+      pr.reference,
+      url(19),
+      // other spellings of pull request 5, the recommended issue and its alias
+      'https://github.com/Acme/Queue/issues/5/',
+      `${url(17)}/`,
+      'task:Chosen',
+    ],
+  );
+
+  assert.deepEqual(
+    (await saved(f.file)).map(({ tasks }) => tasks),
+    [[url(17), url(18), 'task:Flaky suite', pr.reference, url(19)]],
+  );
+
+  // another owner in another project holds a runner-up
+  const other = await f.store.claim(
+    { conversation: 'other', project: 'project-q' },
+    input(18),
+    f.identity,
+    deadline(),
+    verify,
+  );
+
+  const granted = await f.store.selection(
+    b,
+    second.ticket.id,
+    deadline(),
+    verify,
+  );
+
+  assert.equal(granted.position, 1);
+  assert.deepEqual(granted.ranking, ['task:Flaky suite', pr.reference]);
+  await f.store.release(other.owner, other.id, deadline(), verify);
+
+  assert.deepEqual(
+    (await f.store.selection(b, second.ticket.id, deadline(), verify)).ranking,
+    granted.ranking,
+  );
+
+  assert.equal('ranking' in (await f.begin(c)), false);
+  assert.equal('ranking' in (await f.begin(q)), false);
+});
+
+test('a ranking is offered for 30 minutes from its save, and a poll that finds it leaves the file alone', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const f = await fixture(cleanup);
+
+  const a = await f.scope('A'),
+    b = await f.scope('B');
+
+  const start = Date.now();
+  // held still so the save time and the cutoff are exact
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+  const first = await f.begin(a);
+  await f.recommend(a, first.ticket.id, 17, [url(18)]);
+  const ticket = (await f.begin(b)).ticket.id;
+
+  /** what `b` is offered `age` ms after the save, and whether that poll replaced the file. */
+  const poll = async (age: number) => {
+    clock.mockReturnValue(start + age);
+    const { ino } = await stat(f.file);
+    const { ranking } = await f.store.selection(b, ticket, deadline(), verify);
+
+    return { ranking, replaced: (await stat(f.file)).ino !== ino };
+  };
+
+  assert.deepEqual(await poll(30 * 60_000 - 1), {
+    ranking: [url(18)],
+    replaced: false,
+  });
+
+  assert.deepEqual(await poll(30 * 60_000), {
+    ranking: undefined,
+    replaced: true,
+  });
+
+  assert.equal('rankings' in (await stored(f.file)), false);
+});
+
+test("only a recommendation's runners-up replace its project's ranking, and a replacement keeps its save time", async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const f = await fixture(cleanup);
+
+  const a = await f.scope('A'),
+    b = await f.scope('B'),
+    c = await f.scope('C'),
+    d = await f.scope('D'),
+    q = await f.scope('Q', 'project-q');
+
+  /** what `scope` was offered at first position, before it recommended `number`. */
+  const chosen = async (
+    scope: SelectionScope,
+    number: number,
+    runnersUp?: string[],
+  ) => {
+    const { ticket, ranking } = await f.begin(scope);
+    await f.recommend(scope, ticket.id, number, runnersUp);
+
+    return ranking;
+  };
+
+  // another project's ranking, which no save below may touch
+  assert.equal(await chosen(q, 30, [url(31)]), undefined);
+  const first = await f.begin(a);
+
+  const suggestion = await f.recommend(a, first.ticket.id, 17, [
+    url(18),
+    url(19),
+  ]);
+
+  const aged = Date.now() - 15 * 60_000;
+  const ledger = await stored(f.file);
+
+  for (const ranking of ledger.rankings!) ranking.savedAt = aged;
+
+  await writeFile(f.file, JSON.stringify(ledger));
+
+  const kept = [
+    { project: 'project-p', savedAt: aged, tasks: [url(17), url(18), url(19)] },
+  ];
+
+  const other = [
+    { project: 'project-q', savedAt: aged, tasks: [url(30), url(31)] },
+  ];
+
+  // a replay returns the recorded suggestion, whatever runners-up it carries
+  await f.recommend(a, first.ticket.id, 17, [url(40)]);
+  assert.deepEqual(await saved(f.file), kept);
+  assert.deepEqual(await chosen(b, 18), [url(18), url(19)]);
+  assert.deepEqual(await saved(f.file), kept);
+  // a released suggestion returns its task to the head of the offer
+  await f.store.release(a.owner, suggestion.id, deadline(), verify);
+  // c was offered tasks and did a full check anyway
+  assert.deepEqual(await chosen(c, 20, [url(21)]), [url(17), url(19)]);
+  const [replaced, ...rest] = await saved(f.file);
+  assert.deepEqual(rest, []);
+  assert.deepEqual(replaced!.tasks, [url(20), url(21)]);
+  assert.equal(replaced!.savedAt, aged);
+  assert.deepEqual(await saved(f.file, 'project-q'), other);
+
+  await f.store.claim(
+    { conversation: 'other', project: 'project-p' },
+    input(21),
+    f.identity,
+    deadline(),
+    verify,
+  );
+
+  assert.equal(await chosen(d, 22), undefined);
+});
+
+test('a bad runner-up is named when it refuses the recommendation, and one without runners-up saves no ranking', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const f = await fixture(cleanup);
+  const a = await f.scope('A');
+  const first = await f.begin(a);
+  const before = await readFile(f.file, 'utf8');
+
+  await assert.rejects(
+    f.recommend(a, first.ticket.id, 17, [url(18), ' issue 19 ']),
+    /--runner-up issue 19: use a full GitHub issue or pr URL/,
+  );
+
+  assert.equal(await readFile(f.file, 'utf8'), before);
+  await f.recommend(a, first.ticket.id, 17);
+  assert.equal('rankings' in (await stored(f.file)), false);
 });

@@ -58,6 +58,24 @@ function child(): AgentSession {
 
 const open = { closed: false, running: false, label: 'Fixture' };
 
+test('an answer session is opened without the automatic review its owner asked for', async () => {
+  const entered = Promise.withResolvers<SessionOptions>();
+
+  const turn = new AnswerTurn(
+    { ...options, autoReview: true },
+    async (connected) => {
+      entered.resolve(connected);
+
+      return child();
+    },
+  );
+
+  await turn.run(open, source, 'answer', { answer: input });
+  const connected = await entered.promise;
+  assert.ok(connected.answer);
+  assert.equal(connected.autoReview, undefined);
+});
+
 test('cancellation during connection aborts startup and waits for its cleanup', async () => {
   const entered = Promise.withResolvers<SessionOptions>();
   const cleanup = Promise.withResolvers<void>();

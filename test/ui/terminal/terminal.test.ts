@@ -243,6 +243,7 @@ test('recovery and fatal errors repeat in view order, while ordinary idle report
 
   const recovery = {
     kind: 'pending' as const,
+    identity: 'shown',
     paths: [],
     diff: '+pending note',
     root: '/memory',
@@ -473,6 +474,7 @@ for (const condition of [
         phase: 'recovery',
         recovery: {
           kind: 'pending',
+          identity: 'shown',
           paths: [],
           diff: '+note',
           root: '/memory',
@@ -903,4 +905,26 @@ test('a scheduling failure reports once without retrying output while bells and 
   f.coordinator.publish({ completedRun: 'ran' });
   await next();
   assert.equal(f.output.filter((x) => x === '\u0007').length, 5);
+});
+
+test('recovery alerts wait for an active native run to end', (t) => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+
+  const { coordinator, stop, notices } = fixture({
+    phase: 'recovery',
+    nativeRunning: true,
+    recovery: {
+      kind: 'pending',
+      identity: 'shown',
+      paths: [],
+      diff: '+pending note',
+      root: '/memory',
+    },
+  });
+
+  t.onTestFinished(stop);
+  vi.advanceTimersByTime(30_000);
+  assert.deepEqual(notices(), []);
+  coordinator.publish({ nativeRunning: false });
+  assert.deepEqual(notices(), ['Memory recovery required: First task']);
 });

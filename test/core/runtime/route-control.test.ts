@@ -109,6 +109,7 @@ test('a route answers during a running turn with no selection turn, and shows it
           {
             runtime: 'a',
             model: 'a-2-model',
+            effort: 'low',
             reason:
               'implementation stays on a; a has no usage reading; a: 1 active coordinator, 0 running familiars',
           },
@@ -122,7 +123,7 @@ test('a route answers during a running turn with no selection turn, and shows it
         (item) =>
           item.kind === 'notice' &&
           item.text ===
-            'Routed implementation to a · A2: implementation stays on a; a has no usage reading; a: 1 active coordinator, 0 running familiars',
+            'Routed implementation to a · A2 at low effort: implementation stays on a; a has no usage reading; a: 1 active coordinator, 0 running familiars',
       ),
     );
   } finally {
@@ -264,7 +265,7 @@ test('automatic placement favors remaining allowance and refreshes stale reading
     'automatic implementation; b (7D 40%); b: 0 active coordinators, 0 running familiars; a (7D 92%); a: 0 active coordinators, 0 running familiars; b has the most remaining allowance per worker among runtimes with the same coordinator protection, accounting for known reset times';
 
   assert.deepEqual(reply.routes, [
-    { runtime: 'b', model: 'b-3-model', from: 'a', reason },
+    { runtime: 'b', model: 'b-3-model', effort: 'medium', from: 'a', reason },
   ]);
 
   assert.ok(
@@ -273,7 +274,7 @@ test('automatic placement favors remaining allowance and refreshes stale reading
         item.kind === 'notice' &&
         item.warning &&
         item.text ===
-          `Routed implementation to b · B3, passing over a for capacity: ${reason}`,
+          `Routed implementation to b · B3 at medium effort, passing over a for capacity: ${reason}`,
     ),
   );
 });
@@ -479,6 +480,7 @@ for (const missing of ['stale credits', 'missing credit access'] as const)
         {
           runtime: 'b',
           model: 'b-3-model',
+          effort: 'medium',
           from: 'a',
           reason:
             'implementation prefers a; a (7D 100%); a: 0 active coordinators, 0 running familiars; b (7D 100%, 27.12 credits); b: 0 active coordinators, 0 running familiars; a has a full applicable usage window; b has usable credits for its full window',
@@ -918,4 +920,51 @@ test('a policy that cannot be read refuses the route in the transcript as well a
         item.kind === 'notice' && item.text === `Route refused: ${unreadable}`,
     ),
   );
+});
+
+test('a cheap investigation asks for the cold lookup check and keeps its hosted route when local.json is unreadable, and other work never asks', async (t) => {
+  const f = await start(t.onTestFinished);
+  const coder = 'qwen/qwen3-coder-next';
+  const asked: boolean[] = [];
+
+  const route = (
+    read: () => Promise<Record<string, never>>,
+    action: Record<string, unknown>,
+  ) => {
+    f.coordination.router = router(
+      f.coordinator,
+      { read: async () => policy, local: { read } },
+      (deadline) => f.coordination.routingDemand(deadline),
+      async (lookup) => {
+        asked.push(lookup);
+
+        return {
+          opencode: true,
+          local: [coder],
+          localPressure: 'normal' as const,
+        };
+      },
+    );
+
+    return f.route(action);
+  };
+
+  const lookup = { work: 'investigation', tier: 'cheap' };
+  const readable = await route(async () => ({}), lookup);
+  assert.ok(readable.kind === 'route', JSON.stringify(readable));
+
+  assert.deepEqual(
+    readable.routes.map(({ runtime, model }) => `${runtime} ${model}`),
+    [`local ${coder}`],
+  );
+
+  const broken = await route(async () => {
+    throw new Error('local.json is unreadable.');
+  }, lookup);
+
+  assert.ok(broken.kind === 'route', JSON.stringify(broken));
+  assert.ok(broken.routes.every(({ runtime }) => runtime !== 'local'));
+  await route(async () => ({}), { work: 'investigation' });
+  await route(async () => ({}), { work: 'implementation', tier: 'cheap' });
+  assert.deepEqual(asked, [true, true, false, false]);
 });

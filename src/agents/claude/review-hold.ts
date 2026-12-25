@@ -1,19 +1,32 @@
-import { realpath } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { lstat, realpath } from 'node:fs/promises';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import type {
   HookCallback,
   HookCallbackMatcher,
   HookJSONOutput,
 } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
+import { unlessGone } from '../../persistence/json.js';
 import type { ReviewHold, SessionOptions } from '../types.js';
 import { memoryWarnings, toolTarget } from './memory-warnings.js';
 import { pendingInput } from './turn.js';
 import type { Turn } from './turn.js';
 
 const background = z.object({ run_in_background: z.literal(true) });
-/** the file a path names once links resolve, or the path itself for one that doesn't exist yet. */
-const canonical = (path: string) => realpath(path).catch(() => path);
+
+/** stop at a dangling link so a new note can't inherit permission from the link's parent. */
+async function destination(path: string): Promise<string | undefined> {
+  try {
+    let existing = path;
+
+    while (existing !== sep && !(await unlessGone(lstat(existing))))
+      existing = dirname(existing);
+
+    return join(await realpath(existing), relative(existing, path));
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * whether a turn makes the calls: from sending its input until its result, an interrupt, or Claude Code refusing,
@@ -55,19 +68,18 @@ const whileWanted = <T>(
   });
 
 /**
- * keeps a running /review's files as its reviewers read them. a call no turn owns, which only a run Claude Code
- * started on its own makes, is refused until the review ends when it edits one of them or runs a shell command. the
- * review's correction turn edits freely, but a shell command it launches in the background, and a Monitor command,
- * is refused. a foreground command Claude Code moves to the background later is not caught.
+ * guard review targets even outside a turn because Claude Code can start a run on its own.
+ * the hook can't catch a foreground command Claude Code moves to the background later.
  */
 export function reviewHold(
   held: () => ReviewHold | undefined,
   turnOpen: () => boolean,
   /** runs only for a call the hold lets through, so a refusal here spends no memory warning. */
   otherwise: HookCallback | undefined,
-  lookup = canonical,
+  lookup = destination,
   checkoutReady?: SessionOptions['checkoutReady'],
   memorySettling?: SessionOptions['memorySettling'],
+  memoryDirectories: readonly string[] = [],
 ): { tool: HookCallback; skillShell: HookCallback } {
   const busy =
     'Witch is updating this checkout. Wait for it to finish before using tools.';
@@ -77,6 +89,9 @@ export function reviewHold(
 
   const waiting = ({ names }: ReviewHold) =>
     `A /review is reading ${names.join(', ')}. Edits to those files and every shell command are refused until it ends. Leave the files and the checked-out commit as they are, and take this work up again on a later prompt.`;
+
+  const reading =
+    'While /review runs, this turn can read, answer, and edit memory. Edits outside memory and every shell command are refused until it ends. Take this work up again on a later prompt.';
 
   const foreground = ({ names }: ReviewHold) =>
     `Run this command in the foreground. A /review reads ${names.join(', ')} again when this turn ends, and a command still running then could change them.`;
@@ -92,8 +107,10 @@ export function reviewHold(
     if (!target) return undefined;
 
     if ('paths' in target) {
+      const requested = target.paths.map((path) => resolve(cwd, path));
+
       const paths = await whileWanted(
-        Promise.all(target.paths.map((path) => lookup(resolve(cwd, path)))),
+        Promise.all(requested.map(lookup)),
         () => !held(),
         signal,
       );
@@ -101,17 +118,41 @@ export function reviewHold(
       // read after the lookups, so the call answers to the hold in force by then, and to none once it was released
       const hold = held();
 
-      if (!hold || turnOpen()) return undefined;
+      if (!hold) return undefined;
+
+      if (turnOpen()) {
+        if (!hold.prompt) return undefined;
+
+        const memory = await whileWanted(
+          Promise.all(memoryDirectories.map(lookup)),
+          () => !held()?.prompt,
+          signal,
+        );
+
+        if (!held()?.prompt) return undefined;
+
+        return paths?.every((path) =>
+          memory?.some(
+            (directory) => directory && path?.startsWith(directory + sep),
+          ),
+        )
+          ? undefined
+          : reading;
+      }
 
       // a cancelled call never ran its lookups to the end, so it stays refused
-      return !paths || paths.some((path) => hold.paths.includes(path))
+      return !paths ||
+        paths.some((path, i) => hold.paths.includes(path ?? requested[i]!))
         ? waiting(hold)
         : undefined;
     }
 
     const hold = held()!;
 
-    if (!turnOpen()) return waiting(hold);
+    // a prompt turn's hold on a review with no live target holds nothing from a run of Claude Code's own
+    if (!turnOpen()) return hold.names.length ? waiting(hold) : undefined;
+
+    if (hold.prompt) return reading;
 
     return name === 'Monitor' || background.safeParse(input).success
       ? foreground(hold)
@@ -166,8 +207,10 @@ export function reviewHold(
         : answer;
     },
     skillShell: async (input) => {
-      if (input.hook_event_name !== 'PreSkillShellCommand' || turnOpen())
-        return {};
+      if (input.hook_event_name !== 'PreSkillShellCommand') return {};
+
+      if (turnOpen())
+        return held()?.prompt ? deny('PreSkillShellCommand', reading) : {};
 
       if (checkoutReady && !(await checkoutReady()))
         return deny('PreSkillShellCommand', busy);
@@ -176,8 +219,55 @@ export function reviewHold(
 
       const hold = held();
 
-      return hold ? deny('PreSkillShellCommand', waiting(hold)) : {};
+      return hold?.names.length
+        ? deny('PreSkillShellCommand', waiting(hold))
+        : {};
     },
+  };
+}
+
+/**
+ * refuses one call of the main agent for each preview of a pending memory recovery, with what to do meanwhile: a run
+ * Claude Code starts on its own reads no prompt of Witch's, and a refusal is the answer it can't miss. a preview
+ * rebuilt unchanged keeps its key and is not told again.
+ */
+function recoveryTold(
+  guard: HookCallback | undefined,
+  pending: NonNullable<SessionOptions['memoryRecovery']>,
+): HookCallback {
+  let told: object | undefined;
+
+  return async (input, id, options) => {
+    const answer = (await guard?.(input, id, options)) ?? {};
+    const waiting = pending();
+
+    if (
+      input.agent_id !== undefined ||
+      options.signal.aborted ||
+      !waiting ||
+      waiting.key === told
+    )
+      return answer;
+
+    told = waiting.key;
+
+    const inner =
+      'hookSpecificOutput' in answer &&
+      answer.hookSpecificOutput?.hookEventName === 'PreToolUse'
+        ? answer.hookSpecificOutput
+        : undefined;
+
+    return {
+      hookSpecificOutput: {
+        ...inner,
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason:
+          inner?.permissionDecision === 'deny'
+            ? `${inner.permissionDecisionReason}\n\n${waiting.notice}`
+            : `${waiting.notice} Witch refused this call once to tell you. Repeat it if it still applies.`,
+      },
+    };
   };
 }
 
@@ -188,6 +278,7 @@ export function toolGuards(
     | 'reviewHold'
     | 'checkoutReady'
     | 'memorySettling'
+    | 'memoryRecovery'
     | 'memoryDirectories'
     | 'cwd'
   >,
@@ -202,12 +293,17 @@ export function toolGuards(
       options.reviewHold ?? (() => undefined),
       turnOpen,
       warnings,
-      canonical,
+      destination,
       options.checkoutReady,
       options.memorySettling,
+      options.memoryDirectories,
     );
 
-  const guard = hold?.tool ?? warnings;
+  const inner = hold?.tool ?? warnings;
+
+  const guard = options.memoryRecovery
+    ? recoveryTold(inner, options.memoryRecovery)
+    : inner;
 
   return {
     PreToolUse: [...first, ...(guard ? [{ hooks: [guard] }] : [])],

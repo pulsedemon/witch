@@ -312,11 +312,11 @@ function money(
   return `${currency} ${amount < 0 ? '-' : ''}${integer}${tail ? `.${tail}` : ''}`;
 }
 
-/** prints the balance when `fundingObservation` dates the text by it; `amount` formats it and defaults to its raw value. */
+/** preserve native precision unless the provider or the view requests a fixed number of decimals. */
 export function fundingText(
   funding: Funding,
   creditBalance?: AccountReading['creditBalance'],
-  amount = creditBalance?.amount,
+  decimals = creditBalance?.displayDecimals,
 ): string {
   if (funding.kind === 'unavailable') return 'credits unavailable';
 
@@ -325,8 +325,11 @@ export function fundingText(
 
   if (funding.unlimited) return 'unlimited credits';
 
-  if (fundingObservation(funding, creditBalance) !== funding)
-    return `${amount} credits`;
+  if (creditBalance && fundingObservation(funding, creditBalance) !== funding) {
+    const { amount } = creditBalance;
+
+    return `${decimals === undefined ? amount : Number(amount).toFixed(decimals)} credits`;
+  }
 
   return funding.available
     ? 'credits available; balance unavailable'

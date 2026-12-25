@@ -6,6 +6,7 @@ import {
   fileDiffShape,
   sessionEffort,
 } from '../agents/types.js';
+import { longContext } from './runtime/models.js';
 import { feedbackStateSchema } from './review/feedback-receipts.js';
 import { pullRequestSchema } from './repository/pull-requests.js';
 
@@ -14,6 +15,15 @@ const session = z.object({
   model: z.string(),
   modelBeforeFallback: z.string().optional(),
   requestedModel: z.string().optional(),
+  automatic: z
+    .object({
+      priorModel: z.string(),
+      /** the phase's effort, which a reconnect applies in place of the saved one, even when absent. */
+      effort: z.string().optional(),
+      /** the model Witch applied, which a turn's reroute can hide behind the displayed one. */
+      model: z.string().optional(),
+    })
+    .optional(),
   /** a newer /model can apply while the previous choice's turn is settling. */
   nextTurnChoice: z.string().optional(),
   hasHistory: z.boolean(),
@@ -126,9 +136,14 @@ export const conversationRecordSchema = conversationSchema.extend({
       feedbackStateSchema.transform((state) => [state]),
     ])
     .optional(),
-  // each pull request head and base an automatic conflict repair was started for, so none is repaired twice
+  // each pull request head and base an automatic conflict repair was started for. a base tip, null when it couldn't be
+  // read, marks a turn that didn't complete: it covers that tip and reads that name none, so a new tip tries it again
   conflictRepairs: z
-    .array(pullRequestSchema.pick({ url: true, commit: true, base: true }))
+    .array(
+      pullRequestSchema
+        .pick({ url: true, commit: true, base: true })
+        .extend({ baseTip: z.string().nullable().optional() }),
+    )
     .optional(),
   // each pull request and base an automatic blocked-merge repair was started for
   blockedRepairs: z
@@ -275,12 +290,22 @@ export function clearConversationContext(
 ): void {
   const previous = record.sessions[record.agent];
 
+  const reported = previous?.automatic
+    ? previous.automatic.priorModel
+    : info?.modelBeforeFallback ||
+      previous?.modelBeforeFallback ||
+      info?.model ||
+      previous?.model ||
+      '';
+
+  // Claude reports a `[1m]` pick bare after a mid-session switch, so a cleared conversation keeps the picked id
   const model =
-    info?.modelBeforeFallback ||
-    previous?.modelBeforeFallback ||
-    info?.model ||
-    previous?.model ||
-    '';
+    !previous?.automatic &&
+    !info?.modelBeforeFallback &&
+    !previous?.modelBeforeFallback &&
+    previous?.requestedModel === longContext(reported)
+      ? previous.requestedModel
+      : reported;
 
   record.sessions = {
     [record.agent]: {
@@ -288,7 +313,9 @@ export function clearConversationContext(
       model,
       requestedModel: previous?.requestedModel ?? (model || undefined),
       nextTurnChoice: previous?.nextTurnChoice,
-      effort: previous?.effort ?? sessionEffort(info, model),
+      effort: previous?.automatic
+        ? previous.effort
+        : (previous?.effort ?? sessionEffort(info, model)),
       contextWindow: previous?.contextWindow ?? info?.contextWindow,
       hasHistory: false,
     },
@@ -549,7 +576,9 @@ export function createConversation(
         ? {
             [agent]: {
               id: '',
-              model: stored.model,
+              model: stored.automatic
+                ? stored.automatic.priorModel
+                : stored.model,
               requestedModel: stored.requestedModel,
               hasHistory: false,
               ...(stored.effort ? { effort: stored.effort } : {}),

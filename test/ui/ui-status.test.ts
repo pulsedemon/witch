@@ -874,7 +874,7 @@ const brew = (index: number): Snapshot['backgroundCommands'][number] => ({
   startedAt: Date.now(),
 });
 
-test('the sidebar lists running brews above the familiars, each with its time and what it is for on one row, and no heading once none run', async () => {
+test('the sidebar lists running brews above the familiars, each with its time and what it is for on one row, a command as the familiar it launched until that ends, and no heading once none run', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
 
   const { app, coordinator } = fake({
@@ -885,6 +885,7 @@ test('the sidebar lists running brews above the familiars, each with its time an
         status: 'running',
         startedAt: Date.now(),
       },
+      { ...brew(1), familiars: ['a'] },
     ],
     subagents: [familiar('a', 'map code')],
   });
@@ -905,6 +906,8 @@ test('the sidebar lists running brews above the familiars, each with its time an
       '● map code',
     ]);
 
+    coordinator.publish({ subagents: [] });
+    await until('the launching brew', () => ui.text().includes('brew 1'));
     coordinator.publish({ backgroundCommands: [] });
     await until('no brews', () => !ui.text().includes('BREWS'));
   } finally {
@@ -1455,5 +1458,43 @@ test('a usage window turns dim with its age once it stops being current, without
     );
   } finally {
     ui.unmount();
+  }
+});
+
+test('local inventory uses green and red in the usage block and follows usage into the footer', async () => {
+  for (const available of [true, false]) {
+    const { app, coordinator } = fake({});
+    const checkLocal = async () => available;
+
+    const ui = show(
+      createElement(App, { coordinator: app, onExit: () => {}, checkLocal }),
+      sidebarTerminal,
+      40,
+    );
+
+    const label = available ? 'AVAILABLE' : 'UNAVAILABLE';
+    const color = available ? '\x1b[32m' : '\x1b[31m';
+
+    try {
+      await ui.rendered('local inventory', () =>
+        sidebarRows(ui.text()).includes('LOCAL   ' + label),
+      );
+
+      assert.ok(ui.frame().includes(color + label));
+      ui.resize(95);
+
+      await ui.rendered('footer inventory', () =>
+        ui.text().includes('LOCAL ' + label),
+      );
+
+      assert.ok(ui.frame().includes(color + label));
+      const limits = [{ window: '7D', percent: 40, observedAt: Date.now() }];
+      coordinator.publish({ accounts: { a: { limits } } });
+      ui.resize(38);
+      const narrow = new RegExp(`7D 40%.*\n *LOCAL ${label} *\n`);
+      await ui.rendered('narrow inventory', () => narrow.test(ui.text()));
+    } finally {
+      ui.unmount();
+    }
   }
 });

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { readdirSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
+import { readFile, stat, writeFile } from 'node:fs/promises';
 import { createElement } from 'react';
 import { test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
@@ -30,6 +30,11 @@ const catalog: Catalog = {
     efforts: ['low', 'medium', 'high'],
   })),
   latest: { claude: { opus: 'claude-opus-5-5', sonnet: 'claude-sonnet-5-5' } },
+};
+
+const unsavedLocal = {
+  read: async () => ({}),
+  update: async () => assert.fail('Unexpected local settings update'),
 };
 
 const installed = ['claude', 'codex'];
@@ -409,6 +414,135 @@ test('the policy page shows the rule each kind of work follows when it has none'
   assert.match(page, /^codex {2}high$/m);
 });
 
+async function offlineDelegation() {
+  const root = await scratch('witch-delegation-');
+  const directory = `${root}/delegation`;
+  const store = await DelegationStore.forRoot(root);
+  const notices: string[] = [];
+
+  const change = (argument: string) =>
+    delegation(
+      argument,
+      store,
+      {
+        ...installedCoordinator(),
+        notice: (message) => void notices.push(message),
+      },
+      async () => ({ opencode: false, local: [] }),
+    );
+
+  return { root, directory, store, notices, change };
+}
+
+test('local settings merge offline and clear for one model without changing routing', async () => {
+  const { store, change } = await offlineDelegation();
+  const model = 'qwen/qwen3-coder-next';
+  await change('local qwen3.5-4b-mlx seconds 230');
+  await change(`local ${model} temperature 0 tokens 2500`);
+  const page = await change(`local ${model} repeat 1.05 tokens 4096`);
+
+  assert.match(
+    page!,
+    /qwen\/qwen3-coder-next +temperature 0 +top_p 0.95 +top_k 40 +tokens 4096 +seconds 600 +repeat 1.05/,
+  );
+
+  const saved = await store.local.read();
+
+  assert.deepEqual(saved[model], {
+    temperature: 0,
+    tokens: 4096,
+    repeat: 1.05,
+  });
+
+  const cleared = await change(`local ${model} clear`);
+
+  assert.match(
+    cleared!,
+    /qwen\/qwen3-coder-next +temperature 1 +top_p 0.95 +top_k 40 +tokens 8192 +seconds 600$/m,
+  );
+
+  assert.deepEqual(await store.read(), defaultPolicy);
+
+  assert.deepEqual(await store.local.read(), {
+    'qwen3.5-4b-mlx': { seconds: 230 },
+  });
+});
+
+test('rewriting policy.json from an older session preserves local settings', async () => {
+  const { root, store, change } = await offlineDelegation();
+  const model = 'qwen/qwen3-coder-next';
+  await change(`local ${model} tokens 1729`);
+
+  await writeFile(
+    `${root}/delegation/policy.json`,
+    JSON.stringify({ ...defaultPolicy, shiftAt: 75 }),
+  );
+
+  assert.deepEqual(await store.read(), {
+    ...defaultPolicy,
+    shiftAt: 75,
+  });
+
+  assert.deepEqual(await DelegationStore.readLocal(root), {
+    [model]: { tokens: 1729 },
+  });
+});
+
+test('repeating a local change neither rewrites it nor creates a routing policy', async () => {
+  const { directory, change } = await offlineDelegation();
+  const command = 'local qwen3.5-4b-mlx tokens 2345';
+  await change('local qwen3.5-4b-mlx clear');
+  assert.deepEqual(readdirSync(directory), ['policy.json.lock']);
+  await change(command);
+  const file = `${directory}/local.json`;
+  const original = await stat(file);
+  assert.match((await change(command))!, /tokens 2345/);
+  assert.equal((await stat(file)).ino, original.ino);
+  assert.ok(!readdirSync(directory).includes('policy.json'));
+});
+
+test('broken local settings leave routing available and refuse local changes', async () => {
+  const { directory, store, change, notices } = await offlineDelegation();
+  const file = `${directory}/local.json`;
+  await writeFile(file, '{');
+  assert.deepEqual(await store.read(), defaultPolicy);
+  const page = await change('shift 75');
+  assert.match(page!, /local\.json is unreadable/);
+  assert.doesNotMatch(page!, /temperature 1/);
+  assert.equal((await store.read()).shiftAt, 75);
+  assert.equal(await change('local qwen3.5-4b-mlx clear'), undefined);
+  assert.match(notices[0]!, /local\.json is unreadable/);
+  assert.equal(await readFile(file, 'utf8'), '{');
+});
+
+test('a bad local setting refuses the whole command', async () => {
+  const { store, change, notices } = await offlineDelegation();
+
+  for (const suffix of [
+    'seconds 0',
+    'seconds 86401',
+    'tokens 1.5',
+    'top_p 1.1',
+    'top_k 0',
+    'repeat NaN',
+    'temperature 0.5',
+    'unknown 1',
+    'tokens',
+  ]) {
+    assert.equal(
+      await change(`local qwen3.5-4b-mlx temperature 1 ${suffix}`),
+      undefined,
+      suffix,
+    );
+
+    assert.match(notices.pop()!, /Invalid|Unknown|Repeated/);
+  }
+
+  assert.equal(await change('local qwen tokens 4096'), undefined);
+  assert.match(notices.pop()!, /Unknown local model/);
+  assert.deepEqual(await store.local.read(), {});
+});
+
 test('family local clear restores discovery offline without dropping pinned rules', async () => {
   const directory = `${await scratch('witch-delegation-')}/delegation`;
   const store = await DelegationStore.open(directory);
@@ -466,7 +600,7 @@ test('family local clear restores discovery offline without dropping pinned rule
   );
 });
 
-test('local policy validates pins and shows the available default without advertising automatic work', () => {
+test('local policy validates pins and shows the available default and when local can fill a gap', () => {
   const laguna = 'poolside/laguna-s-2.1';
 
   for (const opencode of [false, true]) {
@@ -499,8 +633,30 @@ test('local policy validates pins and shows the available default without advert
       0,
     );
 
+    const fixed = delegationPage(
+      { ...defaultPolicy, shiftAt: null },
+      view.catalog,
+      {},
+      view.installed,
+      0,
+    );
+
+    assert.doesNotMatch(fixed, /local.*hosted capacity/);
+
+    assert.match(
+      fixed,
+      /local takes only explicit requests for read-only work/,
+    );
+
+    assert.match(page, /local.*without a rule/);
     assert.match(page, /local {2}laguna → Laguna S 2\.1/);
-    assert.match(page, /local.*explicit.*read-only.*no effort.*no account/i);
+
+    assert.ok(
+      page.includes(
+        'local takes explicit requests and can take planning, routine investigations and strong investigations without a rule when hosted capacity runs out. It takes no effort setting and uses no account.',
+      ),
+      page,
+    );
 
     assert.doesNotMatch(
       page,
@@ -509,6 +665,95 @@ test('local policy validates pins and shows the available default without advert
 
     assert.doesNotMatch(page, /local +(?:native setting|no reading)/);
     assert.equal(page.includes('start on opencode'), opencode);
+  }
+});
+
+test('the policy page offers local capacity fallback only for work routing would give it', () => {
+  const page = (
+    connected: Parameters<typeof routingView>[1],
+    families: Record<string, string>,
+    work: Policy['work'] = {},
+  ) => {
+    const view = routingView(
+      { agents: [], models: [], latest: {} },
+      connected,
+      () => true,
+    );
+
+    return delegationPage(
+      { ...defaultPolicy, families, work },
+      view.catalog,
+      {},
+      view.installed,
+      0,
+    );
+  };
+
+  const coder = 'qwen/qwen3-coder-next';
+  const withQwen = { ...defaultPolicy.families, local: 'qwen' };
+
+  for (const [connected, families, expected] of [
+    [
+      { local: [coder] },
+      defaultPolicy.families,
+      'only explicit requests for read-only work, since no downloaded model can take it without a name. Serve Qwen3.5 4B for routine investigations, or Qwen4 35B or Laguna for planning and all investigations',
+    ],
+    [
+      { local: [coder] },
+      withQwen,
+      'only explicit requests for read-only work, since LM Studio is not serving',
+    ],
+    [
+      { local: [coder] },
+      { ...defaultPolicy.families, local: coder },
+      `only explicit requests for read-only work, since ${coder} names a model, not a family`,
+    ],
+    [
+      { local: ['qwen3.5-4b-mlx'] },
+      defaultPolicy.families,
+      'explicit requests and can take routine investigations without a rule when hosted capacity runs out',
+    ],
+    [
+      { local: ['qwen/qwen4-35b-a3b'], localPressure: 'critical' },
+      defaultPolicy.families,
+      'only explicit requests for read-only work, since macOS reports critical memory pressure',
+    ],
+    [
+      { local: ['qwen/qwen4-35b-a3b'] },
+      defaultPolicy.families,
+      'explicit requests and can take planning, routine investigations and strong investigations without a rule when hosted capacity runs out',
+    ],
+  ] as const)
+    assert.ok(
+      page(connected, families).includes(`local takes ${expected}`),
+      `${JSON.stringify([connected, families.local])}: ${page(connected, families)}`,
+    );
+
+  // saved rules and memory pressure narrow capacity fallback
+  for (const [connected, work, expected] of [
+    [
+      { local: ['qwen/qwen4-35b-a3b'] },
+      { planning: 'claude' },
+      'explicit requests and can take routine investigations and strong investigations without a rule when hosted capacity runs out',
+    ],
+    [
+      { local: ['qwen3.5-4b-mlx'] },
+      { investigation: 'claude' },
+      'only explicit requests for read-only work, since no downloaded model can take planning without a name. Serve Qwen4 35B or Laguna',
+    ],
+    [
+      { local: ['qwen/qwen4-35b-a3b'] },
+      { planning: 'claude', investigation: 'claude' },
+      'only explicit requests for read-only work, since saved rules place that work',
+    ],
+    [
+      { local: ['qwen/qwen3-coder-next'], localPressure: 'warning' },
+      {},
+      'only explicit requests for read-only work, since no downloaded model can take it without a name. Serve Qwen3.5 4B, since larger models take fallback only once macOS memory pressure drops',
+    ],
+  ] as const) {
+    const text = page(connected, defaultPolicy.families, work);
+    assert.ok(text.includes(`local takes ${expected}`), text);
   }
 });
 
@@ -544,7 +789,7 @@ test('the policy page names a familiar-only runtime as a shift destination only 
   );
 
   const seat =
-    /A review with no rule gives opencode the seat of the conversational runtime with the highest usage at or over 50% in the current windows that apply to the model its own review seat runs, counting one that ran out of usage or allows no included usage as full whatever its percentage, when the request sits out neither a conversational runtime nor opencode, another seat stays on a conversational runtime and opencode has a model at the request's tier, the standard tier when it names none, that runs the review effort, even from a runtime whose usable credits would keep its work, unless opencode ran out of usage or a current reading shows it can't spend; \/delegation review both turns this off, and capacity shifts still apply\./;
+    /A review with no rule gives opencode the seat of the conversational runtime with the highest usage at or over 50% in the current windows that apply to the model its own review seat runs, counting one that ran out of usage or allows no included usage as full whatever its percentage, when the request sits out neither a conversational runtime nor opencode, another seat stays on a conversational runtime and opencode has a model at the request's tier, the standard tier when it names none, that runs the review effort, even from a runtime whose usable credits would keep its work, unless opencode ran out of usage, can't spend or has less than \$1 in current credits; \/delegation review both turns this off, and capacity shifts still apply\./;
 
   for (const [policy, shown, row] of [
     [defaultPolicy, true, /^review +both \(default\)$/m],
@@ -573,6 +818,107 @@ test('the policy page names a familiar-only runtime as a shift destination only 
     ),
     /^Capacity shifts are off: work stays where its rule places it, and a runtime that ran out refuses it\. Automatic planning and investigation at the cheap tier start on opencode unless it ran out or a current reading shows it can't spend\.$/m,
   );
+});
+
+test('the page names the automatic cheap investigation exception only while routing would take it', () => {
+  const coder = 'qwen/qwen3-coder-next';
+
+  const page = (
+    connected: Partial<Parameters<typeof routingView>[1]>,
+    policy: Policy = defaultPolicy,
+    accounts: Parameters<typeof delegationPage>[2] = {},
+    local?: string,
+  ) => {
+    const view = routingView(
+      { agents: [], models: [], latest: {} },
+      { opencode: true, local: [coder], localPressure: 'normal', ...connected },
+      () => true,
+    );
+
+    return delegationPage(
+      policy,
+      view.catalog,
+      accounts,
+      view.installed,
+      0,
+      local,
+    );
+  };
+
+  const exception =
+    /^Automatic cheap investigations also run on Qwen3 Coder Next first while macOS memory pressure is normal, whether or not hosted capacity has run out\.$/m;
+
+  const planning =
+    /Automatic planning at the cheap tier starts on opencode unless it ran out or a current reading shows it can't spend, and so does automatic investigation when Qwen3 Coder Next can't take it\./;
+
+  const taken = page({});
+  assert.match(taken, exception);
+  assert.match(taken, planning);
+  assert.doesNotMatch(taken, /only explicit requests/);
+  assert.match(page({ opencode: false }), exception);
+
+  const ranOut = page({}, defaultPolicy, {
+    local: { limits: [], exhausted: [{ at: 0, balance: null }] },
+  });
+
+  assert.doesNotMatch(ranOut, exception);
+  assert.doesNotMatch(ranOut, planning);
+  const unreadable = page({}, defaultPolicy, {}, 'unreadable');
+  assert.doesNotMatch(unreadable, exception);
+  assert.doesNotMatch(unreadable, planning);
+
+  for (const [connected, policy] of [
+    [{ localPressure: 'warning' }, defaultPolicy],
+    [{ localPressure: undefined }, defaultPolicy],
+    [
+      { localRefused: { [coder]: 'LM Studio could not confirm it.' } },
+      defaultPolicy,
+    ],
+    [{ local: ['qwen/qwen4-35b-a3b'] }, defaultPolicy],
+    [
+      {},
+      {
+        ...defaultPolicy,
+        work: { ...defaultPolicy.work, investigation: 'codex' },
+      },
+    ],
+    [
+      { local: [coder, 'qwen/qwen4-35b-a3b'] },
+      {
+        ...defaultPolicy,
+        families: { ...defaultPolicy.families, local: 'qwen' },
+      },
+    ],
+  ] as const) {
+    const kept = page(connected, policy);
+    assert.doesNotMatch(kept, exception);
+    assert.doesNotMatch(kept, planning);
+
+    assert.match(
+      kept,
+      /Automatic planning and investigation at the cheap tier start on opencode/,
+    );
+  }
+});
+
+test('the page says local takes no capacity work while its usage refusal stands', () => {
+  const view = routingView(
+    { agents: [], models: [], latest: {} },
+    { opencode: true, local: ['qwen3.5-4b-mlx'], localPressure: 'normal' },
+    () => true,
+  );
+
+  const page = (accounts: Parameters<typeof delegationPage>[2]) =>
+    delegationPage(defaultPolicy, view.catalog, accounts, view.installed, 0);
+
+  assert.match(page({}), /can take routine investigations without a rule/);
+
+  const ranOut = page({
+    local: { limits: [], exhausted: [{ at: 0, balance: null }] },
+  });
+
+  assert.doesNotMatch(ranOut, /can take/);
+  assert.match(ranOut, /local ran out of usage/);
 });
 
 test('a stored policy keeps the default review effort of each runtime it does not set', async () => {
@@ -689,7 +1035,12 @@ test('/delegation names the missing OpenRouter connection when it refuses openco
   });
 
   const notices: string[] = [];
-  const policy = { read: async () => defaultPolicy, update: unsaved };
+
+  const policy = {
+    read: async () => defaultPolicy,
+    update: unsaved,
+    local: unsavedLocal,
+  };
 
   const coordinator = {
     snapshot: fake({ agents: [], models: [], latest: {} }).app.snapshot,
@@ -697,7 +1048,7 @@ test('/delegation names the missing OpenRouter connection when it refuses openco
   };
 
   const connect =
-    'OpenRouter is not connected; run `pnpm exec opencode auth login`';
+    'OpenRouter is not connected. See Install in the Witch README to sign in.';
 
   assert.equal(
     await delegation('review opencode', policy, coordinator, async () => ({
@@ -706,7 +1057,7 @@ test('/delegation names the missing OpenRouter connection when it refuses openco
     undefined,
   );
 
-  assert.deepEqual(notices, [`${connect}.`]);
+  assert.deepEqual(notices, [connect]);
 
   const page = await delegation('', policy, coordinator, async () => ({
     opencode: false,
@@ -723,7 +1074,13 @@ test("/delegation names the launch refusal for the conversation's directory when
   });
 
   const notices: string[] = [];
-  const policy = { read: async () => defaultPolicy, update: unsaved };
+
+  const policy = {
+    read: async () => defaultPolicy,
+    update: unsaved,
+    local: unsavedLocal,
+  };
+
   const { snapshot } = fake({ agents: [], models: [], latest: {} }).app;
   const cwd = '/holds/control';
 
@@ -764,7 +1121,12 @@ test('the policy page shows a usage reading that lands during the connection che
   }).app;
 
   const coordinator = { snapshot, notice: () => {} };
-  const policy = { read: async () => defaultPolicy, update: unsaved };
+
+  const policy = {
+    read: async () => defaultPolicy,
+    update: unsaved,
+    local: unsavedLocal,
+  };
 
   const page = await delegation('', policy, coordinator, async () => {
     // after the caller has started waiting on this check
@@ -795,6 +1157,7 @@ test('the policy page shows a runtime and a usage reading that land during the p
   const coordinator = { snapshot, notice: () => {} };
 
   const policy = {
+    local: unsavedLocal,
     read: async () => defaultPolicy,
     update: async <T extends Policy | string>(
       change: (policy: Policy) => T,

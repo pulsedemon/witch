@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, useRef } from 'react';
-import type { Dispatch, RefObject, SetStateAction } from 'react';
+import type { RefObject } from 'react';
 import { Box, Text, measureElement, useInput } from 'ink';
 import type { DOMElement } from 'ink';
 import { usePointer } from './terminal/mouse.js';
@@ -8,7 +8,7 @@ import { useSelection } from './useSelection.js';
 import { pageSelection } from './page-selection.js';
 import { highlightRow } from './selection.js';
 import type { WrappedLines } from './wrap.js';
-import { pageAnchorAt, pageRowOf } from './scroll-page-layout.js';
+import { pageAnchorAt, pageTop } from './scroll-page-layout.js';
 import type { PagePosition } from './scroll-page-layout.js';
 
 interface Props {
@@ -21,7 +21,10 @@ interface Props {
 
   height: number;
   scroll: PagePosition;
-  setScroll: Dispatch<SetStateAction<PagePosition>>;
+  setScroll(position: PagePosition): void;
+
+  setKeyboardScroll?(position: PagePosition): void;
+
   arrows?: boolean;
   active?: boolean;
   previewHandle?: RefObject<PreviewHandle | null>;
@@ -36,6 +39,7 @@ export function ScrollPage({
   height,
   scroll,
   setScroll,
+  setKeyboardScroll = setScroll,
   arrows = false,
   active = true,
   previewHandle,
@@ -49,21 +53,24 @@ export function ScrollPage({
     liveScroll.current = scroll;
   });
 
-  const position = useMemo(() => pageRowOf(lines, scroll), [lines, scroll]);
-  const last = Math.max(0, rows.length - height);
-  const top = Math.min(position, last);
+  const top = useMemo(
+    () => pageTop(lines, scroll, rows.length, height),
+    [lines, scroll, rows.length, height],
+  );
+
+  const liveTop = () => pageTop(lines, liveScroll.current, rows.length, height);
 
   /** steps from the shown top, so movement still works after the page shrinks. */
-  const scrollBy = (amount: number) => {
+  const scrollBy = (amount: number, move: Props['setScroll']) => {
     if (height <= 0) return false;
 
-    const shown = Math.min(pageRowOf(lines, liveScroll.current), last);
-    const next = Math.max(0, Math.min(last, shown + amount));
+    const shown = liveTop();
+    const next = Math.max(0, Math.min(rows.length - height, shown + amount));
 
     if (next === shown) return false;
 
     liveScroll.current = pageAnchorAt(lines, next);
-    setScroll(liveScroll.current);
+    move(liveScroll.current);
 
     return true;
   };
@@ -79,10 +86,10 @@ export function ScrollPage({
     top,
     shown,
     viewport: () => ({
-      top: Math.min(pageRowOf(lines, liveScroll.current), last),
+      top: liveTop(),
       height,
     }),
-    scrollBy,
+    scrollBy: (amount) => scrollBy(amount, setScroll),
     covers: ({ column }) =>
       !!box.current && column < measureElement(box.current).x,
     previewHandle,
@@ -106,7 +113,7 @@ export function ScrollPage({
             ? -1
             : 0;
 
-    if (rows) scrollBy(rows);
+    if (rows) scrollBy(rows, setKeyboardScroll);
   });
 
   return (

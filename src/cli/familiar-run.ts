@@ -16,6 +16,8 @@ import {
   running,
   stopDeadline,
 } from '../agents/shutdown.js';
+import { startFindingsTool } from '../core/review/findings-tool.js';
+import { findingsCheck } from '../core/review/review.js';
 import { interruptibleRead } from '../core/review/review-files.js';
 import { errorMessage } from '../errors.js';
 import {
@@ -27,6 +29,37 @@ import { controlWindow } from '../persistence/control-window.js';
 import type { ControlBinding, ControlResult } from '../persistence/control.js';
 import { elapsed } from '../ui/status/elapsed.js';
 import type { PlanReview } from './plan-review.js';
+
+/** the findings tool a registered reviewer reports through, checked as its resend is, or none for an ordinary familiar or when loopback can't bind, which leaves the fenced report. */
+export async function startReviewTool(
+  review: PlanReview | undefined,
+  {
+    reviewTargets,
+    reviewCitationDirectory,
+    verificationBlockers,
+  }: {
+    reviewTargets?: readonly string[];
+    reviewCitationDirectory?: string;
+    verificationBlockers?: number;
+  },
+) {
+  const check =
+    review?.check ??
+    (reviewTargets &&
+      findingsCheck(
+        reviewTargets,
+        reviewCitationDirectory ?? process.cwd(),
+        verificationBlockers,
+      ));
+
+  if (!check) return;
+
+  try {
+    return await startFindingsTool(verificationBlockers !== undefined, check);
+  } catch {
+    return;
+  }
+}
 
 let hostGone = false;
 

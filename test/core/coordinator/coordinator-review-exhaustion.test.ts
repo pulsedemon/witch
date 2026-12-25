@@ -39,6 +39,7 @@ import {
   reported,
   resolved,
   settled,
+  queueBehindReview,
 } from '../../fixtures/review-harness.js';
 
 test('a model refusal after partial edits continues the stopped review once with its original blocker report', async (t) => {
@@ -296,7 +297,7 @@ test.for([
     let count = 0;
 
     vi.spyOn(h.coordinator, 'review').mockImplementation(async (_, request) => {
-      request!.blockerStop!();
+      request!.blockerStop!(1);
       request!.retain(`Review ${++count}`);
 
       if (moment === 'before compaction' && count === 3)
@@ -354,6 +355,13 @@ test('a queued second review keeps its own outcome after the interrupted follow-
   assert.deepEqual(h.codex.inputs[0]!.familiarReports, [reported(h)]);
   assert.doesNotMatch(h.codex.inputs[1]!.prompt, /already pending/);
   assert.notDeepEqual(h.codex.inputs[1]!.familiarReports, [reported(h)]);
+
+  // the second review ran on Codex, but Claude asked for it
+  const titles = h.coordinator.snapshot.items
+    .filter((item) => item.text === '/review plan.md')
+    .map((item) => item.title);
+
+  assert.deepEqual(titles, ['claude', 'claude']);
 });
 
 test('a request from a native run hands off its available context without a user row', async (t) => {
@@ -419,7 +427,7 @@ test('no eligible destination leaves the outcome on the source without retrying 
   assert.equal(h.codex.inputs.length, 0);
 
   assert.ok(
-    h.notices().some((line) => line.includes('no other runtime can continue')),
+    h.notices().some((line) => line.includes('no other model can continue')),
   );
 
   await h.coordinator.send('Next');
@@ -739,7 +747,8 @@ test.for([
       ) {
         h.state.outcome = () => resolved('The obsolete text is gone.');
 
-        if (queuedSuccessor) h.state.during = () => coordinator.send('Queued');
+        if (queuedSuccessor)
+          h.state.during = queueBehindReview({ coordinator }, 'Queued');
 
         return runReview(argument, request);
       }

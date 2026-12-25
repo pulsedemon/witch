@@ -124,7 +124,7 @@ test('opencode is left out until OpenRouter is connected, and a route to it says
   );
 
   const connect =
-    'OpenRouter is not connected; run `pnpm exec opencode auth login`';
+    'OpenRouter is not connected. See Install in the Witch README to sign in.';
 
   assert.deepEqual(view.installed, []);
   assert.deepEqual(view.catalog.familiarOnly, []);
@@ -378,6 +378,7 @@ test('the cheap tier sends read-only automatic work to opencode and keeps implem
   assert.deepEqual(ask({ work: 'investigation', tier: 'cheap' }), {
     runtime: 'opencode',
     model: 'z-ai/glm-5.3-flash',
+    effort: 'low',
     reason:
       'investigation at the cheap tier goes to opencode; opencode bills OpenRouter credits',
   });
@@ -408,6 +409,7 @@ test("the standard tier starts automatic work on its caller while nothing needs 
       {
         runtime: 'opencode',
         model,
+        effort: 'low',
         reason:
           'the policy sends investigation to opencode; opencode bills OpenRouter credits',
       },
@@ -835,27 +837,27 @@ test("a shift reaches opencode at any unpinned tier, falling back from strong to
   );
 });
 
-/** opencode out of OpenRouter credits, with the hour opencode gave before it retries. */
-const outOfCredits = (resetsAt = now / 1000 + 3600): AccountReading => ({
+/** opencode after OpenRouter refused a run for credits, which its wrapper marks with no reset. */
+const outOfCredits = (): AccountReading => ({
   limits: [],
-  exhausted: [{ at: now - 60_000, limit: { resetsAt }, balance: null }],
+  exhausted: [{ at: now - 60_000, balance: null }],
 });
 
-const ranOut = 'opencode ran out of usage, resets in 1h0m';
+const ranOut = 'opencode ran out of usage';
 const occurrences = (text: string) => text.split(ranOut).length - 1;
 
 test('a runtime held by several refusals names the latest reset only when every one resets', () => {
   for (const [resetsAt, expected] of [
-    [now / 1000 + 7200, /opencode ran out of usage, resets in 2h0m/],
-    [undefined, /opencode ran out of usage(?!, resets)/],
+    [now / 1000 + 7200, /codex ran out of usage, resets in 2h0m/],
+    [undefined, /codex ran out of usage(?!, resets)/],
   ] as const) {
     const result = ask({
       ...pressure,
       work: 'planning',
       accounts: {
         ...pressure.accounts,
-        opencode: {
-          limits: [],
+        codex: {
+          ...pressure.accounts.codex,
           exhausted: [
             {
               at: now - 60_000,
@@ -907,17 +909,31 @@ test("a pinned rule's shift skips a refused opencode", () => {
   assert.equal(occurrences(result.reason), 1, result.reason);
 });
 
-test('a shift reaches opencode again once its refusal resets', () => {
-  assert.deepEqual(
+test('a shift reaches opencode again once its balance rises above the lowest read since the refusal', () => {
+  const refilled = (amount: string): AccountReading => ({
+    limits: [],
+    exhausted: [{ at: now - 60_000, balance: '0.17', balanceAt: now - 30_000 }],
+    funding: {
+      kind: 'credits',
+      unlimited: false,
+      available: true,
+      observedAt: now,
+    },
+    creditBalance: { amount, observedAt: now },
+    creditAccess: { state: 'available', observedAt: now },
+  });
+
+  const shift = (amount: string) =>
     placed(
       ask({
         ...pressure,
         work: 'planning',
-        accounts: { ...pressure.accounts, opencode: outOfCredits(now / 1000) },
+        accounts: { ...pressure.accounts, opencode: refilled(amount) },
       }),
-    ),
-    shifted,
-  );
+    );
+
+  assert.equal(shift('0.17').runtime, 'claude');
+  assert.deepEqual(shift('5'), shifted);
 });
 
 test('the cheap tier keeps automatic work on its runtime while opencode is refused, and says why', () => {
@@ -992,7 +1008,7 @@ test('a review on both whose opencode destination is refused keeps each share ro
   assert.equal(occurrences(placements[0]!.reason), 1, placements[0]!.reason);
 });
 
-test('a policy rule that sends review to a refused opencode refuses with its reset', () => {
+test('a policy rule that sends review to a refused opencode refuses, saying it ran out', () => {
   assert.deepEqual(
     ask({
       work: 'review',

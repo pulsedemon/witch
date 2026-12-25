@@ -1,17 +1,39 @@
 import assert from 'node:assert/strict';
+import type { ChildProcess } from 'node:child_process';
+import { subscribe, unsubscribe } from 'node:diagnostics_channel';
+import { promises as files } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import {
+  readFile,
+  rename,
+  writeFile,
+  symlink,
+  readlink,
+  readdir,
+} from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
+import { onTestFinished, test, vi } from 'vitest';
 import {
   configValue,
   deleteDirectBranch,
   fastForward,
   gitIn,
+  guardBuild,
+  reconcilePull,
   unlessExit1,
 } from '../../../src/core/repository/checkout-git.js';
 import type { CheckoutProgress } from '../../../src/core/repository/checkout-git.js';
+import { runCommand } from '../../../src/core/repository/command.js';
 import { git, identity } from '../../fixtures/git.js';
-import { merge, merged, withGit } from '../../fixtures/merged.js';
-import { exists } from '../../fixtures/within.js';
+import {
+  freshMerged,
+  merge,
+  merged,
+  withGit,
+  write,
+} from '../../fixtures/merged.js';
+import { scratch } from '../../fixtures/scratch.js';
+import { exists, written } from '../../fixtures/within.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
 
 configureGitEnvironment();
@@ -97,6 +119,918 @@ test('fastForward refuses a base committed ahead during its ancestry read', asyn
   assert.equal(progress.target, undefined);
   assert.equal(progress.done, undefined);
 });
+
+test('a switch after the last unlocked status preserves both branches and the new checkout', async () => {
+  const { checkout, other } = await merged();
+  await git(checkout, 'switch', 'main');
+  const head = await git(checkout, 'rev-parse', 'HEAD');
+  await git(checkout, 'branch', 'other');
+  await merge(other, 'feat/x');
+  const real = gitIn(checkout);
+  let reads = 0;
+
+  const switching = Object.assign(
+    async (...args: string[]) => {
+      const output = await real(...args);
+
+      if (args.includes('status') && ++reads === 2)
+        await real('switch', 'other');
+
+      return output;
+    },
+    { cwd: checkout, signal: undefined },
+  );
+
+  assert.equal(await fastForward(switching, 'main'), false);
+  assert.equal(await git(checkout, 'branch', '--show-current'), 'other');
+
+  for (const branch of ['main', 'other'])
+    assert.equal(await git(checkout, 'rev-parse', branch), head);
+
+  assert.equal(await git(checkout, 'status', '--short'), '');
+  assert.equal(await exists(join(checkout, 'x.txt')), false);
+});
+
+for (const replacement of ['', 'old', 'old/keep'])
+  test(`a failed ref commit ${replacement ? `preserves a recreated ignored ${replacement}` : 'restores the checkout and releases the index for retry'}`, async () => {
+    vi.stubEnv('GIT_DEFAULT_REF_FORMAT', 'files');
+
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+
+    const { root, checkout, other } = await freshMerged({ old: 'original' });
+    await git(checkout, 'switch', 'main');
+    const head = await git(checkout, 'rev-parse', 'HEAD');
+    await writeFile(join(checkout, '.git/info/exclude'), 'old\n');
+    await git(other, 'rm', 'old');
+    await git(other, 'commit', '-m', 'remove old');
+    await merge(other, 'feat/x');
+    const progress: CheckoutProgress = {};
+
+    await assert.rejects(
+      withGit(
+        root,
+        ['hook'],
+        String.raw`
+if (args.includes('prepared')) {
+  if (readFileSync('x.txt', 'utf8') !== 'x\n') process.exit(2);
+  if (${replacement === 'old/keep'}) require('node:fs').mkdirSync('old');
+  if (${!!replacement}) writeFileSync(${JSON.stringify(replacement)}, 'local');
+  require('node:fs').renameSync('.git/refs/heads/main.lock', '.git/refused');
+  process.exit(0);
+}`,
+        () => fastForward(gitIn(checkout), 'main', progress),
+      ),
+      /update-ref .*--stdin/,
+    );
+
+    assert.equal(progress.done, undefined);
+    assert.equal(await git(checkout, 'rev-parse', 'HEAD'), head);
+
+    assert.equal(
+      await readFile(join(checkout, replacement || 'old'), 'utf8'),
+      replacement ? 'local' : 'original',
+    );
+
+    assert.equal(await exists(join(checkout, 'x.txt')), false);
+
+    if (replacement) return;
+
+    assert.equal(await git(checkout, 'status', '--short'), '');
+    assert.equal(await fastForward(gitIn(checkout), 'main', progress), true);
+    assert.equal(await readFile(join(checkout, 'x.txt'), 'utf8'), 'x\n');
+  });
+
+test('a ref command that exits during rollback leaves the checkout locked until restoration finishes', async () => {
+  const { checkout, other } = await merged();
+  await git(checkout, 'switch', 'main');
+  await merge(other, 'feat/x');
+  await git(checkout, 'fetch');
+  const target = await git(checkout, 'rev-parse', 'origin/main');
+  const hooks = join(checkout, '.git/hooks');
+  await git(checkout, 'config', 'core.hooksPath', hooks);
+
+  await writeFile(
+    join(hooks, 'reference-transaction'),
+    '#!/bin/sh\n[ "$1" != prepared ]\n',
+    { mode: 0o755 },
+  );
+
+  let ref: ChildProcess | undefined;
+  let interrupted = false;
+
+  const observe = (event: unknown) => {
+    const { process: child, options } = event as {
+      process: ChildProcess;
+      options: { cwd?: string };
+    };
+
+    if (options.cwd !== checkout) return;
+
+    if (
+      child.spawnargs.includes('update-ref') &&
+      child.spawnargs.includes('--stdin')
+    )
+      ref = child;
+  };
+
+  const channel = 'tracing:child_process.spawn:start';
+  const unlink = files.unlink;
+  let locked = false;
+
+  const watch = vi.spyOn(files, 'unlink').mockImplementation(async (path) => {
+    if (path === join(checkout, 'x.txt') && ref) {
+      const exited = Promise.withResolvers<void>();
+      ref.once('close', () => exited.resolve());
+      interrupted = ref.kill('SIGTERM');
+
+      if (interrupted) await exited.promise;
+
+      locked = await exists(join(checkout, '.git/index.lock'));
+    }
+
+    return unlink(path);
+  });
+
+  syncBuiltinESMExports();
+  subscribe(channel, observe);
+
+  try {
+    await assert.rejects(
+      fastForward(
+        gitIn(checkout),
+        'main',
+        {},
+        { upstream: 'origin/main', target },
+      ),
+    );
+  } finally {
+    unsubscribe(channel, observe);
+    watch.mockRestore();
+    syncBuiltinESMExports();
+  }
+
+  assert.ok(interrupted);
+  assert.ok(locked);
+  assert.equal(await exists(join(checkout, 'x.txt')), false);
+  assert.equal(await exists(join(checkout, '.git/index.lock')), false);
+});
+
+test('rollback restores a nested tree and a symlink and removes a new gitlink directory', async () => {
+  const root = await scratch('checkout-paths-');
+  await git(root, 'init');
+  await write(join(root, 'a/b/c'), 'nested');
+  await writeFile(join(root, 'Name'), 'case');
+  await symlink('Name', join(root, 'link'));
+  await git(root, 'add', '.');
+  await git(root, 'commit', '-m', 'old');
+  const head = await git(root, 'rev-parse', 'HEAD');
+  await git(root, 'switch', '-c', 'next');
+  await git(root, 'rm', 'a/b/c', 'link');
+  await writeFile(join(root, 'a'), 'file');
+  await git(root, 'mv', 'Name', 'name');
+  await symlink('missing', join(root, 'link'));
+  await symlink('name', join(root, 'live'));
+  await git(root, 'add', '.');
+
+  await git(
+    root,
+    'update-index',
+    '--add',
+    '--cacheinfo',
+    '160000,' + head + ',module',
+  );
+
+  await git(root, 'commit', '-m', 'new');
+  const target = await git(root, 'rev-parse', 'HEAD');
+  await git(root, 'switch', 'main');
+  await git(root, 'branch', '--set-upstream-to=next');
+
+  const attempt = () =>
+    fastForward(gitIn(root), 'main', {}, { upstream: 'next', target });
+
+  const hook = join(root, '.git/hooks/reference-transaction');
+  await git(root, 'config', 'core.hooksPath', join(root, '.git/hooks'));
+
+  await writeFile(
+    hook,
+    '#!/bin/sh\nif [ "$1" = prepared ]; then test -d module && echo seen > observed; exit 1; fi\n',
+    { mode: 0o755 },
+  );
+
+  await assert.rejects(attempt(), /reference-transaction/);
+  assert.equal(await readFile(join(root, 'observed'), 'utf8'), 'seen\n');
+  assert.equal(await exists(join(root, 'module')), false);
+  assert.equal(await readlink(join(root, 'link')), 'Name');
+  assert.equal(await readFile(join(root, 'a/b/c'), 'utf8'), 'nested');
+  assert.ok((await readdir(root)).includes('Name'));
+  await rename(hook, hook + '.off');
+  await writeFile(join(root, 'a/b/local'), 'keep');
+  await assert.rejects(attempt(), /ENOTEMPTY|EEXIST/);
+  assert.equal(await readFile(join(root, 'a/b/local'), 'utf8'), 'keep');
+  assert.equal(await readFile(join(root, 'a/b/c'), 'utf8'), 'nested');
+  await rename(join(root, 'a/b/local'), join(root, 'local'));
+  assert.equal(await attempt(), true);
+  assert.deepEqual(await readdir(join(root, 'module')), []);
+  assert.equal(await readlink(join(root, 'link')), 'missing');
+  assert.equal(await readlink(join(root, 'live')), 'name');
+  assert.equal(await readFile(join(root, 'a'), 'utf8'), 'file');
+  assert.ok((await readdir(root)).includes('name'));
+  assert.equal(await git(root, 'status', '--short', '-uno'), '');
+});
+
+test('a vanished output during rollback does not strand unrelated backups', async () => {
+  const { checkout, other } = await merged({ tracked: 'old' });
+  await git(checkout, 'switch', 'main');
+  await writeFile(join(other, 'tracked'), 'new');
+  await git(other, 'commit', '-am', 'update');
+  await merge(other, 'feat/x');
+  await git(checkout, 'fetch');
+  const target = await git(other, 'rev-parse', 'HEAD');
+  const hooks = join(checkout, '.git/hooks');
+  await git(checkout, 'config', 'core.hooksPath', hooks);
+
+  await writeFile(
+    join(hooks, 'reference-transaction'),
+    '#!/bin/sh\n[ "$1" != prepared ]\n',
+    { mode: 0o755 },
+  );
+
+  const unlink = files.unlink;
+  const moved = join(checkout, 'moved');
+
+  const spy = vi.spyOn(files, 'unlink').mockImplementation(async (path) => {
+    if (path === join(checkout, 'x.txt')) await rename(path, moved);
+
+    return unlink(path);
+  });
+
+  syncBuiltinESMExports();
+
+  try {
+    await assert.rejects(
+      fastForward(
+        gitIn(checkout),
+        'main',
+        {},
+        { upstream: 'origin/main', target },
+      ),
+      /reference-transaction/,
+    );
+  } finally {
+    spy.mockRestore();
+    syncBuiltinESMExports();
+  }
+
+  assert.equal(await readFile(moved, 'utf8'), 'x\n');
+  assert.equal(await readFile(join(checkout, 'tracked'), 'utf8'), 'old');
+});
+
+test('a recursive gitlink change leaves the initialized module bound to its original directory', async () => {
+  const root = await scratch('recursive-link-');
+  await git(root, 'init');
+  const module = join(root, 'sub');
+  await git(root, 'init', 'sub');
+  await writeFile(join(module, 'value'), 'old');
+  await git(module, 'add', '.');
+  await git(module, 'commit', '-m', 'old');
+
+  await git(
+    root,
+    '-c',
+    'protocol.file.allow=always',
+    'submodule',
+    'add',
+    './sub',
+    'sub',
+  );
+
+  await git(root, 'submodule', 'absorbgitdirs');
+  await git(root, 'commit', '-am', 'start');
+  const head = await git(root, 'rev-parse', 'HEAD');
+  await git(root, 'switch', '-c', 'next');
+  await writeFile(join(module, 'value'), 'new');
+  await git(module, 'commit', '-am', 'new');
+  await git(root, 'commit', '-am', 'update');
+  const target = await git(root, 'rev-parse', 'HEAD');
+  await git(root, 'switch', '--recurse-submodules', 'main');
+  await git(root, 'branch', '--set-upstream-to=next');
+  await git(root, 'config', 'submodule.recurse', 'true');
+  const link = await readFile(join(module, '.git'), 'utf8');
+
+  await assert.rejects(
+    fastForward(gitIn(root), 'main', {}, { upstream: 'next', target }),
+    /recursive submodule/,
+  );
+
+  assert.equal(await readFile(join(module, '.git'), 'utf8'), link);
+  assert.equal(await git(root, 'rev-parse', 'HEAD'), head);
+  assert.equal(await git(module, 'status', '--short'), '');
+  assert.equal(await readFile(join(module, 'value'), 'utf8'), 'old');
+});
+
+test('a prepared veto restores converted files without running filters again and keeps an identical replacement', async () => {
+  const { checkout, other } = await merged({ tracked: 'old' });
+  await git(checkout, 'switch', 'main');
+  const head = await git(checkout, 'rev-parse', 'HEAD');
+  await writeFile(join(other, 'tracked'), 'new');
+  await writeFile(join(other, 'added'), 'line\n');
+  await git(other, 'add', '.');
+  await git(other, 'commit', '-m', 'update');
+  await merge(other, 'feat/x');
+
+  await writeFile(
+    join(checkout, '.git/info/attributes'),
+    'tracked filter=check\nadded text eol=crlf\n',
+  );
+
+  await git(
+    checkout,
+    'config',
+    'filter.check.smudge',
+    'if grep -q old; then echo failed >> reran; exit 2; else printf new; fi',
+  );
+
+  await git(checkout, 'config', 'filter.check.clean', 'cat');
+  await git(checkout, 'config', 'filter.check.required', 'true');
+  const hooks = join(checkout, '.git/hooks');
+  await git(checkout, 'config', 'core.hooksPath', hooks);
+
+  await writeFile(
+    join(hooks, 'reference-transaction'),
+    `#!/bin/sh
+if [ "$1" = prepared ] && grep -q ' refs/heads/main$'; then
+  cp added observed
+  cp x.txt copy && mv copy x.txt
+  exit 1
+fi
+`,
+    { mode: 0o755 },
+  );
+
+  await assert.rejects(
+    fastForward(gitIn(checkout), 'main'),
+    /reference-transaction/,
+  );
+
+  assert.equal(await git(checkout, 'rev-parse', 'HEAD'), head);
+  assert.equal(await readFile(join(checkout, 'observed'), 'utf8'), 'line\r\n');
+  assert.equal(await exists(join(checkout, 'added')), false);
+  assert.equal(await readFile(join(checkout, 'x.txt'), 'utf8'), 'x\n');
+  assert.equal(await readFile(join(checkout, 'tracked'), 'utf8'), 'old');
+  assert.equal(await exists(join(checkout, 'reran')), false);
+});
+
+test('a Git input failure preserves a null rejection after successful EOF', async () => {
+  await assert.rejects(
+    runCommand('cat', [], { cwd: process.cwd(), timeout: 5000 }, async () => {
+      throw null;
+    }),
+    (reason) => reason === null,
+  );
+});
+
+test('the build guard distinguishes permanent Git errors from lock contention', async () => {
+  const { checkout, root } = await merged();
+  await git(checkout, 'switch', 'main');
+  const head = await git(checkout, 'rev-parse', 'HEAD');
+
+  await assert.rejects(
+    withGit(
+      root,
+      ['update-ref'],
+      `
+if(args.includes('--stdin')){console.error('permission denied');process.exit(77);}
+`,
+      () =>
+        guardBuild(gitIn(checkout), 'main', head, async () =>
+          assert.fail('started build'),
+        ),
+    ),
+    /77: permission denied/,
+  );
+
+  assert.equal(await exists(join(checkout, '.git/index.lock')), false);
+});
+
+test('a redirected config cannot re-enable a reference hook containing an equals sign', async (t) => {
+  const { checkout } = await merged();
+  await git(checkout, 'switch', 'main');
+
+  await git(
+    checkout,
+    'config',
+    'hook.test=guard.event',
+    'reference-transaction',
+  );
+
+  await git(
+    checkout,
+    'config',
+    'hook.test=guard.command',
+    'echo ran >> events',
+  );
+
+  const listed = await git(
+    checkout,
+    'hook',
+    'list',
+    'reference-transaction',
+  ).catch((error: { code: number }) => {
+    if (error.code !== 129) throw error;
+
+    return '';
+  });
+
+  if (!listed) t.skip('requires configured hooks');
+
+  const head = await git(checkout, 'rev-parse', 'HEAD');
+  vi.stubEnv('GIT_CONFIG', '/dev/null');
+
+  t.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
+  assert.equal(
+    await guardBuild(gitIn(checkout), 'main', head, async () => {}),
+    'built',
+  );
+
+  assert.equal(await exists(join(checkout, 'events')), false);
+});
+
+test('a preparing hook can veto a moving transaction before it takes the ref lock', async (t) => {
+  const { checkout, other } = await merged();
+  await git(checkout, 'switch', 'main');
+  const head = await git(checkout, 'rev-parse', 'HEAD');
+  await merge(other, 'feat/x');
+  await git(checkout, 'fetch');
+  const target = await git(checkout, 'rev-parse', 'origin/main');
+  const hooks = join(checkout, '.git/hooks');
+  await git(checkout, 'config', 'core.hooksPath', hooks);
+
+  await writeFile(
+    join(hooks, 'reference-transaction'),
+    `#!/bin/sh
+echo "$1" >> phases
+if [ "$1" = preparing ]; then
+  cat > updates
+  exit 1
+fi
+`,
+    { mode: 0o755 },
+  );
+
+  const result = await fastForward(
+    gitIn(checkout),
+    'main',
+    {},
+    { upstream: 'origin/main', target },
+  ).catch((error: unknown) => error);
+
+  const phases = await readFile(join(checkout, 'phases'), 'utf8');
+
+  if (
+    !phases.includes('preparing') &&
+    !(await git(checkout, 'version')).match(/version 2\.(?:5[4-9]|[6-9]\d)/)
+  )
+    t.skip('requires the preparing hook phase');
+
+  assert.ok(result instanceof Error);
+  assert.equal(phases, 'preparing\naborted\n');
+  const entered = join(checkout, 'entered');
+  await writeFile(entered, '');
+
+  await writeFile(
+    join(hooks, 'reference-transaction'),
+    '#!/bin/sh\nif [ "$1" = preparing ]; then mkfifo blocked && echo ready >entered && cat blocked; fi\n',
+  );
+
+  const controller = new AbortController();
+
+  const stopped = assert.rejects(
+    fastForward(
+      gitIn(checkout, controller.signal),
+      'main',
+      {},
+      { upstream: 'origin/main', target },
+    ),
+    (reason) => reason === null,
+  );
+
+  try {
+    await Promise.race([
+      written(
+        entered,
+        async () => (await readFile(entered, 'utf8')) === 'ready\n',
+        t.signal,
+      ),
+      stopped.then(() => assert.fail('preparation ended early')),
+    ]);
+  } finally {
+    controller.abort(null);
+    await stopped;
+  }
+
+  assert.equal(await exists(join(checkout, '.git/index.lock')), false);
+
+  assert.ok(
+    (await readFile(join(checkout, 'updates'), 'utf8')).includes(
+      `${head} ${target} HEAD\n`,
+    ),
+  );
+
+  assert.equal(await git(checkout, 'rev-parse', 'HEAD'), head);
+  assert.equal(await exists(join(checkout, 'x.txt')), false);
+});
+
+for (const confirmed of [true, false])
+  test(`a lost acknowledgement ${confirmed ? 'dispatches the committed hooks' : 'waits for guarded validation without a hook verdict'}`, async () => {
+    const { root, checkout, other } = await merged();
+    await git(checkout, 'switch', 'main');
+    await merge(other, 'feat/x');
+    await git(checkout, 'fetch');
+    const target = await git(checkout, 'rev-parse', 'origin/main');
+    const hooks = join(checkout, '.git/hooks');
+    await git(checkout, 'config', 'core.hooksPath', hooks);
+
+    await writeFile(
+      join(hooks, 'reference-transaction'),
+      '#!/bin/sh\ncase "$1" in committed|aborted) echo "$1" >> events ;; esac\n',
+      { mode: 0o755 },
+    );
+
+    await writeFile(
+      join(hooks, 'post-merge'),
+      '#!/bin/sh\necho post >> events\n',
+      { mode: 0o755 },
+    );
+
+    const progress: CheckoutProgress = {};
+
+    const attempt = () =>
+      fastForward(gitIn(checkout), 'main', progress, {
+        upstream: 'origin/main',
+        target,
+      });
+
+    const result = await withGit(
+      root,
+      ['update-ref'],
+      `
+if(args.includes('--stdin')){
+  if(run(args).status) process.exit(2);
+  if(!${confirmed}){
+    const path=args.find(arg=>arg.startsWith('core.hooksPath=')).split('=')[1];
+    require('node:fs').renameSync(path+'/reference-transaction.committed',path+'/lost');
+  }
+  process.exit(1);
+}
+`,
+      attempt,
+    );
+
+    assert.equal(result, confirmed);
+    assert.equal(await git(checkout, 'rev-parse', 'HEAD'), target);
+
+    if (confirmed)
+      assert.equal(
+        await readFile(join(checkout, 'events'), 'utf8'),
+        'committed\npost\n',
+      );
+    else {
+      reconcilePull(progress, target);
+      assert.equal(progress.done, undefined);
+      assert.equal(progress.phase, 'unconfirmed');
+      assert.equal(await attempt(), true);
+      assert.equal(await exists(join(checkout, 'events')), false);
+    }
+
+    assert.equal(progress.done, true);
+  });
+
+test('a reftable fast-forward records ORIG_HEAD in the same update', async (t) => {
+  vi.stubEnv('GIT_DEFAULT_REF_FORMAT', 'reftable');
+
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const { checkout, other } = await freshMerged();
+
+  if ((await git(checkout, 'rev-parse', '--show-ref-format')) !== 'reftable')
+    t.skip('requires reftable support');
+
+  await git(checkout, 'switch', 'main');
+  const head = await git(checkout, 'rev-parse', 'HEAD');
+  await merge(other, 'feat/x');
+  const hooks = join(checkout, '.git/hooks');
+  await git(checkout, 'config', 'core.hooksPath', hooks);
+
+  await writeFile(
+    join(hooks, 'reference-transaction'),
+    `#!/bin/sh
+if [ "$1" = committed ]; then
+  echo transaction >> updates
+  cat >> updates
+fi
+`,
+    { mode: 0o755 },
+  );
+
+  assert.equal(await fastForward(gitIn(checkout), 'main'), true);
+  assert.equal(await git(checkout, 'rev-parse', 'ORIG_HEAD'), head);
+  const next = await git(other, 'rev-parse', 'HEAD');
+  assert.equal(await git(checkout, 'rev-parse', 'HEAD'), next);
+
+  const updates = (await readFile(join(checkout, 'updates'), 'utf8')).split(
+    'transaction\n',
+  );
+
+  const commits = updates.filter(
+    (update) =>
+      update.includes(' refs/heads/main\n') || update.includes(' ORIG_HEAD\n'),
+  );
+
+  const stackLock = join(checkout, '.git/reftable/tables.list.lock');
+  await git(checkout, 'config', 'reftable.lockTimeout', '0');
+  await writeFile(stackLock, 'busy');
+
+  assert.equal(
+    await guardBuild(gitIn(checkout), 'main', next, async () =>
+      assert.fail('started build'),
+    ),
+    'busy',
+  );
+
+  await assert.rejects(
+    fastForward(
+      gitIn(checkout),
+      'main',
+      {},
+      { upstream: 'origin/main', target: next },
+    ),
+    /reference is locked/,
+  );
+
+  assert.equal(await readFile(stackLock, 'utf8'), 'busy');
+  assert.equal(commits.length, 1);
+  assert.ok(commits[0]!.includes(`${head} ${next} refs/heads/main\n`));
+  assert.ok(commits[0]!.includes(` ${head} ORIG_HEAD\n`));
+});
+
+test('sparse advances propose the full tree once and same-tip checks send no branch events', async () => {
+  const { checkout, other } = await merged({ 'excluded/start': 'start' });
+  await git(checkout, 'switch', 'main');
+  await git(checkout, 'sparse-checkout', 'set', 'included');
+
+  await writeFile(
+    join(checkout, '.git/info/attributes'),
+    '.gitignore filter=unchanged\n',
+  );
+
+  await git(checkout, 'config', 'filter.unchanged.smudge', 'false');
+  await git(checkout, 'config', 'filter.unchanged.clean', 'cat');
+  await git(checkout, 'config', 'filter.unchanged.required', 'true');
+  await write(join(other, 'excluded/end'), 'end');
+  await git(other, 'add', '.');
+  await git(other, 'commit', '-m', 'add excluded file');
+  await merge(other, 'feat/x');
+  const hooks = join(checkout, '.git/hooks');
+  await git(checkout, 'config', 'core.hooksPath', hooks);
+
+  await writeFile(
+    join(hooks, 'reference-transaction'),
+    `#!/bin/sh
+set -e
+[ "$1" = prepared ] || exit 0
+while read -r old new ref; do
+  [ "$ref" = refs/heads/main ] || continue
+  git diff --cached --quiet "$new"
+  git diff --quiet
+  echo "$new" >> proposed
+done
+`,
+    { mode: 0o755 },
+  );
+
+  assert.equal(await fastForward(gitIn(checkout), 'main'), true);
+  assert.equal(await fastForward(gitIn(checkout), 'main'), true);
+  const next = await git(other, 'rev-parse', 'HEAD');
+  assert.equal(await readFile(join(checkout, 'proposed'), 'utf8'), `${next}\n`);
+  assert.equal(await exists(join(checkout, 'excluded/end')), false);
+});
+
+test('checkout honors local attributes and leaves a readable split-index checkout', async () => {
+  const { checkout, other } = await merged();
+  await git(checkout, 'switch', 'main');
+  await git(checkout, 'config', 'core.splitIndex', 'true');
+  await git(checkout, 'update-index', '--split-index');
+
+  await writeFile(
+    join(checkout, '.git/info/attributes'),
+    'x.txt text eol=crlf\n',
+  );
+
+  await merge(other, 'feat/x');
+  assert.equal(await fastForward(gitIn(checkout), 'main'), true);
+  assert.equal(await readFile(join(checkout, 'x.txt'), 'utf8'), 'x\r\n');
+  assert.equal(await git(checkout, 'status', '--short'), '');
+});
+
+test('a strategy that suppresses fast-forward leaves the checkout intact', async () => {
+  const { checkout, other } = await merged();
+  await git(checkout, 'switch', 'main');
+  const head = await git(checkout, 'rev-parse', 'HEAD');
+  await merge(other, 'feat/x');
+  await git(checkout, 'config', 'branch.main.mergeOptions', '-s ours');
+  await assert.rejects(fastForward(gitIn(checkout), 'main'), /strategy/);
+  assert.equal(await git(checkout, 'rev-parse', 'HEAD'), head);
+  assert.equal(await exists(join(checkout, 'x.txt')), false);
+  assert.equal(await git(checkout, 'status', '--short'), '');
+});
+
+test('a process filter enters the real checkout with a literal percent in its path', async () => {
+  const { checkout, other } = await merged();
+  await git(checkout, 'switch', 'main');
+  await merge(other, 'feat/x');
+  const root = checkout + '%dir';
+  await rename(checkout, root);
+  await writeFile(join(root, '.git/info/attributes'), 'x.txt filter=probe\n');
+
+  // negotiate filter protocol v2 without advertising any conversions.
+  await git(
+    root,
+    'config',
+    'filter.probe.process',
+    'pwd > filter.cwd; printf "0016git-filter-server\\n000eversion=2\\n00000000"; cat >/dev/null',
+  );
+
+  assert.equal(await fastForward(gitIn(root), 'main'), true);
+
+  assert.equal(
+    (await readFile(join(root, 'filter.cwd'), 'utf8')).trim(),
+    await git(root, 'rev-parse', '--show-toplevel'),
+  );
+});
+
+test.each(['-m "note -s ours"', "--mess '-sours'", "-F 'merge message.txt'"])(
+  'merge option %s accepts checkout-relative messages without selecting a strategy',
+  async (options) => {
+    const { checkout, other } = await merged();
+    await git(checkout, 'switch', 'main');
+    await merge(other, 'feat/x');
+    await writeFile(join(checkout, 'merge message.txt'), 'message');
+    await git(checkout, 'config', 'branch.main.mergeOptions', options);
+    assert.equal(await fastForward(gitIn(checkout), 'main'), true);
+
+    assert.equal(
+      await git(checkout, 'rev-parse', 'HEAD'),
+      await git(other, 'rev-parse', 'HEAD'),
+    );
+  },
+);
+
+test('explicit strategies take precedence and an unchanged tip needs no strategy', async () => {
+  const { checkout, other } = await merged();
+  await git(checkout, 'switch', 'main');
+  await merge(other, 'feat/x');
+  await git(checkout, 'config', 'pull.twohead', 'ours');
+  await git(checkout, 'config', 'branch.main.mergeOptions', '-qs ort');
+  await git(checkout, 'config', 'alias.example', 'a\rb');
+  assert.equal(await fastForward(gitIn(checkout), 'main'), true);
+
+  assert.equal(
+    await git(checkout, 'rev-parse', 'HEAD'),
+    await git(other, 'rev-parse', 'HEAD'),
+  );
+
+  await git(checkout, 'config', 'branch.main.mergeOptions', '-s ours');
+  assert.equal(await fastForward(gitIn(checkout), 'main'), true);
+});
+
+test('cancelling a smudge filter restores the tracked file and releases the checkout', async ({
+  signal,
+}) => {
+  const { checkout, other } = await merged({ tracked: 'original' });
+  await git(checkout, 'switch', 'main');
+  const head = await git(checkout, 'rev-parse', 'HEAD');
+  await writeFile(join(other, 'a-first'), 'first');
+  await writeFile(join(other, 'b-local'), 'local');
+  await git(other, 'add', 'a-first', 'b-local');
+  await writeFile(join(other, 'tracked'), 'new');
+  await git(checkout, 'config', 'diff.relative', 'true');
+  await write(join(checkout, 'nested/keep'), '');
+  await git(other, 'commit', '-am', 'update tracked file');
+  await git(other, 'push');
+  const marker = join(checkout, 'entered');
+  await writeFile(marker, '');
+
+  await writeFile(
+    join(checkout, '.git/info/attributes'),
+    'tracked filter=blocked\na-first text eol=crlf\n',
+  );
+
+  await git(
+    checkout,
+    'config',
+    'filter.blocked.smudge',
+    'mkfifo blocked && echo ready >entered && cat blocked',
+  );
+
+  const abort = new AbortController();
+
+  const stopped = assert.rejects(
+    fastForward(gitIn(join(checkout, 'nested'), abort.signal), 'main'),
+    (error) => error === abort.signal.reason,
+  );
+
+  try {
+    await Promise.race([
+      written(
+        marker,
+        async () => (await readFile(marker, 'utf8')) === 'ready\n',
+        signal,
+      ),
+      stopped.then(() => assert.fail('checkout exited before the filter ran')),
+    ]);
+
+    assert.equal(await exists(join(checkout, 'a-first')), false);
+    assert.equal(await readFile(join(checkout, 'tracked'), 'utf8'), 'original');
+    await writeFile(join(checkout, 'copy'), 'local');
+    await rename(join(checkout, 'copy'), join(checkout, 'b-local'));
+  } finally {
+    abort.abort();
+    await stopped;
+  }
+
+  assert.equal(await git(checkout, 'rev-parse', 'HEAD'), head);
+  assert.equal(await exists(join(checkout, 'a-first')), false);
+  assert.equal(await readFile(join(checkout, 'b-local'), 'utf8'), 'local');
+  assert.equal(await readFile(join(checkout, 'tracked'), 'utf8'), 'original');
+  assert.equal(await exists(join(checkout, '.git/index.lock')), false);
+});
+
+test('an empty checkout without an index keeps its squash message and branch merge options', async () => {
+  const checkout = await scratch('empty-checkout-');
+  await git(checkout, 'init');
+  await git(checkout, 'commit', '--allow-empty', '-m', 'empty');
+  await git(checkout, 'switch', '-c', 'next');
+  await writeFile(join(checkout, 'file'), 'content');
+  await git(checkout, 'add', 'file');
+  await git(checkout, 'commit', '-m', 'add file');
+  await git(checkout, 'switch', 'main');
+  await git(checkout, 'branch', '--set-upstream-to=next');
+  await git(checkout, 'config', 'branch.main.mergeOptions', '--commit');
+  await git(checkout, 'branch', 'CHERRY_PICK_HEAD');
+  const message = join(checkout, '.git/SQUASH_MSG');
+  await writeFile(message, 'existing');
+  await rename(join(checkout, '.git/index'), join(checkout, '.git/previous'));
+  const target = await git(checkout, 'rev-parse', 'next');
+
+  const run = () =>
+    fastForward(gitIn(checkout), 'main', {}, { upstream: 'next', target });
+
+  assert.equal(await run(), true);
+  assert.equal(await readFile(join(checkout, 'file'), 'utf8'), 'content');
+  assert.equal(await git(checkout, 'status', '--short'), '');
+  assert.equal(await readFile(message, 'utf8'), 'existing');
+  const log = await git(checkout, 'reflog');
+  assert.equal(await run(), true);
+  assert.equal(await git(checkout, 'reflog'), log);
+  assert.equal(await git(checkout, 'rev-parse', 'ORIG_HEAD'), target);
+});
+
+for (const guard of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'signature', 'ignored'])
+  test(`fastForward preserves Git's ${guard} check`, async () => {
+    const { checkout, other, tip } = await merged();
+    await git(checkout, 'switch', 'main');
+    const head = await git(checkout, 'rev-parse', 'HEAD');
+    await merge(other, 'feat/x');
+
+    if (guard === 'signature')
+      await git(checkout, 'config', 'merge.verifySignatures', 'true');
+    else if (guard === 'ignored') {
+      await writeFile(join(checkout, '.git/info/exclude'), 'x.txt\n');
+      await writeFile(join(checkout, 'x.txt'), 'local');
+    } else await writeFile(join(checkout, '.git', guard), tip + '\n');
+
+    const result = fastForward(gitIn(checkout), 'main');
+
+    if (guard === 'signature' || guard === 'ignored')
+      await assert.rejects(
+        result,
+        guard === 'signature' ? /signature/ : /overwritten/,
+      );
+    else await assert.rejects(result, new RegExp(guard));
+
+    assert.equal(await git(checkout, 'rev-parse', 'HEAD'), head);
+    assert.equal(await git(checkout, 'status', '--short'), '');
+
+    if (guard === 'ignored')
+      assert.equal(await readFile(join(checkout, 'x.txt'), 'utf8'), 'local');
+  });
 
 test('cancelling a prepared branch deletion releases both refs for retry', async () => {
   const { checkout, tip } = await merged();

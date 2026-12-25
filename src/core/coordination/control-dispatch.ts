@@ -291,6 +291,7 @@ export async function dispatchControl(
     if (
       isFamiliarAction(action) ||
       action.kind === 'launch-familiar' ||
+      action.kind === 'phase' ||
       action.kind === 'route' ||
       action.kind === 'ownership' ||
       action.kind === 'preview' ||
@@ -799,6 +800,7 @@ async function selectionOutcome(
             host.process,
             request.deadline,
             check,
+            action.runnersUp,
           ),
         ),
         verify,
@@ -821,7 +823,7 @@ async function selectionOutcome(
     return { kind: 'selection-cancelled', selection: action.selection };
   }
 
-  const selection = await host.change(
+  const { ranking, ...selection } = await host.change(
     state,
     applying(state, (check) =>
       action.kind === 'select-next'
@@ -840,6 +842,7 @@ async function selectionOutcome(
     kind: 'selection',
     selection,
     snapshot: await host.requestSnapshot(active, state),
+    ...(ranking && { ranking }),
   };
 }
 

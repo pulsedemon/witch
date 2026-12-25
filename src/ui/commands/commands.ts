@@ -16,6 +16,7 @@ const catalog = [
     label: 'Where delegated work goes, and when usage shifts it',
     takesArguments: true,
   },
+  { id: 'permissions', label: 'What runs without asking, and who reviews' },
   {
     id: 'review',
     label: 'Review files in rounds Witch runs',

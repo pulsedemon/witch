@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { errorMessage } from '../../errors.js';
 import { localServer } from './models.js';
@@ -33,6 +34,9 @@ export function runStudio(
   return host.run([command, ...endpoint, ...args], signal);
 }
 
+/** where LM Studio's installer puts its CLI, whatever PATH a shell has. */
+export const lmsInstall = () => join(homedir(), '.lmstudio', 'bin', 'lms');
+
 /** macOS reports dispatch memory-pressure flags. An unavailable reading leaves routing based on the task. */
 export const localHost: LocalHost = {
   async pressure(signal) {
@@ -60,10 +64,17 @@ export const localHost: LocalHost = {
   },
 
   async run(args, signal) {
-    try {
-      const { stdout } = await execute('lms', args, { cwd: homedir(), signal });
+    const options = { cwd: homedir(), signal };
 
-      return stdout;
+    try {
+      try {
+        // first, so the cold launch check and the launch run one binary whatever PATH each shell has
+        return (await execute(lmsInstall(), args, options)).stdout;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+
+        return (await execute('lms', args, options)).stdout;
+      }
     } catch (error) {
       signal.throwIfAborted();
 

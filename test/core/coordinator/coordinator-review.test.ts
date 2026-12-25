@@ -22,8 +22,6 @@ import { router } from '../../../src/core/runtime/router.js';
 import { quote } from '../../../src/shell.js';
 import type { Demand } from '../../../src/core/runtime/demand.js';
 import * as checks from '../../../src/core/review/review-checks.js';
-import { main } from '../../../src/memory/names.js';
-import { Workspace } from '../../../src/memory/workspace.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { coordinationFixture } from '../../fixtures/coordination.js';
@@ -31,7 +29,13 @@ import { git } from '../../fixtures/git.js';
 import { png } from '../../fixtures/png.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { withGit } from '../../fixtures/merged.js';
-import { until, within, written } from '../../fixtures/within.js';
+import {
+  eventually,
+  unlessAborted,
+  until,
+  within,
+  written,
+} from '../../fixtures/within.js';
 import {
   type Outcome,
   claudeRoute,
@@ -1263,57 +1267,6 @@ test('an interrupted correction turn ends the review and keeps its memory pendin
   assert.equal(h.coordinator.snapshot.recovery?.kind, 'pending');
 });
 
-test('a publication conflict after a correction stops the review', async (t) => {
-  const h = await harness(t, undefined, coordinationFixture);
-
-  h.state.outcome = (round, { runtime }) =>
-    round === 1 && runtime === 'claude'
-      ? {
-          findings: [{ line: 5, blocking: true, summary: 'remember:mine' }],
-        }
-      : {};
-
-  h.corrections.push(() => h.setLines({ 5: 'fixed five' }));
-  const gate = new TurnGate();
-  h.claude.gate = gate;
-  const reviewing = h.coordinator.review('plan.md');
-  await within(gate.entered, 3000, 'the correction turn');
-  await h.publishOutside('theirs');
-  gate.open();
-  assert.equal(await reviewing, false);
-  assert.equal(h.rounds.length, 1);
-  assert.equal(h.coordinator.snapshot.recovery?.kind, 'conflict');
-  assert.equal(h.notice('Review finished'), undefined);
-
-  assert.equal(
-    await h.f.memory.read(
-      main,
-      `${(await h.f.memory.scopePaths(h.cwd)).project}/notes.md`,
-    ),
-    'theirs',
-  );
-});
-
-test("a final turn's memory publication failure fails the review", async (t) => {
-  const h = await harness(t, undefined, coordinationFixture);
-
-  h.state.outcome = (_round, { runtime }) =>
-    runtime === 'claude'
-      ? { findings: [{ line: 7, blocking: false, summary: 'remember:seven' }] }
-      : {};
-
-  h.corrections.push(async () => {
-    vi.spyOn(Workspace.prototype, 'publish').mockRejectedValueOnce(
-      new Error('remote refused'),
-    );
-  });
-
-  assert.equal(await h.coordinator.review('plan.md'), false);
-  assert.equal(h.correctionPrompts().length, 1);
-  assert.ok(h.notice('Memory publication failed: remote refused'));
-  assert.equal(h.notice('Review finished'), undefined);
-});
-
 test('prompts typed during a review wait for it', async (t) => {
   const h = await harness(t);
   h.state.outcome = verifyLineFive;
@@ -1480,17 +1433,21 @@ test('shutdown finishes when a retained file report has an outstanding native re
   let switching: Promise<void> | undefined;
 
   try {
-    await until('review dispatched', () => h.rounds.length === 1);
+    await eventually(
+      t.signal,
+      'review dispatched',
+      () => h.rounds.length === 1,
+    );
 
     switching = h.coordinator.selectModel({
       agent: 'codex',
       id: 'codex-model',
     });
 
-    await within(gate.entered, 5000, 'destination continuing');
+    await unlessAborted(gate.entered, t.signal);
     held.resolve();
-    await within(pending.promise, 5000, 'report waiting on the native runtime');
-    await within(h.coordinator.close(), 5000, 'close with outstanding receipt');
+    await unlessAborted(pending.promise, t.signal);
+    await unlessAborted(h.coordinator.close(), t.signal);
     assert.ok(h.codex.sessions.at(-1)!.session.closed);
   } finally {
     gate.open();

@@ -14,6 +14,7 @@ export interface ModelChoice extends Model {
 export type ModelSelection = Pick<ModelChoice, 'agent' | 'id'> & {
   effort?: string;
   contextWindow?: ContextWindowChoice;
+  automatic?: boolean;
 };
 
 export function modelEffort(
@@ -31,11 +32,21 @@ export function modelEffort(
     : (selection.effort ?? kept);
 }
 
+/** Claude names a 1M selection with a `[1m]` suffix, which a mid-session switch's reports leave off. */
+export function longContext(model: string): string {
+  return model.endsWith('[1m]') ? model : `${model}[1m]`;
+}
+
+/** whether `reported` names `id`, which a bare report does for the model's `[1m]` id too. */
+export function reportsModel(reported: string, id: string): boolean {
+  return id === reported || id === longContext(reported);
+}
+
 export function modelKey(model: Pick<ModelChoice, 'agent' | 'id'>): string {
   return `${model.agent}:${model.id}`;
 }
 
-/** the model's own row first, then an alias row that resolves to it, with `default` last. */
+/** the model's own row first, then a row that resolves to it, with `default` last. */
 export function row(
   runtime: string,
   model: string,
@@ -144,7 +155,7 @@ export class ModelCatalog {
 
     if (!registration?.executable)
       throw new Error(
-        `${registration?.adapter.label ?? id} is not installed. Run pnpm install in Witch's checkout, and sign in through its native CLI once.`,
+        `${registration?.adapter.label ?? id} is not installed. See Install in the Witch README to restore the agent and sign in.`,
       );
 
     return registration;

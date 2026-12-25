@@ -38,6 +38,8 @@ export const pullRequestSchema = z.object({
 
 export type PullRequest = z.infer<typeof pullRequestSchema> & {
   staleChecks?: string[];
+  /** its branch is in another repository. */
+  fork?: true;
 };
 
 /** the fields `gh pr view` and GitHub's GraphQL API name a pull request with. */
@@ -86,6 +88,7 @@ const pullRequestView = gitHubPullRequestFields.extend({
   mergeStateStatus: z.string().nullish(),
   reviewDecision: z.string().nullish(),
   isDraft: z.boolean().nullish(),
+  isCrossRepository: z.boolean().nullish(),
   mergedAt: z.string().nullish(),
   statusCheckRollup: z
     .array(
@@ -111,13 +114,17 @@ const pullRequestView = gitHubPullRequestFields.extend({
 });
 
 /**
- * reads the `gh pr view` fields number, state, statusCheckRollup, url, headRefName, headRefOid, baseRefName, mergeable,
- * mergeStateStatus, reviewDecision, isDraft and mergedAt.
+ * reads the `gh pr view` fields number, state, statusCheckRollup, url, isCrossRepository, headRefName, headRefOid,
+ * baseRefName, mergeable, mergeStateStatus, reviewDecision, isDraft and mergedAt.
  */
 export function parsePullRequest(json: string): PullRequest {
   const view = pullRequestView.parse(JSON.parse(json));
   const { state, mergeable, mergedAt, statusCheckRollup } = view;
-  const pullRequest = fromGitHub(view);
+
+  const pullRequest: PullRequest = {
+    ...fromGitHub(view),
+    ...(view.isCrossRepository ? { fork: true } : {}),
+  };
 
   if (state !== 'OPEN')
     return mergedAt ? { ...pullRequest, mergedAt } : pullRequest;
@@ -364,6 +371,9 @@ export async function checksExpected(
   }
 }
 
+/** a branch in a request path. a bare name can also name a tag, and `#` or `?` in one would end the path. */
+const branchRef = (branch: string) => `heads/${encodeURIComponent(branch)}`;
+
 /** the base branch's current tip, which gh's `baseRefOid` isn't, from the pull request's own repository. */
 export async function readBaseTip(
   run: Run,
@@ -382,7 +392,7 @@ export async function readBaseTip(
         'api',
         '--hostname',
         github.host,
-        `repos/${github.repository}/commits/${base}`,
+        `repos/${github.repository}/commits/${branchRef(base)}`,
         '--jq',
         '.sha',
       ],
@@ -395,4 +405,61 @@ export async function readBaseTip(
 
     return;
   }
+}
+
+const comparison = z.object({
+  behind: z.number(),
+  ahead: z.number(),
+  commits: z.array(z.object({ sha: z.string(), parents: z.array(z.string()) })),
+});
+
+/**
+ * whether `commit` was a tip of the pull request's base branch, as GitHub has it: on the branch's first-parent history.
+ * plain ancestry also holds for a topic branch a merge brought in. rejects when GitHub can't answer, or returns too
+ * few commits to tell.
+ */
+export async function readOnBase(
+  run: Run,
+  cwd: string,
+  { url, base }: Pick<PullRequest, 'url' | 'base'>,
+  commit: string,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const github = gitHubRepository(url);
+
+  if (!github) return false;
+
+  const { stdout } = await run(
+    'gh',
+    [
+      'api',
+      '--hostname',
+      github.host,
+      `repos/${github.repository}/compare/${commit}...${branchRef(base)}`,
+      '--jq',
+      '{behind: .behind_by, ahead: .ahead_by, commits: [.commits[] | {sha, parents: [.parents[].sha]}]}',
+    ],
+    { cwd, timeout: 30_000, signal },
+  );
+
+  const { behind, ahead, commits } = comparison.parse(JSON.parse(stdout));
+
+  if (behind) return false;
+
+  // GitHub returns at most 250 commits, and a shorter list can't show the path from the tip
+  if (commits.length !== ahead)
+    throw new Error(
+      `GitHub returned ${commits.length} of the ${ahead} commits ${base} has past ${commit}.`,
+    );
+
+  if (!ahead) return true;
+
+  const first = new Map(commits.map(({ sha, parents }) => [sha, parents[0]]));
+  const parents = new Set(commits.flatMap((entry) => entry.parents));
+  // the base's tip is the returned commit that is no other's parent
+  let at = commits.find(({ sha }) => !parents.has(sha))?.sha;
+
+  while (at !== undefined && at !== commit) at = first.get(at);
+
+  return at === commit;
 }
