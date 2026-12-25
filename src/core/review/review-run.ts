@@ -8,7 +8,7 @@ import {
   stopDeadline,
 } from '../../agents/shutdown.js';
 import type { AgentStopOptions, ReviewHold } from '../../agents/types.js';
-import type { RequestedReview, ReviewHost } from './review-host.js';
+import type { RequestedReview, ReviewHost, Unsettled } from './review-host.js';
 import { ReviewLifetime } from './review-lifetime.js';
 import { errorMessage } from '../../errors.js';
 import type { ReviewCarried } from '../coordination/coordination-state.js';
@@ -610,9 +610,10 @@ async function runReview(
   /** the report prepared for a correction turn that was refused for usage. */
   let refused: string | undefined;
 
-  /** a correction that returned no reply; a usage refusal is the stop reason and keeps its report for the runtime that continues. */
-  const unanswered = (incomplete: string): ReviewOutcome => {
-    if (refused === undefined) return stopped(incomplete);
+  /** a correction that returned no reply, with `why` when its turn completed; a usage refusal is the stop reason and keeps its report for the runtime that continues. */
+  const unanswered = (incomplete: string, why?: Unsettled): ReviewOutcome => {
+    if (refused === undefined)
+      return stopped(why ? `${incomplete}: ${why.unsettled}` : incomplete);
 
     const outcome = stopped('the correction turn ran out of usage');
 
@@ -769,7 +770,7 @@ async function runReview(
         correction.continues = !!host.correctionExhausted;
         const answer = await host.turn(correction, delivered);
 
-        if (typeof answer !== 'object') return answer;
+        if (typeof answer !== 'object' || 'unsettled' in answer) return answer;
 
         refused = correction.report;
         host.correctionExhausted?.(answer, correction);
@@ -813,12 +814,11 @@ async function runReview(
         await beforeCorrection();
         sent = counts;
 
-        if (
-          (await correct(
-            correctionPrompt({ targets: files, failures: fresh }),
-          )) === undefined
-        )
-          return unanswered(incomplete);
+        const answer = await correct(
+          correctionPrompt({ targets: files, failures: fresh }),
+        );
+
+        if (typeof answer !== 'string') return unanswered(incomplete, answer);
 
         const before = snapshot;
         snapshot = await read(snapshot.texts);
@@ -1284,10 +1284,10 @@ async function runReview(
         nonBlocking += correcting.length - sentBlockers.length + count;
       }
 
-      if (answer === undefined) {
+      if (typeof answer !== 'string') {
         if (refused !== undefined && carried) deferred!.listed = true;
 
-        return unanswered(incomplete);
+        return unanswered(incomplete, answer);
       }
 
       let declined =

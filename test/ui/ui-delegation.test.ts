@@ -651,9 +651,11 @@ test('local policy validates pins and shows the available default and when local
     assert.match(page, /local.*without a rule/);
     assert.match(page, /local {2}laguna → Laguna S 2\.1/);
 
-    assert.match(
+    assert.ok(
+      page.includes(
+        'local takes explicit requests and can take planning, routine investigations and strong investigations without a rule when hosted capacity runs out. It takes no effort setting and uses no account.',
+      ),
       page,
-      /local.*explicit.*read-only.*hosted capacity runs out.*no effort.*no account/i,
     );
 
     assert.doesNotMatch(
@@ -669,7 +671,7 @@ test('local policy validates pins and shows the available default and when local
 test('the policy page offers local capacity fallback only for work routing would give it', () => {
   const page = (
     connected: Parameters<typeof routingView>[1],
-    families: Record<string, string> = defaultPolicy.families,
+    families: Record<string, string>,
     work: Policy['work'] = {},
   ) => {
     const view = routingView(
@@ -694,7 +696,7 @@ test('the policy page offers local capacity fallback only for work routing would
     [
       { local: [coder] },
       defaultPolicy.families,
-      'only explicit requests for read-only work, since no downloaded model can take it without a name. Serve Qwen3.5 4B for routine investigations, or Qwen4 35B or Laguna for all read-only work',
+      'only explicit requests for read-only work, since no downloaded model can take it without a name. Serve Qwen3.5 4B for routine investigations, or Qwen4 35B or Laguna for planning and all investigations',
     ],
     [
       { local: [coder] },
@@ -719,7 +721,7 @@ test('the policy page offers local capacity fallback only for work routing would
     [
       { local: ['qwen/qwen4-35b-a3b'] },
       defaultPolicy.families,
-      'explicit requests and can take read-only work without a rule when hosted capacity runs out',
+      'explicit requests and can take planning, routine investigations and strong investigations without a rule when hosted capacity runs out',
     ],
   ] as const)
     assert.ok(
@@ -731,17 +733,17 @@ test('the policy page offers local capacity fallback only for work routing would
   for (const [connected, work, expected] of [
     [
       { local: ['qwen/qwen4-35b-a3b'] },
-      { review: 'claude' },
-      'explicit requests and can take planning, routine investigations, and strong investigations without a rule when hosted capacity runs out',
+      { planning: 'claude' },
+      'explicit requests and can take routine investigations and strong investigations without a rule when hosted capacity runs out',
     ],
     [
       { local: ['qwen3.5-4b-mlx'] },
       { investigation: 'claude' },
-      'only explicit requests for read-only work, since no downloaded model can take review without a name. Serve Qwen4 35B or Laguna',
+      'only explicit requests for read-only work, since no downloaded model can take planning without a name. Serve Qwen4 35B or Laguna',
     ],
     [
       { local: ['qwen/qwen4-35b-a3b'] },
-      { review: 'claude', planning: 'claude', investigation: 'claude' },
+      { planning: 'claude', investigation: 'claude' },
       'only explicit requests for read-only work, since saved rules place that work',
     ],
     [

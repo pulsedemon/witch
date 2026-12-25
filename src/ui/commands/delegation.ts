@@ -234,18 +234,20 @@ export function delegationPage(
       ? localLookupModel(policy, catalog, accounts, now)
       : undefined;
 
-  // what capacity fallback can give local, from the check routing makes
-  const capacity = (
-    [
-      ['reviews', 'review'],
-      ['planning', 'planning'],
-      ['routine investigations', 'investigation'],
-      ['strong investigations', 'investigation', 'strong'],
-    ] as const
-  ).map(([label, kind, tier]) => ({
-    label,
-    placed: localCapacityModel(policy, catalog, kind, tier, accounts, now),
-  }));
+  /** what capacity fallback can give local, from the check routing makes. */
+  const capacityFor = (kind: 'planning' | 'investigation', tier?: 'strong') =>
+    localCapacityModel(policy, catalog, kind, tier, accounts, now);
+
+  const routine = capacityFor('investigation');
+
+  const capacity = [
+    { label: 'planning', placed: capacityFor('planning') },
+    { label: 'routine investigations', placed: routine },
+    {
+      label: 'strong investigations',
+      placed: capacityFor('investigation', 'strong'),
+    },
+  ];
 
   const takes = capacity.filter(({ placed }) => !('refused' in placed));
 
@@ -254,21 +256,17 @@ export function delegationPage(
     'refused' in placed ? [placed] : [],
   );
 
-  const routine = capacity[2]?.placed;
-
   const why =
-    (routine && 'refused' in routine && !routine.rule ? routine : undefined) ??
+    ('refused' in routine && !routine.rule ? routine : undefined) ??
     refusals.find((refusal) => !refusal.rule) ??
     refusals[0];
 
   const localFallback =
-    takes.length === capacity.length
-      ? 'explicit requests and can take read-only work without a rule when hosted capacity runs out'
-      : takes.length > 0
-        ? `explicit requests and can take ${new Intl.ListFormat('en').format(takes.map(({ label }) => label))} without a rule when hosted capacity runs out`
-        : lookup
-          ? `explicit requests for read-only work, and hosted-capacity fallback takes no work without a rule, since ${why?.refused ?? ''}`
-          : `only explicit requests for read-only work, since ${why?.refused ?? ''}`;
+    takes.length > 0
+      ? `explicit requests and can take ${new Intl.ListFormat('en-GB').format(takes.map(({ label }) => label))} without a rule when hosted capacity runs out`
+      : lookup
+        ? `explicit requests for read-only work, and hosted-capacity fallback takes no work without a rule, since ${why?.refused ?? ''}`
+        : `only explicit requests for read-only work, since ${why?.refused ?? ''}`;
 
   return [
     `With no rule, review requests a familiar on every runtime that drives conversations; other work ${policy.shiftAt === null ? 'is not moved for capacity' : 'balances remaining allowance, reset timing and active workload where their readings are known'}. Explicit rules set the intended placement.`,

@@ -140,6 +140,8 @@ const controlOutcomeSchema = z.discriminatedUnion('kind', [
     kind: z.literal('selection'),
     selection: selectionStateSchema,
     snapshot: coordinationSnapshotSchema,
+    // at first position, the tasks of the project's ranking that no claim holds
+    ranking: z.array(z.string()).optional(),
   }),
   z.object({ kind: z.literal('selection-cancelled'), selection: idSchema }),
   z.object({

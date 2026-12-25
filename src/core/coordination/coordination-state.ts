@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { brews } from '../background-activity.js';
 import { previewDocumentSchema } from '../preview.js';
 import { gitHubCommit } from '../review/github-reviews.js';
 import { tier, work } from '../runtime/routing.js';
@@ -71,6 +72,9 @@ const choiceSchema = z.object({
 
 export const reviewDeclinesBytes = 64 * 1024;
 export const outgoingPatchBytes = 512 * 1024;
+/** how long a chooser's ranking is offered to later choosers, from its save. */
+export const rankingLifetime = 30 * 60_000;
+export const runnersUpLimit = 30;
 
 const patch = (label: string) =>
   z
@@ -160,6 +164,10 @@ export const coordinationActionSchema = z.discriminatedUnion('kind', [
     kind: z.literal('recommend'),
     selection: z.string().uuid(),
     input: claimInputSchema,
+    runnersUp: z
+      .array(z.string())
+      .max(runnersUpLimit, `Rank at most ${runnersUpLimit} runners-up.`)
+      .optional(),
   }),
   z.object({
     kind: z.literal('cancel-selection'),
@@ -334,9 +342,13 @@ export function taskActivity(
   for (const { status } of snapshot?.subagents ?? [])
     if (status === 'running') familiars++;
 
-  const brews = snapshot?.backgroundCommands.length ?? 0;
+  const commands = snapshot ? brews(snapshot).length : 0;
 
-  return { familiars, brews, running: familiars > 0 || brews > 0 };
+  return {
+    familiars,
+    brews: commands,
+    running: familiars > 0 || commands > 0,
+  };
 }
 
 export function checkTaskTake(snapshot: Snapshot | undefined): void {

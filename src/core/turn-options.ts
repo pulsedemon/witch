@@ -17,6 +17,8 @@ export interface TurnOptions extends TurnNotice {
   /** a turn Witch composed, such as a /review correction, adds no user row and doesn't title the conversation. */
   silent?: 'correction' | 'reports' | 'phase';
   workPhase?: WorkPhase;
+  /** the prompt row the phase's task starts at, when Witch recorded one. */
+  phaseOrigin?: string;
   /** the turn answers a prompt sent while a /review's reviewers run: it carries this line as context, stays on the review's runtime and takes no familiar report. */
   reviewPrompt?: string;
   continuation?: 'review' | 'task';
@@ -49,6 +51,8 @@ export interface PhaseResume {
   result?: TurnResult;
 
   phase: WorkPhase;
+  /** the prompt row the phase's task starts at, when Witch recorded one. */
+  origin?: string;
   prompt: string;
   current(): boolean;
   images?: readonly string[];

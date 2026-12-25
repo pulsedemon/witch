@@ -42,22 +42,32 @@ export class ForegroundDelivery {
     window?: number;
     generation: number;
   };
-  private attemptedPhase?: WorkPhase;
-  /** the prompt row of the turn that last requested planning, where a later execution's images start. */
-  private planOrigin?: { conversation: string; row: string };
+  /**
+   * the turn's chain of phase requests: the latest, which a repeat can't change, and the first, with where the plan it
+   * continues started. the first bounds the task a transfer carries whole.
+   */
+  private chain?: { latest: WorkPhase; first: WorkPhase; plan?: string };
+  /**
+   * the turns that requested planning since the last delivered execution or unrelated request. a later execution's
+   * images start at `row`, the latest. the plan's task starts at `first`, the earliest, until a turn asks to execute.
+   */
+  private planOrigin?: { conversation: string; row: string; first?: string };
   private planRequested = false;
   /** a yielded turn that settled under a delivery hold, resumed once delivery reopens. */
   private parked?: TurnResult;
   private parkedForRecovery = false;
 
   finish(): void {
-    if (this.planRequested) this.planOrigin = this.turnOrigin();
+    if (this.planRequested) this.planOrigin = this.planned();
     else if (
-      !this.attemptedPhase &&
+      !this.chain &&
       this.turnOrigin()?.row !== this.planOrigin?.row &&
       !this.replied()
     )
       this.planOrigin = undefined;
+
+    // planning after a turn that asked to execute starts a new task
+    if (this.chain?.latest === 'execute') delete this.planOrigin?.first;
 
     this.planRequested = false;
 
@@ -65,7 +75,7 @@ export class ForegroundDelivery {
 
     if (this.pendingPhase) this.cancelPhase();
 
-    this.attemptedPhase = undefined;
+    this.chain = undefined;
   }
   cancelPhase(input = false): void {
     if (input && this.pendingPhase)
@@ -76,7 +86,7 @@ export class ForegroundDelivery {
     this.phaseGeneration++;
 
     // finish() returns early while a turn is parked, so its attempt would otherwise refuse the next turn's request
-    if (this.parked) this.attemptedPhase = undefined;
+    if (this.parked) this.chain = undefined;
 
     this.parked = undefined;
     this.parkedForRecovery = false;
@@ -114,11 +124,20 @@ export class ForegroundDelivery {
       throw new Error('This turn can no longer change phase.');
 
     const target =
-      phase !== this.attemptedPhase &&
+      phase !== this.chain?.latest &&
       !this.host.snapshot().queue.length &&
       this.runtimes.phaseChoice(phase);
 
-    this.attemptedPhase = phase;
+    const plan = this.planOrigin;
+
+    // later requests keep what the chain's first one recorded
+    this.chain = {
+      first: phase,
+      ...(plan?.conversation === this.host.current().id &&
+        plan.first && { plan: plan.first }),
+      ...this.chain,
+      latest: phase,
+    };
 
     if (!target)
       return {
@@ -171,6 +190,21 @@ export class ForegroundDelivery {
     const prompt = this.turns.lastPrompt;
 
     return prompt?.conversation === this.host.current().id ? prompt : undefined;
+  }
+
+  /** the turn as the latest that planned, keeping where the plan it continues started. */
+  private planned() {
+    const prompt = this.turnOrigin();
+    const earlier = this.planOrigin;
+
+    return (
+      prompt && {
+        ...prompt,
+        first:
+          (earlier?.conversation === prompt.conversation && earlier.first) ||
+          prompt.row,
+      }
+    );
   }
 
   /** the images of the prompt rows and steers from the phase's origin onward, within the current context. */
@@ -242,6 +276,17 @@ export class ForegroundDelivery {
         break;
 
       const images = this.images(phase);
+      const turn = this.turnOrigin()?.row;
+
+      // a chain that planned first works from its own turn on, or from the plan that turn continues. an execution
+      // asked for first carries out the plan its reply approves; a standalone request names one no row identifies
+      const origin =
+        this.chain?.first === 'plan'
+          ? (this.chain.plan ?? turn)
+          : turn && this.replied()
+            ? this.chain?.plan
+            : undefined;
+
       const prompt = `Continue the original user request in the ${phase} phase on the selected model. This phase was already requested. Keep all original constraints, approvals and follow-up audit obligations. Do only authorized work. Stop after delivering a plan when planning alone was requested.`;
       let next: TurnResult | undefined;
 
@@ -346,6 +391,7 @@ export class ForegroundDelivery {
         next = await this.turns.run(prompt, 'turn', {
           silent: 'phase',
           workPhase: phase,
+          phaseOrigin: origin,
           images,
           canDispatch: dispatchable,
         });
@@ -373,7 +419,7 @@ export class ForegroundDelivery {
       result = next;
 
       if (result?.exhausted && current()) {
-        const resume: PhaseResume = { phase, prompt, current, images };
+        const resume: PhaseResume = { phase, origin, prompt, current, images };
         await this.runtimes.continueAfterExhaustion(result, undefined, resume);
         result = resume.result;
 
@@ -383,7 +429,7 @@ export class ForegroundDelivery {
       if (!result || result.inputUnsent)
         this.host.notice(`The ${phase} continuation was not delivered.`);
       else if (phase === 'plan') {
-        this.planOrigin = this.turnOrigin() ?? this.planOrigin;
+        this.planOrigin = this.planned() ?? this.planOrigin;
         this.planRequested = false;
       } else this.planOrigin = undefined;
     }

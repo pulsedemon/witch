@@ -17,7 +17,7 @@ export interface Model {
   id: string;
   label: string;
   efforts: string[];
-  /** the concrete model an alias row runs. */
+  /** the concrete model the row runs. */
   resolved?: string;
   contextWindows?: { default: number; maximum: number };
 }
@@ -287,10 +287,11 @@ export interface Subagent {
   exhausted?: ExhaustedLimit;
 }
 
-/** a command the native agent left running in the background; a running event starts it, a later one with another status ends it, and a repeated start changes nothing. */
+/** a command the native agent left running in the background; a running event starts it, a later one with another status ends it, and a repeated start changes nothing but the familiars it names. */
 export interface BackgroundCommand {
   id: string;
-  familiar?: string;
+  /** the familiars the command launched. the command shows as them while any of them runs and as a brew otherwise. */
+  familiars?: string[];
   /** what the agent said it's for, or the command when it said nothing. */
   description: string;
   status: TaskStatus;
@@ -785,7 +786,7 @@ export interface AgentAdapter {
     previous: AccountReading,
   ): Promise<AccountReading>;
 
-  /** each family alias's current concrete model, read past native model pins. */
+  /** each family's current concrete model, read past native model pins. */
   latest?(options: ModelDiscoveryOptions): Promise<Record<string, string>>;
 
   /** cancellation rejects with an `Error` named `AbortError`. */

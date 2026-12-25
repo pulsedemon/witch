@@ -56,7 +56,7 @@ interface Command {
 
 const taskOutput = z.object({ output: z.string() });
 
-/** native task membership owns the brew even after a reported familiar replaces it. */
+/** native task membership owns the brew, including while the familiars it reports run. */
 export class ClaudeCommands {
   private readonly entries = new Map<string, Command>();
   private stopped = false;
@@ -252,7 +252,9 @@ export class ClaudeCommands {
   private publish(entry: Command): void {
     if (!entry.background) return;
 
-    const [familiar] = admitted(entry.familiars);
+    const familiars = admitted(entry.familiars).map(
+      ({ subagent }) => subagent.id,
+    );
 
     this.emit({
       type: 'command',
@@ -261,7 +263,7 @@ export class ClaudeCommands {
         description: entry.description,
         status: entry.status,
         startedAt: entry.startedAt,
-        ...(familiar ? { familiar: familiar.subagent.id } : {}),
+        ...(familiars.length ? { familiars } : {}),
       },
     });
   }

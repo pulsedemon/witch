@@ -18,6 +18,7 @@ import {
   agentActive,
   runningOnItsOwn,
 } from '../core/coordination/coordination-state.js';
+import { brews } from '../core/background-activity.js';
 import { agentWorking, contextStart } from '../core/state.js';
 import { modelKey, modelName } from '../core/runtime/models.js';
 import type { StateStore } from '../persistence/store.js';
@@ -1398,7 +1399,7 @@ export function App({
             <Sidebar
               height={height}
               activity={coordinator.pentacle}
-              brews={state.backgroundCommands}
+              brews={brews(state)}
               subagents={state.subagents}
               models={state.models}
               peers={coordination?.peers}

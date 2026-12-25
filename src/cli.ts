@@ -64,6 +64,7 @@ Agent control (use the prefix supplied in the current Witch context):
   --select-next <turn> wait for this turn's next-task selection slot
   --recommend <ref>   reserve a recommendation and advance the queue
   --selection <id>    identify the selection for --recommend
+  --runner-up <ref>   rank a task after --recommend's for later choosers; repeatable
   --cancel-selection <id>  leave this turn's queue
   --ask <claim-id>    ask the owner of a claimed task; needs --message
   --answer <id>       answer a peer request; needs --message
