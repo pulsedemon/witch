@@ -241,11 +241,9 @@ export function watchUpstream(
   /** stops the pull request read of the attempt in flight. */
   let reading: AbortController | undefined;
 
-  // automatic work runs at idle, and taking the phase during a usage switch's checkout check fails the switch
   const waiting = () =>
     !coordinator.snapshot.conversation ||
     coordinator.snapshot.pendingCompaction ||
-    !!coordinator.snapshot.automatic ||
     !!busy(coordinator);
 
   const said = (text: string, warning?: true) => {
