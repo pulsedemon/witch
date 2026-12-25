@@ -551,15 +551,15 @@ test('a working phase that is not the agent’s run leaves the message row to th
   }
 });
 
-test('activity age stays nonnegative between shared clock boundaries', async () => {
+test('activity ages stay nonnegative for timestamps ahead of the clock', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
   vi.setSystemTime(100_023);
 
   const ui = show(
     createElement(Activity, {
-      startedAt: 100_023,
-      quietSince: 100_023,
-      reasonedAt: 100_023,
+      startedAt: 101_000,
+      quietSince: 101_000,
+      reasonedAt: 101_000,
     }),
   );
 

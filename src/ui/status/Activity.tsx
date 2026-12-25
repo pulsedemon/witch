@@ -45,7 +45,8 @@ export function Activity({
   const step = useTick(spinRate);
   const [start] = useState(step);
   const now = Date.now();
-  const frame = frames[(step - start) % frames.length];
+  // a wall clock set back behind the first step would otherwise index before the first frame
+  const frame = frames[Math.max(0, step - start) % frames.length];
 
   return (
     <Text wrap="truncate-end">
@@ -55,10 +56,7 @@ export function Activity({
         colors.dim(own ? 'ON ITS OWN' : 'ESC TO INTERRUPT'),
         ...(quietSince === undefined
           ? []
-          : [
-              // the clock ticks behind an update that just arrived
-              colors.dim(`QUIET ${elapsed(Math.max(0, now - quietSince))}`),
-            ]),
+          : [colors.dim(`QUIET ${elapsed(Math.max(0, now - quietSince))}`)]),
         ...(reasonedAt === undefined
           ? []
           : [
