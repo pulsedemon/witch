@@ -431,9 +431,22 @@ test("a typed correction's handoff after a background refusal checks the checkou
 test("a merge seen during a typed correction's switch checkout check cleans up after the continuation", async (t) => {
   const h = await refused(t);
   const check = binding.reviewCheckoutLost;
-  const cleanups = vi.spyOn(h.coordinator, 'cleanUpMerge');
+  const during: number[] = [];
+  let cleaned: { continued: number; automatic?: boolean } | undefined;
   let stop: (() => void) | undefined;
   t.onTestFinished(() => stop?.());
+
+  // the fixture checkout has no commit, so the cleanup takes the cleaning phase without its Git work
+  const cleanups = vi
+    .spyOn(h.coordinator, 'cleanUpMerge')
+    .mockImplementation(() => {
+      cleaned ??= {
+        continued: h.codex.inputs.length,
+        automatic: h.coordinator.snapshot.automatic,
+      };
+
+      return h.coordinator.cleaning(async () => true);
+    });
 
   const repository = {
     snapshot: repositoryRead({ pullRequest: pullRequest('0'.repeat(40)) }),
@@ -444,22 +457,26 @@ test("a merge seen during a typed correction's switch checkout check cleans up a
   vi.spyOn(binding, 'reviewCheckoutLost').mockImplementation(
     async (...args) => {
       stop ??= watchMerges(repository, h.coordinator);
-      // the watch schedules its pass on the next turn of the event loop
+      // the watch runs its pass from a setImmediate
       await new Promise(setImmediate);
       await new Promise(setImmediate);
+      during.push(cleanups.mock.calls.length);
 
       return check(...args);
     },
   );
 
   await exitExhaustedSource(h);
+  assert.ok(during.length > 0);
+  assert.ok(during.every((calls) => calls === 0));
 
   assert.deepEqual(
     h.codex.inputs.map(({ purpose }) => purpose),
     ['review-continuation'],
   );
 
-  await when(h.coordinator, () => cleanups.mock.calls.length > 0);
+  await when(h.coordinator, () => cleaned !== undefined);
+  assert.deepEqual(cleaned, { continued: 1, automatic: false });
 });
 
 test('a background refusal taken through an Escape hold switches nothing when the correction completes', async (t) => {
