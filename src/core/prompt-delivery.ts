@@ -508,15 +508,16 @@ export class PromptDelivery {
       const repair = this.repair.reviewBinding();
 
       // a blocked-merge repair pushes only its merges, so no loop end has it commit fixes
-      if (
-        this.streak.record(
-          !pending?.batch && !repair?.blocked && continuation.binding,
-          result.settled,
-          result.blocked,
-          repair,
-        )
-      )
-        continuation.limit = true;
+      const { limit, stalled } = this.streak.record(
+        !pending?.batch && !repair?.blocked && continuation.binding,
+        result.settled,
+        result.blockers,
+        repair,
+      );
+
+      if (limit) continuation.limit = true;
+
+      if (stalled) continuation.stalled = stalled;
 
       this.parkReview(continuation);
       ({ exhausted } = result);

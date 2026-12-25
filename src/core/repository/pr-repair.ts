@@ -110,7 +110,7 @@ function conflictReviewInstructions(published: string) {
     `Apply this rule to both /review and any exact-change spell review. Give the spell the available screened evidence. ${repairCause}`,
     'Check suspected inheritance against current local history before acting, including at a blocker stop. Recheck prior inheritance declines even when they cite a tracking issue. If you cannot safely support a decline, leave the finding blocking. Withheld evidence does not authorize a spell fallback. Report inherited defects and non-blocking verification findings separately in your reply. Do not edit them in this repair. Follow the issue rules for verified bugs. Fix actual repair blockers even when the cause is outside the original targets. Include every edited file in any new review.',
     'Screen the entire --declined file independently for secrets before passing it to --review. Send only screened summaries of the findings and reasons. Omit unsafe details and leave a finding blocking if no safe summary supports the decline.',
-    "If Witch explicitly ends the review loop and its stated exception covers the entire push, follow that instruction without another review. Otherwise, push only the exact reviewed repair and request fresh review of the whole repair after committing any later edits. For a settled Witch review, verify the staged commit in Witch's continuation instruction against all paths outside the targets and the reviewed digests against every target under the push rule. If Witch's continuation instruction says staging failed and the push rule requires an exact-change spell instead, verify the exact outgoing commit and its contents against what that spell reviewed. Never use a final correction digest exception for this repair.",
+    "If Witch explicitly ends the review loop and its stated exception covers the entire push, follow that instruction without another review. Otherwise, push only the exact reviewed repair: after committing any later edits, request fresh review of the whole repair and push none of it until the whole repair satisfies the push review rule. For a settled Witch review, verify the staged commit in Witch's continuation instruction against all paths outside the targets and the reviewed digests against every target under the push rule. If Witch's continuation instruction says staging failed and the push rule requires an exact-change spell instead, verify the exact outgoing commit and its contents against what that spell reviewed. Never use a final correction digest exception for a repair whose first outgoing commit merges the base.",
   ].join(' ');
 }
 
@@ -135,10 +135,11 @@ function checkSteps(pullRequest: MergeTarget, initial: boolean) {
     verifyRepairHistory,
     `Confirm that the checkout is still on ${branch} at that ID. Stop and leave the branch unpushed if either check fails. Repeat the checks and verification for every new tip. Use only the verified ID for review and push.`,
     "Only then apply the push review rule's exemptions.",
-    'For a tip without a base merge, follow the ordinary push review rule and push without force.',
+    `A later turn of this repair stops unless the pull request head is still ${commit}, so publish the whole repair in one push. While any part of it still needs a commit or a review, push none of it, not even a commit a settled review covers.`,
+    'For a tip without a base merge, follow the ordinary push review rule and push without force, as a fast-forward only. When the review used --outgoing, guard that fast-forward with the --force-with-lease that rule requires.',
     'For a tip containing a base merge, use these push safeguards even when no review is required. Complete any required review before pushing.',
     pushRepair(pullRequest, 'verified tip'),
-    `If review is required, choose its mode by the first outgoing commit. If it does not merge ${base}, request ordinary review without --repair-head. If it merges ${base}, review every file the repair edits, including files edited during any base merge, under the following repair instructions.`,
+    `If review is required, choose its mode by the first outgoing commit. If it does not merge ${base}, request ordinary review without --repair-head. The push review rule governs that review in full, its final correction digest exception included. If it merges ${base}, review every file the repair edits, including files edited during any base merge, under the following repair instructions, which bind only a repair that starts with that merge.`,
     checkMergeCoverage,
     conflictReviewInstructions(commit),
   ].join(' ');
@@ -234,6 +235,35 @@ const conflictKey = ({
 }: Pick<PullRequest, 'url' | 'commit' | 'base'>) =>
   JSON.stringify(['conflict', url, commit, base]);
 
+type ConflictReceipt = NonNullable<
+  ConversationRecord['conflictRepairs']
+>[number];
+
+/** a receipt whose base tip is set, or null when it couldn't be read, covers only that tip and reads that name none. */
+const attempted = (receipt: ConflictReceipt, conflict: Conflict) =>
+  conflictKey(receipt) === conflictKey(conflict.pullRequest) &&
+  (receipt.baseTip === undefined ||
+    conflict.baseTip === undefined ||
+    receipt.baseTip === conflict.baseTip);
+
+/** a completed conflict repair covers its head and base at every tip, so one receipt without a tip replaces its attempts. */
+export function completeConflictRepair(
+  record: ConversationRecord,
+  { pullRequest, failed, blocked }: Repair,
+): void {
+  if (failed || blocked) return;
+
+  const { url, commit, base } = pullRequest;
+  const key = conflictKey(pullRequest);
+
+  record.conflictRepairs = [
+    ...(record.conflictRepairs ?? []).filter(
+      (entry) => conflictKey(entry) !== key,
+    ),
+    { url, commit, base },
+  ];
+}
+
 /** without the head: a required result that never arrives would otherwise have every base advance merged. */
 const blockedKey = ({ url, base }: Pick<PullRequest, 'url' | 'base'>) =>
   JSON.stringify(['blocked', url, base]);
@@ -310,8 +340,8 @@ interface RepairHost {
 /**
  * one automatic turn per conflicting head and base of the pull request this session claims, one per head for the
  * checks that failed on it since its last repair, and one per base for a merge GitHub blocks though the reported checks
- * pass. attempted keys are saved on the record; a refused ownership check declines a key until the user's next prompt
- * or another conversation.
+ * pass. attempted keys are saved on the record, and a conflict repair whose turn didn't complete is tried again at a
+ * new base tip; a refused ownership check declines a key until the user's next prompt or another conversation.
  */
 export class PullRequestRepair {
   private repository?: Repository;
@@ -377,13 +407,10 @@ export class PullRequestRepair {
     if (conflicting && (!this.refresh || repository.commit !== current.commit))
       return;
 
-    const recorded = [
-      ...(record.conflictRepairs ?? []).map(conflictKey),
-      ...(record.blockedRepairs ?? []).map(blockedKey),
-    ];
+    const blocked = (record.blockedRepairs ?? []).map(blockedKey);
 
     const open = (key: string) =>
-      !this.declined.has(key) && !recorded.includes(key);
+      !this.declined.has(key) && !blocked.includes(key);
 
     const failed = current.failed?.filter((check) => {
       const receipt = checkReceipt(current, check);
@@ -395,7 +422,8 @@ export class PullRequestRepair {
     });
 
     const repair: Repair | undefined = conflicting
-      ? open(conflictKey(conflict.pullRequest))
+      ? !this.declined.has(conflictKey(conflict.pullRequest)) &&
+        !record.conflictRepairs?.some((saved) => attempted(saved, conflict))
         ? {
             owner: record.id,
             claim: claim.id,
@@ -486,6 +514,7 @@ export class PullRequestRepair {
     }
 
     const { url, commit, base } = repair.pullRequest;
+    let receipt: ConflictReceipt | undefined;
 
     if (repair.failed)
       (record.checkRepairs ??= []).push(
@@ -494,7 +523,10 @@ export class PullRequestRepair {
         ),
       );
     else if (repair.blocked) (record.blockedRepairs ??= []).push({ url, base });
-    else (record.conflictRepairs ??= []).push({ url, commit, base });
+    else {
+      receipt = { url, commit, base, baseTip: repair.baseTip ?? null };
+      (record.conflictRepairs ??= []).push(receipt);
+    }
 
     this.executing = repair;
 
@@ -506,8 +538,9 @@ export class PullRequestRepair {
           (entry) => !keys.includes(checkKey(entry)),
         );
 
+        // earlier attempts at other base tips stay
         record.conflictRepairs = record.conflictRepairs?.filter(
-          (entry) => !keys.includes(conflictKey(entry)),
+          (entry) => entry !== receipt,
         );
 
         record.blockedRepairs = record.blockedRepairs?.filter(

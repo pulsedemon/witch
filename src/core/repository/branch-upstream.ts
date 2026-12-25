@@ -3,8 +3,9 @@ import { createHash } from 'node:crypto';
 import { readFile, realpath } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { errorMessage } from '../../errors.js';
+import { lockedFiles } from '../../persistence/lock.js';
 import type { Coordinator } from '../coordinator.js';
-import { gitIn, lockCheckout, unlessExit1 } from './checkout-git.js';
+import { gitIn, lockCheckout, topLevel, unlessExit1 } from './checkout-git.js';
 import type { Git } from './checkout-git.js';
 import { runCommand } from './command.js';
 import { baseTracking, matchesGitHub } from './head-retention.js';
@@ -236,6 +237,8 @@ export function watchUpstream(
   let pending: NodeJS.Immediate | undefined;
   let running = false;
   let warned: string | undefined;
+  /** stops the pull request read of the attempt in flight. */
+  let reading: AbortController | undefined;
 
   const waiting = () =>
     !coordinator.snapshot.conversation ||
@@ -255,21 +258,18 @@ export function watchUpstream(
   const setUpstream = async (
     status: Candidate,
     ref: string,
+    current: PullRequest,
+    lock: NonNullable<Awaited<ReturnType<typeof lockCheckout>>>,
     signal: AbortSignal,
     closing: AbortSignal,
   ): Promise<Outcome> => {
-    const checking = AbortSignal.any([signal, probes.signal]);
-    const live = open(cwd, checking, undefined, env);
-    const lock = await lockCheckout(live);
-
-    if (!lock) return {};
-
     try {
-      if (!(await lock.write())) return {};
+      const checking = AbortSignal.any([signal, probes.signal]);
+      const live = open(cwd, checking, undefined, env);
+      const { base, branch } = status.pullRequest;
 
-      // merge cleanup can release this lock between attempts with the base tracking already recorded
-      const { url, number, base, branch } = status.pullRequest;
-      const current = await repository.readPullRequestByUrl(url, checking);
+      // first: a native run that starts in this phase has no clean memory baseline, so the writer lock has to refuse its tools
+      if (!(await lock.write())) return {};
 
       const config = await live(
         'rev-parse',
@@ -293,14 +293,7 @@ export function watchUpstream(
 
       const settings = createHash('sha256').update(stdout).digest('hex');
 
-      if (
-        current.url !== url ||
-        current.number !== number ||
-        current.base !== base ||
-        !candidate({ ...status, pullRequest: current }) ||
-        (await publishedRef(live, status)) !== ref
-      )
-        return {};
+      if ((await publishedRef(live, status)) !== ref) return {};
 
       // one read checks the current branch, its tip and its effective upstream even before the watch catches up
       const head = await live(
@@ -370,53 +363,98 @@ export function watchUpstream(
 
       return effective === ref ? { ref } : {};
     } finally {
+      // inside the phase, since its memory settlement can wait on a native run whose tools the writer lock refuses
       await lock.close();
     }
   };
 
+  /**
+   * whether a turn, native run or update in any Witch holds the work tree. the query takes no lock, so it refuses no tool call.
+   * it only spares a busy checkout the pull request read, so one that fails or stalls counts as free: `lock.write()` decides.
+   */
+  const held = async () =>
+    lockedFiles([await topLevel(git)], { timeout: 5000 }).then(
+      (locked) => locked.size > 0,
+      () => false,
+    );
+
   /** nothing when the snapshot was replaced or the conversation got busy during the reads, so the check runs again. */
   const attempt = async (status: Candidate): Promise<Outcome | undefined> => {
     let ref: string | undefined;
+    let current: PullRequest | undefined;
+    let lock: Awaited<ReturnType<typeof lockCheckout>>;
     let failure: string | undefined;
+    let entered = false;
+    const overtaken = (reading = new AbortController());
+
+    // a turn or native run can change what the reads saw, so no result outlives one that began meanwhile
+    const stale = () =>
+      probes.signal.aborted ||
+      repository.snapshot !== status ||
+      checked !== status ||
+      waiting();
 
     try {
       // read before the operation, so a branch that doesn't qualify leaves the phase alone
       ref = await publishedRef(git, status);
+      // a busy work tree defers before the slow read. the query runs before the Git directory lock, since no signal stops it
+      const free = ref && !stale() && !(await held());
+
+      // any Witch's merge cleanup can release this lock between attempts with the base tracking already recorded
+      if (free && !stale()) lock = await lockCheckout(git);
+
+      if (lock && !stale())
+        current = await repository.readPullRequestByUrl(
+          status.pullRequest.url,
+          AbortSignal.any([overtaken.signal, probes.signal]),
+        );
     } catch (error) {
       failure = errorMessage(error).trim();
+    } finally {
+      reading = undefined;
     }
 
-    // a turn can change what the reads saw, so no result outlives one that began meanwhile
-    if (
-      probes.signal.aborted ||
-      repository.snapshot !== status ||
-      checked !== status ||
-      waiting()
-    )
-      return;
+    try {
+      if (stale()) return;
 
-    if (failure) return { failure };
+      if (failure) return { failure };
 
-    if (!ref) return {};
+      const { url, number, base } = status.pullRequest;
 
-    // a rejection would hold every later check as a conversation error
-    return coordinator.cleaning(
-      (signal, _store, closing) =>
-        setUpstream(status, ref, signal, closing).catch((error: unknown) => {
-          if (
-            [signal, probes.signal].some(
-              (stop) =>
-                stop.aborted &&
-                (error === stop.reason ||
-                  (error instanceof Error && error.cause === stop.reason)),
+      if (
+        !ref ||
+        !lock ||
+        current?.url !== url ||
+        current.number !== number ||
+        current.base !== base ||
+        !candidate({ ...status, pullRequest: current })
+      )
+        return {};
+
+      // a rejection would hold every later check as a conversation error
+      return await coordinator.cleaning((signal, _store, closing) => {
+        entered = true;
+
+        return setUpstream(status, ref, current, lock, signal, closing).catch(
+          (error: unknown) => {
+            if (
+              [signal, probes.signal].some(
+                (stop) =>
+                  stop.aborted &&
+                  (error === stop.reason ||
+                    (error instanceof Error && error.cause === stop.reason)),
+              )
             )
-          )
-            return {};
+              return {};
 
-          return { failure: errorMessage(error).trim() };
-        }),
-      'setting upstream',
-    );
+            return { failure: errorMessage(error).trim() };
+          },
+        );
+      }, 'setting upstream');
+    } finally {
+      // setUpstream closes it once the phase starts
+      if (!entered) await lock?.close();
+    }
   };
 
   const check = async () => {
@@ -473,15 +511,24 @@ export function watchUpstream(
     if (!probes.signal.aborted) pending ??= setImmediate(() => void check());
   };
 
+  /** a publication that voids the attempt in flight stops its read, so the attempt gives the Git directory lock back without waiting for GitHub. */
+  const overtake = () => {
+    if (repository.snapshot !== checked) reading?.abort();
+  };
+
   const woken = () => {
     // a fetch can publish the branch's ref without changing the snapshot, so each return to idle checks again
     if (waiting()) checked = undefined;
 
+    overtake();
     schedule();
   };
 
   const stops = [
-    repository.subscribe(schedule),
+    repository.subscribe(() => {
+      overtake();
+      schedule();
+    }),
     coordinator.subscribe(woken),
     // a pause read or a resume can end the wait without a coordinator publication
     ...(coordinator.coordination

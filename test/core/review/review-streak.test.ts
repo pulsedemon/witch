@@ -5,7 +5,7 @@ import { ReviewStreak } from '../../../src/core/review/review-streak.js';
 const branch = { cwd: '/repo', head: 'refs/heads/fix/a' };
 
 const blocked = (streak: ReviewStreak, binding = branch) =>
-  streak.record(binding, false, true);
+  streak.record(binding, false, 1).limit;
 
 test('the limit is reached at the third blocker stop on one branch and not before', () => {
   const streak = new ReviewStreak();
@@ -26,7 +26,7 @@ test('a settled review between blocker stops starts the count over', () => {
   const streak = new ReviewStreak();
   blocked(streak);
   blocked(streak);
-  assert.equal(streak.record(branch, true, false), false);
+  assert.equal(streak.record(branch, true, 0).limit, false);
   assert.deepEqual([blocked(streak), blocked(streak)], [false, false]);
 });
 
@@ -56,25 +56,25 @@ test('a stop for another reason and a review that does not count leave the count
   const streak = new ReviewStreak();
   blocked(streak);
   blocked(streak);
-  assert.equal(streak.record(branch, false, false), false);
-  assert.equal(streak.record(undefined, false, true), false);
-  assert.equal(streak.record(false, true, false), false);
+  assert.equal(streak.record(branch, false, 0).limit, false);
+  assert.equal(streak.record(undefined, false, 1).limit, false);
+  assert.equal(streak.record(false, true, 0).limit, false);
   assert.equal(blocked(streak), true);
 });
 
 test("a repair's reviews and ordinary reviews on one branch keep separate counts", () => {
   const streak = new ReviewStreak();
   const repair = {};
-  const stopped = () => streak.record(branch, false, true, repair);
+  const stopped = () => streak.record(branch, false, 1, repair).limit;
   blocked(streak);
   blocked(streak);
   assert.equal(stopped(), false);
-  assert.equal(streak.record(branch, true, false, repair), false);
+  assert.equal(streak.record(branch, true, 0, repair).limit, false);
   // the repair's stop and its settled review left the two ordinary stops standing
   assert.equal(blocked(streak), true);
   assert.equal(stopped(), false);
   assert.equal(stopped(), false);
-  assert.equal(streak.record(branch, true, false), false);
+  assert.equal(streak.record(branch, true, 0).limit, false);
   assert.equal(blocked(streak), false);
   // nor did the ordinary settled review and stop clear the repair's two
   assert.equal(stopped(), true);
@@ -84,7 +84,7 @@ test("a repair's blocker stops don't count toward a different repair on the same
   const streak = new ReviewStreak();
 
   const stopped = (repair: object) =>
-    streak.record(branch, false, true, repair);
+    streak.record(branch, false, 1, repair).limit;
 
   const [revoked, next] = [{}, {}];
 
@@ -101,9 +101,76 @@ test('a reset starts both counts over', () => {
   const repair = {};
   blocked(streak);
   blocked(streak);
-  streak.record(branch, false, true, repair);
-  streak.record(branch, false, true, repair);
+  streak.record(branch, false, 1, repair);
+  streak.record(branch, false, 1, repair);
   streak.reset();
   assert.equal(blocked(streak), false);
-  assert.equal(streak.record(branch, false, true, repair), false);
+  assert.equal(streak.record(branch, false, 1, repair).limit, false);
+});
+
+test('a blocker stop with no fewer blockers than the previous stop stalls, and one with fewer does not', () => {
+  const grew = new ReviewStreak();
+  assert.deepEqual(grew.record(branch, false, 6), { limit: false });
+
+  assert.deepEqual(grew.record(branch, false, 13), {
+    limit: false,
+    stalled: { blockers: 13, previous: 6 },
+  });
+
+  const same = new ReviewStreak();
+  same.record(branch, false, 4);
+
+  assert.deepEqual(same.record(branch, false, 4).stalled, {
+    blockers: 4,
+    previous: 4,
+  });
+
+  const shrank = new ReviewStreak();
+  shrank.record(branch, false, 6);
+  assert.deepEqual(shrank.record(branch, false, 5), { limit: false });
+});
+
+test('the stop that reaches the limit reports the limit, not a stall', () => {
+  const streak = new ReviewStreak();
+  streak.record(branch, false, 2);
+  streak.record(branch, false, 3);
+  assert.deepEqual(streak.record(branch, false, 4), { limit: true });
+});
+
+test('a settled review, another branch or a reset between stops leaves the next stop unstalled', () => {
+  const settled = new ReviewStreak();
+  settled.record(branch, false, 2);
+  // a settled review starts the count over even if it reports a count
+  settled.record(branch, true, 5);
+  assert.deepEqual(settled.record(branch, false, 5), { limit: false });
+  const moved = new ReviewStreak();
+  moved.record(branch, false, 2);
+
+  assert.equal(
+    moved.record({ cwd: '/repo', head: 'refs/heads/fix/b' }, false, 2).stalled,
+    undefined,
+  );
+
+  const reset = new ReviewStreak();
+  reset.record(branch, false, 2);
+  reset.reset();
+  assert.equal(reset.record(branch, false, 2).stalled, undefined);
+});
+
+test('a stop for another reason between blocker stops still lets the second stall', () => {
+  const streak = new ReviewStreak();
+  streak.record(branch, false, 2);
+  streak.record(branch, false, 0);
+
+  assert.deepEqual(streak.record(branch, false, 3).stalled, {
+    blockers: 3,
+    previous: 2,
+  });
+});
+
+test("a repair's blocker stops never stall", () => {
+  const streak = new ReviewStreak();
+  const repair = {};
+  streak.record(branch, false, 2, repair);
+  assert.deepEqual(streak.record(branch, false, 5, repair), { limit: false });
 });

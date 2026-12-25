@@ -47,7 +47,11 @@ import {
   mergeInstruction,
   type MergeFollowup,
 } from './repository/merge-continuation.js';
-import { repairInstruction, type Repair } from './repository/pr-repair.js';
+import {
+  completeConflictRepair,
+  repairInstruction,
+  type Repair,
+} from './repository/pr-repair.js';
 import type { Conflict } from './repository/repository.js';
 import type { SessionLink } from './session-link.js';
 import { ReportInboxes } from './report-inbox.js';
@@ -1052,6 +1056,10 @@ export class TurnRunner {
         result = { ...result, inputUnsent: true };
 
       if (command === undefined && !result.inputUnsent) delivered?.();
+
+      // before the save below, since a throw from the cleanup in `finally` loses a completed result
+      if (repair && result.status === 'completed' && !result.inputUnsent)
+        completeConflictRepair(conversation, repair);
 
       const reference = conversation.sessions[activity.agent];
 

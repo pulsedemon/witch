@@ -41,8 +41,8 @@ export interface ReviewRequest {
 
   finalCorrection(digests: TargetDigests): void;
 
-  /** the review ended unsettled with blockers its reviewers reported. */
-  blockerStop?(): void;
+  /** the review ended unsettled with `blockers` open. a stop after verification counts each new blocker a reviewer reported there, so a defect two reviewers report counts twice, and each numbered discovery blocker left unresolved, once however many verdicts leave it so; a stop before verification counts each discovery blocker the correction neither applied nor declined. */
+  blockerStop?(blockers: number): void;
 
   /** a review that defers non-blocking fixes to its final correction ended unsettled. */
   deferredStop?(): void;

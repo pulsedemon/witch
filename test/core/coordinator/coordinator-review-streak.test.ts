@@ -18,6 +18,7 @@ import {
   follow,
   followUps,
   requesting,
+  resolved,
   settled,
 } from '../../fixtures/review-harness.js';
 
@@ -129,6 +130,108 @@ test("the third blocker stop in a row carries the push instruction in Witch's ow
   assert.doesNotMatch(third!.prompt, /SHA-256/);
 });
 
+test('a blocker stop with no fewer blockers than the stop before it tells the continuation to step back from per-blocker fixes', async (t) => {
+  const r = await requesting(t, 'plan.md');
+
+  const ended = script(r, [
+    'blocked',
+    'blocked',
+    'settled',
+    'blocked',
+    'blocked',
+  ]);
+
+  // each of the two reviewers reports every finding, so a stop counts twice as many blockers as findings
+  const findings = [1, 2, 0, 2, 1];
+  const scripted = r.h.state.outcome;
+
+  r.h.state.outcome = (round, reviewer) =>
+    findings[round - 1]
+      ? {
+          findings: Array.from(
+            { length: findings[round - 1]! },
+            (_, index) => ({
+              line: 5 + index,
+              blocking: true,
+            }),
+          ),
+        }
+      : scripted(round, reviewer);
+
+  r.gate.open();
+  await ended();
+  const prompts = followUps(r.h).map(({ prompt }) => prompt);
+
+  assert.deepEqual(
+    prompts.map((prompt) =>
+      prompt.includes('at the previous blocker stop of this review loop'),
+    ),
+    [false, true, false, false, false],
+  );
+
+  const stall =
+    "\n\nThis review stopped on 4 blockers, no fewer than the 2 Witch counted at the previous blocker stop of this review loop. Those counts alone do not show whether fixing each blocker in turn is converging: a defect two reviewers each report as a new finding counts as two blockers, while a numbered discovery blocker counts once however many verdicts leave it unresolved. Before editing, check whether it is: compare this review's blockers with the blockers of this change's earlier reviews and with the fixes made for them, counting findings that report one defect as one finding. Group a new blocker with an earlier fix attempt only when the evidence ties it to what that attempt did, such as a correction that moved faulty state and a blocker that shows the same defect at its new place; a blocker that only cites text a correction wrote is a separate finding. If you cannot identify the earlier blockers and fixes, handle this review's blockers as usual. If you can, take the first of these that applies. When two or more distinct findings or fix attempts across these reviews trace to one design cause in code the change already modifies, and that cause still accounts for one of this review's blockers, refactor that design as your rule on repeated review findings directs, instead of patching each finding, and handle the blockers that do not trace to it as usual. Otherwise, when this review's blockers fall in separate parts of the change that each need their own design, make no edit, request no review and leave the commits unpushed: propose to the user how to split the change. Otherwise handle the blockers as usual.";
+
+  assert.equal(prompts[1]!.slice(-stall.length), stall);
+});
+
+test('a verification stop counts a numbered blocker both reviewers leave unresolved once, and each new blocker', async (t) => {
+  const { h, binding, gate } = await requesting(t, 'plan.md');
+
+  // each review's discovery reports one blocker. both verifiers of the first leave it unresolved, and both of the second resolve it and report a new one each
+  h.state.outcome = (round, { runtime }) => {
+    if (round % 2)
+      return runtime === 'claude'
+        ? { findings: [{ line: 5, blocking: true }] }
+        : {};
+
+    if (round === 2)
+      return {
+        verdicts: [
+          {
+            blocker: 1,
+            verdict: 'blocking',
+            evidence: 'line 5 is still wrong',
+          },
+        ],
+      };
+
+    return {
+      ...resolved('line 5 is fixed'),
+      findings: [{ line: runtime === 'claude' ? 12 : 13, blocking: true }],
+    };
+  };
+
+  h.corrections.push(
+    () => h.setLines({ 5: 'first fix' }),
+    () => h.setLines({ 5: 'second fix' }),
+  );
+
+  const correct = h.claude.onSend;
+
+  h.claude.onSend = async (prompt) => {
+    if (prompt.startsWith(follow) && h.rounds.length === 2)
+      await callControl(binding, { kind: 'review', files: 'plan.md' });
+    else await correct?.(prompt);
+  };
+
+  gate.open();
+  await when(h.coordinator, () => followUps(h).length === 2);
+  await settled(h);
+  const [first, second] = followUps(h);
+  assert.equal(h.rounds.length, 4);
+
+  assert.doesNotMatch(
+    first!.prompt,
+    /at the previous blocker stop of this review loop/,
+  );
+
+  assert.match(
+    second!.prompt,
+    /\n\nThis review stopped on 2 blockers, no fewer than the 1 Witch counted at the previous blocker stop of this review loop\. /,
+  );
+});
+
 test('a review stopped for a failed reviewer neither counts nor starts the count over, and authorizes no push', async (t) => {
   const { limits } = await reviews(t, [
     'blocked',
@@ -176,7 +279,7 @@ test('blocker stops of reviews in a feedback batch are not counted', async (t) =
   const continuations: string[] = [];
 
   vi.spyOn(x.c, 'review').mockImplementation((_argument, request) => {
-    request?.blockerStop?.();
+    request?.blockerStop?.(1);
 
     return Promise.resolve(false);
   });
@@ -235,7 +338,7 @@ test.for(['conflict', 'check'] as const)(
     else
       vi.spyOn(s.x.coordinator, 'review').mockImplementation(
         (_argument, request) => {
-          request?.blockerStop?.();
+          request?.blockerStop?.(1);
 
           return Promise.resolve(false);
         },
@@ -261,7 +364,11 @@ test.for(['conflict', 'check'] as const)(
 
     for (const early of [first, second]) {
       assert.match(early, rule);
-      assert.doesNotMatch(early, /ends the review loop here/);
+
+      assert.doesNotMatch(
+        early,
+        /ends the review loop here|at the previous blocker stop of this review loop/,
+      );
     }
 
     assert.match(
@@ -297,7 +404,7 @@ test.for(['conflict', 'check'] as const)(
 
     assert.match(
       third,
-      /If Witch explicitly ends the review loop and its stated exception covers the entire push, follow that instruction without another review\. Otherwise, push only the exact reviewed repair and request fresh review of the whole repair after committing any later edits\./,
+      /If Witch explicitly ends the review loop and its stated exception covers the entire push, follow that instruction without another review\. Otherwise, push only the exact reviewed repair: after committing any later edits, request fresh review of the whole repair and push none of it until the whole repair satisfies the push review rule\./,
     );
 
     // a check repair aborts a conflicting merge, so only the conflict continuation says what later resolutions do to the loop end
@@ -316,7 +423,7 @@ test("blocker stops of a blocked-merge repair's reviews are not counted, since i
 
   vi.spyOn(s.x.coordinator, 'review').mockImplementation(
     (_argument, request) => {
-      request?.blockerStop?.();
+      request?.blockerStop?.(1);
 
       return Promise.resolve(false);
     },

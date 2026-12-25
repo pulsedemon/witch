@@ -66,7 +66,7 @@ const familiarOnlyRuntimes: readonly FamiliarOnlyRuntime[] = [
 export interface Connections {
   readonly opencode?: boolean;
   readonly local?: readonly string[];
-  /** why a launch would refuse a listed model, loaded instances and cold launch alike, which only the automatic cheap lookup avoids. */
+  /** per-model refusals recorded before launch. */
   readonly localRefused?: Readonly<Record<string, string>>;
   readonly localPressure?: MemoryPressure;
 }

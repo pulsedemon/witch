@@ -16,9 +16,10 @@ import {
   runStudio,
   type LocalHost,
 } from './host.js';
-import { localFamilies, localListWait } from './models.js';
+import { localFamilies, localListWait, localServer } from './models.js';
 
 const idleSeconds = 600;
+const refreshWait = 5_000;
 
 const downloads = z.array(
   z.object({
@@ -53,23 +54,23 @@ async function inspect(
   return state;
 }
 
-/** Check the selected instance without loading or replacing anything, even before a format resend. */
-export async function verifyLoaded(
+/** `inspect` under the list deadline, so an unanswered listing fails its caller instead of stalling it. */
+async function inspectPromptly(
   model: string,
   signal: AbortSignal,
-  request: typeof fetch = fetch,
+  request: typeof fetch,
   minimum = 0,
-): Promise<void> {
+) {
   const deadline = AbortSignal.any([
     signal,
     AbortSignal.timeout(localListWait),
   ]);
 
   try {
-    const { loaded } = await inspect(model, deadline, request, minimum);
+    const state = await inspect(model, deadline, request, minimum);
     deadline.throwIfAborted();
 
-    if (!loaded) throw new Error(`LM Studio no longer has ${model} loaded.`);
+    return state;
   } catch (error) {
     signal.throwIfAborted();
 
@@ -80,6 +81,18 @@ export async function verifyLoaded(
       { cause: error },
     );
   }
+}
+
+/** Check the selected instance without loading or replacing anything, even before a format resend. */
+export async function verifyLoaded(
+  model: string,
+  signal: AbortSignal,
+  request: typeof fetch = fetch,
+  minimum = 0,
+): Promise<void> {
+  const { loaded } = await inspectPromptly(model, signal, request, minimum);
+
+  if (!loaded) throw new Error(`LM Studio no longer has ${model} loaded.`);
 }
 
 async function inventory(
@@ -183,8 +196,9 @@ async function inspectForLoad(
   signal: AbortSignal,
   request: typeof fetch,
   host: LocalHost,
+  read: typeof inspect = inspect,
 ) {
-  const state = await inspect(model, signal, request);
+  const state = await read(model, signal, request);
   signal.throwIfAborted();
 
   if (state.loaded) return state;
@@ -240,6 +254,90 @@ async function loadForSession(
     );
 }
 
+/**
+ * restart a warm instance's idle timeout the only way LM Studio documents, with a request to the instance.
+ * resolves to the request's failure, or to `unanswered` after the wait, which says nothing about the timeout
+ * either way.
+ */
+async function refresh(
+  model: string,
+  signal: AbortSignal,
+  request: typeof fetch,
+): Promise<'restarted' | 'unanswered' | Error> {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(refreshWait)]);
+  const path = '/api/v1/chat';
+  const failed = `LM Studio did not restart the idle timeout of ${model}`;
+
+  try {
+    const response = await request(`${localServer}${path}`, {
+      method: 'POST',
+      signal: deadline,
+      redirect: 'error',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model,
+        input: '.',
+        max_output_tokens: 1,
+        store: false,
+      }),
+    });
+
+    if (response.ok) {
+      await response.body?.cancel().catch(() => {});
+
+      return 'restarted';
+    }
+
+    const answer = await response.text().catch(() => '');
+
+    return new Error(
+      `${failed}: ${path} answered ${response.status}: ${answer}`,
+    );
+  } catch (error) {
+    signal.throwIfAborted();
+
+    return deadline.aborted
+      ? 'unanswered'
+      : new Error(`${failed}: the request to ${path} failed.`, {
+          cause: error,
+        });
+  }
+}
+
+/**
+ * the listing a launch acts on. a suitable instance is reused after asking LM Studio to restart its existing
+ * idle timeout, which makes expiry during startup less likely and cannot rule it out.
+ */
+async function inspectForReuse(
+  model: string,
+  signal: AbortSignal,
+  request: typeof fetch,
+  host: LocalHost,
+) {
+  const listed = await inspectForLoad(model, signal, request, host);
+
+  if (!listed.loaded) return listed;
+
+  const outcome = await refresh(model, signal, request);
+
+  if (outcome === 'restarted') return listed;
+
+  // the instance can expire between the listing and the refresh. the refresh just failed or went unanswered,
+  // so this read gets the list deadline: a stall must not hold the model's lock for the rest of startup
+  const current = await inspectForLoad(
+    model,
+    signal,
+    request,
+    host,
+    inspectPromptly,
+  );
+
+  // an unanswered request is not a refusal. the listing shows only that the instance is still there
+  if (current.loaded && outcome !== 'unanswered') throw outcome;
+
+  return current;
+}
+
 /** Refuse unsuitable existing instances. Load only when none exists, then verify the actual context. */
 export async function ensureLoaded(
   model: string,
@@ -247,13 +345,19 @@ export async function ensureLoaded(
   request: typeof fetch = fetch,
   host: LocalHost = localHost,
 ): Promise<void> {
-  const initial = await inspectForLoad(model, signal, request, host);
+  const initial = await inspectForReuse(model, signal, request, host);
 
   if (initial.loaded) return;
 
   const path = exactPath(await downloadRows(host, signal), model);
+
   // During inventory another client may load the model or memory pressure may rise.
-  const { loaded, wanted } = await inspectForLoad(model, signal, request, host);
+  const { loaded, wanted } = await inspectForReuse(
+    model,
+    signal,
+    request,
+    host,
+  );
 
   if (loaded) return;
 

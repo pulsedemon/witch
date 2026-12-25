@@ -152,7 +152,7 @@ export interface Catalog {
   /** runtimes that run read-only familiars on their listed models. */
   familiarOnly?: readonly string[];
   localPressure?: MemoryPressure;
-  /** why a launch would refuse a served local model, by model, loaded instances and cold launch alike. Only the automatic cheap lookup reads it; named models, rules and capacity fallback get the launch's own error. */
+  /** per-model refusals recorded before launch. only the automatic cheap lookup reads them, and only Qwen3 Coder Next's entry; named models, rules that select a runtime and capacity fallback defer to the launch. */
   localRefused?: Readonly<Record<string, string>>;
   /** installed runtimes routing can't offer, each with why and what would change it. */
   unavailable?: Readonly<Record<string, string>>;
@@ -205,9 +205,9 @@ export function policyFamily(
 }
 
 /**
- * The model an automatic cheap investigation runs on locally, when a launch would accept it. Qwen3 Coder Next
- * answered such lookups as accurately as the hosted cheap models, so they run here first. A saved local family,
- * memory pressure other than normal, local out of usage, or a launch check that would refuse leaves them where they were.
+ * the model an automatic cheap investigation runs on locally. Qwen3 Coder Next answered such lookups as accurately as
+ * the hosted cheap models, so they run here first. a saved local family, memory pressure other than normal, local out
+ * of usage, or a refusal for Coder in `catalog.localRefused` leaves them where they were. the launch can still fail.
  */
 export function localLookupModel(
   policy: Policy,
@@ -248,7 +248,7 @@ export function localCapacityModel(
 
   const preferred = policyFamily('local', policy, catalog, kind, tier);
 
-  // under warning pressure only the 4B model takes fallback, and only investigations
+  // under warning pressure fallback needs the 4B model, which only investigations select without a saved family
   if (!preferred)
     return {
       refused: underPressure(catalog)

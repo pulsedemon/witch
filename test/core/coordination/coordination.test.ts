@@ -17,7 +17,12 @@ import {
 import { watching } from '../../fixtures/control-host.js';
 import { record } from '../../fixtures/store.js';
 import { selectionTurn } from '../../fixtures/task-selection.js';
-import { eventually, until, within } from '../../fixtures/within.js';
+import {
+  eventually,
+  unlessAborted,
+  until,
+  within,
+} from '../../fixtures/within.js';
 import { countProbes } from '../../fixtures/probes.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import type { RegisterCleanup } from '../../fixtures/cleanup.js';
@@ -727,7 +732,7 @@ for (const action of ['switch', 'close'] as const) {
       );
 
       await vi.advanceTimersByTimeAsync(2000);
-      await within(entered.promise, 5000, 'presence retry');
+      await unlessAborted(entered.promise, t.signal);
       let finished = false;
 
       transitioning = (
@@ -741,7 +746,7 @@ for (const action of ['switch', 'close'] as const) {
       assert.equal((await callControl(bound, { kind: 'peers' })).kind, 'error');
       assert.equal(finished, false);
       release.resolve();
-      await within(transitioning, 5000, 'activation retirement');
+      await unlessAborted(transitioning, t.signal);
       const retiredAttempts = attempts;
       const next = action === 'switch' ? await a.binding() : undefined;
       await vi.advanceTimersByTimeAsync(2000);
