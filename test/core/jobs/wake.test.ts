@@ -229,10 +229,11 @@ test('a working session holds one wake child and an idle one holds none', async 
     assert.deepEqual(wake.holders[2]!.signals, ['SIGTERM']);
     wake.familiar('running');
     assert.equal(wake.holders.length, 4);
-    await stop();
-    // settled only after the exit, which is when libuv has reaped it
+    const stops = [stop(), stop()];
+    await Promise.race(stops);
+    // neither settles before the exit, which is when libuv has reaped it
     assert.equal(wake.holders[3]!.child.signalCode, 'SIGTERM');
-    await stop();
+    await Promise.all(stops);
     assert.deepEqual(wake.holders[3]!.signals, ['SIGTERM']);
     assert.deepEqual(wake.failures, []);
     wake.familiar('completed');
@@ -445,6 +446,42 @@ test('a stop gives up on a holder that ignores its signal', async () => {
   } finally {
     vi.useRealTimers();
   }
+});
+
+test('a stop waits for a holder released at idle that is still exiting', async () => {
+  const coordinator = snapshotCoordinator();
+
+  // exits only when the test emits it, so each holder's reaping is ordered by hand
+  const slow = () =>
+    Object.assign(new EventEmitter(), {
+      pid: 5004344,
+      exitCode: null,
+      signalCode: null,
+      kill: () => true,
+      unref: () => {},
+    }) as unknown as ChildProcess;
+
+  const holders: ChildProcess[] = [];
+
+  const stop = keepAwake(coordinator, noJobs, assert.fail, {
+    platform: 'darwin',
+    launch: () => {
+      holders.push(slow());
+
+      return holders.at(-1)!;
+    },
+  });
+
+  coordinator.publish({ phase: 'idle' });
+  coordinator.publish({ phase: 'closing' });
+  assert.equal(holders.length, 2);
+  let settled = false;
+  const stopped = stop().then(() => (settled = true));
+  holders[1]!.emit('exit', null, 'SIGTERM');
+  await new Promise(setImmediate);
+  assert.equal(settled, false);
+  holders[0]!.emit('exit', null, 'SIGTERM');
+  await stopped;
 });
 
 test('nothing is launched off macOS', async () => {

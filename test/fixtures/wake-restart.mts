@@ -13,11 +13,12 @@ const stop = keepAwake(
   },
   {
     platform: 'darwin',
-    // detached and exiting on SIGTERM like caffeinate, so the test runs off macOS too
+    // detached and exiting on SIGTERM like caffeinate, so the test runs off macOS too. it outlives the test's
+    // timeout and then ends, so a stop that never signals it leaves nothing running
     launch: () => {
       const child = spawn(
         process.execPath,
-        ['-e', 'setInterval(() => {}, 1000)'],
+        ['-e', 'setTimeout(() => {}, 30_000)'],
         { stdio: 'ignore', detached: true },
       );
 
@@ -36,9 +37,12 @@ const { execFileSync } = require('node:child_process');
 
 const state = () => {
   try {
-    return execFileSync('ps', ['-o', 'stat=', '-p', '${holder}'], { encoding: 'utf8' }).trim();
-  } catch {
-    return '';
+    return execFileSync('/bin/ps', ['-o', 'stat=', '-p', '${holder}'], { encoding: 'utf8' }).trim();
+  } catch (error) {
+    // ps exits 1 without a diagnostic when the pid doesn't exist; any other failure says nothing about the holder
+    if (error.status === 1 && error.stderr === '') return '';
+
+    throw error;
   }
 };
 
