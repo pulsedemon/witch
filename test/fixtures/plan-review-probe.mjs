@@ -16,10 +16,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { setImmediate, setInterval } from 'node:timers';
 import timers from 'node:timers/promises';
-import {
-  marker as nativeMarker,
-  watchMarkerWrites,
-} from './native-markers.mjs';
+import { marker as nativeMarker } from './native-markers.mjs';
 
 const { fault, root, draftFile, checkout, replaceOnRead, blockLock } =
   JSON.parse(process.env.WITCH_TEST_PLAN_REVIEW);
@@ -143,8 +140,6 @@ if (replaceOnRead) {
     stalled.resolve();
   });
 } else if (fault === 'send-deadline') {
-  watchMarkerWrites();
-
   globalThis.sendDeadline = (callback) =>
     after(nativeMarker('launched.json'), () => {
       callback();

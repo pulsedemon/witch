@@ -1,10 +1,5 @@
 import { turns } from './claude-turns.mjs';
-import {
-  checkMarkers,
-  marker,
-  once,
-  watchMarkerWrites,
-} from './native-markers.mjs';
+import { checkMarkers, marker, once } from './native-markers.mjs';
 import { peerAnswer } from './peer-answer.mjs';
 import { setInterval, clearInterval, setImmediate } from 'node:timers';
 import process from 'node:process';
@@ -24,8 +19,6 @@ import { URL } from 'node:url';
 // modes that a prompt can't reach come from the command line
 const mode = process.argv[2] ?? '';
 const sessionState = !process.argv.includes('--no-session-state');
-
-if (process.channel || mode === 'background') watchMarkerWrites();
 
 if (mode === 'ignore-term') {
   process.on('SIGTERM', () => {});

@@ -27,7 +27,7 @@ import { fixture as integrationFixture } from '../../fixtures/coordinator.js';
 import { passThrough } from '../../fixtures/git.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { seededMemory } from '../../fixtures/seeded-memory.js';
-import { until, within } from '../../fixtures/within.js';
+import { eventually, until, within } from '../../fixtures/within.js';
 
 test('the pentacle follows foreground work and every running local task', async () => {
   const { coordinator, a, store, memory } = await fixture();
@@ -352,7 +352,7 @@ test("a familiar's name and kind arriving after its rows retitle them in place, 
 
 describe('Codex brew events keep the coordinator active after its reply', () => {
   for (const loss of [false, true])
-    test(loss ? 'process exit' : 'completion in a later turn', async () => {
+    test(loss ? 'process exit' : 'completion in a later turn', async (t) => {
       const root = await scratch('witch-codex-brews-');
       const cwd = join(root, 'project');
       await mkdir(cwd);
@@ -385,7 +385,7 @@ describe('Codex brew events keep the coordinator active after its reply', () => 
         write(`events-${++sequence}.json`, frames);
 
       const appears = (name: string) =>
-        until(name, () =>
+        eventually(t.signal, name, () =>
           access(join(cwd, name)).then(
             () => true,
             () => false,
@@ -463,7 +463,8 @@ describe('Codex brew events keep the coordinator active after its reply', () => 
           },
         });
 
-        await until(
+        await eventually(
+          t.signal,
           'the admitted brew',
           () => coordinator.snapshot.backgroundCommands.length === 1,
         );
@@ -482,7 +483,8 @@ describe('Codex brew events keep the coordinator active after its reply', () => 
         if (loss) {
           await writeMarker(cwd, 'exit');
 
-          await until(
+          await eventually(
+            t.signal,
             'the stopped brew',
             () => coordinator.snapshot.backgroundCommands.length === 0,
           );
@@ -511,7 +513,12 @@ describe('Codex brew events keep the coordinator active after its reply', () => 
             },
           });
 
-          await until('the completed command', () => rows()[0]!.done === true);
+          await eventually(
+            t.signal,
+            'the completed command',
+            () => rows()[0]!.done === true,
+          );
+
           assert.equal(rows().length, 1);
           assert.equal(rows()[0]!.id, originalId);
           assert.equal(rows()[0]!.text, 'start\nend\n');

@@ -18,6 +18,7 @@ import { scratch } from '../fixtures/scratch.js';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { fixture, close } from '../fixtures/codex-adapter.js';
+import { writeMarker } from '../fixtures/codex-markers.js';
 import type { RpcMessage } from '../../src/agents/codex/json-rpc.js';
 import type {
   AgentEvent,
@@ -453,7 +454,7 @@ test('images go to Codex as native localImage items after the text and selected 
       { type: 'localImage', path: '/images/c.jpg' },
     ]);
 
-    await writeFile(join(f.cwd, 'release'), 'yes');
+    await writeMarker(f.cwd, 'release');
     await within(f.session.interrupt(), 2000, 'interrupt');
     assert.equal((await turn).status, 'interrupted');
   } finally {

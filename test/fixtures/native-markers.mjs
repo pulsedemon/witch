@@ -1,24 +1,39 @@
 import { appendFileSync, existsSync, watch } from 'node:fs';
-import process from 'node:process';
+import { setImmediate } from 'node:timers';
 
-// macOS rebuilds the process's event stream when a directory watch opens or closes, losing pending notifications.
 const waiting = new Set();
 
 export const checkMarkers = () => {
   for (const check of [...waiting]) check();
 };
 
-const watcher = watch(process.cwd(), { persistent: false }, checkMarkers);
+let writes;
 let holds = 0;
 
-/** a regular file uses kqueue on macOS even when the directory stream misses a rename. */
-export function watchMarkerWrites() {
+/**
+ * wake on appends to `marker-writes`, which `writeMarker` makes after each marker. a directory watch is an FSEvents
+ * stream on macOS: while other processes churn files it can take seconds to go live, reports no marker written
+ * before then and holds the fixture's exit until then. a regular file's watch is kqueue.
+ */
+function watchWrites() {
   appendFileSync('marker-writes', '');
-  watch('marker-writes', { persistent: false }, checkMarkers);
+
+  // kqueue rearms the watch once this listener returns, so a write in between shows only to the later check
+  const watcher = watch('marker-writes', { persistent: false }, () => {
+    checkMarkers();
+    setImmediate(checkMarkers);
+  });
+
+  // the loop registers the watch at its next poll, a turn after this one for a caller already inside a poll
+  setImmediate(() => setImmediate(checkMarkers));
+
+  return watcher;
 }
 
 export function once(file, then, persistent = false) {
-  if (persistent && ++holds === 1) watcher.ref();
+  writes ??= watchWrites();
+
+  if (persistent && ++holds === 1) writes.ref();
 
   const paths = Array.isArray(file) ? file : [file];
 
@@ -29,7 +44,7 @@ export function once(file, then, persistent = false) {
 
     waiting.delete(check);
 
-    if (persistent && --holds === 0) watcher.unref();
+    if (persistent && --holds === 0) writes.unref();
 
     then(path);
   };
