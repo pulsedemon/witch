@@ -341,7 +341,6 @@ export class CodexCommands {
 
       for (const familiar of familiars) familiar.end('stopped');
 
-      // a brew that already reported its exit has ended
       if (!entry.done) this.publish(entry, 'stopped');
 
       // an ended plan review stays until the stream closes, since a buffered record can still contradict its exit

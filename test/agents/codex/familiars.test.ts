@@ -402,6 +402,18 @@ test('a command listed after its familiar registered shows as that familiar, the
         kind: 'familiar-update',
         run: f.run,
         sequence: 0,
+        progress: { status: 'running', tools: 4 },
+      },
+      Date.now() + 5000,
+    );
+
+    assert.equal(f.familiarEvents().at(-1)!.tools, 4);
+
+    await f.session.familiar!.report(
+      {
+        kind: 'familiar-update',
+        run: f.run,
+        sequence: 1,
         progress: { status: 'completed' },
       },
       Date.now() + 5000,
