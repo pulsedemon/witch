@@ -127,6 +127,7 @@ test('a local familiar uses the model defaults without a key or effort', async (
 
   assert.deepEqual(await f.studioCalls(), [
     'GET /api/v1/models',
+    'POST /api/v1/chat',
     'GET /api/v1/models',
   ]);
 
@@ -293,6 +294,7 @@ test('an expired instance cannot silently produce a local review with a replacem
     } else {
       assert.deepEqual(await f.studioCalls(), [
         'GET /api/v1/models',
+        'POST /api/v1/chat',
         'GET /api/v1/models',
       ]);
 
@@ -350,10 +352,11 @@ for (const shortAt of [2, 3]) {
       resend ? 1 : 0,
     );
 
-    assert.deepEqual(
-      await f.studioCalls(),
-      Array(shortAt).fill('GET /api/v1/models'),
-    );
+    assert.deepEqual(await f.studioCalls(), [
+      'GET /api/v1/models',
+      'POST /api/v1/chat',
+      ...Array(shortAt - 1).fill('GET /api/v1/models'),
+    ]);
 
     assert.ok(await exists(join(f.work, 'opencode-stopped')));
   });
@@ -381,6 +384,7 @@ test('overlapping local wrappers serialize through verification and load once', 
   });
 
   const list = 'GET /api/v1/models';
+  const refresh = 'POST /api/v1/chat';
   const endpoint = '--host 127.0.0.1 --port 1234';
   const inventory = `lms ls ${endpoint} --json`;
   const path = 'vendor/local-mlx-4bit';
@@ -420,6 +424,9 @@ test('overlapping local wrappers serialize through verification and load once', 
   second.child.send('retry');
   assert.equal(await second.nextStudio(), list);
   second.child.send(listing(true));
+  // the instance the first wrapper loaded is warm for the second, which restarts its idle timer.
+  assert.equal(await second.nextStudio(), refresh);
+  second.child.send({ output: [] });
   assert.equal(await second.nextStudio(), list);
   second.child.send(listing(true));
   first.child.send(listing(true));
@@ -436,7 +443,7 @@ test('overlapping local wrappers serialize through verification and load once', 
     list,
   ]);
 
-  assert.deepEqual(await second.studioCalls(), [list, list]);
+  assert.deepEqual(await second.studioCalls(), [list, refresh, list]);
 });
 
 async function usage(homes: string) {

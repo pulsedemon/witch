@@ -45,7 +45,12 @@ const path = 'vendor/qwen-mlx-4bit';
 const endpoint = ['--host', '127.0.0.1', '--port', '1234'];
 const inventory = ['ls', ...endpoint, '--json'];
 
-/** Simulate the loopback listing and the separate LM Studio CLI. */
+interface Row {
+  key: string;
+  loaded_instances?: { id: string }[];
+}
+
+/** Simulate the loopback listing, inference that needs a loaded instance and the separate LM Studio CLI. */
 function studio(
   models: unknown[],
   after: unknown[] = models,
@@ -54,13 +59,31 @@ function studio(
 ) {
   const calls: string[][] = [];
   const redirects: (RequestRedirect | undefined)[] = [];
+  const refreshes: unknown[] = [];
   let reads = 0;
   let current = models;
 
   const request: typeof fetch = async (url, init) => {
+    redirects.push(init?.redirect);
+
+    if (new URL(String(url)).pathname === '/api/v1/chat') {
+      assert.equal(init?.method, 'POST');
+      const body = JSON.parse(String(init.body)) as { model: string };
+      refreshes.push(body);
+
+      const serving = (current as Row[]).some(
+        ({ key, loaded_instances }) =>
+          key === body.model &&
+          loaded_instances?.some(({ id }) => id === body.model),
+      );
+
+      return serving
+        ? Response.json({ output: [] })
+        : new Response('No models loaded', { status: 400 });
+    }
+
     assert.equal(new URL(String(url)).pathname, '/api/v1/models');
     assert.equal(init?.method ?? 'GET', 'GET');
-    redirects.push(init?.redirect);
     reads++;
 
     return Response.json({ models: current });
@@ -86,10 +109,20 @@ function studio(
     },
   };
 
-  return { calls, request, host, redirects, reads: () => reads };
+  return {
+    calls,
+    request,
+    host,
+    redirects,
+    refreshes,
+    reads: () => reads,
+    expire() {
+      current = [listed()];
+    },
+  };
 }
 
-test('a canonical warm instance suffices even beside an unrelated or custom instance', async () => {
+test('a canonical warm instance suffices even beside an unrelated or custom instance, once its idle timer restarts', async () => {
   const f = studio([
     { type: 'embedding', key: 'other', max_context_length: null },
     listed(instance(8192, 'custom'), instance(131072)),
@@ -98,7 +131,130 @@ test('a canonical warm instance suffices even beside an unrelated or custom inst
   await ensureLoaded(model, signal, f.request, f.host);
   await verifyLoaded(model, signal, f.request);
   assert.deepEqual(f.calls, []);
-  assert.deepEqual(f.redirects, ['error', 'error']);
+
+  assert.deepEqual(f.refreshes, [
+    { model, input: '.', max_output_tokens: 1, store: false },
+  ]);
+
+  assert.deepEqual(f.redirects, ['error', 'error', 'error']);
+});
+
+test('an instance that expires between the listing and its refresh is loaded again, unless pressure refuses first', async () => {
+  for (const pressure of ['normal', 'critical'] as const) {
+    const f = studio([ready], [ready], [loaded], pressure);
+    const request = f.request;
+
+    f.request = async (url, init) => {
+      if (init?.method === 'POST') f.expire();
+
+      return request(url, init);
+    };
+
+    const start = ensureLoaded(model, signal, f.request, f.host);
+
+    if (pressure === 'normal') await start;
+    else await assert.rejects(start, /memory pressure/);
+
+    assert.equal(f.refreshes.length, 1);
+
+    assert.deepEqual(
+      f.calls.map((args) => args[0]),
+      pressure === 'normal' ? ['ls', 'load', 'ps'] : [],
+    );
+  }
+});
+
+test('a refresh that fails for an instance LM Studio still lists fails the launch', async () => {
+  const failed = `LM Studio did not restart the idle timeout of ${model}`;
+  const cause = new TypeError('fetch failed');
+
+  for (const [answer, expected] of [
+    [
+      () => new Response('unknown field', { status: 400 }),
+      { message: `${failed}: /api/v1/chat answered 400: unknown field` },
+    ],
+    [
+      () => {
+        throw cause;
+      },
+      { message: `${failed}: the request to /api/v1/chat failed.`, cause },
+    ],
+  ] as const) {
+    const f = studio([ready]);
+    const request = f.request;
+
+    f.request = async (url, init) =>
+      init?.method === 'POST' ? answer() : request(url, init);
+
+    await assert.rejects(
+      ensureLoaded(model, signal, f.request, f.host),
+      expected,
+    );
+
+    assert.deepEqual(f.calls, []);
+    assert.equal(f.reads(), 2);
+  }
+});
+
+test('a refresh unanswered past its wait continues on an instance the listing still shows', async () => {
+  const timer = new AbortController();
+
+  const waits = vi
+    .spyOn(AbortSignal, 'timeout')
+    .mockReturnValueOnce(timer.signal);
+
+  const expiry = new DOMException('Timed out', 'TimeoutError');
+  const f = studio([ready]);
+  const request = f.request;
+  let reached: unknown;
+
+  f.request = async (url, init) => {
+    if (init?.method !== 'POST') return request(url, init);
+
+    timer.abort(expiry);
+    reached = init.signal?.reason;
+
+    throw init.signal?.reason;
+  };
+
+  await ensureLoaded(model, signal, f.request, f.host);
+  assert.equal(reached, expiry);
+  assert.deepEqual(waits.mock.calls, [[5_000], [1_500]]);
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.reads(), 2);
+});
+
+test('a listing left unanswered after an unanswered refresh fails the launch at the list deadline', async () => {
+  const refreshTimer = new AbortController();
+  const listTimer = new AbortController();
+
+  const waits = vi
+    .spyOn(AbortSignal, 'timeout')
+    .mockReturnValueOnce(refreshTimer.signal)
+    .mockReturnValueOnce(listTimer.signal);
+
+  const expiry = new DOMException('Timed out', 'TimeoutError');
+  const f = studio([ready]);
+  const request = f.request;
+
+  f.request = async (url, init) => {
+    const refresh = init?.method === 'POST';
+
+    if (!refresh && f.reads() === 0) return request(url, init);
+
+    (refresh ? refreshTimer : listTimer).abort(expiry);
+    init?.signal?.throwIfAborted();
+
+    return assert.fail(`${String(url)} ran without its deadline`);
+  };
+
+  await assert.rejects(ensureLoaded(model, signal, f.request, f.host), {
+    message: 'LM Studio did not answer /api/v1/models within 1500 ms.',
+    cause: expiry,
+  });
+
+  assert.deepEqual(waits.mock.calls, [[5_000], [1_500]]);
+  assert.deepEqual(f.calls, []);
 });
 
 /** LM Studio's own CLI, which a cold launch needs whatever PATH a shell has. */
@@ -283,7 +439,7 @@ test('a cold launch caps context and verifies what the server loaded', async () 
   }
 });
 
-test('an instance that appears during inventory is reused or refused without a second load', async () => {
+test('an instance that appears during inventory is refreshed and reused, or refused, without a second load', async () => {
   const homes = await scratch('studio-');
 
   for (const arrival of [
@@ -305,12 +461,15 @@ test('an instance that appears during inventory is reused or refused without a s
 
     const start = prepareLocal(model, signal, homes, f.request, f.host);
 
-    if (arrival.id === model && arrival.config.context_length === 65536)
-      await start;
+    const suitable =
+      arrival.id === model && arrival.config.context_length === 65536;
+
+    if (suitable) await start;
     else await assert.rejects(start, /65536/);
 
     assert.deepEqual(f.calls, [inventory]);
     assert.equal(f.reads(), 2);
+    assert.equal(f.refreshes.length, suitable ? 1 : 0);
   }
 });
 
@@ -407,7 +566,7 @@ test('pressure rising during download inventory can block a cold load', async ()
   }
 });
 
-test('a cold load respects current pressure without touching an existing instance', async () => {
+test('a cold load respects current pressure, and a suitable warm instance is reused under pressure without another load', async () => {
   const small = 'qwen3.5-4b-mlx';
 
   for (const pressure of ['warning', 'critical'] as const) {
@@ -631,7 +790,8 @@ test('a cancelled waiter never contacts the server', async () => {
       name: 'AbortError',
     });
 
-    assert.equal(f.reads(), 0);
+    // every request records its redirect option, so an empty list means no request of either kind
+    assert.deepEqual(f.redirects, []);
   } finally {
     await held.close();
   }
