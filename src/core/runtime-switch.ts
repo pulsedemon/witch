@@ -577,6 +577,7 @@ export class RuntimeSwitch {
     run: (placement?: TurnPlacement) => Promise<TurnResult | undefined>,
     phase?: WorkPhase,
     currentPhase?: () => boolean,
+    origin?: string,
   ): Promise<TurnResult | undefined> => {
     const host = this.host;
     const conversation = host.conversation();
@@ -743,6 +744,7 @@ export class RuntimeSwitch {
         {
           balancing: replies,
           phase,
+          origin,
           ready,
           stillRequested: () => !!(destinationSession ? verified() : reason()),
         },
@@ -1173,6 +1175,7 @@ export class RuntimeSwitch {
         workers,
         prepared: prepared ?? request?.prepared,
         phase: request?.phaseResume?.phase,
+        origin: request?.phaseResume?.origin,
         continueTask: request?.phaseResume
           ? true
           : request?.review

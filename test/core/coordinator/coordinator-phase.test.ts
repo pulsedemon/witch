@@ -831,3 +831,204 @@ for (const phased of [false, true])
     await c.clear();
     assert.equal(claude.selections.at(-1)![0], executor + '[1m]');
   });
+
+/** more than a phase transcript carries. */
+const longAnswer = 'x'.repeat(120_000);
+
+const leftOut =
+  /Agent replies and tool output from the oldest exchanges did not fit and are omitted/;
+
+test('a plan phase moved for capacity leaves out an earlier answer that does not fit', async (t) => {
+  const { h, c, claude, codex } = await setup(t);
+  codex.catalog.splice(1);
+  await c.refreshModels();
+
+  claude.reply = (prompt) =>
+    prompt === 'Explain the cache' ? longAnswer : undefined;
+
+  await c.send('Explain the cache');
+
+  claude.onSend = async (prompt) => {
+    if (prompt !== 'plan and implement') return;
+
+    assert.equal(await request(h, claude, 'plan'), 'yield');
+
+    c.accountUsage.report('claude', {
+      limits: [{ window: '7D', percent: 100, observedAt: Date.now() }],
+    });
+  };
+
+  await c.send('plan and implement');
+  assert.equal(codex.inputs.length, 1);
+  assert.match(codex.inputs[0]!.prompt, /plan phase/);
+  const context = codex.inputs[0]!.context ?? '';
+  assert.match(context, leftOut);
+  assert.match(context, /User: Explain the cache\n\nUser: plan and implement/);
+  assert.ok(!context.includes(longAnswer));
+});
+
+type Phase = 'plan' | 'execute';
+
+/**
+ * each turn's agent asks for `phases` in order, across the turn and its continuations, and the `long` turn's answers
+ * overflow a phase transcript. `planner` is the planning model's own usage from that turn on, which at 100 keeps a
+ * phase on the model it was requested on. the last phase runs out of usage, which leaves recovery to move it.
+ */
+const recoveries: Record<
+  string,
+  {
+    turns: {
+      prompt: string;
+      long?: true;
+      planner?: number;
+      phases?: Phase[];
+    }[];
+    decisions: string[];
+    moved: boolean;
+  }
+> = {
+  'an approved plan': {
+    turns: [
+      { prompt: 'Explain the cache', long: true },
+      { prompt: 'plan only', phases: ['plan'] },
+      { prompt: 'approved', phases: ['execute'] },
+    ],
+    decisions: ['yield', 'yield'],
+    moved: true,
+  },
+  'an execution planned in place': {
+    turns: [
+      { prompt: 'Explain the cache', long: true },
+      { prompt: 'plan only', phases: ['plan'] },
+      { prompt: 'Rename the logger' },
+      { prompt: 'plan and implement', phases: ['plan', 'execute'] },
+    ],
+    decisions: ['yield', 'continue', 'yield'],
+    moved: true,
+  },
+  'a plan made after an execution that ran in place': {
+    turns: [
+      { prompt: 'Implement the cache', phases: ['execute'] },
+      { prompt: 'plan only', planner: 100, phases: ['plan'] },
+      { prompt: 'approved', long: true, phases: ['execute'] },
+      {
+        prompt: 'plan and implement',
+        planner: 10,
+        phases: ['plan', 'execute'],
+      },
+    ],
+    decisions: ['yield', 'continue', 'continue', 'yield', 'yield'],
+    moved: true,
+  },
+  'a plan made after an execution that followed its plan in one turn': {
+    turns: [
+      { prompt: 'plan only', phases: ['plan'] },
+      { prompt: 'plan and implement', long: true, phases: ['plan', 'execute'] },
+      { prompt: 'plan and implement the logs', phases: ['plan', 'execute'] },
+    ],
+    decisions: ['yield', 'continue', 'yield', 'yield', 'yield'],
+    moved: true,
+  },
+  'an approval after an unrelated request': {
+    turns: [
+      { prompt: 'Explain the cache', long: true },
+      { prompt: 'plan only', phases: ['plan'] },
+      { prompt: 'Rename the logger' },
+      { prompt: 'approved', phases: ['execute'] },
+    ],
+    decisions: ['yield', 'yield'],
+    moved: false,
+  },
+  'a request to implement a plan': {
+    turns: [
+      { prompt: 'Explain the cache', long: true },
+      { prompt: 'plan only', phases: ['plan'] },
+      { prompt: 'Implement the approved plan', phases: ['execute'] },
+    ],
+    decisions: ['yield', 'yield'],
+    moved: false,
+  },
+  'an approval of a long plan revised in a later turn': {
+    turns: [
+      { prompt: 'plan only', long: true, phases: ['plan'] },
+      { prompt: 'plan the logs too', phases: ['plan'] },
+      { prompt: 'approved', phases: ['execute'] },
+    ],
+    decisions: ['yield', 'continue', 'yield'],
+    moved: false,
+  },
+  'a long plan made again before implementing': {
+    turns: [
+      { prompt: 'plan only', long: true, phases: ['plan'] },
+      { prompt: 'Implement the approved plan', phases: ['plan', 'execute'] },
+    ],
+    decisions: ['yield', 'continue', 'yield'],
+    moved: false,
+  },
+};
+
+for (const [name, { turns, decisions, moved }] of Object.entries(recoveries))
+  test(`usage recovery of ${name} ${moved ? 'moves it without the earlier answer' : 'keeps every answer or refuses'}`, async (t) => {
+    const { h, c, claude, codex } = await setup(t);
+    const decided: string[] = [];
+
+    for (const [
+      index,
+      { prompt, long, planner, phases = [] },
+    ] of turns.entries()) {
+      const rest = [...phases];
+      let spent = false;
+
+      if (planner !== undefined) {
+        const week = (percent: number) => ({
+          window: '7D',
+          percent,
+          observedAt: Date.now(),
+        });
+
+        c.accountUsage.report('claude', {
+          limits: [week(10)],
+          modelLimits: [{ ...week(planner), model: 'Fable' }],
+        });
+      }
+
+      claude.reply = () => (long ? longAnswer : undefined);
+      claude.exhaust = () => spent;
+
+      claude.onSend = async (sent) => {
+        // a phase the agent is told to continue in place lets the same turn ask for the next
+        for (let phase = rest.shift(); phase; phase = rest.shift()) {
+          const decision = await request(h, claude, phase);
+          decided.push(decision);
+
+          if (decision === 'yield') return;
+        }
+
+        spent = index === turns.length - 1 && sent !== prompt;
+      };
+
+      await c.send(prompt);
+    }
+
+    assert.deepEqual(decided, decisions);
+    const context = codex.inputs[0]?.context ?? '';
+
+    if (moved) {
+      assert.equal(codex.inputs.length, 1);
+      assert.match(codex.inputs[0]!.prompt, /execute phase/);
+      assert.match(context, leftOut);
+      assert.match(context, new RegExp(`User: ${turns.at(-1)!.prompt}`));
+      assert.ok(!context.includes(longAnswer));
+    } else {
+      assert.equal(codex.inputs.length, 0);
+
+      assert.ok(
+        c.snapshot.items.some(
+          ({ kind, text }) =>
+            kind === 'notice' &&
+            text ===
+              'The phase handoff cannot retain the task directions and approvals.',
+        ),
+      );
+    }
+  });

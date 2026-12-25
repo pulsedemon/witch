@@ -69,6 +69,8 @@ export interface PreparedSummary {
 
 interface HandoffOptions {
   phase?: WorkPhase;
+  /** the prompt row the phase's task starts at, which bounds what its transcript must carry whole. */
+  origin?: string;
   prepared?: PreparedSummary;
   balancing?: HandoffReplies;
   /** false skips asking the source, which usage exhaustion leaves unable to answer. */
@@ -307,6 +309,7 @@ export async function handoff(
   {
     balancing,
     phase,
+    origin,
     summarize = !balancing,
     continueTask,
     ready,
@@ -350,6 +353,7 @@ export async function handoff(
         undefined,
         balancing,
         true,
+        origin,
       );
 
       if (!summary) {
@@ -780,6 +784,8 @@ export function interruptedFamiliarContext(
 /**
  * rebuild from the transcript when the source can't summarize or balancing skips the summary request.
  * the queue resends unread prompts. earlier user messages and their questions outrank recoverable tool output.
+ * a phase transfer carries its task whole, from the `origin` request on, or returns nothing, and earlier exchanges
+ * follow whole while they fit. with no known origin every agent reply belongs to the task.
  */
 export function transcriptContext(
   items: readonly DisplayItem[],
@@ -787,6 +793,7 @@ export function transcriptContext(
   carriedRows: ReadonlyMap<string, { length: number }> = new Map(),
   balancing?: HandoffOptions['balancing'],
   phase = false,
+  origin?: string,
 ): string {
   const rows = items
     .toReversed()
@@ -957,13 +964,16 @@ export function transcriptContext(
   }
 
   const unboundReplies = new Set<number>();
+  // what a phase transfer leaves out of the exchanges that don't fit: everything but the user's directions
+  const withheld = new Set<number>();
 
   if (phase) {
     if (request < 0) return '';
 
-    const start = rows.findIndex(
-      (row, index) => fromUser(row) && !replies[index],
-    );
+    const standalone = (index: number) =>
+      fromUser(rows[index]!) && !replies[index];
+
+    const start = rows.findIndex((_, index) => standalone(index));
 
     // a bare approval right after a plan the transcript carries binds to that plan
     const approvesPlan = (index: number) => {
@@ -992,7 +1002,21 @@ export function transcriptContext(
     for (const index of questions.keys())
       if ((start < 0 || index < start) && unbound(index)) return '';
 
-    // an approval can authorize a plan from any earlier turn, so every direction and answer travels whole
+    const first = rows.findIndex(({ id }) => id === origin);
+    // rows run newest first, so the task is every row down to its opening request. a reply opens no task
+    const task = first >= 0 && standalone(first) ? first : rows.length;
+
+    const agentReply = (row: DisplayItem) =>
+      row.kind === 'assistant' &&
+      row.reportRun === undefined &&
+      !!row.text.trim();
+
+    // a reply before the task that the transcript can tie to its question or plan
+    const answered = (index: number) =>
+      index > task && !!replies[index] && !unbound(index);
+
+    // an approval can authorize a plan from any earlier turn of its task, so the task's directions and answers
+    // travel whole
     for (const [index, row] of rows.entries())
       if (
         row.kind === 'user' &&
@@ -1001,15 +1025,49 @@ export function transcriptContext(
       )
         // an older answer that is nothing but a reply loses its meaning without its question
         unboundReplies.add(index);
-      else if (
-        fromUser(row) ||
-        (row.kind === 'assistant' &&
-          row.reportRun === undefined &&
-          row.text.trim())
-      )
+      else if (answered(index)) {
+        // the answer travels only with its exchange, so this holds room for what the reply directs beyond it
+        const rest = row.text.trim().slice(replies[index]!.length).trim();
+
+        if (rest) keep(index, userText(row, rest));
+      } else if (fromUser(row) || (index < task && agentReply(row)))
         keep(index);
 
     if (room() < 0) return '';
+
+    // what a row still needs to travel whole: all of it, or what the directions it already holds lack
+    const cost = (index: number) => {
+      const held = kept.get(index);
+
+      return held === undefined
+        ? texts[index]!.length + 2
+        : texts[index]!.length - held.length;
+    };
+
+    // earlier exchanges follow whole, newest first, until one doesn't fit, so nothing kept lacks what came after it
+    let reach = task + 1;
+    let exchange: number[] = [];
+
+    for (let index = reach; index < rows.length; index++) {
+      if (agentReply(rows[index]!) || answered(index)) exchange.push(index);
+
+      // an exchange ends at the standalone request that opened it, or at the oldest row
+      if (!standalone(index) && index < rows.length - 1) continue;
+
+      if (exchange.reduce((sum, member) => sum + cost(member), 0) > room() + 2)
+        break;
+
+      for (const member of exchange) {
+        size += cost(member);
+        kept.set(member, texts[member]!);
+      }
+
+      exchange = [];
+      reach = index + 1;
+    }
+
+    for (let index = reach; index < rows.length; index++)
+      if (!kept.has(index)) withheld.add(index);
   }
 
   // the incoming reply travels as native input, so it isn't among the rows that reserve their question below.
@@ -1026,7 +1084,8 @@ export function transcriptContext(
   const carried = (index: number) => carriedRows.has(rows[index]!.id);
 
   const resultTexts = rows.map((row, index) => {
-    if (kept.has(index) || unboundReplies.has(index)) return;
+    if (kept.has(index) || unboundReplies.has(index) || withheld.has(index))
+      return;
 
     const prefix = carriedRows.get(row.id);
 
@@ -1142,10 +1201,14 @@ export function transcriptContext(
     balancing.questionIncluded =
       typeof anchor === 'number' && kept.get(anchor) === texts[anchor];
 
-  const omitted =
+  const omitted = [
+    withheld.size
+      ? " Agent replies and tool output from the oldest exchanges did not fit and are omitted, leaving only the user's directions from them."
+      : '',
     remaining.some((index) => !kept.has(index)) || skippedReplies.size
       ? ' Some transcript rows are omitted.'
-      : '';
+      : '',
+  ].join('');
 
   return [
     balancing
