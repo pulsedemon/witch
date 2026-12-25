@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { constants } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
 import {
   appendFile,
   readlink,
@@ -19,6 +22,7 @@ import {
   watchUpstream,
 } from '../../../src/core/repository/branch-upstream.js';
 import {
+  CheckoutUse,
   gitIn,
   lockCheckout,
   read,
@@ -32,6 +36,7 @@ import type {
   Run,
 } from '../../../src/core/repository/repository.js';
 import type { Snapshot } from '../../../src/core/snapshot.js';
+import { openLocked } from '../../../src/persistence/lock.js';
 import { git } from '../../fixtures/git.js';
 import {
   answering,
@@ -56,6 +61,7 @@ const own = 'refs/remotes/origin/feat/x';
 const tracks = "#7's branch feat/x now tracks origin/feat/x.";
 const writeTracking = ['-e'];
 const ownRead = ['rev-parse', '--verify', '--quiet', `${own}^{commit}`];
+const gitDirRead = ['rev-parse', '--absolute-git-dir'];
 
 /** `checkout` on `feat/x`, made from `origin/main` and still tracking it, with its head published. */
 async function published() {
@@ -149,6 +155,42 @@ function recording(
     settled: (total: number, ...start: string[]) =>
       log.received(() => settledCalls(...start).length >= total, signal),
   };
+}
+
+/** once the watcher schedules its idle retry, which follows an attempt that set nothing. */
+function retried(t: TestContext) {
+  const delays = eventLog<number | undefined>();
+  const original = globalThis.setTimeout;
+
+  const wrapper = ((handler: () => void, delay?: number) => {
+    delays.record(delay);
+
+    return original(handler, delay);
+  }) as typeof setTimeout;
+
+  globalThis.setTimeout = wrapper;
+
+  // fake timers can be uninstalled first
+  t.onTestFinished(() => {
+    if (globalThis.setTimeout === wrapper) globalThis.setTimeout = original;
+  });
+
+  return () => delays.received((delay) => delay === 30_000, t.signal);
+}
+
+/** whether the hook admits a tool call from a Claude run that a notification started. its hold is gone once this resolves. */
+async function admitted(checkout: string) {
+  const use = new CheckoutUse(() => {});
+  use.observe(checkout);
+  const ready = await use.ready();
+
+  // a turn's hold lets release wait for the shared lock to close
+  if (ready) await use.enter(checkout);
+
+  use.observe(undefined);
+  await use.release();
+
+  return ready;
 }
 
 function standIn(snapshot: Repository) {
@@ -462,11 +504,13 @@ for (const change of ['merged', 'new head']) {
   test(`a stale open snapshot leaves tracking alone when the locked pr read reports ${change}`, async (t) => {
     const { checkout, repo, snapshot } = await published();
     const repository = standIn(await snapshot());
-    const { coordinator, settled, notices } = conversation(t);
+    const { coordinator, notices, phases } = conversation(t);
+    const deferred = retried(t);
     let locked = false;
 
     repository.readPullRequestByUrl = async (selector) => {
       assert.equal(selector, url);
+      // another Witch's merge cleanup can't record base tracking during the read
       const other = await lockCheckout(repo);
       locked = !other;
       await other?.close();
@@ -478,11 +522,144 @@ for (const change of ['merged', 'new head']) {
     };
 
     t.onTestFinished(watchUpstream(repository, coordinator, checkout));
-    await settled(1);
-    await tick();
+    await deferred();
     assert.equal(locked, true);
     assert.equal(await upstream(checkout), 'origin/main');
     assert.deepEqual(notices.events, []);
+    assert.deepEqual(phases, []);
+  });
+}
+
+test('a work tree a native run holds defers without reading the pr', async (t) => {
+  const { checkout, snapshot } = await published();
+  const repository = standIn(await snapshot());
+  const { coordinator, notices, phases } = conversation(t);
+  const deferred = retried(t);
+  const use = new CheckoutUse(() => {});
+  let reads = 0;
+  use.observe(checkout);
+  assert.equal(await use.ready(), true);
+
+  t.onTestFinished(async () => {
+    await use.enter(checkout);
+    use.observe(undefined);
+    await use.release();
+  });
+
+  repository.readPullRequestByUrl = async () => {
+    reads++;
+
+    return repository.snapshot.pullRequest!;
+  };
+
+  t.onTestFinished(watchUpstream(repository, coordinator, checkout));
+  await deferred();
+  assert.equal(reads, 0);
+  assert.equal(await upstream(checkout), 'origin/main');
+  assert.deepEqual(notices.events, []);
+  assert.deepEqual(phases, []);
+});
+
+test("a native tool call isn't refused while the pr read is pending", async (t) => {
+  const { checkout, snapshot } = await published();
+  const repository = standIn(await snapshot());
+  const { coordinator, said } = conversation(t);
+  const read = repository.readPullRequestByUrl.bind(repository);
+  let ready: boolean | undefined;
+
+  repository.readPullRequestByUrl = async (selector) => {
+    ready = await admitted(checkout);
+
+    return read(selector);
+  };
+
+  t.onTestFinished(watchUpstream(repository, coordinator, checkout));
+  await said(tracks);
+  assert.equal(ready, true);
+  assert.equal(await upstream(checkout), 'origin/feat/x');
+});
+
+test("a native tool call isn't refused once the write ends, while the operation settles", async (t) => {
+  const { checkout, snapshot } = await published();
+  const repository = standIn(await snapshot());
+  const { coordinator, said } = conversation(t);
+  const cleaning = coordinator.cleaning;
+  let ready: boolean | undefined;
+
+  coordinator.cleaning = (work, title) =>
+    cleaning(async (...context) => {
+      const outcome = await work(...context);
+      // the coordinator settles memory here, still in the phase, and can wait on a native run
+      ready = await admitted(checkout);
+
+      return outcome;
+    }, title);
+
+  t.onTestFinished(watchUpstream(repository, coordinator, checkout));
+  await said(tracks);
+  assert.equal(ready, true);
+});
+
+test('a native run that starts and ends during the pr read discards it, and the next read sets tracking', async (t) => {
+  const { checkout, snapshot } = await published();
+  const repository = standIn(await snapshot());
+  const { coordinator, publish, said } = conversation(t);
+  const read = repository.readPullRequestByUrl.bind(repository);
+  let reads = 0;
+
+  repository.readPullRequestByUrl = async (selector) => {
+    // a run that a notification started, which could have closed the pr
+    if (!reads++) {
+      publish({ nativeRunning: true });
+      publish({ nativeRunning: false });
+    }
+
+    return read(selector);
+  };
+
+  t.onTestFinished(watchUpstream(repository, coordinator, checkout));
+  await said(tracks);
+  assert.equal(reads, 2);
+});
+
+for (const cause of ['a new snapshot', 'a turn']) {
+  test(`${cause} stops the pr read in flight, and the next check finds the Git directory lock free`, async (t) => {
+    const { checkout, snapshot } = await published();
+    const repository = standIn(await snapshot());
+    const { coordinator, publish, said } = conversation(t);
+    const read = repository.readPullRequestByUrl.bind(repository);
+    let reads = 0;
+    // no idle retry comes, so only a lock the stopped read gave back lets the next check write
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+    t.onTestFinished(() => {
+      vi.useRealTimers();
+    });
+
+    repository.readPullRequestByUrl = async (
+      selector: string,
+      signal?: AbortSignal,
+    ) => {
+      if (reads++) return read(selector);
+
+      assert.ok(signal);
+      const stopped = once(signal, 'abort');
+
+      if (cause === 'a turn') publish({ phase: 'running' });
+      else repository.publish(await snapshot());
+
+      await stopped;
+
+      if (cause === 'a turn') publish({ phase: 'idle' });
+
+      signal.throwIfAborted();
+
+      throw new Error('expected the stopped read to throw');
+    };
+
+    t.onTestFinished(watchUpstream(repository, coordinator, checkout));
+    await said(tracks);
+    assert.equal(reads, 2);
   });
 }
 
@@ -753,7 +930,7 @@ for (const change of ['branch', 'tracking', 'commit'])
 test('a checkout locked by merge cleanup defers the write until the next idle retry', async (t) => {
   const { checkout, repo, snapshot } = await published();
   const repository = standIn(await snapshot());
-  const { coordinator, settled, said } = conversation(t);
+  const { coordinator, said } = conversation(t);
   const lock = await lockCheckout(repo);
   assert.ok(lock);
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -762,9 +939,11 @@ test('a checkout locked by merge cleanup defers the write until the next idle re
     vi.useRealTimers();
   });
 
+  const deferred = retried(t);
+
   try {
     t.onTestFinished(watchUpstream(repository, coordinator, checkout));
-    await settled(1);
+    await deferred();
     assert.equal(await upstream(checkout), 'origin/main');
   } finally {
     await lock.close();
@@ -832,11 +1011,12 @@ for (const reason of [
   'a replaced snapshot',
   'a turn that starts and ends during the reads',
 ])
-  test(`${reason} invalidates the check before it writes`, async (t) => {
+  test(`${reason} invalidates the check before it locks the Git directory, reads the pr or writes`, async (t) => {
     const { checkout, snapshot } = await published();
     const first = await snapshot();
     const repository = standIn(first);
     const { coordinator, said, publish } = conversation(t);
+    const read = vi.spyOn(repository, 'readPullRequestByUrl');
     let replaced = false;
 
     const calls = recording(t, (args) => {
@@ -855,7 +1035,30 @@ for (const reason of [
     await said(tracks);
     assert.equal(calls.settledCalls(...ownRead).length, 3);
     assert.equal(calls.settledCalls(...writeTracking).length, 1);
+    // the invalidated check never went for the Git directory lock, which merge cleanup would have found held
+    assert.equal(calls.settledCalls(...gitDirRead).length, 1);
+    assert.equal(read.mock.calls.length, 1);
   });
+
+test('a Git opener that fails as the write starts leaves the checkout unlocked', async (t) => {
+  const { checkout, repo, snapshot } = await published();
+  const repository = standIn(await snapshot());
+  const { coordinator, said } = conversation(t);
+  let opens = 0;
+
+  const open: typeof gitIn = (...options) => {
+    // the watcher opens Git for its reads first, then for the write
+    if (opens++) throw new Error('no Git');
+
+    return gitIn(...options);
+  };
+
+  t.onTestFinished(watchUpstream(repository, coordinator, checkout, { open }));
+  await said("Couldn't set feat/x's upstream for #7: no Git");
+  const lock = await lockCheckout(repo);
+  assert.ok(lock);
+  await lock.close();
+});
 
 test('once the upstream is set, a snapshot that shows it starts no Git command', async (t) => {
   const { checkout, snapshot } = await published();
@@ -1032,31 +1235,39 @@ test('a pending compaction gets the idle phase before upstream work', async (t) 
   await said(tracks);
 });
 
-test('cancelling the locked pr read defers silently', async (t) => {
+test('stopping the watcher during the locked pr read defers silently', async (t) => {
   const { checkout, snapshot } = await published();
   const repository = standIn(await snapshot());
-  const { coordinator, notices, settled } = conversation(t);
-  const stop = new AbortController();
-  const cleaning = coordinator.cleaning;
+  const { coordinator, notices, phases } = conversation(t);
+  const gitDir = await git(checkout, 'rev-parse', '--absolute-git-dir');
+  const released = Promise.withResolvers<FileHandle>();
+  let stop = () => {};
 
-  coordinator.cleaning = (work, title) =>
-    cleaning((_, store, closing) => work(stop.signal, store, closing), title);
-
-  repository.readPullRequestByUrl = async () => {
+  repository.readPullRequestByUrl = async (
+    _selector: string,
+    signal?: AbortSignal,
+  ) => {
     const read = execute(process.execPath, ['-e', 'process.stdin.resume()'], {
-      signal: stop.signal,
+      signal,
     });
 
-    stop.abort();
+    // opens once the attempt lets go of the Git directory lock it holds now
+    void openLocked(gitDir, constants.O_RDONLY).then(
+      released.resolve,
+      released.reject,
+    );
+
+    stop();
     await read;
 
     throw new Error('expected execFile to reject');
   };
 
-  t.onTestFinished(watchUpstream(repository, coordinator, checkout));
-  await settled(1);
-  await tick();
+  stop = watchUpstream(repository, coordinator, checkout);
+  t.onTestFinished(stop);
+  await (await released.promise).close();
   assert.deepEqual(notices.events, []);
+  assert.deepEqual(phases, []);
   assert.equal(await upstream(checkout), 'origin/main');
 });
 
