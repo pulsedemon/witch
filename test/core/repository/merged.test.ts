@@ -1202,6 +1202,36 @@ test('a stacked base that exists only on the remote is created from it and switc
   assert.deepEqual(await branches(checkout), ['main', 'stack']);
 });
 
+test("a base that tracks nothing, as a push by commit ID leaves it, is switched to and pulled from the merged branch's remote", async () => {
+  const { checkout, other, tip } = await merged();
+  await git(checkout, 'branch', '--unset-upstream', 'main');
+  // no remote is named origin, so a cleanup that assumed one fails
+  await git(checkout, 'remote', 'rename', 'origin', 'up');
+  await merge(other, 'feat/x');
+
+  assert.deepEqual(await cleanUpMerge(checkout, pullRequest(tip), idle), {
+    text: '#7 merged: switched to main and pulled, deleted branch feat/x.',
+    cleaned: true,
+  });
+
+  assert.equal(await git(checkout, 'branch', '--show-current'), 'main');
+
+  assert.equal(
+    await git(checkout, 'rev-parse', 'HEAD'),
+    await git(other, 'rev-parse', 'HEAD'),
+  );
+
+  assert.equal(
+    await git(
+      checkout,
+      'for-each-ref',
+      '--format=%(upstream)',
+      'refs/heads/main',
+    ),
+    '',
+  );
+});
+
 test("a base that exists neither locally nor on the merged branch's remote stops the cleanup, which says which merge it was for", async () => {
   const { checkout, other, tip } = await merged();
   await merge(other, 'feat/x');

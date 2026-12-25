@@ -174,19 +174,25 @@ test('an expression upstream cannot advance the base as a revision', async () =>
   assert.ok(!(await branches(checkout)).includes('feat/x'));
 });
 
-test('a base without an upstream ignores its leftover remote until the pull', async () => {
+test("a base without an upstream ignores its leftover remote and pulls from the merged branch's", async () => {
   const { root, checkout, other, tip } = await merged();
   await merge(other, 'feat/x');
   await git(checkout, 'branch', '--unset-upstream', 'main');
   await git(checkout, 'remote', 'add', 'defunct', join(root, 'absent.git'));
   await git(checkout, 'config', 'branch.main.remote', 'defunct');
 
-  await assert.rejects(
-    cleanUpMerge(checkout, pullRequest(tip), idle),
-    /#7 merged: switched to main and deleted branch feat\/x, but main didn't fast-forward/,
-  );
+  assert.deepEqual(await cleanUpMerge(checkout, pullRequest(tip), idle), {
+    text: '#7 merged: switched to main and pulled, deleted branch feat/x.',
+    cleaned: true,
+  });
 
   assert.equal(await git(checkout, 'branch', '--show-current'), 'main');
+
+  assert.equal(
+    await git(checkout, 'rev-parse', 'HEAD'),
+    await git(other, 'rev-parse', 'HEAD'),
+  );
+
   assert.deepEqual(await branches(checkout), ['main']);
 });
 

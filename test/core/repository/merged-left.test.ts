@@ -216,6 +216,35 @@ test("a pull request that merges while its checkout sits on a base tracking anot
   assert.equal(await git(checkout, 'rev-parse', 'upstream/main'), landed);
 });
 
+test("a checkout on a base that tracks nothing, as a push by commit ID leaves it, pulls from the merged branch's remote", async () => {
+  const { checkout, other, tip } = await merged();
+  await git(checkout, 'switch', 'main');
+  await git(checkout, 'branch', '--unset-upstream', 'main');
+  // no remote is named origin, so a cleanup that assumed one fails
+  await git(checkout, 'remote', 'rename', 'origin', 'up');
+  await merge(other, 'feat/x');
+
+  assert.deepEqual(await cleanUpMerge(checkout, pullRequest(tip), idle), {
+    text: '#7 merged: stayed on main and pulled, deleted branch feat/x.',
+    cleaned: true,
+  });
+
+  assert.equal(
+    await git(checkout, 'rev-parse', 'main'),
+    await git(other, 'rev-parse', 'HEAD'),
+  );
+
+  assert.equal(
+    await git(
+      checkout,
+      'for-each-ref',
+      '--format=%(upstream)',
+      'refs/heads/main',
+    ),
+    '',
+  );
+});
+
 for (const detach of [false, true])
   test(`a checkout on other work keeps its place and loses only the merged branch${detach ? ', detached in a worktree' : ''}`, async () => {
     const { checkout, other, tip } = await merged({}, [], detach);
