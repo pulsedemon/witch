@@ -227,11 +227,14 @@ export function localLookupModel(
     : undefined;
 }
 
-/** the model capacity fallback can give local for this work, or why it can't, with rule set when a saved work rule is why. */
+/**
+ * the model capacity fallback can give local for this work, or why it can't, with rule set when a saved work rule is why.
+ * it never gives local a review: a local reviewer still working at its run limit ends failed, and one failed reviewer stops the round.
+ */
 export function localCapacityModel(
   policy: Policy,
   catalog: Catalog,
-  kind: Work,
+  kind: 'planning' | 'investigation',
   tier: Tier | undefined,
   accounts: Readonly<Record<string, AccountReading>>,
   now: number,
@@ -256,7 +259,7 @@ export function localCapacityModel(
           ? 'no downloaded model can take it without a name. Serve Qwen3.5 4B, since larger models take fallback only once macOS memory pressure drops'
           : `macOS reports memory pressure, and larger models take fallback for ${kind} only once it drops`
         : kind === 'investigation' && tier !== 'strong'
-          ? 'no downloaded model can take it without a name. Serve Qwen3.5 4B for routine investigations, or Qwen4 35B or Laguna for all read-only work'
+          ? 'no downloaded model can take it without a name. Serve Qwen3.5 4B for routine investigations, or Qwen4 35B or Laguna for planning and all investigations'
           : `no downloaded model can take ${tier === 'strong' ? 'strong ' : ''}${kind} without a name. Serve Qwen4 35B or Laguna`,
     };
 
@@ -645,6 +648,11 @@ function placement({
   const installed = retry
     ? available.filter((id) => !retry.used.includes(id))
     : available;
+
+  /** why a retry has nowhere else to go, which no placement reports: it excludes the runtimes the round already used. */
+  const alreadyUsed =
+    retry &&
+    `the round already used ${new Intl.ListFormat('en-GB').format([...new Set(retry.used)])}`;
 
   const evidence = (runtime: string, model: string) => {
     const limits = limitsFor(accounts[runtime], model);
@@ -1114,7 +1122,9 @@ function placement({
           : '';
 
     if (!selected) {
-      const reasons = blocked.join(', ') || 'no other runtime is installed';
+      const reasons =
+        [blocked.join(', '), alreadyUsed].filter(Boolean).join('; ') ||
+        'no other runtime is installed';
 
       return state.out || denial
         ? unable([denial, reasons].filter(Boolean).join('; '))
@@ -1161,11 +1171,11 @@ function placement({
 
   const rule = ruleFor(policy, work);
 
-  const localFallback = (from: string) => {
+  const localFallback = () => {
     if (
       policy.shiftAt === null ||
       work === 'implementation' ||
-      sitOut.includes('local') ||
+      work === 'review' ||
       !installed.includes('local') ||
       !familiarOnly.includes('local') ||
       'refused' in
@@ -1173,9 +1183,9 @@ function placement({
     )
       return;
 
-    const local = place('local', `no hosted capacity for ${from}'s ${work}`);
+    const local = place('local', `no hosted capacity for ${base}'s ${work}`);
 
-    return 'refused' in local ? undefined : { ...local, from };
+    return 'refused' in local ? undefined : { ...local, from: base };
   };
 
   if (rule === 'both') {
@@ -1340,35 +1350,12 @@ function placement({
       (taken ? folded : routes).push(placed);
     }
 
-    // an exhausted seat shifted to a reviewer already on the round still lacks independent coverage
-    const duplicate = folded.find(
-      ({ from }) =>
-        from &&
-        !sitOut.includes(from) &&
-        (refused(accounts[from], ownModels.get(from), now) ||
-          includedPermission(accounts[from], now) === false),
-    );
-
-    const missing = dropped.findIndex(
-      ({ runtime }) =>
-        conversational.includes(runtime) && !sitOut.includes(runtime),
-    );
-
-    const missingSeat = duplicate?.from ?? dropped[missing]?.runtime;
-
-    if (missingSeat) {
-      const local = localFallback(missingSeat);
-
-      if (local) {
-        if (duplicate) folded.splice(folded.indexOf(duplicate), 1);
-        else dropped.splice(missing, 1);
-
-        routes.push(local);
-      }
-    }
-
+    // a retry places and drops nothing when its seat's runtime already reviews in the round
     if (!routes.length)
-      return { refused: dropped.map(({ reason }) => reason).join('; ') };
+      return {
+        refused:
+          dropped.map(({ reason }) => reason).join('; ') || alreadyUsed || '',
+      };
 
     return {
       routes,
@@ -1386,7 +1373,7 @@ function placement({
 
   let placed = place(rule, why);
 
-  if ('refused' in placed && placed.out) placed = localFallback(base) ?? placed;
+  if ('refused' in placed && placed.out) placed = localFallback() ?? placed;
 
   const fallback =
     rule === 'auto' && cheapOut && !lookup ? `; ${cheapOut}` : '';

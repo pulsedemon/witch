@@ -374,7 +374,7 @@ test('a small-only server supports lookups without silently taking a review', ()
   );
 });
 
-test('a low OpenRouter balance keeps both hosted reviewers until a seat runs out', () => {
+test('a low OpenRouter balance keeps both hosted reviewers, and a seat that runs out leaves the other reviewing alone', () => {
   const accounts = {
     claude: { limits: [{ window: '7D', percent: 60, observedAt: now }] },
     codex: { limits: [{ window: '7D', percent: 10, observedAt: now }] },
@@ -417,27 +417,29 @@ test('a low OpenRouter balance keeps both hosted reviewers until a seat runs out
     ['codex', 'opencode'],
   );
 
-  const fallback = askLocal({
+  const alone = askLocal({
     work: 'review',
     accounts: { ...accounts, claude: exhausted },
   });
 
-  assert.ok('routes' in fallback);
+  assert.ok('routes' in alone);
 
   assert.deepEqual(
-    fallback.routes.map((r) => [r.runtime, r.from, r.model]),
-    [
-      ['codex', undefined, 'gpt-6.1-sol'],
-      ['local', 'claude', qwen],
-    ],
+    alone.routes.map((r) => [r.runtime, r.from, r.model]),
+    [['codex', undefined, 'gpt-6.1-sol']],
+  );
+
+  assert.deepEqual(
+    alone.folded?.map((r) => [r.runtime, r.from]),
+    [['codex', 'claude']],
   );
 });
 
-test('only read-only work falls back to LM Studio after all hosted runtimes refuse usage', () => {
+test('only planning and investigations fall back to LM Studio after all hosted runtimes refuse usage', () => {
   const exhausted = { limits: [], exhausted: [{ at: now, balance: null }] };
   const accounts = { claude: exhausted, codex: exhausted, opencode: exhausted };
 
-  for (const work of ['review', 'planning', 'investigation'] as const) {
+  for (const work of ['planning', 'investigation'] as const) {
     const result = askLocal({ work, accounts });
     assert.ok('routes' in result, JSON.stringify(result));
 
@@ -447,14 +449,15 @@ test('only read-only work falls back to LM Studio after all hosted runtimes refu
     );
   }
 
-  assert.ok('refused' in askLocal({ work: 'implementation', accounts }));
+  for (const work of ['review', 'implementation'] as const)
+    assert.ok('refused' in askLocal({ work, accounts }), work);
 
   assert.ok(
     'refused' in
       askLocal({
-        work: 'review',
+        work: 'planning',
         accounts,
-        policy: { ...defaultPolicy, work: { review: 'both' } },
+        policy: { ...defaultPolicy, work: { planning: 'claude' } },
       }),
   );
 });
@@ -477,25 +480,39 @@ test('a public sit-out keeps opencode when it is the only destination for a revi
   );
 });
 
-test('local fills the first eligible dropped seat and only uncovered seats stay dropped', () => {
-  const exhausted = { limits: [], exhausted: [{ at: now, balance: null }] };
-
+test('a review drops the seat of a runtime that ran out and never hands it to local', () => {
   const result = askLocal({
     work: 'review',
-    accounts: { claude: exhausted, codex: exhausted, opencode: exhausted },
-    sitOut: ['claude'],
+    of: { runtime: 'claude', model: 'claude-opus-5-5' },
+    accounts: {
+      codex: { limits: [], exhausted: [{ at: now, balance: null }] },
+      opencode: {
+        limits: [],
+        creditBalance: { amount: '0.77', displayDecimals: 2, observedAt: now },
+      },
+    },
   });
 
   assert.ok('routes' in result);
 
   assert.deepEqual(
     result.routes.map(({ runtime, from }) => [runtime, from]),
-    [['local', 'codex']],
+    [['claude', undefined]],
   );
 
   assert.deepEqual(
     result.dropped?.map(({ runtime }) => runtime),
-    ['claude'],
+    ['codex'],
+  );
+});
+
+test('a seat retry whose own runtime already reviews in the round is refused with the runtimes the round used', () => {
+  assert.deepEqual(
+    askLocal({
+      work: 'review',
+      retry: { seat: 'codex', used: ['codex', 'opencode'] },
+    }),
+    { refused: 'the round already used codex and opencode' },
   );
 });
 
