@@ -112,12 +112,33 @@ export async function statusEnv(
   return (await statusSettings(run, cwd)).env;
 }
 
-export function configEnv(): NodeJS.ProcessEnv {
-  const env = { ...process.env };
+export function configEnv(from = process.env): NodeJS.ProcessEnv {
+  const env = { ...from };
   // GIT_CONFIG redirects git config alone, hiding settings other Git commands use.
   delete env.GIT_CONFIG;
 
   return env;
+}
+
+/** Git's own options that can take their value as the next argument, so that value isn't the subcommand. */
+const valueOptions = new Set([
+  '-C',
+  '-c',
+  '--attr-source',
+  '--config-env',
+  '--git-dir',
+  '--namespace',
+  '--shallow-file',
+  '--work-tree',
+]);
+
+/** `env` for running Git with `args`: a git config run loses GIT_CONFIG, and the hooks other commands run keep it. */
+export function gitEnv(args: string[], env: NodeJS.ProcessEnv) {
+  let i = 0;
+
+  while (args[i]?.startsWith('-')) i += valueOptions.has(args[i]!) ? 2 : 1;
+
+  return args[i] === 'config' ? configEnv(env) : env;
 }
 
 /** without a local clean filter, a working copy that matches the index after filtering can look modified. */

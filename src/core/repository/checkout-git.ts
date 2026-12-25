@@ -20,7 +20,7 @@ import { tryOpenLocked } from '../../persistence/lock.js';
 import { unlessGone } from '../../persistence/json.js';
 import { quote } from '../../shell.js';
 import { escapeRegExp } from '../../regexp.js';
-import { parseStatus, statusArgs } from './repository.js';
+import { configEnv, gitEnv, parseStatus, statusArgs } from './repository.js';
 import type { Repository, Run } from './repository.js';
 import { branchInOperation } from './branch-operations.js';
 import { checkoutFiles } from './checkout-recovery.js';
@@ -41,7 +41,7 @@ export const gitIn = (
           cwd,
           timeout: 60_000,
           env: {
-            ...env,
+            ...gitEnv(args, env),
             GIT_TERMINAL_PROMPT: '0',
             ...(locale && { LC_ALL: locale }),
           },
@@ -338,8 +338,7 @@ function silentHooks(entries: string[]) {
 }
 
 async function effectiveConfig(git: Git) {
-  const env = { ...process.env };
-  delete env.GIT_CONFIG;
+  const env = configEnv();
   const readConfig = gitIn(git.cwd, git.signal, undefined, env);
 
   const entries = (

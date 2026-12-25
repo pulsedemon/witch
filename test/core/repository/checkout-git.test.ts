@@ -62,6 +62,33 @@ test('only numeric Git exit 1 becomes the absent value', async () => {
     );
 });
 
+test("with GIT_CONFIG redirected, git config after Git's own options reads the repository's config, and a command after an option's value keeps the redirect", async (t) => {
+  // the fixture's git inherits GIT_CONFIG, which would send the setup's writes elsewhere
+  vi.stubEnv('GIT_CONFIG', undefined);
+
+  t.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const root = await scratch('witch-config-redirect-');
+  await git(root, 'init');
+  await git(root, 'config', 'witch.probe', 'repository');
+  await git(root, 'config', 'alias.probe', '!printf %s "$GIT_CONFIG"');
+  const redirected = join(root, 'redirected');
+  await writeFile(redirected, '[witch]\n\tprobe = redirected\n');
+  vi.stubEnv('GIT_CONFIG', redirected);
+  const run = gitIn(root);
+
+  for (const options of [
+    ['--no-replace-objects'],
+    ['-c', 'core.quotePath=false'],
+    ['-C', '.'],
+  ])
+    assert.equal(await run(...options, 'config', 'witch.probe'), 'repository');
+
+  assert.equal(await run('--namespace', 'config', 'probe'), redirected);
+});
+
 for (const mode of ['ahead', 'behind', 'annotated tag'])
   test(`fastForward checkpoints HEAD when the base is ${mode}`, async () => {
     const { checkout, other } = await merged();
