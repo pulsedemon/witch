@@ -245,3 +245,255 @@ test('a phase transfer refuses a reply-like direction whose question is gone', (
 
   assert.equal(transcriptContext(rows, 400, undefined, undefined, true), '');
 });
+
+const rebuilt =
+  'The previous runtime could not summarize, so Witch rebuilt this from the conversation transcript.';
+
+const leftOut =
+  " Agent replies and tool output from the oldest exchanges did not fit and are omitted, leaving only the user's directions from them.";
+
+test('a phase transfer leaves out an answer from before its task that does not fit', () => {
+  const rows = [
+    { ...items[0]!, id: 'u1', text: 'Explain the cache' },
+    { ...items[1]!, id: 'a1', text: 'x'.repeat(500) },
+    { ...items[0]!, id: 'u2', text: 'Plan the store migration' },
+    { ...items[1]!, id: 'a2', text: 'Migrate in place?' },
+    { ...items[0]!, id: 'u3', text: 'yes' },
+  ];
+
+  const transfer = (origin: string | undefined, budget = 300) =>
+    transcriptContext(rows, budget, undefined, undefined, true, origin);
+
+  assert.equal(
+    transfer('u2'),
+    [
+      rebuilt + leftOut,
+      'User: Explain the cache',
+      'User: Plan the store migration',
+      'claude: Migrate in place?',
+      'User: yes',
+    ].join('\n\n'),
+  );
+
+  const whole = transfer('u2', 800);
+  assert.match(whole, /x{500}/);
+  assert.doesNotMatch(whole, /omitted/);
+
+  // no recorded start, a row the context lacks and a reply all leave every answer in the task
+  for (const origin of [undefined, 'gone', 'u3'])
+    assert.equal(transfer(origin), '');
+});
+
+test("a phase transfer refuses when its task's own answers do not fit", () => {
+  const rows = [
+    { ...items[0]!, id: 'u1', text: 'Explain the cache' },
+    { ...items[1]!, id: 'a1', text: 'It is warmed on boot.' },
+    { ...items[0]!, id: 'u2', text: 'Plan the store migration' },
+    { ...items[1]!, id: 'a2', text: 'x'.repeat(500) },
+  ];
+
+  assert.equal(
+    transcriptContext(rows, 300, undefined, undefined, true, 'u2'),
+    '',
+  );
+});
+
+test('a phase transfer never carries part of an earlier exchange', () => {
+  const rows = [
+    { ...items[0]!, id: 'u1', text: 'Scope the deploy' },
+    {
+      ...items[1]!,
+      id: 'a1',
+      text: 'Production is in scope. ' + 'y'.repeat(300),
+    },
+    { ...items[1]!, id: 'a2', text: 'Correction: staging only.' },
+    { ...items[0]!, id: 'u2', text: 'List the files' },
+    { ...items[1]!, id: 'a3', text: 'Listed' },
+    { ...items[0]!, id: 'u3', text: 'Plan the cache' },
+  ];
+
+  const transfer = (budget: number) =>
+    transcriptContext(rows, budget, undefined, undefined, true, 'u3');
+
+  assert.match(
+    transfer(800),
+    /Production is in scope\..*staging only.*Listed/s,
+  );
+
+  // the correction alone would fit, and so does the newer exchange
+  const context = transfer(200);
+  assert.match(context, /claude: Listed/);
+  assert.doesNotMatch(context, /Production is in scope|staging only/);
+});
+
+test('a phase transfer leaves out every exchange before one that does not fit', () => {
+  const rows = [
+    { ...items[0]!, id: 'u1', text: 'Scope the deploy' },
+    { ...items[1]!, id: 'a1', text: 'Production is in scope.' },
+    { ...items[0]!, id: 'u2', text: 'Recheck the scope' },
+    {
+      ...items[1]!,
+      id: 'a2',
+      text: 'Correction: staging only. ' + 'y'.repeat(300),
+    },
+    { ...items[0]!, id: 'u3', text: 'Plan the cache' },
+  ];
+
+  assert.equal(
+    transcriptContext(rows, 200, undefined, undefined, true, 'u3'),
+    [
+      rebuilt + leftOut,
+      'User: Scope the deploy',
+      'User: Recheck the scope',
+      'User: Plan the cache',
+    ].join('\n\n'),
+  );
+});
+
+test('a phase transfer carries an earlier approval only with the exchange it answers', () => {
+  const rows = [
+    { ...items[1]!, id: 'q', text: 'Deploy to production?' },
+    {
+      ...items[1]!,
+      id: 'c',
+      text: 'Correction: The plan is to deploy to staging only.',
+    },
+    { ...items[0]!, id: 'u1', text: 'approved' },
+    { ...items[0]!, id: 'u2', text: 'Review the release notes' },
+  ];
+
+  const transfer = (budget: number) =>
+    transcriptContext(rows, budget, undefined, undefined, true, 'u2');
+
+  assert.match(
+    transfer(400),
+    /Deploy to production\?.*staging only\..*User: approved.*Review the release notes/s,
+  );
+
+  // the question and the approval would fit without the correction
+  assert.equal(
+    transfer(130),
+    [rebuilt + leftOut, 'User: Review the release notes'].join('\n\n'),
+  );
+});
+
+test('a phase transfer keeps a plan and its approval together across an agent-requested command', () => {
+  const rows = [
+    { ...items[0]!, id: 'u1', text: 'Plan only' },
+    {
+      ...items[1]!,
+      id: 'a1',
+      text: 'Plan: keep the cache step last ' + 'x'.repeat(300),
+    },
+    { ...items[0]!, id: 'c', title: 'Review', text: '/review src/cache.ts' },
+    { ...items[0]!, id: 'u2', text: 'approved' },
+    { ...items[0]!, id: 'u3', text: 'Plan the logs' },
+  ];
+
+  const transfer = (budget: number) =>
+    transcriptContext(rows, budget, undefined, undefined, true, 'u3');
+
+  assert.match(transfer(800), /keep the cache step last.*User: approved/s);
+
+  assert.equal(
+    transfer(200),
+    [rebuilt + leftOut, 'User: Plan only', 'User: Plan the logs'].join('\n\n'),
+  );
+});
+
+test('a phase transfer keeps the directions of an earlier reply whose question is left out', () => {
+  const rows = [
+    { ...items[0]!, id: 'u0', text: 'List the files' },
+    { ...items[1]!, id: 'a0', text: 'Listed' },
+    { ...items[0]!, id: 'u1', text: 'Update the changelog' },
+    {
+      ...items[1]!,
+      id: 'a1',
+      text: 'Keep the current format? ' + 'x'.repeat(300),
+    },
+    { ...items[0]!, id: 'u2', text: 'Yes, keep the changelog format.' },
+    { ...items[0]!, id: 'u3', text: 'Plan the release' },
+  ];
+
+  const transfer = (budget: number) =>
+    transcriptContext(rows, budget, undefined, undefined, true, 'u3');
+
+  const directions = [
+    rebuilt + leftOut,
+    'User: List the files',
+    'User: Update the changelog',
+    'User: keep the changelog format.',
+    'User: Plan the release',
+  ].join('\n\n');
+
+  // with their separators the four directions take 108 characters and main keeps 2 spare
+  assert.equal(transfer(109), '');
+  assert.equal(transfer(110), directions);
+  // the question takes 335 more and the assent 5
+  assert.equal(transfer(447), directions);
+  const answered = transfer(448);
+  assert.match(answered, /Keep the current format\?.*User: Yes, keep/s);
+  assert.doesNotMatch(answered, /claude: Listed/);
+  // the oldest answer takes the last 16
+  assert.doesNotMatch(transfer(463), /claude: Listed/);
+  const whole = transfer(464);
+
+  assert.match(
+    whole,
+    /claude: Listed.*Keep the current format\?.*User: Yes, keep/s,
+  );
+
+  assert.doesNotMatch(whole, /omitted/);
+});
+
+test('a phase transfer with a task start still drops an earlier answer whose question cannot travel', () => {
+  const rows = [
+    { ...items[1]!, id: 'r', reportRun: 'worker', text: 'Approve?' },
+    { ...items[0]!, id: 'u1', text: 'yes' },
+    { ...items[0]!, id: 'u2', text: 'Write a plan for the cache' },
+  ];
+
+  const context = transcriptContext(
+    rows,
+    400,
+    undefined,
+    undefined,
+    true,
+    'u2',
+  );
+
+  assert.match(context, /Write a plan for the cache/);
+  assert.doesNotMatch(context, /User: yes|omitted/);
+});
+
+test('a phase transfer fills tool output from its task and none from an exchange it leaves out', () => {
+  const rows = [
+    { ...items[0]!, id: 'u1', text: 'Explain the cache' },
+    { ...items[2]!, id: 't1', text: 'old output' },
+    { ...items[1]!, id: 'a1', text: 'x'.repeat(500) },
+    { ...items[0]!, id: 'u2', text: 'Plan the store migration' },
+    { ...items[2]!, id: 't2', text: 'first ' + 'o'.repeat(300) },
+    { ...items[2]!, id: 't3', text: 'second ' + 'o'.repeat(300) },
+    { ...items[2]!, id: 't4', text: 'new output' },
+    { ...items[1]!, id: 'a2', text: 'Switching' },
+  ];
+
+  const context = transcriptContext(
+    rows,
+    300,
+    undefined,
+    undefined,
+    true,
+    'u2',
+  );
+
+  assert.ok(
+    context.startsWith(
+      `${rebuilt}${leftOut} Some transcript rows are omitted.\n\n`,
+    ),
+  );
+
+  assert.match(context, /new output/);
+  assert.match(context, /second o+ \[truncated\]/);
+  assert.doesNotMatch(context, /old output|first/);
+});
