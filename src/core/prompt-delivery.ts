@@ -1147,12 +1147,10 @@ export class PromptDelivery {
         if (this.backgroundFirst) {
           if (!this.backgroundSwitchReady()) return;
 
-          if (!(await this.runtimes.continueBackground())) {
-            // a switch that cleared without publishing left the queue's ownership stale
-            this.host.publish({});
-
+          if (
+            !(await this.runAutomatic(() => this.runtimes.continueBackground()))
+          )
             return;
-          }
 
           if (this.host.halted()) return;
 
@@ -1340,7 +1338,7 @@ export class PromptDelivery {
     return { delivered, result };
   }
 
-  /** an automatic turn's admission and reconciliation run at idle, so the flag marks what the phase doesn't. */
+  /** an automatic turn's admission and reconciliation and a usage switch's checkout checks run at idle, so the flag marks what the phase doesn't. */
   private runAutomatic(run: () => Promise<boolean>): Promise<boolean> {
     this.host.publish({ automatic: true });
 

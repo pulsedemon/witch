@@ -161,6 +161,8 @@ export class Coordinator {
   private readonly pullRequestHost = {
     record: () => this.record,
     coordination: () => this.coordination,
+    ready: () => this.delivery.automaticTurnReady(),
+    queued: () => !!this.snapshot.queue.length,
     notice: this.noticeWhileOpen,
     changed: () => this.delivery.drainAfter(),
     retain: (id: string, context: readonly string[]) =>
@@ -171,7 +173,7 @@ export class Coordinator {
   readonly feedback = new FeedbackController({
     ...this.pullRequestHost,
     ready: () =>
-      this.delivery.automaticTurnReady() &&
+      this.pullRequestHost.ready() &&
       !this.delivery.answerReady() &&
       !this.repair.ready(),
     save: () => this.save(),
@@ -179,18 +181,11 @@ export class Coordinator {
   });
   readonly repair = new PullRequestRepair({
     ...this.pullRequestHost,
-    ready: () => this.delivery.automaticTurnReady(),
-    queued: () => !!this.snapshot.queue.length,
     run: (repair, refused) => this.turns.repairPullRequest(repair, refused),
   });
   readonly merges = new MergeContinuation({
-    record: () => this.record,
-    coordination: () => this.coordination,
-    ready: () => this.delivery.automaticTurnReady(),
-    queued: () => !!this.snapshot.queue.length,
+    ...this.pullRequestHost,
     canRelease: () => !taskActivity(this.snapshot).running,
-    notice: this.noticeWhileOpen,
-    changed: () => this.delivery.drainAfter(),
     run: (merge) => this.turns.continueAfterMerge(merge),
   });
   private readonly sessionHost = {
@@ -610,15 +605,12 @@ export class Coordinator {
   draft = (id: string, text: string): void => this.composer.draft(id, text);
 
   reserveSource(): () => void {
-    if (
-      this.snapshot.sourceReserved ||
-      this.task ||
-      this.closed ||
-      this.snapshot.phase !== 'idle'
-    )
+    const { sourceReserved, phase, nativeRunning } = this.snapshot;
+
+    if (sourceReserved || this.task || this.closed || phase !== 'idle')
       throw new Refusal('The source is busy');
 
-    this.reservationStart = !this.snapshot.nativeRunning && this.nativeStarts;
+    this.reservationStart = !nativeRunning && this.nativeStarts;
     this.publish({ sourceReserved: true });
     let released = false;
 
@@ -1005,10 +997,10 @@ export class Coordinator {
     return this.pauses.held;
   }
 
-  cleaning<T>(work: CleanupWork<T>) {
+  cleaning<T>(work: CleanupWork<T>, cleaningTitle?: Snapshot['cleaningTitle']) {
     let result: T;
 
-    return this.operate('cleaning', async () => {
+    return this.operate({ phase: 'cleaning', cleaningTitle }, async () => {
       result = await this.cleanupStops.run(this.cancelled, (signal, closing) =>
         work(signal, this.store, closing),
       );
@@ -1025,6 +1017,7 @@ export class Coordinator {
         signal,
         closing,
         notice: this.notice,
+        rebuilding: () => this.publish({ cleaningTitle: 'rebuilding' }),
         installNotice: this.installNotice,
       }),
     );
@@ -1326,11 +1319,14 @@ export class Coordinator {
   }
 
   private async operate(
-    phase: Phase,
+    activity: Phase | Pick<Snapshot, 'phase' | 'cleaningTitle'>,
     operation: () => Promise<unknown>,
     expected: 'idle' | 'recovery' = 'idle',
     run?: number,
   ): Promise<void> {
+    const { phase, cleaningTitle } =
+      typeof activity === 'string' ? { phase: activity } : activity;
+
     if (phase !== 'switching') this.requireFreeSource();
 
     if (this.snapshot.phase !== expected) {
@@ -1353,7 +1349,7 @@ export class Coordinator {
 
     if (expected === 'idle' && phase !== 'cleaning') this.turnFailed = false;
 
-    this.publish({ phase, error: undefined });
+    this.publish({ phase, cleaningTitle, error: undefined });
 
     this.task = (async () => {
       let failure: unknown;

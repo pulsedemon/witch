@@ -19,6 +19,7 @@ import { Coordinator } from './core/coordinator.js';
 import { SessionCoordination } from './core/coordination/coordination.js';
 import { StartupTiming } from './core/startup-timing.js';
 import { JobWatch, jobCheckpointSchema } from './core/jobs/jobs.js';
+import { watchUpstream } from './core/repository/branch-upstream.js';
 import { watchBuild } from './core/repository/build-watch.js';
 import { watchMerges } from './core/repository/merge-watch.js';
 import { watchConflicts } from './core/repository/pr-repair.js';
@@ -234,7 +235,7 @@ export async function runWitch(
     coordinator,
     policy,
     (deadline) => coordination.routingDemand(deadline),
-    checkConnections,
+    (lookup) => checkConnections(undefined, lookup),
     undefined,
     checkLaunch,
   );
@@ -294,6 +295,7 @@ export async function runWitch(
   const stopClaimed = watchClaimed(repository, coordinator, process.cwd());
   const stopMerges = watchMerges(repository, coordinator, install);
   const stopConflicts = watchConflicts(repository, coordinator);
+  const stopUpstream = watchUpstream(repository, coordinator, process.cwd());
   coordinator.merges.setRead((url) => repository.closingIssues(url));
 
   coordinator.merges.setStatus((url, signal) =>
@@ -421,6 +423,7 @@ export async function runWitch(
   stopMerges();
   build?.close();
   stopConflicts();
+  stopUpstream();
   stopFeedback();
   stopClaimed();
   stopCoordinationRepository();

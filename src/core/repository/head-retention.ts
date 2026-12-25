@@ -1,4 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { z } from 'zod';
 import { errorMessage } from '../../errors.js';
 import {
   configValue,
@@ -6,6 +7,7 @@ import {
   unlessExit1,
 } from './checkout-git.js';
 import type { Git } from './checkout-git.js';
+import type { MergeCleanup } from './merged.js';
 import { runCommand } from './command.js';
 import { gitHubRepository } from './pull-requests.js';
 import type { PullRequest } from './pull-requests.js';
@@ -112,7 +114,7 @@ export const deleting = ({ mergedAt }: PullRequest) =>
 export const waitForHeadDeletion = (signal?: AbortSignal) =>
   delay(2000, undefined, { signal }).catch(() => signal?.throwIfAborted());
 
-function matchesGitHub(url: string, request: PullRequest): boolean {
+export function matchesGitHub(url: string, request: PullRequest): boolean {
   const github = gitHubRepository(request.url);
   const scp = /^(?:[^@/:\s]+@)?([^/:\s]+):([^/][^?#\s]*)$/.exec(url);
   const address = scp ? `ssh://${scp[1]}/${scp[2]}` : url;
@@ -166,26 +168,29 @@ export async function keepsBaseTracking(
 export async function deletePullRequestBranch(
   git: Git,
   request: PullRequest,
-  binding?: BaseTracking,
+  { baseTracking: binding, retained }: MergeCleanup,
 ): Promise<string | undefined> {
-  let reason = `${request.branch} is a symbolic ref`;
+  let reason = retained
+    ? 'its upstream changed'
+    : `${request.branch} is a symbolic ref`;
 
   const deleted = await deleteDirectBranch(
     git,
     request.branch,
     request.commit,
-    binding &&
-      (async () => {
-        reason = 'its base tracking changed';
+    binding
+      ? async () => {
+          reason = 'its base tracking changed';
 
-        return keepsBaseTracking(git, request, binding);
-      }),
+          return keepsBaseTracking(git, request, binding);
+        }
+      : retained,
   );
 
   return deleted ? undefined : reason;
 }
 
-export async function baseHeadProblem(
+async function baseHeadProblem(
   git: Git,
   request: PullRequest,
   cwd: string,
@@ -229,4 +234,120 @@ export async function baseHeadProblem(
 
     await waitForHeadDeletion(signal);
   }
+}
+
+/** an ancestor of the merged base can still have an open pr against another base. */
+export async function canPrune(
+  git: Git,
+  request: PullRequest,
+  remote: BaseTracking,
+  name: string,
+  head: string,
+  upstream: string,
+) {
+  if ((await git('rev-parse', '--verify', upstream)) !== head) return false;
+
+  return !(await hasOpenPullRequest(git, request, remote, name));
+}
+
+export type HeadCheck = HeadRemote | { baseTracking: true; reason?: string };
+
+export async function checkBaseHead(
+  git: Git,
+  request: PullRequest,
+  progress: MergeCleanup,
+  signal?: AbortSignal,
+  wait = false,
+): Promise<Extract<HeadCheck, { baseTracking: true }>> {
+  return {
+    baseTracking: true,
+    reason: await baseHeadProblem(
+      git,
+      request,
+      progress.cwd!,
+      progress.baseTracking!,
+      signal,
+      wait,
+    ),
+  };
+}
+
+export class RetryHeadLookup extends Error {}
+
+export async function sharedHeadProblem(
+  git: Git,
+  request: PullRequest,
+  remote: BaseTracking,
+) {
+  try {
+    if (await hasOpenPullRequest(git, request, remote, request.branch))
+      return request.branch + ' still heads an open pull request';
+  } catch (error) {
+    git.signal?.throwIfAborted();
+
+    throw new RetryHeadLookup(
+      'could not check for open pull requests: ' + errorMessage(error),
+      { cause: error },
+    );
+  }
+
+  return undefined;
+}
+
+async function hasOpenPullRequest(
+  git: Git,
+  request: PullRequest,
+  remote: BaseTracking,
+  name: string,
+) {
+  if (!matchesGitHub(remote.url, request)) return false;
+
+  const github = gitHubRepository(request.url)!;
+
+  const { stdout } = await runCommand(
+    'gh',
+    [
+      'api',
+      '--hostname',
+      github.host,
+      '--method',
+      'GET',
+      `repos/${github.repository}/pulls`,
+      '-f',
+      'state=open',
+      '-f',
+      `head=${github.repository.split('/')[0]}:${name}`,
+      '--paginate',
+      '--slurp',
+    ],
+    { cwd: git.cwd, timeout: 30_000, signal: git.signal },
+  );
+
+  const pull = z.object({
+    head: z.object({
+      ref: z.string(),
+      repo: z.object({ full_name: z.string() }),
+    }),
+  });
+
+  const pages = z.array(z.array(pull)).min(1).parse(JSON.parse(stdout));
+
+  return pages
+    .flat()
+    .some(
+      ({ head }) =>
+        head.ref === name &&
+        head.repo.full_name.toLowerCase() === github.repository.toLowerCase(),
+    );
+}
+
+interface HeadRemote {
+  upstream?: string;
+  tracking?: string;
+  merges?: string;
+  /** a same-repository, non-default head can be cleaned up while its remote tip is unchanged */
+  eligible: boolean;
+  /** why the retention policy couldn't be read */
+  unread: string;
+  problem?: string;
 }

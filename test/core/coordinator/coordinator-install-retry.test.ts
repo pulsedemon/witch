@@ -18,6 +18,7 @@ import {
 } from '../../../src/core/repository/install-refresh.js';
 import { watchMerges } from '../../../src/core/repository/merge-watch.js';
 import type { MergeCleanup } from '../../../src/core/repository/merged.js';
+import { watchTerminal } from '../../../src/ui/terminal/terminal.js';
 import { FixtureAgent, TurnGate } from '../../fixtures/agent.js';
 import {
   activity,
@@ -673,17 +674,52 @@ test('an explicit prompt submitted during a retry after a failed turn runs when 
   assert.deepEqual(coordinator.snapshot.queue, []);
 });
 
+function recordTitles(coordinator: Coordinator, register: RegisterCleanup) {
+  const titles: string[] = [];
+
+  register(
+    watchTerminal(coordinator, undefined, (data) => {
+      if (data.startsWith('\u001b]2;Witch | '))
+        titles.push(data.split(' | ')[1]!);
+    }),
+  );
+
+  return titles;
+}
+
+test('resumed cleanup without a refresh keeps the cleaning title until idle', async (t) => {
+  const { coordinator, tip, install } = await watched(t.onTestFinished);
+  const titles = recordTitles(coordinator, t.onTestFinished);
+
+  await coordinator.cleanUpMerge(pullRequest(tip), install, {
+    result: { cleaned: false, text: 'already reported' },
+  });
+
+  assert.deepEqual(titles, ['idle', 'cleaning', 'idle']);
+});
+
 test('an install fetch failure at merge time leaves the conversation ready to retry', async (t) => {
   const { coordinator, tip, install, calls, fire } = await watched(
     t.onTestFinished,
   );
 
+  const titles = recordTitles(coordinator, t.onTestFinished);
   await git(install, 'config', 'remote.origin.uploadpack', 'false');
   assert.equal(await coordinator.cleanUpMerge(pullRequest(tip), install), true);
   assert.equal(coordinator.snapshot.error, undefined);
   assert.match(notices(coordinator).at(-1)!, /Witch will retry the fetch\./);
   const initial = notices(coordinator);
   await fire();
+
+  assert.deepEqual(titles, [
+    'idle',
+    'cleaning',
+    'rebuilding',
+    'idle',
+    'rebuilding',
+    'idle',
+  ]);
+
   const lock = await locks.tryOpenLocked(install, constants.O_RDONLY);
   assert.ok(lock);
 

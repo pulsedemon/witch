@@ -216,7 +216,9 @@ export function watchTerminal(
 
     const status = snapshot.requests.length
       ? 'waiting'
-      : sessionStatus(snapshot);
+      : snapshot.phase === 'cleaning' && snapshot.cleaningTitle
+        ? snapshot.cleaningTitle
+        : sessionStatus(snapshot);
 
     const next = bounded(
       `Witch | ${status}${conversation ? ` | ${taskName()}` : ''}`,

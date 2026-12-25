@@ -1,7 +1,12 @@
 import { nativeExecutable } from '../../agents/executable.js';
 import { checkLocalConnection } from '../../agents/local/connection.js';
+import { coldRefusals } from '../../agents/local/load.js';
 import { localHost, type MemoryPressure } from '../../agents/local/host.js';
-import { localFamilies, localServer } from '../../agents/local/models.js';
+import {
+  localFamilies,
+  localListWait,
+  localServer,
+} from '../../agents/local/models.js';
 import {
   checkOpencodeConnection,
   opencodeConnected,
@@ -61,15 +66,21 @@ const familiarOnlyRuntimes: readonly FamiliarOnlyRuntime[] = [
 export interface Connections {
   readonly opencode?: boolean;
   readonly local?: readonly string[];
+  /** why a launch would refuse a listed model, loaded instances and cold launch alike, which only the automatic cheap lookup avoids. */
+  readonly localRefused?: Readonly<Record<string, string>>;
   readonly localPressure?: MemoryPressure;
 }
 
+/** `lookup` asks for the cold launch check that only an automatic cheap investigation reads. */
 export async function checkConnections(
   signal?: AbortSignal,
+  lookup = true,
 ): Promise<Connections> {
   // Give the optional probe its own budget starting alongside discovery.
   const deadline = AbortSignal.timeout(500);
   const wait = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  // discovery and the cold-launch check share one budget, so a stalled CLI can't hold back the OpenRouter result
+  const budget = AbortSignal.timeout(localListWait);
 
   const pressure = interruptibleRead(
     () => localHost.pressure(wait),
@@ -78,12 +89,32 @@ export async function checkConnections(
 
   const [opencode, local] = await Promise.all([
     checkOpencodeConnection(signal).catch(() => false),
-    checkLocalConnection(signal).catch(() => []),
+    checkLocalConnection(signal).catch(() => ({
+      models: [],
+      refused: {},
+      cold: [],
+    })),
   ]);
 
-  const localPressure = local?.length ? await pressure : undefined;
+  const localPressure = local?.models.length ? await pressure : undefined;
 
-  return { opencode, local, localPressure };
+  const cold =
+    lookup && localPressure === 'normal'
+      ? (local?.cold.filter((id) => id === localFamilies.coder) ?? [])
+      : [];
+
+  return {
+    opencode,
+    local: local?.models,
+    localRefused: local && {
+      ...local.refused,
+      ...(await coldRefusals(
+        cold,
+        signal ? AbortSignal.any([signal, budget]) : budget,
+      )),
+    },
+    localPressure,
+  };
 }
 
 /** OpenRouter remembers a positive check. LM Studio may have stopped or changed models since the last one. */
@@ -188,6 +219,7 @@ export function routingView(
 
   const catalog: Catalog = {
     localPressure: connected.localPressure,
+    localRefused: connected.localRefused,
     models: [
       ...snapshot.models,
       ...familiarOnly.flatMap(({ id: agent, models }) =>

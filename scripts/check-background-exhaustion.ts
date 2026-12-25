@@ -567,7 +567,7 @@ export async function runCase(
       coordinator,
       await DelegationStore.open(join(directory, 'state', 'delegation')),
       (deadline) => coordination!.routingDemand(deadline),
-      checkConnections,
+      (lookup) => checkConnections(undefined, lookup),
     );
 
     unsubscribe = coordinator.subscribe(() => {
