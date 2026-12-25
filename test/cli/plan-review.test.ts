@@ -174,7 +174,7 @@ for (const runtime of ['claude', 'codex', 'opencode', 'local'] as const) {
           (await readFile(join(checkout, 'studio-calls'), 'utf8'))
             .trim()
             .split('\n'),
-          ['GET /api/v1/models', 'GET /api/v1/models'],
+          ['GET /api/v1/models', 'POST /api/v1/chat', 'GET /api/v1/models'],
         );
       }
 
@@ -224,7 +224,12 @@ for (const runtime of ['claude', 'codex', 'opencode', 'local'] as const) {
         (await readFile(join(checkout, 'studio-calls'), 'utf8'))
           .trim()
           .split('\n'),
-        Array(3).fill('GET /api/v1/models'),
+        [
+          'GET /api/v1/models',
+          'POST /api/v1/chat',
+          'GET /api/v1/models',
+          'GET /api/v1/models',
+        ],
       );
     else assert.equal(json.writeJson, write);
 
@@ -528,7 +533,11 @@ for (const replaceOnRead of [1, 2, 3] as const) {
       (await readFile(join(admitted, 'studio-calls'), 'utf8'))
         .trim()
         .split('\n'),
-      Array(replaceOnRead).fill('GET /api/v1/models'),
+      [
+        'GET /api/v1/models',
+        'POST /api/v1/chat',
+        ...Array(replaceOnRead - 1).fill('GET /api/v1/models'),
+      ],
     );
 
     if (replaceOnRead === 1) {

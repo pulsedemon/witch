@@ -79,6 +79,9 @@ globalThis.fetch = async (input, init) => {
 
   if (mode === 'shared') return Response.json(await exchange(call));
 
+  // the refresh of a warm instance's idle timer.
+  if (call === 'POST /api/v1/chat') return Response.json({ output: [] });
+
   if (call !== 'GET /api/v1/models')
     throw new Error(`Unexpected LM Studio request: ${call}`);
 
