@@ -1097,7 +1097,9 @@ export class TurnRunner {
       for (const item of unreadRows(this.host.snapshot().items, shown, result))
         this.host.display({ ...item, text: '', images: [], unread: true });
 
-      if (result.inputUnsent) this.retain(conversation.id, sentContext);
+      // an unread reply to a command stays sent, so only the context receipt gives its context back
+      if (result.inputUnsent || result.contextUnread)
+        this.retain(conversation.id, sentContext);
 
       this.retain(conversation.id, result.unreadContext);
 
