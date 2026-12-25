@@ -85,7 +85,7 @@ export async function fixture(
     : await opencodeHome(options.mode === 'no-key' ? [] : undefined);
 
   const server = join(root, 'opencode.mjs');
-  await copyFile(new URL('../fixtures/opencode.mjs', import.meta.url), server);
+  await copyFile(new URL('./opencode.mjs', import.meta.url), server);
   const executable = join(root, 'opencode');
 
   await writeFile(
