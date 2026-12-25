@@ -547,7 +547,12 @@ const unsaved = 'memory notes were left unsaved';
 const unpublished = async () => assert.fail('memory was published');
 
 const unsettled: [string, string, ...Parameters<typeof turns>][] = [
-  ['a stop', 'a stop was asked', { cancelled: () => true }, unpublished],
+  [
+    'a stop that also failed the turn',
+    'a stop was asked',
+    { cancelled: () => true, halted: () => true },
+    unpublished,
+  ],
   [
     'an error',
     'a failure or error is unresolved',
