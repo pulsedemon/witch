@@ -71,6 +71,9 @@ const choiceSchema = z.object({
 
 export const reviewDeclinesBytes = 64 * 1024;
 export const outgoingPatchBytes = 512 * 1024;
+/** how long a chooser's ranking is offered to later choosers, from its save. */
+export const rankingLifetime = 30 * 60_000;
+export const runnersUpLimit = 30;
 
 const patch = (label: string) =>
   z
@@ -160,6 +163,10 @@ export const coordinationActionSchema = z.discriminatedUnion('kind', [
     kind: z.literal('recommend'),
     selection: z.string().uuid(),
     input: claimInputSchema,
+    runnersUp: z
+      .array(z.string())
+      .max(runnersUpLimit, `Rank at most ${runnersUpLimit} runners-up.`)
+      .optional(),
   }),
   z.object({
     kind: z.literal('cancel-selection'),

@@ -32,6 +32,7 @@ export const cliOptions = {
   'cancel-selection': { type: 'string' },
   recommend: { type: 'string' },
   selection: { type: 'string' },
+  'runner-up': { type: 'string', multiple: true },
   ask: { type: 'string' },
   answer: { type: 'string' },
   message: { type: 'string' },
