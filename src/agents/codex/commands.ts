@@ -41,8 +41,6 @@ interface Command {
   interrupted?: boolean;
   done?: boolean;
   exited?: boolean;
-  /** Witch asked Codex to terminate it. */
-  terminating?: boolean;
   command?: BackgroundCommand;
   line: MarkerLine;
   familiars: FamiliarSlot[];
@@ -208,16 +206,7 @@ export class CodexCommands {
         );
       }
 
-      // the brew keeps its native result until Witch asks for its termination: a shell can exit by itself while close still lists it
-      this.publish(
-        entry,
-        entry.terminating
-          ? 'stopped'
-          : item.status === 'completed'
-            ? 'completed'
-            : 'failed',
-      );
-
+      this.publish(entry, item.status === 'completed' ? 'completed' : 'failed');
       // the parent reads a real exit from Codex's record, and once read its process id can be reused.
       // codex never lists an exited record, so skipping terminal collection also spares a list read
       entry.exited = typeof item.exitCode === 'number' && item.exitCode >= 0;
@@ -392,8 +381,6 @@ export class CodexCommands {
   private async terminate(entry: Command): Promise<void> {
     // a real exit can be recorded while the list read is pending; its record is the parent's to read
     if (!(await this.listed(entry)) || this.stopped || entry.exited) return;
-
-    entry.terminating = true;
 
     const result = await this.rpc.request(
       'thread/backgroundTerminals/terminate',
