@@ -7,8 +7,21 @@ import assert from 'node:assert/strict';
 import { harness } from '../../fixtures/review-harness.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { models } from '../../fixtures/coordinator-exhaustion.js';
+import { reportsModel } from '../../../src/core/runtime/models.js';
+import { selectedModel } from '../../../src/core/runtime/selection.js';
+import type { AgentSession } from '../../../src/agents/types.js';
 
-async function setup(t: TestContext, startCodex = false, realMemory = false) {
+async function setup(
+  t: TestContext,
+  startCodex = false,
+  realMemory = false,
+  /** `long` starts on a manual `[1m]` pick that the fixture reports bare, with the 1M window it runs on unless `window` says otherwise. */
+  {
+    long = false,
+    on = 'executor',
+    window = long ? 1_000_000 : 200000,
+  }: { long?: boolean; on?: 'executor' | 'planner'; window?: number } = {},
+) {
   const listed = (ids: string[]) =>
     models(ids).map((m) => ({
       ...m,
@@ -23,7 +36,7 @@ async function setup(t: TestContext, startCodex = false, realMemory = false) {
 
   const h = await harness(
     t,
-    { usage: { account, contextWindow: 200000 } },
+    { usage: { account, contextWindow: window } },
     realMemory ? coordinationFixture : undefined,
   );
 
@@ -52,7 +65,8 @@ async function setup(t: TestContext, startCodex = false, realMemory = false) {
   const planner = agent === codex ? astra : fable,
     executor = agent === codex ? sol : sonnet;
 
-  await c.selectModel({ agent: agent.id, id: executor });
+  const start = on === 'planner' ? planner : executor;
+  await c.selectModel({ agent: agent.id, id: long ? start + '[1m]' : start });
   await c.send('setup');
   c.accountUsage.report('claude', account);
   c.accountUsage.report('codex', ca);
@@ -69,13 +83,15 @@ for (const mode of [
   'pressure',
   'replan',
   'codex',
+  '1m',
 ])
   test(`automatic phase transition with ${mode}`, async (t) => {
     const { h, c, claude, codex, agent, planner, executor, astra } =
-      await setup(t, mode === 'codex');
+      await setup(t, mode === 'codex', false, { long: mode === '1m' });
 
     const seen: (string | undefined)[] = [],
-      decisions: string[] = [];
+      decisions: string[] = [],
+      saved: (string | undefined)[] = [];
 
     if (mode === 'pressure') {
       codex.catalog.splice(1);
@@ -108,6 +124,7 @@ for (const mode of [
 
     agent.onSend = async () => {
       seen.push(c.snapshot.native?.model);
+      saved.push(c.snapshot.conversation?.sessions.claude?.automatic?.model);
 
       const phase =
         seen.length === 1 || (mode === 'replan' && seen.length === 3)
@@ -198,6 +215,16 @@ for (const mode of [
     else if (mode === 'replan')
       assert.deepEqual(seen, [executor, planner, executor, planner, executor]);
     else assert.deepEqual(seen, [executor, planner, executor]);
+
+    // a 1M switch that Claude reports by its bare id still continues, and a reconnect still asks for the 1M id
+    if (mode === '1m') {
+      assert.deepEqual(claude.selections.slice(-2), [
+        [planner + '[1m]', 'high'],
+        [executor + '[1m]', 'medium'],
+      ]);
+
+      assert.deepEqual(saved, [undefined, planner + '[1m]', executor + '[1m]']);
+    }
   });
 
 test('a new design decision under Claude pressure uses Astra then Sol with the execution effort', async (t) => {
@@ -395,3 +422,412 @@ test('a phase effort is never saved as the user pin, and /clear returns to the e
   assert.equal(stored()?.model, executor);
   assert.equal(stored()?.effort, undefined);
 });
+
+const request = async (
+  h: Awaited<ReturnType<typeof setup>>['h'],
+  agent: Awaited<ReturnType<typeof setup>>['claude'],
+  phase: 'plan' | 'execute',
+) => {
+  const turn = agent.inputs
+    .at(-1)
+    ?.context?.match(/--phase-turn ([a-f0-9-]+)/)?.[1];
+
+  assert.ok(turn);
+
+  const reply = await callControl(
+    await h.binding(),
+    { kind: 'phase', turn, phase },
+    undefined,
+    undefined,
+    true,
+  );
+
+  assert.equal(reply.kind, 'phase');
+
+  return reply.decision;
+};
+
+/** a launched `[1m]` session reports the suffix until a write switches it, after which Claude reports the bare id. */
+const reportSuffixUntilWrite = (session: AgentSession, model: string) => {
+  const info = Object.getOwnPropertyDescriptor(session, 'info')!.get!;
+  const selectModel = session.selectModel.bind(session);
+  let written = false;
+
+  session.selectModel = async (...args) => {
+    await selectModel(...args);
+    written = true;
+  };
+
+  Object.defineProperty(session, 'info', {
+    get: () => ({
+      ...info.call(session),
+      ...(!written && { model: model + '[1m]' }),
+    }),
+  });
+};
+
+for (const form of ['bare', 'suffixed'] as const)
+  test(`an effort-only plan phase on a 1M session reported ${form} keeps its single [1m] id and continues`, async (t) => {
+    const { h, c, claude, codex, planner } = await setup(t, false, false, {
+      long: true,
+      on: 'planner',
+    });
+
+    claude.onSend = async (prompt) => {
+      if (prompt.includes('plan phase')) return;
+
+      const { session } = claude.sessions.at(-1)!;
+
+      if (form === 'suffixed') reportSuffixUntilWrite(session, planner);
+
+      // the live reading alone is exhausted once the selection applies, as an expired window would be
+      const selectModel = session.selectModel.bind(session);
+
+      session.selectModel = async (...args) => {
+        await selectModel(...args);
+        const usage = session.usage;
+
+        Object.defineProperty(session, 'usage', {
+          get: () => ({
+            ...usage,
+            account: {
+              limits: [{ window: '7D', percent: 100, observedAt: Date.now() }],
+            },
+          }),
+        });
+      };
+
+      assert.equal(await request(h, claude, 'plan'), 'yield');
+    };
+
+    await c.send('plan only');
+    assert.deepEqual(claude.selections.at(-1), [planner + '[1m]', 'high']);
+    assert.match(claude.inputs.at(-1)!.prompt, /plan phase/);
+    assert.equal(codex.inputs.length, 0);
+    assert.equal(c.snapshot.phase, 'idle');
+  });
+
+for (const [where, smaller] of [
+  ['selection', false],
+  ['save', false],
+  ['save of a target that Claude reports on a smaller window', true],
+] as const)
+  test(`new input during a 1M phase ${where} puts the 1M id back`, async (t) => {
+    const { h, c, claude, planner, executor } = await setup(t, false, false, {
+      long: true,
+    });
+
+    let sending: Promise<void> | undefined;
+    let interrupted = false;
+
+    const interrupt = () => {
+      if (interrupted) return;
+
+      interrupted = true;
+      sending = c.send('new direction');
+    };
+
+    claude.onSend = async (prompt) => {
+      if (prompt.includes('Continue') || prompt === 'new direction') return;
+
+      const { session } = claude.sessions.at(-1)!;
+      const selectModel = session.selectModel.bind(session);
+
+      if (smaller)
+        session.selectModel = async (model, ...rest) => {
+          await selectModel(model, ...rest);
+          const usage = session.usage;
+
+          if (model === planner + '[1m]')
+            Object.defineProperty(session, 'usage', {
+              get: () => ({ ...usage, contextWindow: 200000 }),
+            });
+        };
+
+      if (where === 'selection')
+        session.selectModel = async (model, ...rest) => {
+          await selectModel(model, ...rest);
+
+          if (model === planner + '[1m]') interrupt();
+        };
+      else {
+        const internal = c as unknown as { save(): Promise<void> };
+        const save = internal.save.bind(c);
+
+        internal.save = async () => {
+          if (
+            c.snapshot.conversation?.sessions.claude?.automatic?.model ===
+            planner + '[1m]'
+          )
+            interrupt();
+
+          await save();
+        };
+      }
+
+      assert.equal(await request(h, claude, 'plan'), 'yield');
+    };
+
+    await c.send('plan and implement');
+    await sending;
+    const models = claude.selections.map(([model]) => model);
+    assert.deepEqual(models.slice(-2), [planner + '[1m]', executor + '[1m]']);
+
+    // a rollback leaves no automatic choice behind, and a restore saves the 1M id the reconnect asks for
+    assert.equal(
+      c.snapshot.conversation?.sessions.claude?.automatic?.model,
+      where === 'selection' ? undefined : executor + '[1m]',
+    );
+
+    assert.ok(!claude.inputs.some(({ prompt }) => /plan phase/.test(prompt)));
+  });
+
+test('a [1m] phase target that Claude reports on a smaller window does not continue', async (t) => {
+  const { h, c, claude, planner } = await setup(t, false, false, {
+    long: true,
+  });
+
+  claude.onSend = async (prompt) => {
+    if (prompt.includes('plan phase')) return;
+
+    const { session } = claude.sessions.at(-1)!;
+    const selectModel = session.selectModel.bind(session);
+
+    session.selectModel = async (...args) => {
+      await selectModel(...args);
+      const usage = session.usage;
+
+      Object.defineProperty(session, 'usage', {
+        get: () => ({ ...usage, contextWindow: 200000 }),
+      });
+    };
+
+    assert.equal(await request(h, claude, 'plan'), 'yield');
+  };
+
+  await c.send('plan only');
+  assert.deepEqual(claude.selections.at(-1)![0], planner + '[1m]');
+  assert.ok(!claude.inputs.some(({ prompt }) => /plan phase/.test(prompt)));
+});
+
+test('a 1M pick on a window capped below 1M keeps the [1m] id through a phase and continues', async (t) => {
+  const { h, c, claude, planner } = await setup(t, false, false, {
+    long: true,
+    window: 900000,
+  });
+
+  claude.onSend = async (prompt) => {
+    if (prompt.includes('plan phase')) return;
+
+    assert.equal(await request(h, claude, 'plan'), 'yield');
+  };
+
+  await c.send('plan only');
+  assert.equal(claude.selections.at(-1)![0], planner + '[1m]');
+  assert.match(claude.inputs.at(-1)!.prompt, /plan phase/);
+});
+
+test('a phase whose window stays unread after the switch still continues', async (t) => {
+  const { h, c, claude, planner } = await setup(t, false, false, {
+    long: true,
+  });
+
+  claude.onSend = async (prompt) => {
+    if (prompt.includes('plan phase')) return;
+
+    const { session } = claude.sessions.at(-1)!;
+    const selectModel = session.selectModel.bind(session);
+
+    // the switch clears the reading and the read that follows fails
+    session.selectModel = async (...args) => {
+      await selectModel(...args);
+      const usage = session.usage;
+
+      Object.defineProperty(session, 'usage', {
+        get: () => ({ ...usage, contextWindow: undefined }),
+      });
+    };
+
+    assert.equal(await request(h, claude, 'plan'), 'yield');
+  };
+
+  await c.send('plan only');
+  assert.equal(claude.selections.at(-1)![0], planner + '[1m]');
+  assert.match(claude.inputs.at(-1)!.prompt, /plan phase/);
+});
+
+test('an effort-only phase on a natively 1M session with a bare selection writes the bare id', async (t) => {
+  const { h, c, claude, planner } = await setup(t, false, false, {
+    on: 'planner',
+    window: 1_000_000,
+  });
+
+  claude.onSend = async (prompt) => {
+    if (prompt.includes('plan phase')) return;
+
+    assert.equal(await request(h, claude, 'plan'), 'yield');
+  };
+
+  await c.send('plan only');
+  assert.deepEqual(claude.selections.at(-1), [planner, 'high']);
+  assert.match(claude.inputs.at(-1)!.prompt, /plan phase/);
+});
+
+test('a native 1M window carries to the phase model of a bare selection as its [1m] id', async (t) => {
+  const { h, c, claude, planner } = await setup(t, false, false, {
+    window: 1_000_000,
+  });
+
+  claude.onSend = async (prompt) => {
+    if (prompt.includes('plan phase')) return;
+
+    assert.equal(await request(h, claude, 'plan'), 'yield');
+  };
+
+  await c.send('plan only');
+  assert.equal(claude.selections.at(-1)![0], planner + '[1m]');
+  assert.match(claude.inputs.at(-1)!.prompt, /plan phase/);
+});
+
+test('a phase that Claude reports on another model is not announced or continued', async (t) => {
+  const { h, c, claude } = await setup(t);
+
+  claude.onSend = async (prompt) => {
+    if (prompt.includes('plan phase')) return;
+
+    const { session } = claude.sessions.at(-1)!;
+    const info = Object.getOwnPropertyDescriptor(session, 'info')!.get!;
+    const selectModel = session.selectModel.bind(session);
+
+    session.selectModel = async (...args) => {
+      await selectModel(...args);
+
+      Object.defineProperty(session, 'info', {
+        get: () => ({ ...info.call(session), model: 'claude-other' }),
+      });
+    };
+
+    assert.equal(await request(h, claude, 'plan'), 'yield');
+  };
+
+  await c.send('plan only');
+
+  assert.ok(
+    !c.snapshot.items.some(
+      ({ kind, text }) => kind === 'notice' && text.startsWith('Changed '),
+    ),
+  );
+
+  assert.ok(!claude.inputs.some(({ prompt }) => /plan phase/.test(prompt)));
+});
+
+for (const form of ['bare', 'suffixed'] as const)
+  test(`an effort-only phase whose window shrinks as the turn starts does not continue, reported ${form}`, async (t) => {
+    const { h, c, claude, planner } = await setup(t, false, false, {
+      long: true,
+      on: 'planner',
+    });
+
+    claude.onSend = async (prompt) => {
+      if (prompt.includes('plan phase')) return;
+
+      const { session } = claude.sessions.at(-1)!;
+
+      if (form === 'suffixed') reportSuffixUntilWrite(session, planner);
+
+      // the turn reads the window again before it starts, and finds it smaller
+      const contextUsage = session.contextUsage.bind(session);
+
+      session.contextUsage = async () => {
+        const usage = session.usage;
+
+        Object.defineProperty(session, 'usage', {
+          get: () => ({ ...usage, contextWindow: 200000 }),
+        });
+
+        return contextUsage();
+      };
+
+      assert.equal(await request(h, claude, 'plan'), 'yield');
+    };
+
+    await c.send('plan only');
+    assert.deepEqual(claude.selections.at(-1), [planner + '[1m]', 'high']);
+    assert.ok(!claude.inputs.some(({ prompt }) => /plan phase/.test(prompt)));
+  });
+
+test('a bare Claude report names the model and its [1m] id', () => {
+  assert.equal(reportsModel('m', 'm'), true);
+  assert.equal(reportsModel('m[1m]', 'm[1m]'), true);
+  assert.equal(reportsModel('m', 'm[1m]'), true);
+  assert.equal(reportsModel('m[1m]', 'm'), false);
+  assert.equal(reportsModel('m', 'other[1m]'), false);
+});
+
+test.each([
+  ['no saved selection', {}, 'm'],
+  ['a saved 1M pick', { requestedModel: 'm[1m]' }, 'm[1m]'],
+  [
+    'a saved manual maximum alone, which does not select [1m]',
+    { contextWindow: 'maximum', requestedModel: 'm' },
+    'm',
+  ],
+  [
+    'a bare automatic selection that kept an older 1M pick',
+    { requestedModel: 'm[1m]', automatic: { priorModel: 'm', model: 'm' } },
+    'm',
+  ],
+  [
+    'a 1M automatic selection',
+    { requestedModel: 'm', automatic: { priorModel: 'm', model: 'm[1m]' } },
+    'm[1m]',
+  ],
+  [
+    'an automatic record without a model, which reconnect resumes by the stored one',
+    { model: 'm', requestedModel: 'm[1m]', automatic: { priorModel: 'm' } },
+    'm',
+  ],
+  [
+    'a fallback over a saved 1M pick',
+    { requestedModel: 'm[1m]', modelBeforeFallback: 'x' },
+    'm',
+  ],
+])(
+  'the id that reselects a bare Claude session with %s',
+  (_name, saved, expected) => {
+    const session = {
+      info: { agent: 'claude', model: 'm' },
+    } as unknown as AgentSession;
+
+    assert.equal(
+      selectedModel(session, saved as Parameters<typeof selectedModel>[1]),
+      expected,
+    );
+  },
+);
+
+for (const phased of [false, true])
+  test(`/clear after a manual 1M pick${phased ? ' and a phase change' : ''} selects the [1m] id`, async (t) => {
+    const { h, c, claude, executor } = await setup(t, false, false, {
+      long: true,
+    });
+
+    if (phased)
+      claude.onSend = async (prompt) => {
+        if (prompt.includes('plan phase')) return;
+
+        assert.equal(await request(h, claude, 'plan'), 'yield');
+      };
+
+    if (phased) {
+      await c.send('plan only');
+
+      assert.equal(
+        c.snapshot.conversation?.sessions.claude?.automatic?.priorModel,
+        executor + '[1m]',
+      );
+    }
+
+    await c.clear();
+    assert.equal(claude.selections.at(-1)![0], executor + '[1m]');
+  });

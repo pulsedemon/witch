@@ -6,6 +6,7 @@ import {
   fileDiffShape,
   sessionEffort,
 } from '../agents/types.js';
+import { longContext } from './runtime/models.js';
 import { feedbackStateSchema } from './review/feedback-receipts.js';
 import { pullRequestSchema } from './repository/pull-requests.js';
 
@@ -284,13 +285,22 @@ export function clearConversationContext(
 ): void {
   const previous = record.sessions[record.agent];
 
-  const model = previous?.automatic
+  const reported = previous?.automatic
     ? previous.automatic.priorModel
     : info?.modelBeforeFallback ||
       previous?.modelBeforeFallback ||
       info?.model ||
       previous?.model ||
       '';
+
+  // Claude reports a `[1m]` pick bare after a mid-session switch, so a cleared conversation keeps the picked id
+  const model =
+    !previous?.automatic &&
+    !info?.modelBeforeFallback &&
+    !previous?.modelBeforeFallback &&
+    previous?.requestedModel === longContext(reported)
+      ? previous.requestedModel
+      : reported;
 
   record.sessions = {
     [record.agent]: {

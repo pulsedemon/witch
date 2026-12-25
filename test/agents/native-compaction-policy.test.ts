@@ -197,6 +197,23 @@ test("a usage publish that throws in Claude's background context read leaves no 
   }
 });
 
+test('Claude finishes a model write when its context read fails, and the next send stays unsent', async () => {
+  const f = await launcher();
+  const session = await f.connect({ automaticCompaction: true });
+
+  try {
+    await writeFile(join(f.cwd, 'reject-context'), '');
+    await session.selectModel('claude-other');
+    assert.equal(session.info.model, 'claude-other');
+    const result = await session.send('hello');
+    assert.equal(result.status, 'failed');
+    assert.equal(result.inputUnsent, true);
+    assert.deepEqual(await jsonLines(join(f.cwd, 'inputs.jsonl')), []);
+  } finally {
+    await session.close();
+  }
+});
+
 test('Claude compact hooks read the newest held reader, and a released reader hands back to the one under it', async () => {
   const policy = new ClaudeContext(() => ({
     getContextUsage: async () => context(1_000_000, 967_000),
