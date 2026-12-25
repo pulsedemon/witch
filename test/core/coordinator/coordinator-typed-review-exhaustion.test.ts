@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { test, vi } from 'vitest';
+import { watchMerges } from '../../../src/core/repository/merge-watch.js';
 import * as binding from '../../../src/core/review/request-binding.js';
 import { when } from '../../fixtures/coordinator.js';
+import { pullRequest } from '../../fixtures/merged.js';
+import { repositoryRead } from '../../fixtures/repository.js';
 import { reading } from '../../fixtures/coordinator-exhaustion.js';
 import {
   correction,
@@ -423,6 +426,59 @@ test("a typed correction's handoff after a background refusal checks the checkou
     h.codex.inputs.map(({ purpose }) => purpose),
     ['review-continuation'],
   );
+});
+
+test("a merge seen during a typed correction's switch checkout check cleans up after the continuation", async (t) => {
+  const h = await refused(t);
+  const check = binding.reviewCheckoutLost;
+  const during: number[] = [];
+  let cleaned: { continued: number; automatic?: boolean } | undefined;
+  let cleaning: Promise<boolean> | undefined;
+  let stop: (() => void) | undefined;
+  t.onTestFinished(() => stop?.());
+
+  // the fixture checkout has no commit, so the cleanup takes the cleaning phase without its Git work
+  const cleanups = vi
+    .spyOn(h.coordinator, 'cleanUpMerge')
+    .mockImplementation(() => {
+      cleaned ??= {
+        continued: h.codex.inputs.length,
+        automatic: h.coordinator.snapshot.automatic,
+      };
+
+      return (cleaning ??= h.coordinator.cleaning(async () => true));
+    });
+
+  const repository = {
+    snapshot: repositoryRead({ pullRequest: pullRequest('0'.repeat(40)) }),
+    subscribe: () => () => {},
+    unfollow: () => {},
+  };
+
+  vi.spyOn(binding, 'reviewCheckoutLost').mockImplementation(
+    async (...args) => {
+      stop ??= watchMerges(repository, h.coordinator);
+      // the watch runs its pass from a setImmediate
+      await new Promise(setImmediate);
+      await new Promise(setImmediate);
+      during.push(cleanups.mock.calls.length);
+
+      return check(...args);
+    },
+  );
+
+  await exitExhaustedSource(h);
+  assert.ok(during.length > 0);
+  assert.ok(during.every((calls) => calls === 0));
+
+  assert.deepEqual(
+    h.codex.inputs.map(({ purpose }) => purpose),
+    ['review-continuation'],
+  );
+
+  await when(h.coordinator, () => cleaning !== undefined);
+  assert.deepEqual(cleaned, { continued: 1, automatic: false });
+  assert.equal(await cleaning, true);
 });
 
 test('a background refusal taken through an Escape hold switches nothing when the correction completes', async (t) => {
