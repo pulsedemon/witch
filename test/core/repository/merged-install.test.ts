@@ -12,7 +12,7 @@ import {
   utimes,
   writeFile,
 } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { test, vi } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import { quote } from '../../../src/shell.js';
@@ -208,7 +208,7 @@ exec @ARGV or die $!;`,
   await assert.rejects(stat(lock), { code: 'ENOENT' });
 });
 
-async function pnpmProject(mode: 'standalone' | 'workspace' | 'patch') {
+async function pnpmProject(mode: 'standalone' | 'workspace' | 'patch' | 'bin') {
   const {
     packageManager,
     pnpm: { patchedDependencies },
@@ -227,10 +227,21 @@ async function pnpmProject(mode: 'standalone' | 'workspace' | 'patch') {
       ...(mode === 'patch' && {
         pnpm: { patchedDependencies, allowUnusedPatches: true },
       }),
+      ...(mode === 'bin' && { dependencies: { tool: 'file:./tool' } }),
     }),
     'scripts/build.mjs':
       "import {writeFileSync} from 'node:fs'; writeFileSync('compiled','yes');",
   };
+
+  if (mode === 'bin') {
+    files['tool/package.json'] = JSON.stringify({
+      name: 'tool',
+      version: '1.0.0',
+      bin: { tool: 'cli.js' },
+    });
+
+    files['tool/cli.js'] = '#!/usr/bin/env node\n';
+  }
 
   if (mode === 'workspace')
     files['pnpm-workspace.yaml'] =
@@ -266,6 +277,8 @@ async function pnpmProject(mode: 'standalone' | 'workspace' | 'patch') {
   const install = join(root, 'install');
   await git(root, 'clone', origin, install);
   await writeFile(join(install, '.npmrc'), npmrc);
+  // pnpm marks the local package's bin executable in the project's own tree
+  await git(install, 'config', 'core.fileMode', 'false');
 
   return { install, patchedDependencies };
 }
@@ -292,6 +305,66 @@ test('an unchanged Ink patch newer than the lockfile permits the build', async (
 
   assert.match(result, /^Rebuilt Witch at /);
   assert.equal(await readFile(join(install, 'compiled'), 'utf8'), 'yes');
+});
+
+test('a stale install is repeated in a copy before the checkout, and the build accepts the swapped tree', async () => {
+  const { install } = await pnpmProject('patch');
+  await execute('pnpm', ['install', '--frozen-lockfile'], { cwd: install });
+  const lockfile = await readFile(join(install, 'pnpm-lock.yaml'), 'utf8');
+
+  // pnpm keeps no record for a project without dependencies, so write one that differs
+  await write(
+    join(install, 'node_modules/.pnpm/lock.yaml'),
+    `${lockfile}# older\n`,
+  );
+
+  const installs: string[] = [];
+
+  const result = await refreshInstall(
+    install,
+    'main',
+    async (command, args, options) => {
+      const result = await runCommand(command, args, options);
+
+      if (args[0] === 'install')
+        installs.push(relative(install, options.cwd) || '.');
+
+      return result;
+    },
+  );
+
+  assert.match(result, /^Rebuilt Witch at /);
+  assert.deepEqual(installs, ['dist.install/source', '.']);
+  assert.equal(await readFile(join(install, 'compiled'), 'utf8'), 'yes');
+});
+
+test("the checkout's install repairs the bin shims the copy's install wrote into the copy", async () => {
+  const { install } = await pnpmProject('bin');
+  await execute('pnpm', ['install', '--frozen-lockfile'], { cwd: install });
+  const lockfile = await readFile(join(install, 'pnpm-lock.yaml'), 'utf8');
+
+  await write(
+    join(install, 'node_modules/.pnpm/lock.yaml'),
+    `${lockfile}# older\n`,
+  );
+
+  const shim = join(install, 'node_modules/.bin/tool');
+  let swapped = '';
+
+  const result = await refreshInstall(
+    install,
+    'main',
+    async (command, args, options) => {
+      if (args[0] === 'install' && options.cwd === install)
+        swapped = await readFile(shim, 'utf8');
+
+      return runCommand(command, args, options);
+    },
+  );
+
+  assert.match(result, /^Rebuilt Witch at /);
+  assert.match(swapped, /dist\.install/);
+  assert.doesNotMatch(await readFile(shim, 'utf8'), /dist\.install/);
 });
 
 test('workspace install mode cannot reinstall missing dependency state before the build', async () => {

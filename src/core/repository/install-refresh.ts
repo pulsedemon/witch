@@ -23,6 +23,7 @@ import type { CheckoutProgress, Git } from './checkout-git.js';
 import { stageCommit } from '../review/expanded-review.js';
 import { runCommand } from './command.js';
 import { branchRemote } from './head-retention.js';
+import { installIsolated } from './isolated-install.js';
 import {
   parseStatus,
   statusArgs,
@@ -504,17 +505,31 @@ export async function refreshInstall(
         }
       }
 
-      if (!progress.installed) {
-        await run('pnpm', ['install', '--frozen-lockfile'], {
-          cwd: root,
+      const head = checkout.head!;
+
+      const staging = AbortSignal.any([
+        ...(signal ? [signal] : []),
+        ...(closing ? [closing] : []),
+      ]);
+
+      const stage = (directory: string) =>
+        stageCommit(lock.top, head, directory, staging, {
+          kind: 'build source',
+          ...(closing && { release: closing }),
+        });
+
+      const install = (cwd: string) =>
+        run('pnpm', ['install', '--frozen-lockfile'], {
+          cwd,
           timeout: 300_000,
           ...(signal ? { signal } : {}),
         });
 
+      if (!progress.installed) {
+        await installIsolated(lock.top, { stage, install, run, signal });
+        await install(root);
         progress.installed = true;
       }
-
-      const head = checkout.head!;
 
       if (!progress.built) {
         // the fast-forward is confirmed from here, so a stop needs no reconciling query
@@ -528,19 +543,8 @@ export async function refreshInstall(
             const source = join(snapshot, 'source');
             const cwd = join(lock.top, snapshot);
 
-            const staging = AbortSignal.any([
-              ...(signal ? [signal] : []),
-              ...(closing ? [closing] : []),
-            ]);
-
             try {
-              await stageCommit(
-                lock.top,
-                head,
-                join(lock.top, source),
-                staging,
-                { kind: 'build source', ...(closing && { release: closing }) },
-              );
+              await stage(join(lock.top, source));
 
               const changed = await dependenciesChanged(
                 lock.top,
