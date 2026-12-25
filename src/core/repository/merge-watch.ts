@@ -66,7 +66,8 @@ export function busy(
   if (phase !== 'idle') return `the conversation's phase is ${phase}`;
 
   // a usage switch checks the checkout at idle and fails if another operation still holds the phase when it starts
-  if (automatic) return 'Witch is running work it started itself';
+  if (automatic)
+    return 'Witch is running an automatic step in the conversation';
 
   if (coordinator.peerPaused) return 'a peer paused this conversation';
 

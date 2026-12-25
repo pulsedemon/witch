@@ -433,6 +433,7 @@ test("a merge seen during a typed correction's switch checkout check cleans up a
   const check = binding.reviewCheckoutLost;
   const during: number[] = [];
   let cleaned: { continued: number; automatic?: boolean } | undefined;
+  let cleaning: Promise<boolean> | undefined;
   let stop: (() => void) | undefined;
   t.onTestFinished(() => stop?.());
 
@@ -445,7 +446,7 @@ test("a merge seen during a typed correction's switch checkout check cleans up a
         automatic: h.coordinator.snapshot.automatic,
       };
 
-      return h.coordinator.cleaning(async () => true);
+      return (cleaning ??= h.coordinator.cleaning(async () => true));
     });
 
   const repository = {
@@ -475,8 +476,9 @@ test("a merge seen during a typed correction's switch checkout check cleans up a
     ['review-continuation'],
   );
 
-  await when(h.coordinator, () => cleaned !== undefined);
+  await when(h.coordinator, () => cleaning !== undefined);
   assert.deepEqual(cleaned, { continued: 1, automatic: false });
+  assert.equal(await cleaning, true);
 });
 
 test('a background refusal taken through an Escape hold switches nothing when the correction completes', async (t) => {
