@@ -517,11 +517,14 @@ test.for(['current', 'changed', 'invalid UTF-8'] as const)(
     assert.equal(h.correctionReports().length, 1);
 
     if (targets === 'current') {
-      assert.match(report, /late defect from the checked target/);
+      assert.match(
+        report,
+        /^Blocking finding from a completed reviewer: - plan\.md:12: late defect from the checked target$/m,
+      );
 
       assert.match(
         report,
-        /Verification for blocker 1: the existing guard is missing/,
+        /^Verification for blocker 1: blocking: the existing guard is missing$/m,
       );
     } else {
       assert.match(report, /the targets changed during verification/);
@@ -533,6 +536,75 @@ test.for(['current', 'changed', 'invalid UTF-8'] as const)(
     }
   },
 );
+
+test('a discovery round a failed reviewer stops reports what the completed reviewer found', async (t) => {
+  const { h, gate } = await requesting(t, 'plan.md');
+
+  h.state.outcome = (_round, { runtime }) =>
+    runtime === 'claude'
+      ? {
+          findings: [
+            { line: 4, blocking: true, summary: 'the guard is missing' },
+            { line: 9, blocking: false, summary: 'the name is unclear' },
+          ],
+        }
+      : { status: 'failed', report: 'fixture reviewer failed' };
+
+  gate.open();
+  await when(h.coordinator, () => followUps(h).length > 0);
+  await idle(h);
+  const report = reported(h);
+  assert.equal(h.correctionReports().length, 0);
+  assert.match(report, /fixture reviewer failed · report /);
+
+  assert.match(
+    report,
+    /^Blocking finding from a completed reviewer: - plan\.md:4: the guard is missing\n {2}Correction: fix line 4$/m,
+  );
+
+  assert.match(
+    report,
+    /^Non-blocking finding from a completed reviewer: - plan\.md:9: the name is unclear$/m,
+  );
+
+  assert.match(h.notice('Review stopped')!, / · reports in /);
+});
+
+test('a verification round a failed verifier stops reports the blockers the completed verifier resolved', async (t) => {
+  const { h, gate } = await requesting(t, 'plan.md');
+
+  h.state.outcome = (round, { runtime }) =>
+    round === 1
+      ? runtime === 'claude'
+        ? {
+            findings: [
+              { line: 4, blocking: true },
+              { line: 9, blocking: true },
+            ],
+          }
+        : {}
+      : runtime === 'claude'
+        ? resolved('line 4 now has its guard', 'line 9 now names its input')
+        : { status: 'failed', report: 'fixture verifier failed' };
+
+  h.corrections.push(() => h.setLines({ 4: 'guarded', 9: 'named' }));
+  gate.open();
+  await when(h.coordinator, () => followUps(h).length > 0);
+  await idle(h);
+  const report = reported(h);
+  assert.match(report, /fixture verifier failed · report /);
+  assert.match(report, /^1\. plan\.md:4: issue on line 4$/m);
+
+  assert.match(
+    report,
+    /^Verification for blocker 1: resolved: line 4 now has its guard$/m,
+  );
+
+  assert.match(
+    report,
+    /^Verification for blocker 2: resolved: line 9 now names its input$/m,
+  );
+});
 
 test('a failed reviewer cannot grant push permission through the outcome report', async (t) => {
   const { h, gate } = await requesting(t, 'plan.md');
