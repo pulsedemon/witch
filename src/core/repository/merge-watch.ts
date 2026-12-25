@@ -50,13 +50,23 @@ interface Merge {
 export function busy(
   coordinator: Pick<Coordinator, 'snapshot' | 'coordination' | 'peerPaused'>,
 ): string | undefined {
-  const { phase, error, conversation, nativeRunning, sourceReserved, queue } =
-    coordinator.snapshot;
+  const {
+    phase,
+    error,
+    conversation,
+    nativeRunning,
+    sourceReserved,
+    queue,
+    automatic,
+  } = coordinator.snapshot;
 
   if (error)
     return `an error is showing: ${error.trim().replace(/\s+/g, ' ').replace(/\.$/, '')}`;
 
   if (phase !== 'idle') return `the conversation's phase is ${phase}`;
+
+  // a usage switch's checkout check runs at idle, and taking the phase then fails the switch
+  if (automatic) return 'Witch is running work it started itself';
 
   if (coordinator.peerPaused) return 'a peer paused this conversation';
 
@@ -78,8 +88,9 @@ export function busy(
 
 /**
  * each merged head keeps its own progress and retry schedule after the checkout leaves its branch.
- * cleanup waits for an idle, unpaused conversation and a checkout without staged changes, tracked modifications or
- * conflicts. recorded install retries use the same conversation checks but assess the install checkout independently.
+ * cleanup waits for an idle, unpaused conversation with no automatic work and a checkout without staged changes, tracked
+ * modifications or conflicts. recorded install retries use the same conversation checks but assess the install checkout
+ * independently.
  */
 export function watchMerges(
   repository: Pick<RepositoryWatch, 'snapshot' | 'subscribe' | 'unfollow'>,

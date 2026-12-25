@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { test, vi } from 'vitest';
+import { watchMerges } from '../../../src/core/repository/merge-watch.js';
 import * as binding from '../../../src/core/review/request-binding.js';
 import { when } from '../../fixtures/coordinator.js';
+import { pullRequest } from '../../fixtures/merged.js';
+import { repositoryRead } from '../../fixtures/repository.js';
 import { reading } from '../../fixtures/coordinator-exhaustion.js';
 import {
   correction,
@@ -423,6 +426,40 @@ test("a typed correction's handoff after a background refusal checks the checkou
     h.codex.inputs.map(({ purpose }) => purpose),
     ['review-continuation'],
   );
+});
+
+test("a merge seen during a typed correction's switch checkout check cleans up after the continuation", async (t) => {
+  const h = await refused(t);
+  const check = binding.reviewCheckoutLost;
+  const cleanups = vi.spyOn(h.coordinator, 'cleanUpMerge');
+  let stop: (() => void) | undefined;
+  t.onTestFinished(() => stop?.());
+
+  const repository = {
+    snapshot: repositoryRead({ pullRequest: pullRequest('0'.repeat(40)) }),
+    subscribe: () => () => {},
+    unfollow: () => {},
+  };
+
+  vi.spyOn(binding, 'reviewCheckoutLost').mockImplementation(
+    async (...args) => {
+      stop ??= watchMerges(repository, h.coordinator);
+      // the watch schedules its pass on the next turn of the event loop
+      await new Promise(setImmediate);
+      await new Promise(setImmediate);
+
+      return check(...args);
+    },
+  );
+
+  await exitExhaustedSource(h);
+
+  assert.deepEqual(
+    h.codex.inputs.map(({ purpose }) => purpose),
+    ['review-continuation'],
+  );
+
+  await when(h.coordinator, () => cleanups.mock.calls.length > 0);
 });
 
 test('a background refusal taken through an Escape hold switches nothing when the correction completes', async (t) => {
