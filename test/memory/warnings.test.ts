@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
+import { Script } from 'node:vm';
+import { test, vi } from 'vitest';
 import { loadWarnings, warningContext } from '../../src/memory/warnings.js';
 import { scratch } from '../fixtures/scratch.js';
 
@@ -10,6 +11,11 @@ const retry =
 
 const advice =
   'If current evidence contradicts it, verify, then update or delete the note; if it still holds, update confirmed.';
+
+const watchdogTimeout = () =>
+  Object.assign(new Error('Script execution timed out after 50ms'), {
+    code: 'ERR_SCRIPT_EXECUTION_TIMEOUT',
+  });
 
 async function memoryWith(notes: Record<string, string>): Promise<string> {
   const root = await scratch('witch-warnings-');
@@ -178,4 +184,46 @@ test('a glob whose braces expand past its limit is skipped and reported without 
       refuse: false,
     },
   );
+});
+
+test('a timeout raised after the pattern returned keeps its result instead of reporting it as slow', async () => {
+  const root = await memoryWith({
+    'deploy.md': '---\nwarn-command: ^deploy\\b\n---\nbody\n',
+  });
+
+  const notes = await loadWarnings([root]);
+  const run = Script.prototype.runInNewContext;
+
+  vi.spyOn(Script.prototype, 'runInNewContext').mockImplementation(function (
+    this: Script,
+    ...args
+  ) {
+    run.apply(this, args);
+
+    throw watchdogTimeout();
+  });
+
+  assert.deepEqual(warningContext(notes, { command: 'deploy now' }, '/repo'), {
+    text: `Memory warning from ${join(root, 'deploy.md')} (unconfirmed):\nbody\n${advice}\n\n${retry}`,
+    refuse: true,
+  });
+
+  assert.equal(warningContext(notes, { command: 'ls' }, '/repo'), undefined);
+});
+
+test('a run cut off before the pattern starts is tried again instead of reported as slow', async () => {
+  const root = await memoryWith({
+    'deploy.md': '---\nwarn-command: ^deploy\\b\n---\nbody\n',
+  });
+
+  const notes = await loadWarnings([root]);
+
+  vi.spyOn(Script.prototype, 'runInNewContext').mockImplementationOnce(() => {
+    throw watchdogTimeout();
+  });
+
+  assert.deepEqual(warningContext(notes, { command: 'deploy now' }, '/repo'), {
+    text: `Memory warning from ${join(root, 'deploy.md')} (unconfirmed):\nbody\n${advice}\n\n${retry}`,
+    refuse: true,
+  });
 });
