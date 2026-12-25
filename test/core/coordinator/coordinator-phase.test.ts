@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { png } from '../../fixtures/png.js';
 import { test, type TestContext } from 'vitest';
 import assert from 'node:assert/strict';
+import { notices } from '../../fixtures/coordinator.js';
 import { harness } from '../../fixtures/review-harness.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { models } from '../../fixtures/coordinator-exhaustion.js';
@@ -226,6 +227,67 @@ for (const mode of [
       assert.deepEqual(saved, [undefined, planner + '[1m]', executor + '[1m]']);
     }
   });
+
+test('a plan phase refused on a model limit resends its prompt on another model of the session', async (t) => {
+  const { h, c, claude, codex, planner, executor } = await setup(t);
+  const seen: (string | undefined)[] = [];
+  const observedAt = Date.now();
+
+  const spent = {
+    limits: [{ window: '7D', percent: 100, observedAt }],
+    ordinaryUsage: { allowed: false, observedAt },
+  };
+
+  codex.accountReading = spent;
+  codex.connectUsage = { account: spent };
+  c.accountUsage.report('codex', spent);
+  let refused = false;
+
+  claude.exhaust = (prompt) =>
+    prompt.includes('plan phase') && !refused && (refused = true);
+
+  claude.exhaustLimit = {
+    window: '7D',
+    model: 'Fable',
+    resetsAt: Math.floor(Date.now() / 1000) + 86_400,
+  };
+
+  claude.onSend = async () => {
+    seen.push(c.snapshot.native?.model);
+
+    if (seen.length > 1) return;
+
+    const turn = claude.inputs
+      .at(-1)
+      ?.context?.match(/--phase-turn ([a-f0-9-]+)/)?.[1];
+
+    assert.ok(turn);
+
+    await callControl(
+      await h.binding(),
+      { kind: 'phase', turn, phase: 'plan' },
+      undefined,
+      undefined,
+      true,
+    );
+  };
+
+  const sessions = claude.sessions.length;
+  await c.send('plan and implement');
+  assert.deepEqual(seen, [executor, planner, executor]);
+  assert.equal(claude.sessions.length, sessions);
+  assert.equal(codex.inputs.length, 0);
+
+  assert.equal(
+    claude.inputs.filter(({ prompt }) => prompt.includes('plan phase')).length,
+    2,
+  );
+
+  assert.ok(
+    notices(c).some((text) => text.includes('Continuing on claude · Sonnet 5')),
+    notices(c).join('\n'),
+  );
+});
 
 test('a new design decision under Claude pressure uses Astra then Sol with the execution effort', async (t) => {
   const { h, c, claude, codex, planner, executor, astra, sol } = await setup(t);

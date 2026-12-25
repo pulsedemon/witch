@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { TurnGate } from '../../fixtures/agent.js';
 import type { FixtureAgent } from '../../fixtures/agent.js';
 import { notices } from '../../fixtures/coordinator.js';
@@ -303,6 +303,46 @@ test('a prompt the fallback model also refuses does not hop again', async () => 
     );
   } finally {
     gate.open();
+    await coordinator.close();
+  }
+});
+
+test('a prompt the refused model left unread reaches the session once after the continuation', async () => {
+  const { coordinator, claude, codex } = await exhaustion(onlyClaudeHasRoom);
+
+  try {
+    await coordinator.send('Review schema changes');
+
+    await coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-fable-5-2',
+    });
+
+    liveReading(claude, 10);
+    const { session, options } = claude.sessions.at(-1)!;
+
+    vi.spyOn(session, 'send').mockImplementationOnce(async () => {
+      options.onEvent({ type: 'exhausted', limit: claude.exhaustLimit });
+
+      return { status: 'failed', text: '', exhausted: true, inputUnread: true };
+    });
+
+    await coordinator.send('Recover this prompt');
+
+    assert.deepEqual(prompts(claude), [
+      'Review schema changes',
+      continued,
+      'Recover this prompt',
+    ]);
+
+    assert.equal(codex.inputs.length, 0);
+    assert.deepEqual(coordinator.snapshot.queue, []);
+
+    assert.equal(
+      coordinator.snapshot.conversation!.sessions.claude!.model,
+      'claude-opus-5-5',
+    );
+  } finally {
     await coordinator.close();
   }
 });
