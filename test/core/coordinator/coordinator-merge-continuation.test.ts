@@ -88,9 +88,9 @@ const backstop = [
   /--json title,body,mergeCommit,mergedAt/,
   /that is still open and that hasn't been reopened since this pull request merged/,
   /all its commit messages with gh api graphql --paginate over the pull request's commits connection, and the merge commit's message with gh api repos\/<owner>\/<repo>\/commits\/<mergeCommit oid>/,
-  /read the change this pull request landed on the default branch: the merge commit's change, or for a rebase merge every commit it landed, ending at the merge commit\. Close the issue only when that change resolves it and the default branch still contains that change/,
+  /read the change this pull request landed on the default branch: the merge commit's change, or for a rebase merge every commit it landed, ending at the merge commit\. Close the issue only when that change resolves it and the default branch's current tip still resolves it/,
   /skip the comment only when one already cites that merge commit and the change that resolves the issue; otherwise comment citing both\. Either way, confirm the issue closed; if it is still open, recheck immediately before closing it that it hasn't been reopened since this pull request merged, and skip the close if it has/,
-  /When its base is another branch, read its title, description and commit messages the same way and name the still-open issues its change resolves; when you still claim and may maintain its parent pull request, and that parent is open with a published head that still contains the resolving change, carry them into the parent's description first, even in a turn that otherwise only releases\. Otherwise report them as pending references that parent's description must carry/,
+  /When its base is another branch, read its title, description and commit messages the same way and name the still-open issues its change resolves; when you still claim and may maintain its parent pull request, and that parent is open with a published head that still resolves them, carry them into the parent's description first, even in a turn that otherwise only releases\. Otherwise report them as pending references that parent's description must carry/,
   /Leave every other mentioned issue unchanged/,
 ];
 

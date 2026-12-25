@@ -58,7 +58,7 @@ const cleanCheckout =
   "if they would block the merge, or the project's rules for checks before publication require a clean checkout, stop and report them before merging";
 
 const untouched = `Leave uncommitted changes not made in this turn untouched; ${cleanCheckout}.`;
-const boundaries = `Don't merge or edit the pull request, except to remove, before pushing, the Closes line of an issue the head you push no longer resolves, and don't release the task. Stop and report anything that needs new authorization, within native permissions. ${branchStop}`;
+const boundaries = `Don't merge or edit the pull request, and don't release the task. Stop and report anything that needs new authorization, within native permissions. ${branchStop}`;
 
 type MergeTarget = Pick<PullRequest, 'url' | 'branch' | 'commit' | 'base'>;
 
