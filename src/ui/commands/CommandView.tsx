@@ -229,7 +229,18 @@ export function useCommandViews({
         id: String(job.group),
         label: `${Math.round(job.cpu)}% CPU · ${elapsed(Date.now() - job.startedAt)} · ${job.command}`,
       })),
-      (id) => jobs!.stop(found.find(({ group }) => String(group) === id)!),
+      (id) => {
+        if (active())
+          return jobs!.stop(found.find(({ group }) => String(group) === id)!);
+
+        openPage({
+          kind: 'page',
+          title: 'Jobs',
+          text: 'The /jobs command was canceled. Press Ctrl+P and choose /jobs to stop the job.',
+        });
+
+        return false;
+      },
     );
   };
 
