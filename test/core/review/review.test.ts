@@ -1188,7 +1188,15 @@ test('the correction instruction carries the rules and the report carries the fi
     /^Non-blocking\. Decline in one line each one that fails the bar above\. Fix each other one whose change is small and fits the review targets and the task's authorization\./m,
   );
 
-  assert.match(instruction, /search open and closed issues/);
+  assert.match(
+    instruction,
+    /first search open and closed issues in this repository by the files and symbols it cites as well as its wording, and reuse a match, reopening a closed one whose defect recurs/,
+  );
+
+  assert.match(
+    instruction,
+    /Unmatched findings one change would fix together share one issue, as a checklist\./,
+  );
 
   assert.match(
     instruction,
