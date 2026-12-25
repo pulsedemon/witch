@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import timers from 'node:timers/promises';
@@ -696,6 +696,37 @@ test('resumed cleanup without a refresh keeps the cleaning title until idle', as
   });
 
   assert.deepEqual(titles, ['idle', 'cleaning', 'idle']);
+});
+
+test('a retained backup at merge time lets the watcher finish the pending rebuild', async (t) => {
+  const { coordinator, tip, install, calls, fire, root } = await watched(
+    t.onTestFinished,
+  );
+
+  const previous = join(install, 'dist.install/previous');
+
+  await writeFile(
+    join(install, '.git/info/exclude'),
+    'dist.install/\nnode_modules/\n',
+  );
+
+  await mkdir(previous, { recursive: true });
+  await mkdir(join(install, 'node_modules'));
+
+  await mkdir(join(install, 'dist.install/source/node_modules'), {
+    recursive: true,
+  });
+
+  assert.equal(await coordinator.cleanUpMerge(pullRequest(tip), install), true);
+  assert.equal(coordinator.snapshot.error, undefined);
+  assert.ok(notices(coordinator).at(-1)?.includes(previous));
+  assert.equal(await retryDue(install), 'main');
+  assert.equal(await exists(calls), false);
+  await rename(previous, join(root, 'saved'));
+  await fire();
+  await checkRefresh(calls);
+  assert.match(notices(coordinator).at(-1)!, /^Rebuilt Witch at /);
+  assert.equal(await retryDue(install), undefined);
 });
 
 test('an install fetch failure at merge time leaves the conversation ready to retry', async (t) => {

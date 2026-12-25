@@ -1,17 +1,29 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile, readlink, rm, stat, symlink } from 'node:fs/promises';
+import {
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  readlink,
+  rename,
+  rm,
+  stat,
+  symlink,
+} from 'node:fs/promises';
 import { join, relative } from 'node:path';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { runCommand } from '../../../src/core/repository/command.js';
 import {
   refreshInstall,
   retryDue,
+  retryRefresh,
 } from '../../../src/core/repository/install-refresh.js';
 import type { Run } from '../../../src/core/repository/repository.js';
 import { git } from '../../fixtures/git.js';
 import { merged, refreshStep, write } from '../../fixtures/merged.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
 
+vi.mock('node:fs/promises', { spy: true });
 configureGitEnvironment();
 
 /** a clone on `lockfile 2` whose `node_modules` holds `record` as pnpm's install record, or no record for null. */
@@ -146,21 +158,310 @@ test('a copy that fails before the install is reported as itself', async () => {
   await kept(install);
 });
 
+const files = await vi.importActual<{
+  rename: typeof rename;
+  lstat: typeof lstat;
+  rm: typeof rm;
+}>('node:fs/promises');
+
+async function afterRename(
+  destination: string,
+  action: () => Promise<void> | void,
+  check: () => Promise<void>,
+) {
+  await vi.mocked(rename).withImplementation(async (from, to) => {
+    await files.rename(from, to);
+
+    if (to === destination) await action();
+  }, check);
+}
+
 test('a swap that fails after the old tree moved aside puts it back', async () => {
   const { install } = await installedFrom('lockfile 1\n');
+  const { run } = pnpmCalls(install, () => undefined);
 
-  const { run } = pnpmCalls(install, (step, cwd) =>
-    step === 'install'
-      ? rm(join(cwd, 'node_modules'), { recursive: true })
-      : undefined,
-  );
-
-  await assert.rejects(
-    refreshInstall(install, 'main', run),
-    /wasn't rebuilt: ENOENT.*rename/,
+  await afterRename(
+    join(install, 'dist.install/previous'),
+    () =>
+      rm(join(install, 'dist.install/source/node_modules'), {
+        recursive: true,
+      }),
+    () =>
+      assert.rejects(
+        refreshInstall(install, 'main', run),
+        /wasn't rebuilt: ENOENT.*rename/,
+      ),
   );
 
   await kept(install);
+});
+
+test.for(['failed', 'stopped', 'timer'] as const)(
+  'a %s swap keeps the old tree across retries when rollback fails',
+  async (outcome) => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const { install } = await installedFrom('lockfile 1\n');
+    const previous = join(install, 'dist.install/previous');
+    const { run } = pnpmCalls(install, () => undefined);
+    const notices: string[] = [];
+    const notice = (text: string) => notices.push(text);
+
+    if (outcome === 'timer') {
+      await git(install, 'switch', '-c', 'elsewhere');
+      await refreshInstall(install, 'main', run);
+      await git(install, 'switch', 'main');
+    }
+
+    await afterRename(
+      previous,
+      async () => {
+        await write(
+          join(install, 'node_modules/.pnpm/lock.yaml'),
+          'lockfile 2\n',
+        );
+
+        if (outcome !== 'failed') controller.abort(new Error('stopped'));
+      },
+      async () => {
+        if (outcome === 'timer') {
+          const failure = await retryRefresh(install, 'main', signal, notice, {
+            run,
+          });
+
+          assert.ok(failure);
+          assert.deepEqual(notices, []);
+          notice(failure);
+
+          return;
+        }
+
+        const refresh = refreshInstall(install, 'main', run, {
+          signal,
+          notice,
+        });
+
+        if (outcome === 'stopped')
+          await assert.rejects(refresh, (error) => error === signal.reason);
+        else notice(await refresh);
+      },
+    );
+
+    assert.equal(await retryDue(install), 'main');
+    assert.equal(notices.length, 1);
+    const message = notices[0]!;
+    assert.match(message, /swap failed: .*rename/);
+    assert.match(message, /Rollback failed: .*rename/);
+    assert.ok(message.includes(`The previous node_modules is at ${previous}`));
+
+    const retry = () =>
+      retryRefresh(install, 'main', new AbortController().signal, notice, {
+        run,
+      });
+
+    assert.ok((await retry())?.includes(previous));
+    assert.equal(await retryDue(install), 'main');
+    assert.equal(await readFile(join(previous, 'marker'), 'utf8'), 'old\n');
+
+    if (outcome === 'failed') {
+      await rename(previous, join(install, 'dist.saved'));
+      assert.equal(await retry(), undefined);
+      assert.match(notices.at(-1)!, /^Rebuilt Witch at /);
+      assert.equal(await retryDue(install), undefined);
+    }
+  },
+);
+
+test.for(['current', 'legacy'] as const)(
+  'a retry restores the old tree after a %s swap stops between renames',
+  async (version) => {
+    const { install } = await installedFrom('lockfile 1\n');
+    const previous = join(install, 'dist.install/previous');
+    const controller = new AbortController();
+    const { signal } = controller;
+    const { run } = pnpmCalls(install, () => undefined);
+
+    await afterRename(
+      previous,
+      () => {
+        controller.abort(new Error('stopped'));
+        signal.throwIfAborted();
+      },
+      () =>
+        assert.rejects(
+          refreshInstall(install, 'main', run, { signal }),
+          (error) => error === signal.reason,
+        ),
+    );
+
+    await assert.rejects(lstat(join(install, 'node_modules')), {
+      code: 'ENOENT',
+    });
+
+    assert.equal(await retryDue(install), 'main');
+
+    if (version === 'legacy') await rm(join(install, 'dist.install/staged-id'));
+
+    const retry = pnpmCalls(install, async (step, cwd) => {
+      if (step === 'install')
+        assert.equal(
+          await readFile(join(cwd, 'node_modules/marker'), 'utf8'),
+          'old\n',
+        );
+    });
+
+    assert.equal(
+      await retryRefresh(
+        install,
+        'main',
+        new AbortController().signal,
+        () => undefined,
+        { run: retry.run },
+      ),
+      undefined,
+    );
+
+    assert.deepEqual(retry.calls, [
+      'install dist.install/source',
+      'install .',
+      'build',
+    ]);
+
+    assert.equal(await retryDue(install), undefined);
+  },
+);
+
+test('a file left at dist.install does not block the live install', async () => {
+  const { install } = await installedFrom('lockfile 2\n');
+  const path = join(install, 'dist.install');
+  await write(path, 'leftover');
+  const { calls, run } = pnpmCalls(install, () => undefined);
+  await refreshInstall(install, 'main', run);
+  assert.deepEqual(calls, ['install .', 'build']);
+  await assert.rejects(lstat(path), { code: 'ENOENT' });
+});
+
+test('a legacy swap with a live tree and no staged tree keeps its backup and rebuilds', async () => {
+  const { install } = await installedFrom('lockfile 2\n');
+  await write(join(install, 'dist.install/previous/marker'), 'legacy');
+  const { calls, run } = pnpmCalls(install, () => undefined);
+  await refreshInstall(install, 'main', run);
+  assert.deepEqual(calls, ['install .', 'build']);
+
+  const archive = (await readdir(install)).find((name) =>
+    name.startsWith('dist.previous-'),
+  );
+
+  assert.ok(archive);
+
+  assert.equal(
+    await readFile(join(install, archive, 'marker'), 'utf8'),
+    'legacy',
+  );
+});
+
+test('failed backup removal keeps the publication record until cleanup succeeds', async () => {
+  const { install } = await installedFrom('lockfile 1\n');
+  const previous = join(install, 'dist.install/previous');
+
+  const { run } = pnpmCalls(install, (_, cwd) =>
+    write(join(cwd, 'node_modules/.pnpm/lock.yaml'), 'lockfile 2\n'),
+  );
+
+  await vi.mocked(rm).withImplementation(
+    async (path, options) => {
+      if (path === previous && (await stat(previous).catch(() => undefined)))
+        throw new Error('busy backup');
+
+      await files.rm(path, options);
+    },
+    async () => {
+      await refreshInstall(install, 'main', run);
+      await assert.rejects(refreshInstall(install, 'main', run), /busy backup/);
+      assert.equal(await readFile(join(previous, 'marker'), 'utf8'), 'old\n');
+    },
+  );
+
+  const retry = pnpmCalls(install, () => undefined);
+  await refreshInstall(install, 'main', retry.run);
+  assert.deepEqual(retry.calls, ['install .', 'build']);
+  await assert.rejects(stat(previous), { code: 'ENOENT' });
+});
+
+test('a stop after publication lets the retry finish the live install and build after a remount', async () => {
+  const { install } = await installedFrom('lockfile 1\n');
+  const controller = new AbortController();
+  const { signal } = controller;
+
+  const { run } = pnpmCalls(install, (_, cwd) =>
+    write(join(cwd, 'node_modules/.pnpm/lock.yaml'), 'lockfile 2\n'),
+  );
+
+  await afterRename(
+    join(install, 'node_modules'),
+    () => controller.abort(new Error('stopped')),
+    () =>
+      assert.rejects(
+        refreshInstall(install, 'main', run, { signal }),
+        (error) => error === signal.reason,
+      ),
+  );
+
+  assert.equal(
+    await readFile(join(install, 'dist.install/previous/marker'), 'utf8'),
+    'old\n',
+  );
+
+  const retry = pnpmCalls(install, () => undefined);
+
+  await vi.mocked(lstat).withImplementation(
+    async (path, options) => {
+      const entry = await files.lstat(path, options);
+
+      if (
+        path === join(install, 'node_modules') ||
+        path === join(install, 'dist.install/previous')
+      )
+        entry.dev++;
+
+      return entry;
+    },
+    async () => {
+      assert.match(
+        await refreshInstall(install, 'main', retry.run),
+        /^Rebuilt Witch at /,
+      );
+    },
+  );
+
+  assert.deepEqual(retry.calls, ['install .', 'build']);
+});
+
+test('a stop during backup lookup keeps the pending refresh and the backup', async () => {
+  const { install } = await installedFrom('lockfile 1\n');
+  const previous = join(install, 'dist.install/previous');
+  await write(join(previous, 'marker'), 'backup');
+  const controller = new AbortController();
+  const { signal } = controller;
+  const { run } = pnpmCalls(install, () => undefined);
+
+  await vi.mocked(lstat).withImplementation(
+    (path, options) => {
+      const lookup = files.lstat(path, options);
+
+      if (path === previous) controller.abort(new Error('stopped'));
+
+      return lookup;
+    },
+    () =>
+      assert.rejects(
+        refreshInstall(install, 'main', run, { signal }),
+        (error) => error === signal.reason,
+      ),
+  );
+
+  assert.equal(await retryDue(install), 'main');
+  assert.equal(await readFile(join(previous, 'marker'), 'utf8'), 'backup');
 });
 
 test('a lockfile change installs on a clone in a copy and swaps it in once the install succeeds', async () => {
