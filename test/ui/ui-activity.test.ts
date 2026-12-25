@@ -39,12 +39,12 @@ test('native compaction replaces the activity verb at narrow width without reset
 
     assert.equal(coordinator.snapshot.phase, 'running');
     assert.equal(coordinator.snapshot.activityStartedAt, startedAt);
-    clock.mockReturnValue(115_000);
+    clock.mockReturnValue(116_000);
     onEvent({ type: 'compacting', compacting: false });
     onEvent({ type: 'compacted' });
 
     await until('the original verb returns', () =>
-      row().includes(`${verb} | 15S |`),
+      row().includes(`${verb} | 16S |`),
     );
 
     assert.equal(coordinator.snapshot.activityStartedAt, startedAt);
@@ -64,7 +64,7 @@ test('native compaction replaces the activity verb at narrow width without reset
     onEvent({ type: 'closed' });
 
     await until('closure clears the compaction label', () =>
-      row().includes(`${verb} | 15S |`),
+      row().includes(`${verb} | 16S |`),
     );
 
     assert.equal(coordinator.snapshot.nativeCompacting, false);
@@ -236,7 +236,7 @@ test('the working row counts hidden time across requests and pages from its oper
     );
 
     for (const [request, now, expected] of [
-      [approval, 119_000, '| 19S |'],
+      [approval, 120_000, '| 20S |'],
       [
         {
           id: 'question',
@@ -269,12 +269,12 @@ test('the working row counts hidden time across requests and pages from its oper
 
     await openCommand(ui, '/help', 'COMMANDS');
     assert.equal(row(), undefined);
-    vi.setSystemTime(133_000);
+    vi.setSystemTime(134_000);
     ui.stdin.write('\u001b');
 
     await until(
       'the activity includes time on the page',
-      () => row()?.includes('| 33S |') === true,
+      () => row()?.includes('| 34S |') === true,
     );
   } finally {
     ui.unmount();
@@ -284,7 +284,7 @@ test('the working row counts hidden time across requests and pages from its oper
 
 test('a new operation resets the activity before its next tick when the UI batches idle and running', async () => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
-  vi.setSystemTime(105_000);
+  vi.setSystemTime(106_000);
 
   const { app, coordinator } = fake({
     phase: 'running',
@@ -294,8 +294,8 @@ test('a new operation resets the activity before its next tick when the UI batch
   const ui = show(createElement(App, { coordinator: app, onExit() {} }));
 
   try {
-    await until('the first operation at five seconds', () =>
-      ui.text().includes('| 5S | ESC TO INTERRUPT'),
+    await until('the first operation at six seconds', () =>
+      ui.text().includes('| 6S | ESC TO INTERRUPT'),
     );
 
     vi.setSystemTime(120_000);

@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Text } from 'ink';
 import { elapsed } from './elapsed.js';
 import { accent, colors, piped } from '../theme.js';
-import { tickMs, useTick } from '../useTick.js';
+import { turnRate, useTick } from '../useTick.js';
 
 const verbs = [
   'CONJURING',
@@ -16,6 +16,7 @@ const verbs = [
 ];
 
 const frames = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
+const spinRate = turnRate / 2;
 
 /** the row above the composer while the agent works, since a model can think for many seconds before it shows anything. */
 export function Activity({
@@ -38,9 +39,9 @@ export function Activity({
     () => verbs[Math.floor(Math.random() * verbs.length)]!,
   );
 
-  const step = useTick(2);
+  const step = useTick(spinRate);
   const [start] = useState(step);
-  const now = step * 2 * tickMs;
+  const now = (step * 1000) / spinRate;
   const frame = frames[(step - start) % frames.length];
 
   return (

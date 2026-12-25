@@ -2,15 +2,15 @@ import assert from 'node:assert/strict';
 import { createElement, useState } from 'react';
 import { Box, Text } from 'ink';
 import { test, vi } from 'vitest';
-import { holdAnimations, useTick } from '../../src/ui/useTick.js';
+import { holdAnimations, turnRate, useTick } from '../../src/ui/useTick.js';
 import { show } from '../fixtures/ui.js';
 import { until } from '../fixtures/within.js';
 
-function Clock({ every, active }: { every: number; active: boolean }) {
+function Clock({ rate, active }: { rate: number; active: boolean }) {
   return createElement(
     Text,
     null,
-    `${active ? '' : 'paused '}${every}:${useTick(every, active)}`,
+    `${active ? '' : 'paused '}${rate}:${useTick(rate, active)}`,
   );
 }
 
@@ -26,25 +26,25 @@ test('animation clocks share one timer, retain their cadence and resume at curre
     return createElement(
       Box,
       { flexDirection: 'column' },
-      createElement(Clock, { every: 1, active: active[0] }),
-      createElement(Clock, { every: 2, active: active[1] }),
+      createElement(Clock, { rate: 20, active: active[0] }),
+      createElement(Clock, { rate: 10, active: active[1] }),
     );
   }
 
   const ui = show(createElement(Clocks));
 
   try {
-    await until('both initial clocks', () => ui.text() === '1:2000\n2:1000');
+    await until('both initial clocks', () => ui.text() === '20:2000\n10:1000');
     assert.equal(vi.getTimerCount(), 1);
     vi.advanceTimersByTime(27);
-    await until('the faster clock', () => ui.text() === '1:2001\n2:1000');
+    await until('the faster clock', () => ui.text() === '20:2001\n10:1000');
     vi.advanceTimersByTime(50);
-    await until('both clocks advance', () => ui.text() === '1:2002\n2:1001');
+    await until('both clocks advance', () => ui.text() === '20:2002\n10:1001');
     update([false, true]);
 
     await until(
       'the first consumer pauses',
-      () => ui.text() === 'paused 1:2002\n2:1001',
+      () => ui.text() === 'paused 20:2002\n10:1001',
     );
 
     assert.equal(vi.getTimerCount(), 1);
@@ -52,7 +52,7 @@ test('animation clocks share one timer, retain their cadence and resume at curre
 
     await until(
       'only the active clock advances',
-      () => ui.text() === 'paused 1:2002\n2:1002',
+      () => ui.text() === 'paused 20:2002\n10:1002',
     );
 
     update([false, false]);
@@ -66,7 +66,7 @@ test('animation clocks share one timer, retain their cadence and resume at curre
     update([true, false]);
 
     await until('reactivation uses the current time', () =>
-      ui.text().startsWith('1:2104\n'),
+      ui.text().startsWith('20:2104\n'),
     );
 
     assert.equal(vi.getTimerCount(), 1);
@@ -80,29 +80,70 @@ test('animation clocks share one timer, retain their cadence and resume at curre
 test('a hidden pane holds every clock without a timer, and showing it again resumes at the current time', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
   vi.setSystemTime(100_000);
-  const ui = show(createElement(Clock, { every: 1, active: true }));
+  const ui = show(createElement(Clock, { rate: 20, active: true }));
   let later: ReturnType<typeof show> | undefined;
 
   try {
-    await until('the clock starts', () => ui.text() === '1:2000');
+    await until('the clock starts', () => ui.text() === '20:2000');
     holdAnimations(true);
     assert.equal(vi.getTimerCount(), 0);
     vi.advanceTimersByTime(500);
-    assert.equal(ui.text(), '1:2000');
-    later = show(createElement(Clock, { every: 2, active: true }));
+    assert.equal(ui.text(), '20:2000');
+    later = show(createElement(Clock, { rate: 10, active: true }));
 
     await until(
       'a clock mounted while hidden',
-      () => later!.text() === '2:1005',
+      () => later!.text() === '10:1005',
     );
 
     assert.equal(vi.getTimerCount(), 0);
     holdAnimations(false);
-    await until('the clock resumes', () => ui.text() === '1:2010');
+    await until('the clock resumes', () => ui.text() === '20:2010');
     assert.equal(vi.getTimerCount(), 1);
   } finally {
     holdAnimations(false);
     later?.unmount();
+    ui.unmount();
+  }
+});
+
+test('the pentacle and its half-rate spinner wake the timer together, 15 times a second', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  vi.setSystemTime(100_000);
+
+  const ui = show(
+    createElement(
+      Box,
+      { flexDirection: 'column' },
+      createElement(Clock, { rate: turnRate, active: true }),
+      createElement(Clock, { rate: turnRate / 2, active: true }),
+    ),
+  );
+
+  const wakes: number[] = [];
+
+  try {
+    await until('both clocks', () => ui.text() === '15:1500\n7.5:750');
+
+    while (Date.now() < 101_000) {
+      vi.advanceTimersToNextTimer();
+      wakes.push(Date.now() - 100_000);
+    }
+
+    // a step that starts between milliseconds wakes on the next one
+    assert.deepEqual(
+      wakes,
+      [
+        67, 134, 200, 267, 334, 400, 467, 534, 600, 667, 734, 800, 867, 934,
+        1000,
+      ],
+    );
+
+    await until(
+      'both clocks after a second',
+      () => ui.text() === '15:1515\n7.5:757',
+    );
+  } finally {
     ui.unmount();
   }
 });

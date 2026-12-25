@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { DisplayItem } from '../../core/state.js';
 import { accent, colors } from '../theme.js';
-import { tickMs, useTick } from '../useTick.js';
+import { tickMs, tickRate, useTick } from '../useTick.js';
 import { picks, spellTitle } from './cast-animation.js';
 import type { CastAnimation, CastPurpose } from './cast-animation.js';
 import { chantCast } from './cast-chant.js';
@@ -118,7 +118,7 @@ function live(items: readonly DisplayItem[], now: number): Casting {
 /** casts animate only within their timestamp window, including recently restored rows. */
 export function useCasting(items: readonly DisplayItem[]): Casting {
   const [watching, setWatching] = useState(false);
-  const tick = useTick(1, watching);
+  const tick = useTick(tickRate, watching);
   const casting = useMemo(() => live(items, tick * tickMs), [items, tick]);
 
   // a cast can arrive while the clock sleeps, so this reads the time itself

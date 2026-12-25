@@ -13,7 +13,7 @@ import {
 } from './terminal/mouse.js';
 import type { Cell } from './terminal/mouse.js';
 import type { PreviewPane } from './usePreview.js';
-import { tickMs, useTick } from './useTick.js';
+import { tickMs, tickRate, useTick } from './useTick.js';
 
 type Action = 'minimize' | 'restore' | 'close';
 
@@ -111,7 +111,7 @@ export function Preview({
   const document = pane?.document;
   const { preview: height, frameRows: rows } = layout;
   const total = pane?.status.rows ?? 0;
-  const tick = useTick(1, rows > 0 && (pane?.status.frames ?? 0) > 1);
+  const tick = useTick(tickRate, rows > 0 && (pane?.status.frames ?? 0) > 1);
   const box = useRef<DOMElement>(null);
   const offset = Math.min(pane?.offset ?? 0, total - rows);
 
