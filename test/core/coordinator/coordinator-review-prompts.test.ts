@@ -578,7 +578,7 @@ const unsettled: [string, string, ...Parameters<typeof turns>][] = [
     unpublished,
   ],
   [
-    'an unconfirmed native shutdown',
+    'settlement turned off with no error published',
     'a failure or error is unresolved',
     {},
     async () => undefined,
