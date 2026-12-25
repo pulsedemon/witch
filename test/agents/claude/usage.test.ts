@@ -474,6 +474,49 @@ test(
 );
 
 test(
+  "a live account read joins the read in flight, stops waiting after 30 s and otherwise takes the next poll's place",
+  { timeout },
+  async (t) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+    const f = await controlled(
+      t.onTestFinished,
+      {},
+      'background',
+      'background',
+      true,
+    );
+
+    await f.main.pending();
+    let settled = false;
+
+    const joined = f.session.readAccountUsage!().then(() => {
+      settled = true;
+    });
+
+    await f.main.barrier();
+    assert.equal(settled, false);
+    vi.advanceTimersByTime(30_000);
+    await joined;
+    assert.equal((await f.main.requests()).length, 1);
+    assert.equal(f.helpers.length, 0);
+    await f.main.reply();
+    await initial(f);
+    vi.advanceTimersByTime(59_000);
+    const polled = f.session.readAccountUsage!();
+    const helper = await f.helperAt();
+    const first = await helper.reply(report(true));
+    await polled;
+    assert.deepEqual(untimed(f.session.usage.account?.limits), nextLimits);
+    vi.advanceTimersByTime(1_000);
+    await helper.barrier();
+    assert.equal((await helper.requests()).length, 1);
+    vi.advanceTimersByTime(59_000);
+    await helper.pending(first);
+  },
+);
+
+test(
   'completion requests fresh context before a held helper read and queues one main statistics read',
   { timeout },
   async (t) => {

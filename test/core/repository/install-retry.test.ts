@@ -24,6 +24,7 @@ import * as locks from '../../../src/persistence/lock.js';
 import { quote } from '../../../src/shell.js';
 import {
   type InstallProgress,
+  pendingRefreshNotice,
   refreshInstall,
   retryDue,
   retryRefresh,
@@ -400,6 +401,38 @@ test('a skipped refresh is recorded, comes due once the checkout is clean on its
   assert.deepEqual(calls, ['install', 'build']);
   assert.deepEqual(await recorded(), []);
   assert.equal(await retryDue(install), undefined);
+});
+
+test('a start beside a refresh recorded for its branch is told the rebuild is pending, while the refresh waits and while it builds', async () => {
+  const { install, run } = await installed();
+  const stale = `A rebuild of Witch's checkout at ${install} is pending, so this Witch can be running the build from before it. If that rebuild changes Witch, UPDATE AVAILABLE shows in the top row; run /restart again then.`;
+  assert.equal(await pendingRefreshNotice(install), undefined);
+  await git(install, 'switch', '-c', 'elsewhere');
+  await refreshInstall(install, 'main', run);
+  assert.equal(await pendingRefreshNotice(install), undefined, 'off its base');
+  await git(install, 'switch', 'main');
+  assert.equal(await pendingRefreshNotice(install), stale);
+  const during: (string | undefined)[] = [];
+
+  const building: Run = async (command, args, options) => {
+    during.push(await pendingRefreshNotice(install));
+
+    return run(command, args, options);
+  };
+
+  assert.equal(
+    await retryRefresh(
+      install,
+      'main',
+      new AbortController().signal,
+      () => {},
+      { run: building },
+    ),
+    undefined,
+  );
+
+  assert.deepEqual(during, [stale, stale]);
+  assert.equal(await pendingRefreshNotice(install), undefined);
 });
 
 test('a retry that finds the checkout changed again posts nothing and stays recorded', async () => {

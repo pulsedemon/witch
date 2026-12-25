@@ -102,6 +102,65 @@ test('a model limit with no other runtime continues on another model of the sess
   }
 });
 
+test('a model limit before the session has an account reading waits for its read and continues on another model', async () => {
+  const claudeRead = Promise.withResolvers<void>();
+  let sessionReads = 0;
+
+  const { coordinator, claude, codex } = await exhaustion((claude, codex) => {
+    onlyClaudeHasRoom(claude, codex);
+
+    claude.sessionRead = async () => {
+      sessionReads++;
+      await claudeRead.promise;
+
+      return reading(10)();
+    };
+  });
+
+  const codexRead = Promise.withResolvers<void>();
+  const switching = Promise.withResolvers<void>();
+
+  codex.accountRead = async () => {
+    switching.resolve();
+    await codexRead.promise;
+
+    return reading(100)();
+  };
+
+  try {
+    await coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-fable-5-2',
+    });
+
+    claude.exhaust = (prompt) => prompt === 'First';
+    const sending = coordinator.send('First');
+    await switching.promise;
+    // the other runtime's read settles a full turn first, so the room is found only by waiting for this runtime's read
+    codexRead.resolve();
+    await new Promise(setImmediate);
+    claudeRead.resolve();
+    await sending;
+    assert.equal(sessionReads, 1);
+    assert.deepEqual(prompts(claude), ['First', continued]);
+    assert.equal(codex.inputs.length, 0);
+
+    assert.equal(
+      coordinator.snapshot.conversation!.sessions.claude!.model,
+      'claude-opus-5-5',
+    );
+
+    assert.ok(
+      notices(coordinator).includes(onOpus),
+      notices(coordinator).join('\n'),
+    );
+  } finally {
+    claudeRead.resolve();
+    codexRead.resolve();
+    await coordinator.close();
+  }
+});
+
 test('a 1M conversation keeps its window on the model it falls back to', async () => {
   const { coordinator, claude } = await exhaustion(onlyClaudeHasRoom);
 

@@ -1369,7 +1369,7 @@ export class RuntimeSwitch {
     );
   }
 
-  /** refreshes the other runtimes' usage, then hands off to the best qualifying one, falls back to another model of the refused runtime, or posts why none can continue. */
+  /** refreshes the other runtimes' usage, and for a model limit the refused runtime's, then hands off to the best qualifying one, falls back to another model of the refused runtime, or posts why none can continue. */
   private async move(
     stopped: Promise<void>,
     request: PendingSwitch,
@@ -1383,14 +1383,17 @@ export class RuntimeSwitch {
       .map(({ id }) => id);
 
     await Promise.race([
-      Promise.all(
-        others.map((id) =>
+      Promise.all([
+        ...others.map((id) =>
           host.usage().refresh(id, cwd, {
             force: true,
             after: host.snapshot().accounts[id]?.exhausted?.[0]?.at,
           }),
         ),
-      ),
+        // waits for the reread the refusal started, or reads again when that one ended and left the reading missing or stale
+        request.limit?.model &&
+          host.usage().refresh(agent, cwd, { force: true }),
+      ]),
       stopped,
     ]);
 
