@@ -403,14 +403,15 @@ test('a skipped refresh is recorded, comes due once the checkout is clean on its
   assert.equal(await retryDue(install), undefined);
 });
 
-test('a start beside a recorded refresh is told the rebuild is pending, while the refresh waits and while it builds', async () => {
+test('a start beside a refresh recorded for its branch is told the rebuild is pending, while the refresh waits and while it builds', async () => {
   const { install, run } = await installed();
   const stale = `A rebuild of Witch's checkout at ${install} is pending, so this Witch can be running the build from before it. If that rebuild changes Witch, UPDATE AVAILABLE shows in the top row; run /restart again then.`;
   assert.equal(await pendingRefreshNotice(install), undefined);
-  await writeFile(join(install, 'a.txt'), 'changed\n');
+  await git(install, 'switch', '-c', 'elsewhere');
   await refreshInstall(install, 'main', run);
+  assert.equal(await pendingRefreshNotice(install), undefined, 'off its base');
+  await git(install, 'switch', 'main');
   assert.equal(await pendingRefreshNotice(install), stale);
-  await git(install, 'checkout', '--', 'a.txt');
   const during: (string | undefined)[] = [];
 
   const building: Run = async (command, args, options) => {

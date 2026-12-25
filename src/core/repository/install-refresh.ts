@@ -107,6 +107,11 @@ const pendingFile = (directory: string, base: string) =>
     `${pendingPrefix}${createHash('sha256').update(base).digest('hex').slice(0, 16)}`,
   );
 
+const recordedFor = async (directory: string, base: string) =>
+  (await unlessGone(readFile(pendingFile(directory, base), 'utf8')))?.split(
+    '\n',
+  )[0] === base;
+
 /** under the admission lock, no writer can still be replacing this record. */
 async function removeInterruptedWrites(directory: string, pending: string) {
   const prefix = basename(pending) + '.';
@@ -154,13 +159,7 @@ export async function retryDue(
   )
     return undefined;
 
-  const pending = pendingFile(directory, status.branch);
-
-  if (
-    (await unlessGone(readFile(pending, 'utf8')))?.split('\n')[0] !==
-    status.branch
-  )
-    return undefined;
+  if (!(await recordedFor(directory, status.branch))) return undefined;
 
   return (await upstreamCommit(git, status.branch)) ? status.branch : undefined;
 }
@@ -172,8 +171,14 @@ export async function retryDue(
 export async function pendingRefreshNotice(
   root: string,
 ): Promise<string | undefined> {
-  if (!(await readdir(await gitDirectory(root))).some(pendingRecord))
-    return undefined;
+  const directory = await gitDirectory(root);
+
+  if (!(await readdir(directory)).some(pendingRecord)) return undefined;
+
+  const branch = await gitIn(root)('branch', '--show-current');
+
+  // a record for a base the checkout isn't on never rebuilds it
+  if (!(await recordedFor(directory, branch))) return undefined;
 
   return `A rebuild of Witch's checkout at ${root} is pending, so this Witch can be running the build from before it. If that rebuild changes Witch, UPDATE AVAILABLE shows in the top row; run /restart again then.`;
 }
