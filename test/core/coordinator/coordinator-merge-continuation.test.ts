@@ -85,9 +85,12 @@ async function merging(
 
 const backstop = [
   /when its base is the repository's default branch and --ownership reports its repository as owned or member/,
-  /--json title,body,commits,mergeCommit,mergedAt/,
+  /--json title,body,mergeCommit,mergedAt/,
   /that is still open and that hasn't been reopened since this pull request merged/,
-  /read the change its merge commit introduced on the default branch\. Close the issue only when that change resolves it and the default branch still contains that change, with a comment citing the merge commit and the change that resolves it/,
+  /all its commit messages with gh api graphql --paginate over the pull request's commits connection, and the merge commit's message with gh api repos\/<owner>\/<repo>\/commits\/<mergeCommit oid>/,
+  /read the change this pull request landed on the default branch: the merge commit's change, or for a rebase merge every commit it landed, ending at the merge commit\. Close the issue only when that change resolves it and the default branch still contains that change/,
+  /skip the comment only when one already cites that merge commit and the change that resolves the issue; otherwise comment citing both\. Either way, confirm the issue closed and close it if no close followed/,
+  /When its base is another branch, read its description and commit messages the same way and name the still-open issues its change resolves; when you still claim and may maintain its parent pull request, carry them into the parent's description first, even in a turn that otherwise only releases/,
   /Leave every other mentioned issue unchanged/,
 ];
 
@@ -109,7 +112,7 @@ test('a merge of a claimed pull request starts one turn while the claim holds ot
   for (const clause of backstop) assert.match(turn!.prompt, clause);
 
   assert.ok(
-    turn!.prompt.search(/--json title,body,commits,mergeCommit,mergedAt/) <
+    turn!.prompt.search(/--json title,body,mergeCommit,mergedAt/) <
       turn!.prompt.search(/Continue only work the user already authorized/),
   );
 
@@ -195,7 +198,7 @@ test('a sole opened PR waits for its brew and gets one release turn after merge'
 
     assert.match(
       prompt,
-      /Beyond those closes, this turn only releases finished work/,
+      /Beyond those steps, this turn only releases finished work/,
     );
 
     assert.doesNotMatch(prompt, /This turn only releases/);
@@ -203,8 +206,8 @@ test('a sole opened PR waits for its brew and gets one release turn after merge'
     for (const clause of backstop) assert.match(prompt, clause);
 
     assert.ok(
-      prompt.search(/--json title,body,commits,mergeCommit,mergedAt/) <
-        prompt.search(/Beyond those closes/),
+      prompt.search(/--json title,body,mergeCommit,mergedAt/) <
+        prompt.search(/Beyond those steps/),
     );
 
     assert.doesNotMatch(

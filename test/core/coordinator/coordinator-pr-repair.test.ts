@@ -144,6 +144,7 @@ test('a conflict on the claimed pull request starts one repair turn per head and
   );
 
   assert.match(repair!.prompt, /Don't merge or edit the pull request/);
+  assert.match(repair!.prompt, /pull request, except to remove the Closes/);
   assert.doesNotMatch(repair!.context ?? '', /Witch confirmed on GitHub/);
 
   assert.ok(
@@ -1421,7 +1422,7 @@ test.for([
       rule,
       ...(kind === 'check'
         ? [
-            'match it to an existing open or closed issue by the files and symbols it involves as well as its wording, reopening a closed match whose defect recurs and grouping unmatched causes one change would fix, before rerunning',
+            'match it to an open or closed issue by the files and symbols it involves as well as its wording, reopening a closed match whose defect recurs and filing one issue for the unmatched causes one change would fix, before rerunning',
           ]
         : []),
     ])

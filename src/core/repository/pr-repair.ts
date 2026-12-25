@@ -58,7 +58,7 @@ const cleanCheckout =
   "if they would block the merge, or the project's rules for checks before publication require a clean checkout, stop and report them before merging";
 
 const untouched = `Leave uncommitted changes not made in this turn untouched; ${cleanCheckout}.`;
-const boundaries = `Don't merge or edit the pull request, and don't release the task. Stop and report anything that needs new authorization, within native permissions. ${branchStop}`;
+const boundaries = `Don't merge or edit the pull request, except to remove the Closes line of an issue the pushed head no longer resolves, and don't release the task. Stop and report anything that needs new authorization, within native permissions. ${branchStop}`;
 
 type MergeTarget = Pick<PullRequest, 'url' | 'branch' | 'commit' | 'base'>;
 
@@ -197,7 +197,7 @@ export function repairContinuation(repair: Repair, limit = false): string {
 
   const steps = merge
     ? `The repair's merge is already in the checkout, so of the steps that follow, merge only when ${base} has advanced again, and run the rest whether or not it has. ${conflict ? conflictSteps(repair.pullRequest) : blockedSteps(repair.pullRequest)}`
-    : `Before settling a failed check the change does not fix, confirm its latest run on ${commit} still fails, then settle it as the repair turn would: rerun a transient failure, and for another cause outside the change fix it here or match it to an existing open or closed issue by the files and symbols it involves as well as its wording, reopening a closed match whose defect recurs and grouping unmatched causes one change would fix, before rerunning. ${checkSteps(repair.pullRequest, false)}`;
+    : `Before settling a failed check the change does not fix, confirm its latest run on ${commit} still fails, then settle it as the repair turn would: rerun a transient failure, and for another cause outside the change fix it here or match it to an open or closed issue by the files and symbols it involves as well as its wording, reopening a closed match whose defect recurs and filing one issue for the unmatched causes one change would fix, before rerunning. ${checkSteps(repair.pullRequest, false)}`;
 
   const again = repair.blocked
     ? ''
