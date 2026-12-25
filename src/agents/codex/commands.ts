@@ -66,7 +66,7 @@ const backgroundList = z.object({
   nextCursor: z.string().nullish(),
 });
 
-/** one native command owns its brew or reported familiar, including after its turn ends. */
+/** one native command owns its brew and the familiars it reports, including after its turn ends. */
 export class CodexCommands {
   get active(): boolean {
     return [...this.entries.values()].some((entry) => !entry.done);
@@ -134,7 +134,7 @@ export class CodexCommands {
     const key = `${threadId}/${itemId}`;
 
     if (message.method === 'item/started') {
-      // a repeated start keeps the command's familiar association
+      // a repeated start keeps the familiars the command launched
       if (this.entries.has(key)) return;
 
       this.entries.set(key, {
@@ -206,23 +206,38 @@ export class CodexCommands {
         );
       }
 
+      this.publish(entry, item.status === 'completed' ? 'completed' : 'failed');
       // the parent reads a real exit from Codex's record, and once read its process id can be reused.
       // codex never lists an exited record, so skipping terminal collection also spares a list read
       entry.exited = typeof item.exitCode === 'number' && item.exitCode >= 0;
 
       if (!entry.exited) void this.collect(entry);
     } else {
-      if (entry.command)
-        this.emit({
-          type: 'command',
-          command: {
-            ...entry.command,
-            status: status === 'completed' ? 'completed' : 'failed',
-          },
-        });
+      this.publish(entry, status === 'completed' ? 'completed' : 'failed');
 
       if (!entry.familiars.length) this.entries.delete(key);
     }
+  }
+
+  /** reports a listed command with the familiars it launched. */
+  private publish(
+    entry: Command,
+    status: BackgroundCommand['status'] = 'running',
+  ): void {
+    if (!entry.command) return;
+
+    const familiars = admitted(entry.familiars).map(
+      ({ subagent }) => subagent.id,
+    );
+
+    this.emit({
+      type: 'command',
+      command: {
+        ...entry.command,
+        status,
+        ...(familiars.length ? { familiars } : {}),
+      },
+    });
   }
 
   output(params: unknown): void {
@@ -295,16 +310,7 @@ export class CodexCommands {
           prefix && cleanup ? { prefix, cleanup } : undefined,
         );
       },
-      (run) => {
-        if (entry.command)
-          this.emit({
-            type: 'command',
-            command: {
-              ...entry.command,
-              familiar: run.subagent.id,
-            },
-          });
-      },
+      () => this.publish(entry),
     );
   }
 
@@ -335,11 +341,7 @@ export class CodexCommands {
 
       for (const familiar of familiars) familiar.end('stopped');
 
-      if (!familiars.length && entry.command)
-        this.emit({
-          type: 'command',
-          command: { ...entry.command, status: 'stopped' },
-        });
+      if (!entry.done) this.publish(entry, 'stopped');
 
       // an ended plan review stays until the stream closes, since a buffered record can still contradict its exit
       if (!entry.done || !familiars.some(({ planReview }) => planReview))
@@ -442,8 +444,7 @@ export class CodexCommands {
         entry.threadId === threadId &&
         entry.ended &&
         !entry.done &&
-        !entry.command &&
-        !admitted(entry.familiars).length,
+        !entry.command,
     );
 
     if (!candidates.length) return;
@@ -465,7 +466,6 @@ export class CodexCommands {
           description === undefined ||
           this.entries.get(id) !== entry ||
           entry.command ||
-          admitted(entry.familiars).length ||
           entry.done
         )
           continue;
@@ -477,7 +477,7 @@ export class CodexCommands {
           startedAt: entry.startedAt,
         };
 
-        this.emit({ type: 'command', command: entry.command });
+        this.publish(entry);
       }
     } catch (error) {
       if (!this.stopped && !this.closing)

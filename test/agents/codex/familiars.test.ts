@@ -12,11 +12,17 @@ import { JsonRpc } from '../../../src/agents/codex/json-rpc.js';
 import { familiarMarker } from '../../../src/agents/familiar-report.js';
 import { running } from '../../../src/agents/shutdown.js';
 import type { AgentEvent } from '../../../src/agents/types.js';
+import { updateBackgroundActivity } from '../../../src/core/background-activity.js';
+import { taskActivity } from '../../../src/core/coordination/coordination-state.js';
 import {
   receiptFile,
   reviewDirectory,
 } from '../../../src/core/review/review-files.js';
-import { fixture, stopCommands } from '../../fixtures/codex-adapter.js';
+import {
+  fixture,
+  stopCommands,
+  turnFrame,
+} from '../../fixtures/codex-adapter.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { settled, unlessAborted, within } from '../../fixtures/within.js';
 
@@ -338,8 +344,26 @@ test('a split registration marker and a live native handle are both required bef
   }
 });
 
-test('a registration accepted during native background listing cannot become a duplicate brew', async () => {
+test('a command listed after its familiar registered shows as that familiar, then as a brew once the familiar ends', async () => {
   const f = await reportedFixture();
+
+  /** the familiars and brews the core counts for the events so far. */
+  const activity = () => {
+    let state: Parameters<typeof updateBackgroundActivity>[0] = {
+      subagents: [],
+      backgroundCommands: [],
+      models: [],
+    };
+
+    for (const event of f.events)
+      if (event.type === 'subagent' || event.type === 'command')
+        state = {
+          ...state,
+          ...updateBackgroundActivity(state, event, f.cwd)?.state,
+        };
+
+    return taskActivity(state);
+  };
 
   try {
     await f.emit(f.started, {
@@ -364,6 +388,15 @@ test('a registration accepted during native background listing cannot become a d
     await f.written('list-replied-1');
     await f.session.models();
 
+    assert.deepEqual(
+      f.events.flatMap((e) =>
+        e.type === 'command' ? [[e.command.status, e.command.familiars]] : [],
+      ),
+      [['running', [`claude-familiar/${f.run}`]]],
+    );
+
+    assert.deepEqual(activity(), { familiars: 1, brews: 0, running: true });
+
     await f.session.familiar!.report(
       {
         kind: 'familiar-update',
@@ -374,12 +407,19 @@ test('a registration accepted during native background listing cannot become a d
       Date.now() + 5000,
     );
 
-    assert.deepEqual(
-      f.events.filter((e) => e.type === 'command'),
-      [],
+    assert.equal(f.familiarEvents().at(-1)!.tools, 4);
+
+    await f.session.familiar!.report(
+      {
+        kind: 'familiar-update',
+        run: f.run,
+        sequence: 1,
+        progress: { status: 'completed' },
+      },
+      Date.now() + 5000,
     );
 
-    assert.equal(f.familiarEvents().at(-1)!.tools, 4);
+    assert.deepEqual(activity(), { familiars: 0, brews: 1, running: true });
     await f.list(2);
   } finally {
     await f.session.close();
@@ -591,20 +631,15 @@ test('native handle discovery cannot register after the command ended while its 
   }
 });
 
-test('a late wrapper exit retains the originating turn interruption', async () => {
+test('a late wrapper exit retains the originating turn interruption for its familiar and the native result for its brew', async () => {
   const f = await reportedFixture();
 
   try {
     await f.emit(f.started, f.output(f.marker));
     await f.register();
-
-    await f.emit({
-      method: 'turn/completed',
-      params: {
-        threadId: f.params.threadId,
-        turn: { id: f.params.turnId, status: 'interrupted', error: null },
-      },
-    });
+    await f.emit(turnFrame(f.params.turnId, 'interrupted'));
+    await f.list(1, f.own);
+    await f.received((e) => e.type === 'command');
 
     await f.emit({
       method: 'item/completed',
@@ -615,6 +650,11 @@ test('a late wrapper exit retains the originating turn interruption', async () =
     });
 
     assert.equal(f.familiarEvents().at(-1)!.status, 'stopped');
+
+    assert.deepEqual(
+      f.events.flatMap((e) => (e.type === 'command' ? [e.command.status] : [])),
+      ['running', 'failed'],
+    );
   } finally {
     await f.session.close();
   }
@@ -1152,15 +1192,17 @@ test('a familiar command that exits 0 while close is cleaning it up keeps the cl
   }
 });
 
-test('a familiar that exits while close is listing it is left for the parent to read', async () => {
+test('a listed brew that exits while close is listing it keeps its native result, and its record is left for the parent to read', async () => {
   const f = await reportedFixture();
   let closing: Promise<void> | undefined;
 
   try {
-    await f.emit(f.started, f.output(f.marker));
+    await f.emit(f.started, f.output(f.marker), turnFrame(f.params.turnId));
     assert.equal((await f.register()).kind, 'familiar-registered');
+    await f.list(1, f.own);
+    await f.received((e) => e.type === 'command');
     closing = f.session.close();
-    await f.written('list-1.json');
+    await f.written('list-2.json');
 
     await f.emit({
       method: 'item/completed',
@@ -1171,18 +1213,45 @@ test('a familiar that exits while close is listing it is left for the parent to 
     });
 
     // the list still shows the record it read before the exit was published
-    await f.list(1, f.own);
+    await f.list(2, f.own);
     await closing;
     assert.deepEqual(await terminateRequests(f.cwd), []);
+
+    assert.deepEqual(
+      f.events.flatMap((e) => (e.type === 'command' ? [e.command.status] : [])),
+      ['running', 'completed'],
+    );
   } finally {
     await f.list(1, f.own);
+    await f.list(2, f.own);
     await (closing ?? f.session.close());
   }
 });
 
-test('registration transfers an existing brew and leaves an unrelated background command visible', async () => {
+test('a listed brew names every familiar it launched, reports its own exit once and leaves an unrelated background command visible', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   const f = await reportedFixture();
+  const earlier = randomUUID();
+  const startedAt = Date.now();
+
+  const review = {
+    id: 'native-thread/review-command',
+    description: 'review',
+    startedAt,
+  };
+
+  const server = {
+    id: 'native-thread/unrelated',
+    description: 'server',
+    startedAt,
+  };
+
+  const later = `claude-familiar/${f.run}`;
+
+  const hosting = {
+    ...review,
+    familiars: [`codex-familiar/${earlier}`, later],
+  };
 
   try {
     await f.emit(
@@ -1194,60 +1263,54 @@ test('registration transfers an existing brew and leaves an unrelated background
           item: { ...f.item, id: 'unrelated', processId: '99' },
         },
       },
-      {
-        method: 'turn/completed',
-        params: {
-          threadId: f.params.threadId,
-          turn: { id: f.params.turnId, status: 'completed', error: null },
-        },
-      },
+      turnFrame(f.params.turnId),
     );
 
-    await f.written('list-1.json');
-
-    await writeMarker(f.cwd, 'list-reply-1.json', {
-      result: {
-        data: [
-          { itemId: f.item.id, command: 'review' },
-          { itemId: 'unrelated', command: 'server' },
-        ],
-        nextCursor: null,
-      },
+    await f.list(1, f.own, {
+      itemId: 'unrelated',
+      processId: '99',
+      command: 'server',
     });
 
     await f.received(
       () => f.events.filter((e) => e.type === 'command').length === 2,
     );
 
-    await f.emit(f.output(f.marker));
+    await f.emit(f.output(`${f.marker.replace(f.run, earlier)}${f.marker}`));
+    // the later marker registers first, and the earlier one is still named once it registers
     await f.register();
+
+    await f.session.familiar!.report(
+      {
+        kind: 'familiar-register',
+        run: earlier,
+        name: 'earlier review',
+        runtime: 'codex',
+      },
+      Date.now() + 5000,
+    );
+
+    await f.emit({
+      method: 'item/completed',
+      params: {
+        ...f.params,
+        item: { ...f.item, status: 'completed', exitCode: 0 },
+      },
+    });
+
+    await f.session.close();
 
     assert.deepEqual(
       f.events.flatMap((e) => (e.type === 'command' ? [e.command] : [])),
       [
-        {
-          id: 'native-thread/review-command',
-          description: 'review',
-          status: 'running',
-          startedAt: Date.now(),
-        },
-        {
-          id: 'native-thread/unrelated',
-          description: 'server',
-          status: 'running',
-          startedAt: Date.now(),
-        },
-        {
-          id: 'native-thread/review-command',
-          description: 'review',
-          status: 'running',
-          startedAt: Date.now(),
-          familiar: `claude-familiar/${f.run}`,
-        },
+        { ...review, status: 'running' },
+        { ...server, status: 'running' },
+        { ...review, status: 'running', familiars: [later] },
+        { ...hosting, status: 'running' },
+        { ...hosting, status: 'completed' },
+        { ...server, status: 'stopped' },
       ],
     );
-
-    await f.list(2);
   } finally {
     await f.session.close();
   }

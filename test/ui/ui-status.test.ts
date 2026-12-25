@@ -874,7 +874,7 @@ const brew = (index: number): Snapshot['backgroundCommands'][number] => ({
   startedAt: Date.now(),
 });
 
-test('the sidebar lists running brews above the familiars, each with its time and what it is for on one row, and no heading once none run', async () => {
+test('the sidebar lists running brews above the familiars, each with its time and what it is for on one row, a command as the familiar it launched until that ends, and no heading once none run', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
 
   const { app, coordinator } = fake({
@@ -885,6 +885,7 @@ test('the sidebar lists running brews above the familiars, each with its time an
         status: 'running',
         startedAt: Date.now(),
       },
+      { ...brew(1), familiars: ['a'] },
     ],
     subagents: [familiar('a', 'map code')],
   });
@@ -905,6 +906,8 @@ test('the sidebar lists running brews above the familiars, each with its time an
       '● map code',
     ]);
 
+    coordinator.publish({ subagents: [] });
+    await until('the launching brew', () => ui.text().includes('brew 1'));
     coordinator.publish({ backgroundCommands: [] });
     await until('no brews', () => !ui.text().includes('BREWS'));
   } finally {

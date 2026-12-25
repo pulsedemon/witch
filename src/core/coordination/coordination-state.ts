@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { brews } from '../background-activity.js';
 import { previewDocumentSchema } from '../preview.js';
 import { gitHubCommit } from '../review/github-reviews.js';
 import { tier, work } from '../runtime/routing.js';
@@ -334,9 +335,13 @@ export function taskActivity(
   for (const { status } of snapshot?.subagents ?? [])
     if (status === 'running') familiars++;
 
-  const brews = snapshot?.backgroundCommands.length ?? 0;
+  const commands = snapshot ? brews(snapshot).length : 0;
 
-  return { familiars, brews, running: familiars > 0 || brews > 0 };
+  return {
+    familiars,
+    brews: commands,
+    running: familiars > 0 || commands > 0,
+  };
 }
 
 export function checkTaskTake(snapshot: Snapshot | undefined): void {
