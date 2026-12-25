@@ -376,6 +376,8 @@ export class PullRequestRepair {
   private live?: LiveReads;
   private readonly declined = new Set<string>();
   private readonly noticed = new Set<string>();
+  /** the stalled repairs reported, by conversation, conflicting head and base, and checkout commit. */
+  private readonly stalls = new Set<string>();
   private executing?: Repair;
   private revoked?: Repair;
   /** the repair's pre-push /review, which its binding guard follows through the continuation turn. */
@@ -431,7 +433,7 @@ export class PullRequestRepair {
   /**
    * a conflict goes first, then failed checks, then a blocked merge. the latest read must still conflict at the recorded
    * head, so a conflict kept through an `UNKNOWN` read isn't repaired. a checkout off that head after an attempt that is
-   * no longer running or under review is `stalled`, the reason the repair can't run again.
+   * no longer running or under review is `stalled`, with the notice that says why the repair can't run again.
    */
   private candidate() {
     const owned = this.owned();
@@ -449,21 +451,26 @@ export class PullRequestRepair {
 
     if (conflicting && !this.refresh) return;
 
-    let stalled: string | undefined;
+    let stalled: { key: string; text: string } | undefined;
 
     if (conflicting && repository.commit !== current.commit) {
       const key = conflictKey(conflict.pullRequest);
+
+      stalled = {
+        key: JSON.stringify([record.id, key, repository.commit]),
+        text: `Witch didn't repair the conflict on #${current.number}: the checkout is at ${repository.commit}, not the pull request head ${current.commit}, after an earlier repair attempt. Ask the agent to reconcile the checkout with that head.`,
+      };
 
       if (
         !repository.commit ||
         this.executing ||
         this.reviewBinding() ||
         this.declined.has(key) ||
+        this.declined.has(stalled.key) ||
+        this.stalls.has(stalled.key) ||
         !record.conflictRepairs?.some((saved) => conflictKey(saved) === key)
       )
         return;
-
-      stalled = `the checkout is at ${repository.commit}, not the pull request head ${current.commit}, after an earlier repair attempt. Push or undo its local commits with a prompt.`;
     }
 
     const blocked = (record.blockedRepairs ?? []).map(blockedKey);
@@ -531,14 +538,17 @@ export class PullRequestRepair {
       return found;
   }
 
-  /** true once its turn was entered. */
+  /** true once its turn was entered or a stalled repair was checked, so the drain retries work its readiness held back. */
   async run(): Promise<boolean> {
     const found = this.candidate();
 
     if (!found) return false;
 
-    const { record, id } = found;
+    const { record, id, stalled } = found;
     let { repair } = found;
+
+    if (stalled) return this.reportStall(record, id, repair, stalled.key);
+
     let refusal: string | undefined;
 
     try {
@@ -566,12 +576,13 @@ export class PullRequestRepair {
 
     if (!latest) return false;
 
-    repair = latest.repair;
-    // only after the fresh read: one from before a repair's push still shows the head it replaced
-    const reason = refusal ?? latest.stalled;
+    // a stall that arose during the reads above admits no turn, and the next pass reports it
+    if (latest.stalled) return false;
 
-    if (reason !== undefined) {
-      this.decline(record, repair, reason);
+    repair = latest.repair;
+
+    if (refusal !== undefined) {
+      this.decline(record, repair, refusal);
 
       return false;
     }
@@ -617,6 +628,34 @@ export class PullRequestRepair {
       this.executing = undefined;
 
       if (this.revoked === repair) this.dropRequest(repair);
+    }
+
+    return true;
+  }
+
+  /**
+   * after a fresh read, since one from before a repair's push still shows the head it replaced. it admits no turn, so
+   * it needs no ownership check, and a failed read declines only this stall.
+   */
+  private async reportStall(
+    record: ConversationRecord,
+    id: string,
+    repair: Repair,
+    key: string,
+  ): Promise<true> {
+    try {
+      await this.refresh!();
+    } catch (error) {
+      this.decline(record, repair, errorMessage(error), [key]);
+
+      return true;
+    }
+
+    const latest = this.candidate();
+
+    if (latest?.record === record && latest.id === id && latest.stalled) {
+      this.stalls.add(latest.stalled.key);
+      this.host.notice(latest.stalled.text);
     }
 
     return true;
@@ -790,9 +829,8 @@ export class PullRequestRepair {
     record: ConversationRecord,
     repair: Repair,
     error: string,
+    keys = repairKeys(repair),
   ): void {
-    const keys = repairKeys(repair);
-
     for (const entry of keys) this.declined.add(entry);
 
     const id = JSON.stringify(keys);

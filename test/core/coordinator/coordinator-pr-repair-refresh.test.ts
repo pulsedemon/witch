@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test, vi } from 'vitest';
+import * as github from '../../../src/core/review/github-reviews.js';
 import { watchConflicts } from '../../../src/core/repository/pr-repair.js';
 import { RepositoryWatch } from '../../../src/core/repository/repository.js';
 import { statusLines } from '../../../src/ui/status/status-rows.js';
@@ -8,6 +9,7 @@ import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { git, unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { until, within } from '../../fixtures/within.js';
 import { record as savedRecord } from '../../fixtures/feedback-reviews.js';
+import { reviewSource } from '../../fixtures/github-reviews.js';
 import { head, repairPrefix, setup } from '../../fixtures/pr-repair.js';
 import { identity } from '../../fixtures/git.js';
 
@@ -485,14 +487,19 @@ test('a conflict repair cut off by a restart before its base tip could be read r
 });
 
 const stalled = (local: string) =>
-  `Witch didn't repair the conflict on #7: the checkout is at ${local}, not the pull request head ${head(1)}, after an earlier repair attempt. Push or undo its local commits with a prompt.`;
+  `Witch didn't repair the conflict on #7: the checkout is at ${local}, not the pull request head ${head(1)}, after an earlier repair attempt. Ask the agent to reconcile the checkout with that head.`;
 
-test('a conflict repair stopped after its merge commit is reported once as the base advances, and not repeated', async (t) => {
+test('a conflict repair stopped after its merge commit is reported once per checkout commit without an ownership check, and still retries at the head', async (t) => {
   const s = await setup(t);
   const gate = new TurnGate();
   s.x.a.gate = gate;
   s.observe(s.read());
   await within(gate.entered, 5000, 'repair');
+
+  const owns = vi
+    .spyOn(s.x.coordination.reviews, 'owns')
+    .mockRejectedValue(new Error('git timed out'));
+
   s.observe({ ...s.read(), commit: head(9) });
   await s.c.interrupt();
   await s.idle();
@@ -500,14 +507,19 @@ test('a conflict repair stopped after its merge commit is reported once as the b
   s.observe({ ...s.read({}, undefined, 'f01'), commit: head(9) });
   await s.c.send('next prompt');
   await s.afterAutomatic(() => s.notices().includes(stalled(head(9))));
-  s.observe({ ...s.read({}, undefined, 'f02'), commit: head(9) });
+  s.observe({ ...s.read({}, undefined, 'f02'), commit: head(8) });
+  await s.afterAutomatic(() => s.notices().includes(stalled(head(8))));
+  owns.mockRestore();
+  s.observe(s.read({}, undefined, 'f03'));
+  await s.afterAutomatic(() => s.repairs().length === 2);
+  s.observe({ ...s.read({}, undefined, 'f04'), commit: head(9) });
   await s.c.send('another prompt');
-  await s.idle();
-  assert.equal(s.repairs().length, 1);
+  await s.quiet();
+  assert.equal(s.repairs().length, 2);
 
-  assert.equal(
-    s.notices().filter((text) => text.startsWith("Witch didn't repair")).length,
-    1,
+  assert.deepEqual(
+    s.notices().filter((text) => text.startsWith("Witch didn't repair")),
+    [stalled(head(9)), stalled(head(8))],
   );
 });
 
@@ -533,15 +545,18 @@ test("a repair's review and a read from before its push are not reported as a st
 
   s.observe(s.read());
   await reviewing.promise;
-  assert.equal(s.c.repair.ready(), false, 'while its review runs');
   let reads = 0;
 
-  s.c.repair.setRefresh(async () => {
-    reads++;
-    s.observe(s.read({ commit: head(9), mergeable: 'MERGEABLE' }));
-  });
+  try {
+    assert.equal(s.c.repair.ready(), false, 'while its review runs');
 
-  finish.resolve();
+    s.c.repair.setRefresh(async () => {
+      reads++;
+      s.observe(s.read({ commit: head(9), mergeable: 'MERGEABLE' }));
+    });
+  } finally {
+    finish.resolve();
+  }
 
   await s.afterAutomatic(() =>
     s.x.a.inputs.some(({ prompt }) => prompt.startsWith(follow)),
@@ -555,4 +570,32 @@ test("a repair's review and a read from before its push are not reported as a st
   );
 
   assert.equal(s.repairs().length, 1);
+});
+
+test('a stall observed while a review-feedback admission reads GitHub leaves the feedback to the same drain', async (t) => {
+  const s = await setup(t);
+  s.observe(s.read());
+  await s.afterAutomatic(() => s.repairs().length === 1);
+  const source = reviewSource();
+  source.pullRequest = { ...s.pullRequest(), mergeable: undefined };
+  source.closingIssues = [];
+  const delivery = s.c['delivery'];
+  let drain: Promise<void> | undefined;
+  let feedbackDrain: Promise<void> | undefined;
+
+  vi.spyOn(github, 'readGitHubReviews').mockImplementation(async () => {
+    if (!drain) {
+      drain = delivery.drained;
+      s.observe({ ...s.read(), commit: head(9) });
+    } else feedbackDrain = delivery.drained;
+
+    return structuredClone(source);
+  });
+
+  s.c.feedback.updateRepository(s.read());
+  await s.c.feedback.observe(structuredClone(source));
+  await s.afterAutomatic(() => s.notices().includes(stalled(head(9))));
+  await s.quiet();
+  assert.ok(drain);
+  assert.equal(feedbackDrain, drain);
 });
