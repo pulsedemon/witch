@@ -61,6 +61,7 @@ const own = 'refs/remotes/origin/feat/x';
 const tracks = "#7's branch feat/x now tracks origin/feat/x.";
 const writeTracking = ['-e'];
 const ownRead = ['rev-parse', '--verify', '--quiet', `${own}^{commit}`];
+const gitDirRead = ['rev-parse', '--absolute-git-dir'];
 
 /** `checkout` on `feat/x`, made from `origin/main` and still tracking it, with its head published. */
 async function published() {
@@ -1010,11 +1011,12 @@ for (const reason of [
   'a replaced snapshot',
   'a turn that starts and ends during the reads',
 ])
-  test(`${reason} invalidates the check before it writes`, async (t) => {
+  test(`${reason} invalidates the check before it locks the Git directory, reads the pr or writes`, async (t) => {
     const { checkout, snapshot } = await published();
     const first = await snapshot();
     const repository = standIn(first);
     const { coordinator, said, publish } = conversation(t);
+    const read = vi.spyOn(repository, 'readPullRequestByUrl');
     let replaced = false;
 
     const calls = recording(t, (args) => {
@@ -1033,7 +1035,30 @@ for (const reason of [
     await said(tracks);
     assert.equal(calls.settledCalls(...ownRead).length, 3);
     assert.equal(calls.settledCalls(...writeTracking).length, 1);
+    // the invalidated check never went for the Git directory lock, which merge cleanup would have found held
+    assert.equal(calls.settledCalls(...gitDirRead).length, 1);
+    assert.equal(read.mock.calls.length, 1);
   });
+
+test('a Git opener that fails as the write starts leaves the checkout unlocked', async (t) => {
+  const { checkout, repo, snapshot } = await published();
+  const repository = standIn(await snapshot());
+  const { coordinator, said } = conversation(t);
+  let opens = 0;
+
+  const open: typeof gitIn = (...options) => {
+    // the watcher opens Git for its reads first, then for the write
+    if (opens++) throw new Error('no Git');
+
+    return gitIn(...options);
+  };
+
+  t.onTestFinished(watchUpstream(repository, coordinator, checkout, { open }));
+  await said("Couldn't set feat/x's upstream for #7: no Git");
+  const lock = await lockCheckout(repo);
+  assert.ok(lock);
+  await lock.close();
+});
 
 test('once the upstream is set, a snapshot that shows it starts no Git command', async (t) => {
   const { checkout, snapshot } = await published();
