@@ -349,7 +349,15 @@ for (const agent of ['claude', 'codex']) {
   for (const alreadyAborted of [false, true]) {
     test(`${agent} discovery joins ${alreadyAborted ? 'pre-aborted' : 'pending'} cancellation`, async (t) => {
       const cleanup = orderedCleanup(t.onTestFinished);
-      const probe = await discovery(cleanup, agent, 'hang-on-init');
+      // the Claude SDK refuses a pre-aborted query without launching its CLI
+      const launched = agent === 'claude' && alreadyAborted ? 0 : 1;
+
+      const probe = await discovery(
+        cleanup,
+        agent,
+        launched ? 'hang-on-init' : 'catalog',
+      );
+
       const abort = new AbortController();
 
       if (alreadyAborted) abort.abort();
@@ -367,9 +375,12 @@ for (const agent of ['claude', 'codex']) {
       }
 
       await rejected;
-      assert.equal(probe.children[0]!.closed, true);
+      assert.equal(probe.children.length, launched);
+
+      if (launched) assert.equal(probe.children[0]!.closed, true);
+
       assert.ok((await probe.read()).length > 0);
-      assert.equal(probe.children[1]!.closed, true);
+      assert.equal(probe.children[launched]!.closed, true);
     });
   }
 }
