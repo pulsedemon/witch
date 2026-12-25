@@ -229,11 +229,9 @@ test('a working session holds one wake child and an idle one holds none', async 
     assert.deepEqual(wake.holders[2]!.signals, ['SIGTERM']);
     wake.familiar('running');
     assert.equal(wake.holders.length, 4);
-    const stops = [stop(), stop()];
-    await Promise.race(stops);
-    // neither settles before the exit, which is when libuv has reaped it
-    assert.equal(wake.holders[3]!.child.signalCode, 'SIGTERM');
-    await Promise.all(stops);
+    await stop();
+    await stop();
+    await within(wake.holders[3]!.closed, 5000, 'the fourth holder');
     assert.deepEqual(wake.holders[3]!.signals, ['SIGTERM']);
     assert.deepEqual(wake.failures, []);
     wake.familiar('completed');
@@ -442,13 +440,14 @@ test('a stop gives up on a holder that ignores its signal', async () => {
     await vi.advanceTimersByTimeAsync(999);
     assert.equal(settled, false);
     await vi.advanceTimersByTimeAsync(1);
+    assert.equal(settled, true);
     await stopped;
   } finally {
     vi.useRealTimers();
   }
 });
 
-test('a stop waits for a holder released at idle that is still exiting', async () => {
+test('every stop waits for each signalled holder, including one released at idle', async () => {
   const coordinator = snapshotCoordinator();
 
   // exits only when the test emits it, so each holder's reaping is ordered by hand
@@ -462,26 +461,38 @@ test('a stop waits for a holder released at idle that is still exiting', async (
     }) as unknown as ChildProcess;
 
   const holders: ChildProcess[] = [];
+  // frozen, so only the exits can settle a stop
+  vi.useFakeTimers();
 
-  const stop = keepAwake(coordinator, noJobs, assert.fail, {
-    platform: 'darwin',
-    launch: () => {
-      holders.push(slow());
+  try {
+    const stop = keepAwake(coordinator, noJobs, assert.fail, {
+      platform: 'darwin',
+      launch: () => {
+        holders.push(slow());
 
-      return holders.at(-1)!;
-    },
-  });
+        return holders.at(-1)!;
+      },
+    });
 
-  coordinator.publish({ phase: 'idle' });
-  coordinator.publish({ phase: 'closing' });
-  assert.equal(holders.length, 2);
-  let settled = false;
-  const stopped = stop().then(() => (settled = true));
-  holders[1]!.emit('exit', null, 'SIGTERM');
-  await new Promise(setImmediate);
-  assert.equal(settled, false);
-  holders[0]!.emit('exit', null, 'SIGTERM');
-  await stopped;
+    coordinator.publish({ phase: 'idle' });
+    coordinator.publish({ phase: 'closing' });
+    assert.equal(holders.length, 2);
+    const settled = [false, false];
+
+    const stops = [stop(), stop()].map((stopped, index) =>
+      stopped.then(() => (settled[index] = true)),
+    );
+
+    holders[1]!.emit('exit', null, 'SIGTERM');
+    await vi.advanceTimersByTimeAsync(0);
+    assert.deepEqual(settled, [false, false]);
+    holders[0]!.emit('exit', null, 'SIGTERM');
+    await vi.advanceTimersByTimeAsync(0);
+    assert.deepEqual(settled, [true, true]);
+    await Promise.all(stops);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test('nothing is launched off macOS', async () => {

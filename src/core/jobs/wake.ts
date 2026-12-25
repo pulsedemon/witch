@@ -21,13 +21,14 @@ const caffeinate = (pid: number) =>
     detached: true,
   });
 
-/** how long a stop waits for the signalled holder to exit before giving up on reaping it. */
+/** how long a stop waits for signalled holders to exit before giving up on reaping them. */
 const stopWaitMs = 1000;
 
 /**
- * keeps the system and display awake while Witch has work, including jobs, through one `caffeinate` per instance.
- * `-w` ends the hold when Witch's pid exits. unexpected holder exits are reported, not retried; the notice returns
- * when a conversation loads without it. the returned stop settles once every signalled holder has exited, or after `stopWaitMs`.
+ * keeps the system and display awake while Witch has work, including jobs, through one current `caffeinate` per
+ * instance; holders it released can still be exiting. `-w` ends the hold when Witch's pid exits. unexpected holder
+ * exits are reported, not retried; the notice returns when a conversation loads without it. the returned stop settles
+ * once every signalled holder has exited, or after `stopWaitMs`.
  */
 export function keepAwake(
   coordinator: Pick<Coordinator, 'snapshot' | 'subscribe'>,
@@ -143,7 +144,7 @@ export function keepAwake(
   const unsubscribeJobs = jobs.subscribe(update);
   update();
 
-  return async () => {
+  const stop = async () => {
     unsubscribe();
     unsubscribeJobs();
     release();
@@ -164,4 +165,9 @@ export function keepAwake(
 
     clearTimeout(timer);
   };
+
+  let stopping: Promise<void> | undefined;
+
+  // repeated calls share the first one's exit listeners and deadline
+  return () => (stopping ??= stop());
 }
