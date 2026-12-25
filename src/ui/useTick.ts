@@ -8,34 +8,44 @@ export const turnRate = 15;
 const listeners = new Map<(now: number) => void, number>();
 let timer: ReturnType<typeof setTimeout> | undefined;
 let held = false;
-let deadline = 0;
 // whole milliseconds times a rate stay exact, so a step boundary never floors to the step before it
 const stepAt = (now: number, rate: number) => Math.floor((now * rate) / 1000);
 
-function notify() {
-  const now = Date.now();
-
+function notify(now: number) {
   for (const listener of listeners.keys()) listener(now);
 }
 
-/** the fastest clock's next step. slower clocks read theirs on its wakes, so they add no frames of their own. */
-function due(now: number) {
+/**
+ * sets the one timer for the fastest clock's next step. slower clocks read theirs on its wakes, so they add no frames of
+ * their own.
+ */
+function arm(now: number) {
+  if (!listeners.size || held) return;
+
   const rate = Math.max(...listeners.values());
-
-  return Math.ceil(((stepAt(now, rate) + 1) * 1000) / rate);
-}
-
-function wait() {
-  if (timer !== undefined || !listeners.size || held) return;
-
-  const now = Date.now();
-  deadline = due(now);
+  const deadline = Math.ceil(((stepAt(now, rate) + 1) * 1000) / rate);
 
   timer = setTimeout(() => {
     timer = undefined;
-    notify();
-    wait();
+    const now = Date.now();
+    notify(now);
+    arm(now);
   }, deadline - now);
+}
+
+/**
+ * realigns the timer after a clock joins or leaves. every clock reads its step first, so one the old timer's grid
+ * passed over still gets it; a clock whose step is unchanged doesn't render.
+ */
+function rearm() {
+  const now = Date.now();
+  clearTimeout(timer);
+  timer = undefined;
+
+  if (held) return;
+
+  notify(now);
+  arm(now);
 }
 
 /** a pane the terminal reports hidden holds every animation on its frame, since nobody sees the frames it would pay for. */
@@ -48,32 +58,18 @@ export function holdAnimations(hold: boolean): void {
 
   if (hold) return;
 
-  notify();
-  wait();
-}
-
-/** moves a pending wake earlier when the clocks now need one sooner. a wake already due keeps its time, so no step is skipped. */
-function reschedule() {
-  if (timer !== undefined && due(Date.now()) < deadline) {
-    clearTimeout(timer);
-    timer = undefined;
-  }
-
-  wait();
+  const now = Date.now();
+  notify(now);
+  arm(now);
 }
 
 function subscribe(listener: (now: number) => void, rate: number) {
   listeners.set(listener, rate);
-  reschedule();
+  rearm();
 
   return () => {
     listeners.delete(listener);
-
-    if (listeners.size) reschedule();
-    else {
-      clearTimeout(timer);
-      timer = undefined;
-    }
+    rearm();
   };
 }
 

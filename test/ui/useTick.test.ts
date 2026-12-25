@@ -211,3 +211,80 @@ test('a clock that stops hands the remaining slower clock its own next wake', as
     ui.unmount();
   }
 });
+
+test('a faster clock that starts realigns the pending wake to its own steps', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  vi.setSystemTime(100_000);
+  let start!: () => void;
+
+  function Clocks() {
+    const [fast, setFast] = useState(false);
+    start = () => setFast(true);
+
+    return createElement(
+      Box,
+      { flexDirection: 'column' },
+      createElement(Clock, { rate: 20, active: fast }),
+      createElement(Clock, { rate: turnRate, active: true }),
+    );
+  }
+
+  const ui = show(createElement(Clocks));
+
+  try {
+    await until(
+      'the slower clock',
+      () => ui.text() === 'paused 20:2000\n15:1500',
+    );
+
+    vi.advanceTimersByTime(51);
+    start();
+    await until('both clocks', () => ui.text() === '20:2001\n15:1500');
+    vi.advanceTimersToNextTimer();
+    assert.equal(Date.now() - 100_000, 100);
+
+    await until(
+      'both clocks step together',
+      () => ui.text() === '20:2002\n15:1501',
+    );
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('a faster clock that stops between wakes delivers the step the slower clock passed', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  vi.setSystemTime(100_000);
+  let stop!: () => void;
+
+  function Clocks() {
+    const [fast, setFast] = useState(true);
+    stop = () => setFast(false);
+
+    return createElement(
+      Box,
+      { flexDirection: 'column' },
+      createElement(Clock, { rate: 20, active: fast }),
+      createElement(Clock, { rate: turnRate, active: true }),
+    );
+  }
+
+  const ui = show(createElement(Clocks));
+
+  try {
+    await until('both clocks', () => ui.text() === '20:2000\n15:1500');
+    vi.advanceTimersByTime(70);
+    await until('the faster clock', () => ui.text() === '20:2001\n15:1500');
+    stop();
+
+    await until(
+      'the slower clock takes the step it passed',
+      () => ui.text() === 'paused 20:2001\n15:1501',
+    );
+
+    vi.advanceTimersToNextTimer();
+    assert.equal(Date.now() - 100_000, 134);
+  } finally {
+    ui.unmount();
+  }
+});
