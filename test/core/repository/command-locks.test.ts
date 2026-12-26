@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { constants } from 'node:fs';
-import { appendFile, readFile, writeFile } from 'node:fs/promises';
+import { constants, existsSync } from 'node:fs';
+import { appendFile, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -29,8 +29,18 @@ import { settled, unlessAborted, written } from '../../fixtures/within.js';
  * a guard whose cwd holds `probe` logs to `log` the end of its descriptor 3 (`released`), each signal it sends its group
  * before sending it (`stop`), its command's exit (`leader exited`) and its first wait after a membership check that followed that exit
  * (`stayed`). SIGUSR2 fires the guard's deadline after one more run of its repeating stop (`deadline <delay>`).
+ * a launcher whose cwd holds `gate` writes `ready` there and waits until `gate` is removed before it starts the guard.
  */
 vi.mock('../../../src/core/repository/lock-guard.js', async (original) => {
+  const gate = String.raw`
+const gateFs = require('node:fs');
+if (gateFs.existsSync('gate')) {
+  gateFs.writeFileSync('ready', '');
+  while (gateFs.existsSync('gate'))
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+}
+`;
+
   const probe = String.raw`
 const probe = require('node:fs');
 const probing = probe.existsSync('probe');
@@ -95,22 +105,31 @@ const setTimeout = (callback, delay, ...rest) => {
 };
 `;
 
-  const module = await original<{ lockGuard: string }>();
+  const module = await original<{
+    lockGuard: string;
+    orphanLauncher: string;
+  }>();
 
-  return { ...module, lockGuard: probe + module.lockGuard };
+  return {
+    ...module,
+    lockGuard: probe + module.lockGuard,
+    orphanLauncher: gate + module.orphanLauncher,
+  };
 });
 
 /** `probe` enables guard notifications. with a timeout, `deadline` fires the guard's timer. */
 async function guarded(
   signal: AbortSignal,
   script: (log: string) => string,
-  { command = 'sh', timeout = 0, probe = false } = {},
+  { command = 'sh', timeout = 0, probe = false, gate = false } = {},
 ) {
   const cwd = await scratch('witch-command-locks-');
   const log = join(cwd, 'log');
   await writeFile(log, '');
 
   if (probe) await writeFile(join(cwd, 'probe'), '');
+
+  if (gate) await writeFile(join(cwd, 'gate'), '');
 
   const path = join(cwd, 'lock');
   const lock = await openLocked(path, constants.O_RDWR | constants.O_CREAT);
@@ -131,6 +150,10 @@ async function guarded(
   });
 
   const done = settled(run);
+
+  const ready = () =>
+    vi.waitFor(() => assert.ok(existsSync(join(cwd, 'ready'))));
+
   const lines = async () => (await readFile(log, 'utf8')).split('\n');
 
   const logged = async (match: (line: string) => boolean) => {
@@ -169,6 +192,10 @@ async function guarded(
     exited: guard.exited,
     guardPid: guard.pid,
     launcher: guard.child,
+    /** resolves once a gated launcher is waiting. */
+    ready,
+    /** lets the gated launcher start its guard. */
+    open: () => rm(join(cwd, 'gate')),
     output: guard.child().stdout!,
     log,
     logged,
@@ -186,27 +213,24 @@ async function guarded(
 test('a restart waits until the guard launcher has exited', async ({
   signal,
 }) => {
-  const command = await guarded(signal, memberScript);
-  const launcher = command.launcher();
-  // stopped before it starts the guard, so the wait has a launcher to wait for
-  launcher.kill('SIGSTOP');
+  const command = await guarded(signal, memberScript, { gate: true });
+  await command.ready();
   let reaped = false;
   const waiting = reapLaunchers().then(() => (reaped = true));
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal(reaped, false);
-  launcher.kill('SIGCONT');
+  await command.open();
   await waiting;
-  assert.notEqual(launcher.exitCode, null);
+  assert.notEqual(command.launcher().exitCode, null);
 });
 
 test('a restart fails when a guard launcher does not exit in time', async ({
   signal,
 }) => {
-  const command = await guarded(signal, memberScript);
-  const launcher = command.launcher();
-  launcher.kill('SIGSTOP');
+  const command = await guarded(signal, memberScript, { gate: true });
+  await command.ready();
   await assert.rejects(reapLaunchers(100), /did not exit within 100 ms/);
-  launcher.kill('SIGCONT');
+  await command.open();
   await command.member();
 });
 
