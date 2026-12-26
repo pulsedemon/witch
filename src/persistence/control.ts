@@ -384,7 +384,8 @@ async function touchRequest(inbox: string, identity: string | undefined) {
 
 /**
  * touches the bell only while the request is live and the bell is a regular file with no other link, so the touch stays inside the mailbox.
- * the request must still sit in the mailbox the bell opened from, which a replacement directory fails. a version 1 mailbox can be a directory alias, so `aliased` finds it through the request's real path.
+ * the request must still sit in the mailbox the bell opened from, which a replacement directory fails. a version 1 mailbox can be a directory alias, so `aliased` resolves the request's directory, never its entry, which the open still refuses as a symlink.
+ * `live` is checked between operations, so a finished call starts no further one.
  */
 async function ringDoorbell(
   inbox: string,
@@ -392,7 +393,9 @@ async function ringDoorbell(
   live: () => boolean,
   aliased: boolean,
 ) {
-  const entry = aliased ? await files.realpath(inbox) : inbox;
+  const entry = aliased
+    ? join(await files.realpath(dirname(inbox)), basename(inbox))
+    : inbox;
 
   const file = await openWithoutSymlinks(
     join(dirname(dirname(entry)), doorbell),
@@ -400,9 +403,11 @@ async function ringDoorbell(
   );
 
   try {
+    if (!live()) return;
+
     const bell = await file.stat();
 
-    if (!bell.isFile() || bell.nlink !== 1) return;
+    if (!bell.isFile() || bell.nlink !== 1 || !live()) return;
 
     const request = await openWithoutSymlinks(entry, readFlags);
 
@@ -631,7 +636,7 @@ export async function callControl(
   let finished = false;
   let ringing: Promise<void> = Promise.resolve();
 
-  /** the inbox entry first, so the host can't take a request already reported withdrawn. a version 1 call removes by path, as it reads its reply. the ring is waited for here so none of its file requests outlives the call. */
+  /** the inbox entry first, so the host can't take a request already reported withdrawn. a version 1 call removes by path, as it reads its reply. a reply or withdrawal also waits for the ring, within the removal window, so a stalled ring operation and its close can outlive the call. */
   const clean = async () => {
     // a stalled or failed removal is abandoned to the host's expiry or scratch reclamation rather than changing the result
     const window = () => delay(removalWindow, undefined, { ref: false });

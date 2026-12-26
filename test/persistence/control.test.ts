@@ -850,6 +850,14 @@ test('a client abandoned while it opens the doorbell does not touch it', async (
 
   await within(rung, 3000, 'the ring');
   assert.equal((await files.stat(bell)).mtimeMs, 0);
+
+  // the abort came with the doorbell open, so the ring never looked at the request
+  assert.deepEqual(
+    vi
+      .mocked(openFile.openWithoutSymlinks)
+      .mock.calls.filter(([path]) => path.endsWith('.json')),
+    [],
+  );
 });
 
 test('a client leaves a hard-linked doorbell untouched', async () => {
@@ -1084,4 +1092,49 @@ test('a version 1 ring does not touch the doorbell of a directory swapped in aft
   );
 
   assert.equal((await files.stat(bell)).mtimeMs, 0);
+});
+
+test('a version 1 ring does not follow a request entry replaced by a symlink to another mailbox', async () => {
+  const bound = await binding();
+  const mailbox = join(bound.directory, 'mailbox');
+  const inbox = join(mailbox, 'inbox');
+  const outside = join(bound.directory, 'outside');
+  const target = join(outside, 'inbox', 'request.json');
+  const bells = [join(mailbox, 'doorbell'), join(outside, 'doorbell')];
+  await files.mkdir(inbox, { recursive: true });
+  await files.mkdir(join(mailbox, 'replies'));
+  await files.mkdir(join(outside, 'inbox'), { recursive: true });
+  await files.writeFile(target, '');
+
+  for (const bell of bells) {
+    await files.writeFile(bell, '');
+    await files.utimes(bell, 0, 0);
+  }
+
+  const realpath = files.realpath;
+
+  // the replacement lands after publication, as the ring looks up its directory
+  vi.spyOn(files, 'realpath').mockImplementation((async (
+    ...args: Parameters<typeof files.realpath>
+  ) => {
+    const [name] = await files.readdir(inbox);
+    await files.rm(join(inbox, name!));
+    await files.symlink(target, join(inbox, name!));
+
+    return realpath(...args);
+  }) as typeof files.realpath);
+
+  const rung = clientRang();
+
+  await assert.rejects(
+    callControl(
+      { ...bound, directory: mailbox },
+      { kind: 'release', claim: randomUUID() },
+      Date.now() + 300,
+    ),
+  );
+
+  await within(rung, 3000, 'the ring');
+
+  for (const bell of bells) assert.equal((await files.stat(bell)).mtimeMs, 0);
 });
