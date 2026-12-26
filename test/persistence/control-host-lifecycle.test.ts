@@ -1017,6 +1017,65 @@ test('a client abandoned while it opens the doorbell does not touch it', async (
   assert.equal((await files.stat(bell)).mtimeMs, 0);
 });
 
+test('a version 1 client rings the doorbell of a host through a directory alias', async () => {
+  vi.useFakeTimers({ toFake: [...timers] });
+  const bound = await binding();
+  const alias = join(bound.directory, 'alias');
+  await files.mkdir(join(bound.directory, 'actual'));
+  await files.symlink(join(bound.directory, 'actual'), alias);
+  const { host } = await countingHost({ ...bound, directory: alias });
+
+  try {
+    // the host's timed read is frozen, so only the ring can start its read
+    const reply = await Promise.race([
+      callControl(
+        { ...bound, directory: alias },
+        { kind: 'release', claim: randomUUID() },
+      ),
+      timerPromises
+        .setTimeout(3000, undefined, { ref: false })
+        .then(() => assert.fail('no reply before the timed read')),
+    ]);
+
+    assert.equal(reply.kind, 'released');
+  } finally {
+    await host.close();
+  }
+});
+
+test('a version 1 ring does not touch the doorbell of a directory swapped in after publication', async () => {
+  const bound = await binding();
+  const parent = join(bound.directory, 'parent');
+  const outside = join(bound.directory, 'outside');
+  const bell = join(outside, 'mailbox', 'doorbell');
+  await files.mkdir(join(parent, 'mailbox', 'inbox'), { recursive: true });
+  await files.mkdir(join(parent, 'mailbox', 'replies'));
+  await files.mkdir(join(outside, 'mailbox'), { recursive: true });
+  await files.writeFile(bell, '');
+  await files.utimes(bell, 0, 0);
+  const realpath = files.realpath;
+
+  // the swap lands after publication, as the ring looks up its directory
+  vi.spyOn(files, 'realpath').mockImplementation((async (
+    ...args: Parameters<typeof files.realpath>
+  ) => {
+    await files.rename(parent, join(bound.directory, 'moved'));
+    await files.symlink(outside, parent);
+
+    return realpath(...args);
+  }) as typeof files.realpath);
+
+  await assert.rejects(
+    callControl(
+      { ...bound, directory: join(parent, 'mailbox') },
+      { kind: 'release', claim: randomUUID() },
+      Date.now() + 300,
+    ),
+  );
+
+  assert.equal((await files.stat(bell)).mtimeMs, 0);
+});
+
 test('a host creates no doorbell through a parent swapped after its path resolves', async () => {
   const bound = await binding();
   const parent = join(bound.directory, 'parent');

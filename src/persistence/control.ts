@@ -382,9 +382,20 @@ async function touchRequest(inbox: string, identity: string | undefined) {
   }
 }
 
-/** opens the bell without following symlinks and touches it only while the request is live and the entry is a regular file. */
-async function ringDoorbell(mailbox: string, live: () => boolean) {
-  const file = await openWithoutSymlinks(join(mailbox, doorbell), readFlags);
+/**
+ * opens the bell without following symlinks and touches it only while the request is live and the entry is a regular file.
+ * a version 1 mailbox can be a directory alias, which that open refuses, so its bell is found through the `published` request file. a swapped parent that doesn't hold the request fails that lookup.
+ */
+async function ringDoorbell(
+  mailbox: string,
+  live: () => boolean,
+  published?: string,
+) {
+  const directory = published
+    ? dirname(dirname(await files.realpath(published)))
+    : mailbox;
+
+  const file = await openWithoutSymlinks(join(directory, doorbell), readFlags);
 
   try {
     if (!(await file.stat()).isFile() || !live()) return;
@@ -664,6 +675,7 @@ export async function callControl(
       void ringDoorbell(
         mailbox,
         () => !signal?.aborted && Date.now() < request.deadline,
+        arbitrated ? undefined : inbox,
       ).catch(() => {});
     }
 
