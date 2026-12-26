@@ -1,4 +1,8 @@
-/** keep the build sources and index lock until the last writer closes Git's pipe, even if Witch exits. */
+/**
+ * keeps the build sources and index lock until the last writer closes Git's pipe, even if Witch exits. it forks so the
+ * guard is not Witch's child, takes Git's input on descriptor 3 and reports `guard <pid>` then `result <code>` on
+ * descriptor 4 before exiting with that code.
+ */
 export const holdIndex = `
 use Cwd qw(abs_path);
 use Fcntl qw(O_WRONLY O_CREAT O_EXCL);

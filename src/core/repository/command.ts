@@ -314,9 +314,9 @@ function cancellableProcess(
   };
 
   child.once('exit', exited);
+  trackRestartChild(child, guarded ? 'lock guard launcher' : 'command');
 
   if (guarded) {
-    trackRestartChild(child, 'lock guard launcher');
     let partial = '';
 
     (child.stdio[3] as Readable)

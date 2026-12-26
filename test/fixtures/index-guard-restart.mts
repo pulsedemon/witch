@@ -24,7 +24,11 @@ await guardBuild(gitIn(cwd), 'main', head, async ({ input }) => {
 my $pid = fork;
 die $! unless defined $pid;
 exit 0 if $pid;
-open my $gate, '<', 'go' or die $!;
+use Fcntl qw(O_RDONLY O_NONBLOCK F_GETFL F_SETFL);
+# a nonblocking open returns even when teardown closed the FIFO, so a late holder reads EOF and exits
+sysopen(my $gate, 'go', O_RDONLY | O_NONBLOCK) or die $!;
+my $flags = fcntl($gate, F_GETFL, 0) or die $!;
+fcntl($gate, F_SETFL, $flags & ~O_NONBLOCK) or die $!;
 readline $gate;
 `,
     ],

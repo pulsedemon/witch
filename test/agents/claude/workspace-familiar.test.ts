@@ -5,6 +5,7 @@ import { test } from 'vitest';
 import { FamiliarLaunches } from '../../../src/core/familiar-launches.js';
 import { startWorkspaceFamiliar } from '../../../src/agents/claude/workspace-familiar.js';
 import { reapRestartChildren } from '../../../src/restart-children.js';
+import { quote } from '../../../src/shell.js';
 import { shellGate } from '../../fixtures/shell-gate.js';
 import { scratch } from '../../fixtures/scratch.js';
 
@@ -100,7 +101,7 @@ test('restart waits for a live Claude workspace familiar to exit', async (t) => 
   await writeFile(
     executable,
     `#!/bin/sh
-printf '%s\n' '${JSON.stringify(init)}'
+printf '%s\n' ${quote(JSON.stringify(init))}
 read -r answer < go
 `,
     { mode: 0o700 },

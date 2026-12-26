@@ -30,6 +30,9 @@ import { withGit } from '../../fixtures/merged.js';
 import { shellGate } from '../../fixtures/shell-gate.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { settled, unlessAborted, written } from '../../fixtures/within.js';
+import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
+
+configureGitEnvironment();
 
 /**
  * a guard whose cwd holds `probe` logs to `log` the end of its descriptor 3 (`released`), each signal it sends its group
@@ -37,6 +40,7 @@ import { settled, unlessAborted, written } from '../../fixtures/within.js';
  * (`stayed`). SIGUSR2 fires the guard's deadline after one more run of its repeating stop (`deadline <delay>`). it also
  * writes the DYLD_LIBRARY_PATH it started with to `loader`.
  * a launcher whose cwd holds `gate` writes `ready` there and waits until `gate` is removed before it starts the guard.
+ * the index guard's launcher waits the same way after it forks, so the guard starts without waiting.
  */
 vi.mock('../../../src/core/repository/lock-guard.js', async (original) => {
   const gate = String.raw`
@@ -486,7 +490,18 @@ test('a command that cannot start fails and frees its lock', async ({
 async function indexRepository() {
   const cwd = await scratch('witch-index-guard-restart-');
   await git(cwd, 'init', '-b', 'main');
-  await git(cwd, 'commit', '--allow-empty', '-m', 'initial');
+
+  await git(
+    cwd,
+    '-c',
+    'commit.gpgsign=false',
+    '-c',
+    'core.hooksPath=/dev/null',
+    'commit',
+    '--allow-empty',
+    '-m',
+    'initial',
+  );
 
   return cwd;
 }
@@ -526,14 +541,15 @@ if (args.includes('--stdin')) {
         },
       );
 
-      void result.catch(() => {});
-
       try {
-        await written(
-          marker,
-          async () => (await readFile(marker, 'utf8')) === 'ready',
-          t.signal,
-        );
+        await Promise.race([
+          written(
+            marker,
+            async () => (await readFile(marker, 'utf8')) === 'ready',
+            t.signal,
+          ),
+          result.then(() => assert.fail('the guard ended before Git started')),
+        ]);
 
         await reapRestartChildren();
         assert.equal(guard.child().exitCode, 0);
@@ -583,7 +599,20 @@ test('the prepared Git transaction outlives execve without leaving a zombie', as
   const cwd = await indexRepository();
   const lock = join(cwd, '.git/index.lock');
   const head = await git(cwd, 'rev-parse', 'HEAD');
-  const update = () => git(cwd, 'update-ref', 'HEAD', head, head);
+
+  const update = () =>
+    git(
+      cwd,
+      '-c',
+      'core.filesRefLockTimeout=0',
+      '-c',
+      'reftable.lockTimeout=0',
+      'update-ref',
+      'HEAD',
+      head,
+      head,
+    );
+
   const gate = await shellGate(cwd);
   t.onTestFinished(gate.close);
 

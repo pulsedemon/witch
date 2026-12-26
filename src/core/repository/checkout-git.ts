@@ -906,6 +906,13 @@ async function advanceCheckout(
 type BuildGuard = NonNullable<Parameters<Run>[2]['checkout']>;
 
 /** the guard inherits Git's input. EOF aborts the transaction only after the last build member exits. */
+/** a null code means the guard closed its report without a result, as when it died before running Git. */
+function guardFailure(code: number | null, diagnostic: string) {
+  const outcome = code === null ? 'ended without a result' : `exited ${code}`;
+
+  return `Git checkout guard ${outcome}: ${diagnostic.trim()}`;
+}
+
 export async function guardBuild(
   git: Git,
   base: string,
@@ -1075,7 +1082,7 @@ export async function guardBuild(
 
     if (refBusy(code, diagnostic)) return 'busy';
 
-    throw new Error(`Git checkout guard exited ${code}: ${diagnostic.trim()}`);
+    throw new Error(guardFailure(code, diagnostic));
   } finally {
     finishPreparation();
     lines.close();
@@ -1087,9 +1094,7 @@ export async function guardBuild(
       if (!guard.released)
         await closed.then((code) => {
           if (prepared && code !== 0 && !git.signal?.aborted)
-            throw new Error(
-              `Git checkout guard exited ${code}: ${diagnostic.trim()}`,
-            );
+            throw new Error(guardFailure(code, diagnostic));
         });
     } finally {
       clearTimeout(expiry);

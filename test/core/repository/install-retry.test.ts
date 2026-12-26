@@ -1321,6 +1321,7 @@ if (args.includes('--stdin')) {
       : run();
 
     let directory: string;
+    let held = false;
 
     try {
       await Promise.race([
@@ -1328,13 +1329,15 @@ if (args.includes('--stdin')) {
         result.then(() => assert.fail('guard exited before the hold')),
       ]);
 
+      held = true;
       directory = await readFile(lock, 'utf8');
       stop.abort();
       closing.abort(new NativeStop({ deadline: performance.now() }));
       await assert.rejects(result, (error) => error === stop.signal.reason);
       assert.equal(await exists(directory), true);
     } finally {
-      await guard.kill('SIGCONT');
+      // a guard that failed to start is left to the registered cleanup, so the original failure survives
+      if (held) await guard.kill('SIGCONT');
     }
 
     await guard.exited();
