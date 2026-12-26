@@ -62,6 +62,9 @@ const replies = (bound: ControlBinding) => join(bound.directory, 'replies');
 const entries = async (directory: string) =>
   (await files.readdir(directory)).sort();
 
+/** what a mailbox root holds once its host has opened and no exchange is left. */
+const mailboxRoot = ['doorbell', 'inbox', 'replies'];
+
 const arbitrated = (bound: ControlBinding, deadline: number) =>
   ({ ...envelope(bound), version: 2, deadline }) satisfies ControlRequest;
 
@@ -377,13 +380,7 @@ test('a request queued behind a slow handler is withdrawn at its deadline and ne
   assert.equal((await slow).kind, 'released');
   await opened.drain();
   assert.deepEqual(handled, ['peers']);
-
-  assert.deepEqual(await entries(bound.directory), [
-    'doorbell',
-    'inbox',
-    'replies',
-  ]);
-
+  assert.deepEqual(await entries(bound.directory), mailboxRoot);
   assert.deepEqual(await entries(inbox(bound)), []);
   assert.deepEqual(await entries(replies(bound)), []);
   assert.deepEqual(failures, []);
@@ -600,12 +597,7 @@ test('an inbox check failure after taking the reply reaches the client without d
   assert.equal(result.message, 'inbox check failed');
   assert.equal(handle.mock.calls.length, 0);
   assert.deepEqual(failures, []);
-
-  assert.deepEqual(await entries(bound.directory), [
-    'doorbell',
-    'inbox',
-    'replies',
-  ]);
+  assert.deepEqual(await entries(bound.directory), mailboxRoot);
 });
 
 test('a handler that takes an arbitrated request in time and finishes after its deadline still replies', async () => {
@@ -848,13 +840,7 @@ for (const entry of ['late reply', 'withdrawal marker'] as const)
     await opened.drain();
     assert.deepEqual(await entries(inbox(bound)), []);
     assert.deepEqual(await entries(replies(bound)), []);
-
-    assert.deepEqual(await entries(bound.directory), [
-      'doorbell',
-      'inbox',
-      'replies',
-    ]);
-
+    assert.deepEqual(await entries(bound.directory), mailboxRoot);
     assert.deepEqual(failures, []);
   });
 
