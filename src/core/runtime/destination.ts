@@ -111,6 +111,31 @@ export function destination(
   return { selection: phaseSelection(snapshot, to, resolved.model, phase) };
 }
 
+/** another runtime comes first. when none qualifies, `refused`, a limit that names a model, leaves its runtime's other models. */
+export function candidates(
+  snapshot: Snapshot,
+  conversation: ConversationRecord,
+  agent: string,
+  others: readonly string[],
+  phase: WorkPhase | undefined,
+  refused: { id: string; long: boolean } | undefined,
+): Destination[] {
+  const choices = others.map((id) =>
+    destination(snapshot, conversation, agent, id, phase),
+  );
+
+  if (refused && !choices.some((choice) => 'selection' in choice))
+    choices.push(
+      otherModel(
+        snapshot,
+        { agent, ...refused },
+        conversation.sessions[agent]?.effort,
+      ),
+    );
+
+  return choices;
+}
+
 /**
  * the refused model's tier leads, then the others from strongest down. a model limit names a family,
  * so none of the refused model's family counts.

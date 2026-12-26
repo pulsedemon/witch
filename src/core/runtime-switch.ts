@@ -4,11 +4,7 @@ import {
   keepsLongContext,
   phaseChoice,
 } from './runtime/selection.js';
-import {
-  destination,
-  destinationCapacity,
-  otherModel,
-} from './runtime/destination.js';
+import { candidates, destinationCapacity } from './runtime/destination.js';
 import type {
   AgentSession,
   ExhaustedLimit,
@@ -30,6 +26,7 @@ import {
   type PreparedSummary,
 } from './handoff.js';
 import { ChoiceRecord } from './runtime/choice-record.js';
+import { lateReading } from './late-reading.js';
 import { alone } from './queue.js';
 import {
   alternatives,
@@ -1397,48 +1394,58 @@ export class RuntimeSwitch {
       stopped,
     ]);
 
-    if (
-      host.cancelled() ||
-      host.snapshot().error ||
-      this.pending !== request ||
-      request.review?.current() === false ||
-      host.session() !== request.source
-    )
-      return;
+    const current = (): boolean =>
+      !(
+        host.cancelled() ||
+        host.snapshot().error ||
+        this.pending !== request ||
+        request.review?.current() === false ||
+        host.session() !== request.source
+      );
 
-    if (this.deferBackground(request)) return;
+    if (!current() || this.deferBackground(request)) return;
 
     const phase = request.phaseResume?.phase;
 
-    const destinations = others.map((id) =>
-      destination(
-        this.host.snapshot(),
-        this.host.conversation(),
+    const choose = () =>
+      candidates(
+        host.snapshot(),
+        host.conversation(),
         agent,
-        id,
+        others,
         phase,
-      ),
-    );
+        request.limit?.model && request.source
+          ? {
+              id: request.source.info.model,
+              long: keepsLongContext(
+                request.source,
+                host.conversation().sessions[agent],
+                true,
+              ),
+            }
+          : undefined,
+      );
 
-    // another runtime comes first. when none qualifies, a limit that names a model leaves its runtime's others.
+    let destinations = choose();
+
+    // the refresh above gives up on a slow read, which can still land with room for another model
     if (
       request.limit?.model &&
       request.source &&
+      !request.source.closed &&
       !destinations.some((choice) => 'selection' in choice)
     ) {
-      const saved = host.conversation().sessions[agent];
+      await lateReading(host, request, stopped);
 
-      destinations.push(
-        otherModel(
-          host.snapshot(),
-          {
-            agent,
-            id: request.source.info.model,
-            long: keepsLongContext(request.source, saved, true),
-          },
-          saved?.effort,
-        ),
-      );
+      if (
+        !current() ||
+        (request.review?.recheck && !(await request.review.recheck())) ||
+        !current() ||
+        this.deferBackground(request)
+      )
+        return;
+
+      destinations = choose();
     }
 
     const chosen = destinations.find((choice) => 'selection' in choice);

@@ -910,16 +910,20 @@ export class AccountUsage {
     for (const id of this.sources.keys()) void this.refresh(id, cwd);
   }
 
-  /** `force` skips only the attempt throttle, for a decision that can't wait for it. `after` also rereads a reading with an observation from before it. */
+  /** `force` skips only the attempt throttle, for a decision that can't wait for it. `after` also rereads a reading with an observation from before it. `wait` lets a live session's read stay in flight past its usual bound. */
   refresh(
     agent: string,
     cwd: string,
-    { force = false, after = -Infinity } = {},
+    {
+      force = false,
+      after = -Infinity,
+      wait,
+    }: { force?: boolean; after?: number; wait?: number } = {},
   ): Promise<void> {
     // a reading another process already shared can make this read unnecessary
     if (this.sharing?.loading)
       return this.sharing.loaded.then(() =>
-        this.refresh(agent, cwd, { force, after }),
+        this.refresh(agent, cwd, { force, after, wait }),
       );
 
     const running = this.reads.get(agent);
@@ -948,7 +952,7 @@ export class AccountUsage {
     )
       return Promise.resolve();
 
-    const read = this.readAccount(agent, cwd);
+    const read = this.readAccount(agent, cwd, wait);
 
     return read
       ? this.afterRead(agent, cwd, after, read, false)
@@ -988,14 +992,18 @@ export class AccountUsage {
     });
   }
 
-  private readAccount(agent: string, cwd: string): Promise<void> | undefined {
+  private readAccount(
+    agent: string,
+    cwd: string,
+    wait?: number,
+  ): Promise<void> | undefined {
     const live =
       this.session?.info.agent === agent && !this.session.closed
         ? this.session
         : undefined;
 
     const now = Date.now();
-    const read = live ? live.readAccountUsage?.() : this.probe(agent, cwd);
+    const read = live ? live.readAccountUsage?.(wait) : this.probe(agent, cwd);
 
     if (!read) return;
 

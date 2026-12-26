@@ -551,8 +551,8 @@ export interface AgentSession {
   /** a peer answer session's own requests, as the native reported them so far; inherited history is never included. */
   answerUsage?: { tokens(): AnswerTokens[] };
 
-  /** reads the account again, joining a read already in flight; the result arrives as a `usage` event. */
-  readAccountUsage?(): Promise<void>;
+  /** reads the account again, joining a read already in flight; the result arrives as a `usage` event. `wait` replaces how long, in milliseconds, the call stays with a read that hasn't answered. */
+  readAccountUsage?(wait?: number): Promise<void>;
   /** the connection's own account read, independent of cached observations. */
   readonly initialUsage?: Promise<void>;
 

@@ -297,8 +297,8 @@ export class ClaudeUsage {
     else return this.read('main');
   }
 
-  /** joins the read in flight or brings the next poll forward. a read still unanswered after 30 s is left to finish on its own. */
-  poll(): Promise<void> {
+  /** joins the read in flight or brings the next poll forward. a read still unanswered after `wait` is left to finish on its own. */
+  poll(wait = 30_000): Promise<void> {
     if (!this.reading) {
       clearTimeout(this.timer);
       this.timer = undefined;
@@ -306,7 +306,7 @@ export class ClaudeUsage {
     }
 
     return this.reading
-      ? beforeDeadline(this.reading.promise, performance.now() + 30_000).catch(
+      ? beforeDeadline(this.reading.promise, performance.now() + wait).catch(
           () => {},
         )
       : Promise.resolve();

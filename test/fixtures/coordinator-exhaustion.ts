@@ -20,6 +20,43 @@ export const reading =
     limits: [{ window: '7D', percent, observedAt: Date.now() }],
   });
 
+/** a reading from the live session, as Claude's usage helper reports one. */
+export function liveReading(claude: FixtureAgent, percent: number) {
+  claude.sessions.at(-1)!.options.onEvent({
+    type: 'usage',
+    usage: {
+      account: { limits: [{ window: '7D', percent, observedAt: Date.now() }] },
+    },
+  });
+}
+
+/** the live Claude session's account read, as ClaudeUsage gives it: a call without `wait` gives up at once, and one with it stays until the read lands. */
+export function slowRead(claude: FixtureAgent) {
+  const waiting = Promise.withResolvers<void>();
+  const landed = Promise.withResolvers<void>();
+  const waits: (number | undefined)[] = [];
+
+  claude.sessions.at(-1)!.session.readAccountUsage = async (wait) => {
+    waits.push(wait);
+
+    if (wait === undefined) return;
+
+    waiting.resolve();
+    await landed.promise;
+  };
+
+  return {
+    waiting: waiting.promise,
+    landed,
+    waits,
+    /** delivers the reading, then ends the call that waited for it. */
+    land(percent: number) {
+      liveReading(claude, percent);
+      landed.resolve();
+    },
+  };
+}
+
 export const models = (ids: string[]) =>
   ids.map((id) => ({ id, label: id, efforts: [] }));
 

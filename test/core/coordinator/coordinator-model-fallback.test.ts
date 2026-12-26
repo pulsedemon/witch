@@ -11,11 +11,15 @@ import {
   exhaustWithQueue,
   fableLimited,
   fableUsedUp,
+  liveReading,
   reading,
+  slowRead,
 } from '../../fixtures/coordinator-exhaustion.js';
-import { setup } from '../../fixtures/review-exhaustion.js';
+import { git } from '../../fixtures/git.js';
+import { refused, setup } from '../../fixtures/review-exhaustion.js';
 import { follow, settled } from '../../fixtures/review-harness.js';
-import { until } from '../../fixtures/within.js';
+import { until, within } from '../../fixtures/within.js';
+import { readingWait } from '../../../src/core/late-reading.js';
 
 const continued = 'Continue the task where it stopped.';
 const onOpus = `${fableUsedUp}. Continuing on Claude Code · Opus 5.5: Claude Code 7D 10% has room`;
@@ -26,15 +30,7 @@ const alsoUsedUp =
 const prompts = (agent: FixtureAgent) =>
   agent.inputs.map(({ prompt }) => prompt);
 
-/** a reading from the live session, as Claude's usage helper reports one. */
-function liveReading(claude: FixtureAgent, percent: number) {
-  claude.sessions.at(-1)!.options.onEvent({
-    type: 'usage',
-    usage: {
-      account: { limits: [{ window: '7D', percent, observedAt: Date.now() }] },
-    },
-  });
-}
+const noReading = 'Claude Code has no current reading';
 
 /** a Fable limit on a Claude whose window has room, beside a Codex that has none, with efforts listed for every model. */
 function onlyClaudeHasRoom(claude: FixtureAgent, codex: FixtureAgent) {
@@ -157,6 +153,130 @@ test('a model limit before the session has an account reading waits for its read
   } finally {
     claudeRead.resolve();
     codexRead.resolve();
+    await coordinator.close();
+  }
+});
+
+test('a model limit whose Claude read outlasts its bound continues on another model when the reading lands', async () => {
+  const { coordinator, claude, codex } = await exhaustion(onlyClaudeHasRoom);
+  const gate = new TurnGate();
+
+  try {
+    await coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-fable-5-2',
+      effort: 'medium',
+    });
+
+    const read = slowRead(claude);
+    const { sending } = await exhaustWithQueue(coordinator, claude, gate);
+    gate.open();
+    await within(read.waiting, 2000, 'the read the switch waits for');
+    assert.equal(read.waits.at(-1), readingWait);
+    assert.equal(coordinator.snapshot.phase, 'switching');
+    assert.deepEqual(prompts(claude), ['First']);
+
+    assert.ok(
+      !notices(coordinator).some((text) => text.includes(noReading)),
+      notices(coordinator).join('\n'),
+    );
+
+    read.land(10);
+    await within(sending, 2000, 'the switch after the reading landed');
+    assert.deepEqual(prompts(claude), ['First', continued, 'Queued']);
+    assert.equal(codex.inputs.length, 0);
+
+    assert.equal(
+      coordinator.snapshot.conversation!.sessions.claude!.model,
+      'claude-opus-5-5',
+    );
+
+    assert.ok(
+      notices(coordinator).includes(onOpus),
+      notices(coordinator).join('\n'),
+    );
+  } finally {
+    gate.open();
+    await coordinator.close();
+  }
+});
+
+test('Escape ends the wait for a slow account read', async () => {
+  const { coordinator, claude } = await exhaustion(onlyClaudeHasRoom);
+  const gate = new TurnGate();
+  let read: ReturnType<typeof slowRead> | undefined;
+
+  try {
+    await coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-fable-5-2',
+    });
+
+    read = slowRead(claude);
+    const { sending } = await exhaustWithQueue(coordinator, claude, gate);
+    gate.open();
+    await within(read.waiting, 2000, 'the read the switch waits for');
+    await coordinator.interrupt();
+    await within(sending, 2000, 'the interrupted switch');
+    assert.equal(coordinator.snapshot.phase, 'idle');
+    read.land(10);
+    await new Promise(setImmediate);
+    assert.equal(coordinator.snapshot.phase, 'idle');
+    assert.deepEqual(prompts(claude), ['First']);
+
+    assert.equal(
+      coordinator.snapshot.conversation!.sessions.claude!.model,
+      'claude-fable-5-2',
+    );
+
+    assert.ok(!notices(coordinator).includes(onOpus));
+  } finally {
+    read?.landed.resolve();
+    gate.open();
+    await coordinator.close();
+  }
+});
+
+test('a model chosen during the wait for a slow account read ends the wait', async () => {
+  const { coordinator, claude } = await exhaustion(onlyClaudeHasRoom);
+  const gate = new TurnGate();
+  let read: ReturnType<typeof slowRead> | undefined;
+
+  try {
+    await coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-fable-5-2',
+    });
+
+    read = slowRead(claude);
+    const { sending } = await exhaustWithQueue(coordinator, claude, gate);
+    gate.open();
+    await within(read.waiting, 2000, 'the read the switch waits for');
+
+    await assert.rejects(
+      within(
+        coordinator.selectModel({ agent: 'claude', id: 'claude-sonnet-5-5' }),
+        2000,
+        'the model chosen during the wait',
+      ),
+      /Model change canceled/,
+    );
+
+    await within(sending, 2000, 'the switch the choice ended');
+    assert.equal(coordinator.snapshot.phase, 'idle');
+
+    assert.ok(
+      notices(coordinator).some((text) => text.includes(noReading)),
+      notices(coordinator).join('\n'),
+    );
+
+    assert.equal(
+      coordinator.snapshot.conversation!.sessions.claude!.model,
+      'claude-fable-5-2',
+    );
+  } finally {
+    read?.landed.resolve();
+    gate.open();
     await coordinator.close();
   }
 });
@@ -471,4 +591,38 @@ test('a model limit during a review follow-up resends it on another model of the
     h.coordinator.snapshot.conversation!.sessions.claude!.model,
     'claude-opus-5-5',
   );
+});
+
+/** a Claude session whose account read outlasts its bound, with Codex out of room, whose review switch waits for it while the checkout leaves the requesting branch. */
+async function branchLeavesDuringWait(h: Awaited<ReturnType<typeof setup>>) {
+  h.codex.accountRead = reading(100);
+  const read = slowRead(h.claude);
+  const sending = h.coordinator.send('Work');
+  await within(read.waiting, 2000, 'the read the switch waits for');
+  await git(h.cwd, 'symbolic-ref', 'HEAD', 'refs/heads/other');
+  read.land(10);
+  await within(sending, 5000, 'the stopped switch');
+  await settled(h);
+  assert.equal(h.codex.inputs.length, 0);
+
+  assert.equal(
+    h.coordinator.snapshot.conversation!.sessions.claude!.model,
+    'claude-fable-5-2',
+    h.notices().join('\n'),
+  );
+
+  assert.ok(
+    h
+      .notices()
+      .some((line) => line.includes('the branch that requested the review')),
+    h.notices().join('\n'),
+  );
+}
+
+test('a checkout that leaves the requesting branch while a review follow-up waits for a slow account read stops the switch', async (t) => {
+  await branchLeavesDuringWait(await setup(t));
+});
+
+test('a checkout that leaves the requesting branch while a refused correction waits for a slow account read stops the switch', async (t) => {
+  await branchLeavesDuringWait(await refused(t));
 });

@@ -152,7 +152,7 @@ class ClaudeSession implements AgentSession {
   });
   private readonly query: Query;
   private readonly usageReader: ClaudeUsage;
-  readonly readAccountUsage = () => this.usageReader.poll();
+  readonly readAccountUsage = (wait?: number) => this.usageReader.poll(wait);
   private readonly reading: Promise<void>;
   private registered = Promise.resolve();
   private child?: ChildExit;

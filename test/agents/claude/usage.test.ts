@@ -517,6 +517,39 @@ test(
 );
 
 test(
+  'a live account read asked to wait longer stays with the read in flight until that deadline',
+  { timeout },
+  async (t) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+    const f = await controlled(
+      t.onTestFinished,
+      {},
+      'background',
+      'background',
+      true,
+    );
+
+    await f.main.pending();
+    let settled = false;
+
+    const joined = f.session.readAccountUsage!(120_000).then(() => {
+      settled = true;
+    });
+
+    await f.main.barrier();
+    vi.advanceTimersByTime(119_000);
+    await f.main.barrier();
+    assert.equal(settled, false);
+    vi.advanceTimersByTime(1_000);
+    await joined;
+    assert.equal(settled, true);
+    assert.equal((await f.main.requests()).length, 1);
+    await f.main.reply();
+  },
+);
+
+test(
   'completion requests fresh context before a held helper read and queues one main statistics read',
   { timeout },
   async (t) => {
