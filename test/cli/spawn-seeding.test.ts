@@ -22,20 +22,10 @@ import { onTestFinished, test, vi } from 'vitest';
 import type { Run } from '../../src/core/repository/repository.js';
 import { spawnWorktrees } from '../../src/cli/spawn.js';
 import { git } from '../fixtures/git.js';
-import { checkout, recording } from '../fixtures/spawn.js';
+import { checkout, hook, rawName, recording } from '../fixtures/spawn.js';
 import { exists } from '../fixtures/within.js';
 
 const live = async () => false;
-
-/** the main checkout's post-checkout hook, which git runs in each worktree it adds, in a directory no global hooks path replaces. */
-async function hook(main: string, script: string) {
-  const hooks = join(main, '.git', 'fixture-hooks');
-  await mkdir(hooks, { recursive: true });
-  await git(main, 'config', 'core.hooksPath', hooks);
-  const file = join(hooks, 'post-checkout');
-  await writeFile(file, `#!/bin/sh\n${script}\n`);
-  await chmod(file, 0o755);
-}
 
 /** an ignored file the upstream's rules ignore too, so a seeded worktree keeps its copy. */
 async function ignoredEnv(main: string) {
@@ -199,6 +189,76 @@ test('a non-UTF-8 submodule name leaves a literal replacement character distinct
   assert.equal(slots[0]!.error, undefined);
   assert.equal(await exists(join(slot(1), '\ufffd.local')), true);
 });
+
+test.skipIf(process.platform === 'darwin')(
+  "an ignored name that isn't UTF-8 is reported instead of copying the literal replacement character's file",
+  async () => {
+    const { main, slot } = await checkout();
+    await writeFile(join(main, '.gitignore'), '*.local\n');
+    await git(main, 'add', '.gitignore');
+    await git(main, 'commit', '-m', 'ignores');
+    await git(main, 'push');
+    await writeFile(join(main, '\ufffd.local'), 'literal');
+    await writeFile(rawName(main, '.local'), 'byte');
+
+    const { slots } = await spawnWorktrees(main, 1, {
+      run: recording().run,
+      live,
+    });
+
+    assert.equal(
+      slots[0]!.error,
+      "\\xff.local isn't UTF-8, so spawn can't copy it",
+    );
+
+    assert.equal(
+      await readFile(join(slot(1), '\ufffd.local'), 'utf8'),
+      'literal',
+    );
+
+    assert.deepEqual(
+      (await readdir(slot(1), { encoding: 'buffer' })).filter((name) =>
+        name.includes('.local'),
+      ),
+      [Buffer.from('\ufffd.local')],
+    );
+  },
+);
+
+test.skipIf(process.platform === 'darwin')(
+  "a child that isn't UTF-8 in a directory the slot already has is reported beside a literal replacement character",
+  async () => {
+    const { main, slot } = await checkout();
+    await writeFile(join(main, '.gitignore'), 'cache/\n');
+    await git(main, 'add', '.gitignore');
+    await git(main, 'commit', '-m', 'ignores');
+    await git(main, 'push');
+    await mkdir(join(main, 'cache'));
+    await writeFile(join(main, 'cache', '\ufffd'), 'literal');
+    await writeFile(rawName(join(main, 'cache')), 'byte');
+    await hook(main, 'mkdir cache');
+
+    const { slots } = await spawnWorktrees(main, 1, {
+      run: recording().run,
+      live,
+    });
+
+    assert.equal(
+      slots[0]!.error,
+      "cache/\\xff isn't UTF-8, so spawn can't copy it",
+    );
+
+    assert.deepEqual(
+      await readdir(join(slot(1), 'cache'), { encoding: 'buffer' }),
+      [Buffer.from('\ufffd')],
+    );
+
+    assert.equal(
+      await readFile(join(slot(1), 'cache', '\ufffd'), 'utf8'),
+      'literal',
+    );
+  },
+);
 
 test('an excluded source behind a link outside the slot causes no copy error', async () => {
   const { root, main, slot } = await checkout();
@@ -586,7 +646,7 @@ test('prune and git cleanup leave concurrent writes under a bulk copy', async ()
       await writeFile(join(out, '.godot', 'cache'), 'changed');
     }
 
-    if (options.cwd === slot(1) && args[0] === 'ls-files' && !written) {
+    if (options.cwd === slot(1) && args.includes('ls-files') && !written) {
       written = true;
       await writeFile(join(out, 'new'), 'added');
       await writeFile(join(out, 'replacement'), 'other');
@@ -672,7 +732,7 @@ test('cleanup reports the removed children of a retained repository and warns ab
   let moved = false;
 
   const run: Run = async (command, args, options) => {
-    if (options.cwd === slot(1) && args[0] === 'ls-files' && !moved) {
+    if (options.cwd === slot(1) && args.includes('ls-files') && !moved) {
       moved = true;
       await writeFile(join(out, 'lib', 'new'), 'writer');
       await rename(join(out, 'old'), join(out, 'moved'));
@@ -717,7 +777,7 @@ test('cleanup preserves a same-size edit with the original modification time', a
       return result;
     }
 
-    if (options.cwd === slot(1) && args[0] === 'ls-files' && !edited) {
+    if (options.cwd === slot(1) && args.includes('ls-files') && !edited) {
       edited = true;
       const before = await stat(file, { bigint: true });
       const probe = join(main, 'probe');
@@ -756,7 +816,7 @@ test('cleanup detects a parent redirected before validation', async () => {
   const run: Run = async (command, args, options) => {
     const result = await recorded(command, args, options);
 
-    if (options.cwd === slot(1) && args[0] === 'ls-files' && !moved) {
+    if (options.cwd === slot(1) && args.includes('ls-files') && !moved) {
       moved = true;
       await rename(out, outside);
       await symlink(outside, out);
@@ -867,7 +927,7 @@ test('a copy under a parent that only allows write and search is still removed',
   const run: Run = async (command, args, options) => {
     const result = await recorded(command, args, options);
 
-    if (options.cwd === slot(1) && args[0] === 'ls-files')
+    if (options.cwd === slot(1) && args.includes('ls-files'))
       await chmod(out, 0o300);
 
     return result;
@@ -1121,7 +1181,7 @@ test('a warning from a pass that removes a copy is still reported when the next 
   const run: Run = async (command, args, options) => {
     const result = await recorded(command, args, options);
 
-    return options.cwd === slot(1) && args[0] === 'ls-files' && scans++
+    return options.cwd === slot(1) && args.includes('ls-files') && scans++
       ? { ...result, stderr: '' }
       : result;
   };
@@ -1150,8 +1210,8 @@ test('a path in a copy that git lists and no file answers to is reported, and th
   const run: Run = async (command, args, options) => {
     const result = await recorded(command, args, options);
 
-    return options.cwd === slot(1) && args[0] === 'ls-files'
-      ? { ...result, stdout: 'out/ghost\0' }
+    return options.cwd === slot(1) && args.includes('ls-files')
+      ? { ...result, stdout: 'out/ghost\n' }
       : result;
   };
 
