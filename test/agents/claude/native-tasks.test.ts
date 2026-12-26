@@ -85,50 +85,106 @@ for (const order of ['before', 'after', 'missing after']) {
   });
 }
 
-for (const summary of ['Build failed (exit code 2)', undefined])
-  test(`a dropped brew's failed update waits for ${summary ? 'the failure summary' : 'the exit deadline'}`, () => {
-    const { commands, receive, events } = shellCommands();
+for (const order of ['before', 'after'])
+  test(`a brew's failure summary shows when its notification comes ${order} list removal`, () => {
+    const { receive, events } = shellCommands();
     const task = { task_id: 'shell', run_id: '2' };
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const summary = 'Build failed (exit code 2)';
 
-    try {
-      receive({
-        subtype: 'background_tasks_changed',
-        tasks: [{ ...task, task_type: 'local_bash', description: 'build' }],
-      });
-
-      receive({ subtype: 'background_tasks_changed', tasks: [] });
-
+    const exit = () =>
       receive({
         ...task,
-        subtype: 'task_updated',
-        patch: { status: 'failed' },
+        subtype: 'task_notification',
+        status: 'failed',
+        summary,
       });
 
-      assert.equal(commands.backgroundRunning(false), true);
+    receive({
+      subtype: 'background_tasks_changed',
+      tasks: [{ ...task, task_type: 'local_bash', description: 'build' }],
+    });
 
-      if (summary)
+    if (order === 'before') exit();
+
+    receive({ subtype: 'background_tasks_changed', tasks: [] });
+
+    if (order === 'after') exit();
+
+    assert.partialDeepStrictEqual(events.at(-1), {
+      type: 'command',
+      command: { status: 'failed', error: summary },
+    });
+  });
+
+for (const order of ['after', 'before'])
+  for (const summary of ['Build failed (exit code 2)', undefined])
+    test(`a brew's failed update ${order} list removal waits for ${summary ? 'the failure summary' : 'the exit deadline'}`, () => {
+      const { commands, receive, events } = shellCommands();
+      const task = { task_id: 'shell', run_id: '2' };
+
+      const listing = [
+        { ...task, task_type: 'local_bash', description: 'build' },
+      ];
+
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+      try {
+        receive({ subtype: 'background_tasks_changed', tasks: listing });
+
+        if (order === 'after')
+          receive({ subtype: 'background_tasks_changed', tasks: [] });
+
         receive({
           ...task,
-          subtype: 'task_notification',
-          status: 'failed',
-          summary,
+          subtype: 'task_updated',
+          patch: { status: 'failed' },
         });
 
-      vi.advanceTimersByTime(10_000);
-      assert.equal(events.length, 3);
+        if (order === 'before') {
+          // a listing after the failure neither clears nor restarts its wait
+          vi.advanceTimersByTime(5_000);
+          receive({ subtype: 'background_tasks_changed', tasks: listing });
+          receive({ subtype: 'background_tasks_changed', tasks: [] });
+        }
 
-      assert.partialDeepStrictEqual(events.at(-1), {
-        type: 'command',
-        command: {
-          status: 'failed',
-          error: summary ?? 'Claude reported that the command failed.',
-        },
-      });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+        assert.equal(commands.backgroundRunning(false), true);
+
+        if (summary)
+          receive({
+            ...task,
+            subtype: 'task_notification',
+            status: 'failed',
+            summary,
+          });
+
+        vi.advanceTimersByTime(order === 'before' ? 5_000 : 10_000);
+
+        assert.deepEqual(
+          events.map((event) =>
+            event.type !== 'command'
+              ? event.type
+              : event.command.failure
+                ? 'failing'
+                : event.command.awaitingExit
+                  ? 'waiting'
+                  : event.command.status,
+          ),
+          order === 'after'
+            ? ['running', 'waiting', 'failing', 'failed']
+            : ['running', 'failing', 'failed'],
+        );
+
+        assert.partialDeepStrictEqual(events.at(-1), {
+          type: 'command',
+          command: {
+            status: 'failed',
+            error: summary ?? 'Claude reported that the command failed.',
+          },
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
 
 test('a shell moved to the background becomes a brew timed from its task start', () => {
   vi.useFakeTimers({ toFake: ['Date'] });
@@ -468,11 +524,22 @@ test("Claude's background shells are commands from when the live set lists them,
           startedAt,
         },
         { id: 'moved', description: 'Run tests', status: 'running', startedAt },
+        // the failed update leaves the brew waiting for the summary its notification carries
+        {
+          id: 'serve',
+          description: 'Start the server',
+          status: 'running',
+          startedAt,
+          awaitingExit: true,
+          failure: 'Claude reported that the command failed.',
+        },
         {
           id: 'serve',
           description: 'Start the server',
           status: 'failed',
           startedAt,
+          error:
+            'Background command "Start the server" failed with exit code 1',
         },
         { id: 'moved', description: 'Run tests', status: 'stopped', startedAt },
       ],

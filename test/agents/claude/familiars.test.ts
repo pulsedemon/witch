@@ -543,29 +543,33 @@ const failedExit = {
   summary: 'Background command "review" failed (exit code 7)',
 };
 
-test('the first native Claude failure adds details to an already failed wrapper report', async () => {
-  const f = commands(await scratch('witch-review-exit-'));
-  f.start();
-  assert.equal((await f.register('claude', true)).kind, 'familiar-registered');
-  await f.update(0, 'failed', 'The wrapper refused the review.');
-  f.emit(failedExit);
-  const result = f.familiars().at(-1)!;
-  assert.equal(result.status, 'failed');
-  assert.match(result.report!, /The wrapper refused the review\./);
-  assert.match(result.report!, /exit code 7/);
-});
+const failedUpdate = { ...reviewUpdate, patch: { status: 'failed' } };
 
-test('a late wrapper failure keeps the native command failure', async () => {
-  const f = commands(await scratch('witch-review-exit-'));
-  f.start();
-  assert.equal((await f.register('claude', true)).kind, 'familiar-registered');
-  f.emit(failedExit);
-  await f.update(0, 'failed', 'The wrapper could not read its report.');
-  const result = f.familiars().at(-1)!;
-  assert.equal(result.status, 'failed');
-  assert.match(result.report!, /The wrapper could not read its report\./);
-  assert.match(result.report!, /exit code 7/);
-});
+for (const [steps, native] of [
+  [['failed', failedExit], /exit code 7/],
+  [[failedExit, 'failed'], /exit code 7/],
+  [[failedUpdate, 'stopped', failedExit], /exit code 7/],
+  [[failedUpdate, 'stopped'], /Claude reported that the command failed\./],
+] as const)
+  test(`a plan review keeps both failures after ${steps.map((step) => (typeof step === 'string' ? `a ${step} report` : step.subtype)).join(', ')}`, async () => {
+    const f = commands(await scratch('witch-review-exit-'));
+    f.start();
+    await f.register('claude', true);
+
+    for (const step of steps)
+      if (typeof step === 'string')
+        await f.update(0, step, 'The wrapper gave up.');
+      else f.emit(step);
+
+    // closing settles a wait still open, which must not repeat the fallback
+    await f.owner.close();
+    const result = f.familiars().at(-1)!;
+    const lines = result.report!.split('\n');
+    assert.equal(result.status, 'failed');
+    assert.equal(new Set(lines).size, lines.length);
+    assert.match(result.report!, /The wrapper gave up\./);
+    assert.match(result.report!, native);
+  });
 
 test('an ordinary familiar cannot acquire plan-review scope on retry', async () => {
   const f = commands();
@@ -1350,7 +1354,7 @@ test('a missing exit stops an unfinished familiar and fails its command', async 
 });
 
 for (const dropped of [false, true])
-  for (const status of ['completed', 'failed'])
+  for (const status of ['completed', 'failed', 'failed update'])
     test(`a ${dropped ? 'dropped' : 'listed'} wrapper ending ${status} without a final report fails its familiar`, async () => {
       const f = commands();
       f.emit(listedReview);
@@ -1359,21 +1363,21 @@ for (const dropped of [false, true])
       if (dropped) f.emit({ subtype: 'background_tasks_changed', tasks: [] });
 
       assert.equal(f.familiars().at(-1)!.status, 'running');
+      const update = status === 'failed update';
 
       const summary =
         status === 'failed'
           ? 'Review failed (exit code 2)'
           : 'Review completed';
 
-      f.emit({
-        ...reviewNotification,
-        status,
-        summary,
-      });
+      f.emit(
+        update ? failedUpdate : { ...reviewNotification, status, summary },
+      );
 
-      assert.equal(f.familiars().at(-1)!.status, 'failed');
+      // a failed update leaves the familiar listed until its exit
+      assert.equal(f.familiars().at(-1)!.status, update ? 'running' : 'failed');
 
-      if (dropped && status === 'failed')
+      if (status === 'failed')
         assert.partialDeepStrictEqual(f.events.at(-1), {
           command: { status, error: summary },
         });

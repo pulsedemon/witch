@@ -34,6 +34,11 @@ const exitNotificationMs = 5 * terminateGraceMs;
 const missingExit =
   'Claude dropped the command from its background list without reporting its exit.';
 
+const reportedFailure = 'Claude reported that the command failed.';
+
+const planReviewFailure =
+  'Claude reported a failure for the plan review command.';
+
 export interface ClaudeTaskControl {
   getTaskOutput(taskId: string): Promise<unknown>;
 
@@ -153,29 +158,9 @@ export class ClaudeCommands {
         if (entry.listed && !listed.has(entry.id)) {
           entry.listed = false;
 
-          if (entry.status !== 'running') continue;
-
           // Claude can report the exit after dropping the command from the list.
-          const timer = setTimeout(() => {
-            try {
-              this.end(
-                entry,
-                'failed',
-                false,
-                entry.exitWait?.failed ? undefined : missingExit,
-              );
-            } catch (cause) {
-              // the timer runs outside the adapter's read loop.
-              if (!this.processes?.abort) throw cause;
-
-              this.processes.abort.abort(
-                new Error(errorMessage(cause), { cause }),
-              );
-            }
-          }, exitNotificationMs).unref();
-
-          entry.exitWait = { timer, failed: false };
-          this.publish(entry);
+          if (entry.status === 'running' && !entry.exitWait)
+            this.awaitExit(entry, false);
         }
     } else if (
       message.subtype === 'task_updated' ||
@@ -205,11 +190,23 @@ export class ClaudeCommands {
       } else {
         const { status, error, is_backgrounded: background } = message.patch;
 
-        if (entry.exitWait && status === 'failed' && !error?.trim()) {
-          entry.exitWait.failed = true;
+        // the notification that follows carries the failure summary
+        if (
+          status === 'failed' &&
+          !error?.trim() &&
+          entry.background &&
+          entry.status === 'running'
+        ) {
+          if (!entry.exitWait) this.awaitExit(entry, true);
+          else {
+            entry.exitWait.failed = true;
+            this.publish(entry);
+          }
 
+          // a plan review fails now so a later wrapper report keeps the failure; other familiars stay listed until the exit
           for (const familiar of admitted(entry.familiars))
-            familiar.endInteraction();
+            if (familiar.planReview) familiar.end('failed', reportedFailure);
+            else familiar.endInteraction();
 
           return;
         }
@@ -240,6 +237,28 @@ export class ClaudeCommands {
           );
       }
     }
+  }
+
+  /** ends the command as failed if Claude reports no exit within the deadline. */
+  private awaitExit(entry: Command, failed: boolean): void {
+    const timer = setTimeout(() => {
+      try {
+        this.end(
+          entry,
+          'failed',
+          false,
+          entry.exitWait?.failed ? undefined : missingExit,
+        );
+      } catch (cause) {
+        // the timer runs outside the adapter's read loop.
+        if (!this.processes?.abort) throw cause;
+
+        this.processes.abort.abort(new Error(errorMessage(cause), { cause }));
+      }
+    }, exitNotificationMs).unref();
+
+    entry.exitWait = { timer, failed };
+    this.publish(entry);
   }
 
   private late(entry: Command, run: string | undefined): boolean {
@@ -301,6 +320,7 @@ export class ClaudeCommands {
         startedAt: entry.startedAt,
         ...(error && { error }),
         ...(entry.exitWait && { awaitingExit: true }),
+        ...(entry.exitWait?.failed && { failure: reportedFailure }),
         ...(familiars.length ? { familiars } : {}),
       },
     });
@@ -315,24 +335,24 @@ export class ClaudeCommands {
     if (entry.status !== 'running') {
       if (status === 'failed')
         for (const familiar of admitted(entry.familiars))
-          familiar.end(
-            'failed',
-            detail || 'Claude reported a failure for the plan review command.',
-          );
+          familiar.end('failed', detail || planReviewFailure);
 
       return;
     }
 
+    // plan reviews already failed with the fallback when Claude reported the failure
+    let settled = false;
+
     if (entry.exitWait?.failed) {
-      if (status !== 'failed' || !detail?.trim())
-        detail = 'Claude reported that the command failed.';
+      if (status !== 'failed' || !detail?.trim()) {
+        detail = reportedFailure;
+        settled = true;
+      }
 
       status = 'failed';
     }
 
-    const exitError =
-      entry.exitWait && status === 'failed' ? detail : undefined;
-
+    const error = status === 'failed' ? detail : undefined;
     clearTimeout(entry.exitWait?.timer);
     entry.exitWait = undefined;
     entry.status = status;
@@ -345,16 +365,17 @@ export class ClaudeCommands {
       .join('\n');
 
     for (const familiar of admitted(entry.familiars)) {
-      if (familiar.planReview)
-        familiar.end(
-          status === 'completed' && !zeroExit ? 'failed' : status,
-          failure,
-        );
-      else if (exitError === missingExit) familiar.end('stopped');
-      else familiar.end(status, failure);
+      if (familiar.planReview) {
+        if (!settled)
+          familiar.end(
+            status === 'completed' && !zeroExit ? 'failed' : status,
+            failure,
+          );
+      } else if (error === missingExit) familiar.end('stopped');
+      else familiar.end(status, detail);
     }
 
-    this.publish(entry, exitError);
+    this.publish(entry, error);
 
     if (!entry.background) this.entries.delete(entry.id);
   }
