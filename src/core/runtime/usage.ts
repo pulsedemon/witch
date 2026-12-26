@@ -910,20 +910,16 @@ export class AccountUsage {
     for (const id of this.sources.keys()) void this.refresh(id, cwd);
   }
 
-  /** `force` skips only the attempt throttle, for a decision that can't wait for it. `after` also rereads a reading with an observation from before it. `wait` lets a live session's read stay in flight past its usual bound. */
+  /** `force` skips only the attempt throttle, for a decision that can't wait for it. `after` also rereads a reading with an observation from before it. */
   refresh(
     agent: string,
     cwd: string,
-    {
-      force = false,
-      after = -Infinity,
-      wait,
-    }: { force?: boolean; after?: number; wait?: number } = {},
+    { force = false, after = -Infinity } = {},
   ): Promise<void> {
     // a reading another process already shared can make this read unnecessary
     if (this.sharing?.loading)
       return this.sharing.loaded.then(() =>
-        this.refresh(agent, cwd, { force, after, wait }),
+        this.refresh(agent, cwd, { force, after }),
       );
 
     const running = this.reads.get(agent);
@@ -952,7 +948,7 @@ export class AccountUsage {
     )
       return Promise.resolve();
 
-    const read = this.readAccount(agent, cwd, wait);
+    const read = this.readAccount(agent, cwd);
 
     return read
       ? this.afterRead(agent, cwd, after, read, false)
@@ -992,18 +988,21 @@ export class AccountUsage {
     });
   }
 
-  private readAccount(
-    agent: string,
-    cwd: string,
-    wait?: number,
-  ): Promise<void> | undefined {
-    const live =
-      this.session?.info.agent === agent && !this.session.closed
-        ? this.session
-        : undefined;
+  /** the live session's read in flight, waited for up to `wait` ms, or nothing when none is. it starts no read, and later refreshes keep their own bound. */
+  pending(agent: string, wait: number): Promise<void> | undefined {
+    return this.live(agent)?.joinAccountUsage?.(wait);
+  }
 
+  private live(agent: string): AgentSession | undefined {
+    return this.session?.info.agent === agent && !this.session.closed
+      ? this.session
+      : undefined;
+  }
+
+  private readAccount(agent: string, cwd: string): Promise<void> | undefined {
+    const live = this.live(agent);
     const now = Date.now();
-    const read = live ? live.readAccountUsage?.(wait) : this.probe(agent, cwd);
+    const read = live ? live.readAccountUsage?.() : this.probe(agent, cwd);
 
     if (!read) return;
 

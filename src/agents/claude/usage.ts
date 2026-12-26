@@ -297,19 +297,25 @@ export class ClaudeUsage {
     else return this.read('main');
   }
 
-  /** joins the read in flight or brings the next poll forward. a read still unanswered after `wait` is left to finish on its own. */
-  poll(wait = 30_000): Promise<void> {
+  /** joins the read in flight or brings the next poll forward. a read still unanswered after 30 s is left to finish on its own. */
+  poll(): Promise<void> {
     if (!this.reading) {
       clearTimeout(this.timer);
       this.timer = undefined;
       void this.read('usage');
     }
 
-    return this.reading
-      ? beforeDeadline(this.reading.promise, performance.now() + wait).catch(
-          () => {},
-        )
-      : Promise.resolve();
+    return this.join(30_000) ?? Promise.resolve();
+  }
+
+  /** the read in flight, left to finish on its own once `wait` ms pass, or nothing when none is. it starts no read. */
+  join(wait: number): Promise<void> | undefined {
+    return (
+      this.reading &&
+      beforeDeadline(this.reading.promise, performance.now() + wait).catch(
+        () => {},
+      )
+    );
   }
 
   close(options: AgentStopOptions = {}): Promise<void> {

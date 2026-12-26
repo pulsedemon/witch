@@ -266,7 +266,7 @@ test('a model chosen during the wait for a slow account read ends the wait', asy
     assert.equal(coordinator.snapshot.phase, 'idle');
 
     assert.ok(
-      notices(coordinator).some((text) => text.includes(noReading)),
+      !notices(coordinator).some((text) => text.includes(noReading)),
       notices(coordinator).join('\n'),
     );
 
@@ -274,6 +274,83 @@ test('a model chosen during the wait for a slow account read ends the wait', asy
       coordinator.snapshot.conversation!.sessions.claude!.model,
       'claude-fable-5-2',
     );
+  } finally {
+    read?.landed.resolve();
+    gate.open();
+    await coordinator.close();
+  }
+});
+
+test('a reading that lands as a model is chosen leaves the choice to settle', async () => {
+  const { coordinator, claude } = await exhaustion(onlyClaudeHasRoom);
+  const gate = new TurnGate();
+  let read: ReturnType<typeof slowRead> | undefined;
+  let landed = false;
+
+  try {
+    await coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-fable-5-2',
+    });
+
+    read = slowRead(claude);
+    const { sending } = await exhaustWithQueue(coordinator, claude, gate);
+    gate.open();
+    await within(read.waiting, 2000, 'the read the switch waits for');
+
+    coordinator.subscribe(() => {
+      if (landed || !coordinator.snapshot.pendingModel) return;
+
+      landed = true;
+      read?.land(10);
+    });
+
+    await assert.rejects(
+      within(
+        coordinator.selectModel({ agent: 'claude', id: 'claude-sonnet-5-5' }),
+        2000,
+        'the model chosen during the wait',
+      ),
+      /Model change canceled/,
+    );
+
+    await within(sending, 2000, 'the switch the choice superseded');
+    assert.ok(landed);
+    assert.deepEqual(prompts(claude), ['First']);
+
+    assert.equal(
+      coordinator.snapshot.conversation!.sessions.claude!.model,
+      'claude-fable-5-2',
+    );
+
+    assert.ok(!notices(coordinator).includes(onOpus));
+  } finally {
+    read?.landed.resolve();
+    gate.open();
+    await coordinator.close();
+  }
+});
+
+test('a runtime that gains room during the wait for a slow account read takes the conversation', async () => {
+  const { coordinator, claude, codex } = await exhaustion(onlyClaudeHasRoom);
+  const gate = new TurnGate();
+  let read: ReturnType<typeof slowRead> | undefined;
+
+  try {
+    await coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-fable-5-2',
+    });
+
+    read = slowRead(claude);
+    const { sending } = await exhaustWithQueue(coordinator, claude, gate);
+    gate.open();
+    await within(read.waiting, 2000, 'the read the switch waits for');
+    coordinator.accountUsage.report('codex', await reading(10)());
+    await within(sending, 2000, 'the switch to the runtime with room');
+    assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
+    assert.ok(codex.inputs.length > 0);
+    assert.deepEqual(prompts(claude), ['First']);
   } finally {
     read?.landed.resolve();
     gate.open();

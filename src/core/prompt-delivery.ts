@@ -551,8 +551,7 @@ export class PromptDelivery {
   ): Promise<boolean> {
     if (this.continuing !== continuation) return false;
 
-    const bound = () =>
-      this.stillBound(continuation, () => this.continuing === continuation);
+    const bound = () => this.stillBound(continuation);
 
     await this.runtimes.continueAfterExhaustion(exhausted, {
       // a successor shares the first switch even if memory recovery started a new drain
@@ -569,16 +568,13 @@ export class PromptDelivery {
   }
 
   /** reads the checkout again, since it can leave the requesting branch while a switch waits on memory or usage. a lost binding drops the review. */
-  private async stillBound(
-    continuation: ReviewContinuation,
-    held: () => boolean,
-  ): Promise<boolean> {
+  private async stillBound(continuation: BoundReview): Promise<boolean> {
     const lost =
       (await this.checkReviewBinding(continuation)) ?? this.revokedReview();
 
-    if (lost && held()) this.dropReviewRequest(lost);
+    if (lost && this.continuing === continuation) this.dropReviewRequest(lost);
 
-    return !lost && held();
+    return this.continuing === continuation;
   }
 
   parkReview(continuation: BoundReview): void {
@@ -697,11 +693,8 @@ export class PromptDelivery {
           (successor || this.continuing === continuation) &&
           this.feedback.reviewBinding() === review &&
           !this.revokedReview(),
-        recheck: () =>
-          this.stillBound(
-            continuation,
-            () => successor || this.continuing === continuation,
-          ),
+        // a successor's checkout is read when it is admitted, and this continuation's tip is already behind it
+        ...(!successor && { recheck: () => this.stillBound(continuation) }),
         prepare: async () => {
           if (!successor && started && !handoff && expanded) {
             const why = await this.reviewPreflights.run(

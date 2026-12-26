@@ -517,7 +517,7 @@ test(
 );
 
 test(
-  'a live account read asked to wait longer stays with the read in flight until that deadline',
+  'a live account read can be joined for longer than the bound, and joining starts no read',
   { timeout },
   async (t) => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -533,7 +533,7 @@ test(
     await f.main.pending();
     let settled = false;
 
-    const joined = f.session.readAccountUsage!(120_000).then(() => {
+    const joined = f.session.joinAccountUsage!(120_000)!.then(() => {
       settled = true;
     });
 
@@ -546,6 +546,9 @@ test(
     assert.equal(settled, true);
     assert.equal((await f.main.requests()).length, 1);
     await f.main.reply();
+    await initial(f);
+    assert.equal(f.session.joinAccountUsage!(120_000), undefined);
+    assert.equal(f.helpers.length, 0);
   },
 );
 

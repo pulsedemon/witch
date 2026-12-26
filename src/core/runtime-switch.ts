@@ -1428,16 +1428,16 @@ export class RuntimeSwitch {
 
     let destinations = choose();
 
-    // the refresh above gives up on a slow read, which can still land with room for another model
-    if (
-      request.limit?.model &&
-      request.source &&
-      !request.source.closed &&
-      !destinations.some((choice) => 'selection' in choice)
-    ) {
-      await lateReading(host, request, stopped);
+    const qualifies = (choices: typeof destinations) =>
+      choices.some((choice) => 'selection' in choice);
 
+    // the refresh above gives up on a slow read, which can still land with room for another model
+    if (request.limit?.model && request.source && !qualifies(destinations)) {
+      await lateReading(host, request, stopped, () => qualifies(choose()));
+
+      // a model the user chose meanwhile replaces the automatic one
       if (
+        host.snapshot().pendingModel ||
         !current() ||
         (request.review?.recheck && !(await request.review.recheck())) ||
         !current() ||

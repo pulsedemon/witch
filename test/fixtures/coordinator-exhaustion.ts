@@ -30,26 +30,26 @@ export function liveReading(claude: FixtureAgent, percent: number) {
   });
 }
 
-/** the live Claude session's account read, as ClaudeUsage gives it: a call without `wait` gives up at once, and one with it stays until the read lands. */
+/** the live Claude session's account read, as ClaudeUsage gives it: the read gives up at its bound with the request still running, and the switch joins it for longer. */
 export function slowRead(claude: FixtureAgent) {
   const waiting = Promise.withResolvers<void>();
   const landed = Promise.withResolvers<void>();
-  const waits: (number | undefined)[] = [];
+  const waits: number[] = [];
+  const { session } = claude.sessions.at(-1)!;
+  session.readAccountUsage = async () => {};
 
-  claude.sessions.at(-1)!.session.readAccountUsage = async (wait) => {
+  session.joinAccountUsage = (wait) => {
     waits.push(wait);
-
-    if (wait === undefined) return;
-
     waiting.resolve();
-    await landed.promise;
+
+    return landed.promise;
   };
 
   return {
     waiting: waiting.promise,
     landed,
     waits,
-    /** delivers the reading, then ends the call that waited for it. */
+    /** delivers the reading, then ends the read the switch joined. */
     land(percent: number) {
       liveReading(claude, percent);
       landed.resolve();
