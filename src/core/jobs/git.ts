@@ -11,6 +11,18 @@ const globalOperands = new Set([
   '--shallow-file',
 ]);
 
+/** global options that make git print something and exit instead of running a command. */
+const otherActions = new Set([
+  '--version',
+  '-v',
+  '--help',
+  '-h',
+  '--html-path',
+  '--man-path',
+  '--info-path',
+  '--exec-path',
+]);
+
 /** `fsmonitor--daemon` options that take the next argument, which git also accepts abbreviated. */
 const daemonOperands = ['--ipc-threads', '--start-timeout'];
 
@@ -21,8 +33,11 @@ const daemonOperands = ['--ipc-threads', '--start-timeout'];
 export function isFsmonitorDaemon(argv: readonly string[]): boolean {
   let at = 1;
 
-  while (at < argv.length && argv[at]!.startsWith('-'))
+  while (at < argv.length && argv[at]!.startsWith('-')) {
+    if (otherActions.has(argv[at]!)) return false;
+
     at += globalOperands.has(argv[at]!) ? 2 : 1;
+  }
 
   if (argv[at] !== 'fsmonitor--daemon') return false;
 

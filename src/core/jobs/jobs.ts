@@ -530,7 +530,7 @@ export class JobWatch {
     // the agents' commands lead sessions and their MCP servers don't. a server's detached helpers sit a level deeper
     // and are never reached.
     // VS Code's launcher for memory editing starts `open` as a session leader, so it shows as a job until it exits
-    const seeds = [
+    const pending = [
       ...(children.get(process.pid) ?? []).flatMap(({ pid }) =>
         (children.get(pid) ?? []).filter(({ leadsSession }) => leadsSession),
       ),
@@ -540,8 +540,6 @@ export class JobWatch {
         ({ ppid, identity }) => ppid === 1 && this.members.has(identity),
       ),
     ];
-
-    const pending = [...seeds];
 
     const held = new Set(
       rows
@@ -622,9 +620,7 @@ export class JobWatch {
         }
 
         // an unmarked root can sit above a command's session in a group that isn't the command's
-        const unmarked = candidates.filter(({ pid }) => marked.has(pid));
-        seeds.push(...unmarked);
-        pending.push(...unmarked);
+        pending.push(...candidates.filter(({ pid }) => marked.has(pid)));
         walk();
       }
     }
@@ -644,7 +640,6 @@ export class JobWatch {
       );
 
       const below = [...daemons];
-      let found = false;
 
       for (let row = below.pop(); row; row = below.pop()) {
         if (excluded.has(row.identity)) continue;
@@ -652,17 +647,6 @@ export class JobWatch {
         excluded.add(row.identity);
         excludedGroups.add(row.pgid);
         below.push(...(children.get(row.pid) ?? []));
-        found = true;
-      }
-
-      // groups reached only through a daemon's subtree are dropped, so its peers don't become members
-      if (found) {
-        groups.clear();
-
-        for (const group of held) groups.add(group);
-
-        pending.push(...seeds);
-        walk();
       }
     }
 

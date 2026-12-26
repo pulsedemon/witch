@@ -386,7 +386,7 @@ test('a git fsmonitor daemon below its wrapper keeps the wrapper group out of jo
   }
 });
 
-test("a peer sharing a group with a git fsmonitor daemon's descendant isn't owned through it", async () => {
+test("a peer in a group a git fsmonitor daemon's descendant reaches returns once they exit", async () => {
   const wrapper: Row = {
     ...orphanRow(5100401),
     ppid: agentRow.pid,
@@ -427,7 +427,11 @@ test("a peer sharing a group with a git fsmonitor daemon's descendant isn't owne
     rows = [agentRow, wrapper, daemon, child, peer];
     assert.deepEqual(await jobs.list(), []);
     rows = [peer];
-    assert.deepEqual(await jobs.list(), []);
+
+    assert.deepEqual(
+      (await jobs.list()).map(({ group }) => group),
+      [peer.pgid],
+    );
   } finally {
     jobs.close();
   }
