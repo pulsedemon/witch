@@ -247,15 +247,32 @@ export class StateStore {
     return listed.sort((a, b) => b.modified - a.modified);
   }
 
+  /** O_NONBLOCK keeps a FIFO planted at the path from holding the open; a nonregular file reads as empty history. */
+  private async readPrompts(): Promise<Buffer> {
+    const file = await unlessGone(
+      open(
+        join(this.root, promptsFile),
+        constants.O_RDONLY | constants.O_NONBLOCK,
+      ),
+    );
+
+    if (!file) return Buffer.alloc(0);
+
+    try {
+      return (await file.stat()).isFile()
+        ? await file.readFile()
+        : Buffer.alloc(0);
+    } finally {
+      await file.close();
+    }
+  }
+
   /**
    * the prompts sent in `cwd`, newest first, skipping a line a crash cut short. a line sent from a directory that has
    * since moved here counts, matched by its byte offset against when each move was recorded.
    */
   async prompts(cwd: string): Promise<string[]> {
-    const content =
-      (await unlessGone(readFile(join(this.root, promptsFile)))) ??
-      Buffer.alloc(0);
-
+    const content = await this.readPrompts();
     // an unreadable ledger leaves exact matching
     const ledger = await readLedger(this.root).catch(() => undefined);
 
@@ -388,6 +405,7 @@ export class StateStore {
     );
 
     try {
+      // a FIFO a reader holds open would otherwise take prompt history into another process
       if (!(await file.stat()).isFile())
         throw new Error(`${name} is not a regular file`);
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { constants, promises as files } from 'node:fs';
+import { closeSync, constants, openSync, promises as files } from 'node:fs';
 import { access, chmod, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
@@ -934,13 +934,9 @@ test('a FIFO at the prompt history fails the append instead of holding it', asyn
     );
   } finally {
     // a reader frees an open that still blocks, so a regression can't hold the worker
-    const reader = await files.open(
-      fifo,
-      constants.O_RDONLY | constants.O_NONBLOCK,
-    );
-
+    const reader = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
     await append.catch(() => {});
-    await reader.close();
+    closeSync(reader);
   }
 });
 
@@ -963,4 +959,11 @@ test('an append to a FIFO with a reader is rejected as not a regular file', asyn
   } finally {
     await reader.close();
   }
+});
+
+test('a FIFO at the prompt history loads as empty history', async () => {
+  const root = await scratch('witch-read-fifo-');
+  const store = await StateStore.open(root);
+  execFileSync('/usr/bin/mkfifo', [join(root, 'prompts.jsonl')]);
+  assert.deepEqual(await within(store.prompts(root), 3000, 'the load'), []);
 });
