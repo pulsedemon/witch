@@ -1120,10 +1120,7 @@ async function cleanLeft(
     progress.deleted ??= [];
   // 'changed' would rerun this on every repository publish and keep the pull request on the status line
   else if (progress.deleted)
-    return {
-      text: `#${number} merged, but ${branch} was recreated, so it stays.`,
-      cleaned: false,
-    };
+    return keepBranch(pullRequest, `${branch} was recreated`);
 
   if (progress.deleted && (await blocked())) return;
 
@@ -1147,13 +1144,19 @@ async function cleanLeft(
       name && name !== '.' ? name : undefined,
     );
 
+    // an absence a lookup saw is recorded before each peer check, so a branch recreated since stays
+    if ('baseTracking' in remote && remote.reason === null)
+      progress.deleted = [];
+
     // again: a turn that started during the fetch changes nothing the status shows
     if (await blocked()) return undefined;
 
-    if ('baseTracking' in remote && !remote.reason) {
+    if (!progress.deleted && 'baseTracking' in remote && !remote.reason) {
       remote = await checkBaseHead(git, pullRequest, progress, signal).catch(
         stopped,
       );
+
+      if (remote.reason === null) progress.deleted = [];
 
       if (await blocked()) return undefined;
     }
@@ -1170,7 +1173,9 @@ async function cleanLeft(
       return keepBranch(pullRequest, `${branch} is a symbolic ref`);
 
     if (tip) {
-      const stays = staying(pullRequest, tip, remote);
+      const stays = progress.deleted
+        ? keepBranch(pullRequest, `${branch} was recreated`)
+        : staying(pullRequest, tip, remote);
 
       if (stays) return stays;
 
@@ -1466,35 +1471,19 @@ async function recordPruned(
 ): Promise<void> {
   if (!progress.deleted!.includes(name)) progress.deleted!.push(name);
 
-  if (retained) await removePrunedConfig(git, name, progress.failures!, signal);
-  else
-    try {
-      if (await hasBranchConfig(git, name))
-        await git('config', '--remove-section', `branch.${name}`);
-    } catch (error) {
-      if (error === signal?.reason) throw error;
-
-      progress.configured!.push(`branch.${name}`);
-    }
-
-  progress.pruned!.push(name);
-  delete progress.pruning;
-}
-
-async function removePrunedConfig(
-  git: Git,
-  name: string,
-  failures: string[],
-  signal?: AbortSignal,
-): Promise<void> {
   try {
     if (await hasBranchConfig(git, name))
       await git('config', '--remove-section', `branch.${name}`);
   } catch (error) {
     if (error === signal?.reason) throw error;
 
-    failures.push(
-      `config section branch.${name} stayed: ${errorMessage(error).trim()}`,
-    );
+    if (retained)
+      progress.failures!.push(
+        `config section branch.${name} stayed: ${errorMessage(error).trim()}`,
+      );
+    else progress.configured!.push(`branch.${name}`);
   }
+
+  progress.pruned!.push(name);
+  delete progress.pruning;
 }

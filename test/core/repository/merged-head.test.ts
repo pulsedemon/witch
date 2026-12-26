@@ -445,45 +445,67 @@ test('a branch tracking the base stays when its head has another open pr', async
   assert.ok(await exists(plan));
 });
 
-for (const recreated of [false, true])
-  test(`a base-tracking branch deleted during the open pr lookup ${recreated ? 'and recreated keeps its plan' : 'loses its plan'}`, async () => {
-    const { checkout, other, root, tip, origin } = await baseTrackingMerge();
-    const plan = join(plans(checkout), 'x.md');
-    await write(plan, 'git switch -c feat/x\n');
-    await merge(other, 'feat/x', true);
+for (const left of [undefined, 'first', 'last'] as const)
+  for (const recreated of [false, true])
+    test(`a base-tracking branch deleted during the ${left ? `${left} open pr lookup from main with GIT_CONFIG redirected` : 'open pr lookup'} ${recreated ? 'and recreated keeps its plan' : 'loses its plan'}`, async () => {
+      const { checkout, other, root, tip, origin } = await baseTrackingMerge();
+      const plan = join(plans(checkout), 'x.md');
+      const lookups = quote(join(root, 'lookups'));
+      await write(plan, 'git switch -c feat/x\n');
+      await merge(other, 'feat/x', true);
 
-    const deleted =
-      'if [ "$(git branch --show-current)" = main ]; then git update-ref -d refs/heads/feat/x && echo 1; else echo 0; fi';
+      if (left) await git(checkout, 'switch', 'main');
 
-    // every peer check puts the branch back, so the one after the lookup recreates it
-    const blocked = recreated
-      ? async () => {
+      // from main, only the first or the last lookup deletes the branch, and the others find no open pr
+      const deleted = left
+        ? `n=$(($(cat ${lookups} 2>/dev/null || echo 0) + 1)); echo $n > ${lookups}; if [ $n = ${left === 'first' ? 1 : 2} ]; then git update-ref -d refs/heads/feat/x && echo 1; else echo 0; fi`
+        : 'if [ "$(git branch --show-current)" = main ]; then git update-ref -d refs/heads/feat/x && echo 1; else echo 0; fi';
+
+      // every peer check puts the branch back, so the one after the lookup recreates it
+      const blocked = async () => {
+        if (recreated)
           await git(checkout, 'update-ref', 'refs/heads/feat/x', tip);
 
-          return false;
-        }
-      : idle;
+        return false;
+      };
 
-    const result = await withGh(
-      root,
-      answeringHead(origin, 'false\nmain\nfalse\n', deleted),
-      () => cleanUpMerge(checkout, { ...pullRequest(tip), url }, blocked),
-    );
+      if (left) vi.stubEnv('GIT_CONFIG', '/dev/null');
 
-    if (recreated) {
-      assert.equal(result, 'changed');
-      assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
-    } else {
-      assert.deepEqual(result, {
-        cleaned: true,
-        text: '#7 merged: switched to main and pulled, deleted branch feat/x, and plan x.md.',
-      });
+      // unstubbed before the asserts, since the fixture's git config read would follow the redirect too
+      const result = await withGh(
+        root,
+        answeringHead(origin, 'false\nmain\nfalse\n', deleted),
+        () => cleanUpMerge(checkout, { ...pullRequest(tip), url }, blocked),
+      ).finally(() => vi.unstubAllEnvs());
 
-      assert.deepEqual(await branches(checkout), ['main']);
-    }
+      const lost = left
+        ? '#7 merged: stayed on main and pulled. feat/x was already gone; removed plan x.md.'
+        : '#7 merged: switched to main and pulled, deleted branch feat/x, and plan x.md.';
 
-    assert.equal(await exists(plan), recreated);
-  });
+      const recreation = left
+        ? {
+            cleaned: false,
+            text: '#7 merged, but feat/x was recreated, so it stays.',
+          }
+        : 'changed';
+
+      assert.deepEqual(
+        result,
+        recreated ? recreation : { cleaned: true, text: lost },
+      );
+
+      assert.deepEqual(
+        await branches(checkout),
+        recreated ? ['feat/x', 'main'] : ['main'],
+      );
+
+      assert.equal(await exists(plan), recreated);
+
+      assert.equal(
+        await git(checkout, 'config', 'branch.feat/x.merge').catch(() => ''),
+        recreated ? 'refs/heads/main' : '',
+      );
+    });
 
 test('a base-tracking branch stays when its remote moves during the last open pr lookup', async () => {
   const { checkout, other, root, tip, origin } = await baseTrackingMerge();
