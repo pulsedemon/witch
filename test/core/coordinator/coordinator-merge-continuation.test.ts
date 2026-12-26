@@ -445,9 +445,8 @@ test('a merge releases the aliases of the suggestion its pull request finishes',
 
 test('a merge releases a task alias of the suggestion in the form a release accepts', async (t) => {
   const s = await suggested(t, 'task:Notes');
-  const { project } = await s.c.memory.scopePaths(s.cwd);
   const { url, listed } = await s.release(issueA);
-  assert.deepEqual(listed, [issueA, `task:${project}:notes`, url].toSorted());
+  assert.deepEqual(listed, [issueA, 'task:notes', url].toSorted());
   assert.equal((await s.x.query()).ownClaim, undefined);
 });
 

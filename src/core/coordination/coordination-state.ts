@@ -495,13 +495,21 @@ export function claimReference(
   const value = reference.trim();
 
   if (value.startsWith('task:')) {
-    const name = value.slice(5).trim().replace(/\s+/g, ' ').toLowerCase();
-    // accepts the stored form `--claim` and `--peers` print back without qualifying it twice
+    const typed = value.slice(5).trim().toLowerCase();
+    // the stored form `--claim` and `--peers` print carries the exact key, which isn't qualified twice; matching the
+    // key again after collapsing spaces keeps the reading earlier builds gave a typed name
     const qualified = `${project.toLowerCase()}:`;
+    const exact = typed.startsWith(qualified);
 
-    const own = name.startsWith(qualified)
-      ? name.slice(qualified.length)
-      : name;
+    const name = (exact ? typed.slice(qualified.length) : typed).replace(
+      /\s+/g,
+      ' ',
+    );
+
+    const own =
+      !exact && name.startsWith(qualified)
+        ? name.slice(qualified.length)
+        : name;
 
     if (own) return `task:${project}:${own}`;
   } else if (value.startsWith('github:')) {

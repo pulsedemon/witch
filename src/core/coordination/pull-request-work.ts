@@ -1,6 +1,7 @@
 import type { ConversationRecord } from '../state.js';
 import {
   referenceInput,
+  referenceLabel,
   taskReference,
   type ClaimInput,
   type TaskClaim,
@@ -83,8 +84,14 @@ export class PullRequestWork {
     const key = taskReference(input.reference, project);
     const work = this.work(claim) ?? { claim: claim.id, items: {} };
 
+    // earlier builds misread the stored form in a checkout whose name has consecutive spaces, but not the short label
     const promoted = previous?.suggestion
-      ? previous.references.map((value) => referenceInput(value))
+      ? previous.references.map((value) => {
+          const input = referenceInput(value);
+          const label = referenceLabel(input, project);
+
+          return taskReference(label, project) === value ? label : input;
+        })
       : [];
 
     if (separate && promoted[0])
