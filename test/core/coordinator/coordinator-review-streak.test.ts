@@ -135,7 +135,7 @@ test("the third blocker stop in a row carries the push instruction in Witch's ow
 
   assert.equal(
     first!.prompt,
-    `${follow}, using its outcome in the attached report.\n\n${deferredInstruction}`,
+    `${follow}, using its outcome in the attached report.\n\n${deferredInstruction}\n\nThis review stopped on blockers and authorizes no push. Resume the original task. The correction turn's reply format and ban on starting a review no longer apply. Unless the instructions below call for a split, fix or decline each outstanding blocker within the original authorization. For an authorized push, verify and commit any fixes, then apply the push review rule to the resulting change. If that rule requires a /review, end the turn once Witch admits it. If blocked, report why and how to resume.`,
   );
 
   assert.match(
@@ -305,6 +305,9 @@ test('a verification stop counts a numbered blocker both reviewers leave unresol
   const correct = h.claude.onSend;
 
   h.claude.onSend = async (prompt) => {
+    if (prompt.startsWith(follow))
+      assert.equal(h.notice('Review stopped on blockers.'), undefined);
+
     if (prompt.startsWith(follow) && h.rounds.length === 2)
       await callControl(binding, { kind: 'review', files: 'plan.md' });
     else await correct?.(prompt);
@@ -315,6 +318,32 @@ test('a verification stop counts a numbered blocker both reviewers leave unresol
   await settled(h);
   const [first, second] = followUps(h);
   assert.equal(h.rounds.length, 4);
+
+  for (const { prompt } of [first!, second!]) {
+    assert.match(
+      prompt,
+      /This review stopped on blockers and authorizes no push/,
+    );
+
+    assert.match(
+      prompt,
+      /reply format and ban on starting a review no longer apply/,
+    );
+
+    assert.match(
+      prompt,
+      /verify and commit any fixes, then apply the push review rule to the resulting change\. If that rule requires a \/review, end the turn once Witch admits it\./,
+    );
+  }
+
+  assert.deepEqual(
+    h
+      .notices()
+      .filter((text) => text.startsWith('Review stopped on blockers.')),
+    [
+      'Review stopped on blockers. No further /review is pending. If work remains and the follow-up gave no next step, ask Witch to resume from the blocker report.',
+    ],
+  );
 
   assert.doesNotMatch(
     first!.prompt,

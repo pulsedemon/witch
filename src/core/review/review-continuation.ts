@@ -227,9 +227,21 @@ const stalledLimitInstruction = (stall: Stall) =>
 const stallInstruction = (stall: Stall) =>
   `${stallCounts(stall)} Those counts alone do not show whether fixing each blocker in turn is converging: a defect two reviewers each report as a new finding counts as two blockers, while a numbered discovery blocker counts once however many verdicts leave it unresolved. Before editing, check whether it is: compare this review's blockers with the blockers of this change's earlier reviews and with the fixes made for them, counting findings that report one defect as one finding. Group a new blocker with an earlier fix attempt only when the evidence ties it to what that attempt did, such as a correction that moved faulty state and a blocker that shows the same defect at its new place; a blocker that only cites text a correction wrote is a separate finding. If you cannot identify the earlier blockers and fixes, handle this review's blockers as usual. If you can, take the first of these that applies. When two or more distinct findings or fix attempts across these reviews trace to one design cause in code the change already modifies, and that cause still accounts for one of this review's blockers, refactor that design as your rule on repeated review findings directs, instead of patching each finding, and handle the blockers that do not trace to it as usual. Otherwise, when this review's blockers fall in separate parts of the change that each need their own design, make no edit, request no review and leave the commits unpushed: propose to the user how to split the change. Otherwise handle the blockers as usual.`;
 
+export function stoppedOnOrdinaryBlockers(
+  { stopReviewed, limit }: ReviewContinuation,
+  { review, repair }: { review?: ReviewBatch; repair?: Repair },
+): boolean {
+  return !!stopReviewed && !limit && !review && !repair;
+}
+
 /** repeat the owner's publication rules after a handoff unless another review must run first. */
 export function continuationInstruction(
-  {
+  continuation: ReviewContinuation,
+  owner: { review?: ReviewBatch; repair?: Repair; pending: boolean },
+): string {
+  const { review, repair, pending } = owner;
+
+  const {
     reviewed,
     correctionDigests,
     expansion,
@@ -241,13 +253,8 @@ export function continuationInstruction(
     deferred,
     handoff,
     stagingFailed,
-  }: ReviewContinuation,
-  {
-    review,
-    repair,
-    pending,
-  }: { review?: ReviewBatch; repair?: Repair; pending: boolean },
-): string {
+  } = continuation;
+
   const retry = handoff?.kind === 'retry' ? handoff : undefined;
   const correction = handoff?.kind === 'correction' ? handoff : undefined;
   const published = retry?.checkout?.published ? retry.checkout : undefined;
@@ -307,6 +314,10 @@ export function continuationInstruction(
     instruction += `\n\nThe pull request already publishes ${published.tip}. Do not push. Verify the published commit against the settled review of ${verification!.tip}, including any final correction's digests and coverage. Recheck the published head and base and complete only the outstanding feedback replies and receipt. Record any failed check as blocked.`;
   else if (verification)
     instruction += `\n\n${verificationInstruction(verification)}`;
+
+  if (stoppedOnOrdinaryBlockers(continuation, owner))
+    instruction +=
+      "\n\nThis review stopped on blockers and authorizes no push. Resume the original task. The correction turn's reply format and ban on starting a review no longer apply. Unless the instructions below call for a split, fix or decline each outstanding blocker within the original authorization. For an authorized push, verify and commit any fixes, then apply the push review rule to the resulting change. If that rule requires a /review, end the turn once Witch admits it. If blocked, report why and how to resume.";
 
   // a repair's count never stalls
   if (limit)
