@@ -8,6 +8,7 @@ import {
   gitIn,
   refHead,
   remoteGit,
+  symbolicTarget,
   unlessExit1,
 } from './checkout-git.js';
 import type { Git } from './checkout-git.js';
@@ -110,6 +111,8 @@ export async function branchRemote(
   if (name && name !== '.')
     return { name, url: await git('remote', 'get-url', '--', name) };
 }
+
+export const remoteChanged = 'its head remote changed during cleanup';
 
 /** GitHub can report a merge before it deletes the remote head. */
 export const deleting = ({ mergedAt }: PullRequest) =>
@@ -297,26 +300,11 @@ async function baseHeadProblem(
     if (policy.head !== commit)
       return `${branch}'s remote branch has changed since`;
 
-    const lookup = await sharedHeadProblem(git, request, binding).catch(
-      (error: unknown) => {
-        if (error instanceof RetryHeadLookup) return error;
+    const lookup = await lookupHead(git, request, binding);
 
-        throw error;
-      },
-    );
+    if (lookup === null || typeof lookup === 'string') return lookup;
 
-    // the branch can go while the lookup runs, whatever the lookup then reports
-    if (!(await branchPresent(git, branch))) return null;
-
-    if (lookup) {
-      if (typeof lookup === 'string') return lookup;
-
-      // a newer commit keeps the branch whatever the lookup would say
-      if ((await refHead(git, branch)) !== commit)
-        return `${branch}'s last commit isn't the one it merged`;
-
-      throw lookup;
-    }
+    if (lookup) throw lookup;
 
     if (!wait || !policy.deletes || !deleting(request)) return;
 
@@ -446,6 +434,61 @@ export async function sharedHeadProblem(
   }
 
   return undefined;
+}
+
+/**
+ * the shared lookup read against the local branch it answered for: null once that branch went, why it stays when a
+ * newer commit or a symbolic ref keeps it whatever the lookup said, or else the lookup's own answer, failed or not.
+ */
+async function lookupHead(
+  git: Git,
+  request: PullRequest,
+  remote: BaseTracking,
+): Promise<string | RetryHeadLookup | null | undefined> {
+  const { branch, commit } = request;
+
+  const lookup = await sharedHeadProblem(git, request, remote).catch(
+    (error: unknown) => {
+      if (error instanceof RetryHeadLookup) return error;
+
+      throw error;
+    },
+  );
+
+  // one read, so a branch deleted between two reads can't pass for a newer commit
+  const tip = await refHead(git, branch);
+
+  // the branch can go while the lookup runs, whatever the lookup then reports. a symbolic ref to a missing target reads
+  // the same
+  if (!tip)
+    return (await symbolicTarget(git, branch))
+      ? `${branch} is a symbolic ref`
+      : null;
+
+  // a newer commit keeps the branch whatever the lookup would say
+  if (lookup instanceof RetryHeadLookup && tip !== commit)
+    return `${branch}'s last commit isn't the one it merged`;
+
+  return lookup;
+}
+
+/**
+ * why a retained head stays once the checkout has switched, since a push or a new pull request can reach it meanwhile,
+ * or null when its local branch went during the lookup. a failed lookup comes back rather than throwing, so the
+ * checkout's own state can settle cleanup first.
+ */
+export async function recheckHead(
+  git: Git,
+  request: PullRequest,
+  remote: BaseTracking,
+): Promise<string | RetryHeadLookup | null | undefined> {
+  const lookup = await lookupHead(git, request, remote);
+
+  if (lookup !== undefined) return lookup;
+
+  const current = await branchRemote(git, request.branch);
+
+  if (current && !sameRemote(current, remote)) return remoteChanged;
 }
 
 /** GitHub's tip of `name`, null once deleted, and whether an open pr heads it, or nothing for another repository. */
