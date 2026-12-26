@@ -1017,6 +1017,38 @@ test('a client abandoned while it opens the doorbell does not touch it', async (
   assert.equal((await files.stat(bell)).mtimeMs, 0);
 });
 
+test('a host creates no doorbell through a parent swapped after its path resolves', async () => {
+  const bound = await binding();
+  const parent = join(bound.directory, 'parent');
+  const outside = join(bound.directory, 'outside');
+  await files.mkdir(join(parent, 'mailbox'), { recursive: true });
+  await files.mkdir(join(outside, 'mailbox'), { recursive: true });
+  const realpath = files.realpath;
+
+  vi.spyOn(files, 'realpath').mockImplementation((async (
+    ...args: Parameters<typeof files.realpath>
+  ) => {
+    const resolved = await realpath(...args);
+    await files.rename(parent, join(bound.directory, 'moved'));
+    await files.symlink(outside, parent);
+
+    return resolved;
+  }) as typeof files.realpath);
+
+  const host = await ControlHost.open(
+    join(parent, 'mailbox'),
+    async () => ({ kind: 'released' }),
+    () => {},
+  );
+
+  try {
+    assert.deepEqual(await files.readdir(join(outside, 'mailbox')), []);
+    assert.equal(host['watcher'], undefined);
+  } finally {
+    await host.close();
+  }
+});
+
 test('an idle watched host reads its inbox once a second', async () => {
   vi.useFakeTimers({ toFake: [...timers] });
   const bound = await binding();

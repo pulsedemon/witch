@@ -745,16 +745,11 @@ function unknown(error: unknown) {
 /** the doorbell held open once it is a regular file, which is all a host can watch without FSEvents. any other entry leaves the host on timed scans. */
 async function openDoorbell(path: string): Promise<FileHandle | undefined> {
   // O_NONBLOCK keeps a planted FIFO from holding the open
-  const bell = await files
-    .open(
-      path,
-      constants.O_CREAT |
-        constants.O_RDONLY |
-        constants.O_NONBLOCK |
-        constants.O_NOFOLLOW,
-      0o600,
-    )
-    .catch(() => undefined);
+  const bell = await openWithoutSymlinks(
+    path,
+    constants.O_CREAT | constants.O_RDONLY | constants.O_NONBLOCK,
+    0o600,
+  ).catch(() => undefined);
 
   if (!bell) return;
 
@@ -877,8 +872,12 @@ export class ControlHost {
     this.closed = true;
     this.watcher?.close();
     clearTimeout(this.timer);
-    await this.bell?.close();
-    await this.drain();
+
+    try {
+      await this.drain();
+    } finally {
+      await this.bell?.close().catch(() => {});
+    }
   }
 
   private poll(cause: PassCause): void {
