@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   claimReference,
   rankingLifetime,
+  referenceFormats,
 } from '../core/coordination/coordination-state.js';
 import type { Ledger } from './coordination.js';
 
@@ -30,7 +31,7 @@ export function ranked(
 
       if (task === undefined)
         throw new Error(
-          `--runner-up ${value.trim()}: use a full GitHub issue or pr URL, or task:<name>.`,
+          `--runner-up ${value.trim()}: use ${referenceFormats}.`,
         );
 
       if (listed.has(task)) return [];

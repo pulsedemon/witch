@@ -269,7 +269,7 @@ test('a suggestion promoted beside an opened pull request is work of its own tha
 });
 
 for (const flag of ['--with-claim', '--pr-work'] as const)
-  test(`${flag} may name the suggestion held beside an opened pull request`, async (t) => {
+  test(`${flag} accepts the printed suggestion beside an opened pull request`, async (t) => {
     const cleanup = orderedCleanup(t.onTestFinished);
     const f = await unitCoordinationFixture(cleanup);
     const a = await f.start();
@@ -296,13 +296,15 @@ for (const flag of ['--with-claim', '--pr-work'] as const)
     });
 
     await choosing.finish();
+    const printed = (await a.query()).ownSuggestion?.references[0];
+    assert.equal(printed, 'github:acme/queue#17');
 
     const claimed = await callControl(
       binding,
       flag === '--with-claim'
         ? {
             kind: 'claim',
-            withClaim: issue,
+            withClaim: printed,
             input: {
               reference: 'task:side',
               summary: 'Pull request, issue 17 and side work',
@@ -311,7 +313,7 @@ for (const flag of ['--with-claim', '--pr-work'] as const)
         : {
             kind: 'claim',
             openedPr: true,
-            prWork: issue,
+            prWork: printed,
             input: { reference: next, summary: 'Pull requests 5 and 6' },
           },
     );
@@ -319,7 +321,11 @@ for (const flag of ['--with-claim', '--pr-work'] as const)
     if (claimed.kind !== 'claimed') assert.fail(JSON.stringify(claimed));
 
     assert.equal(claimed.claim.id, opened.claim.id);
-    assert.ok(claimed.claim.references.includes('github:acme/queue#17'));
+    assert.ok(claimed.claim.references.includes(printed));
+
+    if (flag === '--pr-work')
+      assert.ok(claimed.claim.references.includes('github:acme/queue#6'));
+
     assert.equal((await a.query()).ownSuggestion, undefined);
   });
 

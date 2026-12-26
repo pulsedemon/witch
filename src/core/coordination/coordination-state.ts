@@ -475,12 +475,14 @@ function idleStatus(phase: Phase, background: boolean): string {
   return phase === 'idle' && background ? 'background' : phase;
 }
 
-/** named tasks belong to a project; GitHub issue and pr routes share one number. */
+export const referenceFormats =
+  'a full GitHub issue or pr URL, github:owner/repo#n, or task:<name>';
+
+/** named tasks belong to a project. GitHub issue and pr routes share one number. */
 export function taskReference(reference: string, project: string): string {
   const found = claimReference(reference, project);
 
-  if (found === undefined)
-    throw new Error('Use a full GitHub issue or pr URL, or task:<name>.');
+  if (found === undefined) throw new Error(`Use ${referenceFormats}.`);
 
   return found;
 }
@@ -502,6 +504,8 @@ export function claimReference(
       : name;
 
     if (own) return `task:${project}:${own}`;
+  } else if (value.startsWith('github:')) {
+    if (githubReference(value)) return value.toLowerCase();
   } else {
     try {
       const url = new URL(value);
@@ -546,7 +550,10 @@ export function referenceInput(reference: string, project: string): string {
 export function githubReference(
   reference: string,
 ): { repository: string; number: string } | undefined {
-  const match = /^github:([^#]+)#(\d+)$/.exec(reference);
+  const match =
+    /^github:((?!\.{1,2}\/)[\w.-]+\/(?!\.{1,2}#)[\w.-]+)#([1-9]\d*)$/.exec(
+      reference,
+    );
 
   return match ? { repository: match[1]!, number: match[2]! } : undefined;
 }
