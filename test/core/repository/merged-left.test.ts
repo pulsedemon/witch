@@ -865,6 +865,32 @@ for (const change of ['recreated', 'rebasing'])
     assert.ok(await exists(file));
   });
 
+test('a branch deleted and pointed at another remote during the retention lookup keeps its config and plan', async () => {
+  const { checkout, other, root, origin, tip } = await merged();
+  const file = join(plans(checkout), 'x.md');
+  const key = 'branch.feat/x.remote';
+  await merge(other, 'feat/x', true);
+  await git(checkout, 'switch', 'main');
+  await git(checkout, 'remote', 'add', 'other', origin);
+  await write(file, plan);
+
+  const gh = `git update-ref -d refs/heads/feat/x && git config ${key} other || exit 1
+${answering('false\nmain\nfalse\n')}`;
+
+  const result = await withGh(root, gh, () =>
+    cleanUpMerge(checkout, { ...pullRequest(tip), url }, idle),
+  );
+
+  assert.deepEqual(result, {
+    cleaned: false,
+    text: '#7 merged: feat/x was already gone, but its head remote changed, so its config and plans stayed.',
+  });
+
+  assert.deepEqual(await branches(checkout), ['main']);
+  assert.equal(await git(checkout, 'config', key), 'other');
+  assert.ok(await exists(file));
+});
+
 for (const change of ['retracked', 'unborn'])
   test(`a branch deleted during lookup and ${change} keeps its config and plan without a retry`, async () => {
     const { checkout, other, root, origin, tip } = await baseTrackingMerge();

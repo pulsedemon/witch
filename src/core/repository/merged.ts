@@ -38,6 +38,7 @@ import {
   deleting,
   headRetention,
   keepsBaseTracking,
+  sameRemote,
   keepBranch,
   keepReplacement,
   canPrune,
@@ -446,11 +447,7 @@ async function headRemote(
   delete progress.retained;
   const original = await branchRemote(git, branch, remote).catch(stopped);
 
-  if (
-    progress.remote &&
-    (original?.name !== progress.remote.name ||
-      original.url !== progress.remote.url)
-  )
+  if (progress.remote && !sameRemote(original, progress.remote))
     return {
       eligible: false,
       unread: '',
@@ -483,10 +480,7 @@ async function headRemote(
     const current =
       original && (await branchRemote(git, branch).catch(stopped));
 
-    if (
-      original &&
-      (current?.name !== original.name || current.url !== original.url)
-    ) {
+    if (original && !sameRemote(current, original)) {
       problem = 'its head remote changed during cleanup';
 
       return [];
