@@ -7,7 +7,7 @@ import { setImmediate } from 'node:timers/promises';
 import { createElement } from 'react';
 import { App } from '../../../src/ui/App.js';
 import { show, settle } from '../../fixtures/ui.js';
-import { test, vi } from 'vitest';
+import { beforeEach, test, vi } from 'vitest';
 import {
   NativeStop,
   NativeStopTimeout,
@@ -20,6 +20,7 @@ import * as reviewFiles from '../../../src/core/review/review-files.js';
 import type { PromptDelivery } from '../../../src/core/prompt-delivery.js';
 import { TurnRunner } from '../../../src/core/turn-runner.js';
 import { callControl } from '../../../src/persistence/control.js';
+import { serveControlRequests } from '../../fixtures/coordination.js';
 import { when } from '../../fixtures/coordinator.js';
 import { reading } from '../../fixtures/coordinator-exhaustion.js';
 import {
@@ -41,6 +42,8 @@ import {
   settled,
   queueBehindReview,
 } from '../../fixtures/review-harness.js';
+
+beforeEach(() => serveControlRequests());
 
 test('a model refusal after partial edits continues the stopped review once with its original blocker report', async (t) => {
   const h = await setup(t);
@@ -130,10 +133,9 @@ test.for([
       moment === 'changed during setup' ? [] : ['thread/inject_items'],
     );
 
-    assert.ok(
-      h
-        .notices()
-        .some((line) => line.includes('the branch that requested the review')),
+    assert.match(
+      h.notices().join('\n'),
+      /the branch that requested the review/,
     );
 
     assert.deepEqual(

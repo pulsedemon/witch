@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { test, vi } from 'vitest';
+import { beforeEach, test, vi } from 'vitest';
 import { createElement } from 'react';
 import type { CoordinationSnapshot } from '../../src/core/coordination/coordination-state.js';
 import { callControl } from '../../src/persistence/control.js';
@@ -11,6 +11,7 @@ import { coordinationText } from '../../src/ui/commands/peers.js';
 import { writeControl } from '../../src/cli/cli-control.js';
 import { TurnGate } from '../fixtures/agent.js';
 import {
+  serveControlRequests,
   unitCoordinationFixture,
   git,
   pauseDiscovery,
@@ -20,6 +21,8 @@ import { turns } from '../fixtures/coordinator.js';
 import { selectionTurn } from '../fixtures/task-selection.js';
 import { fake, forgedLink, show, sidebarTerminal } from '../fixtures/ui.js';
 import { until, within } from '../fixtures/within.js';
+
+beforeEach(() => serveControlRequests());
 
 function peer(index: number): CoordinationSnapshot['peers'][number] {
   return {
