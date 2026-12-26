@@ -300,26 +300,11 @@ async function baseHeadProblem(
     if (policy.head !== commit)
       return `${branch}'s remote branch has changed since`;
 
-    const lookup = await sharedHeadProblem(git, request, binding).catch(
-      (error: unknown) => {
-        if (error instanceof RetryHeadLookup) return error;
+    const lookup = await lookupHead(git, request, binding);
 
-        throw error;
-      },
-    );
+    if (lookup === null || typeof lookup === 'string') return lookup;
 
-    // the branch can go while the lookup runs, whatever the lookup then reports
-    if (!(await branchPresent(git, branch))) return null;
-
-    if (lookup) {
-      if (typeof lookup === 'string') return lookup;
-
-      // a newer commit keeps the branch whatever the lookup would say
-      if ((await refHead(git, branch)) !== commit)
-        return `${branch}'s last commit isn't the one it merged`;
-
-      throw lookup;
-    }
+    if (lookup) throw lookup;
 
     if (!wait || !policy.deletes || !deleting(request)) return;
 
