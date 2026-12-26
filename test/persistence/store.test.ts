@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { constants, promises as files } from 'node:fs';
 import { access, chmod, readFile, writeFile } from 'node:fs/promises';
@@ -918,4 +918,22 @@ test('a peer answer usage append that writes part of its records fails', async (
     vi.restoreAllMocks();
     syncBuiltinESMExports();
   }
+});
+
+test('a FIFO at the prompt history fails the append instead of holding it', async () => {
+  const root = await scratch('witch-append-fifo-');
+  const store = await StateStore.open(root);
+  execFileSync('/usr/bin/mkfifo', [join(root, 'prompts.jsonl')]);
+
+  await assert.rejects(
+    within(store.addPrompt(root, 'hello'), 3000, 'the prompt append'),
+    (error: NodeJS.ErrnoException) => error.code === 'ENXIO',
+  );
+});
+
+test('an append to a directory at the prompt history is rejected', async () => {
+  const root = await scratch('witch-append-directory-');
+  const store = await StateStore.open(root);
+  await files.mkdir(join(root, 'prompts.jsonl'));
+  await assert.rejects(store.addPrompt(root, 'hello'), /EISDIR|not a regular/);
 });

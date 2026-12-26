@@ -377,9 +377,20 @@ export class StateStore {
       entries.map((entry) => `\n${JSON.stringify(entry)}`).join(''),
     );
 
-    const file = await open(join(this.root, name), 'a', 0o600);
+    // O_NONBLOCK keeps a FIFO planted at the path from holding the open, and with it the quit
+    const file = await open(
+      join(this.root, name),
+      constants.O_WRONLY |
+        constants.O_APPEND |
+        constants.O_CREAT |
+        constants.O_NONBLOCK,
+      0o600,
+    );
 
     try {
+      if (!(await file.stat()).isFile())
+        throw new Error(`${name} is not a regular file`);
+
       // one write call, which other instances' appends never split; a short one is a failure, not a retry
       const { bytesWritten } = await file.write(lines);
 
