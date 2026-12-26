@@ -728,7 +728,7 @@ async function clean(
         signal,
       ).catch(stopped);
 
-      // an absence is recorded before the peer check, so resumeCheck keeps a branch recreated since
+      // remember the absence across a deferral at the peer check
       if (reason === null) progress.deleted = [];
       else if (reason) return keepBranch(pullRequest, reason, progress);
 
@@ -771,7 +771,12 @@ async function clean(
       )(error);
     }
 
-  if (!progress.deleted?.length) progress.deleted = [branch];
+  if (!progress.deleted?.length) {
+    if (progress.deleted && (await branchPresent(git, branch)))
+      return keepBranch(pullRequest, `${branch} was recreated`, progress);
+
+    progress.deleted = [branch];
+  }
 
   const { plans, kept } = await removeLeftovers(
     git,
@@ -830,7 +835,7 @@ async function resumeCheck(
   git: Git,
   pullRequest: PullRequest,
   progress: MergeCleanup,
-): ReturnType<typeof clean> {
+): Promise<'changed' | 'edited' | undefined> {
   const { branch, commit, base } = pullRequest;
 
   if (progress.switchHead) {
@@ -869,10 +874,8 @@ async function resumeCheck(
 
     if (here && progress.pull) reconcilePull(progress.pull, head);
 
-    if (progress.deleted && (await branchPresent(git, branch)))
-      return progress.deleted.length
-        ? 'changed'
-        : keepBranch(pullRequest, `${branch} was recreated`, progress);
+    if (progress.deleted?.length && (await branchPresent(git, branch)))
+      return 'changed';
   }
 }
 
@@ -1071,11 +1074,7 @@ async function leaveBranch(
   progress.moved = true;
 }
 
-/**
- * the cleanup for a checkout that left the merged branch. it deletes the branch with its config and plans, fast-forwards
- * a checkout on the base and never moves the checkout. every run starts from the top: `progress.deleted` alone records
- * what became of the branch, so one recreated afterwards stays.
- */
+/** retries start from the top, so progress.deleted must distinguish a recreated branch from the original. */
 async function cleanLeft(
   git: Git,
   { gitDir, top }: CheckoutLock,

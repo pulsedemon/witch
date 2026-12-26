@@ -774,6 +774,54 @@ test('a deletion interrupted off the merged branch is recorded, and a branch rec
   );
 });
 
+test('a branch recreated during the peer check on retry keeps its config and plan', async () => {
+  const { checkout, other, root, tip, origin } = await baseTrackingMerge();
+  const pr = { ...pullRequest(tip), url };
+  const progress: MergeCleanup = {};
+  const file = join(plans(checkout), 'x.md');
+  const ref = 'refs/heads/feat/x';
+  await write(file, 'git switch -c feat/x\n');
+  await merge(other, 'feat/x', true);
+
+  const gh = answeringHead(
+    origin,
+    'false\nmain\nfalse\n',
+    `if [ "$(git branch --show-current)" = main ]; then git update-ref -d ${ref}; fi; echo 0`,
+  );
+
+  const defer = async () => progress.deleted?.length === 0;
+
+  assert.equal(
+    await withGh(root, gh, () =>
+      cleanUpMerge(checkout, pr, defer, { progress }),
+    ),
+    'retry',
+  );
+
+  let checks = 0;
+
+  const recreate = async () => {
+    // the first check precedes the checkout lock
+    if (++checks === 2) await git(checkout, 'update-ref', ref, tip);
+
+    return false;
+  };
+
+  assert.deepEqual(await cleanUpMerge(checkout, pr, recreate, { progress }), {
+    cleaned: false,
+    text: '#7 merged: switched to main, but feat/x was recreated, so it stays.',
+  });
+
+  assert.equal(await git(checkout, 'rev-parse', ref), tip);
+
+  assert.equal(
+    await git(checkout, 'config', 'branch.feat/x.merge'),
+    'refs/heads/main',
+  );
+
+  assert.ok(await exists(file));
+});
+
 for (const failed of [true, false])
   test(`${failed ? 'a failed open pr lookup' : 'the open pr lookup after the peer check'} that sees the checked-out base-tracking branch gone hands cleanup to a run off it, which keeps the branch once restored`, async () => {
     const { root, origin, checkout, other, tip } = await baseTrackingMerge();
