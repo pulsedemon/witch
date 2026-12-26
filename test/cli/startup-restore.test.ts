@@ -73,7 +73,7 @@ test('a launcher starts after a swap is killed between its renames and puts node
   const { root, directory, modules, start } = await checkout();
   const original = await lstat(modules, { bigint: true });
   const held = join(root, 'held');
-  // nothing outside the checkout can supply the packages, so the next start has to
+  // control: a start without node_modules fails
   await rename(modules, held);
 
   await assert.rejects(start(), (error: { stderr: string }) =>

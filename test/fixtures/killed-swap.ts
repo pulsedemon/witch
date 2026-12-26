@@ -14,7 +14,7 @@ const files = createRequire(import.meta.url)(
 
 const { rename } = files;
 
-// the abort tests can't reach this state, since nothing checks the signal between the renames
+// nothing checks the signal between the renames, so only a kill stops a swap there
 files.rename = async (from, to) => {
   await rename(from, to);
 
