@@ -290,7 +290,7 @@ export interface Subagent {
 /** a command the native agent left running in the background; a running event starts it, a later one with another status ends it, and a repeated start changes nothing but the familiars it names. */
 export interface BackgroundCommand {
   id: string;
-  /** the familiars the command launched. the command shows as them while any of them runs and as a brew otherwise. */
+  /** the familiars the command launched. */
   familiars?: string[];
   /** what the agent said it's for, or the command when it said nothing. */
   description: string;
@@ -553,6 +553,9 @@ export interface AgentSession {
 
   /** reads the account again, joining a read already in flight; the result arrives as a `usage` event. */
   readAccountUsage?(): Promise<void>;
+
+  /** the read a bounded `readAccountUsage()` stopped waiting for, if it is still in flight; otherwise nothing. it starts no read and sets no bound. */
+  joinAccountUsage?(): Promise<void> | undefined;
   /** the connection's own account read, independent of cached observations. */
   readonly initialUsage?: Promise<void>;
 

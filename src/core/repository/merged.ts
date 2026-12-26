@@ -141,6 +141,7 @@ export async function runMergeCleanup(
       const refresh: InstallProgress = (progress.install ??= {});
 
       const text = await refreshInstall(install, pullRequest.base, undefined, {
+        pullRequest: pullRequest.url,
         signal,
         closing: options.closing,
         progress: refresh,

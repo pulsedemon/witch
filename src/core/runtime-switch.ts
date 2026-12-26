@@ -1,13 +1,9 @@
 import type { PhaseResume } from './turn-options.js';
+import { applyModel, phaseChoice } from './runtime/selection.js';
 import {
-  applyModel,
-  keepsLongContext,
-  phaseChoice,
-} from './runtime/selection.js';
-import {
-  destination,
+  candidates,
   destinationCapacity,
-  otherModel,
+  qualifies,
 } from './runtime/destination.js';
 import type {
   AgentSession,
@@ -19,7 +15,7 @@ import { errorMessage, Refusal } from '../errors.js';
 import { endActivity, type Activity } from './activity.js';
 import {
   runningOnItsOwn,
-  taskActivity,
+  liveBackground,
 } from './coordination/coordination-state.js';
 import {
   handoff,
@@ -30,6 +26,7 @@ import {
   type PreparedSummary,
 } from './handoff.js';
 import { ChoiceRecord } from './runtime/choice-record.js';
+import { lateReading, waited } from './late-reading.js';
 import { alone } from './queue.js';
 import {
   alternatives,
@@ -245,7 +242,7 @@ export class RuntimeSwitch {
     return (
       snapshot.nativeRunning ||
       (!session?.closed && session?.backgroundActive === true) ||
-      taskActivity(snapshot).running
+      liveBackground(snapshot)
     );
   }
 
@@ -270,12 +267,15 @@ export class RuntimeSwitch {
       request.recovering = true;
   }
 
+  private backgroundDeferred(request: PendingSwitch): boolean {
+    return (
+      request.background &&
+      (this.backgroundBusy || request.revision !== this.activityRevision)
+    );
+  }
+
   private deferBackground(request: PendingSwitch): boolean {
-    if (
-      !request.background ||
-      (!this.backgroundBusy && request.revision === this.activityRevision)
-    )
-      return false;
+    if (!this.backgroundDeferred(request)) return false;
 
     request.waiting = true;
 
@@ -488,7 +488,7 @@ export class RuntimeSwitch {
       snapshot.requests.length ||
       (phase &&
       ((own && snapshot.phase === 'running') || runningOnItsOwn(snapshot))
-        ? taskActivity(snapshot).running ||
+        ? liveBackground(snapshot) ||
           (conversation.agent !== 'codex' && host.session()?.backgroundActive)
         : this.backgroundBusy)
     )
@@ -1309,13 +1309,16 @@ export class RuntimeSwitch {
     else if (await this.run(request)) return request.phaseResume?.result;
   }
 
+  private commandsHeld(): boolean {
+    return this.host.snapshot().commandsPending && !this.host.compactionOnly();
+  }
+
   private commandsBlock(request: PendingSwitch): boolean {
     const host = this.host;
-    const { agents, commandsPending } = host.snapshot();
 
-    if (!commandsPending || host.compactionOnly()) return false;
+    if (!this.commandsHeld()) return false;
 
-    const from = agentLabel(agents, request.sourceAgent);
+    const from = agentLabel(host.snapshot().agents, request.sourceAgent);
 
     host.notice(
       `${describeExhaustion(from, request.limit, Date.now())}. Witch won't switch while commands are pending.`,
@@ -1392,53 +1395,63 @@ export class RuntimeSwitch {
         ),
         // waits for the reread the refusal started, or reads again when that one ended and left the reading missing or stale
         request.limit?.model &&
+          !(waited(request) && host.usage().pending(agent)) &&
           host.usage().refresh(agent, cwd, { force: true }),
       ]),
       stopped,
     ]);
 
-    if (
-      host.cancelled() ||
-      host.snapshot().error ||
-      this.pending !== request ||
-      request.review?.current() === false ||
-      host.session() !== request.source
-    )
-      return;
+    const current = (): boolean =>
+      !(
+        host.cancelled() ||
+        host.snapshot().error ||
+        this.pending !== request ||
+        request.review?.current() === false ||
+        request.phaseResume?.current() === false ||
+        host.session() !== request.source
+      );
 
-    if (this.deferBackground(request)) return;
+    if (!current() || this.deferBackground(request)) return;
 
     const phase = request.phaseResume?.phase;
+    const refused = () => (request.limit?.model ? request.source : undefined);
 
-    const destinations = others.map((id) =>
-      destination(
-        this.host.snapshot(),
-        this.host.conversation(),
+    const choose = () =>
+      candidates(
+        host.snapshot(),
+        host.conversation(),
         agent,
-        id,
+        others,
         phase,
-      ),
-    );
-
-    // another runtime comes first. when none qualifies, a limit that names a model leaves its runtime's others.
-    if (
-      request.limit?.model &&
-      request.source &&
-      !destinations.some((choice) => 'selection' in choice)
-    ) {
-      const saved = host.conversation().sessions[agent];
-
-      destinations.push(
-        otherModel(
-          host.snapshot(),
-          {
-            agent,
-            id: request.source.info.model,
-            long: keepsLongContext(request.source, saved, true),
-          },
-          saved?.effort,
-        ),
+        refused(),
       );
+
+    let destinations = choose();
+
+    // the refresh above gives up on a slow read, which can still land with room for another model. a review's switch stops here.
+    if (refused() && !request.review && !qualifies(destinations)) {
+      // the wait goes on only while nothing the guard below stops on holds and no destination qualifies
+      const waiting = () =>
+        current() &&
+        !!refused() &&
+        !request.source?.closed &&
+        !host.snapshot().pendingModel &&
+        !this.backgroundDeferred(request) &&
+        !this.commandsHeld() &&
+        !qualifies(choose());
+
+      await lateReading(host.usage().pending(agent), request, stopped, waiting);
+
+      // a model the user chose meanwhile ends the switch, whose blocker cancels the choice
+      if (
+        host.snapshot().pendingModel ||
+        !current() ||
+        this.deferBackground(request) ||
+        this.commandsBlock(request)
+      )
+        return;
+
+      destinations = choose();
     }
 
     const chosen = destinations.find((choice) => 'selection' in choice);

@@ -335,8 +335,11 @@ export function selectionStates(tickets: SelectionTicket[]): SelectionState[] {
 }
 
 export function taskActivity(
-  snapshot?: Pick<Snapshot, 'subagents' | 'backgroundCommands'>,
-): Pick<SessionPresence, 'familiars' | 'brews'> & { running: boolean } {
+  snapshot?: Pick<
+    Snapshot,
+    'subagents' | 'backgroundCommands' | 'exitingFamiliars'
+  >,
+): Pick<SessionPresence, 'familiars' | 'brews'> {
   let familiars = 0;
 
   for (const { status } of snapshot?.subagents ?? [])
@@ -344,11 +347,7 @@ export function taskActivity(
 
   const commands = snapshot ? brews(snapshot).length : 0;
 
-  return {
-    familiars,
-    brews: commands,
-    running: familiars > 0 || commands > 0,
-  };
+  return { familiars, brews: commands };
 }
 
 export function checkTaskTake(snapshot: Snapshot | undefined): void {
@@ -377,16 +376,16 @@ export function checkTaskRelease(
       'Wait for idle and resolve memory recovery before releasing the task.',
     );
 
-  if (taskActivity(snapshot).running)
+  if (snapshot && liveBackground(snapshot))
     throw new Error(
-      'Stop the running familiars and brews before releasing the task.',
+      'Stop the running familiars and brews before releasing the task. Let any other listed background command finish or stop it, then retry.',
     );
 }
 
 export function checkTaskChoice(snapshot: Snapshot | undefined): void {
-  if (taskActivity(snapshot).running)
+  if (snapshot && liveBackground(snapshot))
     throw new Error(
-      'Stop the running familiars and brews before choosing or reserving a task.',
+      'Stop the running familiars and brews before choosing or reserving a task. Let any other listed background command finish or stop it, then retry.',
     );
 }
 
@@ -425,7 +424,7 @@ export function sessionStatus(
 ): string {
   if (runningOnItsOwn(snapshot)) return 'running';
 
-  return idleStatus(snapshot.phase, taskActivity(snapshot).running);
+  return idleStatus(snapshot.phase, liveBackground(snapshot));
 }
 
 /** whether the native agent is in a run it started itself, such as Claude Code's after a familiar or brew reports. */
@@ -442,7 +441,16 @@ export function agentActive(
   return agentWorking(snapshot.phase) || runningOnItsOwn(snapshot);
 }
 
-/** whether a Witch operation, a familiar, a brew or the native agent on its own is running. */
+export function liveBackground(
+  snapshot: Pick<Snapshot, 'backgroundCommands' | 'subagents'>,
+): boolean {
+  return (
+    snapshot.backgroundCommands.length > 0 ||
+    snapshot.subagents.some(({ status }) => status === 'running')
+  );
+}
+
+/** whether a Witch operation, background work or the native agent on its own is running. */
 export function sessionWorking(
   snapshot: Pick<
     Snapshot,
@@ -451,7 +459,7 @@ export function sessionWorking(
 ): boolean {
   return (
     agentWorking(snapshot.phase) ||
-    taskActivity(snapshot).running ||
+    liveBackground(snapshot) ||
     !!snapshot.nativeRunning
   );
 }
@@ -475,12 +483,14 @@ function idleStatus(phase: Phase, background: boolean): string {
   return phase === 'idle' && background ? 'background' : phase;
 }
 
-/** named tasks belong to a project; GitHub issue and pr routes share one number. */
+export const referenceFormats =
+  'a full GitHub issue or pr URL, github:owner/repo#n, or task:<name>';
+
+/** named tasks belong to a project. GitHub issue and pr routes share one number. */
 export function taskReference(reference: string, project: string): string {
   const found = claimReference(reference, project);
 
-  if (found === undefined)
-    throw new Error('Use a full GitHub issue or pr URL, or task:<name>.');
+  if (found === undefined) throw new Error(`Use ${referenceFormats}.`);
 
   return found;
 }
@@ -493,15 +503,25 @@ export function claimReference(
   const value = reference.trim();
 
   if (value.startsWith('task:')) {
-    const name = value.slice(5).trim().replace(/\s+/g, ' ').toLowerCase();
-    // accepts the stored form `--claim` and `--peers` print back without qualifying it twice
+    const typed = value.slice(5).trim().toLowerCase();
+    // the stored form `--claim` and `--peers` print carries the exact key, which isn't qualified twice; matching the
+    // key again after collapsing spaces keeps the reading earlier builds gave a typed name
     const qualified = `${project.toLowerCase()}:`;
+    const exact = typed.startsWith(qualified);
 
-    const own = name.startsWith(qualified)
-      ? name.slice(qualified.length)
-      : name;
+    const name = (exact ? typed.slice(qualified.length) : typed).replace(
+      /\s+/g,
+      ' ',
+    );
+
+    const own =
+      !exact && name.startsWith(qualified)
+        ? name.slice(qualified.length)
+        : name;
 
     if (own) return `task:${project}:${own}`;
+  } else if (value.startsWith('github:')) {
+    if (githubReference(value)) return value.toLowerCase();
   } else {
     try {
       const url = new URL(value);
@@ -533,20 +553,33 @@ export function referenceLabel(reference: string, project: string): string {
   return reference.replace(`task:${project}:`, 'task:');
 }
 
-/** a claim's stored `reference` in a form `taskReference` accepts again. */
-export function referenceInput(reference: string, project: string): string {
-  const issue = githubReference(reference);
+/**
+ * `reference` in a form every Witch accepts: a `github:` reference as its URL, anything else as given. Witches from
+ * before compact references still read the same records and answer the same CLI.
+ */
+export function referenceInput(reference: string): string {
+  const issue = githubReference(reference.trim());
 
-  return issue
-    ? `https://github.com/${issue.repository}/issues/${issue.number}`
-    : referenceLabel(reference, project);
+  if (!issue) return reference;
+
+  const segments = issue.repository.split('/');
+
+  // URL parsing drops a `.` or `..` segment; `claimReference` decodes an escaped slash only after parsing
+  const path = segments.some((segment) => /^\.\.?$/.test(segment))
+    ? segments.join('%2F')
+    : issue.repository;
+
+  return `https://github.com/${path}/issues/${issue.number}`;
 }
 
-/** the parts of a `github:owner/repo#n` reference, which `taskReference` writes. */
+/**
+ * the parts of a `github:owner/repo#n` reference, which `taskReference` writes. it accepts every key a URL can
+ * produce, dot-named segments included, so each saved claim reference can be typed back.
+ */
 export function githubReference(
   reference: string,
 ): { repository: string; number: string } | undefined {
-  const match = /^github:([^#]+)#(\d+)$/.exec(reference);
+  const match = /^github:([\w.-]+\/[\w.-]+)#([1-9]\d*)$/.exec(reference);
 
   return match ? { repository: match[1]!, number: match[2]! } : undefined;
 }

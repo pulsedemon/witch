@@ -394,10 +394,14 @@ test('headless controls preserve quoted paths, JSON, errors and conflicts withou
 
     assert.deepEqual(await store.claims(), [occupied, claim]);
     assert.deepEqual(own.files, []);
-    const message = 'Use a full GitHub issue or pr URL, or task:<name>.';
+
+    const message =
+      'Use a full GitHub issue or pr URL, github:owner/repo#n, or task:<name>.';
 
     for (const [args, json] of [
       ['--claim 155', true],
+      ["--claim 'github:acme/queue#017'", true],
+      ["--claim 'github:acme/extra/queue#17'", true],
       ["--claim 'https://github.com/acme/queue/issues/%'", false],
       ["--claim task:ours --alias 'issue 155'", true],
     ] as const) {

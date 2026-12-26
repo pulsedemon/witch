@@ -36,7 +36,7 @@ import type { WorkTreeChanges } from './repository/work-tree-changes.js';
 import type { SessionCoordination } from './coordination/coordination.js';
 import {
   sessionWorking,
-  taskActivity,
+  liveBackground,
   witchWorking,
 } from './coordination/coordination-state.js';
 import { MergeContinuation } from './repository/merge-continuation.js';
@@ -185,7 +185,7 @@ export class Coordinator {
   });
   readonly merges = new MergeContinuation({
     ...this.pullRequestHost,
-    canRelease: () => !taskActivity(this.snapshot).running,
+    canRelease: () => !liveBackground(this.snapshot),
     run: (merge) => this.turns.continueAfterMerge(merge),
   });
   private readonly sessionHost = {

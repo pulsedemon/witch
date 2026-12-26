@@ -872,7 +872,14 @@ export class SessionLink {
 
   private ended(
     keep = this.ownsFamiliar,
-  ): Pick<Snapshot, 'native' | 'nativeRunning' | 'nativeCompacting' | 'usage'> {
+  ): Pick<
+    Snapshot,
+    | 'native'
+    | 'nativeRunning'
+    | 'nativeCompacting'
+    | 'usage'
+    | 'exitingFamiliars'
+  > {
     this.settleRunOwnership();
     this.turnOwnedRun = false;
     const events = stoppedActivity(this.host.snapshot(), keep);
@@ -899,6 +906,7 @@ export class SessionLink {
       nativeRunning: false,
       nativeCompacting: false,
       usage: {},
+      exitingFamiliars: undefined,
     };
   }
 

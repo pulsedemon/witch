@@ -20,6 +20,10 @@ const { runLocalFamiliar, runOpencodeFamiliar } =
 
 const { createPlanReview } = await import('./cli/plan-review.js');
 const { hostExited } = await import('./cli/familiar-run.js');
+
+const { referenceFormats } =
+  await import('./core/coordination/coordination-state.js');
+
 const defaultState = join(homedir(), '.witch');
 
 const usage = `Usage: witch [options] [prompt...]
@@ -53,8 +57,8 @@ Agent control (use the prefix supplied in the current Witch context):
   --repair-context <file>  supply screened merge and correction comparisons
   --declined <file>   carry earlier declined findings and reasons into --review
   --peers             list this project's sessions and reservations
-  --claim <ref>       claim an issue/pr URL or task:<name>
-  --opened-pr        record that this conversation opened the claimed pr
+  --claim <ref>       claim ${referenceFormats}
+  --opened-pr        record that this conversation opened the claimed pr, named by its URL
   --pr-work <ref>    associate prior work that finishes with that pr
   --with-claim <ref> add work to the claim holding ref
   --summary <text>    describe the claimed work

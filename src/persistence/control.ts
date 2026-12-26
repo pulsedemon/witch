@@ -39,7 +39,7 @@ import type {
   Pass,
   PassCause,
 } from './control-timing.js';
-import { controlWindow } from './control-window.js';
+import { controlWindow, removalWindow } from './control-window.js';
 import { writeJson } from './json.js';
 import { noFollowAny, openWithoutSymlinks } from './open-file.js';
 
@@ -543,9 +543,6 @@ export class ControlWithdrawn extends ControlTimeoutError {
 
 /** a handler throws this for a version 2 request whose deadline passed before it ran anything. */
 export class NotHandled extends Error {}
-
-/** how long a validated reply waits for its mailbox removals. */
-const removalWindow = 1000;
 
 /**
  * with a `signal`, abandoning the request stops every further step except cleanup, and its deadline is checked between them.

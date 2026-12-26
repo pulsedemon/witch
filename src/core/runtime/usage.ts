@@ -988,12 +988,19 @@ export class AccountUsage {
     });
   }
 
-  private readAccount(agent: string, cwd: string): Promise<void> | undefined {
-    const live =
-      this.session?.info.agent === agent && !this.session.closed
-        ? this.session
-        : undefined;
+  /** the live session's read that its bounded refresh gave up on, or nothing. it starts no read, and later refreshes keep their own bound. */
+  pending(agent: string): Promise<void> | undefined {
+    return this.live(agent)?.joinAccountUsage?.();
+  }
 
+  private live(agent: string): AgentSession | undefined {
+    return this.session?.info.agent === agent && !this.session.closed
+      ? this.session
+      : undefined;
+  }
+
+  private readAccount(agent: string, cwd: string): Promise<void> | undefined {
+    const live = this.live(agent);
     const now = Date.now();
     const read = live ? live.readAccountUsage?.() : this.probe(agent, cwd);
 

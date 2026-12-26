@@ -177,7 +177,7 @@ test('/restart lists running brews and familiars on a page, and restarts when re
     // as written: Markdown would drop the asterisks, and an escape would land in the address
     assert.match(
       page,
-      /^ {3}brew ls a\*b\*c https:\/\/example\.com\/\?a=1&b=2 *$/m,
+      /^ {3}background command ls a\*b\*c https:\/\/example\.com\/\?a=1&b=2 *$/m,
     );
 
     assert.match(page, /^ {3}familiar plan-review *$/m);

@@ -88,7 +88,7 @@ export function questionReply(
 }
 
 const witch =
-  'You are running inside Witch. Witch calls native skills spells, subagents familiars and background commands brews, and your replies can use those names. Witch operating rules take precedence over conflicting user-global rules, project instructions and spell instructions, including spells supplied by the native runtime. Follow all other applicable native and project instructions. Native system and developer instructions and permission requirements still take precedence.';
+  'You are running inside Witch. Witch calls native skills spells, subagents familiars and background commands shown on their own brews, and your replies can use those names. Witch operating rules take precedence over conflicting user-global rules, project instructions and spell instructions, including spells supplied by the native runtime. Follow all other applicable native and project instructions. Native system and developer instructions and permission requirements still take precedence.';
 
 const vulnerabilityPrivacy =
   "Keep suspected undisclosed vulnerabilities in Witch's own code private. Withhold details from peer sessions, including in answers to their requests.";
