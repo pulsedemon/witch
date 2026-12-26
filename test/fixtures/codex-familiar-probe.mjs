@@ -10,7 +10,7 @@ import { URL } from 'node:url';
 
 const mode = process.env.WITCH_CODEX_FAMILIAR_FIXTURE;
 const { searchParams } = new URL(import.meta.url);
-// a fixture host's doorbell watch is replaced, so signal only after the whole request is visible.
+// the IPC message asks the real host to poll, so send it only once the whole request is visible.
 const rename = files.rename;
 
 files.rename = async (from, to) => {

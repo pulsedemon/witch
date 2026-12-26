@@ -56,7 +56,9 @@ const window = 400;
 const released: ControlOutcome = { kind: 'released' };
 const inbox = (bound: ControlBinding) => join(bound.directory, 'inbox');
 const replies = (bound: ControlBinding) => join(bound.directory, 'replies');
-const entries = (directory: string) => files.readdir(directory);
+
+const entries = async (directory: string) =>
+  (await files.readdir(directory)).sort();
 
 const arbitrated = (bound: ControlBinding, deadline: number) =>
   ({ ...envelope(bound), version: 2, deadline }) satisfies ControlRequest;
@@ -629,7 +631,7 @@ test('a handler that takes an arbitrated request in time and finishes after its 
   assert.equal((await calling).kind, 'released');
 });
 
-/** an inbox written before its host opens, since only its startup read finds a request written outside `callControl`. */
+/** an inbox written before its host opens. nothing rings for a request written outside `callControl`, so the startup read answers it without waiting for the 1 s timed read. */
 async function mailbox(bound: ControlBinding, request: ControlRequest) {
   await files.mkdir(inbox(bound));
   await files.mkdir(replies(bound));

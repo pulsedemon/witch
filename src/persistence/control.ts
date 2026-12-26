@@ -740,6 +740,31 @@ function unknown(error: unknown) {
   );
 }
 
+/** the doorbell's stats once it is a regular file, which is all a host can watch without FSEvents. any other entry leaves the host on timed scans. */
+async function readyDoorbell(path: string): Promise<Stats | undefined> {
+  try {
+    // O_NONBLOCK keeps a planted FIFO from holding the open
+    const bell = await files.open(
+      path,
+      constants.O_CREAT |
+        constants.O_RDONLY |
+        constants.O_NONBLOCK |
+        constants.O_NOFOLLOW,
+      0o600,
+    );
+
+    try {
+      const stats = await bell.stat();
+
+      return stats.isFile() ? stats : undefined;
+    } finally {
+      await bell.close();
+    }
+  } catch {
+    return undefined;
+  }
+}
+
 /** reads when a client rings the doorbell, on handler settlement and at exchange expiry, with periodic scans in case a watch misses an event. */
 export class ControlHost {
   private watcher?: FSWatcher;
@@ -777,23 +802,25 @@ export class ControlHost {
     private readonly arbitrated = false,
     private readonly concurrent?: (request: ControlRequest) => boolean | string,
     private readonly slow?: (timing: ControlTiming) => void,
+    watching = false,
   ) {
-    try {
-      // closing a directory watch blocks the loop on macOS until FSEvents reschedules its stream, so the host watches a file
-      this.watcher = watch(
-        join(directory, doorbell),
-        { persistent: false },
-        () => this.poll('change'),
-      );
+    if (watching)
+      try {
+        // closing a directory watch blocks the loop on macOS until FSEvents reschedules its stream, so the host watches a file
+        this.watcher = watch(
+          join(directory, doorbell),
+          { persistent: false },
+          () => this.poll('change'),
+        );
 
-      // Node has already closed an errored watcher
-      this.watcher.on('error', () => {
-        this.watcher = undefined;
-        this.poll('timer');
-      });
-    } catch {
-      // without a watch subsequent scans use the shorter polling interval
-    }
+        // Node has already closed an errored watcher
+        this.watcher.on('error', () => {
+          this.watcher = undefined;
+          this.poll('timer');
+        });
+      } catch {
+        // without a watch subsequent scans use the shorter polling interval
+      }
 
     this.poll('timer');
   }
@@ -822,34 +849,31 @@ export class ControlHost {
         mode: 0o700,
       });
 
-    // a planted directory would put the watch back on FSEvents, and a planted FIFO would hold the open
-    const bell = await files.open(
-      join(directory, doorbell),
-      constants.O_CREAT |
-        constants.O_RDONLY |
-        constants.O_NONBLOCK |
-        constants.O_NOFOLLOW,
-      0o600,
-    );
+    const root = await files.realpath(directory);
+    const path = join(root, doorbell);
+    const bell = await readyDoorbell(path);
 
-    try {
-      if (!(await bell.stat()).isFile())
-        throw new Error(
-          `The control doorbell is not a regular file: ${join(directory, doorbell)}`,
-        );
-    } finally {
-      await bell.close();
-    }
-
-    return new ControlHost(
-      await files.realpath(directory),
+    const host = new ControlHost(
+      root,
       handle,
       failed,
       recovered,
       arbitrated,
       concurrent,
       slow,
+      bell !== undefined,
     );
+
+    // a directory swapped in after the check would put the watch back on FSEvents
+    if (
+      bell &&
+      !sameFile(bell, await files.lstat(path).catch(() => undefined))
+    ) {
+      host.watcher?.close();
+      host.watcher = undefined;
+    }
+
+    return host;
   }
 
   /** an event-loop sample, so a slow exchange's record measures the loop from close to when its request was written. */

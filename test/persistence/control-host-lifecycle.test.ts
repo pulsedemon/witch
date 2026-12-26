@@ -35,6 +35,8 @@ const clock = () =>
 interface WatchSpy {
   /** events delivered to the host. */
   delivered: number;
+  /** events withheld from the host while `dropping`. */
+  dropped: number;
   dropping: boolean;
   watcher?: fs.FSWatcher;
   closes: number;
@@ -45,6 +47,7 @@ interface WatchSpy {
 function spyWatch(): WatchSpy {
   const spy: WatchSpy = {
     delivered: 0,
+    dropped: 0,
     dropping: false,
     closes: 0,
     failing: false,
@@ -63,7 +66,11 @@ function spyWatch(): WatchSpy {
       // the host's options keep the default utf8 names
       const name = received as string | null;
 
-      if (spy.dropping) return;
+      if (spy.dropping) {
+        spy.dropped++;
+
+        return;
+      }
 
       spy.delivered++;
       listener(event, name);
@@ -240,8 +247,6 @@ test('invalid envelopes never reach the action handler', async () => {
 
 async function rejectedExchange() {
   clock();
-  const spy = spyWatch();
-  spy.dropping = true;
   const bound = await binding();
   const { host, failures, calls } = await countingHost(bound);
   onTestFinished(() => host.close());
@@ -378,8 +383,6 @@ test('a client touching a rejected request during its read still gets the error'
 
 test('a first-seen malformed request replaced after its read gets no stale error', async () => {
   clock();
-  const spy = spyWatch();
-  spy.dropping = true;
   const bound = await binding();
   const { host, failures, calls } = await countingHost(bound);
   onTestFinished(() => host.close());
@@ -873,6 +876,75 @@ test('a host watches its doorbell file and no directory', async () => {
   }
 });
 
+for (const planted of ['directory', 'symlink'] as const)
+  test(`a ${planted} at the doorbell leaves the host scanning every 250 ms with no watch`, async () => {
+    vi.useFakeTimers({ toFake: [...timers] });
+    const spy = spyWatch();
+    const bound = await binding();
+    const bell = join(bound.directory, 'doorbell');
+
+    if (planted === 'directory') await files.mkdir(bell);
+    else await files.symlink(bound.directory, bell);
+
+    const host = await ControlHost.open(
+      bound.directory,
+      async () => ({ kind: 'released' }),
+      () => {},
+    );
+
+    try {
+      await host.drain();
+      assert.equal(spy.watcher, undefined);
+      const readdir = vi.spyOn(files, 'readdir');
+      vi.advanceTimersByTime(249);
+      assert.equal(readdir.mock.calls.length, 0);
+      vi.advanceTimersByTime(1);
+      assert.equal(readdir.mock.calls.length, 1);
+      await host.drain();
+    } finally {
+      await host.close();
+    }
+  });
+
+test('a doorbell replaced by a directory as the watch starts is unwatched', async () => {
+  const bound = await binding();
+  const bell = join(await files.realpath(bound.directory), 'doorbell');
+  const original = fs.watch;
+  let closes = 0;
+
+  vi.spyOn(fs, 'watch').mockImplementation(((
+    ...args: Parameters<typeof fs.watch>
+  ) => {
+    fs.rmSync(bell);
+    fs.mkdirSync(bell);
+    const watcher = original(...args);
+    const close = watcher.close.bind(watcher);
+
+    watcher.close = () => {
+      closes++;
+      close();
+    };
+
+    return watcher;
+  }) as typeof fs.watch);
+
+  syncBuiltinESMExports();
+
+  onTestFinished(() => {
+    vi.restoreAllMocks();
+    syncBuiltinESMExports();
+  });
+
+  const { host } = await countingHost(bound);
+
+  try {
+    assert.equal(closes, 1);
+    assert.equal(host['watcher'], undefined);
+  } finally {
+    await host.close();
+  }
+});
+
 test('an idle watched host reads its inbox once a second', async () => {
   vi.useFakeTimers({ toFake: [...timers] });
   const bound = await binding();
@@ -918,6 +990,8 @@ test('a host whose watch stays silent answers a request at its next timed read',
     const request = envelope(bound);
     const name = `${request.id}.json`;
     await writeJson(join(bound.directory, 'inbox', name), request);
+    await ring(bound.directory);
+    await until('the dropped ring', () => spy.dropped > 0);
     vi.advanceTimersByTime(999);
     await host.drain();
     assert.equal(await exists(join(bound.directory, 'replies', name)), false);

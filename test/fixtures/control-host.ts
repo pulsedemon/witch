@@ -48,7 +48,7 @@ export async function countingHost(bound: ControlBinding) {
   return { host, failures, calls: () => calls };
 }
 
-/** touches a mailbox's doorbell as a client does, which wakes a host that watches it. */
+/** touches a mailbox's doorbell as a client does. it only touches the file: a watch can miss a ring made while its listener runs, so wait for the read before ringing again. */
 export function ring(directory: string): Promise<void> {
   const now = new Date();
 
