@@ -1322,18 +1322,12 @@ export async function branchHeld(git: Git, branch: string): Promise<boolean> {
 
   if (await branchInOperation(common, branch)) return true;
 
-  const ref = `refs/heads/${branch}`;
-
-  const refs = await git(
-    'for-each-ref',
-    '--format=%(refname)%09%(worktreepath)',
-    ref,
-  );
-
-  const holder = refs.split('\n').find((line) => line.startsWith(`${ref}	`));
+  // unlike for-each-ref, this still names a branch a worktree's unborn HEAD points at
+  const worktrees = await git('worktree', 'list', '--porcelain', '-z');
 
   return (
-    !!holder?.slice(ref.length + 1) || (await branchInOperation(common, branch))
+    worktrees.split('\0').includes(`branch refs/heads/${branch}`) ||
+    (await branchInOperation(common, branch))
   );
 }
 

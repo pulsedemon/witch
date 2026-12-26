@@ -781,7 +781,7 @@ test('a branch recreated during the peer check on retry keeps its config and pla
   assert.ok(await exists(file));
 });
 
-for (const change of ['recreated', 'rebasing'])
+for (const change of ['recreated', 'rebasing', 'unborn'])
   test(`off-branch cleanup preserves config and plans for a missing branch (${change})`, async () => {
     const { checkout, other, root, tip } = await merged();
     const file = join(plans(checkout), 'x.md');
@@ -801,6 +801,9 @@ for (const change of ['recreated', 'rebasing'])
       const admin = await git(linked, 'rev-parse', '--absolute-git-dir');
       assert.ok(await exists(join(admin, 'rebase-merge', 'head-name')));
     }
+
+    if (change === 'unborn')
+      await git(checkout, 'worktree', 'add', join(root, 'linked'), 'feat/x');
 
     await git(checkout, 'update-ref', '-d', ref);
     const progress: MergeCleanup = {};
@@ -976,7 +979,7 @@ for (const [change, during] of [
     const unborn = change === 'unborn';
     const linked = join(root, 'linked');
     const tracking = `config --get-all ${key}`;
-    const scan = `for-each-ref --format=%(refname)%09%(worktreepath) ${ref}`;
+    const scan = 'worktree list --porcelain -z';
     const marker = join(root, 'tracking');
     const take = change === 'recreated in a linked worktree';
 
@@ -994,7 +997,7 @@ for (const [change, during] of [
 
     const result = await withGit(
       root,
-      during === 'worktree scan' ? ['for-each-ref'] : ['config', 'status'],
+      during === 'worktree scan' ? ['worktree'] : ['config', 'status'],
       `${trigger}
        if (ready && run(${JSON.stringify(action)}, 'pipe').status !== 0) process.exit(1);`,
       () => cleanUpMerge(checkout, pr, idle, { progress }),
