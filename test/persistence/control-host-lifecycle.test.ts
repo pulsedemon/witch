@@ -1050,6 +1050,7 @@ test('a request written during a read is answered after it', async () => {
   const second = envelope(bound);
   const actions: unknown[] = [];
   const release = Promise.withResolvers<void>();
+  const hold = Promise.withResolvers<void>();
   const failures: unknown[] = [];
 
   const host = await ControlHost.open(
@@ -1068,7 +1069,6 @@ test('a request written during a read is answered after it', async () => {
     await host.drain();
     const readdir = files.readdir;
     const listed = Promise.withResolvers<void>();
-    const hold = Promise.withResolvers<void>();
     let listings = 0;
 
     // the first listing is held once it has its snapshot, which lacks the second request
@@ -1115,6 +1115,7 @@ test('a request written during a read is answered after it', async () => {
     assert.deepEqual(failures, []);
   } finally {
     release.resolve();
+    hold.resolve();
     await host.close();
   }
 });

@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, promises as files, openSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, join, relative } from 'node:path';
 import { onTestFinished, test, vi } from 'vitest';
 import { setImmediate, setTimeout as delay } from 'node:timers/promises';
+import type * as TimerPromises from 'node:timers/promises';
 import {
   callControl,
   ControlHost,
@@ -24,6 +25,26 @@ import {
   identity,
   ring,
 } from '../fixtures/control-host.js';
+
+const removalTimer = vi.hoisted(() => ({
+  held: undefined as PromiseWithResolvers<void> | undefined,
+}));
+
+vi.mock('node:timers/promises', async (original) => {
+  const timers = await original<typeof TimerPromises>();
+
+  const { removalWindow } =
+    await import('../../src/persistence/control-window.js');
+
+  return {
+    ...timers,
+    // a test that holds the removal window open keeps that timer from lapsing until it releases it
+    setTimeout: (ms: number, value: unknown, options?: { ref?: boolean }) =>
+      ms === removalWindow && removalTimer.held
+        ? removalTimer.held.promise.then(() => value)
+        : timers.setTimeout(ms, value, options),
+  };
+});
 
 async function exchange(bound: ControlBinding): Promise<void> {
   await files.mkdir(join(bound.directory, 'inbox'));
@@ -979,13 +1000,21 @@ test('a ring that resumes after the reply is validated does not touch the doorbe
   assert.equal((await files.stat(bell)).mtimeMs, 0);
 });
 
-test('a call does not return while its ring is still opening the doorbell', async () => {
+test('a call does not return while its ring is still opening the doorbell and the removal window is open', async () => {
   const bound = await binding();
   const inbox = join(bound.directory, 'inbox');
   const replies = join(bound.directory, 'replies');
   await exchange(bound);
   await files.writeFile(join(bound.directory, 'doorbell'), '');
   const validated = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  removalTimer.held = held;
+
+  onTestFinished(() => {
+    held.resolve();
+    removalTimer.held = undefined;
+  });
+
   let returned = false;
   let early: boolean | undefined;
 
@@ -1068,7 +1097,7 @@ test('a version 1 ring does not touch the doorbell of a directory swapped in aft
   const bell = join(outside, 'mailbox', 'doorbell');
   await files.mkdir(join(parent, 'mailbox', 'inbox'), { recursive: true });
   await files.mkdir(join(parent, 'mailbox', 'replies'));
-  await files.mkdir(join(outside, 'mailbox'), { recursive: true });
+  await files.mkdir(join(outside, 'mailbox', 'inbox'), { recursive: true });
   await files.writeFile(bell, '');
   await files.utimes(bell, 0, 0);
   const realpath = files.realpath;
@@ -1083,15 +1112,34 @@ test('a version 1 ring does not touch the doorbell of a directory swapped in aft
     return realpath(...args);
   }) as typeof files.realpath);
 
-  await assert.rejects(
+  const rung = clientRang();
+  const abandon = new AbortController();
+
+  const rejected = assert.rejects(
     callControl(
       { ...bound, directory: join(parent, 'mailbox') },
       { kind: 'release', claim: randomUUID() },
-      Date.now() + 300,
+      undefined,
+      abandon.signal,
     ),
   );
 
+  // the call stays live until the ring has closed the replacement's doorbell
+  await within(rung, 3000, 'the ring');
+  abandon.abort();
+  await rejected;
   assert.equal((await files.stat(bell)).mtimeMs, 0);
+  const replacement = await realpath(join(outside, 'mailbox'));
+
+  // the ring reached the replacement's request check, which found no request
+  assert.deepEqual(
+    vi
+      .mocked(openFile.openWithoutSymlinks)
+      .mock.calls.map(([path]) =>
+        relative(replacement, path).replace(/[^/]+\.json$/, 'request'),
+      ),
+    ['doorbell', 'inbox/request'],
+  );
 });
 
 test('a version 1 ring does not follow a request entry replaced by a symlink to another mailbox', async () => {
@@ -1125,16 +1173,106 @@ test('a version 1 ring does not follow a request entry replaced by a symlink to 
   }) as typeof files.realpath);
 
   const rung = clientRang();
+  const abandon = new AbortController();
 
-  await assert.rejects(
+  const rejected = assert.rejects(
     callControl(
       { ...bound, directory: mailbox },
       { kind: 'release', claim: randomUUID() },
-      Date.now() + 300,
+      undefined,
+      abandon.signal,
     ),
   );
 
+  // the call stays live until the ring has closed its doorbell, so a ring that followed the symlink would have touched the other bell
   await within(rung, 3000, 'the ring');
+  abandon.abort();
+  await rejected;
+
+  assert.deepEqual(
+    vi
+      .mocked(openFile.openWithoutSymlinks)
+      .mock.calls.map(([path]) => path)
+      .filter((path) => basename(path) === 'doorbell'),
+    [join(await realpath(mailbox), 'doorbell')],
+  );
 
   for (const bell of bells) assert.equal((await files.stat(bell)).mtimeMs, 0);
+});
+
+test('a client abandoned while its ring resolves the request directory opens no doorbell', async () => {
+  const bound = await binding();
+  await exchange(bound);
+  await files.writeFile(join(bound.directory, 'doorbell'), '');
+  const abandon = new AbortController();
+  const resolved = Promise.withResolvers<void>();
+  const realpath = files.realpath;
+  const open = vi.spyOn(openFile, 'openWithoutSymlinks');
+
+  vi.spyOn(files, 'realpath').mockImplementation((async (
+    ...args: Parameters<typeof files.realpath>
+  ) => {
+    abandon.abort();
+    const path = await realpath(...args);
+    resolved.resolve();
+
+    return path;
+  }) as typeof files.realpath);
+
+  await assert.rejects(
+    callControl(
+      bound,
+      { kind: 'release', claim: randomUUID() },
+      undefined,
+      abandon.signal,
+    ),
+  );
+
+  // the ring continues in the microtasks after the lookup, so one macrotask later it has opened what it will
+  await within(resolved.promise, 3000, 'the lookup');
+  await setImmediate();
+
+  assert.deepEqual(
+    open.mock.calls.filter(([path]) => basename(path) === 'doorbell'),
+    [],
+  );
+});
+
+test('a client abandoned while its ring holds the request open reads no identity', async () => {
+  const bound = await binding();
+  await exchange(bound);
+  await files.writeFile(join(bound.directory, 'doorbell'), '');
+  const abandon = new AbortController();
+  const held = Promise.withResolvers<void>();
+  const open = openFile.openWithoutSymlinks;
+  let stat: { mock: { calls: unknown[] } } | undefined;
+
+  vi.spyOn(openFile, 'openWithoutSymlinks').mockImplementation(
+    async (...args) => {
+      const file = await open(...args);
+
+      if (args[0].endsWith('.json')) {
+        stat = vi.spyOn(file, 'stat');
+        abandon.abort();
+        held.resolve();
+      }
+
+      return file;
+    },
+  );
+
+  await assert.rejects(
+    callControl(
+      bound,
+      { kind: 'release', claim: randomUUID() },
+      undefined,
+      abandon.signal,
+      true,
+    ),
+  );
+
+  // the ring continues in the microtasks after the open, so one macrotask later it has read what it will
+  await within(held.promise, 3000, 'the request open');
+  await setImmediate();
+  assert.deepEqual(stat?.mock.calls, []);
 });

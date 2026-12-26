@@ -397,6 +397,8 @@ async function ringDoorbell(
     ? join(await files.realpath(dirname(inbox)), basename(inbox))
     : inbox;
 
+  if (!live()) return;
+
   const file = await openWithoutSymlinks(
     join(dirname(dirname(entry)), doorbell),
     readFlags,
@@ -412,6 +414,8 @@ async function ringDoorbell(
     const request = await openWithoutSymlinks(entry, readFlags);
 
     try {
+      if (!live()) return;
+
       if (identity && (await requestIdentity(request)) !== identity) return;
     } finally {
       await request.close();
