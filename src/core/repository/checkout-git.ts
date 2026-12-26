@@ -4,7 +4,6 @@ import {
   copyFile,
   mkdir,
   mkdtemp,
-  readdir,
   rename,
   rm,
   stat,
@@ -1324,38 +1323,27 @@ export async function branchHeld(git: Git, branch: string): Promise<boolean> {
   if (await branchInOperation(common, branch)) return true;
 
   const ref = `refs/heads/${branch}`;
-  const worktrees = join(common, 'worktrees');
-  const entries = await unlessGone(readdir(worktrees, { withFileTypes: true }));
 
-  // read in each checkout's own context, which picks its ref store and still names a branch whose ref is gone
-  if ((await checkoutHead(git, common)) === ref) return true;
+  const refs = await git(
+    'for-each-ref',
+    '--format=%(refname)%09%(worktreepath)',
+    ref,
+  );
 
-  for (const entry of entries ?? [])
-    if (
-      entry.isDirectory() &&
-      (await linkedHead(git, join(worktrees, entry.name))) === ref
-    )
-      return true;
+  const holder = refs.split('\n').find((line) => line.startsWith(`${ref}	`));
+
+  if (holder?.slice(ref.length + 1)) return true;
+
+  // once the ref is gone for-each-ref has no row, but a worktree's unborn HEAD still names it
+  if (
+    !holder &&
+    (await git('worktree', 'list', '--porcelain', '-z'))
+      .split('\0')
+      .includes(`branch ${ref}`)
+  )
+    return true;
 
   return branchInOperation(common, branch);
-}
-
-const checkoutHead = (git: Git, admin: string) =>
-  unlessExit1(git(`--git-dir=${admin}`, 'symbolic-ref', '--quiet', 'HEAD'), '');
-
-/** a registration that is unfinished or removed while it's read has no HEAD. */
-async function linkedHead(git: Git, admin: string): Promise<string> {
-  try {
-    return await checkoutHead(git, admin);
-  } catch (error) {
-    const files = await Promise.all(
-      ['HEAD', 'commondir'].map((file) => unlessGone(stat(join(admin, file)))),
-    );
-
-    if (files.includes(undefined)) return '';
-
-    throw error;
-  }
 }
 
 export async function branchPresent(

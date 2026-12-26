@@ -802,11 +802,8 @@ for (const change of ['recreated', 'rebasing', 'unborn'])
       assert.ok(await exists(join(admin, 'rebase-merge', 'head-name')));
     }
 
-    if (change === 'unborn') {
+    if (change === 'unborn')
       await git(checkout, 'worktree', 'add', join(root, 'linked'), 'feat/x');
-      const common = await git(checkout, 'rev-parse', '--git-common-dir');
-      await write(join(checkout, common, 'worktrees', '.DS_Store'), '');
-    }
 
     await git(checkout, 'update-ref', '-d', ref);
     const progress: MergeCleanup = {};
@@ -982,6 +979,7 @@ for (const [change, during] of [
     const unborn = change === 'unborn';
     const linked = join(root, 'linked');
     const tracking = `config --get-all ${key}`;
+    const scan = `for-each-ref --format=%(refname)%09%(worktreepath) ${ref}`;
     const marker = join(root, 'tracking');
     const take = change === 'recreated in a linked worktree';
 
@@ -995,13 +993,11 @@ for (const [change, during] of [
       during === 'status'
         ? `if (args.join(' ') === ${JSON.stringify(tracking)}) writeFileSync(${JSON.stringify(marker)}, '');
          const ready = args.includes('status') && existsSync(${JSON.stringify(marker)});`
-        : during === 'tracking'
-          ? `const ready = args.join(' ') === ${JSON.stringify(tracking)};`
-          : `const ready = args[0].startsWith('--git-dir=') && args.slice(1).join(' ') === 'symbolic-ref --quiet HEAD';`;
+        : `const ready = args.join(' ') === ${JSON.stringify(during === 'tracking' ? tracking : scan)};`;
 
     const result = await withGit(
       root,
-      during === 'worktree scan' ? ['symbolic-ref'] : ['config', 'status'],
+      during === 'worktree scan' ? ['for-each-ref'] : ['config', 'status'],
       `${trigger}
        if (ready && run(${JSON.stringify(action)}, 'pipe').status !== 0) process.exit(1);`,
       () => cleanUpMerge(checkout, pr, idle, { progress }),
