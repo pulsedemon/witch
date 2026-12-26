@@ -5,6 +5,7 @@ import {
   hasBranchConfig,
   configValue,
   deleteDirectBranch,
+  gitIn,
   refHead,
   remoteGit,
   unlessExit1,
@@ -307,32 +308,47 @@ async function baseHeadProblem(
   }
 }
 
-/** a remote's first failed probe fails its later ones, since each can wait out a git timeout. */
-export async function upstreamGone(
-  git: Git,
-  unreachable: Map<string, unknown>,
-  remote?: string,
-  ref?: string,
-) {
-  if (!remote || !ref) return false;
+/**
+ * checks a gone upstream just before its deletion, so a branch recreated meanwhile is seen. the checks share one
+ * deadline under the checkout lock, and a remote that fails once is not asked again.
+ */
+export function goneUpstreams(git: Git, budget = 10_000) {
+  const deadline = AbortSignal.timeout(budget);
+  const signals = git.signal ? [git.signal, deadline] : [deadline];
+  const probe = gitIn(git.cwd, AbortSignal.any(signals));
+  const failed = new Set<string>();
+  const late = 'its remote branch could not be checked in time';
 
-  if (unreachable.has(remote)) throw unreachable.get(remote);
+  return async (remote?: string, ref?: string) => {
+    if (!remote || !ref) return false;
 
-  const refs = await remoteGit(
-    git,
-    'ls-remote',
-    '--refs',
-    '--',
-    remote,
-    ref,
-  ).catch((error: unknown) => {
-    unreachable.set(remote, error);
+    if (deadline.aborted) throw new Error(late);
 
-    throw error;
-  });
+    if (failed.has(remote))
+      throw new Error(`an earlier check of ${remote} failed`);
 
-  // ls-remote also matches suffixes at slash boundaries
-  return !refs.split('\n').some((line) => line.endsWith(`\t${ref}`));
+    try {
+      const refs = await remoteGit(
+        probe,
+        'ls-remote',
+        '--refs',
+        '--',
+        remote,
+        ref,
+      );
+
+      // ls-remote also matches suffixes at slash boundaries
+      return !refs.split('\n').some((line) => line.endsWith(`\t${ref}`));
+    } catch (error) {
+      git.signal?.throwIfAborted();
+
+      if (deadline.aborted) throw new Error(late, { cause: error });
+
+      failed.add(remote);
+
+      throw error;
+    }
+  };
 }
 
 /**

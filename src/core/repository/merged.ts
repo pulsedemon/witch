@@ -41,7 +41,7 @@ import {
   keepBranch,
   keepReplacement,
   canPrune,
-  upstreamGone,
+  goneUpstreams,
   sharedHeadProblem,
   RetryHeadLookup,
   waitForHeadDeletion,
@@ -1395,7 +1395,7 @@ async function pruneMerged(
       failures.push(`${retainedFailure} ${errorMessage(error).trim()}`);
     }
 
-  const unreachable = new Map<string, unknown>();
+  const upstreamGone = goneUpstreams(git);
 
   for (const ref of refs) {
     const { name, track, head, upstream } = ref;
@@ -1410,11 +1410,11 @@ async function pruneMerged(
     try {
       const safe = retaining
         ? await canPrune(git, request, progress.remote!, name, head, upstream)
-        : await upstreamGone(git, unreachable, ref.remote, ref.merges);
+        : await upstreamGone(ref.remote, ref.merges);
 
       if (!safe) continue;
 
-      // after the checks, so reconciliation never counts another process's deletion as ours
+      // after the checks, so a deletion by another process while they run isn't counted as ours
       progress.pruning = { name, head, retained: retaining };
 
       if (

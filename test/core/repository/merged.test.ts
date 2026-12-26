@@ -10,6 +10,8 @@ import {
 } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test, vi } from 'vitest';
+import { gitIn } from '../../../src/core/repository/checkout-git.js';
+import { goneUpstreams } from '../../../src/core/repository/head-retention.js';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import type { MergeCleanup } from '../../../src/core/repository/merged.js';
 import { openLocked } from '../../../src/persistence/lock.js';
@@ -130,6 +132,52 @@ if (args.includes('--merged')) {
   assert.deepEqual(await branches(checkout), ['feat/old', 'main']);
 });
 
+test('a remote branch recreated while an earlier gone branch is pruned keeps its local branch', async () => {
+  const { root, checkout, other, origin, tip } = await merged();
+  const recreated = join(root, 'recreated');
+
+  for (const name of ['feat/a', 'feat/b']) {
+    await git(checkout, 'branch', name, 'main');
+    await git(checkout, 'push', '-u', 'origin', name);
+    await git(other, 'push', 'origin', '--delete', name);
+  }
+
+  await merge(other, 'feat/x');
+
+  const result = await withGit(
+    root,
+    ['ls-remote'],
+    `
+const listed = run(args);
+if (!existsSync(${JSON.stringify(recreated)})) {
+  writeFileSync(${JSON.stringify(recreated)}, '');
+  run(['--git-dir', ${JSON.stringify(origin)}, 'update-ref', 'refs/heads/feat/b', ${JSON.stringify(tip)}]);
+}
+process.exit(listed.status ?? 1);
+`,
+    () => cleanUpMerge(checkout, pullRequest(tip), idle),
+  );
+
+  assert.ok(typeof result === 'object' && result.cleaned);
+  assert.deepEqual(await branches(checkout), ['feat/b', 'main']);
+});
+
+test('gone upstream checks stop at their shared deadline', async () => {
+  const { root, checkout } = await merged();
+
+  await withGit(
+    root,
+    ['ls-remote'],
+    'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10000);',
+    async () => {
+      const upstreamGone = goneUpstreams(gitIn(checkout), 100);
+      const late = /could not be checked in time/;
+      await assert.rejects(upstreamGone('origin', 'refs/heads/feat/a'), late);
+      await assert.rejects(upstreamGone('other', 'refs/heads/feat/b'), late);
+    },
+  );
+});
+
 test("a remote's failed probe keeps its other gone branches without probing them", async () => {
   const { root, checkout, other, tip } = await merged();
   const probes = join(root, 'probes');
@@ -154,6 +202,12 @@ process.exit(128);
   );
 
   assert.ok(typeof result === 'object' && result.cleaned);
+  assert.match(result.text, /feat\/a stayed: Command failed: .* ls-remote /);
+
+  assert.match(
+    result.text,
+    /feat\/b stayed: an earlier check of origin failed/,
+  );
 
   assert.equal(
     (await readFile(probes, 'utf8')).trimEnd().split('\n').length,

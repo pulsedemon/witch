@@ -1021,7 +1021,17 @@ for (const action of ['interrupt', 'close'] as const) {
 
     t.onTestFinished(() => coordinator.close());
     const editing = assert.doesNotReject(coordinator.editMemory());
-    await opened.promise;
+
+    await within(
+      Promise.race([
+        opened.promise,
+        editing.then(() =>
+          assert.fail('editing ended before the editor opened'),
+        ),
+      ]),
+      5000,
+      'the memory editor',
+    );
 
     await within(
       Promise.all([coordinator[action](), editing]),
