@@ -1112,6 +1112,8 @@ test('a version 1 ring does not touch the doorbell of a directory swapped in aft
     return realpath(...args);
   }) as typeof files.realpath);
 
+  // no re-notification, whose touch fails in the swapped parent and would end the call before a slow bell open returns
+  vi.spyOn(performance, 'now').mockReturnValue(0);
   const rung = clientRang();
   const abandon = new AbortController();
 
@@ -1172,6 +1174,8 @@ test('a version 1 ring does not follow a request entry replaced by a symlink to 
     return realpath(...args);
   }) as typeof files.realpath);
 
+  // no re-notification, whose touch fails while the request is unlinked and would end the call before the ring opens its doorbell
+  vi.spyOn(performance, 'now').mockReturnValue(0);
   const rung = clientRang();
   const abandon = new AbortController();
 
@@ -1246,6 +1250,8 @@ test('a client abandoned while its ring holds the request open reads no identity
   const held = Promise.withResolvers<void>();
   const open = openFile.openWithoutSymlinks;
   let stat: { mock: { calls: unknown[] } } | undefined;
+  // no re-notification, whose own request open would take the spy from the ring's
+  vi.spyOn(performance, 'now').mockReturnValue(0);
 
   vi.spyOn(openFile, 'openWithoutSymlinks').mockImplementation(
     async (...args) => {
