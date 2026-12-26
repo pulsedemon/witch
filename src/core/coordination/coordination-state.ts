@@ -554,11 +554,11 @@ export function referenceInput(reference: string): string {
 
   if (!issue) return reference;
 
+  const segments = issue.repository.split('/');
+
   // URL parsing drops a `.` or `..` segment; `claimReference` decodes an escaped slash only after parsing
-  const path = issue.repository
-    .split('/')
-    .some((segment) => /^\.\.?$/.test(segment))
-    ? issue.repository.replace('/', '%2F')
+  const path = segments.some((segment) => /^\.\.?$/.test(segment))
+    ? segments.join('%2F')
     : issue.repository;
 
   return `https://github.com/${path}/issues/${issue.number}`;
