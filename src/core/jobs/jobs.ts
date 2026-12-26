@@ -632,6 +632,9 @@ export class JobWatch {
         name === 'git' && groups.has(pgid) && !excluded.has(identity),
     );
 
+    /** groups reached through a daemon's subtree, whose peers no earlier read owned don't become members here. */
+    const daemonGroups = new Set<number>();
+
     if (gits.length) {
       const argv = await this.readArguments(gits.map(({ pid }) => pid));
 
@@ -646,12 +649,16 @@ export class JobWatch {
 
         excluded.add(row.identity);
         excludedGroups.add(row.pgid);
+        daemonGroups.add(row.pgid);
         below.push(...(children.get(row.pid) ?? []));
       }
     }
 
     const owned = rows.filter(
-      ({ identity, pgid }) => groups.has(pgid) && !excluded.has(identity),
+      ({ identity, pgid }) =>
+        groups.has(pgid) &&
+        !excluded.has(identity) &&
+        (!daemonGroups.has(pgid) || held.has(pgid)),
     );
 
     for (const group of excludedGroups) groups.delete(group);

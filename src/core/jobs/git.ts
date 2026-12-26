@@ -1,5 +1,5 @@
 /** global options that take the next argument when written without `=`. */
-const operandOptions = new Set([
+const globalOperands = new Set([
   '-c',
   '-C',
   '--git-dir',
@@ -11,16 +11,32 @@ const operandOptions = new Set([
   '--shallow-file',
 ]);
 
+/** `fsmonitor--daemon` options that take the next argument, which git also accepts abbreviated. */
+const daemonOperands = ['--ipc-threads', '--start-timeout'];
+
 /**
- * whether `argv` is `git fsmonitor--daemon run`, the file watcher that stays up until its repository goes away. its
- * own options and their operands can come before the action, so the action is any later `run`. a global option missing
- * from `operandOptions` only leaves a daemon counted as a job.
+ * whether `argv` is `git fsmonitor--daemon run`, the file watcher that stays up until its repository goes away. a
+ * global option missing from `globalOperands` only leaves a daemon counted as a job.
  */
 export function isFsmonitorDaemon(argv: readonly string[]): boolean {
   let at = 1;
 
   while (at < argv.length && argv[at]!.startsWith('-'))
-    at += operandOptions.has(argv[at]!) ? 2 : 1;
+    at += globalOperands.has(argv[at]!) ? 2 : 1;
 
-  return argv[at] === 'fsmonitor--daemon' && argv.slice(at + 1).includes('run');
+  if (argv[at] !== 'fsmonitor--daemon') return false;
+
+  for (at++; at < argv.length; at++) {
+    const argument = argv[at]!;
+
+    if (!argument.startsWith('-')) return argument === 'run';
+
+    if (
+      argument.length > 2 &&
+      daemonOperands.some((option) => option.startsWith(argument))
+    )
+      at++;
+  }
+
+  return false;
 }

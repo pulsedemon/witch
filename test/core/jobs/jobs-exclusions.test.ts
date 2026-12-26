@@ -384,3 +384,50 @@ test('a git fsmonitor daemon below its wrapper keeps the wrapper group out of jo
     jobs.close();
   }
 });
+
+test("a peer sharing a group with a git fsmonitor daemon's descendant isn't owned through it", async () => {
+  const wrapper: Row = {
+    ...orphanRow(5100401),
+    ppid: agentRow.pid,
+    name: 'sh',
+    leadsSession: true,
+  };
+
+  const daemon: Row = {
+    ...orphanRow(5100402, wrapper.pgid),
+    ppid: wrapper.pid,
+    name: 'git',
+  };
+
+  const child: Row = {
+    ...orphanRow(5100403, 5100404),
+    ppid: daemon.pid,
+    name: 'node',
+  };
+
+  const peer: Row = { ...orphanRow(5100404), name: 'node' };
+  let rows: Row[] = [];
+
+  const jobs = new JobWatch({
+    interval: 60_000,
+    processes: async () => rows,
+    describe: leaders,
+    arguments: async (pids) =>
+      new Map(
+        pids.map((pid) => [
+          pid,
+          pid === daemon.pid ? ['git', 'fsmonitor--daemon', 'run'] : ['node'],
+        ]),
+      ),
+  });
+
+  try {
+    await jobs.list();
+    rows = [agentRow, wrapper, daemon, child, peer];
+    assert.deepEqual(await jobs.list(), []);
+    rows = [peer];
+    assert.deepEqual(await jobs.list(), []);
+  } finally {
+    jobs.close();
+  }
+});
