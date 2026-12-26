@@ -252,10 +252,24 @@ export async function deletePullRequestBranch(
     commit,
     retained && {
       ...retained,
-      approve: async () =>
-        remote && sameRemote(await branchRemote(git, branch), remote)
+      approve: async () => {
+        const current = await branchRemote(git, branch).catch(
+          (error: unknown) => {
+            // `git remote get-url` exits 2 once the remote's settings are gone
+            if (
+              error !== git.signal?.reason &&
+              (error as { code?: unknown } | null | undefined)?.code === 2
+            )
+              return undefined;
+
+            throw error;
+          },
+        );
+
+        return remote && sameRemote(current, remote)
           ? undefined
-          : 'its head remote changed during cleanup',
+          : 'its head remote changed during cleanup';
+      },
     },
   );
 }

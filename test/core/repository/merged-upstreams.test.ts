@@ -316,3 +316,34 @@ if (existsSync(${JSON.stringify(checked)})) {
 
   assert.ok(await exists(plan));
 });
+
+test('a retained head and plan survive removal of its remote during the final peer check', async () => {
+  const { root, checkout, other, tip } = await merged();
+  await merge(other, 'feat/x', true);
+  await git(checkout, 'switch', 'main');
+  const plan = join(checkout, 'docs/superpowers/plans/x.md');
+  await write(plan, 'git switch -c feat/x\n');
+  const progress: MergeCleanup = {};
+  let removed = false;
+
+  const result = await withGh(root, answering('false\nmain\nfalse\n'), () =>
+    cleanUpMerge(
+      checkout,
+      { ...pullRequest(tip), url },
+      async () => {
+        if (progress.retained && !removed) {
+          removed = true;
+          await git(checkout, 'config', '--remove-section', 'remote.origin');
+        }
+
+        return false;
+      },
+      { progress },
+    ),
+  );
+
+  assert.ok(typeof result === 'object' && !result.cleaned);
+  assert.match(result.text, /head remote changed during cleanup/);
+  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+  assert.ok(await exists(plan));
+});
