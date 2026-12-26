@@ -781,7 +781,7 @@ test('a branch recreated during the peer check on retry keeps its config and pla
   assert.ok(await exists(file));
 });
 
-for (const change of ['recreated', 'rebasing'])
+for (const change of ['recreated', 'rebasing', 'unborn'])
   test(`off-branch cleanup preserves config and plans for a missing branch (${change})`, async () => {
     const { checkout, other, root, tip } = await merged();
     const file = join(plans(checkout), 'x.md');
@@ -801,6 +801,9 @@ for (const change of ['recreated', 'rebasing'])
       const admin = await git(linked, 'rev-parse', '--absolute-git-dir');
       assert.ok(await exists(join(admin, 'rebase-merge', 'head-name')));
     }
+
+    if (change === 'unborn')
+      await git(checkout, 'worktree', 'add', join(root, 'linked'), 'feat/x');
 
     await git(checkout, 'update-ref', '-d', ref);
     const progress: MergeCleanup = {};

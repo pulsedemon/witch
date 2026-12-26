@@ -184,6 +184,7 @@ export interface RecordScan {
 
 export class StateStore {
   private adding: Promise<void> = Promise.resolve();
+  private readonly appending = new Set<Promise<void>>();
 
   private constructor(readonly root: string) {}
 
@@ -316,9 +317,18 @@ export class StateStore {
   addPrompt(cwd: string, text: string): Promise<void> {
     const line = { cwd, text: unnumbered(text) };
     const added = this.adding.then(() => this.append(promptsFile, [line]));
-    this.adding = added.catch(() => {});
+    const queued = added.catch(() => {});
+    this.adding = queued;
+    // queued behind earlier prompts, so it counts before its own append starts
+    this.appending.add(queued);
+    void queued.finally(() => this.appending.delete(queued));
 
     return added;
+  }
+
+  /** settles once every append started so far, prompts and timing records included, is written or has failed. */
+  async appended(): Promise<void> {
+    while (this.appending.size) await Promise.all(this.appending);
   }
 
   /** appends one peer answer's spend for `scripts/token-usage.ts`, one line per model. */
@@ -352,7 +362,16 @@ export class StateStore {
     ]);
   }
 
-  private async append(name: string, entries: readonly object[]) {
+  private append(name: string, entries: readonly object[]): Promise<void> {
+    const appended = this.write(name, entries);
+    const settled = appended.catch(() => {});
+    this.appending.add(settled);
+    void settled.finally(() => this.appending.delete(settled));
+
+    return appended;
+  }
+
+  private async write(name: string, entries: readonly object[]) {
     // each line starts with a newline, so a line a crash cut short can't swallow the next one
     const lines = Buffer.from(
       entries.map((entry) => `\n${JSON.stringify(entry)}`).join(''),

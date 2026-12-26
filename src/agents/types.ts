@@ -291,8 +291,10 @@ export interface Subagent {
 export interface BackgroundCommand {
   id: string;
   error?: string;
-  /** Claude dropped this command from its background list, and Witch is waiting for its exit report. a failed update without detail keeps the wait through later listings. */
+  /** Claude still owes this command's exit report, after dropping it from its list or reporting a failure without detail. */
   awaitingExit?: boolean;
+  /** a failure Claude already reported while the exit report is pending; a session close ends the command with it. */
+  failure?: string;
   /** the familiars the command launched. */
   familiars?: string[];
   /** what the agent said it's for, or the command when it said nothing. */

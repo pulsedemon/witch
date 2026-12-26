@@ -5,8 +5,8 @@ import { openLocked } from './lock.js';
 
 /**
  * this process's directory under `parent`, named after its pid and removed when it exits. those a killed process
- * left, named after one that's gone or after an earlier process with this pid, go first; `keep` retains this pid's,
- * which a `/restart` replacement inherits through `execve`.
+ * or a replaced quit left, named after one that's gone or after an earlier process with this pid, go first; `keep`
+ * retains this pid's, which a `/restart` replacement inherits through `execve`.
  */
 export async function instanceDirectory(
   parent: string,

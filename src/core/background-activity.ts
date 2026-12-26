@@ -22,7 +22,7 @@ type ActivityUpdate = {
 
 type BackgroundEvent = Extract<AgentEvent, { type: 'subagent' | 'command' }>;
 
-/** the events that mark every running familiar and listed background command stopped once their session closes; `owned` familiars belong to Witch, not the session. */
+/** the events that mark every running familiar and listed background command stopped once their session closes, or failed with a command's reported failure; `owned` familiars belong to Witch, not the session. */
 export function stoppedActivity(
   state: BackgroundState,
   owned: (id: string) => boolean,
@@ -30,13 +30,28 @@ export function stoppedActivity(
   return [
     ...state.subagents
       .filter(({ id, status }) => status === 'running' && !owned(id))
-      .map((subagent): BackgroundEvent => ({
-        type: 'subagent',
-        subagent: { ...subagent, status: 'stopped' },
-      })),
+      .map((subagent): BackgroundEvent => {
+        const failure = state.backgroundCommands.find(
+          (command) =>
+            command.failure && command.familiars?.includes(subagent.id),
+        )?.failure;
+
+        return {
+          type: 'subagent',
+          subagent: failure
+            ? {
+                ...subagent,
+                status: 'failed',
+                report: [subagent.report, failure].filter(Boolean).join('\n'),
+              }
+            : { ...subagent, status: 'stopped' },
+        };
+      }),
     ...state.backgroundCommands.map((command): BackgroundEvent => ({
       type: 'command',
-      command: { ...command, status: 'stopped' },
+      command: command.failure
+        ? { ...command, status: 'failed', error: command.failure }
+        : { ...command, status: 'stopped' },
     })),
   ];
 }
@@ -222,6 +237,7 @@ export function updateBackgroundActivity(
 
   if (
     previous.awaitingExit === command.awaitingExit &&
+    previous.failure === command.failure &&
     (!command.familiars?.length ||
       isDeepStrictEqual(previous.familiars, command.familiars))
   )
