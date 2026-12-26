@@ -239,9 +239,10 @@ async function baseHeadProblem(
       },
     );
 
-    if (lookup) {
-      if (!(await branchPresent(git, branch))) return null;
+    // the branch can go while the lookup runs, whatever the lookup then reports
+    if (!(await branchPresent(git, branch))) return null;
 
+    if (lookup) {
       if (typeof lookup === 'string') return lookup;
 
       // a newer commit keeps the branch whatever the lookup would say

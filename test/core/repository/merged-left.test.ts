@@ -9,6 +9,8 @@ import type { MergeCleanup } from '../../../src/core/repository/merged.js';
 import { quote } from '../../../src/shell.js';
 import {
   answering,
+  answeringHead,
+  baseTrackingMerge,
   branches,
   idle,
   merge,
@@ -771,6 +773,41 @@ test('a deletion interrupted off the merged branch is recorded, and a branch rec
     'refs/heads/feat/x',
   );
 });
+
+for (const failed of [true, false])
+  test(`${failed ? 'a failed open pr lookup' : 'the open pr lookup after the peer check'} that sees the checked-out base-tracking branch gone hands cleanup to a run off it, which keeps the branch once restored`, async () => {
+    const { root, origin, checkout, other, tip } = await baseTrackingMerge();
+    const lookups = quote(join(root, 'lookups'));
+    await write(join(plans(checkout), 'x.md'), plan);
+    await merge(other, 'feat/x', true);
+    const progress: MergeCleanup = {};
+    // the first lookup deletes the checked-out branch and fails, or the second deletes it, and the rest find no open pr
+    const lookup = `n=$(($(cat ${lookups} 2>/dev/null || echo 0) + 1)); echo $n > ${lookups}; if [ $n = ${failed ? '1' : '2'} ]; then git update-ref -d refs/heads/feat/x${failed ? '; exit 1' : ''}; fi; echo 0`;
+
+    // every peer check puts the branch back
+    const blocked = async () => {
+      await git(checkout, 'update-ref', 'refs/heads/feat/x', tip);
+
+      return false;
+    };
+
+    const run = () =>
+      withGh(root, answeringHead(origin, 'false\nmain\nfalse\n', lookup), () =>
+        cleanUpMerge(checkout, { ...pullRequest(tip), url }, blocked, {
+          progress,
+        }),
+      );
+
+    assert.equal(await run(), 'changed');
+    assert.deepEqual(await run(), recreated);
+    assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+    assert.ok(await exists(join(plans(checkout), 'x.md')));
+
+    assert.equal(
+      await git(checkout, 'config', 'branch.feat/x.merge'),
+      'refs/heads/main',
+    );
+  });
 
 test('an already gone branch interrupted inside the fast-forward counts the base it moved, wherever the checkout went since', async ({
   signal,

@@ -943,7 +943,16 @@ async function leaveBranch(
     signal,
   );
 
+  // a lookup that saw the checked-out branch gone hands cleanup to a run off it, which keeps one recreated since
+  const handOff = () => {
+    progress.deleted = [];
+
+    return 'changed' as const;
+  };
+
   const problem = 'baseTracking' in remote ? remote.reason : remote.problem;
+
+  if (problem === null) return handOff();
 
   if (problem) return keepBranch(pullRequest, problem);
 
@@ -977,6 +986,8 @@ async function leaveBranch(
     remote = await checkBaseHead(git, pullRequest, progress, signal).catch(
       stopped,
     );
+
+  if ('baseTracking' in remote && remote.reason === null) return handOff();
 
   // after the fetch, which can be slow: the watch's status is seconds old, and a newer commit would go with the branch
   const status = await read(git).catch(stopped);

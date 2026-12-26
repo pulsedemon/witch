@@ -456,9 +456,9 @@ for (const left of [undefined, 'first', 'last'] as const)
 
       if (left) await git(checkout, 'switch', 'main');
 
-      // from main, only the first or the last lookup deletes the branch, and the others find no open pr
+      // from main, the first lookup deletes the branch and finds no open pr, or the last deletes it and finds one
       const deleted = left
-        ? `n=$(($(cat ${lookups} 2>/dev/null || echo 0) + 1)); echo $n > ${lookups}; if [ $n = ${left === 'first' ? 1 : 2} ]; then git update-ref -d refs/heads/feat/x && echo 1; else echo 0; fi`
+        ? `n=$(($(cat ${lookups} 2>/dev/null || echo 0) + 1)); echo $n > ${lookups}; if [ $n = ${left === 'first' ? 1 : 2} ]; then git update-ref -d refs/heads/feat/x && echo ${left === 'first' ? 0 : 1}; else echo 0; fi`
         : 'if [ "$(git branch --show-current)" = main ]; then git update-ref -d refs/heads/feat/x && echo 1; else echo 0; fi';
 
       // every peer check puts the branch back, so the one after the lookup recreates it
