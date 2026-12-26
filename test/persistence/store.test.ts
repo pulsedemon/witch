@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { constants, promises as files } from 'node:fs';
+import { closeSync, constants, openSync, promises as files } from 'node:fs';
 import { access, chmod, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
@@ -918,4 +918,52 @@ test('a peer answer usage append that writes part of its records fails', async (
     vi.restoreAllMocks();
     syncBuiltinESMExports();
   }
+});
+
+test('a FIFO at the prompt history fails the append instead of holding it', async () => {
+  const root = await scratch('witch-append-fifo-');
+  const store = await StateStore.open(root);
+  const fifo = join(root, 'prompts.jsonl');
+  execFileSync('/usr/bin/mkfifo', [fifo]);
+  const append = store.addPrompt(root, 'hello');
+
+  try {
+    await assert.rejects(
+      within(append, 3000, 'the prompt append'),
+      (error: NodeJS.ErrnoException) => error.code === 'ENXIO',
+    );
+  } finally {
+    // a reader frees an open that still blocks, so a regression can't hold the worker
+    const reader = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
+    await append.catch(() => {});
+    closeSync(reader);
+  }
+});
+
+test('an append to a FIFO with a reader is rejected as not a regular file', async () => {
+  const root = await scratch('witch-append-reader-');
+  const store = await StateStore.open(root);
+  const fifo = join(root, 'prompts.jsonl');
+  execFileSync('/usr/bin/mkfifo', [fifo]);
+
+  const reader = await files.open(
+    fifo,
+    constants.O_RDONLY | constants.O_NONBLOCK,
+  );
+
+  try {
+    await assert.rejects(
+      within(store.addPrompt(root, 'hello'), 3000, 'the prompt append'),
+      /prompts\.jsonl is not a regular file/,
+    );
+  } finally {
+    await reader.close();
+  }
+});
+
+test('a FIFO at the prompt history loads as empty history', async () => {
+  const root = await scratch('witch-read-fifo-');
+  const store = await StateStore.open(root);
+  execFileSync('/usr/bin/mkfifo', [join(root, 'prompts.jsonl')]);
+  assert.deepEqual(await within(store.prompts(root), 3000, 'the load'), []);
 });
