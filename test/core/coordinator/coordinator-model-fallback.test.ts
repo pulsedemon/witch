@@ -398,6 +398,89 @@ test('a pending command ends the wait for a slow account read', async () => {
   }
 });
 
+test('a standalone compaction leaves the wait for a slow account read open', async () => {
+  const { coordinator, claude } = await exhaustion(onlyClaudeHasRoom);
+  const gate = new TurnGate();
+  let read: ReturnType<typeof slowRead> | undefined;
+  let release: (() => void) | undefined;
+
+  try {
+    await coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-fable-5-2',
+    });
+
+    read = slowRead(claude);
+    await exhaustWithQueue(coordinator, claude, gate);
+    gate.open();
+    await within(read.waiting, 2000, 'the read the switch waits for');
+    // the command view holds delivery for a lone /compact before the request exists
+    release = coordinator.holdPromptDelivery(() => true);
+    void coordinator.compact().catch(() => {});
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(coordinator.snapshot.phase, 'switching');
+
+    assert.ok(
+      !notices(coordinator).some((text) =>
+        text.includes('no other model can continue'),
+      ),
+      notices(coordinator).join('\n'),
+    );
+  } finally {
+    release?.();
+    read?.landed.resolve();
+    gate.open();
+    await coordinator.close();
+  }
+});
+
+test('a command batch that registers while a compaction is pending leaves the wait open', async () => {
+  const { coordinator, claude } = await exhaustion(onlyClaudeHasRoom);
+  const gate = new TurnGate();
+  let read: ReturnType<typeof slowRead> | undefined;
+  const releases: (() => void)[] = [];
+
+  try {
+    await coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-fable-5-2',
+    });
+
+    read = slowRead(claude);
+    await exhaustWithQueue(coordinator, claude, gate);
+    gate.open();
+    await within(read.waiting, 2000, 'the read the switch waits for');
+    void coordinator.compact().catch(() => {});
+    releases.push(coordinator.holdPromptDelivery(() => true));
+    await new Promise((resolve) => setImmediate(resolve));
+
+    // the command view builds a batch's hold before the batch exists, so its callback can't run while it registers
+    const batch: { next: number; release: () => void } = {
+      next: 0,
+      release: coordinator.holdPromptDelivery(() => batch.next === 0),
+    };
+
+    releases.push(batch.release);
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(coordinator.snapshot.phase, 'switching');
+
+    assert.ok(
+      !notices(coordinator).some((text) =>
+        text.includes('no other model can continue'),
+      ),
+      notices(coordinator).join('\n'),
+    );
+  } finally {
+    for (const release of releases) release();
+
+    read?.landed.resolve();
+    gate.open();
+    await coordinator.close();
+  }
+});
+
 /** the wait's deadline among the timers `set` saw: its callback, which ends the wait, and the handle that must be cleared. */
 function readingDeadline(set: MockInstance<typeof setTimeout>) {
   const at = set.mock.calls.findIndex(

@@ -1432,7 +1432,8 @@ export class RuntimeSwitch {
         host,
         request,
         stopped,
-        () => qualifies(choose()) || this.commandsHeld(),
+        () => qualifies(choose()),
+        () => this.commandsHeld(),
       );
 
       // a model the user chose meanwhile ends the switch, whose blocker cancels the choice
