@@ -157,7 +157,7 @@ test('a retained branch deleted while its lookup after the switch fails complete
 
   assert.deepEqual(await clean('git branch -D feat/x >&2; exit 1'), {
     cleaned: true,
-    text: '#7 merged: switched to main and pulled, deleted branch feat/x, and plan x.md.',
+    text: '#7 merged: switched to main and pulled. feat/x was already gone; removed plan x.md.',
   });
 
   assert.deepEqual(await branches(checkout), ['main']);
@@ -186,6 +186,22 @@ test('a retained branch deleted during the lookup after the switch and recreated
   assert.deepEqual(await clean('echo 0', recreate), {
     cleaned: false,
     text: '#7 merged: switched to main, but feat/x was recreated, so it stays.',
+  });
+
+  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+  assert.ok(await exists(plan));
+});
+
+test('a retained branch whose upstream source changes while its lookup runs after the switch stays with its plan', async () => {
+  const { checkout, tip, plan, clean } = await retainedHead();
+
+  // the branch now follows feat/y, which a fetch refspec maps onto the tracking ref the lookup already read
+  const retarget =
+    "git config branch.feat/x.merge refs/heads/feat/y && git config remote.origin.fetch '+refs/heads/feat/y:refs/remotes/origin/feat/x'; echo 0";
+
+  assert.deepEqual(await clean(retarget), {
+    cleaned: false,
+    text: '#7 merged: switched to main, but its upstream changed, so it stays.',
   });
 
   assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
@@ -237,6 +253,26 @@ test('a remote repointed during the lookup after the switch keeps the retained b
     text: '#7 merged: switched to main, but its head remote changed during cleanup, so it stays.',
   });
 
+  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+  assert.ok(await exists(plan));
+});
+
+test('a retained branch keeps the upstream identity captured before its initial open pr lookup', async () => {
+  const { root, checkout, origin, tip, plan } = await retainedHead();
+
+  const gh = answeringOpenPulls(origin, {
+    'feat/x': `if [ "$(git branch --show-current)" = feat/x ]; then
+      git config branch.feat/x.merge refs/heads/feat/y &&
+      git config remote.origin.fetch '+refs/heads/feat/y:refs/remotes/origin/feat/x' || exit 1
+    fi
+    echo 0`,
+  });
+
+  const result = await withGh(root, gh, () =>
+    cleanUpMerge(checkout, { ...pullRequest(tip), url }, idle),
+  );
+
+  assert.ok(typeof result === 'object' && !result.cleaned);
   assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
   assert.ok(await exists(plan));
 });

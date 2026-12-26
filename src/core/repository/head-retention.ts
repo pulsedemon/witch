@@ -4,6 +4,7 @@ import {
   branchPresent,
   hasBranchConfig,
   configValue,
+  fetchRemote,
   gitIn,
   refHead,
   remoteGit,
@@ -101,6 +102,27 @@ export interface BaseTracking {
   url: string;
 }
 
+/** the remote, every `branch.<name>.merge` and the tracking ref a merged branch had before the switch. */
+export interface HeadBinding extends BaseTracking {
+  merge: string;
+  upstream: string;
+}
+
+/** the branch's `branch.<name>.merge` values, one per line, or '' when it has none. */
+const mergesOf = (git: Git, branch: string) =>
+  unlessExit1(git('config', '--get-all', `branch.${branch}.merge`), '');
+
+/** a head's `HeadBinding`, or nothing when no tracking ref was read, since a later read then has nothing to match. */
+export async function bindHead(
+  git: Git,
+  branch: string,
+  remote: BaseTracking | undefined,
+  upstream = '',
+): Promise<HeadBinding | undefined> {
+  if (remote && upstream)
+    return { ...remote, merge: await mergesOf(git, branch), upstream };
+}
+
 export async function branchRemote(
   git: Git,
   branch: string,
@@ -111,6 +133,18 @@ export async function branchRemote(
   if (name && name !== '.')
     return { name, url: await git('remote', 'get-url', '--', name) };
 }
+
+/** the branch's remote, or nothing once the remote's settings are gone, since `git remote get-url` exits 2 then. */
+const remoteOf = (git: Git, branch: string) =>
+  branchRemote(git, branch).catch((error: unknown) => {
+    if (
+      error !== git.signal?.reason &&
+      (error as { code?: unknown } | null | undefined)?.code === 2
+    )
+      return undefined;
+
+    throw error;
+  });
 
 export const remoteChanged = 'its head remote changed during cleanup';
 
@@ -150,19 +184,14 @@ export async function baseTracking(
 ): Promise<BaseTracking | undefined> {
   const { branch, base } = request;
 
-  const merges = await unlessExit1(
-    git('config', '--get-all', `branch.${branch}.merge`),
-    '',
-  );
-
-  if (merges !== `refs/heads/${base}`) return;
+  if ((await mergesOf(git, branch)) !== `refs/heads/${base}`) return;
 
   const remote = await branchRemote(git, branch);
 
   if (remote && matchesGitHub(remote.url, request)) return remote;
 }
 
-function checkoutMove(base: string, progress?: MergeCleanup): string {
+export function checkoutMove(base: string, progress?: MergeCleanup): string {
   if (!progress?.moved) return '';
 
   return progress.detached
@@ -190,12 +219,12 @@ export async function keepReplacement(
 ): Promise<{ text: string; cleaned: false } | undefined> {
   const { deleted, unset } = progress;
 
-  if (deleted?.length !== 0) return;
+  if (!deleted) return;
 
   if (await branchPresent(git, request.branch))
     return keepBranch(request, `${request.branch} was recreated`, progress);
 
-  const binding = progress.baseTracking ?? progress.remote;
+  const binding = progress.baseTracking ?? progress.remote ?? progress.tracked;
 
   if (
     !binding ||
@@ -206,16 +235,34 @@ export async function keepReplacement(
 
   const current = progress.baseTracking
     ? await baseTracking(git, request)
-    : await branchRemote(git, request.branch);
+    : await remoteOf(git, request.branch);
 
-  if (sameRemote(current, binding)) return;
+  const remoteSame = sameRemote(current, binding);
+  const { tracked } = progress;
+
+  // a replacement can keep the remote and name another upstream branch
+  const upstreamSame =
+    !tracked ||
+    !!progress.baseTracking ||
+    (await mergesOf(git, request.branch)) === tracked.merge;
+
+  if (remoteSame && upstreamSame) return;
 
   const moved = checkoutMove(request.base, progress);
-  const tracking = progress.baseTracking ? 'base tracking' : 'head remote';
+
+  const removed = deleted.includes(request.branch)
+    ? `deleted branch ${request.branch}`
+    : `${request.branch} was already gone`;
+
+  const tracking = progress.baseTracking
+    ? 'base tracking'
+    : remoteSame
+      ? 'head upstream'
+      : 'head remote';
 
   return {
     cleaned: false,
-    text: `#${request.number} merged: ${moved ? `${moved}. ` : ''}${request.branch} was already gone, but its ${tracking} changed, so its config and plans stayed.`,
+    text: `#${request.number} merged: ${moved ? `${moved}${deleted.includes(request.branch) ? ', ' : '. '}` : ''}${removed}, but its ${tracking} changed, so its config and plans stayed.`,
   };
 }
 
@@ -234,46 +281,81 @@ export async function keepsBaseTracking(
   return sameRemote(await baseTracking(git, request), binding);
 }
 
+/**
+ * why the branch no longer tracks what `tracked` recorded before the switch, or nothing while it does. with `gone`, its
+ * upstream must also still be missing from the remote. one read of the ref gives both, so a branch that goes between two
+ * reads can't pass for one that came back.
+ */
+async function trackingChanged(
+  git: Git,
+  branch: string,
+  tracked: HeadBinding,
+  gone = false,
+): Promise<string | undefined> {
+  if (!sameRemote(await remoteOf(git, branch), tracked)) return remoteChanged;
+
+  const merge = await mergesOf(git, branch);
+
+  const [upstream, track] = (
+    await git(
+      'for-each-ref',
+      '--format=%(upstream)%09%(upstream:track)',
+      `refs/heads/${branch}`,
+    )
+  ).split('\t');
+
+  if (merge !== tracked.merge || upstream !== tracked.upstream)
+    return 'its upstream changed';
+
+  if (gone && track !== '[gone]') return `${branch} is back on its remote`;
+}
+
 export async function deletePullRequestBranch(
   git: Git,
   request: PullRequest,
-  { baseTracking: binding, retained, remote }: MergeCleanup,
+  { baseTracking: binding, retained, tracked }: MergeCleanup,
+  prepared?: () => void,
 ): Promise<string | undefined> {
   const { branch, commit } = request;
+  const tip = await refHead(git, branch);
+
+  // a commit made since the last check keeps the branch, as it does a fresh cleanup's
+  if (tip && tip !== commit)
+    return `${branch}'s last commit isn't the one it merged`;
 
   if (binding)
-    return deleteDirectBranch(git, branch, commit, {
-      approve: async () =>
-        (await keepsBaseTracking(git, request, binding))
-          ? undefined
-          : 'its base tracking changed',
-    });
+    return deleteDirectBranch(
+      git,
+      branch,
+      commit,
+      {
+        approve: async () =>
+          (await keepsBaseTracking(git, request, binding))
+            ? undefined
+            : 'its base tracking changed',
+      },
+      prepared,
+    );
 
+  const approve = async () =>
+    tracked ? trackingChanged(git, branch, tracked) : remoteChanged;
+
+  if (retained)
+    return deleteDirectBranch(
+      git,
+      branch,
+      commit,
+      { ...retained, approve },
+      prepared,
+    );
+
+  // a head whose upstream was gone goes only while that ref is still absent, which the ref lock checks
   return deleteDirectBranch(
     git,
     branch,
     commit,
-    retained && {
-      ...retained,
-      approve: async () => {
-        const current = await branchRemote(git, branch).catch(
-          (error: unknown) => {
-            // `git remote get-url` exits 2 once the remote's settings are gone
-            if (
-              error !== git.signal?.reason &&
-              (error as { code?: unknown } | null | undefined)?.code === 2
-            )
-              return undefined;
-
-            throw error;
-          },
-        );
-
-        return remote && sameRemote(current, remote)
-          ? undefined
-          : remoteChanged;
-      },
-    },
+    tracked && { upstream: tracked.upstream, approve },
+    prepared,
   );
 }
 
@@ -508,6 +590,96 @@ export async function recheckHead(
 
   if (current && !sameRemote(current, remote)) return remoteChanged;
 }
+
+/** null once the local branch is gone, or why it stays as a symbolic ref to a missing target, which reads as gone. */
+async function localHead(
+  git: Git,
+  branch: string,
+  merged?: string,
+): Promise<string | null | undefined> {
+  const tip = await refHead(git, branch);
+
+  if (tip)
+    return merged && tip !== merged
+      ? `${branch}'s last commit isn't the one it merged`
+      : undefined;
+
+  return (await symbolicTarget(git, branch))
+    ? `${branch} is a symbolic ref`
+    : null;
+}
+
+/**
+ * why a head stays once it no longer tracks `tracked`. one that went since the caller's last read answers as
+ * `localHead` does, since `trackingChanged` finds no upstream on it.
+ */
+async function boundHead(
+  git: Git,
+  branch: string,
+  tracked: HeadBinding,
+  gone = false,
+): Promise<string | null | undefined> {
+  const changed = await trackingChanged(git, branch, tracked, gone);
+
+  if (!changed) return;
+
+  const local = await localHead(git, branch);
+
+  return local === undefined ? changed : local;
+}
+
+/**
+ * fetches the remote of a resumed cleanup's head whose upstream was gone, once its remote, upstream branch and tracking
+ * ref are those recorded before the switch, and returns that record for `goneHead`, or why the head stays, or null when
+ * the local branch went. one gone before or during the fetch needs no remote, even when it fails. a head already seen
+ * gone, or one that base tracking or GitHub's retention covers, has nothing to fetch. it runs before cleanup excludes
+ * peers, so a turn can preempt a slow remote.
+ */
+export async function fetchGoneHead(
+  git: Git,
+  { branch, commit }: PullRequest,
+  { deleted, baseTracking, retained, remote, tracked }: MergeCleanup,
+): Promise<HeadBinding | string | null | undefined> {
+  if (deleted || baseTracking || (retained && remote)) return;
+
+  const before = await localHead(git, branch, commit);
+
+  if (before !== undefined) return before;
+
+  if (!tracked) return remoteChanged;
+
+  const changed = await boundHead(git, branch, tracked);
+
+  if (changed !== undefined) return changed;
+
+  const failed = await fetchRemote(git, '--prune', '--', tracked.name).then(
+    () => undefined,
+    (error: unknown) => {
+      git.signal?.throwIfAborted();
+
+      return { error };
+    },
+  );
+
+  const after = await localHead(git, branch, commit);
+
+  if (after !== undefined) return after;
+
+  if (failed) throw failed.error;
+
+  return tracked;
+}
+
+/**
+ * why a head whose upstream was gone when `fetchGoneHead` fetched `fetched` stays: its remote, upstream branch or
+ * tracking ref changed, or that upstream is back on its remote. null when the local branch went. it reads only local
+ * refs, so cleanup can check it after excluding peers.
+ */
+export const goneHead = (
+  git: Git,
+  { branch }: PullRequest,
+  fetched: HeadBinding,
+) => boundHead(git, branch, fetched, true);
 
 /** GitHub's tip of `name`, null once deleted, and whether an open pr heads it, or nothing for another repository. */
 async function gitHubHead(

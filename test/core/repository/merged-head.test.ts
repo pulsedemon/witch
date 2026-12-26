@@ -478,9 +478,7 @@ for (const left of [0, 1, 'first', 'last'] as const)
         cleanUpMerge(checkout, pr, blocked, { progress }),
       ).finally(() => vi.unstubAllEnvs());
 
-      const lost = !switched
-        ? '#7 merged: stayed on main and pulled. feat/x was already gone; removed plan x.md.'
-        : '#7 merged: switched to main and pulled, deleted branch feat/x, and plan x.md.';
+      const lost = `#7 merged: ${switched ? 'switched to' : 'stayed on'} main and pulled. feat/x was already gone; removed plan x.md.`;
 
       if (recreated) {
         const text = !switched

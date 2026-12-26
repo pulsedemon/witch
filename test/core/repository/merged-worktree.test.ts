@@ -8,6 +8,7 @@ import {
   answering,
   branches,
   idle,
+  interrupt,
   merge,
   merged,
   pullRequest,
@@ -16,7 +17,7 @@ import {
   write,
 } from '../../fixtures/merged.js';
 import { git } from '../../fixtures/git.js';
-import { exists, until } from '../../fixtures/within.js';
+import { exists } from '../../fixtures/within.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
 
 configureGitEnvironment();
@@ -184,45 +185,57 @@ test("a main checkout's cleanup interrupted before the detach keeps detaching on
   assert.equal(await git(checkout, 'rev-parse', 'main'), main);
 });
 
+/** a worktree cleanup interrupted once its detach has moved HEAD, with the hook that held it there gone. */
+async function detachedThenInterrupted(signal: AbortSignal) {
+  const { root, checkout, other, tip } = await merged({}, [], true);
+  await merge(other, 'feat/x');
+  const entered = join(root, 'entered');
+  // the hook runs once the detach has moved HEAD, and holds the switch there
+  await hook(checkout, `touch '${entered}'\nsleep 30`);
+  const progress: MergeCleanup = {};
+  await interrupt(signal, checkout, tip, entered, progress);
+  assert.equal(progress.moved, true);
+  await git(checkout, 'config', '--unset', 'core.hooksPath');
+
+  return { checkout, tip, progress };
+}
+
 for (const moved of [false, true])
-  test(`a worktree cleanup interrupted right after the detach records the move and ${moved ? 'leaves a HEAD moved since alone' : 'finishes on resume'}`, async () => {
-    const { root, checkout, other, tip } = await merged({}, [], true);
-    await merge(other, 'feat/x');
-    const entered = join(root, 'entered');
-    // the hook runs once the detach has moved HEAD, and holds the switch there
-    await hook(checkout, `touch '${entered}'\nsleep 30`);
-    const controller = new AbortController();
-    const progress: MergeCleanup = {};
+  test(`a worktree cleanup interrupted right after the detach records the move and ${moved ? 'leaves a HEAD moved since alone' : 'finishes on resume'}`, async ({
+    signal,
+  }) => {
+    const { checkout, tip, progress } = await detachedThenInterrupted(signal);
 
-    const first = cleanUpMerge(checkout, pullRequest(tip), idle, {
-      signal: controller.signal,
-      progress,
-    });
+    if (moved) await git(checkout, 'switch', '--detach', 'HEAD~1');
 
-    await until('the detach', () => exists(entered), 500);
-    controller.abort();
-    await assert.rejects(first);
-    assert.equal(progress.moved, true);
-    await git(checkout, 'config', '--unset', 'core.hooksPath');
+    const head = await git(checkout, 'rev-parse', 'HEAD');
 
-    if (moved) {
-      await git(checkout, 'switch', '--detach', 'HEAD~1');
+    assert.deepEqual(
+      await cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
+      detached,
+    );
 
-      assert.equal(
-        await cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
-        'changed',
-      );
-
-      assert.deepEqual(await branches(checkout), ['feat/x', 'main']);
-    } else {
-      assert.deepEqual(
-        await cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
-        detached,
-      );
-
-      assert.deepEqual(await branches(checkout), ['main']);
-    }
+    assert.equal(await git(checkout, 'rev-parse', 'HEAD'), head);
+    assert.deepEqual(await branches(checkout), ['main']);
   });
+
+test('a worktree cleanup keeps its detach while the worktree bisects the merged branch at the detached target', async ({
+  signal,
+}) => {
+  const { checkout, tip, progress } = await detachedThenInterrupted(signal);
+  const target = await git(checkout, 'rev-parse', 'HEAD');
+  // the state a bisect of feat/x leaves when the next commit it tests is the detached target
+  await git(checkout, 'switch', 'feat/x');
+  await git(checkout, 'bisect', 'start');
+  await git(checkout, 'switch', '--detach', target);
+
+  assert.equal(
+    await cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
+    'changed',
+  );
+
+  assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+});
 
 for (const code of [0, 1])
   test(`a post-checkout hook that leaves a worktree on another branch at the target, exiting ${code}, stops the cleanup`, async () => {

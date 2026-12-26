@@ -961,21 +961,10 @@ test('a branch committed to after the tip check stays, and so does its plan', as
 
   await execute('chmod', ['+x', join(hooks, 'post-checkout')]);
 
-  await assert.rejects(
-    cleanUpMerge(checkout, pullRequest(tip), idle),
-    (error) => {
-      const message = (error as Error).message;
-
-      assert.ok(
-        message.startsWith(
-          "#7 merged: switched to main, but feat/x wasn't deleted",
-        ),
-        message,
-      );
-
-      return true;
-    },
-  );
+  assert.deepEqual(await cleanUpMerge(checkout, pullRequest(tip), idle), {
+    text: "#7 merged: switched to main, but feat/x's last commit isn't the one it merged, so it stays.",
+    cleaned: false,
+  });
 
   assert.equal(await git(checkout, 'rev-parse', 'feat/x^'), tip);
   assert.ok(await exists(join(plans(checkout), 'x.md')));
@@ -1024,6 +1013,51 @@ test('a switch whose post-checkout hook fails after moving the checkout still fi
 
   assert.deepEqual(await branches(checkout), ['main']);
 });
+
+for (const replacement of [false, true])
+  test(`a head a post-checkout hook deleted is already gone${replacement ? ', and an upstream the hook gave its name keeps its config and plan' : ', so its config and plan go'}`, async () => {
+    const { checkout, other, tip } = await merged();
+    const plan = join(plans(checkout), 'x.md');
+    const hook = join(checkout, '.git/hooks/post-checkout');
+    await merge(other, 'feat/x');
+    await write(plan, 'git switch -c feat/x\n');
+
+    await write(
+      hook,
+      `#!/bin/sh
+[ "$(git branch --show-current)" = main ] || exit 0
+git branch -D feat/x >/dev/null
+${replacement ? 'git config branch.feat/x.remote origin\ngit config branch.feat/x.merge refs/heads/main\n' : ''}`,
+    );
+
+    await chmod(hook, 0o755);
+
+    assert.deepEqual(
+      await cleanUpMerge(checkout, pullRequest(tip), idle),
+      replacement
+        ? {
+            text: '#7 merged: switched to main. feat/x was already gone, but its head upstream changed, so its config and plans stayed.',
+            cleaned: false,
+          }
+        : {
+            text: '#7 merged: switched to main and pulled. feat/x was already gone; removed plan x.md.',
+            cleaned: true,
+          },
+    );
+
+    assert.deepEqual(await branches(checkout), ['main']);
+    assert.equal(await exists(plan), replacement);
+
+    if (replacement)
+      assert.equal(
+        await git(checkout, 'config', 'branch.feat/x.merge'),
+        'refs/heads/main',
+      );
+    else
+      await assert.rejects(git(checkout, 'config', 'branch.feat/x.merge'), {
+        code: 1,
+      });
+  });
 
 test('a base and a merged branch named like options are switched to and deleted', async () => {
   const { checkout, other, tip } = await merged();

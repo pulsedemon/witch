@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdir, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { cleanUpMerge } from '../../src/core/repository/merged.js';
+import type { MergeCleanup } from '../../src/core/repository/merged.js';
 import type { PullRequest } from '../../src/core/repository/pull-requests.js';
 import { quote } from '../../src/shell.js';
 import { git, identity } from './git.js';
 import { execute } from './merged-environment.js';
 import { scratch } from './scratch.js';
+import { eventually, exists } from './within.js';
 
 export function refreshStep(args: string[]) {
   if (args[0] === 'install') {
@@ -255,6 +258,63 @@ export const pullRequest = (tip: string): PullRequest => ({
 });
 
 export const idle = async () => false;
+
+/** a cleanup attempt that switches to the base and stops at the tracked edit a post-checkout hook leaves there, then clears it. */
+export async function editAfterSwitch(
+  checkout: string,
+  request: PullRequest,
+  progress: MergeCleanup,
+) {
+  const hook = join(checkout, '.git/hooks/post-checkout');
+  await write(hook, '#!/bin/sh\necho edit >> .gitignore\n');
+  await chmod(hook, 0o755);
+
+  assert.equal(
+    await cleanUpMerge(checkout, request, idle, { progress }),
+    'edited',
+  );
+
+  await rm(hook);
+  await git(checkout, 'restore', '.gitignore');
+}
+
+/** runs a cleanup attempt with `progress`, aborts it once `marker` exists, and checks that the abort stopped it. */
+export async function interrupt(
+  signal: AbortSignal,
+  checkout: string,
+  tip: string,
+  marker: string,
+  progress: MergeCleanup,
+) {
+  const controller = new AbortController();
+  let settled = false;
+
+  // observed from the start, so a cleanup that settles before the held command ends the wait
+  const outcome = cleanUpMerge(checkout, pullRequest(tip), idle, {
+    signal: controller.signal,
+    progress,
+  })
+    .then(
+      (result) => ({ result }),
+      (error: unknown) => ({ error }),
+    )
+    .finally(() => void (settled = true));
+
+  try {
+    await eventually(
+      signal,
+      'the held command',
+      () => settled || exists(marker),
+    );
+  } finally {
+    controller.abort();
+  }
+
+  const stopped = await outcome;
+  assert.ok('error' in stopped, 'the cleanup finished instead of stopping');
+  // cleanup tells its own cancellation from a failure by identity, so an equal error would not do
+  assert.equal(stopped.error, controller.signal.reason);
+}
 
 export async function mergedOrigin(
   root: string,

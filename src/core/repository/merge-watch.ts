@@ -7,6 +7,7 @@ import {
   retryRefresh,
 } from './install-refresh.js';
 import { peerTurnIn } from './merged.js';
+import { resumable } from './merged-switch.js';
 import type { MergeCleanup } from './merged.js';
 import type { Repository, RepositoryWatch } from './repository.js';
 import type { PullRequest } from './pull-requests.js';
@@ -302,7 +303,7 @@ export function watchMerges(
 
           if (work.progress.install?.built) clearDeleted();
         } else if (acted === 'changed' || acted === 'edited') {
-          if (work.progress.baseTracking) merge.continuation = work;
+          if (resumable(work.progress)) merge.continuation = work;
 
           deferred(acted === 'edited' ? editedState : changedState);
 

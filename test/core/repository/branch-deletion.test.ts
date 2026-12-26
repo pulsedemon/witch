@@ -155,3 +155,17 @@ test('a config larger than the command buffer still lets a checked branch go', a
 
   assert.equal(await git(checkout, 'branch', '--list', 'feat/x'), '');
 });
+
+test('a branch a commit moved past stays, and its deletion fails', async () => {
+  const { checkout, tip } = await merged();
+  await git(checkout, 'commit', '--allow-empty', '-m', 'later');
+  const later = await git(checkout, 'rev-parse', 'HEAD');
+  await git(checkout, 'switch', 'main');
+
+  await assert.rejects(
+    deleteDirectBranch(gitIn(checkout), 'feat/x', tip),
+    /cannot lock ref 'refs\/heads\/feat\/x'/,
+  );
+
+  assert.equal(await git(checkout, 'rev-parse', 'feat/x'), later);
+});

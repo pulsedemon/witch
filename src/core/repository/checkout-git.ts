@@ -129,6 +129,8 @@ export function isFetchRefConflict(error: unknown): boolean {
 
 export interface CheckoutProgress {
   phase?: 'published' | 'checking' | 'unconfirmed';
+  /** the commit the ref moved to, which `phase` stops showing once the post-merge hook runs. a retry can plan another `target`. */
+  published?: string;
   head?: string;
   target?: string;
   done?: boolean;
@@ -795,6 +797,7 @@ async function advanceCheckout(
     const published = () => {
       outcome = 'committed';
       progress.phase = 'published';
+      progress.published = next;
     };
 
     await writeFile(lock, '', { flag: 'wx' }).catch(
