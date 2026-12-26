@@ -85,6 +85,146 @@ for (const order of ['before', 'after', 'missing after']) {
   });
 }
 
+for (const [later, title] of [
+  ['empty', 'a second omission keeps the original deadline'],
+  ['listing', 'a listing before the deadline cancels it'],
+] as const)
+  test(`a started brew missing from Claude's list: ${title}`, () => {
+    const { commands, receive, events } = shellCommands();
+    const task = { task_id: 'shell', run_id: '2' };
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+    try {
+      receive({
+        ...task,
+        subtype: 'task_started',
+        task_type: 'local_bash',
+        description: 'build',
+        is_backgrounded: true,
+      });
+
+      receive({ subtype: 'background_tasks_changed', tasks: [] });
+      vi.advanceTimersByTime(5_000);
+      // a never-listed command stays running for every gate until its omission deadline
+      assert.equal(commands.backgroundRunning(), true);
+
+      receive({
+        subtype: 'background_tasks_changed',
+        tasks:
+          later === 'empty'
+            ? []
+            : [{ ...task, task_type: 'local_bash', description: 'build' }],
+      });
+
+      vi.advanceTimersByTime(4_999);
+      assert.equal(commands.backgroundRunning(false), true);
+      // a listing must cancel the deadline rather than restart it
+      vi.advanceTimersByTime(later === 'empty' ? 1 : 10_000);
+      assert.equal(commands.backgroundRunning(false), later !== 'empty');
+
+      assert.deepEqual(
+        events.flatMap((event) =>
+          event.type === 'command'
+            ? [event.command.awaitingExit ? 'waiting' : event.command.status]
+            : [],
+        ),
+        { empty: ['running', 'failed'], listing: ['running'] }[later],
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+for (const blank of [false, true])
+  test(`a started brew missing from Claude's list ${blank ? 'shows the generic failure, not a blank detail, at the deadline' : 'keeps the failure summary Claude reports before the deadline'}`, () => {
+    const { receive, events } = shellCommands();
+    const task = { task_id: 'shell', run_id: '2' };
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+    try {
+      receive({
+        ...task,
+        subtype: 'task_started',
+        task_type: 'local_bash',
+        description: 'build',
+        is_backgrounded: true,
+      });
+
+      receive({ subtype: 'background_tasks_changed', tasks: [] });
+
+      if (blank) {
+        vi.advanceTimersByTime(5_000);
+
+        receive({
+          ...task,
+          subtype: 'task_updated',
+          patch: { status: 'failed', error: '  ' },
+        });
+
+        // a blank detail waits for the summary like a missing one, until the omission's original deadline
+        vi.advanceTimersByTime(4_999);
+
+        assert.ok(
+          !events.some(
+            (event) =>
+              event.type === 'command' && event.command.status === 'failed',
+          ),
+        );
+
+        vi.advanceTimersByTime(1);
+      } else
+        receive({
+          ...task,
+          subtype: 'task_notification',
+          status: 'failed',
+          summary: 'Build failed (exit code 2)',
+        });
+
+      const end = events.at(-1);
+      assert.ok(end?.type === 'command');
+      assert.equal(end.command.status, 'failed');
+
+      assert.equal(
+        end.command.error,
+        blank
+          ? 'Claude reported that the command failed.'
+          : 'Build failed (exit code 2)',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+test("a stale run's listing doesn't hide the current run's drop from Claude's list", () => {
+  const { receive, events } = shellCommands();
+
+  const listing = (run_id: string) => ({
+    subtype: 'background_tasks_changed',
+    tasks: [
+      {
+        task_id: 'shell',
+        run_id,
+        task_type: 'local_bash',
+        description: 'build',
+      },
+    ],
+  });
+
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+  try {
+    receive(listing('2'));
+    receive(listing('1'));
+
+    assert.partialDeepStrictEqual(events.at(-1), {
+      type: 'command',
+      command: { status: 'running', awaitingExit: true },
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 for (const order of ['before', 'after'])
   test(`a brew's failure summary shows when its notification comes ${order} list removal`, () => {
     const { receive, events } = shellCommands();
@@ -503,7 +643,7 @@ test("Claude's subagent tasks report their parent, run and how they finished, it
   }
 });
 
-test("Claude's background shells are commands from when the live set lists them, whether started there or moved there, until their notification, and neither foreground shells nor agents are", async () => {
+test("Claude's listed background shells, whether started there or moved there, stay commands until their notification, a failed update first starting the wait for its summary, and neither foreground shells nor agents are", async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   const startedAt = Date.now();
   const events: AgentEvent[] = [];

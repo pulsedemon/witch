@@ -32,7 +32,7 @@ import type {
 const exitNotificationMs = 5 * terminateGraceMs;
 
 const missingExit =
-  'Claude dropped the command from its background list without reporting its exit.';
+  'Claude left the command out of its background list without reporting its exit.';
 
 const reportedFailure = 'Claude reported that the command failed.';
 
@@ -55,7 +55,10 @@ interface Command {
   description: string;
   background: boolean;
   listed: boolean;
+  /** failed marks a failed update without detail, which waits for the notification's summary. */
   exitWait?: { timer: NodeJS.Timeout; failed: boolean };
+  /** a list can precede the start it omits, so a never-listed command stays running until this deadline. */
+  unlisted?: NodeJS.Timeout;
   status: TaskStatus;
   startedAt: number;
   familiars: FamiliarSlot[];
@@ -133,8 +136,6 @@ export class ClaudeCommands {
       for (const task of message.tasks) {
         if (task.task_type !== 'local_bash') continue;
 
-        listed.add(task.task_id);
-
         const entry = this.start({
           id: task.task_id,
           run: task.run_id,
@@ -143,8 +144,13 @@ export class ClaudeCommands {
           background: true,
         });
 
+        // a stale run's listing must not hide the current run's omission
+        if (entry) listed.add(task.task_id);
+
         if (entry && !entry.exitWait?.failed) {
           entry.listed = true;
+          clearTimeout(entry.unlisted);
+          entry.unlisted = undefined;
 
           if (entry.exitWait) {
             clearTimeout(entry.exitWait.timer);
@@ -154,14 +160,18 @@ export class ClaudeCommands {
         }
       }
 
-      for (const entry of this.entries.values())
-        if (entry.listed && !listed.has(entry.id)) {
-          entry.listed = false;
+      for (const entry of this.entries.values()) {
+        if (!entry.background || listed.has(entry.id)) continue;
 
-          // Claude can report the exit after dropping the command from the list.
-          if (entry.status === 'running' && !entry.exitWait)
-            this.awaitExit(entry, false);
-        }
+        const dropped = entry.listed;
+        entry.listed = false;
+
+        if (entry.status !== 'running' || entry.exitWait) continue;
+
+        // Claude can report the exit after dropping the command from the list.
+        if (dropped) this.awaitExit(entry, false);
+        else entry.unlisted ??= this.exitDeadline(entry);
+      }
     } else if (
       message.subtype === 'task_updated' ||
       message.subtype === 'task_notification'
@@ -239,26 +249,38 @@ export class ClaudeCommands {
     }
   }
 
-  /** ends the command as failed if Claude reports no exit within the deadline. */
   private awaitExit(entry: Command, failed: boolean): void {
-    const timer = setTimeout(() => {
+    // a never-listed command keeps its omission deadline
+    const timer = entry.unlisted ?? this.exitDeadline(entry);
+    entry.unlisted = undefined;
+    entry.exitWait = { timer, failed };
+    this.publish(entry);
+  }
+
+  /** ends the command as failed if Claude reports no exit within the deadline. */
+  private exitDeadline(entry: Command): NodeJS.Timeout {
+    return this.deadline(() =>
+      this.end(
+        entry,
+        'failed',
+        false,
+        entry.exitWait?.failed ? undefined : missingExit,
+        !entry.exitWait?.failed,
+      ),
+    );
+  }
+
+  /** the timer runs outside the adapter's read loop, so a failure in it aborts the session. */
+  private deadline(expire: () => void): NodeJS.Timeout {
+    return setTimeout(() => {
       try {
-        this.end(
-          entry,
-          'failed',
-          false,
-          entry.exitWait?.failed ? undefined : missingExit,
-        );
+        expire();
       } catch (cause) {
-        // the timer runs outside the adapter's read loop.
         if (!this.processes?.abort) throw cause;
 
         this.processes.abort.abort(new Error(errorMessage(cause), { cause }));
       }
     }, exitNotificationMs).unref();
-
-    entry.exitWait = { timer, failed };
-    this.publish(entry);
   }
 
   private late(entry: Command, run: string | undefined): boolean {
@@ -331,6 +353,8 @@ export class ClaudeCommands {
     status: Exclude<TaskStatus, 'running'>,
     zeroExit = false,
     detail?: string,
+    /** a deadline ended it with no exit report from Claude. */
+    timedOut = false,
   ): void {
     if (entry.status !== 'running') {
       if (status === 'failed')
@@ -352,9 +376,11 @@ export class ClaudeCommands {
       status = 'failed';
     }
 
-    const error = status === 'failed' ? detail : undefined;
+    const error = status === 'failed' && detail?.trim() ? detail : undefined;
     clearTimeout(entry.exitWait?.timer);
+    clearTimeout(entry.unlisted);
     entry.exitWait = undefined;
+    entry.unlisted = undefined;
     entry.status = status;
 
     const failure = [
@@ -371,7 +397,7 @@ export class ClaudeCommands {
             status === 'completed' && !zeroExit ? 'failed' : status,
             failure,
           );
-      } else if (error === missingExit) familiar.end('stopped');
+      } else if (timedOut) familiar.end('stopped');
       else familiar.end(status, detail);
     }
 
