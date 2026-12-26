@@ -738,29 +738,25 @@ function unknown(error: unknown) {
   );
 }
 
-/** the doorbell's stats once it is a regular file, which is all a host can watch without FSEvents. any other entry leaves the host on timed scans. */
-async function readyDoorbell(path: string): Promise<Stats | undefined> {
-  try {
-    // O_NONBLOCK keeps a planted FIFO from holding the open
-    const bell = await files.open(
+/** the doorbell held open once it is a regular file, which is all a host can watch without FSEvents. any other entry leaves the host on timed scans. */
+async function openDoorbell(path: string): Promise<FileHandle | undefined> {
+  // O_NONBLOCK keeps a planted FIFO from holding the open
+  const bell = await files
+    .open(
       path,
       constants.O_CREAT |
         constants.O_RDONLY |
         constants.O_NONBLOCK |
         constants.O_NOFOLLOW,
       0o600,
-    );
+    )
+    .catch(() => undefined);
 
-    try {
-      const stats = await bell.stat();
+  if (!bell) return;
 
-      return stats.isFile() ? stats : undefined;
-    } finally {
-      await bell.close();
-    }
-  } catch {
-    return undefined;
-  }
+  if ((await bell.stat().catch(() => undefined))?.isFile()) return bell;
+
+  await bell.close().catch(() => {});
 }
 
 /** reads when a client rings the doorbell, on handler settlement and at exchange expiry, with periodic scans in case a watch misses an event. */
@@ -800,15 +796,13 @@ export class ControlHost {
     private readonly arbitrated = false,
     private readonly concurrent?: (request: ControlRequest) => boolean | string,
     private readonly slow?: (timing: ControlTiming) => void,
-    watching = false,
+    private readonly bell?: FileHandle,
   ) {
-    if (watching)
+    if (bell)
       try {
-        // closing a directory watch blocks the loop on macOS until FSEvents reschedules its stream, so the host watches a file
-        this.watcher = watch(
-          join(directory, doorbell),
-          { persistent: false },
-          () => this.poll('change'),
+        // closing a directory watch blocks the loop on macOS until FSEvents reschedules its stream, so the host watches a file. its descriptor names the file checked at open, even if the entry is swapped.
+        this.watcher = watch(`/dev/fd/${bell.fd}`, { persistent: false }, () =>
+          this.poll('change'),
         );
 
         // Node has already closed an errored watcher
@@ -848,10 +842,8 @@ export class ControlHost {
       });
 
     const root = await files.realpath(directory);
-    const path = join(root, doorbell);
-    const bell = await readyDoorbell(path);
 
-    const host = new ControlHost(
+    return new ControlHost(
       root,
       handle,
       failed,
@@ -859,19 +851,8 @@ export class ControlHost {
       arbitrated,
       concurrent,
       slow,
-      bell !== undefined,
+      await openDoorbell(join(root, doorbell)),
     );
-
-    // a directory swapped in after the check would put the watch back on FSEvents
-    if (
-      bell &&
-      !sameFile(bell, await files.lstat(path).catch(() => undefined))
-    ) {
-      host.watcher?.close();
-      host.watcher = undefined;
-    }
-
-    return host;
   }
 
   /** an event-loop sample, so a slow exchange's record measures the loop from close to when its request was written. */
@@ -892,6 +873,7 @@ export class ControlHost {
     this.closed = true;
     this.watcher?.close();
     clearTimeout(this.timer);
+    await this.bell?.close();
     await this.drain();
   }
 

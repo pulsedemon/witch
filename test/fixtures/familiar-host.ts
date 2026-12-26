@@ -8,6 +8,18 @@ import { ControlHost } from '../../src/persistence/control.js';
 // the coordination fixture intercepts ControlHost.open to register each inbox.
 const openHost = ControlHost.open;
 
+/** the host watches its doorbell through the path of the descriptor it holds open. */
+function namesFile(path: string, file: string): boolean {
+  const fd = /^\/dev\/fd\/(\d+)$/.exec(path)?.[1];
+
+  if (!fd) return false;
+
+  const held = fs.fstatSync(Number(fd));
+  const named = fs.statSync(file);
+
+  return held.dev === named.dev && held.ino === named.ino;
+}
+
 /** signal inbox writes directly, by replacing the host's doorbell watch with an emitter the test fires. */
 export async function openFamiliarHost(
   ...args: Parameters<typeof ControlHost.open>
@@ -25,7 +37,7 @@ export async function openFamiliarHost(
     options: fs.WatchOptionsWithStringEncoding,
     listener: fs.WatchListener<string>,
   ) => {
-    if (path !== bell) return watch(path, options, listener);
+    if (!namesFile(path, bell)) return watch(path, options, listener);
 
     return watcher.on('change', listener);
   }) as typeof fs.watch);

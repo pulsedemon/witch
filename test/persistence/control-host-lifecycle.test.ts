@@ -845,7 +845,7 @@ test('a read finishing during backoff leaves only the retry timer', async () => 
   });
 });
 
-test('a host watches its doorbell file and no directory', async () => {
+test('a host watches its open doorbell file and no directory', async () => {
   const bound = await binding();
   const watched: string[] = [];
   const original = fs.watch;
@@ -868,9 +868,15 @@ test('a host watches its doorbell file and no directory', async () => {
   const { host } = await countingHost(bound);
 
   try {
-    const doorbell = join(await files.realpath(bound.directory), 'doorbell');
-    assert.deepEqual(watched, [doorbell]);
-    assert.ok((await files.lstat(doorbell)).isFile());
+    const doorbell = await files.lstat(
+      join(await files.realpath(bound.directory), 'doorbell'),
+    );
+
+    assert.ok(doorbell.isFile());
+    assert.equal(watched.length, 1);
+    assert.match(watched[0]!, /^\/dev\/fd\/\d+$/);
+    const held = fs.fstatSync(Number(watched[0]!.split('/').at(-1)));
+    assert.deepEqual([held.dev, held.ino], [doorbell.dev, doorbell.ino]);
   } finally {
     await host.close();
   }
@@ -906,26 +912,20 @@ for (const planted of ['directory', 'symlink'] as const)
     }
   });
 
-test('a doorbell replaced by a directory as the watch starts is unwatched', async () => {
+test('a doorbell swapped for a directory as the watch starts is still watched as a file', async () => {
   const bound = await binding();
   const bell = join(await files.realpath(bound.directory), 'doorbell');
   const original = fs.watch;
-  let closes = 0;
+  const regular: boolean[] = [];
 
   vi.spyOn(fs, 'watch').mockImplementation(((
     ...args: Parameters<typeof fs.watch>
   ) => {
     fs.rmSync(bell);
     fs.mkdirSync(bell);
-    const watcher = original(...args);
-    const close = watcher.close.bind(watcher);
+    regular.push(fs.statSync(String(args[0])).isFile());
 
-    watcher.close = () => {
-      closes++;
-      close();
-    };
-
-    return watcher;
+    return original(...args);
   }) as typeof fs.watch);
 
   syncBuiltinESMExports();
@@ -938,8 +938,8 @@ test('a doorbell replaced by a directory as the watch starts is unwatched', asyn
   const { host } = await countingHost(bound);
 
   try {
-    assert.equal(closes, 1);
-    assert.equal(host['watcher'], undefined);
+    assert.deepEqual(regular, [true]);
+    assert.ok(host['watcher']);
   } finally {
     await host.close();
   }
