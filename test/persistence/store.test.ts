@@ -923,17 +923,44 @@ test('a peer answer usage append that writes part of its records fails', async (
 test('a FIFO at the prompt history fails the append instead of holding it', async () => {
   const root = await scratch('witch-append-fifo-');
   const store = await StateStore.open(root);
-  execFileSync('/usr/bin/mkfifo', [join(root, 'prompts.jsonl')]);
+  const fifo = join(root, 'prompts.jsonl');
+  execFileSync('/usr/bin/mkfifo', [fifo]);
+  const append = store.addPrompt(root, 'hello');
 
-  await assert.rejects(
-    within(store.addPrompt(root, 'hello'), 3000, 'the prompt append'),
-    (error: NodeJS.ErrnoException) => error.code === 'ENXIO',
-  );
+  try {
+    await assert.rejects(
+      within(append, 3000, 'the prompt append'),
+      (error: NodeJS.ErrnoException) => error.code === 'ENXIO',
+    );
+  } finally {
+    // a reader frees an open that still blocks, so a regression can't hold the worker
+    const reader = await files.open(
+      fifo,
+      constants.O_RDONLY | constants.O_NONBLOCK,
+    );
+
+    await append.catch(() => {});
+    await reader.close();
+  }
 });
 
-test('an append to a directory at the prompt history is rejected', async () => {
-  const root = await scratch('witch-append-directory-');
+test('an append to a FIFO with a reader is rejected as not a regular file', async () => {
+  const root = await scratch('witch-append-reader-');
   const store = await StateStore.open(root);
-  await files.mkdir(join(root, 'prompts.jsonl'));
-  await assert.rejects(store.addPrompt(root, 'hello'), /EISDIR|not a regular/);
+  const fifo = join(root, 'prompts.jsonl');
+  execFileSync('/usr/bin/mkfifo', [fifo]);
+
+  const reader = await files.open(
+    fifo,
+    constants.O_RDONLY | constants.O_NONBLOCK,
+  );
+
+  try {
+    await assert.rejects(
+      within(store.addPrompt(root, 'hello'), 3000, 'the prompt append'),
+      /prompts\.jsonl is not a regular file/,
+    );
+  } finally {
+    await reader.close();
+  }
 });
