@@ -483,12 +483,14 @@ function idleStatus(phase: Phase, background: boolean): string {
   return phase === 'idle' && background ? 'background' : phase;
 }
 
-/** named tasks belong to a project; GitHub issue and pr routes share one number. */
+export const referenceFormats =
+  'a full GitHub issue or pr URL, github:owner/repo#n, or task:<name>';
+
+/** named tasks belong to a project. GitHub issue and pr routes share one number. */
 export function taskReference(reference: string, project: string): string {
   const found = claimReference(reference, project);
 
-  if (found === undefined)
-    throw new Error('Use a full GitHub issue or pr URL, or task:<name>.');
+  if (found === undefined) throw new Error(`Use ${referenceFormats}.`);
 
   return found;
 }
@@ -501,15 +503,25 @@ export function claimReference(
   const value = reference.trim();
 
   if (value.startsWith('task:')) {
-    const name = value.slice(5).trim().replace(/\s+/g, ' ').toLowerCase();
-    // accepts the stored form `--claim` and `--peers` print back without qualifying it twice
+    const typed = value.slice(5).trim().toLowerCase();
+    // the stored form `--claim` and `--peers` print carries the exact key, which isn't qualified twice; matching the
+    // key again after collapsing spaces keeps the reading earlier builds gave a typed name
     const qualified = `${project.toLowerCase()}:`;
+    const exact = typed.startsWith(qualified);
 
-    const own = name.startsWith(qualified)
-      ? name.slice(qualified.length)
-      : name;
+    const name = (exact ? typed.slice(qualified.length) : typed).replace(
+      /\s+/g,
+      ' ',
+    );
+
+    const own =
+      !exact && name.startsWith(qualified)
+        ? name.slice(qualified.length)
+        : name;
 
     if (own) return `task:${project}:${own}`;
+  } else if (value.startsWith('github:')) {
+    if (githubReference(value)) return value.toLowerCase();
   } else {
     try {
       const url = new URL(value);
@@ -541,20 +553,33 @@ export function referenceLabel(reference: string, project: string): string {
   return reference.replace(`task:${project}:`, 'task:');
 }
 
-/** a claim's stored `reference` in a form `taskReference` accepts again. */
-export function referenceInput(reference: string, project: string): string {
-  const issue = githubReference(reference);
+/**
+ * `reference` in a form every Witch accepts: a `github:` reference as its URL, anything else as given. Witches from
+ * before compact references still read the same records and answer the same CLI.
+ */
+export function referenceInput(reference: string): string {
+  const issue = githubReference(reference.trim());
 
-  return issue
-    ? `https://github.com/${issue.repository}/issues/${issue.number}`
-    : referenceLabel(reference, project);
+  if (!issue) return reference;
+
+  const segments = issue.repository.split('/');
+
+  // URL parsing drops a `.` or `..` segment; `claimReference` decodes an escaped slash only after parsing
+  const path = segments.some((segment) => /^\.\.?$/.test(segment))
+    ? segments.join('%2F')
+    : issue.repository;
+
+  return `https://github.com/${path}/issues/${issue.number}`;
 }
 
-/** the parts of a `github:owner/repo#n` reference, which `taskReference` writes. */
+/**
+ * the parts of a `github:owner/repo#n` reference, which `taskReference` writes. it accepts every key a URL can
+ * produce, dot-named segments included, so each saved claim reference can be typed back.
+ */
 export function githubReference(
   reference: string,
 ): { repository: string; number: string } | undefined {
-  const match = /^github:([^#]+)#(\d+)$/.exec(reference);
+  const match = /^github:([\w.-]+\/[\w.-]+)#([1-9]\d*)$/.exec(reference);
 
   return match ? { repository: match[1]!, number: match[2]! } : undefined;
 }

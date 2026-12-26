@@ -120,7 +120,7 @@ The CLI tests, the [desktop CLI test](test/cli/cli-desktop.test.ts) included, sh
 
 The [suite gate](test/fixtures/suite-gate.ts) keeps overlapping runs from overloading the machine and failing timing-sensitive tests. Its file cutoff is the smaller of the configured worker limit and a per-platform cap the gate sets.
 
-An independent one-shot run that selects more files than the cutoff prints a message and waits while another process of yours holds the same gate, even in another checkout. Watch runs and runs at or below the cutoff never wait. If a run holds the gate, any runs its tests start also skip the gate.
+An independent one-shot run that selects more files than the cutoff prints a message and waits while another process of yours holds the same gate, even in another checkout. On the default gate it also waits for runs that queued earlier, through a directory beside the gate's lock file in `/tmp`. Runs from a checkout that predates that queue, and runs on a gate that `WITCH_TEST_SUITE_GATE` names, take a free gate in no particular order. Watch runs and runs at or below the cutoff never wait. If a run holds the gate, any runs its tests start also skip the gate.
 
 Run a file or one of its named tests with Vitest:
 
