@@ -883,13 +883,9 @@ export class ControlHost {
   async close(): Promise<void> {
     this.closed = true;
     this.watcher?.close();
+    void this.bell?.close().catch(() => {});
     clearTimeout(this.timer);
-
-    try {
-      await this.drain();
-    } finally {
-      await this.bell?.close().catch(() => {});
-    }
+    await this.drain();
   }
 
   private poll(cause: PassCause): void {
