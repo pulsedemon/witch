@@ -378,6 +378,7 @@ export class PullRequestRepair {
   private readonly noticed = new Set<string>();
   /** the stalled repairs reported, by conversation, conflicting head and base, and checkout commit. */
   private readonly stalls = new Set<string>();
+  private readonly closing = new AbortController();
   private executing?: Repair;
   private revoked?: Repair;
   /** the repair's pre-push /review, which its binding guard follows through the continuation turn. */
@@ -387,6 +388,11 @@ export class PullRequestRepair {
 
   setRefresh(refresh: (() => Promise<void>) | undefined): void {
     this.refresh = refresh;
+  }
+
+  /** releases a fresh read still waiting on GitHub, since shutdown waits for the drain that awaits it. */
+  close(): void {
+    this.closing.abort();
   }
 
   setLive(live: LiveReads): void {
@@ -526,6 +532,13 @@ export class PullRequestRepair {
     return !!this.candidate();
   }
 
+  /** a repair turn is waiting, which review feedback gives way to. a stall's notice holds nothing back. */
+  turnReady(): boolean {
+    const found = this.candidate();
+
+    return !!found && !found.stalled;
+  }
+
   private recheck(record: ConversationRecord, claim: string, id: string) {
     const found = this.candidate();
 
@@ -538,7 +551,7 @@ export class PullRequestRepair {
       return found;
   }
 
-  /** true once its turn was entered or a stalled repair was checked, so the drain retries work its readiness held back. */
+  /** true once its turn was entered. */
   async run(): Promise<boolean> {
     const found = this.candidate();
 
@@ -547,13 +560,18 @@ export class PullRequestRepair {
     const { record, id, stalled } = found;
     let { repair } = found;
 
-    if (stalled) return this.reportStall(record, id, repair, stalled.key);
+    if (stalled) {
+      await this.reportStall(record, id, repair, stalled.key);
+
+      return false;
+    }
 
     let refusal: string | undefined;
 
     try {
       if (!repair.failed) {
-        await this.refresh!();
+        if (!(await this.read())) return false;
+
         const fresh = this.recheck(record, repair.claim, id);
 
         // a stall found by the read reads no ownership, and the next pass reports it
@@ -644,36 +662,50 @@ export class PullRequestRepair {
     id: string,
     repair: Repair,
     key: string,
-  ): Promise<boolean> {
+  ): Promise<void> {
     let failure: string | undefined;
 
     try {
-      await this.refresh!();
+      if (!(await this.read())) return;
     } catch (error) {
       failure = errorMessage(error);
     }
 
-    if (!this.host.ready()) return false;
-
-    if (failure !== undefined) {
-      this.decline(record, repair, failure, [key]);
-
-      return true;
-    }
+    if (!this.host.ready()) return;
 
     const latest = this.candidate();
 
-    // a checkout commit that moved during the read can sit beside the head the read saw before it, so it waits for its own
+    // a result for another conversation or claim is dropped, and a checkout commit that moved during the read can sit
+    // beside the head the read saw before it, so it waits for its own
     if (
-      latest?.record === record &&
-      latest.id === id &&
-      latest.stalled?.key === key
-    ) {
+      latest?.record !== record ||
+      latest.repair.claim !== repair.claim ||
+      latest.id !== id ||
+      latest.stalled?.key !== key
+    )
+      return;
+
+    if (failure !== undefined) this.decline(record, repair, failure, [key]);
+    else {
       this.stalls.add(key);
       this.host.notice(latest.stalled.text);
     }
+  }
 
-    return true;
+  /** false when close released it first. */
+  private async read(): Promise<boolean> {
+    const { signal } = this.closing;
+    const closed = Promise.withResolvers<void>();
+    const release = () => closed.resolve();
+    signal.addEventListener('abort', release, { once: true });
+
+    try {
+      await Promise.race([this.refresh!(), closed.promise]);
+    } finally {
+      signal.removeEventListener('abort', release);
+    }
+
+    return !signal.aborted;
   }
 
   /** `feedback` when a review-feedback batch is asking, which reviews its push with `--expanded-base`. */

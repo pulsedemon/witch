@@ -175,7 +175,7 @@ export class Coordinator {
     ready: () =>
       this.pullRequestHost.ready() &&
       !this.delivery.answerReady() &&
-      !this.repair.ready(),
+      !this.repair.turnReady(),
     save: () => this.save(),
     run: (batch) => this.turns.handleFeedback(batch),
   });
@@ -1094,6 +1094,7 @@ export class Coordinator {
     this.pauses.close();
     this.feedback.close();
     this.merges.close();
+    this.repair.close();
     const stop = { ...options, deadline: stopDeadline() };
     this.cleanupStops.close(stop);
     this.coordination?.attach(undefined);

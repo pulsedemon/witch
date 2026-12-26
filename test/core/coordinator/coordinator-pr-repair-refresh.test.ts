@@ -587,34 +587,34 @@ test("a repair's review and a read from before its push are not reported as a st
   assert.equal(s.repairs().length, 1);
 });
 
-test('a stall observed while a review-feedback admission reads GitHub leaves the feedback to the same drain', async (t) => {
+test('a stall observed while a review-feedback admission reads GitHub neither holds that admission back nor reads again', async (t) => {
   const s = await setup(t);
   s.observe(s.read());
   await s.afterAutomatic(() => s.repairs().length === 1);
-  // the retried admission stops after its read, which is all this needs
-  vi.spyOn(s.x.coordination.reviews, 'owns').mockResolvedValue(false);
+
+  // the admission stops at its ownership check, which is all this needs
+  const owns = vi
+    .spyOn(s.x.coordination.reviews, 'owns')
+    .mockResolvedValue(false);
+
   const source = reviewSource();
   source.pullRequest = { ...s.pullRequest(), mergeable: undefined };
   source.closingIssues = [];
-  const delivery = s.c['delivery'];
-  let drain: Promise<void> | undefined;
-  let feedbackDrain: Promise<void> | undefined;
 
-  vi.spyOn(github, 'readGitHubReviews').mockImplementation(async () => {
-    if (!drain) {
-      drain = delivery.drained;
+  const reads = vi
+    .spyOn(github, 'readGitHubReviews')
+    .mockImplementation(async () => {
       s.observe({ ...s.read(), commit: head(9) });
-    } else feedbackDrain = delivery.drained;
 
-    return structuredClone(source);
-  });
+      return structuredClone(source);
+    });
 
   s.c.feedback.updateRepository(s.read());
   await s.c.feedback.observe(structuredClone(source));
   await s.afterAutomatic(() => s.notices().includes(stalled(head(9))));
   await s.quiet();
-  assert.ok(drain);
-  assert.equal(feedbackDrain, drain);
+  assert.equal(owns.mock.calls.length, 1);
+  assert.equal(reads.mock.calls.length, 1);
 });
 
 /** a conflict repair stopped at its first base tip, with the hold its stop left cleared. */
@@ -679,4 +679,45 @@ test('a checkout commit that moves during the stall read waits for a read of its
   assert.ok(
     !s.notices().some((text) => text.startsWith("Witch didn't repair")),
   );
+});
+
+test('a stall read that fails declines only a stall still current when it ends', async (t) => {
+  const s = await setup(t);
+  await stoppedRepair(s);
+  let reads = 0;
+
+  s.c.repair.setRefresh(async () => {
+    if (reads++ === 0)
+      s.observe({ ...s.read({}, undefined, 'f01'), commit: head(8) });
+
+    throw new Error('GitHub unavailable.');
+  });
+
+  s.observe({ ...s.read({}, undefined, 'f01'), commit: head(9) });
+  await s.quiet();
+  assert.equal(reads, 2);
+
+  assert.deepEqual(
+    s.notices().filter((text) => text.startsWith("Witch didn't repair")),
+    ["Witch didn't repair the conflict on #7: GitHub unavailable."],
+  );
+});
+
+test('closing releases a stall read still waiting on GitHub', async (t) => {
+  const s = await setup(t);
+  await stoppedRepair(s);
+  const reading = Promise.withResolvers<void>();
+
+  s.c.repair.setRefresh(async () => {
+    reading.resolve();
+    await new Promise<never>(() => {});
+  });
+
+  s.observe({ ...s.read({}, undefined, 'f01'), commit: head(9) });
+  await within(reading.promise, 5000, 'stall read');
+  const drained = s.c['delivery'].drained;
+  assert.ok(drained);
+  const closing = s.c.close();
+  await within(drained, 5000, 'drain');
+  await closing;
 });
