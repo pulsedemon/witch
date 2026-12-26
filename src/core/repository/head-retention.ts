@@ -183,25 +183,42 @@ export async function keepReplacement(
   request: PullRequest,
   progress: MergeCleanup,
 ): Promise<{ text: string; cleaned: false } | undefined> {
-  const { baseTracking, deleted, unset } = progress;
+  const { deleted, unset } = progress;
 
-  if (!baseTracking || deleted?.length !== 0) return;
+  if (deleted?.length !== 0) return;
 
   if (await branchPresent(git, request.branch))
     return keepBranch(request, `${request.branch} was recreated`, progress);
 
-  if (
-    unset === undefined &&
-    (await hasBranchConfig(git, request.branch)) &&
-    !(await keepsBaseTracking(git, request, baseTracking))
-  ) {
-    const moved = checkoutMove(request.base, progress);
+  const binding = progress.baseTracking ?? progress.remote;
 
-    return {
-      cleaned: false,
-      text: `#${request.number} merged: ${moved ? `${moved}. ` : ''}${request.branch} was already gone, but its base tracking changed, so its config and plans stayed.`,
-    };
-  }
+  if (
+    !binding ||
+    unset !== undefined ||
+    !(await hasBranchConfig(git, request.branch))
+  )
+    return;
+
+  const current = progress.baseTracking
+    ? await baseTracking(git, request)
+    : await branchRemote(git, request.branch);
+
+  if (sameRemote(current, binding)) return;
+
+  const moved = checkoutMove(request.base, progress);
+  const tracking = progress.baseTracking ? 'base tracking' : 'head remote';
+
+  return {
+    cleaned: false,
+    text: `#${request.number} merged: ${moved ? `${moved}. ` : ''}${request.branch} was already gone, but its ${tracking} changed, so its config and plans stayed.`,
+  };
+}
+
+export function sameRemote(
+  current: BaseTracking | undefined,
+  binding: BaseTracking,
+): boolean {
+  return current?.name === binding.name && current.url === binding.url;
 }
 
 export async function keepsBaseTracking(
@@ -209,9 +226,7 @@ export async function keepsBaseTracking(
   request: PullRequest,
   binding: BaseTracking,
 ): Promise<boolean> {
-  const current = await baseTracking(git, request);
-
-  return current?.name === binding.name && current.url === binding.url;
+  return sameRemote(await baseTracking(git, request), binding);
 }
 
 export async function deletePullRequestBranch(

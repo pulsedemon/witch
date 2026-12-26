@@ -38,6 +38,7 @@ import {
   deleting,
   headRetention,
   keepsBaseTracking,
+  sameRemote,
   keepBranch,
   keepReplacement,
   canPrune,
@@ -446,11 +447,7 @@ async function headRemote(
   delete progress.retained;
   const original = await branchRemote(git, branch, remote).catch(stopped);
 
-  if (
-    progress.remote &&
-    (original?.name !== progress.remote.name ||
-      original.url !== progress.remote.url)
-  )
+  if (progress.remote && !sameRemote(original, progress.remote))
     return {
       eligible: false,
       unread: '',
@@ -483,10 +480,7 @@ async function headRemote(
     const current =
       original && (await branchRemote(git, branch).catch(stopped));
 
-    if (
-      original &&
-      (current?.name !== original.name || current.url !== original.url)
-    ) {
+    if (original && !sameRemote(current, original)) {
       problem = 'its head remote changed during cleanup';
 
       return [];
@@ -866,6 +860,10 @@ async function resumeCheck(
   }
 }
 
+function commonDirectory(git: Git) {
+  return git('rev-parse', '--path-format=absolute', '--git-common-dir');
+}
+
 async function leaveBranch(
   git: Git,
   { gitDir, top }: CheckoutLock,
@@ -883,12 +881,7 @@ async function leaveBranch(
 > {
   const { branch, commit, base } = pullRequest;
   const stopped = stopping(pullRequest, signal);
-
-  const commonDir = await git(
-    'rev-parse',
-    '--path-format=absolute',
-    '--git-common-dir',
-  ).catch(stopped);
+  const commonDir = await commonDirectory(git).catch(stopped);
 
   const remoteName = await configValue(git, `branch.${branch}.remote`).catch(
     stopped,
@@ -1112,29 +1105,16 @@ async function cleanLeft(
     cleaned: false,
   };
 
-  if (!(await branchPresent(git, branch).catch(stopped)))
+  const present = await branchPresent(git, branch).catch(stopped);
+
+  if (!present) {
     progress.deleted ??= [];
-  // 'changed' would rerun this on every repository publish and keep the pull request on the status line
-  else if (progress.deleted)
-    return keepBranch(pullRequest, `${branch} was recreated`);
 
-  if (progress.deleted) {
     if (await blocked()) return;
+  } else {
+    if (progress.deleted)
+      return keepBranch(pullRequest, `${branch} was recreated`);
 
-    const kept = await keepReplacement(git, pullRequest, progress).catch(
-      stopped,
-    );
-
-    if (kept) return kept;
-
-    status = await look();
-
-    if (changed(status)) return 'edited';
-
-    if (status.branch === branch) return held;
-  }
-
-  if (!progress.deleted) {
     // the checkout is still the branch's while it rebases or bisects it, so its cleanup waits for it to come back
     if (await operationIn(gitDir, branch).catch(stopped)) return 'changed';
 
@@ -1155,10 +1135,14 @@ async function cleanLeft(
     );
 
     // an absence a lookup saw is recorded before each peer check, so a branch recreated since stays
-    if ('baseTracking' in remote && remote.reason === null)
+    if (
+      'baseTracking' in remote
+        ? remote.reason === null
+        : !(await branchPresent(git, branch).catch(stopped))
+    )
       progress.deleted = [];
 
-    // again: a turn that started during the fetch changes nothing the status shows
+    // a turn that started during the fetch changes nothing the status shows
     if (await blocked()) return undefined;
 
     if (!progress.deleted && 'baseTracking' in remote && !remote.reason) {
@@ -1171,12 +1155,7 @@ async function cleanLeft(
       if (await blocked()) return undefined;
     }
 
-    const common = await git(
-      'rev-parse',
-      '--path-format=absolute',
-      '--git-common-dir',
-    ).catch(stopped);
-
+    const common = await commonDirectory(git).catch(stopped);
     const tip = await refHead(git, branch).catch(stopped);
 
     if (await symbolicTarget(git, branch).catch(stopped))
@@ -1211,7 +1190,6 @@ async function cleanLeft(
         ? line.slice(line.indexOf('\t') + 1)
         : '';
 
-      // the checkout went back onto the branch
       if (holder === top) return 'changed';
 
       if (holder) return held;
@@ -1253,8 +1231,27 @@ async function cleanLeft(
     }
   }
 
-  // an absence is recorded before anything else changes, so a branch of this name that appears later stays
   const gone = !(progress.deleted ??= []).includes(branch);
+
+  if (!present || gone) {
+    if (await branchHeld(git, branch).catch(stopped)) return held;
+
+    const kept = await keepReplacement(git, pullRequest, progress).catch(
+      stopped,
+    );
+
+    if (kept) return kept;
+
+    status = await look();
+
+    if (changed(status)) return 'edited';
+
+    if (status.branch === branch) return held;
+
+    // tracking and status can both finish after the missing ref comes back
+    if (gone && (await branchPresent(git, branch).catch(stopped)))
+      return keepBranch(pullRequest, `${branch} was recreated`);
+  }
 
   const did = (pulled = false) =>
     gone
