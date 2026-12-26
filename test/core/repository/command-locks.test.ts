@@ -28,7 +28,8 @@ import { settled, unlessAborted, written } from '../../fixtures/within.js';
 /**
  * a guard whose cwd holds `probe` logs to `log` the end of its descriptor 3 (`released`), each signal it sends its group
  * before sending it (`stop`), its command's exit (`leader exited`) and its first wait after a membership check that followed that exit
- * (`stayed`). SIGUSR2 fires the guard's deadline after one more run of its repeating stop (`deadline <delay>`).
+ * (`stayed`). SIGUSR2 fires the guard's deadline after one more run of its repeating stop (`deadline <delay>`). it also
+ * writes the environment it started with to `environment`.
  * a launcher whose cwd holds `gate` writes `ready` there and waits until `gate` is removed before it starts the guard.
  */
 vi.mock('../../../src/core/repository/lock-guard.js', async (original) => {
@@ -53,6 +54,7 @@ const note = (line) => {
   } catch {}
 };
 if (probing) {
+  probe.writeFileSync('environment', JSON.stringify(process.env));
   const send = process.kill.bind(process);
   // only a real signal to the group is a stop, not a liveness check of a process
   process.kill = (pid, signal) => {
@@ -606,29 +608,42 @@ test('a release ends the wait for a command run without a stop signal', async ()
   assert.equal(paused.ended, false);
 });
 
-test('a guarded command keeps the loader variables its launcher would lose', async () => {
-  const cwd = await scratch('witch-command-locks-loader-');
+test('a guarded command and its guard get the variables its Perl launcher would act on or lose', async () => {
+  const cwd = await scratch('witch-command-locks-launcher-');
+  await writeFile(join(cwd, 'probe'), '');
 
   const lock = await openLocked(
     join(cwd, 'lock'),
     constants.O_RDWR | constants.O_CREAT,
   );
 
+  // Perl stops at startup on either Perl setting, and macOS strips DYLD_* variables from Perl and sh, so Node reads them
+  const variables = {
+    DYLD_LIBRARY_PATH: '/var/empty',
+    PERL5OPT: '-MWitch::Missing',
+    PERL_UNICODE: 'not-a-valid-mode',
+  };
+
   try {
-    // Perl and sh are system binaries that macOS strips DYLD_* variables from, so Node reads it
     const { stdout } = await runCommand(
       process.execPath,
-      ['-e', 'process.stdout.write(process.env.DYLD_LIBRARY_PATH ?? "unset")'],
+      [
+        '-e',
+        `process.stdout.write(JSON.stringify(Object.fromEntries(${JSON.stringify(Object.keys(variables))}.map((name) => [name, process.env[name]]))))`,
+      ],
       {
         cwd,
         timeout: 0,
         killSignal: 'SIGTERM',
         locks: [lock],
-        env: { ...process.env, DYLD_LIBRARY_PATH: '/var/empty' },
+        env: { ...process.env, ...variables },
       },
     );
 
-    assert.equal(stdout, '/var/empty');
+    assert.deepEqual(JSON.parse(stdout), variables);
+    const guard = JSON.parse(await readFile(join(cwd, 'environment'), 'utf8'));
+    // a runtime that needs a loader variable could not start the guard without it
+    assert.equal(guard.DYLD_LIBRARY_PATH, variables.DYLD_LIBRARY_PATH);
   } finally {
     await lock.close();
   }

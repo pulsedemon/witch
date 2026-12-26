@@ -12,7 +12,7 @@ import {
   stopOptions,
 } from '../../agents/shutdown.js';
 import { membershipQuery, processTable } from '../../persistence/process.js';
-import { lockGuard, orphanLauncher } from './lock-guard.js';
+import { launcherEnv, lockGuard, orphanLauncher } from './lock-guard.js';
 import type { Run } from './repository.js';
 
 const execute = promisify(execFile);
@@ -225,25 +225,13 @@ function cancellableProcess(
   if (guarded && (stopSignal === 'SIGKILL' || stopSignal === 'SIGSTOP'))
     throw new Error(`A command holding locks can't stop with ${stopSignal}.`);
 
-  // the command's preloads must not run in the guard, which would read its JSON argument as a script path, nor in the
-  // Perl launcher, which a missing PERL5OPT module would stop. the guard restores NODE_OPTIONS, PERL5OPT and any
-  // variable named like its envelope from WITCH_GUARD_ENV, off its command line. macOS strips DYLD_* variables when
-  // the launcher starts, so those travel there too
-  const { NODE_OPTIONS, PERL5OPT, WITCH_GUARD_ENV, ...rest } =
-    options.env ?? process.env;
-
-  const loader = Object.fromEntries(
-    Object.entries(rest).filter(([name]) => name.startsWith('DYLD_')),
-  );
+  // the command's preloads must not run in the guard, which would read its JSON argument as a script path. the guard
+  // restores NODE_OPTIONS, and any variable named like its envelope, from WITCH_GUARD_ENV, off its command line
+  const { NODE_OPTIONS, WITCH_GUARD_ENV, ...rest } = options.env ?? process.env;
 
   const guardEnv = {
     ...rest,
-    WITCH_GUARD_ENV: JSON.stringify({
-      NODE_OPTIONS,
-      PERL5OPT,
-      WITCH_GUARD_ENV,
-      ...loader,
-    }),
+    WITCH_GUARD_ENV: JSON.stringify({ NODE_OPTIONS, WITCH_GUARD_ENV }),
   };
 
   const descriptors = [
@@ -270,7 +258,7 @@ function cancellableProcess(
         ],
         {
           cwd: options.cwd,
-          env: guardEnv,
+          env: launcherEnv(guardEnv),
           detached: true,
           // the fourth pipe carries stop names to the guard, and its pid and its command's exit, timeout and result back
           stdio: ['ignore', 'pipe', 'pipe', 'pipe', ...descriptors],

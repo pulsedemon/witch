@@ -27,22 +27,36 @@ exit 127 if $result == -1;
 exit (($result & 127) ? 128 + ($result & 127) : $result >> 8);
 `;
 
+const launcherPrefix = 'WITCH_GUARD_VAR_';
+
 /**
  * a Perl script that forks the guard and exits at once, so the guard is not Witch's child. a `/restart` replacement
  * keeps Witch's pid and never reaps a child the old image spawned, which would leave a guard that ends later a zombie
  * until the host exits. a Node launcher would open Witch's executable a second time, which can fail while a rebuild
  * replaces it. the launcher leads the session and group the guard joins.
- * argv[0] is Node's path, argv[1] the guard's source and argv[2] its JSON argument.
+ * argv[0] is Node's path, argv[1] the guard's source and argv[2] its JSON argument. its environment comes from
+ * `launcherEnv`, and the guard gets the original.
  */
 export const orphanLauncher = `
 my $group = $$;
 my $pid = fork;
 die "Cannot start the guard: $!\\n" unless defined $pid;
 exit 0 if $pid;
+%ENV = map { /^${launcherPrefix}(.*)\\z/s ? ($1, $ENV{$_}) : () } keys %ENV;
 { exec { $ARGV[0] } $ARGV[0], '-e', $ARGV[1], $ARGV[2], $group; }
 print STDERR "Cannot start the guard: $!\\n";
 exit 127;
 `;
+
+/**
+ * the guard's environment as the launcher takes it, each name prefixed, since Perl acts on its own settings such as
+ * `PERL5OPT` and macOS strips DYLD_* variables from a system binary. the launcher removes the prefix for the guard.
+ */
+export function launcherEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return Object.fromEntries(
+    Object.entries(env).map(([name, value]) => [launcherPrefix + name, value]),
+  );
+}
 
 /**
  * a member of the command's process group, which the launcher leads, that holds the lock descriptors it inherited until
@@ -55,7 +69,7 @@ exit 127;
  * that signal itself and repeats it every 50 ms. self-contained, so it never loads files a rebuild replaces.
  * argv[1] is the JSON of the membership query, the command, its arguments, the number of descriptors after stderr, the
  * timeout in milliseconds, 0 for none, and the stop signal. argv[2] is the group's id. the guard starts without
- * `NODE_OPTIONS` or `PERL5OPT` and restores the variables the JSON in `WITCH_GUARD_ENV` holds for the command.
+ * `NODE_OPTIONS` and restores the variables the JSON in `WITCH_GUARD_ENV` holds for the command.
  */
 export const lockGuard = `
 const { spawn } = require('node:child_process');
