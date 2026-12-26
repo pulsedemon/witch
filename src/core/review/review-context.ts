@@ -489,6 +489,24 @@ async function checkCheckout(
 export const checkoutListing = (source: ReviewSource, signal: AbortSignal) =>
   checkCheckout(source, signal, new Map(), undefined);
 
+/** the checkout paths outside `targets` that a turn since `listing`, a `checkoutListing` taken before it, added, removed or rewrote. */
+export async function checkoutChanges(
+  source: ReviewSource,
+  signal: AbortSignal,
+  listing: Listing,
+  targets: Snapshot['metadata'],
+) {
+  const current = await checkoutListing(source, signal);
+
+  return [...new Set([...listing.keys(), ...current.keys()])]
+    .filter(
+      (path) =>
+        listing.get(path) !== current.get(path) &&
+        !targets.has(resolve(source.root, path)),
+    )
+    .sort();
+}
+
 export function reviewContext({
   root,
   git,

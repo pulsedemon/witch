@@ -1142,10 +1142,10 @@ test("both briefs carry a request's earlier declines as fenced data with the rul
     /does not hold, since this brief has no outgoing patch/,
   );
 
-  // a feedback discovery can expand, so a fix outside the targets is no ground for a decline
+  // a fix outside the targets is no ground for a decline when discovery's correction handles it, as in a feedback batch or a patch review
   assert.match(
     brief({ texts, known: [], declined, expandable: true }),
-    /stands only when its reason also shows the fix cannot be completed within the review targets and the task's authorization; this review can extend past its targets for a blocker, so for a blocker a fix outside them is no ground\. /,
+    /stands only when its reason also shows the fix cannot be completed within the review targets and the task's authorization; a blocker's authorized fix outside them is made rather than left to an issue, so for a blocker a fix outside them is no ground\. /,
   );
 
   assert.match(
@@ -1158,15 +1158,46 @@ test("both briefs carry a request's earlier declines as fenced data with the rul
     /cannot be completed within the review targets and the task's authorization; a repeated blocker whose authorized fix falls outside these targets goes under "expand" instead\. /,
   );
 
-  // verification of a review whose discovery could expand rejects a decline that rests on the target boundary
+  const adding = correctionPrompt({
+    targets: ['plan.md'],
+    findings: [finding(1, true)],
+    declined,
+    outgoingPatch: 'patch\n',
+    defers: true,
+    allowOutside: true,
+  }).instruction;
+
   assert.match(
-    brief({ texts, known: [], verification, expandable: true }),
-    / Discovery could extend this review past its targets, so a reason that rests only on the fix falling outside them does not hold when the fix is within the task's authorization\. /,
+    adding,
+    /cannot be completed within the review targets and the task's authorization; a repeated blocker whose authorized fix falls outside these targets is made instead\. /,
+  );
+
+  // the correction can edit outside the targets, so the target boundary is no ground for its own decline
+  assert.match(
+    adding,
+    /when its fix can't be completed within the task's authorization\. In the reason, name the decision, or name the issue and what keeps the fix out of your authorization\./,
   );
 
   assert.doesNotMatch(
+    correctionPrompt({
+      targets: ['plan.md'],
+      findings: [finding(1, true)],
+      outgoingPatch: 'patch\n',
+      defers: true,
+      allowOutside: true,
+    }).instruction,
+    /review targets and the task's authorization|out of the targets/,
+  );
+
+  // verification rejects a decline that rests on the target boundary in the same case, for its numbered blockers and for a finding discovery missed
+  assert.match(
+    brief({ texts, known: [], verification, expandable: true }),
+    / A blocker's authorized fix outside the targets is made rather than left to an issue, so a reason that rests only on the fix falling outside them does not hold when the fix is within the task's authorization\. /,
+  );
+
+  assert.match(
     brief({ texts, known: [], declined, verification, expandable: true }),
-    /can extend past its targets for a blocker/,
+    /task's authorization; a blocker's authorized fix outside them is made rather than left to an issue, so for a blocker a fix outside them is no ground\. File a verified finding again[^\n]*\nJudge each numbered discovery blocker above by its own current reason, and apply this block only to findings outside that list\.\n/,
   );
 
   assert.doesNotMatch(brief({ texts, known: [] }), /earlier review requests/);

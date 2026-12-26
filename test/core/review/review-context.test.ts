@@ -38,6 +38,8 @@ import { openLocked, tryOpenLocked } from '../../../src/persistence/lock.js';
 import * as files from '../../../src/persistence/open-file.js';
 import {
   captureScreen,
+  checkoutChanges,
+  checkoutListing,
   gitDirectories,
   reviewContext,
 } from '../../../src/core/review/review-context.js';
@@ -389,4 +391,41 @@ test('two unmerged index stages give reviewers one working file', async () => {
     await readFile(join(await copy(root), 'conflict'), 'utf8'),
     'working',
   );
+});
+
+test('the checkout changes outside the targets are the paths a turn added, removed or rewrote', async () => {
+  const root = await scratch('review-source-');
+  const file = (name: string) => join(root, name);
+  await git('init', '-q', root);
+  await writeFile(file('.gitignore'), 'ignored\n');
+
+  for (const name of ['plan.md', 'kept', 'edited', 'removed'])
+    await writeFile(file(name), name);
+
+  await git('-C', root, 'add', '.');
+  await writeFile(file('untracked'), 'untracked');
+  const signal = new AbortController().signal;
+
+  const source = {
+    root,
+    git: await gitDirectories(root, signal),
+    control: file('control'),
+  };
+
+  const { metadata } = await snapshotTargets(root, ['plan.md'], [root]);
+  const before = await checkoutListing(source, signal);
+  assert.deepEqual(await checkoutChanges(source, signal, before, metadata), []);
+  await appendFile(file('plan.md'), ' corrected');
+  await appendFile(file('edited'), ' corrected');
+  await unlink(file('removed'));
+  await unlink(file('untracked'));
+  await writeFile(file('added'), 'added');
+  await writeFile(file('ignored'), 'ignored');
+
+  assert.deepEqual(await checkoutChanges(source, signal, before, metadata), [
+    'added',
+    'edited',
+    'removed',
+    'untracked',
+  ]);
 });
