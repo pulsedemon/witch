@@ -57,14 +57,17 @@ async function record() {
 }
 
 /**
- * finishes a command that has its status once stdout and stderr are drained, waiting at most `abandonedDrainWindow` for
- * them from the first check that finds `abandoned` holding.
- * a file request still blocked in libuv's threadpool would hold `process.exit()` and the natural exit open,
- * so one still pending after the settle window gets the process replaced by a shell that exits with the status, after the
- * inherited flags are restored. without recorded flags or `process.execve`, the command keeps Node's own exit.
+ * finishes a command or the app that has its status once stdout and stderr are drained, waiting at most
+ * `abandonedDrainWindow` for them from the first check that finds `abandoned` holding.
+ * a file request still blocked in libuv's threadpool would hold `process.exit()` and the natural exit open, so one still
+ * pending after the settle window and the final drain gets the process replaced by a shell that exits with the status,
+ * after the inherited flags are restored. the replacement fires no exit event, so `replacing` runs once, before the
+ * drain that precedes it; the request can still settle there and Node's own exit follow. without recorded flags or
+ * `process.execve`, Node's own exit stays.
  */
 export async function finishCommand(
   abandoned: () => boolean = () => false,
+  replacing: () => void = () => {},
 ): Promise<void> {
   let deadline: number | undefined;
 
@@ -87,9 +90,23 @@ export async function finishCommand(
   while (filesPending() && performance.now() - start < settleWindow)
     await delay(poll);
 
+  const announced = filesPending();
+
+  if (announced) replacing();
+
   await drained(givenUp);
 
-  if (filesPending()) replace(snapshot);
+  if (!filesPending()) return;
+
+  // a request that started during the drain still needs the callback and its output drained before the replacement
+  if (!announced) {
+    replacing();
+    await drained(givenUp);
+
+    if (!filesPending()) return;
+  }
+
+  replace(snapshot);
 }
 
 /** waits without writing, since a write to a pipe whose reader closed raises `EPIPE`. */
