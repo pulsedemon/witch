@@ -24,19 +24,27 @@ const launching = new Set<Promise<void>>();
  * calls `execve` is never reaped by the replacement, which leaves it a zombie, so the restart must not go on.
  */
 export async function reapLaunchers(timeout = 5000): Promise<void> {
-  if (!launching.size) return;
-
   const expired = new AbortController();
 
-  const exited = await Promise.race([
-    Promise.all(launching).then(() => true),
-    delay(timeout, false, { signal: expired.signal }).catch(() => false),
-  ]);
+  const deadline = delay(timeout, false, { signal: expired.signal }).catch(
+    () => true,
+  );
+
+  // a launcher can start while an earlier batch exits, so the live set is read again after each batch
+  while (launching.size) {
+    const exited = await Promise.race([
+      Promise.all([...launching]).then(() => true),
+      deadline.then(() => false),
+    ]);
+
+    if (!exited) {
+      expired.abort();
+
+      throw new Error(`A guard launcher did not exit within ${timeout} ms.`);
+    }
+  }
 
   expired.abort();
-
-  if (!exited)
-    throw new Error(`A guard launcher did not exit within ${timeout} ms.`);
 }
 
 type CommandInput = (stdin: Writable, stdout: Readable) => Promise<void>;
@@ -221,13 +229,19 @@ function cancellableProcess(
   if (guarded && (stopSignal === 'SIGKILL' || stopSignal === 'SIGSTOP'))
     throw new Error(`A command holding locks can't stop with ${stopSignal}.`);
 
-  // the command's preloads must not run in the guard, which would read its JSON argument as a script path. the guard
-  // restores NODE_OPTIONS, and any variable named like its envelope, from WITCH_GUARD_ENV, off its command line
-  const { NODE_OPTIONS, WITCH_GUARD_ENV, ...rest } = options.env ?? process.env;
+  // the command's preloads must not run in the guard, which would read its JSON argument as a script path, nor in the
+  // Perl launcher, which a missing PERL5OPT module would stop. the guard restores NODE_OPTIONS, PERL5OPT and any
+  // variable named like its envelope from WITCH_GUARD_ENV, off its command line
+  const { NODE_OPTIONS, PERL5OPT, WITCH_GUARD_ENV, ...rest } =
+    options.env ?? process.env;
 
   const guardEnv = {
     ...rest,
-    WITCH_GUARD_ENV: JSON.stringify({ NODE_OPTIONS, WITCH_GUARD_ENV }),
+    WITCH_GUARD_ENV: JSON.stringify({
+      NODE_OPTIONS,
+      PERL5OPT,
+      WITCH_GUARD_ENV,
+    }),
   };
 
   const descriptors = [
@@ -237,10 +251,11 @@ function cancellableProcess(
 
   const child = guarded
     ? spawn(
-        process.execPath,
+        '/usr/bin/perl',
         [
           '-e',
           orphanLauncher,
+          process.execPath,
           lockGuard,
           JSON.stringify([
             membershipQuery,

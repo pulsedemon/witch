@@ -33,11 +33,10 @@ import { settled, unlessAborted, written } from '../../fixtures/within.js';
  */
 vi.mock('../../../src/core/repository/lock-guard.js', async (original) => {
   const gate = String.raw`
-const gateFs = require('node:fs');
-if (gateFs.existsSync('gate')) {
-  gateFs.writeFileSync('ready', '');
-  while (gateFs.existsSync('gate'))
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+if (-e 'gate') {
+  open(my $ready, '>', 'ready') or die $!;
+  close $ready;
+  select(undef, undef, undef, 0.02) while -e 'gate';
 }
 `;
 
@@ -222,6 +221,23 @@ test('a restart waits until the guard launcher has exited', async ({
   await command.open();
   await waiting;
   assert.notEqual(command.launcher().exitCode, null);
+});
+
+test('a restart waits for a launcher that starts while it waits', async ({
+  signal,
+}) => {
+  const first = await guarded(signal, memberScript, { gate: true });
+  await first.ready();
+  let reaped = false;
+  const waiting = reapLaunchers().then(() => (reaped = true));
+  const second = await guarded(signal, memberScript, { gate: true });
+  await second.ready();
+  await first.open();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(reaped, false);
+  await second.open();
+  await waiting;
+  assert.notEqual(second.launcher().exitCode, null);
 });
 
 test('a restart fails when a guard launcher does not exit in time', async ({

@@ -28,21 +28,20 @@ exit (($result & 127) ? 128 + ($result & 127) : $result >> 8);
 `;
 
 /**
- * starts the guard and exits at once, so the guard is not Witch's child. a `/restart` replacement keeps Witch's pid and
- * never reaps a child the old image spawned, which would leave a guard that ends later a zombie until the host exits.
- * the launcher leads the session and group the guard joins. argv[1] is the guard's source, argv[2] its JSON argument.
+ * a Perl script that forks the guard and exits at once, so the guard is not Witch's child. a `/restart` replacement
+ * keeps Witch's pid and never reaps a child the old image spawned, which would leave a guard that ends later a zombie
+ * until the host exits. Perl is a system binary, so the only open of Witch's own executable is the guard's, which a
+ * rebuild replacing it can't fail between two opens. the launcher leads the session and group the guard joins.
+ * argv[0] is Node's path, argv[1] the guard's source and argv[2] its JSON argument.
  */
 export const orphanLauncher = `
-const { spawn } = require('node:child_process');
-const extra = JSON.parse(process.argv[2])[3];
-const guard = spawn(process.execPath, ['-e', process.argv[1], process.argv[2], String(process.pid)], {
-  stdio: Array.from({ length: extra + 3 }, (_, fd) => fd),
-});
-guard.once('error', (error) => {
-  process.stderr.write(error.message + '\\n');
-  process.exit(1);
-});
-guard.once('spawn', () => process.exit(0));
+my $group = $$;
+my $pid = fork;
+die "Cannot start the guard: $!\\n" unless defined $pid;
+exit 0 if $pid;
+{ exec { $ARGV[0] } $ARGV[0], '-e', $ARGV[1], $ARGV[2], $group; }
+print STDERR "Cannot start the guard: $!\\n";
+exit 127;
 `;
 
 /**
@@ -56,7 +55,7 @@ guard.once('spawn', () => process.exit(0));
  * it never loads files a rebuild replaces.
  * argv[1] is the JSON of the membership query, the command, its arguments, the number of descriptors after stderr, the
  * timeout in milliseconds, 0 for none, and the stop signal. argv[2] is the group's id. the guard starts without
- * `NODE_OPTIONS` and restores the variables the JSON in `WITCH_GUARD_ENV` holds for the command.
+ * `NODE_OPTIONS` or `PERL5OPT` and restores the variables the JSON in `WITCH_GUARD_ENV` holds for the command.
  */
 export const lockGuard = `
 const { spawn } = require('node:child_process');

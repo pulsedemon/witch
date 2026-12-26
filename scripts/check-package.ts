@@ -40,7 +40,7 @@ function checkGuard(runtime: string, home: string) {
 
     let launcher;
     subscribe('tracing:child_process.spawn:start', ({ process: child }) => {
-      if (child.spawnfile === process.execPath) launcher = child;
+      if (child.spawnfile === '/usr/bin/perl') launcher = child;
     });
     const path = process.argv[1];
     const lock = await openLocked(path, constants.O_CREAT | constants.O_RDWR);
