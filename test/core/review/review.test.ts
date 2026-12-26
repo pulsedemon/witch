@@ -741,6 +741,11 @@ test('both briefs show the requester-supplied patch and condition blockers on ca
       text,
       /Mark a finding blocking only when the target text or an interaction with another file would mislead or act wrongly and the outgoing change[^\n]* introduces the defect or makes it worse, even on an unchanged line\. Report every other real defect as non-blocking\. Say what edit causes each blocker in its summary\./,
     );
+
+    assert.match(
+      text,
+      /For an interaction finding with no line in any target, use line 0 of the first target\. Cite the actual paths and lines in the summary\./,
+    );
   }
 
   assert.match(
@@ -787,6 +792,35 @@ test('both briefs show the requester-supplied patch and condition blockers on ca
       /Outgoing patch supplied by the requester|Report a new blocker only when/,
     );
   }
+});
+
+test('outside a repair, verification reports a new finding on an unreachable input or a low-impact edge case as non-blocking', () => {
+  const texts = { 'plan.md': 'final text\n' };
+  const verification = { diff: '', blockers: [finding(1, true)], declined: [] };
+  const outgoingPatch = '@@ -1 +1 @@\n-base text\n+final text\n';
+
+  for (const input of [{}, { outgoingPatch }]) {
+    assert.match(
+      brief({ texts, known: [], verification, ...input }),
+      /Report a new finding as non-blocking when you show that no current source can deliver its input to the code, or when it is a low-impact edge case\. A material regression in a supported input or workflow stays eligible to block however rarely it occurs\./,
+    );
+
+    assert.doesNotMatch(
+      brief({ texts, known: [], ...input }),
+      /low-impact edge case/,
+    );
+  }
+
+  for (const context of [undefined, 'merged-base comparison'])
+    assert.doesNotMatch(
+      brief({
+        texts,
+        known: [],
+        verification,
+        conflict: { published: 'a'.repeat(40), head: 'b'.repeat(40), context },
+      }),
+      /low-impact edge case/,
+    );
 });
 
 test('a brief leaves staged targets out, whatever their length, and keeps every other target inline', () => {
