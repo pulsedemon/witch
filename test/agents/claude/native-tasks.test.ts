@@ -9,8 +9,7 @@ import { fixture, frameWriter } from '../../fixtures/claude-adapter.js';
 import { background, result, state } from '../../fixtures/claude-background.js';
 import { within } from '../../fixtures/within.js';
 
-test('a shell moved to the background becomes a brew timed from its task start', () => {
-  vi.useFakeTimers({ toFake: ['Date'] });
+function shellCommands() {
   const events: AgentEvent[] = [];
 
   const commands = new ClaudeCommands(
@@ -32,6 +31,108 @@ test('a shell moved to the background becomes a brew timed from its task start',
       ...fields,
     } as SDKMessage);
 
+  return { commands, events, receive };
+}
+
+for (const order of ['before', 'after', 'missing after']) {
+  test(`brew exit notification ${order} list removal`, () => {
+    const { commands, receive, events } = shellCommands();
+    const task = { task_id: 'shell', run_id: '2' };
+
+    const exit = () =>
+      receive({ ...task, subtype: 'task_notification', status: 'completed' });
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+    try {
+      receive({
+        subtype: 'background_tasks_changed',
+        tasks: [{ ...task, task_type: 'local_bash', description: 'build' }],
+      });
+
+      if (order === 'before') exit();
+
+      receive({ subtype: 'background_tasks_changed', tasks: [] });
+
+      if (order === 'after') exit();
+
+      vi.advanceTimersByTime(10_000);
+
+      const brews = events.flatMap((event) =>
+        event.type === 'command' ? [event.command] : [],
+      );
+
+      assert.deepEqual(
+        brews.map((command) =>
+          command.awaitingExit ? 'waiting' : command.status,
+        ),
+        order === 'before'
+          ? ['running', 'completed']
+          : [
+              'running',
+              'waiting',
+              order === 'missing after' ? 'failed' : 'completed',
+            ],
+      );
+
+      if (order === 'missing after')
+        assert.match(brews.at(-1)!.error!, /without reporting its exit/);
+
+      assert.equal(commands.backgroundRunning(), false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+}
+
+for (const summary of ['Build failed (exit code 2)', undefined])
+  test(`a dropped brew's failed update waits for ${summary ? 'the failure summary' : 'the exit deadline'}`, () => {
+    const { commands, receive, events } = shellCommands();
+    const task = { task_id: 'shell', run_id: '2' };
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+    try {
+      receive({
+        subtype: 'background_tasks_changed',
+        tasks: [{ ...task, task_type: 'local_bash', description: 'build' }],
+      });
+
+      receive({ subtype: 'background_tasks_changed', tasks: [] });
+
+      receive({
+        ...task,
+        subtype: 'task_updated',
+        patch: { status: 'failed' },
+      });
+
+      assert.equal(commands.backgroundRunning(false), true);
+
+      if (summary)
+        receive({
+          ...task,
+          subtype: 'task_notification',
+          status: 'failed',
+          summary,
+        });
+
+      vi.advanceTimersByTime(10_000);
+      assert.equal(events.length, 3);
+
+      assert.partialDeepStrictEqual(events.at(-1), {
+        type: 'command',
+        command: {
+          status: 'failed',
+          error: summary ?? 'Claude reported that the command failed.',
+        },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+test('a shell moved to the background becomes a brew timed from its task start', () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const { events, receive } = shellCommands();
   vi.setSystemTime(10_000);
 
   receive({
@@ -405,7 +506,11 @@ test('a background command from a run Claude Code starts on its own is a brew un
   const f = await background();
 
   const brews = () =>
-    f.events.flatMap((e) => (e.type === 'command' ? [e.command.status] : []));
+    f.events.flatMap((e) =>
+      e.type === 'command'
+        ? [e.command.awaitingExit ? 'waiting' : e.command.status]
+        : [],
+    );
 
   const task = { type: 'system', task_id: 'bench', run_id: '1' } as const;
 
@@ -427,7 +532,37 @@ test('a background command from a run Claude Code starts on its own is a brew un
       state('idle'),
     );
 
-    assert.deepEqual(brews(), ['running']);
+    const list = { type: 'system', subtype: 'background_tasks_changed' };
+
+    await f.emit(
+      state('running'),
+      {
+        ...list,
+        tasks: [
+          {
+            task_id: task.task_id,
+            run_id: task.run_id,
+            task_type: 'local_bash',
+            description: 'Run the benchmark',
+          },
+        ],
+      },
+      { ...list, tasks: [] },
+      result('Finished.'),
+      state('idle'),
+    );
+
+    assert.deepEqual(
+      f.events.flatMap((e) =>
+        e.type === 'running' && e.run ? [[e.run, e.background]] : [],
+      ),
+      [
+        ['completed', true],
+        ['completed', undefined],
+      ],
+    );
+
+    assert.deepEqual(brews(), ['running', 'waiting']);
 
     await f.emit({
       ...task,
@@ -437,7 +572,7 @@ test('a background command from a run Claude Code starts on its own is a brew un
       summary: 'Complete',
     });
 
-    assert.deepEqual(brews(), ['running', 'completed']);
+    assert.deepEqual(brews(), ['running', 'waiting', 'completed']);
   } finally {
     await f.session.close();
   }
