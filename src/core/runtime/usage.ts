@@ -988,9 +988,9 @@ export class AccountUsage {
     });
   }
 
-  /** the live session's read in flight, waited for up to `wait` ms, or nothing when none is. it starts no read, and later refreshes keep their own bound. */
-  pending(agent: string, wait: number): Promise<void> | undefined {
-    return this.live(agent)?.joinAccountUsage?.(wait);
+  /** the live session's read that its bounded refresh gave up on, or nothing. it starts no read, and later refreshes keep their own bound. */
+  pending(agent: string): Promise<void> | undefined {
+    return this.live(agent)?.joinAccountUsage?.();
   }
 
   private live(agent: string): AgentSession | undefined {

@@ -318,15 +318,11 @@ export class ClaudeUsage {
       : Promise.resolve();
   }
 
-  /** waits up to `wait` ms for the read `poll()` gave up on, if it is still the one in flight. it starts no read, and a later one isn't joined. */
-  join(wait: number): Promise<void> | undefined {
+  /** the read `poll()` gave up on, if it is still the one in flight. it starts no read, and a later one isn't joined. */
+  join(): Promise<void> | undefined {
     const { reading } = this;
 
-    return reading && reading === this.expired
-      ? beforeDeadline(reading.promise, performance.now() + wait).catch(
-          () => {},
-        )
-      : undefined;
+    return reading && reading === this.expired ? reading.promise : undefined;
   }
 
   close(options: AgentStopOptions = {}): Promise<void> {

@@ -1,3 +1,4 @@
+import type { AgentSession } from '../../agents/types.js';
 import { agentLabel, type Snapshot } from '../snapshot.js';
 import type { ConversationRecord } from '../state.js';
 import { phaseModels, phaseSelection, type WorkPhase } from './balancing.js';
@@ -9,6 +10,7 @@ import {
   tier,
   tiers,
 } from './routing.js';
+import { keepsLongContext } from './selection.js';
 import { evidenceAt } from './shared-usage.js';
 import {
   activeRefusals,
@@ -111,27 +113,34 @@ export function destination(
   return { selection: phaseSelection(snapshot, to, resolved.model, phase) };
 }
 
-/** another runtime comes first. when none qualifies, `refused`, a limit that names a model, leaves its runtime's other models. */
+/** another runtime comes first. when none qualifies, `refused`, the source of a limit that names a model, leaves its runtime's other models. */
 export function candidates(
   snapshot: Snapshot,
   conversation: ConversationRecord,
   agent: string,
   others: readonly string[],
   phase: WorkPhase | undefined,
-  refused: { id: string; long: boolean } | undefined,
+  refused: AgentSession | undefined,
 ): Destination[] {
   const choices = others.map((id) =>
     destination(snapshot, conversation, agent, id, phase),
   );
 
-  if (refused && !choices.some((choice) => 'selection' in choice))
+  if (refused && !choices.some((choice) => 'selection' in choice)) {
+    const saved = conversation.sessions[agent];
+
     choices.push(
       otherModel(
         snapshot,
-        { agent, ...refused },
-        conversation.sessions[agent]?.effort,
+        {
+          agent,
+          id: refused.info.model,
+          long: keepsLongContext(refused, saved, true),
+        },
+        saved?.effort,
       ),
     );
+  }
 
   return choices;
 }

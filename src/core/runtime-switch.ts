@@ -1,9 +1,5 @@
 import type { PhaseResume } from './turn-options.js';
-import {
-  applyModel,
-  keepsLongContext,
-  phaseChoice,
-} from './runtime/selection.js';
+import { applyModel, phaseChoice } from './runtime/selection.js';
 import { candidates, destinationCapacity } from './runtime/destination.js';
 import type {
   AgentSession,
@@ -1306,13 +1302,16 @@ export class RuntimeSwitch {
     else if (await this.run(request)) return request.phaseResume?.result;
   }
 
+  private commandsHeld(): boolean {
+    return this.host.snapshot().commandsPending && !this.host.compactionOnly();
+  }
+
   private commandsBlock(request: PendingSwitch): boolean {
     const host = this.host;
-    const { agents, commandsPending } = host.snapshot();
 
-    if (!commandsPending || host.compactionOnly()) return false;
+    if (!this.commandsHeld()) return false;
 
-    const from = agentLabel(agents, request.sourceAgent);
+    const from = agentLabel(host.snapshot().agents, request.sourceAgent);
 
     host.notice(
       `${describeExhaustion(from, request.limit, Date.now())}. Witch won't switch while commands are pending.`,
@@ -1414,16 +1413,7 @@ export class RuntimeSwitch {
         agent,
         others,
         phase,
-        request.limit?.model && request.source
-          ? {
-              id: request.source.info.model,
-              long: keepsLongContext(
-                request.source,
-                host.conversation().sessions[agent],
-                true,
-              ),
-            }
-          : undefined,
+        request.limit?.model ? request.source : undefined,
       );
 
     let destinations = choose();
@@ -1438,13 +1428,19 @@ export class RuntimeSwitch {
       !request.review &&
       !qualifies(destinations)
     ) {
-      await lateReading(host, request, stopped, () => qualifies(choose()));
+      await lateReading(
+        host,
+        request,
+        stopped,
+        () => qualifies(choose()) || this.commandsHeld(),
+      );
 
       // a model the user chose meanwhile ends the switch, whose blocker cancels the choice
       if (
         host.snapshot().pendingModel ||
         !current() ||
-        this.deferBackground(request)
+        this.deferBackground(request) ||
+        this.commandsBlock(request)
       )
         return;
 

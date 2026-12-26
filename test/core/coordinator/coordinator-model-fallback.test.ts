@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers';
-import { test, vi } from 'vitest';
+import { test, vi, type MockInstance } from 'vitest';
 import { TurnGate } from '../../fixtures/agent.js';
 import type { FixtureAgent } from '../../fixtures/agent.js';
 import { notices } from '../../fixtures/coordinator.js';
@@ -171,7 +171,7 @@ test('a model limit whose Claude read outlasts its bound continues on another mo
     const { sending } = await exhaustWithQueue(coordinator, claude, gate);
     gate.open();
     await within(read.waiting, 2000, 'the read the switch waits for');
-    assert.equal(read.waits.at(-1), readingWait);
+    assert.equal(read.joins, 1);
     assert.equal(coordinator.snapshot.phase, 'switching');
     assert.deepEqual(prompts(claude), ['First']);
 
@@ -351,6 +351,144 @@ test('a runtime that gains room during the wait for a slow account read takes th
     assert.ok(codex.inputs.length > 0);
     assert.deepEqual(prompts(claude), ['First']);
   } finally {
+    read?.landed.resolve();
+    gate.open();
+    await coordinator.close();
+  }
+});
+
+test('a pending command ends the wait for a slow account read', async () => {
+  const { coordinator, claude, codex } = await exhaustion(onlyClaudeHasRoom);
+  const gate = new TurnGate();
+  let read: ReturnType<typeof slowRead> | undefined;
+  let release: (() => void) | undefined;
+
+  try {
+    await coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-fable-5-2',
+    });
+
+    read = slowRead(claude);
+    const { sending } = await exhaustWithQueue(coordinator, claude, gate);
+    gate.open();
+    await within(read.waiting, 2000, 'the read the switch waits for');
+    release = coordinator.holdPromptDelivery();
+    await within(sending, 2000, 'the switch the command ended');
+
+    assert.ok(
+      notices(coordinator).some((text) =>
+        text.includes("Witch won't switch while commands are pending"),
+      ),
+      notices(coordinator).join('\n'),
+    );
+
+    assert.deepEqual(prompts(claude), ['First']);
+    assert.equal(codex.inputs.length, 0);
+
+    assert.equal(
+      coordinator.snapshot.conversation!.sessions.claude!.model,
+      'claude-fable-5-2',
+    );
+  } finally {
+    release?.();
+    read?.landed.resolve();
+    gate.open();
+    await coordinator.close();
+  }
+});
+
+/** the wait's deadline among the timers `set` saw: its callback, which ends the wait, and the handle that must be cleared. */
+function readingDeadline(set: MockInstance<typeof setTimeout>) {
+  const at = set.mock.calls.findIndex(
+    ([, delay]) =>
+      delay !== undefined &&
+      delay > readingWait - 10_000 &&
+      delay <= readingWait,
+  );
+
+  return at < 0
+    ? undefined
+    : {
+        fire: set.mock.calls[at]![0] as () => void,
+        handle: set.mock.results[at]!.value as unknown,
+      };
+}
+
+test('Escape clears the deadline of the wait for a slow account read', async () => {
+  const set = vi.spyOn(globalThis, 'setTimeout');
+  const cleared = vi.spyOn(globalThis, 'clearTimeout');
+  const { coordinator, claude } = await exhaustion(onlyClaudeHasRoom);
+  const gate = new TurnGate();
+  let read: ReturnType<typeof slowRead> | undefined;
+
+  try {
+    await coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-fable-5-2',
+    });
+
+    read = slowRead(claude);
+    const { sending } = await exhaustWithQueue(coordinator, claude, gate);
+    gate.open();
+    await within(read.waiting, 2000, 'the read the switch waits for');
+    const deadline = readingDeadline(set);
+    assert.ok(deadline, 'the wait sets a deadline');
+
+    const clearedHandle = () =>
+      cleared.mock.calls.some(([handle]) => handle === deadline.handle);
+
+    assert.equal(clearedHandle(), false);
+    await coordinator.interrupt();
+    await within(sending, 2000, 'the interrupted switch');
+    assert.equal(clearedHandle(), true);
+  } finally {
+    set.mockRestore();
+    cleared.mockRestore();
+    read?.landed.resolve();
+    gate.open();
+    await coordinator.close();
+  }
+});
+
+test('a slow account read that outlasts the wait leaves the fallback with the readings it has', async () => {
+  const set = vi.spyOn(globalThis, 'setTimeout');
+  const { coordinator, claude, codex } = await exhaustion(onlyClaudeHasRoom);
+  const gate = new TurnGate();
+  let read: ReturnType<typeof slowRead> | undefined;
+
+  try {
+    await coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-fable-5-2',
+    });
+
+    read = slowRead(claude);
+    const { sending } = await exhaustWithQueue(coordinator, claude, gate);
+    gate.open();
+    await within(read.waiting, 2000, 'the read the switch waits for');
+    const deadline = readingDeadline(set);
+    assert.ok(deadline, 'the wait sets a deadline');
+    deadline.fire();
+    await within(sending, 2000, 'the switch the deadline ended');
+
+    assert.ok(
+      notices(coordinator).some(
+        (text) =>
+          text.includes('no other model can continue') &&
+          text.includes(noReading),
+      ),
+      notices(coordinator).join('\n'),
+    );
+
+    assert.equal(codex.inputs.length, 0);
+
+    assert.equal(
+      coordinator.snapshot.conversation!.sessions.claude!.model,
+      'claude-fable-5-2',
+    );
+  } finally {
+    set.mockRestore();
     read?.landed.resolve();
     gate.open();
     await coordinator.close();
@@ -677,7 +815,7 @@ test('a review follow-up whose Claude read outlasts its bound stops at the bound
   try {
     await h.coordinator.send('Work');
     await settled(h);
-    assert.deepEqual(read.waits, []);
+    assert.equal(read.joins, 0);
     assert.equal(h.codex.inputs.length, 0);
 
     assert.ok(

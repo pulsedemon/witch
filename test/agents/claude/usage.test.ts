@@ -517,7 +517,7 @@ test(
 );
 
 test(
-  'a live account read can be joined past the bound only once the bound gave up on it, and joining starts no read',
+  'a live account read can be joined only once the bound gave up on it, and joining starts no read',
   { timeout },
   async (t) => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -531,32 +531,31 @@ test(
     );
 
     await f.main.pending();
-    assert.equal(f.session.joinAccountUsage!(120_000), undefined);
+    assert.equal(f.session.joinAccountUsage!(), undefined);
     const polled = f.session.readAccountUsage!();
     await f.main.barrier();
     vi.advanceTimersByTime(30_000);
     await polled;
     let settled = false;
 
-    const joined = f.session.joinAccountUsage!(120_000)!.then(() => {
+    const joined = f.session.joinAccountUsage!()!.then(() => {
       settled = true;
     });
 
     await f.main.barrier();
-    vi.advanceTimersByTime(119_000);
+    vi.advanceTimersByTime(300_000);
     await f.main.barrier();
     assert.equal(settled, false);
-    vi.advanceTimersByTime(1_000);
-    await joined;
-    assert.equal(settled, true);
     assert.equal((await f.main.requests()).length, 1);
     await f.main.reply();
+    await joined;
+    assert.equal(settled, true);
     await initial(f);
-    assert.equal(f.session.joinAccountUsage!(120_000), undefined);
+    assert.equal(f.session.joinAccountUsage!(), undefined);
     vi.advanceTimersByTime(59_000);
     const next = f.session.readAccountUsage!();
     const helper = await f.helperAt();
-    assert.equal(f.session.joinAccountUsage!(120_000), undefined);
+    assert.equal(f.session.joinAccountUsage!(), undefined);
     await helper.reply(report(true));
     await next;
   },
