@@ -4,7 +4,6 @@ import {
   branchPresent,
   hasBranchConfig,
   configValue,
-  deleteDirectBranch,
   gitIn,
   refHead,
   remoteGit,
@@ -12,6 +11,7 @@ import {
   unlessExit1,
 } from './checkout-git.js';
 import type { Git } from './checkout-git.js';
+import { deleteDirectBranch } from './branch-deletion.js';
 import type { MergeCleanup } from './merged.js';
 import { runCommand } from './command.js';
 import { gitHubRepository } from './pull-requests.js';
@@ -237,26 +237,44 @@ export async function keepsBaseTracking(
 export async function deletePullRequestBranch(
   git: Git,
   request: PullRequest,
-  { baseTracking: binding, retained }: MergeCleanup,
+  { baseTracking: binding, retained, remote }: MergeCleanup,
 ): Promise<string | undefined> {
-  let reason = retained
-    ? 'its upstream changed'
-    : `${request.branch} is a symbolic ref`;
+  const { branch, commit } = request;
 
-  const deleted = await deleteDirectBranch(
+  if (binding)
+    return deleteDirectBranch(git, branch, commit, {
+      approve: async () =>
+        (await keepsBaseTracking(git, request, binding))
+          ? undefined
+          : 'its base tracking changed',
+    });
+
+  return deleteDirectBranch(
     git,
-    request.branch,
-    request.commit,
-    binding
-      ? async () => {
-          reason = 'its base tracking changed';
+    branch,
+    commit,
+    retained && {
+      ...retained,
+      approve: async () => {
+        const current = await branchRemote(git, branch).catch(
+          (error: unknown) => {
+            // `git remote get-url` exits 2 once the remote's settings are gone
+            if (
+              error !== git.signal?.reason &&
+              (error as { code?: unknown } | null | undefined)?.code === 2
+            )
+              return undefined;
 
-          return keepsBaseTracking(git, request, binding);
-        }
-      : retained,
+            throw error;
+          },
+        );
+
+        return remote && sameRemote(current, remote)
+          ? undefined
+          : remoteChanged;
+      },
+    },
   );
-
-  return deleted ? undefined : reason;
 }
 
 async function baseHeadProblem(

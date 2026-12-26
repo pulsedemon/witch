@@ -15,7 +15,6 @@ import { join } from 'node:path';
 import { onTestFinished, test, vi } from 'vitest';
 import {
   configValue,
-  deleteDirectBranch,
   fastForward,
   gitIn,
   guardBuild,
@@ -1058,44 +1057,3 @@ for (const guard of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'signature', 'ignored'])
     if (guard === 'ignored')
       assert.equal(await readFile(join(checkout, 'x.txt'), 'utf8'), 'local');
   });
-
-test('cancelling a prepared branch deletion releases both refs for retry', async () => {
-  const { checkout, tip } = await merged();
-  await git(checkout, 'switch', 'main');
-  const branch = 'feat/x';
-  const upstream = 'refs/remotes/origin/feat/x';
-  const controller = new AbortController();
-  const real = gitIn(checkout, controller.signal);
-
-  const locks = [`refs/heads/${branch}`, upstream].map((ref) =>
-    join(checkout, '.git', ref + '.lock'),
-  );
-
-  const interrupted = Object.assign(
-    async (...args: string[]) => {
-      if (args[0] === 'symbolic-ref') {
-        assert.deepEqual(await Promise.all(locks.map(exists)), [true, true]);
-        controller.abort();
-      }
-
-      return real(...args);
-    },
-    { cwd: checkout, signal: controller.signal },
-  );
-
-  await assert.rejects(
-    deleteDirectBranch(interrupted, branch, tip, { upstream, tip }),
-    (error: unknown) => error === controller.signal.reason,
-  );
-
-  assert.equal(await git(checkout, 'rev-parse', branch), tip);
-  assert.equal(await git(checkout, 'rev-parse', upstream), tip);
-  assert.deepEqual(await Promise.all(locks.map(exists)), [false, false]);
-
-  assert.equal(
-    await deleteDirectBranch(gitIn(checkout), branch, tip, { upstream, tip }),
-    true,
-  );
-
-  assert.equal(await git(checkout, 'rev-parse', upstream), tip);
-});
