@@ -130,6 +130,39 @@ if (args.includes('--merged')) {
   assert.deepEqual(await branches(checkout), ['feat/old', 'main']);
 });
 
+test("a remote's failed probe keeps its other gone branches without probing them", async () => {
+  const { root, checkout, other, tip } = await merged();
+  const probes = join(root, 'probes');
+
+  for (const name of ['feat/a', 'feat/b']) {
+    await git(checkout, 'branch', name, 'main');
+    await git(checkout, 'push', '-u', 'origin', name);
+    await git(other, 'push', 'origin', '--delete', name);
+  }
+
+  await merge(other, 'feat/x');
+
+  const result = await withGit(
+    root,
+    ['ls-remote'],
+    `
+writeFileSync(${JSON.stringify(probes)}, args.join(' ') + '\\n', { flag: 'a' });
+process.stderr.write('unreachable\\n');
+process.exit(128);
+`,
+    () => cleanUpMerge(checkout, pullRequest(tip), idle),
+  );
+
+  assert.ok(typeof result === 'object' && result.cleaned);
+
+  assert.equal(
+    (await readFile(probes, 'utf8')).trimEnd().split('\n').length,
+    1,
+  );
+
+  assert.deepEqual(await branches(checkout), ['feat/a', 'feat/b', 'main']);
+});
+
 test("a merged branch's checkout switches to the base, and loses the branch, its ignored plan and ledger, and the merged branches whose remote branch is gone", async () => {
   const { root, checkout, other, tip } = await merged();
   await git(checkout, 'switch', 'main');

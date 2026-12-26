@@ -307,10 +307,29 @@ async function baseHeadProblem(
   }
 }
 
-export async function upstreamGone(git: Git, remote?: string, ref?: string) {
+/** a remote's first failed probe fails its later ones, since each can wait out a git timeout. */
+export async function upstreamGone(
+  git: Git,
+  unreachable: Map<string, unknown>,
+  remote?: string,
+  ref?: string,
+) {
   if (!remote || !ref) return false;
 
-  const refs = await remoteGit(git, 'ls-remote', '--refs', '--', remote, ref);
+  if (unreachable.has(remote)) throw unreachable.get(remote);
+
+  const refs = await remoteGit(
+    git,
+    'ls-remote',
+    '--refs',
+    '--',
+    remote,
+    ref,
+  ).catch((error: unknown) => {
+    unreachable.set(remote, error);
+
+    throw error;
+  });
 
   // ls-remote also matches suffixes at slash boundaries
   return !refs.split('\n').some((line) => line.endsWith(`\t${ref}`));

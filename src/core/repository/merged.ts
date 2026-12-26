@@ -1395,6 +1395,8 @@ async function pruneMerged(
       failures.push(`${retainedFailure} ${errorMessage(error).trim()}`);
     }
 
+  const unreachable = new Map<string, unknown>();
+
   for (const ref of refs) {
     const { name, track, head, upstream } = ref;
 
@@ -1405,18 +1407,15 @@ async function pruneMerged(
     if (retaining && (!keptDefault || name === keptDefault || !retained(ref)))
       continue;
 
-    progress.pruning = { name, head, retained: retaining };
-
     try {
       const safe = retaining
         ? await canPrune(git, request, progress.remote!, name, head, upstream)
-        : await upstreamGone(git, ref.remote, ref.merges);
+        : await upstreamGone(git, unreachable, ref.remote, ref.merges);
 
-      if (!safe) {
-        delete progress.pruning;
+      if (!safe) continue;
 
-        continue;
-      }
+      // after the checks, so reconciliation never counts another process's deletion as ours
+      progress.pruning = { name, head, retained: retaining };
 
       if (
         !(await deleteDirectBranch(git, name, head, {
@@ -1458,7 +1457,8 @@ async function reconcilePruning(
   const symbolic = await symbolicTarget(git, name);
   const current = await refHead(git, name);
 
-  if (!symbolic && current === head) return;
+  // the loop records a fresh checkpoint once the branch passes its checks again
+  if (!symbolic && current === head) return void delete progress.pruning;
 
   if (!symbolic && !current)
     return recordPruned(git, progress, name, retained, signal);
