@@ -1,8 +1,13 @@
 #!/usr/bin/env node
 import { homedir } from 'node:os';
-import { resolve, join } from 'node:path';
+import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { finishCommand, recordInheritedFlags } from './cli/blocked-exit.js';
+import { restoreModules } from './core/repository/install-swap.js';
+
+// a swap killed between its renames leaves no node_modules, so the packages below can't load until it is put back
+if (import.meta.url.endsWith('/dist/cli.js'))
+  await restoreModules(dirname(dirname(fileURLToPath(import.meta.url))));
 
 // the rest of the CLI makes piped stdio nonblocking as it loads; a source launch records the flags in its preload, before tsx
 if (import.meta.url.endsWith('.js')) await recordInheritedFlags();
