@@ -29,7 +29,7 @@ import { settled, unlessAborted, written } from '../../fixtures/within.js';
  * a guard whose cwd holds `probe` logs to `log` the end of its descriptor 3 (`released`), each signal it sends its group
  * before sending it (`stop`), its command's exit (`leader exited`) and its first wait after a membership check that followed that exit
  * (`stayed`). SIGUSR2 fires the guard's deadline after one more run of its repeating stop (`deadline <delay>`). it also
- * writes the environment it started with to `environment`.
+ * writes the DYLD_LIBRARY_PATH it started with to `loader`.
  * a launcher whose cwd holds `gate` writes `ready` there and waits until `gate` is removed before it starts the guard.
  */
 vi.mock('../../../src/core/repository/lock-guard.js', async (original) => {
@@ -54,7 +54,7 @@ const note = (line) => {
   } catch {}
 };
 if (probing) {
-  probe.writeFileSync('environment', JSON.stringify(process.env));
+  probe.writeFileSync('loader', process.env.DYLD_LIBRARY_PATH ?? '');
   const send = process.kill.bind(process);
   // only a real signal to the group is a stop, not a liveness check of a process
   process.kill = (pid, signal) => {
@@ -617,15 +617,18 @@ test('a guarded command and its guard get the variables its Perl launcher would 
     constants.O_RDWR | constants.O_CREAT,
   );
 
-  // Perl stops at startup on either Perl setting, and macOS strips DYLD_* variables from Perl and sh, so Node reads them
+  // Perl stops at startup on either Perl setting and warns on stderr about a bad locale, and macOS strips DYLD_* variables
+  // from Perl and sh, so Node reads them. the launcher's own prefix must survive on a command's variable
   const variables = {
     DYLD_LIBRARY_PATH: '/var/empty',
     PERL5OPT: '-MWitch::Missing',
     PERL_UNICODE: 'not-a-valid-mode',
+    LC_ALL: 'xx_XX.bogus',
+    WITCH_GUARD_VAR_KEPT: 'kept',
   };
 
   try {
-    const { stdout } = await runCommand(
+    const { stdout, stderr } = await runCommand(
       process.execPath,
       [
         '-e',
@@ -641,9 +644,13 @@ test('a guarded command and its guard get the variables its Perl launcher would 
     );
 
     assert.deepEqual(JSON.parse(stdout), variables);
-    const guard = JSON.parse(await readFile(join(cwd, 'environment'), 'utf8'));
+    assert.equal(stderr, '');
+
     // a runtime that needs a loader variable could not start the guard without it
-    assert.equal(guard.DYLD_LIBRARY_PATH, variables.DYLD_LIBRARY_PATH);
+    assert.equal(
+      await readFile(join(cwd, 'loader'), 'utf8'),
+      variables.DYLD_LIBRARY_PATH,
+    );
   } finally {
     await lock.close();
   }

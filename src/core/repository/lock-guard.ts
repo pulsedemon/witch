@@ -28,6 +28,11 @@ exit (($result & 127) ? 128 + ($result & 127) : $result >> 8);
 `;
 
 const launcherPrefix = 'WITCH_GUARD_VAR_';
+/**
+ * names Perl reads at startup, its locale settings included, the DYLD_* names macOS strips from a system binary, and
+ * names that already start with the prefix, which the launcher would otherwise shorten.
+ */
+const launcherHeld = new RegExp(`^(PERL|LC_|LANG|DYLD_|${launcherPrefix})`);
 
 /**
  * a Perl script that forks the guard and exits at once, so the guard is not Witch's child. a `/restart` replacement
@@ -42,19 +47,22 @@ my $group = $$;
 my $pid = fork;
 die "Cannot start the guard: $!\\n" unless defined $pid;
 exit 0 if $pid;
-%ENV = map { /^${launcherPrefix}(.*)\\z/s ? ($1, $ENV{$_}) : () } keys %ENV;
+for (keys %ENV) { $ENV{$1} = delete $ENV{$_} if /^${launcherPrefix}(.*)\\z/s }
 { exec { $ARGV[0] } $ARGV[0], '-e', $ARGV[1], $ARGV[2], $group; }
 print STDERR "Cannot start the guard: $!\\n";
 exit 127;
 `;
 
 /**
- * the guard's environment as the launcher takes it, each name prefixed, since Perl acts on its own settings such as
- * `PERL5OPT` and macOS strips DYLD_* variables from a system binary. the launcher removes the prefix for the guard.
+ * the guard's environment as the launcher takes it, with the names `launcherHeld` matches prefixed. the launcher removes
+ * the prefix for the guard. a prefix on every name would grow an environment near the exec size limit past it.
  */
 export function launcherEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return Object.fromEntries(
-    Object.entries(env).map(([name, value]) => [launcherPrefix + name, value]),
+    Object.entries(env).map(([name, value]) => [
+      launcherHeld.test(name) ? launcherPrefix + name : name,
+      value,
+    ]),
   );
 }
 

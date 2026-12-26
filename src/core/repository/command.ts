@@ -340,12 +340,12 @@ function cancellableProcess(
 
   child.once('exit', exited);
 
-  const launched = new Promise<void>((resolve) => {
-    child.once('exit', () => resolve());
-    child.once('error', () => resolve());
-  });
-
   if (guarded) {
+    const launched = new Promise<void>((resolve) => {
+      child.once('exit', () => resolve());
+      child.once('error', () => resolve());
+    });
+
     let partial = '';
     launching.add(launched);
     void launched.finally(() => launching.delete(launched));
