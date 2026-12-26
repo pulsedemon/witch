@@ -111,6 +111,9 @@ function fixture(
     runs: 0,
     failures: [] as (string | undefined)[],
     signal: undefined as AbortSignal | undefined,
+    /** the conversation's phase as each pass that clears deleted bases starts */
+    clears: [] as string[],
+    clearFailure: undefined as string | undefined,
   };
 
   const coordinator = {
@@ -196,6 +199,11 @@ function fixture(
       retry.signal = signal;
 
       return retry.base;
+    },
+    async () => {
+      retry.clears.push(coordinator.snapshot.phase);
+
+      if (retry.clearFailure) throw new Error(retry.clearFailure);
     },
   );
 
@@ -1397,6 +1405,23 @@ const refreshTimers = () =>
   });
 
 /** one firing of the 30 s refresh timer, settled. */
+test('a merge cleanup that built the install clears deleted bases after its operation and posts their failure alone', async (t) => {
+  const { retry, notices, progress, publishRepository, settle } = fixture(
+    t.onTestFinished,
+  );
+
+  retry.clearFailure = 'gh: Bad credentials (HTTP 401)';
+  await publishRepository(status(pr('MERGED', 'c1')));
+  progress.at(-1)!.install = { built: true };
+  assert.deepEqual(retry.clears, []);
+  await settle(true);
+  assert.deepEqual(retry.clears, ['idle']);
+
+  assert.deepEqual(notices, [
+    "Witch couldn't clear pending rebuilds for deleted bases: gh: Bad credentials (HTTP 401)",
+  ]);
+});
+
 const refreshTick = async () => {
   vi.advanceTimersByTime(30_000);
   await tick();
