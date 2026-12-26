@@ -136,7 +136,7 @@ for (const [later, title] of [
   });
 
 for (const blank of [false, true])
-  test(`a started brew missing from Claude's list ${blank ? 'publishes no blank failure detail' : 'keeps the failure summary Claude reports before the deadline'}`, () => {
+  test(`a started brew missing from Claude's list ${blank ? 'shows the generic failure, not a blank detail, at the deadline' : 'keeps the failure summary Claude reports before the deadline'}`, () => {
     const { receive, events } = shellCommands();
     const task = { task_id: 'shell', run_id: '2' };
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -166,13 +166,18 @@ for (const blank of [false, true])
           summary: 'Build failed (exit code 2)',
         });
 
+      // a blank detail waits for the summary like a missing one
+      if (blank) vi.advanceTimersByTime(10_000);
+
       const end = events.at(-1);
       assert.ok(end?.type === 'command');
       assert.equal(end.command.status, 'failed');
 
       assert.equal(
         end.command.error,
-        blank ? undefined : 'Build failed (exit code 2)',
+        blank
+          ? 'Claude reported that the command failed.'
+          : 'Build failed (exit code 2)',
       );
     } finally {
       vi.useRealTimers();
