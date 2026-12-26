@@ -22,7 +22,7 @@ import { quote } from '../../shell.js';
 import { escapeRegExp } from '../../regexp.js';
 import { configEnv, gitEnv, parseStatus, statusArgs } from './repository.js';
 import type { Repository, Run } from './repository.js';
-import { branchInOperation } from './branch-operations.js';
+import { branchInOperation, worktreeNames } from './branch-operations.js';
 import { checkoutFiles } from './checkout-recovery.js';
 import { holdIndex } from './lock-guard.js';
 import { runCommand } from './command.js';
@@ -1335,13 +1335,7 @@ export async function branchHeld(git: Git, branch: string): Promise<boolean> {
   if (holder?.slice(ref.length + 1)) return true;
 
   // once the ref is gone for-each-ref has no row, but a worktree's unborn HEAD still names it
-  if (
-    !holder &&
-    (await git('worktree', 'list', '--porcelain', '-z'))
-      .split('\0')
-      .includes(`branch ${ref}`)
-  )
-    return true;
+  if (!holder && (await worktreeNames(git, ref))) return true;
 
   return branchInOperation(common, branch);
 }

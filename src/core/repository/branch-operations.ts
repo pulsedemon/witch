@@ -1,6 +1,9 @@
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { unlessGone } from '../../persistence/json.js';
+import type { Git } from './checkout-git.js';
+import { streamCommand } from './command.js';
+import { gitEnv } from './repository.js';
 
 /** whether the Git directory `admin`, a checkout's own, holds a rebase or bisect of `name`. */
 export async function operationIn(
@@ -44,4 +47,49 @@ export async function branchInOperation(
   for (const admin of admins) if (await operationIn(admin, name)) return true;
 
   return false;
+}
+
+/** whether a worktree's HEAD names `ref`, which Git still lists for an unborn HEAD once the ref is gone. */
+export async function worktreeNames(git: Git, ref: string): Promise<boolean> {
+  try {
+    return await scanWorktrees(git, ref);
+  } catch {
+    git.signal?.throwIfAborted();
+
+    // Git aborts the listing when another worktree's lock file goes between its existence check and its read
+    return scanWorktrees(git, ref);
+  }
+}
+
+/** streamed, since lock reasons can exceed the command buffer, and matched as bytes, which Git keeps in refnames. */
+async function scanWorktrees(git: Git, ref: string): Promise<boolean> {
+  const args = ['worktree', 'list', '--porcelain', '-z'];
+
+  const read = streamCommand('git', args, {
+    cwd: git.cwd,
+    timeout: 60_000,
+    env: gitEnv(args, process.env),
+    signal: git.signal ?? new AbortController().signal,
+  });
+
+  read.input.end();
+  // every field ends in a NUL, so a leading one frames the first field like the rest
+  const field = Buffer.from(`\0branch ${ref}\0`);
+  let carry = Buffer.from('\0');
+
+  try {
+    for await (const chunk of read.output) {
+      const seen = Buffer.concat([carry, chunk as Buffer]);
+
+      if (seen.includes(field)) return true;
+
+      carry = seen.subarray(Math.max(0, seen.length - field.length + 1));
+    }
+
+    await read.finished;
+
+    return false;
+  } finally {
+    await read.close();
+  }
 }
