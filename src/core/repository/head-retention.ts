@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { errorMessage } from '../../errors.js';
 import {
   branchPresent,
+  hasBranchConfig,
   configValue,
   deleteDirectBranch,
   refHead,
@@ -154,6 +155,53 @@ export async function baseTracking(
   const remote = await branchRemote(git, branch);
 
   if (remote && matchesGitHub(remote.url, request)) return remote;
+}
+
+function checkoutMove(base: string, progress?: MergeCleanup): string {
+  if (!progress?.moved) return '';
+
+  return progress.detached
+    ? `detached at ${progress.detached}`
+    : `switched to ${base}`;
+}
+
+export function keepBranch(
+  { number, base }: PullRequest,
+  why: string,
+  progress?: MergeCleanup,
+): { text: string; cleaned: false } {
+  const moved = checkoutMove(base, progress);
+
+  return {
+    text: `#${number} merged${moved ? `: ${moved}` : ''}, but ${why}, so it stays.`,
+    cleaned: false,
+  };
+}
+
+export async function keepReplacement(
+  git: Git,
+  request: PullRequest,
+  progress: MergeCleanup,
+): Promise<{ text: string; cleaned: false } | undefined> {
+  const { baseTracking, deleted, unset } = progress;
+
+  if (!baseTracking || deleted?.length !== 0) return;
+
+  if (await branchPresent(git, request.branch))
+    return keepBranch(request, `${request.branch} was recreated`, progress);
+
+  if (
+    unset === undefined &&
+    (await hasBranchConfig(git, request.branch)) &&
+    !(await keepsBaseTracking(git, request, baseTracking))
+  ) {
+    const moved = checkoutMove(request.base, progress);
+
+    return {
+      cleaned: false,
+      text: `#${request.number} merged: ${moved ? `${moved}. ` : ''}${request.branch} was already gone, but its base tracking changed, so its config and plans stayed.`,
+    };
+  }
 }
 
 export async function keepsBaseTracking(

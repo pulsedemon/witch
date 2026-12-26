@@ -822,6 +822,79 @@ test('a branch recreated during the peer check on retry keeps its config and pla
   assert.ok(await exists(file));
 });
 
+for (const change of ['recreated', 'retracked', 'removed'])
+  test(`off-branch retry after lookup with the branch ${change}`, async () => {
+    const { checkout, other, root, tip, origin } = await baseTrackingMerge();
+    const pr = { ...pullRequest(tip), url };
+    const progress: MergeCleanup = {};
+    const file = join(plans(checkout), 'x.md');
+    const ref = 'refs/heads/feat/x';
+    await write(file, plan);
+    await merge(other, 'feat/x', true);
+    await git(checkout, 'switch', 'main');
+
+    const drop =
+      change === 'removed'
+        ? 'git branch -D feat/x >/dev/null'
+        : `git update-ref -d ${ref}`;
+
+    const gh = answeringHead(
+      origin,
+      'false\nmain\nfalse\n',
+      `${drop} && echo 0`,
+    );
+
+    const defer = async () => progress.deleted?.length === 0;
+
+    assert.equal(
+      await withGh(root, gh, () =>
+        cleanUpMerge(checkout, pr, defer, { progress }),
+      ),
+      'retry',
+    );
+
+    assert.deepEqual(await branches(checkout), ['main']);
+    const key = 'branch.feat/x.merge';
+
+    if (change === 'retracked')
+      await git(checkout, 'config', key, 'refs/heads/other');
+
+    let checks = 0;
+
+    const occupied = async () => {
+      if (change === 'recreated' && ++checks === 2)
+        await git(checkout, 'update-ref', ref, tip);
+
+      return false;
+    };
+
+    const result = await cleanUpMerge(checkout, pr, occupied, { progress });
+
+    if (change === 'recreated') {
+      assert.deepEqual(result, recreated);
+      assert.equal(await git(checkout, 'rev-parse', ref), tip);
+      assert.equal(await git(checkout, 'config', key), 'refs/heads/main');
+    } else if (change === 'retracked') {
+      assert.deepEqual(result, {
+        cleaned: false,
+        text: '#7 merged: feat/x was already gone, but its base tracking changed, so its config and plans stayed.',
+      });
+
+      assert.equal(await git(checkout, 'config', key), 'refs/heads/other');
+      assert.deepEqual(await branches(checkout), ['main']);
+    } else {
+      assert.deepEqual(result, {
+        cleaned: true,
+        text: '#7 merged: stayed on main and pulled. feat/x was already gone; removed plan x.md.',
+      });
+
+      assert.deepEqual(await branches(checkout), ['main']);
+      assert.equal(await git(checkout, 'config', key).catch(() => ''), '');
+    }
+
+    assert.equal(await exists(file), change !== 'removed');
+  });
+
 for (const failed of [true, false])
   test(`${failed ? 'a failed open pr lookup' : 'the open pr lookup after the peer check'} that sees the checked-out base-tracking branch gone hands cleanup to a run off it, which keeps the branch once restored`, async () => {
     const { root, origin, checkout, other, tip } = await baseTrackingMerge();
@@ -846,7 +919,7 @@ for (const failed of [true, false])
         }),
       );
 
-    assert.equal(await run(), 'changed');
+    assert.equal(await run(), 'retry');
     assert.deepEqual(await run(), recreated);
     assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
     assert.ok(await exists(join(plans(checkout), 'x.md')));
