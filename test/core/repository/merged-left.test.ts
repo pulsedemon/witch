@@ -10,6 +10,7 @@ import { quote } from '../../../src/shell.js';
 import {
   answering,
   answeringHead,
+  answeringOpenPulls,
   baseTrackingMerge,
   branches,
   idle,
@@ -864,6 +865,38 @@ for (const change of ['recreated', 'rebasing'])
     assert.equal(await git(checkout, 'config', 'branch.feat/x.merge'), ref);
     assert.ok(await exists(file));
   });
+
+test('a retained branch deleted during the open pr lookup and recreated at the same tip during the peer check stays', async () => {
+  const { checkout, other, root, origin, tip } = await baseTrackingMerge();
+  const file = join(plans(checkout), 'x.md');
+  const ref = 'refs/heads/feat/x';
+  const key = 'branch.feat/x.merge';
+  await git(checkout, 'config', key, ref);
+  await merge(other, 'feat/x', true);
+  await git(checkout, 'switch', 'main');
+  await write(file, plan);
+
+  const gh = answeringOpenPulls(origin, {
+    'feat/x': `git update-ref -d ${ref} && echo 0`,
+  });
+
+  const occupied = async () => {
+    if (await git(checkout, 'branch', '--list', 'feat/x')) return false;
+
+    await git(checkout, 'update-ref', ref, tip);
+
+    return false;
+  };
+
+  const result = await withGh(root, gh, () =>
+    cleanUpMerge(checkout, { ...pullRequest(tip), url }, occupied),
+  );
+
+  assert.deepEqual(result, recreated);
+  assert.equal(await git(checkout, 'rev-parse', ref), tip);
+  assert.equal(await git(checkout, 'config', key), ref);
+  assert.ok(await exists(file));
+});
 
 test('a branch deleted and pointed at another remote during the retention lookup keeps its config and plan', async () => {
   const { checkout, other, root, origin, tip } = await merged();

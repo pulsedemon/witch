@@ -1135,7 +1135,11 @@ async function cleanLeft(
     );
 
     // an absence a lookup saw is recorded before each peer check, so a branch recreated since stays
-    if ('baseTracking' in remote && remote.reason === null)
+    if (
+      'baseTracking' in remote
+        ? remote.reason === null
+        : !(await branchPresent(git, branch).catch(stopped))
+    )
       progress.deleted = [];
 
     // a turn that started during the fetch changes nothing the status shows
