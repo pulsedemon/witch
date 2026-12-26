@@ -71,11 +71,13 @@ remove();
 `;
 
 const idSchema = z.string().uuid();
-/** how often a waiting client touches its request, since macOS can drop a directory watch's events, as when another watch in the host's process opens or closes. */
+/** the file a client touches after publishing a request, so a host can watch a file instead of the inbox directory. */
+const doorbell = 'doorbell';
+/** how often a waiting client touches its request. hosts from before the doorbell watch the inbox directory and wake on these touches. */
 const renotify = 100;
 /** retry delay after a failed pass or a pass without a watch. */
 const interval = 250;
-/** how long after a pass a watched inbox is read anyway: a macOS directory watch has stayed silent for two minutes while clients touched their requests. */
+/** how long after a pass a watched inbox is read anyway. kqueue re-arms a file watch only after its listener returns, so a ring in between waits for this read. */
 const fallback = 1000;
 /** a handler's GitHub work ends this long before the request's deadline, so the reply is written in time. */
 export const replyMargin = 2000;
@@ -641,6 +643,13 @@ export async function callControl(
   };
 
   try {
+    // `proceed` exists only with a signal, so a late publication is checked against the deadline here. a failed ring leaves the request to the host's timed read.
+    if (Date.now() < request.deadline) {
+      proceed?.();
+      const now = new Date();
+      void files.lutimes(join(mailbox, doorbell), now, now).catch(() => {});
+    }
+
     let touched = performance.now();
     let limit = request.deadline;
 
@@ -716,7 +725,7 @@ function unknown(error: unknown) {
   );
 }
 
-/** reads on changes, handler settlement and exchange expiry, with periodic scans in case a watch misses an event. */
+/** reads when a client rings the doorbell, on handler settlement and at exchange expiry, with periodic scans in case a watch misses an event. */
 export class ControlHost {
   private watcher?: FSWatcher;
   private timer?: ReturnType<typeof setTimeout>;
@@ -755,8 +764,9 @@ export class ControlHost {
     private readonly slow?: (timing: ControlTiming) => void,
   ) {
     try {
+      // closing a directory watch blocks the loop on macOS until FSEvents reschedules its stream, so the host watches a file
       this.watcher = watch(
-        join(directory, 'inbox'),
+        join(directory, doorbell),
         { persistent: false },
         () => this.poll('change'),
       );
@@ -796,6 +806,25 @@ export class ControlHost {
         recursive: true,
         mode: 0o700,
       });
+
+    // a planted directory would put the watch back on FSEvents, and a planted FIFO would hold the open
+    const bell = await files.open(
+      join(directory, doorbell),
+      constants.O_CREAT |
+        constants.O_RDONLY |
+        constants.O_NONBLOCK |
+        constants.O_NOFOLLOW,
+      0o600,
+    );
+
+    try {
+      if (!(await bell.stat()).isFile())
+        throw new Error(
+          `The control doorbell is not a regular file: ${join(directory, doorbell)}`,
+        );
+    } finally {
+      await bell.close();
+    }
 
     return new ControlHost(
       await files.realpath(directory),
