@@ -757,7 +757,7 @@ for (const [kind, reply, report] of [
     }
   });
 
-test('a background familiar, workflow or brew that leaves the live set with no notification ends stopped, and the turn no longer holds open for the familiar or workflow, while a foreground familiar the live set never listed keeps running', async () => {
+test('dropping a background familiar and workflow releases the turn while the brew waits for its exit and the foreground familiar keeps its own result', async () => {
   const subagents: [string, string][] = [];
   const commands: [string, string][] = [];
   const { record, received } = eventLog<AgentEvent>();
@@ -769,7 +769,10 @@ test('a background familiar, workflow or brew that leaves the live set with no n
       subagents.push([event.subagent.id, event.subagent.status]);
 
     if (event.type === 'command')
-      commands.push([event.command.id, event.command.status]);
+      commands.push([
+        event.command.id,
+        event.command.awaitingExit ? 'waiting' : event.command.status,
+      ]);
   });
 
   try {
@@ -803,7 +806,7 @@ test('a background familiar, workflow or brew that leaves the live set with no n
 
     assert.deepEqual(commands, [
       ['serve', 'running'],
-      ['serve', 'stopped'],
+      ['serve', 'waiting'],
     ]);
   } finally {
     await session.close();

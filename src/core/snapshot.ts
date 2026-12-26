@@ -48,8 +48,11 @@ export interface Snapshot {
   skills: readonly Skill[];
   /** the session's familiars and Witch's own reviewers in the order first listed; a turn drops the finished ones except plan reviews. */
   subagents: readonly TimedSubagent[];
-  /** the live session's running background commands in start order. `brews` picks the ones Witch shows as brews. */
-  backgroundCommands: readonly BackgroundCommand[];
+  /** running background commands and those awaiting exit reports in start order. `brews` picks the ones Witch shows as brews. */
+  backgroundCommands: readonly (BackgroundCommand & {
+    firstListing?: BackgroundCommand;
+    coveredUntilExit?: boolean;
+  })[];
   /** familiar end rows whose carrying commands have time to exit. */
   exitingFamiliars?: ReadonlyMap<string, string>;
   agents: readonly { id: string; label: string; installed: boolean }[];

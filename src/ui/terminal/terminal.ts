@@ -1,8 +1,8 @@
 import type { SessionCoordination } from '../../core/coordination/coordination.js';
 import type { Coordinator } from '../../core/coordinator.js';
 import {
+  runningBackground,
   sessionStatus,
-  liveBackground,
 } from '../../core/coordination/coordination-state.js';
 import type { Snapshot } from '../../core/snapshot.js';
 import type { NotificationSchedule } from '../../persistence/notifications.js';
@@ -58,7 +58,7 @@ function runSettled(snapshot: Snapshot): boolean {
     snapshot.phase === 'idle' &&
     !snapshot.nativeRunning &&
     !snapshot.automatic &&
-    !liveBackground(snapshot) &&
+    !runningBackground(snapshot) &&
     settled(snapshot)
   );
 }
@@ -296,7 +296,7 @@ export function watchTerminal(
     } else if (!pendingRun) {
       const owner = conversationId;
 
-      // once scheduled it cancels as a turn's does, riding through a peer answer, and when a familiar runs or a background command is listed
+      // a peer answer can run during delivery, but a running familiar or command cancels it
       const current = () => {
         const latest = coordinator.snapshot;
 
@@ -304,7 +304,7 @@ export function watchTerminal(
           latest.conversation?.id === owner &&
           latest.completedRun === run &&
           settled(latest) &&
-          !liveBackground(latest)
+          !runningBackground(latest)
         );
       };
 

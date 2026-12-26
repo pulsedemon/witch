@@ -12,7 +12,7 @@ type BackgroundState = Pick<
   'subagents' | 'backgroundCommands' | 'models' | 'exitingFamiliars'
 >;
 
-/** a wrapper keeps running after its terminal report for its mailbox removal and, on opencode, its usage save; 500 ms more covers its command's usual exit. a wrapper that exits later shows as a brew. */
+/** allow for mailbox removal, opencode's usage save and 500 ms for the wrapper to exit. */
 export const familiarExitGraceMs = removalWindow + usageWaitMs + 500;
 
 type ActivityUpdate = {
@@ -41,7 +41,7 @@ export function stoppedActivity(
   ];
 }
 
-/** the background commands that show as brews: a running or exiting familiar covers its command. */
+/** a running or exiting familiar covers its command in the sidebar. */
 export function brews(
   state: Pick<
     BackgroundState,
@@ -49,22 +49,31 @@ export function brews(
   >,
 ): BackgroundCommand[] {
   return state.backgroundCommands.filter(
-    (command) => !covered(state, command.familiars),
+    (command) => runningCommand(command) && !hasFamiliar(state, command),
   );
+}
+
+export function runningCommand(command: BackgroundCommand): boolean {
+  return command.status === 'running' && !command.awaitingExit;
 }
 
 function covered(
   state: Pick<BackgroundState, 'subagents' | 'exitingFamiliars'>,
-  familiars: readonly string[] | undefined,
+  command: Snapshot['backgroundCommands'][number],
 ): boolean {
-  return (
-    familiars?.some(
-      (id) =>
-        state.exitingFamiliars?.has(id) ||
-        state.subagents.some(
-          (agent) => agent.id === id && agent.status === 'running',
-        ),
-    ) ?? false
+  return command.coveredUntilExit || hasFamiliar(state, command);
+}
+
+function hasFamiliar(
+  state: Pick<BackgroundState, 'subagents' | 'exitingFamiliars'>,
+  command: BackgroundCommand,
+): boolean {
+  return (command.familiars ?? []).some(
+    (id) =>
+      state.exitingFamiliars?.has(id) ||
+      state.subagents.some(
+        (agent) => agent.id === id && agent.status === 'running',
+      ),
   );
 }
 
@@ -74,7 +83,13 @@ function brewRow(
   title: string,
   failed = false,
 ) {
-  return taskRow(cwd, randomUUID(), [title, command.description], '', failed);
+  return taskRow(
+    cwd,
+    randomUUID(),
+    [title, command.description],
+    command.error,
+    failed,
+  );
 }
 
 export function expireFamiliarExit(
@@ -92,7 +107,7 @@ export function expireFamiliarExit(
   return {
     state: { exitingFamiliars },
     rows: state.backgroundCommands.flatMap((command) =>
-      command.familiars?.includes(id) && !covered(next, command.familiars)
+      command.familiars?.includes(id) && !covered(next, command)
         ? [brewRow(cwd, command, 'Brew started')]
         : [],
     ),
@@ -150,19 +165,34 @@ export function updateBackgroundActivity(
     };
   }
 
-  const { command } = event;
-
   const index = state.backgroundCommands.findIndex(
-    ({ id }) => id === command.id,
+    ({ id }) => id === event.command.id,
   );
 
   const previous = state.backgroundCommands[index];
-  const { familiars = [] } = { ...previous, ...command };
-  const hidden = covered(state, familiars);
-  const wasHidden = previous && covered(state, previous.familiars);
+  const wasHidden = previous && covered(state, previous);
+
+  const command =
+    event.command.awaitingExit &&
+    (wasHidden || hasFamiliar(state, event.command))
+      ? { ...event.command, coveredUntilExit: true }
+      : event.command;
+
+  const hidden = covered(state, command);
 
   if (command.status !== 'running') {
     if (!previous) return;
+
+    const error = command.error;
+
+    const unreported =
+      error &&
+      !state.subagents.some(
+        (agent) =>
+          agent.status === 'failed' &&
+          command.familiars?.includes(agent.id) &&
+          agent.report?.includes(error),
+      );
 
     return {
       state: {
@@ -171,7 +201,7 @@ export function updateBackgroundActivity(
         ),
       },
       rows:
-        wasHidden || hidden
+        (wasHidden || hidden) && !unreported
           ? []
           : [
               brewRow(
@@ -191,19 +221,25 @@ export function updateBackgroundActivity(
     };
 
   if (
-    !command.familiars?.length ||
-    isDeepStrictEqual(previous.familiars, command.familiars)
+    previous.awaitingExit === command.awaitingExit &&
+    (!command.familiars?.length ||
+      isDeepStrictEqual(previous.familiars, command.familiars))
   )
     return;
 
   return {
     state: {
-      backgroundCommands: state.backgroundCommands.with(index, command),
+      backgroundCommands: state.backgroundCommands.with(index, {
+        ...command,
+        firstListing: previous.firstListing ?? previous,
+      }),
     },
     rows:
       !wasHidden && hidden
         ? [brewRow(cwd, command, 'Brew became familiar')]
-        : [],
+        : wasHidden && !hidden
+          ? [brewRow(cwd, command, 'Brew started')]
+          : [],
   };
 }
 

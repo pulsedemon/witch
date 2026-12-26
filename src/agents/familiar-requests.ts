@@ -281,10 +281,15 @@ export class FamiliarRun {
     return { kind: 'familiar-updated' };
   }
 
-  /** a zero exit verifies a staged review receipt. ordinary terminal reports can arrive after command exit. */
-  end(status: 'completed' | 'stopped' | 'failed', failure?: string): void {
+  /** Claude can report failure before the exit summary. terminal reports can still arrive. */
+  endInteraction(): void {
     this.endedAt ??= performance.now();
     this.requests.resolveAll();
+  }
+
+  /** a zero exit verifies a staged review receipt. ordinary terminal reports can arrive after command exit. */
+  end(status: 'completed' | 'stopped' | 'failed', failure?: string): void {
+    this.endInteraction();
 
     if (status === 'failed' && failure) {
       this.exitFailure ??= failure;

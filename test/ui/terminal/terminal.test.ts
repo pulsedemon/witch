@@ -928,3 +928,16 @@ test('recovery alerts wait for an active native run to end', (t) => {
   coordinator.publish({ nativeRunning: false });
   assert.deepEqual(notices(), ['Memory recovery required: First task']);
 });
+
+test('a pending exit lets a run alert through', async (t) => {
+  const { coordinator, notices, stop } = fixture();
+  t.onTestFinished(stop);
+
+  coordinator.publish({
+    completedRun: 'ran',
+    backgroundCommands: [{ ...brew, awaitingExit: true }],
+  });
+
+  await next();
+  assert.deepEqual(notices(), ['Turn complete: First task']);
+});

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { brews } from '../background-activity.js';
+import { brews, runningCommand } from '../background-activity.js';
 import { previewDocumentSchema } from '../preview.js';
 import { gitHubCommit } from '../review/github-reviews.js';
 import { tier, work } from '../runtime/routing.js';
@@ -378,14 +378,14 @@ export function checkTaskRelease(
 
   if (snapshot && liveBackground(snapshot))
     throw new Error(
-      'Stop the running familiars and brews before releasing the task. Let any other listed background command finish or stop it, then retry.',
+      'Stop the running familiars and brews before releasing the task. Let other background commands finish or stop them. Wait for pending command exit reports, then retry.',
     );
 }
 
 export function checkTaskChoice(snapshot: Snapshot | undefined): void {
   if (snapshot && liveBackground(snapshot))
     throw new Error(
-      'Stop the running familiars and brews before choosing or reserving a task. Let any other listed background command finish or stop it, then retry.',
+      'Stop the running familiars and brews before choosing or reserving a task. Let other background commands finish or stop them. Wait for pending command exit reports, then retry.',
     );
 }
 
@@ -424,7 +424,7 @@ export function sessionStatus(
 ): string {
   if (runningOnItsOwn(snapshot)) return 'running';
 
-  return idleStatus(snapshot.phase, liveBackground(snapshot));
+  return idleStatus(snapshot.phase, runningBackground(snapshot));
 }
 
 /** whether the native agent is in a run it started itself, such as Claude Code's after a familiar or brew reports. */
@@ -439,6 +439,15 @@ export function agentActive(
   snapshot: Pick<Snapshot, 'phase' | 'nativeRunning'>,
 ): boolean {
   return agentWorking(snapshot.phase) || runningOnItsOwn(snapshot);
+}
+
+export function runningBackground(
+  snapshot: Pick<Snapshot, 'backgroundCommands' | 'subagents'>,
+): boolean {
+  return (
+    snapshot.backgroundCommands.some(runningCommand) ||
+    snapshot.subagents.some(({ status }) => status === 'running')
+  );
 }
 
 export function liveBackground(
@@ -459,7 +468,7 @@ export function sessionWorking(
 ): boolean {
   return (
     agentWorking(snapshot.phase) ||
-    liveBackground(snapshot) ||
+    runningBackground(snapshot) ||
     !!snapshot.nativeRunning
   );
 }
@@ -478,7 +487,6 @@ export function witchWorking(
   );
 }
 
-/** an idle session runs in the background while its familiars or brews do. */
 function idleStatus(phase: Phase, background: boolean): string {
   return phase === 'idle' && background ? 'background' : phase;
 }
