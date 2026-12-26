@@ -271,7 +271,7 @@ export async function deletePullRequestBranch(
 
         return remote && sameRemote(current, remote)
           ? undefined
-          : 'its head remote changed during cleanup';
+          : remoteChanged;
       },
     },
   );
