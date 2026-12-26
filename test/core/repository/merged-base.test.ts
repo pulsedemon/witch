@@ -245,23 +245,25 @@ if (args.includes('status') && existsSync(${JSON.stringify(marker)})) {
 for (const lookup of [
   'first from main',
   'last from main',
+  'before switching',
   'after switching',
 ] as const)
   test(`a branch recreated after the remote head lookup (${lookup}) reports it gone keeps its config and plan`, async () => {
     const { checkout, other, root, tip, origin } = await baseTrackingMerge();
     const plan = join(checkout, 'docs/superpowers/plans/x.md');
     const ref = 'refs/heads/feat/x';
+    const progress: MergeCleanup = {};
     await write(plan, 'git switch -c feat/x\n');
     await merge(other, 'feat/x');
-    const switched = lookup === 'after switching';
 
-    if (!switched) await git(checkout, 'switch', 'main');
+    if (lookup.endsWith('from main')) await git(checkout, 'switch', 'main');
 
     const seen = quote(join(root, 'seen'));
 
     const when = {
       'first from main': `[ ! -f ${seen} ]`,
       'last from main': `[ -f ${seen} ]`,
+      'before switching': `[ ! -f ${seen} ]`,
       'after switching': '[ "$(git branch --show-current)" = main ]',
     }[lookup];
 
@@ -275,15 +277,22 @@ ${answeringHead(origin)}`;
       return false;
     };
 
-    const result = await withGh(root, gh, () =>
-      cleanUpMerge(checkout, { ...pullRequest(tip), url }, blocked),
-    );
+    const run = () =>
+      withGh(root, gh, () =>
+        cleanUpMerge(checkout, { ...pullRequest(tip), url }, blocked, {
+          progress,
+        }),
+      );
 
-    assert.deepEqual(result, {
+    // a lookup that loses the checked-out branch hands cleanup to a retry off it
+    if (lookup === 'before switching') assert.equal(await run(), 'retry');
+
+    assert.deepEqual(await run(), {
       cleaned: false,
-      text: switched
-        ? '#7 merged: switched to main, but feat/x was recreated, so it stays.'
-        : '#7 merged, but feat/x was recreated, so it stays.',
+      text:
+        lookup === 'after switching'
+          ? '#7 merged: switched to main, but feat/x was recreated, so it stays.'
+          : '#7 merged, but feat/x was recreated, so it stays.',
     });
 
     assert.equal(await git(checkout, 'rev-parse', ref), tip);
