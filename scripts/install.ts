@@ -68,10 +68,14 @@ if [ -d /.vol ]; then
   root=$(CDPATH= cd -P /.vol/${dev}/${ino} 2>/dev/null && pwd -P && echo x) || root=
   root=\${root%x}
   root=\${root%?}
+  # a reboot can renumber the volume, so the recorded checkout still counts if its inode matches
+  if [ -z "$root" ] && [ "$(/usr/bin/stat -f %i "\${recorded%/dist/cli.js}" 2>/dev/null)" = ${ino} ]; then
+    root=\${recorded%/dist/cli.js}
+  fi
   entry=\${root:+$root/dist/cli.js}
 fi
 if [ ! -f "$entry" ] || [ ! -x "$entry" ]; then
-  printf '%s\\n' "witch: missing or unusable compiled entry: $recorded" 'Run pnpm build and pnpm install:cli from the relocated Witch checkout.' >&2
+  printf '%s\\n' "witch: missing or unusable compiled entry: $recorded" 'From the Witch checkout, run: pnpm build && pnpm install:cli' >&2
   exit 1
 fi
 ${

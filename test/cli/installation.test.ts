@@ -110,6 +110,24 @@ test.skipIf(process.platform !== 'darwin')(
   },
 );
 
+test.skipIf(process.platform !== 'darwin')(
+  'launcher survives a renumbered volume but still rejects another checkout at its path',
+  async () => {
+    const { root, checkout, entry, launcher, install } = await fixture();
+    await install();
+    const { run, expected } = await caller(root, launcher);
+    const installed = await readFile(launcher, 'utf8');
+    const renumbered = installed.replace(/\/\.vol\/\d+\//, '/.vol/99999999/');
+    assert.notEqual(renumbered, installed);
+    await writeFile(launcher, renumbered);
+    assert.deepEqual(JSON.parse((await run()).stdout), expected);
+    const moved = join(root, 'moved checkout');
+    await rename(checkout, moved);
+    await cp(moved, checkout, { recursive: true });
+    await assert.rejects(run(), missing(entry));
+  },
+);
+
 test('launcher diagnoses a checkout it cannot find, and a reinstall restores it', async () => {
   const { root, checkout, entry, launcher, install } = await fixture();
   const copy = join(root, 'copy');
