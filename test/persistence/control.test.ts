@@ -921,6 +921,8 @@ for (const arbitrated of [false, true])
 
     await files.writeFile(bell, '');
     await files.utimes(bell, 0, 0);
+    // no re-notification, whose touch fails in the replaced mailbox and would end the call before the ring reaches its request check
+    vi.spyOn(performance, 'now').mockReturnValue(0);
 
     // the swap lands as the ring opens the doorbell, after the request is published
     const rung = clientRang({
@@ -932,7 +934,6 @@ for (const arbitrated of [false, true])
 
     const abandon = new AbortController();
 
-    // the replaced mailbox no longer holds the request, so the client's own touch can fail it before the abort
     const rejected = assert.rejects(
       callControl(
         { ...bound, directory: mailbox },
@@ -943,9 +944,25 @@ for (const arbitrated of [false, true])
       ),
     );
 
-    await within(rung, 3000, 'the ring');
-    abandon.abort();
-    await rejected;
+    try {
+      await within(rung, 3000, 'the ring');
+
+      // the ring reached the replacement's request check, which found no request, before the call ended
+      assert.deepEqual(
+        vi
+          .mocked(openFile.openWithoutSymlinks)
+          .mock.calls.map(([path]) => relative(mailbox, path))
+          .filter(
+            (path) => path === 'doorbell' || /^inbox\/[^/]+\.json$/.test(path),
+          )
+          .map((path) => path.replace(/[^/]+\.json$/, 'request')),
+        ['doorbell', 'inbox/request'],
+      );
+    } finally {
+      abandon.abort();
+      await rejected;
+    }
+
     assert.equal((await files.stat(join(mailbox, 'doorbell'))).mtimeMs, 0);
   });
 
