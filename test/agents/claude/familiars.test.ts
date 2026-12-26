@@ -382,26 +382,22 @@ test('a dropped plan review protects the checkout until its zero exit and still 
   );
 });
 
-for (const [record, report] of [
-  [{ subtype: 'background_tasks_changed', tasks: [] }, /reporting its exit/],
-  [{ ...reviewUpdate, patch: { status: 'failed' } }, /the command failed/],
-] as const)
-  test(`a plan review fails without an exit notification after ${record.subtype}`, async () => {
-    const f = await stagedReview(true);
-    vi.useFakeTimers({ toFake: ['setTimeout'] });
+test('a plan review dropped from the background list fails when its exit notification never arrives', async () => {
+  const f = await stagedReview(true);
+  vi.useFakeTimers({ toFake: ['setTimeout'] });
 
-    try {
-      f.emit(record);
-      vi.advanceTimersByTime(9_999);
-      assert.equal(f.familiars().at(-1)!.status, 'running');
-      vi.advanceTimersByTime(1);
-    } finally {
-      vi.useRealTimers();
-    }
+  try {
+    f.emit({ subtype: 'background_tasks_changed', tasks: [] });
+    vi.advanceTimersByTime(9_999);
+    assert.equal(f.familiars().at(-1)!.status, 'running');
+    vi.advanceTimersByTime(1);
+  } finally {
+    vi.useRealTimers();
+  }
 
-    assert.equal(f.familiars().at(-1)!.status, 'failed');
-    assert.match(f.familiars().at(-1)!.report!, report);
-  });
+  assert.equal(f.familiars().at(-1)!.status, 'failed');
+  assert.match(f.familiars().at(-1)!.report!, /without reporting its exit/);
+});
 
 test('a plan review Claude lists again keeps waiting for its exit', async () => {
   const f = await stagedReview(true);
@@ -547,29 +543,33 @@ const failedExit = {
   summary: 'Background command "review" failed (exit code 7)',
 };
 
-test('the first native Claude failure adds details to an already failed wrapper report', async () => {
-  const f = commands(await scratch('witch-review-exit-'));
-  f.start();
-  assert.equal((await f.register('claude', true)).kind, 'familiar-registered');
-  await f.update(0, 'failed', 'The wrapper refused the review.');
-  f.emit(failedExit);
-  const result = f.familiars().at(-1)!;
-  assert.equal(result.status, 'failed');
-  assert.match(result.report!, /The wrapper refused the review\./);
-  assert.match(result.report!, /exit code 7/);
-});
+const failedUpdate = { ...reviewUpdate, patch: { status: 'failed' } };
 
-test('a late wrapper failure keeps the native command failure', async () => {
-  const f = commands(await scratch('witch-review-exit-'));
-  f.start();
-  assert.equal((await f.register('claude', true)).kind, 'familiar-registered');
-  f.emit(failedExit);
-  await f.update(0, 'failed', 'The wrapper could not read its report.');
-  const result = f.familiars().at(-1)!;
-  assert.equal(result.status, 'failed');
-  assert.match(result.report!, /The wrapper could not read its report\./);
-  assert.match(result.report!, /exit code 7/);
-});
+// a failed update without detail precedes the notification carrying the summary
+for (const steps of [
+  ['failed', failedExit],
+  [failedExit, 'failed'],
+  [failedUpdate, 'stopped', failedExit],
+] as const)
+  test(`a plan review keeps both failures after ${steps.map((step) => (typeof step === 'string' ? `a ${step} report` : step.subtype)).join(', ')}`, async () => {
+    const f = commands(await scratch('witch-review-exit-'));
+    f.start();
+
+    assert.equal(
+      (await f.register('claude', true)).kind,
+      'familiar-registered',
+    );
+
+    for (const step of steps)
+      if (typeof step === 'string')
+        await f.update(0, step, 'The wrapper gave up.');
+      else f.emit(step);
+
+    const result = f.familiars().at(-1)!;
+    assert.equal(result.status, 'failed');
+    assert.match(result.report!, /The wrapper gave up\./);
+    assert.match(result.report!, /exit code 7/);
+  });
 
 test('an ordinary familiar cannot acquire plan-review scope on retry', async () => {
   const f = commands();

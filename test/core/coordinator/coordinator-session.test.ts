@@ -739,6 +739,42 @@ test("a brew still running when its session closes ends stopped, and the closed 
   }
 });
 
+test('a brew whose failure Claude reported before its exit report ends failed when its session closes', async () => {
+  const { coordinator, a } = await fixture();
+  const failure = 'Claude reported that the command failed.';
+
+  const command = {
+    id: 'serve',
+    description: 'Start the server',
+    startedAt: 0,
+  };
+
+  const { onEvent } = a.sessions[0]!.options;
+
+  try {
+    onEvent({ type: 'command', command: { ...command, status: 'running' } });
+
+    onEvent({
+      type: 'command',
+      command: { ...command, status: 'running', awaitingExit: true, failure },
+    });
+
+    await coordinator.clear();
+
+    assert.deepEqual(
+      coordinator.snapshot.items.flatMap(({ title, text, failed }) =>
+        title?.startsWith('Brew') ? [[title, text, failed]] : [],
+      ),
+      [
+        ['Brew started  Start the server', '', undefined],
+        ['Brew failed  Start the server', failure, true],
+      ],
+    );
+  } finally {
+    await coordinator.close();
+  }
+});
+
 test('a skills change while a session lists its models reaches the snapshot', async () => {
   const { coordinator } = await fixture(undefined, (a) => {
     a.skills = [{ name: 'older', description: '' }];

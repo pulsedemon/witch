@@ -22,7 +22,7 @@ type ActivityUpdate = {
 
 type BackgroundEvent = Extract<AgentEvent, { type: 'subagent' | 'command' }>;
 
-/** the events that mark every running familiar and listed background command stopped once their session closes; `owned` familiars belong to Witch, not the session. */
+/** the events that mark every running familiar and listed background command stopped once their session closes, or failed for a command with a reported failure; `owned` familiars belong to Witch, not the session. */
 export function stoppedActivity(
   state: BackgroundState,
   owned: (id: string) => boolean,
@@ -36,7 +36,9 @@ export function stoppedActivity(
       })),
     ...state.backgroundCommands.map((command): BackgroundEvent => ({
       type: 'command',
-      command: { ...command, status: 'stopped' },
+      command: command.failure
+        ? { ...command, status: 'failed', error: command.failure }
+        : { ...command, status: 'stopped' },
     })),
   ];
 }
@@ -222,6 +224,7 @@ export function updateBackgroundActivity(
 
   if (
     previous.awaitingExit === command.awaitingExit &&
+    previous.failure === command.failure &&
     (!command.familiars?.length ||
       isDeepStrictEqual(previous.familiars, command.familiars))
   )

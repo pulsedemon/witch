@@ -34,6 +34,11 @@ const exitNotificationMs = 5 * terminateGraceMs;
 const missingExit =
   'Claude dropped the command from its background list without reporting its exit.';
 
+const reportedFailure = 'Claude reported that the command failed.';
+
+const planReviewFailure =
+  'Claude reported a failure for the plan review command.';
+
 export interface ClaudeTaskControl {
   getTaskOutput(taskId: string): Promise<unknown>;
 
@@ -192,11 +197,16 @@ export class ClaudeCommands {
           entry.background &&
           entry.status === 'running'
         ) {
-          if (entry.exitWait) entry.exitWait.failed = true;
-          else this.awaitExit(entry, true);
+          if (!entry.exitWait) this.awaitExit(entry, true);
+          else {
+            entry.exitWait.failed = true;
+            this.publish(entry);
+          }
 
+          // a plan review fails now, so a later wrapper report can't replace the failure
           for (const familiar of admitted(entry.familiars))
-            familiar.endInteraction();
+            if (familiar.planReview) familiar.end('failed', planReviewFailure);
+            else familiar.endInteraction();
 
           return;
         }
@@ -310,6 +320,7 @@ export class ClaudeCommands {
         startedAt: entry.startedAt,
         ...(error && { error }),
         ...(entry.exitWait && { awaitingExit: true }),
+        ...(entry.exitWait?.failed && { failure: reportedFailure }),
         ...(familiars.length ? { familiars } : {}),
       },
     });
@@ -324,17 +335,13 @@ export class ClaudeCommands {
     if (entry.status !== 'running') {
       if (status === 'failed')
         for (const familiar of admitted(entry.familiars))
-          familiar.end(
-            'failed',
-            detail || 'Claude reported a failure for the plan review command.',
-          );
+          familiar.end('failed', detail || planReviewFailure);
 
       return;
     }
 
     if (entry.exitWait?.failed) {
-      if (status !== 'failed' || !detail?.trim())
-        detail = 'Claude reported that the command failed.';
+      if (status !== 'failed' || !detail?.trim()) detail = reportedFailure;
 
       status = 'failed';
     }

@@ -162,11 +162,15 @@ for (const order of ['after', 'before'])
           events.map((event) =>
             event.type !== 'command'
               ? event.type
-              : event.command.awaitingExit
-                ? 'waiting'
-                : event.command.status,
+              : event.command.failure
+                ? 'failing'
+                : event.command.awaitingExit
+                  ? 'waiting'
+                  : event.command.status,
           ),
-          ['running', 'waiting', 'failed'],
+          order === 'after'
+            ? ['running', 'waiting', 'failing', 'failed']
+            : ['running', 'failing', 'failed'],
         );
 
         assert.partialDeepStrictEqual(events.at(-1), {
@@ -526,6 +530,7 @@ test("Claude's background shells are commands from when the live set lists them,
           status: 'running',
           startedAt,
           awaitingExit: true,
+          failure: 'Claude reported that the command failed.',
         },
         {
           id: 'serve',
