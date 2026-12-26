@@ -5,6 +5,7 @@ import { within } from '../../paths.js';
 import { runs } from '../../persistence/process.js';
 import type { StateStore } from '../../persistence/store.js';
 import { branchInOperation, operationIn } from './branch-operations.js';
+import { deleteDirectBranch } from './branch-deletion.js';
 import {
   advanceBase,
   branchHeld,
@@ -12,7 +13,6 @@ import {
   changed,
   commitAt,
   configValue,
-  deleteDirectBranch,
   fastForward,
   fetchRemote,
   gitIn,
@@ -1416,9 +1416,9 @@ async function pruneMerged(
         void (progress.pruning = { name, head, retained: retaining });
 
       const checks = { upstream, ...(retaining && { tip: head }) };
+      const kept = await deleteDirectBranch(git, name, head, checks, prepared);
 
-      if (!(await deleteDirectBranch(git, name, head, checks, prepared)))
-        throw new Error('its ref, upstream or worktree changed');
+      if (kept) throw new Error(kept);
     } catch (error) {
       if (error === signal?.reason) throw error;
 

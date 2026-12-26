@@ -4,13 +4,13 @@ import {
   branchPresent,
   hasBranchConfig,
   configValue,
-  deleteDirectBranch,
   gitIn,
   refHead,
   remoteGit,
   unlessExit1,
 } from './checkout-git.js';
 import type { Git } from './checkout-git.js';
+import { deleteDirectBranch } from './branch-deletion.js';
 import type { MergeCleanup } from './merged.js';
 import { runCommand } from './command.js';
 import { gitHubRepository } from './pull-requests.js';
@@ -236,37 +236,28 @@ export async function deletePullRequestBranch(
   request: PullRequest,
   { baseTracking: binding, retained, remote }: MergeCleanup,
 ): Promise<string | undefined> {
-  let reason = retained
-    ? 'its upstream changed'
-    : `${request.branch} is a symbolic ref`;
+  const { branch, commit } = request;
 
-  const approve = async () => {
-    if (binding) {
-      reason = 'its base tracking changed';
+  if (binding)
+    return deleteDirectBranch(git, branch, commit, {
+      approve: async () =>
+        (await keepsBaseTracking(git, request, binding))
+          ? undefined
+          : 'its base tracking changed',
+    });
 
-      return keepsBaseTracking(git, request, binding);
-    }
-
-    if (!retained) return true;
-
-    reason = 'its head remote changed during cleanup';
-
-    return (
-      !!remote && sameRemote(await branchRemote(git, request.branch), remote)
-    );
-  };
-
-  const deleted = await deleteDirectBranch(
+  return deleteDirectBranch(
     git,
-    request.branch,
-    request.commit,
-    {
+    branch,
+    commit,
+    retained && {
       ...retained,
-      approve,
+      approve: async () =>
+        remote && sameRemote(await branchRemote(git, branch), remote)
+          ? undefined
+          : 'its head remote changed during cleanup',
     },
   );
-
-  return deleted ? undefined : reason;
 }
 
 async function baseHeadProblem(

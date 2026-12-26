@@ -1,0 +1,77 @@
+import {
+  branchHeld,
+  checkObjectId,
+  symbolicTarget,
+  transactRefs,
+  unlessExit1,
+} from './checkout-git.js';
+import type { Git } from './checkout-git.js';
+
+/**
+ * deletes `branch` at `commit`, or returns why it stays. the transaction locks its refs but not config or worktree
+ * HEADs, so the config checks and then the worktree check run between two reads of the whole config.
+ */
+export async function deleteDirectBranch(
+  git: Git,
+  branch: string,
+  commit: string,
+  {
+    upstream,
+    tip,
+    approve,
+  }: {
+    upstream?: string;
+    tip?: string;
+    approve?: () => Promise<string | undefined>;
+  } = {},
+  prepared?: () => void,
+): Promise<string | undefined> {
+  const ref = `refs/heads/${branch}`;
+  await git('check-ref-format', ref);
+  checkObjectId(commit);
+  const commands = [];
+
+  if (upstream) {
+    await git('check-ref-format', upstream);
+    const expected = tip ?? '0'.repeat(commit.length);
+    commands.push('option no-deref', `verify ${upstream} ${expected}`);
+  }
+
+  commands.push('option no-deref', `delete ${ref} ${commit}`);
+  const settings = () => git('config', '--null', '--list');
+
+  const problem = async () => {
+    if (await symbolicTarget(git, branch)) return `${branch} is a symbolic ref`;
+
+    const before = upstream || approve ? await settings() : undefined;
+    const rejected = await approve?.();
+
+    if (rejected) return rejected;
+
+    if (
+      upstream &&
+      ((await git('for-each-ref', '--format=%(upstream)', ref)) !== upstream ||
+        (await unlessExit1(git('symbolic-ref', '--quiet', upstream), '')))
+    )
+      return 'its upstream changed';
+
+    if (await branchHeld(git, branch))
+      throw new Error(`branch ${branch} is held by a worktree`);
+
+    if (before !== undefined && (await settings()) !== before)
+      return 'Git config changed while its deletion was checked';
+
+    return undefined;
+  };
+
+  let kept: string | undefined;
+
+  await transactRefs(git, commands, async () => {
+    prepared?.();
+    kept = await problem();
+
+    return !kept;
+  });
+
+  return kept;
+}

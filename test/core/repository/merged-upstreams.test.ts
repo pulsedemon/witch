@@ -8,6 +8,7 @@ import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import type { MergeCleanup } from '../../../src/core/repository/merged.js';
 import { quote } from '../../../src/shell.js';
 import {
+  answering,
   answeringOpenPulls,
   baseTrackingMerge,
   branches,
@@ -270,3 +271,48 @@ for (const elsewhere of [false, true])
     assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
     assert.ok(await exists(plan));
   });
+
+test('a retained head keeps its new upstream and plan when tracking changes during remote approval', async () => {
+  const { root, checkout, other, tip } = await merged();
+  await merge(other, 'feat/x', true);
+  await git(checkout, 'switch', 'main');
+  const plan = join(checkout, 'docs/superpowers/plans/x.md');
+  await write(plan, 'git switch -c feat/x\n');
+  const progress: MergeCleanup = {};
+  const checked = join(root, 'checked');
+
+  const result = await withGit(
+    root,
+    ['get-url'],
+    `
+if (existsSync(${JSON.stringify(checked)})) {
+  const changed = run(['config', 'branch.feat/x.merge', 'refs/heads/main']);
+  if (changed.status !== 0) process.exit(1);
+}
+`,
+    () =>
+      withGh(root, answering('false\nmain\nfalse\n'), () =>
+        cleanUpMerge(
+          checkout,
+          { ...pullRequest(tip), url },
+          async () => {
+            if (progress.retained) await write(checked, '');
+
+            return false;
+          },
+          { progress },
+        ),
+      ),
+  );
+
+  assert.ok(typeof result === 'object' && !result.cleaned);
+  assert.match(result.text, /upstream changed/);
+  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+
+  assert.equal(
+    await git(checkout, 'config', 'branch.feat/x.merge'),
+    'refs/heads/main',
+  );
+
+  assert.ok(await exists(plan));
+});
