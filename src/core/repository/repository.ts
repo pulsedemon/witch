@@ -251,7 +251,7 @@ export type Run = (
     /** what stops the command on abort, timeout or overflow; SIGKILL unless given. */
     killSignal?: NodeJS.Signals;
     /**
-     * held by a guard leading the command's group until no member lives, even after Witch exits; buffered commands only.
+     * held by a guard in the command's group, outside Witch's children, until no member lives, even after Witch exits; buffered commands only.
      * the guard is in the group it stops, so `killSignal` must be one it can catch.
      */
     locks?: FileHandle[];

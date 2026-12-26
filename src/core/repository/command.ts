@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import type { ExecFileException } from 'node:child_process';
-import type { Readable, Writable } from 'node:stream';
+import type { Duplex, Readable, Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
@@ -12,7 +12,7 @@ import {
   stopOptions,
 } from '../../agents/shutdown.js';
 import { membershipQuery, processTable } from '../../persistence/process.js';
-import { lockGuard } from './lock-guard.js';
+import { lockGuard, orphanLauncher } from './lock-guard.js';
 import type { Run } from './repository.js';
 
 const execute = promisify(execFile);
@@ -191,7 +191,7 @@ function cancellableProcess(
   mode: 'buffered' | 'input' | 'streaming',
 ) {
   signal.throwIfAborted();
-  // the guard alone signals and watches its group, and its exit confirms the group has stopped
+  // the guard alone signals and watches its group, and its `result` line confirms the group has stopped
   const guarded = mode === 'buffered' && !!options.locks?.length;
   const stopSignal = options.killSignal ?? 'SIGKILL';
 
@@ -218,6 +218,7 @@ function cancellableProcess(
         process.execPath,
         [
           '-e',
+          orphanLauncher,
           lockGuard,
           JSON.stringify([
             membershipQuery,
@@ -232,8 +233,8 @@ function cancellableProcess(
           cwd: options.cwd,
           env: guardEnv,
           detached: true,
-          // the fourth pipe reports the command's own exit and the guard's timeout
-          stdio: ['pipe', 'pipe', 'pipe', 'pipe', ...descriptors],
+          // the fourth pipe carries stop names to the guard, and its pid and its command's exit, timeout and result back
+          stdio: ['ignore', 'pipe', 'pipe', 'pipe', ...descriptors],
         },
       )
     : spawn(command, args, {
@@ -246,6 +247,9 @@ function cancellableProcess(
   let error: Error | undefined;
   let stopped = false;
   let leaderExited = false;
+  /** the guard, which the launcher leaves running after it exits, ends with its report pipe. */
+  let guardGone = false;
+  let reported: number | null = null;
   let timedOut = false;
   /** the command's group, until a signal finds it without a member, since an empty group's id can be reused. */
   let group = guarded ? undefined : child.pid;
@@ -261,7 +265,8 @@ function cancellableProcess(
 
   /** stops reading once a stopped command has exited, since a descendant outside the group can hold the pipes open. */
   const release = () => {
-    if (!stopped || (!leaderExited && running(child))) return;
+    if (!stopped || (!leaderExited && (guarded ? !guardGone : running(child))))
+      return;
 
     child.stdout?.destroy();
     child.stderr?.destroy();
@@ -271,7 +276,8 @@ function cancellableProcess(
     stopped = true;
     signalOwned(stopSignal);
 
-    if (guarded && child.stdin!.writable) child.stdin!.end(`${stopSignal}\n`);
+    if (guarded && (child.stdio[3] as Duplex).writable)
+      (child.stdio[3] as Duplex).write(`${stopSignal}\n`);
 
     if (mode === 'input' && group !== undefined)
       escalate ??= setTimeout(() => signalOwned('SIGKILL'), 250);
@@ -305,12 +311,18 @@ function cancellableProcess(
   child.once('exit', exited);
 
   if (guarded) {
-    child.stdin!.on('error', () => {});
-
     (child.stdio[3] as Readable)
       .on('error', () => {})
+      .on('close', () => {
+        guardGone = true;
+        release();
+      })
       .setEncoding('utf8')
       .on('data', (text: string) => {
+        const result = /result (\d+)/.exec(text);
+
+        if (result) reported = Number(result[1]);
+
         // the guard's own timer can stop the command before this one fires
         if (text.includes('timed out')) {
           timedOut = true;
@@ -383,7 +395,9 @@ function cancellableProcess(
         error = failure;
       });
 
-      child.once('close', (code, signal) => resolve({ code, signal }));
+      child.once('close', (code, signal) =>
+        resolve(guarded ? { code: reported, signal: null } : { code, signal }),
+      );
     });
 
     if (stopped) {

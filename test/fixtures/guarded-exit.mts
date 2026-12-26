@@ -19,7 +19,7 @@ void runCommand('sh', ['-c', memberScript(`${process.cwd()}/log`)], {
   locks: [lock],
 }).catch(() => {});
 
-await appendFile('log', `guard ${guard.child().pid}\n`, {
+await appendFile('log', `guard ${await guard.pid()} ${guard.child().pid}\n`, {
   flag: constants.O_WRONLY | constants.O_APPEND,
 });
 

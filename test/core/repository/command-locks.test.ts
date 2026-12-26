@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { constants } from 'node:fs';
 import { appendFile, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { onTestFinished, test, vi } from 'vitest';
 import { NativeStop, NativeStopTimeout } from '../../../src/agents/shutdown.js';
 import { runCommand } from '../../../src/core/repository/command.js';
@@ -22,7 +23,7 @@ import { scratch } from '../../fixtures/scratch.js';
 import { settled, unlessAborted, written } from '../../fixtures/within.js';
 
 /**
- * a guard whose cwd holds `probe` logs to `log` the end of its stdin (`released`), each signal it sends its group
+ * a guard whose cwd holds `probe` logs to `log` the end of its descriptor 3 (`released`), each signal it sends its group
  * before sending it (`stop`), its command's exit (`leader exited`) and its first wait after a membership check that followed that exit
  * (`stayed`). SIGUSR2 fires the guard's deadline after one more run of its repeating stop (`deadline <delay>`).
  */
@@ -46,7 +47,15 @@ if (probing) {
     if (pid < 0 && signal) note('stop');
     return send(pid, signal);
   };
-  process.stdin.once('end', () => note('released'));
+  const net = require('node:net');
+  const Socket = net.Socket;
+  // the guard reads its stop names from the one socket it creates
+  net.Socket = function (...args) {
+    const socket = new Socket(...args);
+    socket.once('end', () => note('released'));
+    return socket;
+  };
+  net.Socket.prototype = Socket.prototype;
   const children = require('node:child_process');
   const launch = children.spawn;
   let leaderGone = false;
@@ -83,9 +92,9 @@ const setTimeout = (callback, delay, ...rest) => {
 };
 `;
 
-  const { lockGuard } = await original<{ lockGuard: string }>();
+  const module = await original<{ lockGuard: string }>();
 
-  return { lockGuard: probe + lockGuard };
+  return { ...module, lockGuard: probe + module.lockGuard };
 });
 
 /** `probe` enables guard notifications. with a timeout, `deadline` fires the guard's timer. */
@@ -150,11 +159,12 @@ async function guarded(
     run,
     settled: done,
     lines,
-    deadline: () => assert.ok(guard.child().kill('SIGUSR2')),
+    deadline: async () => assert.ok(await guard.kill('SIGUSR2')),
     stop,
     close,
     lock,
     exited: guard.exited,
+    guardPid: guard.pid,
     output: guard.child().stdout!,
     log,
     logged,
@@ -168,6 +178,17 @@ async function guarded(
     },
   };
 }
+
+test('a command whose guard ends without reporting a result fails', async ({
+  signal,
+}) => {
+  const command = await guarded(signal, memberScript);
+  const member = await command.member();
+  process.kill(await command.guardPid(), 'SIGKILL');
+  process.kill(member, 'SIGKILL');
+  // the launcher itself exited 0 long before, so only the missing result can fail the command
+  await assert.rejects(command.run, { message: /Command failed/, code: null });
+});
 
 test('a released command leaves its lock with the guard until a member ignoring SIGTERM exits', async ({
   signal,
@@ -236,7 +257,7 @@ test('the guard stops its command at its timeout after a release without a stop'
     'the caller sent a signal on release',
   );
 
-  command.deadline();
+  await command.deadline();
   await command.logged((line) => line === 'term');
   const lines = await command.lines();
   const reached = lines.indexOf(`deadline ${timeout}`);
@@ -272,7 +293,7 @@ test('a command the guard stops at its timeout fails even when it exits cleanly'
   onTestFinished(() => command.stop.abort());
   // a command that fails to start settles the run instead of getting ready
   await Promise.race([once(command.output, 'data', { signal }), command.run]);
-  command.deadline();
+  await command.deadline();
 
   await assert.rejects(command.run, {
     message: /Timed out after 100 ms/,
@@ -441,13 +462,37 @@ for (const mode of ['exit', 'execve'])
       );
 
       const lock = join(cwd, 'lock');
-      const guard = /^guard (\d+)$/m.exec(await readFile(log, 'utf8'));
+      const guard = /^guard (\d+) (\d+)$/m.exec(await readFile(log, 'utf8'));
       assert.ok(guard, 'the helper did not record its guard');
+
+      // a guard still under the replaced helper stays a zombie there, which nothing reaps
+      if (mode === 'execve')
+        assert.notEqual(
+          Number(
+            (await promisify(execFile)('ps', ['-o', 'ppid=', '-p', guard[1]!]))
+              .stdout,
+          ),
+          child.pid,
+        );
+
       const held = await tryOpenLocked(lock, constants.O_RDONLY);
       await held?.close();
       assert.equal(held, undefined);
       process.kill(member, 'SIGKILL');
-      await waitForOrphanGuard(Number(guard[1]), signal);
+      await waitForOrphanGuard(Number(guard[1]), signal, Number(guard[2]));
+
+      if (mode === 'execve')
+        await vi.waitFor(async () => {
+          const listed = await promisify(execFile)('ps', [
+            '-o',
+            'pid=',
+            '-p',
+            guard[1]!,
+          ]).catch(() => ({ stdout: '' }));
+
+          assert.equal(listed.stdout.trim(), '');
+        });
+
       const free = await tryOpenLocked(lock, constants.O_RDONLY);
       assert.notEqual(free, undefined);
       await free!.close();

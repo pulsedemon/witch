@@ -28,22 +28,50 @@ exit (($result & 127) ? 128 + ($result & 127) : $result >> 8);
 `;
 
 /**
- * leads a command's process group and holds the lock descriptors it inherited until no other member of the group lives,
- * so a lock outlasts a Witch that exits or execs before its command stops. it writes a line to descriptor 3 when the
- * command itself exits. its children get /dev/null in descriptor 3 and the lock slots, since Linux would otherwise pass
- * them on. it signals the group once stdin names a stop signal, or with the given stop signal once the timeout passes,
- * which it also reports on descriptor 3, catches that signal itself and repeats it every 50 ms. self-contained, so it never loads files a rebuild replaces.
+ * starts the guard and exits at once, so the guard is not Witch's child. a `/restart` replacement keeps Witch's pid and
+ * never reaps a child the old image spawned, which would leave a guard that ends later a zombie until the host exits.
+ * the launcher leads the session and group the guard joins. argv[1] is the guard's source, argv[2] its JSON argument.
+ */
+export const orphanLauncher = `
+const { spawn } = require('node:child_process');
+const extra = JSON.parse(process.argv[2])[3];
+const guard = spawn(process.execPath, ['-e', process.argv[1], process.argv[2], String(process.pid)], {
+  stdio: Array.from({ length: extra + 3 }, (_, fd) => fd),
+});
+guard.once('error', (error) => {
+  process.stderr.write(error.message + '\\n');
+  process.exit(1);
+});
+guard.once('spawn', () => process.exit(0));
+`;
+
+/**
+ * a member of the command's process group, which the launcher leads, that holds the lock descriptors it inherited until
+ * no other member of the group lives, so a lock outlasts a Witch that exits or execs before its command stops.
+ * descriptor 3 is a socket the guard reads stop names from, one per line, and reports on: `guard <pid>` before it starts
+ * the command, `exited` when the command itself exits and `timed out` at the deadline. once the group is empty it closes
+ * the lock descriptors, then reports `result <code>` and exits with it. its children get /dev/null in descriptor 3 and
+ * the lock slots, since Linux would otherwise pass them on. it signals the group once a stop signal arrives, or with the
+ * given stop signal once the timeout passes, catches that signal itself and repeats it every 50 ms. self-contained, so
+ * it never loads files a rebuild replaces.
  * argv[1] is the JSON of the membership query, the command, its arguments, the number of descriptors after stderr, the
- * timeout in milliseconds, 0 for none, and the stop signal. the guard starts without `NODE_OPTIONS` and restores the
- * variables the JSON in `WITCH_GUARD_ENV` holds for the command; it exits with the command's result.
+ * timeout in milliseconds, 0 for none, and the stop signal. argv[2] is the group's id. the guard starts without
+ * `NODE_OPTIONS` and restores the variables the JSON in `WITCH_GUARD_ENV` holds for the command.
  */
 export const lockGuard = `
 const { spawn } = require('node:child_process');
-const { openSync, write } = require('node:fs');
+const { closeSync, openSync, writeSync } = require('node:fs');
+const { Socket } = require('node:net');
 const { constants } = require('node:os');
 const [query, command, args, extra, timeout, timeoutSignal] = JSON.parse(process.argv[1]);
+const group = Number(process.argv[2]);
 const slots = Array(extra).fill(openSync('/dev/null', 'r'));
-const report = (line) => write(3, line + '\\n', () => {});
+// synchronous, since the result is followed by process.exit. a closed pipe means Witch is gone
+const report = (line) => {
+  try {
+    writeSync(3, line + '\\n');
+  } catch {}
+};
 const { WITCH_GUARD_ENV: saved, ...inherited } = process.env;
 const env = { ...inherited, ...JSON.parse(saved) };
 for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(name, () => {});
@@ -52,7 +80,7 @@ let result;
 let joining = false;
 const signalGroup = () => {
   try {
-    if (stop && !joining) process.kill(-process.pid, stop);
+    if (stop && !joining) process.kill(-group, stop);
   } catch {}
 };
 const stopWith = (name) => {
@@ -60,7 +88,12 @@ const stopWith = (name) => {
   process.on(stop, () => {});
   signalGroup();
 };
-process.stdin.setEncoding('utf8').on('error', () => {}).on('data', (text) => stopWith(text.trim()));
+let pending = '';
+new Socket({ fd: 3, allowHalfOpen: true }).setEncoding('utf8').on('error', () => {}).on('data', (text) => {
+  const lines = (pending + text).split('\\n');
+  pending = lines.pop();
+  for (const line of lines) stopWith(line.trim());
+});
 // a caller released before the timeout can no longer stop the command
 if (timeout > 0)
   setTimeout(() => {
@@ -69,6 +102,7 @@ if (timeout > 0)
   }, timeout);
 // a slow listing holds back the stop only until it leaves the group
 setInterval(signalGroup, 50);
+report('guard ' + process.pid);
 const leader = spawn(command, args, { env, stdio: ['ignore', 'inherit', 'inherit', ...slots] });
 leader.on('error', (error) => {
   process.stderr.write(error.message + '\\n');
@@ -107,13 +141,21 @@ const members = () => new Promise((resolve) => {
     clearTimeout(timer);
     resolve(hung || code !== 0 || output.split('\\n').some((line) => {
       const [pid, pgid, state = 'Z'] = line.trim().split(/\\s+/);
-      return Number(pgid) === process.pid && Number(pid) !== process.pid && !state.startsWith('Z');
+      return Number(pgid) === group && Number(pid) !== process.pid && !state.startsWith('Z');
     }));
   });
 });
 (async () => {
   for (;;) {
-    if (result !== undefined && !(await members())) process.exit(result);
+    if (result !== undefined && !(await members())) {
+      for (let fd = 4; fd < 3 + extra; fd++) {
+        try {
+          closeSync(fd);
+        } catch {}
+      }
+      report('result ' + result);
+      process.exit(result);
+    }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
 })();
