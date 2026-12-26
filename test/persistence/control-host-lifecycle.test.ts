@@ -1068,7 +1068,6 @@ test('a request written during a read is answered after it', async () => {
   try {
     await host.drain();
     const readdir = files.readdir;
-    const listed = Promise.withResolvers<void>();
     let listings = 0;
 
     // the first listing is held once it has its snapshot, which lacks the second request
@@ -1077,17 +1076,15 @@ test('a request written during a read is answered after it', async () => {
     ) => {
       const names = await readdir(...args);
 
-      if (String(args[0]) === inbox && ++listings === 1) {
-        listed.resolve();
-        await hold.promise;
-      }
+      if (String(args[0]) === inbox && ++listings === 1) await hold.promise;
 
       return names;
     }) as typeof files.readdir);
 
     await writeJson(join(inbox, `${first.id}.json`), first);
     await ring(bound.directory);
-    await within(listed.promise, 3000, 'the first listing');
+    // `within` would arm a faked timer here
+    await until('the first listing', () => listings > 0);
     const delivered = spy.delivered;
     await writeJson(join(inbox, `${second.id}.json`), second);
     await ring(bound.directory);
