@@ -15,6 +15,8 @@ const recordSchema = z.object({
 
 /** spaces actual writes across processes without persisting alerts that can become stale. */
 export class NotificationSchedule {
+  private readonly commits = new Set<Promise<void>>();
+
   private constructor(
     private readonly directory: string,
     private readonly boot: string,
@@ -25,6 +27,11 @@ export class NotificationSchedule {
     await mkdir(directory, { recursive: true, mode: 0o700 });
 
     return new NotificationSchedule(directory, boot);
+  }
+
+  /** settles once the record of every alert already sent is written; an attempt that hasn't sent yet isn't waited for. */
+  async settled(): Promise<void> {
+    while (this.commits.size) await Promise.all(this.commits);
   }
 
   async attempt(
@@ -59,11 +66,16 @@ export class NotificationSchedule {
 
       write(data);
 
-      await writeJson(file, {
+      const commit = writeJson(file, {
         boot: this.boot,
         sentAt: Number(process.hrtime.bigint()) / 1e6,
         digest,
       });
+
+      const settled = commit.catch(() => {});
+      this.commits.add(settled);
+      void settled.finally(() => this.commits.delete(settled));
+      await commit;
     } finally {
       await lock.close();
     }

@@ -43,6 +43,16 @@ const patches = {
     match: /(review\.draftError\(\),\s*)stopDeadline\(\)/,
     replacement: '$1globalThis.reviewDeadline(stopDeadline())',
   },
+  'settle-window': {
+    file: 'cli/blocked-exit',
+    match: /settleWindow = 1_?000/,
+    replacement: 'settleWindow = 0',
+    // the finishing step's first statement
+    marker: {
+      match: /let deadline;/,
+      replacement: 'MARK let deadline;',
+    },
+  },
   'stop-window': {
     file: 'agents/shutdown',
     match: /nativeStopTimeoutMs = 8_?000/,

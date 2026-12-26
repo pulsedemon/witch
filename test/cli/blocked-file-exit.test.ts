@@ -17,12 +17,13 @@ import {
   readFile,
   readdir,
   rm,
+  symlink,
   writeFile,
 } from 'node:fs/promises';
 import { once } from 'node:events';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
+import { promisify, stripVTControlCharacters } from 'node:util';
 import { fcntlSync } from 'fs-ext';
 import { test } from 'vitest';
 import type { TestContext } from 'vitest';
@@ -36,9 +37,10 @@ import type {
   ControlRequest,
 } from '../../src/persistence/control.js';
 import { quote } from '../../src/shell.js';
+import { cliDeadlineHook } from '../fixtures/cli-deadline.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { scratch } from '../fixtures/scratch.js';
-import { unlessAborted } from '../fixtures/within.js';
+import { eventually, unlessAborted } from '../fixtures/within.js';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const fixture = (name: string) => join(repository, 'test/fixtures', name);
@@ -706,4 +708,113 @@ test('a file request released after the finishing step saw it pending ends throu
   assert.ok(run.entries.some((entry) => entry.released));
   assert.ok(exitedNaturally(run.events), String(run.events));
   assertInherited(run);
+});
+
+test('the app quit with a file request blocked in the background exits once its queued prompt history is written in order', async (t) => {
+  const root = await scratch('witch-blocked-app-exit-');
+  const project = join(root, 'project');
+  const state = join(root, 'state');
+  const blocked = join(root, 'blocked');
+  const finishing = join(root, 'finishing');
+  const log = join(root, 'log');
+  const bin = join(root, 'bin');
+  await mkdir(project);
+  await mkdir(bin);
+
+  // memory initialization needs the suite's Git, which may sit outside the system directories
+  await symlink(
+    execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim(),
+    join(bin, 'git'),
+  );
+
+  execFileSync('mkfifo', [blocked]);
+  const missing = join(root, 'missing');
+
+  const child = spawn(
+    process.execPath,
+    [
+      '--import',
+      fixture('cli-terminal.mjs'),
+      '--import',
+      fixture('blocked-read.mjs'),
+      '--import',
+      cliDeadlineHook('settle-window', finishing),
+      await compiledCli(),
+      '--state-dir',
+      state,
+    ],
+    {
+      cwd: project,
+      env: {
+        ...process.env,
+        HOME: root,
+        TMPDIR: root,
+        PATH: `${bin}:/usr/bin:/bin`,
+        TERM: 'xterm-256color',
+        // the blocked read takes one worker, and startup needs another
+        UV_THREADPOOL_SIZE: '4',
+        WITCH_TEST_BLOCKED_READ: JSON.stringify({
+          fifo: blocked,
+          finishing,
+          log,
+        }),
+        WITCH_CLAUDE_EXECUTABLE: missing,
+        WITCH_CODEX_EXECUTABLE: missing,
+        WITCH_CONVERSATION: undefined,
+        WITCH_SCRATCH: undefined,
+        WITCH_JOBS_RESUME: undefined,
+        NODE_TEST_CONTEXT: undefined,
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    },
+  );
+
+  const closed = once(child, 'close');
+  let output = '';
+  let stderr = '';
+  child.stdout.on('data', (chunk) => (output += chunk));
+  child.stderr.on('data', (chunk) => (stderr += chunk));
+
+  t.onTestFinished(async () => {
+    if (child.exitCode === null && child.signalCode === null)
+      child.kill('SIGKILL');
+
+    await closed;
+  });
+
+  const shows =
+    (text: string, from = 0) =>
+    () => {
+      assert.equal(child.exitCode ?? child.signalCode, null, stderr);
+
+      return stripVTControlCharacters(output.slice(from)).includes(text);
+    };
+
+  // keys sent before the app opens its conversation reach an inactive composer and are dropped
+  await eventually(t.signal, 'idle status', shows('IDLE'));
+  // its append is held at the gate, so the quit's own entry queues behind it before starting
+  child.stdin.write('/help');
+  await eventually(t.signal, 'typed help', shows('/help'));
+  child.stdin.write('\r');
+  await eventually(t.signal, 'help page', shows('ESC BACK'));
+  // the help page names /exit too, so only output after it closes counts
+  const closedHelp = output.length;
+  child.stdin.write('\u001b');
+  await eventually(t.signal, 'composer', shows('Ask the agent', closedHelp));
+  const typing = output.length;
+  child.stdin.write('/exit');
+  await eventually(t.signal, 'typed command', shows('/exit', typing));
+  child.stdin.write('\r');
+  await closed;
+  assert.equal(child.exitCode, 0, stderr);
+  assert.equal(await readFile(log, 'utf8'), 'held');
+  assert.ok(existsSync(finishing));
+
+  assert.deepEqual(
+    (await readFile(join(state, 'prompts.jsonl'), 'utf8'))
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line).text),
+    ['/help', '/exit'],
+  );
 });

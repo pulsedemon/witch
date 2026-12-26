@@ -248,6 +248,7 @@ if (familiar) {
   });
 
   let prompt;
+  let keptNotice: ((code: number) => void) | undefined;
 
   // a tab of a spawn with a prompt takes the one left for its worktree
   if (spawned && !command.positionals.length)
@@ -263,13 +264,15 @@ if (familiar) {
       if (taken) {
         prompt = taken.prompt;
 
-        // startup can fail before the session saves the prompt
-        process.once('exit', (code) => {
+        keptNotice = (code) => {
           if (code)
             process.stderr.write(
               `witch: the spawn prompt stays in ${taken.kept}\n`,
             );
-        });
+        };
+
+        // startup can fail before the session saves the prompt
+        process.once('exit', keptNotice);
       }
     } catch (error) {
       process.stderr.write(
@@ -284,5 +287,19 @@ if (familiar) {
     resolve(values['state-dir'] ?? defaultState),
     fileURLToPath(import.meta.url),
     handover,
+  );
+
+  // a stalled background file request, such as a slow review record prune, would otherwise hold the quit open.
+  // the drain is bounded, since nothing may read a redirected stderr. the replacement fires no exit event, so the
+  // notice goes out first, and a reader that closed must not raise EPIPE before it
+  await finishCommand(
+    () => true,
+    () => {
+      if (!keptNotice) return;
+
+      process.stderr.on('error', () => {});
+      process.off('exit', keptNotice);
+      keptNotice(Number(process.exitCode ?? 0));
+    },
   );
 }
