@@ -282,24 +282,24 @@ if (familiar) {
       process.exit(1);
     }
 
+  // the replacement fires no exit event, so the notice goes out first, and a reader that closed must not raise EPIPE before it
+  const replacing = () => {
+    if (!keptNotice) return;
+
+    process.stderr.on('error', () => {});
+    process.off('exit', keptNotice);
+    keptNotice(Number(process.exitCode ?? 0));
+  };
+
   await runWitch(
     prompt === undefined ? command : { ...command, positionals: [prompt] },
     resolve(values['state-dir'] ?? defaultState),
     fileURLToPath(import.meta.url),
     handover,
+    replacing,
   );
 
   // a stalled background file request, such as a slow review record prune, would otherwise hold the quit open.
-  // the drain is bounded, since nothing may read a redirected stderr. the replacement fires no exit event, so the
-  // notice goes out first, and a reader that closed must not raise EPIPE before it
-  await finishCommand(
-    () => true,
-    () => {
-      if (!keptNotice) return;
-
-      process.stderr.on('error', () => {});
-      process.off('exit', keptNotice);
-      keptNotice(Number(process.exitCode ?? 0));
-    },
-  );
+  // the drain is bounded, since nothing may read a redirected stderr
+  await finishCommand(() => true, replacing);
 }
