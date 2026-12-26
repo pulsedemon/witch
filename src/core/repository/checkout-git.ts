@@ -48,7 +48,11 @@ export const gitIn = (
           signal,
         })
       ).stdout.replace(/\n$/, ''),
-    { cwd, signal },
+    { cwd, signal, env } as {
+      cwd: string;
+      signal?: AbortSignal;
+      env?: NodeJS.ProcessEnv;
+    },
   );
 
 export type Git = ReturnType<typeof gitIn>;

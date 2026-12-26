@@ -1,5 +1,6 @@
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { errorMessage } from '../../errors.js';
 import { unlessGone } from '../../persistence/json.js';
 import type { Git } from './checkout-git.js';
 import { streamCommand } from './command.js';
@@ -53,10 +54,11 @@ export async function branchInOperation(
 export async function worktreeNames(git: Git, ref: string): Promise<boolean> {
   try {
     return await scanWorktrees(git, ref);
-  } catch {
-    git.signal?.throwIfAborted();
-
+  } catch (error) {
     // Git aborts the listing when another worktree's lock file goes between its existence check and its read
+    if (!/failed to read '.*\/locked': No such file/.test(errorMessage(error)))
+      throw error;
+
     return scanWorktrees(git, ref);
   }
 }
@@ -68,7 +70,8 @@ async function scanWorktrees(git: Git, ref: string): Promise<boolean> {
   const read = streamCommand('git', args, {
     cwd: git.cwd,
     timeout: 60_000,
-    env: gitEnv(args, process.env),
+    // the C locale keeps Git's lock-file message matchable
+    env: { ...gitEnv(args, git.env ?? process.env), LC_ALL: 'C' },
     signal: git.signal ?? new AbortController().signal,
   });
 
