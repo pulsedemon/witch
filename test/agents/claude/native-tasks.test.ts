@@ -85,39 +85,46 @@ for (const order of ['before', 'after', 'missing after']) {
   });
 }
 
-for (const later of ['empty', 'listing'])
-  test(`a started brew left out of every list ends at the exit deadline unless a later ${later === 'listing' ? 'listing shows it' : 'list is also empty'}`, () => {
+for (const [later, title] of [
+  ['empty', 'a second omission keeps the original exit deadline'],
+  ['listing', 'a listing before the exit deadline cancels the wait'],
+  ['late listing', 'a listing just after the exit deadline restores the brew'],
+] as const)
+  test(`a started brew missing from Claude's list: ${title}`, () => {
     const { commands, receive, events } = shellCommands();
+    const task = { task_id: 'shell', run_id: '2' };
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
     try {
       receive({
+        ...task,
         subtype: 'task_started',
         task_type: 'local_bash',
-        task_id: 'shell',
         description: 'build',
         is_backgrounded: true,
       });
 
       receive({ subtype: 'background_tasks_changed', tasks: [] });
-      vi.advanceTimersByTime(5_000);
+      vi.advanceTimersByTime(later === 'late listing' ? 10_001 : 5_000);
 
       receive({
         subtype: 'background_tasks_changed',
         tasks:
-          later === 'listing'
-            ? [
-                {
-                  task_id: 'shell',
-                  task_type: 'local_bash',
-                  description: 'build',
-                },
-              ]
-            : [],
+          later === 'empty'
+            ? []
+            : [{ ...task, task_type: 'local_bash', description: 'build' }],
       });
 
-      // a repeated empty list must not restart the wait
       vi.advanceTimersByTime(5_000);
+      assert.equal(commands.backgroundRunning(false), later !== 'empty');
+
+      if (later === 'late listing')
+        receive({
+          ...task,
+          subtype: 'task_notification',
+          status: 'completed',
+          summary: 'Background command "build" completed (exit code 0)',
+        });
 
       assert.deepEqual(
         events.flatMap((event) =>
@@ -125,12 +132,18 @@ for (const later of ['empty', 'listing'])
             ? [event.command.awaitingExit ? 'waiting' : event.command.status]
             : [],
         ),
-        later === 'listing'
-          ? ['running', 'waiting', 'running']
-          : ['running', 'waiting', 'failed'],
+        {
+          empty: ['running', 'waiting', 'failed'],
+          listing: ['running', 'waiting', 'running'],
+          'late listing': [
+            'running',
+            'waiting',
+            'failed',
+            'running',
+            'completed',
+          ],
+        }[later],
       );
-
-      assert.equal(commands.backgroundRunning(false), later === 'listing');
     } finally {
       vi.useRealTimers();
     }

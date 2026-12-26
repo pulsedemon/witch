@@ -49,9 +49,10 @@ interface Command {
   toolUse?: string;
   description: string;
   background: boolean;
-  listed: boolean;
   /** failed marks a failed update without detail, which waits for the notification's summary. */
   exitWait?: { timer: NodeJS.Timeout; failed: boolean };
+  /** the exit wait alone ended it, so a later listing of the same run shows it still running. */
+  omitted?: boolean;
   status: TaskStatus;
   startedAt: number;
   familiars: FamiliarSlot[];
@@ -139,21 +140,19 @@ export class ClaudeCommands {
           background: true,
         });
 
-        if (entry && !entry.exitWait?.failed) {
-          entry.listed = true;
-
-          if (entry.exitWait) {
-            clearTimeout(entry.exitWait.timer);
-            entry.exitWait = undefined;
-            this.publish(entry);
-          }
+        if (entry?.exitWait && !entry.exitWait.failed) {
+          clearTimeout(entry.exitWait.timer);
+          entry.exitWait = undefined;
+          this.publish(entry);
+        } else if (entry?.omitted) {
+          entry.omitted = false;
+          entry.status = 'running';
+          this.publish(entry);
         }
       }
 
       for (const entry of this.entries.values())
         if (entry.background && !listed.has(entry.id)) {
-          entry.listed = false;
-
           if (entry.status !== 'running' || entry.exitWait) continue;
 
           // Claude can report the exit after leaving the command out of the list, and a later list can still show it.
@@ -248,7 +247,7 @@ export class ClaudeCommands {
   }
 
   private start(
-    input: Omit<Command, 'listed' | 'status' | 'startedAt' | 'familiars'>,
+    input: Omit<Command, 'status' | 'startedAt' | 'familiars'>,
   ): Command | undefined {
     const previous = this.entries.get(input.id);
 
@@ -274,7 +273,6 @@ export class ClaudeCommands {
 
     const entry: Command = {
       ...input,
-      listed: false,
       status: 'running',
       startedAt: Date.now(),
       familiars: [],
@@ -314,6 +312,8 @@ export class ClaudeCommands {
     detail?: string,
   ): void {
     if (entry.status !== 'running') {
+      entry.omitted = false;
+
       if (status === 'failed')
         for (const familiar of admitted(entry.familiars))
           familiar.end(
@@ -355,6 +355,7 @@ export class ClaudeCommands {
       else familiar.end(status, failure);
     }
 
+    entry.omitted = exitError === missingExit;
     this.publish(entry, exitError);
 
     if (!entry.background) this.entries.delete(entry.id);
