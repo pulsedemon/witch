@@ -52,7 +52,7 @@ export function watchGuard(
 
       report.on('data', (chunk: Buffer | string) => {
         text += chunk;
-        const line = /guard (\d+)/.exec(text);
+        const line = /guard (\d+)\n/.exec(text);
 
         if (line) pid.resolve(Number(line[1]));
       });

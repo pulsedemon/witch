@@ -48,8 +48,8 @@ guard.once('spawn', () => process.exit(0));
 /**
  * a member of the command's process group, which the launcher leads, that holds the lock descriptors it inherited until
  * no other member of the group lives, so a lock outlasts a Witch that exits or execs before its command stops.
- * descriptor 3 is a socket the guard reads stop names from, one per line, and reports on: `guard <pid>` before it starts
- * the command, `exited` when the command itself exits and `timed out` at the deadline. once the group is empty it closes
+ * descriptor 3 is a socket the guard reads stop names from, one per line, and reports on, which Witch can close while
+ * the guard still runs: `guard <pid>` before it starts the command, `exited` when the command itself exits and `timed out` at the deadline. once the group is empty it closes
  * the lock descriptors, then reports `result <code>` and exits with it. its children get /dev/null in descriptor 3 and
  * the lock slots, since Linux would otherwise pass them on. it signals the group once a stop signal arrives, or with the
  * given stop signal once the timeout passes, catches that signal itself and repeats it every 50 ms. self-contained, so

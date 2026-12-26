@@ -16,6 +16,16 @@ import { lockGuard, orphanLauncher } from './lock-guard.js';
 import type { Run } from './repository.js';
 
 const execute = promisify(execFile);
+/** guard launchers that have not exited yet. */
+const launching = new Set<Promise<void>>();
+
+/**
+ * waits, for a second at most, until every guard launcher has exited. a launcher still running when `/restart` calls
+ * `execve` is never reaped by the replacement, which leaves it a zombie.
+ */
+export async function reapLaunchers(): Promise<void> {
+  if (launching.size) await Promise.race([Promise.all(launching), delay(1000)]);
+}
 
 type CommandInput = (stdin: Writable, stdout: Readable) => Promise<void>;
 
@@ -247,8 +257,8 @@ function cancellableProcess(
   let error: Error | undefined;
   let stopped = false;
   let leaderExited = false;
-  /** the guard, which the launcher leaves running after it exits, ends with its report pipe. */
-  let guardGone = false;
+  /** the report pipe closing. Witch also closes it at a release deadline, while the guard can still hold the locks. */
+  let reportClosed = false;
   let reported: number | null = null;
   let timedOut = false;
   /** the command's group, until a signal finds it without a member, since an empty group's id can be reused. */
@@ -265,7 +275,10 @@ function cancellableProcess(
 
   /** stops reading once a stopped command has exited, since a descendant outside the group can hold the pipes open. */
   const release = () => {
-    if (!stopped || (!leaderExited && (guarded ? !guardGone : running(child))))
+    if (
+      !stopped ||
+      (!leaderExited && (guarded ? !reportClosed : running(child)))
+    )
       return;
 
     child.stdout?.destroy();
@@ -310,28 +323,42 @@ function cancellableProcess(
 
   child.once('exit', exited);
 
+  const launched = new Promise<void>((resolve) => {
+    child.once('exit', () => resolve());
+    child.once('error', () => resolve());
+  });
+
   if (guarded) {
+    let partial = '';
+    launching.add(launched);
+    void launched.finally(() => launching.delete(launched));
+
     (child.stdio[3] as Readable)
       .on('error', () => {})
       .on('close', () => {
-        guardGone = true;
+        reportClosed = true;
         release();
       })
       .setEncoding('utf8')
       .on('data', (text: string) => {
-        const result = /result (\d+)/.exec(text);
+        const lines = (partial + text).split('\n');
+        partial = lines.pop()!;
 
-        if (result) reported = Number(result[1]);
+        for (const line of lines) {
+          const result = /^result (\d+)$/.exec(line);
 
-        // the guard's own timer can stop the command before this one fires
-        if (text.includes('timed out')) {
-          timedOut = true;
-          interrupt();
-        }
+          if (result) reported = Number(result[1]);
 
-        if (text.includes('exited')) {
-          leaderExited = true;
-          release();
+          // the guard's own timer can stop the command before this one fires
+          if (line === 'timed out') {
+            timedOut = true;
+            interrupt();
+          }
+
+          if (line === 'exited') {
+            leaderExited = true;
+            release();
+          }
         }
       });
   }

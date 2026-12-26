@@ -1,16 +1,19 @@
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { constants } from 'node:fs';
 import { appendFile, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 import { onTestFinished, test, vi } from 'vitest';
 import { NativeStop, NativeStopTimeout } from '../../../src/agents/shutdown.js';
-import { runCommand } from '../../../src/core/repository/command.js';
+import {
+  reapLaunchers,
+  runCommand,
+} from '../../../src/core/repository/command.js';
 import { openLocked, tryOpenLocked } from '../../../src/persistence/lock.js';
+import { ps } from '../../../src/persistence/process.js';
 import { quote } from '../../../src/shell.js';
 import {
   endMembers,
@@ -49,10 +52,10 @@ if (probing) {
   };
   const net = require('node:net');
   const Socket = net.Socket;
-  // the guard reads its stop names from the one socket it creates
+  // child_process builds its pipes with net.Socket too, so only the guard's descriptor 3 is marked
   net.Socket = function (...args) {
     const socket = new Socket(...args);
-    socket.once('end', () => note('released'));
+    if (args[0]?.fd === 3) socket.once('end', () => note('released'));
     return socket;
   };
   net.Socket.prototype = Socket.prototype;
@@ -165,6 +168,7 @@ async function guarded(
     lock,
     exited: guard.exited,
     guardPid: guard.pid,
+    launcher: guard.child,
     output: guard.child().stdout!,
     log,
     logged,
@@ -178,6 +182,14 @@ async function guarded(
     },
   };
 }
+
+test('a restart waits until the guard launcher has exited', async ({
+  signal,
+}) => {
+  const command = await guarded(signal, memberScript);
+  await reapLaunchers();
+  assert.notEqual(command.launcher().exitCode, null);
+});
 
 test('a command whose guard ends without reporting a result fails', async ({
   signal,
@@ -468,10 +480,7 @@ for (const mode of ['exit', 'execve'])
       // a guard still under the replaced helper stays a zombie there, which nothing reaps
       if (mode === 'execve')
         assert.notEqual(
-          Number(
-            (await promisify(execFile)('ps', ['-o', 'ppid=', '-p', guard[1]!]))
-              .stdout,
-          ),
+          Number((await ps('ppid=', [Number(guard[1])]))[0]),
           child.pid,
         );
 
@@ -482,16 +491,9 @@ for (const mode of ['exit', 'execve'])
       await waitForOrphanGuard(Number(guard[1]), signal, Number(guard[2]));
 
       if (mode === 'execve')
-        await vi.waitFor(async () => {
-          const listed = await promisify(execFile)('ps', [
-            '-o',
-            'pid=',
-            '-p',
-            guard[1]!,
-          ]).catch(() => ({ stdout: '' }));
-
-          assert.equal(listed.stdout.trim(), '');
-        });
+        await vi.waitFor(async () =>
+          assert.deepEqual(await ps('pid=', [Number(guard[1])]), []),
+        );
 
       const free = await tryOpenLocked(lock, constants.O_RDONLY);
       assert.notEqual(free, undefined);
