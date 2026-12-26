@@ -1,6 +1,5 @@
 import type { ConversationRecord } from '../state.js';
 import {
-  portableReference,
   referenceInput,
   taskReference,
   type ClaimInput,
@@ -85,7 +84,7 @@ export class PullRequestWork {
     const work = this.work(claim) ?? { claim: claim.id, items: {} };
 
     const promoted = previous?.suggestion
-      ? previous.references.map((value) => referenceInput(value, project))
+      ? previous.references.map((value) => referenceInput(value))
       : [];
 
     if (separate && promoted[0])
@@ -128,7 +127,7 @@ export class PullRequestWork {
         ...(separate ? [] : promoted),
       ].map((reference) => [
         taskReference(reference, project),
-        portableReference(reference, project),
+        referenceInput(reference),
       ]),
     );
 

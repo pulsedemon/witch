@@ -537,20 +537,23 @@ export function referenceLabel(reference: string, project: string): string {
   return reference.replace(`task:${project}:`, 'task:');
 }
 
-/** a claim's stored `reference` in a form `taskReference` accepts again. */
-export function referenceInput(reference: string, project: string): string {
-  const issue = githubReference(reference);
+/**
+ * `reference` in a form every Witch accepts: a `github:` reference as its URL, anything else as given. Witches from
+ * before compact references still read the same records and answer the same CLI.
+ */
+export function referenceInput(reference: string): string {
+  const issue = githubReference(reference.trim());
 
-  return issue
-    ? `https://github.com/${issue.repository}/issues/${issue.number}`
-    : referenceLabel(reference, project);
-}
+  if (!issue) return reference;
 
-/** `reference` as entered, but a `github:` one as its URL, since older Witches reading the same records accept only URLs. */
-export function portableReference(reference: string, project: string): string {
-  const value = reference.trim();
+  // URL parsing drops a `.` or `..` segment; `claimReference` decodes an escaped slash only after parsing
+  const path = issue.repository
+    .split('/')
+    .some((segment) => /^\.\.?$/.test(segment))
+    ? issue.repository.replace('/', '%2F')
+    : issue.repository;
 
-  return value.startsWith('github:') ? referenceInput(value, project) : value;
+  return `https://github.com/${path}/issues/${issue.number}`;
 }
 
 /**

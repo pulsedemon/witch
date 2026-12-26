@@ -2,12 +2,12 @@ import { z } from 'zod';
 import {
   claimReference,
   rankingLifetime,
-  portableReference,
   referenceFormats,
+  referenceInput,
 } from '../core/coordination/coordination-state.js';
 import type { Ledger } from './coordination.js';
 
-/** a chooser's full-check ranking of a project's tasks: the references it gave, most important first. */
+/** a chooser's full-check ranking of a project's tasks: the references it gave, a `github:` one as its URL, most important first. */
 export const rankingSchema = z.object({
   project: z.string(),
   savedAt: z.number(),
@@ -16,7 +16,7 @@ export const rankingSchema = z.object({
 
 export type Ranking = z.infer<typeof rankingSchema>;
 
-/** the recommended task, then each runner-up that names neither it nor a task already listed, in portable form. */
+/** the recommended task, then each runner-up that names neither it nor a task already listed. */
 export function ranked(
   project: string,
   reference: string,
@@ -26,7 +26,7 @@ export function ranked(
   const listed = new Set(recommended);
 
   return [
-    portableReference(reference, project),
+    referenceInput(reference.trim()),
     ...runnersUp.flatMap((value) => {
       const task = claimReference(value, project);
 
@@ -39,7 +39,7 @@ export function ranked(
 
       listed.add(task);
 
-      return [portableReference(value, project)];
+      return [referenceInput(value.trim())];
     }),
   ];
 }
