@@ -65,6 +65,14 @@ test.each([
   { argv: ['git', '-c', 'fsmonitor--daemon', 'run', 'status'], daemon: false },
   { argv: ['git', '--version', 'fsmonitor--daemon', 'run'], daemon: false },
   { argv: ['git', '--html-path', 'fsmonitor--daemon', 'run'], daemon: false },
+  {
+    argv: ['git', '--list-cmds=main', 'fsmonitor--daemon', 'run'],
+    daemon: false,
+  },
+  {
+    argv: ['git', '--git-dir=/repo/.git', 'fsmonitor--daemon', 'run'],
+    daemon: true,
+  },
   { argv: ['git'], daemon: false },
 ])('git arguments $argv leave daemon=$daemon', ({ argv, daemon }) => {
   assert.equal(isFsmonitorDaemon(argv), daemon);

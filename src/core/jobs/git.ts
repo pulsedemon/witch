@@ -11,32 +11,44 @@ const globalOperands = new Set([
   '--shallow-file',
 ]);
 
-/** global options that make git print something and exit instead of running a command. */
-const otherActions = new Set([
-  '--version',
-  '-v',
-  '--help',
-  '-h',
-  '--html-path',
-  '--man-path',
-  '--info-path',
-  '--exec-path',
+/** global options that change how git runs without selecting another action. */
+const globalFlags = new Set([
+  '-p',
+  '-P',
+  '--paginate',
+  '--no-pager',
+  '--no-replace-objects',
+  '--no-lazy-fetch',
+  '--no-optional-locks',
+  '--no-advice',
+  '--bare',
+  '--literal-pathspecs',
+  '--glob-pathspecs',
+  '--noglob-pathspecs',
+  '--icase-pathspecs',
 ]);
 
 /** `fsmonitor--daemon` options that take the next argument, which git also accepts abbreviated. */
 const daemonOperands = ['--ipc-threads', '--start-timeout'];
 
 /**
- * whether `argv` is `git fsmonitor--daemon run`, the file watcher that stays up until its repository goes away. a
- * global option missing from `globalOperands` only leaves a daemon counted as a job.
+ * whether `argv` is `git fsmonitor--daemon run`, the file watcher that stays up until its repository goes away. an
+ * option before the subcommand that neither list names leaves the process counted as a job.
  */
 export function isFsmonitorDaemon(argv: readonly string[]): boolean {
   let at = 1;
 
   while (at < argv.length && argv[at]!.startsWith('-')) {
-    if (otherActions.has(argv[at]!)) return false;
+    const option = argv[at]!;
 
-    at += globalOperands.has(argv[at]!) ? 2 : 1;
+    if (globalOperands.has(option)) at += 2;
+    else if (
+      globalFlags.has(option) ||
+      globalOperands.has(option.split('=')[0]!)
+    )
+      at++;
+    // an option this list lacks may print and exit, so the process stays a job
+    else return false;
   }
 
   if (argv[at] !== 'fsmonitor--daemon') return false;
