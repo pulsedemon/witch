@@ -33,6 +33,8 @@ export interface ReviewRequest {
   conflict?: ConflictReview;
   /** the checked-out commit a review outside a feedback batch stages. */
   admittedHead?: string;
+  /** an automatic repair's turn asked. its continuation, not this review, says what a stop that isn't on blockers lets the repair push. */
+  repair?: true;
 
   /** keeps context for the agent's next turn. */
   retain(text: string): void;
@@ -41,7 +43,7 @@ export interface ReviewRequest {
 
   finalCorrection(digests: TargetDigests): void;
 
-  /** the review ended unsettled with `blockers` open. a stop after verification counts each new blocker a reviewer reported there, so a defect two reviewers report counts twice, and each numbered discovery blocker left unresolved, once however many verdicts leave it so; a stop before verification counts each discovery blocker the correction neither applied nor declined. */
+  /** the review ended unsettled with `blockers` open. a stop after verification counts each new blocker a reviewer reported there, so a defect two reviewers report counts twice, and each numbered discovery blocker left unresolved, once however many verdicts leave it so; the stop before verification for blockers a correction neither applied nor declined counts each one, and a stop for files it edited outside the targets counts none. */
   blockerStop?(blockers: number): void;
 
   /** a review that defers non-blocking fixes to its final correction ended unsettled. */

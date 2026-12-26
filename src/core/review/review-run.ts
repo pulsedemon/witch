@@ -23,6 +23,7 @@ import {
 import {
   checkCorrectionInputs,
   checkedReferences,
+  checkoutChanges,
   checkoutListing,
   checkScreen,
   CheckoutChanged,
@@ -332,6 +333,7 @@ async function runReview(
   const expansion = feedback?.expansion;
   const outgoingPatch = expansion ? undefined : host.outgoingPatch;
   const defers = host.requested && !conflict && !feedback;
+  const addable = defers && outgoingPatch !== undefined && !host.repair;
   const router = coordination?.router;
 
   if (!coordination || !router) {
@@ -367,6 +369,8 @@ async function runReview(
   const control = dirname(
     await bounded(() => realpath(coordination.familiarBinding().directory)),
   );
+
+  const source = { root, git, control };
 
   const files = await bounded(() =>
     reviewTargets(named, cwd, roots, signal, control, git, !!expansion),
@@ -597,11 +601,7 @@ async function runReview(
   };
 
   /** keeps any pending verification's numbered blockers, which deferred cleanup would list only beside a decline. */
-  const modeStop = (
-    reason = 'a correction changed a target’s file mode',
-  ): ReviewOutcome => {
-    const outcome = stopped(reason);
-
+  const withBlockers = (outcome: ReviewOutcome): ReviewOutcome => {
     if (host.requested && verification?.blockers.length) {
       host.retain(describeDiscoveryBlockers(verification));
 
@@ -610,6 +610,9 @@ async function runReview(
 
     return outcome;
   };
+
+  const modeStop = (reason = 'a correction changed a target’s file mode') =>
+    withBlockers(stopped(reason));
 
   /** the report prepared for a correction turn that was refused for usage. */
   let refused: string | undefined;
@@ -899,7 +902,7 @@ async function runReview(
         declined: host.declined,
         outgoingPatch,
         mechanicalDiff,
-        expandable: allowExpansion,
+        expandable: allowExpansion || addable,
         staged,
         ...(context && {
           citationDirectory: relative(root, cwd),
@@ -1198,6 +1201,7 @@ async function runReview(
 
       // fixing untouched text before verification can turn a suggestion into a blocker.
       const withholds = defers && !verification && sentBlockers.length > 0;
+      const adds = withholds && addable;
       const carried = deferred?.verified;
 
       if (deferred)
@@ -1221,10 +1225,7 @@ async function runReview(
         return modeStop('a target’s file mode changed while reviewers read it');
 
       if (allowExpansion && !verification && sentBlockers.length)
-        correctionListing = await checkoutListing(
-          { root, git, control },
-          signal,
-        ).then(
+        correctionListing = await checkoutListing(source, signal).then(
           (listing) => ({ listing }),
           (error: unknown) => {
             if (signal.aborted || error instanceof NativeStopTimeout)
@@ -1233,6 +1234,8 @@ async function runReview(
             return { error };
           },
         );
+
+      const listed = adds ? await checkoutListing(source, signal) : undefined;
 
       const answer = corrects
         ? await correct(
@@ -1244,6 +1247,7 @@ async function runReview(
               outgoingPatch,
               mechanicalDiff,
               allowExpansion: allowExpansion && !verification,
+              allowOutside: adds,
               checkoutRoot: !!prepared,
               defers,
               carried,
@@ -1274,6 +1278,25 @@ async function runReview(
           : [];
 
       if (withholds) host.deferred!.discovery.declined = declined;
+
+      const outside = listed
+        ? await checkoutChanges(source, signal, listed, snapshot.metadata)
+        : [];
+
+      // before the reread, which a renamed target fails. edits outside the targets can't be verified here, and a blocker count could push them unreviewed at the loop limit
+      if (outside.length) {
+        verification = { texts: checkedOut, blockers: sentBlockers, declined };
+
+        const outcome = stopped(
+          'the correction edited files outside the review targets',
+        );
+
+        host.retain(
+          `Files the correction edited outside the review targets: ${JSON.stringify(outside)}`,
+        );
+
+        return withBlockers(outcome);
+      }
 
       // without a correction, settle only the bytes just compared so a later edit can't pass unreviewed.
       const corrected = corrects ? await read(checkedOut) : afterReviewers;

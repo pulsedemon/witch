@@ -295,13 +295,16 @@ test("verification of a review with a patch reads the commit's files beside the 
         : {}
       : resolved('line 15 was corrected');
 
-  // a later commit to the helper would show if verification read HEAD again
-  h.corrections.push(async () => {
-    await h.setLines({ 15: corrected });
-    await writeFile(join(h.cwd, 'helper.ts'), 'later\n');
-    await commit(h, '-am', 'later helper');
-  });
+  const record = h.state.during!;
 
+  // a later commit of the uncommitted helper, made while round 1's reviewers run, would show if verification read HEAD again
+  h.state.during = async () => {
+    await record();
+
+    if (h.rounds.length === 1) await commit(h, '-am', 'later helper');
+  };
+
+  h.corrections.push(() => h.setLines({ 15: corrected }));
   await requestAndContinue(h, suppliedPatch);
   assert.deepEqual(seen, [fromCommit, fromCommit]);
   // only the frozen block holds the line between its neighbors without a diff prefix

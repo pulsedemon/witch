@@ -1,15 +1,22 @@
 import assert from 'node:assert/strict';
-import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { readdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
 import { brief } from '../../../src/core/review/review.js';
+import { callControl } from '../../../src/persistence/control.js';
 import { git, unitCoordinationFixture } from '../../fixtures/coordination.js';
+import { when } from '../../fixtures/coordinator.js';
 import { identity } from '../../fixtures/git.js';
+import { checkPrefix } from '../../fixtures/pr-repair.js';
+import { setupRepair } from '../../fixtures/review-exhaustion.js';
 import {
+  follow,
+  followUps,
   harness,
   reported,
   requestAndContinue,
   resolved,
+  settled,
 } from '../../fixtures/review-harness.js';
 import { exists, written } from '../../fixtures/within.js';
 
@@ -239,8 +246,204 @@ test('a fix followed by a base merge can block on an interaction outside the tar
 
   assert.match(
     h.correctionPrompts()[0]!,
-    /leave it to the continuation without declining the blocker/,
+    /If the fix requires an authorized edit to another file, make that edit, not a decline, even when an issue tracks the defect/,
   );
 
   assert.match(reported(h), /the blockers were not applied/);
+});
+
+/** a patch review of `plan.md` whose blocker cites `caller.ts`, a committed file outside the targets. the correction numbered `correction` edits that file. */
+async function outsideFix(
+  t: Parameters<typeof harness>[0],
+  correction: number,
+) {
+  const h = await harness(t);
+  const run = reviewGit(h.cwd);
+  const caller = join(h.cwd, 'caller.ts');
+  await writeFile(caller, "import { port } from './api.js';\n");
+  await run('add', 'plan.md', 'caller.ts');
+  await run('commit', '-m', 'base');
+  await h.setLines({ 15: changed });
+  await run('commit', '-am', 'change line 15');
+  const { stdout: patch } = await run('diff', 'HEAD~1', 'HEAD');
+  const summary = 'api.ts:1 removed port, still imported by caller.ts:1';
+
+  h.state.outcome = (_, { runtime }) =>
+    runtime === 'claude'
+      ? { findings: [{ line: 15, blocking: true, summary }] }
+      : {};
+
+  h.corrections[correction - 1] = () =>
+    writeFile(caller, "import { defaultPort } from './api.js';\n");
+
+  return { h, patch, summary };
+}
+
+/** `count` patch reviews of `plan.md` in a row, each requested by the turn that continues the one before. each carries the `declined` text of earlier requests when given. */
+async function patchReviews(
+  h: Awaited<ReturnType<typeof harness>>,
+  outgoingPatch: string,
+  count: number,
+  declined?: string,
+) {
+  const binding = await h.binding();
+  const onSend = h.claude.onSend;
+
+  h.claude.onSend = async (prompt) => {
+    if (
+      prompt === 'Work' ||
+      (prompt.startsWith(follow) && followUps(h).length < count)
+    )
+      await callControl(
+        binding,
+        declined === undefined
+          ? { kind: 'review', files: 'plan.md', outgoingPatch }
+          : {
+              kind: 'review-declined',
+              files: 'plan.md',
+              declined,
+              outgoingPatch,
+            },
+      );
+    else await onSend?.(prompt);
+  };
+
+  await h.coordinator.send('Work');
+  await when(h.coordinator, () => followUps(h).length === count);
+  await settled(h);
+
+  return followUps(h);
+}
+
+test('a correction that edits a file outside the targets stops its review without counting toward the loop limit or resetting it', async (t) => {
+  const { h, patch, summary } = await outsideFix(t, 3);
+  const continuations = await patchReviews(h, patch, 4);
+
+  // the third stop is the one that edits caller.ts, so a count would end the loop there and a reset would defer it past the fourth
+  assert.deepEqual(
+    continuations.map(({ prompt }) =>
+      /3 \/review requests for this branch have stopped on blockers/.test(
+        prompt,
+      ),
+    ),
+    [false, false, false, true],
+  );
+
+  // a verification round would read edits it can't see
+  assert.equal(h.rounds.length, 4);
+  const outcome = continuations[2]!.familiarReports!.join('\n');
+
+  assert.ok(
+    outcome.startsWith(
+      'Outcome of /review plan.md:\nWitch ran /review plan.md: the correction edited files outside the review targets · 1 round · ',
+    ),
+  );
+
+  assert.ok(
+    outcome.includes(
+      'Files the correction edited outside the review targets: ["caller.ts"]',
+    ),
+  );
+
+  assert.ok(outcome.includes(`1. plan.md:15: ${summary}`));
+
+  for (const prompt of h.correctionPrompts())
+    assert.match(
+      prompt,
+      /make that edit, not a decline, even when an issue tracks the defect/,
+    );
+});
+
+test('a correction that renames a target stops its review with the blockers and names the new path', async (t) => {
+  const { h, patch, summary } = await outsideFix(t, 1);
+
+  h.corrections[0] = () =>
+    rename(join(h.cwd, 'plan.md'), join(h.cwd, 'moved.md'));
+
+  const [continuation] = await patchReviews(h, patch, 1);
+  const outcome = continuation!.familiarReports!.join('\n');
+
+  assert.ok(
+    outcome.startsWith(
+      'Outcome of /review plan.md:\nWitch ran /review plan.md: the correction edited files outside the review targets · 1 round · ',
+    ),
+  );
+
+  assert.ok(
+    outcome.includes(
+      'Files the correction edited outside the review targets: ["moved.md"]',
+    ),
+  );
+
+  assert.ok(outcome.includes(`1. plan.md:15: ${summary}`));
+});
+
+test('a patch review whose correction can add files rejects a decline that rests only on the fix being outside the targets, in discovery and verification', async (t) => {
+  const h = await harness(t);
+  const run = reviewGit(h.cwd);
+  await run('add', 'plan.md');
+  await run('commit', '-m', 'base');
+  await h.setLines({ 15: changed });
+  await run('commit', '-am', 'change line 15');
+  const { stdout: patch } = await run('diff', 'HEAD~1', 'HEAD');
+
+  h.state.outcome = (round, { runtime }) =>
+    round > 1
+      ? resolved('line 15 was declined')
+      : runtime === 'claude'
+        ? { findings: [{ line: 15, blocking: true }] }
+        : {};
+
+  h.claude.reply = (prompt) =>
+    prompt.startsWith('Witch review:')
+      ? `\`\`\`json\n${JSON.stringify({
+          declined: [{ blocker: 1, reason: 'issue 7 tracks the fix' }],
+        })}\n\`\`\``
+      : undefined;
+
+  await patchReviews(h, patch, 1, 'plan.md line 5: issue 7 tracks the fix.');
+  assert.equal(h.rounds.length, 2);
+
+  for (const { brief } of h.rounds)
+    assert.match(
+      brief,
+      /task's authorization; a blocker's authorized fix outside them is made rather than left to an issue, so for a blocker a fix outside them is no ground\. File a verified finding again/,
+    );
+
+  assert.match(
+    h.rounds[1]!.brief,
+    / A blocker's authorized fix outside the targets is made rather than left to an issue, so a reason that rests only on the fix falling outside them does not hold when the fix is within the task's authorization\. /,
+  );
+});
+
+test('a review a check repair requests keeps leaving an out-of-target fix to its continuation', async (t) => {
+  const h = await setupRepair(t);
+  const run = reviewGit(h.cwd);
+  h.claude.exhaust = undefined;
+
+  h.state.outcome = (_, { runtime }) =>
+    runtime === 'claude' ? { findings: [{ line: 15, blocking: true }] } : {};
+
+  h.claude.onSend = async (prompt) => {
+    if (!prompt.startsWith(checkPrefix)) return;
+
+    await h.setLines({ 15: changed });
+    await h.commit('fix the check');
+    const { stdout: outgoingPatch } = await run('diff', 'HEAD~1', 'HEAD');
+
+    await h.coordination.requestReview!('plan.md', undefined, {
+      outgoingPatch,
+    });
+  };
+
+  h.observe();
+  await settled(h);
+  const [prompt] = h.correctionPrompts();
+
+  assert.match(
+    prompt!,
+    /leave it to the continuation without declining the blocker/,
+  );
+
+  assert.doesNotMatch(prompt!, /make that edit/);
 });
