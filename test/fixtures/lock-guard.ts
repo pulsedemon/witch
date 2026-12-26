@@ -10,8 +10,8 @@ import { killFixtureGroup } from './shell-gate.js';
 
 /**
  * EOF on an inherited pipe can precede the lock's final close. watch the guard itself, even after a release.
- * the lock guard is not Witch's child: the launcher it spawned has exited, so its pid, signals and exit come from
- * descriptor 3. any other guard is the spawned process itself.
+ * the lock guard is not Witch's child: the launcher it spawned has exited, so the fixture reads its pid from descriptor 3,
+ * signals that pid and waits for its kernel exit. any other guard is the spawned process itself.
  */
 export function watchGuard(
   cwd: string,
@@ -44,6 +44,12 @@ export function watchGuard(
 
       return;
     }
+
+    // a launcher that fails to spawn emits error and never spawn
+    child.once('error', (error) => {
+      pid.reject(error);
+      closed.resolve();
+    });
 
     // the stream exists once the child has spawned, before any read
     child.once('spawn', () => {

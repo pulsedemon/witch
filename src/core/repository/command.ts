@@ -20,11 +20,23 @@ const execute = promisify(execFile);
 const launching = new Set<Promise<void>>();
 
 /**
- * waits, for a second at most, until every guard launcher has exited. a launcher still running when `/restart` calls
- * `execve` is never reaped by the replacement, which leaves it a zombie.
+ * waits until every guard launcher has exited, and throws after `timeout` ms. a launcher still running when `/restart`
+ * calls `execve` is never reaped by the replacement, which leaves it a zombie, so the restart must not go on.
  */
-export async function reapLaunchers(): Promise<void> {
-  if (launching.size) await Promise.race([Promise.all(launching), delay(1000)]);
+export async function reapLaunchers(timeout = 5000): Promise<void> {
+  if (!launching.size) return;
+
+  const expired = new AbortController();
+
+  const exited = await Promise.race([
+    Promise.all(launching).then(() => true),
+    delay(timeout, false, { signal: expired.signal }).catch(() => false),
+  ]);
+
+  expired.abort();
+
+  if (!exited)
+    throw new Error(`A guard launcher did not exit within ${timeout} ms.`);
 }
 
 type CommandInput = (stdin: Writable, stdout: Readable) => Promise<void>;

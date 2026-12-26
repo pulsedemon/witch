@@ -66,7 +66,7 @@ const { constants } = require('node:os');
 const [query, command, args, extra, timeout, timeoutSignal] = JSON.parse(process.argv[1]);
 const group = Number(process.argv[2]);
 const slots = Array(extra).fill(openSync('/dev/null', 'r'));
-// synchronous, since the result is followed by process.exit. a closed pipe means Witch is gone
+// synchronous, since the result is followed by process.exit. a closed pipe means the caller no longer reads reports
 const report = (line) => {
   try {
     writeSync(3, line + '\\n');

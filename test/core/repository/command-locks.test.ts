@@ -187,8 +187,27 @@ test('a restart waits until the guard launcher has exited', async ({
   signal,
 }) => {
   const command = await guarded(signal, memberScript);
-  await reapLaunchers();
-  assert.notEqual(command.launcher().exitCode, null);
+  const launcher = command.launcher();
+  // stopped before it starts the guard, so the wait has a launcher to wait for
+  launcher.kill('SIGSTOP');
+  let reaped = false;
+  const waiting = reapLaunchers().then(() => (reaped = true));
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(reaped, false);
+  launcher.kill('SIGCONT');
+  await waiting;
+  assert.notEqual(launcher.exitCode, null);
+});
+
+test('a restart fails when a guard launcher does not exit in time', async ({
+  signal,
+}) => {
+  const command = await guarded(signal, memberScript);
+  const launcher = command.launcher();
+  launcher.kill('SIGSTOP');
+  await assert.rejects(reapLaunchers(100), /did not exit within 100 ms/);
+  launcher.kill('SIGCONT');
+  await command.member();
 });
 
 test('a command whose guard ends without reporting a result fails', async ({
@@ -477,12 +496,15 @@ for (const mode of ['exit', 'execve'])
       const guard = /^guard (\d+) (\d+)$/m.exec(await readFile(log, 'utf8'));
       assert.ok(guard, 'the helper did not record its guard');
 
-      // a guard still under the replaced helper stays a zombie there, which nothing reaps
-      if (mode === 'execve')
+      // a guard or launcher still under the replaced helper stays a zombie there, which nothing reaps
+      if (mode === 'execve') {
         assert.notEqual(
           Number((await ps('ppid=', [Number(guard[1])]))[0]),
           child.pid,
         );
+
+        assert.deepEqual(await ps('pid=', [Number(guard[2])]), []);
+      }
 
       const held = await tryOpenLocked(lock, constants.O_RDONLY);
       await held?.close();
