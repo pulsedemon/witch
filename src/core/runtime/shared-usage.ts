@@ -272,7 +272,10 @@ export class UsageSharing {
     if (!this.host.closed()) this.pending.add(agent);
   }
 
-  /** stops ticking and sends what is queued, within `deadline`. */
+  /**
+   * stops ticking and makes a final attempt to send what is queued, waiting at most until `deadline`. the final send, or a write
+   * it waits on, is not cancelled and can still start or finish and replace the file whole after this returns.
+   */
   async close(deadline?: number): Promise<void> {
     clearInterval(this.timer);
 

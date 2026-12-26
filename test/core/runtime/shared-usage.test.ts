@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { constants } from 'node:fs';
 import { openLocked } from '../../../src/persistence/lock.js';
+import { closeSync, openSync, readFileSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { beforeEach, test, vi } from 'vitest';
@@ -77,6 +78,7 @@ async function session(dir: string, runtime = 'b') {
     agent,
     usage,
     published,
+    calls,
     settled,
     failures,
     latest: () => published.at(-1)?.[runtime],
@@ -1150,6 +1152,54 @@ test('close sends the last queued reading, and a failed write lands on a later t
   assert.deepEqual(percents((await shared(dir)).b), ['7D 11']);
   first.usage.report('b', { limits: [limit('7D', 12, observedAt + 1)] });
   await first.usage.close({});
+  assert.deepEqual(percents((await shared(dir)).b), ['7D 12']);
+});
+
+test('close returns at its deadline with the earlier reading on disk while the write waits for the lock, and the write publishes after release', async () => {
+  const dir = await scratch('shared-usage-');
+  const first = await session(dir);
+  const observedAt = Date.now() - 1000;
+  first.usage.report('b', { limits: [limit('7D', 11, observedAt)] });
+  await tick(first);
+  const before = await readFile(join(dir, 'usage.json'), 'utf8');
+  first.usage.report('b', { limits: [limit('7D', 12, observedAt + 1)] });
+  // a descriptor closeSync releases, since the blocked update can hold the only threadpool worker
+  const darwin = process.platform === 'darwin';
+
+  const lock = openSync(
+    join(dir, 'usage.json.lock'),
+    constants.O_CREAT | constants.O_RDWR | (darwin ? 0x20 : 0),
+  );
+
+  if (!darwin) (await import('fs-ext')).flockSync(lock, 'ex');
+
+  vi.useRealTimers();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+
+  try {
+    let closed = false;
+    const started = first.calls.length;
+
+    const closing = first.usage
+      .close({ deadline: performance.now() + 200 })
+      .then(() => {
+        closed = true;
+      });
+
+    await vi.advanceTimersByTimeAsync(199);
+    // the final update is waiting on the held lock before the deadline fires
+    assert.equal(first.calls.length, started + 1);
+    assert.equal(closed, false);
+    await vi.advanceTimersByTimeAsync(1);
+    assert.equal(closed, true);
+    await closing;
+    assert.equal(readFileSync(join(dir, 'usage.json'), 'utf8'), before);
+  } finally {
+    vi.useRealTimers();
+    closeSync(lock);
+  }
+
+  await first.settled();
   assert.deepEqual(percents((await shared(dir)).b), ['7D 12']);
 });
 
