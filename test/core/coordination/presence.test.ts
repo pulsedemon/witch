@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test, vi } from 'vitest';
+import { collectDemand } from '../../../src/core/runtime/demand.js';
 import { PresencePublisher } from '../../../src/core/coordination/presence.js';
 import type { Activation } from '../../../src/core/coordination/activation.js';
-import type { SessionPresence } from '../../../src/core/coordination/coordination-state.js';
+import {
+  presenceStatus,
+  type SessionPresence,
+} from '../../../src/core/coordination/coordination-state.js';
 import { initialSnapshot } from '../../../src/core/snapshot.js';
 import { record } from '../../fixtures/store.js';
 
@@ -104,5 +108,35 @@ test('presence counts familiars by runtime and unchanged counts do not publish a
   await publisher.idle();
   assert.equal(written[2]!.phase, 'running');
   assert.equal(written[2]!.nativeRunning, true);
+  state.nativeRunning = false;
+  state.subagents = [];
+
+  state.backgroundCommands = [
+    {
+      id: 'wrapper',
+      description: 'review',
+      startedAt: 1,
+      status: 'running',
+      familiars: ['finished'],
+    },
+  ];
+
+  state.exitingFamiliars = new Map([['finished', 'done']]);
+  const presence = publisher.record(active);
+
+  const discovery = {
+    revision: 0,
+    records: [],
+    live: new Map([[presence.id, presence]]),
+    opened: new Map(),
+    unregistered: new Map(),
+  };
+
+  assert.equal(presence.brews, 1);
+  assert.equal(presenceStatus(presence), 'background');
+  assert.deepEqual(collectDemand(discovery, presence).coordinators, { a: 1 });
+  // the grace ending leaves the count peers read unchanged
+  state.exitingFamiliars = undefined;
+  assert.equal(publisher.record(active).brews, 1);
   publisher.cancel();
 });

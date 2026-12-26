@@ -335,8 +335,11 @@ export function selectionStates(tickets: SelectionTicket[]): SelectionState[] {
 }
 
 export function taskActivity(
-  snapshot?: Pick<Snapshot, 'subagents' | 'backgroundCommands'>,
-): Pick<SessionPresence, 'familiars' | 'brews'> & { running: boolean } {
+  snapshot?: Pick<
+    Snapshot,
+    'subagents' | 'backgroundCommands' | 'exitingFamiliars'
+  >,
+): Pick<SessionPresence, 'familiars' | 'brews'> {
   let familiars = 0;
 
   for (const { status } of snapshot?.subagents ?? [])
@@ -344,11 +347,7 @@ export function taskActivity(
 
   const commands = snapshot ? brews(snapshot).length : 0;
 
-  return {
-    familiars,
-    brews: commands,
-    running: familiars > 0 || commands > 0,
-  };
+  return { familiars, brews: commands };
 }
 
 export function checkTaskTake(snapshot: Snapshot | undefined): void {
@@ -377,16 +376,16 @@ export function checkTaskRelease(
       'Wait for idle and resolve memory recovery before releasing the task.',
     );
 
-  if (taskActivity(snapshot).running)
+  if (snapshot && liveBackground(snapshot))
     throw new Error(
-      'Stop the running familiars and brews before releasing the task.',
+      'Stop the running familiars and brews before releasing the task. Let any other listed background command finish or stop it, then retry.',
     );
 }
 
 export function checkTaskChoice(snapshot: Snapshot | undefined): void {
-  if (taskActivity(snapshot).running)
+  if (snapshot && liveBackground(snapshot))
     throw new Error(
-      'Stop the running familiars and brews before choosing or reserving a task.',
+      'Stop the running familiars and brews before choosing or reserving a task. Let any other listed background command finish or stop it, then retry.',
     );
 }
 
@@ -425,7 +424,7 @@ export function sessionStatus(
 ): string {
   if (runningOnItsOwn(snapshot)) return 'running';
 
-  return idleStatus(snapshot.phase, taskActivity(snapshot).running);
+  return idleStatus(snapshot.phase, liveBackground(snapshot));
 }
 
 /** whether the native agent is in a run it started itself, such as Claude Code's after a familiar or brew reports. */
@@ -442,7 +441,16 @@ export function agentActive(
   return agentWorking(snapshot.phase) || runningOnItsOwn(snapshot);
 }
 
-/** whether a Witch operation, a familiar, a brew or the native agent on its own is running. */
+export function liveBackground(
+  snapshot: Pick<Snapshot, 'backgroundCommands' | 'subagents'>,
+): boolean {
+  return (
+    snapshot.backgroundCommands.length > 0 ||
+    snapshot.subagents.some(({ status }) => status === 'running')
+  );
+}
+
+/** whether a Witch operation, background work or the native agent on its own is running. */
 export function sessionWorking(
   snapshot: Pick<
     Snapshot,
@@ -451,7 +459,7 @@ export function sessionWorking(
 ): boolean {
   return (
     agentWorking(snapshot.phase) ||
-    taskActivity(snapshot).running ||
+    liveBackground(snapshot) ||
     !!snapshot.nativeRunning
   );
 }

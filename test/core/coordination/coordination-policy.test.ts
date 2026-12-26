@@ -119,7 +119,7 @@ test('task selection makes a ranked choice or runs the full check, with or witho
 
     for (const step of [
       '--select-next <selection-turn-id> --json before triage',
-      "Run it in the foreground with your shell tool's longest timeout and, without an active claim, after any running familiars and brews finish, since a background command is a brew and a running familiar or brew blocks the selection",
+      "Run it in the foreground with your shell tool's longest timeout and, without an active claim, after any running familiars and listed background commands finish, since they block the selection",
       "Witch keeps the ranking from a chooser's full check for up to 30 minutes, so later choosers don't repeat that check",
       "After position 1 is granted, the --select-next result either carries ranking or doesn't: make the ranked choice below when it does, and run the full check below when it doesn't",
       "Ranked choice: ranking lists the tasks from that full check that no claim holds, most important first, and replaces the full check's alert, issue and task source reads",

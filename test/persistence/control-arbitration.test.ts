@@ -24,6 +24,7 @@ import type {
   ControlOutcome,
   ControlRequest,
 } from '../../src/persistence/control.js';
+import type * as ControlWindow from '../../src/persistence/control-window.js';
 import { writeJson } from '../../src/persistence/json.js';
 import { binding, envelope } from '../fixtures/control-host.js';
 import { descriptorPath } from '../fixtures/descriptor-path.js';
@@ -48,7 +49,8 @@ vi.mock('node:timers/promises', async (original) => {
   };
 });
 
-vi.mock('../../src/persistence/control-window.js', () => ({
+vi.mock('../../src/persistence/control-window.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof ControlWindow>()),
   controlWindow: 400,
 }));
 
