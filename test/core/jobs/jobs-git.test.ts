@@ -50,6 +50,10 @@ test.each([
   },
   { argv: ['git', 'fsmonitor--daemon', '--ipc-thr', '4', 'run'], daemon: true },
   { argv: ['git', 'fsmonitor--daemon', 'stop', 'run'], daemon: false },
+  {
+    argv: ['git', 'fsmonitor--daemon', '--', '--detach', 'run'],
+    daemon: false,
+  },
   { argv: ['git', 'fsmonitor--daemon', '--ipc-threads', 'run'], daemon: false },
   { argv: ['git', 'fsmonitor--daemon', 'start'], daemon: false },
   { argv: ['git', 'fsmonitor--daemon', 'status'], daemon: false },

@@ -8,6 +8,7 @@ import { scratch } from '../../fixtures/scratch.js';
 import {
   agentRow,
   commandRows,
+  groupLeaders,
   leaders,
   orphanRow,
 } from '../../fixtures/jobs.js';
@@ -427,6 +428,51 @@ test("a peer sharing a group with a git fsmonitor daemon's descendant isn't owne
     assert.deepEqual(await jobs.list(), []);
     rows = [peer];
     assert.deepEqual(await jobs.list(), []);
+  } finally {
+    jobs.close();
+  }
+});
+
+test('an ordinary worker in a shell group with a git fsmonitor daemon stays owned after both exit', async () => {
+  const shell: Row = {
+    ...orphanRow(5100501),
+    ppid: agentRow.pid,
+    name: 'sh',
+    leadsSession: true,
+  };
+
+  const daemon: Row = {
+    ...orphanRow(5100502, shell.pgid),
+    ppid: shell.pid,
+    name: 'git',
+  };
+
+  const worker: Row = { ...orphanRow(5100503, shell.pgid), ppid: shell.pid };
+  let rows: Row[] = [];
+
+  const jobs = new JobWatch({
+    interval: 60_000,
+    processes: async () => rows,
+    describe: groupLeaders(shell.pgid),
+    arguments: async (pids) =>
+      new Map(
+        pids.map((pid) => [
+          pid,
+          pid === daemon.pid ? ['git', 'fsmonitor--daemon', 'run'] : ['node'],
+        ]),
+      ),
+  });
+
+  try {
+    await jobs.list();
+    rows = [agentRow, shell, daemon, worker];
+    assert.deepEqual(await jobs.list(), []);
+    rows = [{ ...worker, ppid: 1 }];
+
+    assert.deepEqual(
+      (await jobs.list()).map(({ group }) => group),
+      [shell.pgid],
+    );
   } finally {
     jobs.close();
   }

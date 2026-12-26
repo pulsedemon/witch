@@ -29,6 +29,8 @@ export function isFsmonitorDaemon(argv: readonly string[]): boolean {
   for (at++; at < argv.length; at++) {
     const argument = argv[at]!;
 
+    if (argument === '--') return argv[at + 1] === 'run';
+
     if (!argument.startsWith('-')) return argument === 'run';
 
     if (
