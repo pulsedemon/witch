@@ -131,8 +131,6 @@ export class ClaudeCommands {
       for (const task of message.tasks) {
         if (task.task_type !== 'local_bash') continue;
 
-        listed.add(task.task_id);
-
         const entry = this.start({
           id: task.task_id,
           run: task.run_id,
@@ -140,6 +138,9 @@ export class ClaudeCommands {
           description: task.description,
           background: true,
         });
+
+        // a stale run's listing must not hide the current run's omission
+        if (entry) listed.add(task.task_id);
 
         if (entry && !entry.exitWait?.failed) {
           entry.listed = true;
@@ -355,7 +356,9 @@ export class ClaudeCommands {
     }
 
     const exitError =
-      status === 'failed' && (entry.exitWait || entry.unlisted)
+      status === 'failed' &&
+      (entry.exitWait || entry.unlisted) &&
+      detail?.trim()
         ? detail
         : undefined;
 

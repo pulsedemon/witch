@@ -86,8 +86,8 @@ for (const order of ['before', 'after', 'missing after']) {
 }
 
 for (const [later, title] of [
-  ['empty', 'a second omission keeps the original exit deadline'],
-  ['listing', 'a listing before the exit deadline cancels the wait'],
+  ['empty', 'a second omission keeps the original deadline'],
+  ['listing', 'a listing before the deadline cancels it'],
 ] as const)
   test(`a started brew missing from Claude's list: ${title}`, () => {
     const { commands, receive, events } = shellCommands();
@@ -105,7 +105,7 @@ for (const [later, title] of [
 
       receive({ subtype: 'background_tasks_changed', tasks: [] });
       vi.advanceTimersByTime(5_000);
-      // a list can precede the start it omits, so the wait still holds the completion gate
+      // a never-listed command stays running for every gate until its omission deadline
       assert.equal(commands.backgroundRunning(), true);
 
       receive({
@@ -135,32 +135,74 @@ for (const [later, title] of [
     }
   });
 
-test("a started brew missing from Claude's list keeps the failure summary Claude reports before the deadline", () => {
+for (const blank of [false, true])
+  test(`a started brew missing from Claude's list ${blank ? 'publishes no blank failure detail' : 'keeps the failure summary Claude reports before the deadline'}`, () => {
+    const { receive, events } = shellCommands();
+    const task = { task_id: 'shell', run_id: '2' };
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+    try {
+      receive({
+        ...task,
+        subtype: 'task_started',
+        task_type: 'local_bash',
+        description: 'build',
+        is_backgrounded: true,
+      });
+
+      receive({ subtype: 'background_tasks_changed', tasks: [] });
+
+      if (blank)
+        receive({
+          ...task,
+          subtype: 'task_updated',
+          patch: { status: 'failed', error: '  ' },
+        });
+      else
+        receive({
+          ...task,
+          subtype: 'task_notification',
+          status: 'failed',
+          summary: 'Build failed (exit code 2)',
+        });
+
+      const end = events.at(-1);
+      assert.ok(end?.type === 'command');
+      assert.equal(end.command.status, 'failed');
+
+      assert.equal(
+        end.command.error,
+        blank ? undefined : 'Build failed (exit code 2)',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+test("a stale run's listing doesn't hide the current run's drop from Claude's list", () => {
   const { receive, events } = shellCommands();
-  const task = { task_id: 'shell', run_id: '2' };
+
+  const listing = (run_id: string) => ({
+    subtype: 'background_tasks_changed',
+    tasks: [
+      {
+        task_id: 'shell',
+        run_id,
+        task_type: 'local_bash',
+        description: 'build',
+      },
+    ],
+  });
+
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
   try {
-    receive({
-      ...task,
-      subtype: 'task_started',
-      task_type: 'local_bash',
-      description: 'build',
-      is_backgrounded: true,
-    });
-
-    receive({ subtype: 'background_tasks_changed', tasks: [] });
-
-    receive({
-      ...task,
-      subtype: 'task_notification',
-      status: 'failed',
-      summary: 'Build failed (exit code 2)',
-    });
+    receive(listing('2'));
+    receive(listing('1'));
 
     assert.partialDeepStrictEqual(events.at(-1), {
       type: 'command',
-      command: { status: 'failed', error: 'Build failed (exit code 2)' },
+      command: { status: 'running', awaitingExit: true },
     });
   } finally {
     vi.useRealTimers();
@@ -529,7 +571,7 @@ test("Claude's subagent tasks report their parent, run and how they finished, it
   }
 });
 
-test("Claude's background shells are commands from when the live set lists them, whether started there or moved there, until a failed update or a stop notification ends them, and neither foreground shells nor agents are", async () => {
+test("Claude's listed background shells, whether started there or moved there, stay commands until a failed update or a stop notification ends them, and neither foreground shells nor agents are", async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   const startedAt = Date.now();
   const events: AgentEvent[] = [];
