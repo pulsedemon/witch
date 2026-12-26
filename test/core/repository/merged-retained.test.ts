@@ -16,7 +16,7 @@ import {
   withGh,
   write,
 } from '../../fixtures/merged.js';
-import { git } from '../../fixtures/git.js';
+import { git, identity } from '../../fixtures/git.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
 import { exists } from '../../fixtures/within.js';
 
@@ -194,7 +194,7 @@ test('a retained branch deleted during the lookup after the switch and recreated
 
 test('a retained branch that moves while its lookup after the switch fails stays', async () => {
   const { checkout, tip, plan, clean } = await retainedHead();
-  const newer = `"$(git commit-tree -p feat/x -m newer 'feat/x^{tree}')"`;
+  const newer = `"$(git ${identity.join(' ')} commit-tree -p feat/x -m newer 'feat/x^{tree}')"`;
 
   assert.deepEqual(await clean(`git branch -f feat/x ${newer} >&2; exit 1`), {
     cleaned: false,
