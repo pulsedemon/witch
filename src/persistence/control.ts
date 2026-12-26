@@ -71,11 +71,13 @@ remove();
 `;
 
 const idSchema = z.string().uuid();
-/** how often a waiting client touches its request, since macOS can drop a directory watch's events, as when another watch in the host's process opens or closes. */
+/** the file a client touches after publishing a request, so a host can watch a file instead of the inbox directory. */
+const doorbell = 'doorbell';
+/** how often a waiting client touches its request. hosts from before the doorbell watch the inbox directory and wake on these touches. */
 const renotify = 100;
 /** retry delay after a failed pass or a pass without a watch. */
 const interval = 250;
-/** how long after a pass a watched inbox is read anyway: a macOS directory watch has stayed silent for two minutes while clients touched their requests. */
+/** how long after a pass a watched inbox is read anyway. kqueue re-arms a file watch only after its listener returns, so a ring in between waits for this read. */
 const fallback = 1000;
 /** a handler's GitHub work ends this long before the request's deadline, so the reply is written in time. */
 export const replyMargin = 2000;
@@ -381,6 +383,54 @@ async function touchRequest(inbox: string, identity: string | undefined) {
 }
 
 /**
+ * touches the bell only while the request is live and the bell is a regular file with no other link, so the touch stays inside the mailbox.
+ * the request must still sit in the mailbox the bell opened from, which a replacement directory fails. a version 1 mailbox can be a directory alias, so `aliased` resolves the request's directory, never its entry, which the open still refuses as a symlink.
+ * `live` is checked before each step, so a step already running finishes and closes its handles, and a finished call starts no further step.
+ */
+async function ringDoorbell(
+  inbox: string,
+  identity: string | undefined,
+  live: () => boolean,
+  aliased: boolean,
+) {
+  const entry = aliased
+    ? join(await files.realpath(dirname(inbox)), basename(inbox))
+    : inbox;
+
+  if (!live()) return;
+
+  const file = await openWithoutSymlinks(
+    join(dirname(dirname(entry)), doorbell),
+    readFlags,
+  );
+
+  try {
+    if (!live()) return;
+
+    const bell = await file.stat();
+
+    if (!bell.isFile() || bell.nlink !== 1 || !live()) return;
+
+    const request = await openWithoutSymlinks(entry, readFlags);
+
+    try {
+      if (!live()) return;
+
+      if (identity && (await requestIdentity(request)) !== identity) return;
+    } finally {
+      await request.close();
+    }
+
+    if (!live()) return;
+
+    const now = new Date();
+    await file.utimes(now, now);
+  } finally {
+    await file.close();
+  }
+}
+
+/**
  * removes an exchange's files in `parts` order, stopping at the first failure; directory handles keep deletion inside the mailbox if a parent path is replaced.
  * with `openFirst` every part's directory opens before any removal, otherwise each part is removed as its directory opens and a missing directory counts as removed. a macOS removal `abandoned` while it runs no longer holds the process open through its child.
  */
@@ -587,8 +637,10 @@ export async function callControl(
 
   // a slow write spends the deadline before the host can see the request, so the failure says so
   const wrote = Date.now() - writing;
+  let finished = false;
+  let ringing: Promise<void> = Promise.resolve();
 
-  /** the inbox entry first, so the host can't take a request already reported withdrawn. a version 1 call removes by path, as it reads its reply. */
+  /** the inbox entry first, so the host can't take a request already reported withdrawn. a version 1 call removes by path, as it reads its reply. a reply or withdrawal also waits for the ring, within the removal window, so a stalled ring operation and its close can outlive the call. */
   const clean = async () => {
     // a stalled or failed removal is abandoned to the host's expiry or scratch reclamation rather than changing the result
     const window = () => delay(removalWindow, undefined, { ref: false });
@@ -599,7 +651,10 @@ export async function callControl(
         await files.rm(reply, { force: true });
       })();
 
-      await Promise.race([removal.catch(() => {}), window()]);
+      await Promise.race([
+        Promise.all([removal.catch(() => {}), ringing]),
+        window(),
+      ]);
 
       return;
     }
@@ -613,7 +668,11 @@ export async function callControl(
       abandoned: abandoned.signal,
     });
 
-    await Promise.race([removal.catch(() => {}), lapse]);
+    await Promise.race([
+      Promise.all([removal.catch(() => {}), ringing]),
+      lapse,
+    ]);
+
     abandoned.abort();
   };
 
@@ -638,6 +697,18 @@ export async function callControl(
   };
 
   try {
+    // `proceed` exists only with a signal, so a late publication is checked against the deadline here. a failed ring leaves the request to the host's timed read.
+    if (Date.now() < request.deadline) {
+      proceed?.();
+
+      ringing = ringDoorbell(
+        inbox,
+        identity,
+        () => !finished && !signal?.aborted && Date.now() < request.deadline,
+        !arbitrated,
+      ).catch(() => {});
+    }
+
     let touched = performance.now();
     let limit = request.deadline;
 
@@ -657,6 +728,7 @@ export async function callControl(
 
           if (result.kind !== 'not-handled') validated?.();
 
+          finished = true;
           await clean();
 
           if (result.kind === 'not-handled') throw new ControlWithdrawn();
@@ -697,6 +769,8 @@ export async function callControl(
         : 'The host did not reply before the deadline.',
     );
   } catch (error) {
+    finished = true;
+
     if (error instanceof ControlWithdrawn) throw error;
 
     throw unknown(error);
@@ -713,7 +787,23 @@ function unknown(error: unknown) {
   );
 }
 
-/** reads on changes, handler settlement and exchange expiry, with periodic scans in case a watch misses an event. */
+/** the doorbell held open once it is a regular file, which is all a host can watch without FSEvents. any other entry leaves the host on timed scans. */
+async function openDoorbell(path: string): Promise<FileHandle | undefined> {
+  // O_NONBLOCK keeps a planted FIFO from holding the open
+  const bell = await openWithoutSymlinks(
+    path,
+    constants.O_CREAT | constants.O_RDONLY | constants.O_NONBLOCK,
+    0o600,
+  ).catch(() => undefined);
+
+  if (!bell) return;
+
+  if ((await bell.stat().catch(() => undefined))?.isFile()) return bell;
+
+  await bell.close().catch(() => {});
+}
+
+/** reads when a client rings the doorbell, on handler settlement and at exchange expiry, with periodic scans in case a watch misses an event. */
 export class ControlHost {
   private watcher?: FSWatcher;
   private timer?: ReturnType<typeof setTimeout>;
@@ -750,22 +840,23 @@ export class ControlHost {
     private readonly arbitrated = false,
     private readonly concurrent?: (request: ControlRequest) => boolean | string,
     private readonly slow?: (timing: ControlTiming) => void,
+    private readonly bell?: FileHandle,
   ) {
-    try {
-      this.watcher = watch(
-        join(directory, 'inbox'),
-        { persistent: false },
-        () => this.poll('change'),
-      );
+    if (bell)
+      try {
+        // closing a directory watch blocks the loop on macOS until FSEvents reschedules its stream, so the host watches a file. its descriptor names the file checked at open, even if the entry is swapped.
+        this.watcher = watch(`/dev/fd/${bell.fd}`, { persistent: false }, () =>
+          this.poll('change'),
+        );
 
-      // Node has already closed an errored watcher
-      this.watcher.on('error', () => {
-        this.watcher = undefined;
-        this.poll('timer');
-      });
-    } catch {
-      // without a watch subsequent scans use the shorter polling interval
-    }
+        // Node has already closed an errored watcher
+        this.watcher.on('error', () => {
+          this.watcher = undefined;
+          this.poll('timer');
+        });
+      } catch {
+        // without a watch subsequent scans use the shorter polling interval
+      }
 
     this.poll('timer');
   }
@@ -794,14 +885,17 @@ export class ControlHost {
         mode: 0o700,
       });
 
+    const root = await files.realpath(directory);
+
     return new ControlHost(
-      await files.realpath(directory),
+      root,
       handle,
       failed,
       recovered,
       arbitrated,
       concurrent,
       slow,
+      await openDoorbell(join(root, doorbell)),
     );
   }
 
@@ -823,7 +917,7 @@ export class ControlHost {
     this.closed = true;
     this.watcher?.close();
     clearTimeout(this.timer);
-    await this.drain();
+    await Promise.all([this.bell?.close().catch(() => {}), this.drain()]);
   }
 
   private poll(cause: PassCause): void {

@@ -14,7 +14,7 @@ import {
   presenceWritten,
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
-import { watching } from '../../fixtures/control-host.js';
+import { ring } from '../../fixtures/control-host.js';
 import { record } from '../../fixtures/store.js';
 import { selectionTurn } from '../../fixtures/task-selection.js';
 import {
@@ -421,7 +421,7 @@ for (const mailbox of ['task', 'familiar'] as const) {
     const a = await start();
     const directory = join(a.directory, mailbox === 'task' ? '' : 'familiars');
     const inbox = join(await files.realpath(directory), 'inbox');
-    await watching(directory);
+    await a.coordination[mailbox === 'task' ? 'host' : 'familiarHost'].drain();
     const readdir = files.readdir;
     let reads = 0;
 
@@ -449,8 +449,7 @@ for (const mailbox of ['task', 'familiar'] as const) {
       reading.mockRestore();
     });
 
-    // a name without `.json` wakes the watch, and the host skips it
-    await files.writeFile(join(inbox, 'probe'), '');
+    await ring(directory);
     await within(failed.promise, 3000, 'mailbox read failure');
     await within(recovered.promise, 3000, 'mailbox read recovery');
     assert.equal(a.coordination.snapshot.error, undefined);

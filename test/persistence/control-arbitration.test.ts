@@ -58,7 +58,12 @@ const window = 400;
 const released: ControlOutcome = { kind: 'released' };
 const inbox = (bound: ControlBinding) => join(bound.directory, 'inbox');
 const replies = (bound: ControlBinding) => join(bound.directory, 'replies');
-const entries = (directory: string) => files.readdir(directory);
+
+const entries = async (directory: string) =>
+  (await files.readdir(directory)).sort();
+
+/** what a mailbox root holds once its host has opened and no exchange is left. */
+const mailboxRoot = ['doorbell', 'inbox', 'replies'];
 
 const arbitrated = (bound: ControlBinding, deadline: number) =>
   ({ ...envelope(bound), version: 2, deadline }) satisfies ControlRequest;
@@ -375,7 +380,7 @@ test('a request queued behind a slow handler is withdrawn at its deadline and ne
   assert.equal((await slow).kind, 'released');
   await opened.drain();
   assert.deepEqual(handled, ['peers']);
-  assert.deepEqual(await entries(bound.directory), ['inbox', 'replies']);
+  assert.deepEqual(await entries(bound.directory), mailboxRoot);
   assert.deepEqual(await entries(inbox(bound)), []);
   assert.deepEqual(await entries(replies(bound)), []);
   assert.deepEqual(failures, []);
@@ -478,8 +483,11 @@ test('closing waits for a handler still running after its scan ended', async () 
   onTestFinished(() => gate.resolve());
   await within(reached.promise, 3000, 'the stalled handler');
   await scanned.promise;
+  const bell = vi.spyOn(opened['bell']!, 'close');
   let closed = false;
   const closing = opened.close().then(() => (closed = true));
+  // only the handler is left to hold the close
+  await bell.mock.results[0]!.value;
   await setImmediate();
   assert.equal(closed, false);
   gate.resolve();
@@ -589,7 +597,7 @@ test('an inbox check failure after taking the reply reaches the client without d
   assert.equal(result.message, 'inbox check failed');
   assert.equal(handle.mock.calls.length, 0);
   assert.deepEqual(failures, []);
-  assert.deepEqual(await entries(bound.directory), ['inbox', 'replies']);
+  assert.deepEqual(await entries(bound.directory), mailboxRoot);
 });
 
 test('a handler that takes an arbitrated request in time and finishes after its deadline still replies', async () => {
@@ -620,7 +628,7 @@ test('a handler that takes an arbitrated request in time and finishes after its 
   assert.equal((await calling).kind, 'released');
 });
 
-/** an inbox written before its host opens, since a watch can miss a change made just after it starts and only a real client renotifies. */
+/** an inbox written before its host opens. nothing rings for a request written outside `callControl`, so the startup read answers it without waiting for the 1 s timed read. */
 async function mailbox(bound: ControlBinding, request: ControlRequest) {
   await files.mkdir(inbox(bound));
   await files.mkdir(replies(bound));
@@ -832,7 +840,7 @@ for (const entry of ['late reply', 'withdrawal marker'] as const)
     await opened.drain();
     assert.deepEqual(await entries(inbox(bound)), []);
     assert.deepEqual(await entries(replies(bound)), []);
-    assert.deepEqual(await entries(bound.directory), ['inbox', 'replies']);
+    assert.deepEqual(await entries(bound.directory), mailboxRoot);
     assert.deepEqual(failures, []);
   });
 

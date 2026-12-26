@@ -10,7 +10,7 @@ import { URL } from 'node:url';
 
 const mode = process.env.WITCH_CODEX_FAMILIAR_FIXTURE;
 const { searchParams } = new URL(import.meta.url);
-// macOS can miss the inbox directory change. signal only after the whole request is visible.
+// the IPC message asks the real host to poll, so send it only once the whole request is visible.
 const rename = files.rename;
 
 files.rename = async (from, to) => {
