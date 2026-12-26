@@ -275,7 +275,8 @@ async function baseHeadProblem(
     if (!policy || policy.defaultBranch === branch)
       return 'its remote head is a fork or the default branch';
 
-    if (policy.head === null) return;
+    if (policy.head === null)
+      return (await branchPresent(git, branch)) ? undefined : null;
 
     if (policy.head !== commit)
       return `${branch}'s remote branch has changed since`;
