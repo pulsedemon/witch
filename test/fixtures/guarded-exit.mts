@@ -3,10 +3,8 @@ import { once } from 'node:events';
 import { constants } from 'node:fs';
 import { appendFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
-import {
-  reapLaunchers,
-  runCommand,
-} from '../../src/core/repository/command.js';
+import { runCommand } from '../../src/core/repository/command.js';
+import { reapRestartChildren } from '../../src/restart-children.js';
 import { openLocked } from '../../src/persistence/lock.js';
 import { memberScript, watchGuard } from './lock-guard.js';
 
@@ -31,7 +29,7 @@ await once(createInterface({ input: process.stdin }), 'line');
 if (mode === 'exit') process.exit(0);
 
 // as /restart does, since the replacement never reaps the launcher
-await reapLaunchers();
+await reapRestartChildren();
 
 process.execve!(process.execPath, [
   process.execPath,

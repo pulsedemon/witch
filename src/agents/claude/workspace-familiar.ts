@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { resolve } from 'node:path';
 import { z } from 'zod';
 import { errorMessage } from '../../errors.js';
+import { trackRestartChild } from '../../restart-children.js';
 import type { FamiliarProgress } from '../familiar-report.js';
 import { nativeLaunch } from '../native-launch.js';
 import { stopDeadline, terminateChild } from '../shutdown.js';
@@ -95,6 +96,8 @@ export async function startWorkspaceFamiliar(
 
     return spawn(command, args, { cwd, detached: true, stdio: 'pipe' });
   });
+
+  trackRestartChild(child, 'Claude workspace familiar');
 
   if (child.pid === undefined) {
     const [error] = await once(child, 'error');

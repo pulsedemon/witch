@@ -1,3 +1,4 @@
+import { trackRestartChild } from '../../restart-children.js';
 import { spawn } from 'node:child_process';
 import type { ChildProcessByStdio } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
@@ -283,6 +284,7 @@ export class Reviewers {
             stdio: ['ignore', 'ignore', 'pipe'],
           });
 
+          trackRestartChild(child, 'review wrapper');
           let retiring: Promise<void> | undefined;
           const retirement = new AbortController();
           const group = child.pid;
