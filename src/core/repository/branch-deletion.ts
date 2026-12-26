@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   branchHeld,
   checkObjectId,
@@ -6,6 +7,33 @@ import {
   unlessExit1,
 } from './checkout-git.js';
 import type { Git } from './checkout-git.js';
+import { streamCommand } from './command.js';
+import { gitEnv } from './repository.js';
+
+/** a digest of the whole config, hashed as it streams, since the list can exceed the command buffer. */
+async function configDigest(git: Git): Promise<string> {
+  const args = ['config', '--null', '--list'];
+
+  const read = streamCommand('git', args, {
+    cwd: git.cwd,
+    timeout: 60_000,
+    env: gitEnv(args, process.env),
+    signal: git.signal ?? new AbortController().signal,
+  });
+
+  read.input.end();
+  const hash = createHash('sha256');
+
+  try {
+    for await (const chunk of read.output) hash.update(chunk as Buffer);
+
+    await read.finished;
+  } finally {
+    await read.close();
+  }
+
+  return hash.digest('hex');
+}
 
 /**
  * deletes `branch` at `commit`, or returns why it stays. the transaction locks its refs but not config or worktree
@@ -38,12 +66,11 @@ export async function deleteDirectBranch(
   }
 
   commands.push('option no-deref', `delete ${ref} ${commit}`);
-  const settings = () => git('config', '--null', '--list');
 
   const problem = async () => {
     if (await symbolicTarget(git, branch)) return `${branch} is a symbolic ref`;
 
-    const before = upstream || approve ? await settings() : undefined;
+    const before = upstream || approve ? await configDigest(git) : undefined;
     const rejected = await approve?.();
 
     if (rejected) return rejected;
@@ -58,7 +85,7 @@ export async function deleteDirectBranch(
     if (await branchHeld(git, branch))
       throw new Error(`branch ${branch} is held by a worktree`);
 
-    if (before !== undefined && (await settings()) !== before)
+    if (before !== undefined && (await configDigest(git)) !== before)
       return 'Git config changed while its deletion was checked';
 
     return undefined;

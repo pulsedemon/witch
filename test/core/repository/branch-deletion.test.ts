@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { appendFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
 import { deleteDirectBranch } from '../../../src/core/repository/branch-deletion.js';
@@ -99,4 +100,30 @@ test('a branch a linked worktree checks out during approval stays', async () => 
   );
 
   assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+});
+
+test('a config larger than the command buffer still lets a checked branch go', async () => {
+  const { checkout, tip } = await merged();
+  await git(checkout, 'switch', 'main');
+
+  // about 1.5 MB of settings
+  const lines = Array.from(
+    { length: 20_000 },
+    (_, i) => `\tkey${i} = ${'v'.repeat(60)}`,
+  );
+
+  await appendFile(
+    join(checkout, '.git/config'),
+    `[witch]\n${lines.join('\n')}\n`,
+  );
+
+  assert.equal(
+    await deleteDirectBranch(gitIn(checkout), 'feat/x', tip, {
+      upstream: 'refs/remotes/origin/feat/x',
+      tip,
+    }),
+    undefined,
+  );
+
+  assert.equal(await git(checkout, 'branch', '--list', 'feat/x'), '');
 });
