@@ -6,7 +6,7 @@ export const readingWait = 5 * 60_000;
 
 /**
  * stays with the refused runtime's account read still in flight past the bound its first refresh gave up at. it ends
- * with that read, Escape, a choice or review that no longer waits for it, or when `ready` finds a destination.
+ * with that read, Escape, a model choice or phase change that no longer waits for it, or when `ready` finds a destination.
  */
 export async function lateReading(
   host: Pick<SwitchHost, 'conversation' | 'snapshot' | 'subscribe' | 'usage'>,
@@ -24,7 +24,6 @@ export async function lateReading(
     if (
       host.snapshot().pendingModel ||
       request.source?.closed ||
-      request.review?.current() === false ||
       request.phaseResume?.current() === false ||
       ready()
     )

@@ -1431,15 +1431,18 @@ export class RuntimeSwitch {
     const qualifies = (choices: typeof destinations) =>
       choices.some((choice) => 'selection' in choice);
 
-    // the refresh above gives up on a slow read, which can still land with room for another model
-    if (request.limit?.model && request.source && !qualifies(destinations)) {
+    // the refresh above gives up on a slow read, which can still land with room for another model. a review's switch stops here.
+    if (
+      request.limit?.model &&
+      request.source &&
+      !request.review &&
+      !qualifies(destinations)
+    ) {
       await lateReading(host, request, stopped, () => qualifies(choose()));
 
-      // a model the user chose meanwhile replaces the automatic one
+      // a model the user chose meanwhile ends the switch, whose blocker cancels the choice
       if (
         host.snapshot().pendingModel ||
-        !current() ||
-        (request.review?.recheck && !(await request.review.recheck())) ||
         !current() ||
         this.deferBackground(request)
       )

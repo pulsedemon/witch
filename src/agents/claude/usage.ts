@@ -272,6 +272,8 @@ export class ClaudeUsage {
   private timer?: ReturnType<typeof setTimeout>;
   /** settles when the read in flight ends. */
   private reading?: PromiseWithResolvers<void>;
+  /** the read the last `poll()` stopped waiting for. */
+  private expired?: PromiseWithResolvers<void>;
   private requested = false;
   private closed = false;
   private helper?: Helper;
@@ -305,17 +307,26 @@ export class ClaudeUsage {
       void this.read('usage');
     }
 
-    return this.join(30_000) ?? Promise.resolve();
+    const { reading } = this;
+
+    return reading
+      ? beforeDeadline(reading.promise, performance.now() + 30_000).catch(
+          () => {
+            this.expired = reading;
+          },
+        )
+      : Promise.resolve();
   }
 
-  /** the read in flight, left to finish on its own once `wait` ms pass, or nothing when none is. it starts no read. */
+  /** waits up to `wait` ms for the read `poll()` gave up on, if it is still the one in flight. it starts no read, and a later one isn't joined. */
   join(wait: number): Promise<void> | undefined {
-    return (
-      this.reading &&
-      beforeDeadline(this.reading.promise, performance.now() + wait).catch(
-        () => {},
-      )
-    );
+    const { reading } = this;
+
+    return reading && reading === this.expired
+      ? beforeDeadline(reading.promise, performance.now() + wait).catch(
+          () => {},
+        )
+      : undefined;
   }
 
   close(options: AgentStopOptions = {}): Promise<void> {

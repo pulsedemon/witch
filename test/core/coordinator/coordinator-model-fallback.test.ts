@@ -15,8 +15,7 @@ import {
   reading,
   slowRead,
 } from '../../fixtures/coordinator-exhaustion.js';
-import { git } from '../../fixtures/git.js';
-import { refused, setup } from '../../fixtures/review-exhaustion.js';
+import { setup } from '../../fixtures/review-exhaustion.js';
 import { follow, settled } from '../../fixtures/review-harness.js';
 import { until, within } from '../../fixtures/within.js';
 import { readingWait } from '../../../src/core/late-reading.js';
@@ -670,36 +669,27 @@ test('a model limit during a review follow-up resends it on another model of the
   );
 });
 
-/** a Claude session whose account read outlasts its bound, with Codex out of room, whose review switch waits for it while the checkout leaves the requesting branch. */
-async function branchLeavesDuringWait(h: Awaited<ReturnType<typeof setup>>) {
+test('a review follow-up whose Claude read outlasts its bound stops at the bound', async (t) => {
+  const h = await setup(t);
   h.codex.accountRead = reading(100);
   const read = slowRead(h.claude);
-  const sending = h.coordinator.send('Work');
-  await within(read.waiting, 2000, 'the read the switch waits for');
-  await git(h.cwd, 'symbolic-ref', 'HEAD', 'refs/heads/other');
-  read.land(10);
-  await within(sending, 5000, 'the stopped switch');
-  await settled(h);
-  assert.equal(h.codex.inputs.length, 0);
 
-  assert.equal(
-    h.coordinator.snapshot.conversation!.sessions.claude!.model,
-    'claude-fable-5-2',
-    h.notices().join('\n'),
-  );
+  try {
+    await h.coordinator.send('Work');
+    await settled(h);
+    assert.deepEqual(read.waits, []);
+    assert.equal(h.codex.inputs.length, 0);
 
-  assert.ok(
-    h
-      .notices()
-      .some((line) => line.includes('the branch that requested the review')),
-    h.notices().join('\n'),
-  );
-}
+    assert.ok(
+      h.notices().some((line) => line.includes('no other model can continue')),
+      h.notices().join('\n'),
+    );
 
-test('a checkout that leaves the requesting branch while a review follow-up waits for a slow account read stops the switch', async (t) => {
-  await branchLeavesDuringWait(await setup(t));
-});
-
-test('a checkout that leaves the requesting branch while a refused correction waits for a slow account read stops the switch', async (t) => {
-  await branchLeavesDuringWait(await refused(t));
+    assert.equal(
+      h.coordinator.snapshot.conversation!.sessions.claude!.model,
+      'claude-fable-5-2',
+    );
+  } finally {
+    read.landed.resolve();
+  }
 });
