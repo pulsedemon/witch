@@ -23,6 +23,7 @@ import { agentWorking, contextStart } from '../core/state.js';
 import { modelKey, modelName } from '../core/runtime/models.js';
 import type { StateStore } from '../persistence/store.js';
 import { parseCommands, safeQueueMerge } from './commands/commands.js';
+import type { View } from './commands/choices.js';
 import { CommandView, useCommandViews } from './commands/CommandView.js';
 import { CommandWindow } from './commands/CommandWindow.js';
 import { chatLayout, toolHintLines } from './chat-layout.js';
@@ -128,6 +129,17 @@ function queueMerges(
 /** a native run that asks during recovery holds the decisions that wait for it. */
 const requestCoversRecovery = (snapshot: Snapshot) =>
   !!snapshot.nativeRunning && snapshot.requests.length > 0;
+
+function coversRequest(view: View, snapshot: Snapshot) {
+  if (view.kind === 'page')
+    return (
+      !!view.coveredRequest && view.coveredRequest === snapshot.requests[0]
+    );
+
+  return (
+    (view.kind === 'picker' || view.kind === 'chat') && !!view.coversRequest
+  );
+}
 
 export function App({
   coordinator,
@@ -385,7 +397,7 @@ export function App({
 
   const requestHidden = recovering
     ? !requestCoversRecovery(state)
-    : (view.kind === 'picker' || view.kind === 'chat') && view.coversRequest;
+    : coversRequest(view, state);
 
   const request = requestHidden ? undefined : state.requests[0];
   const chat = view.kind === 'chat' && !request && !recovering;
@@ -1168,8 +1180,8 @@ export function App({
           currentConversation() &&
           coordinator.snapshot.phase !== 'recovery' &&
           (!coordinator.snapshot.requests.length ||
-            (viewRef.current.kind === 'picker' &&
-              !!viewRef.current.coversRequest))
+            (viewRef.current.kind !== 'chat' &&
+              coversRequest(viewRef.current, coordinator.snapshot)))
         }
         width={bodyWidth}
         height={bodyHeight}

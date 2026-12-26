@@ -23,7 +23,7 @@ import type { CheckoutProgress, Git } from './checkout-git.js';
 import { stageCommit } from '../review/expanded-review.js';
 import { runCommand } from './command.js';
 import { branchRemote } from './head-retention.js';
-import { installIsolated } from './isolated-install.js';
+import { installIsolated, RetainedBackup } from './isolated-install.js';
 import {
   parseStatus,
   statusArgs,
@@ -264,6 +264,7 @@ export async function refreshInstall(
     signal,
     progress = {},
     notice,
+    rollbackNotice = notice,
     held,
     closing,
   }: {
@@ -272,6 +273,8 @@ export async function refreshInstall(
     closing?: AbortSignal;
     progress?: InstallProgress;
     notice?(text: string): void;
+
+    rollbackNotice?(text: string): void;
 
     held?(): Promise<string | undefined>;
   } = {},
@@ -475,7 +478,7 @@ export async function refreshInstall(
         return active && !matches ? rebound : missing;
       }
 
-      // failed fast-forwards, installs and builds are terminal. a changed checkout or a stop still needs a retry.
+      // a changed checkout, a stop or an unresolved backup keeps the refresh pending.
       settled = true;
 
       if (!checkout.done) {
@@ -541,7 +544,14 @@ export async function refreshInstall(
         });
 
       if (!progress.installed) {
-        await installIsolated(lock.top, { stage, install, run, signal });
+        await installIsolated(lock.top, {
+          stage,
+          install,
+          run,
+          signal,
+          notice: rollbackNotice,
+        });
+
         await install(root);
         progress.installed = true;
       }
@@ -632,6 +642,12 @@ export async function refreshInstall(
 
       return await report(head);
     } catch (error) {
+      if (error instanceof RetainedBackup) {
+        settled = false;
+
+        return { text: failure(error).message, built: false, retrying: true };
+      }
+
       failed = true;
 
       if (error === signal?.reason) {
@@ -677,11 +693,15 @@ export async function retryRefresh(
   } = {},
 ): Promise<string | undefined> {
   const progress: InstallProgress = { recorded: true };
+  let rollback: string | undefined;
 
   try {
     const text = await refreshInstall(root, base, run, {
       signal,
       progress,
+      rollbackNotice: (text) => {
+        rollback = text;
+      },
       held,
       closing,
     });
@@ -689,7 +709,7 @@ export async function retryRefresh(
     if (progress.built) notice(text);
     else if (progress.retrying) return text;
   } catch (error) {
-    if (error !== signal.reason) return errorMessage(error).trim();
+    return error === signal.reason ? rollback : errorMessage(error).trim();
   }
 
   return undefined;

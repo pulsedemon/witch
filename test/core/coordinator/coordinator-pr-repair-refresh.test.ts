@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test, vi } from 'vitest';
+import * as github from '../../../src/core/review/github-reviews.js';
 import { watchConflicts } from '../../../src/core/repository/pr-repair.js';
 import { RepositoryWatch } from '../../../src/core/repository/repository.js';
 import { statusLines } from '../../../src/ui/status/status-rows.js';
@@ -8,6 +9,7 @@ import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { git, unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { until, within } from '../../fixtures/within.js';
 import { record as savedRecord } from '../../fixtures/feedback-reviews.js';
+import { reviewSource } from '../../fixtures/github-reviews.js';
 import { head, repairPrefix, setup } from '../../fixtures/pr-repair.js';
 import { identity } from '../../fixtures/git.js';
 
@@ -482,4 +484,240 @@ test('a conflict repair cut off by a restart before its base tip could be read r
   assert.deepEqual((await s.record(reopened)).conflictRepairs, [
     { url: s.pullRequest().url, commit: head(1), base: 'main' },
   ]);
+});
+
+const stalled = (local: string) =>
+  `Witch didn't repair the conflict on #7: the checkout is at ${local}, not the pull request head ${head(1)}, after an earlier repair attempt. Ask the agent to reconcile the checkout with that head.`;
+
+test('a conflict repair stopped after its merge commit is reported once per checkout commit without an ownership check, and still retries at the head', async (t) => {
+  const s = await setup(t);
+  const gate = new TurnGate();
+  s.x.a.gate = gate;
+  s.observe(s.read());
+  await within(gate.entered, 5000, 'repair');
+
+  const owns = vi
+    .spyOn(s.x.coordination.reviews, 'owns')
+    .mockRejectedValue(new Error('git timed out'));
+
+  s.observe({ ...s.read(), commit: head(9) });
+  await s.c.interrupt();
+  await s.idle();
+  s.x.a.gate = undefined;
+
+  s.observe({
+    ...s.read({}, undefined, 'f01'),
+    commit: head(9),
+    pullRequestProject: 'projects/other',
+  });
+
+  await s.c.send('next prompt');
+  await s.quiet();
+
+  assert.deepEqual(
+    s.notices().filter((text) => text.startsWith("Witch didn't repair")),
+    [],
+    'a read under another project',
+  );
+
+  s.observe({ ...s.read({}, undefined, 'f01'), commit: head(9) });
+  await s.afterAutomatic(() => s.notices().includes(stalled(head(9))));
+  s.observe({ ...s.read({}, undefined, 'f02'), commit: head(8) });
+  await s.afterAutomatic(() => s.notices().includes(stalled(head(8))));
+  owns.mockRestore();
+  s.observe(s.read({}, undefined, 'f03'));
+  await s.afterAutomatic(() => s.repairs().length === 2);
+  s.observe({ ...s.read({}, undefined, 'f04'), commit: head(9) });
+  await s.c.send('another prompt');
+  await s.quiet();
+  assert.equal(s.repairs().length, 2);
+
+  assert.deepEqual(
+    s.notices().filter((text) => text.startsWith("Witch didn't repair")),
+    [stalled(head(9)), stalled(head(8))],
+  );
+});
+
+test("a repair's review and a read from before its push are not reported as a stalled repair", async (t) => {
+  const s = await setup(t);
+  const reviewing = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const follow = 'Continue the task that requested /review';
+
+  vi.spyOn(s.c, 'review').mockImplementation(async () => {
+    reviewing.resolve();
+    await finish.promise;
+
+    return true;
+  });
+
+  s.x.a.onSend = async (prompt) => {
+    if (prompt.startsWith(repairPrefix)) {
+      await s.requestReview();
+      s.observe({ ...s.read(), commit: head(9) });
+    }
+  };
+
+  s.observe(s.read());
+  await reviewing.promise;
+  let reads = 0;
+
+  try {
+    assert.equal(s.c.repair.ready(), false, 'while its review runs');
+
+    s.c.repair.setRefresh(async () => {
+      reads++;
+      s.observe(s.read({ commit: head(9), mergeable: 'MERGEABLE' }));
+    });
+  } finally {
+    finish.resolve();
+  }
+
+  await s.afterAutomatic(() =>
+    s.x.a.inputs.some(({ prompt }) => prompt.startsWith(follow)),
+  );
+
+  await s.quiet();
+  assert.equal(reads, 1, 'the read from before the push');
+
+  assert.ok(
+    !s.notices().some((text) => text.startsWith("Witch didn't repair")),
+  );
+
+  assert.equal(s.repairs().length, 1);
+});
+
+test('a stall observed while a review-feedback admission reads GitHub neither holds that admission back nor reads again', async (t) => {
+  const s = await setup(t);
+  s.observe(s.read());
+  await s.afterAutomatic(() => s.repairs().length === 1);
+
+  // the admission stops at its ownership check, which is all this needs
+  const owns = vi
+    .spyOn(s.x.coordination.reviews, 'owns')
+    .mockResolvedValue(false);
+
+  const source = reviewSource();
+  source.pullRequest = { ...s.pullRequest(), mergeable: undefined };
+  source.closingIssues = [];
+
+  const reads = vi
+    .spyOn(github, 'readGitHubReviews')
+    .mockImplementation(async () => {
+      s.observe({ ...s.read(), commit: head(9) });
+
+      return structuredClone(source);
+    });
+
+  s.c.feedback.updateRepository(s.read());
+  await s.c.feedback.observe(structuredClone(source));
+  await s.afterAutomatic(() => s.notices().includes(stalled(head(9))));
+  await s.quiet();
+  assert.equal(owns.mock.calls.length, 1);
+  assert.equal(reads.mock.calls.length, 1);
+});
+
+/** a conflict repair stopped at its first base tip, with the hold its stop left cleared. */
+async function stoppedRepair(s: Awaited<ReturnType<typeof setup>>) {
+  const gate = new TurnGate();
+  s.x.a.gate = gate;
+  s.observe(s.read());
+  await within(gate.entered, 5000, 'repair');
+  await s.c.interrupt();
+  await s.idle();
+  s.x.a.gate = undefined;
+  await s.c.send('next prompt');
+  await s.idle();
+}
+
+test('a repair admission whose fresh read finds a stall leaves it to a notice without reading ownership', async (t) => {
+  const s = await setup(t);
+  await stoppedRepair(s);
+  const owns = vi.spyOn(s.x.coordination.reviews, 'owns');
+  const moved = { ...s.read({}, undefined, 'f01'), commit: head(9) };
+  s.c.repair.setRefresh(async () => s.observe(moved));
+  s.observe(s.read({}, undefined, 'f01'));
+  await s.afterAutomatic(() => s.notices().includes(stalled(head(9))));
+  assert.equal(owns.mock.calls.length, 0);
+  assert.equal(s.repairs().length, 1);
+});
+
+test("a prompt queued during a stall's fresh read runs first and keeps the notice for the next pass", async (t) => {
+  const s = await setup(t);
+  await stoppedRepair(s);
+  let reads = 0;
+
+  s.c.repair.setRefresh(async () => {
+    if (reads++ === 0) void s.c.send('queued prompt');
+  });
+
+  s.observe({ ...s.read({}, undefined, 'f01'), commit: head(9) });
+  await s.afterAutomatic(() => s.notices().includes(stalled(head(9))));
+  assert.equal(reads, 2);
+  assert.ok(s.x.a.inputs.some(({ prompt }) => prompt === 'queued prompt'));
+});
+
+test('a checkout commit that moves during the stall read waits for a read of its own, which can find it published', async (t) => {
+  const s = await setup(t);
+  await stoppedRepair(s);
+  let reads = 0;
+
+  s.c.repair.setRefresh(async () => {
+    reads++;
+
+    s.observe(
+      reads === 1
+        ? { ...s.read({}, undefined, 'f01'), commit: head(8) }
+        : s.read({ commit: head(8), mergeable: 'MERGEABLE' }),
+    );
+  });
+
+  s.observe({ ...s.read({}, undefined, 'f01'), commit: head(9) });
+  await s.quiet();
+  assert.equal(reads, 2);
+
+  assert.ok(
+    !s.notices().some((text) => text.startsWith("Witch didn't repair")),
+  );
+});
+
+test('a stall read that fails declines only a stall still current when it ends', async (t) => {
+  const s = await setup(t);
+  await stoppedRepair(s);
+  let reads = 0;
+
+  s.c.repair.setRefresh(async () => {
+    if (reads++ === 0)
+      s.observe({ ...s.read({}, undefined, 'f01'), commit: head(8) });
+
+    throw new Error('GitHub unavailable.');
+  });
+
+  s.observe({ ...s.read({}, undefined, 'f01'), commit: head(9) });
+  await s.quiet();
+  assert.equal(reads, 2);
+
+  assert.deepEqual(
+    s.notices().filter((text) => text.startsWith("Witch didn't repair")),
+    ["Witch didn't repair the conflict on #7: GitHub unavailable."],
+  );
+});
+
+test('closing releases a stall read still waiting on GitHub', async (t) => {
+  const s = await setup(t);
+  await stoppedRepair(s);
+  const reading = Promise.withResolvers<void>();
+
+  s.c.repair.setRefresh(async () => {
+    reading.resolve();
+    await new Promise<never>(() => {});
+  });
+
+  s.observe({ ...s.read({}, undefined, 'f01'), commit: head(9) });
+  await within(reading.promise, 5000, 'stall read');
+  const drained = s.c['delivery'].drained;
+  assert.ok(drained);
+  const closing = s.c.close();
+  await within(drained, 5000, 'drain');
+  await closing;
 });
