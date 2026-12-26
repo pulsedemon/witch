@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, mkdir, readdir, realpath, rm } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, realpath, rm } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { processIdentity } from '../core/state.js';
 import type { ProcessIdentity } from '../core/state.js';
 import { processRunning } from './instance.js';
-import { readJson, writeJson } from './json.js';
+import { unlessGone, writeJson } from './json.js';
 import { openLocked } from './lock.js';
 import {
   bootSession,
@@ -60,7 +60,23 @@ async function lockDirectory(
 }
 
 async function readRecord(directory: string) {
-  return readJson(join(directory, metadata), recordSchema);
+  const file = join(directory, metadata);
+
+  // O_NONBLOCK opens a FIFO without waiting for a writer, so stat can reject it.
+  const handle = await unlessGone(
+    open(file, constants.O_RDONLY | constants.O_NONBLOCK),
+  );
+
+  if (!handle) return undefined;
+
+  try {
+    if (!(await handle.stat()).isFile())
+      throw new Error(`Scratch metadata is not a regular file: ${file}`);
+
+    return recordSchema.parse(JSON.parse(await handle.readFile('utf8')));
+  } finally {
+    await handle.close();
+  }
 }
 
 /** a version 1 record predates the tmux check, so one that names its owner goes on usage evidence alone. */

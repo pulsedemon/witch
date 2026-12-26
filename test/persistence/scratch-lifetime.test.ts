@@ -739,6 +739,26 @@ test('concurrent cleaners retain a root until its owning sweep completes', async
   }
 });
 
+test('a scratch sweep skips FIFO metadata and allows shutdown', async (t) => {
+  const parent = await scratch('witch-scratch-fifo-');
+  const directory = join(parent, randomUUID());
+  const metadata = join(directory, '.witch-scratch.json');
+  const sibling = join(parent, randomUUID());
+  await mkdir(directory);
+  await mkdir(sibling);
+  await execute('mkfifo', [metadata], { signal: t.signal });
+  const [before, after] = await runFixture(t.signal, parent);
+  assert.ok(before);
+  assert.equal(after?.directory, before.directory);
+  assert.ok((await stat(metadata)).isFIFO());
+
+  assert.equal(
+    JSON.parse(await readFile(join(sibling, '.witch-scratch.json'), 'utf8'))
+      .version,
+    1,
+  );
+});
+
 test('close joins pending cleanup and stops subsequent sweeps', async (t) => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   const parent = await scratch('witch-scratch-close-');
