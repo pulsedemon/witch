@@ -2,29 +2,50 @@
 export const holdIndex = `
 use Cwd qw(abs_path);
 use Fcntl qw(O_WRONLY O_CREAT O_EXCL);
-use File::Temp qw(tempdir);
+use File::Temp ();
+use IO::Handle ();
+my $pid = fork;
+die "cannot start the index guard: $!" unless defined $pid;
+exit 0 if $pid;
+
+open my $input, '<&=3' or die "cannot open Git's input: $!";
+open STDIN, '<&', $input or die "cannot redirect Git's input: $!";
+close $input;
+open my $report, '>&=4' or die "cannot open the guard report: $!";
+$report->autoflush(1);
+sub report {
+  local $SIG{PIPE} = 'IGNORE';
+  print $report "$_[0]\\n";
+}
+report("guard $$");
+
 my $lock = shift;
 $SIG{TERM} = sub {};
-my $snapshot = tempdir('dist.source-XXXXXXXX', CLEANUP => 1);
 $| = 1;
 sub announce {
   local $SIG{PIPE} = 'IGNORE';
-  print "$_[0]\\n" or exit 0;
+  return print "$_[0]\\n";
 }
-my $path = abs_path($snapshot) // die "cannot resolve snapshot: $!";
-announce($snapshot);
-sysopen(my $file, $lock, O_WRONLY | O_CREAT | O_EXCL, 0600) or do {
-  if ($!{EEXIST}) { announce("index busy"); exit 0; }
-  die "cannot acquire index lock: $!";
-};
-if (syswrite($file, $path) != length($path)) {
-  unlink $lock;
-  die "cannot record the build snapshot: $!";
+sub hold {
+  my $snapshot = File::Temp->newdir('dist.source-XXXXXXXX');
+  my $path = abs_path("$snapshot") // die "cannot resolve snapshot: $!";
+  return 0 unless announce("$snapshot");
+  sysopen(my $file, $lock, O_WRONLY | O_CREAT | O_EXCL, 0600) or do {
+    if ($!{EEXIST}) { announce("index busy"); return 0; }
+    die "cannot acquire index lock: $!";
+  };
+  if (syswrite($file, $path) != length($path)) {
+    unlink $lock;
+    die "cannot record the build snapshot: $!";
+  }
+  my $result = system { $ARGV[0] } @ARGV;
+  unlink $lock or die "cannot release index lock: $!";
+  return 127 if $result == -1;
+  return ($result & 127) ? 128 + ($result & 127) : $result >> 8;
 }
-my $result = system { $ARGV[0] } @ARGV;
-unlink $lock or die "cannot release index lock: $!";
-exit 127 if $result == -1;
-exit (($result & 127) ? 128 + ($result & 127) : $result >> 8);
+my $result = hold();
+report("result $result");
+exit $result;
 `;
 
 const launcherPrefix = 'WITCH_GUARD_VAR_';

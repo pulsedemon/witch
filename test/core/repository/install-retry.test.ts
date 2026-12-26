@@ -1298,7 +1298,7 @@ for (const phase of ['preparation', 'cleanup'])
         head,
         async ({ input }) => {
           assert.ok(!preparing);
-          guard.child().kill('SIGSTOP');
+          await guard.kill('SIGSTOP');
           input.once('close', cleanup.resolve);
         },
         closing.signal,
@@ -1334,7 +1334,7 @@ if (args.includes('--stdin')) {
       await assert.rejects(result, (error) => error === stop.signal.reason);
       assert.equal(await exists(directory), true);
     } finally {
-      guard.child().kill('SIGCONT');
+      await guard.kill('SIGCONT');
     }
 
     await guard.exited();

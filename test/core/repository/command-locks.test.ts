@@ -5,13 +5,16 @@ import { constants, existsSync } from 'node:fs';
 import { appendFile, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { onTestFinished, test, vi } from 'vitest';
 import { NativeStop, NativeStopTimeout } from '../../../src/agents/shutdown.js';
 import {
-  reapLaunchers,
-  runCommand,
-} from '../../../src/core/repository/command.js';
+  guardBuild,
+  gitIn,
+} from '../../../src/core/repository/checkout-git.js';
+import { runCommand } from '../../../src/core/repository/command.js';
+import { reapRestartChildren } from '../../../src/restart-children.js';
 import { openLocked, tryOpenLocked } from '../../../src/persistence/lock.js';
 import { ps } from '../../../src/persistence/process.js';
 import { quote } from '../../../src/shell.js';
@@ -22,6 +25,9 @@ import {
   watchGuard,
 } from '../../fixtures/lock-guard.js';
 import { pauseProbe } from '../../fixtures/processes.js';
+import { git } from '../../fixtures/git.js';
+import { withGit } from '../../fixtures/merged.js';
+import { shellGate } from '../../fixtures/shell-gate.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { settled, unlessAborted, written } from '../../fixtures/within.js';
 
@@ -107,12 +113,17 @@ const setTimeout = (callback, delay, ...rest) => {
 `;
 
   const module = await original<{
+    holdIndex: string;
     lockGuard: string;
     orphanLauncher: string;
   }>();
 
   return {
     ...module,
+    holdIndex: module.holdIndex.replace(
+      'exit 0 if $pid;',
+      `if ($pid) { ${gate} exit 0; }`,
+    ),
     lockGuard: probe + module.lockGuard,
     orphanLauncher: gate + module.orphanLauncher,
   };
@@ -217,8 +228,8 @@ test('a restart waits until the guard launcher has exited', async ({
   const command = await guarded(signal, memberScript, { gate: true });
   await command.ready();
   let reaped = false;
-  const waiting = reapLaunchers().then(() => (reaped = true));
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  const waiting = reapRestartChildren().then(() => (reaped = true));
+  await setImmediate();
   assert.equal(reaped, false);
   await command.open();
   await waiting;
@@ -231,13 +242,13 @@ test('a restart waits for a launcher that starts while it waits', async ({
   const first = await guarded(signal, memberScript, { gate: true });
   await first.ready();
   let reaped = false;
-  const waiting = reapLaunchers().then(() => (reaped = true));
+  const waiting = reapRestartChildren().then(() => (reaped = true));
   const second = await guarded(signal, memberScript, { gate: true });
   await second.ready();
   const gone = once(first.launcher(), 'exit');
   await first.open();
   await gone;
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await setImmediate();
   assert.equal(reaped, false);
   await second.open();
   await waiting;
@@ -249,7 +260,7 @@ test('a restart fails when a guard launcher does not exit in time', async ({
 }) => {
   const command = await guarded(signal, memberScript, { gate: true });
   await command.ready();
-  await assert.rejects(reapLaunchers(100), /did not exit within 100 ms/);
+  await assert.rejects(reapRestartChildren(1), /did not exit within 1 ms/);
   await command.open();
   await command.member();
 });
@@ -470,6 +481,165 @@ test('a command that cannot start fails and frees its lock', async ({
   await assert.rejects(command.run, { message: /Command failed/, code: 127 });
   await command.lock.close();
   assert.equal(await command.free(), true);
+});
+
+async function indexRepository() {
+  const cwd = await scratch('witch-index-guard-restart-');
+  await git(cwd, 'init', '-b', 'main');
+  await git(cwd, 'commit', '--allow-empty', '-m', 'initial');
+
+  return cwd;
+}
+
+test('cancelling index preparation signals Git after the launcher exits', async (t) => {
+  const install = await indexRepository();
+  const root = await scratch('witch-index-guard-cancel-');
+  const marker = join(root, 'ready');
+  await writeFile(marker, '');
+  const head = await git(install, 'rev-parse', 'HEAD');
+  const stop = new AbortController();
+
+  const guard = watchGuard(install, (child) =>
+    child.spawnargs.includes(join(install, '.git/index.lock')),
+  );
+
+  t.onTestFinished(guard.close);
+
+  await withGit(
+    root,
+    ['update-ref'],
+    `
+if (args.includes('--stdin')) {
+  process.once('SIGTERM', () => process.exit(0));
+  setInterval(() => {}, 2 ** 30);
+  writeFileSync(${JSON.stringify(marker)}, 'ready');
+  return;
+}
+`,
+    async () => {
+      const result = guardBuild(
+        gitIn(install, stop.signal),
+        'main',
+        head,
+        async () => {
+          assert.fail('the transaction was not prepared');
+        },
+      );
+
+      void result.catch(() => {});
+
+      try {
+        await written(
+          marker,
+          async () => (await readFile(marker, 'utf8')) === 'ready',
+          t.signal,
+        );
+
+        await reapRestartChildren();
+        assert.equal(guard.child().exitCode, 0);
+        stop.abort();
+
+        await unlessAborted(
+          assert.rejects(result, (error) => error === stop.signal.reason),
+          t.signal,
+        );
+      } finally {
+        await guard.close();
+      }
+    },
+  );
+});
+
+test('restart waits for the index guard launcher after it forks', async (t) => {
+  const cwd = await indexRepository();
+  const hold = join(cwd, 'gate');
+  await writeFile(hold, '');
+  const head = await git(cwd, 'rev-parse', 'HEAD');
+
+  const guard = watchGuard(cwd, (child) =>
+    child.spawnargs.includes(join(cwd, '.git/index.lock')),
+  );
+
+  t.onTestFinished(guard.close);
+
+  assert.equal(
+    await guardBuild(gitIn(cwd), 'main', head, async () => {
+      await guard.pid();
+
+      try {
+        await assert.rejects(reapRestartChildren(1), /index guard launcher/);
+      } finally {
+        await rm(hold);
+      }
+
+      await reapRestartChildren();
+      assert.equal(guard.child().exitCode, 0);
+    }),
+    'built',
+  );
+});
+
+test('the prepared Git transaction outlives execve without leaving a zombie', async (t) => {
+  const cwd = await indexRepository();
+  const lock = join(cwd, '.git/index.lock');
+  const head = await git(cwd, 'rev-parse', 'HEAD');
+  const update = () => git(cwd, 'update-ref', 'HEAD', head, head);
+  const gate = await shellGate(cwd);
+  t.onTestFinished(gate.close);
+
+  const child = spawn(
+    process.execPath,
+    [
+      '--import',
+      import.meta.resolve('tsx'),
+      fileURLToPath(
+        new URL('../../fixtures/index-guard-restart.mts', import.meta.url),
+      ),
+    ],
+    { cwd, stdio: ['pipe', 'pipe', 'inherit'] },
+  );
+
+  const exited = once(child, 'exit');
+  const output = createInterface({ input: child.stdout });
+
+  try {
+    const [line] = await unlessAborted(
+      Promise.race([
+        once(output, 'line'),
+        exited.then(() =>
+          assert.fail('the replacement exited before reporting'),
+        ),
+      ]),
+      t.signal,
+    );
+
+    const { pid, launcher } = JSON.parse(String(line)) as {
+      pid: number;
+      launcher: number;
+    };
+
+    const snapshot = await readFile(lock, 'utf8');
+    assert.notEqual(Number((await ps('ppid=', [pid]))[0]), child.pid);
+    assert.deepEqual(await ps('pid=', [launcher]), []);
+    assert.equal(existsSync(snapshot), true);
+    await assert.rejects(update, /lock/);
+    gate.release();
+    await waitForOrphanGuard(pid, t.signal, launcher);
+    await vi.waitFor(async () => assert.deepEqual(await ps('pid=', [pid]), []));
+    assert.equal(existsSync(snapshot), false);
+    assert.equal(existsSync(lock), false);
+    await update();
+    child.stdin.end();
+    assert.deepEqual(await exited, [0, null]);
+  } finally {
+    gate.release();
+
+    if (child.exitCode === null && child.signalCode === null)
+      child.kill('SIGKILL');
+
+    await exited;
+    output.close();
+  }
 });
 
 for (const mode of ['exit', 'execve'])

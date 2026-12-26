@@ -21,7 +21,7 @@ import { StartupTiming } from './core/startup-timing.js';
 import { JobWatch, jobCheckpointSchema } from './core/jobs/jobs.js';
 import { watchUpstream } from './core/repository/branch-upstream.js';
 import { watchBuild } from './core/repository/build-watch.js';
-import { reapLaunchers } from './core/repository/command.js';
+import { reapRestartChildren } from './restart-children.js';
 import { pendingRefreshNotice } from './core/repository/install-refresh.js';
 import {
   archiveLegacyBackup,
@@ -476,7 +476,7 @@ export async function runWitch(
     // the replacement keeps this pid, so `-w` would never end the hold; any other exit ends it. awaited before restore
     // so its writes and execve stay synchronous, leaving a closed stdout no turn to raise EPIPE
     await stopWake();
-    await reapLaunchers();
+    await reapRestartChildren();
     // execve fires no exit event; the replacement resets job reports and resumes scratch and staging
     restore();
     const id = coordinator.snapshot.conversation?.id ?? handedOver;

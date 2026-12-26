@@ -14,34 +14,9 @@ import {
 import { membershipQuery, processTable } from '../../persistence/process.js';
 import { launcherEnv, lockGuard, orphanLauncher } from './lock-guard.js';
 import type { Run } from './repository.js';
+import { trackRestartChild } from '../../restart-children.js';
 
 const execute = promisify(execFile);
-/** guard launchers that have not exited yet. */
-const launching = new Set<Promise<void>>();
-
-/**
- * waits until every guard launcher has exited, and throws after `timeout` ms. a launcher still running when `/restart`
- * calls `execve` is never reaped by the replacement, which leaves it a zombie, so the restart must not go on.
- */
-export async function reapLaunchers(timeout = 5000): Promise<void> {
-  const expired = Promise.withResolvers<never>();
-
-  const timer = setTimeout(
-    () =>
-      expired.reject(
-        new Error(`A guard launcher did not exit within ${timeout} ms.`),
-      ),
-    timeout,
-  );
-
-  try {
-    // a launcher can start while an earlier batch exits, so the live set is read again after each batch
-    while (launching.size)
-      await Promise.race([Promise.all(launching), expired.promise]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
 
 type CommandInput = (stdin: Writable, stdout: Readable) => Promise<void>;
 
@@ -341,14 +316,8 @@ function cancellableProcess(
   child.once('exit', exited);
 
   if (guarded) {
-    const launched = new Promise<void>((resolve) => {
-      child.once('exit', () => resolve());
-      child.once('error', () => resolve());
-    });
-
+    trackRestartChild(child, 'lock guard launcher');
     let partial = '';
-    launching.add(launched);
-    void launched.finally(() => launching.delete(launched));
 
     (child.stdio[3] as Readable)
       .on('error', () => {})

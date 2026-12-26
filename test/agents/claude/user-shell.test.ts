@@ -7,6 +7,7 @@ import { onTestFinished, test, vi } from 'vitest';
 import { bashRecord, runShell } from '../../../src/agents/claude/user-shell.js';
 import { running } from '../../../src/agents/shutdown.js';
 import { readLines } from '../../../src/agents/stderr.js';
+import { reapRestartChildren } from '../../../src/restart-children.js';
 import { processTable } from '../../../src/persistence/process.js';
 import { tableRow } from '../../fixtures/processes.js';
 import { scratch } from '../../fixtures/scratch.js';
@@ -31,6 +32,17 @@ function run(command: string, cwd: string, onSpawn?: (pid: number) => void) {
 
   return { chunks, result };
 }
+
+test('restart waits for the Claude user shell to exit', async () => {
+  const cwd = await scratch('witch-shell-restart-');
+  const gate = await shellGate(cwd);
+  onTestFinished(gate.close);
+  const { result } = run('read -r answer < go', cwd, gate.onSpawn);
+  await assert.rejects(reapRestartChildren(1), /Claude user shell/);
+  gate.release();
+  await reapRestartChildren();
+  assert.equal((await result).code, 0);
+});
 
 test("a command runs in its directory through the user's shell without a login or stdin and returns its merged output and exit code", async () => {
   const cwd = await scratch('witch-shell-');
