@@ -382,12 +382,12 @@ async function touchRequest(inbox: string, identity: string | undefined) {
   }
 }
 
-/** opens the bell without following symlinks, as request touches do, and touches it only if it is a regular file. */
-async function ringDoorbell(mailbox: string) {
+/** opens the bell without following symlinks and touches it only while the request is live and the entry is a regular file. */
+async function ringDoorbell(mailbox: string, live: () => boolean) {
   const file = await openWithoutSymlinks(join(mailbox, doorbell), readFlags);
 
   try {
-    if (!(await file.stat()).isFile()) return;
+    if (!(await file.stat()).isFile() || !live()) return;
 
     const now = new Date();
     await file.utimes(now, now);
@@ -660,7 +660,11 @@ export async function callControl(
     // `proceed` exists only with a signal, so a late publication is checked against the deadline here. a failed ring leaves the request to the host's timed read.
     if (Date.now() < request.deadline) {
       proceed?.();
-      void ringDoorbell(mailbox).catch(() => {});
+
+      void ringDoorbell(
+        mailbox,
+        () => !signal?.aborted && Date.now() < request.deadline,
+      ).catch(() => {});
     }
 
     let touched = performance.now();
