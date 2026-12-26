@@ -116,7 +116,10 @@ for (const [later, title] of [
             : [{ ...task, task_type: 'local_bash', description: 'build' }],
       });
 
-      vi.advanceTimersByTime(5_000);
+      vi.advanceTimersByTime(4_999);
+      assert.equal(commands.backgroundRunning(false), true);
+      // a listing must cancel the deadline rather than restart it
+      vi.advanceTimersByTime(later === 'empty' ? 1 : 10_000);
       assert.equal(commands.backgroundRunning(false), later !== 'empty');
 
       assert.deepEqual(
@@ -131,6 +134,38 @@ for (const [later, title] of [
       vi.useRealTimers();
     }
   });
+
+test("a started brew missing from Claude's list keeps the failure summary Claude reports before the deadline", () => {
+  const { receive, events } = shellCommands();
+  const task = { task_id: 'shell', run_id: '2' };
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+  try {
+    receive({
+      ...task,
+      subtype: 'task_started',
+      task_type: 'local_bash',
+      description: 'build',
+      is_backgrounded: true,
+    });
+
+    receive({ subtype: 'background_tasks_changed', tasks: [] });
+
+    receive({
+      ...task,
+      subtype: 'task_notification',
+      status: 'failed',
+      summary: 'Build failed (exit code 2)',
+    });
+
+    assert.partialDeepStrictEqual(events.at(-1), {
+      type: 'command',
+      command: { status: 'failed', error: 'Build failed (exit code 2)' },
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 for (const summary of ['Build failed (exit code 2)', undefined])
   test(`a dropped brew's failed update waits for ${summary ? 'the failure summary' : 'the exit deadline'}`, () => {
@@ -494,7 +529,7 @@ test("Claude's subagent tasks report their parent, run and how they finished, it
   }
 });
 
-test("Claude's background shells are commands from when the live set lists them, whether started there or moved there, until their notification, and neither foreground shells nor agents are", async () => {
+test("Claude's background shells are commands from when the live set lists them, whether started there or moved there, until a failed update or a stop notification ends them, and neither foreground shells nor agents are", async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   const startedAt = Date.now();
   const events: AgentEvent[] = [];
