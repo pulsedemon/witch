@@ -7,7 +7,7 @@ import {
 /** `fcntl` commands, equal on macOS and Linux. */
 const getFlags = 3;
 const setFlags = 4;
-/** how long abandoned file requests get to settle before the process is replaced. */
+/** how long file requests get to settle before the process is replaced. */
 export const settleWindow = 1000;
 /** how long output gets to drain once the command is abandoned, such as a familiar whose Witch exited, whose reader may never read it. */
 const abandonedDrainWindow = 8000;
@@ -60,10 +60,12 @@ async function record() {
  * finishes a command or the app that has its status once stdout and stderr are drained, waiting at most
  * `abandonedDrainWindow` for them from the first check that finds `abandoned` holding.
  * a file request still blocked in libuv's threadpool would hold `process.exit()` and the natural exit open, so one still
- * pending after the settle window and the final drain gets the process replaced by a shell that exits with the status,
- * after the inherited flags are restored. the replacement fires no exit event, so `replacing` runs once, before the
+ * pending after the settle window and final drain gets the process
+ * replaced by a shell that exits with the status after the inherited flags are restored.
+ * the replacement fires no exit event, so `replacing` runs once, before the
  * drain that precedes it; the request can still settle there and Node's own exit follow. without recorded flags or
- * `process.execve`, Node's own exit stays.
+ * `process.execve`, Node's own exit stays, except that output still queued with no file request pending exits
+ * through `process.exit()` so its exit listeners still run.
  */
 export async function finishCommand(
   abandoned: () => boolean = () => false,
@@ -79,9 +81,13 @@ export async function finishCommand(
     return performance.now() >= deadline;
   };
 
-  await drained(givenUp);
+  const firstDrained = await drained(givenUp);
 
-  if (!snapshot || !process.execve) return;
+  if (!snapshot || !process.execve) {
+    if (!firstDrained && !filesPending()) process.exit();
+
+    return;
+  }
 
   // a file request whose promise already settled stays listed until its libuv callback returns
   await nextTurn();
@@ -94,33 +100,32 @@ export async function finishCommand(
 
   if (announced) replacing();
 
-  await drained(givenUp);
+  let outputDrained = await drained(givenUp);
+  let pending = filesPending();
 
-  if (!filesPending()) return;
-
-  // a request that started during the drain still needs the callback and its output drained before the replacement
-  if (!announced) {
+  if (pending && !announced) {
     replacing();
-    await drained(givenUp);
-
-    if (!filesPending()) return;
+    outputDrained = await drained(givenUp);
+    pending = filesPending();
   }
 
-  replace(snapshot);
+  if (pending) replace(snapshot);
+  else if (!outputDrained) process.exit();
 }
 
 /** waits without writing, since a write to a pipe whose reader closed raises `EPIPE`. */
 async function drained(givenUp: () => boolean) {
   const streams = [process.stdout, process.stderr];
 
-  while (
-    !givenUp() &&
+  const outputPending = () =>
     streams.some(
       (stream) =>
         !stream.destroyed && !stream.errored && stream.writableLength > 0,
-    )
-  )
-    await delay(poll);
+    );
+
+  while (!givenUp() && outputPending()) await delay(poll);
+
+  return !outputPending();
 }
 
 function filesPending() {

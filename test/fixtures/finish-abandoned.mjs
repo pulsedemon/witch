@@ -1,4 +1,6 @@
-// finishes with stdout full behind a reader that never reads and a FIFO read held in the threadpool, abandoned only once the drain has begun; the clock moves only with the finishing step's polls
+// abandons a full output pipe after the drain starts, with an optional blocked FIFO read
+import assert from 'node:assert/strict';
+import { writeSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import timerPromises from 'node:timers/promises';
 
@@ -26,16 +28,33 @@ const { finishCommand, recordInheritedFlags } =
   await import('../../src/cli/blocked-exit.ts');
 
 await recordInheritedFlags();
-const { readFile } = await import('node:fs/promises');
-void readFile(process.argv[2]);
+
+if (process.argv[2]) {
+  const { readFile } = await import('node:fs/promises');
+  void readFile(process.argv[2]);
+}
 
 while (process.stdout.writableLength === 0)
   process.stdout.write('s'.repeat(1024));
 
 process.exitCode = 3;
 let checks = 0;
+let abandonedAt;
 began = now;
-await finishCommand(() => ++checks >= 5);
-// the held read keeps both exits open, so a finish that returns instead of replacing the process ends it here
-process.stderr.write('finished without replacing the process\n');
+
+process.once('exit', () => {
+  if (!process.argv[2]) assert.equal(now - abandonedAt, 8_000);
+
+  writeSync(2, 'exit handler ran\n');
+});
+
+await finishCommand(() => {
+  if (++checks < 5) return false;
+
+  abandonedAt ??= now;
+
+  return true;
+});
+
+process.stderr.write('finishCommand returned with stdout still blocked\n');
 process.kill(process.pid, 'SIGKILL');
