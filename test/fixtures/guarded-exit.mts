@@ -3,7 +3,10 @@ import { once } from 'node:events';
 import { constants } from 'node:fs';
 import { appendFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
-import { runCommand } from '../../src/core/repository/command.js';
+import {
+  reapLaunchers,
+  runCommand,
+} from '../../src/core/repository/command.js';
 import { openLocked } from '../../src/persistence/lock.js';
 import { memberScript, watchGuard } from './lock-guard.js';
 
@@ -19,13 +22,16 @@ void runCommand('sh', ['-c', memberScript(`${process.cwd()}/log`)], {
   locks: [lock],
 }).catch(() => {});
 
-await appendFile('log', `guard ${guard.child().pid}\n`, {
+await appendFile('log', `guard ${await guard.pid()} ${guard.child().pid}\n`, {
   flag: constants.O_WRONLY | constants.O_APPEND,
 });
 
 await once(createInterface({ input: process.stdin }), 'line');
 
 if (mode === 'exit') process.exit(0);
+
+// as /restart does, since the replacement never reaps the launcher
+await reapLaunchers();
 
 process.execve!(process.execPath, [
   process.execPath,

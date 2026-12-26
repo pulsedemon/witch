@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import type { ExecFileException } from 'node:child_process';
-import type { Readable, Writable } from 'node:stream';
+import type { Duplex, Readable, Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
@@ -12,10 +12,36 @@ import {
   stopOptions,
 } from '../../agents/shutdown.js';
 import { membershipQuery, processTable } from '../../persistence/process.js';
-import { lockGuard } from './lock-guard.js';
+import { launcherEnv, lockGuard, orphanLauncher } from './lock-guard.js';
 import type { Run } from './repository.js';
 
 const execute = promisify(execFile);
+/** guard launchers that have not exited yet. */
+const launching = new Set<Promise<void>>();
+
+/**
+ * waits until every guard launcher has exited, and throws after `timeout` ms. a launcher still running when `/restart`
+ * calls `execve` is never reaped by the replacement, which leaves it a zombie, so the restart must not go on.
+ */
+export async function reapLaunchers(timeout = 5000): Promise<void> {
+  const expired = Promise.withResolvers<never>();
+
+  const timer = setTimeout(
+    () =>
+      expired.reject(
+        new Error(`A guard launcher did not exit within ${timeout} ms.`),
+      ),
+    timeout,
+  );
+
+  try {
+    // a launcher can start while an earlier batch exits, so the live set is read again after each batch
+    while (launching.size)
+      await Promise.race([Promise.all(launching), expired.promise]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 type CommandInput = (stdin: Writable, stdout: Readable) => Promise<void>;
 
@@ -191,7 +217,7 @@ function cancellableProcess(
   mode: 'buffered' | 'input' | 'streaming',
 ) {
   signal.throwIfAborted();
-  // the guard alone signals and watches its group, and its exit confirms the group has stopped
+  // the guard alone signals and watches its group, and its `result` line confirms the group has stopped
   const guarded = mode === 'buffered' && !!options.locks?.length;
   const stopSignal = options.killSignal ?? 'SIGKILL';
 
@@ -215,9 +241,11 @@ function cancellableProcess(
 
   const child = guarded
     ? spawn(
-        process.execPath,
+        '/usr/bin/perl',
         [
           '-e',
+          orphanLauncher,
+          process.execPath,
           lockGuard,
           JSON.stringify([
             membershipQuery,
@@ -230,10 +258,10 @@ function cancellableProcess(
         ],
         {
           cwd: options.cwd,
-          env: guardEnv,
+          env: launcherEnv(guardEnv),
           detached: true,
-          // the fourth pipe reports the command's own exit and the guard's timeout
-          stdio: ['pipe', 'pipe', 'pipe', 'pipe', ...descriptors],
+          // the fourth pipe carries stop names to the guard, and its pid and its command's exit, timeout and result back
+          stdio: ['ignore', 'pipe', 'pipe', 'pipe', ...descriptors],
         },
       )
     : spawn(command, args, {
@@ -246,6 +274,9 @@ function cancellableProcess(
   let error: Error | undefined;
   let stopped = false;
   let leaderExited = false;
+  /** the report pipe closing. Witch also closes it at a release deadline, while the guard can still hold the locks. */
+  let reportClosed = false;
+  let reported: number | null = null;
   let timedOut = false;
   /** the command's group, until a signal finds it without a member, since an empty group's id can be reused. */
   let group = guarded ? undefined : child.pid;
@@ -261,7 +292,11 @@ function cancellableProcess(
 
   /** stops reading once a stopped command has exited, since a descendant outside the group can hold the pipes open. */
   const release = () => {
-    if (!stopped || (!leaderExited && running(child))) return;
+    if (
+      !stopped ||
+      (!leaderExited && (guarded ? !reportClosed : running(child)))
+    )
+      return;
 
     child.stdout?.destroy();
     child.stderr?.destroy();
@@ -271,7 +306,8 @@ function cancellableProcess(
     stopped = true;
     signalOwned(stopSignal);
 
-    if (guarded && child.stdin!.writable) child.stdin!.end(`${stopSignal}\n`);
+    if (guarded && (child.stdio[3] as Duplex).writable)
+      (child.stdio[3] as Duplex).write(`${stopSignal}\n`);
 
     if (mode === 'input' && group !== undefined)
       escalate ??= setTimeout(() => signalOwned('SIGKILL'), 250);
@@ -305,21 +341,41 @@ function cancellableProcess(
   child.once('exit', exited);
 
   if (guarded) {
-    child.stdin!.on('error', () => {});
+    const launched = new Promise<void>((resolve) => {
+      child.once('exit', () => resolve());
+      child.once('error', () => resolve());
+    });
+
+    let partial = '';
+    launching.add(launched);
+    void launched.finally(() => launching.delete(launched));
 
     (child.stdio[3] as Readable)
       .on('error', () => {})
+      .on('close', () => {
+        reportClosed = true;
+        release();
+      })
       .setEncoding('utf8')
       .on('data', (text: string) => {
-        // the guard's own timer can stop the command before this one fires
-        if (text.includes('timed out')) {
-          timedOut = true;
-          interrupt();
-        }
+        const lines = (partial + text).split('\n');
+        partial = lines.pop()!;
 
-        if (text.includes('exited')) {
-          leaderExited = true;
-          release();
+        for (const line of lines) {
+          const result = /^result (\d+)$/.exec(line);
+
+          if (result) reported = Number(result[1]);
+
+          // the guard's own timer can stop the command before this one fires
+          if (line === 'timed out') {
+            timedOut = true;
+            interrupt();
+          }
+
+          if (line === 'exited') {
+            leaderExited = true;
+            release();
+          }
         }
       });
   }
@@ -383,7 +439,9 @@ function cancellableProcess(
         error = failure;
       });
 
-      child.once('close', (code, signal) => resolve({ code, signal }));
+      child.once('close', (code, signal) =>
+        resolve(guarded ? { code: reported, signal: null } : { code, signal }),
+      );
     });
 
     if (stopped) {

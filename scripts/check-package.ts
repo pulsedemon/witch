@@ -38,9 +38,9 @@ function checkGuard(runtime: string, home: string) {
     import { runCommand } from './core/repository/command.js';
     import { openLocked, tryOpenLocked } from './persistence/lock.js';
 
-    let guard;
+    let launcher;
     subscribe('tracing:child_process.spawn:start', ({ process: child }) => {
-      if (child.spawnfile === process.execPath) guard = child;
+      if (child.spawnfile === '/usr/bin/perl') launcher = child;
     });
     const path = process.argv[1];
     const lock = await openLocked(path, constants.O_CREAT | constants.O_RDWR);
@@ -48,7 +48,7 @@ function checkGuard(runtime: string, home: string) {
       cwd: process.env.HOME, timeout: 15000, killSignal: 'SIGTERM', locks: [lock]
     });
     assert.equal(stdout, 'guarded');
-    assert.equal(guard?.exitCode, 0);
+    assert.equal(launcher?.exitCode, 0);
     await lock.close();
     const again = await tryOpenLocked(path, constants.O_RDWR);
     assert.ok(again);

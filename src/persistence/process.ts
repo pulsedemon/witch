@@ -54,7 +54,7 @@ export const membershipQuery: readonly string[] =
         '/usr/bin/perl',
         '-e',
         `${processReader}
-# this reader runs in its own group. its parent, the guard, leads the group to check.
+# this reader runs in its own group. it checks the group its parent, the guard, belongs to.
 # a sandbox can allow KERN_PROC_PGRP while denying KERN_PROC_ALL.
 my $group = getpgrp(getppid());
 die "Cannot read the guard's process group: $!" if $group == -1;

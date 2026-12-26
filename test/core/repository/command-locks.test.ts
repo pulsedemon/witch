@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { constants } from 'node:fs';
-import { appendFile, readFile, writeFile } from 'node:fs/promises';
+import { constants, existsSync } from 'node:fs';
+import { appendFile, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { onTestFinished, test, vi } from 'vitest';
 import { NativeStop, NativeStopTimeout } from '../../../src/agents/shutdown.js';
-import { runCommand } from '../../../src/core/repository/command.js';
+import {
+  reapLaunchers,
+  runCommand,
+} from '../../../src/core/repository/command.js';
 import { openLocked, tryOpenLocked } from '../../../src/persistence/lock.js';
+import { ps } from '../../../src/persistence/process.js';
 import { quote } from '../../../src/shell.js';
 import {
   endMembers,
@@ -22,11 +26,21 @@ import { scratch } from '../../fixtures/scratch.js';
 import { settled, unlessAborted, written } from '../../fixtures/within.js';
 
 /**
- * a guard whose cwd holds `probe` logs to `log` the end of its stdin (`released`), each signal it sends its group
+ * a guard whose cwd holds `probe` logs to `log` the end of its descriptor 3 (`released`), each signal it sends its group
  * before sending it (`stop`), its command's exit (`leader exited`) and its first wait after a membership check that followed that exit
- * (`stayed`). SIGUSR2 fires the guard's deadline after one more run of its repeating stop (`deadline <delay>`).
+ * (`stayed`). SIGUSR2 fires the guard's deadline after one more run of its repeating stop (`deadline <delay>`). it also
+ * writes the DYLD_LIBRARY_PATH it started with to `loader`.
+ * a launcher whose cwd holds `gate` writes `ready` there and waits until `gate` is removed before it starts the guard.
  */
 vi.mock('../../../src/core/repository/lock-guard.js', async (original) => {
+  const gate = String.raw`
+if (-e 'gate') {
+  open(my $ready, '>', 'ready') or die $!;
+  close $ready;
+  select(undef, undef, undef, 0.02) while -e 'gate';
+}
+`;
+
   const probe = String.raw`
 const probe = require('node:fs');
 const probing = probe.existsSync('probe');
@@ -40,13 +54,22 @@ const note = (line) => {
   } catch {}
 };
 if (probing) {
+  probe.writeFileSync('loader', process.env.DYLD_LIBRARY_PATH ?? '');
   const send = process.kill.bind(process);
   // only a real signal to the group is a stop, not a liveness check of a process
   process.kill = (pid, signal) => {
     if (pid < 0 && signal) note('stop');
     return send(pid, signal);
   };
-  process.stdin.once('end', () => note('released'));
+  const net = require('node:net');
+  const Socket = net.Socket;
+  // child_process builds its pipes with net.Socket too, so only the guard's descriptor 3 is marked
+  net.Socket = function (...args) {
+    const socket = new Socket(...args);
+    if (args[0]?.fd === 3) socket.once('end', () => note('released'));
+    return socket;
+  };
+  net.Socket.prototype = Socket.prototype;
   const children = require('node:child_process');
   const launch = children.spawn;
   let leaderGone = false;
@@ -83,22 +106,31 @@ const setTimeout = (callback, delay, ...rest) => {
 };
 `;
 
-  const { lockGuard } = await original<{ lockGuard: string }>();
+  const module = await original<{
+    lockGuard: string;
+    orphanLauncher: string;
+  }>();
 
-  return { lockGuard: probe + lockGuard };
+  return {
+    ...module,
+    lockGuard: probe + module.lockGuard,
+    orphanLauncher: gate + module.orphanLauncher,
+  };
 });
 
 /** `probe` enables guard notifications. with a timeout, `deadline` fires the guard's timer. */
 async function guarded(
   signal: AbortSignal,
   script: (log: string) => string,
-  { command = 'sh', timeout = 0, probe = false } = {},
+  { command = 'sh', timeout = 0, probe = false, gate = false } = {},
 ) {
   const cwd = await scratch('witch-command-locks-');
   const log = join(cwd, 'log');
   await writeFile(log, '');
 
   if (probe) await writeFile(join(cwd, 'probe'), '');
+
+  if (gate) await writeFile(join(cwd, 'gate'), '');
 
   const path = join(cwd, 'lock');
   const lock = await openLocked(path, constants.O_RDWR | constants.O_CREAT);
@@ -119,6 +151,10 @@ async function guarded(
   });
 
   const done = settled(run);
+
+  const ready = () =>
+    vi.waitFor(() => assert.ok(existsSync(join(cwd, 'ready'))));
+
   const lines = async () => (await readFile(log, 'utf8')).split('\n');
 
   const logged = async (match: (line: string) => boolean) => {
@@ -150,11 +186,17 @@ async function guarded(
     run,
     settled: done,
     lines,
-    deadline: () => assert.ok(guard.child().kill('SIGUSR2')),
+    deadline: async () => assert.ok(await guard.kill('SIGUSR2')),
     stop,
     close,
     lock,
     exited: guard.exited,
+    guardPid: guard.pid,
+    launcher: guard.child,
+    /** resolves once a gated launcher is waiting. */
+    ready,
+    /** lets the gated launcher start its guard. */
+    open: () => rm(join(cwd, 'gate')),
     output: guard.child().stdout!,
     log,
     logged,
@@ -168,6 +210,60 @@ async function guarded(
     },
   };
 }
+
+test('a restart waits until the guard launcher has exited', async ({
+  signal,
+}) => {
+  const command = await guarded(signal, memberScript, { gate: true });
+  await command.ready();
+  let reaped = false;
+  const waiting = reapLaunchers().then(() => (reaped = true));
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(reaped, false);
+  await command.open();
+  await waiting;
+  assert.notEqual(command.launcher().exitCode, null);
+});
+
+test('a restart waits for a launcher that starts while it waits', async ({
+  signal,
+}) => {
+  const first = await guarded(signal, memberScript, { gate: true });
+  await first.ready();
+  let reaped = false;
+  const waiting = reapLaunchers().then(() => (reaped = true));
+  const second = await guarded(signal, memberScript, { gate: true });
+  await second.ready();
+  const gone = once(first.launcher(), 'exit');
+  await first.open();
+  await gone;
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(reaped, false);
+  await second.open();
+  await waiting;
+  assert.notEqual(second.launcher().exitCode, null);
+});
+
+test('a restart fails when a guard launcher does not exit in time', async ({
+  signal,
+}) => {
+  const command = await guarded(signal, memberScript, { gate: true });
+  await command.ready();
+  await assert.rejects(reapLaunchers(100), /did not exit within 100 ms/);
+  await command.open();
+  await command.member();
+});
+
+test('a command whose guard ends without reporting a result fails', async ({
+  signal,
+}) => {
+  const command = await guarded(signal, memberScript);
+  const member = await command.member();
+  process.kill(await command.guardPid(), 'SIGKILL');
+  process.kill(member, 'SIGKILL');
+  // the launcher itself exited 0 long before, so only the missing result can fail the command
+  await assert.rejects(command.run, { message: /Command failed/, code: null });
+});
 
 test('a released command leaves its lock with the guard until a member ignoring SIGTERM exits', async ({
   signal,
@@ -236,7 +332,7 @@ test('the guard stops its command at its timeout after a release without a stop'
     'the caller sent a signal on release',
   );
 
-  command.deadline();
+  await command.deadline();
   await command.logged((line) => line === 'term');
   const lines = await command.lines();
   const reached = lines.indexOf(`deadline ${timeout}`);
@@ -272,7 +368,7 @@ test('a command the guard stops at its timeout fails even when it exits cleanly'
   onTestFinished(() => command.stop.abort());
   // a command that fails to start settles the run instead of getting ready
   await Promise.race([once(command.output, 'data', { signal }), command.run]);
-  command.deadline();
+  await command.deadline();
 
   await assert.rejects(command.run, {
     message: /Timed out after 100 ms/,
@@ -441,13 +537,30 @@ for (const mode of ['exit', 'execve'])
       );
 
       const lock = join(cwd, 'lock');
-      const guard = /^guard (\d+)$/m.exec(await readFile(log, 'utf8'));
+      const guard = /^guard (\d+) (\d+)$/m.exec(await readFile(log, 'utf8'));
       assert.ok(guard, 'the helper did not record its guard');
+
+      // a guard or launcher still under the replaced helper stays a zombie there, which nothing reaps
+      if (mode === 'execve') {
+        assert.notEqual(
+          Number((await ps('ppid=', [Number(guard[1])]))[0]),
+          child.pid,
+        );
+
+        assert.deepEqual(await ps('pid=', [Number(guard[2])]), []);
+      }
+
       const held = await tryOpenLocked(lock, constants.O_RDONLY);
       await held?.close();
       assert.equal(held, undefined);
       process.kill(member, 'SIGKILL');
-      await waitForOrphanGuard(Number(guard[1]), signal);
+      await waitForOrphanGuard(Number(guard[1]), signal, Number(guard[2]));
+
+      if (mode === 'execve')
+        await vi.waitFor(async () =>
+          assert.deepEqual(await ps('pid=', [Number(guard[1])]), []),
+        );
+
       const free = await tryOpenLocked(lock, constants.O_RDONLY);
       assert.notEqual(free, undefined);
       await free!.close();
@@ -493,6 +606,54 @@ test('a release ends the wait for a command run without a stop signal', async ()
 
   await paused.started;
   assert.equal(paused.ended, false);
+});
+
+test('a guarded command and its guard get the variables its Perl launcher would act on or lose', async () => {
+  const cwd = await scratch('witch-command-locks-launcher-');
+  await writeFile(join(cwd, 'probe'), '');
+
+  const lock = await openLocked(
+    join(cwd, 'lock'),
+    constants.O_RDWR | constants.O_CREAT,
+  );
+
+  // Perl stops at startup on either Perl setting and warns on stderr about a bad locale, and macOS strips DYLD_* variables
+  // from Perl and sh, so Node reads them. the launcher's own prefix must survive on a command's variable
+  const variables = {
+    DYLD_LIBRARY_PATH: '/var/empty',
+    PERL5OPT: '-MWitch::Missing',
+    PERL_UNICODE: 'not-a-valid-mode',
+    LC_ALL: 'xx_XX.bogus',
+    WITCH_GUARD_VAR_KEPT: 'kept',
+  };
+
+  try {
+    const { stdout, stderr } = await runCommand(
+      process.execPath,
+      [
+        '-e',
+        `process.stdout.write(JSON.stringify(Object.fromEntries(${JSON.stringify(Object.keys(variables))}.map((name) => [name, process.env[name]]))))`,
+      ],
+      {
+        cwd,
+        timeout: 0,
+        killSignal: 'SIGTERM',
+        locks: [lock],
+        env: { ...process.env, ...variables },
+      },
+    );
+
+    assert.deepEqual(JSON.parse(stdout), variables);
+    assert.equal(stderr, '');
+
+    // a runtime that needs a loader variable could not start the guard without it
+    assert.equal(
+      await readFile(join(cwd, 'loader'), 'utf8'),
+      variables.DYLD_LIBRARY_PATH,
+    );
+  } finally {
+    await lock.close();
+  }
 });
 
 for (const supplied of [true, false])
