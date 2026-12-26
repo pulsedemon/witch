@@ -5,7 +5,9 @@ import {
   hasBranchConfig,
   configValue,
   deleteDirectBranch,
+  gitIn,
   refHead,
+  remoteGit,
   unlessExit1,
 } from './checkout-git.js';
 import type { Git } from './checkout-git.js';
@@ -320,6 +322,57 @@ async function baseHeadProblem(
 
     await waitForHeadDeletion(signal);
   }
+}
+
+/**
+ * checks a gone upstream just before its deletion, so a branch recreated meanwhile is seen. the checks share one time
+ * budget under the checkout lock, and a remote that fails once is not asked again.
+ */
+export function goneUpstreams(git: Git, budget = 10_000) {
+  let remaining = budget;
+  const failed = new Set<string>();
+  const late = 'its remote branch could not be checked in time';
+
+  return async (remote?: string, ref?: string) => {
+    if (!remote || !ref) return false;
+
+    if (remaining <= 0) throw new Error(late);
+
+    if (failed.has(remote))
+      throw new Error(`an earlier check of ${remote} failed`);
+
+    const deadline = AbortSignal.timeout(Math.ceil(remaining));
+    const signals = git.signal ? [git.signal, deadline] : [deadline];
+    const started = performance.now();
+
+    try {
+      const refs = await remoteGit(
+        gitIn(git.cwd, AbortSignal.any(signals)),
+        'ls-remote',
+        '--refs',
+        '--',
+        remote,
+        ref,
+      );
+
+      // ls-remote also matches suffixes at slash boundaries
+      return !refs.split('\n').some((line) => line.endsWith(`\t${ref}`));
+    } catch (error) {
+      git.signal?.throwIfAborted();
+
+      if (deadline.aborted) {
+        remaining = 0;
+
+        throw new Error(late, { cause: error });
+      }
+
+      failed.add(remote);
+
+      throw error;
+    } finally {
+      remaining -= performance.now() - started;
+    }
+  };
 }
 
 /**

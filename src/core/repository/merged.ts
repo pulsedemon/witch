@@ -42,6 +42,7 @@ import {
   keepBranch,
   keepReplacement,
   canPrune,
+  goneUpstreams,
   sharedHeadProblem,
   RetryHeadLookup,
   waitForHeadDeletion,
@@ -1391,54 +1392,53 @@ async function pruneMerged(
       failures.push(`${retainedFailure} ${errorMessage(error).trim()}`);
     }
 
+  const upstreamGone = goneUpstreams(git);
+
   for (const ref of refs) {
     const { name, track, head, upstream } = ref;
 
-    if (!name || !head) continue;
+    if (!name || !head || !upstream) continue;
 
     const retaining = track !== '[gone]';
 
-    if (
-      !upstream ||
-      (retaining && (!keptDefault || name === keptDefault || !retained(ref)))
-    )
+    if (retaining && (!keptDefault || name === keptDefault || !retained(ref)))
       continue;
 
-    progress.pruning = { name, head, retained: retaining };
-
     try {
-      if (
-        retaining &&
-        !(await canPrune(git, request, progress.remote!, name, head, upstream))
-      ) {
-        delete progress.pruning;
+      const safe = retaining
+        ? await canPrune(git, request, progress.remote!, name, head, upstream)
+        : await upstreamGone(ref.remote, ref.merges);
 
-        continue;
-      }
+      if (!safe) continue;
 
-      if (
-        !(await deleteDirectBranch(git, name, head, {
-          upstream,
-          ...(retaining && { tip: head }),
-        }))
-      ) {
-        failures.push(
-          `branch ${name} stayed: its ref, upstream or worktree changed`,
-        );
+      // set once git locks the ref, which it holds until it commits or aborts, so an earlier deletion isn't ours
+      const prepared = () =>
+        void (progress.pruning = { name, head, retained: retaining });
 
-        pruned.push(name);
-        delete progress.pruning;
+      const checks = { upstream, ...(retaining && { tip: head }) };
 
-        continue;
-      }
+      if (!(await deleteDirectBranch(git, name, head, checks, prepared)))
+        throw new Error('its ref, upstream or worktree changed');
     } catch (error) {
       if (error === signal?.reason) throw error;
 
-      failures.push(`branch ${name} stayed: ${errorMessage(error).trim()}`);
-      pruned.push(name);
-      delete progress.pruning;
+      const current = await refHead(git, name).catch((lookup: unknown) => {
+        if (lookup === signal?.reason) throw lookup;
 
-      continue;
+        return head;
+      });
+
+      // a prepared deletion can commit and still fail, as when git times out afterwards
+      if (current || !progress.pruning) {
+        pruned.push(name);
+        delete progress.pruning;
+
+        // a ref gone before git locked it was deleted by another process, so it isn't reported
+        if (current)
+          failures.push(`branch ${name} stayed: ${errorMessage(error).trim()}`);
+
+        continue;
+      }
     }
 
     await recordPruned(git, progress, name, retaining, signal);
@@ -1456,7 +1456,8 @@ async function reconcilePruning(
   const symbolic = await symbolicTarget(git, name);
   const current = await refHead(git, name);
 
-  if (!symbolic && current === head) return;
+  // the loop records a fresh checkpoint once the branch passes its checks again
+  if (!symbolic && current === head) return void delete progress.pruning;
 
   if (!symbolic && !current)
     return recordPruned(git, progress, name, retained, signal);

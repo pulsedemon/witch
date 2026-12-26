@@ -1,0 +1,218 @@
+import assert from 'node:assert/strict';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { test, vi } from 'vitest';
+import { gitIn } from '../../../src/core/repository/checkout-git.js';
+import { goneUpstreams } from '../../../src/core/repository/head-retention.js';
+import { cleanUpMerge } from '../../../src/core/repository/merged.js';
+import {
+  branches,
+  idle,
+  merge,
+  merged,
+  pullRequest,
+  withGit,
+} from '../../fixtures/merged.js';
+import { git } from '../../fixtures/git.js';
+import { written } from '../../fixtures/within.js';
+import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
+
+configureGitEnvironment();
+
+test('a remote branch recreated after fetch keeps its merged local branch', async () => {
+  const { root, checkout, other, origin, tip } = await merged();
+  const old = await git(checkout, 'rev-parse', 'main');
+
+  for (const name of ['feat/old', 'feat/gone']) {
+    await git(checkout, 'branch', name, 'main');
+    await git(checkout, 'push', '-u', 'origin', name);
+    await git(other, 'push', 'origin', '--delete', name);
+  }
+
+  await merge(other, 'feat/x');
+
+  const result = await withGit(
+    root,
+    ['--merged'],
+    `
+if (args.includes('--merged')) {
+  const pushed = run(['--git-dir', ${JSON.stringify(origin)}, 'update-ref', 'refs/heads/feat/old', ${JSON.stringify(tip)}]);
+  if (pushed.status !== 0) process.exit(1);
+}
+`,
+    () => cleanUpMerge(checkout, pullRequest(tip), idle),
+  );
+
+  assert.ok(typeof result === 'object' && result.cleaned);
+  assert.equal(await git(origin, 'rev-parse', 'feat/old'), tip);
+  assert.equal(await git(checkout, 'rev-parse', 'feat/old'), old);
+
+  assert.equal(
+    await git(
+      checkout,
+      'for-each-ref',
+      '--format=%(upstream:track)',
+      'refs/heads/feat/old',
+    ),
+    '[gone]',
+  );
+
+  assert.deepEqual(await branches(checkout), ['feat/old', 'main']);
+});
+
+test('a remote branch recreated while an earlier gone branch is pruned keeps its local branch', async () => {
+  const { root, checkout, other, origin, tip } = await merged();
+  const probes = join(root, 'probes');
+
+  for (const name of ['feat/a', 'feat/b']) {
+    await git(checkout, 'branch', name, 'main');
+    await git(checkout, 'push', '-u', 'origin', name);
+    await git(other, 'push', 'origin', '--delete', name);
+  }
+
+  await merge(other, 'feat/x');
+
+  const result = await withGit(
+    root,
+    ['ls-remote'],
+    `
+const first = !existsSync(${JSON.stringify(probes)});
+writeFileSync(${JSON.stringify(probes)}, args.at(-1) + '\\n', { flag: 'a' });
+const listed = run(args);
+if (first) {
+  const pushed = run(['--git-dir', ${JSON.stringify(origin)}, 'update-ref', 'refs/heads/feat/b', ${JSON.stringify(tip)}]);
+  if (pushed.status !== 0) process.exit(1);
+}
+process.exit(listed.status ?? 1);
+`,
+    () => cleanUpMerge(checkout, pullRequest(tip), idle),
+  );
+
+  assert.ok(typeof result === 'object' && result.cleaned);
+
+  assert.deepEqual((await readFile(probes, 'utf8')).trimEnd().split('\n'), [
+    'refs/heads/feat/a',
+    'refs/heads/feat/b',
+  ]);
+
+  assert.deepEqual(await branches(checkout), ['feat/b', 'main']);
+});
+
+test('a gone branch another process deletes during its check is neither reported as staying nor as deleted', async () => {
+  const { root, checkout, other, tip } = await merged();
+  await git(checkout, 'branch', 'feat/a', 'main');
+  await git(checkout, 'push', '-u', 'origin', 'feat/a');
+  await git(other, 'push', 'origin', '--delete', 'feat/a');
+  await merge(other, 'feat/x');
+
+  const result = await withGit(
+    root,
+    ['ls-remote'],
+    `
+const listed = run(args);
+const deleted = run(['update-ref', '-d', 'refs/heads/feat/a']);
+process.exit(deleted.status === 0 ? (listed.status ?? 1) : 1);
+`,
+    () => cleanUpMerge(checkout, pullRequest(tip), idle),
+  );
+
+  assert.ok(typeof result === 'object' && result.cleaned);
+
+  assert.equal(
+    result.text,
+    '#7 merged: switched to main and pulled, deleted branch feat/x.',
+  );
+
+  assert.deepEqual(await branches(checkout), ['main']);
+});
+
+test('the gone upstream deadline stops a running probe and the checks after it', async (t) => {
+  const { root, checkout } = await merged();
+  const started = join(root, 'started');
+  const budget = 123_456;
+  const deadline = new AbortController();
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+
+  const spy = vi
+    .spyOn(AbortSignal, 'timeout')
+    .mockImplementation((milliseconds) =>
+      milliseconds === budget ? deadline.signal : timeout(milliseconds),
+    );
+
+  t.onTestFinished(() => spy.mockRestore());
+  await writeFile(started, '');
+
+  await withGit(
+    root,
+    ['ls-remote'],
+    `
+writeFileSync(${JSON.stringify(started)}, process.pid + '\\n', { flag: 'a' });
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000);
+`,
+    async () => {
+      const upstreamGone = goneUpstreams(gitIn(checkout), budget);
+      const late = /could not be checked in time/;
+
+      const stopped = assert.rejects(
+        upstreamGone('origin', 'refs/heads/feat/a'),
+        late,
+      );
+
+      try {
+        await written(
+          started,
+          async () => (await readFile(started, 'utf8')) !== '',
+          t.signal,
+        );
+      } finally {
+        deadline.abort();
+        await stopped;
+      }
+
+      const pids = (await readFile(started, 'utf8')).trimEnd().split('\n');
+      assert.equal(pids.length, 1);
+      assert.throws(() => process.kill(Number(pids[0]), 0), { code: 'ESRCH' });
+      await assert.rejects(upstreamGone('other', 'refs/heads/feat/b'), late);
+      assert.equal(await readFile(started, 'utf8'), `${pids[0]}\n`);
+    },
+  );
+});
+
+test("a remote's failed probe keeps its other gone branches without probing them", async () => {
+  const { root, checkout, other, tip } = await merged();
+  const probes = join(root, 'probes');
+
+  for (const name of ['feat/a', 'feat/b']) {
+    await git(checkout, 'branch', name, 'main');
+    await git(checkout, 'push', '-u', 'origin', name);
+    await git(other, 'push', 'origin', '--delete', name);
+  }
+
+  await merge(other, 'feat/x');
+
+  const result = await withGit(
+    root,
+    ['ls-remote'],
+    `
+writeFileSync(${JSON.stringify(probes)}, args.join(' ') + '\\n', { flag: 'a' });
+process.stderr.write('unreachable\\n');
+process.exit(128);
+`,
+    () => cleanUpMerge(checkout, pullRequest(tip), idle),
+  );
+
+  assert.ok(typeof result === 'object' && result.cleaned);
+  assert.match(result.text, /feat\/a stayed: Command failed: .* ls-remote /);
+
+  assert.match(
+    result.text,
+    /feat\/b stayed: an earlier check of origin failed/,
+  );
+
+  assert.equal(
+    (await readFile(probes, 'utf8')).trimEnd().split('\n').length,
+    1,
+  );
+
+  assert.deepEqual(await branches(checkout), ['feat/a', 'feat/b', 'main']);
+});
