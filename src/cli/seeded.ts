@@ -23,6 +23,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { getSystemErrorMessage, getSystemErrorName } from 'node:util';
 import type { Run } from '../core/repository/repository.js';
+import { shownPath } from '../paths.js';
 
 const slash = Buffer.from('/');
 
@@ -63,7 +64,9 @@ function current(directory: Directory): boolean {
 
 function requireDirectory(directory: Directory) {
   if (!current(directory))
-    throw new Error(`directory changed during copy: ${directory.path}`);
+    throw new Error(
+      `directory changed during copy: ${shownPath(directory.path)}`,
+    );
 }
 
 function exclusive(create: () => void) {
@@ -136,7 +139,9 @@ function withDirectory<T>(
 
   try {
     if (key(fstatSync(fd, { bigint: true })) !== directory.id)
-      throw new Error(`directory changed during copy: ${directory.path}`);
+      throw new Error(
+        `directory changed during copy: ${shownPath(directory.path)}`,
+      );
 
     return use(fd);
   } finally {
@@ -178,7 +183,7 @@ function inParent<T>(
 
       throw Object.assign(
         new Error(
-          `${code}: ${getSystemErrorMessage(-errno)}, ${syscall} '${path}'`,
+          `${code}: ${getSystemErrorMessage(-errno)}, ${syscall} '${shownPath(path)}'`,
         ),
         { errno: -errno, code, syscall, path: path.toString() },
       );
@@ -325,7 +330,7 @@ export class Seeded {
       const info = existing ?? inspect(path);
 
       if (!info?.isDirectory())
-        throw new Error(`expected a directory at ${path}`);
+        throw new Error(`expected a directory at ${shownPath(path)}`);
 
       const entry: Entry = { path, id: key(info), parent, container: made };
 
@@ -465,15 +470,16 @@ export class Seeded {
           created.ctimeNs !== published.ctimeNs
         : key(published) !== key(info)
     )
-      throw new Error(`changed during seeding: ${path}`);
+      throw new Error(`changed during seeding: ${shownPath(path)}`);
 
     const id = key(published);
     this.entries.set(id, { path, id, parent, change: change(published), link });
 
     if (created?.error)
-      throw new Error(`metadata for ${path}: ${created.error.message}`, {
-        cause: created.error,
-      });
+      throw new Error(
+        `metadata for ${shownPath(path)}: ${created.error.message}`,
+        { cause: created.error },
+      );
   }
 
   /** git may spell an entry differently. check the recorded path and its parents, then remove through the parent. */
@@ -494,7 +500,7 @@ export class Seeded {
     const original = current(entry.parent) && inspect(entry.path);
 
     if (!original || key(original) !== entry.id)
-      throw new Error(`copy moved during seeding: ${path}`);
+      throw new Error(`copy moved during seeding: ${shownPath(path)}`);
 
     const start = removed?.length;
 
@@ -504,7 +510,7 @@ export class Seeded {
         change(original) !== entry.change ||
         (entry.link && !entry.link.equals(readLink(entry.path)))
       )
-        throw new Error(`changed during seeding: ${entry.path}`);
+        throw new Error(`changed during seeding: ${shownPath(entry.path)}`);
 
       removeEntry(entry, false);
     } else {
@@ -545,7 +551,7 @@ export class Seeded {
       removed.length = start;
 
       removed.push(
-        entry.path.subarray(this.root.path.length + 1).toString() +
+        shownPath(entry.path.subarray(this.root.path.length + 1)) +
           (original.isDirectory() ? '/' : ''),
       );
     }

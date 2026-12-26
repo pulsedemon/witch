@@ -18,7 +18,7 @@ import {
 import { basename, dirname, join, relative } from 'node:path';
 import { z } from 'zod';
 import { errorMessage } from '../errors.js';
-import { within } from '../paths.js';
+import { shownPath, within } from '../paths.js';
 import { runCommand, streamCommand } from '../core/repository/command.js';
 import { planDirectories } from '../core/repository/merged-plans.js';
 import type { Run } from '../core/repository/repository.js';
@@ -46,6 +46,7 @@ import { lockedFiles, openLocked, tryOpenLocked } from '../persistence/lock.js';
 import { identifyProcess, runs } from '../persistence/process.js';
 import { StateStore } from '../persistence/store.js';
 import { oneLine } from '../ui/links.js';
+import { bytes, gitPaths, latin1, lookup, shown } from './raw-paths.js';
 import { Seeded } from './seeded.js';
 
 interface Spawned {
@@ -700,42 +701,50 @@ async function prune(
  * skip .godot entries and directories containing a pyvenv.cfg entry to avoid copying engine state and virtualenvs.
  * skip directories whose .git resolves to a regular file. standalone clones keep their own .git. plans and ledgers belong to
  * the original checkout. skip destination submodules and report a copy that would occupy an absent gitlink ancestor.
- * `copied` records where each copy lands, even if it fails partway through.
+ * `copied` records where each copy lands, even if it fails partway through. git lists a directory with a slash, and a
+ * `child` read from a directory has none, so its own lookup says whether it is one.
  */
 async function seed(
   run: Run,
   main: string,
   worktree: string,
-  path: string,
+  given: string,
   copied: Seeded,
   boundary: Boundary | undefined,
+  child = false,
 ): Promise<void> {
-  const name = path.replace(/\/$/, '');
-  const source = join(main, name);
-  const target = join(worktree, name);
-  const logical = await boundary?.(Buffer.from(name));
+  const from = latin1(main);
+  const to = latin1(worktree);
+  const name = given.replace(/\/$/, '');
+  const source = join(from, name);
+  const target = join(to, name);
+  const logical = await boundary?.(bytes(name));
 
   if (logical === 'inside') return;
 
   const plans = [...planDirectories.plans, planDirectories.ledgers].map(
-    (plan) => join(main, plan),
+    (plan) => join(from, plan),
   );
 
   // a failed look reads as nothing to leave behind, so an ignored link into an unreadable directory is still copied
   // a pyvenv.cfg link counts even when dangling, as find's name match does
   const left = async (directory: string) =>
     basename(directory) === '.godot' ||
-    !!(await stat(join(directory, '.git')).catch(() => undefined))?.isFile() ||
-    !!(await lstat(join(directory, 'pyvenv.cfg')).catch(() => undefined));
+    !!(
+      await stat(bytes(join(directory, '.git'))).catch(() => undefined)
+    )?.isFile() ||
+    !!(await lstat(bytes(join(directory, 'pyvenv.cfg'))).catch(
+      () => undefined,
+    ));
 
   // the source can disappear after git lists it
-  const listed = await unlessGone(lstat(source));
+  const listed = await unlessGone(lookup(bytes(source), (file) => lstat(file)));
 
   if (!listed) return;
 
   // lstat checks only the final component, so a tracked symlink there is never followed and a hook's file never replaced.
   // symlinks in the parent components are resolved below.
-  const placed = await unlessGone(lstat(target));
+  const placed = await unlessGone(lookup(bytes(target), (file) => lstat(file)));
 
   if (placed && !placed.isDirectory()) return;
 
@@ -744,23 +753,30 @@ async function seed(
   // git lists what sits inside a partly tracked directory on its own
   for (
     let directory = source;
-    directory !== main;
+    directory !== from;
     directory = dirname(directory)
   )
     if (await left(directory)) return;
+
+  const slashed = child ? listed.isDirectory() : given.endsWith('/');
+  const path = slashed ? `${name}/` : name;
 
   if (placed) {
     if (path.endsWith('/') && listed.isDirectory()) {
       const failed: string[] = [];
 
-      for (const entry of await readdir(source, { withFileTypes: true }))
+      // names only. with entry types readdir can look a child up itself, and that failure names it as node decodes it
+      for (const entry of await lookup(bytes(source), (directory) =>
+        readdir(directory, { encoding: 'buffer' }),
+      ))
         await seed(
           run,
           main,
           worktree,
-          `${path}${entry.name}${entry.isDirectory() ? '/' : ''}`,
+          `${path}${entry.toString('latin1')}`,
           copied,
           boundary,
+          true,
         ).catch((error: unknown) => {
           failed.push(commandFailure('copy', error));
         });
@@ -773,12 +789,14 @@ async function seed(
 
   let parent = dirname(target);
 
-  while (!(await lstat(parent).catch(() => undefined)))
+  while (!(await lstat(bytes(parent)).catch(() => undefined)))
     parent = dirname(parent);
 
   // as bytes, so a name that isn't UTF-8 reaches the boundary check as cp would follow it
   const [real, root] = [
-    await realpath(parent, { encoding: 'buffer' }),
+    await lookup(bytes(parent), (directory) =>
+      realpath(directory, { encoding: 'buffer' }),
+    ),
     await realpath(worktree, { encoding: 'buffer' }),
   ];
 
@@ -786,16 +804,18 @@ async function seed(
   const inside = real.subarray(0, prefix.length).equals(prefix);
 
   if (!inside && !real.equals(root))
-    throw new Error(`${path} would land outside the worktree, at ${real}`);
+    throw new Error(
+      `${shown(path)} would land outside the worktree, at ${shownPath(real)}`,
+    );
 
   // a tracked symlink can redirect an individually listed child into a submodule.
-  const rest = Buffer.from(relative(parent, target));
+  const rest = bytes(relative(parent, target));
 
   const landing = inside
     ? Buffer.concat([real.subarray(prefix.length), Buffer.from('/'), rest])
     : rest;
 
-  const resolved = landing.equals(Buffer.from(name))
+  const resolved = landing.equals(bytes(name))
     ? logical
     : await boundary?.(landing);
 
@@ -804,10 +824,16 @@ async function seed(
   // the copy would occupy an absent gitlink ancestor
   if (logical === 'above' || resolved === 'above')
     throw new Error(
-      `${path} holds a submodule the worktree adds, so it wasn't copied`,
+      `${shown(path)} holds a submodule the worktree adds, so it wasn't copied`,
     );
 
-  const copy = copied.copy(run, main, source, landing);
+  const named = bytes(source);
+
+  // cp takes the source as an argument, which a name that isn't UTF-8 can't be
+  if (!isUtf8(named))
+    throw new Error(`${shown(path)} isn't UTF-8, so spawn can't copy it`);
+
+  const copy = copied.copy(run, main, named.toString(), landing);
 
   if (!path.endsWith('/')) {
     await copy;
@@ -817,7 +843,14 @@ async function seed(
 
   const pruned = async () => {
     if (copied.landings.at(-1) === landing)
-      await prune(run, main, source, target, prefix, copied);
+      await prune(
+        run,
+        main,
+        named.toString(),
+        bytes(target).toString(),
+        prefix,
+        copied,
+      );
   };
 
   // a failed copy still leaves what it got through, so the paths seed leaves out are removed from it either way
@@ -894,22 +927,17 @@ async function fillSlots(
       commit.trim(),
     ));
 
-  const listing = await run(
-    'git',
-    [
-      'ls-files',
-      '--others',
-      '--ignored',
-      '--exclude-standard',
-      '--directory',
-      '-z',
-    ],
-    { cwd: main, timeout: 60_000 },
+  const { paths: local, stderr } = await gitPaths(
+    run,
+    main,
+    '--others',
+    '--ignored',
+    '--exclude-standard',
+    '--directory',
   );
 
-  const local = listing.stdout.split('\0').filter(Boolean);
   // git exits 0 when it can't read a directory, and says so only on stderr
-  const unread = oneLine(listing.stderr ?? '').trim();
+  const unread = oneLine(stderr).trim();
   const results: Spawned[] = [];
   // each slot as it was selected, so a prompt is left only for that directory
   const selected = new Map<Spawned, Identity>();
@@ -991,18 +1019,21 @@ async function fillSlots(
           );
     }
 
+    const slot = latin1(spawned.path);
+    const landed = copied.landings.map((landing) => landing.toString('latin1'));
+
     /** whether a copied directory or one above a copy can't be listed, where the worktree's rules don't ignore it. */
     const hidden = async () => {
       const above = new Set<string>();
 
-      for (const copy of copied.landings.map(String)) {
+      for (const copy of landed) {
         for (let at = dirname(copy); at !== '.'; at = dirname(at))
           above.add(at);
 
         // a copied directory can land without its owner's read bit
         if (
           (
-            await lstat(join(spawned.path, copy)).catch(() => undefined)
+            await lstat(bytes(join(slot, copy))).catch(() => undefined)
           )?.isDirectory()
         )
           above.add(copy);
@@ -1010,11 +1041,20 @@ async function fillSlots(
 
       for (const directory of above)
         try {
-          await (await opendir(join(spawned.path, directory))).close();
+          await (await opendir(bytes(join(slot, directory)))).close();
         } catch {
-          // check-ignore exits 1 for a path no rule covers
+          // exit 1 means no rule covers the path. stdin carries it, since an argument can't be a name that isn't UTF-8
           try {
-            await git(spawned.path, 'check-ignore', '-q', '--', directory);
+            await runCommand(
+              'git',
+              ['check-ignore', '-q', '--stdin', '-z'],
+              { cwd: spawned.path, timeout: 60_000 },
+              async (stdin) => {
+                stdin.write(
+                  Buffer.concat([bytes(directory), Buffer.from([0])]),
+                );
+              },
+            );
           } catch {
             return true;
           }
@@ -1044,7 +1084,7 @@ async function fillSlots(
             if (!looked.has(at))
               looked.set(
                 at,
-                lstat(join(spawned.path, at), { bigint: true }).then(
+                lstat(bytes(join(slot, at)), { bigint: true }).then(
                   ({ dev, ino }) => `${dev}:${ino}`,
                   () => undefined,
                 ),
@@ -1059,7 +1099,7 @@ async function fillSlots(
         const copies = new Set<string>();
         const holding = new Map<string, string[]>();
 
-        for (const copy of copied.landings.map(String)) {
+        for (const copy of landed) {
           const [own, ...above] = await named(copy);
 
           if (!own) continue;
@@ -1075,21 +1115,22 @@ async function fillSlots(
           }
         }
 
-        const scan = await run(
-          'git',
-          ['ls-files', '--others', '--exclude-standard', '-z'],
-          { cwd: spawned.path, timeout: 60_000 },
+        const scan = await gitPaths(
+          run,
+          spawned.path,
+          '--others',
+          '--exclude-standard',
         );
 
         // git exits 0 when it can't read a directory, and a later pass can fall silent once an ignore rule covers it.
         // a hook can also leave unreadable directories unrelated to the copies
-        const warning = oneLine(scan.stderr ?? '').trim();
+        const warning = oneLine(scan.stderr).trim();
 
         if (warning && (await hidden())) warnings.add(warning);
 
         const doomed: string[] = [];
 
-        for (const listed of scan.stdout.split('\0').filter(Boolean)) {
+        for (const listed of scan.paths) {
           const files = await named(listed.replace(/\/$/, ''));
 
           if (files.some((file) => file && copies.has(file)))
@@ -1106,20 +1147,23 @@ async function fillSlots(
           const back = doomed.filter((path) => removedByGitName.get(path));
 
           if (back.length)
-            warnings.add(`still listed after removal: ${back.join(', ')}`);
+            warnings.add(
+              `still listed after removal: ${back.map(shown).join(', ')}`,
+            );
 
           break;
         }
 
         for (const path of fresh) {
           removedByGitName.set(path, false);
-          const file = join(spawned.path, path);
+          const file = bytes(join(slot, path));
 
           try {
-            if (await unlessGone(lstat(file))) {
-              if (copied.remove(Buffer.from(file), warn, false, removed))
+            if (await unlessGone(lookup(file, (entry) => lstat(entry)))) {
+              if (copied.remove(file, warn, false, removed))
                 removedByGitName.set(path, true);
-            } else warnings.add(`git lists ${path}, which names no file`);
+            } else
+              warnings.add(`git lists ${shown(path)}, which names no file`);
           } catch (error) {
             warn(error);
           }

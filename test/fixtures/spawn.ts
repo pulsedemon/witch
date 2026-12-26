@@ -1,4 +1,4 @@
-import { writeFile } from 'node:fs/promises';
+import { chmod, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { vi } from 'vitest';
 import { runCommand } from '../../src/core/repository/command.js';
@@ -28,6 +28,24 @@ export async function checkout(name = 'repo', lockfile = true) {
 
   return { root, origin, main, slot: (index: number) => `${main}-${index}` };
 }
+
+/** the main checkout's post-checkout hook, which git runs in each worktree it adds, in a directory no global hooks path replaces. */
+export async function hook(main: string, script: string) {
+  const hooks = join(main, '.git', 'fixture-hooks');
+  await mkdir(hooks, { recursive: true });
+  await git(main, 'config', 'core.hooksPath', hooks);
+  const file = join(hooks, 'post-checkout');
+  await writeFile(file, `#!/bin/sh\n${script}\n`);
+  await chmod(file, 0o755);
+}
+
+/** the path of a file in `directory` named by the byte 0xff, then `suffix`. no string spells it, and macOS refuses the name. */
+export const rawName = (directory: string, suffix = '') =>
+  Buffer.concat([
+    Buffer.from(`${directory}/`),
+    Buffer.from([0xff]),
+    Buffer.from(suffix),
+  ]);
 
 /**
  * runs git, cp and find for real and records `pnpm` and `osascript`. a call that `fail` returns output for rejects as
