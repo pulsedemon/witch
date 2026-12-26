@@ -41,6 +41,8 @@ import {
   keepBranch,
   keepReplacement,
   canPrune,
+  recheckHead,
+  remoteChanged,
   sharedHeadProblem,
   RetryHeadLookup,
   waitForHeadDeletion,
@@ -451,11 +453,7 @@ async function headRemote(
     (original?.name !== progress.remote.name ||
       original.url !== progress.remote.url)
   )
-    return {
-      eligible: false,
-      unread: '',
-      problem: 'its head remote changed during cleanup',
-    };
+    return { eligible: false, unread: '', problem: remoteChanged };
 
   const binding =
     progress.baseTracking ??
@@ -487,7 +485,7 @@ async function headRemote(
       original &&
       (current?.name !== original.name || current.url !== original.url)
     ) {
-      problem = 'its head remote changed during cleanup';
+      problem = remoteChanged;
 
       return [];
     }
@@ -668,19 +666,6 @@ async function clean(
 
   if (progress.moved && (await blocked())) return;
 
-  if (
-    progress.moved &&
-    !progress.deleted &&
-    progress.retained &&
-    progress.remote
-  ) {
-    const problem = await sharedHeadProblem(git, pullRequest, progress.remote);
-
-    if (problem) return keepBranch(pullRequest, problem, progress);
-
-    if (await blocked()) return;
-  }
-
   if (!progress.moved) {
     const result = await leaveBranch(
       git,
@@ -705,6 +690,8 @@ async function clean(
 
   if (!progress.deleted?.length) {
     const stopped = stopping(pullRequest, signal);
+    const { remote } = progress;
+    let lookup: string | RetryHeadLookup | undefined;
 
     if (!progress.deleted && progress.baseTracking) {
       const { reason } = await checkBaseHead(
@@ -717,6 +704,13 @@ async function clean(
       // remember the absence across a deferral at the peer check
       if (reason === null) progress.deleted = [];
       else if (reason) return keepBranch(pullRequest, reason, progress);
+
+      if (await blocked()) return;
+    } else if (!progress.deleted && progress.retained && remote) {
+      lookup = await recheckHead(git, pullRequest, remote).catch(stopped);
+
+      if (typeof lookup === 'string')
+        return keepBranch(pullRequest, lookup, progress);
 
       if (await blocked()) return;
     }
@@ -733,6 +727,9 @@ async function clean(
         `${branch} is checked out, rebased or bisected in a worktree`,
         progress,
       );
+
+    // only the checkout's own state settles cleanup without GitHub's answer
+    if (lookup) throw lookup;
   }
 
   // deleted only while still at the merged commit, since another terminal can commit to it after the tip check

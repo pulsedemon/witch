@@ -109,6 +109,8 @@ export async function branchRemote(
     return { name, url: await git('remote', 'get-url', '--', name) };
 }
 
+export const remoteChanged = 'its head remote changed during cleanup';
+
 /** GitHub can report a merge before it deletes the remote head. */
 export const deleting = ({ mergedAt }: PullRequest) =>
   !!mergedAt && Date.now() - Date.parse(mergedAt) < 15_000;
@@ -377,6 +379,31 @@ export async function sharedHeadProblem(
   }
 
   return undefined;
+}
+
+/**
+ * why a retained head stays once the checkout has switched, since a push or a new pull request can reach it meanwhile. a
+ * failed lookup comes back rather than throwing, so the checkout's own state can settle cleanup first.
+ */
+export async function recheckHead(
+  git: Git,
+  request: PullRequest,
+  remote: BaseTracking,
+): Promise<string | RetryHeadLookup | undefined> {
+  const problem = await sharedHeadProblem(git, request, remote).catch(
+    (error: unknown) => {
+      if (error instanceof RetryHeadLookup) return error;
+
+      throw error;
+    },
+  );
+
+  if (problem) return problem;
+
+  const current = await branchRemote(git, request.branch);
+
+  if (current && (current.name !== remote.name || current.url !== remote.url))
+    return remoteChanged;
 }
 
 /** GitHub's tip of `name`, null once deleted, and whether an open pr heads it, or nothing for another repository. */

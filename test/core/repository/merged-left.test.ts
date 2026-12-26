@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict';
-import { constants } from 'node:fs';
-import type { FileHandle } from 'node:fs/promises';
-import { chmod, open, unlink } from 'node:fs/promises';
+import { chmod } from 'node:fs/promises';
 import { join } from 'node:path';
 import { beforeEach, test, vi } from 'vitest';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
@@ -22,10 +20,7 @@ import {
   write,
 } from '../../fixtures/merged.js';
 import { git } from '../../fixtures/git.js';
-import {
-  configureGitEnvironment,
-  execute,
-} from '../../fixtures/merged-environment.js';
+import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
 import { eventually, exists } from '../../fixtures/within.js';
 
 configureGitEnvironment();
@@ -449,70 +444,39 @@ test('a checkout that goes back to the merged branch during the fetch keeps it',
   assert.equal(await git(checkout, 'branch', '--show-current'), 'feat/x');
 });
 
-/**
- * waits until a reader has the FIFO open, runs `act`, then lets the reader see another branch. the FIFO goes before the
- * reader can finish, so the scan after it finds nothing.
- */
-async function hold(
-  signal: AbortSignal,
-  fifo: string,
-  act: () => Promise<unknown>,
+function changeOwners(
+  root: string,
+  checkout: string,
+  tip: string,
+  ...commands: string[][]
 ) {
-  let opened: FileHandle | undefined;
-
-  await eventually(signal, 'a reader on the FIFO', async () => {
-    try {
-      opened = await open(fifo, constants.O_WRONLY | constants.O_NONBLOCK);
-
-      return true;
-    } catch (error) {
-      // ENXIO: nobody has it open to read yet
-      if ((error as NodeJS.ErrnoException).code !== 'ENXIO') throw error;
-
-      return false;
-    }
-  });
-
-  const writer = opened!;
-
-  try {
-    await act();
-    await writer.write('feat/other\n');
-    await unlink(fifo);
-  } finally {
-    await writer.close();
+  return withGit(
+    root,
+    ['for-each-ref'],
+    `
+if (args[0] === 'for-each-ref' && args[1] === '--format=%(refname)%09%(worktreepath)') {
+  for (const command of ${JSON.stringify(commands)}) {
+    const started = run(command, 'pipe');
+    if (started.status) { process.stderr.write(started.stderr); process.exit(started.status); }
   }
+}
+`,
+    () => cleanUpMerge(checkout, pullRequest(tip), idle),
+  );
 }
 
 for (const during of ['switch', 'worktree'] as const)
-  test(`a ${during === 'switch' ? 'switch back to' : 'worktree that takes'} the merged branch while its owners are scanned keeps it`, async ({
-    signal,
-  }) => {
+  test(`a ${during === 'switch' ? 'switch back to' : 'worktree that takes'} the merged branch while its owners are scanned keeps it`, async () => {
     const { root, checkout, other, tip } = await merged();
     await merge(other, 'feat/x');
     await git(checkout, 'switch', 'main');
-    const fifo = join(checkout, '.git', 'BISECT_START');
-    const holder = join(root, 'holder');
-    let holding: Promise<void> | undefined;
-    let checks = 0;
 
-    // the read of the checkout's own Git dir before the fetch would open a FIFO that was there from the start
-    const blocked = async () => {
-      if (++checks === 2) {
-        await execute('/usr/bin/mkfifo', [fifo]);
+    const command =
+      during === 'switch'
+        ? ['switch', 'feat/x']
+        : ['worktree', 'add', join(root, 'holder'), 'feat/x'];
 
-        holding = hold(signal, fifo, () =>
-          during === 'switch'
-            ? git(checkout, 'switch', 'feat/x')
-            : git(checkout, 'worktree', 'add', holder, 'feat/x'),
-        );
-      }
-
-      return false;
-    };
-
-    const result = await cleanUpMerge(checkout, pullRequest(tip), blocked);
-    await holding;
+    const result = await changeOwners(root, checkout, tip, command);
     assert.deepEqual(result, during === 'switch' ? 'changed' : held);
     assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
   });
@@ -525,18 +489,12 @@ test('a bisect that a worktree starts from the merged branch right before the de
   await git(checkout, 'switch', 'main');
   const holder = join(root, 'holder');
 
-  const result = await withGit(
+  const result = await changeOwners(
     root,
-    ['for-each-ref'],
-    `
-if (args[0] === 'for-each-ref' && args[1] === '--format=%(refname)%09%(worktreepath)') {
-  for (const command of [['worktree', 'add', ${JSON.stringify(holder)}, 'feat/x'], ['-C', ${JSON.stringify(holder)}, 'bisect', 'start', 'feat/x', ${JSON.stringify(base)}]]) {
-    const started = run(command, 'pipe');
-    if (started.status) { process.stderr.write(started.stderr); process.exit(started.status); }
-  }
-}
-`,
-    () => cleanUpMerge(checkout, pullRequest(tip), idle),
+    checkout,
+    tip,
+    ['worktree', 'add', holder, 'feat/x'],
+    ['-C', holder, 'bisect', 'start', 'feat/x', base],
   );
 
   assert.deepEqual(result, held);
