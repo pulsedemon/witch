@@ -484,7 +484,7 @@ test('a stopped familiar retains the measured step before the tool call', async 
   assert.equal((await usage(f.homes)).read, 5);
 });
 
-test('a rejected usage append leaves the published familiar answer intact', async () => {
+test('a rejected first usage save leaves the published familiar answer intact', async () => {
   const f = await fixture({ mode: 'reject-usage' });
   assert.equal(await f.closed, 0, f.output());
 
@@ -504,6 +504,28 @@ test('a rejected usage append leaves the published familiar answer intact', asyn
     f.actions('familiar-update').at(-1)?.progress.status,
     'completed',
   );
+});
+
+test('a rejected usage append leaves the published familiar answer and the ledger intact', async () => {
+  const ledger = `\n${JSON.stringify({ at: '2026-11-20T23:59:00.000Z', runtime: 'local', model: 'model', requests: 0, uncached: 0, read: 0, write: 0, output: 0, thinking: 0, unmeasured: 0 })}`;
+
+  const f = await fixture({
+    mode: 'reject-usage',
+    homes: async (homes) => {
+      await mkdir(homes, { recursive: true });
+      await writeFile(join(homes, 'usage.jsonl'), ledger);
+    },
+  });
+
+  assert.equal(await f.closed, 0, f.output());
+
+  assert.match(
+    f.output(),
+    /Could not save opencode usage: usage write refused/,
+  );
+
+  assert.equal(await readFile(f.report, 'utf8'), 'The probe word is ember.');
+  assert.equal(await readFile(join(f.homes, 'usage.jsonl'), 'utf8'), ledger);
 });
 
 test('an opencode file reviewer that drifts from the finding keys saves valid findings after one resend request', async () => {

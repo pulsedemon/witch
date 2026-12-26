@@ -1,11 +1,15 @@
+import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { open, rm, type FileHandle } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
+import { getSystemErrorName } from 'node:util';
 import { z } from 'zod';
 
 const count = z.number().int().nonnegative();
 const usd = z.number().nonnegative().finite();
 export const usageFile = 'usage.jsonl';
+const requireNative = createRequire(import.meta.url);
 
 const measured = {
   at: z.string(),
@@ -138,23 +142,87 @@ export class OpencodeUsage {
 /** how every record, and so the ledger, starts. */
 const ledgerHead = Buffer.from('\n{"at":');
 
-/** appends one record in one write, which other familiars' appends never split; a short one is a failure, not a retry. */
+/**
+ * appends one record in one write, which other familiars' appends never split; a short one is a failure, not a retry.
+ * the first record is written beside the ledger and moved into place only if no ledger exists, so the path never holds a
+ * partial one. `cancelled` stops the save before it changes the ledger.
+ */
 export async function saveUsage(
   homes: string,
   record: z.infer<typeof usageRecord>,
+  cancelled?: AbortSignal,
 ): Promise<void> {
   // each line starts with a newline, so a line a crash cut short can't swallow the next one
   const line = Buffer.from('\n' + JSON.stringify(record));
 
+  try {
+    return await append(homes, line, cancelled);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+
+  const draft = join(homes, `${usageFile}.${randomUUID()}`);
+  const file = await open(draft, 'wx', 0o600);
+
+  try {
+    try {
+      await write(file, line);
+    } finally {
+      await file.close();
+    }
+
+    cancelled?.throwIfAborted();
+
+    if (await publish(draft, homes)) return;
+
+    // another familiar published first
+    await append(homes, line, cancelled);
+  } finally {
+    // a draft whose removal fails stays as a stray file, not a ledger problem
+    await rm(draft, { force: true }).catch(() => {});
+  }
+}
+
+/** false when a ledger already exists, which the exclusive rename leaves in place. */
+async function publish(draft: string, homes: string): Promise<boolean> {
+  // a review worker never saves usage, and loading fs-ext in another V8 isolate resets its process-wide handles
+  const { moveLeafSync } = requireNative('fs-ext') as {
+    moveLeafSync(from: Buffer, directory: number, name: Buffer): void;
+  };
+
+  const directory = await open(
+    homes,
+    constants.O_RDONLY | constants.O_DIRECTORY,
+  );
+
+  try {
+    moveLeafSync(Buffer.from(draft), directory.fd, Buffer.from(usageFile));
+
+    return true;
+  } catch (error) {
+    const { errno } = error as NodeJS.ErrnoException;
+
+    if (errno !== undefined && getSystemErrorName(-errno) === 'EEXIST')
+      return false;
+
+    throw error;
+  } finally {
+    await directory.close();
+  }
+}
+
+async function append(
+  homes: string,
+  line: Buffer,
+  cancelled?: AbortSignal,
+): Promise<void> {
   // a FIFO fails at once and a symlink is refused rather than followed
   const ledger = await open(
     join(homes, usageFile),
     constants.O_RDWR |
       constants.O_APPEND |
-      constants.O_CREAT |
       constants.O_NONBLOCK |
       constants.O_NOFOLLOW,
-    0o600,
   );
 
   try {
@@ -176,11 +244,16 @@ export async function saveUsage(
         throw new Error('usage.jsonl is not a usage ledger');
     }
 
-    const { bytesWritten } = await ledger.write(line);
-
-    if (bytesWritten < line.length)
-      throw new Error(`wrote ${bytesWritten} of ${line.length} bytes`);
+    cancelled?.throwIfAborted();
+    await write(ledger, line);
   } finally {
     await ledger.close();
   }
+}
+
+async function write(file: FileHandle, line: Buffer): Promise<void> {
+  const { bytesWritten } = await file.write(line);
+
+  if (bytesWritten < line.length)
+    throw new Error(`wrote ${bytesWritten} of ${line.length} bytes`);
 }
