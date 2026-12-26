@@ -54,15 +54,15 @@ export default async function setup(project: TestProject) {
       await delay(1000);
     },
     // a configured gate can be reached by paths no fixed queue name would follow, so only the default one queues
-    configured ? undefined : `${shared}.queue`,
+    configured === undefined ? `${shared}.queue` : undefined,
   );
 
   process.env[holding] = '1';
 }
 
 /**
- * holds the gate once every run that queued in `queue` earlier has had it, keeping this run's ticket until `close`
- * releases both. without a queue, the first waiter to try a free gate takes it.
+ * waits for earlier live tickets before trying the gate. `close` releases the gate and this run's ticket.
+ * without a queue, the first waiter to try a free gate takes it.
  */
 export async function acquireGate(
   file: string,
@@ -80,10 +80,16 @@ export async function acquireGate(
 
       if (queue) {
         // serialize ticket assignment and removal, but never sleep with the directory locked.
-        const lock = await openLocked(
+        const lock = await tryOpenLocked(
           queue,
           constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
         );
+
+        if (!lock) {
+          await wait();
+
+          continue;
+        }
 
         try {
           const live = await liveTickets(queue);
@@ -99,11 +105,8 @@ export async function acquireGate(
         }
       }
 
-      // read-only, so a gate a masked umask created stays usable
       const handle = first
-        ? await tryOpenLocked(file, constants.O_RDONLY | constants.O_CREAT, {
-            mode: 0o600,
-          })
+        ? await tryGate(file, queue !== undefined)
         : undefined;
 
       if (handle) {
@@ -129,6 +132,21 @@ export async function acquireGate(
   }
 }
 
+async function tryGate(file: string, queued: boolean) {
+  try {
+    // exclusive locks over NFS can require a writable descriptor.
+    return await tryOpenLocked(file, constants.O_RDWR | constants.O_CREAT, {
+      mode: 0o600,
+    });
+  } catch (error) {
+    if (!queued || (error as NodeJS.ErrnoException).code !== 'EACCES')
+      throw error;
+
+    // a previous run's umask can leave the default gate readable but not writable.
+    return tryOpenLocked(file, constants.O_RDONLY);
+  }
+}
+
 async function prepare(queue: string) {
   await mkdir(queue, { mode: 0o700 }).catch((error: unknown) => {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
@@ -136,7 +154,10 @@ async function prepare(queue: string) {
 
   const info = await lstat(queue);
 
-  if (!info.isDirectory() || info.uid !== process.geteuid!())
+  if (!info.isDirectory())
+    throw new Error(`Suite queue is not a directory: ${queue}`);
+
+  if (info.uid !== process.geteuid!())
     throw new Error(`Suite queue belongs to another user: ${queue}`);
 
   // the umask, or a run that exited before this repair, can leave the owner without the access tickets need
