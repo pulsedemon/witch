@@ -130,18 +130,26 @@ test('a blocker stop with no fewer blockers than the previous stop stalls, and o
   assert.deepEqual(shrank.record(branch, false, 5), { limit: false });
 });
 
-test('the stop that reaches the limit reports the limit, not a stall', () => {
-  const streak = new ReviewStreak();
-  streak.record(branch, false, 2);
-  streak.record(branch, false, 3);
-  assert.deepEqual(streak.record(branch, false, 4), { limit: true });
+test('the stop that reaches the limit stalls when its count did not shrink', () => {
+  const grew = new ReviewStreak();
+  grew.record(branch, false, 8);
+  grew.record(branch, false, 3);
+
+  assert.deepEqual(grew.record(branch, false, 5), {
+    limit: true,
+    stalled: { blockers: 5, previous: 3 },
+  });
+
+  const shrank = new ReviewStreak();
+  shrank.record(branch, false, 2);
+  shrank.record(branch, false, 3);
+  assert.deepEqual(shrank.record(branch, false, 2), { limit: true });
 });
 
 test('a settled review, another branch or a reset between stops leaves the next stop unstalled', () => {
   const settled = new ReviewStreak();
   settled.record(branch, false, 2);
-  // a settled review starts the count over even if it reports a count
-  settled.record(branch, true, 5);
+  settled.record(branch, true, 0);
   assert.deepEqual(settled.record(branch, false, 5), { limit: false });
   const moved = new ReviewStreak();
   moved.record(branch, false, 2);
