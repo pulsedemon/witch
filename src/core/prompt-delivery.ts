@@ -489,14 +489,20 @@ export class PromptDelivery {
     let exhausted: TurnResult | undefined;
 
     try {
+      const asking = this.repair.reviewBinding();
+
       const result = await runRequestedReview(
         continuation,
         request,
         reviewAtPublishedHead(pending),
         captured,
-        (options) => this.host.review(request.argument, options),
+        (options) =>
+          this.host.review(request.argument, {
+            ...options,
+            ...(asking && { repair: true as const }),
+          }),
         // a blocked-merge repair can push only merges, so it cannot publish corrections
-        this.repair.reviewBinding()?.blocked
+        asking?.blocked
           ? undefined
           : // hold the queue through the idle phase before the switch
             () => (this.reviewStep ??= {}),
