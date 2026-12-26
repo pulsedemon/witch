@@ -22,7 +22,7 @@ import { quote } from '../../shell.js';
 import { escapeRegExp } from '../../regexp.js';
 import { configEnv, gitEnv, parseStatus, statusArgs } from './repository.js';
 import type { Repository, Run } from './repository.js';
-import { branchInOperation } from './branch-operations.js';
+import { branchInOperation, worktreeNames } from './branch-operations.js';
 import { checkoutFiles } from './checkout-recovery.js';
 import { holdIndex } from './lock-guard.js';
 import { runCommand } from './command.js';
@@ -48,7 +48,11 @@ export const gitIn = (
           signal,
         })
       ).stdout.replace(/\n$/, ''),
-    { cwd, signal },
+    { cwd, signal, env } as {
+      cwd: string;
+      signal?: AbortSignal;
+      env?: NodeJS.ProcessEnv;
+    },
   );
 
 export type Git = ReturnType<typeof gitIn>;
@@ -1332,9 +1336,12 @@ export async function branchHeld(git: Git, branch: string): Promise<boolean> {
 
   const holder = refs.split('\n').find((line) => line.startsWith(`${ref}	`));
 
-  return (
-    !!holder?.slice(ref.length + 1) || (await branchInOperation(common, branch))
-  );
+  if (holder?.slice(ref.length + 1)) return true;
+
+  // once the ref is gone for-each-ref has no row, but a worktree's unborn HEAD still names it
+  if (!holder && (await worktreeNames(git, ref))) return true;
+
+  return branchInOperation(common, branch);
 }
 
 export async function branchPresent(

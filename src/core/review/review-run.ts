@@ -838,6 +838,12 @@ async function runReview(
 
       const { texts, metadata } = snapshot;
 
+      const reviewed = (): ReviewedTargets => ({
+        source: committed ? 'commit' : 'checkout',
+        digests: targetDigests(root, cwd, texts),
+        stagedCommit: pushed,
+      });
+
       if (beforeChecks)
         mechanicalDiff = await reviewDiff(beforeChecks, texts, signal);
 
@@ -1193,7 +1199,7 @@ async function runReview(
         const outcome = stopped(reason, `${reason} · reports in ${directory}`);
         // each reviewer gives its own verdict on a numbered blocker
         const unresolved = new Set(outstanding.map(({ blocker }) => blocker));
-        host.blockerStop?.(sentBlockers.length + unresolved.size);
+        host.blockerStop?.(sentBlockers.length + unresolved.size, reviewed());
         retainVerification(host, verification, findings, reviews, false);
 
         return outcome;
@@ -1352,14 +1358,7 @@ async function runReview(
 
         const finish = (reason: string): ReviewOutcome => ({
           ...outcome(reason, true),
-          ...(host.reviewed &&
-            files.length > 0 && {
-              reviewed: {
-                source: committed ? 'commit' : 'checkout',
-                digests: targetDigests(root, cwd, texts),
-                stagedCommit: pushed,
-              },
-            }),
+          ...(host.reviewed && files.length > 0 && { reviewed: reviewed() }),
         });
 
         if (unchanged) return finish(settled);
@@ -1467,7 +1466,7 @@ async function runReview(
 
       if (declined.length < sentBlockers.length && unchanged) {
         const outcome = stopped('the blockers were not applied');
-        host.blockerStop?.(sentBlockers.length - declined.length);
+        host.blockerStop?.(sentBlockers.length - declined.length, reviewed());
 
         if (host.requested && !host.deferred?.discovery.declined.length)
           host.retain(describeDiscoveryBlockers(verification));

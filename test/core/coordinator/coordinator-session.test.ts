@@ -13,6 +13,7 @@ import type {
   BackgroundCommand,
   FileDiff,
   Subagent,
+  TaskStatus,
 } from '../../../src/agents/types.js';
 import { Coordinator } from '../../../src/core/coordinator.js';
 import { identifyProcess } from '../../../src/persistence/process.js';
@@ -656,6 +657,52 @@ test('a failed familiar or brew ends on a ✗ row, and one that completed or sto
   }
 });
 
+for (const reported of [false, true])
+  test(`a wrapper failing during familiar grace ${reported ? 'leaves no brew row when its familiar reported the error' : 'shows the error its familiar did not report'}`, async () => {
+    const { coordinator, a } = await fixture();
+    const emit = a.sessions[0]!.options.onEvent;
+    const error = 'Background command "wrapper" failed with exit code 1';
+    const familiar = { id: 'familiar', name: 'Map code', kind: '' };
+
+    const wrapper = (status: TaskStatus) =>
+      emit({
+        type: 'command',
+        command: {
+          id: 'wrapper',
+          description: 'wrapper',
+          status,
+          startedAt: 0,
+          familiars: [familiar.id],
+          ...(status === 'failed' && { error }),
+        },
+      });
+
+    try {
+      emit({ type: 'subagent', subagent: { ...familiar, status: 'running' } });
+      wrapper('running');
+
+      emit({
+        type: 'subagent',
+        subagent: {
+          ...familiar,
+          status: 'failed',
+          report: reported ? `The wrapper exited.\n${error}` : 'Gave up.',
+        },
+      });
+
+      wrapper('failed');
+
+      assert.deepEqual(
+        coordinator.snapshot.items.flatMap(({ title, text }) =>
+          title?.startsWith('Brew') ? [[title, text]] : [],
+        ),
+        reported ? [] : [['Brew failed  wrapper', error]],
+      );
+    } finally {
+      await coordinator.close();
+    }
+  });
+
 test("a brew still running when its session closes ends stopped, and the closed session's later start lists nothing", async () => {
   const { coordinator, a } = await fixture();
 
@@ -691,6 +738,97 @@ test("a brew still running when its session closes ends stopped, and the closed 
     await coordinator.close();
   }
 });
+
+test('a brew whose failure Claude reported before its exit report ends failed when its session closes', async () => {
+  const { coordinator, a } = await fixture();
+  const failure = 'Claude reported that the command failed.';
+
+  const command = {
+    id: 'serve',
+    description: 'Start the server',
+    startedAt: 0,
+  };
+
+  const { onEvent } = a.sessions[0]!.options;
+
+  try {
+    onEvent({ type: 'command', command: { ...command, status: 'running' } });
+
+    onEvent({
+      type: 'command',
+      command: { ...command, status: 'running', awaitingExit: true, failure },
+    });
+
+    await coordinator.clear();
+
+    assert.deepEqual(
+      coordinator.snapshot.items.flatMap(({ title, text, failed }) =>
+        title?.startsWith('Brew') ? [[title, text, failed]] : [],
+      ),
+      [
+        ['Brew started  Start the server', '', undefined],
+        ['Brew failed  Start the server', failure, true],
+      ],
+    );
+  } finally {
+    await coordinator.close();
+  }
+});
+
+for (const report of [undefined, 'Mapped the code.'])
+  test(`a familiar whose wrapper Claude reported failed stays through a new turn, then ${report ? 'ends on its own report' : 'fails with its brew when the session closes'}`, async () => {
+    const { coordinator, a } = await fixture();
+    const failure = 'Claude reported that the command failed.';
+    const familiar = { id: 'familiar', name: 'Map code', kind: '' };
+
+    const command = {
+      id: 'wrapper',
+      description: 'wrapper',
+      startedAt: 0,
+      familiars: [familiar.id],
+    };
+
+    const { onEvent } = a.sessions[0]!.options;
+
+    try {
+      onEvent({
+        type: 'subagent',
+        subagent: { ...familiar, status: 'running' },
+      });
+
+      onEvent({ type: 'command', command: { ...command, status: 'running' } });
+
+      onEvent({
+        type: 'command',
+        command: { ...command, status: 'running', awaitingExit: true, failure },
+      });
+
+      await coordinator.send('hello');
+      assert.equal(coordinator.snapshot.subagents[0]?.status, 'running');
+
+      if (report)
+        onEvent({
+          type: 'subagent',
+          subagent: { ...familiar, status: 'completed', report },
+        });
+
+      await coordinator.clear();
+
+      assert.deepEqual(
+        coordinator.snapshot.items.flatMap(({ title, text }) =>
+          title?.match(/^(Familiar|Brew) (?!started)/) ? [[title, text]] : [],
+        ),
+        report
+          ? [
+              ['Familiar completed  Map code', report],
+              ['Brew failed  wrapper', failure],
+            ]
+          : [['Familiar failed  Map code', failure]],
+      );
+    } finally {
+      await coordinator.close();
+    }
+  });
 
 test('a skills change while a session lists its models reaches the snapshot', async () => {
   const { coordinator } = await fixture(undefined, (a) => {

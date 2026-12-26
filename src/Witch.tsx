@@ -498,4 +498,10 @@ export async function runWitch(
       },
     );
   }
+
+  // a quit past a blocked file request replaces the process, which fires no exit event and cuts off pending writes.
+  // a reader that closed after unmount has nothing left to restore, and the shutdown listener is already detached
+  process.stdout.on('error', () => {});
+  restore();
+  await Promise.all([store.appended(), notifications.settled()]);
 }
