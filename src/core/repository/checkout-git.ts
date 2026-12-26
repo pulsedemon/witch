@@ -70,24 +70,23 @@ export const configValue = (git: Git, key: string) =>
 export class FetchRefConflict extends Error {}
 
 /** uses ssh batch mode to avoid passphrase and host key prompts unless the user configured an ssh command. */
-export const fetchRemote = async (git: Git, ...args: string[]) => {
+export const remoteGit = async (git: Git, ...args: string[]) => {
   const own =
     process.env.GIT_SSH || (await configValue(git, 'core.sshCommand'));
 
+  return git(
+    ...(own ? [] : ['-c', 'core.sshCommand=ssh -o BatchMode=yes']),
+    ...args,
+  );
+};
+
+export const fetchRemote = async (git: Git, ...args: string[]) => {
   try {
-    await git(
-      ...(own ? [] : ['-c', 'core.sshCommand=ssh -o BatchMode=yes']),
-      'fetch',
-      ...args,
-    );
+    await remoteGit(git, 'fetch', ...args);
   } catch (error) {
     if (!(error instanceof Error)) throw error;
 
-    const { code, stderr, killed } = error as {
-      code?: unknown;
-      stderr?: unknown;
-      killed?: unknown;
-    };
+    const { code, stderr, killed } = error as Error & Record<string, unknown>;
 
     const diagnostics =
       typeof stderr === 'string'
@@ -1417,6 +1416,7 @@ export async function deleteDirectBranch(
   branch: string,
   commit: string,
   checks?: { upstream: string; tip?: string } | (() => Promise<boolean>),
+  prepared?: () => void,
 ): Promise<boolean> {
   const ref = `refs/heads/${branch}`;
   await git('check-ref-format', ref);
@@ -1432,6 +1432,8 @@ export async function deleteDirectBranch(
   commands.push('option no-deref', `delete ${ref} ${commit}`);
 
   return transactRefs(git, commands, async () => {
+    prepared?.();
+
     if (await symbolicTarget(git, branch)) return false;
 
     if (await branchHeld(git, branch))

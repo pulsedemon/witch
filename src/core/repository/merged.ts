@@ -38,9 +38,11 @@ import {
   deleting,
   headRetention,
   keepsBaseTracking,
+  sameRemote,
   keepBranch,
   keepReplacement,
   canPrune,
+  goneUpstreams,
   recheckHead,
   remoteChanged,
   sharedHeadProblem,
@@ -448,11 +450,7 @@ async function headRemote(
   delete progress.retained;
   const original = await branchRemote(git, branch, remote).catch(stopped);
 
-  if (
-    progress.remote &&
-    (original?.name !== progress.remote.name ||
-      original.url !== progress.remote.url)
-  )
+  if (progress.remote && !sameRemote(original, progress.remote))
     return { eligible: false, unread: '', problem: remoteChanged };
 
   const binding =
@@ -481,10 +479,7 @@ async function headRemote(
     const current =
       original && (await branchRemote(git, branch).catch(stopped));
 
-    if (
-      original &&
-      (current?.name !== original.name || current.url !== original.url)
-    ) {
+    if (original && !sameRemote(current, original)) {
       problem = remoteChanged;
 
       return [];
@@ -863,6 +858,10 @@ async function resumeCheck(
   }
 }
 
+function commonDirectory(git: Git) {
+  return git('rev-parse', '--path-format=absolute', '--git-common-dir');
+}
+
 async function leaveBranch(
   git: Git,
   { gitDir, top }: CheckoutLock,
@@ -880,12 +879,7 @@ async function leaveBranch(
 > {
   const { branch, commit, base } = pullRequest;
   const stopped = stopping(pullRequest, signal);
-
-  const commonDir = await git(
-    'rev-parse',
-    '--path-format=absolute',
-    '--git-common-dir',
-  ).catch(stopped);
+  const commonDir = await commonDirectory(git).catch(stopped);
 
   const remoteName = await configValue(git, `branch.${branch}.remote`).catch(
     stopped,
@@ -1109,29 +1103,16 @@ async function cleanLeft(
     cleaned: false,
   };
 
-  if (!(await branchPresent(git, branch).catch(stopped)))
+  const present = await branchPresent(git, branch).catch(stopped);
+
+  if (!present) {
     progress.deleted ??= [];
-  // 'changed' would rerun this on every repository publish and keep the pull request on the status line
-  else if (progress.deleted)
-    return keepBranch(pullRequest, `${branch} was recreated`);
 
-  if (progress.deleted) {
     if (await blocked()) return;
+  } else {
+    if (progress.deleted)
+      return keepBranch(pullRequest, `${branch} was recreated`);
 
-    const kept = await keepReplacement(git, pullRequest, progress).catch(
-      stopped,
-    );
-
-    if (kept) return kept;
-
-    status = await look();
-
-    if (changed(status)) return 'edited';
-
-    if (status.branch === branch) return held;
-  }
-
-  if (!progress.deleted) {
     // the checkout is still the branch's while it rebases or bisects it, so its cleanup waits for it to come back
     if (await operationIn(gitDir, branch).catch(stopped)) return 'changed';
 
@@ -1152,10 +1133,14 @@ async function cleanLeft(
     );
 
     // an absence a lookup saw is recorded before each peer check, so a branch recreated since stays
-    if ('baseTracking' in remote && remote.reason === null)
+    if (
+      'baseTracking' in remote
+        ? remote.reason === null
+        : !(await branchPresent(git, branch).catch(stopped))
+    )
       progress.deleted = [];
 
-    // again: a turn that started during the fetch changes nothing the status shows
+    // a turn that started during the fetch changes nothing the status shows
     if (await blocked()) return undefined;
 
     if (!progress.deleted && 'baseTracking' in remote && !remote.reason) {
@@ -1168,12 +1153,7 @@ async function cleanLeft(
       if (await blocked()) return undefined;
     }
 
-    const common = await git(
-      'rev-parse',
-      '--path-format=absolute',
-      '--git-common-dir',
-    ).catch(stopped);
-
+    const common = await commonDirectory(git).catch(stopped);
     const tip = await refHead(git, branch).catch(stopped);
 
     if (await symbolicTarget(git, branch).catch(stopped))
@@ -1208,7 +1188,6 @@ async function cleanLeft(
         ? line.slice(line.indexOf('\t') + 1)
         : '';
 
-      // the checkout went back onto the branch
       if (holder === top) return 'changed';
 
       if (holder) return held;
@@ -1250,8 +1229,27 @@ async function cleanLeft(
     }
   }
 
-  // an absence is recorded before anything else changes, so a branch of this name that appears later stays
   const gone = !(progress.deleted ??= []).includes(branch);
+
+  if (!present || gone) {
+    if (await branchHeld(git, branch).catch(stopped)) return held;
+
+    const kept = await keepReplacement(git, pullRequest, progress).catch(
+      stopped,
+    );
+
+    if (kept) return kept;
+
+    status = await look();
+
+    if (changed(status)) return 'edited';
+
+    if (status.branch === branch) return held;
+
+    // tracking and status can both finish after the missing ref comes back
+    if (gone && (await branchPresent(git, branch).catch(stopped)))
+      return keepBranch(pullRequest, `${branch} was recreated`);
+  }
 
   const did = (pulled = false) =>
     gone
@@ -1391,54 +1389,53 @@ async function pruneMerged(
       failures.push(`${retainedFailure} ${errorMessage(error).trim()}`);
     }
 
+  const upstreamGone = goneUpstreams(git);
+
   for (const ref of refs) {
     const { name, track, head, upstream } = ref;
 
-    if (!name || !head) continue;
+    if (!name || !head || !upstream) continue;
 
     const retaining = track !== '[gone]';
 
-    if (
-      !upstream ||
-      (retaining && (!keptDefault || name === keptDefault || !retained(ref)))
-    )
+    if (retaining && (!keptDefault || name === keptDefault || !retained(ref)))
       continue;
 
-    progress.pruning = { name, head, retained: retaining };
-
     try {
-      if (
-        retaining &&
-        !(await canPrune(git, request, progress.remote!, name, head, upstream))
-      ) {
-        delete progress.pruning;
+      const safe = retaining
+        ? await canPrune(git, request, progress.remote!, name, head, upstream)
+        : await upstreamGone(ref.remote, ref.merges);
 
-        continue;
-      }
+      if (!safe) continue;
 
-      if (
-        !(await deleteDirectBranch(git, name, head, {
-          upstream,
-          ...(retaining && { tip: head }),
-        }))
-      ) {
-        failures.push(
-          `branch ${name} stayed: its ref, upstream or worktree changed`,
-        );
+      // set once git locks the ref, which it holds until it commits or aborts, so an earlier deletion isn't ours
+      const prepared = () =>
+        void (progress.pruning = { name, head, retained: retaining });
 
-        pruned.push(name);
-        delete progress.pruning;
+      const checks = { upstream, ...(retaining && { tip: head }) };
 
-        continue;
-      }
+      if (!(await deleteDirectBranch(git, name, head, checks, prepared)))
+        throw new Error('its ref, upstream or worktree changed');
     } catch (error) {
       if (error === signal?.reason) throw error;
 
-      failures.push(`branch ${name} stayed: ${errorMessage(error).trim()}`);
-      pruned.push(name);
-      delete progress.pruning;
+      const current = await refHead(git, name).catch((lookup: unknown) => {
+        if (lookup === signal?.reason) throw lookup;
 
-      continue;
+        return head;
+      });
+
+      // a prepared deletion can commit and still fail, as when git times out afterwards
+      if (current || !progress.pruning) {
+        pruned.push(name);
+        delete progress.pruning;
+
+        // a ref gone before git locked it was deleted by another process, so it isn't reported
+        if (current)
+          failures.push(`branch ${name} stayed: ${errorMessage(error).trim()}`);
+
+        continue;
+      }
     }
 
     await recordPruned(git, progress, name, retaining, signal);
@@ -1456,7 +1453,8 @@ async function reconcilePruning(
   const symbolic = await symbolicTarget(git, name);
   const current = await refHead(git, name);
 
-  if (!symbolic && current === head) return;
+  // the loop records a fresh checkpoint once the branch passes its checks again
+  if (!symbolic && current === head) return void delete progress.pruning;
 
   if (!symbolic && !current)
     return recordPruned(git, progress, name, retained, signal);
