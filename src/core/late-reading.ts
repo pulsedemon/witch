@@ -6,6 +6,8 @@ export const readingWait = 5 * 60_000;
 export const readingPoll = 1_000;
 /** one deadline per switch, so a retry after a background deferral doesn't wait again. */
 const deadlines = new WeakMap<object, number>();
+/** whether `owner` already waited, so its retry joins the read still in flight under that deadline instead of polling it again. */
+export const waited = (owner: object) => deadlines.has(owner);
 
 /**
  * stays with the account read the first refresh gave up on until it ends, `owner`'s `readingWait` runs out, Escape

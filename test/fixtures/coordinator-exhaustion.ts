@@ -35,8 +35,12 @@ export function slowRead(claude: FixtureAgent) {
   const waiting = Promise.withResolvers<void>();
   const landed = Promise.withResolvers<void>();
   let joins = 0;
+  let polls = 0;
   const { session } = claude.sessions.at(-1)!;
-  session.readAccountUsage = async () => {};
+
+  session.readAccountUsage = async () => {
+    polls++;
+  };
 
   session.joinAccountUsage = () => {
     joins++;
@@ -50,6 +54,9 @@ export function slowRead(claude: FixtureAgent) {
     landed,
     get joins() {
       return joins;
+    },
+    get polls() {
+      return polls;
     },
     /** delivers the reading, then ends the read the switch joined. */
     land(percent: number) {

@@ -698,6 +698,45 @@ test('a later account-wide refusal ends the wait of a background switch that nam
   }
 });
 
+test('a background switch deferred during its wait rejoins the read instead of polling it again', async () => {
+  const { coordinator, claude } = await exhaustion(onlyClaudeHasRoom);
+  const interval = vi.spyOn(globalThis, 'setInterval');
+  let read: ReturnType<typeof slowRead> | undefined;
+
+  try {
+    await coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-fable-5-2',
+    });
+
+    await coordinator.send('Review schema changes');
+    read = slowRead(claude);
+    const { options } = claude.sessions.at(-1)!;
+    options.onEvent({ type: 'running', running: true });
+    options.onEvent({ type: 'exhausted', limit: claude.exhaustLimit });
+    options.onEvent({ type: 'running', running: false });
+    await within(read.waiting, 2000, 'the read the switch waits for');
+    const polled = read.polls;
+    // native work restarts, which defers the switch, and its end retries it
+    options.onEvent({ type: 'running', running: true });
+    pollNow(interval);
+    options.onEvent({ type: 'running', running: false });
+
+    await until(
+      'the retry waiting',
+      () =>
+        interval.mock.calls.filter(([, delay]) => delay === readingPoll)
+          .length === 2,
+    );
+
+    assert.equal(read.polls, polled);
+  } finally {
+    interval.mockRestore();
+    read?.landed.resolve();
+    await coordinator.close();
+  }
+});
+
 test('a wait for a slow account read asks again on its own and ends once nothing holds it', async () => {
   const interval = vi.spyOn(globalThis, 'setInterval');
   const never = new Promise<void>(() => {});

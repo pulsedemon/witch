@@ -26,7 +26,7 @@ import {
   type PreparedSummary,
 } from './handoff.js';
 import { ChoiceRecord } from './runtime/choice-record.js';
-import { lateReading } from './late-reading.js';
+import { lateReading, waited } from './late-reading.js';
 import { alone } from './queue.js';
 import {
   alternatives,
@@ -1395,6 +1395,7 @@ export class RuntimeSwitch {
         ),
         // waits for the reread the refusal started, or reads again when that one ended and left the reading missing or stale
         request.limit?.model &&
+          !(waited(request) && host.usage().pending(agent)) &&
           host.usage().refresh(agent, cwd, { force: true }),
       ]),
       stopped,
