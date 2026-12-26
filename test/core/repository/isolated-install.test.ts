@@ -92,6 +92,9 @@ const kept = async (install: string) => {
   });
 };
 
+const archiveNames = async (install: string) =>
+  (await readdir(install)).filter((name) => name.startsWith('dist.previous-'));
+
 test('an install that fails in the copy leaves node_modules alone and names standalone pnpm', async () => {
   const { install } = await installedFrom('lockfile 1\n');
 
@@ -411,9 +414,7 @@ test('a legacy swap with a live tree and no staged tree keeps its backup, rebuil
     assert.deepEqual(calls, ['install .', 'build']);
   }
 
-  const archives = (await readdir(install)).filter((name) =>
-    name.startsWith('dist.previous-'),
-  );
+  const archives = await archiveNames(install);
 
   assert.deepEqual(
     (
@@ -446,11 +447,7 @@ test("a start archives an older swap's backup beside the live tree before an old
   await restoreModules(install);
   // an older build's retry deletes dist.install
   await rm(join(install, 'dist.install'), { recursive: true, force: true });
-
-  const [archive, ...others] = (await readdir(install)).filter((name) =>
-    name.startsWith('dist.previous-'),
-  );
-
+  const [archive, ...others] = await archiveNames(install);
   assert.deepEqual(others, []);
 
   assert.equal(
@@ -508,6 +505,64 @@ test('a start leaves a file named previous alone beside the live tree', async ()
   );
 
   assert.equal(await archivedBackupsNotice(install), undefined);
+});
+
+test('a refresh whose archive loses to a start that archived the backup first still finishes', async () => {
+  const { install } = await installedFrom('lockfile 2\n');
+  const legacy = join(install, 'dist.install/previous');
+
+  const raced = join(
+    install,
+    'dist.previous-00000000-0000-4000-8000-0000000000aa',
+  );
+
+  // a backup in dist.isolated too keeps the refresh from adopting the legacy one, so it archives that one in place
+  await write(join(legacy, 'marker'), 'legacy');
+  await write(join(install, 'dist.isolated/previous/marker'), 'newer');
+  const { calls, run } = pnpmCalls(install, () => undefined);
+
+  await vi.mocked(rename).withImplementation(
+    async (from, to) => {
+      // the other start's archive lands between this refresh's lookup and its own rename
+      if (from === legacy) await files.rename(from, raced);
+
+      return files.rename(from, to);
+    },
+    () => refreshInstall(install, 'main', run),
+  );
+
+  assert.deepEqual(calls, ['install .', 'build']);
+  assert.equal(await retryDue(install), undefined);
+
+  const markers = await Promise.all(
+    (await archiveNames(install)).map((name) =>
+      readFile(join(install, name, 'marker'), 'utf8'),
+    ),
+  );
+
+  assert.deepEqual(markers.sort(), ['legacy', 'newer']);
+
+  for (const name of ['dist.install', 'dist.isolated'])
+    await assert.rejects(stat(join(install, name)), { code: 'ENOENT' });
+});
+
+test('a refresh whose archive fails reports it and keeps the backup', async () => {
+  const { install } = await installedFrom('lockfile 2\n');
+  const adopted = join(install, 'dist.isolated/previous');
+  await write(join(install, 'dist.install/previous/marker'), 'legacy');
+  const { run } = pnpmCalls(install, () => undefined);
+
+  await vi.mocked(rename).withImplementation(
+    async (from, to) => {
+      if (from === adopted) throw new Error('read-only');
+
+      return files.rename(from, to);
+    },
+    () => assert.rejects(refreshInstall(install, 'main', run), /read-only/),
+  );
+
+  assert.equal(await readFile(join(adopted, 'marker'), 'utf8'), 'legacy');
+  assert.deepEqual(await archiveNames(install), []);
 });
 
 test.for(['absent', 'abandoned'] as const)(

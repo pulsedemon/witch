@@ -85,10 +85,14 @@ export function isArchiveName(name: string): boolean {
   );
 }
 
-export function archiveBackup(root: string, directory: string) {
-  return rename(
-    swapPaths(directory).previous,
-    join(root, `${archivePrefix}${randomUUID()}`),
+/** a rename that loses to another archive of the same backup is done, since the other one moved it. */
+export async function archiveBackup(root: string, directory: string) {
+  const { previous } = swapPaths(directory);
+
+  await rename(previous, join(root, `${archivePrefix}${randomUUID()}`)).catch(
+    async (error: unknown) => {
+      if (await unlessGone(lstat(previous))) throw error;
+    },
   );
 }
 
