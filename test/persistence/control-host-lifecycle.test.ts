@@ -1040,6 +1040,7 @@ test('a request written during a read is answered after it', async () => {
   vi.useFakeTimers({ toFake: [...timers] });
   const spy = spyWatch();
   const bound = await binding();
+  const inbox = join(bound.directory, 'inbox');
 
   const first = {
     ...envelope(bound),
@@ -1048,7 +1049,6 @@ test('a request written during a read is answered after it', async () => {
 
   const second = envelope(bound);
   const actions: unknown[] = [];
-  let blocked = false;
   const release = Promise.withResolvers<void>();
   const failures: unknown[] = [];
 
@@ -1057,10 +1057,7 @@ test('a request written during a read is answered after it', async () => {
     async ({ action }) => {
       actions.push(action);
 
-      if (action.kind === 'release') {
-        blocked = true;
-        await release.promise;
-      }
+      if (action.kind === 'release') await release.promise;
 
       return { kind: 'released' };
     },
@@ -1069,15 +1066,42 @@ test('a request written during a read is answered after it', async () => {
 
   try {
     await host.drain();
-    const inbox = join(bound.directory, 'inbox');
+    const readdir = files.readdir;
+    const listed = Promise.withResolvers<void>();
+    const hold = Promise.withResolvers<void>();
+    let listings = 0;
+
+    // the first listing is held once it has its snapshot, which lacks the second request
+    vi.spyOn(files, 'readdir').mockImplementation((async (
+      ...args: Parameters<typeof files.readdir>
+    ) => {
+      const names = await readdir(...args);
+
+      if (String(args[0]) === inbox && ++listings === 1) {
+        listed.resolve();
+        await hold.promise;
+      }
+
+      return names;
+    }) as typeof files.readdir);
+
     await writeJson(join(inbox, `${first.id}.json`), first);
     await ring(bound.directory);
-    await until('first request handled', () => blocked);
+    await within(listed.promise, 3000, 'the first listing');
     const delivered = spy.delivered;
     await writeJson(join(inbox, `${second.id}.json`), second);
     await ring(bound.directory);
     await until('an event during the read', () => spy.delivered > delivered);
     spy.dropping = true;
+    hold.resolve();
+    // the first handler is still blocked, so only the ring can have started this listing
+    await until('the next listing', () => listings > 1);
+
+    assert.equal(
+      await exists(join(bound.directory, 'replies', `${first.id}.json`)),
+      false,
+    );
+
     release.resolve();
     // no until: drain must cover the re-read
     await host.drain();

@@ -631,8 +631,10 @@ export async function callControl(
 
   // a slow write spends the deadline before the host can see the request, so the failure says so
   const wrote = Date.now() - writing;
+  let finished = false;
+  let ringing: Promise<void> = Promise.resolve();
 
-  /** the inbox entry first, so the host can't take a request already reported withdrawn. a version 1 call removes by path, as it reads its reply. */
+  /** the inbox entry first, so the host can't take a request already reported withdrawn. a version 1 call removes by path, as it reads its reply. the ring is waited for here so none of its file requests outlives the call. */
   const clean = async () => {
     // a stalled or failed removal is abandoned to the host's expiry or scratch reclamation rather than changing the result
     const window = () => delay(removalWindow, undefined, { ref: false });
@@ -643,7 +645,10 @@ export async function callControl(
         await files.rm(reply, { force: true });
       })();
 
-      await Promise.race([removal.catch(() => {}), window()]);
+      await Promise.race([
+        Promise.all([removal.catch(() => {}), ringing]),
+        window(),
+      ]);
 
       return;
     }
@@ -657,7 +662,11 @@ export async function callControl(
       abandoned: abandoned.signal,
     });
 
-    await Promise.race([removal.catch(() => {}), lapse]);
+    await Promise.race([
+      Promise.all([removal.catch(() => {}), ringing]),
+      lapse,
+    ]);
+
     abandoned.abort();
   };
 
@@ -681,14 +690,12 @@ export async function callControl(
     throw new Error('The host did not reply before the deadline.');
   };
 
-  let finished = false;
-
   try {
     // `proceed` exists only with a signal, so a late publication is checked against the deadline here. a failed ring leaves the request to the host's timed read.
     if (Date.now() < request.deadline) {
       proceed?.();
 
-      void ringDoorbell(
+      ringing = ringDoorbell(
         inbox,
         identity,
         () => !finished && !signal?.aborted && Date.now() < request.deadline,

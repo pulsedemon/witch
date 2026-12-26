@@ -16,7 +16,7 @@ import { StateStore } from '../../src/persistence/store.js';
 import { writeJson } from '../../src/persistence/json.js';
 import * as openFile from '../../src/persistence/open-file.js';
 import { scratch } from '../fixtures/scratch.js';
-import { settled, until, within } from '../fixtures/within.js';
+import { exists, settled, until, within } from '../fixtures/within.js';
 import {
   binding,
   countingHost,
@@ -863,16 +863,18 @@ test('a client leaves a hard-linked doorbell untouched', async () => {
   const rung = clientRang();
   const abandon = new AbortController();
 
-  const calling = callControl(
-    bound,
-    { kind: 'release', claim: randomUUID() },
-    undefined,
-    abandon.signal,
+  const rejected = assert.rejects(
+    callControl(
+      bound,
+      { kind: 'release', claim: randomUUID() },
+      undefined,
+      abandon.signal,
+    ),
   );
 
   await within(rung, 3000, 'the ring');
   abandon.abort();
-  await assert.rejects(calling);
+  await rejected;
   assert.equal((await files.stat(twin)).mtimeMs, 0);
 });
 
@@ -901,17 +903,20 @@ for (const arbitrated of [false, true])
 
     const abandon = new AbortController();
 
-    const calling = callControl(
-      { ...bound, directory: mailbox },
-      { kind: 'release', claim: randomUUID() },
-      undefined,
-      abandon.signal,
-      arbitrated,
+    // the replaced mailbox no longer holds the request, so the client's own touch can fail it before the abort
+    const rejected = assert.rejects(
+      callControl(
+        { ...bound, directory: mailbox },
+        { kind: 'release', claim: randomUUID() },
+        undefined,
+        abandon.signal,
+        arbitrated,
+      ),
     );
 
     await within(rung, 3000, 'the ring');
     abandon.abort();
-    await assert.rejects(calling);
+    await rejected;
     assert.equal((await files.stat(join(mailbox, 'doorbell'))).mtimeMs, 0);
   });
 
@@ -964,6 +969,60 @@ test('a ring that resumes after the reply is validated does not touch the doorbe
   removal.resolve();
   assert.equal((await calling).kind, 'released');
   assert.equal((await files.stat(bell)).mtimeMs, 0);
+});
+
+test('a call does not return while its ring is still opening the doorbell', async () => {
+  const bound = await binding();
+  const inbox = join(bound.directory, 'inbox');
+  const replies = join(bound.directory, 'replies');
+  await exchange(bound);
+  await files.writeFile(join(bound.directory, 'doorbell'), '');
+  const validated = Promise.withResolvers<void>();
+  let returned = false;
+  let early: boolean | undefined;
+
+  // the ring waits at the doorbell open while the reply is written, validated and cleaned up
+  const rung = clientRang({
+    opening: async () => {
+      const [name] = (await files.readdir(inbox)).filter((entry) =>
+        entry.endsWith('.json'),
+      );
+
+      await writeJson(join(replies, name!), {
+        kind: 'released',
+        id: basename(name!, '.json'),
+      });
+
+      await validated.promise;
+
+      await until(
+        'the cleanup',
+        async () =>
+          !(await exists(join(inbox, name!))) &&
+          !(await exists(join(replies, name!))),
+      );
+
+      await setImmediate();
+      early = returned;
+    },
+  });
+
+  const calling = callControl(
+    bound,
+    { kind: 'release', claim: randomUUID() },
+    undefined,
+    undefined,
+    false,
+    () => validated.resolve(),
+  ).then((result) => {
+    returned = true;
+
+    return result;
+  });
+
+  await within(rung, 3000, 'the ring');
+  assert.equal(early, false);
+  assert.equal((await calling).kind, 'released');
 });
 
 test('a version 1 client rings the doorbell of a host through a directory alias', async () => {
