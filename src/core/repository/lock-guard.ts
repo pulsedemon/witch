@@ -30,8 +30,8 @@ exit (($result & 127) ? 128 + ($result & 127) : $result >> 8);
 /**
  * a Perl script that forks the guard and exits at once, so the guard is not Witch's child. a `/restart` replacement
  * keeps Witch's pid and never reaps a child the old image spawned, which would leave a guard that ends later a zombie
- * until the host exits. Perl is a system binary, so the only open of Witch's own executable is the guard's, which a
- * rebuild replacing it can't fail between two opens. the launcher leads the session and group the guard joins.
+ * until the host exits. a Node launcher would open Witch's executable a second time, which can fail while a rebuild
+ * replaces it. the launcher leads the session and group the guard joins.
  * argv[0] is Node's path, argv[1] the guard's source and argv[2] its JSON argument.
  */
 export const orphanLauncher = `
@@ -48,11 +48,11 @@ exit 127;
  * a member of the command's process group, which the launcher leads, that holds the lock descriptors it inherited until
  * no other member of the group lives, so a lock outlasts a Witch that exits or execs before its command stops.
  * descriptor 3 is a socket the guard reads stop names from, one per line, and reports on, which Witch can close while
- * the guard still runs: `guard <pid>` before it starts the command, `exited` when the command itself exits and `timed out` at the deadline. once the group is empty it closes
- * the lock descriptors, then reports `result <code>` and exits with it. its children get /dev/null in descriptor 3 and
- * the lock slots, since Linux would otherwise pass them on. it signals the group once a stop signal arrives, or with the
- * given stop signal once the timeout passes, catches that signal itself and repeats it every 50 ms. self-contained, so
- * it never loads files a rebuild replaces.
+ * the guard still runs: `guard <pid>` before it starts the command, `exited` when the command itself exits and
+ * `timed out` at the deadline. once the group is empty it closes the lock descriptors, then reports `result <code>` and
+ * exits with it. its children get /dev/null in descriptor 3 and the lock slots, since Linux would otherwise pass them
+ * on. it signals the group once a stop signal arrives, or with the given stop signal once the timeout passes, catches
+ * that signal itself and repeats it every 50 ms. self-contained, so it never loads files a rebuild replaces.
  * argv[1] is the JSON of the membership query, the command, its arguments, the number of descriptors after stderr, the
  * timeout in milliseconds, 0 for none, and the stop signal. argv[2] is the group's id. the guard starts without
  * `NODE_OPTIONS` or `PERL5OPT` and restores the variables the JSON in `WITCH_GUARD_ENV` holds for the command.

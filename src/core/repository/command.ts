@@ -24,27 +24,23 @@ const launching = new Set<Promise<void>>();
  * calls `execve` is never reaped by the replacement, which leaves it a zombie, so the restart must not go on.
  */
 export async function reapLaunchers(timeout = 5000): Promise<void> {
-  const expired = new AbortController();
+  const expired = Promise.withResolvers<never>();
 
-  const deadline = delay(timeout, false, { signal: expired.signal }).catch(
-    () => true,
+  const timer = setTimeout(
+    () =>
+      expired.reject(
+        new Error(`A guard launcher did not exit within ${timeout} ms.`),
+      ),
+    timeout,
   );
 
-  // a launcher can start while an earlier batch exits, so the live set is read again after each batch
-  while (launching.size) {
-    const exited = await Promise.race([
-      Promise.all([...launching]).then(() => true),
-      deadline.then(() => false),
-    ]);
-
-    if (!exited) {
-      expired.abort();
-
-      throw new Error(`A guard launcher did not exit within ${timeout} ms.`);
-    }
+  try {
+    // a launcher can start while an earlier batch exits, so the live set is read again after each batch
+    while (launching.size)
+      await Promise.race([Promise.all(launching), expired.promise]);
+  } finally {
+    clearTimeout(timer);
   }
-
-  expired.abort();
 }
 
 type CommandInput = (stdin: Writable, stdout: Readable) => Promise<void>;
