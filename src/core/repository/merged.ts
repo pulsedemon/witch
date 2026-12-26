@@ -322,8 +322,9 @@ export async function cleanUpMerge(
 
   progress.cwd = cwd;
 
+  // a moved checkout keeps its progress, since a fresh start on the base would clean up off the branch
   const deferred = () =>
-    progress.baseTracking ? ('retry' as const) : undefined;
+    progress.baseTracking || progress.moved ? ('retry' as const) : undefined;
 
   if (await blocked()) return deferred();
 
@@ -686,7 +687,7 @@ async function clean(
   if (!progress.deleted?.length) {
     const stopped = stopping(pullRequest, signal);
     const { remote } = progress;
-    let lookup: string | RetryHeadLookup | undefined;
+    let lookup: string | RetryHeadLookup | null | undefined;
 
     if (!progress.deleted && progress.baseTracking) {
       const { reason } = await checkBaseHead(
@@ -704,8 +705,7 @@ async function clean(
     } else if (!progress.deleted && progress.retained && remote) {
       lookup = await recheckHead(git, pullRequest, remote).catch(stopped);
 
-      if (typeof lookup === 'string')
-        return keepBranch(pullRequest, lookup, progress);
+      if (lookup === null) progress.deleted = [];
 
       if (await blocked()) return;
     }
@@ -715,6 +715,9 @@ async function clean(
     );
 
     if (resumed) return resumed;
+
+    if (typeof lookup === 'string')
+      return keepBranch(pullRequest, lookup, progress);
 
     if (await branchHeld(git, branch).catch(stopped))
       return keepBranch(

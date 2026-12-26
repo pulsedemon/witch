@@ -8,6 +8,7 @@ import {
   gitIn,
   refHead,
   remoteGit,
+  symbolicTarget,
   unlessExit1,
 } from './checkout-git.js';
 import type { Git } from './checkout-git.js';
@@ -451,15 +452,17 @@ export async function sharedHeadProblem(
 }
 
 /**
- * why a retained head stays once the checkout has switched, since a push or a new pull request can reach it meanwhile. a
- * failed lookup comes back rather than throwing, so the checkout's own state can settle cleanup first.
+ * the shared lookup read against the local branch it answered for: null once that branch went, why it stays when a
+ * newer commit or a symbolic ref keeps it whatever the lookup said, or else the lookup's own answer, failed or not.
  */
-export async function recheckHead(
+async function lookupHead(
   git: Git,
   request: PullRequest,
   remote: BaseTracking,
-): Promise<string | RetryHeadLookup | undefined> {
-  const problem = await sharedHeadProblem(git, request, remote).catch(
+): Promise<string | RetryHeadLookup | null | undefined> {
+  const { branch, commit } = request;
+
+  const lookup = await sharedHeadProblem(git, request, remote).catch(
     (error: unknown) => {
       if (error instanceof RetryHeadLookup) return error;
 
@@ -467,7 +470,36 @@ export async function recheckHead(
     },
   );
 
-  if (problem) return problem;
+  // one read, so a branch deleted between two reads can't pass for a newer commit
+  const tip = await refHead(git, branch);
+
+  // the branch can go while the lookup runs, whatever the lookup then reports. a symbolic ref to a missing target reads
+  // the same
+  if (!tip)
+    return (await symbolicTarget(git, branch))
+      ? `${branch} is a symbolic ref`
+      : null;
+
+  // a newer commit keeps the branch whatever the lookup would say
+  if (lookup instanceof RetryHeadLookup && tip !== commit)
+    return `${branch}'s last commit isn't the one it merged`;
+
+  return lookup;
+}
+
+/**
+ * why a retained head stays once the checkout has switched, since a push or a new pull request can reach it meanwhile,
+ * or null when its local branch went during the lookup. a failed lookup comes back rather than throwing, so the
+ * checkout's own state can settle cleanup first.
+ */
+export async function recheckHead(
+  git: Git,
+  request: PullRequest,
+  remote: BaseTracking,
+): Promise<string | RetryHeadLookup | null | undefined> {
+  const lookup = await lookupHead(git, request, remote);
+
+  if (lookup !== undefined) return lookup;
 
   const current = await branchRemote(git, request.branch);
 

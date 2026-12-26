@@ -31,17 +31,20 @@ async function retainedHead() {
   const progress: MergeCleanup = {};
   const pr = { ...pullRequest(tip), url };
 
-  const clean = (afterSwitch: string) => {
+  const clean = (afterSwitch: string, blocked = idle) => {
     const script = answeringOpenPulls(origin, {
       'feat/x': `if [ "$(git branch --show-current)" = main ]; then ${afterSwitch}; else echo 0; fi`,
     });
 
     return withGh(root, script, () =>
-      cleanUpMerge(checkout, pr, idle, { progress }),
+      cleanUpMerge(checkout, pr, blocked, { progress }),
     );
   };
 
-  return { root, checkout, origin, tip, plan, clean };
+  const onMain = async () =>
+    (await git(checkout, 'branch', '--show-current')) === 'main';
+
+  return { root, checkout, origin, tip, plan, clean, onMain };
 }
 
 test('a push during the switch keeps the retained branch and plan', async () => {
@@ -119,6 +122,111 @@ for (const during of ['switch', 'worktree'] as const)
     assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
     assert.ok(await exists(plan));
   });
+
+test('a switch back to the retained branch while its lookup finds an open pr leaves cleanup to the next attempt', async () => {
+  const { checkout, tip, plan, clean } = await retainedHead();
+  assert.equal(await clean('git switch feat/x >&2; echo 1'), 'changed');
+  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+  assert.ok(await exists(plan));
+});
+
+test('a retained branch deleted during the lookup after the switch and recreated before the deletion stays with its plan', async () => {
+  const { checkout, tip, plan, clean, onMain } = await retainedHead();
+
+  // the peer check after the lookup is the first on the base
+  const recreate = async () => {
+    if ((await onMain()) && !(await branches(checkout)).includes('feat/x')) {
+      await git(checkout, 'branch', 'feat/x', tip);
+      await git(checkout, 'branch', '-u', 'origin/feat/x', 'feat/x');
+    }
+
+    return false;
+  };
+
+  assert.deepEqual(await clean('git branch -D feat/x >&2; echo 0', recreate), {
+    cleaned: false,
+    text: '#7 merged: switched to main, but feat/x was recreated, so it stays.',
+  });
+
+  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+  assert.ok(await exists(plan));
+});
+
+test('a retained branch deleted while its lookup after the switch fails completes cleanup', async () => {
+  const { checkout, plan, clean } = await retainedHead();
+
+  assert.deepEqual(await clean('git branch -D feat/x >&2; exit 1'), {
+    cleaned: true,
+    text: '#7 merged: switched to main and pulled, deleted branch feat/x, and plan x.md.',
+  });
+
+  assert.deepEqual(await branches(checkout), ['main']);
+  assert.equal(await exists(plan), false);
+});
+
+test('a retained branch deleted during the lookup after the switch and recreated while the peer check defers stays with its plan', async () => {
+  const { checkout, tip, plan, clean, onMain } = await retainedHead();
+  let deferred = false;
+
+  const recreate = async () => {
+    if (deferred || !(await onMain())) return false;
+
+    await git(checkout, 'branch', 'feat/x', tip);
+    await git(checkout, 'branch', '-u', 'origin/feat/x', 'feat/x');
+    deferred = true;
+
+    return true;
+  };
+
+  assert.equal(
+    await clean('git branch -D feat/x >&2; echo 0', recreate),
+    'retry',
+  );
+
+  assert.deepEqual(await clean('echo 0', recreate), {
+    cleaned: false,
+    text: '#7 merged: switched to main, but feat/x was recreated, so it stays.',
+  });
+
+  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+  assert.ok(await exists(plan));
+});
+
+test('a retained branch that moves while its lookup after the switch fails stays', async () => {
+  const { checkout, tip, plan, clean } = await retainedHead();
+  const newer = `"$(git commit-tree -p feat/x -m newer 'feat/x^{tree}')"`;
+
+  assert.deepEqual(await clean(`git branch -f feat/x ${newer} >&2; exit 1`), {
+    cleaned: false,
+    text: "#7 merged: switched to main, but feat/x's last commit isn't the one it merged, so it stays.",
+  });
+
+  assert.notEqual(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+  assert.ok(await exists(plan));
+});
+
+test('a peer turn after the switch defers retained cleanup with its progress', async () => {
+  const { checkout, plan, clean, onMain } = await retainedHead();
+  let deferred = false;
+
+  const peerOnce = async () => {
+    if (deferred || !(await onMain())) return false;
+
+    deferred = true;
+
+    return true;
+  };
+
+  assert.equal(await clean('echo 0', peerOnce), 'retry');
+
+  assert.deepEqual(await clean('echo 0', peerOnce), {
+    cleaned: true,
+    text: '#7 merged: switched to main and pulled, deleted branch feat/x, and plan x.md.',
+  });
+
+  assert.deepEqual(await branches(checkout), ['main']);
+  assert.equal(await exists(plan), false);
+});
 
 test('a remote repointed during the lookup after the switch keeps the retained branch and plan', async () => {
   const { checkout, tip, plan, clean } = await retainedHead();
