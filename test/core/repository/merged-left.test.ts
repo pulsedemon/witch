@@ -1180,3 +1180,55 @@ test('switching back to the existing branch after the routing read leaves cleanu
   assert.equal(await git(checkout, 'rev-parse', 'HEAD'), tip);
   assert.equal(await git(checkout, 'branch', '--show-current'), 'feat/x');
 });
+
+test('a deferred lookup keeps config and plans while a linked worktree rebases the missing branch', async () => {
+  const { checkout, other, root, tip, origin } = await baseTrackingMerge();
+  const pr = { ...pullRequest(tip), url };
+  const progress: MergeCleanup = {};
+  const file = join(plans(checkout), 'x.md');
+  const linked = join(root, 'linked');
+  await write(file, plan);
+  await merge(other, 'feat/x', true);
+
+  const gh = answeringHead(
+    origin,
+    'false\nmain\nfalse\n',
+    `if [ "$(git branch --show-current)" = main ]; then
+      git worktree add ${quote(linked)} feat/x >&2 || exit 1
+      git -C ${quote(linked)} rebase --force-rebase --exec false HEAD~1 >&2
+      git update-ref -d refs/heads/feat/x || exit 1
+    fi
+    echo 0`,
+  );
+
+  const defer = async () => progress.deleted?.length === 0;
+
+  assert.equal(
+    await withGh(root, gh, () =>
+      cleanUpMerge(checkout, pr, defer, { progress }),
+    ),
+    'retry',
+  );
+
+  assert.ok(
+    await exists(
+      join(
+        await git(linked, 'rev-parse', '--absolute-git-dir'),
+        'rebase-merge',
+        'head-name',
+      ),
+    ),
+  );
+
+  assert.deepEqual(await cleanUpMerge(checkout, pr, idle, { progress }), {
+    cleaned: false,
+    text: '#7 merged: switched to main, but feat/x is checked out, rebased or bisected in a worktree, so it stays.',
+  });
+
+  assert.equal(
+    await git(checkout, 'config', 'branch.feat/x.merge'),
+    'refs/heads/main',
+  );
+
+  assert.ok(await exists(file));
+});

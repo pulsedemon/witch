@@ -703,10 +703,10 @@ async function clean(
 
   const pulled = progress.detached ? moved : `${moved} and pulled`;
 
-  if (!progress.deleted) {
+  if (!progress.deleted?.length) {
     const stopped = stopping(pullRequest, signal);
 
-    if (progress.baseTracking) {
+    if (!progress.deleted && progress.baseTracking) {
       const { reason } = await checkBaseHead(
         git,
         pullRequest,
