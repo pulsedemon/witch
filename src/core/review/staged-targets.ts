@@ -2,6 +2,7 @@ import { isUtf8 } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { relative, resolve } from 'node:path';
 import { runCommand } from '../repository/command.js';
+import { quotedBytes } from '../repository/git-quoting.js';
 import { regular, reviewGitEnv } from './expanded-review.js';
 import { reviewWorker, type Texts } from './review.js';
 
@@ -37,29 +38,10 @@ const refused = (error: unknown) => {
   );
 };
 
-const escapes: Record<string, number> = {
-  a: 7,
-  b: 8,
-  t: 9,
-  n: 10,
-  v: 11,
-  f: 12,
-  r: 13,
-};
-
 /** a header line with Git's quoting of its paths undone; Git quotes a non-ASCII name unless `core.quotePath` is off. */
 const unquoted = (header: string) =>
   header.replace(/"((?:[^"\\]|\\.)*)"/g, (quoted, body: string) => {
-    const bytes = Buffer.concat(
-      [...body.matchAll(/\\([0-7]{3})|\\(.)|[^\\]+/g)].map(
-        ([part, octal, char]) =>
-          octal
-            ? Buffer.from([parseInt(octal, 8)])
-            : char
-              ? Buffer.from([escapes[char] ?? char.charCodeAt(0)])
-              : Buffer.from(part),
-      ),
-    );
+    const bytes = quotedBytes(body);
 
     return isUtf8(bytes) ? bytes.toString() : quoted;
   });
