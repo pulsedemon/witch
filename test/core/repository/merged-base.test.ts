@@ -304,3 +304,58 @@ ${answeringHead(origin)}`;
 
     assert.ok(await exists(plan));
   });
+
+test('a base-tracking branch deleted right after the read that follows a failed open pr lookup gets a retry', async () => {
+  const { checkout, other, root, tip, origin } = await baseTrackingMerge();
+  const failed = join(root, 'failed');
+  await merge(other, 'feat/x', true);
+
+  const gh = answeringHead(
+    origin,
+    'false\nmain\nfalse\n',
+    `if [ "$(git branch --show-current)" = main ]; then touch ${quote(failed)}; exit 1; else echo 0; fi`,
+  );
+
+  // the lookup's failure marks the next read of the branch, which the ref is deleted right after
+  const script = `if (existsSync(${JSON.stringify(failed)}) && args.includes('--quiet') && args.at(-1) === 'refs/heads/feat/x') {
+  require('node:fs').unlinkSync(${JSON.stringify(failed)});
+  const read = run(args);
+  run(['update-ref', '-d', 'refs/heads/feat/x'], 'ignore');
+  process.exit(read.status ?? 1);
+}`;
+
+  const result = await withGh(root, gh, () =>
+    withGit(root, ['refs/heads/feat/x'], script, () =>
+      cleanUpMerge(checkout, { ...pullRequest(tip), url }, idle),
+    ),
+  );
+
+  assert.equal(result, 'retry');
+});
+
+test('a base-tracking branch that becomes a dangling symbolic ref during a failed open pr lookup stays as one', async () => {
+  const { checkout, other, root, tip, origin } = await baseTrackingMerge();
+  await merge(other, 'feat/x', true);
+  const dangle = 'git symbolic-ref refs/heads/feat/x refs/heads/missing';
+
+  const gh = answeringHead(
+    origin,
+    'false\nmain\nfalse\n',
+    `if [ "$(git branch --show-current)" = main ]; then ${dangle}; exit 1; else echo 0; fi`,
+  );
+
+  assert.deepEqual(
+    await withGh(root, gh, () =>
+      cleanUpMerge(checkout, { ...pullRequest(tip), url }, idle),
+    ),
+    {
+      cleaned: false,
+      text: '#7 merged: switched to main, but feat/x is a symbolic ref, so it stays.',
+    },
+  );
+
+  assert.equal(
+    await git(checkout, 'symbolic-ref', 'refs/heads/feat/x'),
+    'refs/heads/missing',
+  );
+});

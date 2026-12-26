@@ -799,7 +799,7 @@ test('a new slot that cannot be looked at, or is gone, keeps the error it alread
   const { run: recorded } = recording();
 
   const run: Run = async (command, args, options) => {
-    if (args[0] !== 'ls-files' || options.cwd === main)
+    if (!args.includes('ls-files') || options.cwd === main)
       return recorded(command, args, options);
 
     if (options.cwd === slot(2)) await rm(slot(2), { recursive: true });
@@ -960,7 +960,7 @@ test('a failed check of the copies is reported and the slot still opens its tab'
   const { run: recorded, tabs } = recording();
 
   const run: Run = (command, args, options) =>
-    options.cwd === slot(1) && args[0] === 'ls-files'
+    options.cwd === slot(1) && args.includes('ls-files')
       ? Promise.reject(
           Object.assign(new Error('Command failed'), {
             code: 128,
