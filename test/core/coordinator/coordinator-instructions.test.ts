@@ -169,7 +169,7 @@ test("the fixed instructions use Witch's names for native skills, subagents and 
     const context = f.a.inputs.at(-1)!.context!;
 
     const mapping =
-      'Witch calls native skills spells, subagents familiars and background commands brews';
+      'Witch calls native skills spells, subagents familiars and background commands shown on their own brews';
 
     assert.ok(context.includes(mapping), context);
     assert.ok(context.includes('source=<file or spell>'), context);

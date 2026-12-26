@@ -29,6 +29,7 @@ import type { TaskStatus } from '../agents/types.js';
 import { interruptibleRead } from '../core/review/review-files.js';
 import { errorMessage } from '../errors.js';
 import type { ControlBinding } from '../persistence/control.js';
+import { usageWaitMs } from '../persistence/control-window.js';
 import { elapsed } from '../ui/status/elapsed.js';
 import {
   closeReport,
@@ -126,8 +127,6 @@ const localStep = z.object({
     .optional()
     .catch(undefined),
 });
-
-const usageWaitMs = 500;
 
 export const opencodeArguments = (args: readonly string[]) =>
   providerArguments(openrouter, args);

@@ -232,7 +232,9 @@ test('a running turn, a native run, a running brew and memory recovery each refu
     },
   });
 
-  await refuses(/It has running familiars or brews\. Stop them there/);
+  await refuses(
+    /It has running familiars or background commands\. Wait for them to finish or stop them there/,
+  );
 
   emit({
     type: 'command',

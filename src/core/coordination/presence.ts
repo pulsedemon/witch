@@ -137,7 +137,12 @@ export class PresencePublisher {
   /** routing reads current state before the coalesced presence write reaches disk. */
   record(active: Activation): SessionPresence {
     const state = this.host.state();
-    const { familiars, brews } = taskActivity(state);
+
+    // peers see the live count: a command in familiar exit grace still runs
+    const { familiars, brews } = taskActivity(
+      state && { ...state, exitingFamiliars: undefined },
+    );
+
     const { id, title, cwd, agent } = active.conversation;
     const branch = this.host.branch();
     const nativeRunning = state?.nativeRunning ?? false;

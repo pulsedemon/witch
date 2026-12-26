@@ -19,7 +19,7 @@ import { errorMessage, Refusal } from '../errors.js';
 import { endActivity, type Activity } from './activity.js';
 import {
   runningOnItsOwn,
-  taskActivity,
+  liveBackground,
 } from './coordination/coordination-state.js';
 import {
   handoff,
@@ -245,7 +245,7 @@ export class RuntimeSwitch {
     return (
       snapshot.nativeRunning ||
       (!session?.closed && session?.backgroundActive === true) ||
-      taskActivity(snapshot).running
+      liveBackground(snapshot)
     );
   }
 
@@ -488,7 +488,7 @@ export class RuntimeSwitch {
       snapshot.requests.length ||
       (phase &&
       ((own && snapshot.phase === 'running') || runningOnItsOwn(snapshot))
-        ? taskActivity(snapshot).running ||
+        ? liveBackground(snapshot) ||
           (conversation.agent !== 'codex' && host.session()?.backgroundActive)
         : this.backgroundBusy)
     )

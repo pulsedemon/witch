@@ -10,6 +10,7 @@ import {
   controlRequestSchema,
 } from '../../src/persistence/control.js';
 import type * as Control from '../../src/persistence/control.js';
+import type * as ControlWindow from '../../src/persistence/control-window.js';
 import type {
   ControlBinding,
   ControlOutcome,
@@ -20,7 +21,8 @@ import { readJson, writeJson } from '../../src/persistence/json.js';
 import { binding } from '../fixtures/control-host.js';
 import { settled, within } from '../fixtures/within.js';
 
-vi.mock('../../src/persistence/control-window.js', () => ({
+vi.mock('../../src/persistence/control-window.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof ControlWindow>()),
   controlWindow: 1000,
 }));
 

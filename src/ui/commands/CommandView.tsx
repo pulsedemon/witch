@@ -616,7 +616,7 @@ export function useCommandViews({
 }
 
 /**
- * the running brews and familiars a restart stops, each with what identifies its run: a brew's snapshot entry, which a
+ * the running commands and familiars a restart stops, each with what identifies its run: a background command's snapshot entry, which a
  * replacement under the same id never shares, and a familiar's start row.
  */
 function stoppedByRestart({
@@ -626,7 +626,7 @@ function stoppedByRestart({
   return [
     ...backgroundCommands.map((brew) => ({
       run: brew,
-      label: `brew ${oneLine(brew.description)}`,
+      label: `background command ${oneLine(brew.description)}`,
     })),
     ...subagents
       .filter(({ status }) => status === 'running')
@@ -660,7 +660,7 @@ function restartWarningLines(
     ...stopping.map(({ run, label }) => ({ text: `  ${label}`, run })),
     { text: '' },
     {
-      text: 'To go ahead, close this page and run /restart again. It warns again for a brew or familiar this page has not shown.',
+      text: 'To go ahead, close this page and run /restart again. It warns again for a background command or familiar this page has not shown.',
     },
     ...(dropped.length
       ? [

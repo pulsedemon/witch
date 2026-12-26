@@ -6,7 +6,7 @@ import type {
   Verify,
 } from '../../persistence/coordination.js';
 import type { Activation } from './activation.js';
-import { taskActivity, taskReference } from './coordination-state.js';
+import { liveBackground, taskReference } from './coordination-state.js';
 import type {
   ClaimInput,
   TaskClaim,
@@ -62,8 +62,8 @@ export function transferRefusal(
   if (state.nativeRunning)
     return 'It is running on its own. Wait for it to go idle, then run /task take again.';
 
-  if (taskActivity(state).running)
-    return 'It has running familiars or brews. Stop them there, then run /task take again.';
+  if (liveBackground(state))
+    return 'It has running familiars or background commands. Wait for them to finish or stop them there, then run /task take again.';
 
   const runtime = state.native?.agent ?? state.conversation?.agent;
   const account = runtime ? state.accounts[runtime] : undefined;

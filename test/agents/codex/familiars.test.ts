@@ -344,7 +344,7 @@ test('a split registration marker and a live native handle are both required bef
   }
 });
 
-test('a command listed after its familiar registered shows as that familiar, then as a brew once the familiar ends', async () => {
+test('a command listed after its familiar registered shows as that familiar, and stays hidden during its exit grace', async () => {
   const f = await reportedFixture();
 
   /** the familiars and brews the core counts for the events so far. */
@@ -395,7 +395,7 @@ test('a command listed after its familiar registered shows as that familiar, the
       [['running', [`claude-familiar/${f.run}`]]],
     );
 
-    assert.deepEqual(activity(), { familiars: 1, brews: 0, running: true });
+    assert.deepEqual(activity(), { familiars: 1, brews: 0 });
 
     await f.session.familiar!.report(
       {
@@ -419,7 +419,7 @@ test('a command listed after its familiar registered shows as that familiar, the
       Date.now() + 5000,
     );
 
-    assert.deepEqual(activity(), { familiars: 0, brews: 1, running: true });
+    assert.deepEqual(activity(), { familiars: 0, brews: 0 });
     await f.list(2);
   } finally {
     await f.session.close();
