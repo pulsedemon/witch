@@ -1119,8 +1119,6 @@ async function cleanLeft(
     return keepBranch(pullRequest, `${branch} was recreated`);
 
   if (progress.deleted) {
-    if (status.branch === branch) return held;
-
     if (await blocked()) return;
 
     const kept = await keepReplacement(git, pullRequest, progress).catch(
@@ -1128,6 +1126,12 @@ async function cleanLeft(
     );
 
     if (kept) return kept;
+
+    status = await look();
+
+    if (changed(status)) return 'edited';
+
+    if (status.branch === branch) return held;
   }
 
   if (!progress.deleted) {
