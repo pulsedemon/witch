@@ -1,6 +1,14 @@
-import { mkdir, readFile, rename, rm } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import {
+  lstat,
+  mkdir,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { join } from 'node:path';
-import { errorMessage } from '../../errors.js';
+import { errorMessage, failureOf } from '../../errors.js';
 import { unlessGone } from '../../persistence/json.js';
 import type { Run } from './repository.js';
 
@@ -18,7 +26,7 @@ export async function installedLockfile(
   return installed === wanted ? 'current' : 'stale';
 }
 
-// verbatim links stay relative, so the clone's packages resolve inside the clone. a copy would rewrite them into the live tree.
+// without verbatimSymlinks, cpSync rewrites relative links to point into the live tree.
 const cloneModules =
   "const fs = require('node:fs'); fs.cpSync(process.argv[1], process.argv[2], { recursive: true, verbatimSymlinks: true, mode: fs.constants.COPYFILE_FICLONE });";
 
@@ -40,6 +48,8 @@ function explain(error: unknown): Error {
   );
 }
 
+export class RetainedBackup extends Error {}
+
 /**
  * installs the commit's dependencies on a clone of `node_modules` in a copy of the commit, then swaps the clone in, so a
  * failed install leaves the checkout as it was. it installs only when `node_modules` was installed from another lockfile.
@@ -51,54 +61,124 @@ export async function installIsolated(
     install,
     run,
     signal,
+    notice,
   }: {
     stage: (directory: string) => Promise<void>;
     install: (cwd: string) => Promise<unknown>;
     run: Run;
     signal?: AbortSignal;
+    notice?(text: string): void;
   },
 ): Promise<void> {
   const directory = join(root, 'dist.install');
   const source = join(directory, 'source');
   const modules = join(root, 'node_modules');
-  // a stopped or killed attempt leaves its copy here
-  await rm(directory, { recursive: true, force: true });
+  const previous = join(directory, 'previous');
+  const staged = join(source, 'node_modules');
+  const identity = join(directory, 'staged-id');
+
+  async function cleanup() {
+    const entry = await unlessGone(lstat(directory));
+
+    const backup = entry?.isDirectory()
+      ? await unlessGone(lstat(previous, { bigint: true }))
+      : undefined;
+
+    signal?.throwIfAborted();
+
+    if (backup) {
+      const expected = await unlessGone(readFile(identity, 'utf8'));
+      const live = await unlessGone(lstat(modules, { bigint: true }));
+
+      // older builds left no record. keep their backup when the staged tree has moved.
+      if (
+        expected === undefined &&
+        live?.isDirectory() &&
+        !(await unlessGone(lstat(staged)))
+      ) {
+        signal?.throwIfAborted();
+        await rename(previous, join(root, `dist.previous-${randomUUID()}`));
+      } else {
+        // older builds can also stop between renames, before the staged tree moves.
+        const interruptedLegacy =
+          !live && expected === undefined && backup.isDirectory();
+
+        const candidate =
+          live ?? (await unlessGone(lstat(staged, { bigint: true })));
+
+        signal?.throwIfAborted();
+
+        if (
+          !candidate?.isDirectory() ||
+          candidate.dev !== backup.dev ||
+          (!interruptedLegacy && String(candidate.ino) !== expected)
+        )
+          throw new RetainedBackup(
+            `the previous node_modules is still at ${previous}. Move it out of dist.install before retrying.`,
+          );
+
+        if (live) {
+          // a partial removal must leave the publication record until the backup is gone.
+          await rm(previous, { recursive: true, force: true });
+        } else {
+          await rename(previous, modules).catch((error: unknown) => {
+            throw new RetainedBackup(errorMessage(error), { cause: error });
+          });
+        }
+      }
+    }
+
+    await rm(directory, { recursive: true, force: true });
+  }
+
+  await cleanup().catch((error: unknown) => {
+    throw signal?.aborted ? signal.reason : error;
+  });
 
   if ((await installedLockfile(root)) !== 'stale') return;
+
+  let rollbackFailure: string | undefined;
 
   try {
     await mkdir(directory);
     await stage(source);
 
-    await run(
-      process.execPath,
-      ['-e', cloneModules, modules, join(source, 'node_modules')],
-      { cwd: root, timeout: 300_000, ...(signal ? { signal } : {}) },
-    );
+    await run(process.execPath, ['-e', cloneModules, modules, staged], {
+      cwd: root,
+      timeout: 300_000,
+      ...(signal ? { signal } : {}),
+    });
 
     await install(source).catch((error: unknown) => {
       throw explain(error);
     });
 
+    // rename preserves the inode. compare devices only within one mount, since remounts can renumber them.
+    const { ino } = await lstat(staged, { bigint: true });
+    await writeFile(identity, String(ino));
     signal?.throwIfAborted();
-    const previous = join(directory, 'previous');
     await rename(modules, previous);
 
-    // finally deletes `previous`, so the old tree goes back first
-    await rename(join(source, 'node_modules'), modules).catch(
-      async (error: unknown) => {
-        await rename(previous, modules);
+    try {
+      await rename(staged, modules);
+    } catch (error) {
+      rollbackFailure = await failureOf(rename(previous, modules));
 
-        throw error;
-      },
-    );
+      if (rollbackFailure === undefined) throw error;
+
+      const message = `the node_modules swap failed: ${errorMessage(error)}\nRollback failed: ${rollbackFailure}\nThe previous node_modules is at ${previous}.`;
+
+      if (signal?.aborted) notice?.(message);
+
+      throw new RetainedBackup(message, { cause: error });
+    }
+
+    signal?.throwIfAborted();
   } catch (error) {
     throw signal?.aborted ? signal.reason : error;
   } finally {
     // the next attempt removes what a stop leaves, and reports it if it can't
-    if (!signal?.aborted)
-      await rm(directory, { recursive: true, force: true }).catch(
-        () => undefined,
-      );
+    if (!signal?.aborted && rollbackFailure === undefined)
+      await cleanup().catch(() => undefined);
   }
 }
