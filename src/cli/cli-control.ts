@@ -534,6 +534,12 @@ export function parseCommand(args = process.argv.slice(2)) {
   if (values.recommend === undefined && values['runner-up'])
     throw new Error('--runner-up requires --recommend.');
 
+  if (
+    (values.claim !== undefined || values.recommend !== undefined) &&
+    !values.summary?.trim()
+  )
+    throw new Error('--claim and --recommend require a nonblank --summary.');
+
   const asking = values.ask !== undefined || values.answer !== undefined;
 
   if ((values.phase !== undefined) !== (values['phase-turn'] !== undefined))

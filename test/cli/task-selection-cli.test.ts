@@ -785,12 +785,18 @@ test('selection commands validate bindings and action-specific arguments before 
     /Rank at most 30 runners-up/,
   );
 
+  for (const args of [
+    ['--claim', 'task:x'],
+    ['--claim', 'task:x', '--summary', ' '],
+    ['--recommend', 'task:x', '--selection', ticket],
+  ])
+    assert.throws(() => action(args), /require a nonblank --summary/);
+
   for (const invalid of [
     ['--select-next', ''],
     ['--select-next', turn, '--peers'],
     ['--select-next', turn, '--claim', 'task:x'],
     ['--recommend', 'task:x', '--summary', 'X'],
-    ['--recommend', 'task:x', '--selection', ticket],
     ['--claim', 'task:x', '--summary', 'X', '--selection', ticket],
     ['--cancel-selection', ticket, '--summary', 'X'],
     ['--select-next', turn, '--state-dir', '/other'],
