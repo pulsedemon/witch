@@ -399,6 +399,140 @@ for (const elsewhere of [false, true])
     assert.equal(await exists(plan), false);
   });
 
+test('base-tracking cleanup retries a failed open pr lookup and finishes when no prs remain', async () => {
+  const { checkout, other, root, tip, origin } = await baseTrackingMerge();
+  const plan = join(plans(checkout), 'x.md');
+  await write(plan, 'git switch -c feat/x\n');
+  await merge(other, 'feat/x', true);
+  const progress: MergeCleanup = {};
+
+  const run = () =>
+    cleanUpMerge(checkout, { ...pullRequest(tip), url }, idle, { progress });
+
+  const policy = 'false\nmain\nfalse\n';
+
+  assert.equal(
+    await withGh(root, answeringHead(origin, policy, 'exit 1'), run),
+    'retry',
+  );
+
+  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+  assert.ok(await exists(plan));
+  const result = await withGh(root, answeringHead(origin, policy), run);
+  assert.ok(typeof result === 'object' && result.cleaned);
+  assert.deepEqual(await branches(checkout), ['main']);
+  assert.equal(await exists(plan), false);
+});
+
+test('a branch tracking the base stays when its head has another open pr', async () => {
+  const { checkout, other, root, tip, origin } = await baseTrackingMerge();
+  const plan = join(plans(checkout), 'x.md');
+  await write(plan, 'git switch -c feat/x\n');
+  await merge(other, 'feat/x', true);
+
+  const result = await withGh(
+    root,
+    answeringHead(origin, undefined, 'echo 1'),
+    () => cleanUpMerge(checkout, { ...pullRequest(tip), url }, idle),
+  );
+
+  assert.deepEqual(result, {
+    cleaned: false,
+    text: '#7 merged, but feat/x still heads an open pull request, so it stays.',
+  });
+
+  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+  assert.ok(await exists(plan));
+});
+
+for (const left of [0, 1, 'first', 'last'] as const)
+  for (const recreated of [false, true])
+    test(`a base-tracking branch deleted during the ${typeof left === 'string' ? `${left} open pr lookup from main with GIT_CONFIG redirected` : `open pr lookup after switching (${left} open)`} ${recreated ? 'and recreated keeps its plan' : 'loses its plan'}`, async () => {
+      const { checkout, other, root, tip, origin } = await baseTrackingMerge();
+      const switched = typeof left === 'number';
+      const progress: MergeCleanup = {};
+      const ref = 'refs/heads/feat/x';
+      const pr = { ...pullRequest(tip), url };
+      const plan = join(plans(checkout), 'x.md');
+      const lookups = quote(join(root, 'lookups'));
+      await write(plan, 'git switch -c feat/x\n');
+      await merge(other, 'feat/x', true);
+
+      if (!switched) await git(checkout, 'switch', 'main');
+
+      const deleted = !switched
+        ? `n=$(($(cat ${lookups} 2>/dev/null || echo 0) + 1)); echo $n > ${lookups}; if [ $n = ${left === 'first' ? 1 : 2} ]; then git update-ref -d refs/heads/feat/x && echo ${left === 'first' ? 0 : 1}; else echo 0; fi`
+        : `if [ "$(git branch --show-current)" = main ]; then git update-ref -d refs/heads/feat/x && echo ${left}; else echo 0; fi`;
+
+      const blocked = async () => {
+        if (recreated) await git(checkout, 'update-ref', ref, tip);
+
+        return false;
+      };
+
+      if (!switched) vi.stubEnv('GIT_CONFIG', '/dev/null');
+
+      const gh = answeringHead(origin, 'false\nmain\nfalse\n', deleted);
+
+      const result = await withGh(root, gh, () =>
+        cleanUpMerge(checkout, pr, blocked, { progress }),
+      ).finally(() => vi.unstubAllEnvs());
+
+      const lost = !switched
+        ? '#7 merged: stayed on main and pulled. feat/x was already gone; removed plan x.md.'
+        : '#7 merged: switched to main and pulled, deleted branch feat/x, and plan x.md.';
+
+      if (recreated) {
+        const text = !switched
+          ? '#7 merged, but feat/x was recreated, so it stays.'
+          : '#7 merged: switched to main, but feat/x was recreated, so it stays.';
+
+        assert.deepEqual(result, { cleaned: false, text });
+        const resume = () => cleanUpMerge(checkout, pr, idle, { progress });
+
+        if (switched) assert.deepEqual(await resume(), result);
+
+        assert.equal(await git(checkout, 'rev-parse', ref), tip);
+      } else {
+        assert.deepEqual(result, { cleaned: true, text: lost });
+        assert.deepEqual(await branches(checkout), ['main']);
+      }
+
+      assert.equal(await exists(plan), recreated);
+
+      assert.equal(
+        await git(checkout, 'config', 'branch.feat/x.merge').catch(() => ''),
+        recreated ? 'refs/heads/main' : '',
+      );
+    });
+
+test('a base-tracking branch stays when its remote moves during the last open pr lookup', async () => {
+  const { checkout, other, root, tip, origin } = await baseTrackingMerge();
+  const plan = join(plans(checkout), 'x.md');
+  await write(plan, 'git switch -c feat/x\n');
+  await merge(other, 'feat/x', true);
+  const base = await git(origin, 'rev-parse', 'main');
+  const push = `git --git-dir ${quote(origin)} update-ref refs/heads/feat/x ${base}`;
+
+  const result = await withGh(
+    root,
+    answeringHead(
+      origin,
+      undefined,
+      `if [ "$(git branch --show-current)" = main ]; then ${push}; fi; echo 0`,
+    ),
+    () => cleanUpMerge(checkout, { ...pullRequest(tip), url }, idle),
+  );
+
+  assert.deepEqual(result, {
+    cleaned: false,
+    text: "#7 merged: switched to main, but feat/x's remote branch has changed since, so it stays.",
+  });
+
+  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+  assert.ok(await exists(plan));
+});
+
 test('with GIT_CONFIG redirected, cleanup deletes a base-tracking head and its config section, and the post-checkout hook keeps the variable', async (t) => {
   // the fixture's git inherits GIT_CONFIG, which would send the setup's writes and the final read elsewhere
   vi.stubEnv('GIT_CONFIG', undefined);
@@ -485,7 +619,7 @@ for (const change of ['remote head', 'worktree'] as const)
     const action =
       change === 'remote head'
         ? `git --git-dir ${quote(origin)} update-ref refs/heads/feat/x ${base}`
-        : `git worktree add ${quote(holder)} feat/x`;
+        : `[ -e ${quote(holder)} ] || git worktree add ${quote(holder)} feat/x`;
 
     const result = await withGh(
       root,

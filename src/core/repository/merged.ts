@@ -38,6 +38,8 @@ import {
   deleting,
   headRetention,
   keepsBaseTracking,
+  keepBranch,
+  keepReplacement,
   canPrune,
   sharedHeadProblem,
   RetryHeadLookup,
@@ -287,13 +289,13 @@ const arrived = (
 /**
  * what a merged pull request leaves in the checkout at `cwd`: switches to the base and brings it up to date, or detaches
  * at the base's remote branch in a linked worktree, while the base is held, rebased or bisected in one, or while it is
- * symbolic. it deletes the branch and its gitignored plans with their gitignored ledgers, and prunes unused merged
- * branches with gone upstreams. when the repository retains its own merged heads, it also prunes branches at their own
- * upstream tip on the head's remote, excluding the base and default branch. a checkout that left the branch stays where
- * it is: it loses the branch with its config and plans, and on the base it is fast-forwarded. returns a sentence saying
- * what it did, and whether it deleted the merged branch or moved the checkout or the base, `'edited'` when a status read
- * between its steps finds tracked changes, `'changed'` when the checkout moved during the cleanup, went back onto the
- * branch or left its recorded switch, or nothing when another Witch is updating it or `blocked` says one is working in it.
+ * symbolic. it deletes the branch and its gitignored plans with their gitignored ledgers unless GitHub reports the
+ * branch as an open pr's head, and prunes unused merged branches with gone upstreams. when the repository retains its
+ * own merged heads, it also prunes branches at their own upstream tip on the head's remote, excluding the base, the
+ * default branch and open pr heads. a checkout that left the branch stays where it is and fast-forwards if on the base.
+ * returns a sentence saying what it did, with `cleaned` false when the branch stays and otherwise whether it deleted the
+ * merged branch or moved the checkout or the base, `'edited'` for tracked edits, `'changed'` for checkout changes,
+ * `'retry'` for deferred checks, or nothing when cleanup has to wait.
  */
 export async function cleanUpMerge(
   cwd: string,
@@ -405,7 +407,8 @@ export async function cleanUpMerge(
 const failing =
   (did: string, signal?: AbortSignal) =>
   (error: unknown): never => {
-    if (error === signal?.reason) throw error;
+    if (error === signal?.reason || error instanceof RetryHeadLookup)
+      throw error;
 
     throw new Error(`${did}: ${errorMessage(error).trim()}`, { cause: error });
   };
@@ -579,23 +582,6 @@ function staying(
   return undefined;
 }
 
-function keepBranch(
-  { number, base }: PullRequest,
-  why: string,
-  progress?: MergeCleanup,
-): { text: string; cleaned: false } {
-  const moved = progress?.moved
-    ? progress.detached
-      ? `: detached at ${progress.detached}`
-      : `: switched to ${base}`
-    : '';
-
-  return {
-    text: `#${number} merged${moved}, but ${why}, so it stays.`,
-    cleaned: false,
-  };
-}
-
 /**
  * removes the merged branch's config section and its plans. returns the plans it removed, named, and what stayed with
  * the reason. `did` opens the error for a config it couldn't read or plans it couldn't locate.
@@ -717,19 +703,20 @@ async function clean(
 
   const pulled = progress.detached ? moved : `${moved} and pulled`;
 
-  if (!progress.deleted) {
+  if (!progress.deleted?.length) {
     const stopped = stopping(pullRequest, signal);
 
-    if (progress.baseTracking) {
-      const remote = await checkBaseHead(
+    if (!progress.deleted && progress.baseTracking) {
+      const { reason } = await checkBaseHead(
         git,
         pullRequest,
         progress,
         signal,
       ).catch(stopped);
 
-      if (remote.reason)
-        return keepBranch(pullRequest, remote.reason, progress);
+      // remember the absence across a deferral at the peer check
+      if (reason === null) progress.deleted = [];
+      else if (reason) return keepBranch(pullRequest, reason, progress);
 
       if (await blocked()) return;
     }
@@ -763,14 +750,20 @@ async function clean(
 
         if (reason) return keepBranch(pullRequest, reason, progress);
       }
-
-      progress.deleted = [branch];
     } catch (error) {
       failing(
         `#${number} merged: ${moved}, but ${branch} wasn't deleted`,
         signal,
       )(error);
     }
+
+  if (!progress.deleted?.length) {
+    const kept = await keepReplacement(git, pullRequest, progress);
+
+    if (kept) return kept;
+
+    progress.deleted = [branch];
+  }
 
   const { plans, kept } = await removeLeftovers(
     git,
@@ -868,10 +861,7 @@ async function resumeCheck(
 
     if (here && progress.pull) reconcilePull(progress.pull, head);
 
-    if (
-      progress.deleted?.includes(branch) &&
-      (await branchPresent(git, branch))
-    )
+    if (progress.deleted?.length && (await branchPresent(git, branch)))
       return 'changed';
   }
 }
@@ -942,7 +932,16 @@ async function leaveBranch(
     signal,
   );
 
+  // a lookup that saw the checked-out branch gone hands cleanup to a run off it, which keeps one recreated since
+  const handOff = () => {
+    progress.deleted = [];
+
+    return 'blocked' as const;
+  };
+
   const problem = 'baseTracking' in remote ? remote.reason : remote.problem;
+
+  if (problem === null) return handOff();
 
   if (problem) return keepBranch(pullRequest, problem);
 
@@ -976,6 +975,8 @@ async function leaveBranch(
     remote = await checkBaseHead(git, pullRequest, progress, signal).catch(
       stopped,
     );
+
+  if ('baseTracking' in remote && remote.reason === null) return handOff();
 
   // after the fetch, which can be slow: the watch's status is seconds old, and a newer commit would go with the branch
   const status = await read(git).catch(stopped);
@@ -1060,11 +1061,7 @@ async function leaveBranch(
   progress.moved = true;
 }
 
-/**
- * the cleanup for a checkout that left the merged branch. it deletes the branch with its config and plans, fast-forwards
- * a checkout on the base and never moves the checkout. every run starts from the top: `progress.deleted` alone records
- * what became of the branch, so one recreated afterwards stays.
- */
+/** retries start from the top, so progress.deleted must distinguish a recreated branch from the original. */
 async function cleanLeft(
   git: Git,
   { gitDir, top }: CheckoutLock,
@@ -1119,12 +1116,23 @@ async function cleanLeft(
     progress.deleted ??= [];
   // 'changed' would rerun this on every repository publish and keep the pull request on the status line
   else if (progress.deleted)
-    return {
-      text: `#${number} merged, but ${branch} was recreated, so it stays.`,
-      cleaned: false,
-    };
+    return keepBranch(pullRequest, `${branch} was recreated`);
 
-  if (progress.deleted && (await blocked())) return;
+  if (progress.deleted) {
+    if (await blocked()) return;
+
+    const kept = await keepReplacement(git, pullRequest, progress).catch(
+      stopped,
+    );
+
+    if (kept) return kept;
+
+    status = await look();
+
+    if (changed(status)) return 'edited';
+
+    if (status.branch === branch) return held;
+  }
 
   if (!progress.deleted) {
     // the checkout is still the branch's while it rebases or bisects it, so its cleanup waits for it to come back
@@ -1146,13 +1154,19 @@ async function cleanLeft(
       name && name !== '.' ? name : undefined,
     );
 
+    // an absence a lookup saw is recorded before each peer check, so a branch recreated since stays
+    if ('baseTracking' in remote && remote.reason === null)
+      progress.deleted = [];
+
     // again: a turn that started during the fetch changes nothing the status shows
     if (await blocked()) return undefined;
 
-    if ('baseTracking' in remote && !remote.reason) {
+    if (!progress.deleted && 'baseTracking' in remote && !remote.reason) {
       remote = await checkBaseHead(git, pullRequest, progress, signal).catch(
         stopped,
       );
+
+      if (remote.reason === null) progress.deleted = [];
 
       if (await blocked()) return undefined;
     }
@@ -1169,7 +1183,9 @@ async function cleanLeft(
       return keepBranch(pullRequest, `${branch} is a symbolic ref`);
 
     if (tip) {
-      const stays = staying(pullRequest, tip, remote);
+      const stays = progress.deleted
+        ? keepBranch(pullRequest, `${branch} was recreated`)
+        : staying(pullRequest, tip, remote);
 
       if (stays) return stays;
 
@@ -1465,35 +1481,19 @@ async function recordPruned(
 ): Promise<void> {
   if (!progress.deleted!.includes(name)) progress.deleted!.push(name);
 
-  if (retained) await removePrunedConfig(git, name, progress.failures!, signal);
-  else
-    try {
-      if (await hasBranchConfig(git, name))
-        await git('config', '--remove-section', `branch.${name}`);
-    } catch (error) {
-      if (error === signal?.reason) throw error;
-
-      progress.configured!.push(`branch.${name}`);
-    }
-
-  progress.pruned!.push(name);
-  delete progress.pruning;
-}
-
-async function removePrunedConfig(
-  git: Git,
-  name: string,
-  failures: string[],
-  signal?: AbortSignal,
-): Promise<void> {
   try {
     if (await hasBranchConfig(git, name))
       await git('config', '--remove-section', `branch.${name}`);
   } catch (error) {
     if (error === signal?.reason) throw error;
 
-    failures.push(
-      `config section branch.${name} stayed: ${errorMessage(error).trim()}`,
-    );
+    if (retained)
+      progress.failures!.push(
+        `config section branch.${name} stayed: ${errorMessage(error).trim()}`,
+      );
+    else progress.configured!.push(`branch.${name}`);
   }
+
+  progress.pruned!.push(name);
+  delete progress.pruning;
 }
