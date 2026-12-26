@@ -514,6 +514,12 @@ export function parseCommand(args = process.argv.slice(2)) {
   )
     throw new Error('--summary and --alias require --claim or --recommend.');
 
+  if (
+    (values.claim !== undefined || values.recommend !== undefined) &&
+    !values.summary?.trim()
+  )
+    throw new Error('--claim and --recommend require a nonblank --summary.');
+
   if (values.recommend !== undefined && !values.selection)
     throw new Error('--recommend requires --selection.');
 
