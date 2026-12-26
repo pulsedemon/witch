@@ -22,11 +22,7 @@ export function peerTitle(peer: CoordinationSnapshot['peers'][number]): string {
   const issue = claim?.references.find((value) => githubReference(value));
 
   return claim && issue
-    ? hyperlink(
-        title,
-        referenceInput(issue, claim.owner.project),
-        peer.presence.cwd,
-      )
+    ? hyperlink(title, referenceInput(issue), peer.presence.cwd)
     : title;
 }
 
@@ -52,7 +48,7 @@ function claimText(claim: TaskClaim): string {
       return issue
         ? hyperlink(
             `${issue.repository}#${issue.number}`,
-            referenceInput(reference, claim.owner.project),
+            referenceInput(reference),
             '/',
           )
         : oneLine(referenceLabel(reference, claim.owner.project));

@@ -803,6 +803,98 @@ test('selection commands validate bindings and action-specific arguments before 
   );
 });
 
+test('reference arguments go to the host as URLs, which a Witch running an earlier build accepts', () => {
+  const claim = randomUUID(),
+    ticket = randomUUID();
+
+  const binding = [
+    '--control-dir',
+    '/private/control',
+    '--control-conversation',
+    'conversation',
+    '--control-activation',
+    randomUUID(),
+  ];
+
+  const action = (args: string[]) =>
+    parseCommand([...binding, ...args]).control!.action;
+
+  assert.deepEqual(
+    action([
+      '--claim',
+      'https://github.com/acme/queue/pull/9',
+      '--opened-pr',
+      '--pr-work',
+      'github:acme/queue#7',
+      '--summary',
+      'Pull request 9',
+      '--alias',
+      'github:acme/queue#8',
+      '--alias',
+      'task:notes',
+    ]),
+    {
+      kind: 'claim',
+      openedPr: true,
+      prWork: issue(7),
+      withClaim: undefined,
+      input: {
+        reference: 'https://github.com/acme/queue/pull/9',
+        summary: 'Pull request 9',
+        aliases: [issue(8), 'task:notes'],
+      },
+    },
+  );
+
+  assert.deepEqual(
+    action([
+      '--claim',
+      'github:acme/queue#10',
+      '--with-claim',
+      'github:acme/queue#6',
+      '--summary',
+      'Issue 10',
+    ]),
+    {
+      kind: 'claim',
+      openedPr: undefined,
+      prWork: undefined,
+      withClaim: issue(6),
+      input: { reference: issue(10), summary: 'Issue 10', aliases: undefined },
+    },
+  );
+
+  assert.deepEqual(
+    action([
+      '--recommend',
+      'github:acme/queue#17',
+      '--selection',
+      ticket,
+      '--summary',
+      'Issue 17',
+      '--alias',
+      'github:acme/queue#16',
+      '--runner-up',
+      'github:acme/queue#18',
+    ]),
+    {
+      kind: 'recommend',
+      selection: ticket,
+      input: {
+        reference: issue(17),
+        summary: 'Issue 17',
+        aliases: [issue(16)],
+      },
+      runnersUp: [issue(18)],
+    },
+  );
+
+  assert.deepEqual(
+    action(['--release', claim, '--reference', 'github:acme/queue#5']),
+    { kind: 'release-references', claim, references: [issue(5)] },
+  );
+});
+
 test('peer request commands pair --message with --ask or --answer', () => {
   const claim = randomUUID(),
     request = randomUUID();
