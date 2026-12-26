@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { errorMessage } from '../../errors.js';
 import { replaceFile, unlessGone } from '../../persistence/json.js';
 import {
+  branchPresent,
   CheckoutBusy,
   changed,
   fastForward,
@@ -131,22 +132,23 @@ async function removeInterruptedWrites(directory: string, pending: string) {
 }
 
 /**
- * removes other bases' records whose pull request's repository no longer has the base. a record without its pull
- * request's URL names no repository to ask, so it stays.
+ * removes records whose pull request's repository no longer has their base and that no local branch of that name can
+ * bring due. a record without its pull request's URL names no repository to ask, so it stays. a record whose check
+ * fails stays too, and the pass rejects with the first failure once the other records are checked.
  */
-async function clearDeleted(
-  run: Run,
-  git: Git,
-  directory: string,
-  own: string,
+export async function clearDeletedBases(
+  root: string,
+  run: Run = runCommand,
   signal?: AbortSignal,
 ) {
-  const absent: { path: string; base: string; generation: string }[] = [];
+  const directory = await gitDirectory(root, signal);
+  let failed: unknown;
 
   for (const entry of await readdir(directory, { withFileTypes: true })) {
+    signal?.throwIfAborted();
     const path = join(directory, entry.name);
 
-    if (!entry.isFile() || !pendingRecord(entry.name) || path === own) continue;
+    if (!entry.isFile() || !pendingRecord(entry.name)) continue;
 
     const generation = await unlessGone(readFile(path, 'utf8'));
 
@@ -157,33 +159,45 @@ async function clearDeleted(
     // Witch names each record after its base, so any other file sharing the prefix isn't one
     if (!base || !url || pendingFile(directory, base) !== path) continue;
 
-    if ((await onGitHub(run, git.cwd, { url }, base, signal)) === false)
-      absent.push({ path, base, generation });
+    try {
+      if ((await onGitHub(run, root, { url }, base, signal)) !== false)
+        continue;
+
+      signal?.throwIfAborted();
+      // a busy admission leaves the record for a later pass
+      const lock = await tryRebuildAdmission(directory);
+
+      if (!lock) continue;
+
+      try {
+        // a fresh request waits 5 s for admission, so the branch read under it gets 1 s
+        const git = gitIn(
+          root,
+          AbortSignal.any([
+            ...(signal ? [signal] : []),
+            AbortSignal.timeout(1000),
+          ]),
+        );
+
+        // a newer request or a local branch made during the lookup can still come due
+        if (
+          (await unlessGone(readFile(path, 'utf8'))) === generation &&
+          !(await branchPresent(git, base))
+        ) {
+          signal?.throwIfAborted();
+          await rm(path, { force: true });
+        }
+      } finally {
+        await lock.close();
+      }
+    } catch (error) {
+      if (signal?.aborted) throw error;
+
+      failed ??= error;
+    }
   }
 
-  if (!absent.length) return;
-
-  // a busy admission leaves the records for a later rebuild
-  const lock = await tryRebuildAdmission(directory);
-
-  if (!lock) return;
-
-  try {
-    // a newer request or a local branch, made during the lookup, can still come due
-    for (const { path, base, generation } of absent)
-      if (
-        (await unlessGone(readFile(path, 'utf8'))) === generation &&
-        !(await unlessExit1(
-          git('show-ref', '--verify', '--quiet', `refs/heads/${base}`).then(
-            () => true,
-          ),
-          false,
-        ))
-      )
-        await rm(path, { force: true });
-  } finally {
-    await lock.close();
-  }
+  if (failed !== undefined) throw failed;
 }
 
 /** an ordinary checkout with nothing pending needs no git command. */
@@ -384,7 +398,6 @@ export async function refreshInstall(
 
   const current = () => unlessGone(readFile(pending, 'utf8'));
   let settled = false;
-  let rebuilt = false;
 
   const outcome = await sharedRebuild(directory, rebuild, {
     record: recorded
@@ -420,23 +433,7 @@ export async function refreshInstall(
     progress.result = outcome.text;
   } else if (outcome.retrying) progress.retrying = true;
 
-  if (!rebuilt) return outcome.text;
-
-  // the build has settled by now, so a slow or stopped lookup can't undo or delay that
-  const stop = AbortSignal.any([
-    ...(signal ? [signal] : []),
-    ...(closing ? [closing] : []),
-  ]);
-
-  const uncleared = await clearDeleted(run, git, directory, pending, stop).then(
-    () => undefined,
-    (error: unknown) => (stop.aborted ? undefined : error),
-  );
-
-  // the timer posts only this text, so a warning for either caller rides on it
-  return uncleared === undefined
-    ? outcome.text
-    : `${outcome.text}\nWitch couldn't clear pending rebuilds for deleted bases: ${errorMessage(uncleared)}`;
+  return outcome.text;
 
   async function rebuild(): Promise<RebuildResult> {
     const generation = await current();
@@ -716,8 +713,6 @@ export async function refreshInstall(
 
         progress.built = true;
       }
-
-      rebuilt = true;
 
       return await report(head);
     } catch (error) {

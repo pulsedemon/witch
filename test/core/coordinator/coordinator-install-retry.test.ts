@@ -13,6 +13,7 @@ import { identifyProcess } from '../../../src/persistence/process.js';
 import { Coordinator } from '../../../src/core/coordinator.js';
 import * as commands from '../../../src/core/repository/command.js';
 import {
+  type clearDeletedBases,
   refreshInstall,
   retryDue,
 } from '../../../src/core/repository/install-refresh.js';
@@ -53,7 +54,11 @@ async function checkRefresh(log: string) {
   );
 }
 
-async function watched(register: RegisterCleanup, script = '') {
+async function watched(
+  register: RegisterCleanup,
+  script = '',
+  clear?: typeof clearDeletedBases,
+) {
   const { coordinator, root, store, project, memory, a } = await fixture();
   const { origin, tip } = await mergedOrigin(root, project);
   const install = join(root, 'install');
@@ -86,6 +91,8 @@ async function watched(register: RegisterCleanup, script = '') {
       { snapshot: undefined, subscribe: () => () => {}, unfollow: () => {} },
       coordinator,
       install,
+      undefined,
+      clear,
     ),
   );
 
@@ -109,8 +116,12 @@ async function watched(register: RegisterCleanup, script = '') {
   };
 }
 
-async function recorded(register: RegisterCleanup, script = '') {
-  const session = await watched(register, script);
+async function recorded(
+  register: RegisterCleanup,
+  script = '',
+  clear?: typeof clearDeletedBases,
+) {
+  const session = await watched(register, script, clear);
   const { install } = session;
   await git(install, 'switch', '-q', '-c', 'elsewhere');
 
@@ -137,6 +148,30 @@ test('a running Witch rebuilds a recorded checkout as a cleaning operation once 
   assert.equal(coordinator.snapshot.error, undefined);
   await checkRefresh(calls);
   assert.equal(await retryDue(install), undefined);
+});
+
+test('a timer rebuild clears deleted bases once its cleaning ends and posts their failure after its own notice', async (t) => {
+  let phase: string | undefined;
+
+  const { coordinator, install, fire } = await recorded(
+    t.onTestFinished,
+    '',
+    async (root) => {
+      assert.equal(root, install);
+      phase = coordinator.snapshot.phase;
+
+      throw new Error('gh: Bad credentials (HTTP 401)');
+    },
+  );
+
+  await fire();
+  await when(coordinator, () => notices(coordinator).length === 2);
+  assert.equal(phase, 'idle');
+
+  assert.deepEqual(notices(coordinator), [
+    `Rebuilt Witch at ${await git(install, 'rev-parse', '--short', 'HEAD')}, for its next start.`,
+    "Witch couldn't clear pending rebuilds for deleted bases: gh: Bad credentials (HTTP 401)",
+  ]);
 });
 
 test("a recorded rebuild that fails posts its failure without becoming the conversation's error", async (t) => {

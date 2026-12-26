@@ -1,6 +1,11 @@
+import { errorMessage } from '../../errors.js';
 import type { Coordinator } from '../coordinator.js';
 import { changed } from './checkout-git.js';
-import { retryDue, retryRefresh } from './install-refresh.js';
+import {
+  clearDeletedBases,
+  retryDue,
+  retryRefresh,
+} from './install-refresh.js';
 import { peerTurnIn } from './merged.js';
 import type { MergeCleanup } from './merged.js';
 import type { Repository, RepositoryWatch } from './repository.js';
@@ -108,6 +113,7 @@ export function watchMerges(
   >,
   install?: string,
   due: typeof retryDue = retryDue,
+  clear: typeof clearDeletedBases = clearDeletedBases,
 ): () => void {
   const { coordination } = coordinator;
   const merges = new Map<string, Merge>();
@@ -291,8 +297,11 @@ export function watchMerges(
         } else if (acted === 'retry') {
           merge.continuation = work;
           deferred(work.progress.deferred);
-        } else if (acted === true) settle();
-        else if (acted === 'changed' || acted === 'edited') {
+        } else if (acted === true) {
+          settle();
+
+          if (work.progress.install?.built) clearDeleted();
+        } else if (acted === 'changed' || acted === 'edited') {
           if (work.progress.baseTracking) merge.continuation = work;
 
           deferred(acted === 'edited' ? editedState : changedState);
@@ -348,7 +357,26 @@ export function watchMerges(
   };
 
   let refreshing = false;
+  let clearing = false;
   const probing = new AbortController();
+
+  /** each record waits on a GitHub lookup, so this starts only once the build's operation has ended. */
+  const clearDeleted = () => {
+    if (!install || clearing || stopped) return;
+
+    clearing = true;
+
+    void clear(install, undefined, probing.signal)
+      .catch((error: unknown) => {
+        if (!stopped && !unsaveable())
+          coordinator.notice(
+            `Witch couldn't clear pending rebuilds for deleted bases: ${errorMessage(error)}`,
+          );
+      })
+      .finally(() => {
+        clearing = false;
+      });
+  };
 
   /**
    * retries a recorded refresh of the checkout Witch runs from. only this timer starts one, so a retry's own publishes
@@ -366,13 +394,18 @@ export function watchMerges(
 
       if (!base || !conversation || stopped || gate(undefined)) return;
 
+      let built = false;
+
       const failure = await coordinator.cleaning(
         (signal, store, closing) =>
           retryRefresh(
             install,
             base,
             signal,
-            (text) => coordinator.installNotice(base, text, 'built'),
+            (text) => {
+              built = true;
+              coordinator.installNotice(base, text, 'built');
+            },
             {
               held: () => peerTurnIn(store, conversation.id, install, signal),
               closing,
@@ -383,6 +416,8 @@ export function watchMerges(
 
       if (failure && !stopped && !unsaveable())
         coordinator.installNotice(base, failure, 'failed');
+
+      if (built) clearDeleted();
     } finally {
       refreshing = false;
     }
