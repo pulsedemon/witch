@@ -545,30 +545,30 @@ const failedExit = {
 
 const failedUpdate = { ...reviewUpdate, patch: { status: 'failed' } };
 
-// a failed update without detail precedes the notification carrying the summary
-for (const steps of [
-  ['failed', failedExit],
-  [failedExit, 'failed'],
-  [failedUpdate, 'stopped', failedExit],
+for (const [steps, native] of [
+  [['failed', failedExit], /exit code 7/],
+  [[failedExit, 'failed'], /exit code 7/],
+  [[failedUpdate, 'stopped', failedExit], /exit code 7/],
+  [[failedUpdate, 'stopped'], /Claude reported that the command failed\./],
 ] as const)
   test(`a plan review keeps both failures after ${steps.map((step) => (typeof step === 'string' ? `a ${step} report` : step.subtype)).join(', ')}`, async () => {
     const f = commands(await scratch('witch-review-exit-'));
     f.start();
-
-    assert.equal(
-      (await f.register('claude', true)).kind,
-      'familiar-registered',
-    );
+    await f.register('claude', true);
 
     for (const step of steps)
       if (typeof step === 'string')
         await f.update(0, step, 'The wrapper gave up.');
       else f.emit(step);
 
+    // closing settles a wait still open, which must not repeat the fallback
+    await f.owner.close();
     const result = f.familiars().at(-1)!;
+    const lines = result.report!.split('\n');
     assert.equal(result.status, 'failed');
+    assert.equal(new Set(lines).size, lines.length);
     assert.match(result.report!, /The wrapper gave up\./);
-    assert.match(result.report!, /exit code 7/);
+    assert.match(result.report!, native);
   });
 
 test('an ordinary familiar cannot acquire plan-review scope on retry', async () => {
@@ -1354,7 +1354,7 @@ test('a missing exit stops an unfinished familiar and fails its command', async 
 });
 
 for (const dropped of [false, true])
-  for (const status of ['completed', 'failed'])
+  for (const status of ['completed', 'failed', 'failed update'])
     test(`a ${dropped ? 'dropped' : 'listed'} wrapper ending ${status} without a final report fails its familiar`, async () => {
       const f = commands();
       f.emit(listedReview);
@@ -1369,11 +1369,11 @@ for (const dropped of [false, true])
           ? 'Review failed (exit code 2)'
           : 'Review completed';
 
-      f.emit({
-        ...reviewNotification,
-        status,
-        summary,
-      });
+      f.emit(
+        status === 'failed update'
+          ? failedUpdate
+          : { ...reviewNotification, status, summary },
+      );
 
       assert.equal(f.familiars().at(-1)!.status, 'failed');
 

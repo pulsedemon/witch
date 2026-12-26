@@ -142,6 +142,7 @@ for (const order of ['after', 'before'])
 
         if (order === 'before') {
           // a listing after the failure neither clears nor restarts its wait
+          vi.advanceTimersByTime(5_000);
           receive({ subtype: 'background_tasks_changed', tasks: listing });
           receive({ subtype: 'background_tasks_changed', tasks: [] });
         }
@@ -156,7 +157,7 @@ for (const order of ['after', 'before'])
             summary,
           });
 
-        vi.advanceTimersByTime(10_000);
+        vi.advanceTimersByTime(order === 'before' ? 5_000 : 10_000);
 
         assert.deepEqual(
           events.map((event) =>

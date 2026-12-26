@@ -203,10 +203,9 @@ export class ClaudeCommands {
             this.publish(entry);
           }
 
-          // a plan review fails now, so a later wrapper report can't replace the failure
+          // familiars fail now with the brew's failure so a session close can't mark them stopped; a plan review also keeps it over a later wrapper report
           for (const familiar of admitted(entry.familiars))
-            if (familiar.planReview) familiar.end('failed', planReviewFailure);
-            else familiar.endInteraction();
+            familiar.end('failed', reportedFailure);
 
           return;
         }
@@ -340,8 +339,14 @@ export class ClaudeCommands {
       return;
     }
 
+    // the familiars already failed with the fallback when Claude reported the failure
+    let settled = false;
+
     if (entry.exitWait?.failed) {
-      if (status !== 'failed' || !detail?.trim()) detail = reportedFailure;
+      if (status !== 'failed' || !detail?.trim()) {
+        detail = reportedFailure;
+        settled = true;
+      }
 
       status = 'failed';
     }
@@ -358,7 +363,7 @@ export class ClaudeCommands {
       .filter(Boolean)
       .join('\n');
 
-    for (const familiar of admitted(entry.familiars)) {
+    for (const familiar of settled ? [] : admitted(entry.familiars)) {
       if (familiar.planReview)
         familiar.end(
           status === 'completed' && !zeroExit ? 'failed' : status,
