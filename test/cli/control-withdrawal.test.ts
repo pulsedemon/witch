@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { onTestFinished, test, vi } from 'vitest';
 import { parseCommand, runControl } from '../../src/cli/cli-control.js';
 import { callControl, ControlHost } from '../../src/persistence/control.js';
+import type * as ControlWindow from '../../src/persistence/control-window.js';
 import type {
   ControlBinding,
   ControlOutcome,
@@ -13,7 +14,8 @@ import type {
 import { binding } from '../fixtures/control-host.js';
 import { eventually, until, within } from '../fixtures/within.js';
 
-vi.mock('../../src/persistence/control-window.js', () => ({
+vi.mock('../../src/persistence/control-window.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof ControlWindow>()),
   controlWindow: 1000,
 }));
 

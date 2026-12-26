@@ -50,6 +50,8 @@ export interface Snapshot {
   subagents: readonly TimedSubagent[];
   /** the live session's running background commands in start order. `brews` picks the ones Witch shows as brews. */
   backgroundCommands: readonly BackgroundCommand[];
+  /** familiar end rows whose carrying commands have time to exit. */
+  exitingFamiliars?: ReadonlyMap<string, string>;
   agents: readonly { id: string; label: string; installed: boolean }[];
   native?: SessionInfo;
   usage: Usage;

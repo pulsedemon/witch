@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { AgentEvent, ExhaustedLimit } from '../agents/types.js';
-import { updateBackgroundActivity } from './background-activity.js';
+import {
+  expireFamiliarExit,
+  familiarExitGraceMs,
+  updateBackgroundActivity,
+} from './background-activity.js';
 import type { Snapshot } from './snapshot.js';
 import {
   applyDisplayUpdate,
@@ -95,8 +99,28 @@ export class ConversationOutput {
         this.host.exhausted(runtime, cwd, exhausted);
     }
 
-    const update = updateBackgroundActivity(this.host.snapshot(), event, cwd);
+    const snapshot = this.host.snapshot();
+    const update = updateBackgroundActivity(snapshot, event, cwd);
 
+    if (event.type === 'subagent') {
+      const { id } = event.subagent;
+      const end = update?.state.exitingFamiliars?.get(id);
+
+      if (end && end !== snapshot.exitingFamiliars?.get(id))
+        setTimeout(() => {
+          this.applyBackground(
+            expireFamiliarExit(this.host.snapshot(), id, end, cwd),
+          );
+        }, familiarExitGraceMs).unref();
+    }
+
+    this.applyBackground(update, reportRun);
+  };
+
+  private applyBackground(
+    update: ReturnType<typeof updateBackgroundActivity>,
+    reportRun?: string,
+  ): void {
     if (!update) return;
 
     this.host.publish(update.state);
@@ -109,7 +133,7 @@ export class ConversationOutput {
       this.display(row.id === reportRow ? { ...row, reportRun } : row);
 
     this.host.backgroundChanged();
-  };
+  }
 
   readonly display = (update: DisplayUpdate, save = true): void => {
     if (

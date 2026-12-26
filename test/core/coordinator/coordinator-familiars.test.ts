@@ -3,11 +3,24 @@ import { randomUUID } from 'node:crypto';
 import { test, vi } from 'vitest';
 import { FamiliarRun } from '../../../src/agents/familiar-requests.js';
 import type { TaskStatus } from '../../../src/agents/types.js';
-import { brews } from '../../../src/core/background-activity.js';
-import { taskActivity } from '../../../src/core/coordination/coordination-state.js';
+import {
+  brews,
+  familiarExitGraceMs,
+} from '../../../src/core/background-activity.js';
+import {
+  checkTaskChoice,
+  checkTaskRelease,
+  liveBackground,
+  sessionStatus,
+  taskActivity,
+} from '../../../src/core/coordination/coordination-state.js';
 import { transcriptLimit } from '../../../src/core/handoff.js';
 import { reviewDirectory } from '../../../src/core/review/review-files.js';
 import type { Snapshot } from '../../../src/core/snapshot.js';
+import {
+  removalWindow,
+  usageWaitMs,
+} from '../../../src/persistence/control-window.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { unitFixture } from '../../fixtures/coordinator.js';
@@ -416,9 +429,8 @@ test('a reported familiar stands in for its brew while it runs and retitles obse
       1,
     );
 
-    // a script that launched the familiar can keep running after it
-    assert.deepEqual(shown(), ['review-command', 'server']);
-    assert.equal(taskActivity(coordinator.snapshot).brews, 2);
+    assert.deepEqual(shown(), ['server']);
+    assert.equal(taskActivity(coordinator.snapshot).brews, 1);
 
     emit({
       type: 'command',
@@ -436,7 +448,6 @@ test('a reported familiar stands in for its brew while it runs and retitles obse
       ['server'],
     );
 
-    // its familiar's rows cover its end
     assert.equal(
       coordinator.snapshot.items.some(({ title }) =>
         title?.startsWith('Brew failed'),
@@ -448,7 +459,7 @@ test('a reported familiar stands in for its brew while it runs and retitles obse
   }
 });
 
-test('a command that launched a familiar adds no start or end row of its own, whichever of the two ends first or when its session closes', async () => {
+test('exits during familiar grace leave no brew rows', async () => {
   const { coordinator, a } = await unitFixture();
   const emit = a.sessions[0]!.options.onEvent;
 
@@ -464,6 +475,8 @@ test('a command that launched a familiar adds no start or end row of its own, wh
       command: { id, description: id, status, startedAt: 0, familiars },
     });
 
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
   try {
     for (const id of ['exits', 'reports', 'closes', 'done'])
       familiar(id, 'running');
@@ -477,7 +490,6 @@ test('a command that launched a familiar adds no start or end row of its own, wh
     assert.deepEqual(taskActivity(coordinator.snapshot), {
       familiars: 4,
       brews: 0,
-      running: true,
     });
 
     // an exit can end its familiar, or follow that familiar's last report
@@ -486,12 +498,12 @@ test('a command that launched a familiar adds no start or end row of its own, wh
     familiar('reports', 'failed');
     command('reporting', 'failed', 'reports');
     familiar('done', 'completed');
-    // a command listed after its familiar ended is a brew from the start
+    // a later listing still honors the grace
     command('later', 'running', 'exits');
 
     assert.deepEqual(
       brews(coordinator.snapshot).map(({ id }) => id),
-      ['outliving', 'later'],
+      [],
     );
 
     await coordinator.close();
@@ -503,11 +515,12 @@ test('a command that launched a familiar adds no start or end row of its own, wh
       [],
     );
   } finally {
+    vi.useRealTimers();
     await coordinator.close();
   }
 });
 
-test('a command that launched several familiars shows as a brew only while none of them runs, and completes without a row', async () => {
+test('a script gets brew rows after its last familiar exits and grace elapses', async () => {
   const { coordinator, a } = await unitFixture();
   const emit = a.sessions[0]!.options.onEvent;
 
@@ -530,6 +543,7 @@ test('a command that launched several familiars shows as a brew only while none 
     });
 
   const shown = () => brews(coordinator.snapshot).map(({ id }) => id);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
   try {
     familiar('first', 'running');
@@ -539,23 +553,95 @@ test('a command that launched several familiars shows as a brew only while none 
     // the earlier familiar still runs
     assert.deepEqual(shown(), []);
     familiar('first', 'completed');
+    assert.deepEqual(shown(), []);
+    // a wrapper exits after its final report's mailbox removal and an opencode usage save
+    vi.advanceTimersByTime(removalWindow + usageWaitMs);
+    assert.deepEqual(shown(), []);
+    assert.equal(sessionStatus(coordinator.snapshot), 'background');
+
+    assert.throws(
+      () => checkTaskChoice(coordinator.snapshot),
+      /background command/,
+    );
+
+    assert.throws(
+      () => checkTaskRelease(coordinator.snapshot, false),
+      /background command/,
+    );
+
+    assert.equal(liveBackground(coordinator.snapshot), true);
+    vi.advanceTimersByTime(familiarExitGraceMs);
     assert.deepEqual(shown(), ['script']);
     // a familiar whose marker came first can register after the others ended
     familiar('late', 'running');
     script('running', 'late', 'first', 'second');
     assert.deepEqual(shown(), []);
     familiar('late', 'completed');
+    assert.deepEqual(shown(), []);
+    vi.advanceTimersByTime(familiarExitGraceMs);
     assert.deepEqual(shown(), ['script']);
-    // its familiars' rows already show the work ending
-    script('completed', 'late', 'first', 'second');
+
+    assert.throws(
+      () => checkTaskChoice(coordinator.snapshot),
+      /background command/,
+    );
+
+    script('failed', 'late', 'first', 'second');
+
+    assert.equal(
+      coordinator.snapshot.items.find(
+        ({ title }) => title === 'Brew failed  script',
+      )?.failed,
+      true,
+    );
 
     assert.deepEqual(
       coordinator.snapshot.items.flatMap(({ title }) =>
         title?.startsWith('Brew') ? [title] : [],
       ),
-      [],
+      [
+        'Brew started  script',
+        'Brew became familiar  script',
+        'Brew started  script',
+        'Brew failed  script',
+      ],
     );
   } finally {
+    vi.useRealTimers();
+    await coordinator.close();
+  }
+});
+
+test('a new turn can prune a finished familiar before its command lists and exits', async () => {
+  const { coordinator, a } = await unitFixture();
+  const emit = a.sessions[0]!.options.onEvent;
+  const subagent = { id: 'familiar', name: 'review', kind: '' };
+
+  const command = {
+    id: 'wrapper',
+    description: 'review',
+    startedAt: 0,
+    familiars: [subagent.id],
+  };
+
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+  try {
+    emit({ type: 'subagent', subagent: { ...subagent, status: 'running' } });
+    emit({ type: 'subagent', subagent: { ...subagent, status: 'completed' } });
+    await coordinator.send('Next');
+    assert.deepEqual(coordinator.snapshot.subagents, []);
+    emit({ type: 'command', command: { ...command, status: 'running' } });
+    assert.deepEqual(brews(coordinator.snapshot), []);
+    emit({ type: 'command', command: { ...command, status: 'completed' } });
+    vi.advanceTimersByTime(familiarExitGraceMs);
+
+    assert.equal(
+      coordinator.snapshot.items.some(({ title }) => title?.startsWith('Brew')),
+      false,
+    );
+  } finally {
+    vi.useRealTimers();
     await coordinator.close();
   }
 });
