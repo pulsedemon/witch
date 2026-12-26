@@ -30,7 +30,8 @@ import {
   statusSettings,
   type Run,
 } from './repository.js';
-import { sharedRebuild } from './shared-rebuild.js';
+import { onGitHub } from './pull-requests.js';
+import { sharedRebuild, tryRebuildAdmission } from './shared-rebuild.js';
 import type { RebuildResult } from './shared-rebuild.js';
 
 /** a fetch refspec can map a different remote branch onto the same local tracking ref. */
@@ -126,6 +127,62 @@ async function removeInterruptedWrites(directory: string, pending: string) {
       z.uuidv4().safeParse(name.slice(prefix.length, -4)).success
     )
       await rm(join(directory, name), { force: true });
+  }
+}
+
+/**
+ * removes other bases' records whose pull request's repository no longer has the base. a record without its pull
+ * request's URL names no repository to ask, so it stays.
+ */
+async function clearDeleted(
+  run: Run,
+  git: Git,
+  directory: string,
+  own: string,
+  signal?: AbortSignal,
+) {
+  const absent: { path: string; base: string; generation: string }[] = [];
+
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name);
+
+    if (!entry.isFile() || !pendingRecord(entry.name) || path === own) continue;
+
+    const generation = await unlessGone(readFile(path, 'utf8'));
+
+    if (generation === undefined) continue;
+
+    const [base, , url] = generation.split('\n');
+
+    // Witch names each record after its base, so any other file sharing the prefix isn't one
+    if (!base || !url || pendingFile(directory, base) !== path) continue;
+
+    if ((await onGitHub(run, git.cwd, { url }, base, signal)) === false)
+      absent.push({ path, base, generation });
+  }
+
+  if (!absent.length) return;
+
+  // a busy admission leaves the records for a later rebuild
+  const lock = await tryRebuildAdmission(directory);
+
+  if (!lock) return;
+
+  try {
+    // a newer request or a local branch, made during the lookup, can still come due
+    for (const { path, base, generation } of absent)
+      if (
+        (await unlessGone(readFile(path, 'utf8'))) === generation &&
+        !(await unlessExit1(
+          git('show-ref', '--verify', '--quiet', `refs/heads/${base}`).then(
+            () => true,
+          ),
+          false,
+        ))
+      )
+        await rm(path, { force: true });
+  } finally {
+    await lock.close();
   }
 }
 
@@ -267,7 +324,10 @@ export async function refreshInstall(
     rollbackNotice = notice,
     held,
     closing,
+    pullRequest,
   }: {
+    /** the merged pull request's URL, which names the repository its base belongs to. */
+    pullRequest?: string;
     signal?: AbortSignal;
     /** Witch's close, whose `NativeStop` deadline releases a stopped build. */
     closing?: AbortSignal;
@@ -324,12 +384,13 @@ export async function refreshInstall(
 
   const current = () => unlessGone(readFile(pending, 'utf8'));
   let settled = false;
+  let rebuilt = false;
 
   const outcome = await sharedRebuild(directory, rebuild, {
     record: recorded
       ? undefined
       : async () => {
-          const generation = `${base}\n${randomUUID()}`;
+          const generation = `${base}\n${randomUUID()}${pullRequest ? `\n${pullRequest}` : ''}`;
           await replaceFile(pending, generation);
           progress.recorded = generation;
 
@@ -359,7 +420,23 @@ export async function refreshInstall(
     progress.result = outcome.text;
   } else if (outcome.retrying) progress.retrying = true;
 
-  return outcome.text;
+  if (!rebuilt) return outcome.text;
+
+  // the build has settled by now, so a slow or stopped lookup can't undo or delay that
+  const stop = AbortSignal.any([
+    ...(signal ? [signal] : []),
+    ...(closing ? [closing] : []),
+  ]);
+
+  const uncleared = await clearDeleted(run, git, directory, pending, stop).then(
+    () => undefined,
+    (error: unknown) => (stop.aborted ? undefined : error),
+  );
+
+  // the timer posts only this text, so a warning for either caller rides on it
+  return uncleared === undefined
+    ? outcome.text
+    : `${outcome.text}\nWitch couldn't clear pending rebuilds for deleted bases: ${errorMessage(uncleared)}`;
 
   async function rebuild(): Promise<RebuildResult> {
     const generation = await current();
@@ -639,6 +716,8 @@ export async function refreshInstall(
 
         progress.built = true;
       }
+
+      rebuilt = true;
 
       return await report(head);
     } catch (error) {

@@ -548,7 +548,7 @@ test('the locked refresh distinguishes a clean filtered file from an actual edit
   assert.deepEqual(await recorded(), []);
 });
 
-test('each base keeps its own record, and a build clears only the base it built', async () => {
+test('each base keeps its own record, and a build keeps the records of other bases that still exist', async () => {
   const { install, run, recorded, rebuilt } = await installed();
   await git(install, 'push', 'origin', 'main:release');
   await git(install, 'fetch');
@@ -568,6 +568,103 @@ test('each base keeps its own record, and a build clears only the base it built'
   assert.equal(await retryDue(install), undefined);
   await git(install, 'switch', 'main');
   assert.equal(await retryDue(install), 'main');
+});
+
+const pullRequest = 'https://github.com/o/r/pull/7';
+
+/** answers GitHub's branch lookups from `origin`, after `during`, and runs everything else through `run`. */
+const lookups =
+  (origin: string, run: Run, during?: () => Promise<unknown>): Run =>
+  async (command, args, options) => {
+    if (command !== 'gh') return run(command, args, options);
+
+    await during?.();
+    const ref = args.find((arg) => arg.startsWith('ref='))!.slice(4);
+
+    const found = await git(origin, 'show-ref', '--verify', ref).then(
+      () => true,
+      () => false,
+    );
+
+    return { stdout: `${found}\n` };
+  };
+
+test("a rebuild clears records whose base their pull request's repository deleted", async () => {
+  const { install, origin, other, run, recorded, rebuilt } = await installed();
+  const lookup = lookups(origin, run);
+  await git(other, 'push', 'origin', 'main:release', 'main:gone', 'main:old');
+  await refreshInstall(install, 'release', lookup, { pullRequest });
+  await refreshInstall(install, 'gone', lookup, { pullRequest });
+  // a record without its pull request names no repository
+  await refreshInstall(install, 'old', lookup);
+  await git(other, 'push', 'origin', '--delete', 'gone', 'old');
+  assert.equal(await refreshInstall(install, 'main', lookup), await rebuilt());
+  assert.deepEqual(await recorded(), ['old', 'release']);
+});
+
+test('a newer request or a local branch made during the lookup keeps its record', async () => {
+  const { install, origin, other, run, recorded, rebuilt } = await installed();
+  const directory = join(install, '.git');
+  await git(other, 'push', 'origin', 'main:newer', 'main:local');
+  await refreshInstall(install, 'newer', run, { pullRequest });
+
+  const [newer] = (await readdir(directory)).filter((name) =>
+    name.startsWith('witch-refresh-pending.'),
+  );
+
+  await refreshInstall(install, 'local', run, { pullRequest });
+  await git(other, 'push', 'origin', '--delete', 'newer', 'local');
+
+  // a fresh generation on every lookup, so it postdates the read whichever record comes first
+  const lookup = lookups(origin, run, async () => {
+    await writeFile(
+      join(directory, newer!),
+      `newer\n${randomUUID()}\n${pullRequest}`,
+    );
+
+    await git(install, 'branch', '-f', 'local');
+  });
+
+  assert.equal(await refreshInstall(install, 'main', lookup), await rebuilt());
+  assert.deepEqual(await recorded(), ['local', 'newer']);
+});
+
+test("a timer rebuild whose lookup fails keeps the records and posts GitHub's error with its result", async () => {
+  const { install, run, recorded, rebuilt } = await installed();
+
+  const failing: Run = async (command, args, options) => {
+    if (command === 'gh')
+      throw Object.assign(new Error('Command failed: gh api graphql'), {
+        stderr: 'gh: Bad credentials (HTTP 401)\n',
+      });
+
+    return run(command, args, options);
+  };
+
+  await writeFile(join(install, 'a.txt'), 'changed\n');
+  await refreshInstall(install, 'main', run);
+  await git(install, 'checkout', '--', 'a.txt');
+  await refreshInstall(install, 'gone', run, { pullRequest });
+  const posted: string[] = [];
+  const post = (text: string) => posted.push(text);
+  const { signal } = new AbortController();
+  const retry = retryRefresh(install, 'main', signal, post, { run: failing });
+  assert.equal(await retry, undefined);
+  assert.deepEqual(await recorded(), ['gone']);
+
+  assert.deepEqual(posted, [
+    `${await rebuilt()}\nWitch couldn't clear pending rebuilds for deleted bases: gh: Bad credentials (HTTP 401)`,
+  ]);
+});
+
+test('a rebuild leaves a file that only shares the record prefix', async () => {
+  const { install, origin, run, rebuilt } = await installed();
+  const stray = join(install, '.git', 'witch-refresh-pending.gone.bak');
+  const text = `gone\n${randomUUID()}\n${pullRequest}`;
+  await writeFile(stray, text);
+  const lookup = lookups(origin, run);
+  assert.equal(await refreshInstall(install, 'main', lookup), await rebuilt());
+  assert.equal(await readFile(stray, 'utf8'), text);
 });
 
 /** wake a waiting refresh when the builder publishes, without waiting out its poll interval. */
