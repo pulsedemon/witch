@@ -676,25 +676,30 @@ function providerFamiliar(provider: FamiliarProvider) {
           (resolve) => (interrupt = resolve),
         );
 
+        // the save keeps running after the race, so it must not write a record this reports unsaved
+        const settled = new AbortController();
+
         // Witch kills the wrapper soon after a stop, and a review receipt waits on its exit
         await beforeDeadline(
           Promise.race([
-            saveUsage(homes, usage.record(model, runEnded)),
+            saveUsage(homes, usage.record(model, runEnded), settled.signal),
             interrupted,
           ]),
           performance.now() + usageWaitMs,
-        ).catch((error: unknown) => {
-          const cause =
-            error instanceof NativeStopTimeout
-              ? 'the write did not finish in time'
-              : errorMessage(error);
+        )
+          .finally(() => settled.abort())
+          .catch((error: unknown) => {
+            const cause =
+              error instanceof NativeStopTimeout
+                ? 'the write did not finish in time'
+                : errorMessage(error);
 
-          try {
-            writeSync(2, `Could not save opencode usage: ${cause}\n`);
-          } catch {
-            // a settled review exits 0 even when its stderr reader has gone
-          }
-        });
+            try {
+              writeSync(2, `Could not save opencode usage: ${cause}\n`);
+            } catch {
+              // a settled review exits 0 even when its stderr reader has gone
+            }
+          });
       }
 
       process.off('SIGINT', stop);

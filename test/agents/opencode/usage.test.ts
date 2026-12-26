@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
-import { link, mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
+import {
+  link,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import {
   OpencodeUsage,
   saveUsage,
@@ -48,7 +56,7 @@ test('a local step keeps the counters it has and counts as unmeasured, while a h
   assert.equal(row.unmeasured, 1);
 });
 
-test('the save leaves any file at the ledger path that is not a ledger unchanged', async () => {
+test('the save leaves a report, a symlink or a hard link at the ledger path unchanged', async () => {
   const root = await scratch('usage-foreign-');
   const victim = join(root, 'victim');
   await writeFile(victim, 'The probe word is ember.');
@@ -70,4 +78,64 @@ test('the save leaves any file at the ledger path that is not a ledger unchanged
   }
 
   assert.equal(await readFile(victim, 'utf8'), 'The probe word is ember.');
+});
+
+test('a short first write leaves no ledger, so the next save starts one', async () => {
+  const homes = await scratch('usage-short-');
+  const probe = await open(join(homes, 'probe'), 'w');
+  const handle = Object.getPrototypeOf(probe) as typeof probe;
+  await probe.close();
+  const write = handle.write;
+
+  vi.spyOn(handle, 'write').mockImplementationOnce(function (
+    this: typeof probe,
+    data: Buffer,
+  ) {
+    // a 3-byte write, as a full disk or a signal can leave
+    return Reflect.apply(write, this, [data, 0, 3]) as ReturnType<typeof write>;
+  } as typeof write);
+
+  await assert.rejects(saveUsage(homes, record), /wrote 3 of/);
+  assert.deepEqual(await readdir(homes), ['probe']);
+  await saveUsage(homes, record);
+  await saveUsage(homes, record);
+  const line = `\n${JSON.stringify(record)}`;
+  assert.equal(await readFile(join(homes, 'usage.jsonl'), 'utf8'), line + line);
+});
+
+test('concurrent first saves each land one record', async () => {
+  const homes = await scratch('usage-race-');
+
+  const records = Array.from({ length: 8 }, (_, i) =>
+    new OpencodeUsage(`ses_${i}`, 'opencode').record(`model-${i}`, ended),
+  );
+
+  await Promise.all(records.map((row) => saveUsage(homes, row)));
+  const text = await readFile(join(homes, 'usage.jsonl'), 'utf8');
+
+  assert.deepEqual(
+    text.split('\n').slice(1).sort(),
+    records.map((row) => JSON.stringify(row)).sort(),
+  );
+});
+
+test('a cancelled save leaves the ledger and its directory unchanged', async () => {
+  const homes = await scratch('usage-cancelled-');
+  const cancelled = AbortSignal.abort();
+
+  await assert.rejects(saveUsage(homes, record, cancelled), {
+    name: 'AbortError',
+  });
+
+  assert.deepEqual(await readdir(homes), []);
+  await saveUsage(homes, record);
+
+  await assert.rejects(saveUsage(homes, record, cancelled), {
+    name: 'AbortError',
+  });
+
+  assert.equal(
+    await readFile(join(homes, 'usage.jsonl'), 'utf8'),
+    `\n${JSON.stringify(record)}`,
+  );
 });

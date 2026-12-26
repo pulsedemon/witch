@@ -11,7 +11,8 @@ files.open = async (file, ...args) => {
   const handle = await open(file, ...args);
 
   // rejects at once, so the wrapper's usage deadline can't settle the save first
-  if (basename(file) === 'usage.jsonl')
+  // a first save writes its record into a draft named after the ledger
+  if (/^usage\.jsonl(\.[0-9a-f-]{36})?$/.test(basename(file)))
     handle.write = async () => {
       // the report as the write began, to show the answer was already published
       const published = JSON.stringify(readFileSync(report, 'utf8'));
