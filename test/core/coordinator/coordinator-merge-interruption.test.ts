@@ -39,6 +39,8 @@ async function interruptedCleanup(
   slowReconcile = false,
 ) {
   const { coordinator, root, project } = await fixture();
+  let finish = () => coordinator.close();
+  register(() => finish());
   const timeout = AbortSignal.timeout;
   const deadlines: AbortController[] = [];
 
@@ -79,7 +81,8 @@ async function interruptedCleanup(
 
   const bin = join(root, 'bin');
   const ready = join(root, 'ready.json');
-  const reconciling = join(root, 'reconciling');
+  const started = join(root, 'hooks-started');
+  const closing = join(root, 'closing');
   const log = join(root, 'commands.argv');
   const hook = join(bin, 'intercept.cjs');
   await mkdir(bin);
@@ -88,6 +91,7 @@ async function interruptedCleanup(
     const path = join(root, name);
     await writeFile(path, '');
     const signalled = Promise.withResolvers<void>();
+    void signalled.promise.catch(() => {});
 
     const watcher = watch(path, () => signalled.resolve()).on(
       'error',
@@ -105,12 +109,21 @@ async function interruptedCleanup(
   await writeFile(
     hook,
     `const { spawn } = require('node:child_process');
-const { writeFileSync } = require('node:fs');
+const { appendFileSync, existsSync, writeFileSync } = require('node:fs');
 const action = process.argv[2];
+appendFileSync(${JSON.stringify(started)}, process.pid + '\\n');
+// a hook ends with its test's directory, and fails once teardown starts, so a late reconcile can't hold close open
+const hold = () => {
+  const ended = () => {
+    if (!existsSync(${JSON.stringify(root)})) process.exit();
+    if (existsSync(${JSON.stringify(closing)})) process.exit(2);
+  };
+  ended();
+  setInterval(ended, 1000);
+};
 if (action === 'reconcile') {
-  writeFileSync(${JSON.stringify(reconciling)}, String(process.pid));
   writeFileSync(${JSON.stringify(reconcile.path)}, '1');
-  setInterval(() => {}, 1000);
+  hold();
   return;
 }
 // the build and ref transaction receive SIGTERM so they can release their locks
@@ -120,7 +133,7 @@ if (action === 'child') {
   writeFileSync(${JSON.stringify(command.path)}, '1');
 } else
   spawn(process.execPath, [__filename, 'child'], { stdio: 'ignore' });
-setInterval(() => {}, 1000);
+hold();
 `,
   );
 
@@ -132,6 +145,12 @@ real_git=${quote(realGit)}
 
 # count the NUL-separated fields so empty arguments are preserved
 printf '%s\\000' "$(( $# + 1 ))" "$tool" "$@" >> ${quote(log)} || exit
+
+# teardown has started: admit no more holds
+if [ -e ${quote(closing)} ]; then
+  [ "$tool" = pnpm ] && exit 0
+  exec "$real_git" "$@"
+fi
 
 intercept() {
   exec ${quote(process.execPath)} ${quote(hook)} "$@"
@@ -203,15 +222,19 @@ exec "$real_git" "$@"
   process.env.PATH = `${bin}:${previousPath}`;
   let pids: number[] = [];
 
-  register(async () => {
-    const held = await readFile(reconciling, 'utf8').then(Number, () => 0);
-    const owned = held ? [...pids, held] : pids;
+  /** kills live hooks whose pids are in the file when teardown reads it. */
+  const killHooks = async () => {
+    const recorded = await readFile(started, 'utf8').then(
+      (text) => text.split('\n').filter(Boolean).map(Number),
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return [];
 
-    for (const line of await psEach(
-      'pid=,command=',
-      owned.length ? owned : [process.pid],
-    )) {
-      if (!line.includes(bin) && !line.includes(ready)) continue;
+        throw error;
+      },
+    );
+
+    for (const line of await psEach('pid=,command=', recorded)) {
+      if (!line.includes(bin)) continue;
 
       try {
         process.kill(Number(line.trim().split(/\s+/)[0]), 'SIGKILL');
@@ -219,12 +242,27 @@ exec "$real_git" "$@"
         if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
       }
     }
+  };
 
-    await coordinator.close();
+  finish = async () => {
+    const closingCoordinator = coordinator.close();
+    void closingCoordinator.catch(() => {});
 
-    if (previousPath === undefined) delete process.env.PATH;
-    else process.env.PATH = previousPath;
-  });
+    try {
+      try {
+        await writeFile(closing, '');
+      } finally {
+        await killHooks();
+      }
+    } finally {
+      try {
+        await closingCoordinator;
+      } finally {
+        if (previousPath === undefined) delete process.env.PATH;
+        else process.env.PATH = previousPath;
+      }
+    }
+  };
 
   const entered = async () => {
     const failure = Promise.withResolvers<never>();
@@ -245,6 +283,8 @@ exec "$real_git" "$@"
     coordinator,
     project,
     install,
+    closing,
+    hook,
     tip,
     base,
     expectedHead,
@@ -252,9 +292,14 @@ exec "$real_git" "$@"
     /** interrupts while the held reconcile runs, then ends its deadline as the timeout would. */
     interrupt: async () => {
       const interrupting = coordinator.interrupt();
-      // observed now, so a failed wait below reports that failure alone
-      void interrupting.catch(() => {});
-      await reconcile.ready;
+
+      await Promise.race([
+        reconcile.ready,
+        interrupting.then(() =>
+          assert.fail('interruption finished before reconciliation started'),
+        ),
+      ]);
+
       const heldDeadline = deadlines.at(-1);
       assert.ok(heldDeadline, 'the held reconcile requested no 1 s deadline');
       heldDeadline.abort(new DOMException('timed out', 'TimeoutError'));
@@ -287,6 +332,19 @@ exec "$real_git" "$@"
     },
   };
 }
+
+test('an admitted reconcile hook starting after the closing marker exits with a probe failure', async (t) => {
+  const { closing, hook } = await interruptedCleanup('fetch', t.onTestFinished);
+  await writeFile(closing, '');
+
+  await assert.rejects(
+    promisify(execFile)(process.execPath, [hook, 'reconcile'], {
+      signal: t.signal,
+      killSignal: 'SIGKILL',
+    }),
+    { code: 2 },
+  );
+});
 
 test('a busy continuation after interrupted revision reporting waits without caching the skip or rebuilding', async (t) => {
   const { coordinator, install, tip, expectedHead, entered, commands } =
@@ -377,96 +435,92 @@ for (const [stage, worktree] of [
     const results: Awaited<ReturnType<Coordinator['cleanUpMerge']>>[] = [];
     const cleanup = coordinator.cleanUpMerge.bind(coordinator);
     const completed = Promise.withResolvers<void>();
+    void completed.promise.catch(() => {});
 
     coordinator.cleanUpMerge = async (...args) => {
-      const result = await cleanup(...args);
+      try {
+        const result = await cleanup(...args);
 
-      if (result === 'interrupted') await stopped();
+        if (result === 'interrupted') await stopped();
 
-      results.push(result);
+        results.push(result);
 
-      if (result === true) completed.resolve();
+        if (result === true) completed.resolve();
 
-      return result;
+        return result;
+      } catch (error) {
+        completed.reject(error);
+
+        throw error;
+      }
     };
 
     const stop = watchMerges(repository, coordinator, install);
+    t.onTestFinished(stop);
+    await entered();
+    repository.snapshot.branch = await git(project, 'branch', '--show-current');
 
-    try {
-      await entered();
+    if (repository.snapshot.branch === 'main')
+      delete repository.snapshot.pullRequest;
 
-      repository.snapshot.branch = await git(
+    await within(coordinator.interrupt(), 15_000, 'cleanup cancellation');
+    await completed.promise;
+    assert.deepEqual(results, ['interrupted', true]);
+    assert.equal(coordinator.snapshot.error, undefined);
+
+    assert.equal(
+      await git(project, 'branch', '--show-current'),
+      worktree ? '' : 'main',
+    );
+
+    assert.equal(await git(project, 'rev-parse', 'HEAD'), expectedHead);
+    // the launcher, still on main, is pulled before its rebuild
+    assert.equal(await git(install, 'rev-parse', 'HEAD'), expectedHead);
+
+    assert.equal(
+      await git(
         project,
-        'branch',
-        '--show-current',
-      );
+        'for-each-ref',
+        '--format=%(refname:short)',
+        'refs/heads',
+      ),
+      'main',
+    );
 
-      if (repository.snapshot.branch === 'main')
-        delete repository.snapshot.pullRequest;
+    const calls = await commands();
 
-      await within(coordinator.interrupt(), 15_000, 'cleanup cancellation');
-      await completed.promise;
-      assert.deepEqual(results, ['interrupted', true]);
-      assert.equal(coordinator.snapshot.error, undefined);
+    assert.equal(
+      calls.filter(([tool, name]) => tool === 'git' && name === 'switch')
+        .length,
+      1,
+    );
 
-      assert.equal(
-        await git(project, 'branch', '--show-current'),
-        worktree ? '' : 'main',
-      );
+    assert.equal(calls.filter(deletion).length, 2);
 
-      assert.equal(await git(project, 'rev-parse', 'HEAD'), expectedHead);
-      // the launcher, still on main, is pulled before its rebuild
-      assert.equal(await git(install, 'rev-parse', 'HEAD'), expectedHead);
+    assert.equal(
+      calls.filter(
+        ([tool, name, option]) =>
+          tool === 'git' && name === 'update-ref' && option === '--no-deref',
+      ).length,
+      worktree ? 0 : 1,
+    );
 
-      assert.equal(
-        await git(
-          project,
-          'for-each-ref',
-          '--format=%(refname:short)',
-          'refs/heads',
-        ),
-        'main',
-      );
+    assert.equal(
+      calls.filter(
+        ([tool, name, option]) =>
+          tool === 'git' && name === 'config' && option === '--remove-section',
+      ).length,
+      2,
+    );
 
-      const calls = await commands();
-
-      assert.equal(
-        calls.filter(([tool, name]) => tool === 'git' && name === 'switch')
-          .length,
-        1,
-      );
-
-      assert.equal(calls.filter(deletion).length, 2);
-
-      assert.equal(
-        calls.filter(
-          ([tool, name, option]) =>
-            tool === 'git' && name === 'update-ref' && option === '--no-deref',
-        ).length,
-        worktree ? 0 : 1,
-      );
-
-      assert.equal(
-        calls.filter(
-          ([tool, name, option]) =>
-            tool === 'git' &&
-            name === 'config' &&
-            option === '--remove-section',
-        ).length,
-        2,
-      );
-
-      assert.deepEqual(
-        refreshSteps(calls),
-        stage === 'install' || stage === 'advanced'
-          ? ['install', 'install', 'build']
-          : stage === 'build'
-            ? ['install', 'build', 'build']
-            : ['install', 'build'],
-      );
-    } finally {
-      stop();
-    }
+    assert.deepEqual(
+      refreshSteps(calls),
+      stage === 'install' || stage === 'advanced'
+        ? ['install', 'install', 'build']
+        : stage === 'build'
+          ? ['install', 'build', 'build']
+          : ['install', 'build'],
+    );
   });
 
 for (const stage of ['delete', 'install'])
