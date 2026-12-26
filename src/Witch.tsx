@@ -22,6 +22,7 @@ import { JobWatch, jobCheckpointSchema } from './core/jobs/jobs.js';
 import { watchUpstream } from './core/repository/branch-upstream.js';
 import { watchBuild } from './core/repository/build-watch.js';
 import { pendingRefreshNotice } from './core/repository/install-refresh.js';
+import { archivedBackupsNotice } from './core/repository/isolated-install.js';
 import { watchMerges } from './core/repository/merge-watch.js';
 import { watchConflicts } from './core/repository/pr-repair.js';
 import { RepositoryWatch } from './core/repository/repository.js';
@@ -421,11 +422,18 @@ export async function runWitch(
       timing,
     })
     .then(async () => {
-      const stale = install && (await pendingRefreshNotice(install));
+      if (!install) return;
+
+      // an install outside Git records no refresh
+      const stale = await pendingRefreshNotice(install).catch(() => undefined);
 
       if (stale) coordinator.notice(stale, { save: false });
+
+      const archived = await archivedBackupsNotice(install);
+
+      if (archived) coordinator.notice(archived, { save: false });
     })
-    // initialize shows its own failure, and an install outside Git records no refresh
+    // initialize shows its own failure, and a checkout that can't be listed has no archive to name
     .catch(() => {});
 
   await application.waitUntilExit();

@@ -18,6 +18,8 @@ import {
   retryDue,
   retryRefresh,
 } from '../../../src/core/repository/install-refresh.js';
+import { restoreModules } from '../../../src/core/repository/install-swap.js';
+import { archivedBackupsNotice } from '../../../src/core/repository/isolated-install.js';
 import type { Run } from '../../../src/core/repository/repository.js';
 import { git } from '../../fixtures/git.js';
 import { merged, refreshStep, write } from '../../fixtures/merged.js';
@@ -85,7 +87,9 @@ const kept = async (install: string) => {
     'lockfile 1\n',
   );
 
-  await assert.rejects(stat(join(install, 'dist.install')), { code: 'ENOENT' });
+  await assert.rejects(stat(join(install, 'dist.isolated')), {
+    code: 'ENOENT',
+  });
 };
 
 test('an install that fails in the copy leaves node_modules alone and names standalone pnpm', async () => {
@@ -98,13 +102,8 @@ test('an install that fails in the copy leaves node_modules alone and names stan
   });
 
   await assert.rejects(refreshInstall(install, 'main', run), (error: Error) => {
-    assert.match(
-      error.message,
-      new RegExp(
-        `^Witch's checkout at ${install} wasn't rebuilt: the install of its dependencies failed in a copy, so node_modules is unchanged\\. The pnpm on PATH can't run node-gyp`,
-      ),
-    );
-
+    const prefix = `Witch's checkout at ${install} wasn't rebuilt: the install of its dependencies failed in a copy, so node_modules is unchanged. The pnpm on PATH can't run node-gyp`;
+    assert.equal(error.message.slice(0, prefix.length), prefix);
     assert.match(error.message, /Put Corepack's pnpm ahead of it on PATH/);
 
     assert.match(
@@ -117,7 +116,7 @@ test('an install that fails in the copy leaves node_modules alone and names stan
     return true;
   });
 
-  assert.deepEqual(calls, ['install dist.install/source']);
+  assert.deepEqual(calls, ['install dist.isolated/source']);
   await kept(install);
   assert.equal(await retryDue(install), undefined);
 });
@@ -181,9 +180,9 @@ test('a swap that fails after the old tree moved aside puts it back', async () =
   const { run } = pnpmCalls(install, () => undefined);
 
   await afterRename(
-    join(install, 'dist.install/previous'),
+    join(install, 'dist.isolated/previous'),
     () =>
-      rm(join(install, 'dist.install/source/node_modules'), {
+      rm(join(install, 'dist.isolated/source/node_modules'), {
         recursive: true,
       }),
     () =>
@@ -202,7 +201,7 @@ test.for(['failed', 'stopped', 'timer'] as const)(
     const controller = new AbortController();
     const { signal } = controller;
     const { install } = await installedFrom('lockfile 1\n');
-    const previous = join(install, 'dist.install/previous');
+    const previous = join(install, 'dist.isolated/previous');
     const { run } = pnpmCalls(install, () => undefined);
     const notices: string[] = [];
     const notice = (text: string) => notices.push(text);
@@ -249,10 +248,23 @@ test.for(['failed', 'stopped', 'timer'] as const)(
 
     assert.equal(await retryDue(install), 'main');
     assert.equal(notices.length, 1);
-    const message = notices[0]!;
-    assert.match(message, /swap failed: .*rename/);
-    assert.match(message, /Rollback failed: .*rename/);
-    assert.ok(message.includes(`The previous node_modules is at ${previous}`));
+    const modules = join(install, 'node_modules');
+    const [swap, rollback, location, ...rest] = notices[0]!.split('\n');
+    assert.deepEqual(rest, []);
+    assert.ok(swap!.includes('the node_modules swap failed: '));
+
+    assert.ok(
+      swap!.endsWith(
+        `rename '${join(install, 'dist.isolated/source/node_modules')}' -> '${modules}'`,
+      ),
+    );
+
+    assert.match(rollback!, /^Rollback failed: /);
+    assert.ok(rollback!.endsWith(`rename '${previous}' -> '${modules}'`));
+    assert.equal(location, `The previous node_modules is at ${previous}.`);
+    // an older build's retry deletes dist.install, and a start finds a live tree
+    await rm(join(install, 'dist.install'), { recursive: true, force: true });
+    await restoreModules(install);
 
     const retry = () =>
       retryRefresh(install, 'main', new AbortController().signal, notice, {
@@ -272,97 +284,267 @@ test.for(['failed', 'stopped', 'timer'] as const)(
   },
 );
 
-test.for(['current', 'legacy'] as const)(
-  'a retry restores the old tree after a %s swap stops between renames',
-  async (version) => {
-    const { install } = await installedFrom('lockfile 1\n');
-    const previous = join(install, 'dist.install/previous');
-    const controller = new AbortController();
-    const { signal } = controller;
-    const { run } = pnpmCalls(install, () => undefined);
+/** stops a swap right after the old tree moved aside, as a kill there would, and returns that tree's identity. */
+async function stopBetweenRenames(install: string) {
+  const original = await lstat(join(install, 'node_modules'), { bigint: true });
+  const controller = new AbortController();
+  const { signal } = controller;
+  const { run } = pnpmCalls(install, () => undefined);
 
-    await afterRename(
-      previous,
-      () => {
-        controller.abort(new Error('stopped'));
-        signal.throwIfAborted();
-      },
-      () =>
-        assert.rejects(
-          refreshInstall(install, 'main', run, { signal }),
-          (error) => error === signal.reason,
-        ),
-    );
+  await afterRename(
+    join(install, 'dist.isolated/previous'),
+    () => {
+      controller.abort(new Error('stopped'));
+      signal.throwIfAborted();
+    },
+    () =>
+      assert.rejects(
+        refreshInstall(install, 'main', run, { signal }),
+        (error) => error === signal.reason,
+      ),
+  );
 
-    await assert.rejects(lstat(join(install, 'node_modules')), {
-      code: 'ENOENT',
-    });
+  await assert.rejects(lstat(join(install, 'node_modules')), {
+    code: 'ENOENT',
+  });
 
-    assert.equal(await retryDue(install), 'main');
+  assert.equal(await retryDue(install), 'main');
 
-    if (version === 'legacy') await rm(join(install, 'dist.install/staged-id'));
+  return original;
+}
 
-    const retry = pnpmCalls(install, async (step, cwd) => {
-      if (step === 'install')
+const stops = [
+  { name: 'a current swap', directory: 'dist.isolated', recorded: true },
+  {
+    name: 'an older swap with a record',
+    directory: 'dist.install',
+    recorded: true,
+  },
+  {
+    name: 'an older swap without one',
+    directory: 'dist.install',
+    recorded: false,
+  },
+] as const;
+
+for (const stop of stops)
+  for (const startup of [true, false])
+    test(`${startup ? 'a startup and then a retry restore' : 'a retry restores'} the old tree after ${stop.name} stops between renames`, async () => {
+      const { install } = await installedFrom('lockfile 1\n');
+      const original = await stopBetweenRenames(install);
+      const modules = join(install, 'node_modules');
+
+      if (stop.directory === 'dist.install') {
+        const swap = join(install, stop.directory);
+        await rename(join(install, 'dist.isolated'), swap);
+
+        if (!stop.recorded) await rm(join(swap, 'staged-id'));
+      }
+
+      // the clone and the staged tree share the old marker and lockfile, so only the inode says which tree is live
+      const liveIsOriginal = async () => {
+        const live = await lstat(modules, { bigint: true });
+        assert.equal(live.dev, original.dev);
+        assert.equal(live.ino, original.ino);
+      };
+
+      if (startup) {
+        await restoreModules(install);
+        await liveIsOriginal();
+      }
+
+      const retry = pnpmCalls(install, async (step, cwd) => {
+        if (step !== 'install') return;
+
         assert.equal(
           await readFile(join(cwd, 'node_modules/marker'), 'utf8'),
           'old\n',
         );
+
+        if (cwd !== install) await liveIsOriginal();
+      });
+
+      assert.equal(
+        await retryRefresh(
+          install,
+          'main',
+          new AbortController().signal,
+          () => undefined,
+          { run: retry.run },
+        ),
+        undefined,
+      );
+
+      assert.deepEqual(retry.calls, [
+        'install dist.isolated/source',
+        'install .',
+        'build',
+      ]);
+
+      assert.equal(await retryDue(install), undefined);
+
+      for (const name of ['dist.install', 'dist.isolated'])
+        await assert.rejects(lstat(join(install, name)), { code: 'ENOENT' });
     });
 
-    assert.equal(
-      await retryRefresh(
-        install,
-        'main',
-        new AbortController().signal,
-        () => undefined,
-        { run: retry.run },
-      ),
-      undefined,
-    );
-
-    assert.deepEqual(retry.calls, [
-      'install dist.install/source',
-      'install .',
-      'build',
-    ]);
-
-    assert.equal(await retryDue(install), undefined);
+test.for(['dist.install', 'dist.isolated'] as const)(
+  'a file left at %s does not block the live install',
+  async (name) => {
+    const { install } = await installedFrom('lockfile 2\n');
+    const path = join(install, name);
+    await write(path, 'leftover');
+    const { calls, run } = pnpmCalls(install, () => undefined);
+    await refreshInstall(install, 'main', run);
+    assert.deepEqual(calls, ['install .', 'build']);
+    await assert.rejects(lstat(path), { code: 'ENOENT' });
   },
 );
 
-test('a file left at dist.install does not block the live install', async () => {
+test('a legacy swap with a live tree and no staged tree keeps its backup, rebuilds and names it', async () => {
   const { install } = await installedFrom('lockfile 2\n');
-  const path = join(install, 'dist.install');
-  await write(path, 'leftover');
-  const { calls, run } = pnpmCalls(install, () => undefined);
-  await refreshInstall(install, 'main', run);
-  assert.deepEqual(calls, ['install .', 'build']);
-  await assert.rejects(lstat(path), { code: 'ENOENT' });
-});
+  assert.equal(await archivedBackupsNotice(install), undefined);
 
-test('a legacy swap with a live tree and no staged tree keeps its backup and rebuilds', async () => {
-  const { install } = await installedFrom('lockfile 2\n');
-  await write(join(install, 'dist.install/previous/marker'), 'legacy');
-  const { calls, run } = pnpmCalls(install, () => undefined);
-  await refreshInstall(install, 'main', run);
-  assert.deepEqual(calls, ['install .', 'build']);
+  for (const marker of ['legacy one', 'legacy two']) {
+    await write(join(install, 'dist.install/previous/marker'), marker);
+    const { calls, run } = pnpmCalls(install, () => undefined);
+    await refreshInstall(install, 'main', run);
+    assert.deepEqual(calls, ['install .', 'build']);
+  }
 
-  const archive = (await readdir(install)).find((name) =>
+  const archives = (await readdir(install)).filter((name) =>
     name.startsWith('dist.previous-'),
   );
 
-  assert.ok(archive);
+  assert.deepEqual(
+    (
+      await Promise.all(
+        archives.map((name) => readFile(join(install, name, 'marker'), 'utf8')),
+      )
+    ).sort(),
+    ['legacy one', 'legacy two'],
+  );
+
+  const notice = await archivedBackupsNotice(install);
+
+  for (const name of archives) assert.ok(notice?.includes(join(install, name)));
+});
+
+test("a start archives an older swap's backup beside the live tree before an older retry can delete it", async () => {
+  const { install } = await installedFrom('lockfile 2\n');
+  await write(join(install, 'dist.install/previous/marker'), 'legacy');
+  await restoreModules(install);
+  // an older build's retry deletes dist.install
+  await rm(join(install, 'dist.install'), { recursive: true, force: true });
+
+  const [archive, ...others] = (await readdir(install)).filter((name) =>
+    name.startsWith('dist.previous-'),
+  );
+
+  assert.deepEqual(others, []);
 
   assert.equal(
-    await readFile(join(install, archive, 'marker'), 'utf8'),
+    await readFile(join(install, archive!, 'marker'), 'utf8'),
     'legacy',
+  );
+
+  assert.ok(
+    (await archivedBackupsNotice(install))?.includes(join(install, archive!)),
+  );
+});
+
+test('a start whose archive fails still resolves and leaves the backup', async () => {
+  const { install } = await installedFrom('lockfile 2\n');
+  await write(join(install, 'dist.install/previous/marker'), 'legacy');
+
+  vi.mocked(rename).mockImplementationOnce(async () => {
+    throw new Error('read-only');
+  });
+
+  await restoreModules(install);
+
+  assert.equal(
+    await readFile(join(install, 'dist.install/previous/marker'), 'utf8'),
+    'legacy',
+  );
+});
+
+test('a start leaves a backup beside the live tree alone when its staged tree is still there', async () => {
+  const { install } = await installedFrom('lockfile 2\n');
+  await write(join(install, 'dist.install/previous/marker'), 'ambiguous');
+
+  await mkdir(join(install, 'dist.install/source/node_modules'), {
+    recursive: true,
+  });
+
+  await restoreModules(install);
+
+  assert.equal(
+    await readFile(join(install, 'dist.install/previous/marker'), 'utf8'),
+    'ambiguous',
+  );
+
+  assert.equal(await archivedBackupsNotice(install), undefined);
+});
+
+test.for(['absent', 'abandoned', 'occupied'] as const)(
+  "an older swap's ambiguous backup is kept out of older retries when dist.isolated is %s",
+  async (isolated) => {
+    const { install } = await installedFrom('lockfile 2\n');
+    await write(join(install, 'dist.install/previous/marker'), 'ambiguous');
+    await write(join(install, 'dist.install/staged-id'), '1');
+
+    if (isolated === 'abandoned')
+      await write(join(install, 'dist.isolated/source/marker'), 'abandoned');
+
+    if (isolated === 'occupied')
+      await write(join(install, 'dist.isolated/previous/marker'), 'newer');
+
+    const { run } = pnpmCalls(install, () => undefined);
+    const text = await refreshInstall(install, 'main', run);
+    const retained = join(install, 'dist.isolated/previous');
+    const older = join(install, 'dist.install/previous');
+    assert.ok(text.includes(isolated === 'occupied' ? older : retained));
+    assert.equal(await retryDue(install), 'main');
+
+    if (isolated === 'occupied') {
+      assert.equal(await readFile(join(retained, 'marker'), 'utf8'), 'newer');
+      assert.equal(await readFile(join(older, 'marker'), 'utf8'), 'ambiguous');
+
+      return;
+    }
+
+    // an older build's retry deletes dist.install
+    await rm(join(install, 'dist.install'), { recursive: true, force: true });
+    assert.equal(await readFile(join(retained, 'marker'), 'utf8'), 'ambiguous');
+
+    await assert.rejects(stat(join(install, 'dist.isolated/source')), {
+      code: 'ENOENT',
+    });
+  },
+);
+
+test('a start whose rename loses to another start that restored first still resolves', async () => {
+  const { install } = await installedFrom('lockfile 1\n');
+  await stopBetweenRenames(install);
+
+  // the other start's rename lands first, so this start's finds the backup gone
+  vi.mocked(rename).mockImplementationOnce(async (from, to) => {
+    await files.rename(from, to);
+
+    return files.rename(from, to);
+  });
+
+  await restoreModules(install);
+
+  assert.equal(
+    await readFile(join(install, 'node_modules/marker'), 'utf8'),
+    'old\n',
   );
 });
 
 test('failed backup removal keeps the publication record until cleanup succeeds', async () => {
   const { install } = await installedFrom('lockfile 1\n');
-  const previous = join(install, 'dist.install/previous');
+  const previous = join(install, 'dist.isolated/previous');
 
   const { run } = pnpmCalls(install, (_, cwd) =>
     write(join(cwd, 'node_modules/.pnpm/lock.yaml'), 'lockfile 2\n'),
@@ -379,6 +561,12 @@ test('failed backup removal keeps the publication record until cleanup succeeds'
       await refreshInstall(install, 'main', run);
       await assert.rejects(refreshInstall(install, 'main', run), /busy backup/);
       assert.equal(await readFile(join(previous, 'marker'), 'utf8'), 'old\n');
+      const live = await lstat(join(install, 'node_modules'), { bigint: true });
+
+      assert.equal(
+        await readFile(join(install, 'dist.isolated/staged-id'), 'utf8'),
+        String(live.ino),
+      );
     },
   );
 
@@ -386,6 +574,13 @@ test('failed backup removal keeps the publication record until cleanup succeeds'
   await refreshInstall(install, 'main', retry.run);
   assert.deepEqual(retry.calls, ['install .', 'build']);
   await assert.rejects(stat(previous), { code: 'ENOENT' });
+
+  assert.deepEqual(
+    (await readdir(install)).filter((name) =>
+      name.startsWith('dist.previous-'),
+    ),
+    [],
+  );
 });
 
 test('a stop after publication lets the retry finish the live install and build after a remount', async () => {
@@ -408,11 +603,13 @@ test('a stop after publication lets the retry finish the live install and build 
   );
 
   assert.equal(
-    await readFile(join(install, 'dist.install/previous/marker'), 'utf8'),
+    await readFile(join(install, 'dist.isolated/previous/marker'), 'utf8'),
     'old\n',
   );
 
+  assert.equal(await retryDue(install), 'main');
   const retry = pnpmCalls(install, () => undefined);
+  const notices: string[] = [];
 
   await vi.mocked(lstat).withImplementation(
     async (path, options) => {
@@ -420,26 +617,34 @@ test('a stop after publication lets the retry finish the live install and build 
 
       if (
         path === join(install, 'node_modules') ||
-        path === join(install, 'dist.install/previous')
+        path === join(install, 'dist.isolated/previous')
       )
         entry.dev++;
 
       return entry;
     },
     async () => {
-      assert.match(
-        await refreshInstall(install, 'main', retry.run),
-        /^Rebuilt Witch at /,
+      assert.equal(
+        await retryRefresh(
+          install,
+          'main',
+          new AbortController().signal,
+          (text) => notices.push(text),
+          { run: retry.run },
+        ),
+        undefined,
       );
     },
   );
 
   assert.deepEqual(retry.calls, ['install .', 'build']);
+  assert.match(notices.at(-1)!, /^Rebuilt Witch at /);
+  assert.equal(await retryDue(install), undefined);
 });
 
 test('a stop during backup lookup keeps the pending refresh and the backup', async () => {
   const { install } = await installedFrom('lockfile 1\n');
-  const previous = join(install, 'dist.install/previous');
+  const previous = join(install, 'dist.isolated/previous');
   await write(join(previous, 'marker'), 'backup');
   const controller = new AbortController();
   const { signal } = controller;
@@ -470,6 +675,7 @@ test('a lockfile change installs on a clone in a copy and swaps it in once the i
   await git(other, 'commit', '-am', 'lockfile');
   await git(other, 'push', 'origin', 'main');
   await write(join(install, 'dist.install/leftover'), 'killed\n');
+  await write(join(install, 'dist.isolated/leftover'), 'killed\n');
   await mkdir(join(install, 'node_modules/.pnpm/pkg'), { recursive: true });
   await symlink('.pnpm/pkg', join(install, 'node_modules/link'));
   const modules = join(install, 'node_modules');
@@ -484,7 +690,7 @@ test('a lockfile change installs on a clone in a copy and swaps it in once the i
     }
 
     const copy = join(cwd, 'node_modules');
-    assert.equal(cwd, join(install, 'dist.install/source'));
+    assert.equal(cwd, join(install, 'dist.isolated/source'));
 
     assert.equal(
       await readFile(join(cwd, 'pnpm-lock.yaml'), 'utf8'),
@@ -494,9 +700,10 @@ test('a lockfile change installs on a clone in a copy and swaps it in once the i
     assert.equal(await readFile(join(copy, 'marker'), 'utf8'), 'old\n');
     assert.equal(await readlink(join(copy, 'link')), '.pnpm/pkg');
 
-    await assert.rejects(stat(join(install, 'dist.install/leftover')), {
-      code: 'ENOENT',
-    });
+    for (const name of ['dist.install', 'dist.isolated'])
+      await assert.rejects(stat(join(install, name, 'leftover')), {
+        code: 'ENOENT',
+      });
 
     await assert.rejects(stat(join(modules, 'new')), { code: 'ENOENT' });
     await write(join(copy, 'new'), 'new\n');
@@ -509,7 +716,7 @@ test('a lockfile change installs on a clone in a copy and swaps it in once the i
   );
 
   assert.deepEqual(calls, [
-    'install dist.install/source',
+    'install dist.isolated/source',
     'install .',
     'build',
   ]);
@@ -521,7 +728,9 @@ test('a lockfile change installs on a clone in a copy and swaps it in once the i
     'lockfile 3\n',
   );
 
-  await assert.rejects(stat(join(install, 'dist.install')), { code: 'ENOENT' });
+  await assert.rejects(stat(join(install, 'dist.isolated')), {
+    code: 'ENOENT',
+  });
 });
 
 for (const [name, record] of [
@@ -573,10 +782,12 @@ test('a stop during the install in the copy stays a stop, and the retry installs
   );
 
   assert.deepEqual(retry.calls, [
-    'install dist.install/source',
+    'install dist.isolated/source',
     'install .',
     'build',
   ]);
 
-  await assert.rejects(stat(join(install, 'dist.install')), { code: 'ENOENT' });
+  await assert.rejects(stat(join(install, 'dist.isolated')), {
+    code: 'ENOENT',
+  });
 });

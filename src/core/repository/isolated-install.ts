@@ -1,15 +1,23 @@
-import { randomUUID } from 'node:crypto';
 import {
   lstat,
   mkdir,
+  readdir,
   readFile,
   rename,
   rm,
   writeFile,
 } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { errorMessage, failureOf } from '../../errors.js';
 import { unlessGone } from '../../persistence/json.js';
+import {
+  archiveBackup,
+  archivePrefix,
+  backupIn,
+  judgeBackup,
+  swapDirectories,
+  swapPaths,
+} from './install-swap.js';
 import type { Run } from './repository.js';
 
 /** pnpm writes the lockfile of a finished install here, so a difference from `pnpm-lock.yaml` means the next install changes packages. */
@@ -50,6 +58,20 @@ function explain(error: unknown): Error {
 
 export class RetainedBackup extends Error {}
 
+/** names every archived backup. Witch never deletes one, so the owner has to. */
+export async function archivedBackupsNotice(
+  root: string,
+): Promise<string | undefined> {
+  const archives = (await readdir(root))
+    .filter((name) => name.startsWith(archivePrefix))
+    .sort()
+    .map((name) => join(root, name));
+
+  if (!archives.length) return undefined;
+
+  return `Witch archived a previous node_modules at ${archives.join(', ')}, and deleting ${archives.length === 1 ? 'it' : 'them'} reclaims the space.`;
+}
+
 /**
  * installs the commit's dependencies on a clone of `node_modules` in a copy of the commit, then swaps the clone in, so a
  * failed install leaves the checkout as it was. it installs only when `node_modules` was installed from another lockfile.
@@ -70,70 +92,67 @@ export async function installIsolated(
     notice?(text: string): void;
   },
 ): Promise<void> {
-  const directory = join(root, 'dist.install');
-  const source = join(directory, 'source');
+  const [legacy, directory] = swapDirectories(root);
+  const { source, staged, previous, identity } = swapPaths(directory);
   const modules = join(root, 'node_modules');
-  const previous = join(directory, 'previous');
-  const staged = join(source, 'node_modules');
-  const identity = join(directory, 'staged-id');
 
-  async function cleanup() {
-    const entry = await unlessGone(lstat(directory));
-
-    const backup = entry?.isDirectory()
-      ? await unlessGone(lstat(previous, { bigint: true }))
-      : undefined;
-
+  async function cleanup(swap: string) {
+    const backup = await backupIn(swap);
     signal?.throwIfAborted();
 
     if (backup) {
-      const expected = await unlessGone(readFile(identity, 'utf8'));
-      const live = await unlessGone(lstat(modules, { bigint: true }));
+      const { previous: retained } = swapPaths(swap);
 
-      // older builds left no record. keep their backup when the staged tree has moved.
-      if (
-        expected === undefined &&
-        live?.isDirectory() &&
-        !(await unlessGone(lstat(staged)))
-      ) {
-        signal?.throwIfAborted();
-        await rename(previous, join(root, `dist.previous-${randomUUID()}`));
-      } else {
-        // older builds can also stop between renames, before the staged tree moves.
-        const interruptedLegacy =
-          !live && expected === undefined && backup.isDirectory();
+      const verdict = await judgeBackup(
+        swap,
+        backup,
+        await unlessGone(lstat(modules, { bigint: true })),
+      );
 
-        const candidate =
-          live ?? (await unlessGone(lstat(staged, { bigint: true })));
+      signal?.throwIfAborted();
 
-        signal?.throwIfAborted();
-
-        if (
-          !candidate?.isDirectory() ||
-          candidate.dev !== backup.dev ||
-          (!interruptedLegacy && String(candidate.ino) !== expected)
-        )
+      switch (verdict) {
+        case 'keep':
           throw new RetainedBackup(
-            `the previous node_modules is still at ${previous}. Move it out of dist.install before retrying.`,
+            `the previous node_modules is still at ${retained}. Move it out of ${basename(swap)} before retrying.`,
           );
 
-        if (live) {
+        case 'archive':
+          await archiveBackup(root, swap);
+
+          break;
+
+        case 'remove':
           // a partial removal must leave the publication record until the backup is gone.
-          await rm(previous, { recursive: true, force: true });
-        } else {
-          await rename(previous, modules).catch((error: unknown) => {
+          await rm(retained, { recursive: true, force: true });
+
+          break;
+
+        case 'restore':
+          await rename(retained, modules).catch((error: unknown) => {
             throw new RetainedBackup(errorMessage(error), { cause: error });
           });
-        }
       }
     }
 
-    await rm(directory, { recursive: true, force: true });
+    await rm(swap, { recursive: true, force: true });
   }
 
-  await cleanup().catch((error: unknown) => {
-    throw signal?.aborted ? signal.reason : error;
-  });
+  // older builds' retries delete their directory, so a backup left there moves out of their reach
+  async function adopt() {
+    if (!(await backupIn(legacy)) || (await backupIn(directory))) return;
+
+    signal?.throwIfAborted();
+    await rm(directory, { recursive: true, force: true });
+    await rename(legacy, directory);
+  }
+
+  await adopt()
+    .then(() => cleanup(legacy))
+    .then(() => cleanup(directory))
+    .catch((error: unknown) => {
+      throw signal?.aborted ? signal.reason : error;
+    });
 
   if ((await installedLockfile(root)) !== 'stale') return;
 
@@ -179,6 +198,6 @@ export async function installIsolated(
   } finally {
     // the next attempt removes what a stop leaves, and reports it if it can't
     if (!signal?.aborted && rollbackFailure === undefined)
-      await cleanup().catch(() => undefined);
+      await cleanup(directory).catch(() => undefined);
   }
 }
