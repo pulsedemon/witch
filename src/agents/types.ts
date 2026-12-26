@@ -553,6 +553,9 @@ export interface AgentSession {
 
   /** reads the account again, joining a read already in flight; the result arrives as a `usage` event. */
   readAccountUsage?(): Promise<void>;
+
+  /** the read a bounded `readAccountUsage()` stopped waiting for, if it is still in flight; otherwise nothing. it starts no read and sets no bound. */
+  joinAccountUsage?(): Promise<void> | undefined;
   /** the connection's own account read, independent of cached observations. */
   readonly initialUsage?: Promise<void>;
 
