@@ -13,7 +13,9 @@ import {
   liveBackground,
   sessionStatus,
   taskActivity,
+  witchWorking,
 } from '../../../src/core/coordination/coordination-state.js';
+import { transferRefusal } from '../../../src/core/coordination/task-transfer.js';
 import { transcriptLimit } from '../../../src/core/handoff.js';
 import { reviewDirectory } from '../../../src/core/review/review-files.js';
 import type { Snapshot } from '../../../src/core/snapshot.js';
@@ -530,13 +532,15 @@ test('a script gets brew rows after its last familiar exits and grace elapses', 
       subagent: { id, name: id, kind: '', runtime: 'codex', run: id, status },
     });
 
-  const script = (status: TaskStatus, ...familiars: string[]) =>
+  const script = (status: TaskStatus | 'dropped', ...familiars: string[]) =>
     emit({
       type: 'command',
       command: {
         id: 'script',
         description: 'script',
-        status,
+        status: status === 'dropped' ? 'running' : status,
+        ...(status === 'dropped' && { awaitingExit: true }),
+        ...(status === 'failed' && { error: 'Missing exit' }),
         startedAt: 0,
         familiars,
       },
@@ -559,41 +563,43 @@ test('a script gets brew rows after its last familiar exits and grace elapses', 
     assert.deepEqual(shown(), []);
     assert.equal(sessionStatus(coordinator.snapshot), 'background');
 
-    assert.throws(
-      () => checkTaskChoice(coordinator.snapshot),
-      /background command/,
-    );
+    const refused = (reason: RegExp) => {
+      assert.throws(() => checkTaskChoice(coordinator.snapshot), reason);
 
-    assert.throws(
-      () => checkTaskRelease(coordinator.snapshot, false),
-      /background command/,
-    );
+      assert.throws(
+        () => checkTaskRelease(coordinator.snapshot, false),
+        reason,
+      );
+    };
 
+    refused(/background command/);
     assert.equal(liveBackground(coordinator.snapshot), true);
+    assert.match(transferRefusal(coordinator.snapshot)!, /background commands/);
     vi.advanceTimersByTime(familiarExitGraceMs);
     assert.deepEqual(shown(), ['script']);
     // a familiar whose marker came first can register after the others ended
+    script('dropped', 'first', 'second');
+    assert.deepEqual(shown(), []);
     familiar('late', 'running');
-    script('running', 'late', 'first', 'second');
+    script('dropped', 'late', 'first', 'second');
     assert.deepEqual(shown(), []);
     familiar('late', 'completed');
     assert.deepEqual(shown(), []);
     vi.advanceTimersByTime(familiarExitGraceMs);
+    assert.deepEqual(shown(), []);
+    const peer = { ...coordinator.snapshot, exitingFamiliars: undefined };
+    assert.equal(taskActivity(peer).brews, 0);
+    assert.equal(sessionStatus(coordinator.snapshot), 'idle');
+    assert.equal(witchWorking(coordinator.snapshot), false);
+    refused(/Wait for pending command exit reports/);
+    script('running', 'late', 'first', 'second');
     assert.deepEqual(shown(), ['script']);
-
-    assert.throws(
-      () => checkTaskChoice(coordinator.snapshot),
-      /background command/,
-    );
-
+    refused(/background command/);
+    script('dropped', 'late', 'first', 'second');
     script('failed', 'late', 'first', 'second');
-
-    assert.equal(
-      coordinator.snapshot.items.find(
-        ({ title }) => title === 'Brew failed  script',
-      )?.failed,
-      true,
-    );
+    const failure = coordinator.snapshot.items.at(-1);
+    assert.equal(failure?.failed, true);
+    assert.equal(failure.text, 'Missing exit');
 
     assert.deepEqual(
       coordinator.snapshot.items.flatMap(({ title }) =>
@@ -606,6 +612,14 @@ test('a script gets brew rows after its last familiar exits and grace elapses', 
         'Brew failed  script',
       ],
     );
+
+    familiar('wrapper', 'running');
+    script('running', 'wrapper');
+    familiar('wrapper', 'completed');
+    script('dropped', 'wrapper');
+    vi.advanceTimersByTime(familiarExitGraceMs);
+    script('failed', 'wrapper');
+    assert.equal(coordinator.snapshot.items.at(-1)?.text, 'Missing exit');
   } finally {
     vi.useRealTimers();
     await coordinator.close();

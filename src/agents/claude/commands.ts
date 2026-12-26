@@ -1,5 +1,6 @@
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
+import { errorMessage } from '../../errors.js';
 import type { ControlBinding } from '../../persistence/control.js';
 import { beforeDeadline } from '../../persistence/coordination.js';
 import {
@@ -28,8 +29,10 @@ import type {
   UserResponse,
 } from '../types.js';
 
-/** how long a plan review dropped from Claude's background list waits for its exit notification. */
 const exitNotificationMs = 5 * terminateGraceMs;
+
+const missingExit =
+  'Claude dropped the command from its background list without reporting its exit.';
 
 export interface ClaudeTaskControl {
   getTaskOutput(taskId: string): Promise<unknown>;
@@ -47,11 +50,18 @@ interface Command {
   description: string;
   background: boolean;
   listed: boolean;
-  /** a dropped plan review's wait for its exit notification, which a later listing cancels. */
-  exitWait?: NodeJS.Timeout;
+  exitWait?: { timer: NodeJS.Timeout; failed: boolean };
   status: TaskStatus;
   startedAt: number;
   familiars: FamiliarSlot[];
+}
+
+function ended(entry: Command): boolean {
+  return entry.status !== 'running' || entry.exitWait?.failed === true;
+}
+
+function running(entry: Command): boolean {
+  return entry.status === 'running' && !entry.exitWait;
 }
 
 const taskOutput = z.object({ output: z.string() });
@@ -71,6 +81,7 @@ export class ClaudeCommands {
     private readonly emit: (event: AgentEvent) => void,
     /** the session's familiar prefix, the cleanup that watches its Claude familiars' native children, and its review hold. */
     private readonly processes?: {
+      abort?: AbortController;
       prefix?: string;
       cleanup?: FamiliarCleanup;
       held?: () => ReviewHold | undefined;
@@ -127,9 +138,14 @@ export class ClaudeCommands {
           background: true,
         });
 
-        if (entry) {
+        if (entry && !entry.exitWait?.failed) {
           entry.listed = true;
-          clearTimeout(entry.exitWait);
+
+          if (entry.exitWait) {
+            clearTimeout(entry.exitWait.timer);
+            entry.exitWait = undefined;
+            this.publish(entry);
+          }
         }
       }
 
@@ -137,18 +153,29 @@ export class ClaudeCommands {
         if (entry.listed && !listed.has(entry.id)) {
           entry.listed = false;
 
-          // a plan review waits a while for its exit notification, which Claude can send after the list drops it
-          if (admitted(entry.familiars).some(({ planReview }) => planReview))
-            entry.exitWait = setTimeout(() => {
-              if (entry.status === 'running')
-                this.end(
-                  entry,
-                  'failed',
-                  false,
-                  'Claude dropped the plan review command without reporting its exit.',
-                );
-            }, exitNotificationMs).unref();
-          else this.end(entry, 'stopped');
+          if (entry.status !== 'running') continue;
+
+          // Claude can report the exit after dropping the command from the list.
+          const timer = setTimeout(() => {
+            try {
+              this.end(
+                entry,
+                'failed',
+                false,
+                entry.exitWait?.failed ? undefined : missingExit,
+              );
+            } catch (cause) {
+              // the timer runs outside the adapter's read loop.
+              if (!this.processes?.abort) throw cause;
+
+              this.processes.abort.abort(
+                new Error(errorMessage(cause), { cause }),
+              );
+            }
+          }, exitNotificationMs).unref();
+
+          entry.exitWait = { timer, failed: false };
+          this.publish(entry);
         }
     } else if (
       message.subtype === 'task_updated' ||
@@ -177,6 +204,15 @@ export class ClaudeCommands {
         );
       } else {
         const { status, error, is_backgrounded: background } = message.patch;
+
+        if (entry.exitWait && status === 'failed' && !error?.trim()) {
+          entry.exitWait.failed = true;
+
+          for (const familiar of admitted(entry.familiars))
+            familiar.endInteraction();
+
+          return;
+        }
 
         if (background && !entry.background) {
           entry.background = true;
@@ -249,7 +285,7 @@ export class ClaudeCommands {
     return entry;
   }
 
-  private publish(entry: Command): void {
+  private publish(entry: Command, error?: string): void {
     if (!entry.background) return;
 
     const familiars = admitted(entry.familiars).map(
@@ -263,6 +299,8 @@ export class ClaudeCommands {
         description: entry.description,
         status: entry.status,
         startedAt: entry.startedAt,
+        ...(error && { error }),
+        ...(entry.exitWait && { awaitingExit: true }),
         ...(familiars.length ? { familiars } : {}),
       },
     });
@@ -285,6 +323,18 @@ export class ClaudeCommands {
       return;
     }
 
+    if (entry.exitWait?.failed) {
+      if (status !== 'failed' || !detail?.trim())
+        detail = 'Claude reported that the command failed.';
+
+      status = 'failed';
+    }
+
+    const exitError =
+      entry.exitWait && status === 'failed' ? detail : undefined;
+
+    clearTimeout(entry.exitWait?.timer);
+    entry.exitWait = undefined;
     entry.status = status;
 
     const failure = [
@@ -294,15 +344,17 @@ export class ClaudeCommands {
       .filter(Boolean)
       .join('\n');
 
-    for (const familiar of admitted(entry.familiars))
-      familiar.end(
-        familiar.planReview && status === 'completed' && !zeroExit
-          ? 'failed'
-          : status,
-        failure,
-      );
+    for (const familiar of admitted(entry.familiars)) {
+      if (familiar.planReview)
+        familiar.end(
+          status === 'completed' && !zeroExit ? 'failed' : status,
+          failure,
+        );
+      else if (exitError === missingExit) familiar.end('stopped');
+      else familiar.end(status, failure);
+    }
 
-    this.publish(entry);
+    this.publish(entry, exitError);
 
     if (!entry.background) this.entries.delete(entry.id);
   }
@@ -319,8 +371,7 @@ export class ClaudeCommands {
       !findFamiliar(this.entries.values(), action)
     ) {
       for (const entry of this.entries.values()) {
-        if (entry.status !== 'running' || !(entry.background || entry.toolUse))
-          continue;
+        if (ended(entry) || !(entry.background || entry.toolUse)) continue;
 
         const { output } = taskOutput.parse(
           await beforeDeadline(this.query.getTaskOutput(entry.id), deadline),
@@ -331,8 +382,7 @@ export class ClaudeCommands {
           !this.stopped && !this.closing && !!this.binding,
         );
 
-        if (this.entries.get(entry.id) !== entry || entry.status !== 'running')
-          continue;
+        if (this.entries.get(entry.id) !== entry || ended(entry)) continue;
 
         const lines = output.split('\n').slice(0, -1);
 
@@ -373,7 +423,7 @@ export class ClaudeCommands {
 
     return admitFamiliar(
       slot,
-      entry.status !== 'running',
+      ended(entry),
       action,
       (action) => {
         this.launchable();
@@ -392,10 +442,14 @@ export class ClaudeCommands {
     );
   }
 
-  /** a command whose exit notification arrived has ended here, even while its familiar's receipt is still verified. */
+  /** an exit wait still guards the checkout but must not suppress a native run's completion. */
   backgroundRunning(onlyBackground = true): boolean {
     for (const entry of this.entries.values())
-      if ((!onlyBackground || entry.background) && entry.status === 'running')
+      if (
+        onlyBackground
+          ? entry.background && running(entry)
+          : entry.status === 'running'
+      )
         return true;
 
     return false;
@@ -410,10 +464,7 @@ export class ClaudeCommands {
 
     const results = await Promise.allSettled(
       [...this.entries.values()]
-        .filter(
-          (entry) =>
-            admitted(entry.familiars).length && entry.status === 'running',
-        )
+        .filter((entry) => running(entry) && admitted(entry.familiars).length)
         .map((entry) => this.query.stopTask(entry.id)),
     );
 
@@ -431,9 +482,9 @@ export class ClaudeCommands {
 
     const reviews = new Set(
       [...this.entries.values()].filter(
-        ({ status, familiars }) =>
-          status !== 'running' &&
-          admitted(familiars).some(({ planReview }) => planReview),
+        (entry) =>
+          ended(entry) &&
+          admitted(entry.familiars).some(({ planReview }) => planReview),
       ),
     );
 

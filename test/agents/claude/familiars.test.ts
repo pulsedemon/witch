@@ -228,9 +228,7 @@ for (const [code, runId] of [
     });
 
     f.emit({
-      subtype: 'task_updated',
-      task_id: 'review',
-      run_id: '2',
+      ...reviewUpdate,
       patch: { status: 'completed' },
     });
 
@@ -238,9 +236,7 @@ for (const [code, runId] of [
 
     if (code === 1)
       f.emit({
-        subtype: 'task_updated',
-        task_id: 'review',
-        run_id: '2',
+        ...reviewUpdate,
         patch: {
           status: 'failed',
           error: 'The native task reported a failure.',
@@ -282,24 +278,31 @@ for (const [code, runId] of [
   });
 }
 
+const reviewUpdate = {
+  subtype: 'task_updated',
+  task_id: 'review',
+  run_id: '2',
+};
+
+const listedReview = {
+  subtype: 'background_tasks_changed',
+  tasks: [
+    {
+      task_id: 'review',
+      run_id: '2',
+      task_type: 'local_bash',
+      description: 'review',
+    },
+  ],
+};
+
 /** a Claude plan review command whose wrapper staged a completed receipt. */
 async function stagedReview(listed = false) {
   const root = await scratch('witch-review-exit-');
   const f = commands(root);
   f.start('review', '2');
 
-  if (listed)
-    f.emit({
-      subtype: 'background_tasks_changed',
-      tasks: [
-        {
-          task_id: 'review',
-          run_id: '2',
-          task_type: 'local_bash',
-          description: 'review',
-        },
-      ],
-    });
+  if (listed) f.emit(listedReview);
 
   assert.equal((await f.register('claude', true)).kind, 'familiar-registered');
   const receipt = JSON.stringify(completedReceipt);
@@ -316,10 +319,10 @@ async function stagedReview(listed = false) {
   return f;
 }
 
+const reviewNotification = { ...reviewUpdate, subtype: 'task_notification' };
+
 const zeroExit = {
-  subtype: 'task_notification',
-  task_id: 'review',
-  run_id: '2',
+  ...reviewNotification,
   status: 'completed',
   summary: 'Background command "review" completed (exit code 0)',
 };
@@ -365,13 +368,13 @@ for (const effort of ['high', undefined])
     assert.equal(f.familiars().at(-1)!.effort, effort);
   });
 
-test('a plan review whose command leaves the background list before its zero exit is still verified, and stops counting as background work at its exit', async () => {
+test('a dropped plan review protects the checkout until its zero exit and still verifies its receipt', async () => {
   const f = await stagedReview(true);
   f.emit({ subtype: 'background_tasks_changed', tasks: [] });
-  assert.equal(f.owner.backgroundRunning(), true);
+  assert.equal(f.owner.backgroundRunning(false), true);
   f.emit(zeroExit);
   assert.equal(f.familiars().at(-1)!.status, 'running');
-  assert.equal(f.owner.backgroundRunning(), false);
+  assert.equal(f.owner.backgroundRunning(false), false);
 
   await until(
     'the confirmed receipt',
@@ -403,19 +406,7 @@ test('a plan review Claude lists again keeps waiting for its exit', async () => 
   try {
     f.emit({ subtype: 'background_tasks_changed', tasks: [] });
     vi.advanceTimersByTime(5_000);
-
-    f.emit({
-      subtype: 'background_tasks_changed',
-      tasks: [
-        {
-          task_id: 'review',
-          run_id: '2',
-          task_type: 'local_bash',
-          description: 'review',
-        },
-      ],
-    });
-
+    f.emit(listedReview);
     vi.advanceTimersByTime(20_000);
   } finally {
     vi.useRealTimers();
@@ -451,9 +442,7 @@ test('the first contradiction during receipt verification keeps its detail', asy
   f.emit(zeroExit);
 
   f.emit({
-    subtype: 'task_updated',
-    task_id: 'review',
-    run_id: '2',
+    ...reviewUpdate,
     patch: { status: 'failed', error: 'The native task reported a failure.' },
   });
 
@@ -548,20 +537,18 @@ for (const [when, record, report] of [
     assert.match(f.familiars().at(-1)!.report!, report);
   });
 
+const failedExit = {
+  ...reviewNotification,
+  status: 'failed',
+  summary: 'Background command "review" failed (exit code 7)',
+};
+
 test('the first native Claude failure adds details to an already failed wrapper report', async () => {
   const f = commands(await scratch('witch-review-exit-'));
   f.start();
   assert.equal((await f.register('claude', true)).kind, 'familiar-registered');
   await f.update(0, 'failed', 'The wrapper refused the review.');
-
-  f.emit({
-    subtype: 'task_notification',
-    task_id: 'review',
-    run_id: '2',
-    status: 'failed',
-    summary: 'Background command "review" failed (exit code 7)',
-  });
-
+  f.emit(failedExit);
   const result = f.familiars().at(-1)!;
   assert.equal(result.status, 'failed');
   assert.match(result.report!, /The wrapper refused the review\./);
@@ -572,15 +559,7 @@ test('a late wrapper failure keeps the native command failure', async () => {
   const f = commands(await scratch('witch-review-exit-'));
   f.start();
   assert.equal((await f.register('claude', true)).kind, 'familiar-registered');
-
-  f.emit({
-    subtype: 'task_notification',
-    task_id: 'review',
-    run_id: '2',
-    status: 'failed',
-    summary: 'Background command "review" failed (exit code 7)',
-  });
-
+  f.emit(failedExit);
   await f.update(0, 'failed', 'The wrapper could not read its report.');
   const result = f.familiars().at(-1)!;
   assert.equal(result.status, 'failed');
@@ -624,9 +603,7 @@ test('a plan review cannot stage its first completion after native exit', async 
   );
 
   f.emit({
-    subtype: 'task_notification',
-    task_id: 'review',
-    run_id: '2',
+    ...reviewNotification,
     status: 'completed',
   });
 
@@ -1090,9 +1067,7 @@ test('registration waits for backgrounding and a complete matching marker', asyn
   assert.equal((await f.register()).kind, 'familiar-pending');
 
   f.emit({
-    subtype: 'task_updated',
-    task_id: 'review',
-    run_id: '2',
+    ...reviewUpdate,
     patch: { is_backgrounded: true },
   });
 
@@ -1137,9 +1112,7 @@ test('a familiar in a foreground command is moved to the background and then reg
   assert.equal(f.familiars().length, 0);
 
   f.emit({
-    subtype: 'task_updated',
-    task_id: 'review',
-    run_id: '2',
+    ...reviewUpdate,
     patch: { is_backgrounded: true },
   });
 
@@ -1270,9 +1243,9 @@ test('two native commands cannot claim the same reported run', async () => {
 });
 
 test('a task end or expired deadline during an output read prevents admission', async () => {
-  for (const change of ['end', 'expire', 'connection'] as const) {
+  for (const change of ['end', 'failed', 'expire', 'connection']) {
     const f = commands();
-    f.start();
+    f.emit(listedReview);
     const output = Promise.withResolvers<unknown>();
     f.control.getTaskOutput = () => output.promise;
     const deadline = Date.now() + 10_000;
@@ -1292,20 +1265,19 @@ test('a task end or expired deadline during an output read prevents admission', 
         ? vi.spyOn(Date, 'now').mockReturnValue(deadline + 1)
         : undefined;
 
-    if (change === 'end')
-      f.emit({
-        subtype: 'task_notification',
-        task_id: 'review',
-        run_id: '2',
-        status: 'completed',
-      });
+    if (change === 'end') f.emit(zeroExit);
+
+    if (change === 'failed') {
+      f.emit({ subtype: 'background_tasks_changed', tasks: [] });
+      f.emit({ ...reviewUpdate, patch: { status: 'failed' } });
+    }
 
     if (change === 'connection') void f.owner.stop();
 
     output.resolve({ output: f.marker });
 
     try {
-      if (change === 'end')
+      if (change === 'end' || change === 'failed')
         assert.equal((await registering).kind, 'familiar-pending');
       else
         await assert.rejects(
@@ -1338,9 +1310,7 @@ test('stale native runs and repeated progress cannot revive a completed familiar
   await f.update(1, 'completed');
 
   f.emit({
-    subtype: 'task_notification',
-    task_id: 'review',
-    run_id: '2',
+    ...reviewNotification,
     status: 'completed',
   });
 
@@ -1360,66 +1330,66 @@ test('stale native runs and repeated progress cannot revive a completed familiar
   await f.owner.close();
 });
 
-test('native completion without a final report fails the familiar while live-set removal stops it', async () => {
-  for (const status of ['completed', 'failed', 'removed'] as const) {
-    const f = commands();
+test('a missing exit stops an unfinished familiar and fails its command', async () => {
+  const f = commands();
+  f.emit(listedReview);
+  await f.register();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
-    f.emit({
-      subtype: 'background_tasks_changed',
-      tasks: [
-        {
-          task_id: 'review',
-          run_id: '2',
-          task_type: 'local_bash',
-          description: 'review',
-        },
-      ],
-    });
-
-    await f.register();
-
-    if (status === 'removed')
-      f.emit({ subtype: 'background_tasks_changed', tasks: [] });
-    else
-      f.emit({
-        subtype: 'task_notification',
-        task_id: 'review',
-        run_id: '2',
-        status,
-      });
-
-    assert.equal(
-      f.familiars().at(-1)!.status,
-      status === 'removed' ? 'stopped' : 'failed',
-    );
-
-    await f.owner.close();
+  try {
+    f.emit({ subtype: 'background_tasks_changed', tasks: [] });
+    vi.advanceTimersByTime(10_000);
+    assert.equal(f.familiars().at(-1)!.status, 'stopped');
+    const end = f.events.at(-1)!;
+    assert.equal(end.type, 'command');
+    assert.equal(end.command.status, 'failed');
+    assert.match(end.command.error!, /without reporting its exit/);
+  } finally {
+    vi.useRealTimers();
   }
 });
+
+for (const dropped of [false, true])
+  for (const status of ['completed', 'failed'])
+    test(`a ${dropped ? 'dropped' : 'listed'} wrapper ending ${status} without a final report fails its familiar`, async () => {
+      const f = commands();
+      f.emit(listedReview);
+      await f.register();
+
+      if (dropped) f.emit({ subtype: 'background_tasks_changed', tasks: [] });
+
+      assert.equal(f.familiars().at(-1)!.status, 'running');
+
+      const summary =
+        status === 'failed'
+          ? 'Review failed (exit code 2)'
+          : 'Review completed';
+
+      f.emit({
+        ...reviewNotification,
+        status,
+        summary,
+      });
+
+      assert.equal(f.familiars().at(-1)!.status, 'failed');
+
+      if (dropped && status === 'failed')
+        assert.partialDeepStrictEqual(f.events.at(-1), {
+          command: { status, error: summary },
+        });
+
+      await f.owner.close();
+    });
 
 test("a familiar's own report after its stopped command replaces the stop mark once, and progress past the grace is refused", async () => {
   const f = commands();
   const clock = performance.now();
   const now = vi.spyOn(performance, 'now').mockReturnValue(clock);
-
-  f.emit({
-    subtype: 'background_tasks_changed',
-    tasks: [
-      {
-        task_id: 'review',
-        run_id: '2',
-        task_type: 'local_bash',
-        description: 'review',
-      },
-    ],
-  });
-
+  f.emit(listedReview);
   await f.register();
 
   f.emit({
-    subtype: 'task_notification',
-    task_id: 'review',
-    run_id: '2',
+    ...reviewNotification,
     status: 'stopped',
   });
 
@@ -1498,3 +1468,29 @@ test("a Claude session's Claude familiar registers under its own runtime", async
   assert.equal(f.familiars()[0]!.runtime, 'claude');
   await f.owner.close();
 });
+
+for (const finish of ['shutdown', 'timeout'])
+  test(`a dropped plan review keeps its failure summary after ${finish}`, async () => {
+    const f = await stagedReview(true);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+    try {
+      f.emit({ subtype: 'background_tasks_changed', tasks: [] });
+      f.emit({ ...reviewUpdate, patch: { status: 'failed' } });
+      await assert.rejects(f.register('claude', true), /already ended/);
+
+      if (finish === 'timeout') vi.advanceTimersByTime(10000);
+
+      await f.owner.stop();
+      const failed = f.familiars().at(-1)!;
+      assert.equal(failed.status, 'failed');
+      f.emit(failedExit);
+      const updated = f.familiars().at(-1)!;
+      assert.equal(updated.id, failed.id);
+      assert.equal(updated.status, 'failed');
+      assert.match(updated.report!, /exit code 7/);
+      assert.doesNotMatch(updated.report!, /without giving a reason/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });

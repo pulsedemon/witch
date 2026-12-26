@@ -361,6 +361,7 @@ export class SessionLink {
     if (selection.agent !== state.conversation?.agent)
       return (
         (!session || session.closed || !session.backgroundActive) &&
+        !state.backgroundCommands.length &&
         !sessionWorking({
           ...state,
           subagents: state.subagents.filter(({ id }) => !this.ownsFamiliar(id)),

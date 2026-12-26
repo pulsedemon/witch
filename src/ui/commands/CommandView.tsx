@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, flushSync } from 'ink';
 import type { Key } from 'ink';
 import { dirname, join } from 'node:path';
+import { runningCommand } from '../../core/background-activity.js';
 import type { Coordinator } from '../../core/coordinator.js';
 import type { JobWatch } from '../../core/jobs/jobs.js';
 import { modelKey, modelTarget } from '../../core/runtime/models.js';
@@ -615,18 +616,15 @@ export function useCommandViews({
   };
 }
 
-/**
- * the running commands and familiars a restart stops, each with what identifies its run: a background command's snapshot entry, which a
- * replacement under the same id never shares, and a familiar's start row.
- */
+/** a replacement can share a command's id and start time, but never its first listing. */
 function stoppedByRestart({
   backgroundCommands,
   subagents,
 }: Coordinator['snapshot']): { run: unknown; label: string }[] {
   return [
-    ...backgroundCommands.map((brew) => ({
-      run: brew,
-      label: `background command ${oneLine(brew.description)}`,
+    ...backgroundCommands.filter(runningCommand).map((command) => ({
+      run: command.firstListing ?? command,
+      label: `background command ${oneLine(command.description)}`,
     })),
     ...subagents
       .filter(({ status }) => status === 'running')
@@ -660,7 +658,7 @@ function restartWarningLines(
     ...stopping.map(({ run, label }) => ({ text: `  ${label}`, run })),
     { text: '' },
     {
-      text: 'To go ahead, close this page and run /restart again. It warns again for a background command or familiar this page has not shown.',
+      text: 'To go ahead, close this page and run /restart again. It warns again for a running background command or familiar this page has not shown.',
     },
     ...(dropped.length
       ? [
