@@ -1,5 +1,6 @@
 import type { ConversationRecord } from '../state.js';
 import {
+  portableReference,
   referenceInput,
   taskReference,
   type ClaimInput,
@@ -125,7 +126,10 @@ export class PullRequestWork {
         ...(carried?.references ?? []),
         ...(prior === undefined ? [] : [prior]),
         ...(separate ? [] : promoted),
-      ].map((reference) => [taskReference(reference, project), reference]),
+      ].map((reference) => [
+        taskReference(reference, project),
+        portableReference(reference, project),
+      ]),
     );
 
     if (priorItem !== undefined && priorItem !== key)

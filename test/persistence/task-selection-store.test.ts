@@ -872,10 +872,15 @@ test("a ranking reaches a session at first position without the tasks any claim 
   await f.claim(b, 19);
   const second = await f.begin(b);
 
+  // older Witches read the same ranking and accept only URLs and named tasks
   await f.store.recommend(
     a,
     first.ticket.id,
-    { ...input(17), aliases: ['task:chosen'] },
+    {
+      ...input(17),
+      reference: 'github:acme/queue#17',
+      aliases: ['task:chosen'],
+    },
     f.identity,
     deadline(),
     verify,
@@ -884,6 +889,7 @@ test("a ranking reaches a session at first position without the tasks any claim 
       ' task:Flaky suite ',
       pr.reference,
       url(19),
+      'github:Acme/Queue#20',
       // other spellings of pull request 5, the recommended issue and its alias
       'https://github.com/Acme/Queue/issues/5/',
       `${url(17)}/`,
@@ -893,7 +899,16 @@ test("a ranking reaches a session at first position without the tasks any claim 
 
   assert.deepEqual(
     (await saved(f.file)).map(({ tasks }) => tasks),
-    [[url(17), url(18), 'task:Flaky suite', pr.reference, url(19)]],
+    [
+      [
+        url(17),
+        url(18),
+        'task:Flaky suite',
+        pr.reference,
+        url(19),
+        'https://github.com/Acme/Queue/issues/20',
+      ],
+    ],
   );
 
   // another owner in another project holds a runner-up
@@ -913,7 +928,13 @@ test("a ranking reaches a session at first position without the tasks any claim 
   );
 
   assert.equal(granted.position, 1);
-  assert.deepEqual(granted.ranking, ['task:Flaky suite', pr.reference]);
+
+  assert.deepEqual(granted.ranking, [
+    'task:Flaky suite',
+    pr.reference,
+    'https://github.com/Acme/Queue/issues/20',
+  ]);
+
   await f.store.release(other.owner, other.id, deadline(), verify);
 
   assert.deepEqual(

@@ -358,3 +358,66 @@ test('--pr-work accepts the task reference a claim prints', async (t) => {
     'github:acme/queue#8',
   ]);
 });
+
+test('--pr-work saves a printed GitHub reference in task work as its URL', async (t) => {
+  const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+  const a = await f.start();
+  const binding = await a.binding();
+  const issue = 'https://github.com/acme/queue/issues/7';
+  const pull = 'https://github.com/acme/queue/pull/8';
+
+  const held = await callControl(binding, {
+    kind: 'claim',
+    input: { reference: issue, summary: 'Issue 7' },
+  });
+
+  if (held.kind !== 'claimed') assert.fail(JSON.stringify(held));
+
+  assert.equal(held.claim.references[0], 'github:acme/queue#7');
+
+  const opened = await callControl(binding, {
+    kind: 'claim',
+    openedPr: true,
+    prWork: held.claim.references[0],
+    input: { reference: pull, summary: 'Issue 7 pull request' },
+  });
+
+  if (opened.kind !== 'claimed') assert.fail(JSON.stringify(opened));
+
+  // older Witches reading the conversation record accept only the URL
+  const stored = (await f.store.records([binding.conversation])).records[0];
+
+  assert.deepEqual(stored!.taskWork!.items['github:acme/queue#8'], {
+    references: [pull, issue],
+    opened: pull,
+  });
+});
+
+test('a GitHub reference saved from a URL with a dot-named segment can be typed back', async (t) => {
+  const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+  const a = await f.start();
+  const binding = await a.binding();
+
+  const claimed = await callControl(binding, {
+    kind: 'claim',
+    input: {
+      reference: 'task:main',
+      aliases: ['https://github.com/acme%2f../issues/17'],
+      summary: 'Main and issue 17',
+    },
+  });
+
+  if (claimed.kind !== 'claimed') assert.fail(JSON.stringify(claimed));
+
+  const main = `task:${claimed.claim.owner.project}:main`;
+  assert.deepEqual(claimed.claim.references, [main, 'github:acme/..#17']);
+
+  const released = await callControl(binding, {
+    kind: 'release-references',
+    claim: claimed.claim.id,
+    references: ['github:acme/..#17'],
+  });
+
+  assert.equal(released.kind, 'references-released');
+  assert.deepEqual((await a.query()).ownClaim?.references, [main]);
+});

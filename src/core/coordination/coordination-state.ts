@@ -546,14 +546,21 @@ export function referenceInput(reference: string, project: string): string {
     : referenceLabel(reference, project);
 }
 
-/** the parts of a `github:owner/repo#n` reference, which `taskReference` writes. */
+/** `reference` as entered, but a `github:` one as its URL, since older Witches reading the same records accept only URLs. */
+export function portableReference(reference: string, project: string): string {
+  const value = reference.trim();
+
+  return value.startsWith('github:') ? referenceInput(value, project) : value;
+}
+
+/**
+ * the parts of a `github:owner/repo#n` reference, which `taskReference` writes. it accepts every key a URL can
+ * produce, dot-named segments included, so each saved claim reference can be typed back.
+ */
 export function githubReference(
   reference: string,
 ): { repository: string; number: string } | undefined {
-  const match =
-    /^github:((?!\.{1,2}\/)[\w.-]+\/(?!\.{1,2}#)[\w.-]+)#([1-9]\d*)$/.exec(
-      reference,
-    );
+  const match = /^github:([\w.-]+\/[\w.-]+)#([1-9]\d*)$/.exec(reference);
 
   return match ? { repository: match[1]!, number: match[2]! } : undefined;
 }
