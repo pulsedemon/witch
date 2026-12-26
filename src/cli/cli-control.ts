@@ -25,6 +25,7 @@ import { controlWindow } from '../persistence/control-window.js';
 import {
   coordinationActionSchema,
   outgoingPatchBytes,
+  referenceInput,
   repairHead,
   reviewDeclinesBytes,
   selectionStatus,
@@ -211,6 +212,11 @@ function familiarMode(
   };
 }
 
+/** a Witch still running an earlier build accepts a `github:` reference only as its URL. */
+function sent(value: string | undefined): string | undefined {
+  return value === undefined ? undefined : referenceInput(value);
+}
+
 function controlAction(
   name: Exclude<(typeof actionOptions)[number], 'preview' | 'review'>,
   values: CommandValues,
@@ -229,12 +235,12 @@ function controlAction(
       return {
         kind: 'claim',
         openedPr: values['opened-pr'],
-        prWork: values['pr-work'],
-        withClaim: values['with-claim'],
+        prWork: sent(values['pr-work']),
+        withClaim: sent(values['with-claim']),
         input: {
-          reference: values.claim,
+          reference: sent(values.claim),
           summary: values.summary,
-          aliases: values.alias,
+          aliases: values.alias?.map((value) => referenceInput(value)),
         },
       };
 
@@ -243,11 +249,13 @@ function controlAction(
         kind: 'recommend',
         selection: values.selection,
         input: {
-          reference: values.recommend,
+          reference: sent(values.recommend),
           summary: values.summary,
-          aliases: values.alias,
+          aliases: values.alias?.map((value) => referenceInput(value)),
         },
-        ...(values['runner-up'] && { runnersUp: values['runner-up'] }),
+        ...(values['runner-up'] && {
+          runnersUp: values['runner-up'].map((value) => referenceInput(value)),
+        }),
       };
 
     case 'release':
@@ -255,7 +263,7 @@ function controlAction(
         ? {
             kind: 'release-references',
             claim: values.release,
-            references: values.reference,
+            references: values.reference.map((value) => referenceInput(value)),
           }
         : { kind: 'release', claim: values.release };
 

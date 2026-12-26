@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { test } from 'vitest';
 import { callControl } from '../../../src/persistence/control.js';
-import { unitCoordinationFixture } from '../../fixtures/coordination.js';
+import { git, unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { compiledCli } from '../../fixtures/compiled-cli.js';
 import { TurnGate } from '../../fixtures/agent.js';
@@ -221,11 +222,18 @@ test('a suggestion promoted beside an opened pull request is work of its own tha
 
   const choosing = await selectionTurn(cleanup, a);
   const { ticket } = await choosing.select();
+  const project = opened.claim.owner.project;
+  // a name that begins with the project key stays qualified when promotion saves it
+  const nested = `task:${project}:${project}:alerts`;
 
   const suggestion = await callControl(binding, {
     kind: 'recommend',
     selection: ticket.id,
-    input: { reference: issue, aliases: ['task:notes'], summary: 'Issue 17' },
+    input: {
+      reference: issue,
+      aliases: ['task:notes', nested],
+      summary: 'Issue 17',
+    },
   });
 
   assert.equal(suggestion.kind, 'claimed');
@@ -250,6 +258,7 @@ test('a suggestion promoted beside an opened pull request is work of its own tha
   assert.deepEqual(items['github:acme/queue#17']?.references.toSorted(), [
     issue,
     'task:notes',
+    nested,
   ]);
 
   assert.equal(items['github:acme/queue#17']?.opened, undefined);
@@ -264,12 +273,92 @@ test('a suggestion promoted beside an opened pull request is work of its own tha
 
   assert.deepEqual((await a.query()).ownClaim?.references, [
     'github:acme/queue#17',
-    `task:${opened.claim.owner.project}:notes`,
+    `task:${project}:notes`,
+    nested,
+  ]);
+});
+
+test('promoted task aliases keep their keys in a checkout whose name has consecutive spaces', async (t) => {
+  const cleanup = orderedCleanup(t.onTestFinished);
+  const f = await unitCoordinationFixture(cleanup);
+  // a checkout without an origin takes its project key from its own name, spaces kept
+  const name = 'spaced  work';
+  await git('init', '--quiet', join(f.root, name));
+  const a = await f.start(name);
+  const binding = await a.binding();
+  const pull = 'https://github.com/acme/queue/pull/5';
+  const issue = 'https://github.com/acme/queue/issues/17';
+
+  const opened = await callControl(binding, {
+    kind: 'claim',
+    openedPr: true,
+    input: { reference: pull, summary: 'Open pull request' },
+  });
+
+  if (opened.kind !== 'claimed') assert.fail(JSON.stringify(opened));
+
+  const project = opened.claim.owner.project;
+  assert.match(project, /spaced {2}work/);
+  // the project key spelled with one space is part of the name, as in earlier builds
+  const single = project.replace(/\s+/g, ' ');
+  const spelled = `task:${project}:${single}:notes`;
+  const choosing = await selectionTurn(cleanup, a);
+  const { ticket } = await choosing.select();
+
+  await callControl(binding, {
+    kind: 'recommend',
+    selection: ticket.id,
+    input: {
+      reference: issue,
+      aliases: ['task:notes', `task:${single}:notes`],
+      summary: 'Issue 17',
+    },
+  });
+
+  await choosing.finish();
+
+  const promoted = await callControl(binding, {
+    kind: 'claim',
+    input: { reference: issue, summary: 'Pull request and issue 17' },
+  });
+
+  if (promoted.kind !== 'claimed') assert.fail(JSON.stringify(promoted));
+
+  assert.deepEqual(promoted.claim.references.toSorted(), [
+    'github:acme/queue#17',
+    'github:acme/queue#5',
+    `task:${project}:notes`,
+    spelled,
+  ]);
+
+  const stored = (await f.store.records([binding.conversation])).records[0];
+  const work = stored!.taskWork!;
+  assert.deepEqual(work.unassigned, []);
+
+  // earlier builds read the short labels back to the same keys
+  assert.deepEqual(work.items['github:acme/queue#17']?.references.toSorted(), [
+    issue,
+    'task:notes',
+    `task:${single}:notes`,
+  ]);
+
+  // the stored forms the claim prints release the same keys
+  const released = await callControl(binding, {
+    kind: 'release-references',
+    claim: promoted.claim.id,
+    references: [`task:${project}:notes`, spelled],
+  });
+
+  assert.equal(released.kind, 'references-released');
+
+  assert.deepEqual((await a.query()).ownClaim?.references.toSorted(), [
+    'github:acme/queue#17',
+    'github:acme/queue#5',
   ]);
 });
 
 for (const flag of ['--with-claim', '--pr-work'] as const)
-  test(`${flag} may name the suggestion held beside an opened pull request`, async (t) => {
+  test(`${flag} accepts the printed suggestion beside an opened pull request`, async (t) => {
     const cleanup = orderedCleanup(t.onTestFinished);
     const f = await unitCoordinationFixture(cleanup);
     const a = await f.start();
@@ -296,13 +385,15 @@ for (const flag of ['--with-claim', '--pr-work'] as const)
     });
 
     await choosing.finish();
+    const printed = (await a.query()).ownSuggestion?.references[0];
+    assert.equal(printed, 'github:acme/queue#17');
 
     const claimed = await callControl(
       binding,
       flag === '--with-claim'
         ? {
             kind: 'claim',
-            withClaim: issue,
+            withClaim: printed,
             input: {
               reference: 'task:side',
               summary: 'Pull request, issue 17 and side work',
@@ -311,7 +402,7 @@ for (const flag of ['--with-claim', '--pr-work'] as const)
         : {
             kind: 'claim',
             openedPr: true,
-            prWork: issue,
+            prWork: printed,
             input: { reference: next, summary: 'Pull requests 5 and 6' },
           },
     );
@@ -319,7 +410,11 @@ for (const flag of ['--with-claim', '--pr-work'] as const)
     if (claimed.kind !== 'claimed') assert.fail(JSON.stringify(claimed));
 
     assert.equal(claimed.claim.id, opened.claim.id);
-    assert.ok(claimed.claim.references.includes('github:acme/queue#17'));
+    assert.ok(claimed.claim.references.includes(printed));
+
+    if (flag === '--pr-work')
+      assert.ok(claimed.claim.references.includes('github:acme/queue#6'));
+
     assert.equal((await a.query()).ownSuggestion, undefined);
   });
 
@@ -351,4 +446,81 @@ test('--pr-work accepts the task reference a claim prints', async (t) => {
     `task:${task.claim.owner.project}:alert`,
     'github:acme/queue#8',
   ]);
+});
+
+test('--pr-work saves a printed GitHub reference in task work as its URL', async (t) => {
+  const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+  const a = await f.start();
+  const binding = await a.binding();
+  const issue = 'https://github.com/acme/queue/issues/7';
+  const pull = 'https://github.com/acme/queue/pull/8';
+
+  const held = await callControl(binding, {
+    kind: 'claim',
+    input: { reference: issue, summary: 'Issue 7' },
+  });
+
+  if (held.kind !== 'claimed') assert.fail(JSON.stringify(held));
+
+  assert.equal(held.claim.references[0], 'github:acme/queue#7');
+
+  const opened = await callControl(binding, {
+    kind: 'claim',
+    openedPr: true,
+    prWork: held.claim.references[0],
+    input: { reference: pull, summary: 'Issue 7 pull request' },
+  });
+
+  if (opened.kind !== 'claimed') assert.fail(JSON.stringify(opened));
+
+  // older Witches reading the conversation record accept only the URL
+  const stored = (await f.store.records([binding.conversation])).records[0];
+
+  assert.deepEqual(stored!.taskWork!.items['github:acme/queue#8'], {
+    references: [pull, issue],
+    opened: pull,
+  });
+});
+
+test('a dot-named GitHub reference can be typed back from its key and from the URL task work saves', async (t) => {
+  const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+  const a = await f.start();
+  const binding = await a.binding();
+
+  const claimed = await callControl(binding, {
+    kind: 'claim',
+    input: {
+      reference: 'task:main',
+      aliases: ['https://github.com/acme%2f../issues/17', 'github:acme/..#18'],
+      summary: 'Main and issues 17 and 18',
+    },
+  });
+
+  if (claimed.kind !== 'claimed') assert.fail(JSON.stringify(claimed));
+
+  const main = `task:${claimed.claim.owner.project}:main`;
+
+  assert.deepEqual(claimed.claim.references, [
+    main,
+    'github:acme/..#17',
+    'github:acme/..#18',
+  ]);
+
+  const stored = (await f.store.records([binding.conversation])).records[0];
+  const saved = stored!.taskWork!.items[main]!.references;
+
+  assert.deepEqual(saved, [
+    'task:main',
+    'https://github.com/acme%2f../issues/17',
+    'https://github.com/acme%2F../issues/18',
+  ]);
+
+  const released = await callControl(binding, {
+    kind: 'release-references',
+    claim: claimed.claim.id,
+    references: ['github:acme/..#17', saved[2]!],
+  });
+
+  assert.equal(released.kind, 'references-released');
+  assert.deepEqual((await a.query()).ownClaim?.references, [main]);
 });
