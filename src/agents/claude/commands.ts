@@ -49,10 +49,12 @@ interface Command {
   toolUse?: string;
   description: string;
   background: boolean;
-  /** failed marks a failed update without detail, which waits for the notification's summary. */
-  exitWait?: { timer: NodeJS.Timeout; failed: boolean };
-  /** the exit wait alone ended it, so a later listing of the same run shows it still running. */
-  omitted?: boolean;
+  listed: boolean;
+  /**
+   * dropped marks a command a previous list showed. a never-listed one stays running for every gate until the deadline, since a list can precede its start.
+   * failed marks a failed update without detail, which waits for the notification's summary.
+   */
+  exitWait?: { timer: NodeJS.Timeout; dropped: boolean; failed: boolean };
   status: TaskStatus;
   startedAt: number;
   familiars: FamiliarSlot[];
@@ -63,7 +65,11 @@ function ended(entry: Command): boolean {
 }
 
 function running(entry: Command): boolean {
-  return entry.status === 'running' && !entry.exitWait;
+  return (
+    entry.status === 'running' &&
+    !entry.exitWait?.dropped &&
+    !entry.exitWait?.failed
+  );
 }
 
 const taskOutput = z.object({ output: z.string() });
@@ -140,22 +146,27 @@ export class ClaudeCommands {
           background: true,
         });
 
-        if (entry?.exitWait && !entry.exitWait.failed) {
+        if (!entry || entry.exitWait?.failed) continue;
+
+        entry.listed = true;
+
+        if (entry.exitWait) {
+          const { dropped } = entry.exitWait;
           clearTimeout(entry.exitWait.timer);
           entry.exitWait = undefined;
-          this.publish(entry);
-        } else if (entry?.omitted) {
-          entry.omitted = false;
-          entry.status = 'running';
-          this.publish(entry);
+
+          if (dropped) this.publish(entry);
         }
       }
 
       for (const entry of this.entries.values())
         if (entry.background && !listed.has(entry.id)) {
+          const dropped = entry.listed;
+          entry.listed = false;
+
           if (entry.status !== 'running' || entry.exitWait) continue;
 
-          // Claude can report the exit after leaving the command out of the list, and a later list can still show it.
+          // Claude can report the exit after leaving the command out of the list, and a list before the deadline can still show it.
           const timer = setTimeout(() => {
             try {
               this.end(
@@ -174,8 +185,9 @@ export class ClaudeCommands {
             }
           }, exitNotificationMs).unref();
 
-          entry.exitWait = { timer, failed: false };
-          this.publish(entry);
+          entry.exitWait = { timer, dropped, failed: false };
+
+          if (dropped) this.publish(entry);
         }
     } else if (
       message.subtype === 'task_updated' ||
@@ -247,7 +259,7 @@ export class ClaudeCommands {
   }
 
   private start(
-    input: Omit<Command, 'status' | 'startedAt' | 'familiars'>,
+    input: Omit<Command, 'listed' | 'status' | 'startedAt' | 'familiars'>,
   ): Command | undefined {
     const previous = this.entries.get(input.id);
 
@@ -273,6 +285,7 @@ export class ClaudeCommands {
 
     const entry: Command = {
       ...input,
+      listed: false,
       status: 'running',
       startedAt: Date.now(),
       familiars: [],
@@ -299,7 +312,7 @@ export class ClaudeCommands {
         status: entry.status,
         startedAt: entry.startedAt,
         ...(error && { error }),
-        ...(entry.exitWait && { awaitingExit: true }),
+        ...(entry.exitWait?.dropped && { awaitingExit: true }),
         ...(familiars.length ? { familiars } : {}),
       },
     });
@@ -312,8 +325,6 @@ export class ClaudeCommands {
     detail?: string,
   ): void {
     if (entry.status !== 'running') {
-      entry.omitted = false;
-
       if (status === 'failed')
         for (const familiar of admitted(entry.familiars))
           familiar.end(
@@ -355,7 +366,6 @@ export class ClaudeCommands {
       else familiar.end(status, failure);
     }
 
-    entry.omitted = exitError === missingExit;
     this.publish(entry, exitError);
 
     if (!entry.background) this.entries.delete(entry.id);

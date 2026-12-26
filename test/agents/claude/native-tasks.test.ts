@@ -88,7 +88,6 @@ for (const order of ['before', 'after', 'missing after']) {
 for (const [later, title] of [
   ['empty', 'a second omission keeps the original exit deadline'],
   ['listing', 'a listing before the exit deadline cancels the wait'],
-  ['late listing', 'a listing just after the exit deadline restores the brew'],
 ] as const)
   test(`a started brew missing from Claude's list: ${title}`, () => {
     const { commands, receive, events } = shellCommands();
@@ -105,7 +104,9 @@ for (const [later, title] of [
       });
 
       receive({ subtype: 'background_tasks_changed', tasks: [] });
-      vi.advanceTimersByTime(later === 'late listing' ? 10_001 : 5_000);
+      vi.advanceTimersByTime(5_000);
+      // a list can precede the start it omits, so the wait still holds the completion gate
+      assert.equal(commands.backgroundRunning(), true);
 
       receive({
         subtype: 'background_tasks_changed',
@@ -118,31 +119,13 @@ for (const [later, title] of [
       vi.advanceTimersByTime(5_000);
       assert.equal(commands.backgroundRunning(false), later !== 'empty');
 
-      if (later === 'late listing')
-        receive({
-          ...task,
-          subtype: 'task_notification',
-          status: 'completed',
-          summary: 'Background command "build" completed (exit code 0)',
-        });
-
       assert.deepEqual(
         events.flatMap((event) =>
           event.type === 'command'
             ? [event.command.awaitingExit ? 'waiting' : event.command.status]
             : [],
         ),
-        {
-          empty: ['running', 'waiting', 'failed'],
-          listing: ['running', 'waiting', 'running'],
-          'late listing': [
-            'running',
-            'waiting',
-            'failed',
-            'running',
-            'completed',
-          ],
-        }[later],
+        { empty: ['running', 'failed'], listing: ['running'] }[later],
       );
     } finally {
       vi.useRealTimers();
