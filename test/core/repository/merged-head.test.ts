@@ -512,6 +512,47 @@ test('a base-tracking branch stays when its remote moves during the last open pr
   assert.ok(await exists(plan));
 });
 
+test('with GIT_CONFIG redirected, cleanup deletes a base-tracking head and its config section, and the post-checkout hook keeps the variable', async (t) => {
+  // the fixture's git inherits GIT_CONFIG, which would send the setup's writes and the final read elsewhere
+  vi.stubEnv('GIT_CONFIG', undefined);
+
+  t.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const { root, origin, checkout, other, tip } = await baseTrackingMerge();
+  const redirected = join(root, 'redirected');
+  const seen = join(root, 'seen');
+  const hooks = join(root, 'hooks');
+  await write(redirected, '');
+  await git(checkout, 'config', 'core.hooksPath', hooks);
+
+  await write(
+    join(hooks, 'post-checkout'),
+    `#!/bin/sh\nprintf %s "$GIT_CONFIG" > ${quote(seen)}\n`,
+  );
+
+  await chmod(join(hooks, 'post-checkout'), 0o755);
+  await merge(other, 'feat/x', true);
+  vi.stubEnv('GIT_CONFIG', redirected);
+
+  const result = await withGh(
+    root,
+    answeringHead(origin, 'false\nmain\nfalse\n'),
+    () => cleanUpMerge(checkout, { ...pullRequest(tip), url }, idle),
+  ).finally(() => vi.stubEnv('GIT_CONFIG', undefined));
+
+  assert.equal(typeof result === 'object' && result.cleaned, true);
+  assert.deepEqual(await branches(checkout), ['main']);
+
+  await assert.rejects(
+    git(checkout, 'config', '--get-regexp', '^branch\\.feat/x\\.'),
+    { code: 1 },
+  );
+
+  assert.equal(readFileSync(seen, 'utf8'), redirected);
+});
+
 for (const evidence of ['fork', 'missing head field', 'wrong remote'] as const)
   test(`a base-tracking branch stays with ${evidence}`, async () => {
     const { root, origin, checkout, other, tip } = await baseTrackingMerge();
