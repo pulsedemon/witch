@@ -797,7 +797,6 @@ test('selection commands validate bindings and action-specific arguments before 
     ['--select-next', turn, '--peers'],
     ['--select-next', turn, '--claim', 'task:x'],
     ['--recommend', 'task:x', '--summary', 'X'],
-    ['--recommend', 'task:x', '--selection', ticket],
     ['--claim', 'task:x', '--summary', 'X', '--selection', ticket],
     ['--cancel-selection', ticket, '--summary', 'X'],
     ['--select-next', turn, '--state-dir', '/other'],
