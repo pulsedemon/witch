@@ -3,6 +3,7 @@ import {
   mkdir,
   readdir,
   readFile,
+  realpath,
   rename,
   rm,
   writeFile,
@@ -10,6 +11,7 @@ import {
 import { basename, join } from 'node:path';
 import { errorMessage, failureOf } from '../../errors.js';
 import { unlessGone } from '../../persistence/json.js';
+import { gitIn, lockCheckout } from './checkout-git.js';
 import {
   archiveBackup,
   backupIn,
@@ -62,14 +64,58 @@ export class RetainedBackup extends Error {}
 export async function archivedBackupsNotice(
   root: string,
 ): Promise<string | undefined> {
-  const archives = (await readdir(root, { withFileTypes: true }))
-    .filter((entry) => entry.isDirectory() && isArchiveName(entry.name))
-    .map((entry) => join(root, entry.name))
+  // archiveBackup moves whatever sat at `previous`, so an archive can be a file or link
+  const archives = (await readdir(root))
+    .filter(isArchiveName)
+    .map((name) => join(root, name))
     .sort();
 
   if (!archives.length) return undefined;
 
   return `Witch archived a previous node_modules at ${archives.join(', ')}, and deleting ${archives.length === 1 ? 'it' : 'them'} reclaims the space.`;
+}
+
+/**
+ * moves the backup an older build's finished swap left in `dist.install` aside, since its retries delete that directory.
+ * it holds the checkout lock every refresh takes across a swap, so none can reuse the directory between its lookup and
+ * its rename. a busy checkout leaves the backup to the next refresh.
+ */
+export async function archiveLegacyBackup(root: string): Promise<void> {
+  const [legacy] = swapDirectories(root);
+
+  // most starts have no backup, and the lock would make a refresh beside them report a busy checkout
+  if (!(await backupIn(legacy))) return;
+
+  const env = { ...process.env };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_COMMON_DIR;
+  const lock = await lockCheckout(gitIn(root, undefined, undefined, env));
+
+  if (!lock) return;
+
+  try {
+    if (
+      (await realpath(lock.top)) !== (await realpath(root)) ||
+      !(await lock.write())
+    )
+      return;
+
+    const backup = await backupIn(legacy);
+
+    const live = await unlessGone(
+      lstat(join(root, 'node_modules'), { bigint: true }),
+    );
+
+    // a refresh archives a file or link named previous. a start leaves it where it is.
+    if (
+      backup?.isDirectory() &&
+      (await judgeBackup(legacy, backup, live)) === 'archive'
+    )
+      await archiveBackup(root, legacy);
+  } finally {
+    await lock.close();
+  }
 }
 
 /**
@@ -129,7 +175,13 @@ export async function installIsolated(
           break;
 
         case 'restore':
-          await rename(retained, modules).catch((error: unknown) => {
+          await rename(retained, modules).catch(async (error: unknown) => {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+              const live = await unlessGone(lstat(modules, { bigint: true }));
+
+              if (live?.dev === backup.dev && live.ino === backup.ino) return;
+            }
+
             throw new RetainedBackup(errorMessage(error), { cause: error });
           });
       }

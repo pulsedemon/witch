@@ -22,7 +22,10 @@ import { JobWatch, jobCheckpointSchema } from './core/jobs/jobs.js';
 import { watchUpstream } from './core/repository/branch-upstream.js';
 import { watchBuild } from './core/repository/build-watch.js';
 import { pendingRefreshNotice } from './core/repository/install-refresh.js';
-import { archivedBackupsNotice } from './core/repository/isolated-install.js';
+import {
+  archiveLegacyBackup,
+  archivedBackupsNotice,
+} from './core/repository/isolated-install.js';
 import { watchMerges } from './core/repository/merge-watch.js';
 import { watchConflicts } from './core/repository/pr-repair.js';
 import { RepositoryWatch } from './core/repository/repository.js';
@@ -429,6 +432,8 @@ export async function runWitch(
 
       if (stale) coordinator.notice(stale, { save: false });
 
+      // a failed archive leaves the backup to the next refresh
+      await archiveLegacyBackup(install).catch(() => undefined);
       const archived = await archivedBackupsNotice(install);
 
       if (archived) coordinator.notice(archived, { save: false });

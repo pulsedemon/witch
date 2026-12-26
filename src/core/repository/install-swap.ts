@@ -85,36 +85,23 @@ export function isArchiveName(name: string): boolean {
   );
 }
 
-/** a rename that loses to another archive of the same backup is done, since the other one moved it. */
 export async function archiveBackup(root: string, directory: string) {
-  const { previous } = swapPaths(directory);
-
-  await rename(previous, join(root, `${archivePrefix}${randomUUID()}`)).catch(
-    async (error: unknown) => {
-      if (await unlessGone(lstat(previous))) throw error;
-    },
+  await rename(
+    swapPaths(directory).previous,
+    join(root, `${archivePrefix}${randomUUID()}`),
   );
 }
 
 /**
- * puts back the `node_modules` a swap killed between its renames moved aside, and archives the backup a finished swap
- * left when its build kept no `staged-id` record, since older retries delete its directory. a start that loses a race to
- * another one has nothing to do.
+ * puts back the `node_modules` a swap killed between its renames moved aside. a start that loses a race to another one
+ * has nothing to do.
  */
 export async function restoreModules(root: string): Promise<void> {
   const modules = join(root, 'node_modules');
-  const [legacy, current] = swapDirectories(root);
-  const live = await unlessGone(lstat(modules, { bigint: true }));
 
-  if (live) {
-    // a start doesn't need the archive to run, and the next refresh moves or reports the backup. dist.isolated is the
-    // refresh's: it can replace `previous` there after a start has judged the old one.
-    await archiveFinishedSwap(root, legacy, live).catch(() => undefined);
+  if (await unlessGone(lstat(modules))) return;
 
-    return;
-  }
-
-  for (const directory of [legacy, current]) {
+  for (const directory of swapDirectories(root)) {
     const backup = await backupIn(directory);
 
     if (
@@ -131,19 +118,4 @@ export async function restoreModules(root: string): Promise<void> {
 
     return;
   }
-}
-
-async function archiveFinishedSwap(
-  root: string,
-  directory: string,
-  live: BigIntStats,
-) {
-  const backup = await backupIn(directory);
-
-  // a refresh archives a file or link named previous. a start leaves it where it is.
-  if (
-    backup?.isDirectory() &&
-    (await judgeBackup(directory, backup, live)) === 'archive'
-  )
-    await archiveBackup(root, directory);
 }
