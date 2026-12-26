@@ -232,8 +232,10 @@ test('a restart waits for a launcher that starts while it waits', async ({
   const waiting = reapLaunchers().then(() => (reaped = true));
   const second = await guarded(signal, memberScript, { gate: true });
   await second.ready();
+  const gone = once(first.launcher(), 'exit');
   await first.open();
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  await gone;
+  await new Promise((resolve) => setTimeout(resolve, 100));
   assert.equal(reaped, false);
   await second.open();
   await waiting;
@@ -602,6 +604,34 @@ test('a release ends the wait for a command run without a stop signal', async ()
 
   await paused.started;
   assert.equal(paused.ended, false);
+});
+
+test('a guarded command keeps the loader variables its launcher would lose', async () => {
+  const cwd = await scratch('witch-command-locks-loader-');
+
+  const lock = await openLocked(
+    join(cwd, 'lock'),
+    constants.O_RDWR | constants.O_CREAT,
+  );
+
+  try {
+    // Perl and sh are system binaries that macOS strips DYLD_* variables from, so Node reads it
+    const { stdout } = await runCommand(
+      process.execPath,
+      ['-e', 'process.stdout.write(process.env.DYLD_LIBRARY_PATH ?? "unset")'],
+      {
+        cwd,
+        timeout: 0,
+        killSignal: 'SIGTERM',
+        locks: [lock],
+        env: { ...process.env, DYLD_LIBRARY_PATH: '/var/empty' },
+      },
+    );
+
+    assert.equal(stdout, '/var/empty');
+  } finally {
+    await lock.close();
+  }
 });
 
 for (const supplied of [true, false])

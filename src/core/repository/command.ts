@@ -231,9 +231,14 @@ function cancellableProcess(
 
   // the command's preloads must not run in the guard, which would read its JSON argument as a script path, nor in the
   // Perl launcher, which a missing PERL5OPT module would stop. the guard restores NODE_OPTIONS, PERL5OPT and any
-  // variable named like its envelope from WITCH_GUARD_ENV, off its command line
+  // variable named like its envelope from WITCH_GUARD_ENV, off its command line. macOS strips DYLD_* variables when
+  // the launcher starts, so those travel there too
   const { NODE_OPTIONS, PERL5OPT, WITCH_GUARD_ENV, ...rest } =
     options.env ?? process.env;
+
+  const loader = Object.fromEntries(
+    Object.entries(rest).filter(([name]) => name.startsWith('DYLD_')),
+  );
 
   const guardEnv = {
     ...rest,
@@ -241,6 +246,7 @@ function cancellableProcess(
       NODE_OPTIONS,
       PERL5OPT,
       WITCH_GUARD_ENV,
+      ...loader,
     }),
   };
 
