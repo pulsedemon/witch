@@ -5,7 +5,7 @@ import { test } from 'vitest';
 import { deleteDirectBranch } from '../../../src/core/repository/branch-deletion.js';
 import { gitIn } from '../../../src/core/repository/checkout-git.js';
 import { git } from '../../fixtures/git.js';
-import { merged } from '../../fixtures/merged.js';
+import { merged, withGit } from '../../fixtures/merged.js';
 import { exists } from '../../fixtures/within.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
 
@@ -96,6 +96,34 @@ test('a branch a linked worktree checks out during approval stays', async () => 
         return undefined;
       },
     }),
+    /branch feat\/x is held by a worktree/,
+  );
+
+  assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+});
+
+test('a branch a linked worktree checks out during the final config read stays', async () => {
+  const { root, checkout, tip } = await merged();
+  await git(checkout, 'switch', 'main');
+  const linked = join(root, 'linked');
+  await git(checkout, 'worktree', 'add', '--detach', linked, tip);
+  const listed = join(root, 'listed');
+
+  await assert.rejects(
+    withGit(
+      root,
+      ['--list'],
+      `
+if (existsSync(${JSON.stringify(listed)}))
+  run(['-C', ${JSON.stringify(linked)}, 'symbolic-ref', 'HEAD', 'refs/heads/feat/x']);
+else writeFileSync(${JSON.stringify(listed)}, '');
+`,
+      () =>
+        deleteDirectBranch(gitIn(checkout), 'feat/x', tip, {
+          upstream: 'refs/remotes/origin/feat/x',
+          tip,
+        }),
+    ),
     /branch feat\/x is held by a worktree/,
   );
 

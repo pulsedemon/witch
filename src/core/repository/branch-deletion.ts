@@ -37,7 +37,7 @@ async function configDigest(git: Git): Promise<string> {
 
 /**
  * deletes `branch` at `commit`, or returns why it stays. the transaction locks its refs but not config or worktree
- * HEADs, so the config checks and then the worktree check run between two reads of the whole config.
+ * HEADs, so the config checks run between two reads of the whole config and the worktree check runs last.
  */
 export async function deleteDirectBranch(
   git: Git,
@@ -82,11 +82,11 @@ export async function deleteDirectBranch(
     )
       return 'its upstream changed';
 
-    if (await branchHeld(git, branch))
-      throw new Error(`branch ${branch} is held by a worktree`);
-
     if (before !== undefined && (await configDigest(git)) !== before)
       return 'Git config changed while its deletion was checked';
+
+    if (await branchHeld(git, branch))
+      throw new Error(`branch ${branch} is held by a worktree`);
 
     return undefined;
   };
