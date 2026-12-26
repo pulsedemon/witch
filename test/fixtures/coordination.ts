@@ -20,6 +20,7 @@ import { CoordinationStore } from '../../src/persistence/coordination.js';
 import { callControl, ControlHost } from '../../src/persistence/control.js';
 import * as json from '../../src/persistence/json.js';
 import * as locks from '../../src/persistence/lock.js';
+import * as openFile from '../../src/persistence/open-file.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { FixtureAgent } from './agent.js';
 import { scratch } from './scratch.js';
@@ -36,20 +37,24 @@ export const git = (...args: string[]) => execute('git', args);
 const origin = 'https://example.com/witch/origin.git';
 const entry = fileURLToPath(new URL('../../src/cli.ts', import.meta.url));
 
-/** use only with in-process senders. this replaces the doorbell watch, so writes from child processes won't wake the host. a client's ring wakes it too, since a version 2 request skips `writeJson`. */
+/** use only with in-process senders. this replaces the doorbell watch, so writes from child processes won't wake the host. a version 2 request skips `writeJson`, so its client's ring wakes the host instead. */
 export function serveControlRequests(written?: (file: string) => void) {
   const hosts = new Map<string, ControlHost>();
   const write = json.writeJson;
-  const touch = files.lutimes;
+  const open = openFile.openWithoutSymlinks;
 
-  vi.spyOn(files, 'lutimes').mockImplementation(async (...args) => {
-    await touch(...args);
+  vi.spyOn(openFile, 'openWithoutSymlinks').mockImplementation(
+    async (...args) => {
+      const file = await open(...args);
 
-    if (basename(String(args[0])) === 'doorbell')
-      hosts
-        .get(join(dirname(String(args[0])), 'inbox'))
-        ?.['watcher']?.emit('change', 'change', null);
-  });
+      if (basename(args[0]) === 'doorbell')
+        hosts
+          .get(join(dirname(args[0]), 'inbox'))
+          ?.['watcher']?.emit('change', 'change', null);
+
+      return file;
+    },
+  );
 
   vi.spyOn(ControlHost, 'open').mockImplementation(async (...args) => {
     const host = await openFamiliarHost(...args);

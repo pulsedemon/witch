@@ -382,6 +382,22 @@ async function touchRequest(inbox: string, identity: string | undefined) {
   }
 }
 
+/** a version 2 ring opens the bell without following symlinks, as its request touches do. */
+async function ringDoorbell(mailbox: string, arbitrated: boolean) {
+  const now = new Date();
+  const bell = join(mailbox, doorbell);
+
+  if (!arbitrated) return files.lutimes(bell, now, now);
+
+  const file = await openWithoutSymlinks(bell, readFlags);
+
+  try {
+    await file.utimes(now, now);
+  } finally {
+    await file.close();
+  }
+}
+
 /**
  * removes an exchange's files in `parts` order, stopping at the first failure; directory handles keep deletion inside the mailbox if a parent path is replaced.
  * with `openFirst` every part's directory opens before any removal, otherwise each part is removed as its directory opens and a missing directory counts as removed. a macOS removal `abandoned` while it runs no longer holds the process open through its child.
@@ -646,8 +662,7 @@ export async function callControl(
     // `proceed` exists only with a signal, so a late publication is checked against the deadline here. a failed ring leaves the request to the host's timed read.
     if (Date.now() < request.deadline) {
       proceed?.();
-      const now = new Date();
-      void files.lutimes(join(mailbox, doorbell), now, now).catch(() => {});
+      void ringDoorbell(mailbox, arbitrated).catch(() => {});
     }
 
     let touched = performance.now();
