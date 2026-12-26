@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
+import type { TestContext } from 'vitest';
 import type { AgentEvent } from '../../../src/agents/types.js';
 import { Workspace } from '../../../src/memory/workspace.js';
 import { Attachments } from '../../../src/core/attachments.js';
-import { waitWhile } from '../../../src/core/snapshot.js';
 import { refused } from '../../../src/core/runtime/usage.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
@@ -18,7 +18,7 @@ import {
 import { passThrough } from '../../fixtures/git.js';
 import { png } from '../../fixtures/png.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { until, within } from '../../fixtures/within.js';
+import { onChange, until, within } from '../../fixtures/within.js';
 import {
   notices,
   quiescent,
@@ -91,7 +91,7 @@ test('background exhaustion continues completed work with reports before queued 
   }
 });
 
-test('a pending background switch reports the later account-wide limit', async () => {
+test('a pending background switch reports the later account-wide limit', async (t) => {
   const { coordinator, codex, emit } = await completedForBackground();
 
   try {
@@ -105,9 +105,10 @@ test('a pending background switch reports the later account-wide limit', async (
 
     emit({ type: 'running', running: false });
 
-    await waitWhile(
+    await onChange(
       coordinator.subscribe,
-      () => codex.inputs.length === 0 || coordinator.snapshot.phase !== 'idle',
+      () => codex.inputs.length > 0 && coordinator.snapshot.phase === 'idle',
+      t.signal,
     );
 
     assert.ok(
@@ -121,7 +122,7 @@ test('a pending background switch reports the later account-wide limit', async (
   }
 });
 
-test('a workflow can hold a background switch after native idle', async () => {
+test('a workflow can hold a background switch after native idle', async (t) => {
   const { coordinator, claude, codex, emit } = await completedForBackground();
   const { session } = claude.sessions.at(-1)!;
   const watch: { settled?: () => undefined } = {};
@@ -148,9 +149,10 @@ test('a workflow can hold a background switch after native idle', async () => {
     assert.ok(watch.settled);
     watch.settled();
 
-    await waitWhile(
+    await onChange(
       coordinator.subscribe,
-      () => codex.inputs.length < 2 || coordinator.snapshot.phase !== 'idle',
+      () => codex.inputs.length >= 2 && coordinator.snapshot.phase === 'idle',
+      t.signal,
     );
 
     assert.deepEqual(
@@ -369,6 +371,7 @@ test('an exhaustion reported after an error records the refusal and leaves the n
 
 async function cancelsSwitchOnError(
   stage: 'background connection' | 'ordinary connection' | 'ordinary refresh',
+  t: TestContext,
 ) {
   const { coordinator, claude, codex, emit, store } =
     await completedForBackground();
@@ -401,9 +404,10 @@ async function cancelsSwitchOnError(
 
     release.resolve();
 
-    await waitWhile(
+    await onChange(
       coordinator.subscribe,
-      () => coordinator.snapshot.phase !== 'idle',
+      () => coordinator.snapshot.phase === 'idle',
+      t.signal,
     );
 
     const saved = (await store.records()).records[0]!;
@@ -420,7 +424,7 @@ async function cancelsSwitchOnError(
   }
 }
 
-test.each([
+test.for([
   'background connection',
   'ordinary connection',
   'ordinary refresh',
@@ -577,7 +581,7 @@ test('commands queued during destination refresh stop the switch before disconne
   }
 });
 
-test('background memory waits for recovery, then continues completed work on the destination', async () => {
+test('background memory waits for recovery, then continues completed work on the destination', async (t) => {
   const { coordinator, claude, codex, emit, store } =
     await completedForBackground();
 
@@ -592,9 +596,10 @@ test('background memory waits for recovery, then continues completed work on the
     emit({ type: 'exhausted' });
     emit({ type: 'running', running: false });
 
-    await waitWhile(
+    await onChange(
       coordinator.subscribe,
-      () => coordinator.snapshot.phase !== 'recovery',
+      () => coordinator.snapshot.phase === 'recovery',
+      t.signal,
     );
 
     assert.equal(codex.inputs.length, 0);
@@ -614,9 +619,10 @@ test('background memory waits for recovery, then continues completed work on the
     await coordinator.send('Queued during recovery');
     await coordinator.recoverMemory('accept');
 
-    await waitWhile(
+    await onChange(
       coordinator.subscribe,
-      () => codex.inputs.length < 2 || coordinator.snapshot.phase !== 'idle',
+      () => codex.inputs.length >= 2 && coordinator.snapshot.phase === 'idle',
+      t.signal,
     );
 
     assert.deepEqual(
@@ -631,7 +637,7 @@ test('background memory waits for recovery, then continues completed work on the
   }
 });
 
-test('a blocked recovery retry holds the queue even after the source disconnected', async () => {
+test('a blocked recovery retry holds the queue even after the source disconnected', async (t) => {
   const { coordinator, claude, codex, emit } = await completedForBackground();
   const { session, options } = claude.sessions.at(-1)!;
   const close = session.close.bind(session);
@@ -649,9 +655,10 @@ test('a blocked recovery retry holds the queue even after the source disconnecte
   try {
     emit({ type: 'exhausted' });
 
-    await waitWhile(
+    await onChange(
       coordinator.subscribe,
-      () => coordinator.snapshot.phase !== 'recovery',
+      () => coordinator.snapshot.phase === 'recovery',
+      t.signal,
     );
 
     assert.equal(session.closed, true);
@@ -659,22 +666,24 @@ test('a blocked recovery retry holds the queue even after the source disconnecte
     await coordinator.send('Keep this queued');
     await coordinator.recoverMemory('discard');
 
-    await waitWhile(
+    await onChange(
       coordinator.subscribe,
       () =>
-        coordinator.snapshot.phase !== 'idle' ||
-        !notices(coordinator).some((text) =>
+        coordinator.snapshot.phase === 'idle' &&
+        notices(coordinator).some((text) =>
           text.includes('commands are pending'),
         ),
+      t.signal,
     );
 
     release();
 
-    await waitWhile(
+    await onChange(
       coordinator.subscribe,
       () =>
-        coordinator.snapshot.phase !== 'idle' ||
-        coordinator.snapshot.queueOwned,
+        coordinator.snapshot.phase === 'idle' &&
+        !coordinator.snapshot.queueOwned,
+      t.signal,
     );
 
     assert.deepEqual(coordinator.snapshot.queue, ['Keep this queued']);
@@ -781,7 +790,7 @@ test('a background switch with no destination reports a blocker and retains queu
   }
 });
 
-test('a background continuation that exhausts the destination stops after one hop', async () => {
+test('a background continuation that exhausts the destination stops after one hop', async (t) => {
   const { coordinator, claude, codex, emit } = await completedForBackground(
     (_, codex) => {
       codex.exhaust = () => true;
@@ -799,9 +808,10 @@ test('a background continuation that exhausts the destination stops after one ho
     const notice =
       "codex's 7D limit is also used up (credits unavailable: workspace spending disabled). The conversation stays on codex.";
 
-    await waitWhile(
+    await onChange(
       coordinator.subscribe,
-      () => !notices(coordinator).includes(notice),
+      () => notices(coordinator).includes(notice),
+      t.signal,
     );
 
     assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
@@ -945,9 +955,10 @@ test('resuming a preparation-time peer pause leaves the exhausted source queue i
     await stopped.promise;
     release.resolve();
 
-    await waitWhile(
+    await onChange(
       coordinator.subscribe,
-      () => coordinator.snapshot.phase !== 'idle',
+      () => coordinator.snapshot.phase === 'idle',
+      t.signal,
     );
 
     await callControl(await initiator.binding(), {
@@ -1167,7 +1178,7 @@ test('a steering image prepared across exhaustion stays queued for the destinati
 });
 
 for (const stage of ['scope', 'activity', 'compaction'] as const)
-  test(`exhaustion during queued ${stage} setup prevents reconnecting the exited source`, async () => {
+  test(`exhaustion during queued ${stage} setup prevents reconnecting the exited source`, async (t) => {
     const { coordinator, claude, codex, memory, emit } =
       await completedForBackground();
 
@@ -1212,7 +1223,13 @@ for (const stage of ['scope', 'activity', 'compaction'] as const)
       await session.close();
       release.resolve();
       await sending;
-      await waitWhile(coordinator.subscribe, () => codex.inputs.length < 2);
+
+      await onChange(
+        coordinator.subscribe,
+        () => codex.inputs.length >= 2,
+        t.signal,
+      );
+
       assert.equal(claude.sessions.length, 1);
       const prompts = codex.inputs.map(({ prompt }) => prompt);
       assert.deepEqual(prompts, [continuation, 'New prompt']);
@@ -1222,9 +1239,9 @@ for (const stage of ['scope', 'activity', 'compaction'] as const)
     }
   });
 
-test.each([false, true])(
+test.for([false, true])(
   'background rejection during transcript flush keeps dirty memory for recovery (reported error: %s)',
-  async (reportError) => {
+  async (reportError, t) => {
     const { coordinator, claude, codex, emit, store } =
       await completedForBackground();
 
@@ -1286,10 +1303,11 @@ test.each([false, true])(
 
         await coordinator.recoverMemory('accept');
 
-        await waitWhile(
+        await onChange(
           coordinator.subscribe,
           () =>
-            codex.inputs.length === 0 || coordinator.snapshot.phase !== 'idle',
+            codex.inputs.length > 0 && coordinator.snapshot.phase === 'idle',
+          t.signal,
         );
 
         assert.equal(codex.inputs.length, 1);
@@ -1334,7 +1352,7 @@ for (const stage of [
   'connection',
   'task',
 ] as const)
-  test(`background work restarted during ${stage} waits for its final report`, async () => {
+  test(`background work restarted during ${stage} waits for its final report`, async (t) => {
     const { coordinator, claude, codex, emit, hook } =
       await completedForBackground();
 
@@ -1431,10 +1449,10 @@ for (const stage of [
         },
       });
 
-      await until(
-        'report then queued input',
-        () =>
-          codex.inputs.length === 2 && coordinator.snapshot.phase === 'idle',
+      await onChange(
+        coordinator.subscribe,
+        () => codex.inputs.length >= 2 && coordinator.snapshot.phase === 'idle',
+        t.signal,
       );
 
       assert.deepEqual(

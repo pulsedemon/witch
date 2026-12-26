@@ -4,8 +4,12 @@ import { join } from 'node:path';
 import { test } from 'vitest';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import type { MergeCleanup } from '../../../src/core/repository/merged.js';
+import { quote } from '../../../src/shell.js';
+import { exists } from '../../fixtures/within.js';
 import { git } from '../../fixtures/git.js';
 import {
+  answeringHead,
+  baseTrackingMerge,
   branches,
   duringFetch,
   idle,
@@ -13,7 +17,10 @@ import {
   merge,
   merged,
   pullRequest,
+  url,
+  withGh,
   withGit,
+  write,
 } from '../../fixtures/merged.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
 
@@ -234,3 +241,66 @@ if (args.includes('status') && existsSync(${JSON.stringify(marker)})) {
 
   assert.deepEqual(await branches(checkout), ['main']);
 });
+
+for (const lookup of [
+  'first from main',
+  'last from main',
+  'before switching',
+  'after switching',
+] as const)
+  test(`a branch recreated after the remote head lookup (${lookup}) reports it gone keeps its config and plan`, async () => {
+    const { checkout, other, root, tip, origin } = await baseTrackingMerge();
+    const plan = join(checkout, 'docs/superpowers/plans/x.md');
+    const ref = 'refs/heads/feat/x';
+    const progress: MergeCleanup = {};
+    await write(plan, 'git switch -c feat/x\n');
+    await merge(other, 'feat/x');
+
+    if (lookup.endsWith('from main')) await git(checkout, 'switch', 'main');
+
+    const seen = quote(join(root, 'seen'));
+
+    const when = {
+      'first from main': `[ ! -f ${seen} ]`,
+      'last from main': `[ -f ${seen} ]`,
+      'before switching': `[ ! -f ${seen} ]`,
+      'after switching': '[ "$(git branch --show-current)" = main ]',
+    }[lookup];
+
+    const gh = `if ${when}; then git update-ref -d ${ref}; fi
+touch ${seen}
+${answeringHead(origin)}`;
+
+    const blocked = async () => {
+      await git(checkout, 'update-ref', ref, tip);
+
+      return false;
+    };
+
+    const run = () =>
+      withGh(root, gh, () =>
+        cleanUpMerge(checkout, { ...pullRequest(tip), url }, blocked, {
+          progress,
+        }),
+      );
+
+    // a lookup that loses the checked-out branch hands cleanup to a retry off it
+    if (lookup === 'before switching') assert.equal(await run(), 'retry');
+
+    assert.deepEqual(await run(), {
+      cleaned: false,
+      text:
+        lookup === 'after switching'
+          ? '#7 merged: switched to main, but feat/x was recreated, so it stays.'
+          : '#7 merged, but feat/x was recreated, so it stays.',
+    });
+
+    assert.equal(await git(checkout, 'rev-parse', ref), tip);
+
+    assert.equal(
+      await git(checkout, 'config', 'branch.feat/x.merge'),
+      'refs/heads/main',
+    );
+
+    assert.ok(await exists(plan));
+  });
