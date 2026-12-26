@@ -1107,3 +1107,40 @@ if (args[0] === 'rev-parse' && args.at(-1).includes('@{upstream}')) {
     assert.ok(await exists(switched));
     assert.equal(await git(checkout, 'rev-parse', 'feat/y'), base);
   });
+
+test('a retry keeps config and plans while the checked-out branch is unborn', async () => {
+  const { checkout, other, root, origin } = await baseTrackingMerge();
+  await git(checkout, 'rm', '-r', '--', '.');
+  await git(checkout, 'commit', '-m', 'empty');
+  await git(checkout, 'push', 'origin', 'feat/x');
+  const tip = await git(checkout, 'rev-parse', 'HEAD');
+  await merge(other, 'feat/x', true);
+  await git(checkout, 'config', 'core.excludesFile', join(root, 'ignore'));
+  await write(join(root, 'ignore'), 'docs/superpowers/\n');
+  const file = join(plans(checkout), 'x.md');
+  await write(file, plan);
+  const progress: MergeCleanup = {};
+  const pr = { ...pullRequest(tip), url };
+
+  const gh = answeringHead(
+    origin,
+    'false\nmain\nfalse\n',
+    'git update-ref -d refs/heads/feat/x && echo 0',
+  );
+
+  const run = () => cleanUpMerge(checkout, pr, idle, { progress });
+  assert.equal(await withGh(root, gh, run), 'retry');
+  assert.deepEqual(await run(), held);
+
+  assert.equal(
+    await git(checkout, 'symbolic-ref', 'HEAD'),
+    'refs/heads/feat/x',
+  );
+
+  assert.equal(
+    await git(checkout, 'config', 'branch.feat/x.merge'),
+    'refs/heads/main',
+  );
+
+  assert.ok(await exists(file));
+});

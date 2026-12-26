@@ -1118,6 +1118,8 @@ async function cleanLeft(
   else if (progress.deleted)
     return keepBranch(pullRequest, `${branch} was recreated`);
 
+  if (status.branch === branch) return held;
+
   if (progress.deleted) {
     if (await blocked()) return;
 
