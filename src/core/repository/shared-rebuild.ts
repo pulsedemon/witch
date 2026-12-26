@@ -46,14 +46,16 @@ async function pause(signal?: AbortSignal): Promise<void> {
   });
 }
 
+export const tryRebuildAdmission = (directory: string) =>
+  tryOpenLocked(
+    join(directory, 'witch-rebuild.lock'),
+    constants.O_RDWR | constants.O_CREAT,
+  );
+
 async function admission(directory: string, signal?: AbortSignal) {
   for (;;) {
     signal?.throwIfAborted();
-
-    const lock = await tryOpenLocked(
-      join(directory, 'witch-rebuild.lock'),
-      constants.O_RDWR | constants.O_CREAT,
-    );
+    const lock = await tryRebuildAdmission(directory);
 
     if (lock) return lock;
 

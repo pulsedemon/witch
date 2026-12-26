@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { errorMessage } from '../../errors.js';
 import type { Run } from './repository.js';
 
 export const pullRequestSchema = z.object({
@@ -405,6 +406,56 @@ export async function readBaseTip(
 
     return;
   }
+}
+
+/** whether the pull request's repository still has `branch`. rejects when GitHub can't answer. */
+export async function onGitHub(
+  run: Run,
+  cwd: string,
+  { url }: Pick<PullRequest, 'url'>,
+  branch: string,
+  signal?: AbortSignal,
+): Promise<boolean | undefined> {
+  const github = gitHubRepository(url);
+
+  if (!github) return;
+
+  const [owner, name] = github.repository.split('/');
+
+  const { stdout } = await run(
+    'gh',
+    [
+      'api',
+      'graphql',
+      '--hostname',
+      github.host,
+      '-f',
+      'query=query($owner: String!, $name: String!, $ref: String!) { repository(owner: $owner, name: $name) { ref(qualifiedName: $ref) { id } } }',
+      '-f',
+      `owner=${owner}`,
+      '-f',
+      `name=${name}`,
+      '-f',
+      `ref=refs/heads/${branch}`,
+      '--jq',
+      '.data.repository | if . == null then error("no repository") else .ref != null end',
+    ],
+    { cwd, timeout: 30_000, ...(signal ? { signal } : {}) },
+  ).catch((error: unknown) => {
+    if (error === signal?.reason) throw error;
+
+    // the command line carries the whole query, so gh's own message says more
+    const stderr = String((error as { stderr?: unknown }).stderr ?? '').trim();
+
+    throw new Error(stderr || errorMessage(error), { cause: error });
+  });
+
+  const answer = stdout.trim();
+
+  if (answer !== 'true' && answer !== 'false')
+    throw new Error(`GitHub answered ${answer || 'nothing'} for ${branch}`);
+
+  return answer === 'true';
 }
 
 const comparison = z.object({

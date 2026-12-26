@@ -23,6 +23,7 @@ import { runCommand } from '../../../src/core/repository/command.js';
 import * as locks from '../../../src/persistence/lock.js';
 import { quote } from '../../../src/shell.js';
 import {
+  clearDeletedBases,
   type InstallProgress,
   pendingRefreshNotice,
   refreshInstall,
@@ -78,7 +79,7 @@ async function installed() {
   const rebuilt = async () =>
     `Rebuilt Witch at ${await git(install, 'rev-parse', '--short', 'HEAD')}, for its next start.`;
 
-  return { origin, other, install, calls, run, recorded, rebuilt };
+  return { root, origin, other, install, calls, run, recorded, rebuilt };
 }
 
 const skipped = (install: string, base = 'main') =>
@@ -568,6 +569,116 @@ test('each base keeps its own record, and a build clears only the base it built'
   assert.equal(await retryDue(install), undefined);
   await git(install, 'switch', 'main');
   assert.equal(await retryDue(install), 'main');
+});
+
+const pullRequest = (at = 'github.com/o/r') => `https://${at}/pull/7`;
+
+/** answers GitHub's branch lookups after `during` sees the ref, from `origin` for o/r and from `others` by `host/owner/name`. */
+const lookups =
+  (
+    origin: string,
+    others: Record<string, string> = {},
+    during?: (ref: string) => Promise<unknown>,
+  ): Run =>
+  async (_, args) => {
+    const field = (name: string) =>
+      args.find((arg) => arg.startsWith(name))!.slice(name.length);
+
+    const key = `${args[args.indexOf('--hostname') + 1]}/${field('owner=')}/${field('name=')}`;
+    const repository = { ...others, 'github.com/o/r': origin }[key];
+    assert.ok(repository, key);
+    await during?.(field('ref='));
+    const refs = await git(repository, 'for-each-ref', '--format=%(refname)');
+
+    return { stdout: `${refs.split('\n').includes(field('ref='))}\n` };
+  };
+
+test("a pass clears records whose base their pull request's repository deleted", async () => {
+  const { root, install, origin, other, run, recorded } = await installed();
+  const fork = join(root, 'fork.git');
+  await git(root, 'init', '--bare', fork);
+  // each differs from o/r in one part, and only the fork has its base
+  const forked = ['ghe.example/o/r', 'github.com/p/r', 'github.com/o/s'];
+  const others = Object.fromEntries(forked.map((key) => [key, fork]));
+  await git(other, 'push', fork, 'main:host', 'main:owner', 'main:name');
+  await git(other, 'push', 'origin', 'main:live', 'main:gone', 'main:old');
+  const bases = ['host', 'owner', 'name', 'live', 'gone'];
+
+  for (const [index, base] of bases.entries()) {
+    const at = forked[index];
+    await refreshInstall(install, base, run, { pullRequest: pullRequest(at) });
+  }
+
+  // a record without its pull request names no repository
+  await refreshInstall(install, 'old', run);
+  await git(other, 'push', 'origin', '--delete', 'gone', 'old');
+  await clearDeletedBases(install, lookups(origin, others));
+  assert.deepEqual(await recorded(), ['host', 'live', 'name', 'old', 'owner']);
+});
+
+test('a newer request or a local branch made during the lookup keeps its record', async () => {
+  const { install, origin, other, run, recorded } = await installed();
+  const directory = join(install, '.git');
+  await git(other, 'push', 'origin', 'main:newer', 'main:local');
+  await refreshInstall(install, 'newer', run, { pullRequest: pullRequest() });
+
+  const [newer] = (await readdir(directory)).filter((name) =>
+    name.startsWith('witch-refresh-pending.'),
+  );
+
+  await refreshInstall(install, 'local', run, { pullRequest: pullRequest() });
+  await git(other, 'push', 'origin', '--delete', 'newer', 'local');
+
+  // a fresh generation on every lookup, so it postdates the read whichever record comes first
+  const lookup = lookups(origin, {}, async () => {
+    await writeFile(
+      join(directory, newer!),
+      `newer\n${randomUUID()}\n${pullRequest()}`,
+    );
+
+    // a branch whose symbolic target doesn't exist yet still counts
+    await git(install, 'symbolic-ref', 'refs/heads/local', 'refs/heads/none');
+  });
+
+  await clearDeletedBases(install, lookup);
+  assert.deepEqual(await recorded(), ['local', 'newer']);
+});
+
+test('a failed lookup keeps its record and rejects the pass once the others are cleared', async () => {
+  const { install, origin, other, run, recorded } = await installed();
+  await git(other, 'push', 'origin', 'main:a', 'main:b', 'main:c');
+
+  for (const base of ['a', 'b', 'c'])
+    await refreshInstall(install, base, run, { pullRequest: pullRequest() });
+
+  await git(other, 'push', 'origin', '--delete', 'a', 'b', 'c');
+  let failed: string | undefined;
+
+  // only the first lookup fails, whichever record it reads
+  const failing = lookups(origin, {}, async (ref) => {
+    if (failed) return;
+
+    failed = ref.slice('refs/heads/'.length);
+
+    throw Object.assign(new Error('Command failed: gh api graphql'), {
+      stderr: 'gh: Bad credentials (HTTP 401)\n',
+    });
+  });
+
+  await assert.rejects(clearDeletedBases(install, failing), {
+    message: 'gh: Bad credentials (HTTP 401)',
+  });
+
+  assert.deepEqual(await recorded(), [failed]);
+});
+
+test('a pass leaves a file that only shares the record prefix', async () => {
+  const { install, origin } = await installed();
+  const stray = join(install, '.git', 'witch-refresh-pending.gone.bak');
+  const text = `gone\n${randomUUID()}\n${pullRequest()}`;
+  await writeFile(stray, text);
+  await clearDeletedBases(install, lookups(origin));
+  assert.equal(await readFile(stray, 'utf8'), text);
 });
 
 /** wake a waiting refresh when the builder publishes, without waiting out its poll interval. */
