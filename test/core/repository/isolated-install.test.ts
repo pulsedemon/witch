@@ -425,20 +425,22 @@ test('a legacy swap with a live tree and no staged tree keeps its backup, rebuil
     ['legacy one', 'legacy two'],
   );
 
-  await write(join(install, 'dist.previous-notes/marker'), 'mine');
+  // not a name archiveBackup makes: no UUID, a UUID that isn't version 4, and a file
+  const others = [
+    'dist.previous-notes',
+    'dist.previous-00000000-0000-0000-0000-000000000000',
+    'dist.previous-00000000-0000-4000-8000-000000000000',
+  ];
 
-  await write(
-    join(install, 'dist.previous-00000000-0000-4000-8000-000000000000'),
-    'mine',
-  );
-
+  await write(join(install, others[0]!, 'marker'), 'mine');
+  await write(join(install, others[1]!, 'marker'), 'mine');
+  await write(join(install, others[2]!), 'mine');
   const notice = await archivedBackupsNotice(install);
   assert.ok(notice);
 
   for (const name of archives) assert.ok(notice.includes(join(install, name)));
 
-  assert.ok(!notice.includes('dist.previous-notes'));
-  assert.ok(!notice.includes('dist.previous-00000000'));
+  for (const name of others) assert.ok(!notice.includes(join(install, name)));
 });
 
 test("a start archives an older swap's backup beside the live tree before an older retry can delete it", async () => {

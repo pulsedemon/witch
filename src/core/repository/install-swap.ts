@@ -75,13 +75,14 @@ export async function judgeBackup(
   return live ? 'remove' : 'restore';
 }
 
-const uuid = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const uuidV4 =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 /** whether `archiveBackup` could have made `name`, so another entry that shares the prefix is never listed. */
 export function isArchiveName(name: string): boolean {
   return (
     name.startsWith(archivePrefix) &&
-    uuid.test(name.slice(archivePrefix.length))
+    uuidV4.test(name.slice(archivePrefix.length))
   );
 }
 
