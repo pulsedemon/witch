@@ -445,59 +445,58 @@ test('a branch tracking the base stays when its head has another open pr', async
   assert.ok(await exists(plan));
 });
 
-for (const left of [undefined, 'first', 'last'] as const)
+for (const left of [0, 1, 'first', 'last'] as const)
   for (const recreated of [false, true])
-    test(`a base-tracking branch deleted during the ${left ? `${left} open pr lookup from main with GIT_CONFIG redirected` : 'open pr lookup'} ${recreated ? 'and recreated keeps its plan' : 'loses its plan'}`, async () => {
+    test(`a base-tracking branch deleted during the ${typeof left === 'string' ? `${left} open pr lookup from main with GIT_CONFIG redirected` : `open pr lookup after switching (${left} open)`} ${recreated ? 'and recreated keeps its plan' : 'loses its plan'}`, async () => {
       const { checkout, other, root, tip, origin } = await baseTrackingMerge();
+      const switched = typeof left === 'number';
+      const progress: MergeCleanup = {};
+      const ref = 'refs/heads/feat/x';
+      const pr = { ...pullRequest(tip), url };
       const plan = join(plans(checkout), 'x.md');
       const lookups = quote(join(root, 'lookups'));
       await write(plan, 'git switch -c feat/x\n');
       await merge(other, 'feat/x', true);
 
-      if (left) await git(checkout, 'switch', 'main');
+      if (!switched) await git(checkout, 'switch', 'main');
 
-      // from main, the first lookup deletes the branch and finds no open pr, or the last deletes it and finds one
-      const deleted = left
+      const deleted = !switched
         ? `n=$(($(cat ${lookups} 2>/dev/null || echo 0) + 1)); echo $n > ${lookups}; if [ $n = ${left === 'first' ? 1 : 2} ]; then git update-ref -d refs/heads/feat/x && echo ${left === 'first' ? 0 : 1}; else echo 0; fi`
-        : 'if [ "$(git branch --show-current)" = main ]; then git update-ref -d refs/heads/feat/x && echo 1; else echo 0; fi';
+        : `if [ "$(git branch --show-current)" = main ]; then git update-ref -d refs/heads/feat/x && echo ${left}; else echo 0; fi`;
 
-      // every peer check puts the branch back, so the one after the lookup recreates it
       const blocked = async () => {
-        if (recreated)
-          await git(checkout, 'update-ref', 'refs/heads/feat/x', tip);
+        if (recreated) await git(checkout, 'update-ref', ref, tip);
 
         return false;
       };
 
-      if (left) vi.stubEnv('GIT_CONFIG', '/dev/null');
+      if (!switched) vi.stubEnv('GIT_CONFIG', '/dev/null');
 
-      // unstubbed before the asserts, since the fixture's git config read would follow the redirect too
-      const result = await withGh(
-        root,
-        answeringHead(origin, 'false\nmain\nfalse\n', deleted),
-        () => cleanUpMerge(checkout, { ...pullRequest(tip), url }, blocked),
+      const gh = answeringHead(origin, 'false\nmain\nfalse\n', deleted);
+
+      const result = await withGh(root, gh, () =>
+        cleanUpMerge(checkout, pr, blocked, { progress }),
       ).finally(() => vi.unstubAllEnvs());
 
-      const lost = left
+      const lost = !switched
         ? '#7 merged: stayed on main and pulled. feat/x was already gone; removed plan x.md.'
         : '#7 merged: switched to main and pulled, deleted branch feat/x, and plan x.md.';
 
-      const recreation = left
-        ? {
-            cleaned: false,
-            text: '#7 merged, but feat/x was recreated, so it stays.',
-          }
-        : 'changed';
+      if (recreated) {
+        const text = !switched
+          ? '#7 merged, but feat/x was recreated, so it stays.'
+          : '#7 merged: switched to main, but feat/x was recreated, so it stays.';
 
-      assert.deepEqual(
-        result,
-        recreated ? recreation : { cleaned: true, text: lost },
-      );
+        assert.deepEqual(result, { cleaned: false, text });
+        const resume = () => cleanUpMerge(checkout, pr, idle, { progress });
 
-      assert.deepEqual(
-        await branches(checkout),
-        recreated ? ['feat/x', 'main'] : ['main'],
-      );
+        if (switched) assert.deepEqual(await resume(), result);
+
+        assert.equal(await git(checkout, 'rev-parse', ref), tip);
+      } else {
+        assert.deepEqual(result, { cleaned: true, text: lost });
+        assert.deepEqual(await branches(checkout), ['main']);
+      }
 
       assert.equal(await exists(plan), recreated);
 

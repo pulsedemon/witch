@@ -729,7 +729,7 @@ async function clean(
       ).catch(stopped);
 
       // an absence is recorded before the peer check, so resumeCheck keeps a branch recreated since
-      if (reason === null) progress.deleted = [branch];
+      if (reason === null) progress.deleted = [];
       else if (reason) return keepBranch(pullRequest, reason, progress);
 
       if (await blocked()) return;
@@ -764,14 +764,14 @@ async function clean(
 
         if (reason) return keepBranch(pullRequest, reason, progress);
       }
-
-      progress.deleted = [branch];
     } catch (error) {
       failing(
         `#${number} merged: ${moved}, but ${branch} wasn't deleted`,
         signal,
       )(error);
     }
+
+  if (!progress.deleted?.length) progress.deleted = [branch];
 
   const { plans, kept } = await removeLeftovers(
     git,
@@ -830,7 +830,7 @@ async function resumeCheck(
   git: Git,
   pullRequest: PullRequest,
   progress: MergeCleanup,
-): Promise<'changed' | 'edited' | undefined> {
+): ReturnType<typeof clean> {
   const { branch, commit, base } = pullRequest;
 
   if (progress.switchHead) {
@@ -869,11 +869,10 @@ async function resumeCheck(
 
     if (here && progress.pull) reconcilePull(progress.pull, head);
 
-    if (
-      progress.deleted?.includes(branch) &&
-      (await branchPresent(git, branch))
-    )
-      return 'changed';
+    if (progress.deleted && (await branchPresent(git, branch)))
+      return progress.deleted.length
+        ? 'changed'
+        : keepBranch(pullRequest, `${branch} was recreated`, progress);
   }
 }
 
