@@ -13,6 +13,7 @@ import { readOpencodeAccount } from './agents/opencode/account.js';
 import { checkOpencodeConnection } from './agents/opencode/connection.js';
 import { launchRefusal } from './agents/opencode/launch-directory.js';
 import { errorMessage } from './errors.js';
+import { finishCommand } from './cli/blocked-exit.js';
 import { controlPrefix } from './cli/cli-control.js';
 import type { parseCommand } from './cli/cli-control.js';
 import { Coordinator } from './core/coordinator.js';
@@ -96,6 +97,7 @@ export async function runWitch(
     scratch: handedScratch,
     jobs: handedJobs,
   }: Handover,
+  replacing: () => void,
 ) {
   // a listener stops SIGUSR1 from opening Node's inspector, whose notice goes straight to the terminal and breaks the frame
   process.on('SIGUSR1', () => {});
@@ -124,8 +126,8 @@ export async function runWitch(
     }
   };
 
-  // runs on every exit, including a second Ctrl+C's process.exit and a crash, and first, so a slow directory removal
-  // can't hold mouse reporting on
+  // restore before the directory cleanup listeners can delay turning off mouse reporting.
+  // the forced quit also restores explicitly before it can replace the process.
   process.once('exit', restore);
   const scratchParent = join(store.root, 'scratch');
 
@@ -260,25 +262,43 @@ export async function runWitch(
   };
 
   let shuttingDown = false;
+  let forcedExit: Promise<never> | undefined;
 
   const shutdown = () => {
+    if (forcedExit) return;
+
     stopTerminal?.();
 
     // a second request quits without waiting for a stuck agent
     if (shuttingDown) {
+      restarting = false;
+      stopVisibility();
       unmount();
-      process.exit(130);
+      restore();
+      process.exitCode = 130;
+
+      // a file request blocked in the threadpool would hold `process.exit()` open; finishing replaces the process
+      forcedExit = finishCommand(() => true, replacing).then(() =>
+        process.exit(130),
+      );
+
+      return;
     }
 
     shuttingDown = true;
 
-    void coordinator
-      .close({ restart: restarting })
-      .then(unmount, (error: unknown) => {
+    void coordinator.close({ restart: restarting }).then(
+      () => {
+        if (!forcedExit) unmount();
+      },
+      (error: unknown) => {
+        if (forcedExit) return;
+
         unmount();
         process.stderr.write(`witch: ${errorMessage(error)}\n`);
         process.exitCode = 1;
-      });
+      },
+    );
   };
 
   let restarting = false;
@@ -443,6 +463,9 @@ export async function runWitch(
     .catch(() => {});
 
   await application.waitUntilExit();
+
+  if (forcedExit) return forcedExit;
+
   stopVisibility();
   stopMerges();
   build?.close();

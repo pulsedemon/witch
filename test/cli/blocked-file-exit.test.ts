@@ -710,8 +710,12 @@ test('a file request released after the finishing step saw it pending ends throu
   assertInherited(run);
 });
 
-test('the app quit with a file request blocked in the background exits once its queued prompt history is written in order', async (t) => {
-  const root = await scratch('witch-blocked-app-exit-');
+async function launchAppQuit(
+  t: TestContext,
+  name: string,
+  preloads: string[] = [],
+) {
+  const root = await scratch(name);
   const project = join(root, 'project');
   const state = join(root, 'state');
   const blocked = join(root, 'blocked');
@@ -737,6 +741,7 @@ test('the app quit with a file request blocked in the background exits once its 
       fixture('cli-terminal.mjs'),
       '--import',
       fixture('blocked-read.mjs'),
+      ...preloads.flatMap((name) => ['--import', fixture(name)]),
       '--import',
       cliDeadlineHook('settle-window', finishing),
       await compiledCli(),
@@ -808,19 +813,39 @@ test('the app quit with a file request blocked in the background exits once its 
     });
   };
 
+  return {
+    child,
+    closed,
+    drafted,
+    shows,
+    state,
+    log,
+    finishing,
+    get output() {
+      return output;
+    },
+    get stderr() {
+      return stderr;
+    },
+  };
+}
+
+test('the app quit with a file request blocked in the background exits once its queued prompt history is written in order', async (t) => {
+  const app = await launchAppQuit(t, 'witch-blocked-app-exit-');
+  const { child, closed, drafted, shows, state, log, finishing } = app;
   // keys sent before the app opens its conversation reach an inactive composer and are dropped
   await eventually(t.signal, 'idle status', shows('IDLE'));
   // its append is held at the gate, so the quit's own entry queues behind it before starting
   await drafted('/help');
   child.stdin.write('\r');
   await eventually(t.signal, 'help page', shows('ESC BACK'));
-  const closedHelp = output.length;
+  const closedHelp = app.output.length;
   child.stdin.write('\u001b');
   await eventually(t.signal, 'composer', shows('Ask the agent', closedHelp));
   await drafted('/exit');
   child.stdin.write('\r');
   await closed;
-  assert.equal(child.exitCode, 0, stderr);
+  assert.equal(child.exitCode, 0, app.stderr);
   assert.equal(await readFile(log, 'utf8'), 'held');
   assert.ok(existsSync(finishing));
 
@@ -831,4 +856,21 @@ test('the app quit with a file request blocked in the background exits once its 
       .map((line) => JSON.parse(line).text),
     ['/help', '/exit'],
   );
+});
+
+test('a forced app quit with a file request blocked in the background exits with status 130', async (t) => {
+  const app = await launchAppQuit(t, 'witch-blocked-forced-exit-', [
+    'double-quit.mjs',
+  ]);
+
+  const { child, closed, drafted, shows, finishing } = app;
+  await eventually(t.signal, 'idle status', shows('IDLE'));
+  // its append never finishes, so a quit that waits for the app's own teardown can't exit
+  await drafted('/help');
+  child.stdin.write('\r');
+  await eventually(t.signal, 'help page', shows('ESC BACK'));
+  child.kill('SIGINT');
+  await closed;
+  assert.deepEqual([child.exitCode, child.signalCode], [130, null], app.stderr);
+  assert.ok(existsSync(finishing));
 });
