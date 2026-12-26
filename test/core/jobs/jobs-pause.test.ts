@@ -261,3 +261,28 @@ test('a watch is live while a group is tracked and from the end of activity unti
     jobs.close();
   }
 });
+
+test('a git fsmonitor daemon outside every tracked group adds no exclusion, so the watch pauses', async () => {
+  fakeClock();
+  let reads = 0;
+
+  const jobs = new JobWatch({
+    interval: 20,
+    settle: 0,
+    processes: async () => {
+      reads++;
+
+      return [{ ...orphanRow(5100301), name: 'git' }];
+    },
+    arguments: async () => {
+      throw new Error('a daemon outside every tracked group was read');
+    },
+  });
+
+  try {
+    jobs.setActive(false);
+    await stopped(jobs, () => reads);
+  } finally {
+    jobs.close();
+  }
+});

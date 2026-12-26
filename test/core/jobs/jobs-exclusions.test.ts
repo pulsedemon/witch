@@ -19,6 +19,16 @@ for (const admission of ['direct', 'handed', 'reported', 'marked']) {
     { name: 'emacs', args: ['emacs', '--daemon'] },
     { name: 'emacs-31.1', args: ['emacs', '-Q', '--bg-daemon=work'] },
     { name: 'Emacs', args: ['Emacs', '--fg-daemon'] },
+    {
+      name: 'git',
+      args: [
+        'git',
+        '-c',
+        'core.hooksPath=/dev/null',
+        'fsmonitor--daemon',
+        'run',
+      ],
+    },
   ])(
     `$name trees stay out of ${admission} admission`,
     async ({ name, args }) => {
@@ -299,6 +309,77 @@ test('a failed read does not commit partial tmux exclusions', async () => {
     rows = original;
     fail = false;
     assert.deepEqual(await jobs.list(), [before]);
+  } finally {
+    jobs.close();
+  }
+});
+
+test('a git fsmonitor daemon below its wrapper keeps the wrapper group out of jobs and live', async () => {
+  const wrapper: Row = {
+    ...orphanRow(5100201),
+    ppid: agentRow.pid,
+    name: 'sh',
+    leadsSession: true,
+  };
+
+  const daemon: Row = {
+    ...orphanRow(5100202, wrapper.pgid),
+    ppid: wrapper.pid,
+    name: 'git',
+  };
+
+  const stopper: Row = {
+    ...orphanRow(5100203, wrapper.pgid),
+    ppid: wrapper.pid,
+    name: 'sh',
+  };
+
+  let rows: Row[] = [];
+  let described = true;
+
+  const jobs = new JobWatch({
+    interval: 60_000,
+    processes: async () => rows,
+    describe: leaders,
+    arguments: async (pids) =>
+      new Map(
+        pids.map((pid) => [
+          pid,
+          pid === daemon.pid && described
+            ? [
+                'git',
+                '-c',
+                'core.hooksPath=/dev/null',
+                'fsmonitor--daemon',
+                'run',
+              ]
+            : ['git', 'status'],
+        ]),
+      ),
+  });
+
+  try {
+    await jobs.list();
+
+    rows = [
+      agentRow,
+      wrapper,
+      daemon,
+      stopper,
+      ...commandRows(5100210, '5100210 a').slice(1),
+    ];
+
+    assert.deepEqual(
+      (await jobs.list()).map(({ group }) => group),
+      [5100210],
+    );
+
+    // the exclusion comes from the identities kept between reads, not from matching the arguments again
+    described = false;
+    rows = [agentRow, wrapper, daemon, stopper];
+    jobs.setActive(false);
+    assert.deepEqual(await jobs.list(), []);
+    assert.equal(jobs.live, false);
   } finally {
     jobs.close();
   }
