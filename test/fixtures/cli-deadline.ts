@@ -7,7 +7,7 @@ export const shortControlWindow = 4000;
 export const shortStopWindow = 4000;
 
 const patches = {
-  // macOS can lose directory events. notify the test host after publication without waiting for its reply.
+  // a fixture host's doorbell watch is replaced, so tell it after publication without waiting for its reply.
   'inbox-posted': {
     file: 'persistence/control',
     match: /const wrote = Date\.now\(\) - writing;/,

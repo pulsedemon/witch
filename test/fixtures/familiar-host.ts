@@ -8,11 +8,11 @@ import { ControlHost } from '../../src/persistence/control.js';
 // the coordination fixture intercepts ControlHost.open to register each inbox.
 const openHost = ControlHost.open;
 
-/** signal inbox writes directly. on macOS even closing the directory watch can stall the worker. */
+/** signal inbox writes directly, by replacing the host's doorbell watch with an emitter the test fires. */
 export async function openFamiliarHost(
   ...args: Parameters<typeof ControlHost.open>
 ) {
-  const inbox = join(args[0], 'inbox');
+  const bell = join(args[0], 'doorbell');
   const watch = fs.watch;
   const events = new EventEmitter();
 
@@ -25,7 +25,7 @@ export async function openFamiliarHost(
     options: fs.WatchOptionsWithStringEncoding,
     listener: fs.WatchListener<string>,
   ) => {
-    if (path !== inbox) return watch(path, options, listener);
+    if (path !== bell) return watch(path, options, listener);
 
     return watcher.on('change', listener);
   }) as typeof fs.watch);
@@ -38,7 +38,7 @@ export async function openFamiliarHost(
     if (!Object.is(host['watcher'], watcher)) {
       await host.close();
 
-      throw new Error('The fixture did not replace the inbox watch.');
+      throw new Error('The fixture did not replace the doorbell watch.');
     }
 
     return host;

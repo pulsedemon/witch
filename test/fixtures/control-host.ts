@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { promises as files } from 'node:fs';
 import { join } from 'node:path';
-import { vi } from 'vitest';
 import { ControlHost } from '../../src/persistence/control.js';
 import type {
   ControlBinding,
@@ -9,7 +8,6 @@ import type {
 } from '../../src/persistence/control.js';
 import { identifyProcess } from '../../src/persistence/process.js';
 import { scratch } from './scratch.js';
-import { until } from './within.js';
 
 export const identity = (await identifyProcess(process.pid))!;
 
@@ -50,28 +48,9 @@ export async function countingHost(bound: ControlBinding) {
   return { host, failures, calls: () => calls };
 }
 
-/** on macOS a write just after `ControlHost.open` can send no event, so this waits for one; the host skips names that aren't `.json`. */
-export async function watching(directory: string): Promise<void> {
-  const readdir = vi.spyOn(files, 'readdir');
-  const probe = join(directory, 'inbox', 'probe');
+/** touches a mailbox's doorbell as a client does, which wakes a host that watches it. */
+export function ring(directory: string): Promise<void> {
+  const now = new Date();
 
-  try {
-    await until('a live watch', async () => {
-      if (readdir.mock.calls.length) return true;
-
-      await files.writeFile(probe, '');
-
-      return false;
-    });
-
-    const reads = readdir.mock.calls.length;
-    await files.rm(probe);
-
-    await until(
-      'the probe removal read',
-      () => readdir.mock.calls.length > reads,
-    );
-  } finally {
-    readdir.mockRestore();
-  }
+  return files.lutimes(join(directory, 'doorbell'), now, now);
 }

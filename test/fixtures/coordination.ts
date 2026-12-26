@@ -5,7 +5,7 @@ import { constants } from 'node:fs';
 import { promises as files } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
 import timers from 'node:timers/promises';
 import { onTestFinished, vi } from 'vitest';
@@ -36,10 +36,20 @@ export const git = (...args: string[]) => execute('git', args);
 const origin = 'https://example.com/witch/origin.git';
 const entry = fileURLToPath(new URL('../../src/cli.ts', import.meta.url));
 
-/** use only with in-process senders. this replaces the inbox watch, so writes from child processes won't wake the host. */
+/** use only with in-process senders. this replaces the doorbell watch, so writes from child processes won't wake the host. a client's ring wakes it too, since a version 2 request skips `writeJson`. */
 export function serveControlRequests(written?: (file: string) => void) {
   const hosts = new Map<string, ControlHost>();
   const write = json.writeJson;
+  const touch = files.lutimes;
+
+  vi.spyOn(files, 'lutimes').mockImplementation(async (...args) => {
+    await touch(...args);
+
+    if (basename(String(args[0])) === 'doorbell')
+      hosts
+        .get(join(dirname(String(args[0])), 'inbox'))
+        ?.['watcher']?.emit('change', 'change', null);
+  });
 
   vi.spyOn(ControlHost, 'open').mockImplementation(async (...args) => {
     const host = await openFamiliarHost(...args);
@@ -61,7 +71,7 @@ export async function refreshRequests(coordination: SessionCoordination) {
   await coordination['refreshEvents']();
 }
 
-/** wake in-process hosts at the completed rename, even if macOS loses the directory notification. */
+/** wake in-process hosts at the completed rename, ahead of the client's ring. */
 export function signalControlWrites(...sessions: SessionCoordination[]) {
   const inboxes = new Map<string, SessionCoordination['host']>();
 

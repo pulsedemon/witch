@@ -373,7 +373,13 @@ test('a request queued behind a slow handler is withdrawn at its deadline and ne
   assert.equal((await slow).kind, 'released');
   await opened.drain();
   assert.deepEqual(handled, ['peers']);
-  assert.deepEqual(await entries(bound.directory), ['inbox', 'replies']);
+
+  assert.deepEqual(await entries(bound.directory), [
+    'doorbell',
+    'inbox',
+    'replies',
+  ]);
+
   assert.deepEqual(await entries(inbox(bound)), []);
   assert.deepEqual(await entries(replies(bound)), []);
   assert.deepEqual(failures, []);
@@ -587,7 +593,12 @@ test('an inbox check failure after taking the reply reaches the client without d
   assert.equal(result.message, 'inbox check failed');
   assert.equal(handle.mock.calls.length, 0);
   assert.deepEqual(failures, []);
-  assert.deepEqual(await entries(bound.directory), ['inbox', 'replies']);
+
+  assert.deepEqual(await entries(bound.directory), [
+    'doorbell',
+    'inbox',
+    'replies',
+  ]);
 });
 
 test('a handler that takes an arbitrated request in time and finishes after its deadline still replies', async () => {
@@ -618,7 +629,7 @@ test('a handler that takes an arbitrated request in time and finishes after its 
   assert.equal((await calling).kind, 'released');
 });
 
-/** an inbox written before its host opens, since a watch can miss a change made just after it starts and only a real client renotifies. */
+/** an inbox written before its host opens, since only its startup read finds a request written outside `callControl`. */
 async function mailbox(bound: ControlBinding, request: ControlRequest) {
   await files.mkdir(inbox(bound));
   await files.mkdir(replies(bound));
@@ -830,7 +841,13 @@ for (const entry of ['late reply', 'withdrawal marker'] as const)
     await opened.drain();
     assert.deepEqual(await entries(inbox(bound)), []);
     assert.deepEqual(await entries(replies(bound)), []);
-    assert.deepEqual(await entries(bound.directory), ['inbox', 'replies']);
+
+    assert.deepEqual(await entries(bound.directory), [
+      'doorbell',
+      'inbox',
+      'replies',
+    ]);
+
     assert.deepEqual(failures, []);
   });
 

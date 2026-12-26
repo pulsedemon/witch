@@ -15,7 +15,7 @@ import type {
 import type { ControlTiming } from '../../src/persistence/control-timing.js';
 import { writeJson } from '../../src/persistence/json.js';
 import { StateStore } from '../../src/persistence/store.js';
-import { binding, envelope, watching } from '../fixtures/control-host.js';
+import { binding, envelope, ring } from '../fixtures/control-host.js';
 import { scratch } from '../fixtures/scratch.js';
 
 const clock = () =>
@@ -250,9 +250,8 @@ test('a loop blocked between a write and its read pass shows as active time from
 
   try {
     await host.drain();
-    await watching(bound.directory);
     vi.advanceTimersByTime(2000);
-    // the fallback pass this starts must finish before the sample, so only the write's pass lists the request
+    // the fallback pass this starts must finish before the sample, so only the ring's pass lists the request
     await host.drain();
     // what the coordination tick takes every 2 s
     host.sample();
@@ -262,6 +261,7 @@ test('a loop blocked between a write and its read pass shows as active time from
     request.deadline = Date.now() + 30_000;
     born.set(request.id, written);
     await send(bound, request);
+    await ring(bound.directory);
     await handling(request);
     await host.drain();
     assert.equal(records.length, 1);

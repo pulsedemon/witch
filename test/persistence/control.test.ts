@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, promises as files, openSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { test, vi } from 'vitest';
 import { setImmediate } from 'node:timers/promises';
 import {
@@ -21,7 +21,7 @@ import {
   countingHost,
   envelope,
   identity,
-  watching,
+  ring,
 } from '../fixtures/control-host.js';
 
 async function exchange(bound: ControlBinding): Promise<void> {
@@ -301,7 +301,6 @@ for (const redirect of ['file', 'inbox'] as const) {
 
     try {
       await host.drain();
-      await watching(bound.directory);
       const inbox = join(bound.directory, 'inbox');
       const name = `${request.id}.json`;
       await writeJson(join(target, name), request);
@@ -313,7 +312,9 @@ for (const redirect of ['file', 'inbox'] as const) {
         await files.symlink(target, inbox);
       }
 
-      // Linux can read between the rename and the symlink, which fails with ENOENT until the retry
+      // the redirect is in place before the ring starts the read
+      await ring(bound.directory);
+
       await until(
         'request read or refused',
         () =>
@@ -348,7 +349,6 @@ test('the host cannot create a reply through a redirected parent', async () => {
 
   try {
     await host.drain();
-    await watching(bound.directory);
     const replies = join(bound.directory, 'replies');
     await files.rename(replies, join(bound.directory, 'original-replies'));
     await files.symlink(target, replies);
@@ -359,6 +359,7 @@ test('the host cannot create a reply through a redirected parent', async () => {
       request,
     );
 
+    await ring(bound.directory);
     await until('request handled', () => calls() > 0);
     await host.drain();
     assert.deepEqual(await files.readdir(target), []);
@@ -392,7 +393,6 @@ test('replacing a parent after open cannot redirect the request being read', asy
 
   t.onTestFinished(() => host.close());
   await host.drain();
-  await watching(bound.directory);
   let redirected = false;
   const originalOpen = files.open;
 
@@ -421,6 +421,7 @@ test('replacing a parent after open cannot redirect the request being read', asy
   );
 
   await writeJson(join(inbox, name), request);
+  await ring(bound.directory);
 
   await until(
     'original request handled',
@@ -431,7 +432,7 @@ test('replacing a parent after open cannot redirect the request being read', asy
   assert.equal(redirected, true);
   assert.deepEqual(actions, [request.action]);
 
-  // the rename starts a read of the replaced inbox, which is refused
+  // a read of the replaced inbox, if one runs, is refused
   assert.ok(
     failures.every(
       (error) => (error as NodeJS.ErrnoException).code === 'ELOOP',
@@ -503,7 +504,7 @@ test('a reply the host holds past 10 s reaches a call on the default window', as
   );
 
   try {
-    await watching(bound.directory);
+    await host.drain();
 
     const result = await within(
       callControl(bound, { kind: 'release', claim: randomUUID() }),
@@ -527,12 +528,19 @@ for (const { code, expired } of [
     await exchange(bound);
     const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
     const failure = Object.assign(new Error('Cannot touch request'), { code });
+    const lutimes = files.lutimes;
+    const inbox = join(bound.directory, 'inbox');
 
-    vi.spyOn(files, 'lutimes').mockImplementation(async () => {
-      now.mockReturnValue(expired ? 2001 : 1500);
+    vi.spyOn(files, 'lutimes').mockImplementation(
+      async (...args: Parameters<typeof files.lutimes>) => {
+        // the doorbell ring isn't the request touch these cases fail
+        if (dirname(String(args[0])) !== inbox) return lutimes(...args);
 
-      throw failure;
-    });
+        now.mockReturnValue(expired ? 2001 : 1500);
+
+        throw failure;
+      },
+    );
 
     await assert.rejects(
       callControl(bound, { kind: 'peers' }, 2000),
@@ -658,21 +666,16 @@ test('the host reads a request from disk once while its entry stays, waiting beh
   );
 
   try {
-    await watching(bound.directory);
-    // after watching(), which restores its own readdir spy
+    await host.drain();
     const access = vi.spyOn(files, 'access');
     const readdir = vi.spyOn(files, 'readdir');
     const lookups = () => access.mock.calls.filter(([path]) => path === reply);
 
-    /** later inbox reads, each started by a file the host skips because it isn't `.json` */
+    /** later inbox reads, each started by a ring */
     const reads = async (count: number) => {
       for (let at = 0; at < count; at++) {
         const seen = readdir.mock.calls.length;
-
-        await files.writeFile(
-          join(bound.directory, 'inbox', `probe-${at}`),
-          '',
-        );
+        await ring(bound.directory);
 
         await until(
           'the next inbox read',
@@ -686,6 +689,7 @@ test('the host reads a request from disk once while its entry stays, waiting beh
       blocking,
     );
 
+    await ring(bound.directory);
     await until('the blocking request', () => started.length === 1);
 
     await writeJson(
@@ -693,6 +697,7 @@ test('the host reads a request from disk once while its entry stays, waiting beh
       waiting,
     );
 
+    await ring(bound.directory);
     await until('the waiting request read', () => lookups().length > 0);
     await reads(3);
     assert.deepEqual(started, [blocking.id]);
@@ -736,8 +741,8 @@ test('a listed request removed before its read is acknowledged without dispatch 
 
   try {
     await host.drain();
-    await watching(bound.directory);
     await writeJson(inbox, request);
+    await ring(bound.directory);
     await within(reached.promise, 3000, 'request disappearance');
     await host.drain();
     assert.equal(calls(), 0);
