@@ -383,22 +383,36 @@ async function touchRequest(inbox: string, identity: string | undefined) {
 }
 
 /**
- * opens the bell without following symlinks and touches it only while the request is live and the entry is a regular file.
- * a version 1 mailbox can be a directory alias, which that open refuses, so its bell is found through the `published` request file. a swapped parent that doesn't hold the request fails that lookup.
+ * touches the bell only while the request is live and the bell is a regular file with no other link, so the touch stays inside the mailbox.
+ * the request must still sit in the mailbox the bell opened from, which a replacement directory fails. a version 1 mailbox can be a directory alias, so `aliased` finds it through the request's real path.
  */
 async function ringDoorbell(
-  mailbox: string,
+  inbox: string,
+  identity: string | undefined,
   live: () => boolean,
-  published?: string,
+  aliased: boolean,
 ) {
-  const directory = published
-    ? dirname(dirname(await files.realpath(published)))
-    : mailbox;
+  const entry = aliased ? await files.realpath(inbox) : inbox;
 
-  const file = await openWithoutSymlinks(join(directory, doorbell), readFlags);
+  const file = await openWithoutSymlinks(
+    join(dirname(dirname(entry)), doorbell),
+    readFlags,
+  );
 
   try {
-    if (!(await file.stat()).isFile() || !live()) return;
+    const bell = await file.stat();
+
+    if (!bell.isFile() || bell.nlink !== 1) return;
+
+    const request = await openWithoutSymlinks(entry, readFlags);
+
+    try {
+      if (identity && (await requestIdentity(request)) !== identity) return;
+    } finally {
+      await request.close();
+    }
+
+    if (!live()) return;
 
     const now = new Date();
     await file.utimes(now, now);
@@ -667,15 +681,18 @@ export async function callControl(
     throw new Error('The host did not reply before the deadline.');
   };
 
+  let finished = false;
+
   try {
     // `proceed` exists only with a signal, so a late publication is checked against the deadline here. a failed ring leaves the request to the host's timed read.
     if (Date.now() < request.deadline) {
       proceed?.();
 
       void ringDoorbell(
-        mailbox,
-        () => !signal?.aborted && Date.now() < request.deadline,
-        arbitrated ? undefined : inbox,
+        inbox,
+        identity,
+        () => !finished && !signal?.aborted && Date.now() < request.deadline,
+        !arbitrated,
       ).catch(() => {});
     }
 
@@ -698,6 +715,7 @@ export async function callControl(
 
           if (result.kind !== 'not-handled') validated?.();
 
+          finished = true;
           await clean();
 
           if (result.kind === 'not-handled') throw new ControlWithdrawn();
@@ -738,6 +756,8 @@ export async function callControl(
         : 'The host did not reply before the deadline.',
     );
   } catch (error) {
+    finished = true;
+
     if (error instanceof ControlWithdrawn) throw error;
 
     throw unknown(error);
@@ -883,9 +903,8 @@ export class ControlHost {
   async close(): Promise<void> {
     this.closed = true;
     this.watcher?.close();
-    void this.bell?.close().catch(() => {});
     clearTimeout(this.timer);
-    await this.drain();
+    await Promise.all([this.bell?.close().catch(() => {}), this.drain()]);
   }
 
   private poll(cause: PassCause): void {

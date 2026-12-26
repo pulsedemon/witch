@@ -3,8 +3,8 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, promises as files, openSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import { test, vi } from 'vitest';
-import { setImmediate } from 'node:timers/promises';
+import { onTestFinished, test, vi } from 'vitest';
+import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import {
   callControl,
   ControlHost,
@@ -14,6 +14,7 @@ import type { ControlBinding } from '../../src/persistence/control.js';
 import { CoordinationStore } from '../../src/persistence/coordination.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { writeJson } from '../../src/persistence/json.js';
+import * as openFile from '../../src/persistence/open-file.js';
 import { scratch } from '../fixtures/scratch.js';
 import { settled, until, within } from '../fixtures/within.js';
 import {
@@ -27,6 +28,38 @@ import {
 async function exchange(bound: ControlBinding): Promise<void> {
   await files.mkdir(join(bound.directory, 'inbox'));
   await files.mkdir(join(bound.directory, 'replies'));
+}
+
+/** resolves once a client closes the doorbell handle it opened. install it after the host opens, whose own handle would also match. `opening` runs before the client opens it and `opened` once it holds the handle. */
+function clientRang(
+  hooks: { opening?: () => Promise<void>; opened?: () => void } = {},
+): Promise<void> {
+  const open = openFile.openWithoutSymlinks;
+  const finished = Promise.withResolvers<void>();
+
+  vi.spyOn(openFile, 'openWithoutSymlinks').mockImplementation(
+    async (...args) => {
+      const bell = basename(args[0]) === 'doorbell';
+
+      if (bell) await hooks.opening?.();
+
+      const file = await open(...args);
+
+      if (!bell) return file;
+
+      hooks.opened?.();
+      const close = file.close.bind(file);
+
+      file.close = async () => {
+        await close();
+        finished.resolve();
+      };
+
+      return file;
+    },
+  );
+
+  return finished.promise;
 }
 
 /** a synchronous writer can't queue in the threadpool behind the reader it releases from the FIFO's open. */
@@ -773,4 +806,223 @@ test('a phase decision returns to its requesting turn over protocol 2', async ()
   } finally {
     await host.close();
   }
+});
+
+test('a client leaves a planted directory at the doorbell untouched', async () => {
+  const bound = await binding();
+  const bell = join(bound.directory, 'doorbell');
+  await files.mkdir(bell);
+  await files.utimes(bell, 0, 0);
+  const { host } = await countingHost(bound);
+  const rung = clientRang();
+
+  try {
+    const reply = await callControl(bound, {
+      kind: 'release',
+      claim: randomUUID(),
+    });
+
+    assert.equal(reply.kind, 'released');
+    await within(rung, 3000, 'the ring');
+    assert.equal((await files.stat(bell)).mtimeMs, 0);
+  } finally {
+    await host.close();
+  }
+});
+
+test('a client abandoned while it opens the doorbell does not touch it', async () => {
+  const bound = await binding();
+  const bell = join(bound.directory, 'doorbell');
+  await exchange(bound);
+  await files.writeFile(bell, '');
+  await files.utimes(bell, 0, 0);
+  const abandon = new AbortController();
+  const rung = clientRang({ opened: () => abandon.abort() });
+
+  await assert.rejects(
+    callControl(
+      bound,
+      { kind: 'release', claim: randomUUID() },
+      undefined,
+      abandon.signal,
+    ),
+  );
+
+  await within(rung, 3000, 'the ring');
+  assert.equal((await files.stat(bell)).mtimeMs, 0);
+});
+
+test('a client leaves a hard-linked doorbell untouched', async () => {
+  const bound = await binding();
+  const bell = join(bound.directory, 'doorbell');
+  const twin = join(bound.directory, 'twin');
+  await exchange(bound);
+  await files.writeFile(bell, '');
+  await files.link(bell, twin);
+  await files.utimes(bell, 0, 0);
+  const rung = clientRang();
+  const abandon = new AbortController();
+
+  const calling = callControl(
+    bound,
+    { kind: 'release', claim: randomUUID() },
+    undefined,
+    abandon.signal,
+  );
+
+  await within(rung, 3000, 'the ring');
+  abandon.abort();
+  await assert.rejects(calling);
+  assert.equal((await files.stat(twin)).mtimeMs, 0);
+});
+
+for (const arbitrated of [false, true])
+  test(`a version ${arbitrated ? 2 : 1} ring does not touch the doorbell of a directory that replaces the mailbox after publication`, async () => {
+    const bound = await binding();
+    const mailbox = join(bound.directory, 'mailbox');
+    const spare = join(bound.directory, 'spare');
+    const bell = join(spare, 'doorbell');
+
+    for (const root of [mailbox, spare]) {
+      await files.mkdir(join(root, 'inbox'), { recursive: true });
+      await files.mkdir(join(root, 'replies'));
+    }
+
+    await files.writeFile(bell, '');
+    await files.utimes(bell, 0, 0);
+
+    // the swap lands as the ring opens the doorbell, after the request is published
+    const rung = clientRang({
+      opening: async () => {
+        await files.rename(mailbox, join(bound.directory, 'moved'));
+        await files.rename(spare, mailbox);
+      },
+    });
+
+    const abandon = new AbortController();
+
+    const calling = callControl(
+      { ...bound, directory: mailbox },
+      { kind: 'release', claim: randomUUID() },
+      undefined,
+      abandon.signal,
+      arbitrated,
+    );
+
+    await within(rung, 3000, 'the ring');
+    abandon.abort();
+    await assert.rejects(calling);
+    assert.equal((await files.stat(join(mailbox, 'doorbell'))).mtimeMs, 0);
+  });
+
+test('a ring that resumes after the reply is validated does not touch the doorbell', async () => {
+  const bound = await binding();
+  const bell = join(bound.directory, 'doorbell');
+  const inbox = join(bound.directory, 'inbox');
+  const replies = join(bound.directory, 'replies');
+  await exchange(bound);
+  await files.writeFile(bell, '');
+  await files.utimes(bell, 0, 0);
+  const validated = Promise.withResolvers<void>();
+  const removal = Promise.withResolvers<void>();
+  const remove = files.rm;
+  onTestFinished(() => removal.resolve());
+
+  // the request stays in the inbox while the call cleans up, so only the call's own state tells the ring to stop
+  vi.spyOn(files, 'rm').mockImplementation(async (...args) => {
+    await removal.promise;
+
+    return remove(...args);
+  });
+
+  // the ring waits at the doorbell open while the host's reply is written and validated
+  const rung = clientRang({
+    opening: async () => {
+      const [name] = (await files.readdir(inbox)).filter((entry) =>
+        entry.endsWith('.json'),
+      );
+
+      await writeJson(join(replies, name!), {
+        kind: 'released',
+        id: basename(name!, '.json'),
+      });
+
+      await validated.promise;
+    },
+  });
+
+  const calling = callControl(
+    bound,
+    { kind: 'release', claim: randomUUID() },
+    undefined,
+    undefined,
+    false,
+    () => validated.resolve(),
+  );
+
+  await within(rung, 3000, 'the ring');
+  removal.resolve();
+  assert.equal((await calling).kind, 'released');
+  assert.equal((await files.stat(bell)).mtimeMs, 0);
+});
+
+test('a version 1 client rings the doorbell of a host through a directory alias', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const bound = await binding();
+  const alias = join(bound.directory, 'alias');
+  await files.mkdir(join(bound.directory, 'actual'));
+  await files.symlink(join(bound.directory, 'actual'), alias);
+  const { host } = await countingHost({ ...bound, directory: alias });
+
+  try {
+    // the host's first read is done and its timed read is frozen, so only the ring can start another
+    await host.drain();
+
+    const reply = await Promise.race([
+      callControl(
+        { ...bound, directory: alias },
+        { kind: 'release', claim: randomUUID() },
+      ),
+      delay(3000, undefined, { ref: false }).then(() =>
+        assert.fail('no reply before the timed read'),
+      ),
+    ]);
+
+    assert.equal(reply.kind, 'released');
+  } finally {
+    await host.close();
+  }
+});
+
+test('a version 1 ring does not touch the doorbell of a directory swapped in after publication', async () => {
+  const bound = await binding();
+  const parent = join(bound.directory, 'parent');
+  const outside = join(bound.directory, 'outside');
+  const bell = join(outside, 'mailbox', 'doorbell');
+  await files.mkdir(join(parent, 'mailbox', 'inbox'), { recursive: true });
+  await files.mkdir(join(parent, 'mailbox', 'replies'));
+  await files.mkdir(join(outside, 'mailbox'), { recursive: true });
+  await files.writeFile(bell, '');
+  await files.utimes(bell, 0, 0);
+  const realpath = files.realpath;
+
+  // the swap lands after publication, as the ring looks up its directory
+  vi.spyOn(files, 'realpath').mockImplementation((async (
+    ...args: Parameters<typeof files.realpath>
+  ) => {
+    await files.rename(parent, join(bound.directory, 'moved'));
+    await files.symlink(outside, parent);
+
+    return realpath(...args);
+  }) as typeof files.realpath);
+
+  await assert.rejects(
+    callControl(
+      { ...bound, directory: join(parent, 'mailbox') },
+      { kind: 'release', claim: randomUUID() },
+      Date.now() + 300,
+    ),
+  );
+
+  assert.equal((await files.stat(bell)).mtimeMs, 0);
 });

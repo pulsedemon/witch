@@ -11,7 +11,6 @@ import { CoordinationStore } from '../../src/persistence/coordination.js';
 import { StateStore } from '../../src/persistence/store.js';
 import { writeJson } from '../../src/persistence/json.js';
 import { openLocked } from '../../src/persistence/lock.js';
-import * as openFile from '../../src/persistence/open-file.js';
 import { scratch } from '../fixtures/scratch.js';
 import { openFamiliarHost } from '../fixtures/familiar-host.js';
 import { exists, until, within } from '../fixtures/within.js';
@@ -97,32 +96,6 @@ function spyWatch(): WatchSpy {
   });
 
   return spy;
-}
-
-/** resolves once a client closes the doorbell handle it opened. install it after the host opens, whose own handle would also match. `opened` runs once the client holds the handle. */
-function clientRang(opened?: () => void): Promise<void> {
-  const open = openFile.openWithoutSymlinks;
-  const finished = Promise.withResolvers<void>();
-
-  vi.spyOn(openFile, 'openWithoutSymlinks').mockImplementation(
-    async (...args) => {
-      const file = await open(...args);
-
-      if (basename(args[0]) !== 'doorbell') return file;
-
-      opened?.();
-      const close = file.close.bind(file);
-
-      file.close = async () => {
-        await close();
-        finished.resolve();
-      };
-
-      return file;
-    },
-  );
-
-  return finished.promise;
 }
 
 /** a follow-up read removes a late reply before listing assertions run, so this counts reply creations instead. */
@@ -970,110 +943,6 @@ test('a doorbell swapped for a directory as the watch starts is still watched as
   } finally {
     await host.close();
   }
-});
-
-test('a client leaves a planted directory at the doorbell untouched', async () => {
-  const bound = await binding();
-  const bell = join(bound.directory, 'doorbell');
-  await files.mkdir(bell);
-  await files.utimes(bell, 0, 0);
-  const { host } = await countingHost(bound);
-  const rung = clientRang();
-
-  try {
-    const reply = await callControl(bound, {
-      kind: 'release',
-      claim: randomUUID(),
-    });
-
-    assert.equal(reply.kind, 'released');
-    await within(rung, 3000, 'the ring');
-    assert.equal((await files.stat(bell)).mtimeMs, 0);
-  } finally {
-    await host.close();
-  }
-});
-
-test('a client abandoned while it opens the doorbell does not touch it', async () => {
-  const bound = await binding();
-  const bell = join(bound.directory, 'doorbell');
-  await files.mkdir(join(bound.directory, 'inbox'));
-  await files.mkdir(join(bound.directory, 'replies'));
-  await files.writeFile(bell, '');
-  await files.utimes(bell, 0, 0);
-  const abandon = new AbortController();
-  const rung = clientRang(() => abandon.abort());
-
-  await assert.rejects(
-    callControl(
-      bound,
-      { kind: 'release', claim: randomUUID() },
-      undefined,
-      abandon.signal,
-    ),
-  );
-
-  await within(rung, 3000, 'the ring');
-  assert.equal((await files.stat(bell)).mtimeMs, 0);
-});
-
-test('a version 1 client rings the doorbell of a host through a directory alias', async () => {
-  vi.useFakeTimers({ toFake: [...timers] });
-  const bound = await binding();
-  const alias = join(bound.directory, 'alias');
-  await files.mkdir(join(bound.directory, 'actual'));
-  await files.symlink(join(bound.directory, 'actual'), alias);
-  const { host } = await countingHost({ ...bound, directory: alias });
-
-  try {
-    // the host's timed read is frozen, so only the ring can start its read
-    const reply = await Promise.race([
-      callControl(
-        { ...bound, directory: alias },
-        { kind: 'release', claim: randomUUID() },
-      ),
-      timerPromises
-        .setTimeout(3000, undefined, { ref: false })
-        .then(() => assert.fail('no reply before the timed read')),
-    ]);
-
-    assert.equal(reply.kind, 'released');
-  } finally {
-    await host.close();
-  }
-});
-
-test('a version 1 ring does not touch the doorbell of a directory swapped in after publication', async () => {
-  const bound = await binding();
-  const parent = join(bound.directory, 'parent');
-  const outside = join(bound.directory, 'outside');
-  const bell = join(outside, 'mailbox', 'doorbell');
-  await files.mkdir(join(parent, 'mailbox', 'inbox'), { recursive: true });
-  await files.mkdir(join(parent, 'mailbox', 'replies'));
-  await files.mkdir(join(outside, 'mailbox'), { recursive: true });
-  await files.writeFile(bell, '');
-  await files.utimes(bell, 0, 0);
-  const realpath = files.realpath;
-
-  // the swap lands after publication, as the ring looks up its directory
-  vi.spyOn(files, 'realpath').mockImplementation((async (
-    ...args: Parameters<typeof files.realpath>
-  ) => {
-    await files.rename(parent, join(bound.directory, 'moved'));
-    await files.symlink(outside, parent);
-
-    return realpath(...args);
-  }) as typeof files.realpath);
-
-  await assert.rejects(
-    callControl(
-      { ...bound, directory: join(parent, 'mailbox') },
-      { kind: 'release', claim: randomUUID() },
-      Date.now() + 300,
-    ),
-  );
-
-  assert.equal((await files.stat(bell)).mtimeMs, 0);
 });
 
 test('a host creates no doorbell through a parent swapped after its path resolves', async () => {

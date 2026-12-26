@@ -484,8 +484,11 @@ test('closing waits for a handler still running after its scan ended', async () 
   onTestFinished(() => gate.resolve());
   await within(reached.promise, 3000, 'the stalled handler');
   await scanned.promise;
+  const bell = vi.spyOn(opened['bell']!, 'close');
   let closed = false;
   const closing = opened.close().then(() => (closed = true));
+  // only the handler is left to hold the close
+  await bell.mock.results[0]!.value;
   await setImmediate();
   assert.equal(closed, false);
   gate.resolve();
