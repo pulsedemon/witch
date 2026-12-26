@@ -287,9 +287,12 @@ export interface Subagent {
   exhausted?: ExhaustedLimit;
 }
 
-/** a command the native agent left running in the background; a running event starts it, a later one with another status ends it, and a repeated start changes nothing but the familiars it names. */
+/** a running event starts a background command or updates its familiars or exit wait. any other status ends it. */
 export interface BackgroundCommand {
   id: string;
+  error?: string;
+  /** Claude dropped this command from its list and still owes its exit report. */
+  awaitingExit?: boolean;
   /** the familiars the command launched. */
   familiars?: string[];
   /** what the agent said it's for, or the command when it said nothing. */

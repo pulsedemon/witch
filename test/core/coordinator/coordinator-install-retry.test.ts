@@ -738,17 +738,17 @@ test('a retained backup at merge time lets the watcher finish the pending rebuil
     t.onTestFinished,
   );
 
-  const previous = join(install, 'dist.install/previous');
+  const previous = join(install, 'dist.isolated/previous');
 
   await writeFile(
     join(install, '.git/info/exclude'),
-    'dist.install/\nnode_modules/\n',
+    'dist.*/\nnode_modules/\n',
   );
 
   await mkdir(previous, { recursive: true });
   await mkdir(join(install, 'node_modules'));
 
-  await mkdir(join(install, 'dist.install/source/node_modules'), {
+  await mkdir(join(install, 'dist.isolated/source/node_modules'), {
     recursive: true,
   });
 

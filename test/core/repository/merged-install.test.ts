@@ -334,7 +334,7 @@ test('a stale install is repeated in a copy before the checkout, and the build a
   );
 
   assert.match(result, /^Rebuilt Witch at /);
-  assert.deepEqual(installs, ['dist.install/source', '.']);
+  assert.deepEqual(installs, ['dist.isolated/source', '.']);
   assert.equal(await readFile(join(install, 'compiled'), 'utf8'), 'yes');
 });
 
@@ -363,8 +363,8 @@ test("the checkout's install repairs the bin shims the copy's install wrote into
   );
 
   assert.match(result, /^Rebuilt Witch at /);
-  assert.match(swapped, /dist\.install/);
-  assert.doesNotMatch(await readFile(shim, 'utf8'), /dist\.install/);
+  assert.match(swapped, /dist\.isolated/);
+  assert.doesNotMatch(await readFile(shim, 'utf8'), /dist\.isolated/);
 });
 
 test('workspace install mode cannot reinstall missing dependency state before the build', async () => {

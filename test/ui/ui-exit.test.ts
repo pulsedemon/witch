@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test, vi } from 'vitest';
 import { createElement } from 'react';
 import type { BackgroundCommand } from '../../src/agents/types.js';
+import { updateBackgroundActivity } from '../../src/core/background-activity.js';
 import type { Snapshot, TimedSubagent } from '../../src/core/snapshot.js';
 import { App } from '../../src/ui/App.js';
 import {
@@ -166,8 +167,19 @@ async function repeatRestart(ui: ReturnType<typeof show>) {
   ui.stdin.write('\r');
 }
 
-test('/restart lists running brews and familiars on a page, and restarts when repeated', async () => {
-  const { ui, calls, state } = restarting();
+test('/restart lists running brews and familiars on a page, and accepts a repeat across command updates', async () => {
+  const { ui, calls, state, coordinator } = restarting({
+    ...running,
+    backgroundCommands: [
+      brew,
+      {
+        ...brew,
+        id: 'waiting',
+        description: 'pending brew',
+        awaitingExit: true,
+      },
+    ],
+  });
 
   try {
     await composerReady(ui);
@@ -180,10 +192,26 @@ test('/restart lists running brews and familiars on a page, and restarts when re
       /^ {3}background command ls a\*b\*c https:\/\/example\.com\/\?a=1&b=2 *$/m,
     );
 
+    assert.ok(!page.includes('pending brew'));
+    assert.match(page, /running background\s+command or familiar/);
     assert.match(page, /^ {3}familiar plan-review *$/m);
     assert.ok(!page.includes('finished'));
     assert.ok(!page.includes('did not run'));
     assert.equal(state.restarts, 0);
+
+    for (const awaitingExit of [false, true, false]) {
+      const update = updateBackgroundActivity(
+        coordinator.snapshot,
+        {
+          type: 'command',
+          command: { ...brew, familiars: [familiar.id], awaitingExit },
+        },
+        '/work',
+      );
+
+      coordinator.publish(update!.state);
+    }
+
     await repeatRestart(ui);
     await until('the restart', () => state.restarts === 1);
     assert.deepEqual(calls, []);
@@ -582,6 +610,21 @@ test('Escape interrupts merge cleanup without exiting', async () => {
     await until('the cleanup interrupt', () => calls.length > 0);
     assert.deepEqual(calls, [['interrupt']]);
     assert.equal(exits, 0);
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('/restart skips a command awaiting its exit report', async () => {
+  const { ui, state } = restarting({
+    backgroundCommands: [{ ...brew, awaitingExit: true }],
+  });
+
+  try {
+    await composerReady(ui);
+    await draft(ui, '/restart');
+    ui.stdin.write('\r');
+    await until('the restart', () => state.restarts === 1);
   } finally {
     ui.unmount();
   }

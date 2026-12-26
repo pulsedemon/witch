@@ -160,9 +160,7 @@ export const commitAt = (git: GitRead, ref: string) =>
 
 export const read = async (git: Git) => parseStatus(await git(...statusArgs));
 
-/**
- * what a switch would carry along or stop at. untracked files don't count, since `git switch` refuses to overwrite one.
- */
+/** untracked files can stay because `git switch` refuses to overwrite them. */
 export const changed = ({ staged, modified, conflicts }: Repository) =>
   !!(staged || modified || conflicts);
 
@@ -1349,7 +1347,7 @@ export async function branchPresent(
 }
 
 /** once prepared, git holds the ref locks until it acknowledges commit or abort. */
-async function transactRefs(
+export async function transactRefs(
   git: Git,
   commands: string[],
   approve: () => Promise<boolean>,
@@ -1406,49 +1404,9 @@ async function transactRefs(
   return approved;
 }
 
-function checkObjectId(commit: string) {
+export function checkObjectId(commit: string) {
   if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(commit))
     throw new Error('the branch tip was not a Git object ID');
-}
-
-export async function deleteDirectBranch(
-  git: Git,
-  branch: string,
-  commit: string,
-  checks?: { upstream: string; tip?: string } | (() => Promise<boolean>),
-  prepared?: () => void,
-): Promise<boolean> {
-  const ref = `refs/heads/${branch}`;
-  await git('check-ref-format', ref);
-  checkObjectId(commit);
-  const commands = [];
-
-  if (checks && typeof checks !== 'function') {
-    await git('check-ref-format', checks.upstream);
-    const expected = checks.tip ?? '0'.repeat(commit.length);
-    commands.push('option no-deref', `verify ${checks.upstream} ${expected}`);
-  }
-
-  commands.push('option no-deref', `delete ${ref} ${commit}`);
-
-  return transactRefs(git, commands, async () => {
-    prepared?.();
-
-    if (await symbolicTarget(git, branch)) return false;
-
-    if (await branchHeld(git, branch))
-      throw new Error(`branch ${branch} is held by a worktree`);
-
-    if (!checks) return true;
-
-    if (typeof checks === 'function') return checks();
-
-    const upstream = await git('for-each-ref', '--format=%(upstream)', ref);
-
-    if (upstream !== checks.upstream) return false;
-
-    return !(await unlessExit1(git('symbolic-ref', '--quiet', upstream), ''));
-  });
 }
 
 export async function hasBranchConfig(

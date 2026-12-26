@@ -342,6 +342,7 @@ class ClaudeSession implements AgentSession {
       (id) => this.projection.hasSubagent(id),
       options.onEvent,
       {
+        abort: this.abort,
         prefix: options.commandPrefixes?.familiar,
         cleanup: options.familiarCleanup,
         held: options.reviewHold,
@@ -1031,7 +1032,7 @@ class ClaudeSession implements AgentSession {
     return this.userShell.take();
   }
 
-  /** returns the uuid the message went with; a composed message goes as written, with no slash dispatch or `@path` expansion. */
+  /** a composed message goes as written, with no slash dispatch or `@path` expansion. */
   private push(
     content: SDKUserMessage['message']['content'],
     composed = false,
@@ -1374,7 +1375,6 @@ class ClaudeSession implements AgentSession {
     return this.usageReader.refresh();
   }
 
-  /** ends the turn a stopped CLI leaves, once its stderr is complete. */
   private async end(error: string): Promise<void> {
     const closed = this.closed;
     const limit = closed ? undefined : this.backgroundExhaustion();

@@ -8,6 +8,7 @@ import { InputQueue } from '../../../src/agents/input-queue.js';
 import { familiarMarker } from '../../../src/agents/familiar-report.js';
 import {
   frameWriter,
+  jsonLines,
   launcher,
   reportsMarker,
 } from '../../fixtures/claude-adapter.js';
@@ -129,7 +130,16 @@ for (const phase of ['dispatch', 'response', 'idle', 'late response'])
     }
   });
 
-test('Claude closure bounds a missing familiar stop acknowledgment and resolves its request', async () => {
+test('Claude closure bounds a missing familiar stop acknowledgment and resolves its request', () =>
+  closeWithFamiliar('listed'));
+
+test('Claude closure skips the stop request for a dropped wrapper that still guards the checkout', () =>
+  closeWithFamiliar('dropped'));
+
+test('a dropped wrapper failure closes requests before its summary and still accepts the final report', () =>
+  closeWithFamiliar('failed'));
+
+async function closeWithFamiliar(wrapper: 'listed' | 'dropped' | 'failed') {
   const f = await launcher('background');
   const { events, record, received } = eventLog<AgentEvent>();
 
@@ -215,19 +225,96 @@ test('Claude closure bounds a missing familiar stop acknowledgment and resolves 
 
     const request = events.find((event) => event.type === 'request');
     assert.ok(request?.type === 'request');
-    await writeFile(join(f.cwd, 'hold-stop'), '');
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
-    const closing = session.close({ deadline: performance.now() + 3200 });
-    await f.children[0]!.reached('stop-held');
-    await vi.advanceTimersByTimeAsync(200);
-    vi.useRealTimers();
-    await within(closing, 2500, 'bounded familiar cleanup');
+
+    if (wrapper !== 'listed') {
+      await emit({
+        type: 'system',
+        subtype: 'background_tasks_changed',
+        tasks: [],
+      });
+
+      if (wrapper === 'failed') {
+        await emit({
+          type: 'system',
+          subtype: 'task_updated',
+          task_id: 'reviewer',
+          run_id: '1',
+          patch: { status: 'failed' },
+        });
+
+        assert.ok(
+          events.some(
+            (e) => e.type === 'request-resolved' && e.id === request.request.id,
+          ),
+        );
+
+        await assert.rejects(
+          session.familiar!.report(
+            {
+              kind: 'familiar-request',
+              run,
+              request: {
+                id: 'another',
+                kind: 'approval',
+                title: 'Read',
+                detail: '',
+              },
+            },
+            Date.now() + 5000,
+          ),
+          /already ended/,
+        );
+
+        await session.familiar!.report(
+          {
+            kind: 'familiar-update',
+            run,
+            sequence: 0,
+            progress: { status: 'failed', report: 'Wrapper failed' },
+          },
+          Date.now() + 5000,
+        );
+
+        assert.ok(
+          events.some(
+            (e) =>
+              e.type === 'subagent' && e.subagent.report === 'Wrapper failed',
+          ),
+        );
+      }
+
+      assert.equal(session.commandActive, true);
+      await session.close();
+
+      const wire = (await jsonLines(join(f.cwd, 'wire.jsonl'))) as {
+        request?: { subtype: string };
+      }[];
+
+      const requests = wire.map(({ request }) => request?.subtype);
+      assert.ok(requests.includes('get_task_output'));
+      assert.ok(!requests.includes('stop_task'));
+    } else {
+      await writeFile(join(f.cwd, 'hold-stop'), '');
+
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      });
+
+      const closing = session.close({ deadline: performance.now() + 3200 });
+      await f.children[0]!.reached('stop-held');
+      await vi.advanceTimersByTimeAsync(200);
+      vi.useRealTimers();
+      await within(closing, 2500, 'bounded familiar cleanup');
+    }
+
     assert.equal(session.closed, true);
 
     assert.ok(
       events.some(
         (event) =>
-          event.type === 'subagent' && event.subagent.status === 'stopped',
+          event.type === 'subagent' &&
+          event.subagent.status ===
+            (wrapper === 'failed' ? 'failed' : 'stopped'),
       ),
     );
 
@@ -240,6 +327,60 @@ test('Claude closure bounds a missing familiar stop acknowledgment and resolves 
 
     assert.ok(
       f.children[0]!.exitCode !== null || f.children[0]!.signalCode !== null,
+    );
+  } finally {
+    vi.useRealTimers();
+    await session.close();
+  }
+}
+
+test('a listener failure on a dropped brew timeout closes the session with the cause', async () => {
+  const f = await launcher('background');
+  const { events, record, received } = eventLog<AgentEvent>();
+
+  const session = await f.connect({
+    onEvent(event) {
+      if (event.type === 'command' && event.command.status === 'failed')
+        throw new Error('brew listener failed');
+
+      record(event);
+    },
+  });
+
+  const emit = frameWriter(
+    f.cwd,
+    (name) => events.some(reportsMarker(name)),
+    f.children[0]!,
+  );
+
+  const list = { type: 'system', subtype: 'background_tasks_changed' };
+
+  try {
+    await emit({
+      ...list,
+      tasks: [
+        {
+          task_type: 'local_bash',
+          task_id: 'build',
+          run_id: '1',
+          description: 'build',
+        },
+      ],
+    });
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    await emit({ ...list, tasks: [] });
+    vi.advanceTimersByTime(10000);
+    vi.useRealTimers();
+    await received((event) => event.type === 'closed', 'Claude closure');
+    assert.equal(session.closed, true);
+
+    assert.ok(
+      events.some(
+        (event) =>
+          event.type === 'notice' &&
+          event.text.includes('brew listener failed'),
+      ),
     );
   } finally {
     vi.useRealTimers();

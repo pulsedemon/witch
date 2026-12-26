@@ -5,16 +5,24 @@ import { test, vi } from 'vitest';
 import { gitIn } from '../../../src/core/repository/checkout-git.js';
 import { goneUpstreams } from '../../../src/core/repository/head-retention.js';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
+import type { MergeCleanup } from '../../../src/core/repository/merged.js';
+import { quote } from '../../../src/shell.js';
 import {
+  answering,
+  answeringOpenPulls,
+  baseTrackingMerge,
   branches,
   idle,
   merge,
   merged,
   pullRequest,
+  url,
+  withGh,
   withGit,
+  write,
 } from '../../fixtures/merged.js';
 import { git } from '../../fixtures/git.js';
-import { written } from '../../fixtures/within.js';
+import { exists, written } from '../../fixtures/within.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
 
 configureGitEnvironment();
@@ -215,4 +223,127 @@ process.exit(128);
   );
 
   assert.deepEqual(await branches(checkout), ['feat/a', 'feat/b', 'main']);
+});
+
+for (const elsewhere of [false, true])
+  test(`a retained head and plan survive a remote URL change during the final peer check ${elsewhere ? 'off branch' : 'after switching'}`, async () => {
+    const { root, checkout, origin, other, tip } = await baseTrackingMerge();
+    await git(checkout, 'branch', '--set-upstream-to=origin/feat/x');
+    await merge(other, 'feat/x', true);
+    const plan = join(checkout, 'docs/superpowers/plans/x.md');
+    await write(plan, 'git switch -c feat/x\n');
+    await git(checkout, 'switch', 'main');
+
+    const progress: MergeCleanup = elsewhere
+      ? {}
+      : {
+          moved: true,
+          switchHead: await git(checkout, 'rev-parse', 'HEAD'),
+          remote: {
+            name: 'origin',
+            url: await git(checkout, 'remote', 'get-url', 'origin'),
+          },
+          retained: { upstream: 'refs/remotes/origin/feat/x', tip },
+        };
+
+    const lookup = join(root, 'lookup');
+
+    const script = answeringOpenPulls(origin, {
+      'feat/x': `touch ${quote(lookup)} && echo 0`,
+    });
+
+    const result = await withGh(root, script, () =>
+      cleanUpMerge(
+        checkout,
+        { ...pullRequest(tip), url },
+        async () => {
+          if (await exists(lookup))
+            await git(checkout, 'remote', 'set-url', 'origin', other);
+
+          return false;
+        },
+        { progress },
+      ),
+    );
+
+    assert.ok(typeof result === 'object' && !result.cleaned);
+    assert.match(result.text, /head remote changed/);
+    assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+    assert.ok(await exists(plan));
+  });
+
+test('a retained head keeps its new upstream and plan when tracking changes during remote approval', async () => {
+  const { root, checkout, other, tip } = await merged();
+  await merge(other, 'feat/x', true);
+  await git(checkout, 'switch', 'main');
+  const plan = join(checkout, 'docs/superpowers/plans/x.md');
+  await write(plan, 'git switch -c feat/x\n');
+  const progress: MergeCleanup = {};
+  const checked = join(root, 'checked');
+
+  const result = await withGit(
+    root,
+    ['get-url'],
+    `
+if (existsSync(${JSON.stringify(checked)})) {
+  const changed = run(['config', 'branch.feat/x.merge', 'refs/heads/main']);
+  if (changed.status !== 0) process.exit(1);
+}
+`,
+    () =>
+      withGh(root, answering('false\nmain\nfalse\n'), () =>
+        cleanUpMerge(
+          checkout,
+          { ...pullRequest(tip), url },
+          async () => {
+            if (progress.retained) await write(checked, '');
+
+            return false;
+          },
+          { progress },
+        ),
+      ),
+  );
+
+  assert.ok(typeof result === 'object' && !result.cleaned);
+  assert.match(result.text, /upstream changed/);
+  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+
+  assert.equal(
+    await git(checkout, 'config', 'branch.feat/x.merge'),
+    'refs/heads/main',
+  );
+
+  assert.ok(await exists(plan));
+});
+
+test('a retained head and plan survive removal of its remote during the final peer check', async () => {
+  const { root, checkout, other, tip } = await merged();
+  await merge(other, 'feat/x', true);
+  await git(checkout, 'switch', 'main');
+  const plan = join(checkout, 'docs/superpowers/plans/x.md');
+  await write(plan, 'git switch -c feat/x\n');
+  const progress: MergeCleanup = {};
+  let removed = false;
+
+  const result = await withGh(root, answering('false\nmain\nfalse\n'), () =>
+    cleanUpMerge(
+      checkout,
+      { ...pullRequest(tip), url },
+      async () => {
+        if (progress.retained && !removed) {
+          removed = true;
+          await git(checkout, 'config', '--remove-section', 'remote.origin');
+        }
+
+        return false;
+      },
+      { progress },
+    ),
+  );
+
+  assert.ok(typeof result === 'object' && !result.cleaned);
+  assert.match(result.text, /head remote changed during cleanup/);
+  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+  assert.ok(await exists(plan));
 });

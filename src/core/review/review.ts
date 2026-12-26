@@ -114,6 +114,10 @@ export const findingLines =
 const interactionBlocker =
   'A tracking issue cannot excuse a broken interaction outside the targets if the outgoing change or a review edit caused it or made it worse.';
 
+/** a new blocker in verification stops the whole request, so an unreachable input or a low-impact edge case doesn't block it. a repair still blocks every regression it causes. */
+const newBlockerBar =
+  'Report a new finding as non-blocking when you show that no current source can deliver its input to the code, or when it is a low-impact edge case. A material regression in a supported input or workflow stays eligible to block however rarely it occurs.';
+
 /** how a reviewer returns findings. runtimes prefix the tool's name, as in `mcp__witch__report_findings`. */
 export const findingsDelivery =
   'Call the report_findings tool, which your runtime may name with a prefix, with the findings in this shape, and if it reports an error, fix them and call it again. If you have no such tool, or a call gets no acknowledgement, end your final answer with them as this fenced json block and write nothing after it';
@@ -936,9 +940,7 @@ export function correctionPrompt(
             : []),
           ...(defers && cause === 'outgoing'
             ? [
-                input.allowOutside
-                  ? `${interactionBlocker} If the fix requires an authorized edit to another file, make that edit, not a decline, even when an issue tracks the defect. Witch then stops this review without verifying that edit, and the push review rule selects the next review and its coverage.`
-                  : `${interactionBlocker} If the fix requires editing another file, leave it to the continuation without declining the blocker.`,
+                `${interactionBlocker} ${input.allowOutside ? 'If the fix requires an authorized edit to another file, make that edit, not a decline, even when an issue tracks the defect. Witch then stops this review without verifying that edit, and the push review rule selects the next review and its coverage.' : 'If the fix requires editing another file, leave it to the continuation without declining the blocker.'}`,
               ]
             : []),
           ...(cause === 'local'
@@ -1319,7 +1321,7 @@ export function brief({
         ]
       : verification
         ? [
-            `Verify the discovery blockers below against the current targets and relevant code. Check the effects of every edit and report any regressions, including ones that appear on unchanged lines. ${cause === 'comparisons' ? 'Judge every new finding by the repair rule below.' : cause === 'outgoing' ? 'Report a new blocker only when the outgoing change or a correction introduces the defect or makes it worse, including a correction that restores text from the base.' : 'Report any other real blocker you find.'}`,
+            `Verify the discovery blockers below against the current targets and relevant code. Check the effects of every edit and report any regressions, including ones that appear on unchanged lines. ${cause === 'comparisons' ? 'Judge every new finding by the repair rule below.' : cause === 'outgoing' ? 'Report a new blocker only when the outgoing change or a correction introduces the defect or makes it worse, including a correction that restores text from the base.' : 'Report any other real blocker you find.'}${conflict ? '' : ` ${newBlockerBar}`}`,
             `For each numbered blocker give exactly one verdict with evidence. Use resolved if the blocker was fixed, declined if the recorded reason holds, or blocking if it still needs work. Treat a cited user decision or tracking issue as reported. A reason that cites a user decision holds unless evidence in the current targets or code contradicts it. A reason that cites a tracking issue holds only when it also shows the fix cannot be completed within the review targets and the task's authorization, and nothing in the current targets or code contradicts that.${ordinaryPatch ? ` ${interactionBlocker}` : ''}${expandable ? " A blocker's authorized fix outside the targets is made rather than left to an issue, so a reason that rests only on the fix falling outside them does not hold when the fix is within the task's authorization." : ''} ${verificationCause(cause)} Otherwise use blocking.`,
             ...(verification.diff
               ? [
@@ -1386,7 +1388,7 @@ export function brief({
     findingLines,
     ...(cause === 'outgoing'
       ? [
-          'For an interaction blocker with no line in any target, use line 0 of the first target. Cite the actual paths and lines in the summary.',
+          'For an interaction finding with no line in any target, use line 0 of the first target. Cite the actual paths and lines in the summary.',
         ]
       : []),
     ...(conflict
