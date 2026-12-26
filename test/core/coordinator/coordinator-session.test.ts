@@ -775,6 +775,61 @@ test('a brew whose failure Claude reported before its exit report ends failed wh
   }
 });
 
+for (const report of [undefined, 'Mapped the code.'])
+  test(`a familiar whose wrapper Claude reported failed stays through a new turn, then ${report ? 'ends on its own report' : 'fails with its brew when the session closes'}`, async () => {
+    const { coordinator, a } = await fixture();
+    const failure = 'Claude reported that the command failed.';
+    const familiar = { id: 'familiar', name: 'Map code', kind: '' };
+
+    const command = {
+      id: 'wrapper',
+      description: 'wrapper',
+      startedAt: 0,
+      familiars: [familiar.id],
+    };
+
+    const { onEvent } = a.sessions[0]!.options;
+
+    try {
+      onEvent({
+        type: 'subagent',
+        subagent: { ...familiar, status: 'running' },
+      });
+
+      onEvent({ type: 'command', command: { ...command, status: 'running' } });
+
+      onEvent({
+        type: 'command',
+        command: { ...command, status: 'running', awaitingExit: true, failure },
+      });
+
+      await coordinator.send('hello');
+      assert.equal(coordinator.snapshot.subagents[0]?.status, 'running');
+
+      if (report)
+        onEvent({
+          type: 'subagent',
+          subagent: { ...familiar, status: 'completed', report },
+        });
+
+      await coordinator.clear();
+
+      assert.deepEqual(
+        coordinator.snapshot.items.flatMap(({ title, text }) =>
+          title?.match(/^(Familiar|Brew) (?!started)/) ? [[title, text]] : [],
+        ),
+        report
+          ? [
+              ['Familiar completed  Map code', report],
+              ['Brew failed  wrapper', failure],
+            ]
+          : [['Familiar failed  Map code', failure]],
+      );
+    } finally {
+      await coordinator.close();
+    }
+  });
+
 test('a skills change while a session lists its models reaches the snapshot', async () => {
   const { coordinator } = await fixture(undefined, (a) => {
     a.skills = [{ name: 'older', description: '' }];

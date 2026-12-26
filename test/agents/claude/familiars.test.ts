@@ -1363,6 +1363,7 @@ for (const dropped of [false, true])
       if (dropped) f.emit({ subtype: 'background_tasks_changed', tasks: [] });
 
       assert.equal(f.familiars().at(-1)!.status, 'running');
+      const update = status === 'failed update';
 
       const summary =
         status === 'failed'
@@ -1370,14 +1371,13 @@ for (const dropped of [false, true])
           : 'Review completed';
 
       f.emit(
-        status === 'failed update'
-          ? failedUpdate
-          : { ...reviewNotification, status, summary },
+        update ? failedUpdate : { ...reviewNotification, status, summary },
       );
 
-      assert.equal(f.familiars().at(-1)!.status, 'failed');
+      // a failed update leaves the familiar listed until its exit
+      assert.equal(f.familiars().at(-1)!.status, update ? 'running' : 'failed');
 
-      if (dropped && status === 'failed')
+      if (status === 'failed')
         assert.partialDeepStrictEqual(f.events.at(-1), {
           command: { status, error: summary },
         });
