@@ -12,8 +12,8 @@ import { errorMessage, failureOf } from '../../errors.js';
 import { unlessGone } from '../../persistence/json.js';
 import {
   archiveBackup,
-  archivePrefix,
   backupIn,
+  isArchiveName,
   judgeBackup,
   swapDirectories,
   swapPaths,
@@ -62,10 +62,10 @@ export class RetainedBackup extends Error {}
 export async function archivedBackupsNotice(
   root: string,
 ): Promise<string | undefined> {
-  const archives = (await readdir(root))
-    .filter((name) => name.startsWith(archivePrefix))
-    .sort()
-    .map((name) => join(root, name));
+  const archives = (await readdir(root, { withFileTypes: true }))
+    .filter((entry) => entry.isDirectory() && isArchiveName(entry.name))
+    .map((entry) => join(root, entry.name))
+    .sort();
 
   if (!archives.length) return undefined;
 

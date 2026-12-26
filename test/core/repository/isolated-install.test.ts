@@ -424,9 +424,20 @@ test('a legacy swap with a live tree and no staged tree keeps its backup, rebuil
     ['legacy one', 'legacy two'],
   );
 
-  const notice = await archivedBackupsNotice(install);
+  await write(join(install, 'dist.previous-notes/marker'), 'mine');
 
-  for (const name of archives) assert.ok(notice?.includes(join(install, name)));
+  await write(
+    join(install, 'dist.previous-00000000-0000-4000-8000-000000000000'),
+    'mine',
+  );
+
+  const notice = await archivedBackupsNotice(install);
+  assert.ok(notice);
+
+  for (const name of archives) assert.ok(notice.includes(join(install, name)));
+
+  assert.ok(!notice.includes('dist.previous-notes'));
+  assert.ok(!notice.includes('dist.previous-00000000'));
 });
 
 test("a start archives an older swap's backup beside the live tree before an older retry can delete it", async () => {
@@ -486,7 +497,20 @@ test('a start leaves a backup beside the live tree alone when its staged tree is
   assert.equal(await archivedBackupsNotice(install), undefined);
 });
 
-test.for(['absent', 'abandoned', 'occupied'] as const)(
+test('a start leaves a file named previous alone beside the live tree', async () => {
+  const { install } = await installedFrom('lockfile 2\n');
+  await write(join(install, 'dist.install/previous'), 'mine');
+  await restoreModules(install);
+
+  assert.equal(
+    await readFile(join(install, 'dist.install/previous'), 'utf8'),
+    'mine',
+  );
+
+  assert.equal(await archivedBackupsNotice(install), undefined);
+});
+
+test.for(['absent', 'abandoned'] as const)(
   "an older swap's ambiguous backup is kept out of older retries when dist.isolated is %s",
   async (isolated) => {
     const { install } = await installedFrom('lockfile 2\n');
@@ -496,23 +520,11 @@ test.for(['absent', 'abandoned', 'occupied'] as const)(
     if (isolated === 'abandoned')
       await write(join(install, 'dist.isolated/source/marker'), 'abandoned');
 
-    if (isolated === 'occupied')
-      await write(join(install, 'dist.isolated/previous/marker'), 'newer');
-
     const { run } = pnpmCalls(install, () => undefined);
     const text = await refreshInstall(install, 'main', run);
     const retained = join(install, 'dist.isolated/previous');
-    const older = join(install, 'dist.install/previous');
-    assert.ok(text.includes(isolated === 'occupied' ? older : retained));
+    assert.ok(text.includes(retained));
     assert.equal(await retryDue(install), 'main');
-
-    if (isolated === 'occupied') {
-      assert.equal(await readFile(join(retained, 'marker'), 'utf8'), 'newer');
-      assert.equal(await readFile(join(older, 'marker'), 'utf8'), 'ambiguous');
-
-      return;
-    }
-
     // an older build's retry deletes dist.install
     await rm(join(install, 'dist.install'), { recursive: true, force: true });
     assert.equal(await readFile(join(retained, 'marker'), 'utf8'), 'ambiguous');
@@ -522,6 +534,21 @@ test.for(['absent', 'abandoned', 'occupied'] as const)(
     });
   },
 );
+
+test('a refresh leaves both backups in place and reports the older one when dist.isolated holds a backup', async () => {
+  const { install } = await installedFrom('lockfile 2\n');
+  const older = join(install, 'dist.install/previous');
+  const newer = join(install, 'dist.isolated/previous');
+  await write(join(older, 'marker'), 'ambiguous');
+  await write(join(install, 'dist.install/staged-id'), '1');
+  await write(join(newer, 'marker'), 'newer');
+  const { run } = pnpmCalls(install, () => undefined);
+  const text = await refreshInstall(install, 'main', run);
+  assert.ok(text.includes(older));
+  assert.equal(await retryDue(install), 'main');
+  assert.equal(await readFile(join(newer, 'marker'), 'utf8'), 'newer');
+  assert.equal(await readFile(join(older, 'marker'), 'utf8'), 'ambiguous');
+});
 
 test('a start whose rename loses to another start that restored first still resolves', async () => {
   const { install } = await installedFrom('lockfile 1\n');

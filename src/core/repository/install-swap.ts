@@ -6,7 +6,7 @@ import { unlessGone } from '../../persistence/json.js';
 
 // src/cli.ts loads this before any package, so it imports none, directly or through its imports.
 
-export const archivePrefix = 'dist.previous-';
+const archivePrefix = 'dist.previous-';
 
 /** the older builds' directory, which their retries delete, then the one this build swaps in. */
 export function swapDirectories(
@@ -39,8 +39,8 @@ export async function backupIn(
 
 /**
  * says what the backup in `directory` needs given the live `node_modules`, which is undefined while it is missing:
- * `restore` after a swap that stopped between its renames, `remove` after one that published, `archive` for an older
- * build's finished swap and `keep` for anything else.
+ * `restore` after a swap that stopped between its renames, `remove` after one that published, `archive` for the
+ * directory an older build's finished swap left and `keep` for anything else.
  */
 export async function judgeBackup(
   directory: string,
@@ -53,6 +53,7 @@ export async function judgeBackup(
   // older builds left no record. keep their backup when the staged tree has moved.
   if (
     expected === undefined &&
+    backup.isDirectory() &&
     live?.isDirectory() &&
     !(await unlessGone(lstat(staged)))
   )
@@ -74,6 +75,16 @@ export async function judgeBackup(
   return live ? 'remove' : 'restore';
 }
 
+const uuid = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+/** whether `archiveBackup` could have made `name`, so another entry that shares the prefix is never listed. */
+export function isArchiveName(name: string): boolean {
+  return (
+    name.startsWith(archivePrefix) &&
+    uuid.test(name.slice(archivePrefix.length))
+  );
+}
+
 export function archiveBackup(root: string, directory: string) {
   return rename(
     swapPaths(directory).previous,
@@ -82,8 +93,9 @@ export function archiveBackup(root: string, directory: string) {
 }
 
 /**
- * puts back the `node_modules` a swap killed between its renames moved aside, and archives the backup an older build's
- * finished swap left, since their retries delete its directory. a start that loses a race to another one has nothing to do.
+ * puts back the `node_modules` a swap killed between its renames moved aside, and archives the backup a finished swap
+ * left when its build kept no `staged-id` record, since older retries delete its directory. a start that loses a race to
+ * another one has nothing to do.
  */
 export async function restoreModules(root: string): Promise<void> {
   const modules = join(root, 'node_modules');
