@@ -113,6 +113,11 @@ export function destination(
   return { selection: phaseSelection(snapshot, to, resolved.model, phase) };
 }
 
+/** whether any choice names a selection. */
+export function qualifies(choices: readonly Destination[]): boolean {
+  return choices.some((choice) => 'selection' in choice);
+}
+
 /** another runtime comes first. when none qualifies, `refused`, the source of a limit that names a model, leaves its runtime's other models. */
 export function candidates(
   snapshot: Snapshot,
@@ -126,7 +131,7 @@ export function candidates(
     destination(snapshot, conversation, agent, id, phase),
   );
 
-  if (refused && !choices.some((choice) => 'selection' in choice)) {
+  if (refused && !qualifies(choices)) {
     const saved = conversation.sessions[agent];
 
     choices.push(

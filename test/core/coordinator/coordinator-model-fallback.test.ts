@@ -18,7 +18,11 @@ import {
 import { setup } from '../../fixtures/review-exhaustion.js';
 import { follow, settled } from '../../fixtures/review-harness.js';
 import { until, within } from '../../fixtures/within.js';
-import { readingWait } from '../../../src/core/late-reading.js';
+import {
+  lateReading,
+  readingPoll,
+  readingWait,
+} from '../../../src/core/late-reading.js';
 
 const continued = 'Continue the task where it stopped.';
 const onOpus = `${fableUsedUp}. Continuing on Claude Code · Opus 5.5: Claude Code 7D 10% has room`;
@@ -238,6 +242,7 @@ test('Escape ends the wait for a slow account read', async () => {
 
 test('a model chosen during the wait for a slow account read ends the wait', async () => {
   const { coordinator, claude } = await exhaustion(onlyClaudeHasRoom);
+  const interval = vi.spyOn(globalThis, 'setInterval');
   const gate = new TurnGate();
   let read: ReturnType<typeof slowRead> | undefined;
 
@@ -252,7 +257,7 @@ test('a model chosen during the wait for a slow account read ends the wait', asy
     gate.open();
     await within(read.waiting, 2000, 'the read the switch waits for');
 
-    await assert.rejects(
+    const choosing = assert.rejects(
       within(
         coordinator.selectModel({ agent: 'claude', id: 'claude-sonnet-5-5' }),
         2000,
@@ -261,6 +266,9 @@ test('a model chosen during the wait for a slow account read ends the wait', asy
       /Model change canceled/,
     );
 
+    await until('the choice', () => !!coordinator.snapshot.pendingModel);
+    pollNow(interval);
+    await choosing;
     await within(sending, 2000, 'the switch the choice ended');
     assert.equal(coordinator.snapshot.phase, 'idle');
 
@@ -274,6 +282,7 @@ test('a model chosen during the wait for a slow account read ends the wait', asy
       'claude-fable-5-2',
     );
   } finally {
+    interval.mockRestore();
     read?.landed.resolve();
     gate.open();
     await coordinator.close();
@@ -332,6 +341,7 @@ test('a reading that lands as a model is chosen leaves the choice to settle', as
 
 test('a runtime that gains room during the wait for a slow account read takes the conversation', async () => {
   const { coordinator, claude, codex } = await exhaustion(onlyClaudeHasRoom);
+  const interval = vi.spyOn(globalThis, 'setInterval');
   const gate = new TurnGate();
   let read: ReturnType<typeof slowRead> | undefined;
 
@@ -346,11 +356,13 @@ test('a runtime that gains room during the wait for a slow account read takes th
     gate.open();
     await within(read.waiting, 2000, 'the read the switch waits for');
     coordinator.accountUsage.report('codex', await reading(10)());
+    pollNow(interval);
     await within(sending, 2000, 'the switch to the runtime with room');
     assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
     assert.ok(codex.inputs.length > 0);
     assert.deepEqual(prompts(claude), ['First']);
   } finally {
+    interval.mockRestore();
     read?.landed.resolve();
     gate.open();
     await coordinator.close();
@@ -359,6 +371,7 @@ test('a runtime that gains room during the wait for a slow account read takes th
 
 test('a pending command ends the wait for a slow account read', async () => {
   const { coordinator, claude, codex } = await exhaustion(onlyClaudeHasRoom);
+  const interval = vi.spyOn(globalThis, 'setInterval');
   const gate = new TurnGate();
   let read: ReturnType<typeof slowRead> | undefined;
   let release: (() => void) | undefined;
@@ -374,6 +387,7 @@ test('a pending command ends the wait for a slow account read', async () => {
     gate.open();
     await within(read.waiting, 2000, 'the read the switch waits for');
     release = coordinator.holdPromptDelivery();
+    pollNow(interval);
     await within(sending, 2000, 'the switch the command ended');
 
     assert.ok(
@@ -391,6 +405,7 @@ test('a pending command ends the wait for a slow account read', async () => {
       'claude-fable-5-2',
     );
   } finally {
+    interval.mockRestore();
     release?.();
     read?.landed.resolve();
     gate.open();
@@ -400,6 +415,7 @@ test('a pending command ends the wait for a slow account read', async () => {
 
 test('a standalone compaction leaves the wait for a slow account read open', async () => {
   const { coordinator, claude } = await exhaustion(onlyClaudeHasRoom);
+  const interval = vi.spyOn(globalThis, 'setInterval');
   const gate = new TurnGate();
   let read: ReturnType<typeof slowRead> | undefined;
   let release: (() => void) | undefined;
@@ -417,17 +433,12 @@ test('a standalone compaction leaves the wait for a slow account read open', asy
     // the command view holds delivery for a lone /compact before the request exists
     release = coordinator.holdPromptDelivery(() => true);
     void coordinator.compact().catch(() => {});
-    await new Promise((resolve) => setImmediate(resolve));
+    pollNow(interval);
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(coordinator.snapshot.phase, 'switching');
-
-    assert.ok(
-      !notices(coordinator).some((text) =>
-        text.includes('no other model can continue'),
-      ),
-      notices(coordinator).join('\n'),
-    );
+    await staysOpen(coordinator, read);
   } finally {
+    interval.mockRestore();
     release?.();
     read?.landed.resolve();
     gate.open();
@@ -437,6 +448,7 @@ test('a standalone compaction leaves the wait for a slow account read open', asy
 
 test('a command batch that registers while a compaction is pending leaves the wait open', async () => {
   const { coordinator, claude } = await exhaustion(onlyClaudeHasRoom);
+  const interval = vi.spyOn(globalThis, 'setInterval');
   const gate = new TurnGate();
   let read: ReturnType<typeof slowRead> | undefined;
   const releases: (() => void)[] = [];
@@ -462,17 +474,13 @@ test('a command batch that registers while a compaction is pending leaves the wa
     };
 
     releases.push(batch.release);
-    await new Promise((resolve) => setImmediate(resolve));
+    pollNow(interval);
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(coordinator.snapshot.phase, 'switching');
-
-    assert.ok(
-      !notices(coordinator).some((text) =>
-        text.includes('no other model can continue'),
-      ),
-      notices(coordinator).join('\n'),
-    );
+    await staysOpen(coordinator, read);
   } finally {
+    interval.mockRestore();
+
     for (const release of releases) release();
 
     read?.landed.resolve();
@@ -480,6 +488,30 @@ test('a command batch that registers while a compaction is pending leaves the wa
     await coordinator.close();
   }
 });
+
+/** the wait ended nothing: no yield or blocker notice, and the reading it waits for still takes the fallback. */
+async function staysOpen(
+  coordinator: Awaited<ReturnType<typeof exhaustion>>['coordinator'],
+  read: ReturnType<typeof slowRead>,
+) {
+  const posted = (text: string) =>
+    notices(coordinator).some((line) => line.includes(text));
+
+  assert.equal(posted('no other model can continue'), false);
+  assert.equal(posted('commands are pending'), false);
+  read.land(10);
+  await until('the fallback', () => notices(coordinator).includes(onOpus));
+}
+
+/** runs the wait's poll now, as its interval would, so a test needn't sit through the interval. */
+function pollNow(interval: MockInstance<typeof setInterval>) {
+  const call = interval.mock.calls.findLast(
+    ([, delay]) => delay === readingPoll,
+  );
+
+  assert.ok(call, 'the wait polls');
+  (call[0] as () => void)();
+}
 
 /** the wait's deadline among the timers `set` saw: its callback, which ends the wait, and the handle that must be cleared. */
 function readingDeadline(set: MockInstance<typeof setTimeout>) {
@@ -498,9 +530,11 @@ function readingDeadline(set: MockInstance<typeof setTimeout>) {
       };
 }
 
-test('Escape clears the deadline of the wait for a slow account read', async () => {
+test('Escape clears the deadline and the poll of the wait for a slow account read', async () => {
   const set = vi.spyOn(globalThis, 'setTimeout');
   const cleared = vi.spyOn(globalThis, 'clearTimeout');
+  const interval = vi.spyOn(globalThis, 'setInterval');
+  const clearedInterval = vi.spyOn(globalThis, 'clearInterval');
   const { coordinator, claude } = await exhaustion(onlyClaudeHasRoom);
   const gate = new TurnGate();
   let read: ReturnType<typeof slowRead> | undefined;
@@ -521,13 +555,26 @@ test('Escape clears the deadline of the wait for a slow account read', async () 
     const clearedHandle = () =>
       cleared.mock.calls.some(([handle]) => handle === deadline.handle);
 
+    const pollAt = interval.mock.calls.findLastIndex(
+      ([, delay]) => delay === readingPoll,
+    );
+
+    const poll = interval.mock.results[pollAt]!.value as unknown;
+
+    const pollCleared = () =>
+      clearedInterval.mock.calls.some(([handle]) => handle === poll);
+
     assert.equal(clearedHandle(), false);
+    assert.equal(pollCleared(), false);
     await coordinator.interrupt();
     await within(sending, 2000, 'the interrupted switch');
     assert.equal(clearedHandle(), true);
+    assert.equal(pollCleared(), true);
   } finally {
     set.mockRestore();
     cleared.mockRestore();
+    interval.mockRestore();
+    clearedInterval.mockRestore();
     read?.landed.resolve();
     gate.open();
     await coordinator.close();
@@ -575,6 +622,138 @@ test('a slow account read that outlasts the wait leaves the fallback with the re
     read?.landed.resolve();
     gate.open();
     await coordinator.close();
+  }
+});
+
+test('a refusal that replaces the switch during the wait for a slow account read ends the wait', async () => {
+  const { coordinator, claude } = await exhaustion(onlyClaudeHasRoom);
+  const interval = vi.spyOn(globalThis, 'setInterval');
+  const gate = new TurnGate();
+  let read: ReturnType<typeof slowRead> | undefined;
+
+  try {
+    await coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-fable-5-2',
+    });
+
+    read = slowRead(claude);
+    const { sending } = await exhaustWithQueue(coordinator, claude, gate);
+    gate.open();
+    await within(read.waiting, 2000, 'the read the switch waits for');
+    claude.sessions.at(-1)!.options.onEvent({ type: 'exhausted' });
+    pollNow(interval);
+    await within(sending, 2000, 'the switch the refusal replaced');
+    assert.equal(read.joins, 1);
+
+    assert.ok(
+      !notices(coordinator).some((text) =>
+        text.includes('no other model can continue'),
+      ),
+      notices(coordinator).join('\n'),
+    );
+  } finally {
+    interval.mockRestore();
+    read?.landed.resolve();
+    gate.open();
+    await coordinator.close();
+  }
+});
+
+test('a later account-wide refusal ends the wait of a background switch that named a model', async () => {
+  const { coordinator, claude } = await exhaustion(onlyClaudeHasRoom);
+  const interval = vi.spyOn(globalThis, 'setInterval');
+  let read: ReturnType<typeof slowRead> | undefined;
+
+  try {
+    await coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-fable-5-2',
+    });
+
+    await coordinator.send('Review schema changes');
+    read = slowRead(claude);
+    const { options } = claude.sessions.at(-1)!;
+    options.onEvent({ type: 'running', running: true });
+    options.onEvent({ type: 'exhausted', limit: claude.exhaustLimit });
+    options.onEvent({ type: 'running', running: false });
+    await within(read.waiting, 2000, 'the read the switch waits for');
+    options.onEvent({ type: 'exhausted', limit: { window: '7D' } });
+    pollNow(interval);
+
+    await until('the blocker', () =>
+      notices(coordinator).some((text) =>
+        text.includes('no other runtime can continue'),
+      ),
+    );
+
+    await until(
+      'the switch ending',
+      () => coordinator.snapshot.phase === 'idle',
+    );
+  } finally {
+    interval.mockRestore();
+    read?.landed.resolve();
+    await coordinator.close();
+  }
+});
+
+test('a wait for a slow account read asks again on its own and ends once nothing holds it', async () => {
+  const interval = vi.spyOn(globalThis, 'setInterval');
+  const never = new Promise<void>(() => {});
+  let holds = true;
+  let over = false;
+
+  try {
+    const waited = lateReading(never, {}, never, () => holds).then(() => {
+      over = true;
+    });
+
+    pollNow(interval);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(over, false);
+    // nothing was published, as when a refusal's reset time passes
+    holds = false;
+    pollNow(interval);
+    await within(waited, 2000, 'the wait');
+  } finally {
+    interval.mockRestore();
+  }
+});
+
+test('a switch waits for a slow account read for at most the wait in all', async () => {
+  const set = vi.spyOn(globalThis, 'setTimeout');
+  const interval = vi.spyOn(globalThis, 'setInterval');
+  const now = vi.spyOn(performance, 'now');
+  const never = new Promise<void>(() => {});
+  const switching = {};
+  let holds = true;
+
+  const delayOfWait = async (at: number, after: number) => {
+    now.mockReturnValue(at);
+    holds = true;
+    const from = set.mock.calls.length;
+    const waited = lateReading(never, switching, never, () => holds);
+    holds = false;
+    pollNow(interval);
+    await waited;
+
+    return set.mock.calls
+      .slice(from)
+      .map(([, delay]) => delay)
+      .find((delay) => delay !== undefined && delay > after);
+  };
+
+  try {
+    assert.equal(await delayOfWait(1_000, 100_000), readingWait);
+    // a retry after the switch was deferred keeps what is left of the same wait
+    assert.equal(await delayOfWait(91_000, 100_000), readingWait - 90_000);
+    // once it ran out, a retry has none left
+    assert.equal(await delayOfWait(1_000 + readingWait + 5, -1), 0);
+  } finally {
+    set.mockRestore();
+    interval.mockRestore();
+    now.mockRestore();
   }
 });
 

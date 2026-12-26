@@ -1,64 +1,38 @@
 import { beforeDeadline } from '../agents/shutdown.js';
-import type { PendingSwitch } from './pending-switch.js';
-import type { SwitchHost } from './switch-host.js';
 
 /** how long a model fallback waits for the refused runtime's account read, about three times the slowest one seen (97 s). */
 export const readingWait = 5 * 60_000;
+/** how often the wait asks whether to go on, which also catches what changes with time alone. */
+export const readingPoll = 1_000;
+/** one deadline per switch, so a retry after a background deferral doesn't wait again. */
+const deadlines = new WeakMap<object, number>();
 
 /**
- * stays with the refused runtime's account read still in flight past the bound its first refresh gave up at. it ends
- * with that read, `readingWait`, Escape, a model choice or phase change that no longer waits for it, when `ready` holds,
- * or when `held` holds once the state that made it so has settled. the read itself keeps running.
+ * stays with the account read the first refresh gave up on until it ends, `owner`'s `readingWait` runs out, Escape
+ * or `waiting` stops holding. the read keeps running.
  */
 export async function lateReading(
-  host: Pick<SwitchHost, 'conversation' | 'snapshot' | 'subscribe' | 'usage'>,
-  request: PendingSwitch,
+  read: Promise<void> | undefined,
+  owner: object,
   stopped: Promise<void>,
-  ready: () => boolean,
-  held: () => boolean,
+  waiting: () => boolean,
 ): Promise<void> {
-  const read = host.usage().pending(host.conversation().agent);
+  if (!read || !waiting()) return;
 
-  if (!read) return;
-
+  const deadline = deadlines.get(owner) ?? performance.now() + readingWait;
+  deadlines.set(owner, deadline);
   const ended = Promise.withResolvers<void>();
 
-  const check = () => {
-    if (
-      host.snapshot().pendingModel ||
-      request.source?.closed ||
-      request.phaseResume?.current() === false ||
-      ready()
-    )
-      ended.resolve();
-  };
-
-  let judging: ReturnType<typeof setImmediate> | undefined;
-
-  // a command's hold publishes before its batch and compaction request exist, so `held` reads the state a tick later
-  const judge = () => {
-    judging ??= setImmediate(() => {
-      judging = undefined;
-
-      if (held()) ended.resolve();
-    });
-  };
-
-  const unsubscribe = host.subscribe(() => {
-    check();
-    judge();
-  });
-
-  check();
-  judge();
+  const poll = setInterval(() => {
+    if (!waiting()) ended.resolve();
+  }, readingPoll);
 
   try {
     await beforeDeadline(
       Promise.race([read, stopped, ended.promise]),
-      performance.now() + readingWait,
+      deadline,
     ).catch(() => {});
   } finally {
-    clearImmediate(judging);
-    unsubscribe();
+    clearInterval(poll);
   }
 }

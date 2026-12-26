@@ -1,6 +1,10 @@
 import type { PhaseResume } from './turn-options.js';
 import { applyModel, phaseChoice } from './runtime/selection.js';
-import { candidates, destinationCapacity } from './runtime/destination.js';
+import {
+  candidates,
+  destinationCapacity,
+  qualifies,
+} from './runtime/destination.js';
 import type {
   AgentSession,
   ExhaustedLimit,
@@ -263,12 +267,15 @@ export class RuntimeSwitch {
       request.recovering = true;
   }
 
+  private backgroundDeferred(request: PendingSwitch): boolean {
+    return (
+      request.background &&
+      (this.backgroundBusy || request.revision !== this.activityRevision)
+    );
+  }
+
   private deferBackground(request: PendingSwitch): boolean {
-    if (
-      !request.background ||
-      (!this.backgroundBusy && request.revision === this.activityRevision)
-    )
-      return false;
+    if (!this.backgroundDeferred(request)) return false;
 
     request.waiting = true;
 
@@ -1399,12 +1406,14 @@ export class RuntimeSwitch {
         host.snapshot().error ||
         this.pending !== request ||
         request.review?.current() === false ||
+        request.phaseResume?.current() === false ||
         host.session() !== request.source
       );
 
     if (!current() || this.deferBackground(request)) return;
 
     const phase = request.phaseResume?.phase;
+    const refused = () => (request.limit?.model ? request.source : undefined);
 
     const choose = () =>
       candidates(
@@ -1413,28 +1422,24 @@ export class RuntimeSwitch {
         agent,
         others,
         phase,
-        request.limit?.model ? request.source : undefined,
+        refused(),
       );
 
     let destinations = choose();
 
-    const qualifies = (choices: typeof destinations) =>
-      choices.some((choice) => 'selection' in choice);
-
     // the refresh above gives up on a slow read, which can still land with room for another model. a review's switch stops here.
-    if (
-      request.limit?.model &&
-      request.source &&
-      !request.review &&
-      !qualifies(destinations)
-    ) {
-      await lateReading(
-        host,
-        request,
-        stopped,
-        () => qualifies(choose()),
-        () => this.commandsHeld(),
-      );
+    if (refused() && !request.review && !qualifies(destinations)) {
+      // the wait goes on only while nothing the guard below stops on holds and no destination qualifies
+      const waiting = () =>
+        current() &&
+        !!refused() &&
+        !request.source?.closed &&
+        !host.snapshot().pendingModel &&
+        !this.backgroundDeferred(request) &&
+        !this.commandsHeld() &&
+        !qualifies(choose());
+
+      await lateReading(host.usage().pending(agent), request, stopped, waiting);
 
       // a model the user chose meanwhile ends the switch, whose blocker cancels the choice
       if (
