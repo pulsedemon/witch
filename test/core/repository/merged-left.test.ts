@@ -1144,3 +1144,23 @@ test('a retry keeps config and plans while the checked-out branch is unborn', as
 
   assert.ok(await exists(file));
 });
+
+test('switching back to the existing branch after the routing read leaves cleanup pending', async () => {
+  const { root, checkout, other, tip } = await merged();
+  await merge(other, 'feat/x');
+  await git(checkout, 'switch', 'main');
+
+  const result = await withGit(
+    root,
+    ['status'],
+    `if (run(['branch', '--show-current'], 'pipe').stdout.toString().trim() === 'main') {
+      if (run(args).status) process.exit(1);
+      process.exit(run(['switch', 'feat/x'], 'pipe').status ?? 1);
+    }`,
+    () => cleanUpMerge(checkout, pullRequest(tip), idle),
+  );
+
+  assert.equal(result, 'changed');
+  assert.equal(await git(checkout, 'rev-parse', 'HEAD'), tip);
+  assert.equal(await git(checkout, 'branch', '--show-current'), 'feat/x');
+});
