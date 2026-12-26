@@ -6,6 +6,7 @@ import {
   configValue,
   deleteDirectBranch,
   refHead,
+  remoteGit,
   unlessExit1,
 } from './checkout-git.js';
 import type { Git } from './checkout-git.js';
@@ -304,6 +305,15 @@ async function baseHeadProblem(
 
     await waitForHeadDeletion(signal);
   }
+}
+
+export async function upstreamGone(git: Git, remote?: string, ref?: string) {
+  if (!remote || !ref) return false;
+
+  const refs = await remoteGit(git, 'ls-remote', '--refs', '--', remote, ref);
+
+  // ls-remote also matches suffixes at slash boundaries
+  return !refs.split('\n').some((line) => line.endsWith(`\t${ref}`));
 }
 
 /**

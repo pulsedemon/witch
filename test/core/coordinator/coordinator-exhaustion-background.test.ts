@@ -1431,10 +1431,9 @@ for (const stage of [
         },
       });
 
-      await until(
-        'report then queued input',
-        () =>
-          codex.inputs.length === 2 && coordinator.snapshot.phase === 'idle',
+      await waitWhile(
+        coordinator.subscribe,
+        () => codex.inputs.length < 2 || coordinator.snapshot.phase !== 'idle',
       );
 
       assert.deepEqual(

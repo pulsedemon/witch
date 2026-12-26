@@ -41,6 +41,7 @@ import {
   keepBranch,
   keepReplacement,
   canPrune,
+  upstreamGone,
   sharedHeadProblem,
   RetryHeadLookup,
   waitForHeadDeletion,
@@ -1397,23 +1398,21 @@ async function pruneMerged(
   for (const ref of refs) {
     const { name, track, head, upstream } = ref;
 
-    if (!name || !head) continue;
+    if (!name || !head || !upstream) continue;
 
     const retaining = track !== '[gone]';
 
-    if (
-      !upstream ||
-      (retaining && (!keptDefault || name === keptDefault || !retained(ref)))
-    )
+    if (retaining && (!keptDefault || name === keptDefault || !retained(ref)))
       continue;
 
     progress.pruning = { name, head, retained: retaining };
 
     try {
-      if (
-        retaining &&
-        !(await canPrune(git, request, progress.remote!, name, head, upstream))
-      ) {
+      const safe = retaining
+        ? await canPrune(git, request, progress.remote!, name, head, upstream)
+        : await upstreamGone(git, ref.remote, ref.merges);
+
+      if (!safe) {
         delete progress.pruning;
 
         continue;

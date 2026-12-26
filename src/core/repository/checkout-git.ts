@@ -70,16 +70,19 @@ export const configValue = (git: Git, key: string) =>
 export class FetchRefConflict extends Error {}
 
 /** uses ssh batch mode to avoid passphrase and host key prompts unless the user configured an ssh command. */
-export const fetchRemote = async (git: Git, ...args: string[]) => {
+export const remoteGit = async (git: Git, ...args: string[]) => {
   const own =
     process.env.GIT_SSH || (await configValue(git, 'core.sshCommand'));
 
+  return git(
+    ...(own ? [] : ['-c', 'core.sshCommand=ssh -o BatchMode=yes']),
+    ...args,
+  );
+};
+
+export const fetchRemote = async (git: Git, ...args: string[]) => {
   try {
-    await git(
-      ...(own ? [] : ['-c', 'core.sshCommand=ssh -o BatchMode=yes']),
-      'fetch',
-      ...args,
-    );
+    await remoteGit(git, 'fetch', ...args);
   } catch (error) {
     if (!(error instanceof Error)) throw error;
 

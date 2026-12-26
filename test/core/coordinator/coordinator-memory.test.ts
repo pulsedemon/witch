@@ -1000,73 +1000,74 @@ test('memory notices quote a note name on one line with its brackets escaped', a
 });
 
 for (const action of ['interrupt', 'close'] as const) {
-  test(
-    `${action} cancels an open memory editor and preserves pending-write provenance`,
-    { timeout: 5000 },
-    async (t) => {
-      const opened = Promise.withResolvers<void>();
+  test(`${action} cancels an open memory editor and preserves pending-write provenance`, async (t) => {
+    const opened = Promise.withResolvers<void>();
 
-      const { coordinator, store, memory, root, project, a, workspace, note } =
-        await fixture(async (path, signal) => {
-          await writeFile(path, 'Pending manual preference.');
+    const { coordinator, store, memory, root, project, a, workspace, note } =
+      await fixture(async (path, signal) => {
+        await writeFile(path, 'Pending manual preference.');
 
-          const stopped = new Promise<void>((_, reject) =>
-            signal.addEventListener(
-              'abort',
-              () =>
-                reject(new DOMException('Editing interrupted', 'AbortError')),
-              { once: true },
-            ),
-          );
-
-          opened.resolve();
-          await stopped;
-        });
-
-      t.onTestFinished(() => coordinator.close());
-      const editing = assert.doesNotReject(coordinator.editMemory());
-      await opened.promise;
-      await Promise.all([coordinator[action](), editing]);
-      assert.equal(coordinator.snapshot.error, undefined);
-      assert.equal(await workspace().isDirty(), true);
-
-      if (action === 'interrupt')
-        assert.equal(coordinator.snapshot.phase, 'recovery');
-
-      await coordinator.close();
-      const id = coordinator.snapshot.conversation!.id;
-
-      const recovered = new Coordinator(store, memory, [
-        { adapter: a, executable: 'a' },
-      ]);
-
-      try {
-        const origin = (await readRecord(root, id)).activity;
-        assert.ok(origin);
-        assert.equal(origin.kind, 'memory-edit');
-        await recovered.initialize(project, { continue: true });
-        assert.equal(recovered.snapshot.conversation!.id, id);
-        assert.equal(recovered.snapshot.phase, 'recovery');
-        assert.equal(recovered.snapshot.error, undefined);
-        await recovered.recoverMemory('accept');
-        const [latest] = await memory.history(main, await note());
-
-        assert.equal(
-          (
-            await memory.git(memory.root, [
-              'log',
-              '-1',
-              '--format=%B',
-              latest!.revision,
-            ])
-          ).trimEnd(),
-          `chore(memory): recover manual changes\n\nconversation: ${id}\nturn: ${origin.id}`,
+        const stopped = new Promise<void>((_, reject) =>
+          signal.addEventListener(
+            'abort',
+            () => reject(new DOMException('Editing interrupted', 'AbortError')),
+            { once: true },
+          ),
         );
-      } finally {
-        await recovered.close();
-      }
-    },
-  );
+
+        opened.resolve();
+        await stopped;
+      });
+
+    t.onTestFinished(() => coordinator.close());
+    const editing = assert.doesNotReject(coordinator.editMemory());
+    await opened.promise;
+
+    await within(
+      Promise.all([coordinator[action](), editing]),
+      5000,
+      'memory editor cancellation',
+    );
+
+    assert.equal(coordinator.snapshot.error, undefined);
+    assert.equal(await workspace().isDirty(), true);
+
+    if (action === 'interrupt')
+      assert.equal(coordinator.snapshot.phase, 'recovery');
+
+    await coordinator.close();
+    const id = coordinator.snapshot.conversation!.id;
+
+    const recovered = new Coordinator(store, memory, [
+      { adapter: a, executable: 'a' },
+    ]);
+
+    try {
+      const origin = (await readRecord(root, id)).activity;
+      assert.ok(origin);
+      assert.equal(origin.kind, 'memory-edit');
+      await recovered.initialize(project, { continue: true });
+      assert.equal(recovered.snapshot.conversation!.id, id);
+      assert.equal(recovered.snapshot.phase, 'recovery');
+      assert.equal(recovered.snapshot.error, undefined);
+      await recovered.recoverMemory('accept');
+      const [latest] = await memory.history(main, await note());
+
+      assert.equal(
+        (
+          await memory.git(memory.root, [
+            'log',
+            '-1',
+            '--format=%B',
+            latest!.revision,
+          ])
+        ).trimEnd(),
+        `chore(memory): recover manual changes\n\nconversation: ${id}\nturn: ${origin.id}`,
+      );
+    } finally {
+      await recovered.close();
+    }
+  });
 }
 
 for (const interrupted of [true, false]) {

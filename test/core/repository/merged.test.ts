@@ -89,6 +89,47 @@ for (const [name, wrap] of Object.entries({
   }
 }
 
+test('a remote branch recreated after fetch keeps its merged local branch', async () => {
+  const { root, checkout, other, origin, tip } = await merged();
+  const old = await git(checkout, 'rev-parse', 'main');
+
+  for (const name of ['feat/old', 'feat/gone']) {
+    await git(checkout, 'branch', name, 'main');
+    await git(checkout, 'push', '-u', 'origin', name);
+    await git(other, 'push', 'origin', '--delete', name);
+  }
+
+  await merge(other, 'feat/x');
+
+  const result = await withGit(
+    root,
+    ['--merged'],
+    `
+if (args.includes('--merged')) {
+  const pushed = run(['--git-dir', ${JSON.stringify(origin)}, 'update-ref', 'refs/heads/feat/old', ${JSON.stringify(tip)}]);
+  if (pushed.status !== 0) process.exit(1);
+}
+`,
+    () => cleanUpMerge(checkout, pullRequest(tip), idle),
+  );
+
+  assert.ok(typeof result === 'object' && result.cleaned);
+  assert.equal(await git(origin, 'rev-parse', 'feat/old'), tip);
+  assert.equal(await git(checkout, 'rev-parse', 'feat/old'), old);
+
+  assert.equal(
+    await git(
+      checkout,
+      'for-each-ref',
+      '--format=%(upstream:track)',
+      'refs/heads/feat/old',
+    ),
+    '[gone]',
+  );
+
+  assert.deepEqual(await branches(checkout), ['feat/old', 'main']);
+});
+
 test("a merged branch's checkout switches to the base, and loses the branch, its ignored plan and ledger, and the merged branches whose remote branch is gone", async () => {
   const { root, checkout, other, tip } = await merged();
   await git(checkout, 'switch', 'main');
