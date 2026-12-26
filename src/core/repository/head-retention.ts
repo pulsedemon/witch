@@ -234,23 +234,36 @@ export async function keepsBaseTracking(
 export async function deletePullRequestBranch(
   git: Git,
   request: PullRequest,
-  { baseTracking: binding, retained }: MergeCleanup,
+  { baseTracking: binding, retained, remote }: MergeCleanup,
 ): Promise<string | undefined> {
   let reason = retained
     ? 'its upstream changed'
     : `${request.branch} is a symbolic ref`;
 
+  const approve = async () => {
+    if (binding) {
+      reason = 'its base tracking changed';
+
+      return keepsBaseTracking(git, request, binding);
+    }
+
+    if (!retained) return true;
+
+    reason = 'its head remote changed during cleanup';
+
+    return (
+      !!remote && sameRemote(await branchRemote(git, request.branch), remote)
+    );
+  };
+
   const deleted = await deleteDirectBranch(
     git,
     request.branch,
     request.commit,
-    binding
-      ? async () => {
-          reason = 'its base tracking changed';
-
-          return keepsBaseTracking(git, request, binding);
-        }
-      : retained,
+    {
+      ...retained,
+      approve,
+    },
   );
 
   return deleted ? undefined : reason;

@@ -160,9 +160,7 @@ export const commitAt = (git: GitRead, ref: string) =>
 
 export const read = async (git: Git) => parseStatus(await git(...statusArgs));
 
-/**
- * what a switch would carry along or stop at. untracked files don't count, since `git switch` refuses to overwrite one.
- */
+/** untracked files can stay because `git switch` refuses to overwrite them. */
 export const changed = ({ staged, modified, conflicts }: Repository) =>
   !!(staged || modified || conflicts);
 
@@ -1415,7 +1413,9 @@ export async function deleteDirectBranch(
   git: Git,
   branch: string,
   commit: string,
-  checks?: { upstream: string; tip?: string } | (() => Promise<boolean>),
+  checks?:
+    | { upstream: string; tip?: string; approve?: () => Promise<boolean> }
+    | { approve: () => Promise<boolean> },
   prepared?: () => void,
 ): Promise<boolean> {
   const ref = `refs/heads/${branch}`;
@@ -1423,7 +1423,7 @@ export async function deleteDirectBranch(
   checkObjectId(commit);
   const commands = [];
 
-  if (checks && typeof checks !== 'function') {
+  if (checks && 'upstream' in checks) {
     await git('check-ref-format', checks.upstream);
     const expected = checks.tip ?? '0'.repeat(commit.length);
     commands.push('option no-deref', `verify ${checks.upstream} ${expected}`);
@@ -1439,15 +1439,16 @@ export async function deleteDirectBranch(
     if (await branchHeld(git, branch))
       throw new Error(`branch ${branch} is held by a worktree`);
 
-    if (!checks) return true;
+    if (checks && 'upstream' in checks) {
+      const upstream = await git('for-each-ref', '--format=%(upstream)', ref);
 
-    if (typeof checks === 'function') return checks();
+      if (upstream !== checks.upstream) return false;
 
-    const upstream = await git('for-each-ref', '--format=%(upstream)', ref);
+      if (await unlessExit1(git('symbolic-ref', '--quiet', upstream), ''))
+        return false;
+    }
 
-    if (upstream !== checks.upstream) return false;
-
-    return !(await unlessExit1(git('symbolic-ref', '--quiet', upstream), ''));
+    return checks?.approve ? checks.approve() : true;
   });
 }
 
