@@ -382,22 +382,26 @@ test('a dropped plan review protects the checkout until its zero exit and still 
   );
 });
 
-test('a plan review dropped from the background list fails when its exit notification never arrives', async () => {
-  const f = await stagedReview(true);
-  vi.useFakeTimers({ toFake: ['setTimeout'] });
+for (const [record, report] of [
+  [{ subtype: 'background_tasks_changed', tasks: [] }, /reporting its exit/],
+  [{ ...reviewUpdate, patch: { status: 'failed' } }, /the command failed/],
+] as const)
+  test(`a plan review fails without an exit notification after ${record.subtype}`, async () => {
+    const f = await stagedReview(true);
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
 
-  try {
-    f.emit({ subtype: 'background_tasks_changed', tasks: [] });
-    vi.advanceTimersByTime(9_999);
-    assert.equal(f.familiars().at(-1)!.status, 'running');
-    vi.advanceTimersByTime(1);
-  } finally {
-    vi.useRealTimers();
-  }
+    try {
+      f.emit(record);
+      vi.advanceTimersByTime(9_999);
+      assert.equal(f.familiars().at(-1)!.status, 'running');
+      vi.advanceTimersByTime(1);
+    } finally {
+      vi.useRealTimers();
+    }
 
-  assert.equal(f.familiars().at(-1)!.status, 'failed');
-  assert.match(f.familiars().at(-1)!.report!, /without reporting its exit/);
-});
+    assert.equal(f.familiars().at(-1)!.status, 'failed');
+    assert.match(f.familiars().at(-1)!.report!, report);
+  });
 
 test('a plan review Claude lists again keeps waiting for its exit', async () => {
   const f = await stagedReview(true);

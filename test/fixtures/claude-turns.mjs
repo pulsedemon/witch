@@ -514,12 +514,12 @@ function brews(context) {
     description: 'Run tests',
   };
 
-  const end = (task_id, status) =>
+  const end = (task_id, status, summary = '') =>
     task('task_notification', {
       task_id,
       status,
       output_file: '',
-      summary: '',
+      summary,
     });
 
   level([outer]);
@@ -546,7 +546,13 @@ function brews(context) {
   });
 
   task('task_updated', { task_id: 'serve', patch: { status: 'failed' } });
-  end('serve', 'failed');
+
+  end(
+    'serve',
+    'failed',
+    'Background command "Start the server" failed with exit code 1',
+  );
+
   level([outer, moved]);
   end('moved', 'stopped');
   level([outer]);

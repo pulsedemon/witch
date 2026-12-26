@@ -153,29 +153,9 @@ export class ClaudeCommands {
         if (entry.listed && !listed.has(entry.id)) {
           entry.listed = false;
 
-          if (entry.status !== 'running') continue;
-
           // Claude can report the exit after dropping the command from the list.
-          const timer = setTimeout(() => {
-            try {
-              this.end(
-                entry,
-                'failed',
-                false,
-                entry.exitWait?.failed ? undefined : missingExit,
-              );
-            } catch (cause) {
-              // the timer runs outside the adapter's read loop.
-              if (!this.processes?.abort) throw cause;
-
-              this.processes.abort.abort(
-                new Error(errorMessage(cause), { cause }),
-              );
-            }
-          }, exitNotificationMs).unref();
-
-          entry.exitWait = { timer, failed: false };
-          this.publish(entry);
+          if (entry.status === 'running' && !entry.exitWait)
+            this.awaitExit(entry, false);
         }
     } else if (
       message.subtype === 'task_updated' ||
@@ -205,8 +185,15 @@ export class ClaudeCommands {
       } else {
         const { status, error, is_backgrounded: background } = message.patch;
 
-        if (entry.exitWait && status === 'failed' && !error?.trim()) {
-          entry.exitWait.failed = true;
+        // the notification that follows carries the failure summary
+        if (
+          status === 'failed' &&
+          !error?.trim() &&
+          entry.background &&
+          entry.status === 'running'
+        ) {
+          if (entry.exitWait) entry.exitWait.failed = true;
+          else this.awaitExit(entry, true);
 
           for (const familiar of admitted(entry.familiars))
             familiar.endInteraction();
@@ -240,6 +227,28 @@ export class ClaudeCommands {
           );
       }
     }
+  }
+
+  /** ends the command as failed if Claude reports no exit within the deadline. */
+  private awaitExit(entry: Command, failed: boolean): void {
+    const timer = setTimeout(() => {
+      try {
+        this.end(
+          entry,
+          'failed',
+          false,
+          entry.exitWait?.failed ? undefined : missingExit,
+        );
+      } catch (cause) {
+        // the timer runs outside the adapter's read loop.
+        if (!this.processes?.abort) throw cause;
+
+        this.processes.abort.abort(new Error(errorMessage(cause), { cause }));
+      }
+    }, exitNotificationMs).unref();
+
+    entry.exitWait = { timer, failed };
+    this.publish(entry);
   }
 
   private late(entry: Command, run: string | undefined): boolean {
@@ -330,9 +339,7 @@ export class ClaudeCommands {
       status = 'failed';
     }
 
-    const exitError =
-      entry.exitWait && status === 'failed' ? detail : undefined;
-
+    const error = status === 'failed' ? detail : undefined;
     clearTimeout(entry.exitWait?.timer);
     entry.exitWait = undefined;
     entry.status = status;
@@ -350,11 +357,11 @@ export class ClaudeCommands {
           status === 'completed' && !zeroExit ? 'failed' : status,
           failure,
         );
-      else if (exitError === missingExit) familiar.end('stopped');
-      else familiar.end(status, failure);
+      else if (error === missingExit) familiar.end('stopped');
+      else familiar.end(status, detail);
     }
 
-    this.publish(entry, exitError);
+    this.publish(entry, error);
 
     if (!entry.background) this.entries.delete(entry.id);
   }
