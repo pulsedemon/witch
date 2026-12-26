@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, promises as files, openSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, join } from 'node:path';
 import { test, vi } from 'vitest';
 import { setImmediate } from 'node:timers/promises';
 import {
@@ -528,19 +528,12 @@ for (const { code, expired } of [
     await exchange(bound);
     const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
     const failure = Object.assign(new Error('Cannot touch request'), { code });
-    const lutimes = files.lutimes;
-    const inbox = join(bound.directory, 'inbox');
 
-    vi.spyOn(files, 'lutimes').mockImplementation(
-      async (...args: Parameters<typeof files.lutimes>) => {
-        // the doorbell ring isn't the request touch these cases fail
-        if (dirname(String(args[0])) !== inbox) return lutimes(...args);
+    vi.spyOn(files, 'lutimes').mockImplementation(async () => {
+      now.mockReturnValue(expired ? 2001 : 1500);
 
-        now.mockReturnValue(expired ? 2001 : 1500);
-
-        throw failure;
-      },
-    );
+      throw failure;
+    });
 
     await assert.rejects(
       callControl(bound, { kind: 'peers' }, 2000),

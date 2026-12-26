@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import fs, { constants, promises as files } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { basename, dirname, join } from 'node:path';
+import { basename, join } from 'node:path';
 import timerPromises from 'node:timers/promises';
 import { onTestFinished, test, vi } from 'vitest';
 import { callControl, ControlHost } from '../../src/persistence/control.js';
@@ -945,6 +945,26 @@ test('a doorbell replaced by a directory as the watch starts is unwatched', asyn
   }
 });
 
+test('a client leaves a planted directory at the doorbell untouched', async () => {
+  const bound = await binding();
+  const bell = join(bound.directory, 'doorbell');
+  await files.mkdir(bell);
+  await files.utimes(bell, 0, 0);
+  const { host } = await countingHost(bound);
+
+  try {
+    const reply = await callControl(bound, {
+      kind: 'release',
+      claim: randomUUID(),
+    });
+
+    assert.equal(reply.kind, 'released');
+    assert.equal((await files.stat(bell)).mtimeMs, 0);
+  } finally {
+    await host.close();
+  }
+});
+
 test('an idle watched host reads its inbox once a second', async () => {
   vi.useFakeTimers({ toFake: [...timers] });
   const bound = await binding();
@@ -1095,16 +1115,11 @@ test('a waiting client touches its request every 100 ms for hosts that watch the
   syncBuiltinESMExports();
   const touches: [string, number][] = [];
   const lutimes = files.lutimes;
-  const inbox = join(bound.directory, 'inbox');
 
   vi.spyOn(files, 'lutimes').mockImplementation(
     async (...args: Parameters<typeof files.lutimes>) => {
       await lutimes(...args);
       const file = String(args[0]);
-
-      // the doorbell ring isn't a request touch
-      if (dirname(file) !== inbox) return;
-
       touches.push([file, performance.now()]);
 
       if (touches.length === 2) {
