@@ -411,11 +411,8 @@ export class PullRequestRepair {
     if (!record || !coordination?.reviews.observed || !current) return;
 
     const claim = coordination.snapshot.ownClaim;
-
-    const reference = claimReference(
-      current.url,
-      coordination.reviews.owner.project,
-    );
+    const { project } = coordination.reviews.owner;
+    const reference = claimReference(current.url, project);
 
     if (
       current.state !== 'OPEN' ||
@@ -427,7 +424,7 @@ export class PullRequestRepair {
     )
       return;
 
-    return { record, claim, repository, current };
+    return { record, claim, repository, current, project };
   }
 
   /**
@@ -440,7 +437,7 @@ export class PullRequestRepair {
 
     if (!owned) return;
 
-    const { record, claim, repository, current } = owned;
+    const { record, claim, repository, current, project } = owned;
     const conflict = repository.conflict;
 
     const conflicting =
@@ -463,6 +460,9 @@ export class PullRequestRepair {
 
       if (
         !repository.commit ||
+        // a notice admits no turn to read ownership for, so the observed reads must agree on what that read checks
+        repository.pullRequestProject !== project ||
+        claim.owner.project !== project ||
         this.executing ||
         this.reviewBinding() ||
         this.declined.has(key) ||
@@ -556,7 +556,8 @@ export class PullRequestRepair {
         await this.refresh!();
         const fresh = this.recheck(record, repair.claim, id);
 
-        if (!fresh) return false;
+        // a stall found by the read reads no ownership, and the next pass reports it
+        if (!fresh || fresh.stalled) return false;
 
         repair = fresh.repair;
       }
@@ -576,7 +577,7 @@ export class PullRequestRepair {
 
     if (!latest) return false;
 
-    // a stall that arose during the reads above admits no turn, and the next pass reports it
+    // a stall that arose during the ownership read
     if (latest.stalled) return false;
 
     repair = latest.repair;
@@ -634,27 +635,41 @@ export class PullRequestRepair {
   }
 
   /**
-   * after a fresh read, since one from before a repair's push still shows the head it replaced. it admits no turn, so
-   * it needs no ownership check, and a failed read declines only this stall.
+   * after a fresh read, since one from before a repair's push still shows the head it replaced, and only while delivery
+   * would admit a turn, so a stop or queued input during the read leaves it for a later pass. a failed read declines
+   * only this stall.
    */
   private async reportStall(
     record: ConversationRecord,
     id: string,
     repair: Repair,
     key: string,
-  ): Promise<true> {
+  ): Promise<boolean> {
+    let failure: string | undefined;
+
     try {
       await this.refresh!();
     } catch (error) {
-      this.decline(record, repair, errorMessage(error), [key]);
+      failure = errorMessage(error);
+    }
+
+    if (!this.host.ready()) return false;
+
+    if (failure !== undefined) {
+      this.decline(record, repair, failure, [key]);
 
       return true;
     }
 
     const latest = this.candidate();
 
-    if (latest?.record === record && latest.id === id && latest.stalled) {
-      this.stalls.add(latest.stalled.key);
+    // a checkout commit that moved during the read can sit beside the head the read saw before it, so it waits for its own
+    if (
+      latest?.record === record &&
+      latest.id === id &&
+      latest.stalled?.key === key
+    ) {
+      this.stalls.add(key);
       this.host.notice(latest.stalled.text);
     }
 

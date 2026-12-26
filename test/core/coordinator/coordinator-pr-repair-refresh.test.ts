@@ -504,8 +504,23 @@ test('a conflict repair stopped after its merge commit is reported once per chec
   await s.c.interrupt();
   await s.idle();
   s.x.a.gate = undefined;
-  s.observe({ ...s.read({}, undefined, 'f01'), commit: head(9) });
+
+  s.observe({
+    ...s.read({}, undefined, 'f01'),
+    commit: head(9),
+    pullRequestProject: 'projects/other',
+  });
+
   await s.c.send('next prompt');
+  await s.quiet();
+
+  assert.deepEqual(
+    s.notices().filter((text) => text.startsWith("Witch didn't repair")),
+    [],
+    'a read under another project',
+  );
+
+  s.observe({ ...s.read({}, undefined, 'f01'), commit: head(9) });
   await s.afterAutomatic(() => s.notices().includes(stalled(head(9))));
   s.observe({ ...s.read({}, undefined, 'f02'), commit: head(8) });
   await s.afterAutomatic(() => s.notices().includes(stalled(head(8))));
@@ -576,6 +591,8 @@ test('a stall observed while a review-feedback admission reads GitHub leaves the
   const s = await setup(t);
   s.observe(s.read());
   await s.afterAutomatic(() => s.repairs().length === 1);
+  // the retried admission stops after its read, which is all this needs
+  vi.spyOn(s.x.coordination.reviews, 'owns').mockResolvedValue(false);
   const source = reviewSource();
   source.pullRequest = { ...s.pullRequest(), mergeable: undefined };
   source.closingIssues = [];
@@ -598,4 +615,68 @@ test('a stall observed while a review-feedback admission reads GitHub leaves the
   await s.quiet();
   assert.ok(drain);
   assert.equal(feedbackDrain, drain);
+});
+
+/** a conflict repair stopped at its first base tip, with the hold its stop left cleared. */
+async function stoppedRepair(s: Awaited<ReturnType<typeof setup>>) {
+  const gate = new TurnGate();
+  s.x.a.gate = gate;
+  s.observe(s.read());
+  await within(gate.entered, 5000, 'repair');
+  await s.c.interrupt();
+  await s.idle();
+  s.x.a.gate = undefined;
+  await s.c.send('next prompt');
+  await s.idle();
+}
+
+test('a repair admission whose fresh read finds a stall leaves it to a notice without reading ownership', async (t) => {
+  const s = await setup(t);
+  await stoppedRepair(s);
+  const owns = vi.spyOn(s.x.coordination.reviews, 'owns');
+  const moved = { ...s.read({}, undefined, 'f01'), commit: head(9) };
+  s.c.repair.setRefresh(async () => s.observe(moved));
+  s.observe(s.read({}, undefined, 'f01'));
+  await s.afterAutomatic(() => s.notices().includes(stalled(head(9))));
+  assert.equal(owns.mock.calls.length, 0);
+  assert.equal(s.repairs().length, 1);
+});
+
+test("a prompt queued during a stall's fresh read runs first and keeps the notice for the next pass", async (t) => {
+  const s = await setup(t);
+  await stoppedRepair(s);
+  let reads = 0;
+
+  s.c.repair.setRefresh(async () => {
+    if (reads++ === 0) void s.c.send('queued prompt');
+  });
+
+  s.observe({ ...s.read({}, undefined, 'f01'), commit: head(9) });
+  await s.afterAutomatic(() => s.notices().includes(stalled(head(9))));
+  assert.equal(reads, 2);
+  assert.ok(s.x.a.inputs.some(({ prompt }) => prompt === 'queued prompt'));
+});
+
+test('a checkout commit that moves during the stall read waits for a read of its own, which can find it published', async (t) => {
+  const s = await setup(t);
+  await stoppedRepair(s);
+  let reads = 0;
+
+  s.c.repair.setRefresh(async () => {
+    reads++;
+
+    s.observe(
+      reads === 1
+        ? { ...s.read({}, undefined, 'f01'), commit: head(8) }
+        : s.read({ commit: head(8), mergeable: 'MERGEABLE' }),
+    );
+  });
+
+  s.observe({ ...s.read({}, undefined, 'f01'), commit: head(9) });
+  await s.quiet();
+  assert.equal(reads, 2);
+
+  assert.ok(
+    !s.notices().some((text) => text.startsWith("Witch didn't repair")),
+  );
 });
