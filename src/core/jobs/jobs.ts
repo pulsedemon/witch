@@ -14,6 +14,7 @@ import {
 import type { ProcessRow } from '../../persistence/process.js';
 import { quote } from '../../shell.js';
 import { isEmacsDaemon, isEmacsName } from './emacs.js';
+import { isFsmonitorDaemon } from './git.js';
 
 const mark = 'WITCH_JOBS';
 
@@ -233,7 +234,7 @@ function userApp(
  * `track`, and of any group a process inside one moves to. a listed group keeps its generation while a process from
  * the last read remains in it, so a command orphaned to launchd still shows.
  *
- * tmux, Zellij, Emacs daemons, the apps described below and their observed descendants are excluded, including after
+ * tmux, Zellij, Emacs daemons, Git's fsmonitor daemons in a group this watch reached, the apps described below and their observed descendants are excluded, including after
  * reparenting.
  * their entire groups are withheld, but ordinary peers keep their ownership and return with a new generation once the
  * exclusion ends.
@@ -621,6 +622,31 @@ export class JobWatch {
         // an unmarked root can sit above a command's session in a group that isn't the command's
         pending.push(...candidates.filter(({ pid }) => marked.has(pid)));
         walk();
+      }
+    }
+
+    // the Claude CLI keeps one of these running under its own session leader for as long as it lives. only groups this
+    // watch reached are read, so another Witch's daemon doesn't keep this watch polling
+    const gits = rows.filter(
+      ({ name, pgid, identity }) =>
+        name === 'git' && groups.has(pgid) && !excluded.has(identity),
+    );
+
+    if (gits.length) {
+      const argv = await this.readArguments(gits.map(({ pid }) => pid));
+
+      const daemons = gits.filter(({ pid }) =>
+        isFsmonitorDaemon(argv.get(pid) ?? []),
+      );
+
+      const below = [...daemons];
+
+      for (let row = below.pop(); row; row = below.pop()) {
+        if (excluded.has(row.identity)) continue;
+
+        excluded.add(row.identity);
+        excludedGroups.add(row.pgid);
+        below.push(...(children.get(row.pid) ?? []));
       }
     }
 
