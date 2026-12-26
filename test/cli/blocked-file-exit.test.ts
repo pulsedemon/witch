@@ -764,12 +764,15 @@ test('the app quit with a file request blocked in the background exits once its 
         WITCH_SCRATCH: undefined,
         WITCH_JOBS_RESUME: undefined,
         NODE_TEST_CONTEXT: undefined,
+        // Ink renders only its final frame under CI, so the waits below would never see the app
+        CI: undefined,
       },
       stdio: ['pipe', 'pipe', 'pipe'],
     },
   );
 
   const closed = once(child, 'close');
+  void closed.catch(() => {});
   let output = '';
   let stderr = '';
   child.stdout.on('data', (chunk) => (output += chunk));
@@ -782,6 +785,8 @@ test('the app quit with a file request blocked in the background exits once its 
     await closed;
   });
 
+  await started(child);
+
   const shows =
     (text: string, from = 0) =>
     () => {
@@ -790,20 +795,29 @@ test('the app quit with a file request blocked in the background exits once its 
       return stripVTControlCharacters(output.slice(from)).includes(text);
     };
 
+  // the composer row holding only `draft`, which the empty composer's placeholder and the help text never draw
+  const drafted = (draft: string) => {
+    const from = output.length;
+    child.stdin.write(draft);
+    const row = new RegExp(`┃ ${draft}\\s+┃`);
+
+    return eventually(t.signal, `typed ${draft}`, () => {
+      assert.equal(child.exitCode ?? child.signalCode, null, stderr);
+
+      return row.test(stripVTControlCharacters(output.slice(from)));
+    });
+  };
+
   // keys sent before the app opens its conversation reach an inactive composer and are dropped
   await eventually(t.signal, 'idle status', shows('IDLE'));
   // its append is held at the gate, so the quit's own entry queues behind it before starting
-  child.stdin.write('/help');
-  await eventually(t.signal, 'typed help', shows('/help'));
+  await drafted('/help');
   child.stdin.write('\r');
   await eventually(t.signal, 'help page', shows('ESC BACK'));
-  // the help page names /exit too, so only output after it closes counts
   const closedHelp = output.length;
   child.stdin.write('\u001b');
   await eventually(t.signal, 'composer', shows('Ask the agent', closedHelp));
-  const typing = output.length;
-  child.stdin.write('/exit');
-  await eventually(t.signal, 'typed command', shows('/exit', typing));
+  await drafted('/exit');
   child.stdin.write('\r');
   await closed;
   assert.equal(child.exitCode, 0, stderr);
