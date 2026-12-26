@@ -40,7 +40,7 @@ export async function backupIn(
 /**
  * says what the backup in `directory` needs given the live `node_modules`, which is undefined while it is missing:
  * `restore` after a swap that stopped between its renames, `remove` after one that published, `archive` for the
- * directory an older build's finished swap left and `keep` for anything else.
+ * backup an older build's finished swap left and `keep` for anything else.
  */
 export async function judgeBackup(
   directory: string,
@@ -53,7 +53,6 @@ export async function judgeBackup(
   // older builds left no record. keep their backup when the staged tree has moved.
   if (
     expected === undefined &&
-    backup.isDirectory() &&
     live?.isDirectory() &&
     !(await unlessGone(lstat(staged)))
   )
@@ -108,7 +107,8 @@ export async function restoreModules(root: string): Promise<void> {
   const live = await unlessGone(lstat(modules, { bigint: true }));
 
   if (live) {
-    // a start doesn't need the archive to run, and the next refresh moves or reports the backup
+    // a start doesn't need the archive to run, and the next refresh moves or reports the backup. dist.isolated is the
+    // refresh's: it can replace `previous` there after a start has judged the old one.
     await archiveFinishedSwap(root, legacy, live).catch(() => undefined);
 
     return;
@@ -140,6 +140,10 @@ async function archiveFinishedSwap(
 ) {
   const backup = await backupIn(directory);
 
-  if (backup && (await judgeBackup(directory, backup, live)) === 'archive')
+  // a refresh archives a file or link named previous. a start leaves it where it is.
+  if (
+    backup?.isDirectory() &&
+    (await judgeBackup(directory, backup, live)) === 'archive'
+  )
     await archiveBackup(root, directory);
 }

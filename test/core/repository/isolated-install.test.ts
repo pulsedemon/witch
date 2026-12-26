@@ -462,6 +462,25 @@ test("a start archives an older swap's backup beside the live tree before an old
   );
 });
 
+test('a start leaves a backup that a stopped refresh adopted into dist.isolated to the next refresh', async () => {
+  const { install } = await installedFrom('lockfile 2\n');
+  const adopted = join(install, 'dist.isolated/previous');
+  await write(join(adopted, 'marker'), 'adopted');
+  await restoreModules(install);
+  assert.equal(await readFile(join(adopted, 'marker'), 'utf8'), 'adopted');
+  assert.deepEqual(await archiveNames(install), []);
+  const { calls, run } = pnpmCalls(install, () => undefined);
+  await refreshInstall(install, 'main', run);
+  assert.deepEqual(calls, ['install .', 'build']);
+  const [archive, ...others] = await archiveNames(install);
+  assert.deepEqual(others, []);
+
+  assert.equal(
+    await readFile(join(install, archive!, 'marker'), 'utf8'),
+    'adopted',
+  );
+});
+
 test('a start whose archive fails still resolves and leaves the backup', async () => {
   const { install } = await installedFrom('lockfile 2\n');
   await write(join(install, 'dist.install/previous/marker'), 'legacy');
@@ -507,6 +526,17 @@ test('a start leaves a file named previous alone beside the live tree', async ()
   );
 
   assert.equal(await archivedBackupsNotice(install), undefined);
+});
+
+test('a refresh archives a file named previous beside the live tree and goes on', async () => {
+  const { install } = await installedFrom('lockfile 2\n');
+  await write(join(install, 'dist.install/previous'), 'mine');
+  const { calls, run } = pnpmCalls(install, () => undefined);
+  await refreshInstall(install, 'main', run);
+  assert.deepEqual(calls, ['install .', 'build']);
+  const [archive, ...others] = await archiveNames(install);
+  assert.deepEqual(others, []);
+  assert.equal(await readFile(join(install, archive!), 'utf8'), 'mine');
 });
 
 test('a refresh whose archive loses to a start that archived the backup first still finishes', async () => {
