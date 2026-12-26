@@ -309,27 +309,29 @@ async function baseHeadProblem(
 }
 
 /**
- * checks a gone upstream just before its deletion, so a branch recreated meanwhile is seen. the checks share one
- * deadline under the checkout lock, and a remote that fails once is not asked again.
+ * checks a gone upstream just before its deletion, so a branch recreated meanwhile is seen. the checks share one time
+ * budget under the checkout lock, and a remote that fails once is not asked again.
  */
 export function goneUpstreams(git: Git, budget = 10_000) {
-  const deadline = AbortSignal.timeout(budget);
-  const signals = git.signal ? [git.signal, deadline] : [deadline];
-  const probe = gitIn(git.cwd, AbortSignal.any(signals));
+  let remaining = budget;
   const failed = new Set<string>();
   const late = 'its remote branch could not be checked in time';
 
   return async (remote?: string, ref?: string) => {
     if (!remote || !ref) return false;
 
-    if (deadline.aborted) throw new Error(late);
+    if (remaining <= 0) throw new Error(late);
 
     if (failed.has(remote))
       throw new Error(`an earlier check of ${remote} failed`);
 
+    const deadline = AbortSignal.timeout(Math.ceil(remaining));
+    const signals = git.signal ? [git.signal, deadline] : [deadline];
+    const started = performance.now();
+
     try {
       const refs = await remoteGit(
-        probe,
+        gitIn(git.cwd, AbortSignal.any(signals)),
         'ls-remote',
         '--refs',
         '--',
@@ -342,11 +344,17 @@ export function goneUpstreams(git: Git, budget = 10_000) {
     } catch (error) {
       git.signal?.throwIfAborted();
 
-      if (deadline.aborted) throw new Error(late, { cause: error });
+      if (deadline.aborted) {
+        remaining = 0;
+
+        throw new Error(late, { cause: error });
+      }
 
       failed.add(remote);
 
       throw error;
+    } finally {
+      remaining -= performance.now() - started;
     }
   };
 }

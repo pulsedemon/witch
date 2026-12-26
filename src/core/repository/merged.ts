@@ -1414,32 +1414,34 @@ async function pruneMerged(
 
       if (!safe) continue;
 
-      // after the checks, so a deletion by another process while they run isn't counted as ours
-      progress.pruning = { name, head, retained: retaining };
+      // set once git locks the ref, which it holds until it commits or aborts, so an earlier deletion isn't ours
+      const prepared = () =>
+        void (progress.pruning = { name, head, retained: retaining });
 
-      if (
-        !(await deleteDirectBranch(git, name, head, {
-          upstream,
-          ...(retaining && { tip: head }),
-        }))
-      ) {
-        failures.push(
-          `branch ${name} stayed: its ref, upstream or worktree changed`,
-        );
+      const checks = { upstream, ...(retaining && { tip: head }) };
 
-        pruned.push(name);
-        delete progress.pruning;
-
-        continue;
-      }
+      if (!(await deleteDirectBranch(git, name, head, checks, prepared)))
+        throw new Error('its ref, upstream or worktree changed');
     } catch (error) {
       if (error === signal?.reason) throw error;
 
-      failures.push(`branch ${name} stayed: ${errorMessage(error).trim()}`);
-      pruned.push(name);
-      delete progress.pruning;
+      const current = await refHead(git, name).catch((lookup: unknown) => {
+        if (lookup === signal?.reason) throw lookup;
 
-      continue;
+        return head;
+      });
+
+      // a prepared deletion can commit and still fail, as when git times out afterwards
+      if (current || !progress.pruning) {
+        pruned.push(name);
+        delete progress.pruning;
+
+        // a ref gone before git locked it was deleted by another process, so it isn't reported
+        if (current)
+          failures.push(`branch ${name} stayed: ${errorMessage(error).trim()}`);
+
+        continue;
+      }
     }
 
     await recordPruned(git, progress, name, retaining, signal);

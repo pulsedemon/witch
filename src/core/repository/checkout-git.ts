@@ -86,11 +86,7 @@ export const fetchRemote = async (git: Git, ...args: string[]) => {
   } catch (error) {
     if (!(error instanceof Error)) throw error;
 
-    const { code, stderr, killed } = error as {
-      code?: unknown;
-      stderr?: unknown;
-      killed?: unknown;
-    };
+    const { code, stderr, killed } = error as Error & Record<string, unknown>;
 
     const diagnostics =
       typeof stderr === 'string'
@@ -1420,6 +1416,7 @@ export async function deleteDirectBranch(
   branch: string,
   commit: string,
   checks?: { upstream: string; tip?: string } | (() => Promise<boolean>),
+  prepared?: () => void,
 ): Promise<boolean> {
   const ref = `refs/heads/${branch}`;
   await git('check-ref-format', ref);
@@ -1435,6 +1432,8 @@ export async function deleteDirectBranch(
   commands.push('option no-deref', `delete ${ref} ${commit}`);
 
   return transactRefs(git, commands, async () => {
+    prepared?.();
+
     if (await symbolicTarget(git, branch)) return false;
 
     if (await branchHeld(git, branch))
