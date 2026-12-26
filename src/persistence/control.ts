@@ -385,7 +385,7 @@ async function touchRequest(inbox: string, identity: string | undefined) {
 /**
  * touches the bell only while the request is live and the bell is a regular file with no other link, so the touch stays inside the mailbox.
  * the request must still sit in the mailbox the bell opened from, which a replacement directory fails. a version 1 mailbox can be a directory alias, so `aliased` resolves the request's directory, never its entry, which the open still refuses as a symlink.
- * `live` is checked between operations, so a finished call starts no further one.
+ * `live` is checked between operations, so a finished call starts no further ring work beyond closing the handles the ring already holds.
  */
 async function ringDoorbell(
   inbox: string,
