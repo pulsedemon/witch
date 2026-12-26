@@ -1,3 +1,5 @@
+import type { UserRequest } from '../../agents/types.js';
+
 export interface Choice {
   id: string;
   label: string;
@@ -33,6 +35,8 @@ export type View =
     }
   | {
       kind: 'page';
+      /** the request this page keeps hidden while it stays first in line. */
+      coveredRequest?: UserRequest;
       title: string;
       text: string;
       /** the absolute file the title links to, when there is one. */
