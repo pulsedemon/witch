@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Box, Text } from 'ink';
+import { Box, Text, flushSync } from 'ink';
 import type { Key } from 'ink';
 import { dirname, join } from 'node:path';
 import type { Coordinator } from '../../core/coordinator.js';
@@ -15,7 +15,7 @@ import {
 } from './command-batches.js';
 import { commands } from './commands.js';
 import type { WitchCommand, CommandName } from './commands.js';
-import type { View } from './choices.js';
+import type { Picker, View } from './choices.js';
 import { conversationLabel } from './conversations.js';
 import { delegation } from './delegation.js';
 import { permissionsPage } from './permissions.js';
@@ -252,23 +252,6 @@ export function useCommandViews({
       setView({ kind: 'chat' });
   };
 
-  const selectModel = (id: string, effort?: string, live?: () => boolean) =>
-    chooseModel(
-      {
-        coordinator,
-        picker: (title, choices, choose, options) =>
-          picker(title, choices, choose, { ...options, coversRequest: true }),
-        toChat: (handoff) => {
-          setView({ kind: 'chat' });
-
-          if (handoff) toEnd();
-        },
-      },
-      id,
-      effort,
-      live,
-    );
-
   const executeCommand = async (
     { name, argument }: WitchCommand,
     active: () => boolean,
@@ -326,9 +309,43 @@ export function useCommandViews({
         break;
 
       case 'model': {
+        const covered = coordinator.snapshot.requests[0];
+
+        const modelPicker: Picker = (title, choices, choose, options) =>
+          picker(
+            title,
+            choices,
+            (id) => {
+              if (active()) return choose(id);
+
+              // the picker already uncovered the request, which would take an Escape later in Enter's read
+              flushSync(() =>
+                openPage({
+                  kind: 'page',
+                  title: 'Models',
+                  coveredRequest: covered,
+                  text: 'The pending choice was canceled. Press Ctrl+P and choose /model to try again.',
+                }),
+              );
+
+              return false;
+            },
+            { ...options, coversRequest: true },
+          );
+
+        const host = {
+          coordinator,
+          picker: modelPicker,
+          toChat(handoff: boolean) {
+            setView({ kind: 'chat' });
+
+            if (handoff) toEnd();
+          },
+        };
+
         if (argument) {
           const [id, effort] = argument.split(/\s+/);
-          await selectModel(id!, effort);
+          await chooseModel(host, id!, effort);
 
           break;
         }
@@ -357,15 +374,15 @@ export function useCommandViews({
           .map((id) => id && modelKey({ agent, id }))
           .find((key) => models.some((model) => modelKey(model) === key));
 
-        return picker(
+        return modelPicker(
           'Models · type an ID or choose one',
           models.map((model) => ({
             id: modelKey(model),
             label: `${agentLabel(coordinator.snapshot.agents, model.agent)} · ${model.label}`,
             exact: model.id,
           })),
-          (id) => selectModel(id, undefined, active),
-          { custom: true, current, coversRequest: true },
+          (id) => chooseModel(host, id, undefined, active),
+          { custom: true, current },
         );
       }
 

@@ -11,6 +11,7 @@ import {
   show,
   fake,
   prompts,
+  approval,
   composerReady,
   draft,
   settle,
@@ -143,7 +144,7 @@ test('native aliases keep embedded Witch commands as arguments while Witch names
     ]);
 });
 
-/** types `text`, waits for the composer to show it, and submits it; shell mode draws `!` apart from the command. */
+/** shell mode draws `!` apart from the command. */
 async function type(ui: ReturnType<typeof show>, text: string) {
   if (!text.startsWith('!')) return draft(ui, text);
 
@@ -610,6 +611,155 @@ test('unsafe queued-message merging retains native shell boundaries until an exp
     await c.close();
   }
 });
+
+test.each([
+  'model',
+  'effort',
+  'window',
+  'over an approval',
+  'over an approval with encoded Enter and Escape in one read',
+  'over an approval replaced before Enter',
+])(
+  'canceled /model refuses its choice (%s) and allows retry from tool focus',
+  async (stage) => {
+    const { app, coordinator, calls } = fake({
+      models: [
+        {
+          agent: 'a',
+          id: 'large',
+          label: 'Large',
+          efforts: stage === 'effort' ? ['high'] : [],
+          contextWindows:
+            stage === 'window'
+              ? { default: 258400, maximum: 828400 }
+              : undefined,
+        },
+      ],
+    });
+
+    const compact = Promise.withResolvers<boolean>();
+    coordinator.compact = () => compact.promise;
+    const ui = show(createElement(App, { coordinator: app, onExit() {} }));
+    const covering = stage.startsWith('over');
+
+    const refusal =
+      'The pending choice was canceled. Press Ctrl+P and choose /model to try again.';
+
+    const openChoice = async () => {
+      ui.stdin.write(`${CTRL_P}model${ENTER}`);
+      await ui.rendered('Models', () => ui.text().includes('Models ·'));
+
+      if (stage === 'window' || stage === 'effort') {
+        ui.stdin.write(ENTER);
+
+        const title =
+          stage === 'effort' ? 'Reasoning for' : 'Context window for';
+
+        await ui.rendered(title, () => ui.text().includes(title));
+      }
+    };
+
+    try {
+      await composerReady(ui);
+      await submit(ui, '/compact');
+
+      await onChange(
+        coordinator.subscribe,
+        () => !!coordinator.snapshot.commandsPending,
+        'compact pending',
+      );
+
+      ui.stdin.write(TAB);
+
+      await ui.rendered('tool focus', () =>
+        ui.text().includes('ESC LEAVE TOOLS'),
+      );
+
+      if (covering) {
+        coordinator.publish({ requests: [approval] });
+        await ui.rendered('approval', () => ui.text().includes('Decline'));
+      }
+
+      await openChoice();
+      compact.resolve(false);
+
+      await onChange(
+        coordinator.subscribe,
+        () => !coordinator.snapshot.commandsPending,
+        'batch canceled',
+      );
+
+      if (stage === 'over an approval replaced before Enter') {
+        coordinator.publish({ requests: [] });
+        await settle();
+
+        // keeps the id: Codex request ids are its RPC ids
+        coordinator.publish({
+          requests: [{ ...approval, title: 'rm -rf dist' }],
+        });
+
+        await settle();
+        ui.stdin.write(ENTER);
+      } else if (
+        stage === 'over an approval with encoded Enter and Escape in one read'
+      )
+        ui.stdin.write('\u001b[13u\u001b[27u');
+      else {
+        ui.stdin.write(ENTER);
+        await ui.rendered('refusal', () => ui.text().includes(refusal));
+      }
+
+      assert.equal(
+        calls.some(([name]) => name === 'selectModel'),
+        false,
+      );
+
+      if (stage === 'over an approval') ui.stdin.write('\u001b');
+
+      if (covering) {
+        const shown =
+          stage === 'over an approval replaced before Enter'
+            ? 'rm -rf dist'
+            : 'Decline';
+
+        await ui.rendered('approval shown', () => ui.text().includes(shown));
+        assert.ok(!ui.text().includes(refusal));
+
+        assert.equal(
+          calls.some(([name]) => name === 'respond'),
+          false,
+        );
+      }
+
+      await openChoice();
+      ui.stdin.write(ENTER);
+
+      await onChange(
+        coordinator.subscribe,
+        () => !coordinator.snapshot.commandsPending,
+        'retry complete',
+      );
+
+      assert.deepEqual(
+        calls.filter(([name]) => name === 'selectModel'),
+        [
+          [
+            'selectModel',
+            {
+              agent: 'a',
+              id: 'large',
+              effort: undefined,
+              ...(stage === 'window' ? { contextWindow: 'default' } : {}),
+            },
+          ],
+        ],
+      );
+    } finally {
+      compact.resolve(false);
+      ui.unmount();
+    }
+  },
+);
 
 test.each(['pending', 'canceled'])(
   '/jobs stops a worker only while its command is active (model batch %s)',
