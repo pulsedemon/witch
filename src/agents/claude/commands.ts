@@ -170,10 +170,7 @@ export class ClaudeCommands {
 
         // Claude can report the exit after dropping the command from the list.
         if (dropped) this.awaitExit(entry, false);
-        else
-          entry.unlisted ??= this.deadline(() =>
-            this.end(entry, 'failed', false, missingExit, true),
-          );
+        else entry.unlisted ??= this.exitDeadline(entry);
       }
     } else if (
       message.subtype === 'task_updated' ||
@@ -252,12 +249,17 @@ export class ClaudeCommands {
     }
   }
 
-  /** ends the command as failed if Claude reports no exit within the deadline. */
   private awaitExit(entry: Command, failed: boolean): void {
-    clearTimeout(entry.unlisted);
+    // a never-listed command keeps its omission deadline
+    const timer = entry.unlisted ?? this.exitDeadline(entry);
     entry.unlisted = undefined;
+    entry.exitWait = { timer, failed };
+    this.publish(entry);
+  }
 
-    const timer = this.deadline(() =>
+  /** ends the command as failed if Claude reports no exit within the deadline. */
+  private exitDeadline(entry: Command): NodeJS.Timeout {
+    return this.deadline(() =>
       this.end(
         entry,
         'failed',
@@ -266,9 +268,6 @@ export class ClaudeCommands {
         !entry.exitWait?.failed,
       ),
     );
-
-    entry.exitWait = { timer, failed };
-    this.publish(entry);
   }
 
   /** the timer runs outside the adapter's read loop, so a failure in it aborts the session. */

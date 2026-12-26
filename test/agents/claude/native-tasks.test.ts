@@ -152,22 +152,33 @@ for (const blank of [false, true])
 
       receive({ subtype: 'background_tasks_changed', tasks: [] });
 
-      if (blank)
+      if (blank) {
+        vi.advanceTimersByTime(5_000);
+
         receive({
           ...task,
           subtype: 'task_updated',
           patch: { status: 'failed', error: '  ' },
         });
-      else
+
+        // a blank detail waits for the summary like a missing one, until the omission's original deadline
+        vi.advanceTimersByTime(4_999);
+
+        assert.ok(
+          !events.some(
+            (event) =>
+              event.type === 'command' && event.command.status === 'failed',
+          ),
+        );
+
+        vi.advanceTimersByTime(1);
+      } else
         receive({
           ...task,
           subtype: 'task_notification',
           status: 'failed',
           summary: 'Build failed (exit code 2)',
         });
-
-      // a blank detail waits for the summary like a missing one
-      if (blank) vi.advanceTimersByTime(10_000);
 
       const end = events.at(-1);
       assert.ok(end?.type === 'command');
@@ -632,7 +643,7 @@ test("Claude's subagent tasks report their parent, run and how they finished, it
   }
 });
 
-test("Claude's listed background shells, whether started there or moved there, stay commands until a failed update or a stop notification ends them, and neither foreground shells nor agents are", async () => {
+test("Claude's listed background shells, whether started there or moved there, stay commands until their notification, a failed update first starting the wait for its summary, and neither foreground shells nor agents are", async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   const startedAt = Date.now();
   const events: AgentEvent[] = [];
