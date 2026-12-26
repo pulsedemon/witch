@@ -185,12 +185,13 @@ export async function keepReplacement(
 ): Promise<{ text: string; cleaned: false } | undefined> {
   const { baseTracking, deleted, unset } = progress;
 
-  if (!baseTracking || deleted?.length !== 0) return;
+  if (deleted?.length !== 0) return;
 
   if (await branchPresent(git, request.branch))
     return keepBranch(request, `${request.branch} was recreated`, progress);
 
   if (
+    baseTracking &&
     unset === undefined &&
     (await hasBranchConfig(git, request.branch)) &&
     !(await keepsBaseTracking(git, request, baseTracking))
