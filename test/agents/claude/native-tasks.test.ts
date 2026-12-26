@@ -85,6 +85,57 @@ for (const order of ['before', 'after', 'missing after']) {
   });
 }
 
+for (const later of ['empty', 'listing'])
+  test(`a started brew left out of every list ends at the exit deadline unless a later ${later === 'listing' ? 'listing shows it' : 'list is also empty'}`, () => {
+    const { commands, receive, events } = shellCommands();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+    try {
+      receive({
+        subtype: 'task_started',
+        task_type: 'local_bash',
+        task_id: 'shell',
+        description: 'build',
+        is_backgrounded: true,
+      });
+
+      receive({ subtype: 'background_tasks_changed', tasks: [] });
+      vi.advanceTimersByTime(5_000);
+
+      receive({
+        subtype: 'background_tasks_changed',
+        tasks:
+          later === 'listing'
+            ? [
+                {
+                  task_id: 'shell',
+                  task_type: 'local_bash',
+                  description: 'build',
+                },
+              ]
+            : [],
+      });
+
+      // a repeated empty list must not restart the wait
+      vi.advanceTimersByTime(5_000);
+
+      assert.deepEqual(
+        events.flatMap((event) =>
+          event.type === 'command'
+            ? [event.command.awaitingExit ? 'waiting' : event.command.status]
+            : [],
+        ),
+        later === 'listing'
+          ? ['running', 'waiting', 'running']
+          : ['running', 'waiting', 'failed'],
+      );
+
+      assert.equal(commands.backgroundRunning(false), later === 'listing');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
 for (const summary of ['Build failed (exit code 2)', undefined])
   test(`a dropped brew's failed update waits for ${summary ? 'the failure summary' : 'the exit deadline'}`, () => {
     const { commands, receive, events } = shellCommands();

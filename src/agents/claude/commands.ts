@@ -32,7 +32,7 @@ import type {
 const exitNotificationMs = 5 * terminateGraceMs;
 
 const missingExit =
-  'Claude dropped the command from its background list without reporting its exit.';
+  'Claude left the command out of its background list without reporting its exit.';
 
 export interface ClaudeTaskControl {
   getTaskOutput(taskId: string): Promise<unknown>;
@@ -50,6 +50,7 @@ interface Command {
   description: string;
   background: boolean;
   listed: boolean;
+  /** failed marks a failed update without detail, which waits for the notification's summary. */
   exitWait?: { timer: NodeJS.Timeout; failed: boolean };
   status: TaskStatus;
   startedAt: number;
@@ -150,12 +151,12 @@ export class ClaudeCommands {
       }
 
       for (const entry of this.entries.values())
-        if (entry.listed && !listed.has(entry.id)) {
+        if (entry.background && !listed.has(entry.id)) {
           entry.listed = false;
 
-          if (entry.status !== 'running') continue;
+          if (entry.status !== 'running' || entry.exitWait) continue;
 
-          // Claude can report the exit after dropping the command from the list.
+          // Claude can report the exit after leaving the command out of the list, and a later list can still show it.
           const timer = setTimeout(() => {
             try {
               this.end(
