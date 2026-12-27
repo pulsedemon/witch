@@ -104,9 +104,6 @@ const verifyRepairHistory =
 const conflictSteps = (pullRequest: MergeTarget) =>
   `${foregroundReview} ${fetchBase(pullRequest)} ${mergeBase(pullRequest.base)} Resolve each conflict so both sides' changes survive. Stop on one that needs a product decision. ${mergeChecks} ${verifyRepairHistory} Review any new resolutions under the push review rule. Stop if verification fails. Repeat for every new tip. ${pushRepair(pullRequest, 'verified tip')}`;
 
-export const repairReview =
-  'a fresh review of the whole repair in the mode the push review rule selects';
-
 export const checkMergeCoverage = `For an automatic check repair whose first outgoing commit merges the base without other edits, /review can cover that merge's differing intermediate version of a regular UTF-8 target. Use the screened --repair-context you will supply. ${reconstructMerge} Verify the result matches the merge blob byte for byte. If those comparisons are missing or the match fails, use the exact-change spell for the whole push instead of /review. All other differing intermediate versions and Git mode changes still require the spell.`;
 
 /** how a requester builds `--repair-context` for the commits after `published`. */
@@ -222,7 +219,7 @@ export function repairContinuation(repair: Repair, limit = false): string {
     : " When the review stopped on blockers and Witch's instruction above doesn't end the review loop, that outcome authorizes no push: fix or decline each outstanding blocker, commit any fixes and apply the push review rule to the resulting change. End this turn once Witch admits a /review that rule calls for, and where the rule sends the change to a spell review of the exact outgoing change, push only after that review.";
 
   const outcome = limit
-    ? `Witch's instruction above ends the review loop for this repair, within the scope it states.${conflict ? ` A merge of ${base} made after that review that adds conflict resolutions is outside that scope, so the push needs ${repairReview}.` : ''}`
+    ? "Witch's instruction above ends the review loop for this repair, within the scope it states."
     : `When the outcome is ${repair.blocked ? 'a refused or incomplete review' : "a refused review, or one left incomplete by anything but its blockers or a correction turn's usage refusal that Witch's instruction above continues"}, report it and leave the repair unpushed, unless Witch's instruction above offers an exact-change spell review under the push review rule's staging exception. When a settled review's last round no longer matches what the repair would push, apply the push review rule to the updated outgoing change, and end this turn once Witch admits a /review that rule calls for.${again}`;
 
   return `Witch started this turn to finish ${work}, after the /review it requested. This is not a new user request. First run gh pr view ${url} --json state,headRefOid,baseRefName. Require a successful read and stop if the pull request is no longer open, its head commit is no longer ${commit} or its base branch is no longer ${base}. Push only the repair: when an outgoing commit isn't part of it, such as one a queued prompt added, stop and leave the branch unpushed. Follow the push review rule's scope and exemptions${conflict ? ', reviewing the files whose conflicts the repair resolved and every other file the repair edited' : ''}. ${outcome} Leave uncommitted changes not made by the repair untouched. ${steps} ${boundaries} When the repair can't finish, keep its change in the checkout unpushed and report the specific blocker. Report the ${merge ? 'merge commit' : 'commit, issue or rerun that settles each check'} and the check results.${conflict ? ` ${conflictReviewInstructions(commit)}` : ''}`;
