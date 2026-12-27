@@ -429,9 +429,8 @@ export async function keepsBaseTracking(
 }
 
 /**
- * why the branch no longer tracks what `tracked` recorded before the switch, or nothing while it does. with `gone`, its
- * upstream must also still be missing from the remote. one read of the ref gives both, so a branch that goes between two
- * reads can't pass for one that came back.
+ * with `gone`, the local tracking ref must still be absent. read both fields together so a branch that
+ * disappears between reads can't pass for one that came back.
  */
 async function trackingChanged(
   git: Git,
@@ -454,7 +453,8 @@ async function trackingChanged(
   if (merge !== tracked.merge || upstream !== tracked.upstream)
     return 'its upstream changed';
 
-  if (gone && track !== '[gone]') return `${branch} is back on its remote`;
+  if (gone && track !== '[gone]')
+    return `its tracking ref ${tracked.upstream} came back`;
 }
 
 export async function deletePullRequestBranch(
@@ -522,7 +522,7 @@ export async function deletePullRequestBranch(
 }
 
 /**
- * why a gone head stays once its remote lists it again. it lists before cleanup's last checkout read and outside the
+ * why a gone head stays once its remote lists it again. it lists outside the
  * ref lock a concurrent fetch needs, so a remote recreation between the listing and the deletion's commit is missed.
  */
 async function listedHead(
@@ -534,24 +534,28 @@ async function listedHead(
 
   if (!(await branchPresent(git, branch))) return null;
 
-  if (!sameRemote(await remoteOf(git, branch), tracked)) return remoteChanged;
+  let verdict: HeadFailure | string | undefined;
 
-  try {
-    const listed = [
-      { name: branch, remote: tracked.name, merges: `refs/heads/${branch}` },
-    ];
+  if (!sameRemote(await remoteOf(git, branch), tracked))
+    verdict = remoteChanged;
+  else
+    try {
+      const listed = [
+        { name: branch, remote: tracked.name, merges: `refs/heads/${branch}` },
+      ];
 
-    if (!(await goneUpstreams(git, listed)(branch)))
-      return `${branch} is back on its remote`;
-  } catch (error) {
-    git.signal?.throwIfAborted();
-
-    // raised once cleanup's last checkout checks pass
-    return { error, tracked };
-  }
+      if (!(await goneUpstreams(git, listed)(branch)))
+        verdict = `${branch} is back on its remote`;
+    } catch (error) {
+      git.signal?.throwIfAborted();
+      // raised once cleanup's last checkout checks pass
+      verdict = { error, tracked };
+    }
 
   // records an absence seen during the listing, so a branch recreated after it isn't taken for this one
   if (!(await branchPresent(git, branch))) return null;
+
+  return verdict;
 }
 
 async function baseHeadProblem(
@@ -888,8 +892,9 @@ export async function fetchGoneHead(
 }
 
 /**
- * a head still gone locally is listed on its remote. a branch that went while cleanup excluded peers no longer needs
- * the failed fetch; one still at the merged commit returns the failure for cleanup to raise once its worktree check passes.
+ * without a fetch result, defers to `listedHead`. given a successful fetch's binding, the tracking ref must still be
+ * absent before it lists. given a failed fetch, a branch that went while cleanup excluded peers no longer needs the
+ * failure; one still at the merged commit returns it for cleanup to raise once its worktree check passes.
  */
 export async function goneHead(
   git: Git,
@@ -930,6 +935,77 @@ export async function failedCheck(
   if (changed) return changed;
 
   throw error;
+}
+
+/**
+ * wraps the part of an off-branch cleanup that can let go of the checkout after its listing, so that whichever way it
+ * ends a head that went meanwhile is recorded. otherwise a resumed attempt would take a replacement at the same
+ * commit for the original.
+ */
+export function watchAbsence(git: Git, branch: string, progress: MergeCleanup) {
+  const record = () =>
+    progress.deleted
+      ? Promise.resolve()
+      : branchPresent(gitIn(git.cwd, AbortSignal.timeout(1000)), branch).then(
+          (present) => {
+            if (!present) progress.deleted = [];
+          },
+          (error: unknown) => {
+            if (git.signal?.aborted) progress.unconfirmed = true;
+            // a resumed attempt would otherwise trust progress this check could not verify
+            else
+              throw new Error(
+                `could not check ${branch}: ${errorMessage(error)}`,
+                { cause: error },
+              );
+          },
+        );
+
+  return <T>(step: Promise<T>) =>
+    step.then(
+      async (value) => {
+        await record();
+
+        return value;
+      },
+      async (error: unknown) => {
+        await record().catch(() => undefined);
+
+        throw error;
+      },
+    );
+}
+
+/**
+ * the listing's verdict once cleanup's checkout checks have passed. a failed listing raises a retry while the head
+ * is still at the merged commit. a head that went during the listing is gone, and one retargeted during it was
+ * listed on the wrong remote, whatever that remote now lists.
+ */
+export async function settleListing(
+  git: Git,
+  request: PullRequest,
+  lookup: HeadFailure | string | null | undefined,
+  tracked?: HeadBinding,
+): Promise<string | null | undefined> {
+  if (lookup && typeof lookup === 'object') {
+    const { error, tracked } = lookup;
+
+    lookup = await failedCheck(git, request, {
+      tracked,
+      error: new RetryHeadLookup(
+        `could not check ${request.branch} on its remote: ${errorMessage(error)}`,
+        { cause: error },
+      ),
+    });
+  }
+
+  if (typeof lookup !== 'string') return lookup;
+
+  if (!(await branchPresent(git, request.branch))) return null;
+
+  return (
+    (tracked && (await trackingChanged(git, request.branch, tracked))) || lookup
+  );
 }
 
 /** Git decodes SSH URIs once but sends SCP paths literally. */

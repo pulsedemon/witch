@@ -4,7 +4,11 @@ import type { Memory } from '../../memory/memory.js';
 import { within } from '../../paths.js';
 import { runs } from '../../persistence/process.js';
 import type { StateStore } from '../../persistence/store.js';
-import { branchInOperation, operationIn } from './branch-operations.js';
+import {
+  branchInOperation,
+  operationIn,
+  ownerRow,
+} from './branch-operations.js';
 import { configDigest, deleteDirectBranch } from './branch-deletion.js';
 import {
   advanceBase,
@@ -46,6 +50,8 @@ import {
   keepBranch,
   keepReplacement,
   failedCheck,
+  watchAbsence,
+  settleListing,
   pruneChecks,
   fetchGoneHead,
   goneHead,
@@ -1158,36 +1164,78 @@ async function cleanLeft(
 
       if (stays) return stays;
 
-      status = await look();
+      let lookup: Awaited<ReturnType<typeof goneHead>>;
+      let line = '';
 
-      if (changed(status)) return 'edited';
+      // the listing can take seconds, so these run again after it
+      const ownership = async () => {
+        status = await look();
 
-      if (status.branch === branch) return 'changed';
+        if (changed(status)) return 'edited';
 
-      // again: one this checkout started during the fetch is its own to finish, not a worktree's hold
-      if (await operationIn(gitDir, branch).catch(stopped)) return 'changed';
+        if (status.branch === branch) return 'changed';
 
-      if (await branchInOperation(common, branch).catch(stopped)) return held;
+        // again: one this checkout started during the fetch is its own to finish, not a worktree's hold
+        if (await operationIn(gitDir, branch).catch(stopped)) return 'changed';
 
-      // tells this checkout, which went back onto the branch, from another worktree holding it
-      const line = await git(
-        'for-each-ref',
-        '--format=%(refname)%09%(worktreepath)',
-        `refs/heads/${branch}`,
-      ).catch(stopped);
-
-      const holder = line.includes('\t')
-        ? line.slice(line.indexOf('\t') + 1)
-        : '';
-
-      if (holder === top) return 'changed';
-
-      if (holder) return held;
-
-      if (line) {
-        // a worktree's rebase or bisect detaches it, which empties its path above
         if (await branchInOperation(common, branch).catch(stopped)) return held;
 
+        // tells this checkout, which went back onto the branch, from another worktree holding it
+        line = await ownerRow(git, branch).catch(stopped);
+
+        if (!line) progress.deleted = [];
+
+        const holder = line.slice(line.indexOf('\t') + 1);
+
+        if (holder === top) return 'changed';
+
+        if (holder) return held;
+
+        // a worktree's rebase or bisect detaches it, which empties its path above
+        if (line && (await branchInOperation(common, branch).catch(stopped)))
+          return held;
+
+        return undefined;
+      };
+
+      const owned = await ownership();
+
+      if (owned) return owned;
+
+      const listed = async () => {
+        if (!line) return 'next';
+
+        if (!('baseTracking' in remote) && remote.tracking === '[gone]') {
+          lookup = await goneHead(git, pullRequest, progress).catch(stopped);
+
+          if (lookup === null) progress.deleted = [];
+
+          if (await blocked()) return undefined;
+
+          const again = await ownership();
+
+          if (again) return again;
+        }
+
+        if (progress.deleted) return 'next';
+
+        lookup = await settleListing(
+          git,
+          pullRequest,
+          lookup,
+          progress.tracked,
+        ).catch(stopped);
+
+        return typeof lookup === 'string'
+          ? keepBranch(pullRequest, lookup)
+          : 'next';
+      };
+
+      const early = await watchAbsence(git, branch, progress)(listed());
+
+      if (early !== 'next') return early;
+
+      if (line && lookup !== null && !progress.deleted) {
         try {
           const reason = await deletePullRequestBranch(
             git,
@@ -1232,6 +1280,8 @@ async function cleanLeft(
     failing(`${did()}, but could not read its config`, signal)(error);
 
   if (!present || gone) {
+    if (await operationIn(gitDir, branch).catch(stopped)) return 'changed';
+
     if (await branchHeld(git, branch).catch(stopped)) return held;
 
     const kept = await keepReplacement(git, pullRequest, progress).catch(fail);
