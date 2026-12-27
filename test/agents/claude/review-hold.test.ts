@@ -401,7 +401,7 @@ function familiarCommand(background: boolean, read: () => void) {
     () => 'session',
     () => false,
     () => {},
-    { held: () => state.hold },
+    { reviewHold: () => state.hold },
   );
 
   owner.receive({

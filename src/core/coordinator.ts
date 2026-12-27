@@ -308,7 +308,7 @@ export class Coordinator {
           );
 
         return launches.request(record.cwd, message, authority, (...report) =>
-          this.delivery.familiarReport(record, ...report, 'Familiar report'),
+          this.delivery.familiarReport(record, ...report),
         );
       };
     }
@@ -343,6 +343,7 @@ export class Coordinator {
         retain: (id, context) => this.turns.retain(id, context),
         addAnswerUsage: (...usage) => this.store.addAnswerUsage(...usage),
         warningStateRoot: directories.staging,
+        familiarReport: (...report) => this.delivery.familiarReport(...report),
       },
       this.catalog,
       this.accountUsage,
@@ -761,13 +762,14 @@ export class Coordinator {
       (this.fileReviews.busy ||
         this.delivery.pausedReport ||
         this.familiarLaunches?.running ||
+        (this.snapshot.phase === 'idle' && this.link.ownedFamiliars.running) ||
         (this.snapshot.phase === 'running' && this.turns.turnOpen))
     )
       return this.runtimes.reviewHandoff(selection, {
         stop: () => this.stopCurrent(this.fileReviews.prepareStop({}, true)),
         reviewing: this.fileReviews.active,
         settling: this.link.settlement.reached(this.task),
-        release: this.holdPromptDelivery(),
+        release: this.link.handingOff(this.holdPromptDelivery()),
         ready: () => this.released(selection),
         resume: () =>
           !this.delivery.automaticHeld && !this.snapshot.queue.length,
@@ -926,7 +928,7 @@ export class Coordinator {
       this.publish({
         requests: this.snapshot.requests.filter((request) => request.id !== id),
       });
-    else this.link.session?.respond(id, response);
+    else this.link.respond(id, response);
 
     // forwarded approvals can include questions the user was never shown.
     if (kind !== 'approval' && questions && response.decision === 'accept') {
@@ -1112,6 +1114,7 @@ export class Coordinator {
           quiescing,
           this.fileReviews.close(new NativeStop(stop)),
           this.familiarLaunches?.close(stop.deadline),
+          this.link.stopOwnedFamiliars(quiescing, stop.deadline),
         ];
 
         // a failed interrupt can leave the source turn waiting for its session to close.

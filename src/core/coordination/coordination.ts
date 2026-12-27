@@ -39,11 +39,11 @@ import {
   type SelectionScope,
 } from './coordination-state.js';
 import { interruptibleRead } from '../review/review-files.js';
-import type { Reviewers } from '../review/reviewers.js';
 import {
   dispatchFamiliar,
   FamiliarAdmission,
   familiarConcurrency,
+  type OwnFamiliars,
 } from './familiar-dispatch.js';
 import type { router } from '../runtime/router.js';
 import type { Snapshot } from '../snapshot.js';
@@ -151,7 +151,7 @@ export class SessionCoordination {
   requestReview?: RequestReview;
   /** answers `--route` outside the serialized claim queue, so background claim work doesn't delay it. */
   router?: ReturnType<typeof router>;
-  ownFamiliars?: Pick<Reviewers, 'report' | 'update'>;
+  readonly ownFamiliars: OwnFamiliars = {};
   readonly familiarLaunch = new FamiliarAdmission(
     (request) => this.admit(request),
     () => this.live?.(),

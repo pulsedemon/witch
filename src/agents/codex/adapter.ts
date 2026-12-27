@@ -40,7 +40,6 @@ import {
 import { CodexCommands, type Notification } from './commands.js';
 import { CodexAccount, probeAccountUsage, rateLimits } from './limits.js';
 import { pendingReportReceipt } from '../familiar-report.js';
-import type { FamiliarAction, FamiliarOutcome } from '../familiar-report.js';
 import { CodexFamiliars } from './familiars.js';
 import {
   FileChangeProposals,
@@ -589,6 +588,10 @@ export class CodexSession implements AgentSession {
     return this.commands.active || this.familiars.active;
   }
 
+  unownedBackgroundActive(): boolean {
+    return this.commands.unownedActive || this.familiars.active;
+  }
+
   private active(turn: Turn) {
     return (
       this.turn === turn && !this.closed && !this.closing && !turn.interrupted
@@ -794,15 +797,11 @@ export class CodexSession implements AgentSession {
 
   readonly familiar = {
     warningScope: () => this.options,
-    report: async (
-      action: FamiliarAction,
-      deadline: number,
-      scope?: Parameters<CodexCommands['report']>[2],
-    ): Promise<FamiliarOutcome> => {
+    report: async (...report: Parameters<CodexCommands['report']>) => {
       if (this.closing || this.closed)
         throw new Error('The native session is closing.');
 
-      return this.commands.report(action, deadline, scope);
+      return this.commands.report(...report);
     },
   };
 

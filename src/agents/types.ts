@@ -7,7 +7,9 @@ import type {
   ReviewScope,
 } from './familiar-report.js';
 import type { FamiliarCleanup } from './familiar-process.js';
+import type { FamiliarRun } from './familiar-requests.js';
 import type { CommandPrefixes, ToolTitle } from './tool-title.js';
+import type { ProcessIdentity } from '../core/state.js';
 
 export const contextWindowChoiceSchema = z.enum(['default', 'maximum']);
 
@@ -297,6 +299,8 @@ export interface BackgroundCommand {
   failure?: string;
   /** the familiars the command launched. */
   familiars?: string[];
+  /** the command does nothing but launch its familiars, so a familiar Witch owns can outlive it. */
+  carrier?: true;
   /** what the agent said it's for, or the command when it said nothing. */
   description: string;
   status: TaskStatus;
@@ -580,6 +584,10 @@ export interface AgentSession {
   readonly takesModel: boolean;
   /** native work that a disconnect would discard, including commands not yet shown as brews. */
   readonly backgroundActive: boolean;
+
+  /** `backgroundActive` without the commands that do nothing but launch familiars Witch owns, where the two differ. */
+  unownedBackgroundActive?(): boolean;
+
   /** native command with access to memory, including a shell whose familiar has already reported. */
   readonly commandActive?: boolean;
   /** an adapter may ignore `refresh`. */
@@ -719,6 +727,26 @@ export interface CommandMark {
   script?: string;
 }
 
+/** takes the familiars whose wrappers left their commands' process trees, which no native session can stop. */
+export interface FamiliarOwner {
+  /** where an owned run publishes, whatever session is live. */
+  emit(event: AgentEvent): void;
+
+  /** the wrapper's identity once Witch's own reads accept it as `prefix`'s familiar; throws the reason it is refused. */
+  verify(
+    action: Extract<FamiliarAction, { kind: 'familiar-register' }>,
+    prefix: string,
+  ): 'pending' | ProcessIdentity;
+
+  /** `tool` is the native tool call of the command, when it did nothing but launch the run. */
+  own(
+    run: FamiliarRun,
+    runner: ProcessIdentity,
+    origin: Pick<ControlBinding, 'conversation' | 'activation'>,
+    tool?: string,
+  ): void;
+}
+
 export interface SessionOptions {
   answer?: AnswerInput & {
     permissionProfile?: string;
@@ -729,6 +757,7 @@ export interface SessionOptions {
   commandPrefixes?: CommandPrefixes;
   /** watches accepted Claude familiars' native children past this session's close. */
   familiarCleanup?: FamiliarCleanup;
+  familiarOwner?: FamiliarOwner;
   cwd: string;
   executable: string;
   resume?: string;
