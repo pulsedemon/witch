@@ -53,3 +53,31 @@ export async function recordPruned(
   progress.pruned!.push(name);
   delete progress.pruning;
 }
+
+export const mergedBranches = async (
+  git: Git,
+  base: string,
+  head: string,
+  pruned: string[],
+) =>
+  (
+    await git(
+      'for-each-ref',
+      '--merged',
+      head,
+      // :short would print heads/<name> for a branch a tag shares a name with
+      '--format=%(refname:lstrip=2)%09%(upstream:track)%09%(worktreepath)%09%(objectname)%09%(upstream)%09%(upstream:remotename)%09%(upstream:remoteref)',
+      'refs/heads',
+    )
+  )
+    .split('\n')
+    .map((line) => {
+      const [name, track, worktree, head, upstream, remote, merges] =
+        line.split('\t');
+
+      return { name, track, worktree, head, upstream, remote, merges };
+    })
+    .filter(
+      ({ name, head, worktree }) =>
+        name && head && name !== base && !worktree && !pruned.includes(name),
+    );
