@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, mkdtemp, readdir, realpath, rm } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { identify, sameIdentity } from '../../persistence/directories.js';
+import { gone } from '../../persistence/json.js';
 import {
   branchHeld,
   checkObjectId,
@@ -111,7 +113,19 @@ async function baseLockAliases(git: Git, base: string, refs: string[]) {
   }
 }
 
-/** packed branches can have distinct names but share a loose reflog on a case-insensitive volume. */
+/** undefined for a directory that is missing or unsearchable, since no path through it reaches the reflog. */
+const realDirectory = (path: string) =>
+  realpath(path).catch((error: unknown) => {
+    if (gone(error) || (error as NodeJS.ErrnoException).code === 'EACCES')
+      return undefined;
+
+    throw error;
+  });
+
+/**
+ * the branch whose loose reflog is the same directory entry as `ref`'s, through a case-insensitive name or a
+ * symlinked parent. separate hard links are distinct entries, so deleting one leaves the other's log intact.
+ */
 async function sharedReflog(git: Git, ref: string) {
   const common = await git(
     'rev-parse',
@@ -124,11 +138,45 @@ async function sharedReflog(git: Git, ref: string) {
 
   if (!log) return;
 
-  const heads = await git('for-each-ref', '--format=%(refname)', 'refs/heads/');
+  const parent = await realpath(dirname(join(logs, ref)));
+  const leaf = basename(ref);
+  const entries = new Set(await readdir(parent));
+  const parents = new Map<string, Promise<string | undefined>>();
+  const args = ['for-each-ref', '--format=%(refname)', 'refs/heads/'];
 
-  for (const head of heads.split('\n'))
-    if (head !== ref && sameIdentity(log, await identify(join(logs, head))))
-      return head;
+  const read = streamCommand('git', args, {
+    cwd: git.cwd,
+    timeout: 60_000,
+    env: gitEnv(args, git.env ?? process.env),
+    signal: git.signal ?? new AbortController().signal,
+  });
+
+  read.input.end();
+
+  try {
+    for await (const head of createInterface({ input: read.output })) {
+      if (head === ref) continue;
+
+      const directory = dirname(join(logs, head));
+
+      if (!parents.has(directory))
+        parents.set(directory, realDirectory(directory));
+
+      if ((await parents.get(directory)) !== parent) continue;
+
+      const name = basename(head);
+
+      if (
+        (name === leaf || !entries.has(name) || !entries.has(leaf)) &&
+        sameIdentity(log, await identify(join(parent, name)))
+      )
+        return head;
+    }
+
+    await read.finished;
+  } finally {
+    await read.close();
+  }
 }
 
 /**
