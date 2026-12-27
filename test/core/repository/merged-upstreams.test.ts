@@ -801,6 +801,37 @@ test('a checkout detached for a symbolic base still prunes at the fetched commit
   await assert.rejects(git(checkout, 'config', 'branch.feat/old.merge'));
 });
 
+test('pruning preserves the raw reflog of an untracked packed sibling', async (t) => {
+  const { checkout, other, tip } = await merged();
+
+  if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
+    t.skip('requires loose reflogs');
+
+  await git(checkout, 'branch', 'Topic', 'main');
+  await git(checkout, 'pack-refs', '--all');
+
+  for (const name of ['topic', 'other']) {
+    await git(checkout, 'branch', name, 'main');
+    await git(checkout, 'config', `branch.${name}.remote`, 'origin');
+    await git(checkout, 'config', `branch.${name}.merge`, `refs/heads/${name}`);
+  }
+
+  await git(checkout, 'pack-refs', '--all');
+  const log = join(checkout, '.git', 'logs', 'refs', 'heads', 'Topic');
+  const before = await readFile(log);
+  assert.ok(before.length);
+  const shared = await exists(join(checkout, '.git', 'head'));
+  await merge(other, 'feat/x');
+  const result = await cleanUpMerge(checkout, pullRequest(tip), idle);
+  assert.ok(typeof result === 'object' && result.cleaned);
+  assert.deepEqual(await readFile(log), before);
+
+  assert.deepEqual(
+    await branches(checkout),
+    shared ? ['Topic', 'main', 'topic'] : ['Topic', 'main'],
+  );
+});
+
 for (const linked of [false, true])
   test(`pruning preserves the base reflog for packed case variants in a ${linked ? 'linked' : 'main'} worktree`, async () => {
     const { checkout, launcher, other, tip } = await merged({}, [], linked);

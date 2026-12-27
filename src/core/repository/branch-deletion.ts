@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { identify, sameIdentity } from '../../persistence/directories.js';
 import {
   branchHeld,
   checkObjectId,
@@ -110,6 +111,26 @@ async function baseLockAliases(git: Git, base: string, refs: string[]) {
   }
 }
 
+/** packed branches can have distinct names but share a loose reflog on a case-insensitive volume. */
+async function sharedReflog(git: Git, ref: string) {
+  const common = await git(
+    'rev-parse',
+    '--path-format=absolute',
+    '--git-common-dir',
+  );
+
+  const logs = join(common, 'logs');
+  const log = await identify(join(logs, ref));
+
+  if (!log) return;
+
+  const heads = await git('for-each-ref', '--format=%(refname)', 'refs/heads/');
+
+  for (const head of heads.split('\n'))
+    if (head !== ref && sameIdentity(log, await identify(join(logs, head))))
+      return head;
+}
+
 /**
  * deletes `branch` at `commit`, or returns why it stays. the transaction leaves config and other worktrees' HEADs
  * unlocked, so the config checks run between two reads of the whole config and the worktree check runs last.
@@ -216,6 +237,10 @@ export async function deleteDirectBranch(
     }
 
     if (await symbolicTarget(git, branch)) return `${branch} is a symbolic ref`;
+
+    const owner = await sharedReflog(git, ref);
+
+    if (owner) return `it shares a reflog with ${owner}`;
 
     const before =
       upstream || approve || config ? await configDigest(git) : undefined;
