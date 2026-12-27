@@ -111,9 +111,9 @@ async function baseLockAliases(git: Git, base: string, refs: string[]) {
 }
 
 /**
- * deletes `branch` at `commit`, or returns why it stays. the transaction leaves config and other worktrees' HEADs
- * unlocked, so the config checks run between two reads of the whole config and the worktree check runs last.
- * `config` is the digest a caller's own checks read, so a change since then keeps the branch too.
+ * deletes `branch` at `commit`, or returns why it stays. `config` is the digest from the caller's own checks.
+ * the transaction leaves config and other worktrees' HEADs unlocked, so each is rechecked across the other's read.
+ * config changes during the last `branchHeld` read go unseen. the promise rejects when a worktree check finds the branch held.
  */
 export async function deleteDirectBranch(
   git: Git,
@@ -217,11 +217,12 @@ export async function deleteDirectBranch(
 
     if (await symbolicTarget(git, branch)) return `${branch} is a symbolic ref`;
 
+    const changed = 'Git config changed while its deletion was checked';
+
     const before =
       upstream || approve || config ? await configDigest(git) : undefined;
 
-    if (config && before !== config)
-      return 'Git config changed while its deletion was checked';
+    if (config && before !== config) return changed;
 
     const rejected = await approve?.();
 
@@ -235,8 +236,16 @@ export async function deleteDirectBranch(
     )
       return 'its upstream changed';
 
-    if (before !== undefined && (await configDigest(git)) !== before)
-      return 'Git config changed while its deletion was checked';
+    const configChanged = async () =>
+      before !== undefined && (await configDigest(git)) !== before;
+
+    if (await configChanged()) return changed;
+
+    if (await branchHeld(git, branch))
+      throw new Error(`branch ${branch} is held by a worktree`);
+
+    // the digest after the first `branchHeld` covers config changes during it, and the last `branchHeld` covers worktree changes during that digest.
+    if (await configChanged()) return changed;
 
     if (await branchHeld(git, branch))
       throw new Error(`branch ${branch} is held by a worktree`);
