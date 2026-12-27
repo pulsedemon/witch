@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
+import { matchesGitHub } from '../../../src/core/repository/head-retention.js';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import type { MergeCleanup } from '../../../src/core/repository/merged.js';
 import { quote } from '../../../src/shell.js';
@@ -359,3 +360,82 @@ test('a base-tracking branch that becomes a dangling symbolic ref during a faile
     'refs/heads/missing',
   );
 });
+
+test('SSH repository matching preserves the path Git sends', () => {
+  const request = {
+    ...pullRequest('a'.repeat(40)),
+    url: 'https://github.com/o/r/pull/7',
+  };
+
+  for (const remote of [
+    'ssh://git@ssh.github.com:0443/o/r.git',
+    'ssh://git@ssh.github.com:443/o/%72.git',
+    'ssh://git@github.com:22/o%2Fr.git',
+  ])
+    assert.equal(matchesGitHub(remote, request), true, remote);
+
+  for (const remote of [
+    'git@github.com:o/%72.git',
+    'ssh://git@github.com/o/r.git?',
+    'ssh://git@github.com/o/r.git#',
+    'ssh://git@github.com/o/other/../r.git',
+    'ssh://git@github.com/o/%73.git',
+    'ssh://git@github.com/o/%ff.git',
+    'SSH://git@ssh.github.com:443/o/r.git',
+    'ssh://git@ssh.github.com:4\t43/o/r.git',
+    'ssh://git@ssh.github.com:443/o/other/../r.git',
+    'ssh://git@ssh.github.com:443/o/r.git\x01',
+  ])
+    assert.equal(matchesGitHub(remote, request), false, remote);
+});
+
+test('GitHub SSH on port 443 folds ASCII case but keeps the Kelvin sign distinct from K', () => {
+  const request = {
+    ...pullRequest('a'.repeat(40)),
+    url: 'https://github.com/o/link/pull/7',
+  };
+
+  assert.equal(
+    matchesGitHub('ssh://git@ssh.github.com:443/o/linK.git', request),
+    true,
+  );
+
+  assert.equal(
+    matchesGitHub('ssh://git@ssh.github.com:443/o/lin\u212A.git', request),
+    false,
+  );
+});
+
+for (const repository of ['o/r.git', 'o/other.git', 'o/r.git?'])
+  test(`a base-tracking head on GitHub's port 443 SSH remote for ${repository} ${repository === 'o/r.git' ? 'checks' : 'skips'} the open pr lookup`, async () => {
+    const { checkout, other, root, tip, origin } = await baseTrackingMerge();
+    await merge(other, 'feat/x', true);
+    await git(checkout, 'config', 'ssh.variant', 'ssh');
+
+    await git(
+      checkout,
+      'remote',
+      'set-url',
+      'origin',
+      `ssh://git@ssh.github.com:443/${repository}`,
+    );
+
+    await git(checkout, 'switch', 'main');
+    const gh = answeringHead(origin, 'false\nmain\nfalse\n', 'echo 1');
+
+    const result = await withGh(
+      root,
+      gh.replaceAll('--hostname github.test', '--hostname github.com'),
+      () =>
+        cleanUpMerge(
+          checkout,
+          { ...pullRequest(tip), url: 'https://github.com/o/r/pull/7' },
+          idle,
+        ),
+    );
+
+    assert.deepEqual(result, {
+      cleaned: false,
+      text: `#7 merged, but feat/x ${repository === 'o/r.git' ? 'still heads an open pull request' : 'tracks origin/main rather than its own remote branch'}, so it stays.`,
+    });
+  });
