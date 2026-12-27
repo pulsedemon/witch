@@ -164,19 +164,27 @@ export function matchesGitHub(url: string, request: PullRequest): boolean {
     path.replace(/(?:\.git)?\/?$/, '').toLowerCase() ===
     `/${github.repository.toLowerCase()}`;
 
-  const scp = /^(?:[^@/:\s]+@)?([^/:\s]+):([^/][^?#\s]*)$/.exec(url);
-  const address = scp ? `ssh://${scp[1]}/${scp[2]}` : url;
+  const githubHost = github.host.toLowerCase();
+  // GitHub serves `host:/o/r.git` as `host:o/r.git`; Git reads `host://` as a URL scheme.
+  const scp = /^(?:[^@/:\s]+@)?([^/:\s]+):\/?([^/][^?#\s]*)$/.exec(url);
 
-  if (!URL.canParse(address)) return false;
+  // Git sends an scp-style path as written, so nothing here decodes it or resolves dot segments.
+  if (scp)
+    return (
+      /^[\x21-\x7e]+$/.test(url) &&
+      scp[1]!.toLowerCase() === githubHost &&
+      matchesPath(`/${scp[2]}`)
+    );
+
+  if (!URL.canParse(url)) return false;
 
   const { protocol, host, hostname, port, pathname, search, hash } = new URL(
-    address,
+    url,
   );
 
-  const githubHost = github.host.toLowerCase();
   const remoteHost = protocol === 'ssh:' && port === '22' ? hostname : host;
 
-  if (protocol === 'ssh:' && !scp) {
+  if (protocol === 'ssh:') {
     // Git decodes SSH URI paths without resolving dot segments or stripping query delimiters.
     const ssh = /^ssh:\/\/(?:git@)?([^/]+)(\/.*)$/.exec(url);
 
@@ -199,7 +207,7 @@ export function matchesGitHub(url: string, request: PullRequest): boolean {
   }
 
   return (
-    (protocol === 'https:' || protocol === 'ssh:') &&
+    protocol === 'https:' &&
     !search &&
     !hash &&
     remoteHost.toLowerCase() === githubHost &&
@@ -573,8 +581,8 @@ export async function sharedHeadProblem(
 }
 
 /**
- * the shared lookup read against the local branch it answered for: null once that branch went, why it stays when a
- * newer commit or a symbolic ref keeps it whatever the lookup said, or else the lookup's own answer, failed or not.
+ * returns null for a missing branch or a reason to keep a dangling symbolic ref.
+ * with a readable tip, a changed commit takes precedence only over a failed lookup.
  */
 async function lookupHead(
   git: Git,
@@ -594,14 +602,11 @@ async function lookupHead(
   // one read, so a branch deleted between two reads can't pass for a newer commit
   const tip = await refHead(git, branch);
 
-  // the branch can go while the lookup runs, whatever the lookup then reports. a symbolic ref to a missing target reads
-  // the same
   if (!tip)
     return (await symbolicTarget(git, branch))
       ? `${branch} is a symbolic ref`
       : null;
 
-  // a newer commit keeps the branch whatever the lookup would say
   if (lookup instanceof RetryHeadLookup && tip !== commit)
     return `${branch}'s last commit isn't the one it merged`;
 
