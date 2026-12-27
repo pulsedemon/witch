@@ -225,6 +225,49 @@ process.exit(128);
   assert.deepEqual(await branches(checkout), ['feat/a', 'feat/b', 'main']);
 });
 
+for (const change of ['remote URL', 'upstream source'])
+  test(`a retained sibling keeps its branch and config when its ${change} changes during the open pr lookup`, async () => {
+    const { root, checkout, origin, other, tip } = await baseTrackingMerge();
+    await git(checkout, 'branch', '--set-upstream-to=origin/feat/x');
+    const old = await git(checkout, 'rev-parse', 'main');
+    await git(checkout, 'branch', 'feat/old', 'main');
+    await git(checkout, 'push', '-u', 'origin', 'feat/old');
+    await merge(other, 'feat/x', true);
+    const remap = change === 'upstream source';
+
+    const script = answeringOpenPulls(origin, {
+      'feat/x': 'echo 0',
+      'feat/old': remap
+        ? "git config branch.feat/old.merge refs/heads/feat/new && git config remote.origin.fetch '+refs/heads/feat/new:refs/remotes/origin/feat/old' && echo 0"
+        : 'git remote set-url origin git@github.test:o/fork.git && echo 0',
+    });
+
+    const result = await withGh(root, script, () =>
+      cleanUpMerge(checkout, { ...pullRequest(tip), url }, idle),
+    );
+
+    assert.ok(typeof result === 'object' && result.cleaned);
+
+    assert.match(
+      result.text,
+      remap
+        ? /branch feat\/old stayed: its upstream changed/
+        : /branch feat\/old stayed: its head remote changed/,
+    );
+
+    assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/old'), old);
+
+    assert.equal(
+      await git(checkout, 'config', 'branch.feat/old.remote'),
+      'origin',
+    );
+
+    assert.equal(
+      await git(checkout, 'config', 'branch.feat/old.merge'),
+      remap ? 'refs/heads/feat/new' : 'refs/heads/feat/old',
+    );
+  });
+
 for (const elsewhere of [false, true])
   test(`a retained head and plan survive a remote URL change during the final peer check ${elsewhere ? 'off branch' : 'after switching'}`, async () => {
     const { root, checkout, origin, other, tip } = await baseTrackingMerge();

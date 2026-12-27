@@ -503,7 +503,7 @@ export function goneUpstreams(git: Git, budget = 10_000) {
  * an ancestor of the merged base can still have an open pr against another base, and its remote branch can move after
  * the fetch that set `upstream`.
  */
-export async function canPrune(
+export async function pruneChecks(
   git: Git,
   request: PullRequest,
   remote: BaseTracking,
@@ -511,14 +511,26 @@ export async function canPrune(
   head: string,
   upstream: string,
 ) {
-  if ((await git('rev-parse', '--verify', upstream)) !== head) return false;
+  if ((await git('rev-parse', '--verify', upstream)) !== head) return;
 
   const onGitHub = await gitHubHead(git, request, remote, name);
 
-  return (
-    !onGitHub ||
-    (!onGitHub.open && (onGitHub.tip === null || onGitHub.tip === head))
-  );
+  if (
+    onGitHub &&
+    (onGitHub.open || (onGitHub.tip !== null && onGitHub.tip !== head))
+  )
+    return;
+
+  return {
+    upstream,
+    tip: head,
+    approve: () =>
+      trackingChanged(git, name, {
+        ...remote,
+        merge: `refs/heads/${name}`,
+        upstream,
+      }),
+  };
 }
 
 /** a base-tracking `reason` is null when a lookup saw the local branch gone, which leaves nothing to keep. */
