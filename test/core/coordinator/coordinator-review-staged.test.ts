@@ -447,3 +447,26 @@ test('a review a check repair requests keeps leaving an out-of-target fix to its
 
   assert.doesNotMatch(prompt!, /make that edit/);
 });
+
+test('a later request on a branch carries the blocking findings of its earlier unsettled requests, and the first request carries none', async (t) => {
+  const { h, patch, summary } = await outsideFix(t, 3);
+  await patchReviews(h, patch, 3);
+
+  const [first, second, third] = h.rounds.map(({ brief }) => brief) as [
+    string,
+    string,
+    string,
+  ];
+
+  assert.ok(!first.includes('Blocking findings from'));
+  const finding = `1. plan.md:15: ${summary}`;
+  const [, earlier] = second.split('Blocking findings from');
+  assert.ok(earlier!.includes(`Request 1, round 1 blocking findings:`));
+  assert.ok(earlier!.includes(finding));
+  assert.ok(!earlier!.includes('Request 2,'));
+
+  // the third request sees both earlier requests, in order
+  assert.ok(
+    third.indexOf('Request 1, round 1') < third.indexOf('Request 2, round 1'),
+  );
+});

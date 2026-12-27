@@ -25,36 +25,51 @@ export function copiedTargets(
 /**
  * a round's briefs: the one brief when it fits or no split does, else several that each fit.
  * each copied target is inline in one brief and read from its file in the others. every other target is inline in all.
+ * the earlier requests' section never changes the split: it joins the briefs only when each still fits.
  */
 export function briefParts(
   input: Parameters<typeof brief>[0],
-  copied: readonly string[],
+  copied: readonly string[] = [],
   limit = reviewerInputLimit,
 ): string[] {
-  const whole = brief(input);
+  const { earlier, ...bare } = input;
   const fits = (text: string) => Buffer.byteLength(text) <= limit;
-
-  if (fits(whole) || !copied.length) return [whole];
 
   const pinned = Object.keys(input.texts).filter(
     (file) => !copied.includes(file),
   );
 
-  const shown = (part: readonly string[]) =>
-    brief({ ...input, part: [...pinned, ...part] });
+  const shown = (base: typeof input, part: readonly string[]) =>
+    brief({ ...base, part: [...pinned, ...part] });
 
-  const parts: string[][] = [[]];
+  const whole = brief(bare);
+  let split: string[][] | undefined;
 
-  for (const file of copied) {
-    const current = parts.at(-1)!;
+  if (!fits(whole) && copied.length) {
+    const parts: string[][] = [[]];
 
-    if (current.length && !fits(shown([...current, file]))) parts.push([file]);
-    else current.push(file);
+    for (const file of copied) {
+      const current = parts.at(-1)!;
+
+      if (current.length && !fits(shown(bare, [...current, file])))
+        parts.push([file]);
+      else current.push(file);
+    }
+
+    if (parts.length > 1 && parts.every((part) => fits(shown(bare, part))))
+      split = parts;
   }
 
-  const briefs = parts.map(shown);
+  const build = (base: typeof input) =>
+    split ? split.map((part) => shown(base, part)) : [brief(base)];
 
-  return briefs.length > 1 && briefs.every(fits) ? briefs : [whole];
+  const plain = build(bare);
+
+  if (!earlier) return plain;
+
+  const joined = build(input);
+
+  return joined.every(fits) ? joined : plain;
 }
 
 /** each brief's file and its reviewers, one per route. brief k from 2 adds `-k` to those names; the first brief takes no suffix. */

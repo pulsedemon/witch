@@ -1,0 +1,76 @@
+import assert from 'node:assert/strict';
+import { test } from 'vitest';
+import { EarlierRequests } from '../../../src/core/review/earlier-requests.js';
+import type { Finding } from '../../../src/core/review/review.js';
+
+const finding = (summary: string, line = 1): Finding => ({
+  file: 'plan.md',
+  line,
+  blocking: true,
+  summary,
+  correction: `fix ${summary}`,
+});
+
+test('a request sees earlier requests and their rounds in order, and not its own', () => {
+  const history = new EarlierRequests<string>();
+  const first = history.begin('a');
+  assert.equal(first.section(), undefined);
+  first.blocked(1, [finding('first one'), finding('first two', 2)], []);
+  first.blocked(2, [finding('first verified', 3)], []);
+  const second = history.begin('a');
+  const section = second.section()!;
+  second.blocked(1, [finding('second one')], []);
+
+  const order = [
+    'Request 1, round 1 blocking findings:',
+    '1. plan.md:1: first one',
+    '2. plan.md:2: first two',
+    'Request 1, round 2 blocking findings:',
+    '1. plan.md:3: first verified',
+  ].map((text) => section.indexOf(text));
+
+  assert.ok(order.every((at) => at >= 0));
+
+  assert.deepEqual(
+    order,
+    [...order].sort((a, b) => a - b),
+  );
+
+  assert.ok(!section.includes('second one'));
+  assert.equal(second.section(), section);
+  assert.match(history.begin('a').section()!, /Request 2, round 1 blocking/);
+});
+
+test('a round that only held discovery blockers shows each under its discovery number, and a round with neither is not recorded', () => {
+  const history = new EarlierRequests<string>();
+  const first = history.begin('a');
+  first.blocked(1, [], []);
+  first.blocked(2, [], [{ blocker: 3, finding: finding('held three') }]);
+  const section = history.begin('a').section()!;
+  assert.ok(!section.includes('round 1'));
+  assert.match(section, /Request 1, round 2 blocking findings:\nnone\n/);
+
+  assert.match(
+    section,
+    /Held unresolved by this round:\n```\n3\. plan\.md:1: held three/,
+  );
+});
+
+test('another key sees nothing, and keep drops the rest', () => {
+  const history = new EarlierRequests<string>();
+  history.begin('a').blocked(1, [finding('on a')], []);
+  assert.equal(history.begin('b').section(), undefined);
+  assert.ok(history.begin('a').section()!.includes('on a'));
+  history.keep('b');
+  assert.equal(history.begin('a').section(), undefined);
+});
+
+test('clear drops every key and restarts the request numbers', () => {
+  const history = new EarlierRequests<string>();
+  history.begin('a').blocked(1, [finding('on a')], []);
+  history.clear();
+  const next = history.begin('a');
+  assert.equal(next.section(), undefined);
+  next.blocked(1, [finding('again')], []);
+  assert.match(history.begin('a').section()!, /Request 1, round 1/);
+});
