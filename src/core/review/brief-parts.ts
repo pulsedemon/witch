@@ -63,7 +63,7 @@ export function briefParts(
   const build = (base: typeof input) =>
     split ? split.map((part) => shown(base, part)) : [brief(base)];
 
-  const plain = build(bare);
+  const plain = split ? build(bare) : [whole];
 
   if (!earlier) return plain;
 

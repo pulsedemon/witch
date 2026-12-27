@@ -103,7 +103,7 @@ test('the budget counts bytes, so a round of wide characters goes before the sum
 
 test("another branch's rounds do not use a branch's budget", () => {
   const history = new EarlierRequests<string>();
-  const big = finding('x'.repeat(250_000));
+  const big = finding('x'.repeat(300_000));
   history.begin('a').blocked(1, [big], []);
   history.begin('b').blocked(1, [big], []);
   assert.ok(history.begin('a').section()!.includes('round 1 blocking'));

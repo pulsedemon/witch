@@ -13,7 +13,7 @@ export interface EarlierRequest {
   /** the brief section for the requests before this one, or undefined when none reported a blocker. */
   section(): string | undefined;
 
-  /** records a round that reached a verdict with the blockers it reported and held, none of which means nothing to record. */
+  /** records a round's reported blockers and the discovery blockers it held, including a round a failed reviewer stopped. a round with neither records nothing. */
   blocked(
     round: number,
     findings: readonly Finding[],
