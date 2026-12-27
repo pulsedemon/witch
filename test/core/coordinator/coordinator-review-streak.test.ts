@@ -468,7 +468,7 @@ async function checkReviewWithSuggestion(
 }
 
 test.for(['conflict', 'check'] as const)(
-  "the third blocker stop of a %s repair's reviews ends its review loop with a push and a report in the reply",
+  'the third blocker stop tells the %s repair when to push and what to report in its reply',
   async (kind, t) => {
     const s = await repairSetup(t);
     const continuations: string[] = [];
@@ -512,7 +512,7 @@ test.for(['conflict', 'check'] as const)(
 
     assert.match(
       third,
-      /\n\n3 \/review requests for this repair have stopped on blockers with no settled review between them, so Witch ends the review loop here\. [^\n]* The reviewer reports in that directory carry each finding's blocking flag and, when verification ran, its verdicts\. Together with the declines the review's correction turns recorded in their replies, [^\n]* Commit\. This loop end covers only the repair as this review read it, the fixes to its outstanding blockers and merges of the base without conflict edits\. When the outgoing change holds nothing else, push without another review: [^\n]* When it holds anything else within the repair, such as conflict resolutions from a later merge, [^.]*, as when you can't tell which blockers remain outstanding, this instruction ends no review loop for that push and grants it no exception: request a fresh review of the whole repair in the mode the push review rule selects before pushing, covering every file it edits, the fixes to outstanding blockers and all conflict resolutions included\. An outgoing commit outside the repair, such as one a queued prompt added, still stops this turn with the branch unpushed, as the repair's instruction below says\. [^\n]* List each finding you leave unresolved or decline in your reply with its reason\. [^\n]* link it in the reply\.\n\nWitch started this turn to finish the /,
+      /\n\n3 \/review requests for this repair have stopped on blockers with no settled review between them, so Witch ends the review loop here\. [^\n]* The reviewer reports in that directory carry each finding's blocking flag and, when verification ran, its verdicts\. Together with the declines the review's correction turns recorded in their replies, [^\n]* Commit\. This loop end covers only the repair as this review read it, the fixes to its outstanding blockers and later merges that bring in only changes inherited from the base\. When the outgoing change holds nothing else, push without another review: [^\n]* Commit blocker fixes separately from later base merges\. Any conflict resolution or other edit during such a merge requires fresh review of the whole repair, even if it fixes an outstanding blocker\. When it holds anything else within the repair, including any edit made during a later merge, even in a file that merged cleanly, [^.]*, as when you can't tell which blockers remain outstanding, this instruction ends no review loop for that push and grants it no exception: request a fresh review of the whole repair in the mode the push review rule selects before pushing, covering every file it edits, including all blocker fixes and conflict resolutions\. An outgoing commit outside the repair, such as one a queued prompt added, still stops this turn with the branch unpushed, as the repair's instruction below says\. [^\n]* List each finding you leave unresolved or decline in your reply with its reason\. [^\n]* link it in the reply\.\n\nWitch started this turn to finish the /,
     );
 
     for (const guard of [
@@ -544,14 +544,6 @@ test.for(['conflict', 'check'] as const)(
     assert.match(
       third,
       /If Witch explicitly ends the review loop and its stated exception covers the entire push, follow that instruction without another review\. Otherwise, push only the exact reviewed repair: after committing any later edits, request fresh review of the whole repair and push none of it until the whole repair satisfies the push review rule\./,
-    );
-
-    // a check repair aborts a conflicting merge, so only the conflict continuation says what later resolutions do to the loop end
-    assert.equal(
-      third.includes(
-        ' A merge of main made after that review that adds conflict resolutions is outside that scope, so the push needs a fresh review of the whole repair in the mode the push review rule selects. ',
-      ),
-      kind === 'conflict',
     );
   },
 );

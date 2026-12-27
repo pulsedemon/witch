@@ -598,12 +598,12 @@ test("a branch config that can't be read after the deletion says the branch was 
     withGit(
       root,
       ['config'],
-      failing('config --get-regexp ^branch\\.feat/x\\.'),
+      failing('config --get-regexp ^branch\\.feat/x\\.[^.]+$'),
       () => cleanUpMerge(checkout, pullRequest(tip), idle),
     ),
     {
       message:
-        '#7 merged: stayed on main and deleted branch feat/x, but could not read its config: Command failed: git config --get-regexp ^branch\\.feat/x\\.\nfatal: injected',
+        '#7 merged: stayed on main and deleted branch feat/x, but could not read its config: Command failed: git config --get-regexp ^branch\\.feat/x\\.[^.]+$\nfatal: injected',
     },
   );
 
