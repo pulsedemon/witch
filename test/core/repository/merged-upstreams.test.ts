@@ -866,6 +866,43 @@ for (const leaf of ['topic', 'topic\u2028keep'])
     assert.deepEqual(await readFile(join(logs, 'one', leaf)), before);
   });
 
+test('a sibling that starts sharing the reflog during the config checks keeps the branch', async (t) => {
+  const { root, checkout, tip } = await merged();
+
+  if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
+    t.skip('requires loose reflogs');
+
+  const logs = join(checkout, '.git', 'logs', 'refs', 'heads');
+  await git(checkout, 'branch', 'one/topic', tip);
+  await symlink('one', join(logs, 'two'));
+  const before = await readFile(join(logs, 'one', 'topic'));
+  const digests = join(root, 'digests');
+
+  const kept = await withGit(
+    root,
+    ['--list'],
+    `
+const count = existsSync(${JSON.stringify(digests)}) ? readFileSync(${JSON.stringify(digests)}, 'utf8').length : 0;
+writeFileSync(${JSON.stringify(digests)}, 'x'.repeat(count + 1));
+if (count === 2 && run(['update-ref', 'refs/heads/two/topic', ${JSON.stringify(tip)}]).status !== 0)
+  process.exit(1);
+`,
+    () =>
+      deleteDirectBranch(gitIn(checkout), 'one/topic', tip, {
+        approve: async () => undefined,
+      }),
+  );
+
+  assert.equal(await readFile(digests, 'utf8'), 'xxx');
+  assert.equal(kept, 'it shares a reflog with refs/heads/two/topic');
+  assert.equal(await git(checkout, 'rev-parse', 'one/topic'), tip);
+  assert.equal(await git(checkout, 'rev-parse', 'two/topic'), tip);
+
+  assert.ok(
+    (await readFile(join(logs, 'one', 'topic'))).length > before.length,
+  );
+});
+
 test('reflog parents that expand past the path limit still share their entry', async (t) => {
   const { root, checkout, tip } = await merged();
 

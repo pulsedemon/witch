@@ -345,10 +345,6 @@ export async function deleteDirectBranch(
 
     if (await symbolicTarget(git, branch)) return `${branch} is a symbolic ref`;
 
-    const owner = await sharedReflog(git, ref);
-
-    if (owner) return `it shares a reflog with ${owner}`;
-
     const changed = 'Git config changed while its deletion was checked';
 
     const before =
@@ -382,7 +378,10 @@ export async function deleteDirectBranch(
     if (await branchHeld(git, branch))
       throw new Error(`branch ${branch} is held by a worktree`);
 
-    return undefined;
+    // last, so a sibling created during the checks above is still seen
+    const owner = await sharedReflog(git, ref);
+
+    return owner && `it shares a reflog with ${owner}`;
   };
 
   let kept: string | undefined;
@@ -401,7 +400,11 @@ export async function deleteDirectBranch(
 
         return true;
       },
-      base ? { message: `witch: prune merged ${branch}` } : undefined,
+      {
+        ...(base && { message: `witch: prune merged ${branch}` }),
+        // the reflog scan and the repeated config and worktree checks all run while Git waits to commit
+        timeout: 120_000,
+      },
     );
   } finally {
     // a failed update-ref can return while the checks are still running

@@ -1394,7 +1394,7 @@ export async function transactRefs(
   git: Git,
   commands: string[],
   approve: () => Promise<boolean>,
-  options?: { message: string; args?: string[] },
+  options?: { message?: string; args?: string[]; timeout?: number },
 ): Promise<boolean> {
   let approved = false;
 
@@ -1403,12 +1403,12 @@ export async function transactRefs(
     [
       ...(options?.args ?? []),
       'update-ref',
-      ...(options ? ['-m', options.message] : []),
+      ...(options?.message ? ['-m', options.message] : []),
       '--stdin',
     ],
     {
       cwd: git.cwd,
-      timeout: 60_000,
+      timeout: options?.timeout ?? 60_000,
       env: {
         ...process.env,
         ...(options?.args && {
