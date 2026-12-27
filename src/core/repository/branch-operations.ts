@@ -50,24 +50,6 @@ export async function branchInOperation(
   return false;
 }
 
-/** whether any worktree's HEAD file names `ref`; read directly, so it is quicker than `worktreeNames`. */
-export async function headNames(common: string, ref: string) {
-  const worktrees = join(common, 'worktrees');
-
-  const heads = [
-    join(common, 'HEAD'),
-    ...((await unlessGone(readdir(worktrees))) ?? []).map((entry) =>
-      join(worktrees, entry, 'HEAD'),
-    ),
-  ];
-
-  for (const head of heads)
-    if ((await unlessGone(readFile(head, 'utf8')))?.trim() === `ref: ${ref}`)
-      return true;
-
-  return false;
-}
-
 /** whether a worktree's HEAD names `ref`, which Git still lists for an unborn HEAD once the ref is gone. */
 export async function worktreeNames(git: Git, ref: string): Promise<boolean> {
   try {

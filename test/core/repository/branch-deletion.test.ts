@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { appendFile, chmod, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
+import { onTestFinished, test, vi } from 'vitest';
 import { deleteDirectBranch } from '../../../src/core/repository/branch-deletion.js';
 import { gitIn } from '../../../src/core/repository/checkout-git.js';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
@@ -110,35 +110,46 @@ test('a branch a linked worktree checks out during approval stays', async () => 
   assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
 });
 
-test('a branch a linked worktree checks out during the final config read stays', async () => {
-  const { root, checkout, tip } = await merged();
-  await git(checkout, 'switch', 'main');
-  const linked = join(root, 'linked');
-  await git(checkout, 'worktree', 'add', '--detach', linked, tip);
-  const listed = join(root, 'listed');
+for (const format of ['files', 'reftable'] as const)
+  test(`a branch a linked worktree checks out during the final config read stays with ${format} refs`, async (t) => {
+    if (format === 'reftable') vi.stubEnv('GIT_DEFAULT_REF_FORMAT', 'reftable');
 
-  await assert.rejects(
-    withGit(
-      root,
-      ['--list'],
-      `
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+
+    const { root, checkout, tip } = await merged({});
+
+    if ((await git(checkout, 'rev-parse', '--show-ref-format')) !== format)
+      t.skip(`requires ${format} support`);
+
+    await git(checkout, 'switch', 'main');
+    const linked = join(root, 'linked');
+    await git(checkout, 'worktree', 'add', '--detach', linked, tip);
+    const listed = join(root, 'listed');
+
+    await assert.rejects(
+      withGit(
+        root,
+        ['--list'],
+        `
 const count = existsSync(${JSON.stringify(listed)}) ? readFileSync(${JSON.stringify(listed)}, 'utf8').length : 0;
 if (count === 2 && run(['-C', ${JSON.stringify(linked)}, 'symbolic-ref', 'HEAD', 'refs/heads/feat/x']).status !== 0)
   process.exit(1);
 writeFileSync(${JSON.stringify(listed)}, 'x'.repeat(count + 1));
 `,
-      () =>
-        deleteDirectBranch(gitIn(checkout), 'feat/x', tip, {
-          upstream: 'refs/remotes/origin/feat/x',
-          tip,
-        }),
-    ),
-    /branch feat\/x is held by a worktree/,
-  );
+        () =>
+          deleteDirectBranch(gitIn(checkout), 'feat/x', tip, {
+            upstream: 'refs/remotes/origin/feat/x',
+            tip,
+          }),
+      ),
+      /branch feat\/x is held by a worktree/,
+    );
 
-  assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
-  assert.equal(await readFile(listed, 'utf8'), 'xxx');
-});
+    assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+    assert.equal(await readFile(listed, 'utf8'), 'xxx');
+  });
 
 for (const change of ['tracking', 'worktree'] as const)
   test(`cleanup keeps a branch whose ${change} changes during the prepared worktree scan`, async () => {
@@ -162,7 +173,8 @@ for (const change of ['tracking', 'worktree'] as const)
       root,
       [format],
       `
-if (args[2] === ${JSON.stringify(ref)} && existsSync('.git/refs/heads/feat/x.lock')) {
+if (args[2] === ${JSON.stringify(ref)} && existsSync('.git/refs/heads/feat/x.lock') && !existsSync(${JSON.stringify(join(root, 'scanned'))})) {
+  writeFileSync(${JSON.stringify(join(root, 'scanned'))}, '');
   const scan = run(args, 'pipe');
   if (scan.status !== 0 || scan.stdout.toString() !== ${JSON.stringify(ref + '\t\n')}) process.exit(1);
   if (run(${JSON.stringify(action)}, 'pipe').status !== 0) process.exit(1);
@@ -211,7 +223,7 @@ test('a rebase that starts during the final config read keeps the branch', async
 const count = existsSync(${JSON.stringify(listed)}) ? readFileSync(${JSON.stringify(listed)}, 'utf8').length : 0;
 if (count === 2) {
   require('node:fs').mkdirSync('.git/worktrees/linked/rebase-merge', { recursive: true });
-  writeFileSync('.git/worktrees/linked/rebase-merge/update-refs', 'refs/heads/feat/x\\n0\\n0\\n');
+  writeFileSync('.git/worktrees/linked/rebase-merge/update-refs', 'refs/heads/feat/x\\n' + ${JSON.stringify(tip)} + '\\n' + '0'.repeat(40) + '\\n');
 }
 writeFileSync(${JSON.stringify(listed)}, 'x'.repeat(count + 1));
 `,

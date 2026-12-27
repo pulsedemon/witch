@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { branchInOperation, headNames } from './branch-operations.js';
 import {
   branchHeld,
   checkObjectId,
@@ -138,19 +137,10 @@ export async function deleteDirectBranch(
     if (await branchHeld(git, branch))
       throw new Error(`branch ${branch} is held by a worktree`);
 
-    // HEAD files and operation markers are read last, since they are quick and the digest read is not.
-    const common = await git(
-      'rev-parse',
-      '--path-format=absolute',
-      '--git-common-dir',
-    );
-
+    // each unlocked state is rechecked across the other's read. only the last `branchHeld` read is unguarded.
     if (await configChanged()) return changed;
 
-    if (
-      (await headNames(common, ref)) ||
-      (await branchInOperation(common, branch))
-    )
+    if (await branchHeld(git, branch))
       throw new Error(`branch ${branch} is held by a worktree`);
 
     return undefined;
