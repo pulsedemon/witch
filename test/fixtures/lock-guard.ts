@@ -3,24 +3,23 @@ import { execFile, type ChildProcess } from 'node:child_process';
 import { subscribe, unsubscribe } from 'node:diagnostics_channel';
 import { rm } from 'node:fs/promises';
 import { promisify } from 'node:util';
-import { running } from '../../src/agents/shutdown.js';
-import { orphanLauncher } from '../../src/core/repository/lock-guard.js';
+import {
+  holdIndex,
+  orphanLauncher,
+} from '../../src/core/repository/lock-guard.js';
 import { quote } from '../../src/shell.js';
 import { killFixtureGroup } from './shell-gate.js';
 
 /**
  * EOF on an inherited pipe can precede the lock's final close. watch the guard itself, even after a release.
- * the lock guard is not Witch's child: the launcher it spawned has exited, so the fixture reads its pid from descriptor 3,
- * signals that pid and waits for its kernel exit. any other guard is the spawned process itself.
+ * the guard reports its pid separately from its launcher.
  */
 export function watchGuard(
   cwd: string,
   matches = (child: ChildProcess) => child.spawnargs[2] === orphanLauncher,
 ) {
   let guard: ChildProcess | undefined;
-  let launched = false;
   let gone = false;
-  const exit = Promise.withResolvers<void>();
   const pid = Promise.withResolvers<number>();
   const closed = Promise.withResolvers<void>();
   // a teardown that never needs the pid must not fail on its rejection
@@ -36,14 +35,6 @@ export function watchGuard(
 
     unsubscribe('tracing:child_process.spawn:start', observe);
     guard = child;
-    launched = child.spawnargs[2] === orphanLauncher;
-
-    if (!launched) {
-      // a descendant outside the group can keep the output pipes open after the guard exits.
-      child.once('exit', () => exit.resolve());
-
-      return;
-    }
 
     // a launcher that fails to spawn emits error and never spawn
     child.once('error', (error) => {
@@ -53,7 +44,7 @@ export function watchGuard(
 
     // the stream exists once the child has spawned, before any read
     child.once('spawn', () => {
-      const report = child.stdio[3]!;
+      const report = child.stdio[child.spawnargs[2] === holdIndex ? 4 : 3]!;
       let text = '';
 
       report.on('data', (chunk: Buffer | string) => {
@@ -79,13 +70,6 @@ export function watchGuard(
   };
 
   const exited = async () => {
-    if (!launched) {
-      // releasing the caller unrefs the guard. keep the test alive through its exit.
-      child().ref();
-
-      return exit.promise;
-    }
-
     const group = child().pid!;
     const guardPid = await pid.promise;
     await closed.promise;
@@ -95,12 +79,9 @@ export function watchGuard(
 
   return {
     child,
-    /** the guard's own pid, which is the spawned process's only when it is no launcher's child. */
-    pid: () => (launched ? pid.promise : Promise.resolve(child().pid!)),
+    pid: () => pid.promise,
     async kill(signal: NodeJS.Signals) {
-      return launched
-        ? process.kill(await pid.promise, signal)
-        : child().kill(signal);
+      return process.kill(await pid.promise, signal);
     },
     exited,
     async close() {
@@ -108,17 +89,9 @@ export function watchGuard(
 
       if (!guard?.pid) return;
 
-      if (launched) {
-        // the launcher is gone, so killing its group is how the guard and the command's members end
-        if (!gone) await killFixtureGroup(guard);
+      if (!gone) await killFixtureGroup(guard);
 
-        await exited().catch(() => {});
-      } else {
-        if (running(guard)) await killFixtureGroup(guard);
-
-        await exited();
-      }
-
+      await exited().catch(() => {});
       guard.stdout?.destroy();
       guard.stderr?.destroy();
     },

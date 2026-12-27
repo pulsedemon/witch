@@ -24,6 +24,7 @@ import {
   continuationInstruction,
   reviewInput,
   reviewReport,
+  stoppedOnOrdinaryBlockers,
   type ReviewContinuation,
 } from './review/review-continuation.js';
 import {
@@ -316,6 +317,15 @@ export class TurnRunner {
           parked = true;
 
           return { exhausted, started };
+        } else if (
+          result?.status === 'completed' &&
+          stoppedOnOrdinaryBlockers(continuation, owner) &&
+          !pending &&
+          !owner.pending()
+        ) {
+          this.host.notice(
+            'Review stopped on blockers. No further /review is pending. If work remains and the follow-up gave no next step, ask Witch to resume from the blocker report.',
+          );
         }
       }
 

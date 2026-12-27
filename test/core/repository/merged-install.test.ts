@@ -187,11 +187,16 @@ test('the index guard removes the snapshot if its reader exits before the announ
   await guard.exited();
 
   // replay the guard with no reader from the first write, without racing its startup.
-  await execute(
+  const { stdout } = await execute(
     '/usr/bin/perl',
     [
       '-e',
-      `pipe(my $read, my $write) or die $!;
+      `use Fcntl qw(F_SETFD);
+open my $input, '<', '/dev/null' or die $!;
+open my $report, '>&', STDOUT or die $!;
+die 'unexpected descriptor' unless fileno($input) == 3 && fileno($report) == 4;
+fcntl($_, F_SETFD, 0) or die $! for ($input, $report);
+pipe(my $read, my $write) or die $!;
 close $read;
 open STDOUT, '>&', $write or die $!;
 exec @ARGV or die $!;`,
@@ -199,6 +204,8 @@ exec @ARGV or die $!;`,
     ],
     { cwd: install, signal: t.signal },
   );
+
+  assert.match(stdout, /^result 0$/m);
 
   assert.deepEqual(
     (await readdir(install)).filter((name) => name.startsWith('dist.source-')),

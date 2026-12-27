@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import type { Socket } from 'node:net';
+import { trackRestartChild } from '../../restart-children.js';
 import { signalGroup } from '../shutdown.js';
 
 /** the output Witch keeps of a command, as Codex keeps 1 MiB of its own. */
@@ -40,6 +41,8 @@ export function runShell(
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+
+    trackRestartChild(child, 'Claude user shell');
 
     if (child.pid) options.onSpawn?.(child.pid);
 

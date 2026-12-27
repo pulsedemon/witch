@@ -13,11 +13,13 @@ import {
 import type { FileHandle } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import type { Duplex, Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { joinStops, signalGroup, stopOptions } from '../../agents/shutdown.js';
 import { aborted, errorMessage, Refusal } from '../../errors.js';
 import { tryOpenLocked } from '../../persistence/lock.js';
 import { unlessGone } from '../../persistence/json.js';
+import { trackRestartChild } from '../../restart-children.js';
 import { quote } from '../../shell.js';
 import { escapeRegExp } from '../../regexp.js';
 import { configEnv, gitEnv, parseStatus, statusArgs } from './repository.js';
@@ -904,6 +906,13 @@ async function advanceCheckout(
 type BuildGuard = NonNullable<Parameters<Run>[2]['checkout']>;
 
 /** the guard inherits Git's input. EOF aborts the transaction only after the last build member exits. */
+/** a null code means the guard closed its report without a result, as when it died before running Git. */
+function guardFailure(code: number | null, diagnostic: string) {
+  const outcome = code === null ? 'ended without a result' : `exited ${code}`;
+
+  return `Git checkout guard ${outcome}: ${diagnostic.trim()}`;
+}
+
 export async function guardBuild(
   git: Git,
   base: string,
@@ -932,13 +941,28 @@ export async function guardBuild(
       cwd: git.cwd,
       env: { ...env, LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0' },
       detached: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
+      // node closes a child's stdin when the launcher exits, even when git still needs it.
+      stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
     },
   );
 
+  trackRestartChild(child, 'index guard launcher');
+  const input = child.stdio[3] as Duplex;
+  const report = child.stdio[4] as Readable;
+  const reports = createInterface({ input: report });
+  let reporting = true;
+  reports.once('close', () => (reporting = false));
+  let result: number | undefined;
+
+  reports.on('line', (line) => {
+    const status = /^result (\d+)$/.exec(line);
+
+    if (status) result = Number(status[1]);
+  });
+
   let diagnostic = '';
 
-  child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+  child.stderr!.setEncoding('utf8').on('data', (chunk: string) => {
     diagnostic += chunk;
   });
 
@@ -949,9 +973,9 @@ export async function guardBuild(
   } = Promise.withResolvers<number | null>();
 
   child.once('error', reject);
-  child.once('close', exited);
+  child.once('close', (code) => exited(result ?? (code === 0 ? null : code)));
   void closed.catch(() => {});
-  const lines = createInterface({ input: child.stdout });
+  const lines = createInterface({ input: child.stdout! });
   // closing the reader releases preparation. only the build callback can give up Git's input while staging.
   let deadline = Infinity;
   let expiry: ReturnType<typeof setTimeout> | undefined;
@@ -988,13 +1012,13 @@ export async function guardBuild(
   git.signal?.addEventListener('abort', arm, { once: true });
   closing?.addEventListener('abort', arm, { once: true });
   arm();
-  child.stdin.on('error', () => {});
-  const guard: BuildGuard = { input: child.stdin };
+  input.on('error', () => {});
+  const guard: BuildGuard = { input };
 
   const stop = () => {
-    child.stdin.destroy();
+    input.destroy();
 
-    if (child.pid && child.exitCode === null && child.signalCode === null)
+    if (child.pid && result === undefined && reporting)
       signalGroup(child.pid, 'SIGTERM');
   };
 
@@ -1014,7 +1038,7 @@ export async function guardBuild(
   };
 
   try {
-    child.stdin.write(`start\nupdate HEAD ${head} ${head}\nprepare\n`);
+    input.write(`start\nupdate HEAD ${head} ${head}\nprepare\n`);
     let snapshot: string | undefined;
 
     for await (const line of lines) {
@@ -1058,21 +1082,19 @@ export async function guardBuild(
 
     if (refBusy(code, diagnostic)) return 'busy';
 
-    throw new Error(`Git checkout guard exited ${code}: ${diagnostic.trim()}`);
+    throw new Error(guardFailure(code, diagnostic));
   } finally {
     finishPreparation();
     lines.close();
 
-    if (expired && building) void building.then(() => child.stdin.destroy());
-    else child.stdin.destroy();
+    if (expired && building) void building.then(() => input.destroy());
+    else input.destroy();
 
     try {
       if (!guard.released)
         await closed.then((code) => {
           if (prepared && code !== 0 && !git.signal?.aborted)
-            throw new Error(
-              `Git checkout guard exited ${code}: ${diagnostic.trim()}`,
-            );
+            throw new Error(guardFailure(code, diagnostic));
         });
     } finally {
       clearTimeout(expiry);
@@ -1080,8 +1102,9 @@ export async function guardBuild(
       closing?.removeEventListener('abort', arm);
 
       if (guard.released || expired) {
-        child.stdout.destroy();
-        child.stderr.destroy();
+        child.stdout!.destroy();
+        child.stderr!.destroy();
+        report.destroy();
         child.unref();
       }
     }

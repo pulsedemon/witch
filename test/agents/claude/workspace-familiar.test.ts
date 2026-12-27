@@ -3,6 +3,10 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
 import { FamiliarLaunches } from '../../../src/core/familiar-launches.js';
+import { startWorkspaceFamiliar } from '../../../src/agents/claude/workspace-familiar.js';
+import { reapRestartChildren } from '../../../src/restart-children.js';
+import { quote } from '../../../src/shell.js';
+import { shellGate } from '../../fixtures/shell-gate.js';
 import { scratch } from '../../fixtures/scratch.js';
 
 for (const [kind, reason] of [
@@ -76,3 +80,48 @@ for (const [kind, reason] of [
     assert.equal(launches.running, false);
   });
 }
+
+test('restart waits for a live Claude workspace familiar to exit', async (t) => {
+  const cwd = await scratch('witch-workspace-restart-');
+  const gate = await shellGate(cwd);
+  t.onTestFinished(gate.close);
+  const executable = join(cwd, 'claude.sh');
+
+  const init = {
+    type: 'system',
+    subtype: 'init',
+    cwd,
+    model: 'fixture',
+    tools: ['Read', 'Write'],
+    mcp_servers: [],
+    permissionMode: 'dontAsk',
+    session_id: 'worker',
+  };
+
+  await writeFile(
+    executable,
+    `#!/bin/sh
+printf '%s\n' ${quote(JSON.stringify(init))}
+read -r answer < go
+`,
+    { mode: 0o700 },
+  );
+
+  const familiar = await startWorkspaceFamiliar(
+    executable,
+    cwd,
+    'Read the fixture.',
+    () => {},
+    () => {},
+    { model: 'fixture' },
+    [],
+    (error) => assert.fail(String(error)),
+  );
+
+  gate.onSpawn(familiar.group);
+  await familiar.ready;
+  await assert.rejects(reapRestartChildren(1), /Claude workspace familiar/);
+  gate.release();
+  await reapRestartChildren();
+  await familiar.finished;
+});
