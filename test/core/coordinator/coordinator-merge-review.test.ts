@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { applyPatch, parsePatch, reversePatch } from 'diff';
 import { test, vi, type TestContext } from 'vitest';
 import { RepositoryWatch } from '../../../src/core/repository/repository.js';
 import type { ReviewBatch } from '../../../src/core/review/feedback-receipts.js';
@@ -22,7 +23,6 @@ const turn = 'push the fix';
 const note = 'export const note = "fixed";\n';
 const targets = `${file} note.js`;
 
-/** a fix in its own file, then a hand-made merge of `base` resolved in `ratio.js`, with the inputs the push rule's steps build. */
 async function push(t: TestContext, baseDivisor = '0 + 0') {
   const m = await branches(t, source('main', baseDivisor));
   await m.write('note.js', note);
@@ -182,6 +182,135 @@ test('the same push blocks when the merge turns a safe base value into the defec
 
   assert.match(result, /the blockers were not applied/);
   assert.doesNotMatch(result, /Inherited from the merged base/);
+});
+
+test('both passes recover a fix the merge discarded even when the patch exceeds the limit', async (t) => {
+  const m = await branches(t, source('main', '0 + 0'), true);
+  await m.at('switch', 'base');
+
+  await m.write(
+    'helper.js',
+    (await m.at('show', 'HEAD:helper.js')).replace(
+      'scale = 3;',
+      'scale = 4;\nexport const broken = 1 / 0;',
+    ),
+  );
+
+  const base = await m.commit('change the scale and add a broken export');
+  await m.at('switch', 'feat/x');
+  const fixed = source('fixed', '4');
+  await m.write(file, fixed);
+  const fix = await m.commit('fix the divisor');
+  await assert.rejects(m.at('merge', '--no-edit', 'base'), { code: 1 });
+  await m.write(file, merged);
+  const tip = await m.commit('drop the fix');
+  const outgoingPatch = await m.patch(m.published, tip);
+
+  const repairContext =
+    (await m.compare('first-parent', m.published, fix)) +
+    (await m.compare('first-parent', fix, tip)) +
+    (await m.compare('merged-base', base, tip));
+
+  assert.ok(Buffer.byteLength(outgoingPatch) > 512 * 1024);
+  assert.ok(Buffer.byteLength(repairContext) < 512 * 1024);
+  const gh = github(t, m);
+  const corrected = source('both', '4');
+
+  const { rounds, corrections, result, prompt } = await review(
+    { ...m, prefix: turn, tip, outgoingPatch, repairContext },
+    (_, round) =>
+      round === 1
+        ? {
+            findings: [
+              {
+                ...inherited,
+                line: 0,
+                summary: 'helper.js:3 divides by zero',
+                inherited: 'the base adds broken without any branch input',
+              },
+              {
+                file,
+                line: 6,
+                blocking: true,
+                summary: 'merge dropped divisor 4',
+                correction: 'restore 4',
+              },
+            ],
+          }
+        : {
+            findings: [],
+            verdicts: [
+              { blocker: 1, verdict: 'resolved', evidence: 'divisor restored' },
+            ],
+          },
+    { outgoingPatch: null, correct: corrected },
+  );
+
+  assert.equal(rounds.length, 2);
+
+  for (const { brief, prepared } of rounds) {
+    assert.ok(brief.includes(repairContext));
+    assert.doesNotMatch(brief, /Outgoing patch supplied/);
+
+    assert.match(
+      brief,
+      /For intermediate version reconstruction only, read the exact blob from the staged file/,
+    );
+
+    assert.match(
+      brief,
+      /Review each intermediate target version .*Reverse the later first-parent diffs, newest first/,
+    );
+
+    assert.match(
+      brief,
+      /intermediate or inherited finding without a current target line, use line 0 of the first target/,
+    );
+
+    const diff = new RegExp(
+      `^first-parent ${fix} ${tip}\\n([\\s\\S]+?)^merged-base `,
+      'm',
+    ).exec(brief)?.[1];
+
+    assert.ok(diff);
+    const patch = parsePatch(diff).find((p) => p.newFileName === `b/${file}`);
+    assert.ok(patch);
+    assert.equal(prepared, merged);
+    assert.equal(applyPatch(prepared, reversePatch(patch)), fixed);
+  }
+
+  assert.deepEqual(gh.compared(), [`repos/o/r/compare/${base}...heads/base`]);
+
+  assert.match(
+    corrections[0]!.familiarReports!.join('\n'),
+    /merge dropped divisor 4/,
+  );
+
+  assert.match(
+    result,
+    /Inherited from the merged base: .*helper.js:3 divides by zero/,
+  );
+
+  assert.match(result, /settled: round 2/);
+  assert.ok(prompt.includes(`outside the targets from commit ${tip}.`));
+
+  assert.deepEqual(reviewedDigests(prompt, 'checkout'), {
+    [file]: createHash('sha256').update(corrected).digest('hex'),
+  });
+});
+
+test('a push without a patch needs the comparison from the published head', async (t) => {
+  const m = await push(t);
+  const gh = github(t, m);
+
+  const { rounds, result } = await review(m, none, {
+    files: targets,
+    outgoingPatch: null,
+  });
+
+  assert.deepEqual(rounds, []);
+  assert.match(result, /comparison is missing or out of order/);
+  assert.deepEqual(gh.views(), []);
 });
 
 test('a push that merges two tips of its base is reviewed on GitHub confirming the later one', async (t) => {
@@ -398,7 +527,7 @@ test("a checkout that left the pull request's branch before Witch read the switc
   );
 });
 
-test('admission binds a push only on its claimed branch with a read, live reads and both inputs, outside feedback turns and ! commands', async (t) => {
+test('admission binds a push only on its claimed branch with a read, live reads and complete comparisons, outside feedback turns and ! commands', async (t) => {
   const m = await push(t);
   const { s } = m;
   const binding = await s.x.binding();
@@ -436,7 +565,6 @@ test('admission binds a push only on its claimed branch with a read, live reads 
     s.observe(repositoryRead());
     refusals.read = await request();
     s.observe(read);
-    refusals.outgoing = await request({ outgoingPatch: undefined });
     refusals.context = await request({ repairContext: undefined });
 
     const feedback = vi
@@ -463,7 +591,6 @@ test('admission binds a push only on its claimed branch with a read, live reads 
     'live',
     'branch',
     'read',
-    'outgoing',
     'context',
     'feedback',
   ]);
