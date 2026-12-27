@@ -185,3 +185,18 @@ for (const tag of ['refs/remotes/origin/feat', 'refs/remotes/origin/feat/x'])
 
     assert.equal(await git(checkout, 'branch', '--list', 'feat/x'), '');
   });
+
+test('a branch whose upstream is gone goes beside a loose parent ref that differs in case', async () => {
+  const { checkout, tip } = await merged();
+  await git(checkout, 'switch', 'main');
+  const upstream = 'refs/remotes/origin/feat/x';
+  await git(checkout, 'update-ref', '-d', upstream);
+  await git(checkout, 'update-ref', 'refs/remotes/origin/Feat', 'main');
+
+  assert.equal(
+    await deleteDirectBranch(gitIn(checkout), 'feat/x', tip, { upstream }),
+    undefined,
+  );
+
+  assert.equal(await git(checkout, 'branch', '--list', 'feat/x'), '');
+});

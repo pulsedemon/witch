@@ -36,21 +36,14 @@ async function configDigest(git: Git): Promise<string> {
 }
 
 /**
- * the ref's object, or '' when it's absent. `rev-parse` would also resolve a tag named like the full ref. the pattern
- * matches the ref and its descendants, and the ref sorts first.
+ * whether the ref exists. `show-ref --verify` opens it by path, as the deletion's transaction will, so a loose ref that
+ * differs in case on a case-insensitive filesystem still counts. `rev-parse` would also resolve a tag named like it.
  */
-async function exactRef(git: Git, ref: string) {
-  const [name, oid] = (
-    await git(
-      'for-each-ref',
-      '--count=1',
-      '--format=%(refname)%09%(objectname)',
-      ref,
-    )
-  ).split('\t');
-
-  return name === ref ? oid! : '';
-}
+const refExists = (git: Git, ref: string) =>
+  unlessExit1(
+    git('show-ref', '--verify', '--quiet', ref).then(() => true),
+    false,
+  );
 
 async function conflictingRef(git: Git, upstream: string) {
   for (
@@ -59,9 +52,12 @@ async function conflictingRef(git: Git, upstream: string) {
     end = upstream.lastIndexOf('/', end - 1)
   ) {
     const parent = upstream.slice(0, end);
-    const oid = await exactRef(git, parent);
 
-    if (oid) return [parent, oid] as const;
+    if (await refExists(git, parent))
+      return [
+        parent,
+        await git('show-ref', '--verify', '--hash', parent),
+      ] as const;
   }
 
   const descendant = await git(
@@ -122,7 +118,7 @@ export async function deleteDirectBranch(
       upstream &&
       ((await git('for-each-ref', '--format=%(upstream)', ref)) !== upstream ||
         (await unlessExit1(git('symbolic-ref', '--quiet', upstream), '')) ||
-        (!tip && (await exactRef(git, upstream))))
+        (!tip && (await refExists(git, upstream))))
     )
       return 'its upstream changed';
 
