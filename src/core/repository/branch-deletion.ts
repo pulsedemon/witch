@@ -1,8 +1,17 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  realpath,
+  rm,
+  stat,
+} from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import { createInterface } from 'node:readline';
+import { StringDecoder } from 'node:string_decoder';
+import type { Readable } from 'node:stream';
 import { gone } from '../../persistence/json.js';
 import {
   branchHeld,
@@ -123,10 +132,31 @@ const reachable = <T>(read: Promise<T>) =>
     throw error;
   });
 
+const identity = async (path: string) => {
+  const found = await reachable(stat(path, { bigint: true }));
+
+  return found && `${found.dev}:${found.ino}`;
+};
+
+/** Git's LF-delimited records; `readline` also splits at U+2028 and U+2029, which refnames may hold. */
+async function* records(output: Readable) {
+  const decoder = new StringDecoder('utf8');
+  let rest = '';
+
+  for await (const chunk of output) {
+    const lines = (rest + decoder.write(chunk as Buffer)).split('\n');
+    rest = lines.pop()!;
+    yield* lines;
+  }
+
+  rest += decoder.end();
+
+  if (rest) yield rest;
+}
+
 /**
  * the branch whose loose reflog is the directory entry Git unlinks for `ref`, through a case-insensitive name or a
- * symlinked parent. macOS `realpath` returns the stored spelling, so a case alias resolves to the same path while
- * separate hard links keep their own.
+ * symlinked parent. separate hard links to that entry's inode keep their own entries, so they don't count.
  */
 async function sharedReflog(git: Git, ref: string) {
   const common = await git(
@@ -141,10 +171,35 @@ async function sharedReflog(git: Git, ref: string) {
 
   if (!entry) return;
 
-  const parent = await realpath(dirname(path));
-  // hard links share an inode, and a symlink's own name can't be resolved without following it
-  const linked = entry.nlink > 1 && !entry.isSymbolicLink();
+  // firmlinks give one directory two canonical paths, so parents compare by identity
+  const parent = await identity(dirname(path));
   const parents = new Map<string, Promise<string | undefined>>();
+  let listed: Promise<Set<string> | undefined> | undefined;
+
+  /** whether `other` is a separate hard link. when that can't be settled, the entry counts as shared. */
+  const separate = async (other: string) => {
+    if (entry.nlink === 1n) return false;
+
+    // macOS `realpath` returns the stored spelling, so a case alias resolves to the same path
+    if (!entry.isSymbolicLink()) {
+      const [mine, theirs] = await Promise.all(
+        [path, other].map((link) => reachable(realpath(link))),
+      );
+
+      return !!mine && !!theirs && mine !== theirs;
+    }
+
+    // a symlink's stored name can only be read from its directory
+    listed ??= reachable(readdir(dirname(path))).then(
+      (names) => names && new Set(names),
+    );
+
+    const names = await listed;
+    const [mine, theirs] = [basename(path), basename(other)];
+
+    return !!names && mine !== theirs && names.has(mine) && names.has(theirs);
+  };
+
   const args = ['for-each-ref', '--format=%(refname)', 'refs/heads/'];
 
   const read = streamCommand('git', args, {
@@ -157,23 +212,22 @@ async function sharedReflog(git: Git, ref: string) {
   read.input.end();
 
   try {
-    for await (const head of createInterface({ input: read.output })) {
+    for await (const head of records(read.output)) {
       if (head === ref) continue;
 
-      const directory = dirname(join(logs, head));
+      const other = join(logs, head);
+      const directory = dirname(other);
 
-      if (!parents.has(directory))
-        parents.set(directory, reachable(realpath(directory)));
+      if (!parents.has(directory)) parents.set(directory, identity(directory));
 
       if ((await parents.get(directory)) !== parent) continue;
 
-      const other = join(parent, basename(head));
       const found = await reachable(lstat(other, { bigint: true }));
 
       if (
         found?.dev === entry.dev &&
         found.ino === entry.ino &&
-        (!linked || (await realpath(path)) === (await realpath(other)))
+        !(await separate(other))
       )
         return head;
     }

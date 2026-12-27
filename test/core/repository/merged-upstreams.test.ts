@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import {
   chmod,
   link,
+  lstat,
+  mkdir,
   readFile,
   realpath,
   rename,
@@ -34,7 +36,10 @@ import {
 } from '../../fixtures/merged.js';
 import { git } from '../../fixtures/git.js';
 import { exists, written } from '../../fixtures/within.js';
-import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
+import {
+  configureGitEnvironment,
+  execute,
+} from '../../fixtures/merged-environment.js';
 
 configureGitEnvironment();
 
@@ -839,15 +844,65 @@ if (args.includes('refs/heads/')) {
   assert.equal(await git(checkout, 'branch', '--list', 'drop'), '');
 });
 
-test('a symlinked reflog directory keeps the branch whose log it shares', async (t) => {
-  const { checkout, tip } = await merged();
+for (const leaf of ['topic', 'topic\u2028keep'])
+  test(`a symlinked reflog directory keeps the branch whose log it shares as ${JSON.stringify(leaf)}`, async (t) => {
+    const { checkout, tip } = await merged();
+
+    if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
+      t.skip('requires loose reflogs');
+
+    const logs = join(checkout, '.git', 'logs', 'refs', 'heads');
+    await git(checkout, 'branch', `one/${leaf}`, tip);
+    await symlink('one', join(logs, 'two'));
+    await git(checkout, 'branch', `two/${leaf}`, tip);
+    const before = await readFile(join(logs, 'one', leaf));
+
+    assert.equal(
+      await deleteDirectBranch(gitIn(checkout), `two/${leaf}`, tip),
+      `it shares a reflog with refs/heads/one/${leaf}`,
+    );
+
+    assert.equal(await git(checkout, 'rev-parse', `two/${leaf}`), tip);
+    assert.deepEqual(await readFile(join(logs, 'one', leaf)), before);
+  });
+
+test('reflog parents that expand past the path limit still share their entry', async (t) => {
+  const { root, checkout, tip } = await merged();
 
   if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
     t.skip('requires loose reflogs');
 
+  // the expanded parent fits macOS PATH_MAX of 1,024, but not with `/topic` appended
+  const deep = join(root, 'deep');
+  const available = 1018 - Buffer.byteLength(deep) - 1;
+  const count = Math.ceil((available + 1) / 201);
+  const letters = available - (count - 1);
+
+  const target = join(
+    deep,
+    ...Array.from({ length: count }, (_, i) =>
+      'd'.repeat(Math.floor(letters / count) + (i < letters % count ? 1 : 0)),
+    ),
+  );
+
+  assert.equal(Buffer.byteLength(target), 1018);
+  await mkdir(target, { recursive: true });
   const logs = join(checkout, '.git', 'logs', 'refs', 'heads');
+
+  const relative = join(
+    '..',
+    '..',
+    '..',
+    '..',
+    '..',
+    target.slice(root.length + 1),
+  );
+
+  assert.equal(join(logs, relative), target);
+
+  for (const name of ['one', 'two']) await symlink(relative, join(logs, name));
+
   await git(checkout, 'branch', 'one/topic', tip);
-  await symlink('one', join(logs, 'two'));
   await git(checkout, 'branch', 'two/topic', tip);
   const before = await readFile(join(logs, 'one', 'topic'));
 
@@ -856,8 +911,41 @@ test('a symlinked reflog directory keeps the branch whose log it shares', async 
     'it shares a reflog with refs/heads/one/topic',
   );
 
-  assert.equal(await git(checkout, 'rev-parse', 'two/topic'), tip);
   assert.deepEqual(await readFile(join(logs, 'one', 'topic')), before);
+});
+
+test('deleting one hard link to a reflog symlink leaves the other intact', async (t) => {
+  const { checkout, tip } = await merged();
+
+  if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
+    t.skip('requires loose reflogs');
+
+  const logs = join(checkout, '.git', 'logs', 'refs', 'heads');
+  await git(checkout, 'branch', 'target', tip);
+  await git(checkout, 'branch', 'drop', tip);
+
+  await git(
+    checkout,
+    '-c',
+    'core.logAllRefUpdates=false',
+    'branch',
+    'keep',
+    tip,
+  );
+
+  await rm(join(logs, 'drop'));
+  await symlink('target', join(logs, 'drop'));
+  // link(2) without AT_SYMLINK_FOLLOW names the symlink itself
+  await execute('ln', ['-P', join(logs, 'drop'), join(logs, 'keep')]);
+  assert.ok((await lstat(join(logs, 'keep'))).isSymbolicLink());
+
+  assert.equal(
+    await deleteDirectBranch(gitIn(checkout), 'drop', tip),
+    undefined,
+  );
+
+  assert.equal(await exists(join(logs, 'drop')), false);
+  assert.ok((await lstat(join(logs, 'keep'))).isSymbolicLink());
 });
 
 test('a read-only logs directory still permits deleting a nested branch', async (t) => {
