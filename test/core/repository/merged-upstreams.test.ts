@@ -1,5 +1,14 @@
 import assert from 'node:assert/strict';
-import { chmod, link, readFile, symlink, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  link,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { deleteDirectBranch } from '../../../src/core/repository/branch-deletion.js';
@@ -879,15 +888,17 @@ test('a branch whose reflog path nears the path limit can be deleted', async (t)
   if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
     t.skip('requires loose reflogs');
 
-  // macOS PATH_MAX is 1024, so a 1,010-byte reflog path leaves no room for an extra component
+  // a 1,010-byte reflog path fits macOS PATH_MAX of 1,024 only without a 20-byte temporary directory component
   const prefix = join(checkout, '.git', 'logs', 'refs', 'heads') + '/';
-  let branch = '';
+  const available = 1010 - Buffer.byteLength(prefix);
+  const count = Math.ceil((available + 1) / 201);
+  const letters = available - (count - 1);
 
-  while (prefix.length + branch.length < 1010)
-    branch +=
-      (branch ? '/' : '') +
-      'b'.repeat(Math.min(200, 1010 - prefix.length - branch.length - 1));
+  const branch = Array.from({ length: count }, (_, i) =>
+    'b'.repeat(Math.floor(letters / count) + (i < letters % count ? 1 : 0)),
+  ).join('/');
 
+  assert.equal(Buffer.byteLength(prefix + branch), 1010);
   await git(checkout, 'branch', branch, tip);
   assert.ok(await exists(prefix + branch));
 
@@ -899,35 +910,156 @@ test('a branch whose reflog path nears the path limit can be deleted', async (t)
   assert.equal(await git(checkout, 'branch', '--list', branch), '');
 });
 
-test('deleting one hard link leaves the other branch’s reflog intact', async (t) => {
+for (const leaf of ['drop', 'Drop'])
+  test(`deleting one hard link leaves the other branch’s reflog intact when the log is named ${leaf}`, async (t) => {
+    const { checkout, tip } = await merged();
+
+    if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
+      t.skip('requires loose reflogs');
+
+    const logs = join(checkout, '.git', 'logs', 'refs', 'heads');
+    await git(checkout, 'branch', 'drop', tip);
+    await rename(join(logs, 'drop'), join(logs, leaf));
+
+    if (!(await exists(join(logs, 'drop'))))
+      t.skip('requires a case-insensitive volume');
+
+    assert.equal(
+      await realpath(join(logs, 'drop')),
+      await realpath(join(logs, leaf)),
+    );
+
+    await git(
+      checkout,
+      '-c',
+      'core.logAllRefUpdates=false',
+      'branch',
+      'keep',
+      tip,
+    );
+
+    const keep = join(logs, 'keep');
+    await link(join(logs, leaf), keep);
+    const before = await readFile(keep);
+
+    assert.equal(
+      await deleteDirectBranch(gitIn(checkout), 'drop', tip),
+      undefined,
+    );
+
+    assert.equal(await exists(join(logs, 'drop')), false);
+    assert.deepEqual(await readFile(keep), before);
+  });
+
+test('deleting a branch whose reflog is a symlink leaves the target log intact', async (t) => {
   const { checkout, tip } = await merged();
 
   if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
     t.skip('requires loose reflogs');
 
   const logs = join(checkout, '.git', 'logs', 'refs', 'heads');
-  await git(checkout, 'branch', 'drop', tip);
+  await git(checkout, 'branch', 'two/keep', tip);
+  await git(checkout, 'branch', 'one/drop', tip);
+  await rm(join(logs, 'one', 'drop'));
+  await symlink(join('..', 'two', 'keep'), join(logs, 'one', 'drop'));
+  const before = await readFile(join(logs, 'two', 'keep'));
 
-  await git(
-    checkout,
-    '-c',
-    'core.logAllRefUpdates=false',
-    'branch',
-    'keep',
-    tip,
+  assert.equal(
+    await deleteDirectBranch(gitIn(checkout), 'one/drop', tip),
+    undefined,
   );
 
-  const keep = join(logs, 'keep');
-  await link(join(logs, 'drop'), keep);
-  const before = await readFile(keep);
+  assert.equal(await git(checkout, 'branch', '--list', 'one/drop'), '');
+  assert.deepEqual(await readFile(join(logs, 'two', 'keep')), before);
+});
+
+test('a packed sibling whose reflog path exceeds the path limit does not block deletion', async (t) => {
+  const { checkout, tip } = await merged();
+
+  if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
+    t.skip('requires loose reflogs');
+
+  await git(checkout, 'branch', 'drop', tip);
+  await git(checkout, 'pack-refs', '--all');
+  // the ref path fits macOS PATH_MAX of 1,024 while its reflog path, 5 bytes longer, does not
+  const refs = join(checkout, '.git') + '/refs/heads/';
+  const available = 1021 - Buffer.byteLength(refs);
+  const count = Math.ceil((available + 1) / 251);
+  const letters = available - (count - 1);
+
+  const long =
+    'refs/heads/' +
+    Array.from({ length: count }, (_, i) =>
+      'l'.repeat(Math.floor(letters / count) + (i < letters % count ? 1 : 0)),
+    ).join('/');
+
+  // the file declares itself sorted, so Git skips an entry out of order
+  const packed = join(checkout, '.git', 'packed-refs');
+
+  const [header, ...lines] = (await readFile(packed, 'utf8'))
+    .trimEnd()
+    .split('\n');
+
+  lines.push(`${tip} ${long}`);
+  lines.sort((a, b) => (a.split(' ')[1]! < b.split(' ')[1]! ? -1 : 1));
+  await writeFile(packed, [header, ...lines].join('\n') + '\n');
+
+  assert.ok(
+    (await git(checkout, 'for-each-ref', '--format=%(refname)'))
+      .split('\n')
+      .includes(long),
+  );
+
+  assert.equal(await git(checkout, 'rev-parse', long), tip);
 
   assert.equal(
     await deleteDirectBranch(gitIn(checkout), 'drop', tip),
     undefined,
   );
 
-  assert.equal(await exists(join(logs, 'drop')), false);
-  assert.deepEqual(await readFile(keep), before);
+  assert.equal(await git(checkout, 'branch', '--list', 'drop'), '');
+});
+
+test('an unreadable reflog directory still permits deleting a branch in it', async (t) => {
+  const { checkout, tip } = await merged();
+
+  if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
+    t.skip('requires loose reflogs');
+
+  const dir = join(checkout, '.git', 'logs', 'refs', 'heads', 'feat');
+  await git(checkout, 'branch', 'feat/drop', tip);
+  await chmod(dir, 0o300);
+
+  try {
+    assert.equal(
+      await deleteDirectBranch(gitIn(checkout), 'feat/drop', tip),
+      undefined,
+    );
+  } finally {
+    await chmod(dir, 0o755);
+  }
+
+  assert.equal(await git(checkout, 'branch', '--list', 'feat/drop'), '');
+});
+
+test('a looping sibling reflog directory does not block deletion', async (t) => {
+  const { checkout, tip } = await merged();
+
+  if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
+    t.skip('requires loose reflogs');
+
+  const logs = join(checkout, '.git', 'logs', 'refs', 'heads');
+  await git(checkout, 'branch', 'private/x', tip);
+  await git(checkout, 'branch', 'other/drop', tip);
+  await rm(join(logs, 'private'), { recursive: true });
+  await symlink('private', join(logs, 'private'));
+
+  assert.equal(
+    await deleteDirectBranch(gitIn(checkout), 'other/drop', tip),
+    undefined,
+  );
+
+  assert.equal(await git(checkout, 'branch', '--list', 'other/drop'), '');
 });
 
 test('an inaccessible sibling reflog directory does not block deletion', async (t) => {

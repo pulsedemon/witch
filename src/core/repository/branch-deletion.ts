@@ -1,9 +1,8 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, realpath, rm } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { identify, sameIdentity } from '../../persistence/directories.js';
 import { gone } from '../../persistence/json.js';
 import {
   branchHeld,
@@ -113,18 +112,21 @@ async function baseLockAliases(git: Git, base: string, refs: string[]) {
   }
 }
 
-/** undefined for a directory that is missing or unsearchable, since no path through it reaches the reflog. */
-const realDirectory = (path: string) =>
-  realpath(path).catch((error: unknown) => {
-    if (gone(error) || (error as NodeJS.ErrnoException).code === 'EACCES')
+/** undefined for a path that cannot reach the target reflog: missing, unsearchable, looping or too long. */
+const reachable = <T>(read: Promise<T>) =>
+  read.catch((error: unknown) => {
+    const { code } = error as NodeJS.ErrnoException;
+
+    if (gone(error) || ['EACCES', 'ELOOP', 'ENAMETOOLONG'].includes(code!))
       return undefined;
 
     throw error;
   });
 
 /**
- * the branch whose loose reflog is the same directory entry as `ref`'s, through a case-insensitive name or a
- * symlinked parent. separate hard links are distinct entries, so deleting one leaves the other's log intact.
+ * the branch whose loose reflog is the directory entry Git unlinks for `ref`, through a case-insensitive name or a
+ * symlinked parent. macOS `realpath` returns the stored spelling, so a case alias resolves to the same path while
+ * separate hard links keep their own.
  */
 async function sharedReflog(git: Git, ref: string) {
   const common = await git(
@@ -134,13 +136,14 @@ async function sharedReflog(git: Git, ref: string) {
   );
 
   const logs = join(common, 'logs');
-  const log = await identify(join(logs, ref));
+  const path = join(logs, ref);
+  const entry = await reachable(lstat(path, { bigint: true }));
 
-  if (!log) return;
+  if (!entry) return;
 
-  const parent = await realpath(dirname(join(logs, ref)));
-  const leaf = basename(ref);
-  const entries = new Set(await readdir(parent));
+  const parent = await realpath(dirname(path));
+  // hard links share an inode, and a symlink's own name can't be resolved without following it
+  const linked = entry.nlink > 1 && !entry.isSymbolicLink();
   const parents = new Map<string, Promise<string | undefined>>();
   const args = ['for-each-ref', '--format=%(refname)', 'refs/heads/'];
 
@@ -160,15 +163,17 @@ async function sharedReflog(git: Git, ref: string) {
       const directory = dirname(join(logs, head));
 
       if (!parents.has(directory))
-        parents.set(directory, realDirectory(directory));
+        parents.set(directory, reachable(realpath(directory)));
 
       if ((await parents.get(directory)) !== parent) continue;
 
-      const name = basename(head);
+      const other = join(parent, basename(head));
+      const found = await reachable(lstat(other, { bigint: true }));
 
       if (
-        (name === leaf || !entries.has(name) || !entries.has(leaf)) &&
-        sameIdentity(log, await identify(join(parent, name)))
+        found?.dev === entry.dev &&
+        found.ino === entry.ino &&
+        (!linked || (await realpath(path)) === (await realpath(other)))
       )
         return head;
     }
