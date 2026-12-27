@@ -76,10 +76,11 @@ export interface MergeCleanup {
   remote?: { name: string; url: string };
   /** what the merged branch tracked before the switch, for any pull request. `remote` is GitHub's only. */
   tracked?: HeadBinding;
+  upstreamChanged?: boolean;
   baseTracking?: BaseTracking;
   retained?: { upstream: string; tip: string };
   /** the merged branch's remote, read before its config goes. a base pushed by commit ID tracks nothing and pulls from it. */
-  baseRemote?: string;
+  baseRemote?: string | BaseTracking;
   unset?: string;
   plans?: PlanRemoval;
   pull?: CheckoutProgress;
@@ -349,6 +350,13 @@ export async function cleanUpMerge(
         progress,
       );
 
+    if (progress.upstreamChanged && !progress.deleted) {
+      if (await branchPresent(git, pullRequest.branch).catch(stopped))
+        return keepBranch(pullRequest, 'its upstream changed');
+
+      progress.deleted = [];
+    }
+
     if (
       progress.baseTracking &&
       !progress.deleted &&
@@ -414,7 +422,7 @@ async function pullBase(
   git: Git,
   base: string,
   progress?: CheckoutProgress,
-  remote?: string,
+  remote?: MergeCleanup['baseRemote'],
 ): Promise<void> {
   if (!(await fastForward(git, base, progress, undefined, remote)))
     throw new Error(`the checkout left ${base} or changed during the fetch`);
@@ -430,9 +438,9 @@ async function headRemote(
   progress: MergeCleanup,
   policy: () => ReturnType<typeof headRetention>,
   stopped: (error: unknown) => never,
-  signal?: AbortSignal,
   remote?: string,
 ): Promise<HeadCheck> {
+  const { signal } = git;
   const { branch } = pullRequest;
   delete progress.retained;
   const original = await branchRemote(git, branch, remote).catch(stopped);
@@ -514,11 +522,17 @@ async function headRemote(
     [upstream, tracking, merges, ref] = await track();
   }
 
-  progress.tracked ??= await bindHead(git, branch, original, ref).catch(
-    stopped,
-  );
+  const tracked =
+    progress.tracked ??
+    (await bindHead(git, branch, original, ref).catch(stopped));
 
-  if (eligible && onRemote() && !tracking && original && ref) {
+  if (tracked && ref && tracked.merge.split('\n', 1)[0] !== merges) {
+    progress.upstreamChanged = true;
+    progress.baseRemote = tracked;
+    problem = 'its upstream changed';
+  } else progress.tracked = tracked;
+
+  if (!problem && eligible && onRemote() && !tracking && original && ref) {
     progress.retained = { upstream: ref, tip: pullRequest.commit };
     problem = await sharedHeadProblem(git, pullRequest, original);
   }
@@ -562,8 +576,6 @@ function staying(
       text: `#${number} merged, but ${branch} is still on its remote, so it stays${unread && ` (couldn't read whether the repository keeps merged branches: ${unread})`}.`,
       cleaned: false,
     };
-
-  return undefined;
 }
 
 /**
@@ -575,8 +587,9 @@ async function removeLeftovers(
   branch: string,
   progress: MergeCleanup,
   did: string,
-  signal?: AbortSignal,
 ): Promise<{ plans: string; kept: string }> {
+  const { signal } = git;
+
   const hasConfig =
     progress.unset === undefined &&
     (await hasBranchConfig(git, branch).catch(
@@ -791,13 +804,7 @@ async function clean(
 
   if (replacement) return replacement;
 
-  const { plans, kept } = await removeLeftovers(
-    git,
-    branch,
-    progress,
-    did,
-    signal,
-  );
+  const { plans, kept } = await removeLeftovers(git, branch, progress, did);
 
   const removed = () =>
     plans && (absent() ? `; removed ${plans}` : `, and ${plans}`);
@@ -874,13 +881,7 @@ async function leaveBranch(
   progress: MergeCleanup,
   policy: () => ReturnType<typeof headRetention>,
   signal?: AbortSignal,
-): Promise<
-  | { text: string; cleaned: false }
-  | 'changed'
-  | 'edited'
-  | 'blocked'
-  | undefined
-> {
+): Promise<ReturnType<typeof staying> | 'changed' | 'edited' | 'blocked'> {
   const { branch, commit, base } = pullRequest;
   const stopped = stopping(pullRequest, signal);
   const commonDir = await commonDirectory(git).catch(stopped);
@@ -918,16 +919,8 @@ async function leaveBranch(
     }
   }
 
-  let remote = await headRemote(
-    git,
-    pullRequest,
-    progress,
-    policy,
-    stopped,
-    signal,
-  );
+  let remote = await headRemote(git, pullRequest, progress, policy, stopped);
 
-  // a lookup that saw the checked-out branch gone hands cleanup to a run off it, which keeps one recreated since
   const handOff = () => {
     progress.deleted = [];
 
@@ -936,7 +929,12 @@ async function leaveBranch(
 
   const problem = 'baseTracking' in remote ? remote.reason : remote.problem;
 
-  if (problem === null) return handOff();
+  if (
+    problem === null ||
+    (progress.upstreamChanged &&
+      !(await branchPresent(git, branch).catch(stopped)))
+  )
+    return handOff();
 
   if (problem) return keepBranch(pullRequest, problem);
 
@@ -1131,7 +1129,6 @@ async function cleanLeft(
       progress,
       () => headRetention(pullRequest, cwd, signal),
       stopped,
-      signal,
       name && name !== '.' ? name : undefined,
     );
 
@@ -1234,20 +1231,22 @@ async function cleanLeft(
 
   const did = (pulled = false) =>
     gone
-      ? `${place(pulled)}. ${branch} was already gone`
-      : `${place()} and deleted branch ${branch}`;
+      ? `#${number} merged: ${place(pulled)}. ${branch} was already gone`
+      : `#${number} merged: ${place()} and deleted branch ${branch}`;
+
+  const fail = (error: unknown) =>
+    failing(`${did()}, but could not read its config`, signal)(error);
 
   if (!present || gone) {
     if (await branchHeld(git, branch).catch(stopped)) return held;
 
-    const kept = await keepReplacement(git, pullRequest, progress).catch(
-      failing(
-        `#${number} merged: ${did()}, but could not read its config`,
-        signal,
-      ),
-    );
+    const kept = await keepReplacement(git, pullRequest, progress).catch(fail);
 
     if (kept) return kept;
+
+    const replacement =
+      progress.upstreamChanged &&
+      (await hasBranchConfig(git, branch).catch(fail));
 
     status = await look();
 
@@ -1258,16 +1257,17 @@ async function cleanLeft(
     // tracking and status can both finish after the missing ref comes back
     if (gone && (await branchPresent(git, branch).catch(stopped)))
       return keepBranch(pullRequest, `${branch} was recreated`);
+
+    if (replacement)
+      return {
+        cleaned: false,
+        text: `${did()}, but its head upstream changed, so its config and plans stayed.`,
+      };
+
+    if (progress.upstreamChanged) progress.unset = '';
   }
 
-  const { plans, kept } = await removeLeftovers(
-    git,
-    branch,
-    progress,
-    `#${number} merged: ${did()}`,
-    signal,
-  );
-
+  const { plans, kept } = await removeLeftovers(git, branch, progress, did());
   const removed = plans && (gone ? `; removed ${plans}` : `, and ${plans}`);
   const onBase = status.branch === base;
 
@@ -1278,7 +1278,7 @@ async function cleanLeft(
       await pullBase(git, base, undefined, progress.baseRemote);
     } catch (error) {
       failing(
-        `#${number} merged: ${did()}${removed}${kept && ` (${kept})`}, but ${base} didn't fast-forward`,
+        `${did()}${removed}${kept && ` (${kept})`}, but ${base} didn't fast-forward`,
         signal,
       )(error);
     }
@@ -1288,14 +1288,14 @@ async function cleanLeft(
     progress.baseHead !== undefined &&
     (await refHead(git, base).catch(
       failing(
-        `#${number} merged: ${did(onBase)}${removed}${kept && ` (${kept})`}, but ${base} couldn't be read`,
+        `${did(onBase)}${removed}${kept && ` (${kept})`}, but ${base} couldn't be read`,
         signal,
       ),
     )) !== progress.baseHead;
 
   return (progress.result = {
     text: gone
-      ? `#${number} merged: ${did(onBase)}${removed}${kept && `, but ${kept}`}.`
+      ? `${did(onBase)}${removed}${kept && `, but ${kept}`}.`
       : `#${number} merged: ${place(onBase)}, deleted branch ${branch}${removed}${kept && `, but ${kept}`}.`,
     cleaned: !gone || advanced,
   });

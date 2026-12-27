@@ -26,6 +26,7 @@ import { configEnv, gitEnv, parseStatus, statusArgs } from './repository.js';
 import type { Repository, Run } from './repository.js';
 import { branchInOperation, worktreeNames } from './branch-operations.js';
 import { checkoutFiles } from './checkout-recovery.js';
+import type { BaseTracking } from './head-retention.js';
 import { holdIndex } from './lock-guard.js';
 import { runCommand } from './command.js';
 
@@ -184,36 +185,54 @@ export const upstreamCommit = (git: Git, base: string) =>
     undefined,
   );
 
-interface FetchedUpstream {
-  upstream: string;
-  target: string;
-}
-
 /** an install fetches separately to recheck peer turns before moving files. both paths recheck the checkout before merging. */
 export async function fastForward(
   git: Git,
   base: string,
   progress: CheckoutProgress = {},
-  fetched?: FetchedUpstream,
-  remote?: string,
+  fetched?: { upstream: string; target: string },
+  remote?: string | BaseTracking,
 ): Promise<boolean> {
+  const before = await read(git);
+  // a base pushed by commit ID tracks nothing, so it takes the copy on the remote its caller names
+  const from = before.upstream ? undefined : remote;
+
   const left = (status: Repository) =>
     status.branch !== base ||
     changed(status) ||
+    (typeof from === 'object' && status.upstream) ||
     (fetched && status.upstream !== fetched.upstream);
-
-  const before = await read(git);
 
   if (left(before) || !before.commit) return false;
 
-  // a base pushed by commit ID tracks nothing, so it takes the copy on the remote its caller names
-  const from = before.upstream ? undefined : remote;
-  const upstream = from ? `refs/remotes/${from}/${base}` : `${base}@{upstream}`;
+  let target: string;
 
-  if (!fetched) await fetchRemote(git, ...(from ? ['--', from] : []));
+  if (fetched) target = fetched.target;
+  else if (typeof from === 'object') {
+    const verify = async () => {
+      if ((await git('remote', 'get-url', '--', from.name)) !== from.url)
+        throw new Error('the head remote changed during cleanup');
+    };
 
-  const target =
-    fetched?.target ?? (await commitAt(git, `${upstream}^{commit}`));
+    // a custom refspec can map another branch to origin/main. use this fetch's result.
+    const args = ['--porcelain', '--no-tags', '--no-prune', '--refmap=', '--'];
+    const ref = `refs/heads/${base}`;
+    await verify();
+    const request = remoteGit(git, 'fetch', ...args, from.url, ref);
+
+    // the command error can include credentials from the URL
+    const row = await request.catch(() => {
+      throw git.signal?.reason ?? new Error(`could not fetch ${ref}`);
+    });
+
+    await verify();
+    target = /^\* 0+ ([a-f0-9]+) FETCH_HEAD$/.exec(row)?.[1] ?? '';
+    checkObjectId(target);
+  } else {
+    const ref = from ? `refs/remotes/${from}/${base}` : `${base}@{upstream}`;
+    await fetchRemote(git, ...(from ? ['--', from] : []));
+    target = await commitAt(git, `${ref}^{commit}`);
+  }
 
   const head = before.commit;
   const ahead = target !== head && (await isAncestor(git, target, head));
@@ -228,8 +247,10 @@ export async function fastForward(
     return !left(status) && status.commit === expected;
   };
 
-  if (!(await matches(head)) || !(await clearToMerge(git, !!fetched)))
-    return false;
+  const ready = async (expected = head) =>
+    (await matches(expected)) && (await clearToMerge(git, !!fetched));
+
+  if (!(await ready())) return false;
 
   if (progress.phase === 'published') {
     if (head !== progress.target) return false;
@@ -243,23 +264,12 @@ export async function fastForward(
   progress.head = head;
   progress.target = next;
 
-  if (
-    !(await advanceCheckout(
-      git,
-      base,
-      head,
-      target,
-      next,
-      progress,
-      async () => (await matches(head)) && (await clearToMerge(git, !!fetched)),
-    ))
-  )
+  if (!(await advanceCheckout(git, base, head, target, next, progress, ready)))
     return false;
 
   if (head !== next) await postMerge(git, progress);
 
-  if (!(await matches(next)) || !(await clearToMerge(git, !!fetched)))
-    return false;
+  if (!(await ready(next))) return false;
 
   delete progress.phase;
   progress.head = next;
@@ -1446,7 +1456,7 @@ export async function hasBranchConfig(
   git: Git,
   branch: string,
 ): Promise<boolean> {
-  const section = `^branch\\.${escapeRegExp(branch)}\\.`;
+  const section = `^branch\\.${escapeRegExp(branch)}\\.[^.]+$`;
 
   return unlessExit1(
     git('config', '--get-regexp', section).then(() => true),

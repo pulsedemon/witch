@@ -14,6 +14,7 @@ import {
   pullRequest,
   url,
   withGh,
+  withGit,
   write,
 } from '../../fixtures/merged.js';
 import { git, identity } from '../../fixtures/git.js';
@@ -22,14 +23,16 @@ import { exists } from '../../fixtures/within.js';
 
 configureGitEnvironment();
 
-async function retainedHead() {
+async function retainedHead(github = true) {
   const { checkout, other, root, tip, origin } = await baseTrackingMerge();
   await git(checkout, 'branch', '--set-upstream-to=origin/feat/x');
   const plan = join(checkout, 'docs/superpowers/plans/x.md');
   await write(plan, 'git switch -c feat/x\n');
   await merge(other, 'feat/x', true);
   const progress: MergeCleanup = {};
-  const pr = { ...pullRequest(tip), url };
+  const pr = pullRequest(tip);
+
+  if (github) pr.url = url;
 
   const clean = (afterSwitch: string, blocked = idle) => {
     const script = answeringOpenPulls(origin, {
@@ -191,6 +194,279 @@ test('a retained branch deleted during the lookup after the switch and recreated
   assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
   assert.ok(await exists(plan));
 });
+
+async function changeBeforeBinding(commands: string[][], github = true) {
+  const head = await retainedHead(github);
+  const marker = join(head.root, 'read-base');
+
+  const result = await withGit(
+    head.root,
+    ['branch.feat/x.merge'],
+    `if (args.join(' ') === 'config --get-all branch.feat/x.merge') {
+       const marker = ${JSON.stringify(marker)};
+       if (existsSync(marker)) {
+         for (const command of ${JSON.stringify(commands)})
+           if (run(command, 'pipe').status !== 0) process.exit(2);
+       } else writeFileSync(marker, '');
+     }`,
+    () => head.clean('echo 0'),
+  );
+
+  return { ...head, result };
+}
+
+test('a retarget between the tracking and merge reads keeps the branch and plan', async () => {
+  const { checkout, tip, plan, result } = await changeBeforeBinding([
+    ['config', 'branch.feat/x.merge', 'refs/heads/main'],
+    [
+      'config',
+      'remote.origin.fetch',
+      '+refs/heads/main:refs/remotes/origin/feat/x',
+    ],
+  ]);
+
+  assert.deepEqual(result, {
+    cleaned: false,
+    text: '#7 merged, but its upstream changed, so it stays.',
+  });
+
+  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+  assert.ok(await exists(plan));
+});
+
+for (const timing of ['none', 'before retry', 'after the first config read'])
+  test(`a branch deleted between upstream reads, replacement config: ${timing}`, async () => {
+    const { root, checkout, plan, clean, result } = await changeBeforeBinding([
+      ['switch', 'main'],
+      ['branch', '-D', 'feat/x'],
+    ]);
+
+    assert.equal(result, 'retry');
+
+    if (timing === 'before retry') {
+      await git(checkout, 'config', 'branch.feat/x.remote', 'origin');
+      await git(checkout, 'config', 'branch.feat/x.merge', 'refs/heads/main');
+    }
+
+    const retry = () => clean('echo 0');
+
+    const resumed =
+      timing === 'after the first config read'
+        ? await withGit(
+            root,
+            ['--get-regexp'],
+            `if (args.at(-1).includes('feat/x') && run(args, 'pipe').status === 1) {
+               if (run(['config', 'branch.feat/x.remote', 'origin']).status !== 0 ||
+                   run(['config', 'branch.feat/x.merge', 'refs/heads/main']).status !== 0)
+                 process.exit(2);
+               process.exit(1);
+             }`,
+            retry,
+          )
+        : await retry();
+
+    if (timing === 'none') {
+      assert.ok(resumed && typeof resumed === 'object' && resumed.cleaned);
+      assert.equal(await exists(plan), false);
+
+      return;
+    }
+
+    assert.deepEqual(resumed, {
+      cleaned: false,
+      text: '#7 merged: stayed on main. feat/x was already gone, but its head upstream changed, so its config and plans stayed.',
+    });
+
+    assert.equal(
+      await git(checkout, 'config', 'branch.feat/x.merge'),
+      'refs/heads/main',
+    );
+
+    assert.ok(await exists(plan));
+  });
+
+test('a retry after a retarget to the base keeps the original decision', async () => {
+  const { checkout, clean, tip, plan, result } = await changeBeforeBinding([
+    ['config', 'branch.feat/x.merge', 'refs/heads/main'],
+  ]);
+
+  assert.deepEqual(result, {
+    cleaned: false,
+    text: '#7 merged, but its upstream changed, so it stays.',
+  });
+
+  assert.deepEqual(await clean('echo 0'), result);
+  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+  assert.ok(await exists(plan));
+});
+
+test('a deletion handoff pulls an untracked base and leaves a dotted neighbor alone', async () => {
+  const { checkout, plan, clean, result } = await changeBeforeBinding(
+    [
+      ['switch', 'main'],
+      ['branch', '--unset-upstream', 'main'],
+      ['branch', '-D', 'feat/x'],
+      ['config', 'branch.feat/x.backup.remote', 'origin'],
+    ],
+    false,
+  );
+
+  assert.equal(result, 'retry');
+  const target = await git(checkout, 'rev-parse', 'origin/main');
+  assert.notEqual(await git(checkout, 'rev-parse', 'main'), target);
+
+  assert.deepEqual(await clean('echo 0'), {
+    cleaned: true,
+    text: '#7 merged: stayed on main and pulled. feat/x was already gone; removed plan x.md.',
+  });
+
+  assert.equal(await git(checkout, 'rev-parse', 'main'), target);
+
+  assert.equal(
+    await git(checkout, 'config', 'branch.feat/x.backup.remote'),
+    'origin',
+  );
+
+  assert.equal(await exists(plan), false);
+});
+
+async function fallbackCheckout() {
+  const head = await changeBeforeBinding(
+    [
+      ['switch', 'main'],
+      ['branch', '--unset-upstream', 'main'],
+      ['branch', '-D', 'feat/x'],
+    ],
+    false,
+  );
+
+  assert.equal(head.result, 'retry');
+
+  return head;
+}
+
+test('the fallback fetch uses the saved endpoint while origin temporarily changes', async () => {
+  const { root, checkout, origin, clean, tip } = await fallbackCheckout();
+  const target = await git(origin, 'rev-parse', 'main');
+  const other = join(root, 'replacement.git');
+  await git(root, 'clone', '--bare', origin, other);
+  await git(other, 'update-ref', 'refs/heads/main', tip);
+  assert.notEqual(target, tip);
+
+  await withGit(
+    root,
+    ['fetch'],
+    `const original = run(['remote', 'get-url', 'origin'], 'pipe').stdout.toString().trim();
+     const set = url => {
+       if (run(['remote', 'set-url', 'origin', url]).status !== 0) process.exit(2);
+     };
+     set(${JSON.stringify(other)});
+     const fetched = run(args);
+     set(original);
+     process.exit(fetched.status ?? 1);`,
+    () => clean('echo 0'),
+  );
+
+  assert.equal(await git(checkout, 'rev-parse', 'main'), target);
+});
+
+test('the fallback fetch leaves main alone if it gains an upstream', async () => {
+  const { root, checkout, clean } = await fallbackCheckout();
+  const before = await git(checkout, 'rev-parse', 'main');
+  assert.notEqual(before, await git(checkout, 'rev-parse', 'origin/main'));
+
+  await assert.rejects(
+    withGit(
+      root,
+      ['fetch'],
+      `if (run(['branch', '--set-upstream-to=origin/feat/x', 'main'], 'pipe').status !== 0)
+         process.exit(2);`,
+      () => clean('echo 0'),
+    ),
+    /the checkout left main or changed during the fetch/,
+  );
+
+  assert.equal(await git(checkout, 'rev-parse', 'main'), before);
+});
+
+test('a deletion handoff fetches the base even when its tracking ref maps to release', async () => {
+  const { checkout, origin, tip, clean } = await fallbackCheckout();
+  const target = await git(origin, 'rev-parse', 'refs/heads/main');
+  assert.notEqual(target, tip);
+  await git(origin, 'branch', 'release', tip);
+
+  await git(
+    checkout,
+    'config',
+    'remote.origin.fetch',
+    '+refs/heads/release:refs/remotes/origin/main',
+  );
+
+  await git(checkout, 'update-ref', 'refs/remotes/origin/main', tip);
+  await clean('echo 0');
+  assert.equal(await git(checkout, 'rev-parse', 'main'), target);
+});
+
+for (const timing of ['before', 'during'])
+  test(`an untracked base stays put when the remote changes ${timing} the fallback fetch`, async () => {
+    const { root, checkout, origin, clean } = await fallbackCheckout();
+    const before = await git(checkout, 'rev-parse', 'main');
+    assert.notEqual(before, await git(checkout, 'rev-parse', 'origin/main'));
+    const other = join(root, 'replacement.git');
+    await git(root, 'clone', '--bare', origin, other);
+    const repoint = ['remote', 'set-url', 'origin', other];
+
+    if (timing === 'before') await git(checkout, ...repoint);
+
+    await assert.rejects(
+      withGit(
+        root,
+        ['fetch'],
+        timing === 'before'
+          ? 'process.exit(2);'
+          : `if (run(${JSON.stringify(repoint)}, 'pipe').status !== 0) process.exit(2);`,
+        () => clean('echo 0'),
+      ),
+      /main didn't fast-forward: the head remote changed during cleanup/,
+    );
+
+    assert.equal(await git(checkout, 'rev-parse', 'main'), before);
+  });
+
+for (const tracking of [false, true])
+  test(`a branch recreated ${tracking ? 'with' : 'without'} tracking during the last config read keeps its plan`, async () => {
+    const { root, checkout, tip, plan, clean, result } =
+      await changeBeforeBinding([
+        ['switch', 'main'],
+        ['branch', '-D', 'feat/x'],
+      ]);
+
+    assert.equal(result, 'retry');
+    const marker = join(root, 'checked-config');
+
+    const recreate = tracking
+      ? ['branch', '--track', 'feat/x', 'origin/feat/x']
+      : ['branch', '--no-track', 'feat/x', tip];
+
+    const resumed = await withGit(
+      root,
+      ['--get-regexp'],
+      `if (args.at(-1).includes('feat/x')) {
+       const marker = ${JSON.stringify(marker)};
+       if (!existsSync(marker)) writeFileSync(marker, '');
+       else if (run(${JSON.stringify(recreate)}, 'pipe').status !== 0) process.exit(2);
+     }`,
+      () => clean('echo 0'),
+    );
+
+    assert.deepEqual(resumed, {
+      cleaned: false,
+      text: '#7 merged, but feat/x was recreated, so it stays.',
+    });
+
+    assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+    assert.ok(await exists(plan));
+  });
 
 test('a retained branch whose upstream source changes while its lookup runs after the switch stays with its plan', async () => {
   const { checkout, tip, plan, clean } = await retainedHead();
