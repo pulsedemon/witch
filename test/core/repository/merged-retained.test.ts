@@ -234,14 +234,25 @@ test('a retarget between the tracking and merge reads keeps the branch and plan'
   assert.ok(await exists(plan));
 });
 
-for (const timing of ['none', 'before retry', 'after the first config read'])
-  test(`a branch deleted between upstream reads, replacement config: ${timing}`, async () => {
-    const { root, checkout, plan, clean, result } = await changeBeforeBinding([
-      ['switch', 'main'],
-      ['branch', '-D', 'feat/x'],
-    ]);
+async function deletedBeforeBinding() {
+  const head = await changeBeforeBinding([
+    ['switch', 'main'],
+    ['branch', '-D', 'feat/x'],
+  ]);
 
-    assert.equal(result, 'retry');
+  assert.equal(head.result, 'retry');
+
+  return head;
+}
+
+for (const timing of [
+  'none',
+  'before retry',
+  'after the first config read',
+  'during the status read before the config check',
+])
+  test(`a branch deleted between upstream reads, replacement config: ${timing}`, async () => {
+    const { root, checkout, plan, clean } = await deletedBeforeBinding();
 
     if (timing === 'before retry') {
       await git(checkout, 'config', 'branch.feat/x.remote', 'origin');
@@ -263,7 +274,18 @@ for (const timing of ['none', 'before retry', 'after the first config read'])
              }`,
             retry,
           )
-        : await retry();
+        : timing === 'during the status read before the config check'
+          ? await withGit(
+              root,
+              ['--porcelain=v2'],
+              `const marker = ${JSON.stringify(join(root, 'status-read'))};
+               if (!existsSync(marker)) writeFileSync(marker, '');
+               else if (run(['config', 'branch.feat/x.remote', 'origin']).status !== 0 ||
+                        run(['config', 'branch.feat/x.merge', 'refs/heads/main']).status !== 0)
+                 process.exit(2);`,
+              retry,
+            )
+          : await retry();
 
     if (timing === 'none') {
       assert.ok(resumed && typeof resumed === 'object' && resumed.cleaned);
@@ -433,15 +455,137 @@ for (const timing of ['before', 'during'])
     assert.equal(await git(checkout, 'rev-parse', 'main'), before);
   });
 
+test('writes to /dev/null with global config disabled do not defer cleanup', async () => {
+  const { root, plan, clean } = await deletedBeforeBinding();
+
+  const result = await withGit(
+    root,
+    ['--porcelain=v2'],
+    "writeFileSync('/dev/null', 'output');",
+    () => clean('echo 0'),
+  );
+
+  assert.ok(result && typeof result === 'object' && result.cleaned);
+  assert.equal(await exists(plan), false);
+});
+
+for (const change of [
+  'a tracked branch',
+  'an unborn branch',
+  'local config',
+  'worktree config',
+  'included config',
+])
+  test(`${change} created during status revalidation keeps the plan`, async () => {
+    const { root, checkout, tip, plan, clean } = await deletedBeforeBinding();
+    const marker = join(root, 'config-reads');
+    const linked = join(root, 'linked');
+    const include = join(root, 'extra');
+    const setting = ['branch.feat/x.remote', 'origin'];
+    let command = ['config', ...setting];
+    let reads = 'xx';
+
+    if (change === 'a tracked branch')
+      command = ['branch', '--track', 'feat/x', 'origin/feat/x'];
+    else if (change === 'an unborn branch') {
+      await git(checkout, 'worktree', 'add', '--detach', linked);
+      command = ['-C', linked, 'switch', '--orphan', 'feat/x'];
+    } else if (change === 'worktree config') {
+      await git(checkout, 'config', 'extensions.worktreeConfig', 'true');
+      command = ['config', '--worktree', ...setting];
+      reads = 'xxx';
+    } else if (change === 'included config') {
+      await git(checkout, 'config', 'include.path', include);
+      command = ['config', '--file', include, ...setting];
+      reads = 'xxx';
+    }
+
+    const resumed = await withGit(
+      root,
+      ['--get-regexp', '--porcelain=v2'],
+      `const marker = ${JSON.stringify(marker)};
+     if (args.includes('--get-regexp') && args.at(-1).includes('feat/x'))
+       writeFileSync(marker, 'x', { flag: 'a' });
+     if (args.includes('status') && existsSync(marker) && readFileSync(marker, 'utf8') === '${reads}')
+       if (run(${JSON.stringify(command)}, 'pipe').status !== 0) process.exit(2);`,
+      () => clean('echo 0'),
+    );
+
+    if (change === 'an unborn branch') {
+      assert.deepEqual(resumed, {
+        cleaned: false,
+        text: '#7 merged, but feat/x is checked out, rebased or bisected in a worktree, so it stays.',
+      });
+
+      assert.equal(
+        await git(linked, 'symbolic-ref', 'HEAD'),
+        'refs/heads/feat/x',
+      );
+
+      assert.ok(await exists(plan));
+
+      return;
+    }
+
+    if (change === 'a tracked branch') {
+      assert.deepEqual(resumed, {
+        cleaned: false,
+        text: '#7 merged, but feat/x was recreated, so it stays.',
+      });
+
+      assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+      assert.ok(await exists(plan));
+
+      return;
+    }
+
+    assert.equal(resumed, 'retry');
+    assert.ok(await exists(plan));
+
+    assert.deepEqual(await clean('echo 0'), {
+      cleaned: false,
+      text: '#7 merged: stayed on main. feat/x was already gone, but its head upstream changed, so its config and plans stayed.',
+    });
+
+    assert.equal(
+      await git(checkout, 'config', 'branch.feat/x.remote'),
+      'origin',
+    );
+
+    assert.ok(await exists(plan));
+  });
+
+for (const timing of [
+  'before lookup',
+  'during negative lookup',
+  'during positive lookup',
+])
+  test(`an edit keeps the plan (replacement config check: ${timing})`, async () => {
+    const { root, plan, clean } = await deletedBeforeBinding();
+    const marker = join(root, 'checked-config');
+
+    const resumed = await withGit(
+      root,
+      ['--get-regexp'],
+      `if (args.at(-1).includes('feat/x')) {
+         const marker = ${JSON.stringify(marker)};
+         const first = !existsSync(marker);
+         if (first) writeFileSync(marker, '');
+         if (!first && ${timing === 'during positive lookup'} &&
+             run(['config', 'branch.feat/x.remote', 'origin']).status !== 0) process.exit(2);
+         if (first === ${timing === 'before lookup'}) writeFileSync('.gitignore', '# edited\\n', { flag: 'a' });
+         else if (!first) process.exit(2);
+       }`,
+      () => clean('echo 0'),
+    );
+
+    assert.equal(resumed, 'edited');
+    assert.ok(await exists(plan));
+  });
+
 for (const tracking of [false, true])
   test(`a branch recreated ${tracking ? 'with' : 'without'} tracking during the last config read keeps its plan`, async () => {
-    const { root, checkout, tip, plan, clean, result } =
-      await changeBeforeBinding([
-        ['switch', 'main'],
-        ['branch', '-D', 'feat/x'],
-      ]);
-
-    assert.equal(result, 'retry');
+    const { root, checkout, tip, plan, clean } = await deletedBeforeBinding();
     const marker = join(root, 'checked-config');
 
     const recreate = tracking
@@ -453,8 +597,9 @@ for (const tracking of [false, true])
       ['--get-regexp'],
       `if (args.at(-1).includes('feat/x')) {
        const marker = ${JSON.stringify(marker)};
-       if (!existsSync(marker)) writeFileSync(marker, '');
-       else if (run(${JSON.stringify(recreate)}, 'pipe').status !== 0) process.exit(2);
+       writeFileSync(marker, 'x', { flag: 'a' });
+       if (readFileSync(marker, 'utf8') === 'xxx' &&
+           run(${JSON.stringify(recreate)}, 'pipe').status !== 0) process.exit(2);
      }`,
       () => clean('echo 0'),
     );
