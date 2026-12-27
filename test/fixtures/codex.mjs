@@ -523,6 +523,8 @@ for await (const line of lines) {
   }
 
   if (request.method === 'initialize') {
+    if (mode === 'file-approvals') record('initialize.json', request.params);
+
     if (familiar === 'hang-on-init') {
       process.stderr.write('init hang text\n');
       // past the familiar's stall bound, so an ignored abort fails the test instead of hanging it
@@ -800,6 +802,9 @@ for await (const line of lines) {
       mkdirSync(request.params.cwd);
     }
 
+    if (mode === 'file-approvals' && existsSync(file('hold-open')))
+      await waitFor('release-open');
+
     replyOpened(request, session());
   }
 
@@ -939,6 +944,8 @@ for await (const line of lines) {
     }
 
     reply({});
+
+    if (command === 'hold' && existsSync(file('hold-start'))) continue;
 
     if (command === 'die soon') {
       setTimeout(() => process.exit(1), 100);

@@ -616,6 +616,7 @@ test.each([
   'model',
   'effort',
   'window',
+  'over an approval replayed',
   'over an approval',
   'over an approval with encoded Enter and Escape in one read',
   'over an approval replaced before Enter',
@@ -676,7 +677,7 @@ test.each([
       );
 
       if (covering) {
-        coordinator.publish({ requests: [approval] });
+        coordinator.publish({ requests: [{ ...approval, instance: 'held' }] });
         await ui.rendered('approval', () => ui.text().includes('Decline'));
       }
 
@@ -689,13 +690,21 @@ test.each([
         'batch canceled',
       );
 
+      if (stage === 'over an approval replayed') {
+        coordinator.publish({
+          requests: [{ ...approval, instance: 'held', replayed: true }],
+        });
+
+        await settle();
+      }
+
       if (stage === 'over an approval replaced before Enter') {
         coordinator.publish({ requests: [] });
         await settle();
 
         // keeps the id: Codex request ids are its RPC ids
         coordinator.publish({
-          requests: [{ ...approval, title: 'rm -rf dist' }],
+          requests: [{ ...approval, instance: 'new', title: 'rm -rf dist' }],
         });
 
         await settle();
@@ -714,7 +723,8 @@ test.each([
         false,
       );
 
-      if (stage === 'over an approval') ui.stdin.write('\u001b');
+      if (stage === 'over an approval' || stage === 'over an approval replayed')
+        ui.stdin.write('\u001b');
 
       if (covering) {
         const shown =

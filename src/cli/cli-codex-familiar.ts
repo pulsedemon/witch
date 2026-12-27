@@ -314,17 +314,24 @@ export async function runCodexFamiliar(
       else request(event.request);
 
       return;
-    } else if (event.type === 'request-resolved') {
-      const pending = requests.get(event.id);
+    } else if (
+      event.type === 'request-resolved' ||
+      event.type === 'requests-changed'
+    ) {
+      for (const id of event.type === 'request-resolved'
+        ? [event.id]
+        : event.resolved) {
+        const pending = requests.get(id);
 
-      if (pending && !pending.resolved) {
-        pending.resolved = true;
+        if (pending && !pending.resolved) {
+          pending.resolved = true;
 
-        pending.work = pending.work
-          .then(() => resolveRequest(event.id))
-          .catch((error: unknown) => {
-            if (!ending) fail(error);
-          });
+          pending.work = pending.work
+            .then(() => resolveRequest(id))
+            .catch((error: unknown) => {
+              if (!ending) fail(error);
+            });
+        }
       }
 
       return;

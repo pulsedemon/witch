@@ -3,8 +3,17 @@ import { beforeEach, test, vi } from 'vitest';
 import { createElement } from 'react';
 import { App } from '../../src/ui/App.js';
 import { sidebarWidth } from '../../src/ui/status/sidebar-layout.js';
+import { parseRequest } from '../../src/agents/codex/requests.js';
 import type { UserRequest } from '../../src/agents/types.js';
-import { fake, ENTER, DOWN, UP, CTRL_P, approval } from '../fixtures/ui.js';
+import {
+  fake,
+  ENTER,
+  DOWN,
+  UP,
+  CTRL_P,
+  approval,
+  left,
+} from '../fixtures/ui.js';
 import {
   advance,
   change,
@@ -13,6 +22,7 @@ import {
   write,
 } from '../fixtures/ui-act.js';
 import type { Terminal } from '../fixtures/ui-act.js';
+import { CMD_C } from '../fixtures/ui-transcript.js';
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
@@ -469,6 +479,40 @@ test('paging onto blank rows hides Allow once until request text returns', async
   }
 });
 
+test('paging past a command title withholds Allow once, though other request text shows', async () => {
+  const request: UserRequest = {
+    ...approval,
+    title: 'rm -r out',
+    detail: '{\n"itemId": "managed"\n}',
+    commandTitle: true,
+    declineFirst: true,
+    warning: 'Managed call',
+  };
+
+  const { app, calls } = fake({ phase: 'running', requests: [request] });
+
+  const ui = await mount(
+    createElement(App, { coordinator: app, onExit: () => {} }),
+    120,
+    4,
+  );
+
+  try {
+    await advance(500);
+    assert.ok(ui.text().includes(request.title));
+    await write(ui, UP);
+    assert.match(ui.text(), /› Allow once/);
+    // a row a page: two blank rows, the brace, then the item id
+    await write(ui, '\u001b[6~'.repeat(4));
+    assert.ok(ui.text().includes('itemId'));
+    assert.doesNotMatch(ui.text(), /Allow once/);
+    await write(ui, ENTER);
+    assert.deepEqual(calls, [['respond', 'r1', { decision: 'decline' }]]);
+  } finally {
+    await change(ui.unmount);
+  }
+});
+
 test('Enter still declines after two blank pages in the same read', async () => {
   const request = {
     ...approval,
@@ -561,6 +605,73 @@ test('a decline-first approval is still allowed by choosing Allow once', async (
     await advance(500);
     await write(ui, UP + ENTER);
     assert.deepEqual(calls, [['respond', 'r1', { decision: 'accept' }]]);
+  } finally {
+    await change(ui.unmount);
+  }
+});
+
+test('an approval offers only the decisions its runtime lists', async () => {
+  const request: UserRequest = {
+    ...approval,
+    declineFirst: true,
+    decisions: ['decline'],
+  };
+
+  const { app, calls } = fake({ phase: 'running', requests: [request] });
+
+  const ui = await mount(
+    createElement(App, { coordinator: app, onExit: () => {} }),
+  );
+
+  try {
+    await advance(500);
+    assert.match(ui.text(), /› Decline/);
+    assert.doesNotMatch(ui.text(), /Allow once|Cancel turn/);
+    await write(ui, UP + DOWN + ENTER);
+    assert.deepEqual(calls, [['respond', 'r1', { decision: 'decline' }]]);
+  } finally {
+    await change(ui.unmount);
+  }
+});
+
+test('an approval that offers no decline opens on Cancel turn and refuses with n', async () => {
+  const request: UserRequest = {
+    ...approval,
+    declineFirst: true,
+    decisions: ['accept', 'cancel'],
+  };
+
+  const { app, calls } = fake({ phase: 'running', requests: [request] });
+
+  const ui = await mount(
+    createElement(App, { coordinator: app, onExit: () => {} }),
+  );
+
+  try {
+    await advance(500);
+    assert.match(ui.text(), /› Cancel turn/);
+    assert.doesNotMatch(ui.text(), /Decline/);
+    assert.match(ui.text(), /n CANCEL TURN/);
+    await write(ui, 'n');
+    assert.deepEqual(calls, [['respond', 'r1', { decision: 'cancel' }]]);
+  } finally {
+    await change(ui.unmount);
+  }
+});
+
+test('Ctrl+C answers a replayed approval, which no Witch turn owns', async () => {
+  const request: UserRequest = { ...approval, replayed: true };
+  const { app, calls } = fake({ phase: 'idle', requests: [request] });
+
+  const ui = await mount(
+    createElement(App, { coordinator: app, onExit: () => {} }),
+  );
+
+  try {
+    await advance(500);
+    assert.match(ui.text(), /CTRL\+C CANCEL REQUEST/);
+    await write(ui, '\u0003');
+    assert.deepEqual(calls, [['respond', 'r1', { decision: 'cancel' }]]);
   } finally {
     await change(ui.unmount);
   }
@@ -992,3 +1103,299 @@ test('a request that arrives while Models covers an approval waits behind it una
     await change(ui.unmount);
   }
 });
+
+test('managed approval titles distinguish literal escapes from control characters', async () => {
+  for (const [command, title] of [
+    ['cat ab', 'cat ab'],
+    ['printf a\u00a0b  ', 'printf a\\u{a0}b\\u{20}\\u{20}'],
+    ['cat a\u3164b', 'cat a\\u{3164}b'],
+    ['echo \\u{7}', 'echo \\\\u{7}'],
+    ['echo \u0007', 'echo \\u{7}'],
+  ] as const) {
+    const request = parseRequest(
+      {
+        id: 14,
+        method: 'item/commandExecution/requestApproval',
+        params: { kind: 'humanCommand', command },
+      },
+      new Map(),
+    )!;
+
+    const { app } = fake({ phase: 'running', requests: [request] });
+
+    const ui = await mount(
+      createElement(App, { coordinator: app, onExit: () => {} }),
+      120,
+      4,
+    );
+
+    try {
+      await advance(500);
+      assert.ok(ui.text().includes(title), ui.text());
+      assert.match(ui.text(), /Allow once/);
+    } finally {
+      await change(ui.unmount);
+    }
+  }
+});
+
+test('Ctrl+C follows the live owner before a replayed approval redraws', async () => {
+  const { app, coordinator, calls } = fake({
+    phase: 'running',
+    requests: [{ ...approval, instance: 'pending' }],
+  });
+
+  const ui = await mount(
+    createElement(App, { coordinator: app, onExit: () => {} }),
+  );
+
+  try {
+    await advance(500);
+
+    coordinator.publish({
+      requests: [
+        {
+          ...approval,
+          instance: 'pending',
+          replayed: true,
+          decisions: ['decline'],
+        },
+      ],
+    });
+
+    assert.match(ui.text(), /STOP TURN/);
+    await write(ui, '\u0003');
+
+    assert.deepEqual(calls, [
+      ['respond', approval.id, { decision: 'decline' }],
+    ]);
+  } finally {
+    await change(ui.unmount);
+  }
+});
+
+test('a replayed request blocks memory decisions before recovery redraws', async () => {
+  const { app, coordinator, calls } = fake({
+    phase: 'recovery',
+    recovery: {
+      kind: 'pending',
+      identity: 'shown',
+      paths: [],
+      diff: 'New file: x',
+      root: '/m',
+    },
+  });
+
+  const ui = await mount(
+    createElement(App, { coordinator: app, onExit: () => {} }),
+  );
+
+  try {
+    await advance(500);
+    coordinator.publish({ requests: [{ ...approval, replayed: true }] });
+    assert.match(ui.text(), /a ACCEPT/);
+    await write(ui, 'a');
+    assert.deepEqual(calls, []);
+    await advance(100);
+    assert.ok(ui.text().includes(approval.title));
+  } finally {
+    await change(ui.unmount);
+  }
+});
+
+test('Ctrl+C exits while closing with a visible request', async () => {
+  const { app, calls } = fake({ phase: 'closing', requests: [approval] });
+  let exits = 0;
+
+  const ui = await mount(
+    createElement(App, { coordinator: app, onExit: () => exits++ }),
+  );
+
+  try {
+    await advance(500);
+    assert.ok(ui.text().includes(approval.title));
+    await write(ui, '\u0003');
+    assert.equal(exits, 1);
+    assert.deepEqual(calls, []);
+  } finally {
+    await change(ui.unmount);
+  }
+});
+
+test('a wrapped managed command keeps its spaces when drawn and copied', async () => {
+  const prefix = "printf '" + 'x'.repeat(29);
+  const title = prefix + " end'";
+  const copied: string[] = [];
+
+  const request = parseRequest(
+    {
+      id: 14,
+      method: 'item/commandExecution/requestApproval',
+      params: { kind: 'humanCommand', command: title },
+    },
+    new Map(),
+  )!;
+
+  const { app } = fake({ phase: 'running', requests: [request] });
+
+  const ui = await mount(
+    createElement(App, {
+      coordinator: app,
+      onExit() {},
+      copy: (text) => copied.push(text),
+    }),
+    40,
+    16,
+  );
+
+  try {
+    await advance(500);
+    const lines = ui.text().split('\n');
+    const row = lines.findIndex((line) => line.includes(prefix));
+    assert.ok(row >= 0, ui.text());
+    assert.equal(lines[row + 1], " end'");
+    const column = lines[row]!.indexOf(prefix);
+    const click = left('press', column, row) + left('release', column, row);
+    await write(ui, click.repeat(3) + CMD_C);
+    assert.deepEqual(copied, [title]);
+  } finally {
+    await change(ui.unmount);
+  }
+});
+
+test('a selection on a managed command survives an ownership update', async () => {
+  const copied: string[] = [];
+  const command = "printf 'hello'";
+
+  const request = parseRequest(
+    {
+      id: 14,
+      method: 'item/commandExecution/requestApproval',
+      params: { kind: 'humanCommand', command },
+    },
+    new Map(),
+    () => true,
+  )!;
+
+  const { app, coordinator } = fake({ phase: 'running', requests: [request] });
+
+  const ui = await mount(
+    createElement(App, {
+      coordinator: app,
+      onExit() {},
+      copy: (text) => copied.push(text),
+    }),
+    40,
+    16,
+  );
+
+  try {
+    await advance(500);
+    const lines = ui.text().split('\n');
+    const row = lines.findIndex((line) => line.includes(command));
+    const column = lines[row]!.indexOf(command);
+    const click = left('press', column, row) + left('release', column, row);
+    await write(ui, click.repeat(3));
+    coordinator.publish({ requests: [{ ...request, replayed: true }] });
+    await advance(100);
+    await write(ui, CMD_C);
+    assert.deepEqual(copied, [command]);
+  } finally {
+    await change(ui.unmount);
+  }
+});
+
+test.each([
+  'same instance',
+  'new instance',
+  'ordinary replacement',
+  'managed replacement',
+  'new conversation',
+] as const)(
+  'Enter uses the drawn approval identity before redraw (%s)',
+  async (changeTo) => {
+    const request = {
+      ...approval,
+      ...(changeTo !== 'managed replacement' && { instance: 'shown' }),
+      declineFirst: true,
+    };
+
+    const { app, coordinator, calls } = fake({
+      phase: 'running',
+      requests: [request],
+    });
+
+    const ui = await mount(
+      createElement(App, { coordinator: app, onExit() {} }),
+    );
+
+    try {
+      await advance(500);
+      await write(ui, UP);
+      assert.match(ui.text(), /› Allow once/);
+
+      const replacement =
+        changeTo === 'ordinary replacement'
+          ? { ...approval, title: 'echo replacement' }
+          : changeTo === 'same instance' || changeTo === 'new conversation'
+            ? { ...request, replayed: true }
+            : {
+                ...request,
+                instance: 'replacement',
+                title: 'echo replacement',
+              };
+
+      coordinator.publish({
+        requests: [replacement],
+        ...(changeTo === 'new conversation' && {
+          conversation: {
+            ...coordinator.snapshot.conversation!,
+            id: 'replacement',
+          },
+        }),
+      });
+
+      await write(ui, ENTER);
+
+      assert.deepEqual(
+        calls,
+        changeTo === 'same instance'
+          ? [['respond', request.id, { decision: 'accept' }]]
+          : [],
+      );
+    } finally {
+      await change(ui.unmount);
+    }
+  },
+);
+
+test.each([
+  ['ordinary', true],
+  ['managed', true],
+  ['managed', false],
+] as const)(
+  'Ctrl+C stops a running turn after its %s approval resolves before redraw (native running: %s)',
+  async (kind, nativeRunning) => {
+    const { app, coordinator, calls } = fake({
+      phase: 'running',
+      ...(nativeRunning && { nativeRunning }),
+      requests: [
+        { ...approval, ...(kind === 'managed' && { instance: 'owned' }) },
+      ],
+    });
+
+    const ui = await mount(
+      createElement(App, { coordinator: app, onExit() {} }),
+    );
+
+    try {
+      await advance(500);
+      assert.match(ui.text(), /CTRL\+C STOP TURN/);
+      coordinator.publish({ requests: [] });
+      await write(ui, '\u0003');
+      assert.deepEqual(calls, [['interrupt']]);
+    } finally {
+      await change(ui.unmount);
+    }
+  },
+);

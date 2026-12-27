@@ -78,6 +78,7 @@ export class AnswerTurn {
         automaticCompaction: undefined,
         // an answer refuses every request, and a reviewer of its own would approve what that refusal is there to stop
         autoReview: undefined,
+        requiredHumanApproval: undefined,
         signal: active.abort.signal,
         familiarBinding: undefined,
         onUsageProcess: undefined,

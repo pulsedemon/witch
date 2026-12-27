@@ -1260,11 +1260,50 @@ test('unchecked notes require a distinct confirmation before discard', async () 
   }
 });
 
-test('a request over recovery stays visible on Ctrl+P and takes Ctrl+C until the run ends', async () => {
+for (const [decisions, decision] of [
+  [undefined, 'cancel'],
+  [['accept', 'decline'], 'decline'],
+] as const)
+  test(`a request over recovery stays visible on Ctrl+P and takes Ctrl+C as ${decision} until the run ends`, async () => {
+    const { app, coordinator, calls } = fake({
+      phase: 'recovery',
+      nativeRunning: true,
+      requests: [
+        { ...approval, ...(decisions && { decisions: [...decisions] }) },
+      ],
+      recovery: {
+        kind: 'pending',
+        identity: 'shown',
+        paths: [],
+        diff: 'New file: x',
+        root: '/m',
+      },
+    });
+
+    const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+
+    try {
+      await until('the request', () => ui.text().includes(approval.title));
+      assert.match(ui.text(), /CTRL\+C CANCEL REQUEST/);
+      ui.stdin.write(CTRL_P);
+      await settle();
+      assert.ok(ui.text().includes(approval.title));
+      ui.stdin.write('\u0003');
+      await settle();
+      assert.deepEqual(calls, [['respond', approval.id, { decision }]]);
+      coordinator.publish({ nativeRunning: false });
+      await until('the recovery', () => ui.text().includes('a ACCEPT'));
+    } finally {
+      ui.unmount();
+    }
+  });
+
+test('a replayed request covers recovery with no native run, and Ctrl+C answers it instead of exiting', async () => {
+  let exits = 0;
+
   const { app, coordinator, calls } = fake({
     phase: 'recovery',
-    nativeRunning: true,
-    requests: [approval],
+    requests: [{ ...approval, replayed: true }],
     recovery: {
       kind: 'pending',
       identity: 'shown',
@@ -1274,19 +1313,58 @@ test('a request over recovery stays visible on Ctrl+P and takes Ctrl+C until the
     },
   });
 
-  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
+  const ui = show(
+    createElement(App, { coordinator: app, onExit: () => exits++ }),
+  );
 
   try {
     await until('the request', () => ui.text().includes(approval.title));
     assert.match(ui.text(), /CTRL\+C CANCEL REQUEST/);
-    ui.stdin.write(CTRL_P);
-    await settle();
-    assert.ok(ui.text().includes(approval.title));
     ui.stdin.write('\u0003');
     await settle();
     assert.deepEqual(calls, [['respond', approval.id, { decision: 'cancel' }]]);
-    coordinator.publish({ nativeRunning: false });
+    assert.equal(exits, 0);
+    coordinator.publish({ requests: [] });
     await until('the recovery', () => ui.text().includes('a ACCEPT'));
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('a replayed request behind another one still covers recovery with no native run', async () => {
+  let exits = 0;
+
+  const replayed = {
+    ...approval,
+    id: 'r2',
+    title: 'rm -rf dist',
+    replayed: true,
+  };
+
+  const { app, calls } = fake({
+    phase: 'recovery',
+    requests: [{ ...approval, title: 'ls' }, replayed],
+    recovery: {
+      kind: 'pending',
+      identity: 'shown',
+      paths: [],
+      diff: 'New file: x',
+      root: '/m',
+    },
+  });
+
+  const ui = show(
+    createElement(App, { coordinator: app, onExit: () => exits++ }),
+  );
+
+  try {
+    await until('the request', () => ui.text().includes(replayed.title));
+    assert.doesNotMatch(ui.text(), /a ACCEPT/);
+    ui.stdin.write('a');
+    ui.stdin.write('\u0003');
+    await settle();
+    assert.deepEqual(calls, [['respond', 'r2', { decision: 'cancel' }]]);
+    assert.equal(exits, 0);
   } finally {
     ui.unmount();
   }

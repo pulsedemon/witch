@@ -57,6 +57,8 @@ export type LinkJobs = Pick<
 
 type ToolEvent = Extract<AgentEvent, { type: 'tool' }>;
 
+type RequestEvent = Extract<AgentEvent, { type: 'request' }>;
+
 type ConnectionAdmission = 'opening' | (() => boolean);
 
 interface LinkHost {
@@ -326,6 +328,12 @@ export class SessionLink {
 
   /** a familiar Witch owns takes the answer whatever session is live. */
   respond(id: string, response: UserResponse): void {
+    const asked = this.host.snapshot().requests.find((item) => item.id === id);
+
+    // the answer lets a native turn no Witch turn owns write, which a memory change under way can't share
+    if (asked?.replayed && this.settlement.active)
+      throw new Refusal('Wait for the memory change to finish first');
+
     if (!this.ownedFamiliars.respond(id, response))
       this.connected?.respond(id, response);
   }
@@ -668,6 +676,22 @@ export class SessionLink {
         throw new DOMException('Connection was interrupted', 'AbortError');
 
       const stored = conversation.sessions[agent];
+      // Codex replays pending requests during thread startup, and an answer only reaches an installed session
+      const startup = new Map<string, RequestEvent>();
+      let holding = true;
+
+      const deliver = (event: Exclude<AgentEvent, { type: 'exhausted' }>) => {
+        if (!files.closed)
+          this.receive(
+            conversation,
+            agent,
+            event,
+            tools,
+            commands,
+            files,
+            this.connection === connection,
+          );
+      };
 
       const session = await adapter.connect({
         cwd: conversation.cwd,
@@ -709,6 +733,7 @@ export class SessionLink {
         },
         automaticCompaction: true,
         autoReview: true,
+        requiredHumanApproval: true,
         signal: this.aborter.signal,
         onEvent: (event) => {
           if (event.type === 'exhausted') {
@@ -754,16 +779,37 @@ export class SessionLink {
           )
             return;
 
-          if (!files.closed)
-            this.receive(
-              conversation,
-              agent,
-              event,
-              tools,
-              commands,
-              files,
-              this.connection === connection,
-            );
+          // a question answered as a prompt needs no session, and it survives a failed connect
+          if (
+            holding &&
+            event.type === 'request' &&
+            !event.request.replyAsPrompt
+          ) {
+            startup.set(event.request.id, event);
+
+            return;
+          }
+
+          if (event.type === 'request-resolved' && startup.delete(event.id))
+            return;
+
+          if (event.type === 'requests-changed') {
+            const resolved = event.resolved.filter((id) => !startup.delete(id));
+            const updated = [];
+
+            for (const request of event.updated) {
+              if (startup.has(request.id))
+                startup.set(request.id, { type: 'request', request });
+              else updated.push(request);
+            }
+
+            if (resolved.length > 0 || updated.length > 0)
+              deliver({ type: 'requests-changed', resolved, updated });
+
+            return;
+          }
+
+          deliver(event);
         },
         ...processReports(conversation, files, (pid) => this.jobs?.track(pid)),
         onAnswerUsage: (tokens) =>
@@ -776,6 +822,13 @@ export class SessionLink {
       });
 
       this.connected = session;
+      holding = false;
+
+      // a listener can stop the session while one is published, and the stop's resolutions must still cancel the rest
+      for (const [id, event] of startup) {
+        startup.delete(id);
+        deliver(event);
+      }
 
       this.stopWatchingBackground = session.onBackgroundSettled?.(() => {
         this.observeCheckout();
@@ -1134,6 +1187,15 @@ export class SessionLink {
     } else if (event.type === 'request-resolved') {
       host.publish({
         requests: host.snapshot().requests.filter(({ id }) => id !== event.id),
+      });
+    } else if (event.type === 'requests-changed') {
+      const updated = new Map(event.updated.map((item) => [item.id, item]));
+
+      host.publish({
+        requests: host
+          .snapshot()
+          .requests.filter(({ id }) => !event.resolved.includes(id))
+          .map((item) => updated.get(item.id) ?? item),
       });
     } else if (event.type === 'notice') {
       host.notice(event.text, { save: !event.transient });

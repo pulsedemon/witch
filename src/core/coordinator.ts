@@ -914,7 +914,8 @@ export class Coordinator {
   async respond(id: string, response: UserResponse): Promise<void> {
     const request = this.snapshot.requests.find((request) => request.id === id);
 
-    if (!request) return;
+    if (!request || request.decisions?.includes(response.decision) === false)
+      return;
 
     if (this.familiarLaunches?.respond(id, response.decision)) {
       if (response.decision === 'cancel') await this.interrupt();
@@ -922,7 +923,7 @@ export class Coordinator {
       return;
     }
 
-    const { kind, questions, replyAsPrompt } = request;
+    const { kind, questions, replyAsPrompt, replayed } = request;
 
     if (replyAsPrompt)
       this.publish({
@@ -938,7 +939,7 @@ export class Coordinator {
       else this.output.userRow(text);
     }
 
-    if (response.decision === 'cancel') await this.interrupt();
+    if (response.decision === 'cancel' && !replayed) await this.interrupt();
   }
 
   async recoverMemory(decision: 'accept' | 'discard' | 'keep'): Promise<void> {

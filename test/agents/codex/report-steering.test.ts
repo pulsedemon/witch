@@ -68,6 +68,7 @@ test('Codex leaves a report unread while turn start is unacknowledged', async ()
     const prompt = join(cwd, 'prompt.json');
     await written('prompt.json');
     const { id } = JSON.parse(await readFile(prompt, 'utf8')) as { id: number };
+    await emit(turnFrame('older', 'inProgress'));
 
     assert.equal(
       await within(
@@ -78,7 +79,14 @@ test('Codex leaves a report unread while turn start is unacknowledged', async ()
       'unread',
     );
 
-    await emit({ id, result: { turn: { id: 'turn-1' } } }, turnFrame());
+    await emit(
+      {
+        id,
+        result: { turn: { id: 'turn-1', items: [], status: 'inProgress' } },
+      },
+      turnFrame(),
+    );
+
     await turn;
     assert.equal(await exists(join(cwd, 'steer.json')), false);
   } finally {
