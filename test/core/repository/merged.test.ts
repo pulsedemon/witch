@@ -15,6 +15,7 @@ import type { MergeCleanup } from '../../../src/core/repository/merged.js';
 import { openLocked } from '../../../src/persistence/lock.js';
 import {
   branches,
+  duringFetch,
   idle,
   merge,
   merged,
@@ -1281,7 +1282,7 @@ test("a base that exists neither locally nor on the merged branch's remote stops
   assert.equal(await git(checkout, 'branch', '--show-current'), 'feat/x');
 });
 
-test("the cleanup fetches through the user's own ssh command, from git's config or GIT_SSH, and through ssh in batch mode otherwise", async () => {
+test("the cleanup fetches and checks the remote head through the user's own ssh command, from git's config or GIT_SSH, and through ssh in batch mode otherwise", async () => {
   for (const own of ['config', 'environment', undefined] as const) {
     const { root, origin, checkout, other, tip } = await merged();
     await merge(other, 'feat/x');
@@ -1315,7 +1316,7 @@ test("the cleanup fetches through the user's own ssh command, from git's config 
     }
 
     const calls = (await readFile(log, 'utf8')).trim().split('\n');
-    assert.equal(calls.length, 2);
+    assert.equal(calls.length, 3);
 
     for (const call of calls)
       assert.ok(call.startsWith(own ? 'x.test ' : '-o BatchMode=yes '), call);
@@ -1358,16 +1359,13 @@ test('a branch switched to during the base fetch is left as it was, and the clea
   await git(other, 'switch', 'main');
   await git(checkout, 'switch', 'feat/x');
   await merge(other, 'feat/x');
-  // runs in each fetch, and switches once the cleanup is on the base, as another terminal could
-  const pack = join(root, 'upload-pack');
 
-  await write(
-    pack,
-    `#!/bin/sh\nif [ "$(git -C '${checkout}' branch --show-current)" = main ]; then git -C '${checkout}' switch -q feat/y; fi\nexec git upload-pack "$@"\n`,
+  await duringFetch(
+    root,
+    checkout,
+    `run('-C', ${JSON.stringify(checkout)}, 'switch', '-q', 'feat/y');`,
+    'after-deletion',
   );
-
-  await execute('chmod', ['+x', pack]);
-  await git(checkout, 'config', 'remote.origin.uploadpack', pack);
 
   await assert.rejects(cleanUpMerge(checkout, pullRequest(tip), idle), {
     message:
@@ -1380,16 +1378,13 @@ test('a branch switched to during the base fetch is left as it was, and the clea
 test('an edit made during the base fetch stops the cleanup before the fast-forward', async () => {
   const { root, checkout, other, tip } = await merged({ 'a.txt': 'a\n' });
   await merge(other, 'feat/x');
-  // runs in each fetch, and edits once the cleanup is on the base, as another terminal could
-  const pack = join(root, 'upload-pack');
 
-  await write(
-    pack,
-    `#!/bin/sh\nif [ "$(git -C '${checkout}' branch --show-current)" = main ]; then echo edited > '${checkout}/a.txt'; fi\nexec git upload-pack "$@"\n`,
+  await duringFetch(
+    root,
+    checkout,
+    `writeFileSync(${JSON.stringify(join(checkout, 'a.txt'))}, 'edited\\n');`,
+    'after-deletion',
   );
-
-  await execute('chmod', ['+x', pack]);
-  await git(checkout, 'config', 'remote.origin.uploadpack', pack);
 
   await assert.rejects(cleanUpMerge(checkout, pullRequest(tip), idle), {
     message:

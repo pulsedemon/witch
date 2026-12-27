@@ -15,6 +15,7 @@ import {
   idle,
   merge,
   merged,
+  planned,
   pullRequest,
   url,
   withGh,
@@ -85,10 +86,9 @@ test('a remote branch recreated while an earlier gone branch is pruned keeps its
     root,
     ['ls-remote'],
     `
-const first = !existsSync(${JSON.stringify(probes)});
 writeFileSync(${JSON.stringify(probes)}, args.at(-1) + '\\n', { flag: 'a' });
 const listed = run(args);
-if (first) {
+if (args.at(-1) === 'refs/heads/feat/a') {
   const pushed = run(['--git-dir', ${JSON.stringify(origin)}, 'update-ref', 'refs/heads/feat/b', ${JSON.stringify(tip)}]);
   if (pushed.status !== 0) process.exit(1);
 }
@@ -101,6 +101,7 @@ process.exit(listed.status ?? 1);
   assert.doesNotMatch(result.text, /stayed/);
 
   assert.deepEqual((await readFile(probes, 'utf8')).trimEnd().split('\n'), [
+    'refs/heads/feat/x',
     'refs/heads/feat/a',
     'refs/heads/feat/b',
   ]);
@@ -204,6 +205,7 @@ for (const change of ['remote URL', 'fetch source'])
       ['ls-remote'],
       `
 const listed = run(args);
+if (args.at(-1) !== 'refs/heads/feat/a') process.exit(listed.status ?? 1);
 for (const change of ${JSON.stringify(changes)})
   if (run(['-C', ${JSON.stringify(checkout)}, ...change]).status !== 0) process.exit(1);
 process.exit(listed.status ?? 1);
@@ -367,6 +369,7 @@ test("a remote's failed probe keeps its other gone branches without probing them
     root,
     ['ls-remote'],
     `
+if (args.at(-1) === 'refs/heads/feat/x') process.exit(run(args).status ?? 1);
 writeFileSync(${JSON.stringify(probes)}, args.join(' ') + '\\n', { flag: 'a' });
 process.stderr.write('unreachable\\n');
 process.exit(128);
@@ -653,5 +656,50 @@ test('a retained head and plan survive removal of its remote during the final pe
   assert.ok(typeof result === 'object' && !result.cleaned);
   assert.match(result.text, /head remote changed during cleanup/);
   assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+  assert.ok(await exists(plan));
+});
+
+test('a head deleted during an empty remote listing keeps a branch a peer turn recreates afterwards', async () => {
+  const { root, checkout, tip, plan } = await planned();
+  const listed = join(root, 'listed');
+
+  const peer = async () => {
+    if (
+      (await exists(listed)) &&
+      !(await git(checkout, 'branch', '--list', 'feat/x'))
+    ) {
+      await git(checkout, 'branch', 'feat/x', tip);
+      await git(checkout, 'config', 'branch.feat/x.remote', 'origin');
+      await git(checkout, 'config', 'branch.feat/x.merge', 'refs/heads/feat/x');
+    }
+
+    return false;
+  };
+
+  const result = await withGit(
+    root,
+    ['ls-remote'],
+    `if (args.at(-1) === 'refs/heads/feat/x') {
+  if (run(['branch', '-D', 'feat/x'], 'ignore').status !== 0) process.exit(1);
+  writeFileSync(${JSON.stringify(listed)}, '');
+}
+process.exit(run(args).status ?? 1);`,
+    () => cleanUpMerge(checkout, pullRequest(tip), peer),
+  );
+
+  assert.ok(await exists(listed));
+
+  assert.ok(
+    typeof result === 'object' && !result.cleaned,
+    JSON.stringify(result),
+  );
+
+  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+
+  assert.equal(
+    await git(checkout, 'config', 'branch.feat/x.merge'),
+    'refs/heads/feat/x',
+  );
+
   assert.ok(await exists(plan));
 });
