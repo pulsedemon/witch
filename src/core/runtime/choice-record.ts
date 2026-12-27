@@ -1,3 +1,4 @@
+import { Refusal } from '../../errors.js';
 import { waitWhile } from '../snapshot.js';
 import type { SwitchHost } from '../switch-host.js';
 
@@ -5,6 +6,7 @@ import type { SwitchHost } from '../switch-host.js';
 export class ChoiceRecord {
   private state: 'new' | 'accepted' | 'settled' = 'new';
   private saved = false;
+  private waiting = false;
 
   /** `notice` returns whether it saved the row. */
   constructor(
@@ -17,11 +19,22 @@ export class ChoiceRecord {
     return this.saved;
   }
 
-  /** the first call writes; a later one, such as the retry after memory recovery, writes nothing. */
+  /** the first call writes, and so does a waiting choice's first interrupt; any other later call, such as the retry after memory recovery, writes nothing. */
   accept(timing?: 'waits' | 'interrupts'): void {
+    if (this.state === 'accepted' && this.waiting && timing === 'interrupts') {
+      this.waiting = false;
+
+      this.notice(
+        `Model choice: ${this.label}, now interrupts the current work`,
+      );
+
+      return;
+    }
+
     if (this.state !== 'new') return;
 
     this.state = 'accepted';
+    this.waiting = timing === 'waits';
 
     const next =
       timing === 'waits'
@@ -98,4 +111,23 @@ export async function waitForWork(
     );
 
   return current();
+}
+
+/** whether a choice interrupts; a wake that loses its eligibility before the switch starts waits again while the operation runs. */
+export async function interrupts(
+  interrupt: (() => boolean) | undefined,
+  released: () => Promise<boolean>,
+  running: () => boolean,
+): Promise<boolean> {
+  let active = !!interrupt?.();
+
+  while (!active) {
+    if (!(await released())) throw new Refusal('Model change canceled');
+
+    active = !!interrupt?.();
+
+    if (!interrupt || !running()) return active;
+  }
+
+  return true;
 }

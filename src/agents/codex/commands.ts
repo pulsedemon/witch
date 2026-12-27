@@ -81,8 +81,13 @@ export class CodexCommands {
     return [...this.entries.values()].some(
       (entry) =>
         !entry.done &&
-        ((!entry.command && !entry.familiars.length) ||
-          entry.familiars.some(blocksSwitch)),
+        (entry.familiars.some(blocksSwitch) ||
+          // an unlisted command can outlive its familiar, so only a running reviewer the switch reroutes lets it go
+          (!entry.command &&
+            !entry.familiars.some(
+              ({ familiar }) =>
+                familiar?.planReview && familiar.subagent.status === 'running',
+            ))),
     );
   }
 

@@ -1072,6 +1072,32 @@ for (const review of [false, true])
     }
   });
 
+for (const review of [false, true])
+  test(`an unlisted command ${review ? 'carrying a running plan reviewer lets a runtime switch through' : 'holds a runtime switch after its ordinary familiar reports'}`, async () => {
+    const root = review ? await scratch('witch-review-exit-') : undefined;
+    const f = await reportedFixture(root);
+
+    try {
+      await f.emit(f.started, f.output(f.marker));
+      await f.register('claude', review);
+
+      if (!review)
+        await f.session.familiar!.report(
+          {
+            kind: 'familiar-update',
+            run: f.run,
+            sequence: 0,
+            progress: { status: 'completed', report: 'done' },
+          },
+          Date.now() + 5000,
+        );
+
+      assert.equal(f.session.switchBlocked, !review);
+    } finally {
+      await f.session.close();
+    }
+  });
+
 for (const end of ['exit', 'close', 'slow receipt'] as const)
   test(`a runtime switch keeps a stopped plan reviewer until ${end === 'exit' ? 'its zero exit' : end === 'close' ? 'the stream closes' : 'the shutdown deadline'}`, async () => {
     const root = await scratch('witch-review-exit-');

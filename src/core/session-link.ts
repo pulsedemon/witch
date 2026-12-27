@@ -421,10 +421,12 @@ export class SessionLink {
     const session = this.connected;
     const record = this.host.record();
 
-    if (!session || !this.switchWork) return move(active);
+    if (!session) return move(active);
 
+    // the idle continuation follows the work the choice stops; tracking covers work listed once the switch starts
+    const stops = this.switchWork;
     // the next prompt waits until an interrupted round is saved with its conversation
-    const release = this.host.holdDelivery();
+    const release = stops ? this.host.holdDelivery() : () => {};
 
     const work = new SwitchWork(
       session,
@@ -437,7 +439,9 @@ export class SessionLink {
     try {
       await move(
         active,
-        active ? undefined : { continuation: 'idle', resume: () => false },
+        active || !stops
+          ? undefined
+          : { continuation: 'idle', resume: () => false },
       );
     } finally {
       if (this.switching === work) this.switching = undefined;
@@ -555,7 +559,11 @@ export class SessionLink {
     } else {
       if (!admission()) return;
 
+      // an admission in flight can finish during the drain, so a switch waits out the familiar it admitted
+      const eligible = !!this.switching && this.canInterrupt();
+
       for (;;) {
+        this.switching?.closeAdmission();
         restoreAdmission = await this.coordination?.quiesce();
 
         if (!admission()) {
@@ -564,9 +572,8 @@ export class SessionLink {
           return;
         }
 
-        if (!this.switching || this.canInterrupt()) break;
+        if (!eligible || this.canInterrupt()) break;
 
-        // a brew admitted a familiar during the drain. reopen reporting until it finishes.
         restoreAdmission?.();
         const stopped = () => this.host.closed() || this.host.cancelled();
 
@@ -866,8 +873,10 @@ export class SessionLink {
     stop?: AgentStopOptions;
     quiesced?: boolean;
   } = {}): Promise<void> {
-    if (!keepActivation && !quiesced && this.coordination)
+    if (!keepActivation && !quiesced && this.coordination) {
+      this.switching?.closeAdmission();
       await this.coordination.quiesce();
+    }
 
     const source = this.host.record();
     const conversationId = source?.id;

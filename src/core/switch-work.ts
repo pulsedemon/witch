@@ -7,7 +7,7 @@ import type {
   Subagent,
 } from '../agents/types.js';
 import { beforeDeadline, stopDeadline } from '../agents/shutdown.js';
-import { brews } from './background-activity.js';
+import { brews, hasFamiliar } from './background-activity.js';
 import type { ConversationOutput } from './conversation-output.js';
 import { interruptedFamiliarContext } from './handoff.js';
 import { readPlanInput, reviewDirectory } from './review/review-files.js';
@@ -58,6 +58,7 @@ export class SwitchWork {
   private readonly started = new Map<string, number>();
   private finished = false;
   private retained = false;
+  private closed = false;
   constructor(
     private readonly source: AgentSession,
     private readonly snapshot: () => Snapshot,
@@ -80,29 +81,37 @@ export class SwitchWork {
   observe(reviewer: Subagent) {
     if (!reviewer.planReview) return;
 
+    // once the switch closes the mailbox a reviewer's failure can be the switch's, so its round stays
     if (reviewer.status === 'running')
       this.reviewers.set(reviewer.id, reviewer);
-    else if (reviewer.status !== 'stopped') this.reviewers.delete(reviewer.id);
+    else if (
+      reviewer.status === 'completed' ||
+      (reviewer.status === 'failed' && !this.closed) ||
+      !this.reviewers.has(reviewer.id)
+    )
+      this.reviewers.delete(reviewer.id);
+  }
+
+  closeAdmission() {
+    this.closed = true;
   }
 
   readonly tracks = (id: string, startedAt: number) =>
     this.started.get(id) === startedAt;
 
   receive(command: BackgroundCommand) {
-    // a brew first listed while the interrupt is in flight is still the source's to stop
-    if (
-      !this.finished &&
-      command.status === 'running' &&
-      !command.familiars?.length &&
-      !command.awaitingExit &&
-      !this.started.has(command.id)
-    )
-      this.started.set(command.id, command.startedAt);
+    const state = this.snapshot();
+
+    // a brew first listed while the interrupt is in flight, or a run replacing a settled one, is still the source's to stop
+    if (command.status === 'running' && !this.finished) {
+      if (hasFamiliar(state, command)) this.started.delete(command.id);
+      else if (!command.awaitingExit || this.started.has(command.id))
+        this.started.set(command.id, command.startedAt);
+    }
 
     if (!this.tracks(command.id, command.startedAt)) return false;
 
-    if (command.status === 'running' && command.familiars?.length)
-      this.started.delete(command.id);
+    if (command.status !== 'running') this.started.delete(command.id);
 
     this.publish({
       type: 'command',
@@ -169,15 +178,16 @@ export class SwitchWork {
         ),
       );
 
-      const round =
-        headers.every((value) => value === headers[0]) && headers[0];
+      // equal digests mean equal briefs, so every copy that still verifies has the same header
+      const verified = reviewers.filter((_, index) => headers[index]);
+      const round = headers.find(Boolean);
 
       const record =
         round &&
         JSON.stringify({
           ...reviewers[0]!.reviewDigests,
           round,
-          inputs: reviewers.map(({ reviewInputs }) => ({
+          inputs: verified.map(({ reviewInputs }) => ({
             plan: reviewInputs!.plan,
             brief: reviewInputs!.brief,
           })),

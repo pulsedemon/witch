@@ -55,6 +55,7 @@ import type { TypedOptions } from './review/review-admission.js';
 import { FileReviews } from './review/review-run.js';
 import { Reviewers } from './review/reviewers.js';
 import { FamiliarLaunches } from './familiar-launches.js';
+import { interrupts } from './runtime/choice-record.js';
 import { ModelCatalog, type ModelSelection } from './runtime/models.js';
 import { AccountUsage } from './runtime/usage.js';
 import type { Conflict } from './repository/repository.js';
@@ -761,17 +762,14 @@ export class Coordinator {
       this.snapshot.sourceReserved ||
       this.pendingStops.size
     ) {
-      const ready = cross && interrupt();
       const wake = cross ? interrupt : undefined;
-
-      if (!ready && !(await this.released(selection, wake)))
-        throw new Refusal('Model change canceled');
+      const released = () => this.released(selection, wake);
+      const active = await interrupts(wake, released, () => !!this.task);
 
       if (selection.agent === this.current().agent)
         return this.operate('starting', () => this.changeModel(selection));
 
-      // after a wait, a wake means the choice can interrupt now; otherwise the work it waited for is over
-      return this.link.switchRuntime(ready || interrupt(), (active, idle) =>
+      return this.link.switchRuntime(active, (active, idle) =>
         active
           ? this.runtimes.reviewHandoff(selection, {
               stop: () =>

@@ -129,6 +129,16 @@ test('an active choice waits for the ordinary familiar, then interrupts without 
   assert.equal((await gate.result).status, 'interrupted');
   assert.match(b.inputs[0]?.context ?? '', /keep working/);
 
+  assert.deepEqual(
+    c.snapshot.items.flatMap(({ text }) =>
+      text?.startsWith('Model choice:') ? [text] : [],
+    ),
+    [
+      'Model choice: b · b-model, waits for running work',
+      'Model choice: b · b-model, now interrupts the current work',
+    ],
+  );
+
   assert.ok(
     c.snapshot.items.some(
       (i) => i.title === 'Brew shutdown unconfirmed  wait for build',
@@ -136,45 +146,51 @@ test('an active choice waits for the ordinary familiar, then interrupts without 
   );
 });
 
-test('an ordinary familiar admitted during the drain keeps its source until it exits', async (t) => {
-  const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
-  const { coordinator: c, coordination, a } = await f.start();
+for (const listed of [true, false])
+  test(`an ordinary familiar admitted during the drain keeps its source until it exits${listed ? '' : ', even with nothing listed before'}`, async (t) => {
+    const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+    const { coordinator: c, coordination, a } = await f.start();
 
-  const {
-    session,
-    options: { onEvent },
-  } = a.sessions[0]!;
+    const {
+      session,
+      options: { onEvent },
+    } = a.sessions[0]!;
 
-  onEvent({ type: 'command', command: timer });
-  const worker = { id: 'late', name: 'ordinary', kind: 'task' };
-  const reopened = Promise.withResolvers<void>();
-  const drain = coordination.quiesce.bind(coordination);
+    if (listed) onEvent({ type: 'command', command: timer });
 
-  vi.spyOn(coordination, 'quiesce').mockImplementationOnce(async () => {
-    const restore = await drain();
-    onEvent({ type: 'subagent', subagent: { ...worker, status: 'running' } });
-    onEvent({ type: 'command', command: { ...timer, familiars: [worker.id] } });
+    const worker = { id: 'late', name: 'ordinary', kind: 'task' };
+    const reopened = Promise.withResolvers<void>();
+    const drain = coordination.quiesce.bind(coordination);
 
-    return () => {
-      restore();
-      reopened.resolve();
-    };
+    vi.spyOn(coordination, 'quiesce').mockImplementationOnce(async () => {
+      const restore = await drain();
+      onEvent({ type: 'subagent', subagent: { ...worker, status: 'running' } });
+
+      onEvent({
+        type: 'command',
+        command: { ...timer, familiars: [worker.id] },
+      });
+
+      return () => {
+        restore();
+        reopened.resolve();
+      };
+    });
+
+    const switching = c.selectModel(choice);
+    await within(reopened.promise, 3000, 'source reporting reopened');
+    assert.equal(session.closed, false);
+    onEvent({ type: 'subagent', subagent: { ...worker, status: 'completed' } });
+
+    onEvent({
+      type: 'command',
+      command: { ...timer, familiars: [worker.id], status: 'completed' },
+    });
+
+    await switching;
+    assert.equal(c.snapshot.conversation?.agent, 'b');
+    assert.equal(session.closed, true);
   });
-
-  const switching = c.selectModel(choice);
-  await within(reopened.promise, 3000, 'source reporting reopened');
-  assert.equal(session.closed, false);
-  onEvent({ type: 'subagent', subagent: { ...worker, status: 'completed' } });
-
-  onEvent({
-    type: 'command',
-    command: { ...timer, familiars: [worker.id], status: 'completed' },
-  });
-
-  await switching;
-  assert.equal(c.snapshot.conversation?.agent, 'b');
-  assert.equal(session.closed, true);
-});
 
 async function register(
   root: string,
@@ -336,33 +352,35 @@ test('a round survives memory recovery and rides the next prompt when the source
   assert.ok(b.inputs[0]?.context?.includes(header));
 });
 
-test('a reviewer that completes during interruption needs no rerun', async (t) => {
-  const { coordinator: c, a, b, root, project } = await unitFixture();
-  t.onTestFinished(() => c.close());
-  const gate = (a.gate = new TurnGate());
-  const sending = c.send('review');
-  await gate.entered;
-  const { session, options } = a.sessions[0]!;
-  const { subagent } = await register(root, project, options.onEvent, header);
-  const interrupt = session.interrupt.bind(session);
+for (const [status, when] of [
+  ['completed', 'interrupt'],
+  ['failed', 'interrupt'],
+  ['failed', 'close'],
+] as const)
+  test(`a reviewer that ${status === 'completed' ? 'completes' : 'fails'} ${when === 'interrupt' ? 'while its mailbox is open needs no rerun' : 'after the switch closes its mailbox keeps its round'}`, async (t) => {
+    const { coordinator: c, a, b, root, project } = await unitFixture();
+    t.onTestFinished(() => c.close());
+    const gate = (a.gate = new TurnGate());
+    const sending = c.send('review');
+    await gate.entered;
+    const { session, options } = a.sessions[0]!;
+    const { subagent } = await register(root, project, options.onEvent, header);
 
-  session.interrupt = async (stop) => {
-    options.onEvent({
-      type: 'subagent',
-      subagent: { ...subagent, status: 'completed' },
-    });
+    const ended = () =>
+      options.onEvent({ type: 'subagent', subagent: { ...subagent, status } });
 
-    await interrupt(stop);
-  };
+    const stop = session[when].bind(session);
 
-  await Promise.all([sending, c.selectModel(choice)]);
-  assert.equal(b.inputs.length, 1);
+    session[when] = async (options) => {
+      ended();
+      await stop(options);
+    };
 
-  assert.doesNotMatch(
-    b.inputs[0]!.context!,
-    /Reroute the recorded round|could not verify its round record/,
-  );
-});
+    await Promise.all([sending, c.selectModel(choice)]);
+    assert.equal(b.inputs.length, 1);
+    const rerun = b.inputs[0]!.context!.includes('Reroute the recorded round');
+    assert.equal(rerun, when === 'close');
+  });
 
 test('destination failure leaves the interrupted round for one source prompt', async (t) => {
   const { coordinator: c, a, b, root, project } = await unitFixture();
@@ -671,16 +689,74 @@ test('a brew first listed during the switch is one the source stops', () => {
   assert.deepEqual(published, [{ type: 'command', command: timer }]);
 });
 
-test('reviewers reading their own copies of one round leave one record', async (t) => {
-  const { coordinator: c, a, b, root, project } = await unitFixture();
+for (const changed of [false, true])
+  test(`reviewers reading their own copies of one round leave one record${changed ? ' from the copy that still verifies' : ''}`, async (t) => {
+    const { coordinator: c, a, b, root, project } = await unitFixture();
+    t.onTestFinished(() => c.close());
+    await c.send('review');
+    const { onEvent } = a.sessions[0]!.options;
+    const first = await register(root, project, onEvent, header);
+    const second = await register(root, project, onEvent, header, 'copy.md');
+
+    if (changed) await writeFile(second.plan, 'a different draft');
+
+    await c.selectModel(choice);
+    await c.send('continue');
+    const context = b.inputs[0]!.context!;
+    assert.equal(context.split('Reroute the recorded round').length, 2);
+    assert.ok(context.includes(first.plan));
+    assert.equal(context.includes(second.plan), !changed);
+  });
+
+test("a brew first listed while an interrupt runs is the switch's to stop even when nothing was listed before", async (t) => {
+  const { coordinator: c, a } = await unitFixture();
   t.onTestFinished(() => c.close());
-  await c.send('review');
-  const { onEvent } = a.sessions[0]!.options;
-  const first = await register(root, project, onEvent, header);
-  const second = await register(root, project, onEvent, header, 'copy.md');
-  await c.selectModel(choice);
-  await c.send('continue');
-  const context = b.inputs[0]!.context!;
-  assert.equal(context.split('Reroute the recorded round').length, 2);
-  assert.ok(context.includes(first.plan) && context.includes(second.plan));
+
+  const {
+    session,
+    options: { onEvent },
+  } = a.sessions[0]!;
+
+  const gate = (a.gate = new TurnGate());
+  const sending = c.send('keep working');
+  await gate.entered;
+  const interrupt = session.interrupt.bind(session);
+
+  session.interrupt = async (stop) => {
+    onEvent({ type: 'command', command: timer });
+    await interrupt(stop);
+  };
+
+  await Promise.all([sending, c.selectModel(choice)]);
+
+  assert.ok(
+    c.snapshot.items.some(
+      (i) => i.title === 'Brew shutdown unconfirmed  wait for build',
+    ),
+  );
+});
+
+test('a tracked brew stays tracked across exit waits and is retired by its terminal event', () => {
+  const commands: AgentSession['commands'] = {};
+
+  const snapshot = {
+    backgroundCommands: [],
+    subagents: [
+      { id: 'done', name: 'ordinary', kind: '', status: 'completed' },
+    ],
+  } as unknown as Snapshot;
+
+  const work = new SwitchWork(
+    { commands } as AgentSession,
+    () => snapshot,
+    () => {},
+  );
+
+  work.receive(timer);
+  work.receive({ ...timer, awaitingExit: true, familiars: ['done'] });
+  assert.equal(work.tracks(timer.id, timer.startedAt), true);
+  work.receive({ ...timer, status: 'completed' });
+  assert.equal(work.tracks(timer.id, timer.startedAt), false);
+  work.receive({ ...timer, startedAt: 2 });
+  assert.equal(work.tracks(timer.id, 2), true);
 });

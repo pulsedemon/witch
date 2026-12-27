@@ -79,7 +79,7 @@ function covered(
   return command.coveredUntilExit || hasFamiliar(state, command);
 }
 
-function hasFamiliar(
+export function hasFamiliar(
   state: Pick<BackgroundState, 'subagents' | 'exitingFamiliars'>,
   command: BackgroundCommand,
 ): boolean {
