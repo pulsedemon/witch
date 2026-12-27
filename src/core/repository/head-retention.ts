@@ -1,5 +1,8 @@
+import { stat } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { errorMessage } from '../../errors.js';
+import { unlessGone } from '../../persistence/json.js';
 import {
   branchPresent,
   changed,
@@ -14,7 +17,6 @@ import {
 } from './checkout-git.js';
 import type { Git } from './checkout-git.js';
 import { deleteDirectBranch } from './branch-deletion.js';
-import { configStamps } from './config-stamps.js';
 import type { MergeCleanup } from './merged.js';
 import { runCommand } from './command.js';
 import { gitHubRepository } from './pull-requests.js';
@@ -259,6 +261,63 @@ export const heldBranch = (request: PullRequest, progress?: MergeCleanup) =>
     progress,
   );
 
+/** include targets can gain their first setting during the checkout read. */
+async function configFiles(git: Git) {
+  const files = new Set<string>();
+
+  for (const name of ['config', 'config.worktree'])
+    files.add(
+      await git('rev-parse', '--path-format=absolute', '--git-path', name),
+    );
+
+  for (const name of ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM']) {
+    const paths = await unlessExit1(git('var', name), '');
+
+    for (const file of paths.split('\n'))
+      if (file) files.add(resolve(git.cwd, file));
+  }
+
+  const includes = await unlessExit1(
+    git(
+      'config',
+      '--null',
+      '--show-origin',
+      '--type=path',
+      '--get-regexp',
+      '^include(if\\..*)?\\.path$',
+    ),
+    '',
+  );
+
+  const entries = includes.split('\0');
+
+  for (let i = 0; i + 1 < entries.length; i += 2) {
+    const origin = entries[i]!.match(/^file:(.+)$/s)?.[1];
+    const entry = entries[i + 1]!;
+    const target = entry.slice(entry.indexOf('\n') + 1);
+
+    if (origin && target) {
+      const source = resolve(git.cwd, origin);
+      files.add(source);
+      files.add(resolve(dirname(source), target));
+    }
+  }
+
+  return async () => {
+    const stamps = [];
+
+    for (const file of files) {
+      const entry = await unlessGone(stat(file, { bigint: true }));
+
+      stamps.push(
+        entry?.isFile() ? `${entry.ino}:${entry.ctimeNs}:${entry.size}` : '',
+      );
+    }
+
+    return stamps.join(',');
+  };
+}
+
 /** config and checkout edits can each arrive while Git reads the other. */
 export async function checkReplacementConfig(
   git: Git,
@@ -280,7 +339,7 @@ export async function checkReplacementConfig(
 
   if (replacement || stopped(after)) return { status: after, replacement };
 
-  const stamp = await configStamps(git).catch(fail);
+  const stamp = await configFiles(git).catch(fail);
   const before = await stamp().catch(fail);
   const appeared = await configured();
   const final = await look();

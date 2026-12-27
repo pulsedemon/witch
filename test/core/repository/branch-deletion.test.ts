@@ -196,53 +196,37 @@ if (args[2] === ${JSON.stringify(ref)} && existsSync('.git/refs/heads/feat/x.loc
     assert.ok(await exists(plan));
   });
 
-for (const change of ['operation', 'config'] as const)
-  test(`cleanup keeps a branch when ${change} changes during the final worktree list`, async () => {
-    const { root, checkout, other, tip } = await merged();
-    const ref = 'refs/heads/feat/x';
-    const plan = join(checkout, 'docs/superpowers/plans/x.md');
-    const linked = join(root, 'linked');
-    await write(plan, '`git switch -c feat/x`.\n');
-    await merge(other, 'feat/x');
-    await git(checkout, 'worktree', 'add', '--detach', linked, tip);
+test('a rebase that starts during the final config read keeps the branch', async () => {
+  const { root, checkout, tip } = await merged();
+  await git(checkout, 'switch', 'main');
+  const linked = join(root, 'linked');
+  await git(checkout, 'worktree', 'add', '--detach', linked, tip);
+  const listed = join(root, 'listed');
 
-    const action =
-      change === 'operation'
-        ? `require('node:fs').mkdirSync('.git/worktrees/linked/rebase-merge', { recursive: true });
-require('node:fs').writeFileSync('.git/worktrees/linked/rebase-merge/update-refs', ${JSON.stringify(ref)} + '\\n0\\n0\\n');`
-        : `run(['config', 'witch.probe', 'x'], 'pipe');
-run(['config', '--unset', 'witch.probe'], 'pipe');`;
-
-    const cleanup = withGit(
+  await assert.rejects(
+    withGit(
       root,
-      ['list'],
+      ['--list'],
       `
-if (args[0] === 'worktree' && existsSync('.git/refs/heads/feat/x.lock')) {
-  const scan = run(args, 'pipe');
-  if (scan.status !== 0) process.exit(1);
-  ${action}
-  process.stdout.write(scan.stdout);
-  process.exit(0);
+const count = existsSync(${JSON.stringify(listed)}) ? readFileSync(${JSON.stringify(listed)}, 'utf8').length : 0;
+if (count === 2) {
+  require('node:fs').mkdirSync('.git/worktrees/linked/rebase-merge', { recursive: true });
+  writeFileSync('.git/worktrees/linked/rebase-merge/update-refs', 'refs/heads/feat/x\\n0\\n0\\n');
 }
+writeFileSync(${JSON.stringify(listed)}, 'x'.repeat(count + 1));
 `,
-      () => cleanUpMerge(checkout, pullRequest(tip), idle),
-    );
+      () =>
+        deleteDirectBranch(gitIn(checkout), 'feat/x', tip, {
+          upstream: 'refs/remotes/origin/feat/x',
+          tip,
+        }),
+    ),
+    /branch feat\/x is held by a worktree/,
+  );
 
-    if (change === 'operation')
-      await assert.rejects(cleanup, /branch feat\/x is held by a worktree/);
-    else {
-      const result = await cleanup;
-      assert.ok(typeof result === 'object' && !result.cleaned);
-
-      assert.match(
-        result.text,
-        /Git config changed while its deletion was checked/,
-      );
-    }
-
-    assert.equal(await git(checkout, 'rev-parse', ref), tip);
-    assert.ok(await exists(plan));
-  });
+  assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+  assert.equal(await readFile(listed, 'utf8'), 'xxx');
+});
 
 test('a committed branch deletion hook can write unrelated Git config', async () => {
   const { checkout, other, tip } = await merged();

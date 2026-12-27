@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
-import { branchInOperation, worktreeNames } from './branch-operations.js';
-import { configStamps } from './config-stamps.js';
+import { branchInOperation, headNames } from './branch-operations.js';
 import {
   branchHeld,
   checkObjectId,
@@ -75,6 +74,7 @@ async function conflictingRef(git: Git, upstream: string) {
 /**
  * deletes `branch` at `commit`, or returns why it stays. `config` is the digest from the caller's own checks.
  * config and worktree HEADs can still change after their final reads, since the transaction locks only its refs.
+ * a worktree-held branch rejects the promise.
  */
 export async function deleteDirectBranch(
   git: Git,
@@ -138,25 +138,19 @@ export async function deleteDirectBranch(
     if (await branchHeld(git, branch))
       throw new Error(`branch ${branch} is held by a worktree`);
 
-    // the scan can return an old worktree path after config or HEAD changes.
-    const stamps = await configStamps(git);
-    const stamp = await stamps();
-
-    if (await configChanged()) return changed;
-
-    if (await worktreeNames(git, ref))
-      throw new Error(`branch ${branch} is held by a worktree`);
-
-    if ((await stamps()) !== stamp) return changed;
-
-    // a rebase or bisect can start while the scan runs, and its detached HEAD is not listed.
+    // HEAD files and operation markers are read last, since they are quick and the digest read is not.
     const common = await git(
       'rev-parse',
       '--path-format=absolute',
       '--git-common-dir',
     );
 
-    if (await branchInOperation(common, branch))
+    if (await configChanged()) return changed;
+
+    if (
+      (await headNames(common, ref)) ||
+      (await branchInOperation(common, branch))
+    )
       throw new Error(`branch ${branch} is held by a worktree`);
 
     return undefined;
