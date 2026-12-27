@@ -1042,7 +1042,7 @@ export class PromptDelivery {
     name: string,
     report: string,
     signal: AbortSignal,
-    source: 'Familiar report' | RetainedReview,
+    source: 'Familiar report' | RetainedReview = 'Familiar report',
   ): Promise<void> {
     return deliverFamiliarReport(
       {
@@ -1233,7 +1233,7 @@ export class PromptDelivery {
 
             await this.host.operate(async () => {
               await this.turns.run(
-                'Present any completed file review findings to the user. Leave corrections and further file review to the user. Use completed workspace familiar reports to continue the current task.',
+                'Present any completed file review findings to the user. Leave corrections and further file review to the user. Use completed familiar reports to continue the current task.',
                 'turn',
                 { silent: 'reports' },
               );

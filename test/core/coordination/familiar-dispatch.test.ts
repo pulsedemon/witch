@@ -32,7 +32,7 @@ test("a registration names the dispatching Witch's pid, for a native session's f
   const native = await dispatchFamiliar(
     registration(),
     'conversation',
-    undefined,
+    {},
     () => activation,
     () =>
       ({
@@ -44,7 +44,7 @@ test("a registration names the dispatching Witch's pid, for a native session's f
   const owned = await dispatchFamiliar(
     registration(),
     'conversation',
-    { report: () => registered, update: () => undefined },
+    { reviewers: { report: () => registered, update: () => undefined } },
     () => activation,
     () => undefined,
     '/scratch',
@@ -77,7 +77,9 @@ test('only an ordinary warning-enabled familiar receives the live memory scope',
       return dispatchFamiliar(
         { ...request, action },
         'conversation',
-        owned ? { report: () => outcome, update: () => undefined } : undefined,
+        owned
+          ? { reviewers: { report: () => outcome, update: () => undefined } }
+          : {},
         () => activation,
         () =>
           ({
@@ -116,7 +118,7 @@ test('only an ordinary warning-enabled familiar receives the live memory scope',
       await dispatchFamiliar(
         inside,
         'conversation',
-        undefined,
+        {},
         () => activation,
         () =>
           ({
