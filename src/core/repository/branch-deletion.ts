@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { worktreeNames } from './branch-operations.js';
+import { branchInOperation, worktreeNames } from './branch-operations.js';
+import { configStamps } from './config-stamps.js';
 import {
   branchHeld,
   checkObjectId,
@@ -138,9 +139,24 @@ export async function deleteDirectBranch(
       throw new Error(`branch ${branch} is held by a worktree`);
 
     // the scan can return an old worktree path after config or HEAD changes.
+    const stamps = await configStamps(git);
+    const stamp = await stamps();
+
     if (await configChanged()) return changed;
 
     if (await worktreeNames(git, ref))
+      throw new Error(`branch ${branch} is held by a worktree`);
+
+    if ((await stamps()) !== stamp) return changed;
+
+    // a rebase or bisect can start while the scan runs, and its detached HEAD is not listed.
+    const common = await git(
+      'rev-parse',
+      '--path-format=absolute',
+      '--git-common-dir',
+    );
+
+    if (await branchInOperation(common, branch))
       throw new Error(`branch ${branch} is held by a worktree`);
 
     return undefined;
