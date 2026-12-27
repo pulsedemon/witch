@@ -17,16 +17,22 @@ export const arrived = (
     : branch === base;
 
 /**
- * progress the next attempt keeps: a fresh start would adopt base tracking or a head upstream changed since, clean up off
- * the branch after a switch, or take a branch recreated at the merged commit for the original it saw gone.
+ * progress the next attempt keeps: a fresh start would adopt base tracking, a head remote or a head upstream changed
+ * since, clean up off the branch after a switch, or take a branch recreated at the merged commit for the original it saw
+ * gone.
  */
 export const resumable = ({
   baseTracking,
+  remote,
   upstreamChanged,
   moved,
   deleted,
 }: MergeCleanup) =>
-  !!baseTracking || !!upstreamChanged || !!moved || deleted?.length === 0;
+  !!baseTracking ||
+  !!remote ||
+  !!upstreamChanged ||
+  !!moved ||
+  deleted?.length === 0;
 
 /** a completed retry can leave the ref in place and retain an earlier publication. */
 const checkpoint = (update?: CheckoutProgress) =>
