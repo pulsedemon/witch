@@ -157,24 +157,53 @@ export const waitForHeadDeletion = (signal?: AbortSignal) =>
 
 export function matchesGitHub(url: string, request: PullRequest): boolean {
   const github = gitHubRepository(request.url);
+
+  if (!github) return false;
+
+  const matchesPath = (path: string) =>
+    path.replace(/(?:\.git)?\/?$/, '').toLowerCase() ===
+    `/${github.repository.toLowerCase()}`;
+
   const scp = /^(?:[^@/:\s]+@)?([^/:\s]+):([^/][^?#\s]*)$/.exec(url);
   const address = scp ? `ssh://${scp[1]}/${scp[2]}` : url;
 
-  if (!github || !URL.canParse(address)) return false;
+  if (!URL.canParse(address)) return false;
 
   const { protocol, host, hostname, port, pathname, search, hash } = new URL(
     address,
   );
 
+  const githubHost = github.host.toLowerCase();
   const remoteHost = protocol === 'ssh:' && port === '22' ? hostname : host;
+
+  if (protocol === 'ssh:' && !scp) {
+    // Git decodes SSH URI paths without resolving dot segments or stripping query delimiters.
+    const ssh = /^ssh:\/\/(?:git@)?([^/]+)(\/.*)$/.exec(url);
+
+    if (!ssh) return false;
+
+    const alias = /^ssh\.github\.com:0*443$/i.test(ssh[1]!);
+
+    if ((alias ? 'github.com' : remoteHost.toLowerCase()) !== githubHost)
+      return false;
+
+    let path: string;
+
+    try {
+      path = decodeURIComponent(ssh[2]!);
+    } catch {
+      return false;
+    }
+
+    return /^[\x21-\x7e]+$/.test(path) && matchesPath(path);
+  }
 
   return (
     (protocol === 'https:' || protocol === 'ssh:') &&
     !search &&
     !hash &&
-    remoteHost.toLowerCase() === github.host.toLowerCase() &&
-    pathname.replace(/(?:\.git)?\/?$/, '').toLowerCase() ===
-      `/${github.repository.toLowerCase()}`
+    remoteHost.toLowerCase() === githubHost &&
+    matchesPath(pathname)
   );
 }
 
