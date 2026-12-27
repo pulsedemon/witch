@@ -72,6 +72,7 @@ export function hostExited(): boolean {
 export class FamiliarReports {
   private sequence = 0;
   private pending?: FamiliarProgress;
+  private reviewDigests?: FamiliarProgress['reviewDigests'];
   private sending?: Promise<void>;
   /** progress waits while Witch has yet to accept the wrapper's process report; the terminal report releases it. */
   private held = false;
@@ -86,6 +87,13 @@ export class FamiliarReports {
     private readonly run: string,
     private readonly failed: (error: Error) => void,
   ) {}
+
+  async prepareReview(attempt: Awaited<ReturnType<PlanReview['openReport']>>) {
+    const prepared = await attempt.prepare();
+    this.reviewDigests = prepared.reviewDigests;
+
+    return prepared;
+  }
 
   /** fails reporting once the `host` pid is gone, so the wrapper stops its native child instead of reporting to nobody. */
   watch(host: number | undefined): void {
@@ -161,7 +169,9 @@ export class FamiliarReports {
   push(progress: FamiliarProgress): void {
     if (this.error) return;
 
-    this.pending = progress;
+    this.pending = this.reviewDigests
+      ? { ...progress, reviewDigests: this.reviewDigests }
+      : progress;
 
     if (this.held) return;
 

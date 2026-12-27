@@ -62,6 +62,41 @@ test('scripted Codex delivers each batch once and in order without directory not
   );
 });
 
+for (const gone of [false, true])
+  test(
+    'a switching brew requires a positive termination receipt, gone=' + gone,
+    async (t) => {
+      const f = await controlledFixture();
+      t.onTestFinished(() => close(f.session, f.cwd));
+      const turn = f.session.send('start');
+      await f.written('turn-1.json');
+      await f.emit(commandFrame('long'), turnFrame());
+      await turn;
+      const result = terminals(['long', 'build']);
+      await f.reply(1, { result });
+      const [brew] = f.commands();
+      assert.ok(brew);
+      const commands = f.session.commands!;
+
+      commands.switching = (id, startedAt) =>
+        id === brew.id && startedAt === brew.startedAt;
+
+      if (gone) await writeMarker(f.cwd, 'terminal-gone');
+
+      const closing = f.session.close();
+      await f.written('list-2.json');
+      await writeMarker(f.cwd, 'list-reply-2.json', { result });
+      await closing;
+
+      assert.deepEqual(
+        JSON.parse(await readFile(join(f.cwd, 'terminated.jsonl'), 'utf8')),
+        { threadId: 'native-thread', processId: '1' },
+      );
+
+      assert.equal(commands.terminated?.(brew.id, brew.startedAt), !gone);
+    },
+  );
+
 test('Codex commands become brews only after their originating turn ends, timed from when they started', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   const f = await controlledFixture();

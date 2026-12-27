@@ -65,7 +65,6 @@ export interface PreparedSummary {
   summary: string;
   fallback: boolean;
   summaryRows?: string[];
-  interruptedPlans?: Handoff['interruptedPlans'];
   idle?: boolean;
 }
 
@@ -457,11 +456,7 @@ export async function handoff(
     replaced = conversation.handoff;
     overwritten = true;
 
-    const interruptedPlans =
-      prepared?.interruptedPlans ?? replaced?.interruptedPlans;
-
     const pending = {
-      ...(interruptedPlans && { interruptedPlans }),
       from,
       to: agent,
       ...(balancing && {
@@ -481,7 +476,6 @@ export async function handoff(
 
     const session = await host.connect(selection, canConnect, () => ({
       summary: pending.summary,
-      interruptedPlans: pending.interruptedPlans,
       idle: workers?.continuation === 'idle',
       fallback,
       ...(summaryRows && { summaryRows }),
@@ -670,8 +664,7 @@ export async function handoff(
     host.activated?.(readyToContinue);
 
     const finalSummary =
-      conversation.handoff.summary ||
-      conversation.handoff.interruptedPlans?.length;
+      conversation.handoff.summary || conversation.interruptedPlans?.length;
 
     if (
       readyToContinue &&

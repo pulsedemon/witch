@@ -4,6 +4,7 @@ import type { ControlBinding } from '../persistence/control.js';
 import type {
   FamiliarAction,
   FamiliarOutcome,
+  FamiliarProgress,
   ReviewScope,
 } from './familiar-report.js';
 import type { FamiliarCleanup } from './familiar-process.js';
@@ -274,6 +275,7 @@ export interface Subagent {
   run?: string;
   planReview?: true;
   reviewInputs?: { plan: string; brief: string; scope: ReviewScope };
+  reviewDigests?: FamiliarProgress['reviewDigests'];
   /** its latest tool call, titled as the transcript titles one. */
   activity?: string;
   /** the tool calls it has made. */
@@ -586,6 +588,7 @@ export interface AgentSession {
   readonly switchBlocked?: boolean;
   readonly commands?: {
     switching?: (id: string, startedAt: number) => boolean;
+    terminated?(id: string, startedAt: number): boolean;
   };
   /** native command with access to memory, including a shell whose familiar has already reported. */
   readonly commandActive?: boolean;

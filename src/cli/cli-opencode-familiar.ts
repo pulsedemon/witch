@@ -268,7 +268,9 @@ function providerFamiliar(provider: FamiliarProvider) {
 
       if (attempt) file = attempt.file;
 
-      const prepared = await attempt?.prepare();
+      const prepared = attempt
+        ? await reports.prepareReview(attempt)
+        : undefined;
 
       const prompt =
         prepared?.prompt ??

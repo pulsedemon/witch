@@ -521,8 +521,20 @@ export class ClaudeCommands {
 
     const results = await Promise.allSettled(
       [...this.entries.values()]
-        .filter((entry) => running(entry) && admitted(entry.familiars).length)
-        .map((entry) => this.query.stopTask(entry.id)),
+        .filter(
+          (entry) =>
+            running(entry) &&
+            (admitted(entry.familiars).length ||
+              this.switching?.(entry.id, entry.startedAt)),
+        )
+        .map(async (entry) => {
+          try {
+            await this.query.stopTask(entry.id);
+          } catch (error) {
+            // switching brews without a native exit get an unconfirmed row
+            if (!this.switching?.(entry.id, entry.startedAt)) throw error;
+          }
+        }),
     );
 
     await this.stop();

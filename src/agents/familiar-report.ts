@@ -32,6 +32,12 @@ const familiarProgressSchema = z.object({
   tools: z.number().int().nonnegative().optional(),
   report: z.string().optional(),
   receiptFile: reviewReceiptFileSchema.optional(),
+  reviewDigests: z
+    .object({
+      planSha256: z.string().length(64),
+      briefSha256: z.string().length(64),
+    })
+    .optional(),
   /** the transient notices its native session posted, oldest first. */
   notices: z.array(z.string()).optional(),
   spells: z.array(z.object({ id: z.string(), name: z.string() })).optional(),

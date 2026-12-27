@@ -10,13 +10,17 @@ import { background, result, state } from '../../fixtures/claude-background.js';
 import { within } from '../../fixtures/within.js';
 
 function shellCommands() {
+  const stopTask = vi
+    .fn<(id: string) => Promise<void>>()
+    .mockResolvedValue(undefined);
+
   const events: AgentEvent[] = [];
 
   const commands = new ClaudeCommands(
     {
       getTaskOutput: async () => ({ output: '' }),
       backgroundTasks: async () => true,
-      stopTask: async () => {},
+      stopTask,
     },
     undefined,
     () => 'session',
@@ -31,11 +35,11 @@ function shellCommands() {
       ...fields,
     } as SDKMessage);
 
-  return { commands, events, receive };
+  return { commands, events, receive, stopTask };
 }
 
 test('a switch keeps a listed brew open for a native failure buffered behind shutdown', async () => {
-  const { commands, receive, events } = shellCommands();
+  const { commands, receive, events, stopTask } = shellCommands();
 
   receive({
     subtype: 'background_tasks_changed',
@@ -55,7 +59,8 @@ test('a switch keeps a listed brew open for a native failure buffered behind shu
   commands.switching = (id, startedAt) =>
     id === command.id && startedAt === command.startedAt;
 
-  await commands.stop();
+  await commands.close();
+  assert.deepEqual(stopTask.mock.calls, [['review']]);
 
   receive({
     subtype: 'task_updated',

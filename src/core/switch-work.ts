@@ -14,11 +14,10 @@ import { readPlanInput, reviewDirectory } from './review/review-files.js';
 import type { Snapshot } from './snapshot.js';
 import type { ConversationRecord } from './state.js';
 
-async function roundRecord({
-  plan,
-  brief,
-  scope,
-}: NonNullable<Subagent['reviewInputs']>) {
+async function roundRecord({ reviewInputs, reviewDigests }: Subagent) {
+  if (!reviewInputs || !reviewDigests) return;
+
+  const { plan, brief, scope } = reviewInputs;
   const directory = await reviewDirectory(scope.cwd, scope.identity);
 
   const read = (file: string) =>
@@ -43,13 +42,13 @@ async function roundRecord({
   const digest = (bytes: Buffer) =>
     createHash('sha256').update(bytes).digest('hex');
 
-  return JSON.stringify({
-    plan,
-    brief,
-    planSha256: digest(draft),
-    briefSha256: digest(notes),
-    round: header,
-  });
+  if (
+    digest(draft) !== reviewDigests.planSha256 ||
+    digest(notes) !== reviewDigests.briefSha256
+  )
+    return;
+
+  return JSON.stringify({ plan, brief, ...reviewDigests, round: header });
 }
 
 /** a source can close on its interrupt receipt, before the handoff exists. */
@@ -72,9 +71,15 @@ export class SwitchWork {
     for (const command of brews(state))
       this.started.set(command.id, command.startedAt);
 
-    for (const reviewer of state.subagents)
-      if (reviewer.planReview && reviewer.status === 'running')
-        this.reviewers.set(reviewer.id, reviewer);
+    for (const reviewer of state.subagents) this.observe(reviewer);
+  }
+
+  observe(reviewer: Subagent) {
+    if (!reviewer.planReview) return;
+
+    if (reviewer.status === 'running')
+      this.reviewers.set(reviewer.id, reviewer);
+    else if (reviewer.status !== 'stopped') this.reviewers.delete(reviewer.id);
   }
 
   readonly tracks = (id: string, startedAt: number) =>
@@ -97,7 +102,7 @@ export class SwitchWork {
     return true;
   }
 
-  finish(result: 'closed' | 'unknown' | 'cancelled') {
+  finish(result: 'disconnected' | 'cancelled') {
     if (this.source.commands) delete this.source.commands.switching;
 
     if (result === 'cancelled') return;
@@ -105,7 +110,10 @@ export class SwitchWork {
     for (const command of this.snapshot().backgroundCommands) {
       if (!this.tracks(command.id, command.startedAt)) continue;
 
-      const confirmed = result === 'closed';
+      const confirmed = this.source.commands?.terminated?.(
+        command.id,
+        command.startedAt,
+      );
 
       this.publish({
         type: 'command',
@@ -120,7 +128,7 @@ export class SwitchWork {
     }
   }
 
-  async retain(handoff: NonNullable<ConversationRecord['handoff']>) {
+  async retain(conversation: ConversationRecord) {
     const groups = Map.groupBy(
       this.reviewers.values(),
       (reviewer) => reviewer.reviewInputs?.plan ?? reviewer.id,
@@ -128,26 +136,24 @@ export class SwitchWork {
 
     const deadline = stopDeadline();
 
-    for (const [plan, reviewers] of groups) {
-      const inputs = reviewers[0]!.reviewInputs;
+    for (const reviewers of groups.values()) {
+      const records = await Promise.all(
+        reviewers.map((reviewer) =>
+          beforeDeadline(roundRecord(reviewer), deadline).catch(
+            () => undefined,
+          ),
+        ),
+      );
 
       const record =
-        inputs &&
-        (await beforeDeadline(roundRecord(inputs), deadline).catch(
-          () => undefined,
-        ));
+        records.every((value) => value === records[0]) && records[0];
 
       const context = record
         ? interruptedFamiliarContext(reviewers, record)!
         : 'The runtime switch interrupted a plan review. Witch could not verify its round record. Leave review incomplete. Reviewers: ' +
           JSON.stringify(reviewers.map(({ name, run }) => ({ name, run })));
 
-      handoff.interruptedPlans = [
-        ...(handoff.interruptedPlans ?? []).filter(
-          (previous) => previous.plan !== plan,
-        ),
-        { plan, context },
-      ];
+      (conversation.interruptedPlans ??= []).push(context);
     }
   }
 }

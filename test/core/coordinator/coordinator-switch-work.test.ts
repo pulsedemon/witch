@@ -2,13 +2,15 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { FamiliarRun } from '../../../src/agents/familiar-requests.js';
 import type {
   AgentEvent,
   BackgroundCommand,
 } from '../../../src/agents/types.js';
 import { reviewDirectory } from '../../../src/core/review/review-files.js';
+import { orderedCleanup } from '../../fixtures/cleanup.js';
+import { unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { fixture, unitFixture } from '../../fixtures/coordinator.js';
 import { onChange, within } from '../../fixtures/within.js';
@@ -53,6 +55,7 @@ test('a switch after Escape stays idle, preserving late native exits and naming 
     onEvent({ type: 'closed' });
     emit({ ...build, status: 'completed' });
     emit({ ...testRun, status: 'failed', error: 'failed assertion' });
+    emit({ ...timer, status: 'stopped' });
   };
 
   await c.selectModel(choice);
@@ -78,7 +81,7 @@ test('a switch after Escape stays idle, preserving late native exits and naming 
       ['Brew completed  make', ''],
       ['Brew failed  vitest', 'failed assertion'],
       ['Brew stopped for runtime switch  wait for build', ''],
-      ['Brew stopped for runtime switch  watch files', ''],
+      ['Brew shutdown unconfirmed  watch files', ''],
     ],
   );
 
@@ -124,9 +127,49 @@ test('an active choice waits for the ordinary familiar, then interrupts without 
 
   assert.ok(
     c.snapshot.items.some(
-      (i) => i.title === 'Brew stopped for runtime switch  wait for build',
+      (i) => i.title === 'Brew shutdown unconfirmed  wait for build',
     ),
   );
+});
+
+test('an ordinary familiar admitted during the drain keeps its source until it exits', async (t) => {
+  const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+  const { coordinator: c, coordination, a } = await f.start();
+
+  const {
+    session,
+    options: { onEvent },
+  } = a.sessions[0]!;
+
+  onEvent({ type: 'command', command: timer });
+  const worker = { id: 'late', name: 'ordinary', kind: 'task' };
+  const reopened = Promise.withResolvers<void>();
+  const drain = coordination.quiesce.bind(coordination);
+
+  vi.spyOn(coordination, 'quiesce').mockImplementationOnce(async () => {
+    const restore = await drain();
+    onEvent({ type: 'subagent', subagent: { ...worker, status: 'running' } });
+    onEvent({ type: 'command', command: { ...timer, familiars: [worker.id] } });
+
+    return () => {
+      restore();
+      reopened.resolve();
+    };
+  });
+
+  const switching = c.selectModel(choice);
+  await within(reopened.promise, 3000, 'source reporting reopened');
+  assert.equal(session.closed, false);
+  onEvent({ type: 'subagent', subagent: { ...worker, status: 'completed' } });
+
+  onEvent({
+    type: 'command',
+    command: { ...timer, familiars: [worker.id], status: 'completed' },
+  });
+
+  await switching;
+  assert.equal(c.snapshot.conversation?.agent, 'b');
+  assert.equal(session.closed, true);
 });
 
 async function register(
@@ -134,15 +177,17 @@ async function register(
   project: string,
   emit: (e: AgentEvent) => void,
   round: string,
+  filename = 'plan.md',
 ) {
   const directory = await reviewDirectory(project);
-  const plan = join(directory.path, 'plan.md');
+  const plan = join(directory.path, filename);
   const brief = join(directory.path, 'brief.md');
   await writeFile(plan, 'the draft');
-  await writeFile(brief, round + '\nprivate notes for reviewers');
+  const notes = round + '\nprivate notes for reviewers';
+  await writeFile(brief, notes);
   const run = randomUUID();
 
-  new FamiliarRun(
+  const familiar = new FamiliarRun(
     {
       kind: 'familiar-register',
       run,
@@ -156,11 +201,24 @@ async function register(
     { cwd: directory.path, identity: directory.identity, scratch: root },
   );
 
-  return { run, plan, brief };
+  familiar.report({
+    kind: 'familiar-update',
+    run,
+    sequence: 0,
+    progress: {
+      status: 'running',
+      reviewDigests: {
+        planSha256: createHash('sha256').update('the draft').digest('hex'),
+        briefSha256: createHash('sha256').update(notes).digest('hex'),
+      },
+    },
+  });
+
+  return { run, plan, brief, subagent: familiar.subagent };
 }
 
 const header =
-  'Review round 3, return, unfrozen, author codex:model-a, no selector or sit-outs, no prior coverage';
+  'Review round 3, return, unfrozen, 1 earlier round with verified blockers, author codex:model-a, no selector or sit-outs, no prior coverage';
 
 test('admission unblocks a choice during a turn and the destination reruns only the latest interrupted round', async (t) => {
   const { coordinator: c, a, b, root, project } = await unitFixture();
@@ -214,7 +272,15 @@ test('admission unblocks a choice during a turn and the destination reruns only 
   );
 
   const second = header.replace('round 3', 'round 4');
-  await register(root, project, b.sessions[0]!.options.onEvent, second);
+
+  await register(
+    root,
+    project,
+    b.sessions[0]!.options.onEvent,
+    second,
+    'revision.md',
+  );
+
   gate.open();
   await c.selectModel({ agent: 'a', id: 'a-model' });
   await Promise.all([sending, switching]);
@@ -255,24 +321,77 @@ test('a round survives memory recovery and rides the next prompt when the source
   assert.ok(b.inputs[0]?.context?.includes(header));
 });
 
-test('an unreadable round record leaves the review incomplete', async (t) => {
+test('a reviewer that completes during interruption needs no rerun', async (t) => {
+  const { coordinator: c, a, b, root, project } = await unitFixture();
+  t.onTestFinished(() => c.close());
+  const gate = (a.gate = new TurnGate());
+  const sending = c.send('review');
+  await gate.entered;
+  const { session, options } = a.sessions[0]!;
+  const { subagent } = await register(root, project, options.onEvent, header);
+  const interrupt = session.interrupt.bind(session);
+
+  session.interrupt = async (stop) => {
+    options.onEvent({
+      type: 'subagent',
+      subagent: { ...subagent, status: 'completed' },
+    });
+
+    await interrupt(stop);
+  };
+
+  await Promise.all([sending, c.selectModel(choice)]);
+  assert.equal(b.inputs.length, 1);
+
+  assert.doesNotMatch(
+    b.inputs[0]!.context!,
+    /Reroute the recorded round|could not verify its round record/,
+  );
+});
+
+test('destination failure leaves the interrupted round for one source prompt', async (t) => {
   const { coordinator: c, a, b, root, project } = await unitFixture();
   t.onTestFinished(() => c.close());
   await c.send('review');
-
-  const { brief } = await register(
-    root,
-    project,
-    a.sessions[0]!.options.onEvent,
-    header,
-  );
-
-  await writeFile(brief, Buffer.from([255]));
-  await c.selectModel(choice);
-  await c.send('continue');
-  assert.match(b.inputs[0]!.context!, /could not verify its round record/);
-  assert.ok(!b.inputs[0]!.context!.includes(header));
+  await register(root, project, a.sessions[0]!.options.onEvent, header);
+  b.failConnect = true;
+  await assert.rejects(c.selectModel(choice), /Destination unavailable/);
+  await c.send('resume');
+  assert.ok(a.inputs.at(-1)?.context?.includes(header));
+  await c.send('next');
+  assert.ok(!a.inputs.at(-1)?.context?.includes(header));
 });
+
+for (const replacement of ['invalid brief', 'valid brief', 'draft'])
+  test(
+    'a replaced ' + replacement + ' leaves the review incomplete',
+    async (t) => {
+      const { coordinator: c, a, b, root, project } = await unitFixture();
+      t.onTestFinished(() => c.close());
+      await c.send('review');
+
+      const { plan, brief } = await register(
+        root,
+        project,
+        a.sessions[0]!.options.onEvent,
+        header,
+      );
+
+      if (replacement === 'draft') await writeFile(plan, 'a different draft');
+      else
+        await writeFile(
+          brief,
+          replacement === 'invalid brief'
+            ? Buffer.from([255])
+            : header + '\nnew notes',
+        );
+
+      await c.selectModel(choice);
+      await c.send('continue');
+      assert.match(b.inputs[0]!.context!, /could not verify its round record/);
+      assert.ok(!b.inputs[0]!.context!.includes(header));
+    },
+  );
 
 test('a failed interrupt keeps the natural exit and releases the surviving brew', async (t) => {
   const { coordinator: c, a } = await unitFixture();

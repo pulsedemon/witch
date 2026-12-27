@@ -45,9 +45,6 @@ const handoffState = z.object({
   from: z.string(),
   to: z.string(),
   summary: z.string().optional(),
-  interruptedPlans: z
-    .array(z.object({ plan: z.string(), context: z.string() }))
-    .optional(),
   activated: z.boolean(),
   summaryRows: z
     .array(
@@ -72,6 +69,7 @@ export const conversationSchema = z.object({
   agent: z.string(),
   sessions: z.record(z.string(), session),
   createdAt: z.string(),
+  interruptedPlans: z.array(z.string()).optional(),
   handoff: handoffState
     .extend({
       previous: handoffState.optional(),

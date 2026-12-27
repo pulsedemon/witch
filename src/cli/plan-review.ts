@@ -257,7 +257,12 @@ export function createPlanReview(
       text,
     ].join('\n');
 
-    return { cwd, prompt, verifyDirectory: admitted.verify };
+    return {
+      cwd,
+      prompt,
+      verifyDirectory: admitted.verify,
+      reviewDigests: { planSha256, briefSha256: digest(context) },
+    };
   }
 
   function reviewFindings(actual: string | undefined, answer: string) {

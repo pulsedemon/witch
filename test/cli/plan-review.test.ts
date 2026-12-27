@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { closeSync, openSync } from 'node:fs';
 import {
   access,
@@ -66,7 +67,7 @@ test('an opencode usage write failure preserves the settled review receipt', asy
 
 for (const runtime of ['claude', 'codex', 'opencode', 'local'] as const) {
   test(`${runtime} reviews the frozen draft with read-only settings and reports validated findings`, async (t) => {
-    const { checkout, outcome, receipt, stdout, root, reviewInputs } =
+    const { checkout, outcome, receipt, stdout, root, reviewInputs, updates } =
       await launch(t, runtime);
 
     assert.deepEqual(await outcome(0), {
@@ -76,6 +77,18 @@ for (const runtime of ['claude', 'codex', 'opencode', 'local'] as const) {
       status: 'completed',
       findings: [finding],
     });
+
+    assert.deepEqual(
+      updates.find(
+        (update) => update.status === 'running' && update.reviewDigests,
+      )?.reviewDigests,
+      {
+        planSha256,
+        briefSha256: createHash('sha256')
+          .update('Use only the authorized files.\n')
+          .digest('hex'),
+      },
+    );
 
     assert.partialDeepStrictEqual(reviewInputs(), {
       plan: join(root, 'plan.md'),

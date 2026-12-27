@@ -27,7 +27,7 @@ import {
   type ModelCatalog,
   type ModelSelection,
 } from './runtime/models.js';
-import { agentLabel, type Snapshot } from './snapshot.js';
+import { agentLabel, type Snapshot, waitWhile } from './snapshot.js';
 import { castRow } from './spells.js';
 import {
   agentDisplay,
@@ -413,7 +413,7 @@ export class SessionLink {
     } finally {
       if (this.switching === work) {
         this.switching = undefined;
-        work.finish(session.closed ? 'unknown' : 'cancelled');
+        work.finish(session.closed ? 'disconnected' : 'cancelled');
       }
     }
   }
@@ -518,13 +518,27 @@ export class SessionLink {
     } else {
       if (!admission()) return;
 
-      if (this.coordination)
-        restoreAdmission = await this.coordination.quiesce();
+      for (;;) {
+        restoreAdmission = await this.coordination?.quiesce();
 
-      if (!admission()) {
+        if (!admission()) {
+          restoreAdmission?.();
+
+          return;
+        }
+
+        if (!this.switching || this.canInterrupt()) break;
+
+        // a brew admitted a familiar during the drain. reopen reporting until it finishes.
         restoreAdmission?.();
+        const stopped = () => this.host.closed() || this.host.cancelled();
 
-        return;
+        await waitWhile(
+          this.host.subscribe,
+          () => !stopped() && !this.canInterrupt(),
+        );
+
+        if (stopped() || !admission()) return;
       }
     }
 
@@ -690,7 +704,8 @@ export class SessionLink {
       this.stopWatchingBackground = session.onBackgroundSettled?.(() => {
         this.observeCheckout();
 
-        if (this.host.snapshot().pendingModel) this.host.publish({});
+        if (this.switching || this.host.snapshot().pendingModel)
+          this.host.publish({});
       });
 
       const granted = scope;
@@ -871,11 +886,10 @@ export class SessionLink {
       const record = this.host.record();
 
       if (work) {
-        work.finish('closed');
+        work.finish('disconnected');
         this.switching = undefined;
 
-        if (record?.handoff && !record.handoff.activated)
-          await work.retain(record.handoff);
+        if (record) await work.retain(record);
       }
 
       if (!session || !record) return;
@@ -885,7 +899,7 @@ export class SessionLink {
     } finally {
       if (work && this.switching === work) {
         this.switching = undefined;
-        work.finish('unknown');
+        work.finish('disconnected');
       }
 
       this.disconnecting = false;
@@ -1067,6 +1081,8 @@ export class SessionLink {
 
       if (this.live(agent)) host.publish({ usage: event.usage });
     } else if (event.type === 'subagent') {
+      this.switching?.observe(event.subagent);
+
       if (event.subagent.status === 'running') this.independentWrites++;
 
       // a closing session can still end its listed rows, and fail a plan review whose start arrived while it wasn't live

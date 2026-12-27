@@ -916,7 +916,8 @@ class ClaudeSession implements AgentSession {
       this.finish(turn, turns.interruptResult(turn, receipt));
     else this.finishIdle(turn);
 
-    if (close) this.query.close();
+    if (close && this.commands.switching) await this.close();
+    else if (close) this.query.close();
 
     await turn.finished.promise;
   }

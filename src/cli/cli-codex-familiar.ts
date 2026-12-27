@@ -401,7 +401,7 @@ export async function runCodexFamiliar(
 
     reports.push(progress);
     heartbeat = setInterval(() => reports.push(progress), 2000);
-    const prepared = await attempt?.prepare();
+    const prepared = attempt ? await reports.prepareReview(attempt) : undefined;
     let prompt = prepared?.prompt ?? '';
 
     if (!review) {

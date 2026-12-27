@@ -41,6 +41,7 @@ interface Command {
   interrupted?: boolean;
   done?: boolean;
   exited?: boolean;
+  terminated?: true;
   command?: BackgroundCommand;
   line: MarkerLine;
   familiars: FamiliarSlot[];
@@ -106,7 +107,7 @@ export class CodexCommands {
   }
 
   receive(message: Notification): void {
-    // after stop only exit records apply, to the ended plan reviews stop keeps
+    // buffered exits still settle switching brews and can overturn a plan review
     if (this.stopped && message.method !== 'item/completed') return;
 
     const { params, item } = message;
@@ -332,9 +333,14 @@ export class CodexCommands {
     this.closing = true;
 
     await Promise.all(
-      [...this.entries.values()]
-        .filter((entry) => admitted(entry.familiars).length && !entry.exited)
-        .map((entry) => this.collect(entry)),
+      [...this.entries]
+        .filter(
+          ([id, entry]) =>
+            !entry.exited &&
+            (admitted(entry.familiars).length ||
+              (!entry.done && this.switching?.(id, entry.startedAt))),
+        )
+        .map(([, entry]) => this.collect(entry)),
     );
 
     await this.stop();
@@ -376,6 +382,8 @@ export class CodexCommands {
     entry.cleanup ??= this.terminate(entry).catch((error: unknown) => {
       if (this.stopped) return;
 
+      if (!admitted(entry.familiars).length) return;
+
       const names = admitted(entry.familiars)
         .map(({ subagent }) => subagent.name)
         .join(', ');
@@ -402,17 +410,26 @@ export class CodexCommands {
       throw new Error(
         'The native terminal was not found; check remaining jobs.',
       );
+
+    entry.terminated = true;
+  }
+
+  terminated(id: string, startedAt: number): boolean {
+    const entry = this.entries.get(id);
+
+    return entry?.startedAt === startedAt && !!entry.terminated;
   }
 
   private async listed(entry: Command): Promise<boolean> {
-    for await (const data of this.backgroundPages(entry.threadId))
-      if (
-        data.some(
-          ({ itemId, processId }) =>
-            itemId === entry.itemId && processId === entry.processId,
-        )
-      )
-        return true;
+    for await (const data of this.backgroundPages(entry.threadId)) {
+      const terminal = data.find(({ itemId }) => itemId === entry.itemId);
+
+      if (!terminal?.processId) continue;
+
+      entry.processId ??= terminal.processId;
+
+      return terminal.processId === entry.processId;
+    }
 
     return false;
   }
