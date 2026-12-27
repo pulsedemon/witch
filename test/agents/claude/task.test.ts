@@ -602,6 +602,24 @@ test('the applied effort reaches progress whether Claude replies before or after
   }
 });
 
+test('a task notice retains current progress and earlier notices', () => {
+  const events: FamiliarProgress[] = [];
+  const task = new ClaudeTask('/work', (progress) => events.push(progress));
+  task.message(init);
+  task.message(settingsReply('xhigh'));
+  task.message(read);
+  const running = events.at(-1);
+  assert.equal(running?.tools, 1);
+  assert.equal(running.effort, 'xhigh');
+  task.notice('earlier warning');
+  task.notice('acknowledgement unavailable');
+
+  assert.deepEqual(events.at(-1), {
+    ...running,
+    notices: ['earlier warning', 'acknowledgement unavailable'],
+  });
+});
+
 test('a null or failed settings reply leaves effort absent and the failure is reported', () => {
   const nullEffort = settingsReply(null);
 

@@ -350,6 +350,7 @@ export class SessionCoordination {
             () => coordination.admit(request),
             () => coordination.live?.(),
             dirname(coordination.host.directory),
+            (cwd, signal) => coordination.memory.projectLocation(cwd, signal),
           ),
         (error) => coordination.fail('familiar-control', error),
         () => coordination.recover('familiar-control'),
@@ -378,7 +379,6 @@ export class SessionCoordination {
     return () => this.listeners.delete(listener);
   };
 
-  /** the conversation's live session, which receives its familiars' reports; `undefined` once it closes. */
   attach(
     live: (() => AgentSession | undefined) | undefined,
     saveWork?: () => Promise<void>,

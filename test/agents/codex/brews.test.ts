@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { access, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeMarker } from '../../fixtures/codex-markers.js';
 import { describe, test, vi } from 'vitest';
+import { scratch } from '../../fixtures/scratch.js';
 import { within } from '../../fixtures/within.js';
 import {
   fixture,
@@ -449,8 +451,13 @@ describe('closing or losing Codex clears brews and ignores pending discovery', (
 });
 
 for (const resume of [undefined, 'native-thread']) {
-  test(`${resume ? 'resumed' : 'new'} threads receive current roots and load every model page without native overrides`, async () => {
-    const { session, cwd } = await fixture(undefined, { resume });
+  test(`${resume ? 'resumed' : 'new'} threads receive current roots, load every model page and configure only the memory warning hook`, async () => {
+    const warningStateRoot = await scratch('codex-warnings-');
+
+    const { session, cwd } = await fixture(undefined, {
+      resume,
+      warningStateRoot,
+    });
 
     try {
       assert.deepEqual(
@@ -474,7 +481,44 @@ for (const resume of [undefined, 'native-thread']) {
         '/shared/project',
       ]);
 
-      assert.deepEqual(request.params.config, {});
+      const { config } = request.params;
+      assert.deepEqual(Object.keys(config), ['hooks']);
+      const command = config.hooks.PreToolUse[0].hooks[0].command;
+      assert.match(command, /warning-hook\.(ts|js)/);
+      assert.ok(command.includes(`${warningStateRoot}/witch-warnings-`));
+
+      const handler = {
+        additionalContextLimit: 0,
+        command,
+        timeout: 10,
+        type: 'command',
+      };
+
+      const trustedHash = createHash('sha256')
+        .update(
+          JSON.stringify({
+            event_name: 'pre_tool_use',
+            hooks: [
+              {
+                additionalContextLimit: 0,
+                async: false,
+                command,
+                timeout: 10,
+                type: 'command',
+              },
+            ],
+          }),
+        )
+        .digest('hex');
+
+      assert.deepEqual(config.hooks, {
+        PreToolUse: [{ hooks: [handler] }],
+        state: {
+          '/<session-flags>/config.toml:pre_tool_use:0:0': {
+            trusted_hash: `sha256:${trustedHash}`,
+          },
+        },
+      });
 
       for (const key of [
         'baseInstructions',

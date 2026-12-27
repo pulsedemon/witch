@@ -60,6 +60,8 @@ export const familiarActionSchema = z.discriminatedUnion('kind', [
     /** the wrapper's runtime, since either runtime's session can launch either wrapper. */
     runtime: familiarRuntimeSchema,
     planReview: z.literal(true).optional(),
+    warningScope: z.literal(true).optional(),
+    warningCwd: z.string().optional(),
     /** the wrapper's pid, so a pending registration can tell a stdout redirected away from the native command's output. */
     pid: z.number().int().positive().optional(),
   }),
@@ -106,6 +108,13 @@ export type ReviewScope = z.infer<typeof reviewScopeSchema>;
 export const familiarOutcomeSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('familiar-registered'),
+    warnings: z
+      .object({
+        directories: z.array(z.string()),
+        cwd: z.string(),
+        stateRoot: z.string(),
+      })
+      .optional(),
     reviewScope: reviewScopeSchema.optional(),
     readOnlyReview: z.literal(true).optional(),
     /** the files a Witch-launched file reviewer's findings must name, so it can ask once for a valid findings block. */

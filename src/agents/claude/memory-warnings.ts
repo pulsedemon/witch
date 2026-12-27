@@ -1,5 +1,13 @@
+import { renameSync, writeFileSync } from 'node:fs';
+import { open } from 'node:fs/promises';
+import { join } from 'node:path';
 import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
+import {
+  warningCall,
+  warningOutput,
+  warningReceiptPrefix,
+} from '../../memory/warning-tool.js';
 import type { ToolTarget } from '../../memory/warnings.js';
 import { loadWarnings, warningContext } from '../../memory/warnings.js';
 
@@ -30,23 +38,9 @@ export function toolTarget(
   return path === undefined ? undefined : { paths: [path] };
 }
 
-/** the value with object keys sorted, so a retry whose input keys come back reordered still counts as identical. */
-function sortedKeys(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(sortedKeys);
-
-  if (!value || typeof value !== 'object') return value;
-
-  return Object.fromEntries(
-    Object.keys(value)
-      .sort()
-      .map((key) => [key, sortedKeys((value as Record<string, unknown>)[key])]),
-  );
-}
-
 /**
  * refuses a tool call that matches a memory warning note once, with the note as the reason, and runs the identical
- * call when repeated, so a stale warning costs one retry. a failure, or a session without memory directories, such
- * as a familiar, gets nothing.
+ * call when repeated, so a stale warning costs one retry. a session without memory directories gets no hook.
  */
 export function memoryWarnings({
   memoryDirectories: directories,
@@ -63,12 +57,7 @@ export function memoryWarnings({
     if (input.hook_event_name !== 'PreToolUse') return {};
 
     const target = toolTarget(input.tool_name, input.tool_input);
-
-    const call = JSON.stringify([
-      input.tool_name,
-      input.cwd,
-      sortedKeys(input.tool_input),
-    ]);
+    const call = warningCall(input.tool_name, input.cwd, input.tool_input);
 
     if (!target || refused.has(call)) return {};
 
@@ -81,22 +70,85 @@ export function memoryWarnings({
     // has its answer discarded, so a warning spent on it would be missing from the live retry
     if (!context || refused.has(call) || signal.aborted) return {};
 
-    if (!context.refuse)
-      return {
-        hookSpecificOutput: {
-          hookEventName: 'PreToolUse',
-          additionalContext: context.text,
-        },
-      };
+    if (context.refuse) refused.add(call);
 
-    refused.add(call);
-
-    return {
-      hookSpecificOutput: {
-        hookEventName: 'PreToolUse',
-        permissionDecision: 'deny',
-        permissionDecisionReason: context.text,
-      },
-    };
+    return warningOutput(context.text, context.refuse);
   };
+}
+
+const claudeDenial = z.object({
+  type: z.literal('user'),
+  tool_result_meta: z.array(
+    z.object({ id: z.string(), refused_by: z.string().optional() }),
+  ),
+  message: z.object({
+    content: z.array(z.unknown()),
+  }),
+});
+
+const deniedTool = z.object({
+  type: z.literal('tool_result'),
+  is_error: z.literal(true),
+  tool_use_id: z.string(),
+  content: z.string(),
+});
+
+/** Claude can write its transcript after the next hook starts, so use its delivered tool result. */
+export function confirmClaudeWarning(directory: string, value: unknown): void {
+  const denial = claudeDenial.safeParse(value).data;
+
+  if (!denial) return;
+
+  for (const block of denial.message.content) {
+    const result = deniedTool.safeParse(block).data;
+
+    if (
+      !result ||
+      !denial.tool_result_meta.some(
+        ({ id, refused_by }) =>
+          id === result.tool_use_id && refused_by === 'hook',
+      )
+    )
+      continue;
+
+    const token = result.content.slice(-64);
+
+    if (
+      /^[a-f0-9]{64}$/.test(token) &&
+      result.content.endsWith(warningReceiptPrefix + token)
+    )
+      spendClaudeReservation(directory, token);
+  }
+}
+
+/**
+ * records the refusal before it is denied, so a full or over-quota directory yields advisory context instead of a
+ * denial whose acknowledgement could never be written.
+ */
+export async function reserveClaudeWarning(
+  directory: string,
+  token: string,
+): Promise<boolean> {
+  try {
+    const file = await open(join(directory, `pending-${token}`), 'wx', 0o600);
+    await file.close();
+
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EEXIST';
+  }
+}
+
+function spendClaudeReservation(directory: string, token: string): void {
+  try {
+    renameSync(join(directory, `pending-${token}`), join(directory, token));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+
+    try {
+      writeFileSync(join(directory, token), '', { flag: 'wx', mode: 0o600 });
+    } catch (failure) {
+      if ((failure as NodeJS.ErrnoException).code !== 'EEXIST') throw failure;
+    }
+  }
 }

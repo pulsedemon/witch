@@ -50,8 +50,12 @@ export async function fixture(
     autoReview,
     lean,
     reviewControlDirectory,
+    warningStateRoot,
     permissionScript,
-  }: Pick<SessionOptions, 'autoReview' | 'lean' | 'reviewControlDirectory'> & {
+  }: Pick<
+    SessionOptions,
+    'autoReview' | 'lean' | 'reviewControlDirectory' | 'warningStateRoot'
+  > & {
     /** written as the fixture's `permissions.json`. */
     permissionScript?: Record<string, unknown>;
     effort?: string;
@@ -124,6 +128,7 @@ export async function fixture(
     resume,
     signal,
     memoryDirectories: ['/shared/global', '/shared/project'],
+    warningStateRoot,
     onEvent(event) {
       record(event);
       onEvent(event);

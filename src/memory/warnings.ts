@@ -26,6 +26,10 @@ export interface WarningNote {
 }
 
 const bodyBytes = 2_000;
+
+export const warningRetry =
+  '\n\nWitch refused this call once so you can reconsider it. If the warning no longer applies, repeat the identical call to run it.';
+
 // a regex can backtrack catastrophically and a glob's braces can expand without bound; only a vm timeout interrupts either
 const trigger = new Script('test()');
 
@@ -89,7 +93,7 @@ function parse(path: string, text: string): WarningNote | undefined {
         note.commands.push(new RegExp(setting));
       } catch (error) {
         note.errors.push(
-          `Memory note ${path} has an invalid warn-command ${setting}: ${(error as Error).message}. Fix or remove it.`,
+          `Memory note ${path} has an invalid warn-command ${setting}: ${(error as Error).message}.`,
         );
       }
     }
@@ -106,8 +110,10 @@ export function warningContext(
   target: ToolTarget,
   cwd: string,
   triggerMilliseconds = 50,
+  inherited = false,
 ): { text: string; refuse: boolean } | undefined {
   const slow = new Set<string>();
+  const report = 'Report stale or invalid notes to the owning session.';
 
   /** the trigger's result, or false after reporting one that ran past the limit twice. */
   const within = (
@@ -138,7 +144,7 @@ export function warningContext(
     }
 
     slow.add(
-      `Memory note ${note.path} has a ${kind} ${pattern} that ran past ${triggerMilliseconds} ms on this call and was skipped. Simplify or remove it.`,
+      `Memory note ${note.path} has a ${kind} ${pattern} that ran past ${triggerMilliseconds} ms on this call and was skipped. ${inherited ? report : 'Simplify or remove it.'}`,
     );
 
     return false;
@@ -158,21 +164,30 @@ export function warningContext(
             ),
           ),
     )
-    .map(warning);
+    .map((note) =>
+      warning(
+        note,
+        inherited
+          ? report
+          : 'If current evidence contradicts it, verify, then update or delete the note; if it still holds, update confirmed.',
+      ),
+    );
 
   const parts = [
-    ...notes.flatMap(({ errors }) => errors),
+    ...notes.flatMap(({ errors }) =>
+      errors.map(
+        (error) => `${error} ${inherited ? report : 'Fix or remove it.'}`,
+      ),
+    ),
     ...slow,
     ...warnings,
-    ...(warnings.length
-      ? [
-          'Witch refused this call once so you can reconsider it. If the warning no longer applies, repeat the identical call to run it.',
-        ]
-      : []),
   ];
 
   return parts.length
-    ? { text: parts.join('\n\n'), refuse: warnings.length > 0 }
+    ? {
+        text: parts.join('\n\n') + (warnings.length ? warningRetry : ''),
+        refuse: warnings.length > 0,
+      }
     : undefined;
 }
 
@@ -191,7 +206,7 @@ function pathForms(paths: readonly string[], cwd: string): string[] {
   });
 }
 
-function warning(note: WarningNote) {
+function warning(note: WarningNote, guidance: string) {
   const confirmed = note.confirmed
     ? `confirmed ${note.confirmed}`
     : 'unconfirmed';
@@ -199,6 +214,6 @@ function warning(note: WarningNote) {
   return [
     `Memory warning from ${note.path} (${confirmed}):`,
     bounded(note.body, bodyBytes),
-    'If current evidence contradicts it, verify, then update or delete the note; if it still holds, update confirmed.',
+    guidance,
   ].join('\n');
 }

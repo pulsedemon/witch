@@ -293,7 +293,6 @@ class ClaudeSession implements AgentSession {
               ...toolGuards(options, owned, reportEffort),
               SubagentStop: reportEffort,
             },
-        // a familiar's last message is its report, which the sidebar and transcript show
         forwardSubagentText: true,
         env: {
           ...process.env,
@@ -828,6 +827,7 @@ class ClaudeSession implements AgentSession {
   }
 
   readonly familiar = {
+    warningScope: () => this.options,
     report: (...args: Parameters<ClaudeCommands['report']>) =>
       this.commands.report(...args),
   };

@@ -545,6 +545,11 @@ export type RunInputOutcome = Readonly<
 
 export interface AgentSession {
   familiar?: {
+    warningScope?(): Pick<
+      SessionOptions,
+      'memoryDirectories' | 'warningStateRoot'
+    >;
+
     report(
       action: FamiliarAction,
       deadline: number,
@@ -734,6 +739,14 @@ export interface SessionOptions {
   /** the effort to start with; omitted keeps the native default. */
   effort?: string;
   memoryDirectories: string[];
+  /** private process directory for native warning state. */
+  warningStateRoot?: string;
+  /** warning notes available to an implementation familiar without adding workspace roots. */
+  familiarWarnings?: {
+    directories: readonly string[];
+    cwd: string;
+    stateRoot: string;
+  };
   /** Claude only: the files a running /review reads, which a run outside a turn may not change. a prompt's turn may write only memory. */
   reviewHold?: () => ReviewHold | undefined;
   /** Claude only. a notification run must have checkout access before its first tool call. */
