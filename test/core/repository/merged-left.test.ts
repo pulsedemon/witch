@@ -757,6 +757,51 @@ test('a deletion interrupted off the merged branch is recorded, and a branch rec
   );
 });
 
+test('a branch recreated during the peer check after a confirmed off-branch deletion keeps its config and plan', async ({
+  signal,
+}) => {
+  const { root, checkout, other, tip } = await merged();
+  await merge(other, 'feat/x');
+  await git(checkout, 'switch', '-c', 'feat/y', 'main');
+  const marker = join(root, 'deleting');
+  const file = join(plans(checkout), 'x.md');
+  await write(file, plan);
+
+  await hook(
+    root,
+    checkout,
+    'reference-transaction',
+    `[ "$1" = committed ] || exit 0\ngrep -q ' refs/heads/feat/x$' || exit 0\ntouch ${quote(marker)}\nsleep 30`,
+  );
+
+  const progress = await interrupt(signal, checkout, tip, marker);
+  await git(checkout, 'config', '--unset', 'core.hooksPath');
+  assert.deepEqual(progress.deleted, ['feat/x']);
+  await git(checkout, 'switch', 'main');
+  let checks = 0;
+
+  const recreate = async () => {
+    // the first check precedes the checkout lock
+    if (++checks === 2) await git(checkout, 'branch', 'feat/x', tip);
+
+    return false;
+  };
+
+  assert.deepEqual(
+    await cleanUpMerge(checkout, pullRequest(tip), recreate, { progress }),
+    recreated,
+  );
+
+  assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+
+  assert.equal(
+    await git(checkout, 'config', 'branch.feat/x.merge'),
+    'refs/heads/feat/x',
+  );
+
+  assert.ok(await exists(file));
+});
+
 test('a branch recreated during the peer check on retry keeps its config and plan', async () => {
   const { checkout, other, root, tip, origin } = await baseTrackingMerge();
   const pr = { ...pullRequest(tip), url };
