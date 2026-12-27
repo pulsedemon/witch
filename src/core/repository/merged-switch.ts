@@ -1,6 +1,6 @@
 import { operationIn } from './branch-operations.js';
 import { branchPresent, changed, read, reconcilePull } from './checkout-git.js';
-import type { Git } from './checkout-git.js';
+import type { CheckoutProgress, Git } from './checkout-git.js';
 import type { MergeCleanup } from './merged.js';
 import type { PullRequest } from './pull-requests.js';
 import type { Repository } from './repository.js';
@@ -16,16 +16,16 @@ export const arrived = (
     ? branch === 'HEAD' && head === progress.switchHead
     : branch === base;
 
-/** the checkout the install refresh updates, when it runs in the cleanup's own. */
-const installing = ({ install, plans }: MergeCleanup) =>
-  install?.root === plans?.root ? install?.checkout : undefined;
-
 /**
  * progress the next attempt keeps: a fresh start would adopt base tracking changed since, clean up off the branch after a
  * switch, or take a branch recreated at the merged commit for the original it saw gone.
  */
 export const resumable = ({ baseTracking, moved, deleted }: MergeCleanup) =>
   !!baseTracking || !!moved || deleted?.length === 0;
+
+/** a completed retry can leave the ref in place and retain an earlier publication. */
+const checkpoint = (update?: CheckoutProgress) =>
+  update?.done ? update.head : update?.published;
 
 /** whether the checkout is where the switch moved it, at the commit cleanup last recorded there. */
 export function atSwitch(
@@ -37,38 +37,47 @@ export function atSwitch(
 
   if (!head || !arrived(progress, base, status, head)) return false;
 
-  const installed = installing(progress);
-
-  const expected = installed?.done
-    ? installed.head
-    : progress.pull?.done
-      ? progress.pull.head
-      : (progress.pull?.published ?? progress.switchHead);
-
-  return (
-    head === expected ||
-    (!progress.pull?.done && head === progress.pull?.target)
-  );
+  return head === (checkpoint(progress.pull) ?? progress.switchHead);
 }
 
-/** whether the checkout is where a finished cleanup left it: where it finished off the switch, or else at the switch. */
+/** a refresh can finish without moving the ref, even after a manual commit during fetch. */
 function atFinish(
   progress: MergeCleanup,
   base: string,
   status: Repository,
 ): boolean {
-  const { away } = progress;
+  const { away, install, plans, pull } = progress;
+  const { commit } = status;
 
-  if (!away) return atSwitch(progress, base, status);
+  if (!commit) return false;
 
-  const installed = installing(progress);
+  if (
+    away
+      ? status.branch !== away.branch
+      : !arrived(progress, base, status, commit)
+  )
+    return false;
 
-  // the refresh moves the checkout from its head to the commit it published before it records the move done
-  const commits = installed?.done
-    ? [installed.head]
-    : [away.commit, installed?.published];
+  const finish = away ? away.commit : checkpoint(pull);
+  const refresh = install?.root === plans?.root ? install?.checkout : undefined;
 
-  return status.branch === away.branch && commits.includes(status.commit);
+  // a retry that planned again keeps a publication it no longer resumes from
+  const published = [refresh?.head, refresh?.target].includes(
+    refresh?.published,
+  )
+    ? refresh?.published
+    : undefined;
+
+  if (commit !== finish && commit !== published) return false;
+
+  if (!published || commit === checkpoint(refresh)) return true;
+
+  return (
+    !refresh?.done &&
+    refresh?.phase === 'checking' &&
+    commit === finish &&
+    commit === refresh.head
+  );
 }
 
 /**
