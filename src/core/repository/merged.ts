@@ -1395,7 +1395,7 @@ async function pruneMerged(
       failures.push(`${retainedFailure} ${errorMessage(error).trim()}`);
     }
 
-  const upstreamGone = goneUpstreams(git);
+  const approve = goneUpstreams(git);
 
   for (const ref of refs) {
     const { name, track, head, upstream } = ref;
@@ -1408,9 +1408,9 @@ async function pruneMerged(
       continue;
 
     try {
-      const safe = retaining
-        ? await canPrune(git, request, progress.remote!, name, head, upstream)
-        : await upstreamGone(ref.remote, ref.merges);
+      const safe =
+        !retaining ||
+        (await canPrune(git, request, progress.remote!, name, head, upstream));
 
       if (!safe) continue;
 
@@ -1418,7 +1418,7 @@ async function pruneMerged(
       const prepared = () =>
         void (progress.pruning = { name, head, retained: retaining });
 
-      const checks = { upstream, ...(retaining && { tip: head }) };
+      const checks = { upstream, ...(retaining ? { tip: head } : { approve }) };
       const kept = await deleteDirectBranch(git, name, head, checks, prepared);
 
       if (kept) throw new Error(kept);

@@ -85,7 +85,7 @@ export async function deleteDirectBranch(
   }: {
     upstream?: string;
     tip?: string;
-    approve?: () => Promise<string | undefined>;
+    approve?: (branch: string) => Promise<string | undefined>;
   } = {},
   prepared?: () => void,
 ): Promise<string | undefined> {
@@ -110,7 +110,7 @@ export async function deleteDirectBranch(
     if (await symbolicTarget(git, branch)) return `${branch} is a symbolic ref`;
 
     const before = upstream || approve ? await configDigest(git) : undefined;
-    const rejected = await approve?.();
+    const rejected = await approve?.(branch);
 
     if (rejected) return rejected;
 

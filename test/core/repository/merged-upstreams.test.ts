@@ -106,7 +106,7 @@ process.exit(listed.status ?? 1);
   assert.deepEqual(await branches(checkout), ['feat/b', 'main']);
 });
 
-test('a gone branch another process deletes during its check is neither reported as staying nor as deleted', async () => {
+test('a gone branch another process deletes before its deletion locks it is neither reported as staying nor as deleted', async () => {
   const { root, checkout, other, tip } = await merged();
   await git(checkout, 'branch', 'feat/a', 'main');
   await git(checkout, 'push', '-u', 'origin', 'feat/a');
@@ -115,11 +115,9 @@ test('a gone branch another process deletes during its check is neither reported
 
   const result = await withGit(
     root,
-    ['ls-remote'],
+    ['--stdin'],
     `
-const listed = run(args);
-const deleted = run(['update-ref', '-d', 'refs/heads/feat/a']);
-process.exit(deleted.status === 0 ? (listed.status ?? 1) : 1);
+if (args.includes('update-ref')) run(['update-ref', '-d', 'refs/heads/feat/a']);
 `,
     () => cleanUpMerge(checkout, pullRequest(tip), idle),
   );
@@ -132,6 +130,77 @@ process.exit(deleted.status === 0 ? (listed.status ?? 1) : 1);
   );
 
   assert.deepEqual(await branches(checkout), ['main']);
+});
+
+for (const change of ['remote URL', 'fetch source'])
+  test(`a gone branch whose ${change} changes during its remote check keeps its branch and config`, async () => {
+    const { root, checkout, other, origin, tip } = await merged();
+    const moved = join(root, 'moved.git');
+    await git(checkout, 'branch', 'feat/a', 'main');
+    await git(checkout, 'push', '-u', 'origin', 'feat/a');
+    await git(root, 'clone', '--bare', '--quiet', origin, moved);
+    await git(other, 'push', 'origin', '--delete', 'feat/a');
+    await merge(other, 'feat/x');
+
+    // the moved remote fills the same tracking ref, so only the config check can see the change
+    const changes =
+      change === 'remote URL'
+        ? [['remote', 'set-url', 'origin', moved]]
+        : [
+            ['remote', 'add', 'moved', moved],
+            [
+              'config',
+              'remote.moved.fetch',
+              '+refs/heads/*:refs/remotes/origin/*',
+            ],
+            ['config', 'branch.feat/a.remote', 'moved'],
+          ];
+
+    const result = await withGit(
+      root,
+      ['ls-remote'],
+      `
+const listed = run(args);
+for (const change of ${JSON.stringify(changes)})
+  if (run(['-C', ${JSON.stringify(checkout)}, ...change]).status !== 0) process.exit(1);
+process.exit(listed.status ?? 1);
+`,
+      () => cleanUpMerge(checkout, pullRequest(tip), idle),
+    );
+
+    assert.ok(typeof result === 'object' && result.cleaned);
+    assert.match(result.text, /branch feat\/a stayed: Git config changed/);
+    assert.deepEqual(await branches(checkout), ['feat/a', 'main']);
+
+    assert.equal(
+      await git(checkout, 'config', 'branch.feat/a.merge'),
+      'refs/heads/feat/a',
+    );
+  });
+
+/** a branch that tracks `merges` on origin, with no remote-tracking ref of its own. */
+async function tracking(checkout: string, name: string, merges: string) {
+  await git(checkout, 'branch', name, 'main');
+  await git(checkout, 'config', `branch.${name}.remote`, 'origin');
+  await git(checkout, 'config', `branch.${name}.merge`, merges);
+}
+
+test('an advertised HEAD counts as present on its remote', async () => {
+  const { checkout } = await merged();
+  await tracking(checkout, 'feat/h', 'HEAD');
+
+  await git(
+    checkout,
+    'config',
+    '--add',
+    'remote.origin.fetch',
+    '+HEAD:refs/remotes/origin/feat/h',
+  );
+
+  await tracking(checkout, 'feat/none', 'refs/heads/feat/none');
+  const upstreamGone = goneUpstreams(gitIn(checkout));
+  assert.equal(await upstreamGone('feat/h'), 'its remote branch is back');
+  assert.equal(await upstreamGone('feat/none'), undefined);
 });
 
 test('the gone upstream deadline stops a running probe and the checks after it', async (t) => {
@@ -149,6 +218,7 @@ test('the gone upstream deadline stops a running probe and the checks after it',
 
   t.onTestFinished(() => spy.mockRestore());
   await writeFile(started, '');
+  await tracking(checkout, 'feat/a', 'refs/heads/feat/a');
 
   await withGit(
     root,
@@ -160,11 +230,7 @@ Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000);
     async () => {
       const upstreamGone = goneUpstreams(gitIn(checkout), budget);
       const late = /could not be checked in time/;
-
-      const stopped = assert.rejects(
-        upstreamGone('origin', 'refs/heads/feat/a'),
-        late,
-      );
+      const stopped = assert.rejects(upstreamGone('feat/a'), late);
 
       try {
         await written(
@@ -180,7 +246,7 @@ Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000);
       const pids = (await readFile(started, 'utf8')).trimEnd().split('\n');
       assert.equal(pids.length, 1);
       assert.throws(() => process.kill(Number(pids[0]), 0), { code: 'ESRCH' });
-      await assert.rejects(upstreamGone('other', 'refs/heads/feat/b'), late);
+      await assert.rejects(upstreamGone('feat/b'), late);
       assert.equal(await readFile(started, 'utf8'), `${pids[0]}\n`);
     },
   );

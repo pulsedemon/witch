@@ -449,18 +449,27 @@ async function baseHeadProblem(
 }
 
 /**
- * checks a gone upstream just before its deletion, so a branch recreated meanwhile is seen. the checks share one time
- * budget under the checkout lock, and a remote that fails once is not asked again.
+ * why a branch whose upstream is gone stays, or nothing once its remote still lacks the branch. run it as the
+ * deletion's approval, whose config reads catch a remote URL or fetch source changed meanwhile. the checks share one
+ * time budget under the checkout lock, and a remote that fails once is not asked again.
  */
 export function goneUpstreams(git: Git, budget = 10_000) {
   let remaining = budget;
   const failed = new Set<string>();
   const late = 'its remote branch could not be checked in time';
 
-  return async (remote?: string, ref?: string) => {
-    if (!remote || !ref) return false;
-
+  return async (branch: string) => {
     if (remaining <= 0) throw new Error(late);
+
+    const [remote, ref] = (
+      await git(
+        'for-each-ref',
+        '--format=%(upstream:remotename)%09%(upstream:remoteref)',
+        `refs/heads/${branch}`,
+      )
+    ).split('\t');
+
+    if (!remote || !ref) return 'its upstream changed';
 
     if (failed.has(remote))
       throw new Error(`an earlier check of ${remote} failed`);
@@ -472,15 +481,16 @@ export function goneUpstreams(git: Git, budget = 10_000) {
     try {
       const refs = await remoteGit(
         gitIn(git.cwd, AbortSignal.any(signals)),
+        // --refs would hide an advertised HEAD
         'ls-remote',
-        '--refs',
         '--',
         remote,
         ref,
       );
 
       // ls-remote also matches suffixes at slash boundaries
-      return !refs.split('\n').some((line) => line.endsWith(`\t${ref}`));
+      if (refs.split('\n').some((line) => line.endsWith(`\t${ref}`)))
+        return 'its remote branch is back';
     } catch (error) {
       git.signal?.throwIfAborted();
 
