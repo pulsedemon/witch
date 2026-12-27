@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, type BigIntStats } from 'node:fs';
 import {
   lstat,
   mkdir,
@@ -154,11 +154,19 @@ async function* records(output: Readable) {
   if (rest) yield rest;
 }
 
+/** a sibling Git creates through a shared reflog path appends to the file, which changes its size and change time. */
+const reflogMark = (found: BigIntStats | undefined) =>
+  found && `${found.dev}:${found.ino}:${found.size}:${found.ctimeNs}`;
+
 /**
- * the branch whose loose reflog is the directory entry Git unlinks for `ref`, through a case-insensitive name or a
- * symlinked parent. separate hard links to that entry's inode keep their own entries, so they don't count.
+ * `owner` is the branch whose loose reflog is the directory entry Git unlinks for `ref`, through a case-insensitive name
+ * or a symlinked parent. separate hard links to that entry's inode keep their own entries, so they don't count.
+ * `unchanged` reads the entry again, so a sibling created after the scan still keeps the branch.
  */
-async function sharedReflog(git: Git, ref: string) {
+async function sharedReflog(
+  git: Git,
+  ref: string,
+): Promise<{ owner?: string; unchanged: () => Promise<boolean> }> {
   const common = await git(
     'rev-parse',
     '--path-format=absolute',
@@ -168,8 +176,12 @@ async function sharedReflog(git: Git, ref: string) {
   const logs = join(common, 'logs');
   const path = join(logs, ref);
   const entry = await reachable(lstat(path, { bigint: true }));
+  const before = reflogMark(entry);
 
-  if (!entry) return;
+  const unchanged = async () =>
+    reflogMark(await reachable(lstat(path, { bigint: true }))) === before;
+
+  if (!entry) return { unchanged };
 
   // firmlinks give one directory two canonical paths, so parents compare by identity
   const parent = await identity(dirname(path));
@@ -229,19 +241,22 @@ async function sharedReflog(git: Git, ref: string) {
         found.ino === entry.ino &&
         !(await separate(other))
       )
-        return head;
+        return { owner: head, unchanged };
     }
 
     await read.finished;
   } finally {
     await read.close();
   }
+
+  return { unchanged };
 }
 
 /**
  * deletes `branch` at `commit`, or returns why it stays. `config` is the digest from the caller's own checks.
  * the transaction leaves config and other worktrees' HEADs unlocked, so each is rechecked across the other's read.
- * config changes during the last `branchHeld` read go unseen. the promise rejects when a worktree check finds the branch held.
+ * config changes during the last `branchHeld` read, and a sibling sharing the reflog created during the last reflog read, go unseen.
+ * the promise rejects when a worktree check finds the branch held.
  */
 export async function deleteDirectBranch(
   git: Git,
@@ -372,16 +387,21 @@ export async function deleteDirectBranch(
     if (await branchHeld(git, branch))
       throw new Error(`branch ${branch} is held by a worktree`);
 
+    // before the final pair, which covers config and worktree changes during the scan
+    const reflog = await sharedReflog(git, ref);
+
+    if (reflog.owner) return `it shares a reflog with ${reflog.owner}`;
+
     // the digest after the first `branchHeld` covers config changes during it, and the last `branchHeld` covers worktree changes during that digest.
     if (await configChanged()) return changed;
 
     if (await branchHeld(git, branch))
       throw new Error(`branch ${branch} is held by a worktree`);
 
-    // last, so a sibling created during the checks above is still seen
-    const owner = await sharedReflog(git, ref);
+    if (!(await reflog.unchanged()))
+      return 'its reflog changed while its deletion was checked';
 
-    return owner && `it shares a reflog with ${owner}`;
+    return undefined;
   };
 
   let kept: string | undefined;

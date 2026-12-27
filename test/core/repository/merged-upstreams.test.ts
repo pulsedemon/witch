@@ -866,42 +866,89 @@ for (const leaf of ['topic', 'topic\u2028keep'])
     assert.deepEqual(await readFile(join(logs, 'one', leaf)), before);
   });
 
-test('a sibling that starts sharing the reflog during the config checks keeps the branch', async (t) => {
-  const { root, checkout, tip } = await merged();
+for (const [digest, reason] of [
+  [1, 'it shares a reflog with refs/heads/two/topic'],
+  [2, 'its reflog changed while its deletion was checked'],
+] as const)
+  test(`a sibling that starts sharing the reflog during config digest ${digest + 1} keeps the branch`, async (t) => {
+    const { root, checkout, tip } = await merged();
 
-  if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
-    t.skip('requires loose reflogs');
+    if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
+      t.skip('requires loose reflogs');
 
-  const logs = join(checkout, '.git', 'logs', 'refs', 'heads');
-  await git(checkout, 'branch', 'one/topic', tip);
-  await symlink('one', join(logs, 'two'));
-  const before = await readFile(join(logs, 'one', 'topic'));
-  const digests = join(root, 'digests');
+    const logs = join(checkout, '.git', 'logs', 'refs', 'heads');
+    await git(checkout, 'branch', 'one/topic', tip);
+    await symlink('one', join(logs, 'two'));
+    const before = await readFile(join(logs, 'one', 'topic'));
+    const digests = join(root, 'digests');
 
-  const kept = await withGit(
-    root,
-    ['--list'],
-    `
+    const kept = await withGit(
+      root,
+      ['--list'],
+      `
 const count = existsSync(${JSON.stringify(digests)}) ? readFileSync(${JSON.stringify(digests)}, 'utf8').length : 0;
 writeFileSync(${JSON.stringify(digests)}, 'x'.repeat(count + 1));
-if (count === 2 && run(['update-ref', 'refs/heads/two/topic', ${JSON.stringify(tip)}]).status !== 0)
+if (count === ${digest} && run(['update-ref', 'refs/heads/two/topic', ${JSON.stringify(tip)}]).status !== 0)
   process.exit(1);
 `,
-    () =>
-      deleteDirectBranch(gitIn(checkout), 'one/topic', tip, {
-        approve: async () => undefined,
-      }),
-  );
+      () =>
+        deleteDirectBranch(gitIn(checkout), 'one/topic', tip, {
+          approve: async () => undefined,
+        }),
+    );
 
-  assert.equal(await readFile(digests, 'utf8'), 'xxx');
-  assert.equal(kept, 'it shares a reflog with refs/heads/two/topic');
-  assert.equal(await git(checkout, 'rev-parse', 'one/topic'), tip);
-  assert.equal(await git(checkout, 'rev-parse', 'two/topic'), tip);
+    assert.equal(await readFile(digests, 'utf8'), 'x'.repeat(digest + 1));
+    assert.equal(kept, reason);
+    assert.equal(await git(checkout, 'rev-parse', 'one/topic'), tip);
+    assert.equal(await git(checkout, 'rev-parse', 'two/topic'), tip);
 
-  assert.ok(
-    (await readFile(join(logs, 'one', 'topic'))).length > before.length,
-  );
-});
+    assert.ok(
+      (await readFile(join(logs, 'one', 'topic'))).length > before.length,
+    );
+  });
+
+for (const change of ['config', 'worktree'] as const)
+  test(`a ${change} change during the reflog scan keeps the branch`, async (t) => {
+    const { root, checkout, tip } = await merged();
+
+    if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
+      t.skip('requires loose reflogs');
+
+    await git(checkout, 'branch', 'drop', tip);
+    const linked = join(root, 'linked');
+    await git(checkout, 'worktree', 'add', '--detach', linked, tip);
+    const scanned = join(root, 'scanned');
+
+    const action =
+      change === 'config'
+        ? ['config', 'witch.changed', 'yes']
+        : ['-C', linked, 'symbolic-ref', 'HEAD', 'refs/heads/drop'];
+
+    const deletion = withGit(
+      root,
+      ['--format=%(refname)'],
+      `
+if (args.includes('refs/heads/') && !existsSync(${JSON.stringify(scanned)})) {
+  writeFileSync(${JSON.stringify(scanned)}, '');
+  if (run(${JSON.stringify(action)}).status !== 0) process.exit(1);
+}
+`,
+      () =>
+        deleteDirectBranch(gitIn(checkout), 'drop', tip, {
+          approve: async () => undefined,
+        }),
+    );
+
+    if (change === 'config')
+      assert.equal(
+        await deletion,
+        'Git config changed while its deletion was checked',
+      );
+    else await assert.rejects(deletion, /branch drop is held by a worktree/);
+
+    assert.ok(await exists(scanned));
+    assert.equal(await git(checkout, 'rev-parse', 'drop'), tip);
+  });
 
 test('reflog parents that expand past the path limit still share their entry', async (t) => {
   const { root, checkout, tip } = await merged();
