@@ -21,7 +21,11 @@ const registration = (): ControlRequest => ({
   },
 });
 
-const activation = { conversation: { cwd: '/work' } } as unknown as Activation;
+const activation = {
+  conversation: { cwd: '/work' },
+  project: 'shared',
+} as unknown as Activation;
+
 const registered: FamiliarOutcome = { kind: 'familiar-registered' };
 
 test("a registration names the dispatching Witch's pid, for a native session's familiar and an owned reviewer", async () => {
@@ -48,4 +52,117 @@ test("a registration names the dispatching Witch's pid, for a native session's f
 
   assert.deepEqual(native, { kind: 'familiar-registered', host: process.pid });
   assert.deepEqual(owned, { kind: 'familiar-registered', host: process.pid });
+});
+
+test('only an ordinary warning-enabled familiar receives the live memory scope', async () => {
+  const directories = ['/owner/global', '/owner/project'];
+  const stateRoot = '/staging';
+
+  for (const runtime of ['claude', 'codex', 'opencode'] as const) {
+    const request = registration();
+    assert.equal(request.action.kind, 'familiar-register');
+
+    const action = {
+      ...request.action,
+      runtime,
+      warningScope: true as const,
+      warningCwd: '/sibling/packages/module',
+    };
+
+    async function register(
+      outcome: FamiliarOutcome = registered,
+      owned = false,
+      project = 'shared',
+    ) {
+      return dispatchFamiliar(
+        { ...request, action },
+        'conversation',
+        owned ? { report: () => outcome, update: () => undefined } : undefined,
+        () => activation,
+        () =>
+          ({
+            familiar: {
+              warningScope: () => ({
+                memoryDirectories: directories,
+                warningStateRoot: stateRoot,
+              }),
+              report: async () => outcome,
+            },
+          }) as unknown as AgentSession,
+        '/scratch',
+        async (cwd) =>
+          cwd === '/work'
+            ? { project, cwd: '/' }
+            : { project, cwd: '/sibling' },
+      );
+    }
+
+    assert.deepEqual(await register(), {
+      ...registered,
+      host: process.pid,
+      ...(runtime !== 'opencode' && {
+        warnings: { directories, stateRoot, cwd: '/sibling/work' },
+      }),
+    });
+
+    const inside = {
+      ...request,
+      action: { ...action, warningCwd: '/work/pkg' },
+    };
+
+    const lookups: string[] = [];
+
+    assert.deepEqual(
+      await dispatchFamiliar(
+        inside,
+        'conversation',
+        undefined,
+        () => activation,
+        () =>
+          ({
+            familiar: {
+              warningScope: () => ({
+                memoryDirectories: directories,
+                warningStateRoot: stateRoot,
+              }),
+              report: async () => registered,
+            },
+          }) as unknown as AgentSession,
+        '/scratch',
+        async (cwd) => {
+          lookups.push(cwd);
+
+          return { project: 'shared', cwd: '/work' };
+        },
+      ),
+      {
+        ...registered,
+        host: process.pid,
+        ...(runtime !== 'opencode' && {
+          warnings: { directories, stateRoot, cwd: '/work' },
+        }),
+      },
+    );
+
+    assert.deepEqual(lookups, []);
+
+    assert.deepEqual(await register(registered, false, 'unrelated'), {
+      ...registered,
+      host: process.pid,
+      ...(runtime !== 'opencode' && {
+        warnings: { directories, stateRoot, cwd: '/work' },
+      }),
+    });
+
+    assert.deepEqual(await register({ ...registered, readOnlyReview: true }), {
+      ...registered,
+      readOnlyReview: true,
+      host: process.pid,
+    });
+
+    assert.deepEqual(await register(registered, true), {
+      ...registered,
+      host: process.pid,
+    });
+  }
 });

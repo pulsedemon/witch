@@ -184,7 +184,7 @@ When Claude Code reports running before acknowledging a Witch input, the first `
 
 `Memory.snapshot` in [memory.ts](../src/memory/memory.ts) and [nativePrompt](../src/core/prompts.ts) deliver the memory snapshot. `witchInstructions` supplies memory-writing guidance.
 
-A note's `warn-command` and `warn-path` frontmatter refuse a matching tool call once in a Claude main session with memory directories, with the note as the reason, and the identical retry runs, so a stale note costs one retry. [warnings.ts](../src/memory/warnings.ts) owns the format and matching. Only main sessions, which have memory directories, register the hook. A shell command is one given to `Bash`, `PowerShell` or `Monitor`.
+A note's `warn-command` and `warn-path` frontmatter refuse a matching tool call once in Claude and Codex main sessions and their non-lean implementation wrappers when native hooks are enabled, with the note as the reason, and the identical retry runs. When the hook cannot track receipt of a refusal, it sends the note as advisory context. [warnings.ts](../src/memory/warnings.ts) owns the format and matching. Codex uses its native hook settings and checks paths in `apply_patch` as well as commands. Claude matches native edits and commands given to `Bash`, `PowerShell` or `Monitor`.
 
 ## Handoffs and recovery
 

@@ -16,6 +16,8 @@ import {
 } from '../../persistence/coordination.js';
 import { interruptibleRead, reviewDirectory } from '../review/review-files.js';
 import type { Reviewers } from '../review/reviewers.js';
+import type { Memory } from '../../memory/memory.js';
+import { isAbsolute, join, relative } from 'node:path';
 import type { LaunchAuthority } from '../familiar-launches.js';
 import type { router } from '../runtime/router.js';
 import type { Snapshot } from '../snapshot.js';
@@ -172,6 +174,7 @@ export async function dispatchFamiliar(
   admit: () => Activation,
   live: () => AgentSession | undefined,
   scratch: string,
+  projectLocation?: Memory['projectLocation'],
 ) {
   const { action } = request;
 
@@ -218,6 +221,69 @@ export async function dispatchFamiliar(
 
   if (outcome.kind !== 'familiar-pending') {
     redirects.delete(action.run);
+
+    if (
+      outcome.kind === 'familiar-registered' &&
+      action.warningScope &&
+      !action.planReview &&
+      !outcome.readOnlyReview &&
+      (action.runtime === 'claude' || action.runtime === 'codex')
+    ) {
+      const owner = admit();
+      const warnings = familiar.warningScope?.();
+
+      if (warnings?.warningStateRoot && warnings.memoryDirectories.length) {
+        const directory = action.warningCwd;
+        const base = owner.conversation.cwd;
+        // time left for the optional lookup, keeping room to publish the reply
+        const budget = Math.min(500, request.deadline - Date.now() - 1_000);
+        let cwd = base;
+
+        if (
+          projectLocation &&
+          directory &&
+          isAbsolute(directory) &&
+          budget > 0 &&
+          relative(base, directory).startsWith('..')
+        ) {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), budget);
+
+          const locate = (path: string) =>
+            Promise.race([
+              projectLocation(path, controller.signal).catch(() => undefined),
+              new Promise<undefined>((done) =>
+                controller.signal.addEventListener('abort', () =>
+                  done(undefined),
+                ),
+              ),
+            ]);
+
+          const [nearby, own] = await Promise.all([
+            locate(directory),
+            locate(base),
+          ]).finally(() => clearTimeout(timer));
+
+          // the owner's directory below its checkout top, carried into the familiar's checkout
+          if (nearby && own && nearby.project === owner.project)
+            cwd =
+              nearby.cwd === own.cwd
+                ? base
+                : join(nearby.cwd, relative(own.cwd, base));
+        }
+
+        admit();
+
+        return hosted({
+          ...outcome,
+          warnings: {
+            stateRoot: warnings.warningStateRoot,
+            directories: [...warnings.memoryDirectories],
+            cwd,
+          },
+        });
+      }
+    }
 
     return hosted(outcome);
   }

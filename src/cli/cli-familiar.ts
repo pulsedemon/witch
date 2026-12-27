@@ -32,6 +32,8 @@ import {
 import type { PlanReview } from './plan-review.js';
 import { interruptibleRead } from '../core/review/review-files.js';
 import type { FindingsTool } from '../core/review/findings-tool.js';
+import { warningCommand } from '../memory/warning-command.js';
+import { confirmClaudeWarning } from '../agents/claude/memory-warnings.js';
 import { findingsResend } from '../core/review/review.js';
 import type { ControlBinding } from '../persistence/control.js';
 import { elapsed } from '../ui/status/elapsed.js';
@@ -56,11 +58,12 @@ function effortHook(marker: string) {
   ];
 }
 
-/** outranks user, project and local settings, so the familiar env applies; lean turns hooks off, and `marker` adds the effort hook. */
+/** supplies the familiar environment and hooks at CLI settings priority. */
 function settings(
   lean: boolean,
   directories: readonly string[] = [],
   marker?: string,
+  warning?: string,
 ) {
   const deny = directories.flatMap((directory) => {
     const path = directory.replace(/[\\*?[\]]/g, '\\$&');
@@ -72,7 +75,15 @@ function settings(
     env: familiarEnvironment,
     ...(lean && { disableAllHooks: true }),
     ...(marker && {
-      hooks: { PreToolUse: effortHook(marker), Stop: effortHook(marker) },
+      hooks: {
+        PreToolUse: [
+          ...effortHook(marker),
+          ...(warning
+            ? [{ hooks: [{ type: 'command', command: warning }] }]
+            : []),
+        ],
+        Stop: effortHook(marker),
+      },
     }),
     ...(deny.length && { permissions: { deny } }),
   });
@@ -172,6 +183,7 @@ export async function runClaudeFamiliar(
   let drain: ReturnType<typeof setTimeout> | undefined;
   let unsent: ReturnType<typeof setTimeout> | undefined;
   let sending: ReturnType<typeof setTimeout> | undefined;
+  let warnings: Awaited<ReturnType<typeof warningCommand>> | undefined;
   let written = false;
   let sent = review ? 'the plan draft' : 'the prompt';
   /** a plan or file review keeps stdin open until its first result, which can need one resend request. */
@@ -230,6 +242,7 @@ export async function runClaudeFamiliar(
     const {
       reviewScope,
       readOnlyReview,
+      warnings: warningScope,
       reviewTargets,
       reviewCitationDirectory,
       reviewModel,
@@ -243,6 +256,7 @@ export async function runClaudeFamiliar(
       'claude',
       () => !!stopped,
       !!review,
+      !lean && !review,
     );
 
     registered = true;
@@ -281,6 +295,35 @@ export async function runClaudeFamiliar(
 
         preparation.abort(expired);
       }, startupDeadlineMs);
+
+    if (!lean && !reviewing && warningScope?.directories.length) {
+      try {
+        warnings = await warningCommand(
+          'claude',
+          warningScope.directories,
+          warningScope.cwd,
+          warningScope.stateRoot,
+          preparation.signal,
+        );
+
+        argv[argv.indexOf('--settings') + 1] = settings(
+          lean,
+          undefined,
+          marker,
+          warnings.command,
+        );
+      } catch (error) {
+        if (stopped || preparation.signal.aborted) throw error;
+
+        reports.push({
+          status: 'running',
+          tools: 0,
+          notices: [
+            `Claude memory warnings unavailable: ${errorMessage(error)}`,
+          ],
+        });
+      }
+    }
 
     if (reviewing)
       argv[argv.indexOf('--settings') + 1] = settings(
@@ -361,7 +404,18 @@ export async function runClaudeFamiliar(
       if (!text.trim()) return;
 
       try {
-        task.message(JSON.parse(text));
+        const message: unknown = JSON.parse(text);
+        task.message(message);
+
+        if (warnings) {
+          try {
+            confirmClaudeWarning(warnings.directory, message);
+          } catch (error) {
+            task.notice(
+              `Claude memory warning acknowledgement unavailable: ${errorMessage(error)}`,
+            );
+          }
+        }
       } catch (error) {
         task.failed(`Invalid Claude task JSON: ${errorMessage(error)}`);
       }
@@ -647,6 +701,15 @@ export async function runClaudeFamiliar(
     await tool?.close();
     process.off('SIGINT', interrupt);
     process.off('SIGTERM', stop);
+
+    if (warnings) {
+      if (child && running(child))
+        child.once('close', () => {
+          void warnings?.remove();
+        });
+      else await warnings.remove();
+    }
+
     await closeReport(file);
   }
 }

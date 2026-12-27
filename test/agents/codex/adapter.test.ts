@@ -20,10 +20,8 @@ test("threads start with the mark in Codex's shell environment policy", async ()
 
   try {
     const start = JSON.parse(await readFile(join(cwd, 'connect.json'), 'utf8'));
-
-    assert.deepEqual(start.params.config, {
-      'shell_environment_policy.set.WITCH_JOBS': '/x/jobs',
-    });
+    const key = 'shell_environment_policy.set.WITCH_JOBS';
+    assert.equal(start.params.config[key], '/x/jobs');
   } finally {
     await close(session, cwd);
   }

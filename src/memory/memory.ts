@@ -281,6 +281,28 @@ export class Memory {
   ): Promise<MemoryScope> {
     signal?.throwIfAborted();
 
+    const { project, cwd: top } = await this.projectLocation(
+      directory,
+      signal,
+      trackGit,
+    );
+
+    const checkout = projectKey(top);
+
+    return {
+      global: 'global',
+      project,
+      ...(checkout === project ? {} : { checkout }),
+    };
+  }
+
+  async projectLocation(
+    directory: string,
+    signal?: AbortSignal,
+    trackGit?: (read: Promise<GitResult>) => void,
+  ): Promise<{ project: string; cwd: string }> {
+    signal?.throwIfAborted();
+
     const { identity, top } = await this.reach(
       await realpath(directory),
       signal,
@@ -289,14 +311,8 @@ export class Memory {
     );
 
     signal?.throwIfAborted();
-    const project = projectKey(identity);
-    const checkout = projectKey(top);
 
-    return {
-      global: 'global',
-      project,
-      ...(checkout === project ? {} : { checkout }),
-    };
+    return { project: projectKey(identity), cwd: top };
   }
 
   /** the path a directory's project key derives from, when that project is keyed by its own path rather than an origin. */

@@ -355,6 +355,7 @@ export async function runCodexFamiliar(
       'codex',
       () => stopped,
       !!review,
+      !lean && !readOnlyReview,
     );
 
     registered = true;
@@ -477,6 +478,10 @@ export async function runCodexFamiliar(
         executable: codex,
         cwd: prepared?.cwd ?? process.cwd(),
         memoryDirectories: [],
+        familiarWarnings:
+          !lean && !readOnlyReview && registration.warnings?.directories.length
+            ? registration.warnings
+            : undefined,
         lean,
         findingsTool: tool && {
           url: tool.url,

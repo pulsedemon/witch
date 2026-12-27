@@ -1,4 +1,5 @@
 import type { SessionOptions } from '../types.js';
+import { warningConfiguration } from './memory-warnings.js';
 import { answerConfiguration } from './answer.js';
 import { CodexCompactionPolicy } from './compaction-policy.js';
 import type { readContextCatalog } from './compaction-policy.js';
@@ -60,33 +61,43 @@ export async function startThread(
     contextCatalog,
   );
 
+  const warnings = warningConfiguration(rpc, options).then((config) =>
+    Object.assign(base.config, config),
+  );
+
   const parameters = {
     ...answer,
     ...review,
     ...(answer && options.resume ? { excludeTurns: true } : {}),
     ...base,
     model,
-    config: {
-      ...base.config,
-      ...automaticCompaction?.configuration(model),
-      ...(!options.resume && effort && { model_reasoning_effort: effort }),
-    },
     ...(options.resume ? { threadId: options.resume } : {}),
   };
 
-  const open = (
+  const open = async (
     fields: Record<string, unknown>,
     accept?: (reply: unknown) => void,
-  ) =>
-    rpc.request(
+  ) => {
+    await warnings;
+
+    return rpc.request(
       options.resume
         ? answer
           ? 'thread/fork'
           : 'thread/resume'
         : 'thread/start',
-      { ...parameters, ...fields },
+      {
+        ...parameters,
+        config: {
+          ...base.config,
+          ...automaticCompaction?.configuration(model),
+          ...(!options.resume && effort && { model_reasoning_effort: effort }),
+        },
+        ...fields,
+      },
       { accept },
     );
+  };
 
   const started = permissions ? await permissions.open(open) : await open({});
 

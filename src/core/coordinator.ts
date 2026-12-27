@@ -342,6 +342,7 @@ export class Coordinator {
         output: this.output,
         retain: (id, context) => this.turns.retain(id, context),
         addAnswerUsage: (...usage) => this.store.addAnswerUsage(...usage),
+        warningStateRoot: directories.staging,
       },
       this.catalog,
       this.accountUsage,

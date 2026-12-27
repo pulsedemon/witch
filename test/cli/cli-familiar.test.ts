@@ -314,6 +314,8 @@ test("the wrapper retries a lost marker, preserves native inputs and saves the l
         name: 'plan review',
         runtime: 'claude',
         pid: f.child.pid,
+        warningScope: true,
+        warningCwd: f.root,
       });
     }
 

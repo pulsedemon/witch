@@ -101,6 +101,7 @@ interface LinkHost {
   retain(id: string, context?: readonly string[]): void;
 
   addAnswerUsage: StateStore['addAnswerUsage'];
+  warningStateRoot: string;
 }
 
 /** the open conversation's native session: connecting it, closing it and taking in its events. */
@@ -529,6 +530,7 @@ export class SessionLink {
             ? stored.automatic.effort
             : stored?.effort,
         memoryDirectories: workspace.directories(scope),
+        warningStateRoot: this.host.warningStateRoot,
         reviewHold: () => this.host.reviewHold(),
         checkoutReady: () =>
           this.connection === connection && this.checkout.ready(),

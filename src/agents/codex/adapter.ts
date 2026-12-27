@@ -240,7 +240,6 @@ export class CodexSession implements AgentSession {
     this.answerUsage = options.answer ? new AnswerUsage() : undefined;
     const { answer, autoReview, lean, reviewControlDirectory } = options;
 
-    // read-only sessions keep the settings their own launch names
     if (autoReview && !answer && !lean && !reviewControlDirectory)
       this.permissions = new CodexPermissions(rpc, options, (reply) =>
         this.updateInfo(reply),
@@ -794,6 +793,7 @@ export class CodexSession implements AgentSession {
   }
 
   readonly familiar = {
+    warningScope: () => this.options,
     report: async (
       action: FamiliarAction,
       deadline: number,

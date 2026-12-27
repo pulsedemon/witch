@@ -162,6 +162,7 @@ interface Answer {
 export class ClaudeTask {
   private identity?: z.infer<typeof init>;
   private readonly tools = new Set<string>();
+  private readonly notices = new Set<string>();
   private spells?: Cast[];
   private activity?: string;
   private readonly reports: string[] = [];
@@ -564,6 +565,13 @@ export class ClaudeTask {
       : undefined;
   }
 
+  notice(text: string): void {
+    if (this.notices.has(text)) return;
+
+    this.notices.add(text);
+    this.emit(this.progress());
+  }
+
   private progress(): FamiliarProgress {
     const model = this.identity?.model;
 
@@ -581,6 +589,7 @@ export class ClaudeTask {
       ...(effort && { effort }),
       tools: this.tools.size,
       activity: this.activity,
+      ...(this.notices.size && { notices: [...this.notices] }),
       ...(this.spells ? { spells: this.spells } : {}),
     };
   }
