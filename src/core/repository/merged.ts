@@ -1404,6 +1404,7 @@ async function pruneMerged(
       continue;
 
     try {
+      // taken before the probe, so the deletion sees a remote URL or fetch source changed during it
       const config = retaining ? undefined : await configDigest(git);
 
       const checks = retaining

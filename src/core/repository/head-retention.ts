@@ -500,6 +500,8 @@ export async function deletePullRequestBranch(
       prepared?.();
     },
   ).catch((error: unknown) => {
+    if (git.signal?.aborted && error === git.signal.reason) throw error;
+
     const { code, killed, signal, stderr } = error as Record<string, unknown>;
 
     // a fetch after `listedHead` can restore the tracking ref before Git verifies its absence. Git's own last line
@@ -603,7 +605,6 @@ async function baseHeadProblem(
 }
 
 /**
- * take the config digest before probing so deletion detects a changed remote URL or fetch source.
  * the probes share one time budget under the checkout lock and skip remotes that already failed.
  */
 export function goneUpstreams(
