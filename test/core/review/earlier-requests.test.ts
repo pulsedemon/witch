@@ -87,3 +87,25 @@ test('the oldest rounds go once the rest would pass a reviewer input limit', () 
   assert.ok(section.includes('round 2 blocking'));
   assert.ok(section.includes('newest'));
 });
+
+test('the budget counts bytes, so a round of wide characters goes before the sum of its characters would', () => {
+  const history = new EarlierRequests<string>();
+  const first = history.begin('a');
+  const wide = finding('漢'.repeat(100_000));
+
+  for (const round of [1, 2, 3]) first.blocked(round, [wide], []);
+
+  const section = history.begin('a').section()!;
+  assert.ok(section.includes('round 3 blocking'));
+  assert.ok(!section.includes('round 2 blocking'));
+  assert.ok(Buffer.byteLength(section) <= 1_048_576);
+});
+
+test("another branch's rounds do not use a branch's budget", () => {
+  const history = new EarlierRequests<string>();
+  const big = finding('x'.repeat(250_000));
+  history.begin('a').blocked(1, [big], []);
+  history.begin('b').blocked(1, [big], []);
+  assert.ok(history.begin('a').section()!.includes('round 1 blocking'));
+  assert.ok(history.begin('b').section()!.includes('round 1 blocking'));
+});

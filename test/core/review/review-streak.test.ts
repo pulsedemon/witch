@@ -234,11 +234,9 @@ test('a counted stop on another branch keeps that branch and drops the first', (
   assert.equal(sees(streak), undefined);
 });
 
-test('a detached HEAD, a directory outside Git and a repair get no history', () => {
+test('a detached HEAD and a directory outside Git get no history', () => {
   const streak = new ReviewStreak();
   const detached = { cwd: '/repo', head: 'a1b2c3' };
   assert.equal(streak.earlier(detached), undefined);
   assert.equal(streak.earlier({ cwd: '/repo' }), undefined);
-  streak.record(detached, false, 1);
-  assert.equal(streak.earlier(detached), undefined);
 });

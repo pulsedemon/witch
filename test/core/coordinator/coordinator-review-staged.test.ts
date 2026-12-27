@@ -464,9 +464,8 @@ test('a later request on a branch carries the blocking findings of its earlier u
   assert.ok(earlier!.includes(`Request 1, round 1 blocking findings:`));
   assert.ok(earlier!.includes(finding));
   assert.ok(!earlier!.includes('Request 2,'));
-
   // the third request sees both earlier requests, in order
-  assert.ok(
-    third.indexOf('Request 1, round 1') < third.indexOf('Request 2, round 1'),
-  );
+  const request1 = third.indexOf('Request 1, round 1');
+  const request2 = third.indexOf('Request 2, round 1');
+  assert.ok(request1 >= 0 && request2 > request1);
 });
