@@ -35,6 +35,23 @@ async function configDigest(git: Git): Promise<string> {
   return hash.digest('hex');
 }
 
+/**
+ * the ref's object, or '' when it's absent. `rev-parse` would also resolve a tag named like the full ref. the pattern
+ * matches the ref and its descendants, and the ref sorts first.
+ */
+async function exactRef(git: Git, ref: string) {
+  const [name, oid] = (
+    await git(
+      'for-each-ref',
+      '--count=1',
+      '--format=%(refname)%09%(objectname)',
+      ref,
+    )
+  ).split('\t');
+
+  return name === ref ? oid! : '';
+}
+
 async function conflictingRef(git: Git, upstream: string) {
   for (
     let end = upstream.lastIndexOf('/');
@@ -42,11 +59,7 @@ async function conflictingRef(git: Git, upstream: string) {
     end = upstream.lastIndexOf('/', end - 1)
   ) {
     const parent = upstream.slice(0, end);
-
-    const oid = await unlessExit1(
-      git('rev-parse', '--verify', '--quiet', parent),
-      '',
-    );
+    const oid = await exactRef(git, parent);
 
     if (oid) return [parent, oid] as const;
   }
@@ -109,11 +122,7 @@ export async function deleteDirectBranch(
       upstream &&
       ((await git('for-each-ref', '--format=%(upstream)', ref)) !== upstream ||
         (await unlessExit1(git('symbolic-ref', '--quiet', upstream), '')) ||
-        (!tip &&
-          (await unlessExit1(
-            git('rev-parse', '--verify', '--quiet', upstream),
-            '',
-          ))))
+        (!tip && (await exactRef(git, upstream))))
     )
       return 'its upstream changed';
 

@@ -169,3 +169,19 @@ test('a branch a commit moved past stays, and its deletion fails', async () => {
 
   assert.equal(await git(checkout, 'rev-parse', 'feat/x'), later);
 });
+
+for (const tag of ['refs/remotes/origin/feat', 'refs/remotes/origin/feat/x'])
+  test(`a branch whose upstream is gone goes despite a tag named ${tag}`, async () => {
+    const { checkout, tip } = await merged();
+    await git(checkout, 'switch', 'main');
+    const upstream = 'refs/remotes/origin/feat/x';
+    await git(checkout, 'update-ref', '-d', upstream);
+    await git(checkout, 'tag', tag, 'main');
+
+    assert.equal(
+      await deleteDirectBranch(gitIn(checkout), 'feat/x', tip, { upstream }),
+      undefined,
+    );
+
+    assert.equal(await git(checkout, 'branch', '--list', 'feat/x'), '');
+  });
