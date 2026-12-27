@@ -123,7 +123,8 @@ export class JsonRpc {
 
   /**
    * `accept` reads the reply as its line arrives, before later lines in the same chunk.
-   * strict connections ignore one late reply per request rejected by an `optionalReply` timeout
+   * a deadline ends the wait after `milliseconds` or once `until` settles.
+   * strict connections ignore one late reply per request rejected by an `optionalReply` deadline
    * or by `EPIPE` on stdin after a familiar's turn completes.
    */
   request(
@@ -137,7 +138,8 @@ export class JsonRpc {
       onWrite?: () => void;
       accept?: (result: unknown) => void;
       deadline?: {
-        milliseconds: number;
+        milliseconds?: number;
+        until?: Promise<unknown>;
         message: string;
         optionalReply?: boolean;
       };
@@ -147,17 +149,26 @@ export class JsonRpc {
 
     const id = ++this.sequence;
     const result = Promise.withResolvers<unknown>();
+    let timer: ReturnType<typeof setTimeout> | undefined;
 
-    const timer =
-      deadline &&
-      setTimeout(() => {
-        this.pending.delete(id);
+    if (deadline) {
+      const expire = () => {
+        // `until` can settle after the reply has arrived
+        if (!this.pending.delete(id)) return;
+
+        clearTimeout(timer);
 
         if (this.strict && deadline.optionalReply)
           this.lateOptionalReplies.add(id);
 
         result.reject(new Error(deadline.message));
-      }, deadline.milliseconds);
+      };
+
+      if (deadline.milliseconds !== undefined)
+        timer = setTimeout(expire, deadline.milliseconds);
+
+      void deadline.until?.then(expire, expire);
+    }
 
     this.pending.set(id, { result, accept, timer });
 
@@ -182,6 +193,10 @@ export class JsonRpc {
 
   reject(id: string | number, message: string): void {
     this.write({ id, error: { code: -32601, message } });
+  }
+
+  get inputEnded(): boolean {
+    return this.process.stdin.writableEnded;
   }
 
   get closed(): Promise<void> {
