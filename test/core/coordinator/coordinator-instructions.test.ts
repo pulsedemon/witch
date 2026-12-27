@@ -717,7 +717,7 @@ test('a peer answer without prior turns gets the instruction to withhold vulnera
   );
 });
 
-test("the fixed instructions file a Witch defect in Witch's tracker, including where nothing failed and from a project that is not Witch's", async () => {
+test("the fixed instructions file a Witch defect that meets the filing threshold in Witch's tracker, including from a project that is not Witch's", async () => {
   const f = await unitFixture();
 
   try {
@@ -798,7 +798,7 @@ test("the fixed instructions file a Witch defect in Witch's tracker, including w
 
     assert.match(
       rule,
-      /Reuse a match or file one issue with the evidence without asking, following the issue workflow below\. Report the clickable issue link or the specific blocked search or write before continuing independent work\. Name a defect below the threshold in your reply with a one-line reason and search for nothing\. This applies in any project\./,
+      /Reuse a match or file one issue with the evidence without asking, following the issue workflow below\. Report the clickable issue link or the specific blocked search or write before continuing independent work\. This applies in any project\./,
     );
 
     assert.match(
@@ -941,7 +941,7 @@ test('the fixed instructions file work a presented plan scopes out before presen
 
     assert.match(
       rule,
-      /file each concrete item of work it scopes out that meets the filing threshold below before presenting it, without waiting for the user to ask: work it names as out of scope, deferred or left for a follow-up, including a review finding you accept but leave out of the plan\. Name each item below the threshold in your reply with a one-line reason, and file nothing for it/,
+      /file each concrete item of work it scopes out that meets the filing threshold below before presenting it, without waiting for the user to ask: work it names as out of scope, deferred or left for a follow-up, including a review finding you accept but leave out of the plan\./,
     );
 
     assert.match(
@@ -1043,7 +1043,7 @@ test('the fixed instructions audit follow-ups before handing back or releasing a
 
     assert.match(
       audit,
-      /Name a flaw small enough for that rule that you still leave unfixed in your reply with the reason, without filing it\. File any other as a follow-up when it meets the filing threshold below, including a larger one whose fix you couldn't complete, or name it in your reply with the reason it is neither or that it falls below the threshold\. Naming a finding below the threshold completes that item in the audit/,
+      /Name a flaw small enough for that rule that you still leave unfixed in your reply with the reason, without filing it\. File any other as a follow-up when it meets the filing threshold below, including a larger one whose fix you couldn't complete, or name it in your reply with the reason it is neither or that it falls below the threshold/,
     );
 
     assert.match(
@@ -1133,7 +1133,7 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       rule,
-      /Tell the user about a bug in another project's code unless it is a Witch defect or --ownership reports the repository as owned or member/,
+      /Tell the user about a bug in another project's code unless it is a Witch defect, or it meets the filing threshold below and --ownership reports the repository as owned or member/,
     );
 
     assert.match(
@@ -1209,12 +1209,12 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       workflow,
-      /rarity alone never rules it out\. A finding that shows none of these, such as a verification gap, a deferral, a rule gap, a real-time wait, missing coverage or cosmetic cleanup alone, earns no issue: fix it where the rules above require that, or name it in your reply with a one-line reason\. Skipping an issue is never a reason to decline a blocker or claim a fix\./,
+      /rarity alone never rules it out\. A finding that shows none of these, such as a verification gap, a deferral, a rule gap, a real-time wait, missing coverage or cosmetic cleanup alone, earns no automatic search or issue: fix it where the rules above require that, or name it in your reply with a one-line reason, which completes its item in a plan or audit\. Skipping an issue is never a reason to decline a blocker or claim a fix\./,
     );
 
     assert.match(
       workflow,
-      /the user's explicit request to file or track work stands\. Use the current repository/,
+      /A user's explicit request to file or track work stands, and its item stays pending until the issue is linked or the blocked search or write is reported\. Use the current repository/,
     );
 
     assert.match(

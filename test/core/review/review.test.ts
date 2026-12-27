@@ -1269,7 +1269,7 @@ test('the correction instruction carries the rules and the report carries the fi
 
   assert.match(
     instruction,
-    /Unmatched findings one change would fix together share one issue, as a checklist\. Name each one below the threshold in your reply with a one-line reason and file nothing for it\./,
+    /Unmatched findings one change would fix together share one issue, as a checklist\./,
   );
 
   assert.match(
