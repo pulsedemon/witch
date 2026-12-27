@@ -47,6 +47,7 @@ import {
   fetchGoneHead,
   goneHead,
   goneUpstreams,
+  remoteHasBranch,
   recheckHead,
   remoteChanged,
   sharedHeadProblem,
@@ -55,6 +56,7 @@ import {
 } from './head-retention.js';
 import type { BaseTracking, HeadBinding, HeadCheck } from './head-retention.js';
 import { removePlans } from './merged-plans.js';
+import { reconcilePruning, recordPruned } from './merged-pruning.js';
 import type { PlanRemoval } from './merged-plans.js';
 import { arrived, atSwitch, resumable, resumeCheck } from './merged-switch.js';
 import type { Conversation } from '../state.js';
@@ -85,7 +87,7 @@ export interface MergeCleanup {
   plans?: PlanRemoval;
   pull?: CheckoutProgress;
   deleted?: string[];
-  /** set once this attempt's deletion locks the merged branch. a reconcile credits cleanup with an absence only then. */
+  /** set once this attempt's deletion passes its checks under its lock. a reconcile credits cleanup with an absence only then. */
   deletionLocked?: boolean;
   configured?: string[];
   failures?: string[];
@@ -1395,7 +1397,7 @@ async function pruneMerged(
       failures.push(`${retainedFailure} ${errorMessage(error).trim()}`);
     }
 
-  const approve = goneUpstreams(git);
+  const approve = goneUpstreams(git, refs);
 
   for (const ref of refs) {
     const { name, track, head, upstream } = ref;
@@ -1414,12 +1416,14 @@ async function pruneMerged(
 
       if (!safe) continue;
 
-      // set once git locks the ref, which it holds until it commits or aborts, so an earlier deletion isn't ours
+      // set once the deletion passes its checks under git's lock, which holds until it commits or aborts
       const prepared = () =>
         void (progress.pruning = { name, head, retained: retaining });
 
       const checks = { upstream, ...(retaining ? { tip: head } : { approve }) };
       const kept = await deleteDirectBranch(git, name, head, checks, prepared);
+
+      if (kept === remoteHasBranch) continue;
 
       if (kept) throw new Error(kept);
     } catch (error) {
@@ -1446,55 +1450,4 @@ async function pruneMerged(
 
     await recordPruned(git, progress, name, retaining, signal);
   }
-}
-
-async function reconcilePruning(
-  git: Git,
-  progress: MergeCleanup,
-  signal?: AbortSignal,
-): Promise<void> {
-  if (!progress.pruning) return;
-
-  const { name, head, retained } = progress.pruning;
-  const symbolic = await symbolicTarget(git, name);
-  const current = await refHead(git, name);
-
-  // the loop records a fresh checkpoint once the branch passes its checks again
-  if (!symbolic && current === head) return void delete progress.pruning;
-
-  if (!symbolic && !current)
-    return recordPruned(git, progress, name, retained, signal);
-
-  progress.failures!.push(
-    `branch ${name} stayed: ${symbolic ? 'it is a symbolic ref' : 'its last commit changed'}`,
-  );
-
-  progress.pruned!.push(name);
-  delete progress.pruning;
-}
-
-async function recordPruned(
-  git: Git,
-  progress: MergeCleanup,
-  name: string,
-  retained: boolean,
-  signal?: AbortSignal,
-): Promise<void> {
-  if (!progress.deleted!.includes(name)) progress.deleted!.push(name);
-
-  try {
-    if (await hasBranchConfig(git, name))
-      await git('config', '--remove-section', `branch.${name}`);
-  } catch (error) {
-    if (error === signal?.reason) throw error;
-
-    if (retained)
-      progress.failures!.push(
-        `config section branch.${name} stayed: ${errorMessage(error).trim()}`,
-      );
-    else progress.configured!.push(`branch.${name}`);
-  }
-
-  progress.pruned!.push(name);
-  delete progress.pruning;
 }

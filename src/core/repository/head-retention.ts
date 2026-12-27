@@ -448,12 +448,20 @@ async function baseHeadProblem(
   }
 }
 
+/** the approval's reason for keeping a gone branch whose remote still has it, which cleanup doesn't report. */
+export const remoteHasBranch = 'its remote branch exists';
+
 /**
- * why a branch whose upstream is gone stays, or nothing once its remote still lacks the branch. run it as the
- * deletion's approval, whose config reads catch a remote URL or fetch source changed meanwhile. the checks share one
- * time budget under the checkout lock, and a remote that fails once is not asked again.
+ * why a branch whose upstream is gone stays, or nothing once its remote lacks the branch. run it as the deletion's
+ * approval, whose config reads catch a remote URL or fetch source changed meanwhile; `listed` holds the tracking each
+ * branch was chosen with. the checks share one time budget under the checkout lock, and a remote that fails once is
+ * not asked again.
  */
-export function goneUpstreams(git: Git, budget = 10_000) {
+export function goneUpstreams(
+  git: Git,
+  listed: readonly { name?: string; remote?: string; merges?: string }[],
+  budget = 10_000,
+) {
   let remaining = budget;
   const failed = new Set<string>();
   const late = 'its remote branch could not be checked in time';
@@ -461,36 +469,33 @@ export function goneUpstreams(git: Git, budget = 10_000) {
   return async (branch: string) => {
     if (remaining <= 0) throw new Error(late);
 
-    const [remote, ref] = (
-      await git(
+    const deadline = AbortSignal.timeout(Math.ceil(remaining));
+    const signals = git.signal ? [git.signal, deadline] : [deadline];
+    const bounded = gitIn(git.cwd, AbortSignal.any(signals));
+    const { remote, merges } = listed.find(({ name }) => name === branch) ?? {};
+    const started = performance.now();
+    let probing = false;
+
+    try {
+      const tracking = await bounded(
         'for-each-ref',
         '--format=%(upstream:remotename)%09%(upstream:remoteref)',
         `refs/heads/${branch}`,
-      )
-    ).split('\t');
-
-    if (!remote || !ref) return 'its upstream changed';
-
-    if (failed.has(remote))
-      throw new Error(`an earlier check of ${remote} failed`);
-
-    const deadline = AbortSignal.timeout(Math.ceil(remaining));
-    const signals = git.signal ? [git.signal, deadline] : [deadline];
-    const started = performance.now();
-
-    try {
-      const refs = await remoteGit(
-        gitIn(git.cwd, AbortSignal.any(signals)),
-        // --refs would hide an advertised HEAD
-        'ls-remote',
-        '--',
-        remote,
-        ref,
       );
 
+      if (!remote || !merges || tracking !== `${remote}\t${merges}`)
+        return 'its upstream changed';
+
+      if (failed.has(remote))
+        throw new Error(`an earlier check of ${remote} failed`);
+
+      probing = true;
+      // --refs would hide an advertised HEAD
+      const refs = await remoteGit(bounded, 'ls-remote', '--', remote, merges);
+
       // ls-remote also matches suffixes at slash boundaries
-      if (refs.split('\n').some((line) => line.endsWith(`\t${ref}`)))
-        return 'its remote branch is back';
+      if (refs.split('\n').some((line) => line.endsWith(`\t${merges}`)))
+        return remoteHasBranch;
     } catch (error) {
       git.signal?.throwIfAborted();
 
@@ -500,7 +505,7 @@ export function goneUpstreams(git: Git, budget = 10_000) {
         throw new Error(late, { cause: error });
       }
 
-      failed.add(remote);
+      if (probing) failed.add(remote!);
 
       throw error;
     } finally {

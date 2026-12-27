@@ -134,8 +134,10 @@ export async function deleteDirectBranch(
   let kept: string | undefined;
 
   await transactRefs(git, commands, async () => {
-    prepared?.();
     kept = await problem();
+
+    // only now, so a rejected or failed deletion isn't taken for this attempt's
+    if (!kept) prepared?.();
 
     return !kept;
   });

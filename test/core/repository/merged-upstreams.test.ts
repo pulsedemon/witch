@@ -3,7 +3,10 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { gitIn } from '../../../src/core/repository/checkout-git.js';
-import { goneUpstreams } from '../../../src/core/repository/head-retention.js';
+import {
+  goneUpstreams,
+  remoteHasBranch,
+} from '../../../src/core/repository/head-retention.js';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import type { MergeCleanup } from '../../../src/core/repository/merged.js';
 import { quote } from '../../../src/shell.js';
@@ -52,6 +55,7 @@ if (args.includes('--merged')) {
   );
 
   assert.ok(typeof result === 'object' && result.cleaned);
+  assert.doesNotMatch(result.text, /stayed/);
   assert.equal(await git(origin, 'rev-parse', 'feat/old'), tip);
   assert.equal(await git(checkout, 'rev-parse', 'feat/old'), old);
 
@@ -97,6 +101,7 @@ process.exit(listed.status ?? 1);
   );
 
   assert.ok(typeof result === 'object' && result.cleaned);
+  assert.doesNotMatch(result.text, /stayed/);
 
   assert.deepEqual((await readFile(probes, 'utf8')).trimEnd().split('\n'), [
     'refs/heads/feat/a',
@@ -113,11 +118,15 @@ test('a gone branch another process deletes before its deletion locks it is neit
   await git(other, 'push', 'origin', '--delete', 'feat/a');
   await merge(other, 'feat/x');
 
+  // the listing of merged branches comes just before their deletions
   const result = await withGit(
     root,
-    ['--stdin'],
+    ['--merged'],
     `
-if (args.includes('update-ref')) run(['update-ref', '-d', 'refs/heads/feat/a']);
+const listed = run(args, 'pipe');
+process.stdout.write(listed.stdout);
+if (listed.stdout.includes('feat/a\t') && run(['update-ref', '-d', 'refs/heads/feat/a']).status !== 0) process.exit(1);
+process.exit(listed.status ?? 1);
 `,
     () => cleanUpMerge(checkout, pullRequest(tip), idle),
   );
@@ -130,6 +139,43 @@ if (args.includes('update-ref')) run(['update-ref', '-d', 'refs/heads/feat/a']);
   );
 
   assert.deepEqual(await branches(checkout), ['main']);
+});
+
+test('a gone branch moved to another remote after its listing keeps its branch and config', async () => {
+  const { root, checkout, other, origin, tip } = await merged();
+  const moved = join(root, 'moved.git');
+  await git(checkout, 'branch', 'feat/a', 'main');
+  await git(checkout, 'push', '-u', 'origin', 'feat/a');
+  await git(other, 'push', 'origin', '--delete', 'feat/a');
+  await git(root, 'clone', '--bare', '--quiet', origin, moved);
+  await git(checkout, 'remote', 'add', 'moved', moved);
+
+  // fills the same tracking ref, so only the listed remote tells the two apart
+  await git(
+    checkout,
+    'config',
+    'remote.moved.fetch',
+    '+refs/heads/*:refs/remotes/origin/*',
+  );
+
+  await merge(other, 'feat/x');
+
+  const result = await withGit(
+    root,
+    ['--merged'],
+    `
+const listed = run(args, 'pipe');
+process.stdout.write(listed.stdout);
+if (listed.stdout.includes('feat/a\t') && run(['config', 'branch.feat/a.remote', 'moved']).status !== 0) process.exit(1);
+process.exit(listed.status ?? 1);
+`,
+    () => cleanUpMerge(checkout, pullRequest(tip), idle),
+  );
+
+  assert.ok(typeof result === 'object' && result.cleaned);
+  assert.match(result.text, /branch feat\/a stayed: its upstream changed/);
+  assert.deepEqual(await branches(checkout), ['feat/a', 'main']);
+  assert.equal(await git(checkout, 'config', 'branch.feat/a.remote'), 'moved');
 });
 
 for (const change of ['remote URL', 'fetch source'])
@@ -198,8 +244,13 @@ test('an advertised HEAD counts as present on its remote', async () => {
   );
 
   await tracking(checkout, 'feat/none', 'refs/heads/feat/none');
-  const upstreamGone = goneUpstreams(gitIn(checkout));
-  assert.equal(await upstreamGone('feat/h'), 'its remote branch is back');
+
+  const upstreamGone = goneUpstreams(gitIn(checkout), [
+    { name: 'feat/h', remote: 'origin', merges: 'HEAD' },
+    { name: 'feat/none', remote: 'origin', merges: 'refs/heads/feat/none' },
+  ]);
+
+  assert.equal(await upstreamGone('feat/h'), remoteHasBranch);
   assert.equal(await upstreamGone('feat/none'), undefined);
 });
 
@@ -228,7 +279,11 @@ writeFileSync(${JSON.stringify(started)}, process.pid + '\\n', { flag: 'a' });
 Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000);
 `,
     async () => {
-      const upstreamGone = goneUpstreams(gitIn(checkout), budget);
+      const listed = [
+        { name: 'feat/a', remote: 'origin', merges: 'refs/heads/feat/a' },
+      ];
+
+      const upstreamGone = goneUpstreams(gitIn(checkout), listed, budget);
       const late = /could not be checked in time/;
       const stopped = assert.rejects(upstreamGone('feat/a'), late);
 
