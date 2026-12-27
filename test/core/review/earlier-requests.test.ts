@@ -47,12 +47,12 @@ test('a round that only held discovery blockers shows each under its discovery n
   first.blocked(1, [], []);
   first.blocked(2, [], [{ blocker: 3, finding: finding('held three') }]);
   const section = history.begin('a').section()!;
-  assert.ok(!section.includes('round 1'));
+  assert.ok(!section.includes('round 1 blocking'));
   assert.match(section, /Request 1, round 2 blocking findings:\nnone\n/);
 
   assert.match(
     section,
-    /Held unresolved by this round:\n```\n3\. plan\.md:1: held three/,
+    /Held unresolved by this round, numbered and cited as in request 1, round 1:\n```\n3\. plan\.md:1: held three/,
   );
 });
 
@@ -73,4 +73,17 @@ test('clear drops every key and restarts the request numbers', () => {
   assert.equal(next.section(), undefined);
   next.blocked(1, [finding('again')], []);
   assert.match(history.begin('a').section()!, /Request 1, round 1/);
+});
+
+test('the oldest rounds go once the rest would pass a reviewer input limit', () => {
+  const history = new EarlierRequests<string>();
+  const first = history.begin('a');
+  const big = finding('x'.repeat(300_000));
+  first.blocked(1, [big], []);
+  first.blocked(2, [big], []);
+  first.blocked(3, [finding('newest')], []);
+  const section = history.begin('a').section()!;
+  assert.ok(!section.includes('round 1 blocking'));
+  assert.ok(section.includes('round 2 blocking'));
+  assert.ok(section.includes('newest'));
 });

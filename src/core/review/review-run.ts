@@ -1161,6 +1161,8 @@ async function runReview(
         );
 
         if (!stale && !signal.aborted) {
+          recordRound(host, number, sentBlockers, verification, outstanding);
+
           if (verification)
             retainVerification(host, verification, findings, reviews, true);
           else retainDiscovery(host, findings);
