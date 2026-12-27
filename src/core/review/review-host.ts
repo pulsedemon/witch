@@ -144,7 +144,7 @@ export interface ReviewOutcome {
   stop: string;
   /** true for a settled review. */
   ok: boolean;
-  /** the blockers correction turns declined over the whole review. */
+  /** the recorded declines of discovery blockers, including those carried into expanded verification. */
   declined: number;
   /** the non-blocking findings correction turns received over the whole review. */
   nonBlocking: number;
