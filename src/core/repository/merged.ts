@@ -53,6 +53,7 @@ import {
   remoteChanged,
   sharedHeadProblem,
   RetryHeadLookup,
+  trackingStamp,
   waitForHeadDeletion,
 } from './head-retention.js';
 import type { BaseTracking, HeadBinding, HeadCheck } from './head-retention.js';
@@ -1237,6 +1238,13 @@ async function cleanLeft(
   if (!present || gone) {
     if (await branchHeld(git, branch).catch(stopped)) return held;
 
+    const unchanged = progress.baseTracking
+      ? await trackingStamp(git, top).catch(fail)
+      : undefined;
+
+    if (progress.baseTracking && !unchanged)
+      throw new RetryHeadLookup('Git config changed during the checkout check');
+
     const kept = await keepReplacement(git, pullRequest, progress).catch(fail);
 
     if (kept) return kept;
@@ -1249,12 +1257,33 @@ async function cleanLeft(
 
     if (status.branch === branch) return held;
 
-    const occupied = await branchHeld(git, branch).catch(stopped);
+    if (unchanged && !(await unchanged().catch(fail)))
+      throw new RetryHeadLookup('Git config changed during the checkout check');
 
-    if (gone && (await branchPresent(git, branch).catch(stopped)))
-      return keepBranch(pullRequest, `${branch} was recreated`);
+    const owned = async () => {
+      const occupied = await branchHeld(git, branch).catch(stopped);
 
-    if (occupied) return held;
+      if (gone && (await branchPresent(git, branch).catch(stopped)))
+        return keepBranch(pullRequest, `${branch} was recreated`);
+
+      if (occupied) return held;
+    };
+
+    const taken = await owned();
+
+    if (taken) return taken;
+
+    // the stamp reads are slow, so the ref and worktree are read again after them
+    if (unchanged) {
+      if (!(await unchanged().catch(fail)))
+        throw new RetryHeadLookup(
+          'Git config changed during the checkout check',
+        );
+
+      const again = await owned();
+
+      if (again) return again;
+    }
 
     if (check.retry) throw check.retry;
 
