@@ -43,7 +43,7 @@ import {
   sameRemote,
   keepBranch,
   keepReplacement,
-  canPrune,
+  pruneChecks,
   fetchGoneHead,
   goneHead,
   goneUpstreams,
@@ -1349,12 +1349,13 @@ async function pruneMerged(
     mergedBranches(git, request.base, progress.pull!.head!, pruned);
 
   let refs = await readBranches().catch(failing(unlisted, signal));
+  const { remote } = progress;
 
   const retained = (ref: (typeof refs)[number]) =>
-    progress.remote &&
+    remote &&
     ref.track !== '[gone]' &&
     ref.upstream &&
-    ref.remote === progress.remote.name &&
+    ref.remote === remote.name &&
     ref.merges === `refs/heads/${ref.name}`;
 
   const retainedFailure = 'retained merged branches stayed:';
@@ -1364,7 +1365,7 @@ async function pruneMerged(
 
   let keptDefault: string | undefined;
 
-  if (refs.some(retained))
+  if (remote && refs.some(retained))
     try {
       const retention = await policy();
 
@@ -1372,8 +1373,6 @@ async function pruneMerged(
         retention && !retention.deletes ? retention.defaultBranch : undefined;
 
       if (name && refs.some((ref) => retained(ref) && ref.name !== name)) {
-        const remote = progress.remote!;
-
         const checkRemote = async () => {
           if ((await git('remote', 'get-url', remote.name)) !== remote.url)
             throw new Error(`${remote.name}'s URL changed during cleanup`);
@@ -1408,17 +1407,16 @@ async function pruneMerged(
       continue;
 
     try {
-      const safe = retaining
-        ? await canPrune(git, request, progress.remote!, name, head, upstream)
-        : await upstreamGone(ref.remote, ref.merges);
+      const checks = retaining
+        ? await pruneChecks(git, request, remote!, name, head, upstream)
+        : (await upstreamGone(ref.remote, ref.merges)) && { upstream };
 
-      if (!safe) continue;
+      if (!checks) continue;
 
       // set once git locks the ref, which it holds until it commits or aborts, so an earlier deletion isn't ours
       const prepared = () =>
         void (progress.pruning = { name, head, retained: retaining });
 
-      const checks = { upstream, ...(retaining && { tip: head }) };
       const kept = await deleteDirectBranch(git, name, head, checks, prepared);
 
       if (kept) throw new Error(kept);

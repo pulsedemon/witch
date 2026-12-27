@@ -164,19 +164,27 @@ export function matchesGitHub(url: string, request: PullRequest): boolean {
     path.replace(/(?:\.git)?\/?$/, '').toLowerCase() ===
     `/${github.repository.toLowerCase()}`;
 
-  const scp = /^(?:[^@/:\s]+@)?([^/:\s]+):([^/][^?#\s]*)$/.exec(url);
-  const address = scp ? `ssh://${scp[1]}/${scp[2]}` : url;
+  const githubHost = github.host.toLowerCase();
+  // GitHub serves `host:/o/r.git` as `host:o/r.git`; Git reads `host://` as a URL scheme.
+  const scp = /^(?:[^@/:\s]+@)?([^/:\s]+):\/?([^/][^?#\s]*)$/.exec(url);
 
-  if (!URL.canParse(address)) return false;
+  // Git sends an scp-style path as written, so nothing here decodes it or resolves dot segments.
+  if (scp)
+    return (
+      /^[\x21-\x7e]+$/.test(url) &&
+      scp[1]!.toLowerCase() === githubHost &&
+      matchesPath(`/${scp[2]}`)
+    );
+
+  if (!URL.canParse(url)) return false;
 
   const { protocol, host, hostname, port, pathname, search, hash } = new URL(
-    address,
+    url,
   );
 
-  const githubHost = github.host.toLowerCase();
   const remoteHost = protocol === 'ssh:' && port === '22' ? hostname : host;
 
-  if (protocol === 'ssh:' && !scp) {
+  if (protocol === 'ssh:') {
     // Git decodes SSH URI paths without resolving dot segments or stripping query delimiters.
     const ssh = /^ssh:\/\/(?:git@)?([^/]+)(\/.*)$/.exec(url);
 
@@ -199,7 +207,7 @@ export function matchesGitHub(url: string, request: PullRequest): boolean {
   }
 
   return (
-    (protocol === 'https:' || protocol === 'ssh:') &&
+    protocol === 'https:' &&
     !search &&
     !hash &&
     remoteHost.toLowerCase() === githubHost &&
@@ -503,7 +511,7 @@ export function goneUpstreams(git: Git, budget = 10_000) {
  * an ancestor of the merged base can still have an open pr against another base, and its remote branch can move after
  * the fetch that set `upstream`.
  */
-export async function canPrune(
+export async function pruneChecks(
   git: Git,
   request: PullRequest,
   remote: BaseTracking,
@@ -511,14 +519,28 @@ export async function canPrune(
   head: string,
   upstream: string,
 ) {
-  if ((await git('rev-parse', '--verify', upstream)) !== head) return false;
+  if ((await git('rev-parse', '--verify', upstream)) !== head) return;
 
   const onGitHub = await gitHubHead(git, request, remote, name);
 
-  return (
-    !onGitHub ||
-    (!onGitHub.open && (onGitHub.tip === null || onGitHub.tip === head))
-  );
+  if (typeof onGitHub === 'string') return;
+
+  if (
+    onGitHub &&
+    (onGitHub.open || (onGitHub.tip !== null && onGitHub.tip !== head))
+  )
+    return;
+
+  return {
+    upstream,
+    tip: head,
+    approve: () =>
+      trackingChanged(git, name, {
+        ...remote,
+        merge: `refs/heads/${name}`,
+        upstream,
+      }),
+  };
 }
 
 /** a base-tracking `reason` is null when a lookup saw the local branch gone, which leaves nothing to keep. */
@@ -555,6 +577,8 @@ export async function sharedHeadProblem(
   try {
     const onGitHub = await gitHubHead(git, request, remote, request.branch);
 
+    if (typeof onGitHub === 'string') return onGitHub;
+
     if (onGitHub?.tip && onGitHub.tip !== request.commit)
       return `${request.branch}'s remote branch has changed since`;
 
@@ -573,8 +597,8 @@ export async function sharedHeadProblem(
 }
 
 /**
- * the shared lookup read against the local branch it answered for: null once that branch went, why it stays when a
- * newer commit or a symbolic ref keeps it whatever the lookup said, or else the lookup's own answer, failed or not.
+ * returns null for a missing branch or a reason to keep a dangling symbolic ref.
+ * with a readable tip, a changed commit takes precedence only over a failed lookup.
  */
 async function lookupHead(
   git: Git,
@@ -594,14 +618,11 @@ async function lookupHead(
   // one read, so a branch deleted between two reads can't pass for a newer commit
   const tip = await refHead(git, branch);
 
-  // the branch can go while the lookup runs, whatever the lookup then reports. a symbolic ref to a missing target reads
-  // the same
   if (!tip)
     return (await symbolicTarget(git, branch))
       ? `${branch} is a symbolic ref`
       : null;
 
-  // a newer commit keeps the branch whatever the lookup would say
   if (lookup instanceof RetryHeadLookup && tip !== commit)
     return `${branch}'s last commit isn't the one it merged`;
 
@@ -720,16 +741,162 @@ export async function goneHead(
   return local === undefined ? fetched : local;
 }
 
-/** GitHub's tip of `name`, null once deleted, and whether an open pr heads it, or nothing for another repository. */
+/** Git decodes SSH URIs once but sends SCP paths literally. */
+function cleanupRemote(url: string) {
+  if (/^https:\/\//i.test(url)) {
+    const { host, pathname, search, hash } = new URL(url);
+
+    if (!search && !hash) return { host, path: pathname.slice(1) };
+
+    return;
+  }
+
+  const ssh = /^(?:ssh|git\+ssh|ssh\+git):\/\/([^/]+)\/(.*)$/.exec(url);
+
+  const endpoint = ssh
+    ? /^(?:([\w.~-]+)@)?([\w.-]+)(?::(\d*))?$/.exec(decodeURIComponent(ssh[1]!))
+    : /^(?:([\w.~-]+)@)?([\w.-]+):\/?([^/].*)$/.exec(url);
+
+  if (!endpoint) return;
+
+  const user = endpoint[1];
+  const host = endpoint[2]!;
+  const port = ssh ? endpoint[3] : undefined;
+
+  return {
+    host,
+    user,
+    port,
+    path: ssh ? decodeURIComponent(ssh[2]!) : endpoint[3]!,
+  };
+}
+
+/** only the default Git transport lets us check the same OpenSSH configuration as the fetch. */
+async function effectiveHost(
+  git: Git,
+  host: string,
+  user?: string,
+  port?: string,
+) {
+  const env = git.env ?? process.env;
+
+  if (
+    env.GIT_SSH_COMMAND !== undefined ||
+    env.GIT_SSH !== undefined ||
+    (await configValue(git, 'core.sshCommand'))
+  )
+    return;
+
+  const variant =
+    env.GIT_SSH_VARIANT ?? (await configValue(git, 'ssh.variant'));
+
+  if (variant && !/^(?:ssh|auto)$/i.test(variant)) return;
+
+  const { stdout } = await runCommand(
+    'ssh',
+    [
+      '-G',
+      '-o',
+      'BatchMode=yes',
+      ...(port ? ['-p', port] : []),
+      '--',
+      user ? user + '@' + host : host,
+    ],
+    { cwd: git.cwd, env, signal: git.signal, timeout: 30_000 },
+  );
+
+  if (!/^user git$/m.test(stdout)) return;
+
+  const hostname = /^hostname (\S+)$/m.exec(stdout)?.[1]?.toLowerCase();
+  const service = /^port (\d+)$/m.exec(stdout)?.[1];
+
+  if (hostname === 'ssh.github.com' && service === '443') return 'github.com';
+
+  if (service === '22') return hostname;
+}
+
+async function cleanupMatches(
+  git: Git,
+  url: string,
+  github: NonNullable<ReturnType<typeof gitHubRepository>>,
+) {
+  let remote;
+
+  try {
+    remote = cleanupRemote(url);
+  } catch {
+    return false;
+  }
+
+  if (!remote) return false;
+
+  const repository = remote.path.replace(/(?:\.git)?\/?$/, '');
+
+  if (
+    !/^[\w.-]+\/[\w.-]+$/.test(repository) ||
+    repository.split('/').some((part) => part === '.' || part === '..')
+  )
+    return false;
+
+  const expected = github.host.toLowerCase();
+  const same = repository.toLowerCase() === github.repository.toLowerCase();
+  const host = remote.host.toLowerCase();
+
+  if ('user' in remote) {
+    if (!/^[a-z0-9_]/.test(host)) return false;
+
+    const direct =
+      host === expected && (!remote.port || Number(remote.port) === 22);
+
+    const alternate =
+      host === 'ssh.github.com' &&
+      expected === 'github.com' &&
+      Number(remote.port) === 443 &&
+      (!remote.user || remote.user === 'git');
+
+    if (
+      (!same || (!direct && !alternate)) &&
+      (await effectiveHost(git, remote.host, remote.user, remote.port)) !==
+        expected
+    )
+      return false;
+  } else if (host !== expected) return false;
+
+  if (same) return true;
+
+  // GitHub keeps the old fetch URL working after a rename.
+  const { stdout } = await runCommand(
+    'gh',
+    [
+      'repo',
+      'view',
+      'https://' + expected + '/' + repository,
+      '--json',
+      'nameWithOwner',
+      '--jq',
+      '.nameWithOwner',
+    ],
+    { cwd: git.cwd, signal: git.signal, timeout: 30_000 },
+  );
+
+  return stdout.trim().toLowerCase() === github.repository.toLowerCase();
+}
+
+/** local paths need no GitHub lookup. a network remote must match before the merged repository can answer for it. */
 async function gitHubHead(
   git: Git,
   request: PullRequest,
   remote: BaseTracking,
   name: string,
-): Promise<{ tip: string | null; open: boolean } | undefined> {
-  if (!matchesGitHub(remote.url, request)) return undefined;
+): Promise<{ tip: string | null; open: boolean } | string | undefined> {
+  if (!/^[^/]+:/.test(remote.url) || remote.url.startsWith('file://'))
+    return undefined;
 
-  const github = gitHubRepository(request.url)!;
+  const github = gitHubRepository(request.url);
+
+  if (!github || !(await cleanupMatches(git, remote.url, github)))
+    return `${remote.name} does not match the merged pull request's repository`;
+
   const [owner, repo] = github.repository.split('/');
 
   const { stdout } = await runCommand(

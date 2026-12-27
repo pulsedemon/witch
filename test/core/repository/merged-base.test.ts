@@ -371,11 +371,14 @@ test('SSH repository matching preserves the path Git sends', () => {
     'ssh://git@ssh.github.com:0443/o/r.git',
     'ssh://git@ssh.github.com:443/o/%72.git',
     'ssh://git@github.com:22/o%2Fr.git',
+    'git@github.com:/o/r.git',
   ])
     assert.equal(matchesGitHub(remote, request), true, remote);
 
   for (const remote of [
     'git@github.com:o/%72.git',
+    'git@github.com:/o/%2e%2e/o/r.git',
+    'git@github.com:o/other/../r.git',
     'ssh://git@github.com/o/r.git?',
     'ssh://git@github.com/o/r.git#',
     'ssh://git@github.com/o/other/../r.git',
@@ -406,20 +409,19 @@ test('GitHub SSH on port 443 folds ASCII case but keeps the Kelvin sign distinct
   );
 });
 
-for (const repository of ['o/r.git', 'o/other.git', 'o/r.git?'])
-  test(`a base-tracking head on GitHub's port 443 SSH remote for ${repository} ${repository === 'o/r.git' ? 'checks' : 'skips'} the open pr lookup`, async () => {
+for (const [remote, checks] of [
+  ['ssh://git@ssh.github.com:443/o/r.git', true],
+  ['ssh://git@ssh.github.com:443/o/other.git', false],
+  ['ssh://git@ssh.github.com:443/o/r.git?', false],
+  ['git@github.com:o/r.git', true],
+  ['git@github.com:/o/r.git', true],
+  ['git@github.com:/o/other.git', false],
+] as const)
+  test(`a base-tracking head on the GitHub SSH remote ${remote} ${checks ? 'checks' : 'skips'} the open pr lookup`, async () => {
     const { checkout, other, root, tip, origin } = await baseTrackingMerge();
     await merge(other, 'feat/x', true);
     await git(checkout, 'config', 'ssh.variant', 'ssh');
-
-    await git(
-      checkout,
-      'remote',
-      'set-url',
-      'origin',
-      `ssh://git@ssh.github.com:443/${repository}`,
-    );
-
+    await git(checkout, 'remote', 'set-url', 'origin', remote);
     await git(checkout, 'switch', 'main');
     const gh = answeringHead(origin, 'false\nmain\nfalse\n', 'echo 1');
 
@@ -436,6 +438,6 @@ for (const repository of ['o/r.git', 'o/other.git', 'o/r.git?'])
 
     assert.deepEqual(result, {
       cleaned: false,
-      text: `#7 merged, but feat/x ${repository === 'o/r.git' ? 'still heads an open pull request' : 'tracks origin/main rather than its own remote branch'}, so it stays.`,
+      text: `#7 merged, but feat/x ${checks ? 'still heads an open pull request' : 'tracks origin/main rather than its own remote branch'}, so it stays.`,
     });
   });
