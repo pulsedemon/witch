@@ -440,10 +440,9 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     input.context!,
-    /native exec_command with sandbox_permissions "require_escalated"/,
+    /Use a native exec_command and keep its stdout connected so Witch can register the familiar before it starts\. Unless your approval policy is never, under which Codex rejects the option, give that command sandbox_permissions "require_escalated" and a justification/,
   );
 
-  assert.match(input.context!, /keep its stdout connected/);
   assert.doesNotMatch(input.context!, /run_in_background/);
 
   const rule = input
