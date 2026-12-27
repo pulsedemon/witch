@@ -12,7 +12,7 @@ import {
   unlessExit1,
 } from './checkout-git.js';
 import type { Git } from './checkout-git.js';
-import { deleteDirectBranch } from './branch-deletion.js';
+import { deleteDirectBranch, refExists } from './branch-deletion.js';
 import type { MergeCleanup } from './merged.js';
 import { runCommand } from './command.js';
 import { gitHubRepository } from './pull-requests.js';
@@ -375,15 +375,7 @@ export async function deletePullRequestBranch(
 
   if (!tracked) return remoteChanged;
 
-  const approve = async () => {
-    const changed = await trackingChanged(git, branch, tracked);
-
-    if (changed || retained) return changed;
-
-    // the ref lock covers the local tracking ref only
-    if (!(await goneUpstreams(git)(tracked.name, `refs/heads/${branch}`)))
-      return `${branch} is back on its remote`;
-  };
+  const approve = () => trackingChanged(git, branch, tracked);
 
   return deleteDirectBranch(
     git,
@@ -391,7 +383,45 @@ export async function deletePullRequestBranch(
     commit,
     { upstream: tracked.upstream, ...retained, approve },
     prepared,
-  );
+  ).catch(async (error: unknown) => {
+    git.signal?.throwIfAborted();
+
+    // a fetch after `listedHead` restores the tracking ref, which fails the transaction's verify of its absence
+    if (!retained && (await refExists(git, tracked.upstream)))
+      return `${branch} is back on its remote`;
+
+    throw error;
+  });
+}
+
+/**
+ * why a gone head stays once its remote lists it again. it lists before cleanup's last checkout read and outside the
+ * ref lock a concurrent fetch needs, so a remote recreation between the listing and the deletion's commit is missed.
+ */
+async function listedHead(
+  git: Git,
+  { branch }: PullRequest,
+  { baseTracking, retained, tracked }: MergeCleanup,
+): Promise<string | undefined> {
+  if (
+    baseTracking ||
+    retained ||
+    !tracked ||
+    !(await branchPresent(git, branch))
+  )
+    return;
+
+  if (!sameRemote(await remoteOf(git, branch), tracked)) return remoteChanged;
+
+  const ref = `refs/heads/${branch}`;
+
+  if (
+    lists(
+      await remoteGit(git, 'ls-remote', '--refs', '--', tracked.name, ref),
+      ref,
+    )
+  )
+    return `${branch} is back on its remote`;
 }
 
 async function baseHeadProblem(
@@ -447,6 +477,10 @@ async function baseHeadProblem(
   }
 }
 
+/** ls-remote also matches suffixes at slash boundaries. */
+const lists = (refs: string, ref: string) =>
+  refs.split('\n').some((line) => line.endsWith(`\t${ref}`));
+
 /**
  * checks a gone upstream just before its deletion, so a branch recreated meanwhile is seen. the checks share one time
  * budget under the checkout lock, and a remote that fails once is not asked again.
@@ -478,8 +512,7 @@ export function goneUpstreams(git: Git, budget = 10_000) {
         ref,
       );
 
-      // ls-remote also matches suffixes at slash boundaries
-      return !refs.split('\n').some((line) => line.endsWith(`\t${ref}`));
+      return !lists(refs, ref);
     } catch (error) {
       git.signal?.throwIfAborted();
 
@@ -704,15 +737,24 @@ export async function fetchGoneHead(
 }
 
 /**
- * a branch that went while cleanup excluded peers no longer needs the failed fetch. one still at the merged commit
- * returns the failure for cleanup to raise once its worktree check passes.
+ * a head still gone locally is listed on its remote. a branch that went while cleanup excluded peers no longer needs
+ * the failed fetch; one still at the merged commit returns the failure for cleanup to raise once its worktree check passes.
  */
 export async function goneHead(
   git: Git,
-  { branch, commit }: PullRequest,
-  fetched: HeadFetch,
+  request: PullRequest,
+  progress: MergeCleanup,
+  fetched?: HeadFetch,
 ): Promise<{ error: unknown } | string | null | undefined> {
-  if (!('error' in fetched)) return boundHead(git, branch, fetched, true);
+  const { branch, commit } = request;
+
+  if (!fetched) return listedHead(git, request, progress);
+
+  if (!('error' in fetched)) {
+    const bound = await boundHead(git, branch, fetched, true);
+
+    return bound === undefined ? listedHead(git, request, progress) : bound;
+  }
 
   const local = await localHead(git, branch, commit);
 

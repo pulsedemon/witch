@@ -781,6 +781,54 @@ test('a merged pr keeps its branch and plan when the remote head returns after f
   assert.ok(await exists(plan));
 });
 
+for (const listedFirst of [false, true])
+  test(`a fetch that restores the tracking ref ${listedFirst ? 'after' : 'before'} the remote head check lists the branch keeps it`, async () => {
+    const { root, checkout, origin, tip, plan, progress } = await switched();
+
+    const restore = `if (run(['--git-dir', ${JSON.stringify(origin)}, 'update-ref', 'refs/heads/feat/x', ${JSON.stringify(tip)}], 'ignore').status !== 0) process.exit(1);
+if (run(['fetch', 'origin'], 'ignore').status !== 0) process.exit(1);`;
+
+    const result = await withGit(
+      root,
+      ['ls-remote'],
+      listedFirst
+        ? `const listed = run(args, 'pipe');
+process.stdout.write(listed.stdout);
+${restore}
+process.exit(listed.status ?? 1);`
+        : restore,
+      () => cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
+    );
+
+    assert.deepEqual(result, {
+      cleaned: false,
+      text: '#7 merged: switched to main, but feat/x is back on its remote, so it stays.',
+    });
+
+    assert.equal(
+      await git(checkout, 'rev-parse', 'refs/remotes/origin/feat/x'),
+      tip,
+    );
+
+    assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+    assert.ok(await exists(plan));
+  });
+
+test('a tracked edit made while the remote head check waits keeps the branch and plan', async () => {
+  const { root, checkout, tip, plan, progress } = await switched();
+
+  const result = await withGit(
+    root,
+    ['ls-remote'],
+    `require('node:fs').appendFileSync(${JSON.stringify(join(checkout, '.gitignore'))}, 'edit\\n');`,
+    () => cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
+  );
+
+  assert.equal(result, 'edited');
+  assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+  assert.ok(await exists(plan));
+});
+
 for (const [change, why] of [
   ['back on its remote', 'feat/x is back on its remote'],
   ['retargeted to main', 'its upstream changed'],

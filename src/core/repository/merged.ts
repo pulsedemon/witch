@@ -728,14 +728,12 @@ async function clean(
       if (reason === null) progress.deleted = [];
 
       if (await blocked()) return;
-    } else if (!progress.deleted && progress.retained && remote) {
-      lookup = await recheckHead(git, pullRequest, remote).catch(stopped);
-
-      if (lookup === null) progress.deleted = [];
-
-      if (await blocked()) return;
-    } else if (fetched && typeof fetched === 'object') {
-      lookup = await goneHead(git, pullRequest, fetched).catch(stopped);
+    } else if (!progress.deleted && typeof fetched !== 'string') {
+      lookup = await (
+        progress.retained && remote
+          ? recheckHead(git, pullRequest, remote)
+          : goneHead(git, pullRequest, progress, fetched ?? undefined)
+      ).catch(stopped);
 
       if (lookup === null) progress.deleted = [];
 
