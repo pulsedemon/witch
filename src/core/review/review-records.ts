@@ -1,13 +1,18 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { constants } from 'node:fs';
-import { lstat, mkdir, readdir, rm } from 'node:fs/promises';
+import type { Socket } from 'node:net';
+import { lstat, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { errorMessage } from '../../errors.js';
-import { processRunning } from '../../persistence/instance.js';
+import { openLocked } from '../../persistence/lock.js';
 import { openWithoutSymlinks } from '../../persistence/open-file.js';
+import { trackRestartChild } from '../../restart-children.js';
+import { orphanLauncher } from '../repository/lock-guard.js';
 import type { ReviewHost } from './review-host.js';
 import { interruptibleDirectory, interruptibleRead } from './review-files.js';
 
-/** how long a review's record outlives the Witch that ran it. */
+/** the least age, since its last change, at which pruning removes a record whose owner has exited. */
 const reviewRecordDays = 30;
 
 /** the names `recordDirectory` gives, with the owner's pid and mkdtemp's six-character suffix, so pruning never removes anything else. */
@@ -121,42 +126,105 @@ async function append(file: string, text: string): Promise<void> {
 }
 
 /**
+ * prunes the directory it enters, which stays its working directory when that directory's path is replaced.
+ * entering any other directory than the one the caller checked removes nothing.
+ * argv[1] is the JSON of the records path, the checked root's device and inode, the record name pattern and the cutoff.
+ * descriptor 3 holds the root's lock until this process exits, and keeps the checked inode from naming another directory.
+ */
+const prune = `
+const fs = require('node:fs');
+const [records, root, names, cutoff] = JSON.parse(process.argv[1]);
+process.chdir(records);
+const here = fs.statSync('.', { bigint: true });
+if (here.dev + ':' + here.ino !== root) process.exit(1);
+const name = new RegExp(names);
+// only ESRCH means gone: EPERM is another user's live process.
+const running = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code !== 'ESRCH';
+  }
+};
+// a record that can't be read or removed rejects alone and waits for the next start
+void Promise.allSettled(
+  fs.readdirSync('.').map(async (record) => {
+    const owner = name.exec(record)?.[1];
+    if (!owner || running(Number(owner))) return;
+    const stats = await fs.promises.lstat(record);
+    if (!stats.isDirectory()) return;
+    const entries = await fs.promises.readdir(record);
+    const times = await Promise.all(
+      entries.map(
+        async (entry) =>
+          (await fs.promises.lstat(record + '/' + entry)).mtimeMs,
+      ),
+    );
+    if (Math.max(stats.mtimeMs, ...times) < cutoff)
+      await fs.promises.rm(record, { recursive: true, force: true });
+  }),
+);
+`;
+
+/**
  * removes records whose newest entry changed more than `reviewRecordDays` ago, leaving those whose saved pid is live,
- * even when another process reuses it.
+ * even when another process reuses it. a records root that isn't a real directory is left alone.
  * one that can't be read or removed waits for the next start.
+ * the sweep runs in a process that is not Witch's child, so one that stalls holds up neither a quit nor a `/restart`.
+ * a sweep holds the root's lock until it exits, and while one does, no other starts, so restarts can't pile sweeps
+ * up behind one stalled read. once `stopped` aborts no further launcher starts, so a `/restart` reaps none started
+ * after its wait began. a sweep already launched can continue across that `/restart`.
  */
 export async function pruneReviewRecords(
   records: string,
-  now = Date.now(),
+  { now = Date.now(), stopped }: { now?: number; stopped?: AbortSignal } = {},
 ): Promise<void> {
   const cutoff = now - reviewRecordDays * 24 * 60 * 60 * 1000;
-  const root = await lstat(records).catch(() => undefined);
 
-  if (!root?.isDirectory()) return;
+  const root = await openLocked(
+    records,
+    constants.O_RDONLY |
+      constants.O_DIRECTORY |
+      constants.O_NOFOLLOW |
+      constants.O_NONBLOCK,
+  ).catch(() => undefined);
 
-  const names = await readdir(records).catch(() => []);
+  if (!root) return;
 
-  await Promise.allSettled(
-    names.map(async (name) => {
-      const owner = recordName.exec(name)?.[1];
-      const record = join(records, name);
+  try {
+    const { dev, ino } = await root.stat({ bigint: true });
 
-      if (!owner || processRunning(Number(owner))) return;
+    if (stopped?.aborted) return;
 
-      const stats = await lstat(record);
+    // the sweep enters `records` itself, since a `cwd` here is looked up while spawn holds this thread
+    const launcher = spawn(
+      '/usr/bin/perl',
+      [
+        '-e',
+        orphanLauncher,
+        process.execPath,
+        prune,
+        JSON.stringify([records, `${dev}:${ino}`, recordName.source, cutoff]),
+      ],
+      // settings such as `PERL5OPT` or `NODE_OPTIONS` would change what runs. the sweep closes the pipe by exiting
+      // and inherits the lock
+      {
+        env: {},
+        detached: true,
+        stdio: ['ignore', 'pipe', 'ignore', root.fd],
+      },
+    );
 
-      if (!stats.isDirectory()) return;
-
-      const entries = await readdir(record);
-
-      const times = await Promise.all(
-        entries.map(
-          async (entry) => (await lstat(join(record, entry))).mtimeMs,
-        ),
-      );
-
-      if (Math.max(stats.mtimeMs, ...times) < cutoff)
-        await rm(record, { recursive: true, force: true });
-    }),
-  );
+    trackRestartChild(launcher, 'review record prune launcher');
+    const swept = launcher.stdout as Socket;
+    // neither the launcher nor the sweep's pipe keeps Witch open at quit
+    launcher.unref();
+    swept.unref();
+    await Promise.all([once(launcher, 'exit'), once(swept.resume(), 'close')]);
+  } catch {
+    // a launcher that can't start leaves the sweep to the next start
+  } finally {
+    await root.close().catch(() => {});
+  }
 }

@@ -299,7 +299,7 @@ if (familiar) {
     replacing,
   );
 
-  // a stalled background file request, such as a slow review record prune, would otherwise hold the quit open.
+  // a stalled background file request, such as opening the review records root to prune it, would otherwise hold the quit open.
   // the drain is bounded, since nothing may read a redirected stderr
   await finishCommand(() => true, replacing);
 }

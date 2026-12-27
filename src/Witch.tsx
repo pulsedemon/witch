@@ -171,8 +171,9 @@ export async function runWitch(
     keep: scratchResume !== undefined,
   });
 
+  const pruning = new AbortController();
   // in the background, so a stalled read of an old record can't hold up startup
-  void pruneReviewRecords(store.reviewRecords);
+  void pruneReviewRecords(store.reviewRecords, { stopped: pruning.signal });
   // outside scratch too: an agent that could write a familiar server's home could plant config the server then runs.
   // the wrapper creates it, so a failure there stops an opencode familiar and not this startup
   const opencodeHomes = join(store.root, 'opencode');
@@ -499,6 +500,8 @@ export async function runWitch(
     // the replacement keeps this pid, so `-w` would never end the hold; any other exit ends it. awaited before restore
     // so its writes and execve stay synchronous, leaving a closed stdout no turn to raise EPIPE
     await stopWake();
+    // a launcher started from here on would join the reap's wait
+    pruning.abort();
     await reapRestartChildren();
     // execve fires no exit event; the replacement resets job reports and resumes scratch and staging
     restore();

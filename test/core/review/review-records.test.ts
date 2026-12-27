@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { promises as files } from 'node:fs';
+import { constants, promises as files } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import {
   mkdir,
   readdir,
   readFile,
+  readlink,
+  rename,
   symlink,
   utimes,
   writeFile,
@@ -17,6 +19,7 @@ import {
   ReviewLog,
   recordDirectory,
 } from '../../../src/core/review/review-records.js';
+import { openLocked } from '../../../src/persistence/lock.js';
 import { unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { harness } from '../../fixtures/review-harness.js';
 import { descriptorPath } from '../../fixtures/descriptor-path.js';
@@ -51,7 +54,7 @@ test('pruning removes a stale record of a gone process and leaves newer, live an
   await make(records, appended, 31 * day);
   const time = (now - day) / 1000;
   await utimes(join(records, appended, 'summary.txt'), time, time);
-  await pruneReviewRecords(records, now);
+  await pruneReviewRecords(records, { now });
 
   assert.deepEqual(
     (await readdir(records)).sort(),
@@ -64,8 +67,88 @@ test('pruning leaves a records directory reached through a symbolic link', async
   const old = named(gone, 'aB3dE9');
   await make(join(root, 'elsewhere'), old, 31 * day);
   await symlink(join(root, 'elsewhere'), join(root, 'reviews'));
-  await pruneReviewRecords(join(root, 'reviews'), now);
+  await pruneReviewRecords(join(root, 'reviews'), { now });
   assert.deepEqual(await readdir(join(root, 'elsewhere')), [old]);
+});
+
+test('pruning removes nothing when a link to another directory replaces its records directory before the sweep enters it', async () => {
+  const root = await scratch('witch-review-records-');
+  const records = join(root, 'reviews');
+  const old = named(gone, 'aB3dE9');
+  await make(records, old, 31 * day);
+  await make(join(root, 'elsewhere'), old, 31 * day);
+  const open = files.open;
+
+  const replaced = vi.spyOn(files, 'open').mockImplementation((async (
+    path: string,
+    ...rest: never[]
+  ) => {
+    const handle = await open(path, ...rest);
+
+    if (String(path) === records) {
+      await rename(records, join(root, 'moved'));
+      await symlink(join(root, 'elsewhere'), records);
+    }
+
+    return handle;
+  }) as typeof open);
+
+  syncBuiltinESMExports();
+
+  try {
+    await pruneReviewRecords(records, { now });
+  } finally {
+    replaced.mockRestore();
+    syncBuiltinESMExports();
+  }
+
+  assert.equal(await readlink(records), join(root, 'elsewhere'));
+  assert.deepEqual(await readdir(join(root, 'elsewhere')), [old]);
+  assert.deepEqual(await readdir(join(root, 'moved')), [old]);
+});
+
+test('pruning stopped while it opens its records directory starts no sweep', async () => {
+  const records = join(await scratch('witch-review-records-'), 'reviews');
+  const old = named(gone, 'aB3dE9');
+  await make(records, old, 31 * day);
+  const stop = new AbortController();
+  const open = files.open;
+
+  const opening = vi.spyOn(files, 'open').mockImplementation(((
+    path: string,
+    ...rest: never[]
+  ) => {
+    if (String(path) === records) stop.abort();
+
+    return open(path, ...rest);
+  }) as typeof open);
+
+  syncBuiltinESMExports();
+
+  try {
+    await pruneReviewRecords(records, { now, stopped: stop.signal });
+  } finally {
+    opening.mockRestore();
+    syncBuiltinESMExports();
+  }
+
+  assert.equal(stop.signal.aborted, true);
+  assert.deepEqual(await readdir(records), [old]);
+});
+
+test('pruning leaves a records directory another sweep holds locked', async () => {
+  const records = join(await scratch('witch-review-records-'), 'reviews');
+  const old = named(gone, 'aB3dE9');
+  await make(records, old, 31 * day);
+  const held = await openLocked(records, constants.O_RDONLY);
+
+  try {
+    await pruneReviewRecords(records, { now });
+  } finally {
+    await held.close();
+  }
+
+  assert.deepEqual(await readdir(records), [old]);
 });
 
 test('pruning a missing records directory does nothing', async () => {
