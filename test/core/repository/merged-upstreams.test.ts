@@ -360,6 +360,106 @@ if (existsSync(${JSON.stringify(checked)})) {
   assert.ok(await exists(plan));
 });
 
+test('a peer deferral off branch keeps the upstream change for the retry', async () => {
+  const { root, checkout, other, tip } = await merged();
+  await merge(other, 'feat/x', true);
+  await git(checkout, 'switch', 'main');
+  const plan = join(checkout, 'docs/superpowers/plans/x.md');
+  await write(plan, 'git switch -c feat/x\n');
+  const progress: MergeCleanup = {};
+  const reads = join(root, 'reads');
+  let peer = false;
+
+  const cleanup = () =>
+    withGh(root, answering('false\nmain\nfalse\n'), () =>
+      cleanUpMerge(
+        checkout,
+        { ...pullRequest(tip), url },
+        async () => {
+          if (!progress.upstreamChanged || peer) return false;
+
+          peer = true;
+
+          return true;
+        },
+        { progress },
+      ),
+    );
+
+  // the second read of the merge entries is the binding's, after the last tracking read
+  const deferral = await withGit(
+    root,
+    ['branch.feat/x.merge'],
+    `
+if (args.includes('--get-all')) {
+  const count = existsSync(${JSON.stringify(reads)}) ? Number(readFileSync(${JSON.stringify(reads)}, 'utf8')) + 1 : 1;
+  writeFileSync(${JSON.stringify(reads)}, String(count));
+  if (count === 2 && run(['config', 'branch.feat/x.merge', 'refs/heads/main']).status !== 0) process.exit(1);
+}
+`,
+    cleanup,
+  );
+
+  assert.equal(deferral, 'retry');
+  const result = await cleanup();
+  assert.ok(typeof result === 'object' && !result.cleaned);
+  assert.match(result.text, /upstream changed/);
+  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+
+  assert.equal(
+    await git(checkout, 'config', 'branch.feat/x.merge'),
+    'refs/heads/main',
+  );
+
+  assert.ok(await exists(plan));
+});
+
+test('a peer deferral off branch keeps the recorded head remote for the retry', async () => {
+  const { root, checkout, other, tip } = await merged();
+  await merge(other, 'feat/x', true);
+  await git(checkout, 'switch', 'main');
+  const plan = join(checkout, 'docs/superpowers/plans/x.md');
+  await write(plan, 'git switch -c feat/x\n');
+  const progress: MergeCleanup = {};
+  const fetched = join(root, 'fetched');
+  let peer = false;
+
+  const cleanup = () =>
+    withGh(root, answering('false\nmain\nfalse\n'), () =>
+      cleanUpMerge(
+        checkout,
+        { ...pullRequest(tip), url },
+        async () => {
+          if (!(await exists(fetched)) || peer) return false;
+
+          peer = true;
+
+          return true;
+        },
+        { progress },
+      ),
+    );
+
+  const deferral = await withGit(
+    root,
+    ['fetch'],
+    `
+if (!existsSync(${JSON.stringify(fetched)})) {
+  writeFileSync(${JSON.stringify(fetched)}, '');
+  if (run(['remote', 'set-url', 'origin', ${JSON.stringify(other)}]).status !== 0) process.exit(1);
+}
+`,
+    cleanup,
+  );
+
+  assert.equal(deferral, 'retry');
+  const result = await cleanup();
+  assert.ok(typeof result === 'object' && !result.cleaned);
+  assert.match(result.text, /head remote changed/);
+  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+  assert.ok(await exists(plan));
+});
+
 test('a retained head and plan survive removal of its remote during the final peer check', async () => {
   const { root, checkout, other, tip } = await merged();
   await merge(other, 'feat/x', true);
