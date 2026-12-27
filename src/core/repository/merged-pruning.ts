@@ -1,55 +1,100 @@
 import { errorMessage } from '../../errors.js';
-import { hasBranchConfig, refHead, symbolicTarget } from './checkout-git.js';
+import { holdMissingBranch, siblingPresent } from './branch-deletion.js';
+import { branchInOperation, worktreeNames } from './branch-operations.js';
+import { hasBranchConfig } from './checkout-git.js';
 import type { Git } from './checkout-git.js';
 import type { MergeCleanup } from './merged.js';
+
+function noteDeletion(progress: MergeCleanup, name: string) {
+  if (!progress.deleted!.includes(name)) progress.deleted!.push(name);
+}
+
+const recreated = (name: string) =>
+  `branch ${name} was recreated, so config cleanup skipped it`;
+
+function finishPruning(progress: MergeCleanup, skipped?: string) {
+  if (skipped) progress.failures!.push(skipped);
+
+  progress.pruned!.push(progress.pruning!.name);
+  delete progress.pruning;
+}
 
 export async function reconcilePruning(
   git: Git,
   progress: MergeCleanup,
-  signal?: AbortSignal,
+  phase: 'interrupt' | 'resume',
 ): Promise<void> {
   if (!progress.pruning) return;
 
-  const { name, head, retained } = progress.pruning;
-  const symbolic = await symbolicTarget(git, name);
-  const current = await refHead(git, name);
+  const { name } = progress.pruning;
 
-  // the loop records a fresh checkpoint once the branch passes its checks again
-  if (!symbolic && current === head) return void delete progress.pruning;
-
-  if (!symbolic && !current)
-    return recordPruned(git, progress, name, retained, signal);
-
-  progress.failures!.push(
-    `branch ${name} stayed: ${symbolic ? 'it is a symbolic ref' : 'its last commit changed'}`,
-  );
-
-  progress.pruned!.push(name);
-  delete progress.pruning;
+  // Git may have committed before the interruption, even if the same tip is back.
+  if (await siblingPresent(git, name)) {
+    finishPruning(
+      progress,
+      progress.deleted!.includes(name)
+        ? recreated(name)
+        : `branch ${name} exists after interruption, so pruning skipped it`,
+    );
+  } else if (phase === 'resume') await recordPruned(git, progress);
+  // leave the ref lock wait out of the interruption deadline
+  else noteDeletion(progress, name);
 }
 
 export async function recordPruned(
   git: Git,
   progress: MergeCleanup,
-  name: string,
-  retained: boolean,
-  signal?: AbortSignal,
 ): Promise<void> {
-  if (!progress.deleted!.includes(name)) progress.deleted!.push(name);
+  const { name, retained } = progress.pruning!;
+  let settled = false;
+  let skipped: string | undefined;
+  noteDeletion(progress, name);
 
   try {
     if (await hasBranchConfig(git, name))
-      await git('config', '--remove-section', `branch.${name}`);
-  } catch (error) {
-    if (error === signal?.reason) throw error;
+      await holdMissingBranch(
+        git,
+        name,
+        async (common) => {
+          if (await siblingPresent(git, name)) skipped = recreated(name);
+          else if (
+            (await branchInOperation(common, name)) ||
+            (await worktreeNames(git, `refs/heads/${name}`)) ||
+            (await branchInOperation(common, name))
+          )
+            skipped = `a worktree holds branch ${name}, so its config stayed`;
+          else await git('config', '--remove-section', `branch.${name}`);
 
-    if (retained)
-      progress.failures!.push(
-        `config section branch.${name} stayed: ${errorMessage(error).trim()}`,
+          settled = true;
+        },
+        (directory, error) => {
+          progress.failures!.push(
+            `could not remove temporary Git directory ${directory}: ${errorMessage(error).trim()}`,
+          );
+        },
       );
-    else progress.configured!.push(`branch.${name}`);
+  } catch (error) {
+    git.signal?.throwIfAborted();
+
+    if (settled)
+      progress.failures!.push(
+        `could not confirm release of the ref lock for ${name}: ${errorMessage(error).trim()}`,
+      );
+    else {
+      const present = await siblingPresent(git, name).catch(() => {
+        git.signal?.throwIfAborted();
+
+        return false;
+      });
+
+      if (present) skipped = recreated(name);
+      else if (retained)
+        progress.failures!.push(
+          `config section branch.${name} stayed: ${errorMessage(error).trim()}`,
+        );
+      else progress.configured!.push(`branch.${name}`);
+    }
   }
 
-  progress.pruned!.push(name);
-  delete progress.pruning;
+  finishPruning(progress, skipped);
 }
