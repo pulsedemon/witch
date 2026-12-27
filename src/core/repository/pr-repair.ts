@@ -707,7 +707,7 @@ export class PullRequestRepair {
 
   /** `feedback` when a review-feedback batch is asking, which reviews its push with `--expanded-base`. */
   conflictReview(
-    { repairHead, repairContext, outgoingPatch }: ReviewCarried,
+    { repairHead, repairContext }: ReviewCarried,
     feedback: boolean,
   ): ConflictReview | undefined {
     const repair = this.executing ?? this.review.active;
@@ -717,15 +717,9 @@ export class PullRequestRepair {
 
       const push = repair || feedback ? undefined : this.pushReview();
 
-      // without the patch the push rule's lease doesn't apply, and without comparisons reviewers can't tell inherited text
-      if (
-        !push ||
-        !repairHead ||
-        repairContext === undefined ||
-        outgoingPatch === undefined
-      )
+      if (!push || !repairHead || repairContext === undefined)
         throw new Error(
-          'Only a conflict or check repair, or a base-merge push outside review-feedback and blocked-merge turns, can supply --repair-head or --repair-context. The push must pass both, with --outgoing, and go to the checked-out branch of an open pull request you claim that Witch has read.',
+          'Only a conflict or check repair, or a base-merge push outside review-feedback and blocked-merge turns, can supply --repair-head or --repair-context. The push must pass both, include --outgoing unless too large, and go to the checked-out branch of an open pull request you claim that Witch has read.',
         );
 
       return { ...push, head: repairHead, context: repairContext };

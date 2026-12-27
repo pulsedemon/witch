@@ -45,6 +45,7 @@ import {
   sameRemote,
   keepBranch,
   keepReplacement,
+  failedCheck,
   pruneChecks,
   fetchGoneHead,
   goneHead,
@@ -726,14 +727,12 @@ async function clean(
       if (reason === null) progress.deleted = [];
 
       if (await blocked()) return;
-    } else if (!progress.deleted && progress.retained && remote) {
-      lookup = await recheckHead(git, pullRequest, remote).catch(stopped);
-
-      if (lookup === null) progress.deleted = [];
-
-      if (await blocked()) return;
-    } else if (fetched && typeof fetched === 'object') {
-      lookup = await goneHead(git, pullRequest, fetched).catch(stopped);
+    } else if (!progress.deleted && typeof fetched !== 'string') {
+      lookup = await (
+        progress.retained && remote
+          ? recheckHead(git, pullRequest, remote)
+          : goneHead(git, pullRequest, progress, fetched ?? undefined)
+      ).catch(stopped);
 
       if (lookup === null) progress.deleted = [];
 
@@ -751,18 +750,19 @@ async function clean(
 
     if (await branchHeld(git, branch).catch(stopped)) return held();
 
+    if (lookup instanceof RetryHeadLookup) stopped(lookup);
+    else if (lookup && typeof lookup === 'object')
+      lookup = await failedCheck(git, pullRequest, lookup).catch(stopped);
+
     if (typeof lookup === 'string') {
       if (
-        fetched === undefined ||
+        (progress.retained && remote) ||
         (await branchPresent(git, branch).catch(stopped))
       )
         return keepBranch(pullRequest, lookup, progress);
 
       progress.deleted = [];
-      lookup = null;
-    }
-
-    if (lookup) stopped('error' in lookup ? lookup.error : lookup);
+    } else if (lookup === null) progress.deleted = [];
   }
 
   if (!progress.deleted)
@@ -1406,6 +1406,7 @@ async function pruneMerged(
       continue;
 
     try {
+      // taken before the probe, so the deletion sees a remote URL or fetch source changed during it
       const config = retaining ? undefined : await configDigest(git);
 
       const checks = retaining
