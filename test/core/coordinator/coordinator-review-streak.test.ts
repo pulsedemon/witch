@@ -22,6 +22,7 @@ import {
   requesting,
   reviewedDigests,
   settled,
+  target,
 } from '../../fixtures/review-harness.js';
 
 type End = 'blocked' | 'settled' | 'failed';
@@ -56,9 +57,10 @@ function script({ h, binding }: Requesting, ends: End[]) {
   const correct = h.claude.onSend;
 
   h.claude.onSend = async (prompt) => {
-    if (prompt.startsWith(follow) && h.rounds.length - ran < ends.length)
+    if (prompt.startsWith(follow) && h.rounds.length - ran < ends.length) {
+      await h.setLines({ 5: `revision ${h.rounds.length + 1}` });
       await callControl(binding, { kind: 'review', files: 'plan.md' });
-    else await correct?.(prompt);
+    } else await correct?.(prompt);
   };
 
   return async () => {
@@ -143,16 +145,24 @@ test("the third blocker stop in a row carries the push instruction in Witch's ow
     /^Outcome of \/review plan\.md:\nWitch ran \/review plan\.md: the blockers were not applied · /,
   );
 
-  assert.match(third!.prompt, / for this branch have stopped /);
-
   assert.match(
     third!.prompt,
-    / Commit, then push without another review\. This push needs no settled outcome and no match between the outgoing commits and what the last round read, /,
+    / for this branch have stopped [^\n]*Before editing, verify and preserve [^\n]*raw checkout bytes, including uncommitted corrections[^\n]*CRLF comparison[^\n]*Fix each blocker[^\n]*final outgoing change differs from it only by those fixes\./,
   );
 
   assert.match(
     third!.prompt,
-    / still apply\. Name each finding you leave unresolved or decline in the pull request description for the follow-up audit\.$/,
+    /Only the changes the last round reviewed and fixes made at this stop to its outstanding blockers qualify for a push without another review\./,
+  );
+
+  assert.match(
+    third!.prompt,
+    /If any other edit lacks coverage, including an earlier correction outside the targets, or you cannot establish coverage, request a fresh review of the whole outgoing change in the mode the push review rule selects before pushing\./,
+  );
+
+  assert.match(
+    third!.prompt,
+    / still apply\. Name each finding you leave unresolved or decline in the pull request description for the follow-up audit\.\n\nMissing or mismatched evidence requires a fresh review\./,
   );
 
   assert.match(
@@ -161,7 +171,12 @@ test("the third blocker stop in a row carries the push instruction in Witch's ow
   );
 
   assert.doesNotMatch(third!.familiarReports!.join('\n'), limit);
-  assert.doesNotMatch(third!.prompt, /SHA-256/);
+  const reviewed = Buffer.from(`${target.with(4, 'revision 3').join('\n')}\n`);
+  assert.equal((await h.lines())[4], 'revision 4');
+
+  assert.deepEqual(reviewedDigests(third!.prompt, 'checkout'), {
+    'plan.md': sha256(reviewed),
+  });
 });
 
 test('a blocker stop with no fewer blockers than the stop before it tells the continuation to step back from per-blocker fixes', async (t) => {

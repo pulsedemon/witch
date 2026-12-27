@@ -34,7 +34,7 @@ export interface ReviewContinuation {
   limit?: true;
   /** this review's blocker stop left no fewer blockers than the stop before it in its count. */
   stalled?: Stall;
-  /** the targets as the last round of this review's blocker stop read them, which a stalled loop end pushes. */
+  /** the targets as the last round of this review's blocker stop read them. */
   stopReviewed?: ReviewedTargets;
   /** discovery sent only blockers for correction and the review did not settle. */
   deferred?: true;
@@ -209,8 +209,11 @@ const loopEnd = (repair: boolean) =>
 const outstandingBlockers =
   "The reviewer reports in that directory carry each finding's blocking flag and, when verification ran, its verdicts. Together with the declines the review's correction turns recorded in their replies, they tell this review's outstanding blockers from its other findings.";
 
+const checkBeforeFixes =
+  "Before editing, verify and preserve the last round's target bytes against the digests below. For checkout digests use the raw checkout bytes, including uncommitted corrections, and apply the push review rule's CRLF comparison when comparing them with Git blobs. For commit digests use the reviewed Git blobs.";
+
 const limitInstruction = (repair: boolean) =>
-  `${loopEnd(repair)} Fix each blocker from this review, as listed in the attached report or the reports directory it names, or decline it with a reason. ${outstandingBlockers} ${repair ? `Commit. This loop end covers only the repair as this review read it, the fixes to its outstanding blockers and later merges that bring in only changes inherited from the base. When the outgoing change holds nothing else, push without another review: that push needs no settled outcome, and those fixes need no further review. When it holds anything else within the repair, including any edit made during a later merge, even in a file that merged cleanly, or you can't establish that it doesn't, as when you can't tell which blockers remain outstanding, this instruction ends no review loop for that push and grants it no exception: request a fresh review of the whole repair in the mode the push review rule selects before pushing, covering every file it edits, including all blocker fixes and conflict resolutions. An outgoing commit outside the repair, such as one a queued prompt added, still stops this turn with the branch unpushed, as the repair's instruction below says.` : 'Commit, then push without another review. This push needs no settled outcome and no match between the outgoing commits and what the last round read, and the edits from this stop need no further review.'} The push review rule's secret checks, its check of the destination branch and its spell review of Git file mode changes still apply. ${repair ? 'List each finding you leave unresolved or decline in your reply with its reason. Track one that verifies against current code only as your bug and follow-up rules direct, their destinations and filing authority included: where they have you file, match an existing open or closed issue or file one, and link it in the reply.' : 'Name each finding you leave unresolved or decline in the pull request description for the follow-up audit.'}`;
+  `${loopEnd(repair)}${repair ? '' : ` ${checkBeforeFixes}`} Fix each blocker from this review, as listed in the attached report or the reports directory it names, or decline it with a reason. ${outstandingBlockers} ${repair ? `Commit. This loop end covers only the repair as this review read it, the fixes to its outstanding blockers and later merges that bring in only changes inherited from the base. When the outgoing change holds nothing else, push without another review: that push needs no settled outcome, and those fixes need no further review. When it holds anything else within the repair, including any edit made during a later merge, even in a file that merged cleanly, or you can't establish that it doesn't, as when you can't tell which blockers remain outstanding, this instruction ends no review loop for that push and grants it no exception: request a fresh review of the whole repair in the mode the push review rule selects before pushing, covering every file it edits, including all blocker fixes and conflict resolutions. An outgoing commit outside the repair, such as one a queued prompt added, still stops this turn with the branch unpushed, as the repair's instruction below says.` : 'Commit. Only the changes the last round reviewed and fixes made at this stop to its outstanding blockers qualify for a push without another review. That push needs no settled outcome. Verify coverage of the preserved version under the push review rule as for a settled review and confirm the final outgoing change differs from it only by those fixes. Repository context does not count as target coverage. If any other edit lacks coverage, including an earlier correction outside the targets, or you cannot establish coverage, request a fresh review of the whole outgoing change in the mode the push review rule selects before pushing.'} The push review rule's secret checks, its check of the destination branch and its spell review of Git file mode changes still apply. ${repair ? 'List each finding you leave unresolved or decline in your reply with its reason. Track one that verifies against current code only as your bug and follow-up rules direct, their destinations and filing authority included: where they have you file, match an existing open or closed issue or file one, and link it in the reply.' : 'Name each finding you leave unresolved or decline in the pull request description for the follow-up audit.'}`;
 
 const stallCounts = ({ blockers, previous }: Stall) =>
   `This review stopped on ${blockers} blocker${blockers === 1 ? '' : 's'}, no fewer than the ${previous} Witch counted at the previous blocker stop of this review loop.`;
@@ -323,11 +326,17 @@ export function continuationInstruction(
   if (stagingFailed)
     instruction += `\n\nWitch could not stage the ${stagingFailed === 'working-tree copy' ? stagingFailed : "reviewed commit's tree"}, so this review stopped before the affected pass's reviewers launched. Use an exact-change spell review of the outgoing change only if the push review rule explicitly covers this staging failure. Otherwise report the refusal and leave the push blocked. Screen everything the spell would receive, including removed lines. Leave the push blocked if it would receive a secret or any input cannot be screened.`;
 
-  const read = reviewed ?? (limit && stalled ? stopReviewed : undefined);
+  const read = reviewed ?? (limit && !repair ? stopReviewed : undefined);
 
   if (read && !published) {
     const { source, digests, stagedCommit } = read;
-    instruction += `\n\nBefore pushing under this review, verify the outgoing Git blobs against the applicable digests under the push review rule. Missing or mismatched evidence requires a fresh review. Reviewed target SHA-256 digests by checkout-relative path (${source}): ${JSON.stringify(digests)}`;
+
+    const check =
+      limit && !stalled
+        ? 'Missing or mismatched evidence requires a fresh review.'
+        : 'Before pushing under this review, verify the outgoing Git blobs against the applicable digests under the push review rule. Missing or mismatched evidence requires a fresh review.';
+
+    instruction += `\n\n${check} Reviewed target SHA-256 digests by checkout-relative path (${source}): ${JSON.stringify(digests)}`;
 
     if (stagedCommit)
       instruction += `\nReviewers read repository context outside the targets from commit ${stagedCommit}.`;
