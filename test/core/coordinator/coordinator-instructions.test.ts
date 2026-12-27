@@ -785,7 +785,7 @@ test("the fixed instructions file a Witch defect in Witch's tracker, including w
     );
 
     const filing =
-      /When you have evidence of a Witch defect your current task will not fix, search open and closed issues in Witch's tracker, pulsedemon\/witch, before resuming the original work or its workaround\./.exec(
+      /When you have evidence of a Witch defect your current task will not fix that meets the filing threshold below, search open and closed issues in Witch's tracker, pulsedemon\/witch, before resuming the original work or its workaround\./.exec(
         rule,
       );
 
@@ -798,7 +798,7 @@ test("the fixed instructions file a Witch defect in Witch's tracker, including w
 
     assert.match(
       rule,
-      /Reuse a match or file one issue with the evidence without asking, following the issue workflow below\. Report the clickable issue link or the specific blocked search or write before continuing independent work\. This applies in any project\./,
+      /Reuse a match or file one issue with the evidence without asking, following the issue workflow below\. Report the clickable issue link or the specific blocked search or write before continuing independent work\. Name a defect below the threshold in your reply with a one-line reason and search for nothing\. This applies in any project\./,
     );
 
     assert.match(
@@ -818,7 +818,7 @@ test("the fixed instructions file a Witch defect in Witch's tracker, including w
 
     assert.match(
       rule,
-      /a bug to file when it meets the filing threshold below, even when its cause is undiagnosed or load looks responsible: a failure, such as a control command, a familiar launch or report, or coordination, and a workflow problem that blocked work, such as plan review rounds that don't converge or Witch rules that conflict with each other\. A rule gap or workflow flaw that blocked nothing is not one/,
+      /a bug to file when it meets the filing threshold below, even when its cause is undiagnosed or load looks responsible: a failure, such as a control command, a familiar launch or report, or coordination, and a workflow problem, such as plan review rounds that don't converge or Witch rules that conflict with each other\./,
     );
 
     assert.match(
@@ -1199,7 +1199,7 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       workflow,
-      /^Issue workflow for the three rules above\. Filing threshold: test each candidate on its own, before grouping, and search for or file an issue only when the evidence shows at least one of these\./,
+      /^Issue workflow for the three rules above\. Filing threshold: test each candidate on its own, before grouping, and search for or file an issue that tracks newly identified work only when the evidence shows at least one of these\. Looking up the issues a pull request resolves is not such a search\./,
     );
 
     assert.match(

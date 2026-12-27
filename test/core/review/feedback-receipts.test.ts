@@ -1140,7 +1140,7 @@ test('the instruction hands undone finding work to issues and resolves only sett
     /A summary containing only its inline findings is covered by those thread dispositions, naming the summary's inline thread ids from the packet in threads; a summary with no findings needs only a covered disposition, a reason and an empty threads array\./,
     /When a declined, acknowledged or partly fixed finding names concrete remaining work outside this pull request that meets the filing threshold in the issue workflow, hand it to an issue/,
     /search open and closed issues before creating one/,
-    /Explain remaining work below the threshold in the reply, link no issue for it and omit the issues field for it; its thread stays open\./,
+    /Explain remaining work below the threshold in the reply and link no issue for it\. Record every issue linked for a thread's findings in the issues of that thread's one disposition, omitting the field only when it has none; a blocked disposition has no issues field, so its reason carries the links\. A thread with below-threshold work remaining stays open\./,
     /File it in the pull request's repository, or in pulsedemon\/witch [^.]*defect of Witch itself\./,
     /Comment the remaining work on a reused issue that doesn't already record it\./,
     /needs no separate user confirmation/,
