@@ -154,14 +154,20 @@ async function* records(output: Readable) {
   if (rest) yield rest;
 }
 
-/** a sibling Git creates through a shared reflog path appends to the file, which changes its size and change time. */
-const reflogMark = (found: BigIntStats | undefined) =>
+const mark = (found: BigIntStats | undefined) =>
   found && `${found.dev}:${found.ino}:${found.size}:${found.ctimeNs}`;
+
+/**
+ * a sibling Git creates through a shared reflog path appends to the file, which changes its size and change time. Git
+ * appends through a symlinked reflog to its target, so a symlink's target counts too.
+ */
+const reflogMark = async (path: string, entry: BigIntStats | undefined) =>
+  `${mark(entry)}|${entry?.isSymbolicLink() ? mark(await reachable(stat(path, { bigint: true }))) : ''}`;
 
 /**
  * `owner` is the branch whose loose reflog is the directory entry Git unlinks for `ref`, through a case-insensitive name
  * or a symlinked parent. separate hard links to that entry's inode keep their own entries, so they don't count.
- * `unchanged` reads the entry again, so a sibling created after the scan still keeps the branch.
+ * `unchanged` reads the entry again, so a sibling created after the scan read it still keeps the branch.
  */
 async function sharedReflog(
   git: Git,
@@ -175,11 +181,12 @@ async function sharedReflog(
 
   const logs = join(common, 'logs');
   const path = join(logs, ref);
-  const entry = await reachable(lstat(path, { bigint: true }));
-  const before = reflogMark(entry);
+  const look = async () => reachable(lstat(path, { bigint: true }));
+  const entry = await look();
+  const before = await reflogMark(path, entry);
 
   const unchanged = async () =>
-    reflogMark(await reachable(lstat(path, { bigint: true }))) === before;
+    (await reflogMark(path, await look())) === before;
 
   if (!entry) return { unchanged };
 
@@ -255,7 +262,8 @@ async function sharedReflog(
 /**
  * deletes `branch` at `commit`, or returns why it stays. `config` is the digest from the caller's own checks.
  * the transaction leaves config and other worktrees' HEADs unlocked, so each is rechecked across the other's read.
- * config changes during the last `branchHeld` read, and a sibling sharing the reflog created during the last reflog read, go unseen.
+ * config changes during the reflog rescan and the last `branchHeld` read go unseen, and so does a sibling that starts sharing
+ * the reflog after the rescan passes it without appending to the entry, or after the entry's last read.
  * the promise rejects when a worktree check finds the branch held.
  */
 export async function deleteDirectBranch(
@@ -387,19 +395,23 @@ export async function deleteDirectBranch(
     if (await branchHeld(git, branch))
       throw new Error(`branch ${branch} is held by a worktree`);
 
-    // before the final pair, which covers config and worktree changes during the scan
+    // the digest after the first scan covers config changes during it, and the rescan covers sharing during that digest
     const reflog = await sharedReflog(git, ref);
 
     if (reflog.owner) return `it shares a reflog with ${reflog.owner}`;
 
-    // the digest after the first `branchHeld` covers config changes during it, and the last `branchHeld` covers worktree changes during that digest.
     if (await configChanged()) return changed;
 
-    if (await branchHeld(git, branch))
-      throw new Error(`branch ${branch} is held by a worktree`);
+    const rescan = await sharedReflog(git, ref);
+
+    if (rescan.owner) return `it shares a reflog with ${rescan.owner}`;
 
     if (!(await reflog.unchanged()))
       return 'its reflog changed while its deletion was checked';
+
+    // last, so a worktree that takes the branch during the reflog reads still keeps it
+    if (await branchHeld(git, branch))
+      throw new Error(`branch ${branch} is held by a worktree`);
 
     return undefined;
   };
@@ -422,7 +434,7 @@ export async function deleteDirectBranch(
       },
       {
         ...(base && { message: `witch: prune merged ${branch}` }),
-        // the reflog scan and the repeated config and worktree checks all run while Git waits to commit
+        // the reflog scans and the repeated config and worktree checks all run while Git waits to commit
         timeout: 120_000,
       },
     );

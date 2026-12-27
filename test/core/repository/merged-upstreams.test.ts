@@ -866,30 +866,64 @@ for (const leaf of ['topic', 'topic\u2028keep'])
     assert.deepEqual(await readFile(join(logs, 'one', leaf)), before);
   });
 
-for (const [digest, reason] of [
-  [1, 'it shares a reflog with refs/heads/two/topic'],
-  [2, 'its reflog changed while its deletion was checked'],
+const shares = 'it shares a reflog with refs/heads/two/topic';
+const changed = 'its reflog changed while its deletion was checked';
+
+for (const [when, variant, reason] of [
+  ['config digest 2', 'created', shares],
+  ['config digest 3', 'created', shares],
+  ['config digest 3', 'created without a reflog for one/topic', shares],
+  ['config digest 3', 'moved to the shared parent', shares],
+  ['the reflog rescan', 'created', changed],
+  ['the reflog rescan', 'created through a symlinked reflog', changed],
 ] as const)
-  test(`a sibling that starts sharing the reflog during config digest ${digest + 1} keeps the branch`, async (t) => {
+  test(`a sibling ${variant} during ${when} keeps the branch`, async (t) => {
     const { root, checkout, tip } = await merged();
 
     if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
       t.skip('requires loose reflogs');
 
     const logs = join(checkout, '.git', 'logs', 'refs', 'heads');
+    const linked = variant === 'created through a symlinked reflog';
+    const moved = variant === 'moved to the shared parent';
     await git(checkout, 'branch', 'one/topic', tip);
-    await symlink('one', join(logs, 'two'));
-    const before = await readFile(join(logs, 'one', 'topic'));
-    const digests = join(root, 'digests');
+
+    if (linked) {
+      await git(checkout, 'branch', 'keep', tip);
+      await rm(join(logs, 'one', 'topic'));
+      await symlink(join('..', 'keep'), join(logs, 'one', 'topic'));
+    } else if (variant === 'created without a reflog for one/topic')
+      await rm(join(logs, 'one', 'topic'));
+
+    if (moved) await git(checkout, 'branch', 'two/topic', tip);
+    else await symlink('one', join(logs, 'two'));
+
+    const counts = join(root, 'counts');
+
+    // replacing the separate parent appends nothing to the deleted entry
+    const action = moved
+      ? `require('node:fs').renameSync(${JSON.stringify(join(logs, 'two'))}, ${JSON.stringify(join(root, 'aside'))});
+require('node:fs').symlinkSync('one', ${JSON.stringify(join(logs, 'two'))});`
+      : `if (run(['update-ref', 'refs/heads/two/topic', ${JSON.stringify(tip)}]).status !== 0) process.exit(1);`;
+
+    const [word, count] =
+      when === 'the reflog rescan'
+        ? ['refs/heads/', 1]
+        : ['--list', Number(when.at(-1)) - 1];
 
     const kept = await withGit(
       root,
-      ['--list'],
+      ['--list', '--format=%(refname)'],
       `
-const count = existsSync(${JSON.stringify(digests)}) ? readFileSync(${JSON.stringify(digests)}, 'utf8').length : 0;
-writeFileSync(${JSON.stringify(digests)}, 'x'.repeat(count + 1));
-if (count === ${digest} && run(['update-ref', 'refs/heads/two/topic', ${JSON.stringify(tip)}]).status !== 0)
-  process.exit(1);
+if (args.includes(${JSON.stringify(word)})) {
+  const seen = existsSync(${JSON.stringify(counts)}) ? readFileSync(${JSON.stringify(counts)}, 'utf8').length : 0;
+  writeFileSync(${JSON.stringify(counts)}, 'x'.repeat(seen + 1));
+  if (seen === ${count}) {
+    const status = run(args).status ?? 1;
+    ${action}
+    process.exit(status);
+  }
+}
 `,
       () =>
         deleteDirectBranch(gitIn(checkout), 'one/topic', tip, {
@@ -897,18 +931,23 @@ if (count === ${digest} && run(['update-ref', 'refs/heads/two/topic', ${JSON.str
         }),
     );
 
-    assert.equal(await readFile(digests, 'utf8'), 'x'.repeat(digest + 1));
+    assert.equal(await readFile(counts, 'utf8'), 'x'.repeat(count + 1));
     assert.equal(kept, reason);
     assert.equal(await git(checkout, 'rev-parse', 'one/topic'), tip);
     assert.equal(await git(checkout, 'rev-parse', 'two/topic'), tip);
+    assert.ok((await readFile(join(logs, 'two', 'topic'))).length > 0);
 
-    assert.ok(
-      (await readFile(join(logs, 'one', 'topic'))).length > before.length,
+    assert.equal(
+      (await lstat(join(logs, 'one', 'topic'))).isSymbolicLink(),
+      linked,
     );
   });
 
-for (const change of ['config', 'worktree'] as const)
-  test(`a ${change} change during the reflog scan keeps the branch`, async (t) => {
+for (const [change, scan] of [
+  ['config', 1],
+  ['worktree', 2],
+] as const)
+  test(`a ${change} change during reflog scan ${scan} keeps the branch`, async (t) => {
     const { root, checkout, tip } = await merged();
 
     if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
@@ -917,7 +956,7 @@ for (const change of ['config', 'worktree'] as const)
     await git(checkout, 'branch', 'drop', tip);
     const linked = join(root, 'linked');
     await git(checkout, 'worktree', 'add', '--detach', linked, tip);
-    const scanned = join(root, 'scanned');
+    const scans = join(root, 'scans');
 
     const action =
       change === 'config'
@@ -928,9 +967,10 @@ for (const change of ['config', 'worktree'] as const)
       root,
       ['--format=%(refname)'],
       `
-if (args.includes('refs/heads/') && !existsSync(${JSON.stringify(scanned)})) {
-  writeFileSync(${JSON.stringify(scanned)}, '');
-  if (run(${JSON.stringify(action)}).status !== 0) process.exit(1);
+if (args.includes('refs/heads/')) {
+  const seen = existsSync(${JSON.stringify(scans)}) ? readFileSync(${JSON.stringify(scans)}, 'utf8').length : 0;
+  writeFileSync(${JSON.stringify(scans)}, 'x'.repeat(seen + 1));
+  if (seen === ${scan - 1} && run(${JSON.stringify(action)}).status !== 0) process.exit(1);
 }
 `,
       () =>
@@ -946,7 +986,7 @@ if (args.includes('refs/heads/') && !existsSync(${JSON.stringify(scanned)})) {
       );
     else await assert.rejects(deletion, /branch drop is held by a worktree/);
 
-    assert.ok(await exists(scanned));
+    assert.equal(await readFile(scans, 'utf8'), 'x'.repeat(scan));
     assert.equal(await git(checkout, 'rev-parse', 'drop'), tip);
   });
 
