@@ -19,7 +19,6 @@ import {
   hasBranchConfig,
   isFetchRefConflict,
   lockCheckout,
-  mergedBranches,
   read,
   reconcilePull,
   refHead,
@@ -58,7 +57,11 @@ import {
 } from './head-retention.js';
 import type { BaseTracking, HeadBinding, HeadCheck } from './head-retention.js';
 import { removePlans } from './merged-plans.js';
-import { reconcilePruning, recordPruned } from './merged-pruning.js';
+import {
+  mergedBranches,
+  reconcilePruning,
+  recordPruned,
+} from './merged-pruning.js';
 import type { PlanRemoval } from './merged-plans.js';
 import { arrived, atSwitch, resumable, resumeCheck } from './merged-switch.js';
 import type { Conversation } from '../state.js';
