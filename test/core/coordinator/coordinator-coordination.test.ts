@@ -919,7 +919,16 @@ test('bound tool titles use the delivered prefixes, refresh on reconnect and sur
   assert.ok(control);
   assert.ok(familiar);
   const { commandPrefixes } = native.options;
-  assert.deepEqual(commandPrefixes, { control, familiar });
+
+  // the agent's familiars detach, which the session's own prefix leaves to them
+  assert.deepEqual(
+    { control, familiar },
+    {
+      ...commandPrefixes,
+      familiar: `${commandPrefixes!.familiar} --familiar-detach`,
+    },
+  );
+
   const command = `${control} --claim task:render-title --summary inspect`;
   const title = boundCommandTitle(command, commandPrefixes);
   assert.equal(title?.title, 'claim task:render-title');

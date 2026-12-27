@@ -139,6 +139,9 @@ function familiarMode(
     option,
     'report-file',
     'opencode-homes',
+    'familiar-detach',
+    'familiar-run',
+    'familiar-carrier',
     ...(review
       ? reviewOptions
       : values.lean
@@ -164,6 +167,20 @@ function familiarMode(
   if (!values[option]?.trim() || !values['report-file'])
     throw new Error(
       `${label} familiar mode requires a task name and --report-file.`,
+    );
+
+  const run = values['familiar-run'];
+  const carrier = Number(values['familiar-carrier']);
+
+  if (
+    (run === undefined) !== (values['familiar-carrier'] === undefined) ||
+    (run !== undefined &&
+      (!/^[0-9a-f-]{36}$/.test(run) ||
+        !Number.isSafeInteger(carrier) ||
+        carrier <= 0))
+  )
+    throw new Error(
+      'A detached familiar run is started by its carrier, with --familiar-run and --familiar-carrier.',
     );
 
   const binding = bindingOf(values);
@@ -205,6 +222,9 @@ function familiarMode(
     lean: review || values.lean === true,
     denied: values['review-deny']?.map((path) => resolve(path)),
     review: reviewInput,
+    // a plan review's completion needs its carrying command's exit, so it never detaches
+    detach: values['familiar-detach'] === true && !review,
+    runner: run === undefined || review ? undefined : { run, carrier },
     opencodeHomes:
       values['opencode-homes'] === undefined
         ? undefined
@@ -344,6 +364,9 @@ export function parseCommand(args = process.argv.slice(2)) {
     ) ||
     values['report-file'] !== undefined ||
     values['opencode-homes'] !== undefined ||
+    values['familiar-detach'] !== undefined ||
+    values['familiar-run'] !== undefined ||
+    values['familiar-carrier'] !== undefined ||
     values.lean !== undefined ||
     values['review-deny'] !== undefined ||
     reviewOptions.some((key) => values[key] !== undefined);

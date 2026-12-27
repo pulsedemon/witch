@@ -103,14 +103,14 @@ interface FamiliarCommand {
   runtime: string;
 }
 
-/** the familiar prefix, for a session that reports its familiars to Witch. */
+/** the familiar prefix, for a session that reports its familiars to Witch. its familiars detach, so a runtime switch need not wait for them. */
 export function familiarCommand(
   session: AgentSession,
   coordination?: SessionCoordination,
 ): FamiliarCommand | undefined {
   return session.familiar && coordination
     ? {
-        command: coordination.commandPrefixes().familiar,
+        command: `${coordination.commandPrefixes().familiar} --familiar-detach`,
         runtime: session.info.agent,
       }
     : undefined;

@@ -5,7 +5,15 @@ import { checkDeadline } from '../persistence/coordination.js';
 import { identitySchema } from '../persistence/directories.js';
 import { FamiliarRun } from './familiar-requests.js';
 import { familiarRuntimeSchema } from './familiar-runtime.js';
-import type { Cast, SendOptions, TurnResult, UserResponse } from './types.js';
+import { boundCommandTitle, shellScript, shellWords } from './tool-title.js';
+import type {
+  AgentEvent,
+  Cast,
+  FamiliarOwner,
+  SendOptions,
+  TurnResult,
+  UserResponse,
+} from './types.js';
 import {
   exhaustedLimitSchema,
   taskStatuses,
@@ -64,6 +72,10 @@ export const familiarActionSchema = z.discriminatedUnion('kind', [
     warningCwd: z.string().optional(),
     /** the wrapper's pid, so a pending registration can tell a stdout redirected away from the native command's output. */
     pid: z.number().int().positive().optional(),
+    /** the wrapper left its carrying command's process tree and leads its own process group, which Witch has to own. */
+    detached: z.literal(true).optional(),
+    /** the command a detached wrapper left, whose parents still lead to the native process. */
+    carrier: z.number().int().positive().optional(),
   }),
   z.object({
     kind: z.literal('familiar-update'),
@@ -108,6 +120,8 @@ export type ReviewScope = z.infer<typeof reviewScopeSchema>;
 export const familiarOutcomeSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('familiar-registered'),
+    /** Witch tracks the detached wrapper's process group and stops it; a host built before detaching never says so. */
+    owned: z.literal(true).optional(),
     warnings: z
       .object({
         directories: z.array(z.string()),
@@ -330,6 +344,7 @@ export function admitFamiliar(
         kind: 'familiar-registered',
         ...(reviewScope && { reviewScope }),
         ...processReport(slot.familiar),
+        ...(slot.familiar.owner && { owned: true as const }),
       };
     }
 
@@ -345,12 +360,62 @@ export function admitFamiliar(
       kind: 'familiar-registered',
       ...(reviewScope && { reviewScope }),
       ...processReport(created),
+      ...(created.owner && { owned: true as const }),
     };
   }
 
   if (!slot.familiar) throw new Error('The familiar run has not registered.');
 
   return slot.familiar.report(action);
+}
+
+/**
+ * a registering familiar's run. one whose wrapper left its command's process tree goes to `owner` once Witch's reads accept
+ * the wrapper, and publishes through it; `build` makes the run for the sink it is given, or the session's own. `tool` is
+ * the native tool call of its command, when that did nothing but launch it.
+ */
+export function createFamiliar(
+  action: Extract<FamiliarAction, { kind: 'familiar-register' }>,
+  owner: FamiliarOwner | undefined,
+  prefix: string | undefined,
+  binding: ControlBinding | undefined,
+  tool: string | undefined,
+  build: (emit?: (event: AgentEvent) => void) => FamiliarRun,
+): FamiliarRun | FamiliarOutcome {
+  if (!action.detached) return build();
+
+  if (!owner || !prefix || !binding)
+    throw new Error('This Witch cannot own a detached familiar.');
+
+  const runner = owner.verify(action, prefix);
+
+  if (runner === 'pending') return { kind: 'familiar-pending' };
+
+  const run = build((event) => owner.emit(event));
+  owner.own(run, runner, binding, tool);
+
+  return run;
+}
+
+/**
+ * whether `command` does nothing but launch one familiar through `prefix`, after at most a `cd`. only such a command can
+ * be left behind with its session while the familiar it launched carries on.
+ */
+export function carriesOnly(
+  command: string,
+  prefix: string | undefined,
+): boolean {
+  if (!prefix) return false;
+
+  const script = (shellScript(command) ?? command).trim();
+  const cd = shellWords(script);
+
+  const launch =
+    cd?.words.length === 2 && cd.words[0] === 'cd' && cd.rest.startsWith('&&')
+      ? cd.rest.slice(2)
+      : script;
+
+  return !!boundCommandTitle(launch, { control: '', familiar: prefix });
 }
 
 export function respondFamiliar(

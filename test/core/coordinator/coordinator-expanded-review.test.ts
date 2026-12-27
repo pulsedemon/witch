@@ -300,7 +300,7 @@ async function expanding(
   }
 
   const launch = x.c.reviewers.run.bind(x.c.reviewers);
-  x.a.coordination.ownFamiliars = x.c.reviewers;
+  x.a.coordination.ownFamiliars.reviewers = x.c.reviewers;
 
   x.a.coordination.router = async () => ({
     kind: 'route',
@@ -1289,7 +1289,7 @@ test('committed discovery uses the prepared context and reports mechanical failu
   });
 
   const launch = x.c.reviewers.run.bind(x.c.reviewers);
-  x.a.coordination.ownFamiliars = x.c.reviewers;
+  x.a.coordination.ownFamiliars.reviewers = x.c.reviewers;
 
   x.c.reviewers.run = async (input) => {
     const { cwd, targets, reviewers } = input;

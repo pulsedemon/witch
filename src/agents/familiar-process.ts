@@ -136,6 +136,19 @@ export function familiarArgv(
   );
 }
 
+const lookupOptions = { timeout: controlWindow };
+
+/** the deadline comes first, so a lookup killed by its own timeout lands at or after it and still names the lookup. */
+async function lookedUp<T>(lookup: string, work: () => Promise<T>): Promise<T> {
+  const deadline = performance.now() + controlWindow;
+  const result = await settleBefore(work(), deadline);
+
+  if (result === undefined)
+    throw new Error(`The familiar process inspection timed out ${lookup}.`);
+
+  return result;
+}
+
 /**
  * Witch's own identities for a reported pair, accepted only when the child's parent is the wrapper and the wrapper runs as
  * this session's familiar on `runtime`. throws the reason it refuses, including a lookup outlasting its control window. the
@@ -146,28 +159,12 @@ export async function inspectFamiliarProcesses(
   prefix: string,
   runtime: FamiliarRuntime,
 ): Promise<FamiliarProcesses> {
-  const options = { timeout: controlWindow };
-
-  // the deadline comes first, so a lookup killed by its own timeout lands at or after it and still names the lookup
-  const within = async <T>(
-    lookup: string,
-    work: () => Promise<T>,
-  ): Promise<T> => {
-    const deadline = performance.now() + controlWindow;
-    const result = await settleBefore(work(), deadline);
-
-    if (result === undefined)
-      throw new Error(`The familiar process inspection timed out ${lookup}.`);
-
-    return result;
-  };
-
   // macOS ps reads the whole process table for more than one pid, which hangs, past SIGKILL, while any process blocks it
-  const rows = await within('reading the process table', async () =>
+  const rows = await lookedUp('reading the process table', async () =>
     (
       await Promise.all(
         [reported.wrapper, reported.child].map((pid) =>
-          ps('pid=,ppid=,lstart=', [pid], options),
+          ps('pid=,ppid=,lstart=', [pid], lookupOptions),
         ),
       )
     ).flat(),
@@ -190,8 +187,8 @@ export async function inspectFamiliarProcesses(
     throw new Error('The reported native process is not the wrapper’s child.');
 
   const argv = (
-    await within("reading the wrapper's arguments", () =>
-      processArguments([reported.wrapper], options),
+    await lookedUp("reading the wrapper's arguments", () =>
+      processArguments([reported.wrapper], lookupOptions),
     )
   ).get(reported.wrapper);
 
@@ -204,8 +201,8 @@ export async function inspectFamiliarProcesses(
 
   // a pid reused between the two reads would pair one process's arguments with another's identity
   if (
-    !(await within("rechecking the wrapper's identity", () =>
-      runs(identity, options),
+    !(await lookedUp("rechecking the wrapper's identity", () =>
+      runs(identity, lookupOptions),
     ))
   )
     throw new Error('The reported wrapper exited during its inspection.');
@@ -214,6 +211,77 @@ export async function inspectFamiliarProcesses(
     wrapper: identity,
     child: { pid: reported.child, started: child.started },
   };
+}
+
+/**
+ * Witch's own identity for a wrapper that left its command's process tree, accepted only when it leads its process group
+ * and runs as this session's familiar on `runtime` under `run`. undefined while a process between it and `carrier` still
+ * runs, since stopping the command's tree would still reach it. throws the reason it refuses.
+ */
+export async function inspectRunner(
+  pid: number,
+  carrier: number,
+  run: string,
+  prefix: string,
+  runtime: FamiliarRuntime,
+): Promise<ProcessIdentity | undefined> {
+  const [line] = await lookedUp('reading the process table', () =>
+    ps('ppid=,pgid=,lstart=', [pid], lookupOptions),
+  );
+
+  const row = /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line ?? '');
+
+  if (!row || Number(row[2]) !== pid)
+    throw new Error('The detached familiar does not lead its process group.');
+
+  const parent = Number(row[1]);
+
+  if (parent === carrier) throw new Error('The familiar did not detach.');
+
+  // an ancestor that exited leaves no row, which ends the walk like init does
+  for (let ancestor = parent; ancestor > 1;) {
+    const from = ancestor;
+
+    const [next] = await lookedUp("reading the familiar's ancestry", () =>
+      ps('ppid=', [from], lookupOptions),
+    );
+
+    ancestor = Number(next);
+
+    if (ancestor === carrier) return;
+  }
+
+  const argv = (
+    await lookedUp("reading the familiar's arguments", () =>
+      processArguments([pid], lookupOptions),
+    )
+  ).get(pid);
+
+  const end = argv?.indexOf('--') ?? -1;
+  const own = end < 0 ? argv : argv?.slice(0, end);
+  const named = own?.indexOf('--familiar-run') ?? -1;
+
+  if (
+    !argv ||
+    !familiarArgv(argv, prefix, runtime) ||
+    named < 0 ||
+    own![named + 1] !== run
+  )
+    throw new Error(
+      `The detached process is not a ${familiarRuntimeLabels[runtime]} familiar of this session.`,
+    );
+
+  const identity = { pid, started: row[3]! };
+
+  // a pid reused between the two reads would pair one process's arguments with another's identity
+  if (
+    !(await lookedUp("rechecking the familiar's identity", () =>
+      runs(identity, lookupOptions),
+    ))
+  )
+    throw new Error('The detached familiar exited during its inspection.');
+
+  return identity;
 }
 
 const unanswered =
