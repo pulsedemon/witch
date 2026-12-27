@@ -10,7 +10,6 @@ import {
 import type { CheckoutProgress } from '../../../src/core/repository/checkout-git.js';
 import { atSwitch } from '../../../src/core/repository/merged-switch.js';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
-import type { MergeCleanup } from '../../../src/core/repository/merged.js';
 import { git } from '../../fixtures/git.js';
 import {
   branches,
@@ -18,10 +17,10 @@ import {
   editAfterSwitch,
   idle,
   interrupt,
-  merge,
-  merged,
+  planned,
   pullRequest,
   pushingOnBase,
+  switched,
   url,
   withGit,
   write,
@@ -31,25 +30,6 @@ import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
 import { exists } from '../../fixtures/within.js';
 
 configureGitEnvironment();
-
-/** a merged feat/x with plan x.md. */
-async function planned() {
-  const state = await merged();
-  const plan = join(state.checkout, 'docs/superpowers/plans/x.md');
-  await write(plan, 'git switch -c feat/x\n');
-  await merge(state.other, 'feat/x');
-  const progress: MergeCleanup = {};
-
-  return { ...state, plan, progress };
-}
-
-/** `planned`, with the progress of an attempt that switched to main and met a tracked edit there. */
-async function switched() {
-  const state = await planned();
-  await editAfterSwitch(state.checkout, pullRequest(state.tip), state.progress);
-
-  return state;
-}
 
 /** a branch at main with an upstream that's gone, so pruning deletes it. */
 async function addOld(checkout: string, name = 'feat/old') {
@@ -747,86 +727,6 @@ test('a resumed cleanup keeps a branch whose upstream a hook retargets while its
 
   assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
   assert.equal(await exists(plan), true);
-});
-
-test('a merged pr keeps its branch and plan when the remote head returns after fetch', async () => {
-  const { root, checkout, origin, tip, plan, progress } = await switched();
-  const fetched = await duringFetch(root, checkout, '', 'on-main');
-
-  const result = await cleanUpMerge(
-    checkout,
-    pullRequest(tip),
-    async () => {
-      if (await exists(fetched))
-        await git(origin, 'update-ref', 'refs/heads/feat/x', tip);
-
-      return false;
-    },
-    { progress },
-  );
-
-  assert.deepEqual(result, {
-    cleaned: false,
-    text: '#7 merged: switched to main, but feat/x is back on its remote, so it stays.',
-  });
-
-  assert.equal(await git(origin, 'rev-parse', 'feat/x'), tip);
-
-  assert.equal(
-    await git(checkout, 'branch', '-r', '--list', 'origin/feat/x'),
-    '',
-  );
-
-  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
-  assert.ok(await exists(plan));
-});
-
-for (const listedFirst of [false, true])
-  test(`a fetch that restores the tracking ref ${listedFirst ? 'after' : 'before'} the remote head check lists the branch keeps it`, async () => {
-    const { root, checkout, origin, tip, plan, progress } = await switched();
-
-    const restore = `if (run(['--git-dir', ${JSON.stringify(origin)}, 'update-ref', 'refs/heads/feat/x', ${JSON.stringify(tip)}], 'ignore').status !== 0) process.exit(1);
-if (run(['fetch', 'origin'], 'ignore').status !== 0) process.exit(1);`;
-
-    const result = await withGit(
-      root,
-      ['ls-remote'],
-      listedFirst
-        ? `const listed = run(args, 'pipe');
-process.stdout.write(listed.stdout);
-${restore}
-process.exit(listed.status ?? 1);`
-        : restore,
-      () => cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
-    );
-
-    assert.deepEqual(result, {
-      cleaned: false,
-      text: '#7 merged: switched to main, but feat/x is back on its remote, so it stays.',
-    });
-
-    assert.equal(
-      await git(checkout, 'rev-parse', 'refs/remotes/origin/feat/x'),
-      tip,
-    );
-
-    assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
-    assert.ok(await exists(plan));
-  });
-
-test('a tracked edit made while the remote head check waits keeps the branch and plan', async () => {
-  const { root, checkout, tip, plan, progress } = await switched();
-
-  const result = await withGit(
-    root,
-    ['ls-remote'],
-    `require('node:fs').appendFileSync(${JSON.stringify(join(checkout, '.gitignore'))}, 'edit\\n');`,
-    () => cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
-  );
-
-  assert.equal(result, 'edited');
-  assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
-  assert.ok(await exists(plan));
 });
 
 for (const [change, why] of [

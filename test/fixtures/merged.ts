@@ -282,6 +282,25 @@ export async function editAfterSwitch(
   await git(checkout, 'restore', '.gitignore');
 }
 
+/** a merged feat/x with plan x.md. */
+export async function planned() {
+  const state = await merged();
+  const plan = join(state.checkout, 'docs/superpowers/plans/x.md');
+  await write(plan, 'git switch -c feat/x\n');
+  await merge(state.other, 'feat/x');
+  const progress: MergeCleanup = {};
+
+  return { ...state, plan, progress };
+}
+
+/** `planned`, with the progress of an attempt that switched to main and met a tracked edit there. */
+export async function switched() {
+  const state = await planned();
+  await editAfterSwitch(state.checkout, pullRequest(state.tip), state.progress);
+
+  return state;
+}
+
 /** runs a cleanup attempt with `progress`, aborts it once `marker` exists, and checks that the abort stopped it. */
 export async function interrupt(
   signal: AbortSignal,

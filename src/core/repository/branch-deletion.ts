@@ -39,7 +39,7 @@ async function configDigest(git: Git): Promise<string> {
  * whether the ref exists. `show-ref --verify` opens it by path, as the deletion's transaction will, so a loose ref that
  * differs in case on a case-insensitive filesystem still counts. `rev-parse` would also resolve a tag named like it.
  */
-export const refExists = (git: Git, ref: string) =>
+const refExists = (git: Git, ref: string) =>
   unlessExit1(
     git('show-ref', '--verify', '--quiet', ref).then(() => true),
     false,

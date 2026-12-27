@@ -44,6 +44,7 @@ import {
   keepBranch,
   keepReplacement,
   canPrune,
+  failedCheck,
   fetchGoneHead,
   goneHead,
   goneUpstreams,
@@ -751,18 +752,19 @@ async function clean(
 
     if (await branchHeld(git, branch).catch(stopped)) return held();
 
+    if (lookup instanceof RetryHeadLookup) stopped(lookup);
+    else if (lookup && typeof lookup === 'object')
+      lookup = await failedCheck(git, pullRequest, lookup).catch(stopped);
+
     if (typeof lookup === 'string') {
       if (
-        fetched === undefined ||
+        (progress.retained && remote) ||
         (await branchPresent(git, branch).catch(stopped))
       )
         return keepBranch(pullRequest, lookup, progress);
 
       progress.deleted = [];
-      lookup = null;
-    }
-
-    if (lookup) stopped('error' in lookup ? lookup.error : lookup);
+    } else if (lookup === null) progress.deleted = [];
   }
 
   if (!progress.deleted)
