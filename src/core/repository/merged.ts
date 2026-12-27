@@ -5,7 +5,7 @@ import { within } from '../../paths.js';
 import { runs } from '../../persistence/process.js';
 import type { StateStore } from '../../persistence/store.js';
 import { branchInOperation, operationIn } from './branch-operations.js';
-import { deleteDirectBranch } from './branch-deletion.js';
+import { configDigest, deleteDirectBranch } from './branch-deletion.js';
 import {
   advanceBase,
   branchHeld,
@@ -47,7 +47,6 @@ import {
   fetchGoneHead,
   goneHead,
   goneUpstreams,
-  remoteHasBranch,
   recheckHead,
   remoteChanged,
   sharedHeadProblem,
@@ -87,7 +86,7 @@ export interface MergeCleanup {
   plans?: PlanRemoval;
   pull?: CheckoutProgress;
   deleted?: string[];
-  /** set once this attempt's deletion passes its checks under its lock. a reconcile credits cleanup with an absence only then. */
+  /** only an approved deletion can be credited with a missing branch on resume. */
   deletionLocked?: boolean;
   configured?: string[];
   failures?: string[];
@@ -1397,7 +1396,7 @@ async function pruneMerged(
       failures.push(`${retainedFailure} ${errorMessage(error).trim()}`);
     }
 
-  const approve = goneUpstreams(git, refs);
+  const upstreamGone = goneUpstreams(git, refs);
 
   for (const ref of refs) {
     const { name, track, head, upstream } = ref;
@@ -1410,20 +1409,21 @@ async function pruneMerged(
       continue;
 
     try {
-      const safe =
-        !retaining ||
-        (await canPrune(git, request, progress.remote!, name, head, upstream));
+      // read before the remote check, which runs outside the deletion's lock
+      const config = retaining ? undefined : await configDigest(git);
+
+      const safe = retaining
+        ? await canPrune(git, request, progress.remote!, name, head, upstream)
+        : await upstreamGone(name);
 
       if (!safe) continue;
 
-      // set once the deletion passes its checks under git's lock, which holds until it commits or aborts
+      // only record an approved deletion, since another process can delete the ref after an abort
       const prepared = () =>
         void (progress.pruning = { name, head, retained: retaining });
 
-      const checks = { upstream, ...(retaining ? { tip: head } : { approve }) };
+      const checks = { upstream, ...(retaining ? { tip: head } : { config }) };
       const kept = await deleteDirectBranch(git, name, head, checks, prepared);
-
-      if (kept === remoteHasBranch) continue;
 
       if (kept) throw new Error(kept);
     } catch (error) {

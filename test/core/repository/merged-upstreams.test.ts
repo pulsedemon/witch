@@ -1,12 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFile, writeFile } from 'node:fs/promises';
+import { chmod, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { gitIn } from '../../../src/core/repository/checkout-git.js';
-import {
-  goneUpstreams,
-  remoteHasBranch,
-} from '../../../src/core/repository/head-retention.js';
+import { goneUpstreams } from '../../../src/core/repository/head-retention.js';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import type { MergeCleanup } from '../../../src/core/repository/merged.js';
 import { quote } from '../../../src/shell.js';
@@ -224,6 +221,53 @@ process.exit(listed.status ?? 1);
     );
   });
 
+for (const removed of [false, true])
+  test(`a changed remote at prepare keeps the config when the branch ${removed ? 'is deleted by another process on abort' : 'stays'}`, async () => {
+    const { root, checkout, other, origin, tip } = await merged();
+    const moved = join(root, 'moved.git');
+    await git(checkout, 'branch', 'feat/a', 'main');
+    await git(checkout, 'push', '-u', 'origin', 'feat/a');
+    await git(other, 'push', 'origin', '--delete', 'feat/a');
+    await git(root, 'clone', '--bare', '--quiet', origin, moved);
+    await merge(other, 'feat/x');
+    const hook = join(checkout, '.git/hooks/reference-transaction');
+
+    await write(
+      hook,
+      `#!/bin/sh
+if [ "$1" = aborted ] && [ "${removed}" = true ]; then
+  git -c core.hooksPath=/dev/null update-ref -d refs/heads/feat/a
+  exit $?
+fi
+[ "$1" = prepared ] || exit 0
+while read -r old new ref; do
+  if [ "$ref" = refs/heads/feat/a ]; then
+    git remote set-url origin ${quote(moved)} || exit 1
+  fi
+done
+`,
+    );
+
+    await chmod(hook, 0o755);
+    const result = await cleanUpMerge(checkout, pullRequest(tip), idle);
+    assert.ok(typeof result === 'object' && result.cleaned);
+
+    if (removed) assert.doesNotMatch(result.text, /feat\/a/);
+    else assert.match(result.text, /branch feat\/a stayed: Git config changed/);
+
+    assert.equal(
+      await git(checkout, 'config', 'branch.feat/a.remote'),
+      'origin',
+    );
+
+    assert.deepEqual(
+      await branches(checkout),
+      removed ? ['main'] : ['feat/a', 'main'],
+    );
+
+    assert.equal(await git(checkout, 'remote', 'get-url', 'origin'), moved);
+  });
+
 /** a branch that tracks `merges` on origin, with no remote-tracking ref of its own. */
 async function tracking(checkout: string, name: string, merges: string) {
   await git(checkout, 'branch', name, 'main');
@@ -250,8 +294,8 @@ test('an advertised HEAD counts as present on its remote', async () => {
     { name: 'feat/none', remote: 'origin', merges: 'refs/heads/feat/none' },
   ]);
 
-  assert.equal(await upstreamGone('feat/h'), remoteHasBranch);
-  assert.equal(await upstreamGone('feat/none'), undefined);
+  assert.equal(await upstreamGone('feat/h'), false);
+  assert.equal(await upstreamGone('feat/none'), true);
 });
 
 test('the gone upstream deadline stops a running probe and the checks after it', async (t) => {

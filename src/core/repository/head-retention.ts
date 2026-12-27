@@ -448,14 +448,11 @@ async function baseHeadProblem(
   }
 }
 
-/** the approval's reason for keeping a gone branch whose remote still has it, which cleanup doesn't report. */
-export const remoteHasBranch = 'its remote branch exists';
-
 /**
- * why a branch whose upstream is gone stays, or nothing once its remote lacks the branch. run it as the deletion's
- * approval, whose config reads catch a remote URL or fetch source changed meanwhile; `listed` holds the tracking each
- * branch was chosen with. the checks share one time budget under the checkout lock, and a remote that fails once is
- * not asked again.
+ * whether a branch whose upstream is gone still lacks it on its remote. it throws when the branch no longer tracks what
+ * `listed` holds for it. read the config digest the deletion compares before it, so a remote URL or fetch source changed
+ * since keeps the branch. the checks share one time budget under the checkout lock, and a remote that fails once is not
+ * asked again.
  */
 export function goneUpstreams(
   git: Git,
@@ -484,7 +481,7 @@ export function goneUpstreams(
       );
 
       if (!remote || !merges || tracking !== `${remote}\t${merges}`)
-        return 'its upstream changed';
+        throw new Error('its upstream changed');
 
       if (failed.has(remote))
         throw new Error(`an earlier check of ${remote} failed`);
@@ -494,8 +491,7 @@ export function goneUpstreams(
       const refs = await remoteGit(bounded, 'ls-remote', '--', remote, merges);
 
       // ls-remote also matches suffixes at slash boundaries
-      if (refs.split('\n').some((line) => line.endsWith(`\t${merges}`)))
-        return remoteHasBranch;
+      return !refs.split('\n').some((line) => line.endsWith(`\t${merges}`));
     } catch (error) {
       git.signal?.throwIfAborted();
 
