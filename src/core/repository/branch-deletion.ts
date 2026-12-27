@@ -11,7 +11,7 @@ import { streamCommand } from './command.js';
 import { gitEnv } from './repository.js';
 
 /** a digest of the whole config, hashed as it streams, since the list can exceed the command buffer. */
-async function configDigest(git: Git): Promise<string> {
+export async function configDigest(git: Git): Promise<string> {
   const args = ['config', '--null', '--list'];
 
   const read = streamCommand('git', args, {
@@ -72,7 +72,8 @@ async function conflictingRef(git: Git, upstream: string) {
 
 /**
  * deletes `branch` at `commit`, or returns why it stays. the transaction locks its refs but not config or worktree
- * HEADs, so the config checks run between two reads of the whole config and the worktree check runs last.
+ * HEADs, so the config checks run between two reads of the whole config and the worktree check runs last. `config` is
+ * the digest a caller's own checks read, so a change since then keeps the branch too.
  */
 export async function deleteDirectBranch(
   git: Git,
@@ -82,10 +83,12 @@ export async function deleteDirectBranch(
     upstream,
     tip,
     approve,
+    config,
   }: {
     upstream?: string;
     tip?: string;
     approve?: () => Promise<string | undefined>;
+    config?: string;
   } = {},
   prepared?: () => void,
 ): Promise<string | undefined> {
@@ -109,7 +112,12 @@ export async function deleteDirectBranch(
   const problem = async () => {
     if (await symbolicTarget(git, branch)) return `${branch} is a symbolic ref`;
 
-    const before = upstream || approve ? await configDigest(git) : undefined;
+    const before =
+      upstream || approve || config ? await configDigest(git) : undefined;
+
+    if (config && before !== config)
+      return 'Git config changed while its deletion was checked';
+
     const rejected = await approve?.();
 
     if (rejected) return rejected;
@@ -133,12 +141,21 @@ export async function deleteDirectBranch(
 
   let kept: string | undefined;
 
-  await transactRefs(git, commands, async () => {
-    prepared?.();
-    kept = await problem();
+  try {
+    await transactRefs(git, commands, async () => {
+      kept = await problem();
 
-    return !kept;
-  });
+      if (kept) return false;
+
+      git.signal?.throwIfAborted();
+      prepared?.();
+
+      return true;
+    });
+  } finally {
+    // a failed update-ref can return while the checks are still running
+    prepared = undefined;
+  }
 
   return kept;
 }

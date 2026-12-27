@@ -560,38 +560,47 @@ async function baseHeadProblem(
 }
 
 /**
- * checks a gone upstream just before its deletion, so a branch recreated meanwhile is seen. the checks share one time
- * budget under the checkout lock, and a remote that fails once is not asked again.
+ * take the config digest before probing so deletion detects a changed remote URL or fetch source.
+ * the probes share one time budget under the checkout lock and skip remotes that already failed.
  */
-export function goneUpstreams(git: Git, budget = 10_000) {
+export function goneUpstreams(
+  git: Git,
+  listed: readonly { name?: string; remote?: string; merges?: string }[],
+  budget = 10_000,
+) {
   let remaining = budget;
   const failed = new Set<string>();
   const late = 'its remote branch could not be checked in time';
 
-  return async (remote?: string, ref?: string) => {
-    if (!remote || !ref) return false;
-
+  return async (branch: string) => {
     if (remaining <= 0) throw new Error(late);
-
-    if (failed.has(remote))
-      throw new Error(`an earlier check of ${remote} failed`);
 
     const deadline = AbortSignal.timeout(Math.ceil(remaining));
     const signals = git.signal ? [git.signal, deadline] : [deadline];
+    const bounded = gitIn(git.cwd, AbortSignal.any(signals));
+    const { remote, merges } = listed.find(({ name }) => name === branch) ?? {};
     const started = performance.now();
+    let probing = false;
 
     try {
-      const refs = await remoteGit(
-        gitIn(git.cwd, AbortSignal.any(signals)),
-        'ls-remote',
-        '--refs',
-        '--',
-        remote,
-        ref,
+      const tracking = await bounded(
+        'for-each-ref',
+        '--format=%(upstream:remotename)%09%(upstream:remoteref)',
+        `refs/heads/${branch}`,
       );
 
+      if (!remote || !merges || tracking !== `${remote}\t${merges}`)
+        throw new Error('its upstream changed');
+
+      if (failed.has(remote))
+        throw new Error(`an earlier check of ${remote} failed`);
+
+      probing = true;
+      // --refs would hide an advertised HEAD
+      const refs = await remoteGit(bounded, 'ls-remote', '--', remote, merges);
+
       // ls-remote also matches suffixes at slash boundaries
-      return !refs.split('\n').some((line) => line.endsWith(`\t${ref}`));
+      return !refs.split('\n').some((line) => line.endsWith(`\t${merges}`));
     } catch (error) {
       git.signal?.throwIfAborted();
 
@@ -601,7 +610,7 @@ export function goneUpstreams(git: Git, budget = 10_000) {
         throw new Error(late, { cause: error });
       }
 
-      failed.add(remote);
+      if (probing) failed.add(remote!);
 
       throw error;
     } finally {
