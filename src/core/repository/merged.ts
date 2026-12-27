@@ -1340,9 +1340,11 @@ async function pruneMerged(
   const failures = (progress.failures ??= []);
   const pruned = (progress.pruned ??= []);
   await reconcilePruning(git, progress, signal);
+  const detached = !!progress.detached;
+  const base = { branch: request.base, head: progress.pull!.head!, detached };
 
   const readBranches = () =>
-    mergedBranches(git, request.base, progress.pull!.head!, pruned);
+    mergedBranches(git, base.branch, base.head, pruned);
 
   let refs = await readBranches().catch(failing(unlisted, signal));
   const { remote } = progress;
@@ -1409,11 +1411,12 @@ async function pruneMerged(
 
       if (!checks) continue;
 
-      // set once git locks the ref, which it holds until it commits or aborts, so an earlier deletion isn't ours
+      // a deletion before Git locks the ref isn't ours
       const prepared = () =>
         void (progress.pruning = { name, head, retained: retaining });
 
-      const kept = await deleteDirectBranch(git, name, head, checks, prepared);
+      const options = { ...checks, base };
+      const kept = await deleteDirectBranch(git, name, head, options, prepared);
 
       if (kept) throw new Error(kept);
     } catch (error) {

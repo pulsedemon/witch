@@ -211,7 +211,7 @@ hold_after() {
     pull:*) has_arg merge "$@" ;;
     postmerge:hook) has_arg post-merge "$@" ;;
     delete:update-ref) [ "$2" = --stdin ] ;;
-    prune:update-ref) [ "$2" = --stdin ] && [ "$#" -eq 2 ] && ! "$real_git" show-ref --verify --quiet refs/heads/feat/x ;;
+    prune:update-ref) [ "$3" = "witch: prune merged feat/y" ] ;;
     config:config) [ "$2" = --remove-section ] ;;
     report:rev-parse) [ "$2" = --short ] ;;
     *) return 1 ;;
@@ -429,7 +429,9 @@ test('a busy continuation after interrupted revision reporting waits without cac
 
 function deletion([tool, command, option, extra]: string[]): boolean {
   return (
-    tool === 'git' && command === 'update-ref' && option === '--stdin' && !extra
+    tool === 'git' &&
+    command === 'update-ref' &&
+    (option === '--stdin' || extra === 'witch: prune merged feat/y')
   );
 }
 

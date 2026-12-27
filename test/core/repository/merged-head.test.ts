@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { chmod } from 'node:fs/promises';
+import { chmod, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type * as TimerPromises from 'node:timers/promises';
 import { test, vi } from 'vitest';
@@ -25,7 +25,7 @@ import {
 } from '../../fixtures/merged.js';
 import { git } from '../../fixtures/git.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
-import { exists, until, within } from '../../fixtures/within.js';
+import { exists, within, written } from '../../fixtures/within.js';
 
 configureGitEnvironment();
 const plans = (checkout: string) => join(checkout, 'docs/superpowers/plans');
@@ -869,7 +869,7 @@ for (const upstream of ['retained', 'gone'] as const)
       root,
       ['update-ref'],
       `
-if (args[0] === 'update-ref' && args[1] === '--stdin' && run(['show-ref', '--verify', '--quiet', 'refs/heads/feat/x']).status === 1) {
+if (args[0] === 'update-ref' && args[2] === 'witch: prune merged feat/old') {
   run(['update-ref', 'refs/remotes/origin/feat/old', ${JSON.stringify(changed)}]);
 }
 `,
@@ -1037,8 +1037,40 @@ if (args.at(-2) === 'fetch' && args.at(-1) === 'origin') {
   });
 });
 
+async function interrupt(
+  checkout: string,
+  tip: string,
+  file: string,
+  signal: AbortSignal,
+) {
+  await write(file, '');
+  const controller = new AbortController();
+  const progress: MergeCleanup = {};
+  const limit = AbortSignal.any([signal, controller.signal]);
+
+  const first = cleanUpMerge(checkout, { ...pullRequest(tip), url }, idle, {
+    signal: controller.signal,
+    progress,
+  });
+
+  try {
+    await Promise.race([
+      first.then(() => assert.fail('cleanup finished before interruption')),
+      written(file, async () => !!(await readFile(file, 'utf8')), limit),
+    ]);
+  } finally {
+    controller.abort();
+  }
+
+  await assert.rejects(first, (error) => error === controller.signal.reason);
+
+  return progress;
+}
+
 for (const repoint of [false, true])
-  test(`resumed retained pruning ${repoint ? 'rejects a repointed remote' : 'refreshes changed tips and deletes eligible refs once'}`, async () => {
+  test(`resumed retained pruning ${repoint ? 'rejects a repointed remote' : 'refreshes changed tips and deletes eligible refs once'}`, async ({
+    signal,
+  }) => {
     const { root, origin, checkout, other, tip } = await merged();
     const old = await older(checkout, other, 'feat/old');
     const changed = await older(checkout, other, 'feat/changed');
@@ -1051,25 +1083,11 @@ for (const repoint of [false, true])
 
     await write(
       join(hooks, 'post-merge'),
-      `#!/bin/sh\ntouch ${quote(entered)}\nsleep 30\n`,
+      `#!/bin/sh\necho entered > ${quote(entered)}\nsleep 30\n`,
     );
 
     await chmod(join(hooks, 'post-merge'), 0o755);
-    const controller = new AbortController();
-    const progress: MergeCleanup = {};
-
-    const first = cleanUpMerge(checkout, { ...pullRequest(tip), url }, idle, {
-      signal: controller.signal,
-      progress,
-    });
-
-    try {
-      await until('the base merge', () => exists(entered), 500);
-    } finally {
-      controller.abort();
-    }
-
-    await assert.rejects(first);
+    const progress = await interrupt(checkout, tip, entered, signal);
 
     await assert.rejects(
       git(checkout, 'config', '--get', 'branch.feat/x.remote'),
@@ -1281,7 +1299,9 @@ test('a base-tracking head is checked again after the off-branch peer check', as
 });
 
 for (const during of ['gone deletion', 'retained config removal'])
-  test(`resuming after interruption during ${during} finishes config cleanup without stale failure notices`, async () => {
+  test(`resuming after interruption during ${during} finishes config cleanup without stale failure notices`, async ({
+    signal,
+  }) => {
     const { root, checkout, other, tip } = await merged();
     await older(checkout, other, 'feat/old');
     const policyFailure = during === 'gone deletion';
@@ -1291,18 +1311,15 @@ for (const during of ['gone deletion', 'retained config removal'])
     await merge(other, 'feat/x');
     const entered = join(root, 'entered');
     const queried = join(root, 'queried');
-    const progress: MergeCleanup = {};
-    const controller = new AbortController();
 
     const result = await withGit(
       root,
       ['update-ref', 'config'],
       `
 const target = ${JSON.stringify(policyFailure)}
-  ? args[0] === 'update-ref' && args[1] === '--stdin' && args.length === 2 &&
-    run(['show-ref', '--verify', '--quiet', 'refs/heads/feat/x']).status === 1
+  ? args[0] === 'update-ref' && args[2] === 'witch: prune merged feat/gone'
   : args[0] === 'config' && args[1] === '--remove-section' && args[2] === 'branch.feat/old';
-if (target && !existsSync(${JSON.stringify(entered)})) {
+if (target && !readFileSync(${JSON.stringify(entered)}, 'utf8')) {
   writeFileSync(${JSON.stringify(entered)}, 'entered');
   spawnSync('/bin/sleep', ['30']);
 }
@@ -1312,24 +1329,7 @@ if (target && !existsSync(${JSON.stringify(entered)})) {
           root,
           `${policyFailure ? `if [ ! -e ${quote(queried)} ]; then touch ${quote(queried)}; ${failing}; fi\n` : ''}${answering('false\nmain\nfalse\n')}`,
           async () => {
-            const first = cleanUpMerge(
-              checkout,
-              { ...pullRequest(tip), url },
-              idle,
-              { signal: controller.signal, progress },
-            );
-
-            try {
-              await until(
-                'the pruning interruption',
-                () => exists(entered),
-                500,
-              );
-            } finally {
-              controller.abort();
-            }
-
-            await assert.rejects(first);
+            const progress = await interrupt(checkout, tip, entered, signal);
 
             return cleanUpMerge(checkout, { ...pullRequest(tip), url }, idle, {
               progress,
@@ -1340,9 +1340,10 @@ if (target && !existsSync(${JSON.stringify(entered)})) {
 
     assert.deepEqual(await branches(checkout), ['main']);
 
-    await assert.rejects(
-      git(checkout, 'config', '--get', 'branch.feat/old.merge'),
-    );
+    for (const name of policyFailure ? ['old', 'gone'] : ['old'])
+      await assert.rejects(
+        git(checkout, 'config', `branch.feat/${name}.merge`),
+      );
 
     assert.ok(typeof result === 'object' && result.cleaned);
     assert.match(result.text, /deleted branches feat\/x.*feat\/old/);
