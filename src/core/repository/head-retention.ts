@@ -373,24 +373,23 @@ export async function deletePullRequestBranch(
       prepared,
     );
 
-  const approve = async () =>
-    tracked ? trackingChanged(git, branch, tracked) : remoteChanged;
+  if (!tracked) return remoteChanged;
 
-  if (retained)
-    return deleteDirectBranch(
-      git,
-      branch,
-      commit,
-      { ...retained, approve },
-      prepared,
-    );
+  const approve = async () => {
+    const changed = await trackingChanged(git, branch, tracked);
 
-  // a head whose upstream was gone goes only while that ref is still absent, which the ref lock checks
+    if (changed || retained) return changed;
+
+    // the ref lock covers the local tracking ref only
+    if (!(await goneUpstreams(git)(tracked.name, `refs/heads/${branch}`)))
+      return `${branch} is back on its remote`;
+  };
+
   return deleteDirectBranch(
     git,
     branch,
     commit,
-    tracked && { upstream: tracked.upstream, approve },
+    { upstream: tracked.upstream, ...retained, approve },
     prepared,
   );
 }

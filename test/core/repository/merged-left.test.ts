@@ -11,6 +11,7 @@ import {
   answeringOpenPulls,
   baseTrackingMerge,
   branches,
+  duringFetch,
   idle,
   merge,
   merged,
@@ -77,22 +78,13 @@ async function gone(checkout: string, name: string) {
 const failing = (command: string) =>
   `if (args.join(' ') === ${JSON.stringify(command)}) { process.stderr.write('fatal: injected\\n'); process.exit(128); }`;
 
-/** an `upload-pack` that touches `marker` and sleeps on the `nth` fetch from `origin`. */
-async function slowFetch(root: string, checkout: string, nth: number) {
-  const pack = join(root, 'upload-pack');
-  const count = join(root, 'fetches');
-  const marker = join(root, 'fetching');
-
-  await write(
-    pack,
-    `#!/bin/sh\nn=$(($(cat ${quote(count)} 2>/dev/null || echo 0) + 1))\necho $n > ${quote(count)}\nif [ $n -eq ${nth} ]; then touch ${quote(marker)}; sleep 30; fi\nexec git upload-pack "$@"\n`,
+const holdBaseFetch = (root: string, checkout: string) =>
+  duringFetch(
+    root,
+    checkout,
+    'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);',
+    'after-deletion',
   );
-
-  await chmod(pack, 0o755);
-  await git(checkout, 'config', 'remote.origin.uploadpack', pack);
-
-  return marker;
-}
 
 /** a hook in `checkout` named `name` that runs `body`. */
 async function hook(
@@ -681,8 +673,7 @@ test('an interrupted cleanup on the base starts again from the top, with the bas
   const { root, checkout, other, tip } = await merged();
   await merge(other, 'feat/x');
   await git(checkout, 'switch', 'main');
-  // the head branch's fetch is the first, and the fast-forward's the second
-  const marker = await slowFetch(root, checkout, 2);
+  const marker = await holdBaseFetch(root, checkout);
   const progress = await interrupt(signal, checkout, tip, marker);
   assert.deepEqual(await branches(checkout), ['main']);
   await git(checkout, 'config', '--unset', 'remote.origin.uploadpack');
@@ -1221,7 +1212,7 @@ test("an already gone branch interrupted inside the fast-forward's fetch doesn't
   await git(checkout, 'commit', '--allow-empty', '-m', 'y');
   await git(checkout, 'switch', 'main');
   await git(checkout, 'branch', '-D', 'feat/x');
-  const marker = await slowFetch(root, checkout, 1);
+  const marker = await holdBaseFetch(root, checkout);
   const progress = await interrupt(signal, checkout, tip, marker);
   await git(checkout, 'config', '--unset', 'remote.origin.uploadpack');
   await git(checkout, 'switch', 'feat/y');

@@ -202,7 +202,7 @@ export async function duringFetch(
   root: string,
   checkout: string,
   script: string,
-  onBase = false,
+  when?: 'on-main' | 'after-deletion',
 ) {
   const realGit = (await execute('/usr/bin/which', ['git'])).stdout.trim();
   const pack = join(root, 'upload-pack.cjs');
@@ -219,9 +219,11 @@ const run = (...args) => {
   if (result.status !== 0) process.exit(result.status ?? 1);
 };
 const ready = ${
-      onBase
-        ? `spawnSync(git, ['-C', ${JSON.stringify(checkout)}, 'branch', '--show-current'], { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' }).stdout.trim() === 'main'`
-        : 'true'
+      when === 'after-deletion'
+        ? `spawnSync(git, ['-C', ${JSON.stringify(checkout)}, 'show-ref', '--verify', '--quiet', 'refs/heads/feat/x']).status === 1`
+        : when === 'on-main'
+          ? `spawnSync(git, ['-C', ${JSON.stringify(checkout)}, 'branch', '--show-current'], { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' }).stdout.trim() === 'main'`
+          : 'true'
     };
 if (!existsSync(${JSON.stringify(marker)}) && ready) {
   writeFileSync(${JSON.stringify(marker)}, '');
@@ -233,6 +235,8 @@ process.exit(spawnSync(git, ['upload-pack', ...process.argv.slice(2)], { stdio: 
 
   await chmod(pack, 0o755);
   await git(checkout, 'config', 'remote.origin.uploadpack', pack);
+
+  return marker;
 }
 
 export async function pushingOnBase(
@@ -244,7 +248,7 @@ export async function pushingOnBase(
     root,
     checkout,
     `run('-C', ${JSON.stringify(other)}, 'push', '-q', 'origin', 'main');`,
-    true,
+    'after-deletion',
   );
 }
 

@@ -84,10 +84,9 @@ test('a remote branch recreated while an earlier gone branch is pruned keeps its
     root,
     ['ls-remote'],
     `
-const first = !existsSync(${JSON.stringify(probes)});
 writeFileSync(${JSON.stringify(probes)}, args.at(-1) + '\\n', { flag: 'a' });
 const listed = run(args);
-if (first) {
+if (args.at(-1) === 'refs/heads/feat/a') {
   const pushed = run(['--git-dir', ${JSON.stringify(origin)}, 'update-ref', 'refs/heads/feat/b', ${JSON.stringify(tip)}]);
   if (pushed.status !== 0) process.exit(1);
 }
@@ -99,6 +98,7 @@ process.exit(listed.status ?? 1);
   assert.ok(typeof result === 'object' && result.cleaned);
 
   assert.deepEqual((await readFile(probes, 'utf8')).trimEnd().split('\n'), [
+    'refs/heads/feat/x',
     'refs/heads/feat/a',
     'refs/heads/feat/b',
   ]);
@@ -118,6 +118,7 @@ test('a gone branch another process deletes during its check is neither reported
     ['ls-remote'],
     `
 const listed = run(args);
+if (args.at(-1) !== 'refs/heads/feat/a') process.exit(listed.status ?? 1);
 const deleted = run(['update-ref', '-d', 'refs/heads/feat/a']);
 process.exit(deleted.status === 0 ? (listed.status ?? 1) : 1);
 `,
@@ -202,6 +203,7 @@ test("a remote's failed probe keeps its other gone branches without probing them
     root,
     ['ls-remote'],
     `
+if (args.at(-1) === 'refs/heads/feat/x') process.exit(run(args).status ?? 1);
 writeFileSync(${JSON.stringify(probes)}, args.join(' ') + '\\n', { flag: 'a' });
 process.stderr.write('unreachable\\n');
 process.exit(128);

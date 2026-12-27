@@ -279,7 +279,7 @@ test('a cleanup whose base was reset after the switch leaves branches that base 
 
 test('a cleanup whose pull failed after the deletion finishes where the checkout went and names its switch', async () => {
   const { root, checkout, tip, progress } = await planned();
-  await duringFetch(root, checkout, 'process.exit(1);', true);
+  await duringFetch(root, checkout, 'process.exit(1);', 'after-deletion');
 
   await assert.rejects(
     cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
@@ -592,16 +592,9 @@ test('a resumed cleanup keeps the config and plans of a replacement that lists t
 for (const replacement of [false, true])
   test(`a resumed cleanup whose branch goes right after the read that finds its upstream still gone ${replacement ? 'keeps the config and plans of an upstream that took its name' : 'removes its config and plans'}`, async () => {
     const { root, checkout, tip, plan, progress } = await switched();
-    const fetched = join(root, 'upstream-fetched');
     const read = join(root, 'upstream-read');
     // the fetch marks the reads cleanup makes once it excludes peers
-
-    await duringFetch(
-      root,
-      checkout,
-      `writeFileSync(${JSON.stringify(fetched)}, '');`,
-      true,
-    );
+    const fetched = await duringFetch(root, checkout, '', 'on-main');
 
     const result = await withGit(
       root,
@@ -756,6 +749,38 @@ test('a resumed cleanup keeps a branch whose upstream a hook retargets while its
   assert.equal(await exists(plan), true);
 });
 
+test('a merged pr keeps its branch and plan when the remote head returns after fetch', async () => {
+  const { root, checkout, origin, tip, plan, progress } = await switched();
+  const fetched = await duringFetch(root, checkout, '', 'on-main');
+
+  const result = await cleanUpMerge(
+    checkout,
+    pullRequest(tip),
+    async () => {
+      if (await exists(fetched))
+        await git(origin, 'update-ref', 'refs/heads/feat/x', tip);
+
+      return false;
+    },
+    { progress },
+  );
+
+  assert.deepEqual(result, {
+    cleaned: false,
+    text: '#7 merged: switched to main, but feat/x is back on its remote, so it stays.',
+  });
+
+  assert.equal(await git(origin, 'rev-parse', 'feat/x'), tip);
+
+  assert.equal(
+    await git(checkout, 'branch', '-r', '--list', 'origin/feat/x'),
+    '',
+  );
+
+  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+  assert.ok(await exists(plan));
+});
+
 for (const [change, why] of [
   ['back on its remote', 'feat/x is back on its remote'],
   ['retargeted to main', 'its upstream changed'],
@@ -799,17 +824,9 @@ for (const [change, edit, why] of [
 ] as const)
   test(`a resumed cleanup keeps a branch a peer ${change} after its upstream fetch`, async () => {
     const { root, checkout, other, tip, plan, progress } = await switched();
-    const fetched = join(root, 'upstream-fetched');
     // the remote branch is back, so the fetch brings its tracking ref back with it
     await git(other, 'push', 'origin', `${tip}:refs/heads/feat/x`);
-
-    await duringFetch(
-      root,
-      checkout,
-      `writeFileSync(${JSON.stringify(fetched)}, '');`,
-      true,
-    );
-
+    const fetched = await duringFetch(root, checkout, '', 'on-main');
     // a peer turn that edits the config after the fetch and ends before cleanup excludes peers
     let edited = false;
 
@@ -898,7 +915,7 @@ test('a resumed cleanup waits when a failed fetch overlaps a switch back to the 
     root,
     checkout,
     `run('-C', ${JSON.stringify(checkout)}, 'switch', 'feat/x'); process.exit(1);`,
-    true,
+    'on-main',
   );
 
   assert.equal(
@@ -1016,7 +1033,7 @@ test('a resumed cleanup whose branch went during a failed upstream fetch removes
     root,
     checkout,
     `run('-C', ${JSON.stringify(checkout)}, 'update-ref', '-d', 'refs/heads/feat/x'); process.exit(1);`,
-    true,
+    'on-main',
   );
 
   assert.deepEqual(
@@ -1046,7 +1063,7 @@ test("a resumed cleanup's upstream fetch leaves the checkout to a turn", async (
     root,
     checkout,
     `writeFileSync(${JSON.stringify(probe)}, String(spawnSync('/usr/bin/perl', ${JSON.stringify(['-MFcntl=:flock,O_RDONLY', '-e', share, checkout])}).status));`,
-    true,
+    'on-main',
   );
 
   assert.deepEqual(
@@ -1130,7 +1147,7 @@ test('an interrupted resume leaves a branch a peer deleted during its upstream f
     root,
     checkout,
     `run('-C', ${JSON.stringify(checkout)}, 'branch', '-D', 'feat/x'); writeFileSync(${JSON.stringify(deleted)}, ''); spawnSync('/bin/sleep', ['30']);`,
-    true,
+    'on-main',
   );
 
   await interrupt(signal, checkout, tip, deleted, progress);
@@ -1275,7 +1292,7 @@ test('a worktree that takes the resumed head during a failed fetch keeps it', as
     root,
     checkout,
     `run('-C', ${JSON.stringify(checkout)}, 'worktree', 'add', ${JSON.stringify(linked)}, 'feat/x'); process.exit(1);`,
-    true,
+    'on-main',
   );
 
   assert.deepEqual(
