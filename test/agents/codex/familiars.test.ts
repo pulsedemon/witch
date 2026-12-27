@@ -1158,39 +1158,51 @@ test('a failed list read leaves the familiar unterminated and reports cleanup', 
   }
 });
 
-test('a familiar command that exits 0 while close is cleaning it up keeps the cleanup notice', async () => {
-  const f = await reportedFixture();
-  let closing: Promise<void> | undefined;
+for (const review of [false, true])
+  test(`a familiar command that exits 0 while close is cleaning it up keeps the cleanup notice${review ? ', and a runtime switch keeps its review receipt' : ''}`, async () => {
+    const root = review ? await scratch('witch-review-exit-') : undefined;
+    const f = await reportedFixture(root);
+    let closing: Promise<void> | undefined;
 
-  try {
-    await f.emit(f.started, f.output(f.marker));
-    assert.equal((await f.register()).kind, 'familiar-registered');
-    await f.list(1, f.own);
-    await writeFile(join(f.cwd, 'terminal-gone'), '');
-    await writeFile(join(f.cwd, 'hold-termination'), '');
-    closing = f.session.close();
-    await f.written('terminated.jsonl');
+    try {
+      await f.emit(f.started, f.output(f.marker));
+      f.session.commands!.switching = () => false;
 
-    await f.emit({
-      method: 'item/completed',
-      params: {
-        ...f.params,
-        item: { ...f.item, status: 'completed', exitCode: 0 },
-      },
-    });
+      assert.equal(
+        (await f.register('claude', review)).kind,
+        'familiar-registered',
+      );
 
-    await writeMarker(f.cwd, 'release-termination');
-    await closing;
-    assert.equal((await terminateRequests(f.cwd)).length, 1);
+      const staged = root && (await stageReviewReceipt(f, root));
+      await f.list(1, f.own);
+      await writeFile(join(f.cwd, 'terminal-gone'), '');
+      await writeFile(join(f.cwd, 'hold-termination'), '');
+      closing = f.session.close();
+      await f.written('terminated.jsonl');
 
-    assert.deepEqual(cleanupNotices(f.events), [
-      'Witch could not confirm cleanup of plan review: The native terminal was not found; check remaining jobs.',
-    ]);
-  } finally {
-    await writeMarker(f.cwd, 'release-termination');
-    await (closing ?? f.session.close());
-  }
-});
+      await f.emit({
+        method: 'item/completed',
+        params: {
+          ...f.params,
+          item: { ...f.item, status: 'completed', exitCode: 0 },
+        },
+      });
+
+      await writeMarker(f.cwd, 'release-termination');
+      await closing;
+      assert.equal((await terminateRequests(f.cwd)).length, 1);
+
+      assert.deepEqual(cleanupNotices(f.events), [
+        'Witch could not confirm cleanup of plan review: The native terminal was not found; check remaining jobs.',
+      ]);
+
+      if (staged)
+        assert.equal(f.familiarEvents().at(-1)!.report, staged.report);
+    } finally {
+      await writeMarker(f.cwd, 'release-termination');
+      await (closing ?? f.session.close());
+    }
+  });
 
 test('a listed brew that exits while close is listing it keeps its native result, and its record is left for the parent to read', async () => {
   const f = await reportedFixture();

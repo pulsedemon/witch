@@ -7,6 +7,7 @@ import type {
   AgentSession,
   AgentStopOptions,
   AnswerTokens,
+  BackgroundCommand,
   ExhaustedLimit,
   ReviewHold,
 } from '../agents/types.js';
@@ -372,30 +373,65 @@ export class SessionLink {
     )
       return false;
 
+    // a reviewer is reroutable once Witch has the digests of the inputs it read
+    const prepared = (item: Snapshot['subagents'][number]) =>
+      !!item.planReview && !!item.reviewDigests;
+
+    // a closed source owes no exit, so switch cleanup reports the brew unconfirmed
+    const owed = (command: BackgroundCommand) =>
+      !!command.awaitingExit &&
+      !(
+        (!session || session.closed) &&
+        this.switching?.tracks(command.id, command.startedAt)
+      );
+
     return (
       state.backgroundCommands.every((command) =>
         command.familiars?.length
           ? command.familiars.every((id) =>
-              state.subagents.some((item) => item.id === id && item.planReview),
+              state.subagents.some((item) => item.id === id && prepared(item)),
             )
-          : !command.awaitingExit,
+          : !owed(command),
       ) &&
       state.subagents.every(
         (item) =>
           item.status !== 'running' ||
-          item.planReview ||
+          prepared(item) ||
           this.ownsFamiliar(item.id),
       )
     );
   }
 
   async switchRuntime(
-    active: boolean,
+    interrupt: () => boolean,
     move: (active: boolean, idle?: WorkerContinuation) => Promise<void>,
   ) {
     const session = this.connected;
 
-    if (!session || !this.switchWork) return move(active);
+    if (!session || !this.switchWork) return move(interrupt());
+
+    let active = interrupt();
+    let restore: (() => void) | undefined;
+
+    // the interrupt can close the source and stop what it carries, so admission stays shut until the handoff
+    while (active) {
+      restore = await this.coordination?.quiesce();
+
+      if (this.canInterrupt()) break;
+
+      restore?.();
+      restore = undefined;
+      const stopped = () => this.host.closed() || this.host.cancelled();
+
+      await waitWhile(
+        this.host.subscribe,
+        () => !stopped() && !this.canInterrupt(),
+      );
+
+      if (stopped()) throw new Refusal('Model change canceled');
+
+      active = interrupt();
+    }
 
     const work = new SwitchWork(
       session,
@@ -411,10 +447,17 @@ export class SessionLink {
         active ? undefined : { continuation: 'idle', resume: () => false },
       );
     } finally {
-      if (this.switching === work) {
-        this.switching = undefined;
-        work.finish(session.closed ? 'disconnected' : 'cancelled');
-      }
+      restore?.();
+
+      if (this.switching === work) this.switching = undefined;
+
+      // the source can close on its interrupt receipt and then fail before or during disconnect
+      const closed = session.closed || this.connected !== session;
+      work.finish(closed ? 'disconnected' : 'cancelled');
+      const record = this.host.record();
+
+      if (closed && record && (await work.retain(record)))
+        await this.host.save();
     }
   }
 

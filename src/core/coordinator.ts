@@ -771,7 +771,7 @@ export class Coordinator {
       if (selection.agent === this.current().agent)
         return this.operate('starting', () => this.changeModel(selection));
 
-      return this.link.switchRuntime(interrupt(), (active, idle) =>
+      return this.link.switchRuntime(interrupt, (active, idle) =>
         active
           ? this.runtimes.reviewHandoff(selection, {
               stop: () =>

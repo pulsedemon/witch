@@ -323,6 +323,7 @@ export function clearConversationContext(
   };
 
   delete record.handoff;
+  delete record.interruptedPlans;
   delete record.lastTurn;
 }
 

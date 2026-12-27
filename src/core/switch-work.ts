@@ -55,6 +55,8 @@ async function roundRecord({ reviewInputs, reviewDigests }: Subagent) {
 export class SwitchWork {
   private readonly reviewers = new Map<string, Subagent>();
   private readonly started = new Map<string, number>();
+  private finished = false;
+  private retained = false;
   constructor(
     private readonly source: AgentSession,
     private readonly snapshot: () => Snapshot,
@@ -103,6 +105,10 @@ export class SwitchWork {
   }
 
   finish(result: 'disconnected' | 'cancelled') {
+    if (this.finished) return;
+
+    this.finished = true;
+
     if (this.source.commands) delete this.source.commands.switching;
 
     if (result === 'cancelled') return;
@@ -128,7 +134,12 @@ export class SwitchWork {
     }
   }
 
-  async retain(conversation: ConversationRecord) {
+  /** whether it added a record; only the first call does. */
+  async retain(conversation: ConversationRecord): Promise<boolean> {
+    if (this.retained) return false;
+
+    this.retained = true;
+
     const groups = Map.groupBy(
       this.reviewers.values(),
       (reviewer) => reviewer.reviewInputs?.plan ?? reviewer.id,
@@ -155,5 +166,7 @@ export class SwitchWork {
 
       (conversation.interruptedPlans ??= []).push(context);
     }
+
+    return groups.size > 0;
   }
 }

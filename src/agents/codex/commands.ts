@@ -211,8 +211,11 @@ export class CodexCommands {
           item.exitCode === 0 &&
           (!familiar.planReview || item.status === 'completed');
 
+        // a runtime switch stops the turn, not a reviewer that already finished
+        const finished = success && familiar.planReview && !!this.switching;
+
         familiar.end(
-          stopped ? 'stopped' : success ? 'completed' : 'failed',
+          stopped && !finished ? 'stopped' : success ? 'completed' : 'failed',
           failure,
         );
       }

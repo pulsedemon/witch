@@ -178,6 +178,7 @@ async function register(
   emit: (e: AgentEvent) => void,
   round: string,
   filename = 'plan.md',
+  prepared = true,
 ) {
   const directory = await reviewDirectory(project);
   const plan = join(directory.path, filename);
@@ -201,20 +202,24 @@ async function register(
     { cwd: directory.path, identity: directory.identity, scratch: root },
   );
 
-  familiar.report({
-    kind: 'familiar-update',
-    run,
-    sequence: 0,
-    progress: {
-      status: 'running',
-      reviewDigests: {
-        planSha256: createHash('sha256').update('the draft').digest('hex'),
-        briefSha256: createHash('sha256').update(notes).digest('hex'),
+  // the wrapper reads its inputs after admission, so their digests arrive on a later update
+  const prepare = () =>
+    familiar.report({
+      kind: 'familiar-update',
+      run,
+      sequence: 0,
+      progress: {
+        status: 'running',
+        reviewDigests: {
+          planSha256: createHash('sha256').update('the draft').digest('hex'),
+          briefSha256: createHash('sha256').update(notes).digest('hex'),
+        },
       },
-    },
-  });
+    });
 
-  return { run, plan, brief, subagent: familiar.subagent };
+  if (prepared) prepare();
+
+  return { run, plan, brief, prepare, subagent: familiar.subagent };
 }
 
 const header =
@@ -243,7 +248,7 @@ test('admission unblocks a choice during a turn and the destination reruns only 
 
   const destination = (b.gate = new TurnGate());
 
-  const { plan, brief, run } = await register(
+  const { plan, brief, run, prepare } = await register(
     root,
     project,
     (event) => {
@@ -251,8 +256,14 @@ test('admission unblocks a choice during a turn and the destination reruns only 
       pending = false;
     },
     header,
+    'plan.md',
+    false,
   );
 
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(b.inputs.length, 0);
+  assert.equal(a.stops.length, 0);
+  prepare();
   await within(destination.entered, 3000, 'review continuation');
   const context = b.inputs[0]!.context!;
 
@@ -496,4 +507,116 @@ test('queued input carries the interrupted round instead of an automatic continu
   );
 
   assert.ok(b.inputs[0]!.context!.includes(header));
+});
+
+test('/clear discards an interrupted round', async (t) => {
+  const { coordinator: c, a, b, root, project } = await unitFixture();
+  t.onTestFinished(() => c.close());
+  await c.send('review');
+  await register(root, project, a.sessions[0]!.options.onEvent, header);
+  await c.selectModel(choice);
+  await c.clear();
+  await c.send('next');
+  assert.ok(!b.inputs.at(-1)?.context?.includes(header));
+});
+
+test('a source close that fails after stopping the reviewer keeps its round', async (t) => {
+  const { coordinator: c, a, root, project } = await unitFixture();
+  t.onTestFinished(() => c.close());
+  await c.send('review');
+  await register(root, project, a.sessions[0]!.options.onEvent, header);
+  a.failClose = true;
+
+  try {
+    await assert.rejects(c.selectModel(choice), /Close failed/);
+  } finally {
+    a.failClose = false;
+  }
+
+  await c.send('resume');
+  assert.ok(a.inputs.at(-1)?.context?.includes(header));
+});
+
+test('a brew owing its exit when the source closes on its interrupt does not hold the switch', async (t) => {
+  const { coordinator: c, a, b } = await unitFixture();
+  t.onTestFinished(() => c.close());
+
+  const {
+    session,
+    options: { onEvent },
+  } = a.sessions[0]!;
+
+  const gate = (a.gate = new TurnGate());
+  const sending = c.send('keep working');
+  await gate.entered;
+  onEvent({ type: 'command', command: timer });
+  const interrupt = session.interrupt.bind(session);
+
+  session.interrupt = async (stop) => {
+    onEvent({ type: 'command', command: { ...timer, awaitingExit: true } });
+    await interrupt(stop);
+    // Claude closes a switching session on an interrupt receipt that needs one
+    await session.close();
+    onEvent({ type: 'closed' });
+  };
+
+  await within(
+    Promise.all([sending, c.selectModel(choice)]),
+    3000,
+    'switch past the owed exit',
+  );
+
+  assert.equal(c.snapshot.conversation?.agent, 'b');
+  assert.match(b.inputs[0]?.context ?? '', /keep working/);
+
+  assert.ok(
+    c.snapshot.items.some(
+      (i) => i.title === 'Brew shutdown unconfirmed  wait for build',
+    ),
+  );
+});
+
+test('an ordinary familiar admitted before the interrupt drain keeps the turn running', async (t) => {
+  const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+  const { coordinator: c, coordination, a } = await f.start();
+
+  const {
+    session,
+    options: { onEvent },
+  } = a.sessions[0]!;
+
+  const gate = (a.gate = new TurnGate());
+  const sending = c.send('keep working');
+  await gate.entered;
+  onEvent({ type: 'command', command: timer });
+  const worker = { id: 'late', name: 'ordinary', kind: 'task' };
+  const reopened = Promise.withResolvers<void>();
+  const drain = coordination.quiesce.bind(coordination);
+
+  vi.spyOn(coordination, 'quiesce').mockImplementationOnce(async () => {
+    const restore = await drain();
+    onEvent({ type: 'subagent', subagent: { ...worker, status: 'running' } });
+    onEvent({ type: 'command', command: { ...timer, familiars: [worker.id] } });
+
+    return () => {
+      restore();
+      reopened.resolve();
+    };
+  });
+
+  const switching = c.selectModel(choice);
+  await within(reopened.promise, 3000, 'source reporting reopened');
+  assert.equal(a.stops.length, 0);
+  assert.equal(c.snapshot.phase, 'running');
+  onEvent({ type: 'subagent', subagent: { ...worker, status: 'completed' } });
+
+  onEvent({
+    type: 'command',
+    command: { ...timer, familiars: [worker.id], status: 'completed' },
+  });
+
+  await within(Promise.all([sending, switching]), 3000, 'switch after worker');
+  assert.equal((await gate.result).status, 'interrupted');
+  assert.equal(c.snapshot.conversation?.agent, 'b');
+  assert.equal(session.closed, true);
 });
