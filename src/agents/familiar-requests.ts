@@ -190,6 +190,11 @@ export class FamiliarRun {
       status: 'running',
       tools: 0,
       ...(this.planReview && { planReview: true }),
+      ...(this.planReview &&
+        reviewScope &&
+        action.reviewInputs && {
+          reviewInputs: { ...action.reviewInputs, scope: reviewScope },
+        }),
       ...(parent ? { parent } : {}),
     };
 

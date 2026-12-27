@@ -72,6 +72,16 @@ export class CodexCommands {
     return [...this.entries.values()].some((entry) => !entry.done);
   }
   private readonly entries = new Map<string, Command>();
+  switching?: (id: string, startedAt: number) => boolean;
+  get blocksSwitch(): boolean {
+    return [...this.entries.values()].some(
+      (entry) =>
+        !entry.done &&
+        ((!entry.command && !entry.familiars.length) ||
+          entry.familiars.some((slot) => !slot.familiar?.planReview)),
+    );
+  }
+
   private stopped = false;
   private closing = false;
   private finalizing?: ReturnType<typeof pendingFamiliarVerifications>;
@@ -340,6 +350,8 @@ export class CodexCommands {
       const familiars = admitted(entry.familiars);
 
       for (const familiar of familiars) familiar.end('stopped');
+
+      if (!entry.done && this.switching?.(key, entry.startedAt)) continue;
 
       if (!entry.done) this.publish(entry, 'stopped');
 

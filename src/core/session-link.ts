@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { errorMessage, Refusal } from '../errors.js';
+import { aborted, errorMessage, Refusal } from '../errors.js';
 import { FamiliarCleanup } from '../agents/familiar-process.js';
 import { NativeStopTimeout } from '../agents/shutdown.js';
 import type {
@@ -15,11 +15,12 @@ import type { Workspace } from '../memory/workspace.js';
 import { nativeProcessKeys, processReports } from '../persistence/process.js';
 import type { ConversationStore, StateStore } from '../persistence/store.js';
 import type { Activity } from './activity.js';
-import { stoppedActivity } from './background-activity.js';
+import { SwitchWork } from './switch-work.js';
+import type { WorkerContinuation } from './handoff.js';
+import { brews, stoppedActivity } from './background-activity.js';
 import { interruptedFamiliarContext } from './handoff.js';
 import type { Coordinator } from './coordinator.js';
 import type { SessionCoordination } from './coordination/coordination.js';
-import { sessionWorking } from './coordination/coordination-state.js';
 import type { JobWatch } from './jobs/jobs.js';
 import {
   modelEffort,
@@ -30,6 +31,7 @@ import { agentLabel, type Snapshot } from './snapshot.js';
 import { castRow } from './spells.js';
 import {
   agentDisplay,
+  agentWorking,
   clearConversationContext,
   recordCompaction,
   recordSession,
@@ -71,6 +73,8 @@ interface LinkHost {
 
   cancelled(): boolean;
 
+  closed(): boolean;
+
   exhausted(session: AgentSession, limit?: ExhaustedLimit): void;
 
   /** a run Claude Code started with no turn open ended, reported before `nativeRunning` goes false. */
@@ -107,6 +111,7 @@ interface LinkHost {
 /** the open conversation's native session: connecting it, closing it and taking in its events. */
 export class SessionLink {
   private connected?: AgentSession;
+  private switching?: SwitchWork;
   private unconfirmed?: Error;
   private connection?: object;
   private disconnecting = false;
@@ -329,16 +334,88 @@ export class SessionLink {
     this.host.publish({ conversation, native: session.info });
   }
 
-  onlyOwnedFamiliarsWorking(): boolean {
+  async refreshModels(refresh: { cancelled: boolean }) {
+    const { cwd, agent } = this.host.conversation();
+
+    try {
+      const models = await this.catalog.read(cwd, this.live(agent), {
+        refresh: true,
+      });
+
+      if (!refresh.cancelled)
+        this.host.publish({ models, latest: this.catalog.latest });
+    } catch (error) {
+      if (!refresh.cancelled || this.host.closed() || !aborted(error))
+        throw error;
+    }
+  }
+
+  get switchWork(): boolean {
     const state = this.host.snapshot();
 
     return (
-      !this.session?.backgroundActive &&
-      !state.backgroundCommands.length &&
-      state.subagents.every(
-        (item) => item.status !== 'running' || this.ownsFamiliar(item.id),
+      !!brews(state).length ||
+      state.subagents.some(
+        (item) => item.planReview && item.status === 'running',
       )
     );
+  }
+
+  canInterrupt(): boolean {
+    const state = this.host.snapshot();
+    const session = this.session;
+
+    if (
+      session &&
+      !session.closed &&
+      (session.switchBlocked ?? session.backgroundActive)
+    )
+      return false;
+
+    return (
+      state.backgroundCommands.every((command) =>
+        command.familiars?.length
+          ? command.familiars.every((id) =>
+              state.subagents.some((item) => item.id === id && item.planReview),
+            )
+          : !command.awaitingExit,
+      ) &&
+      state.subagents.every(
+        (item) =>
+          item.status !== 'running' ||
+          item.planReview ||
+          this.ownsFamiliar(item.id),
+      )
+    );
+  }
+
+  async switchRuntime(
+    active: boolean,
+    move: (active: boolean, idle?: WorkerContinuation) => Promise<void>,
+  ) {
+    const session = this.connected;
+
+    if (!session || !this.switchWork) return move(active);
+
+    const work = new SwitchWork(
+      session,
+      this.host.snapshot,
+      this.host.output.background,
+    );
+
+    this.switching = work;
+
+    try {
+      await move(
+        active,
+        active ? undefined : { continuation: 'idle', resume: () => false },
+      );
+    } finally {
+      if (this.switching === work) {
+        this.switching = undefined;
+        work.finish(session.closed ? 'unknown' : 'cancelled');
+      }
+    }
   }
 
   /** whether the running session takes the choice during its turn. */
@@ -361,12 +438,9 @@ export class SessionLink {
 
     if (selection.agent !== state.conversation?.agent)
       return (
-        (!session || session.closed || !session.backgroundActive) &&
-        !state.backgroundCommands.length &&
-        !sessionWorking({
-          ...state,
-          subagents: state.subagents.filter(({ id }) => !this.ownsFamiliar(id)),
-        })
+        this.canInterrupt() &&
+        !agentWorking(state.phase) &&
+        !state.nativeRunning
       );
 
     return (
@@ -615,6 +689,8 @@ export class SessionLink {
 
       this.stopWatchingBackground = session.onBackgroundSettled?.(() => {
         this.observeCheckout();
+
+        if (this.host.snapshot().pendingModel) this.host.publish({});
       });
 
       const granted = scope;
@@ -743,6 +819,8 @@ export class SessionLink {
 
     const conversationId = this.host.record()?.id;
     const session = this.connected;
+    const work = this.switching;
+    work?.capture();
 
     // plan reviews stay while the old connection closes, since its native exit can still fail one
     const reviews = new Set(
@@ -792,17 +870,30 @@ export class SessionLink {
 
       const record = this.host.record();
 
+      if (work) {
+        work.finish('closed');
+        this.switching = undefined;
+
+        if (record?.handoff && !record.handoff.activated)
+          await work.retain(record.handoff);
+      }
+
       if (!session || !record) return;
 
       delete record.process;
       await this.host.save();
     } finally {
+      if (work && this.switching === work) {
+        this.switching = undefined;
+        work.finish('unknown');
+      }
+
       this.disconnecting = false;
       this.checkout.observe(undefined);
       this.connection = undefined;
       await Promise.all(this.answerUsage);
 
-      if (reviews.size) this.ended();
+      if (reviews.size) this.ended(this.ownsFamiliar, work);
 
       this.host.publish({
         subagents: this.host
@@ -875,6 +966,7 @@ export class SessionLink {
 
   private ended(
     keep = this.ownsFamiliar,
+    work = this.switching,
   ): Pick<
     Snapshot,
     | 'native'
@@ -885,14 +977,22 @@ export class SessionLink {
   > {
     this.settleRunOwnership();
     this.turnOwnedRun = false;
-    const events = stoppedActivity(this.host.snapshot(), keep);
+
+    const events = stoppedActivity(this.host.snapshot(), keep).filter(
+      (event) =>
+        event.type !== 'command' ||
+        !work?.tracks(event.command.id, event.command.startedAt),
+    );
+
     const record = this.host.record();
     const handoff = record?.handoff;
 
     if (handoff && !handoff.activated && handoff.from === record?.agent) {
       const context = interruptedFamiliarContext(
         events.flatMap((event) =>
-          event.type === 'subagent' ? [event.subagent] : [],
+          event.type === 'subagent' && !(work && event.subagent.planReview)
+            ? [event.subagent]
+            : [],
         ),
       );
 
@@ -945,6 +1045,7 @@ export class SessionLink {
       if (this.connected)
         this.checkout.retainUntil(this.connected.checkoutStopped);
 
+      this.switching?.capture();
       const ended = this.ended();
 
       host.publish({
@@ -985,7 +1086,8 @@ export class SessionLink {
     } else if (event.type === 'command') {
       if (event.command.status === 'running') this.independentWrites++;
 
-      if (this.live(agent)) host.output.background(event, conversation.cwd);
+      if (!this.switching?.receive(event.command) && this.live(agent))
+        host.output.background(event, conversation.cwd);
     } else if (event.type === 'running') {
       const live = this.live(agent);
 

@@ -66,10 +66,8 @@ test('an opencode usage write failure preserves the settled review receipt', asy
 
 for (const runtime of ['claude', 'codex', 'opencode', 'local'] as const) {
   test(`${runtime} reviews the frozen draft with read-only settings and reports validated findings`, async (t) => {
-    const { checkout, outcome, receipt, stdout, root } = await launch(
-      t,
-      runtime,
-    );
+    const { checkout, outcome, receipt, stdout, root, reviewInputs } =
+      await launch(t, runtime);
 
     assert.deepEqual(await outcome(0), {
       planSha256,
@@ -77,6 +75,11 @@ for (const runtime of ['claude', 'codex', 'opencode', 'local'] as const) {
       model: model[runtime],
       status: 'completed',
       findings: [finding],
+    });
+
+    assert.partialDeepStrictEqual(reviewInputs(), {
+      plan: join(root, 'plan.md'),
+      brief: join(root, 'brief.md'),
     });
 
     const terminal = stdout()

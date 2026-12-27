@@ -354,7 +354,7 @@ export async function runCodexFamiliar(
       name,
       'codex',
       () => stopped,
-      !!review,
+      review?.inputs,
       !lean && !readOnlyReview,
     );
 

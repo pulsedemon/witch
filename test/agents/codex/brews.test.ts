@@ -85,6 +85,7 @@ test('Codex commands become brews only after their originating turn ends, timed 
 
     assert.equal((await within(first, 2000, 'first turn')).status, 'completed');
     await f.written('list-1.json');
+    assert.equal(f.session.switchBlocked, true);
     const second = f.session.send('second');
     await f.written('turn-2.json');
     await f.emit(turnFrame('turn-2'));
@@ -98,6 +99,7 @@ test('Codex commands become brews only after their originating turn ends, timed 
     assert.deepEqual(f.commands(), []);
     await f.reply(2, { result: terminals(['long', 'run the long command']) });
     await f.reply(1, { result: terminals(['long', 'run the long command']) });
+    assert.equal(f.session.switchBlocked, false);
 
     assert.deepEqual(f.commands(), [
       {

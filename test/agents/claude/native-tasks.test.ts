@@ -34,6 +34,47 @@ function shellCommands() {
   return { commands, events, receive };
 }
 
+test('a switch keeps a listed brew open for a native failure buffered behind shutdown', async () => {
+  const { commands, receive, events } = shellCommands();
+
+  receive({
+    subtype: 'background_tasks_changed',
+    tasks: [
+      {
+        task_id: 'review',
+        run_id: '2',
+        task_type: 'local_bash',
+        description: 'build',
+      },
+    ],
+  });
+
+  const command = events.find((e) => e.type === 'command')!.command;
+  assert.equal(commands.blocksSwitch, false);
+
+  commands.switching = (id, startedAt) =>
+    id === command.id && startedAt === command.startedAt;
+
+  await commands.stop();
+
+  receive({
+    subtype: 'task_updated',
+    task_id: 'review',
+    run_id: '2',
+    patch: { status: 'failed', error: 'build failed' },
+  });
+
+  assert.deepEqual(
+    events
+      .filter((e) => e.type === 'command')
+      .map((e) => [e.command.status, e.command.error]),
+    [
+      ['running', undefined],
+      ['failed', 'build failed'],
+    ],
+  );
+});
+
 for (const order of ['before', 'after', 'missing after']) {
   test(`brew exit notification ${order} list removal`, () => {
     const { commands, receive, events } = shellCommands();

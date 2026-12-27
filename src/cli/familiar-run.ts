@@ -564,7 +564,7 @@ export async function registerFamiliar(
   name: string,
   runtime: Extract<FamiliarAction, { kind: 'familiar-register' }>['runtime'],
   stopped: () => boolean,
-  planReview = false,
+  reviewInputs?: PlanReview['inputs'],
   warningScope = false,
 ) {
   const marker = familiarMarker({
@@ -617,7 +617,7 @@ export async function registerFamiliar(
           name,
           runtime,
           pid: process.pid,
-          ...(planReview && { planReview: true as const }),
+          ...(reviewInputs && { planReview: true as const, reviewInputs }),
           ...(warningScope && {
             warningScope: true as const,
             warningCwd: process.cwd(),

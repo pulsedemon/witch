@@ -1,3 +1,6 @@
+import { waitWhile } from '../snapshot.js';
+import type { SwitchHost } from '../switch-host.js';
+
 /** the saved transcript rows of one accepted `/model` choice: its acceptance, then the first outcome, so each choice ends once. */
 export class ChoiceRecord {
   private state: 'new' | 'accepted' | 'settled' = 'new';
@@ -46,4 +49,53 @@ export class ChoiceRecord {
     this.state = 'settled';
     this.saved = this.notice(text);
   }
+}
+
+export async function waitForWork(
+  host: SwitchHost,
+  record: ChoiceRecord | undefined,
+  work: (Promise<unknown> | undefined)[],
+  current: () => boolean,
+  ready: () => boolean,
+  interrupt?: () => boolean,
+): Promise<boolean> {
+  const settled = Promise.allSettled(work);
+
+  while (interrupt && current()) {
+    const eligible = Promise.withResolvers<void>();
+
+    const check = () => {
+      if (current() && interrupt()) eligible.resolve();
+    };
+
+    // registration publishes the familiar before filling the command slot
+    const unsubscribe = host.subscribe(() => queueMicrotask(check));
+
+    try {
+      check();
+
+      if (await Promise.race([settled, eligible.promise])) break;
+
+      if (current() && interrupt()) return true;
+    } finally {
+      unsubscribe();
+    }
+  }
+
+  if ((await settled).some(({ status }) => status === 'rejected')) {
+    record?.canceled('the work it waited for failed');
+
+    return false;
+  }
+
+  await waitWhile(host.subscribe, () => current() && !ready());
+
+  if (!current() && !host.closed())
+    record?.canceled(
+      host.halted()
+        ? 'the work it waited for failed'
+        : 'the work it waited for stopped',
+    );
+
+  return current();
 }

@@ -12,8 +12,6 @@ import { content, readImages, userMessage } from './content.js';
 import type { MessageRole } from './content.js';
 import { InputWrites, pushInitialInput } from './initial-input.js';
 import { ownsCalls, toolGuards } from './review-hold.js';
-import { spawn } from 'node:child_process';
-import { nativeLaunch } from '../native-launch.js';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { AbortError, query } from '@anthropic-ai/claude-agent-sdk';
@@ -36,6 +34,7 @@ import { ClaudeCompaction } from './compaction.js';
 import { ClaudeModes } from './permission-mode.js';
 import { ClaudeContext } from './context.js';
 import {
+  launch,
   promptless,
   reloadBundled,
   sideQuery,
@@ -76,16 +75,6 @@ import type {
   UserResponse,
   SendOptions,
 } from '../types.js';
-
-const launch: ClaudeLaunch = (options) =>
-  nativeLaunch(options.command, (command) =>
-    spawn(command, options.args, {
-      cwd: options.cwd,
-      env: options.env,
-      signal: options.signal,
-      stdio: 'pipe',
-    }),
-  );
 
 const effortLevel = z.enum(['low', 'medium', 'high', 'xhigh', 'max']);
 
@@ -191,7 +180,7 @@ class ClaudeSession implements AgentSession {
   private readonly context: ClaudeContext;
   readonly restoreCompactionContext?: AgentSession['restoreCompactionContext'];
   private readonly userShell: ClaudeShell;
-  private readonly commands: ClaudeCommands;
+  readonly commands: ClaudeCommands;
   private readonly projection: ClaudeProjection;
   private connected = false;
   private messageLifecycle = false;
@@ -423,6 +412,14 @@ class ClaudeSession implements AgentSession {
 
   get shellRunning(): boolean {
     return this.userShell.running;
+  }
+
+  get switchBlocked(): boolean {
+    return (
+      this.backgroundActive ||
+      this.commands.blocksSwitch ||
+      !!this.turn?.shellReply
+    );
   }
 
   get commandActive(): boolean {
@@ -732,6 +729,7 @@ class ClaudeSession implements AgentSession {
 
     options.onWrite?.();
     turn.held = true;
+    turn.shellReply = true;
     void this.reply(turn, command, prompt);
 
     return true;

@@ -45,6 +45,9 @@ const handoffState = z.object({
   from: z.string(),
   to: z.string(),
   summary: z.string().optional(),
+  interruptedPlans: z
+    .array(z.object({ plan: z.string(), context: z.string() }))
+    .optional(),
   activated: z.boolean(),
   summaryRows: z
     .array(

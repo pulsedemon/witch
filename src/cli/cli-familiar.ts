@@ -255,7 +255,7 @@ export async function runClaudeFamiliar(
       name,
       'claude',
       () => !!stopped,
-      !!review,
+      review?.inputs,
       !lean && !review,
     );
 

@@ -60,6 +60,7 @@ export const familiarActionSchema = z.discriminatedUnion('kind', [
     /** the wrapper's runtime, since either runtime's session can launch either wrapper. */
     runtime: familiarRuntimeSchema,
     planReview: z.literal(true).optional(),
+    reviewInputs: z.object({ plan: z.string(), brief: z.string() }).optional(),
     warningScope: z.literal(true).optional(),
     warningCwd: z.string().optional(),
     /** the wrapper's pid, so a pending registration can tell a stdout redirected away from the native command's output. */

@@ -6,7 +6,8 @@ import type {
   SDKUserMessage,
   SpawnOptions,
 } from '@anthropic-ai/claude-agent-sdk';
-import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { nativeLaunch } from '../native-launch.js';
 import { InputQueue } from '../input-queue.js';
 import { errorMessage } from '../../errors.js';
 import { watchChild, withTail, type ChildExit } from '../stderr.js';
@@ -15,6 +16,16 @@ import type { ModelDiscoveryOptions } from '../types.js';
 export type ClaudeLaunch = (
   options: SpawnOptions,
 ) => ChildProcessWithoutNullStreams;
+
+export const launch: ClaudeLaunch = (options) =>
+  nativeLaunch(options.command, (command) =>
+    spawn(command, options.args, {
+      cwd: options.cwd,
+      env: options.env,
+      signal: options.signal,
+      stdio: 'pipe',
+    }),
+  );
 
 /** a side query reads native state without a session record, hooks or MCP servers. */
 export const promptless = {

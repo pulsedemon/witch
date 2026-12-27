@@ -18,7 +18,7 @@ import {
 } from './snapshot.js';
 import { randomUUID } from 'node:crypto';
 import type { AgentRegistration } from '../agents/registry.js';
-import { aborted, errorMessage, failureOf, Refusal } from '../errors.js';
+import { errorMessage, failureOf, Refusal } from '../errors.js';
 import { joinStops, NativeStop, stopDeadline } from '../agents/shutdown.js';
 import type { AgentStopOptions, UserResponse } from '../agents/types.js';
 import { noticeText, type Memory, type MemoryScope } from '../memory/memory.js';
@@ -717,18 +717,7 @@ export class Coordinator {
     try {
       await this.operate('starting', async () => {
         this.modelRefresh = refresh;
-        const { cwd, agent } = this.current();
-
-        try {
-          const models = await this.catalog.read(cwd, this.link.live(agent), {
-            refresh: true,
-          });
-
-          if (!refresh.cancelled)
-            this.publish({ models, latest: this.catalog.latest });
-        } catch (error) {
-          if (!refresh.cancelled || this.closed || !aborted(error)) throw error;
-        }
+        await this.link.refreshModels(refresh);
       });
 
       return !refresh.cancelled;
@@ -755,38 +744,49 @@ export class Coordinator {
   }
 
   private async route(selection: ModelSelection): Promise<void> {
-    if (
-      selection.agent !== this.current().agent &&
-      this.link.onlyOwnedFamiliarsWorking() &&
+    const cross = selection.agent !== this.current().agent;
+
+    const interrupt = () =>
+      !this.pendingStops.size &&
+      this.link.canInterrupt() &&
       (this.fileReviews.busy ||
         this.delivery.pausedReport ||
-        this.familiarLaunches?.running ||
-        (this.snapshot.phase === 'running' && this.turns.turnOpen))
-    )
-      return this.runtimes.reviewHandoff(selection, {
-        stop: () => this.stopCurrent(this.fileReviews.prepareStop({}, true)),
-        reviewing: this.fileReviews.active,
-        settling: this.link.settlement.reached(this.task),
-        release: this.holdPromptDelivery(),
-        ready: () => this.released(selection),
-        resume: () =>
-          !this.delivery.automaticHeld && !this.snapshot.queue.length,
-      });
+        !!this.familiarLaunches?.running ||
+        (this.snapshot.phase === 'running' && this.turns.turnOpen));
 
     if (
+      cross ||
       !this.link.takesModel(selection) ||
       this.snapshot.sourceReserved ||
-      this.pendingStops.size > 0
+      this.pendingStops.size
     ) {
-      if (!(await this.released(selection)))
+      const wake = () => this.link.switchWork && interrupt();
+
+      if (
+        !(cross && interrupt()) &&
+        !(await this.released(selection, cross ? wake : undefined))
+      )
         throw new Refusal('Model change canceled');
 
-      if (selection.agent !== this.current().agent)
-        return this.operate('switching', () =>
-          this.runtimes.handoff(selection),
-        );
+      if (selection.agent === this.current().agent)
+        return this.operate('starting', () => this.changeModel(selection));
 
-      return this.operate('starting', () => this.changeModel(selection));
+      return this.link.switchRuntime(interrupt(), (active, idle) =>
+        active
+          ? this.runtimes.reviewHandoff(selection, {
+              stop: () =>
+                this.stopCurrent(this.fileReviews.prepareStop({}, true)),
+              reviewing: this.fileReviews.active,
+              settling: this.link.settlement.reached(this.task),
+              release: this.holdPromptDelivery(),
+              ready: () => this.released(selection),
+              resume: () =>
+                !this.delivery.automaticHeld && !this.snapshot.queue.length,
+            })
+          : this.operate('switching', () =>
+              this.runtimes.handoff(selection, undefined, idle),
+            ),
+      );
     }
 
     this.changingModel = this.changeModel(selection);
@@ -802,7 +802,10 @@ export class Coordinator {
     }
   }
 
-  private released(pending?: ModelSelection): Promise<boolean> {
+  private released(
+    pending?: ModelSelection,
+    interrupt?: () => boolean,
+  ): Promise<boolean> {
     const { operations, stops } = this;
 
     return this.runtimes.released(
@@ -815,6 +818,7 @@ export class Coordinator {
         this.operations === operations &&
         this.stops === stops &&
         !this.halted(),
+      interrupt,
     );
   }
 

@@ -194,7 +194,6 @@ export class CodexSession implements AgentSession {
   usage: Usage = {};
   initialUsage?: Promise<void>;
   closed = false;
-  /** a turn ends at its own `turn/completed`, which no familiar holds back. */
   readonly replied = false;
   private reviewed?: ReviewTurn;
   private turn?: Turn;
@@ -214,7 +213,7 @@ export class CodexSession implements AgentSession {
   /** model and effort retain Codex settings across reroutes; Witch's requested window survives failed reloads. */
   private native: CodexSelection = { model: '' };
   private readonly malformed = new Set<string>();
-  private readonly commands: CodexCommands;
+  readonly commands: CodexCommands;
   private readonly familiars: CodexFamiliars;
   private spellIndex: { name: string; path: string }[] = [];
   private castIndex = new Map<string, string>();
@@ -399,10 +398,7 @@ export class CodexSession implements AgentSession {
     );
   }
 
-  /**
-   * Codex can't clear its thread's effort, so `null` only stops requesting one. during an eligible turn the choice
-   * reaches the turn's next model request, then the thread's settings for later turns; a refusal changes neither.
-   */
+  /** Codex can't clear its thread's effort, so `null` only stops requesting one. */
   async selectModel(
     model: string,
     effort?: string | null,
@@ -583,6 +579,10 @@ export class CodexSession implements AgentSession {
 
   get shellRunning(): boolean {
     return this.turn?.command !== undefined;
+  }
+
+  get switchBlocked(): boolean {
+    return this.commands.blocksSwitch || this.familiars.active;
   }
 
   get backgroundActive(): boolean {

@@ -13,8 +13,7 @@ import { reviewRoot } from '../core/review/review-checks.js';
 import {
   insideDirectory,
   interruptibleRead,
-  openReviewFile,
-  readBytes,
+  readPlanInput,
   receiptFile,
   reviewDirectory,
   verifyReviewReceipt,
@@ -35,30 +34,6 @@ import { openWithoutSymlinks } from '../persistence/open-file.js';
 const digest = (bytes: Buffer) =>
   createHash('sha256').update(bytes).digest('hex');
 
-const inputLimit = 2 * 1024 * 1024;
-
-async function readInput(
-  path: string,
-  roots: readonly string[],
-  control: string,
-) {
-  const { file, size } = await openReviewFile(path, roots, control);
-
-  try {
-    if (size > inputLimit)
-      throw new Error(`Plan review inputs must fit within 2 MiB: ${path}`);
-
-    const bytes = await readBytes(file, size + 1);
-
-    if (bytes.length > size)
-      throw new Error(`Plan review input grew while being read: ${path}`);
-
-    return bytes;
-  } finally {
-    await file.close();
-  }
-}
-
 export function createPlanReview(
   runtime: FamiliarRuntime,
   input: { plan: string; brief: string; model: string },
@@ -76,6 +51,7 @@ export function createPlanReview(
   const file = basename(input.plan);
 
   return {
+    inputs: { plan: input.plan, brief: input.brief },
     async openReport(
       path: string,
       scope: ReviewScope | undefined,
@@ -139,7 +115,9 @@ export function createPlanReview(
         const admitted = directory!;
         await admitted.verify();
 
-        if (digest(await readInput(input.plan, roots, control)) !== planSha256)
+        if (
+          digest(await readPlanInput(input.plan, roots, control)) !== planSha256
+        )
           return 'The plan draft changed during review.';
 
         await admitted.verify();
@@ -233,14 +211,14 @@ export function createPlanReview(
     roots = [cwd, scratch];
 
     const draft = await interruptibleRead(
-      () => readInput(input.plan, roots, control),
+      () => readPlanInput(input.plan, roots, control),
       signal,
     );
 
     planSha256 = digest(draft);
 
     const context = await interruptibleRead(
-      () => readInput(input.brief, roots, control),
+      () => readPlanInput(input.brief, roots, control),
       signal,
     );
 

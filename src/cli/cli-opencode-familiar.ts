@@ -231,7 +231,7 @@ function providerFamiliar(provider: FamiliarProvider) {
         name,
         provider.runtime,
         () => stopped,
-        !!review,
+        review?.inputs,
       );
 
       registered = true;

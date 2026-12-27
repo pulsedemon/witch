@@ -77,6 +77,16 @@ const taskOutput = z.object({ output: z.string() });
 /** native task membership owns the brew, including while the familiars it reports run. */
 export class ClaudeCommands {
   private readonly entries = new Map<string, Command>();
+  switching?: (id: string, startedAt: number) => boolean;
+  get blocksSwitch(): boolean {
+    return [...this.entries.values()].some(
+      (entry) =>
+        entry.background &&
+        entry.status === 'running' &&
+        entry.familiars.some((slot) => !slot.familiar?.planReview),
+    );
+  }
+
   private stopped = false;
   private closing = false;
   private finalizing?: ReturnType<typeof pendingFamiliarVerifications>;
@@ -110,7 +120,7 @@ export class ClaudeCommands {
     if (message.type !== 'system' || message.session_id !== this.session())
       return;
 
-    // after stop only task records apply, to the ended plan reviews stop keeps
+    // buffered exits still settle switching brews and can overturn a plan review
     if (
       this.stopped &&
       message.subtype !== 'task_updated' &&
@@ -535,7 +545,13 @@ export class ClaudeCommands {
       ),
     );
 
-    for (const entry of this.entries.values()) this.end(entry, 'stopped');
+    for (const entry of this.entries.values()) {
+      if (this.switching?.(entry.id, entry.startedAt)) {
+        clearTimeout(entry.exitWait?.timer);
+        clearTimeout(entry.unlisted);
+        reviews.add(entry);
+      } else this.end(entry, 'stopped');
+    }
 
     // an ended plan review stays until the stream closes, since a buffered record can still contradict its exit
     for (const [id, entry] of this.entries)
