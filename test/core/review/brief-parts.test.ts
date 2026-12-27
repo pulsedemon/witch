@@ -154,3 +154,34 @@ test('each brief of a split round gets its own file and one reviewer per route',
     ],
   );
 });
+
+test('the earlier requests section joins the briefs only when each still fits, and never changes the split', () => {
+  const earlier = 'E'.repeat(200);
+  const withSection = { ...input, earlier };
+
+  // fits whole, even with the section
+  assert.ok(
+    briefParts(withSection, copied).every((text) => text.includes(earlier)),
+  );
+
+  assert.equal(briefParts(withSection, copied).length, 1);
+  // the whole brief is over the limit and a split fits only without the section
+  const whole = Buffer.byteLength(brief(input));
+  const bare = briefParts(input, copied, whole - 1);
+  assert.ok(bare.length > 1);
+  const widest = Math.max(...bare.map((text) => Buffer.byteLength(text)));
+  assert.deepEqual(briefParts(withSection, copied, widest), bare);
+  // the split still fits with the section: every brief carries it
+  const room = briefParts(withSection, copied, widest + 300);
+  assert.equal(room.length, bare.length);
+  assert.ok(room.every((text) => text.includes(earlier)));
+});
+
+test('a round that fits whole without the section stays whole when the section would not fit', () => {
+  const whole = Buffer.byteLength(brief(input));
+
+  assert.deepEqual(
+    briefParts({ ...input, earlier: 'E'.repeat(5_000) }, copied, whole + 100),
+    [brief(input)],
+  );
+});

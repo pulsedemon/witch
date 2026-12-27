@@ -5,6 +5,7 @@ import type { ConflictReview } from '../repository/pr-repair.js';
 import type { ModelChoice } from '../runtime/models.js';
 import type { Snapshot } from '../snapshot.js';
 import type { ConversationRecord, DisplayUpdate } from '../state.js';
+import type { EarlierRequest } from './earlier-requests.js';
 import type { ReviewExpansion } from './expanded-review.js';
 import type { ReviewBatch } from './feedback-receipts.js';
 import type { RetainedReview } from './retained-review.js';
@@ -29,6 +30,8 @@ export interface ReviewRequest {
   /** the agent that asked, which a usage handoff before the run doesn't change. */
   requester?: string;
   declined?: string;
+  /** an ordinary request's view of its branch's earlier unsettled requests. */
+  earlier?: EarlierRequest;
   outgoingPatch?: string;
   conflict?: ConflictReview;
   /** the checked-out commit a review outside a feedback batch stages. */
@@ -51,8 +54,10 @@ export interface ReviewRequest {
 
   /** a correction turn was refused for usage. supplying it lets the review's continuation move to another runtime. */
   correctionExhausted?(result: TurnResult, correction: Correction): void;
+
   screen?: ScreenedReview;
   stagingFailed?: (kind?: StagingKind) => void;
+  oversizedPushBrief?(): void;
 
   feedback?: {
     batch: ReviewBatch;

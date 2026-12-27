@@ -46,7 +46,6 @@ import {
   type TargetDigests,
 } from './review-files.js';
 import {
-  brief,
   carriedCount,
   correctionPrompt,
   describeCarried,
@@ -80,6 +79,7 @@ import {
 } from './retained-review.js';
 import {
   outstandingVerdicts,
+  recordRound,
   retainDiscovery,
   retainVerification,
 } from './stopped-round.js';
@@ -89,7 +89,7 @@ import {
   isReviewAbort,
   runReviewers,
 } from './reviewer-batch.js';
-import { briefParts, briefReviewers, copiedTargets } from './brief-parts.js';
+import * as parts from './brief-parts.js';
 import type { ReviewRetry } from '../runtime/routing.js';
 import { familiarOnlyModels } from '../runtime/familiar-only.js';
 import { modelName } from '../runtime/models.js';
@@ -906,6 +906,7 @@ async function runReview(
         defers,
         conflict,
         declined: host.declined,
+        earlier: host.earlier?.section(),
         outgoingPatch,
         mechanicalDiff,
         expandable: allowExpansion || addable,
@@ -948,17 +949,22 @@ async function runReview(
           }),
       });
 
-      // only this kind of round stages a copy whose target files are known before the reviewers are named
-      const listing =
-        !feedback && !conflict && !tip ? host.screen?.listing : undefined;
-
+      const listing = host.screen?.listing;
       let planned: string[] | undefined;
 
       try {
-        if (listing)
-          planned = briefParts(
+        if (conflict?.push && outgoingPatch === undefined) {
+          planned = [brief(await briefInput())];
+
+          if (Buffer.byteLength(planned[0]!) > parts.reviewerInputLimit) {
+            host.oversizedPushBrief?.();
+
+            return withBlockers(stopped('base-merge brief too large'));
+          }
+        } else if (!feedback && !conflict && !tip && listing)
+          planned = parts.briefParts(
             await briefInput(),
-            copiedTargets(root, cwd, listing, snapshot.resolved),
+            parts.copiedTargets(root, cwd, listing, snapshot.resolved),
           );
       } catch (error) {
         if (!isReviewAbort(error, signal)) throw error;
@@ -966,8 +972,8 @@ async function runReview(
         return stopped(incomplete);
       }
 
-      const split =
-        planned && planned.length > 1 ? ` · ${planned.length} briefs` : '';
+      const briefCount = planned?.length ?? 1;
+      const split = briefCount > 1 ? ` · ${briefCount} briefs` : '';
 
       const label = ({ runtime, model }: (typeof routes)[number]) =>
         `${agentLabel(host.agents, runtime)} · ${modelName(catalog, runtime, model)}`;
@@ -990,8 +996,7 @@ async function runReview(
         denied: context?.denied,
       };
 
-      const parts = planned?.length ?? 1;
-      const launches = briefReviewers(parts, routes, launchOptions);
+      const launches = parts.briefReviewers(briefCount, routes, launchOptions);
       const reviewers = launches.flatMap((launch) => launch.reviewers);
       let checkRetained: Promise<RetainedReview['checkTargets']> | undefined;
 
@@ -1029,12 +1034,12 @@ async function runReview(
             // a target or checked reference replaced, removed or edited before or during staging would otherwise go unseen
             if (feedback && !tip) await beforeCorrection();
 
-            const briefs = planned ?? [
-              brief({
+            const briefs =
+              planned ??
+              briefParts({
                 ...input!,
                 uncopied: await context?.uncopiedReferences(signal),
-              }),
-            ];
+              });
 
             // exclusive, so a link already at the path is never followed
             for (const [part, text] of briefs.entries())
@@ -1160,6 +1165,8 @@ async function runReview(
         );
 
         if (!stale && !signal.aborted) {
+          recordRound(host, number, sentBlockers, verification, outstanding);
+
           if (verification)
             retainVerification(host, verification, findings, reviews, true);
           else retainDiscovery(host, findings);
@@ -1181,6 +1188,7 @@ async function runReview(
 
       lifetime.acceptReports();
       rounds++;
+      recordRound(host, number, sentBlockers, verification, outstanding);
 
       if (conflict)
         findings = repairCorrections(findings, !!verification, host.retain);

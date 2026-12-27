@@ -25,6 +25,21 @@ export const outstandingVerdicts = (
           )),
     );
 
+/** a round's reported blockers and the numbered discovery blockers its verdicts held open, once each however many reviewers held one. */
+export function recordRound(
+  host: Pick<ReviewHost, 'earlier'>,
+  round: number,
+  sentBlockers: readonly Finding[],
+  discovery: DiscoveryBlockers | undefined,
+  outstanding: ReturnType<typeof outstandingVerdicts>,
+): void {
+  const held = [...new Set(outstanding.map(({ blocker }) => blocker))].map(
+    (blocker) => ({ blocker, finding: discovery!.blockers[blocker - 1]! }),
+  );
+
+  host.earlier?.blocked(round, sentBlockers, held);
+}
+
 /** a finding from a round a failed reviewer stopped never reached a correction, so it says whether it blocks. */
 const describeUncorrected = (finding: Finding) =>
   finding.inherited

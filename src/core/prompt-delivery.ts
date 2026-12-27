@@ -491,6 +491,11 @@ export class PromptDelivery {
     try {
       const asking = this.repair.reviewBinding();
 
+      const earlier =
+        !pending?.batch && !pending?.conflict && !asking && continuation.binding
+          ? this.streak.earlier(continuation.binding)
+          : undefined;
+
       const result = await runRequestedReview(
         continuation,
         request,
@@ -499,6 +504,7 @@ export class PromptDelivery {
         (options) =>
           this.host.review(request.argument, {
             ...options,
+            ...(earlier && { earlier }),
             ...(asking && { repair: true as const }),
           }),
         // a blocked-merge repair can push only merges, so it cannot publish corrections
