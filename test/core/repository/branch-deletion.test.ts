@@ -20,7 +20,7 @@ import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
 configureGitEnvironment();
 
 test('cancelling a prepared branch deletion releases both refs for retry', async () => {
-  const { checkout, tip } = await merged();
+  const { checkout, tip } = await withRefFormat('files');
   await git(checkout, 'switch', 'main');
   const branch = 'feat/x';
   const upstream = 'refs/remotes/origin/feat/x';
@@ -110,18 +110,26 @@ test('a branch a linked worktree checks out during approval stays', async () => 
   assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
 });
 
+/** a fresh fixture whose refs use `format`, since the shared template keeps whichever format created it. */
+async function withRefFormat(format: 'files' | 'reftable') {
+  vi.stubEnv('GIT_DEFAULT_REF_FORMAT', format);
+
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
+  return merged({});
+}
+
 for (const format of ['files', 'reftable'] as const)
   test(`a branch a linked worktree checks out during the final config read stays with ${format} refs`, async (t) => {
-    if (format === 'reftable') vi.stubEnv('GIT_DEFAULT_REF_FORMAT', 'reftable');
+    const { root, checkout, tip } = await withRefFormat(format);
 
-    onTestFinished(() => {
-      vi.unstubAllEnvs();
-    });
-
-    const { root, checkout, tip } = await merged({});
-
-    if ((await git(checkout, 'rev-parse', '--show-ref-format')) !== format)
-      t.skip(`requires ${format} support`);
+    if (
+      format === 'reftable' &&
+      (await git(checkout, 'rev-parse', '--show-ref-format')) !== format
+    )
+      t.skip('requires reftable support');
 
     await git(checkout, 'switch', 'main');
     const linked = join(root, 'linked');
@@ -153,7 +161,7 @@ writeFileSync(${JSON.stringify(listed)}, 'x'.repeat(count + 1));
 
 for (const change of ['tracking', 'worktree'] as const)
   test(`cleanup keeps a branch whose ${change} changes during the prepared worktree scan`, async () => {
-    const { root, checkout, other, tip } = await merged();
+    const { root, checkout, other, tip } = await withRefFormat('files');
     const ref = 'refs/heads/feat/x';
     const key = 'branch.feat/x.merge';
     const plan = join(checkout, 'docs/superpowers/plans/x.md');
@@ -164,7 +172,7 @@ for (const change of ['tracking', 'worktree'] as const)
 
     const action =
       change === 'tracking'
-        ? ['config', key, 'refs/heads/main']
+        ? ['config', '--file', '.git/config', key, 'refs/heads/main']
         : ['-C', linked, 'symbolic-ref', 'HEAD', ref];
 
     const format = '--format=%(refname)%09%(worktreepath)';
@@ -201,7 +209,7 @@ if (args[2] === ${JSON.stringify(ref)} && existsSync('.git/refs/heads/feat/x.loc
     assert.equal(await git(checkout, 'rev-parse', ref), tip);
 
     assert.equal(
-      await git(checkout, 'config', key),
+      await git(checkout, 'config', '--file', '.git/config', key),
       change === 'tracking' ? 'refs/heads/main' : ref,
     );
 
@@ -223,7 +231,7 @@ test('a rebase that starts during the final config read keeps the branch', async
 const count = existsSync(${JSON.stringify(listed)}) ? readFileSync(${JSON.stringify(listed)}, 'utf8').length : 0;
 if (count === 2) {
   require('node:fs').mkdirSync('.git/worktrees/linked/rebase-merge', { recursive: true });
-  writeFileSync('.git/worktrees/linked/rebase-merge/update-refs', 'refs/heads/feat/x\\n' + ${JSON.stringify(tip)} + '\\n' + '0'.repeat(40) + '\\n');
+  writeFileSync('.git/worktrees/linked/rebase-merge/update-refs', 'refs/heads/feat/x\\n' + ${JSON.stringify(tip)} + '\\n' + '0'.repeat(${tip.length}) + '\\n');
 }
 writeFileSync(${JSON.stringify(listed)}, 'x'.repeat(count + 1));
 `,
@@ -251,7 +259,7 @@ test('a committed branch deletion hook can write unrelated Git config', async ()
 [ "$1" = committed ] || exit 0
 while read -r old new ref; do
   if [ "$ref" = refs/heads/feat/x ]; then
-    git config witch.writer ok || exit 1
+    git config --file .git/config witch.writer ok || exit 1
   fi
 done
 `,
@@ -261,7 +269,11 @@ done
   const result = await cleanUpMerge(checkout, pullRequest(tip), idle);
   assert.ok(typeof result === 'object' && result.cleaned);
   assert.equal(await git(checkout, 'branch', '--list', 'feat/x'), '');
-  assert.equal(await git(checkout, 'config', 'witch.writer'), 'ok');
+
+  assert.equal(
+    await git(checkout, 'config', '--file', '.git/config', 'witch.writer'),
+    'ok',
+  );
 });
 
 test('a config larger than the command buffer still lets a checked branch go', async () => {

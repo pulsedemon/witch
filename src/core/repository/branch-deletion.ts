@@ -137,7 +137,7 @@ export async function deleteDirectBranch(
     if (await branchHeld(git, branch))
       throw new Error(`branch ${branch} is held by a worktree`);
 
-    // each unlocked state is rechecked across the other's read. only the last `branchHeld` read is unguarded.
+    // the second digest covers config changes during the first `branchHeld`, and the last `branchHeld` covers worktree changes during that digest. config changes during the last `branchHeld` go unseen.
     if (await configChanged()) return changed;
 
     if (await branchHeld(git, branch))
