@@ -54,8 +54,10 @@ export interface ReviewRequest {
 
   /** a correction turn was refused for usage. supplying it lets the review's continuation move to another runtime. */
   correctionExhausted?(result: TurnResult, correction: Correction): void;
+
   screen?: ScreenedReview;
   stagingFailed?: (kind?: StagingKind) => void;
+  oversizedPushBrief?(): void;
 
   feedback?: {
     batch: ReviewBatch;

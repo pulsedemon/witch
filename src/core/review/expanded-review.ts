@@ -13,7 +13,10 @@ import {
   unlessExit1,
 } from '../repository/checkout-git.js';
 import { runCommand, streamCommand } from '../repository/command.js';
-import { repairHead } from '../coordination/coordination-state.js';
+import {
+  outgoingPatchBytes,
+  repairHead,
+} from '../coordination/coordination-state.js';
 import type { ConflictReview } from '../repository/pr-repair.js';
 import type { PullRequest } from '../repository/pull-requests.js';
 import type { ReviewBatch } from './feedback-receipts.js';
@@ -586,7 +589,7 @@ export const repairDiff = [...patchOptions, '--no-relative', '--unified=0'];
 async function matchDiff(
   root: string,
   args: string[],
-  bytes: Buffer,
+  bytes: Buffer | undefined,
   signal: AbortSignal,
 ) {
   const { input, output, finished, close } = rawGit(
@@ -598,7 +601,15 @@ async function matchDiff(
   input.end();
 
   try {
+    let size = 0;
+
     for await (const part of output) {
+      if (!bytes) {
+        size += part.length;
+
+        continue;
+      }
+
       if (!bytes.subarray(0, part.length).equals(part))
         throw new ExpandedReviewRefusal(
           'The repair comparison does not match Git.',
@@ -608,6 +619,11 @@ async function matchDiff(
     }
 
     await finished;
+
+    if (!bytes && size <= outgoingPatchBytes)
+      throw new ExpandedReviewRefusal(
+        'A base-merge push must include --outgoing when the patch fits.',
+      );
 
     return bytes;
   } catch (error) {
@@ -716,15 +732,15 @@ async function matchComparisons(
       'The repair comparison contains unexpected data.',
     );
 
-  if (outgoing !== undefined) {
+  if (outgoing !== undefined || push) {
     const rest = await matchDiff(
       root,
       [...patchOptions, '--no-relative', published, head, '--'],
-      Buffer.from(outgoing),
+      outgoing === undefined ? undefined : Buffer.from(outgoing),
       signal,
     );
 
-    if (rest.length)
+    if (rest?.length)
       throw new ExpandedReviewRefusal(
         'The outgoing repair patch does not match Git.',
       );
