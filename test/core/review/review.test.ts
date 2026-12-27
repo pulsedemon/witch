@@ -1461,3 +1461,20 @@ test('a committed reference read never fetches an object a partial clone lacks',
     /^\?[0-9a-f]+$/m,
   );
 });
+
+test('the earlier requests section comes before the recorded declines', () => {
+  const prompt = brief({
+    texts: { 'plan.md': 'fix\n' },
+    known: [],
+    earlier: 'EARLIER SECTION',
+    declined: 'plan.md line 5: declined.',
+  });
+
+  const earlier = prompt.indexOf('EARLIER SECTION');
+  assert.ok(earlier > prompt.indexOf('fix\n'));
+  assert.ok(earlier < prompt.indexOf('The author recorded the declines'));
+
+  assert.ok(
+    !brief({ texts: { 'plan.md': 'fix\n' }, known: [] }).includes('EARLIER'),
+  );
+});

@@ -1,3 +1,4 @@
+import { EarlierRequests, type EarlierRequest } from './earlier-requests.js';
 import { branchPrefix, type RequestBinding } from './request-binding.js';
 
 /** consecutive blocker stops of one change before Witch ends the review loop with a push. */
@@ -52,6 +53,14 @@ class Stops<Key> {
 export class ReviewStreak {
   private readonly ordinary = new Stops<string>();
   private readonly repairs = new Stops<object>();
+  private readonly earlierRequests = new EarlierRequests<string>();
+
+  /** a request's view of its branch's earlier unsettled requests. a detached HEAD or a directory outside Git has none, since its key can't tell one change from an unrelated one. */
+  earlier(binding: RequestBinding): EarlierRequest | undefined {
+    return binding.head?.startsWith(branchPrefix)
+      ? this.earlierRequests.begin(ordinaryKey(binding))
+      : undefined;
+  }
 
   /** records a review's end, with `blockers` counted at a blocker stop and 0 for a settled review, which starts the count over. a review in a feedback batch or of a blocked-merge repair passes no `binding`, since a batch ends an unsettled review its own way and that repair pushes only its merges, and a stop for any other reason leaves the counts as they were. a repair never stalls, since its turns push only the repair and can neither redesign the change nor split it. */
   record(
@@ -64,17 +73,22 @@ export class ReviewStreak {
 
     if (repair) return { limit: this.repairs.record(repair, blockers).limit };
 
-    const { cwd, head } = binding;
+    const key = ordinaryKey(binding);
+    const end = this.ordinary.record(key, blockers);
 
-    // a detached HEAD's commit changes with every fix, so the directory alone identifies it
-    return this.ordinary.record(
-      `${cwd}\0${head?.startsWith(branchPrefix) ? head : ''}`,
-      blockers,
-    );
+    if (blockers && !end.limit) this.earlierRequests.keep(key);
+    else this.earlierRequests.clear();
+
+    return end;
   }
 
   reset(): void {
     this.ordinary.reset();
     this.repairs.reset();
+    this.earlierRequests.clear();
   }
 }
+
+/** a detached HEAD's commit changes with every fix, so the directory alone identifies it. */
+const ordinaryKey = ({ cwd, head }: RequestBinding) =>
+  `${cwd}\0${head?.startsWith(branchPrefix) ? head : ''}`;

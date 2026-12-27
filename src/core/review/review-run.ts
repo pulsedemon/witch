@@ -46,7 +46,6 @@ import {
   type TargetDigests,
 } from './review-files.js';
 import {
-  brief,
   carriedCount,
   correctionPrompt,
   describeCarried,
@@ -80,6 +79,7 @@ import {
 } from './retained-review.js';
 import {
   outstandingVerdicts,
+  recordRound,
   retainDiscovery,
   retainVerification,
 } from './stopped-round.js';
@@ -906,6 +906,7 @@ async function runReview(
         defers,
         conflict,
         declined: host.declined,
+        earlier: host.earlier?.section(),
         outgoingPatch,
         mechanicalDiff,
         expandable: allowExpansion || addable,
@@ -1029,12 +1030,12 @@ async function runReview(
             // a target or checked reference replaced, removed or edited before or during staging would otherwise go unseen
             if (feedback && !tip) await beforeCorrection();
 
-            const briefs = planned ?? [
-              brief({
+            const briefs =
+              planned ??
+              briefParts({
                 ...input!,
                 uncopied: await context?.uncopiedReferences(signal),
-              }),
-            ];
+              });
 
             // exclusive, so a link already at the path is never followed
             for (const [part, text] of briefs.entries())
@@ -1160,6 +1161,8 @@ async function runReview(
         );
 
         if (!stale && !signal.aborted) {
+          recordRound(host, number, sentBlockers, verification, outstanding);
+
           if (verification)
             retainVerification(host, verification, findings, reviews, true);
           else retainDiscovery(host, findings);
@@ -1181,6 +1184,7 @@ async function runReview(
 
       lifetime.acceptReports();
       rounds++;
+      recordRound(host, number, sentBlockers, verification, outstanding);
 
       if (conflict)
         findings = repairCorrections(findings, !!verification, host.retain);
