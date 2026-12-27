@@ -712,7 +712,7 @@ async function clean(
   if (!progress.deleted?.length) {
     const { remote } = progress;
 
-    let lookup: string | RetryHeadLookup | null | undefined =
+    let lookup: Awaited<ReturnType<typeof goneHead>> | RetryHeadLookup =
       typeof fetched === 'string' ? fetched : undefined;
 
     if (!progress.deleted && progress.baseTracking) {
@@ -755,7 +755,7 @@ async function clean(
 
     if (typeof lookup === 'string') {
       if (
-        typeof fetched !== 'string' ||
+        fetched === undefined ||
         (await branchPresent(git, branch).catch(stopped))
       )
         return keepBranch(pullRequest, lookup, progress);
@@ -764,7 +764,7 @@ async function clean(
       lookup = null;
     }
 
-    if (lookup) throw lookup;
+    if (lookup) stopped('error' in lookup ? lookup.error : lookup);
   }
 
   if (!progress.deleted)

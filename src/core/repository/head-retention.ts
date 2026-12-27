@@ -221,8 +221,15 @@ export async function keepReplacement(
 
   if (!deleted) return;
 
-  if (await branchPresent(git, request.branch))
-    return keepBranch(request, `${request.branch} was recreated`, progress);
+  // a branch recreated during these reads can share the recorded binding or have no config yet
+  const recreated = async () =>
+    (await branchPresent(git, request.branch))
+      ? keepBranch(request, `${request.branch} was recreated`, progress)
+      : undefined;
+
+  const kept = await recreated();
+
+  if (kept) return kept;
 
   const binding = progress.baseTracking ?? progress.remote ?? progress.tracked;
 
@@ -231,7 +238,7 @@ export async function keepReplacement(
     unset !== undefined ||
     !(await hasBranchConfig(git, request.branch))
   )
-    return;
+    return recreated();
 
   const current = progress.baseTracking
     ? await baseTracking(git, request)
@@ -246,7 +253,7 @@ export async function keepReplacement(
     !!progress.baseTracking ||
     (await mergesOf(git, request.branch)) === tracked.merge;
 
-  if (remoteSame && upstreamSame) return;
+  if (remoteSame && upstreamSame) return recreated();
 
   const moved = checkoutMove(request.base, progress);
 
@@ -628,18 +635,18 @@ async function boundHead(
   return local === undefined ? changed : local;
 }
 
+type HeadFetch = HeadBinding | { error: unknown };
+
 /**
- * fetches the remote of a resumed cleanup's head whose upstream was gone, once its remote, upstream branch and tracking
- * ref are those recorded before the switch, and returns that record for `goneHead`, or why the head stays, or null when
- * the local branch went. one gone before or during the fetch needs no remote, even when it fails. a head already seen
- * gone, or one that base tracking or GitHub's retention covers, has nothing to fetch. it runs before cleanup excludes
- * peers, so a turn can preempt a slow remote.
+ * fetch before excluding peers so a turn can preempt a slow remote. save failures for `goneHead` after cleanup
+ * rechecks the checkout. a string is why to keep a branch still present, null records its absence and undefined
+ * skips this check.
  */
 export async function fetchGoneHead(
   git: Git,
   { branch, commit }: PullRequest,
   { deleted, baseTracking, retained, remote, tracked }: MergeCleanup,
-): Promise<HeadBinding | string | null | undefined> {
+): Promise<HeadFetch | string | null | undefined> {
   if (deleted || baseTracking || (retained && remote)) return;
 
   const before = await localHead(git, branch, commit);
@@ -665,21 +672,24 @@ export async function fetchGoneHead(
 
   if (after !== undefined) return after;
 
-  if (failed) throw failed.error;
-
-  return tracked;
+  return failed ?? tracked;
 }
 
 /**
- * why a head whose upstream was gone when `fetchGoneHead` fetched `fetched` stays: its remote, upstream branch or
- * tracking ref changed, or that upstream is back on its remote. null when the local branch went. it reads only local
- * refs, so cleanup can check it after excluding peers.
+ * a branch that went while cleanup excluded peers no longer needs the failed fetch. one still at the merged commit
+ * returns the failure for cleanup to raise once its worktree check passes.
  */
-export const goneHead = (
+export async function goneHead(
   git: Git,
-  { branch }: PullRequest,
-  fetched: HeadBinding,
-) => boundHead(git, branch, fetched, true);
+  { branch, commit }: PullRequest,
+  fetched: HeadFetch,
+): Promise<{ error: unknown } | string | null | undefined> {
+  if (!('error' in fetched)) return boundHead(git, branch, fetched, true);
+
+  const local = await localHead(git, branch, commit);
+
+  return local === undefined ? fetched : local;
+}
 
 /** GitHub's tip of `name`, null once deleted, and whether an open pr heads it, or nothing for another repository. */
 async function gitHubHead(

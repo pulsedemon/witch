@@ -448,31 +448,117 @@ if (upstream && existsSync(${JSON.stringify(fetched)}) && !existsSync(${JSON.str
       () => cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
     );
 
-    assert.deepEqual(
-      result,
-      replacement
-        ? {
-            text: '#7 merged: switched to main. feat/x was already gone, but its head upstream changed, so its config and plans stayed.',
-            cleaned: false,
-          }
-        : {
-            text: '#7 merged: switched to main and pulled. feat/x was already gone; removed plan x.md.',
-            cleaned: true,
-          },
+    await checkAbsentBranch(checkout, plan, result, replacement);
+  });
+
+for (const replacement of [false, true])
+  test(`a resumed cleanup whose local branch goes after its upstream returns ${replacement ? 'keeps the replacement upstream and plan' : 'removes the stale config and plan'}`, async () => {
+    const { checkout, other, tip, plan, progress } = await switched();
+    await git(other, 'push', 'origin', `${tip}:refs/heads/feat/x`);
+    let checks = 0;
+
+    const peer = async () => {
+      // admission, after the fetch, then after the upstream read
+      if (++checks === 3) {
+        await git(checkout, 'update-ref', '-d', 'refs/heads/feat/x');
+
+        if (replacement)
+          await git(
+            checkout,
+            'config',
+            'branch.feat/x.merge',
+            'refs/heads/main',
+          );
+      }
+
+      return false;
+    };
+
+    const result = await cleanUpMerge(checkout, pullRequest(tip), peer, {
+      progress,
+    });
+
+    await checkAbsentBranch(checkout, plan, result, replacement);
+  });
+
+for (const config of ['kept', 'deleted'] as const)
+  test(`a resumed cleanup keeps a branch recreated while it reads the config ${config === 'kept' ? 'with its upstream' : 'the deletion removed'}`, async () => {
+    const { root, checkout, other, tip, plan, progress } = await switched();
+    await git(other, 'push', 'origin', `${tip}:refs/heads/feat/x`);
+    const gone = join(root, 'branch-gone');
+    let checks = 0;
+
+    const peer = async () => {
+      // admission, after the fetch, then after the upstream read
+      if (++checks === 3) {
+        await (config === 'kept'
+          ? git(checkout, 'update-ref', '-d', 'refs/heads/feat/x')
+          : git(checkout, 'branch', '-D', 'feat/x'));
+
+        await write(gone, '');
+      }
+
+      return false;
+    };
+
+    const result = await withGit(
+      root,
+      ['--get-regexp'],
+      `
+if (existsSync(${JSON.stringify(gone)})) {
+  run(['update-ref', 'refs/heads/feat/x', ${JSON.stringify(tip)}]);
+}
+`,
+      () => cleanUpMerge(checkout, pullRequest(tip), peer, { progress }),
     );
 
-    assert.equal(await exists(plan), replacement);
+    assert.deepEqual(result, {
+      text: '#7 merged: switched to main, but feat/x was recreated, so it stays.',
+      cleaned: false,
+    });
 
-    if (replacement)
+    assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+
+    if (config === 'kept')
       assert.equal(
         await git(checkout, 'config', 'branch.feat/x.merge'),
-        'refs/heads/main',
+        'refs/heads/feat/x',
       );
-    else
-      await assert.rejects(git(checkout, 'config', 'branch.feat/x.merge'), {
-        code: 1,
-      });
+
+    assert.equal(await exists(plan), true);
   });
+
+async function checkAbsentBranch(
+  checkout: string,
+  plan: string,
+  result: Awaited<ReturnType<typeof cleanUpMerge>>,
+  replacement: boolean,
+) {
+  assert.deepEqual(
+    result,
+    replacement
+      ? {
+          text: '#7 merged: switched to main. feat/x was already gone, but its head upstream changed, so its config and plans stayed.',
+          cleaned: false,
+        }
+      : {
+          text: '#7 merged: switched to main and pulled. feat/x was already gone; removed plan x.md.',
+          cleaned: true,
+        },
+  );
+
+  assert.equal(await exists(plan), replacement);
+
+  if (replacement)
+    assert.equal(
+      await git(checkout, 'config', 'branch.feat/x.merge'),
+      'refs/heads/main',
+    );
+  else
+    await assert.rejects(git(checkout, 'config', 'branch.feat/x.merge'), {
+      code: 1,
+    });
+}
 
 test('a resumed cleanup keeps a branch whose upstream a hook retargets while its deletion is prepared', async () => {
   const { checkout, tip, plan, progress } = await switched();
@@ -630,6 +716,34 @@ for (const change of ['repointed', 'removed'])
     // a fetch that prunes from an empty repository would have removed it
     await git(checkout, 'rev-parse', '--verify', 'refs/remotes/origin/main');
   });
+
+test('a resumed cleanup waits when a failed fetch overlaps a switch back to the merged branch', async () => {
+  const { root, checkout, tip, plan, progress } = await switched();
+  const request = pullRequest(tip);
+
+  await duringFetch(
+    root,
+    checkout,
+    `run('-C', ${JSON.stringify(checkout)}, 'switch', 'feat/x'); process.exit(1);`,
+    true,
+  );
+
+  assert.equal(
+    await cleanUpMerge(checkout, request, idle, { progress }),
+    'changed',
+  );
+
+  assert.equal(await git(checkout, 'branch', '--show-current'), 'feat/x');
+  assert.equal(await exists(plan), true);
+  await git(checkout, 'switch', 'main');
+
+  assert.deepEqual(await cleanUpMerge(checkout, request, idle, { progress }), {
+    text: '#7 merged: switched to main and pulled, deleted branch feat/x, and plan x.md.',
+    cleaned: true,
+  });
+
+  assert.equal(await exists(plan), false);
+});
 
 test('a resumed cleanup whose branch went during the wait removes its config and plans before it needs the remote', async () => {
   const { origin, checkout, tip, plan, progress } = await switched();
@@ -978,6 +1092,29 @@ test('a worktree holding the resumed head keeps it even when its remote cannot b
 
   assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
   assert.ok(await exists(plan));
+});
+
+test('a worktree that takes the resumed head during a failed fetch keeps it', async () => {
+  const { root, checkout, tip, plan, progress } = await switched();
+  const linked = join(root, 'linked');
+
+  await duringFetch(
+    root,
+    checkout,
+    `run('-C', ${JSON.stringify(checkout)}, 'worktree', 'add', ${JSON.stringify(linked)}, 'feat/x'); process.exit(1);`,
+    true,
+  );
+
+  assert.deepEqual(
+    await cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
+    {
+      text: '#7 merged: switched to main, but feat/x is checked out, rebased or bisected in a worktree, so it stays.',
+      cleaned: false,
+    },
+  );
+
+  assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+  assert.equal(await exists(plan), true);
 });
 
 test('a resumed cleanup removes the plan after a peer deletes a head that failed preflight', async () => {
