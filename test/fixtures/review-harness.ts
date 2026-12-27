@@ -451,7 +451,7 @@ exit "$code"`;
   );
 
   h.state.routes = () => routes;
-  h.coordination.ownFamiliars = h.coordinator.reviewers;
+  h.coordination.ownFamiliars.reviewers = h.coordinator.reviewers;
   const binding = h.coordination.familiarBinding();
 
   const registerRound = async (number: number) => {

@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { writeSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { dirname, parse } from 'node:path';
@@ -43,6 +42,7 @@ import {
   watchSuspension,
   startReviewTool,
 } from './familiar-run.js';
+import { runId } from './familiar-detach.js';
 import type { PlanReview } from './plan-review.js';
 import {
   findingsReceipt,
@@ -148,7 +148,7 @@ function providerFamiliar(provider: FamiliarProvider) {
   ): Promise<number> => {
     const { model, effort } = providerArguments(provider, args);
     let file = review ? undefined : await open(reportFile, 'wx', 0o600);
-    const run = randomUUID();
+    const run = runId();
     const abort = new AbortController();
     let stopped = false;
     let failure: string | undefined;

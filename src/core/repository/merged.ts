@@ -9,7 +9,6 @@ import {
   operationIn,
   ownerRow,
 } from './branch-operations.js';
-import { configDigest, deleteDirectBranch } from './branch-deletion.js';
 import {
   advanceBase,
   branchHeld,
@@ -23,7 +22,6 @@ import {
   hasBranchConfig,
   isFetchRefConflict,
   lockCheckout,
-  mergedBranches,
   read,
   reconcilePull,
   refHead,
@@ -52,19 +50,19 @@ import {
   failedCheck,
   watchAbsence,
   settleListing,
-  pruneChecks,
   fetchGoneHead,
   goneHead,
-  goneUpstreams,
   recheckHead,
   remoteChanged,
   sharedHeadProblem,
   RetryHeadLookup,
+  failing,
   waitForHeadDeletion,
 } from './head-retention.js';
+import { trackingStamp } from './tracking-stamp.js';
 import type { BaseTracking, HeadBinding, HeadCheck } from './head-retention.js';
 import { removePlans } from './merged-plans.js';
-import { reconcilePruning, recordPruned } from './merged-pruning.js';
+import { pruneMerged, reconcilePruning } from './merged-pruning.js';
 import type { PlanRemoval } from './merged-plans.js';
 import { arrived, atSwitch, resumable, resumeCheck } from './merged-switch.js';
 import type { Conversation } from '../state.js';
@@ -411,16 +409,6 @@ export async function cleanUpMerge(
     await lock.close();
   }
 }
-
-/** cancellation identity keeps interrupted cleanup resumable. */
-const failing =
-  (did: string, signal?: AbortSignal) =>
-  (error: unknown): never => {
-    if (error === signal?.reason || error instanceof RetryHeadLookup)
-      throw error;
-
-    throw new Error(`${did}: ${errorMessage(error).trim()}`, { cause: error });
-  };
 
 const stopping = ({ number, branch }: PullRequest, signal?: AbortSignal) =>
   failing(
@@ -1226,14 +1214,18 @@ async function cleanLeft(
           progress.tracked,
         ).catch(stopped);
 
-        return typeof lookup === 'string'
-          ? keepBranch(pullRequest, lookup)
-          : 'next';
+        // recorded now: a replacement made before the closing probe would hide the absence from an interrupted attempt
+        if (lookup === null) progress.deleted = [];
+
+        return 'next';
       };
 
       const early = await watchAbsence(git, branch, progress)(listed());
 
       if (early !== 'next') return early;
+
+      if (!progress.deleted && typeof lookup === 'string')
+        return keepBranch(pullRequest, lookup);
 
       if (line && lookup !== null && !progress.deleted) {
         try {
@@ -1284,6 +1276,13 @@ async function cleanLeft(
 
     if (await branchHeld(git, branch).catch(stopped)) return held;
 
+    const unchanged = progress.baseTracking
+      ? await trackingStamp(git, top).catch(fail)
+      : undefined;
+
+    if (progress.baseTracking && !unchanged)
+      throw new RetryHeadLookup('Git config changed during the checkout check');
+
     const kept = await keepReplacement(git, pullRequest, progress).catch(fail);
 
     if (kept) return kept;
@@ -1296,12 +1295,33 @@ async function cleanLeft(
 
     if (status.branch === branch) return held;
 
-    const occupied = await branchHeld(git, branch).catch(stopped);
+    if (unchanged && !(await unchanged().catch(fail)))
+      throw new RetryHeadLookup('Git config changed during the checkout check');
 
-    if (gone && (await branchPresent(git, branch).catch(stopped)))
-      return keepBranch(pullRequest, `${branch} was recreated`);
+    const owned = async () => {
+      const occupied = await branchHeld(git, branch).catch(stopped);
 
-    if (occupied) return held;
+      if (gone && (await branchPresent(git, branch).catch(stopped)))
+        return keepBranch(pullRequest, `${branch} was recreated`);
+
+      if (occupied) return held;
+    };
+
+    const taken = await owned();
+
+    if (taken) return taken;
+
+    // the stamp reads are slow, so the ref and worktree are read again after them
+    if (unchanged) {
+      if (!(await unchanged().catch(fail)))
+        throw new RetryHeadLookup(
+          'Git config changed during the checkout check',
+        );
+
+      const again = await owned();
+
+      if (again) return again;
+    }
 
     if (check.retry) throw check.retry;
 
@@ -1377,124 +1397,4 @@ async function reconcileCleanup(
   if (progress.pull) reconcilePull(progress.pull, head);
 
   await reconcilePruning(git, progress, signal);
-}
-
-async function pruneMerged(
-  git: Git,
-  request: PullRequest,
-  progress: MergeCleanup,
-  policy: () => ReturnType<typeof headRetention>,
-  unlisted: string,
-  signal?: AbortSignal,
-): Promise<void> {
-  progress.configured ??= [];
-  const failures = (progress.failures ??= []);
-  const pruned = (progress.pruned ??= []);
-  await reconcilePruning(git, progress, signal);
-  const detached = !!progress.detached;
-  const base = { branch: request.base, head: progress.pull!.head!, detached };
-
-  const readBranches = () =>
-    mergedBranches(git, base.branch, base.head, pruned);
-
-  let refs = await readBranches().catch(failing(unlisted, signal));
-  const { remote } = progress;
-
-  const retained = (ref: (typeof refs)[number]) =>
-    remote &&
-    ref.track !== '[gone]' &&
-    ref.upstream &&
-    ref.remote === remote.name &&
-    ref.merges === `refs/heads/${ref.name}`;
-
-  const retainedFailure = 'retained merged branches stayed:';
-
-  for (let index = failures.length - 1; index >= 0; index--)
-    if (failures[index]!.startsWith(retainedFailure)) failures.splice(index, 1);
-
-  let keptDefault: string | undefined;
-
-  if (remote && refs.some(retained))
-    try {
-      const retention = await policy();
-
-      const name =
-        retention && !retention.deletes ? retention.defaultBranch : undefined;
-
-      if (name && refs.some((ref) => retained(ref) && ref.name !== name)) {
-        const checkRemote = async () => {
-          if ((await git('remote', 'get-url', remote.name)) !== remote.url)
-            throw new Error(`${remote.name}'s URL changed during cleanup`);
-        };
-
-        await checkRemote();
-
-        await fetchRemote(git, remote.name).catch(
-          failing(`couldn't refresh ${remote.name}`, signal),
-        );
-
-        await checkRemote();
-        refs = await readBranches();
-        keptDefault = name;
-      }
-    } catch (error) {
-      if (error === signal?.reason || isFetchRefConflict(error)) throw error;
-
-      failures.push(`${retainedFailure} ${errorMessage(error).trim()}`);
-    }
-
-  const upstreamGone = goneUpstreams(git, refs);
-
-  for (const ref of refs) {
-    const { name, track, head, upstream } = ref;
-
-    if (!name || !head || !upstream) continue;
-
-    const retaining = track !== '[gone]';
-
-    if (retaining && (!keptDefault || name === keptDefault || !retained(ref)))
-      continue;
-
-    try {
-      // taken before the probe, so the deletion sees a remote URL or fetch source changed during it
-      const config = retaining ? undefined : await configDigest(git);
-
-      const checks = retaining
-        ? await pruneChecks(git, request, remote!, name, head, upstream)
-        : (await upstreamGone(name)) && { upstream, config };
-
-      if (!checks) continue;
-
-      // another process can delete the ref after an abort
-      const prepared = () =>
-        void (progress.pruning = { name, head, retained: retaining });
-
-      const options = { ...checks, base };
-      const kept = await deleteDirectBranch(git, name, head, options, prepared);
-
-      if (kept) throw new Error(kept);
-    } catch (error) {
-      if (error === signal?.reason) throw error;
-
-      const current = await refHead(git, name).catch((lookup: unknown) => {
-        if (lookup === signal?.reason) throw lookup;
-
-        return head;
-      });
-
-      // a prepared deletion can commit and still fail, as when git times out afterwards
-      if (current || !progress.pruning) {
-        pruned.push(name);
-        delete progress.pruning;
-
-        // a ref gone before git locked it was deleted by another process, so it isn't reported
-        if (current)
-          failures.push(`branch ${name} stayed: ${errorMessage(error).trim()}`);
-
-        continue;
-      }
-    }
-
-    await recordPruned(git, progress, name, retaining, signal);
-  }
 }

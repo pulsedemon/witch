@@ -1,5 +1,4 @@
-import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { open } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CodexAdapter, type CodexSession } from '../agents/codex/adapter.js';
@@ -26,11 +25,13 @@ import {
   FamiliarReports,
   finishFamiliar,
   registerFamiliar,
+  reportNativeChild,
   saveCheckpoint,
   startupDeadlineMs,
   watchSuspension,
   startReviewTool,
 } from './familiar-run.js';
+import { runId } from './familiar-detach.js';
 import { questionReply } from '../core/prompts.js';
 import type { ControlBinding } from '../persistence/control.js';
 import { elapsed } from '../ui/status/elapsed.js';
@@ -83,7 +84,7 @@ export async function runCodexFamiliar(
   );
 
   let file = review ? undefined : await open(reportFile, 'wx', 0o600);
-  const run = randomUUID();
+  const run = runId();
   const abort = new AbortController();
   const shutdown = new AbortController();
   let session: CodexSession | undefined;
@@ -102,6 +103,7 @@ export async function runCodexFamiliar(
   let stalled = false;
   const stopSignals = new Set<NodeJS.Signals>();
   let rpcFailure: Error | undefined;
+  let native: ChildProcess | undefined;
 
   let childExit:
     | { code: number | null; signal: NodeJS.Signals | null; tail: string }
@@ -425,6 +427,7 @@ export async function runCodexFamiliar(
         }),
       );
 
+      native = child;
       // only failures include the app-server's log tail.
       const output = watchChild(child);
 
@@ -504,6 +507,25 @@ export async function runCodexFamiliar(
     );
 
     if (stopped || failure) throw new Error(failure ?? stoppedBeforeTurn);
+
+    if (registration.processReport && native?.pid !== undefined) {
+      waiting = 'Witch to accept the process report';
+      reports.hold();
+
+      const accepted = await reportNativeChild({
+        binding,
+        run,
+        pid: native.pid,
+        child: native,
+        signal: abort.signal,
+        reports,
+        ended: () => stopped || !!failure,
+      });
+
+      if (typeof accepted === 'object') throw new Error(accepted.refused);
+
+      if (!accepted) throw new Error(failure ?? stoppedBeforeTurn);
+    }
 
     if (!readOnlyReview) {
       waiting = 'the spell listing';
