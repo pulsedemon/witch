@@ -703,3 +703,156 @@ process.exit(run(args).status ?? 1);`,
 
   assert.ok(await exists(plan));
 });
+
+for (const mode of ['gone', 'retained', 'detached'])
+  test(`a reset during the ${mode} sibling lookup keeps its branch and config`, async () => {
+    const retained = mode === 'retained';
+    const detached = mode === 'detached';
+
+    const { root, origin, checkout, other, tip } = await merged(
+      {},
+      [],
+      detached,
+      retained,
+    );
+
+    if (retained)
+      await git(checkout, 'branch', '--set-upstream-to=origin/feat/x');
+
+    const before = await git(checkout, 'rev-parse', 'main');
+    await git(checkout, 'branch', 'feat/old', tip);
+    await git(checkout, 'push', '-u', 'origin', 'feat/old');
+
+    if (!retained) await git(other, 'push', 'origin', '--delete', 'feat/old');
+
+    await merge(other, 'feat/x', retained);
+
+    const cleanup = () =>
+      cleanUpMerge(
+        checkout,
+        retained ? { ...pullRequest(tip), url } : pullRequest(tip),
+        idle,
+      );
+
+    const result = retained
+      ? await withGh(
+          root,
+          answeringOpenPulls(origin, {
+            'feat/x': 'echo 0',
+            'feat/old': `git reset --keep ${before} && echo 0`,
+          }),
+          cleanup,
+        )
+      : await withGit(
+          root,
+          ['ls-remote'],
+          `
+if (args.at(-1) === 'refs/heads/feat/old' && run(['reset', '--keep', '${before}']).status !== 0)
+  process.exit(1);
+`,
+          cleanup,
+        );
+
+    assert.ok(typeof result === 'object' && result.cleaned);
+
+    assert.match(
+      result.text,
+      /deleted branch feat\/x, but branch feat\/old stayed: .*update-ref/,
+    );
+
+    assert.equal(
+      await git(checkout, 'branch', '--show-current'),
+      detached ? '' : 'main',
+    );
+
+    assert.equal(await git(checkout, 'rev-parse', 'HEAD'), before);
+    assert.equal(await git(checkout, 'rev-parse', 'feat/old'), tip);
+
+    assert.equal(
+      await git(checkout, 'config', 'branch.feat/old.remote'),
+      'origin',
+    );
+
+    assert.equal(
+      await git(checkout, 'config', 'branch.feat/old.merge'),
+      'refs/heads/feat/old',
+    );
+  });
+
+test('a checkout detached for a symbolic base still prunes at the fetched commit', async () => {
+  const { checkout, other, tip } = await merged();
+  await git(checkout, 'symbolic-ref', 'refs/heads/main', 'refs/heads/owned');
+  await git(checkout, 'branch', 'feat/old', tip);
+  await git(checkout, 'config', 'branch.feat/old.remote', 'origin');
+  await git(checkout, 'config', 'branch.feat/old.merge', 'refs/heads/feat/old');
+  await merge(other, 'feat/x');
+
+  assert.deepEqual(await cleanUpMerge(checkout, pullRequest(tip), idle), {
+    cleaned: true,
+    text: '#7 merged: detached at origin/main, deleted branches feat/x and feat/old.',
+  });
+
+  assert.equal(
+    await git(checkout, 'rev-parse', 'HEAD'),
+    await git(other, 'rev-parse', 'main'),
+  );
+
+  assert.equal(await git(checkout, 'branch', '--list', 'feat/old'), '');
+  await assert.rejects(git(checkout, 'config', 'branch.feat/old.merge'));
+});
+
+for (const linked of [false, true])
+  test(`pruning preserves the base reflog for packed case variants in a ${linked ? 'linked' : 'main'} worktree`, async () => {
+    const { checkout, launcher, other, tip } = await merged({}, [], linked);
+    const main = linked ? launcher : checkout;
+    await merge(other, 'feat/x');
+    await git(checkout, 'fetch', '--prune');
+
+    if (!linked) await git(checkout, 'branch', '-f', 'main', 'origin/main');
+
+    const head = await git(checkout, 'rev-parse', 'origin/main');
+    await git(checkout, 'pack-refs', '--all');
+    await git(checkout, 'branch', 'Main', tip);
+    await git(checkout, 'config', 'branch.Main.remote', '.');
+    await git(checkout, 'config', 'branch.Main.merge', 'refs/heads/gone');
+    await git(checkout, 'pack-refs', '--all');
+    const log = await git(checkout, 'reflog', 'show', 'main');
+    assert.ok(log);
+
+    const shared =
+      (await exists(join(main, '.git', 'head'))) &&
+      (await git(checkout, 'rev-parse', '--show-ref-format')) !== 'reftable';
+
+    const result = await cleanUpMerge(checkout, pullRequest(tip), idle);
+    assert.ok(typeof result === 'object' && result.cleaned);
+
+    assert.equal(
+      await git(checkout, 'branch', '--show-current'),
+      linked ? '' : 'main',
+    );
+
+    assert.equal(await git(checkout, 'rev-parse', 'HEAD'), head);
+    assert.equal(await git(main, 'reflog', 'show', 'main'), log);
+
+    assert.equal(
+      await git(checkout, 'config', 'branch.main.merge'),
+      'refs/heads/main',
+    );
+
+    if (shared) {
+      assert.match(
+        result.text,
+        /branch Main stayed: it shares the base branch lock/,
+      );
+
+      assert.equal(await git(checkout, 'rev-parse', 'refs/heads/Main'), tip);
+
+      assert.equal(
+        await git(checkout, 'config', 'branch.Main.merge'),
+        'refs/heads/gone',
+      );
+    } else {
+      assert.deepEqual(await branches(checkout), ['main']);
+      await assert.rejects(git(checkout, 'config', 'branch.Main.merge'));
+    }
+  });
