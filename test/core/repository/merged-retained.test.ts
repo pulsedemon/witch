@@ -552,3 +552,200 @@ test('a retained branch keeps the upstream identity captured before its initial 
   assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
   assert.ok(await exists(plan));
 });
+
+test('a retained head tracking another repository keeps its branch and plan', async () => {
+  const { checkout, tip, plan, clean } = await retainedHead();
+
+  await git(
+    checkout,
+    'remote',
+    'set-url',
+    'origin',
+    'git@github.test:o/fork.git',
+  );
+
+  assert.deepEqual(await clean('echo 0'), {
+    text: "#7 merged, but origin does not match the merged pull request's repository, so it stays.",
+    cleaned: false,
+  });
+
+  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+  assert.ok(await exists(plan));
+});
+
+test('a retained sibling tracking another repository keeps its branch and plan', async () => {
+  const { checkout, tip, origin, clean } = await retainedHead();
+
+  await git(
+    checkout,
+    'remote',
+    'set-url',
+    'origin',
+    'git@github.test:o/fork.git',
+  );
+
+  await git(checkout, 'branch', 'feat/old', tip);
+  await git(checkout, 'push', '-u', 'origin', 'feat/old');
+  await git(origin, 'update-ref', '-d', 'refs/heads/feat/x');
+  const plan = join(checkout, 'docs/superpowers/plans/old.md');
+  await write(plan, 'git switch -c feat/old\n');
+
+  assert.deepEqual(await clean('echo 0'), {
+    text: '#7 merged: switched to main and pulled, deleted branch feat/x, and plan x.md.',
+    cleaned: true,
+  });
+
+  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/old'), tip);
+  assert.ok(await exists(plan));
+});
+
+for (const scheme of ['git+ssh', 'ssh+git'])
+  test(`a retained branch on the same repository over ${scheme} is cleaned up`, async () => {
+    const { checkout, plan, clean } = await retainedHead();
+
+    await git(
+      checkout,
+      'remote',
+      'set-url',
+      'origin',
+      `${scheme}://git@github.test/o/r.git`,
+    );
+
+    assert.deepEqual(await clean('echo 0'), {
+      text: '#7 merged: switched to main and pulled, deleted branch feat/x, and plan x.md.',
+      cleaned: true,
+    });
+
+    assert.deepEqual(await branches(checkout), ['main']);
+    assert.equal(await exists(plan), false);
+  });
+
+for (const [remote, same] of [
+  ['git@github.com:/o/r.git', true],
+  ['git@github.com:/o/%72.git', false],
+  ['git@github.com:/o/other/../r.git', false],
+  ['ssh://git@github%2ecom/o/r.git', true],
+  ['git+ssh://git@github.com:/o/r.git', true],
+  ['ssh://g%69t@ssh.github.com:443/o/r.git', true],
+  ['ssh://g%69t@ssh.github.com:443/o/fork.git', false],
+  ['git+ssh://other.test%2f@github.com/o/r.git', false],
+] as const)
+  test(`retained cleanup ${same ? 'checks' : 'rejects'} ${remote}`, async () => {
+    const { checkout, root, origin, tip, plan } = await retainedHead();
+    await git(checkout, 'config', 'ssh.variant', 'ssh');
+    await git(checkout, 'remote', 'set-url', 'origin', remote);
+    const gh = answeringOpenPulls(origin, { 'feat/x': 'echo 1' });
+
+    const request = {
+      ...pullRequest(tip),
+      url: 'https://github.com/o/r/pull/7',
+    };
+
+    const result = await withGh(
+      root,
+      gh.replaceAll('--hostname github.test', '--hostname github.com'),
+      () => cleanUpMerge(checkout, request, idle),
+    );
+
+    assert.deepEqual(result, {
+      cleaned: false,
+      text: same
+        ? '#7 merged, but feat/x still heads an open pull request, so it stays.'
+        : "#7 merged, but origin does not match the merged pull request's repository, so it stays.",
+    });
+
+    assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+    assert.ok(await exists(plan));
+  });
+
+for (const [remote, port, canonical, cleanup] of [
+  ['git@github-work:o/r.git', 22, undefined, true],
+  ['git@github-work:o/r.git', 443, undefined, false],
+  ['git@github.com:o/old.git', 22, 'o/r', true],
+  ['git@github.com:o/old.git', 22, 'o/other', false],
+  ['git@github.com:o/old.git', 22, '', false],
+  ['ssh://git@ssh.github.com/o/r.git', 443, undefined, true],
+  ['ssh://git@ssh.github.com/o/r.git', 22, undefined, false],
+  ['ssh://git@ssh.github.com/o/r.git', 'failed', undefined, false],
+] as const)
+  test(`retained identity for ${remote} on port ${port} with ${canonical === undefined ? 'no rename' : canonical || 'failed lookup'}`, async () => {
+    const { checkout, root, origin, tip, plan } = await retainedHead();
+    await git(checkout, 'config', '--unset', 'core.sshCommand');
+    await git(checkout, 'config', 'ssh.variant', 'auto');
+    await git(checkout, 'remote', 'set-url', 'origin', remote);
+    const ssh = join(root, 'bin', 'ssh');
+    const checked = join(root, 'checked');
+    const resolved = join(root, 'resolved');
+    const host = remote.split('@')[1]!.split(/[/:]/)[0]!;
+    const hostname = host === 'github-work' ? 'github.com' : host;
+
+    if (host === 'github-work')
+      await git(
+        checkout,
+        'remote',
+        'set-url',
+        '--push',
+        'origin',
+        'git@github.com:o/r.git',
+      );
+
+    await write(
+      ssh,
+      `#!/bin/sh
+if [ "$1" = -G ]; then
+  [ "$*" = "-G -o BatchMode=yes -- git@${host}" ] || exit 1
+  touch ${quote(checked)}
+  ${port === 'failed' ? 'exit 1' : ''}
+  echo "hostname ${hostname}"
+  echo "port ${port}"
+  echo "user git"
+  exit
+fi
+exec ${quote(join(root, 'ssh'))} "$@"
+`,
+    );
+
+    await chmod(ssh, 0o755);
+    const gh = answeringOpenPulls(origin, { 'feat/x': 'echo 0' });
+
+    const script = `if [ "$*" = 'repo view https://github.com/o/old --json nameWithOwner --jq .nameWithOwner' ]; then
+  touch ${quote(resolved)}
+  ${canonical ? 'echo ' + canonical : 'exit 1'}
+  exit
+fi
+${gh.replaceAll('--hostname github.test', '--hostname github.com')}`;
+
+    const request = {
+      ...pullRequest(tip),
+      url: 'https://github.com/o/r/pull/7',
+    };
+
+    const result = await withGh(root, script, () =>
+      cleanUpMerge(checkout, request, idle),
+    );
+
+    assert.ok(await exists(checked));
+    assert.equal(await exists(resolved), canonical !== undefined);
+
+    if (canonical === '' || port === 'failed') assert.equal(result, 'retry');
+    else
+      assert.deepEqual(
+        result,
+        cleanup
+          ? {
+              cleaned: true,
+              text: '#7 merged: switched to main and pulled, deleted branch feat/x, and plan x.md.',
+            }
+          : {
+              cleaned: false,
+              text: "#7 merged, but origin does not match the merged pull request's repository, so it stays.",
+            },
+      );
+
+    assert.deepEqual(
+      await branches(checkout),
+      cleanup ? ['main'] : ['feat/x', 'main'],
+    );
+
+    assert.equal(await exists(plan), !cleanup);
+  });
