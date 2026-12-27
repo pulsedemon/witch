@@ -2,7 +2,13 @@ import assert from 'node:assert/strict';
 import { appendFile, chmod, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
+import {
+  fastForward,
+  gitIn,
+  read,
+} from '../../../src/core/repository/checkout-git.js';
 import type { CheckoutProgress } from '../../../src/core/repository/checkout-git.js';
+import { atSwitch } from '../../../src/core/repository/merged-switch.js';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import type { MergeCleanup } from '../../../src/core/repository/merged.js';
 import { git } from '../../fixtures/git.js';
@@ -94,29 +100,116 @@ test('a cleanup whose checkout left its switch with a commit on the base finishe
     'changed',
   );
 
+  const manual = await git(checkout, 'rev-parse', 'HEAD');
+
+  // the refresh found the checkout already ahead and stopped during install
+  progress.install = {
+    root: progress.plans?.root,
+    checkout: { head: manual, target: manual, done: true },
+  };
+
+  assert.equal(
+    await cleanUpMerge(checkout, request, idle, { progress }),
+    'changed',
+  );
+
   assert.deepEqual(await branches(checkout), ['main']);
   assert.equal(await exists(plan), false);
 });
 
-test('a finished cleanup away from its switch follows the checkout its install refresh moved', async () => {
-  const { checkout, tip, progress } = await switched();
-  await git(checkout, 'commit', '--allow-empty', '-m', 'on main');
-  const request = pullRequest(tip);
-  const result = await cleanUpMerge(checkout, request, idle, { progress });
-  // the refresh fast-forwarded the checkout before it was interrupted
-  await git(checkout, 'commit', '--allow-empty', '-m', 'refresh update');
-  const head = await git(checkout, 'rev-parse', 'HEAD');
+async function advanceFromRemote(checkout: string, other: string) {
+  await git(other, 'commit', '--allow-empty', '-m', 'advance main');
+  await git(other, 'push', 'origin', 'main');
+  await git(checkout, 'fetch', 'origin');
+  await git(checkout, 'merge', '--ff-only', 'origin/main');
 
-  progress.install = {
-    root: progress.plans?.root,
-    checkout: { head, target: head, done: true },
-  };
+  return git(checkout, 'rev-parse', 'origin/main');
+}
 
-  assert.deepEqual(
-    await cleanUpMerge(checkout, request, idle, { progress }),
-    result,
-  );
-});
+for (const position of ['at', 'away from'])
+  test(`a finished cleanup ${position} its switch resumes after its refresh stopped in post-merge`, async () => {
+    const { checkout, other, tip, progress } = await switched();
+
+    if (position === 'away from') await advanceFromRemote(checkout, other);
+
+    const request = pullRequest(tip);
+    const result = await cleanUpMerge(checkout, request, idle, { progress });
+    assert.equal(typeof result, 'object');
+    const head = await git(checkout, 'rev-parse', 'HEAD');
+    const target = await advanceFromRemote(checkout, other);
+
+    const refresh: CheckoutProgress = {
+      head,
+      target,
+      published: target,
+      phase: 'checking',
+    };
+
+    progress.install = { root: progress.plans?.root, checkout: refresh };
+
+    assert.deepEqual(
+      await cleanUpMerge(checkout, request, idle, { progress }),
+      result,
+    );
+
+    await git(checkout, 'reset', '--hard', head);
+
+    assert.deepEqual(
+      await cleanUpMerge(checkout, request, idle, { progress }),
+      result,
+    );
+
+    assert.ok(await fastForward(gitIn(checkout), 'main', refresh));
+    assert.equal(refresh.head, target);
+    assert.equal(refresh.done, true);
+
+    assert.deepEqual(
+      await cleanUpMerge(checkout, request, idle, { progress }),
+      result,
+    );
+  });
+
+for (const completed of [true, false])
+  test(`a${completed ? ' completed' : 'n interrupted'} no-op refresh resumes at the finish after the upstream returns there`, async () => {
+    const { checkout, origin, other, tip, progress } = await switched();
+    const request = pullRequest(tip);
+    const result = await cleanUpMerge(checkout, request, idle, { progress });
+    assert.equal(typeof result, 'object');
+    const head = await git(checkout, 'rev-parse', 'HEAD');
+    const target = await advanceFromRemote(checkout, other);
+
+    const refresh: CheckoutProgress = {
+      head,
+      target,
+      published: target,
+      phase: 'checking',
+    };
+
+    progress.install = { root: progress.plans?.root, checkout: refresh };
+    await git(checkout, 'reset', '--hard', head);
+    await git(origin, 'update-ref', 'refs/heads/main', head, target);
+
+    // the retry records its plan before it checks the checkout again
+    if (completed)
+      assert.ok(await fastForward(gitIn(checkout), 'main', refresh));
+    else refresh.target = head;
+
+    assert.equal(refresh.done, completed || undefined);
+    assert.equal(refresh.head, head);
+    assert.equal(refresh.published, target);
+
+    assert.deepEqual(
+      await cleanUpMerge(checkout, request, idle, { progress }),
+      result,
+    );
+
+    await git(checkout, 'merge', '--ff-only', target);
+
+    assert.equal(
+      await cleanUpMerge(checkout, request, idle, { progress }),
+      'changed',
+    );
+  });
 
 test('a finished cleanup away from its switch follows its install refresh only to a commit the refresh published', async () => {
   const { checkout, tip, progress } = await switched();
@@ -251,10 +344,9 @@ for (const [leaving, leave] of [
     );
   });
 
-test('a cleanup that finishes away from its switch does not count a pull cut off before it moved the base', async ({
-  signal,
-}) => {
-  const { root, checkout, other, tip, progress } = await switched();
+async function interruptedPull(signal: AbortSignal) {
+  const state = await switched();
+  const { root, checkout, other, tip, progress } = state;
   await git(other, 'commit', '--allow-empty', '-m', 'during pull');
   await pushingOnBase(root, checkout, other);
   const held = join(root, 'held');
@@ -271,6 +363,87 @@ test('a cleanup that finishes away from its switch does not count a pull cut off
   await rm(hook);
   assert.equal(progress.pull?.phase, 'checking');
   assert.equal(progress.pull?.published, undefined);
+
+  return state;
+}
+
+test('a manual fast-forward to an interrupted pull target leaves other branches alone', async ({
+  signal,
+}) => {
+  const { checkout, tip, progress } = await interruptedPull(signal);
+  await addOld(checkout);
+  const target = progress.pull!.target!;
+  assert.notEqual(target, progress.switchHead);
+  await git(checkout, 'merge', '--ff-only', target);
+
+  assert.deepEqual(
+    await cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
+    {
+      text: '#7 merged: switched to main, deleted branch feat/x, and plan x.md.',
+      cleaned: true,
+    },
+  );
+
+  assert.deepEqual(await branches(checkout), ['feat/old', 'main']);
+});
+
+async function completedNoOpPull(signal: AbortSignal) {
+  const { checkout, tip, progress } = await interruptedPull(signal);
+  const live = gitIn(checkout);
+  const pull = progress.pull!;
+  const target = pull.target!;
+  assert.ok(atSwitch(progress, 'main', await read(live)));
+  await git(checkout, 'merge', '--ff-only', target);
+  assert.ok(await fastForward(live, 'main', pull));
+  assert.equal(pull.head, target);
+  assert.equal(pull.published, undefined);
+
+  return { checkout, request: pullRequest(tip), progress, target };
+}
+
+test('a retry at the completed no-op pull head prunes there and records that finish', async ({
+  signal,
+}) => {
+  const { checkout, request, progress } = await completedNoOpPull(signal);
+  await addOld(checkout);
+  const result = await cleanUpMerge(checkout, request, idle, { progress });
+  assert.deepEqual(await branches(checkout), ['main']);
+
+  assert.deepEqual(
+    await cleanUpMerge(checkout, request, idle, { progress }),
+    result,
+  );
+
+  await git(checkout, 'reset', '--hard', progress.switchHead!);
+
+  assert.equal(
+    await cleanUpMerge(checkout, request, idle, { progress }),
+    'changed',
+  );
+});
+
+test('a reset after a no-op pull keeps a branch merged only into the later commit', async ({
+  signal,
+}) => {
+  const { checkout, request, progress, target } =
+    await completedNoOpPull(signal);
+
+  await addOld(checkout);
+  await git(checkout, 'reset', '--hard', progress.switchHead!);
+  assert.notEqual(progress.switchHead, target);
+
+  assert.deepEqual(await cleanUpMerge(checkout, request, idle, { progress }), {
+    text: '#7 merged: switched to main and pulled, deleted branch feat/x, and plan x.md.',
+    cleaned: true,
+  });
+
+  assert.equal(await git(checkout, 'rev-parse', 'feat/old'), target);
+});
+
+test('a cleanup that finishes away from its switch does not count a pull cut off before it moved the base', async ({
+  signal,
+}) => {
+  const { checkout, tip, progress } = await interruptedPull(signal);
   await git(checkout, 'switch', '-c', 'feat/y');
   // the base reaches the fetched commit without the pull
   await git(checkout, 'branch', '-f', 'main', progress.pull!.target!);
