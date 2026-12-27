@@ -9,6 +9,7 @@ import {
   branches,
   file,
   inherited,
+  merge,
   merged,
   review,
   source,
@@ -34,6 +35,7 @@ async function push(t: TestContext, baseDivisor = '0 + 0') {
   return {
     ...m,
     prefix: turn,
+    fix,
     tip,
     outgoingPatch: await m.patch(m.published, tip),
     repairContext:
@@ -297,6 +299,105 @@ test('both passes recover a fix the merge discarded even when the patch exceeds 
   assert.deepEqual(reviewedDigests(prompt, 'checkout'), {
     [file]: createHash('sha256').update(corrected).digest('hex'),
   });
+});
+
+test('a push must supply a patch that fits even with complete comparisons', async (t) => {
+  const m = await push(t);
+  const gh = github(t, m);
+
+  const repairContext =
+    (await m.compare('first-parent', m.published, m.fix)) + m.repairContext;
+
+  const { rounds, result } = await review(m, none, {
+    files: targets,
+    outgoingPatch: null,
+    repairContext,
+  });
+
+  assert.deepEqual(rounds, []);
+  assert.match(result, /must include --outgoing when the patch fits/);
+  assert.deepEqual(gh.views(), []);
+});
+
+test('a push without a patch stops before sending an oversized brief and requires a spell', async (t) => {
+  const padding = '// ' + 'x'.repeat(540 * 1024) + '\n';
+  const m = await branches(t, padding + source('main', '0 + 0'));
+  const initial = padding + '\n\n\n\n' + note;
+  await m.write(file, padding + source('feature', '2'));
+  await m.write('note.js', initial);
+  const published = await m.commit('publish large files');
+  await m.at('switch', 'base');
+  await m.write('note.js', initial);
+  const base = await m.commit('same note on base');
+  await m.at('switch', 'feat/x');
+  await assert.rejects(m.at('merge', '--no-edit', 'base'), { code: 1 });
+  await m.write(file, padding + merged);
+  await m.write('note.js', initial.replace('fixed', 'merged'));
+  const tip = await m.commit('resolve label and edit note');
+  const outgoingPatch = await m.patch(published, tip);
+
+  const repairContext =
+    (await m.compare('first-parent', published, tip)) +
+    (await m.compare('merged-base', base, tip));
+
+  assert.ok(Buffer.byteLength(outgoingPatch) > 512 * 1024);
+  assert.ok(Buffer.byteLength(repairContext) < 512 * 1024);
+
+  const change = {
+    ...m,
+    prefix: turn,
+    base,
+    published,
+    tip,
+    outgoingPatch,
+    repairContext,
+  };
+
+  github(t, change);
+
+  const { rounds, result, prompt } = await review(change, none, {
+    files: targets,
+    outgoingPatch: null,
+  });
+
+  assert.equal(rounds.length, 0);
+  assert.match(result, /base-merge brief too large/);
+
+  assert.match(
+    prompt,
+    /base-merge brief without --outgoing exceeds the reviewer input limit.*authorizes no push.*exact-change spell/,
+  );
+});
+
+test('an oversized verification brief retains discovery blockers', async (t) => {
+  const m = await merge(t, '0 + 0', true);
+  github(t, m);
+
+  const { rounds, result, prompt } = await review(
+    { ...m, prefix: turn },
+    () => ({
+      findings: [
+        {
+          file,
+          line: 6,
+          blocking: true,
+          summary: 'restore the divisor',
+          correction: 'set the divisor to 4',
+        },
+      ],
+    }),
+    {
+      outgoingPatch: null,
+      repairContext:
+        (await m.compare('first-parent', m.published, m.tip)) + m.repairContext,
+      correct: source('both', '4') + '// ' + 'x'.repeat(540 * 1024) + '\n',
+    },
+  );
+
+  assert.equal(rounds.length, 1);
+  assert.match(result, /base-merge brief too large/);
+  assert.match(result, /restore the divisor/);
+  assert.match(prompt, /exact-change spell fallback/);
 });
 
 test('a push without a patch needs the comparison from the published head', async (t) => {

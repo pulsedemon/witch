@@ -89,7 +89,7 @@ import {
   isReviewAbort,
   runReviewers,
 } from './reviewer-batch.js';
-import { briefParts, briefReviewers, copiedTargets } from './brief-parts.js';
+import * as parts from './brief-parts.js';
 import type { ReviewRetry } from '../runtime/routing.js';
 import { familiarOnlyModels } from '../runtime/familiar-only.js';
 import { modelName } from '../runtime/models.js';
@@ -948,17 +948,22 @@ async function runReview(
           }),
       });
 
-      // only this kind of round stages a copy whose target files are known before the reviewers are named
-      const listing =
-        !feedback && !conflict && !tip ? host.screen?.listing : undefined;
-
+      const listing = host.screen?.listing;
       let planned: string[] | undefined;
 
       try {
-        if (listing)
-          planned = briefParts(
+        if (conflict?.push && outgoingPatch === undefined) {
+          planned = [brief(await briefInput())];
+
+          if (Buffer.byteLength(planned[0]!) > parts.reviewerInputLimit) {
+            host.oversizedPushBrief?.();
+
+            return withBlockers(stopped('base-merge brief too large'));
+          }
+        } else if (!feedback && !conflict && !tip && listing)
+          planned = parts.briefParts(
             await briefInput(),
-            copiedTargets(root, cwd, listing, snapshot.resolved),
+            parts.copiedTargets(root, cwd, listing, snapshot.resolved),
           );
       } catch (error) {
         if (!isReviewAbort(error, signal)) throw error;
@@ -966,8 +971,8 @@ async function runReview(
         return stopped(incomplete);
       }
 
-      const split =
-        planned && planned.length > 1 ? ` · ${planned.length} briefs` : '';
+      const briefCount = planned?.length ?? 1;
+      const split = briefCount > 1 ? ` · ${briefCount} briefs` : '';
 
       const label = ({ runtime, model }: (typeof routes)[number]) =>
         `${agentLabel(host.agents, runtime)} · ${modelName(catalog, runtime, model)}`;
@@ -990,8 +995,7 @@ async function runReview(
         denied: context?.denied,
       };
 
-      const parts = planned?.length ?? 1;
-      const launches = briefReviewers(parts, routes, launchOptions);
+      const launches = parts.briefReviewers(briefCount, routes, launchOptions);
       const reviewers = launches.flatMap((launch) => launch.reviewers);
       let checkRetained: Promise<RetainedReview['checkTargets']> | undefined;
 
