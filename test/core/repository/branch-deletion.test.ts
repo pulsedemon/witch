@@ -1,11 +1,19 @@
 import assert from 'node:assert/strict';
-import { appendFile } from 'node:fs/promises';
+import { appendFile, chmod, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
 import { deleteDirectBranch } from '../../../src/core/repository/branch-deletion.js';
 import { gitIn } from '../../../src/core/repository/checkout-git.js';
+import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import { git } from '../../fixtures/git.js';
-import { merged, withGit } from '../../fixtures/merged.js';
+import {
+  idle,
+  merge,
+  merged,
+  pullRequest,
+  withGit,
+  write,
+} from '../../fixtures/merged.js';
 import { exists } from '../../fixtures/within.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
 
@@ -114,9 +122,10 @@ test('a branch a linked worktree checks out during the final config read stays',
       root,
       ['--list'],
       `
-if (existsSync(${JSON.stringify(listed)}))
-  run(['-C', ${JSON.stringify(linked)}, 'symbolic-ref', 'HEAD', 'refs/heads/feat/x']);
-else writeFileSync(${JSON.stringify(listed)}, '');
+const count = existsSync(${JSON.stringify(listed)}) ? readFileSync(${JSON.stringify(listed)}, 'utf8').length : 0;
+if (count === 2 && run(['-C', ${JSON.stringify(linked)}, 'symbolic-ref', 'HEAD', 'refs/heads/feat/x']).status !== 0)
+  process.exit(1);
+writeFileSync(${JSON.stringify(listed)}, 'x'.repeat(count + 1));
 `,
       () =>
         deleteDirectBranch(gitIn(checkout), 'feat/x', tip, {
@@ -128,6 +137,87 @@ else writeFileSync(${JSON.stringify(listed)}, '');
   );
 
   assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+  assert.equal(await readFile(listed, 'utf8'), 'xxx');
+});
+
+for (const change of ['tracking', 'worktree'] as const)
+  test(`cleanup keeps a branch whose ${change} changes during the prepared worktree scan`, async () => {
+    const { root, checkout, other, tip } = await merged();
+    const ref = 'refs/heads/feat/x';
+    const key = 'branch.feat/x.merge';
+    const plan = join(checkout, 'docs/superpowers/plans/x.md');
+    const linked = join(root, 'linked');
+    await write(plan, '`git switch -c feat/x`.\n');
+    await merge(other, 'feat/x');
+    await git(checkout, 'worktree', 'add', '--detach', linked, tip);
+
+    const action =
+      change === 'tracking'
+        ? ['config', key, 'refs/heads/main']
+        : ['-C', linked, 'symbolic-ref', 'HEAD', ref];
+
+    const format = '--format=%(refname)%09%(worktreepath)';
+
+    const cleanup = withGit(
+      root,
+      [format],
+      `
+if (args[2] === ${JSON.stringify(ref)} && existsSync('.git/refs/heads/feat/x.lock')) {
+  const scan = run(args, 'pipe');
+  if (scan.status !== 0 || scan.stdout.toString() !== ${JSON.stringify(ref + '\t\n')}) process.exit(1);
+  if (run(${JSON.stringify(action)}, 'pipe').status !== 0) process.exit(1);
+  process.stdout.write(scan.stdout);
+  process.exit(0);
+}
+`,
+      () => cleanUpMerge(checkout, pullRequest(tip), idle),
+    );
+
+    if (change === 'tracking') {
+      const result = await cleanup;
+      assert.ok(typeof result === 'object' && !result.cleaned);
+
+      assert.match(
+        result.text,
+        /Git config changed while its deletion was checked/,
+      );
+    } else {
+      await assert.rejects(cleanup, /branch feat\/x is held by a worktree/);
+      assert.equal(await git(linked, 'symbolic-ref', 'HEAD'), ref);
+    }
+
+    assert.equal(await git(checkout, 'rev-parse', ref), tip);
+
+    assert.equal(
+      await git(checkout, 'config', key),
+      change === 'tracking' ? 'refs/heads/main' : ref,
+    );
+
+    assert.ok(await exists(plan));
+  });
+
+test('a committed branch deletion hook can write unrelated Git config', async () => {
+  const { checkout, other, tip } = await merged();
+  const hook = join(checkout, '.git/hooks/reference-transaction');
+  await merge(other, 'feat/x');
+
+  await write(
+    hook,
+    `#!/bin/sh
+[ "$1" = committed ] || exit 0
+while read -r old new ref; do
+  if [ "$ref" = refs/heads/feat/x ]; then
+    git config witch.writer ok || exit 1
+  fi
+done
+`,
+  );
+
+  await chmod(hook, 0o755);
+  const result = await cleanUpMerge(checkout, pullRequest(tip), idle);
+  assert.ok(typeof result === 'object' && result.cleaned);
+  assert.equal(await git(checkout, 'branch', '--list', 'feat/x'), '');
+  assert.equal(await git(checkout, 'config', 'witch.writer'), 'ok');
 });
 
 test('a config larger than the command buffer still lets a checked branch go', async () => {

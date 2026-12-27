@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { worktreeNames } from './branch-operations.js';
 import {
   branchHeld,
   checkObjectId,
@@ -71,9 +72,8 @@ async function conflictingRef(git: Git, upstream: string) {
 }
 
 /**
- * deletes `branch` at `commit`, or returns why it stays. the transaction locks its refs but not config or worktree
- * HEADs, so the config checks run between two reads of the whole config and the worktree check runs last. `config` is
- * the digest a caller's own checks read, so a change since then keeps the branch too.
+ * deletes `branch` at `commit`, or returns why it stays. `config` is the digest from the caller's own checks.
+ * config and worktree HEADs can still change after their final reads, since the transaction locks only its refs.
  */
 export async function deleteDirectBranch(
   git: Git,
@@ -112,8 +112,7 @@ export async function deleteDirectBranch(
   const problem = async () => {
     if (await symbolicTarget(git, branch)) return `${branch} is a symbolic ref`;
 
-    const before =
-      upstream || approve || config ? await configDigest(git) : undefined;
+    const before = await configDigest(git);
 
     if (config && before !== config)
       return 'Git config changed while its deletion was checked';
@@ -130,10 +129,18 @@ export async function deleteDirectBranch(
     )
       return 'its upstream changed';
 
-    if (before !== undefined && (await configDigest(git)) !== before)
-      return 'Git config changed while its deletion was checked';
+    const configChanged = () => configDigest(git).then((now) => now !== before);
+    const changed = 'Git config changed while its deletion was checked';
+
+    if (await configChanged()) return changed;
 
     if (await branchHeld(git, branch))
+      throw new Error(`branch ${branch} is held by a worktree`);
+
+    // the scan can return an old worktree path after config or HEAD changes.
+    if (await configChanged()) return changed;
+
+    if (await worktreeNames(git, ref))
       throw new Error(`branch ${branch} is held by a worktree`);
 
     return undefined;
