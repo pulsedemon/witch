@@ -818,12 +818,12 @@ test("the fixed instructions file a Witch defect in Witch's tracker, including w
 
     assert.match(
       rule,
-      /and also a workflow problem or rule gap the task shows where nothing failed, such as plan review rounds that don't converge or Witch rules that conflict with each other/,
+      /a bug to file when it meets the filing threshold below, even when its cause is undiagnosed or load looks responsible: a failure, such as a control command, a familiar launch or report, or coordination, and a workflow problem that blocked work, such as plan review rounds that don't converge or Witch rules that conflict with each other\. A rule gap or workflow flaw that blocked nothing is not one/,
     );
 
     assert.match(
       rule,
-      /are not bugs to file; a Witch workflow problem or rule gap the task shows is not among them/,
+      /are not bugs to file; a test that fails or times out only under load is not an environmental failure/,
     );
 
     assert.doesNotMatch(context, /tell the user when the current repository/);
@@ -848,7 +848,7 @@ test('the fixed instructions file a bug in a repository the user owns or belongs
 
     assert.match(
       rule,
-      /The other case is a bug in a repository your user owns or belongs to through an organization: when the control command's --ownership reports owned or member for it, file it there at once without asking, with the evidence that shows it\./,
+      /The other case is a bug in a repository your user owns or belongs to through an organization: when it meets the filing threshold below and the control command's --ownership reports owned or member for it, file it there at once without asking, with the evidence that shows it\./,
     );
 
     assert.match(
@@ -941,7 +941,7 @@ test('the fixed instructions file work a presented plan scopes out before presen
 
     assert.match(
       rule,
-      /file each concrete item of work it scopes out before presenting it, without waiting for the user to ask: work it names as out of scope, deferred or left for a follow-up, including a review finding you accept but leave out of the plan/,
+      /file each concrete item of work it scopes out that meets the filing threshold below before presenting it, without waiting for the user to ask: work it names as out of scope, deferred or left for a follow-up, including a review finding you accept but leave out of the plan\. Name each item below the threshold in your reply with a one-line reason, and file nothing for it/,
     );
 
     assert.match(
@@ -1043,7 +1043,7 @@ test('the fixed instructions audit follow-ups before handing back or releasing a
 
     assert.match(
       audit,
-      /Name a flaw small enough for that rule that you still leave unfixed in your reply with the reason, without filing it\. File any other as a follow-up, including a larger one whose fix you couldn't complete, or name it in your reply with the reason it is neither/,
+      /Name a flaw small enough for that rule that you still leave unfixed in your reply with the reason, without filing it\. File any other as a follow-up when it meets the filing threshold below, including a larger one whose fix you couldn't complete, or name it in your reply with the reason it is neither or that it falls below the threshold\. Naming a finding below the threshold completes that item in the audit/,
     );
 
     assert.match(
@@ -1106,7 +1106,7 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       rule,
-      /If you cannot complete the fix within authorized work, such as code claimed by another session or a fix that needs a product decision, report the blocker and file an issue at once/,
+      /If you cannot complete the fix within authorized work, such as code claimed by another session or a fix that needs a product decision, report the blocker and, when the bug meets the filing threshold below, file an issue at once/,
     );
 
     assert.match(
@@ -1158,12 +1158,12 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       rule,
-      /Environmental failures, transient external-service failures, speculative improvements and warnings that show no broken behavior are not bugs to file; a Witch workflow problem or rule gap the task shows is not among them, and a test that fails or times out only under load is not an environmental failure\./,
+      /Environmental failures, transient external-service failures, speculative improvements and warnings that show no broken behavior are not bugs to file; a test that fails or times out only under load is not an environmental failure\./,
     );
 
     assert.match(
       rule,
-      /A defect of Witch itself seen during a task is a bug even when its cause is undiagnosed or load looks responsible: a failure, such as a control command, a familiar launch or report, or coordination/,
+      /A defect of Witch itself seen during a task is a bug to file when it meets the filing threshold below, even when its cause is undiagnosed or load looks responsible: a failure, such as a control command, a familiar launch or report, or coordination/,
     );
 
     assert.match(
@@ -1199,7 +1199,27 @@ test('the fixed instructions fix discovered bugs and file only blocked follow-up
 
     assert.match(
       workflow,
-      /use the current repository for other work a plan scopes out and for a blocked bug, the repository of the pull request or task an audit follow-up comes from, pulsedemon\/witch for a defect of Witch itself and the bug's own repository for a bug in a repository your user owns or belongs to, whichever rule finds it/,
+      /^Issue workflow for the three rules above\. Filing threshold: test each candidate on its own, before grouping, and search for or file an issue only when the evidence shows at least one of these\./,
+    );
+
+    assert.match(
+      workflow,
+      /A verified review blocker the task can't fix, when an issue-backed decline is the only permitted way to clear it\./,
+    );
+
+    assert.match(
+      workflow,
+      /rarity alone never rules it out\. A finding that shows none of these, such as a verification gap, a deferral, a rule gap, a real-time wait, missing coverage or cosmetic cleanup alone, earns no issue: fix it where the rules above require that, or name it in your reply with a one-line reason\. Skipping an issue is never a reason to decline a blocker or claim a fix\./,
+    );
+
+    assert.match(
+      workflow,
+      /the user's explicit request to file or track work stands\. Use the current repository/,
+    );
+
+    assert.match(
+      workflow,
+      /Use the current repository for other work a plan scopes out and for a blocked bug, the repository of the pull request or task an audit follow-up comes from, pulsedemon\/witch for a defect of Witch itself and the bug's own repository for a bug in a repository your user owns or belongs to, whichever rule finds it/,
     );
 
     assert.match(

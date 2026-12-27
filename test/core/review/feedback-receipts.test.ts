@@ -1138,8 +1138,9 @@ test('the instruction hands undone finding work to issues and resolves only sett
   for (const direction of [
     /Fix valid findings, verify them, and commit and push before replying with the full commit link\. A finding that fails this bar is not valid: A finding must show that the reviewed text would mislead or slow a reader[^\n]* is not a finding\. Decline it in one line and hand nothing from it to an issue, even when it names remaining work outside this pull request\./,
     /A summary containing only its inline findings is covered by those thread dispositions, naming the summary's inline thread ids from the packet in threads; a summary with no findings needs only a covered disposition, a reason and an empty threads array\./,
-    /When a declined, acknowledged or partly fixed finding names concrete remaining work outside this pull request, hand it to an issue/,
+    /When a declined, acknowledged or partly fixed finding names concrete remaining work outside this pull request that meets the filing threshold in the issue workflow, hand it to an issue/,
     /search open and closed issues before creating one/,
+    /Explain remaining work below the threshold in the reply, link no issue for it and omit the issues field for it; its thread stays open\./,
     /File it in the pull request's repository, or in pulsedemon\/witch [^.]*defect of Witch itself\./,
     /Comment the remaining work on a reused issue that doesn't already record it\./,
     /needs no separate user confirmation/,
