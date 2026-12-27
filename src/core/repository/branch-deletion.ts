@@ -35,6 +35,16 @@ async function configDigest(git: Git): Promise<string> {
   return hash.digest('hex');
 }
 
+/**
+ * whether the ref exists. `show-ref --verify` opens it by path, as the deletion's transaction will, so a loose ref that
+ * differs in case on a case-insensitive filesystem still counts. `rev-parse` would also resolve a tag named like it.
+ */
+const refExists = (git: Git, ref: string) =>
+  unlessExit1(
+    git('show-ref', '--verify', '--quiet', ref).then(() => true),
+    false,
+  );
+
 async function conflictingRef(git: Git, upstream: string) {
   for (
     let end = upstream.lastIndexOf('/');
@@ -43,12 +53,11 @@ async function conflictingRef(git: Git, upstream: string) {
   ) {
     const parent = upstream.slice(0, end);
 
-    const oid = await unlessExit1(
-      git('rev-parse', '--verify', '--quiet', parent),
-      '',
-    );
-
-    if (oid) return [parent, oid] as const;
+    if (await refExists(git, parent))
+      return [
+        parent,
+        await git('show-ref', '--verify', '--hash', parent),
+      ] as const;
   }
 
   const descendant = await git(
@@ -109,11 +118,7 @@ export async function deleteDirectBranch(
       upstream &&
       ((await git('for-each-ref', '--format=%(upstream)', ref)) !== upstream ||
         (await unlessExit1(git('symbolic-ref', '--quiet', upstream), '')) ||
-        (!tip &&
-          (await unlessExit1(
-            git('rev-parse', '--verify', '--quiet', upstream),
-            '',
-          ))))
+        (!tip && (await refExists(git, upstream))))
     )
       return 'its upstream changed';
 
