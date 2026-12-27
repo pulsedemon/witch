@@ -17,9 +17,8 @@ import { nativeProcessKeys, processReports } from '../persistence/process.js';
 import type { ConversationStore, StateStore } from '../persistence/store.js';
 import type { Activity } from './activity.js';
 import { SwitchWork } from './switch-work.js';
-import type { WorkerContinuation } from './handoff.js';
 import { brews, stoppedActivity } from './background-activity.js';
-import { interruptedFamiliarContext, unfinishedTurn } from './handoff.js';
+import { interruptedFamiliarContext } from './handoff.js';
 import type { Coordinator } from './coordinator.js';
 import type { SessionCoordination } from './coordination/coordination.js';
 import type { JobWatch } from './jobs/jobs.js';
@@ -433,21 +432,15 @@ export class SessionLink {
 
   async switchRuntime(
     active: boolean,
-    move: (
-      active: boolean,
-      idle?: WorkerContinuation,
-      stops?: () => boolean,
-    ) => Promise<void>,
+    move: (active: boolean, stops?: () => boolean) => Promise<void>,
   ) {
     const session = this.connected;
     const record = this.host.record();
 
     if (!session) return move(active);
 
-    // the idle continuation follows the work the choice stops; tracking covers work listed once the switch starts
-    const stops = this.switchWork;
     // the next prompt waits until an interrupted round is saved with its conversation
-    const release = stops ? this.host.holdDelivery() : () => {};
+    const release = this.switchWork ? this.host.holdDelivery() : () => {};
 
     const work = new SwitchWork(
       session,
@@ -458,19 +451,8 @@ export class SessionLink {
     this.switching = work;
 
     try {
-      await move(
-        active,
-        active || !stops
-          ? undefined
-          : {
-              // a brew that completes on its own no longer keeps the destination idle
-              get continuation() {
-                return work.stops ? 'idle' : 'task';
-              },
-              resume: () => !!record && unfinishedTurn(record),
-            },
-        () => !active && work.stops,
-      );
+      // a brew that completes on its own no longer keeps the destination idle
+      await move(active, () => !active && work.stops);
     } finally {
       if (this.switching === work) this.switching = undefined;
 

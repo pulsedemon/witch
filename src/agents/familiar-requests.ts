@@ -262,7 +262,19 @@ export class FamiliarRun {
 
     if (late) return { kind: 'familiar-updated' };
 
-    if (stagesCompletion) return { kind: 'familiar-updated' };
+    if (stagesCompletion) {
+      // a runtime switch waits for the digests, which can arrive first with the staged receipt
+      if (progress.reviewDigests && !this.subagent.reviewDigests) {
+        this.subagent = {
+          ...this.subagent,
+          reviewDigests: progress.reviewDigests,
+        };
+
+        this.emit({ type: 'subagent', subagent: this.subagent });
+      }
+
+      return { kind: 'familiar-updated' };
+    }
 
     this.completion = undefined;
     // once its command's exit failed a plan review, the wrapper's terminal report adds to that failure

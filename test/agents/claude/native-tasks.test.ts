@@ -132,6 +132,27 @@ test('a stop refused after the switching brew ended keeps the switch going', asy
   await commands.close();
 });
 
+test('a query the interrupt already closed gets no stop requests', async () => {
+  const { commands, receive, stopTask } = shellCommands();
+
+  receive({
+    subtype: 'background_tasks_changed',
+    tasks: [
+      {
+        task_id: 'build',
+        run_id: '2',
+        task_type: 'local_bash',
+        description: 'build',
+      },
+    ],
+  });
+
+  commands.switching = () => true;
+  stopTask.mockRejectedValue(new Error('query closed'));
+  await commands.close(false);
+  assert.equal(stopTask.mock.calls.length, 0);
+});
+
 for (const order of ['before', 'after', 'missing after']) {
   test(`brew exit notification ${order} list removal`, () => {
     const { commands, receive, events } = shellCommands();

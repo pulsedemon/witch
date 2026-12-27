@@ -517,13 +517,14 @@ export class ClaudeCommands {
     return respondFamiliar(this.entries.values(), id, response);
   }
 
-  async close(): Promise<void> {
+  /** `queryOpen` is false once an interrupt closed the query, which then rejects every stop request. */
+  async close(queryOpen = true): Promise<void> {
     this.closing = true;
     const requested = new Set<Command>();
     const results: PromiseSettledResult<void>[] = [];
 
     // a brew first listed while the stop requests are pending needs its own
-    for (;;) {
+    while (queryOpen) {
       const next = [...this.entries.values()].filter(
         (entry) =>
           !requested.has(entry) &&
@@ -606,5 +607,7 @@ export class ClaudeCommands {
   failPendingVerifications(): void {
     void this.stop();
     this.finalizing?.fail();
+    // a buffered zero exit after stop starts a receipt read the earlier snapshot lacks
+    pendingFamiliarVerifications(this.entries.values())?.fail();
   }
 }

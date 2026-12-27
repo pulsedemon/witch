@@ -53,6 +53,7 @@ test('a switch after Escape stays idle, preserving late native exits and naming 
 
   await c.interrupt();
   await sending;
+  a.gate = undefined;
   const close = session.close.bind(session);
 
   session.close = async (stop) => {
@@ -66,12 +67,9 @@ test('a switch after Escape stays idle, preserving late native exits and naming 
   await c.selectModel(choice);
   emit({ ...timer, status: 'failed' });
   assert.equal(c.snapshot.conversation?.agent, 'b');
-
-  assert.deepEqual(
-    a.inputs.map((i) => i.prompt),
-    ['Start'],
-  );
-
+  // the source still writes the handoff summary
+  assert.equal(a.inputs.length, 2);
+  assert.match(a.inputs[1]!.prompt, /handoff summary/i);
   assert.equal(b.inputs.length, 0);
   assert.deepEqual(c.snapshot.backgroundCommands, []);
 
@@ -799,6 +797,11 @@ const reviewerCases: [string, (work: SwitchWork) => void, boolean][] = [
     true,
   ],
   [
+    'the switch interrupt stops before admission closes keeps',
+    (work) => work.observe({ ...reviewer, status: 'stopped' }),
+    true,
+  ],
+  [
     'completes then fails before admission closes keeps',
     (work) => {
       work.observe({ ...reviewer, status: 'completed' });
@@ -923,4 +926,58 @@ test('a familiar a listed brew registers just before the source disconnects keep
   assert.equal(registered, true);
   assert.equal(closedEarly, false);
   assert.equal(c.snapshot.conversation?.agent, 'b');
+});
+
+test('digests that first arrive with a staged receipt reach a running reviewer', async (t) => {
+  const { coordinator: c, root, project } = await unitFixture();
+  t.onTestFinished(() => c.close());
+  const directory = await reviewDirectory(project);
+  const events: AgentEvent[] = [];
+  const run = randomUUID();
+
+  const familiar = new FamiliarRun(
+    {
+      kind: 'familiar-register',
+      run,
+      name: 'reviewer',
+      runtime: 'claude',
+      planReview: true,
+    },
+    (event) => events.push(event),
+    undefined,
+    { cwd: directory.path, identity: directory.identity, scratch: root },
+  );
+
+  const reviewDigests = {
+    planSha256: 'a'.repeat(64),
+    briefSha256: 'b'.repeat(64),
+  };
+
+  familiar.report({
+    kind: 'familiar-update',
+    run,
+    sequence: 0,
+    progress: {
+      status: 'completed',
+      model: 'observed',
+      report: JSON.stringify({
+        status: 'completed',
+        runtime: 'claude',
+        model: 'observed',
+        planSha256: reviewDigests.planSha256,
+        findings: [],
+      }),
+      receiptFile: {
+        path: join(root, 'receipt.json'),
+        device: '1',
+        inode: '1',
+      } as never,
+      reviewDigests,
+    },
+  });
+
+  const latest = events.at(-1);
+  assert.equal(latest?.type, 'subagent');
+  assert.equal(latest.subagent.status, 'running');
+  assert.deepEqual(latest.subagent.reviewDigests, reviewDigests);
 });

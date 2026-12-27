@@ -921,7 +921,7 @@ export class RuntimeSwitch {
         ? manual.prepared
         : undefined;
 
-    if (prepared?.idle) workers = { continuation: 'idle', resume: () => false };
+    if (prepared?.idle) stops = () => true;
 
     if (manual?.selection !== selection)
       manual?.record?.canceled('replaced by another switch');

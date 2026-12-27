@@ -233,6 +233,16 @@ for (const exit of [true, false])
     }
   });
 
+test('a shutdown timeout fails a receipt read that a buffered zero exit started after stop', async () => {
+  const f = await stagedReview(true);
+  const latest = () => f.familiars().at(-1)!.status;
+  f.owner.switching = () => false;
+  await f.owner.stop();
+  f.emit(zeroExit);
+  f.owner.failPendingVerifications();
+  assert.equal(latest(), 'failed');
+});
+
 test('a plan review dropped from the background list fails when its exit notification never arrives', async () => {
   const f = await stagedReview(true);
   vi.useFakeTimers({ toFake: ['setTimeout'] });

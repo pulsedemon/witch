@@ -940,6 +940,7 @@ class ClaudeSession implements AgentSession {
   private async closeSession(deadline: number): Promise<void> {
     const tools = this.checkoutStopped;
     this.userShell.abort();
+    const queryOpen = !this.closed;
     const usageClosed = this.markClosed();
     void usageClosed.catch(() => {});
 
@@ -953,7 +954,7 @@ class ClaudeSession implements AgentSession {
       }
 
       try {
-        await this.commands.close();
+        await this.commands.close(queryOpen);
       } catch (error) {
         cleanupError = error;
       } finally {

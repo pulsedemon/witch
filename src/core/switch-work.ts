@@ -87,13 +87,18 @@ export class SwitchWork {
     // a completed reviewer keeps its inputs, since a buffered exit can still fail it
     const overturned = known?.status === 'completed';
     const ended = reviewer.status !== 'running';
+    // a stop is the switch's interrupt; once the switch closes the mailbox a failure can be the switch's too
+    const stopped = reviewer.status === 'stopped';
 
-    // once the switch closes the mailbox a failure can be the switch's
     if (
       !ended ||
-      (known && (reviewer.status === 'completed' || overturned || this.closed))
+      (known &&
+        (reviewer.status === 'completed' ||
+          overturned ||
+          stopped ||
+          this.closed))
     ) {
-      if (ended && reviewer.status !== 'completed' && !overturned)
+      if (ended && reviewer.status === 'failed' && !overturned)
         this.drained.add(reviewer.id);
 
       this.reviewers.set(reviewer.id, { ...known, ...reviewer });
