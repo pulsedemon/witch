@@ -80,6 +80,31 @@ test('a switch keeps a listed brew open for a native failure buffered behind shu
   );
 });
 
+test('a switch stops a brew first listed while the earlier stop requests are pending', async () => {
+  const { commands, receive, stopTask } = shellCommands();
+
+  const listed = (...ids: string[]) =>
+    receive({
+      subtype: 'background_tasks_changed',
+      tasks: ids.map((id) => ({
+        task_id: id,
+        run_id: '2',
+        task_type: 'local_bash',
+        description: id,
+      })),
+    });
+
+  listed('build');
+  commands.switching = () => true;
+
+  stopTask.mockImplementationOnce(async () => {
+    listed('build', 'watch');
+  });
+
+  await commands.close();
+  assert.deepEqual(stopTask.mock.calls, [['build'], ['watch']]);
+});
+
 for (const order of ['before', 'after', 'missing after']) {
   test(`brew exit notification ${order} list removal`, () => {
     const { commands, receive, events } = shellCommands();

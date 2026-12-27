@@ -1072,36 +1072,71 @@ for (const review of [false, true])
     }
   });
 
-for (const exit of [true, false])
-  test(`a runtime switch keeps a stopped plan reviewer ${exit ? 'for its zero exit' : 'until the stream closes'}`, async () => {
+for (const end of ['exit', 'close', 'slow receipt'] as const)
+  test(`a runtime switch keeps a stopped plan reviewer until ${end === 'exit' ? 'its zero exit' : end === 'close' ? 'the stream closes' : 'the shutdown deadline'}`, async () => {
     const root = await scratch('witch-review-exit-');
     const f = await reportedFixture(root);
     const latest = () => f.familiarEvents().at(-1)!;
+    const release = Promise.withResolvers<void>();
+
+    const exited = () =>
+      f.emit({
+        method: 'item/completed',
+        params: {
+          ...f.params,
+          item: { ...f.item, status: 'completed', exitCode: 0 },
+        },
+      });
 
     try {
       await f.emit(f.started, f.output(f.marker));
       await f.register('claude', true);
-      const { report } = await stageReviewReceipt(f, root);
-      f.session.commands!.switching = () => false;
+      const { report, prototype } = await stageReviewReceipt(f, root);
+      const commands = f.session.commands!;
+      commands.switching = () => false;
       stopCommands(f.session);
       assert.equal(latest().status, 'running');
 
-      if (exit) {
-        await f.emit({
-          method: 'item/completed',
-          params: {
-            ...f.params,
-            item: { ...f.item, status: 'completed', exitCode: 0 },
-          },
-        });
-
+      if (end === 'exit') {
+        await exited();
         await f.received(() => latest().status === 'completed');
         assert.equal(latest().report, report);
-      } else {
+      } else if (end === 'close') {
         await f.session.close();
         assert.equal(latest().status, 'stopped');
+      } else {
+        const original = prototype.read;
+        const reading = Promise.withResolvers<void>();
+
+        vi.spyOn(prototype, 'read').mockImplementationOnce(async function (
+          this: FileHandle,
+          ...args: Parameters<FileHandle['read']>
+        ) {
+          reading.resolve();
+          await release.promise;
+
+          return (await Reflect.apply(original, this, args)) as Awaited<
+            ReturnType<FileHandle['read']>
+          >;
+        });
+
+        await exited();
+        await within(reading.promise, 3000, 'receipt read');
+        const deadline = performance.now() + 50;
+
+        assert.equal(
+          await within(
+            commands.closeStream({ close: async () => false }, { deadline }),
+            3000,
+            'bounded settlement',
+          ),
+          true,
+        );
+
+        assert.notEqual(latest().status, 'completed');
       }
     } finally {
+      release.resolve();
       await f.session.close();
     }
   });

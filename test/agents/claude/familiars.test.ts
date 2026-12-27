@@ -207,6 +207,15 @@ test('a dropped plan review protects the checkout until its zero exit and still 
   );
 });
 
+test('a command whose ordinary familiar finished no longer holds a runtime switch', async () => {
+  const f = commands();
+  f.start();
+  assert.equal((await f.register()).kind, 'familiar-registered');
+  assert.equal(f.owner.blocksSwitch, true);
+  await f.update(0, 'completed');
+  assert.equal(f.owner.blocksSwitch, false);
+});
+
 for (const exit of [true, false])
   test(`a runtime switch keeps a stopped plan reviewer ${exit ? 'for its zero exit' : 'until the stream closes'}`, async () => {
     const f = await stagedReview(true);

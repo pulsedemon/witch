@@ -251,6 +251,14 @@ export function addFamiliar(
     slots.push({ run: marker.run, relayed: marker.relayed });
 }
 
+/** an unresolved marker or a running ordinary familiar keeps a runtime switch on its source. */
+export function blocksSwitch({ familiar }: FamiliarSlot): boolean {
+  return (
+    !familiar ||
+    (!familiar.planReview && familiar.subagent.status === 'running')
+  );
+}
+
 export function admitted(slots: readonly FamiliarSlot[]): FamiliarRun[] {
   return slots.flatMap(({ familiar }) => (familiar ? [familiar] : []));
 }

@@ -78,9 +78,8 @@ for (const runtime of ['claude', 'codex', 'opencode', 'local'] as const) {
       findings: [finding],
     });
 
-    // a switch waits for the digests, so they arrive before the native run reports its model
+    // a runtime switch waits for these digests to reroute the round
     const prepared = updates.find((update) => update.reviewDigests);
-    assert.equal(prepared?.model, undefined);
 
     assert.deepEqual(prepared?.reviewDigests, {
       planSha256,

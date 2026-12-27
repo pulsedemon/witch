@@ -76,6 +76,8 @@ interface LinkHost {
 
   closed(): boolean;
 
+  holdDelivery(): () => void;
+
   exhausted(session: AgentSession, limit?: ExhaustedLimit): void;
 
   /** a run Claude Code started with no turn open ended, reported before `nativeRunning` goes false. */
@@ -385,13 +387,23 @@ export class SessionLink {
         this.switching?.tracks(command.id, command.startedAt)
       );
 
+    // a listed brew's historical familiars have ended, so only a running or exiting ordinary one keeps it on the source
+    const carrying = (id: string) => {
+      const item = state.subagents.find((familiar) => familiar.id === id);
+
+      return item
+        ? !prepared(item) &&
+            (item.status === 'running' || !!state.exitingFamiliars?.has(id))
+        : !!state.exitingFamiliars?.has(id);
+    };
+
+    const listed = new Set(brews(state));
+
     return (
-      state.backgroundCommands.every((command) =>
-        command.familiars?.length
-          ? command.familiars.every((id) =>
-              state.subagents.some((item) => item.id === id && prepared(item)),
-            )
-          : !owed(command),
+      state.backgroundCommands.every(
+        (command) =>
+          listed.has(command) ||
+          (!(command.familiars ?? []).some(carrying) && !owed(command)),
       ) &&
       state.subagents.every(
         (item) =>
@@ -402,33 +414,17 @@ export class SessionLink {
     );
   }
 
-  /** shuts familiar admission before an interrupt that can close the source and stop what it carries; undefined when the drain admitted a blocking familiar. */
-  async drainForSwitch(): Promise<(() => void) | undefined> {
-    if (!this.switchWork) return () => {};
-
-    const source = this.connected;
-    const restore = (await this.coordination?.quiesce()) ?? (() => {});
-
-    if (this.connected === source && this.canInterrupt()) return restore;
-
-    restore();
-
-    if (this.connected !== source) throw new Refusal('Model change canceled');
-  }
-
   async switchRuntime(
     active: boolean,
-    restore: (() => void) | undefined,
     move: (active: boolean, idle?: WorkerContinuation) => Promise<void>,
   ) {
     const session = this.connected;
+    const record = this.host.record();
 
-    if (!session || !this.switchWork)
-      try {
-        return await move(active);
-      } finally {
-        restore?.();
-      }
+    if (!session || !this.switchWork) return move(active);
+
+    // the next prompt waits until an interrupted round is saved with its conversation
+    const release = this.host.holdDelivery();
 
     const work = new SwitchWork(
       session,
@@ -444,17 +440,18 @@ export class SessionLink {
         active ? undefined : { continuation: 'idle', resume: () => false },
       );
     } finally {
-      restore?.();
-
       if (this.switching === work) this.switching = undefined;
 
       // the source can close on its interrupt receipt and then fail before or during disconnect
       const closed = session.closed || this.connected !== session;
       work.finish(closed ? 'disconnected' : 'cancelled');
-      const record = this.host.record();
 
-      if (closed && record && (await work.retain(record)))
-        await this.host.save();
+      try {
+        if (closed && record && (await work.retain(record)))
+          await this.host.files().save(record);
+      } finally {
+        release();
+      }
     }
   }
 
@@ -872,7 +869,8 @@ export class SessionLink {
     if (!keepActivation && !quiesced && this.coordination)
       await this.coordination.quiesce();
 
-    const conversationId = this.host.record()?.id;
+    const source = this.host.record();
+    const conversationId = source?.id;
     const session = this.connected;
     const work = this.switching;
     work?.capture();
@@ -929,19 +927,26 @@ export class SessionLink {
         work.finish('disconnected');
         this.switching = undefined;
 
-        if (record) await work.retain(record);
+        if (source && (await work.retain(source)) && source !== record)
+          await this.host.files().save(source);
       }
 
       if (!session || !record) return;
 
       delete record.process;
       await this.host.save();
-    } finally {
+    } catch (error) {
+      // a failed close still stopped the reviewers, so their round goes with the source conversation
       if (work && this.switching === work) {
         this.switching = undefined;
         work.finish('disconnected');
+
+        if (source && (await work.retain(source)))
+          await this.host.files().save(source);
       }
 
+      throw error;
+    } finally {
       this.disconnecting = false;
       this.checkout.observe(undefined);
       this.connection = undefined;

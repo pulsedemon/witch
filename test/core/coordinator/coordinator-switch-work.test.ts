@@ -9,6 +9,7 @@ import type {
   AgentSession,
   BackgroundCommand,
 } from '../../../src/agents/types.js';
+import { brews } from '../../../src/core/background-activity.js';
 import { reviewDirectory } from '../../../src/core/review/review-files.js';
 import { SwitchWork } from '../../../src/core/switch-work.js';
 import type { Snapshot } from '../../../src/core/snapshot.js';
@@ -579,7 +580,7 @@ test('a brew owing its exit when the source closes on its interrupt does not hol
   );
 });
 
-test('an ordinary familiar admitted before the interrupt drain keeps the turn running', async (t) => {
+test('an interrupting switch shuts familiar admission only after the source turn stops, then waits out a late familiar', async (t) => {
   const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
   const { coordinator: c, coordination, a } = await f.start();
 
@@ -592,13 +593,14 @@ test('an ordinary familiar admitted before the interrupt drain keeps the turn ru
   const sending = c.send('keep working');
   await gate.entered;
   onEvent({ type: 'command', command: timer });
-  // the watcher keeps the choice able to interrupt once the worker's brew ends
-  onEvent({ type: 'command', command: { ...timer, id: 'watch' } });
   const worker = { id: 'late', name: 'ordinary', kind: 'task' };
   const reopened = Promise.withResolvers<void>();
   const drain = coordination.quiesce.bind(coordination);
+  let interrupted: boolean | undefined;
 
   vi.spyOn(coordination, 'quiesce').mockImplementationOnce(async () => {
+    // the source turn can still read coordination context until its interrupt
+    interrupted = a.stops.some((stop) => stop.operation === 'interrupt');
     const restore = await drain();
     onEvent({ type: 'subagent', subagent: { ...worker, status: 'running' } });
     onEvent({ type: 'command', command: { ...timer, familiars: [worker.id] } });
@@ -611,8 +613,8 @@ test('an ordinary familiar admitted before the interrupt drain keeps the turn ru
 
   const switching = c.selectModel(choice);
   await within(reopened.promise, 3000, 'source reporting reopened');
-  assert.equal(a.stops.length, 0);
-  assert.equal(c.snapshot.phase, 'running');
+  assert.equal(interrupted, true);
+  assert.equal(session.closed, false);
   onEvent({ type: 'subagent', subagent: { ...worker, status: 'completed' } });
 
   onEvent({
@@ -626,40 +628,27 @@ test('an ordinary familiar admitted before the interrupt drain keeps the turn ru
   assert.equal(session.closed, true);
 });
 
-test('a choice draining admission stays reserved and Escape cancels it', async (t) => {
-  const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
-  const { coordinator: c, coordination, a } = await f.start();
-  const { session, options } = a.sessions[0]!;
+test('a listed brew whose ordinary familiars have ended does not hold the switch', async (t) => {
+  const { coordinator: c, a, b } = await unitFixture();
+  t.onTestFinished(() => c.close());
+  const { onEvent } = a.sessions[0]!.options;
   const gate = (a.gate = new TurnGate());
   const sending = c.send('keep working');
   await gate.entered;
-  options.onEvent({ type: 'command', command: timer });
-  const draining = Promise.withResolvers<void>();
-  const held = Promise.withResolvers<void>();
-  const drain = coordination.quiesce.bind(coordination);
+  const worker = { id: 'done', name: 'ordinary', kind: 'task' };
+  onEvent({ type: 'subagent', subagent: { ...worker, status: 'completed' } });
+  onEvent({ type: 'command', command: { ...timer, familiars: [worker.id] } });
+  // the familiar ended before its script listed, so the script is an ordinary brew
+  assert.deepEqual(brews(c.snapshot), [{ ...timer, familiars: [worker.id] }]);
 
-  vi.spyOn(coordination, 'quiesce').mockImplementationOnce(async () => {
-    draining.resolve();
-    await held.promise;
-
-    return drain();
-  });
-
-  const switching = c.selectModel(choice);
-  await within(draining.promise, 3000, 'drain');
-
-  await assert.rejects(
-    c.selectModel({ agent: 'b', id: 'other-model' }),
-    /Stop the current operation first/,
+  await within(
+    Promise.all([sending, c.selectModel(choice)]),
+    3000,
+    'switch past the listed brew',
   );
 
-  await c.interrupt();
-  held.resolve();
-  await assert.rejects(switching, /Model change canceled/);
-  await sending;
-  assert.equal(c.snapshot.conversation?.agent, 'a');
-  assert.equal(session.closed, false);
-  assert.equal(c.snapshot.pendingModel, undefined);
+  assert.equal(c.snapshot.conversation?.agent, 'b');
+  assert.match(b.inputs[0]?.context ?? '', /keep working/);
 });
 
 test('a brew first listed during the switch is one the source stops', () => {

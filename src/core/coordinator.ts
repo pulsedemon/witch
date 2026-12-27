@@ -55,7 +55,6 @@ import type { TypedOptions } from './review/review-admission.js';
 import { FileReviews } from './review/review-run.js';
 import { Reviewers } from './review/reviewers.js';
 import { FamiliarLaunches } from './familiar-launches.js';
-import { admitChoice } from './runtime/choice-admission.js';
 import { ModelCatalog, type ModelSelection } from './runtime/models.js';
 import { AccountUsage } from './runtime/usage.js';
 import type { Conflict } from './repository/repository.js';
@@ -342,6 +341,7 @@ export class Coordinator {
         subscribe: this.subscribe,
         output: this.output,
         retain: (id, context) => this.turns.retain(id, context),
+        holdDelivery: () => this.holdPromptDelivery(),
         addAnswerUsage: (...usage) => this.store.addAnswerUsage(...usage),
         warningStateRoot: directories.staging,
       },
@@ -761,17 +761,17 @@ export class Coordinator {
       this.snapshot.sourceReserved ||
       this.pendingStops.size
     ) {
-      const restore = await admitChoice(this.publish.bind(this), selection, {
-        interrupt: () => cross && interrupt(),
-        released: () => this.released(selection, cross ? interrupt : undefined),
-        drain: () => this.link.drainForSwitch(),
-        unchanged: () => this.unchanged(),
-      });
+      const ready = cross && interrupt();
+      const wake = cross ? interrupt : undefined;
+
+      if (!ready && !(await this.released(selection, wake)))
+        throw new Refusal('Model change canceled');
 
       if (selection.agent === this.current().agent)
         return this.operate('starting', () => this.changeModel(selection));
 
-      return this.link.switchRuntime(!!restore, restore, (active, idle) =>
+      // after a wait, a wake means the choice can interrupt now; otherwise the work it waited for is over
+      return this.link.switchRuntime(ready || interrupt(), (active, idle) =>
         active
           ? this.runtimes.reviewHandoff(selection, {
               stop: () =>

@@ -7,6 +7,7 @@ import {
   addFamiliar,
   admitFamiliar,
   admitted,
+  blocksSwitch,
   boundMarker,
   checkReporting,
   findFamiliar,
@@ -83,7 +84,7 @@ export class ClaudeCommands {
       (entry) =>
         entry.background &&
         entry.status === 'running' &&
-        entry.familiars.some((slot) => !slot.familiar?.planReview),
+        entry.familiars.some(blocksSwitch),
     );
   }
 
@@ -518,24 +519,36 @@ export class ClaudeCommands {
 
   async close(): Promise<void> {
     this.closing = true;
+    const requested = new Set<Command>();
+    const results: PromiseSettledResult<void>[] = [];
 
-    const results = await Promise.allSettled(
-      [...this.entries.values()]
-        .filter(
-          (entry) =>
-            running(entry) &&
-            (admitted(entry.familiars).length ||
-              this.switching?.(entry.id, entry.startedAt)),
-        )
-        .map(async (entry) => {
-          try {
-            await this.query.stopTask(entry.id);
-          } catch (error) {
-            // switching brews without a native exit get an unconfirmed row
-            if (!this.switching?.(entry.id, entry.startedAt)) throw error;
-          }
-        }),
-    );
+    // a brew first listed while the stop requests are pending needs its own
+    for (;;) {
+      const next = [...this.entries.values()].filter(
+        (entry) =>
+          !requested.has(entry) &&
+          running(entry) &&
+          (admitted(entry.familiars).length ||
+            this.switching?.(entry.id, entry.startedAt)),
+      );
+
+      if (!next.length) break;
+
+      for (const entry of next) requested.add(entry);
+
+      results.push(
+        ...(await Promise.allSettled(
+          next.map(async (entry) => {
+            try {
+              await this.query.stopTask(entry.id);
+            } catch (error) {
+              // switching brews without a native exit get an unconfirmed row
+              if (!this.switching?.(entry.id, entry.startedAt)) throw error;
+            }
+          }),
+        )),
+      );
+    }
 
     await this.stop();
 

@@ -4,6 +4,7 @@ import {
   addFamiliar,
   admitFamiliar,
   admitted,
+  blocksSwitch,
   checkReporting,
   findFamiliar,
   pendingFamiliarVerifications,
@@ -19,11 +20,13 @@ import type {
   MarkerLine,
   ReviewScope,
 } from '../familiar-report.js';
+import { beforeDeadline, NativeStopTimeout } from '../shutdown.js';
 import { pages } from './json-rpc.js';
 import type { JsonRpc, RpcMessage } from './json-rpc.js';
 import { errorMessage } from '../../errors.js';
 import type {
   AgentEvent,
+  AgentStopOptions,
   BackgroundCommand,
   SessionOptions,
   UserResponse,
@@ -79,7 +82,7 @@ export class CodexCommands {
       (entry) =>
         !entry.done &&
         ((!entry.command && !entry.familiars.length) ||
-          entry.familiars.some((slot) => !slot.familiar?.planReview)),
+          entry.familiars.some(blocksSwitch)),
     );
   }
 
@@ -380,14 +383,27 @@ export class CodexCommands {
   }
 
   /** stops, then closes the native stream, after which no exit frame can arrive for the reviewers stop kept. */
-  async closeStream(close: () => Promise<boolean>): Promise<boolean> {
+  async closeStream(
+    rpc: Pick<JsonRpc, 'close'>,
+    options: AgentStopOptions & { deadline: number },
+  ): Promise<boolean> {
     void this.stop();
-    const timedOut = await close();
+    const timedOut = await rpc.close(options);
 
     for (const entry of this.entries.values())
       for (const familiar of admitted(entry.familiars)) familiar.end('stopped');
 
-    await pendingFamiliarVerifications(this.entries.values())?.done;
+    const pending = pendingFamiliarVerifications(this.entries.values());
+
+    try {
+      if (pending) await beforeDeadline(pending.done, options.deadline);
+    } catch (error) {
+      if (!(error instanceof NativeStopTimeout)) throw error;
+
+      pending?.fail();
+
+      return true;
+    }
 
     return timedOut;
   }
