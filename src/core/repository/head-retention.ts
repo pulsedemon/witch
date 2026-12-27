@@ -635,6 +635,8 @@ export async function pruneChecks(
 
   const onGitHub = await gitHubHead(git, request, remote, name);
 
+  if (typeof onGitHub === 'string') return;
+
   if (
     onGitHub &&
     (onGitHub.open || (onGitHub.tip !== null && onGitHub.tip !== head))
@@ -686,6 +688,8 @@ export async function sharedHeadProblem(
 ) {
   try {
     const onGitHub = await gitHubHead(git, request, remote, request.branch);
+
+    if (typeof onGitHub === 'string') return onGitHub;
 
     if (onGitHub?.tip && onGitHub.tip !== request.commit)
       return `${request.branch}'s remote branch has changed since`;
@@ -849,16 +853,162 @@ export async function goneHead(
   return local === undefined ? fetched : local;
 }
 
-/** GitHub's tip of `name`, null once deleted, and whether an open pr heads it, or nothing for another repository. */
+/** Git decodes SSH URIs once but sends SCP paths literally. */
+function cleanupRemote(url: string) {
+  if (/^https:\/\//i.test(url)) {
+    const { host, pathname, search, hash } = new URL(url);
+
+    if (!search && !hash) return { host, path: pathname.slice(1) };
+
+    return;
+  }
+
+  const ssh = /^(?:ssh|git\+ssh|ssh\+git):\/\/([^/]+)\/(.*)$/.exec(url);
+
+  const endpoint = ssh
+    ? /^(?:([\w.~-]+)@)?([\w.-]+)(?::(\d*))?$/.exec(decodeURIComponent(ssh[1]!))
+    : /^(?:([\w.~-]+)@)?([\w.-]+):\/?([^/].*)$/.exec(url);
+
+  if (!endpoint) return;
+
+  const user = endpoint[1];
+  const host = endpoint[2]!;
+  const port = ssh ? endpoint[3] : undefined;
+
+  return {
+    host,
+    user,
+    port,
+    path: ssh ? decodeURIComponent(ssh[2]!) : endpoint[3]!,
+  };
+}
+
+/** only the default Git transport lets us check the same OpenSSH configuration as the fetch. */
+async function effectiveHost(
+  git: Git,
+  host: string,
+  user?: string,
+  port?: string,
+) {
+  const env = git.env ?? process.env;
+
+  if (
+    env.GIT_SSH_COMMAND !== undefined ||
+    env.GIT_SSH !== undefined ||
+    (await configValue(git, 'core.sshCommand'))
+  )
+    return;
+
+  const variant =
+    env.GIT_SSH_VARIANT ?? (await configValue(git, 'ssh.variant'));
+
+  if (variant && !/^(?:ssh|auto)$/i.test(variant)) return;
+
+  const { stdout } = await runCommand(
+    'ssh',
+    [
+      '-G',
+      '-o',
+      'BatchMode=yes',
+      ...(port ? ['-p', port] : []),
+      '--',
+      user ? user + '@' + host : host,
+    ],
+    { cwd: git.cwd, env, signal: git.signal, timeout: 30_000 },
+  );
+
+  if (!/^user git$/m.test(stdout)) return;
+
+  const hostname = /^hostname (\S+)$/m.exec(stdout)?.[1]?.toLowerCase();
+  const service = /^port (\d+)$/m.exec(stdout)?.[1];
+
+  if (hostname === 'ssh.github.com' && service === '443') return 'github.com';
+
+  if (service === '22') return hostname;
+}
+
+async function cleanupMatches(
+  git: Git,
+  url: string,
+  github: NonNullable<ReturnType<typeof gitHubRepository>>,
+) {
+  let remote;
+
+  try {
+    remote = cleanupRemote(url);
+  } catch {
+    return false;
+  }
+
+  if (!remote) return false;
+
+  const repository = remote.path.replace(/(?:\.git)?\/?$/, '');
+
+  if (
+    !/^[\w.-]+\/[\w.-]+$/.test(repository) ||
+    repository.split('/').some((part) => part === '.' || part === '..')
+  )
+    return false;
+
+  const expected = github.host.toLowerCase();
+  const same = repository.toLowerCase() === github.repository.toLowerCase();
+  const host = remote.host.toLowerCase();
+
+  if ('user' in remote) {
+    if (!/^[a-z0-9_]/.test(host)) return false;
+
+    const direct =
+      host === expected && (!remote.port || Number(remote.port) === 22);
+
+    const alternate =
+      host === 'ssh.github.com' &&
+      expected === 'github.com' &&
+      Number(remote.port) === 443 &&
+      (!remote.user || remote.user === 'git');
+
+    if (
+      (!same || (!direct && !alternate)) &&
+      (await effectiveHost(git, remote.host, remote.user, remote.port)) !==
+        expected
+    )
+      return false;
+  } else if (host !== expected) return false;
+
+  if (same) return true;
+
+  // GitHub keeps the old fetch URL working after a rename.
+  const { stdout } = await runCommand(
+    'gh',
+    [
+      'repo',
+      'view',
+      'https://' + expected + '/' + repository,
+      '--json',
+      'nameWithOwner',
+      '--jq',
+      '.nameWithOwner',
+    ],
+    { cwd: git.cwd, signal: git.signal, timeout: 30_000 },
+  );
+
+  return stdout.trim().toLowerCase() === github.repository.toLowerCase();
+}
+
+/** local paths need no GitHub lookup. a network remote must match before the merged repository can answer for it. */
 async function gitHubHead(
   git: Git,
   request: PullRequest,
   remote: BaseTracking,
   name: string,
-): Promise<{ tip: string | null; open: boolean } | undefined> {
-  if (!matchesGitHub(remote.url, request)) return undefined;
+): Promise<{ tip: string | null; open: boolean } | string | undefined> {
+  if (!/^[^/]+:/.test(remote.url) || remote.url.startsWith('file://'))
+    return undefined;
 
-  const github = gitHubRepository(request.url)!;
+  const github = gitHubRepository(request.url);
+
+  if (!github || !(await cleanupMatches(git, remote.url, github)))
+    return `${remote.name} does not match the merged pull request's repository`;
+
   const [owner, repo] = github.repository.split('/');
 
   const { stdout } = await runCommand(
