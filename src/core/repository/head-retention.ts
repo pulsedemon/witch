@@ -549,6 +549,9 @@ async function listedHead(
     // raised once cleanup's last checkout checks pass
     return { error, tracked };
   }
+
+  // records an absence seen during the listing, so a branch recreated after it isn't taken for this one
+  if (!(await branchPresent(git, branch))) return null;
 }
 
 async function baseHeadProblem(

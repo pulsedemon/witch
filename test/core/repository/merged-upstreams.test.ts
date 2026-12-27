@@ -15,6 +15,7 @@ import {
   idle,
   merge,
   merged,
+  planned,
   pullRequest,
   url,
   withGh,
@@ -655,5 +656,50 @@ test('a retained head and plan survive removal of its remote during the final pe
   assert.ok(typeof result === 'object' && !result.cleaned);
   assert.match(result.text, /head remote changed during cleanup/);
   assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+  assert.ok(await exists(plan));
+});
+
+test('a head deleted during an empty remote listing keeps a branch a peer turn recreates afterwards', async () => {
+  const { root, checkout, tip, plan } = await planned();
+  const listed = join(root, 'listed');
+
+  const peer = async () => {
+    if (
+      (await exists(listed)) &&
+      !(await git(checkout, 'branch', '--list', 'feat/x'))
+    ) {
+      await git(checkout, 'branch', 'feat/x', tip);
+      await git(checkout, 'config', 'branch.feat/x.remote', 'origin');
+      await git(checkout, 'config', 'branch.feat/x.merge', 'refs/heads/feat/x');
+    }
+
+    return false;
+  };
+
+  const result = await withGit(
+    root,
+    ['ls-remote'],
+    `if (args.at(-1) === 'refs/heads/feat/x') {
+  if (run(['branch', '-D', 'feat/x'], 'ignore').status !== 0) process.exit(1);
+  writeFileSync(${JSON.stringify(listed)}, '');
+}
+process.exit(run(args).status ?? 1);`,
+    () => cleanUpMerge(checkout, pullRequest(tip), peer),
+  );
+
+  assert.ok(await exists(listed));
+
+  assert.ok(
+    typeof result === 'object' && !result.cleaned,
+    JSON.stringify(result),
+  );
+
+  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+
+  assert.equal(
+    await git(checkout, 'config', 'branch.feat/x.merge'),
+    'refs/heads/feat/x',
+  );
+
   assert.ok(await exists(plan));
 });
