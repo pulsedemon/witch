@@ -7,6 +7,7 @@ import { gitIn } from '../../../src/core/repository/checkout-git.js';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import { git } from '../../fixtures/git.js';
 import {
+  freshMerged,
   idle,
   merge,
   merged,
@@ -118,7 +119,7 @@ async function withRefFormat(format: 'files' | 'reftable') {
     vi.unstubAllEnvs();
   });
 
-  return merged({});
+  return freshMerged();
 }
 
 for (const format of ['files', 'reftable'] as const)
@@ -184,8 +185,15 @@ for (const change of ['tracking', 'worktree'] as const)
 if (args[2] === ${JSON.stringify(ref)} && existsSync('.git/refs/heads/feat/x.lock') && !existsSync(${JSON.stringify(join(root, 'scanned'))})) {
   writeFileSync(${JSON.stringify(join(root, 'scanned'))}, '');
   const scan = run(args, 'pipe');
-  if (scan.status !== 0 || scan.stdout.toString() !== ${JSON.stringify(ref + '\t\n')}) process.exit(1);
-  if (run(${JSON.stringify(action)}, 'pipe').status !== 0) process.exit(1);
+  if (scan.status !== 0 || scan.stdout.toString() !== ${JSON.stringify(ref + '\t\n')}) {
+    process.stderr.write(scan.stderr + 'unexpected scan: ' + JSON.stringify(scan.stdout.toString()) + '\\n');
+    process.exit(1);
+  }
+  const acted = run(${JSON.stringify(action)}, 'pipe');
+  if (acted.status !== 0) {
+    process.stderr.write(acted.stderr);
+    process.exit(1);
+  }
   process.stdout.write(scan.stdout);
   process.exit(0);
 }

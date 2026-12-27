@@ -73,7 +73,7 @@ async function conflictingRef(git: Git, upstream: string) {
 /**
  * deletes `branch` at `commit`, or returns why it stays. `config` is the digest from the caller's own checks.
  * config and worktree HEADs can still change after their final reads, since the transaction locks only its refs.
- * a worktree-held branch rejects the promise.
+ * the promise rejects when a worktree check finds the branch held.
  */
 export async function deleteDirectBranch(
   git: Git,
@@ -112,10 +112,12 @@ export async function deleteDirectBranch(
   const problem = async () => {
     if (await symbolicTarget(git, branch)) return `${branch} is a symbolic ref`;
 
-    const before = await configDigest(git);
+    const changed = 'Git config changed while its deletion was checked';
 
-    if (config && before !== config)
-      return 'Git config changed while its deletion was checked';
+    const before =
+      upstream || approve || config ? await configDigest(git) : undefined;
+
+    if (config && before !== config) return changed;
 
     const rejected = await approve?.();
 
@@ -129,15 +131,15 @@ export async function deleteDirectBranch(
     )
       return 'its upstream changed';
 
-    const configChanged = () => configDigest(git).then((now) => now !== before);
-    const changed = 'Git config changed while its deletion was checked';
+    const configChanged = async () =>
+      before !== undefined && (await configDigest(git)) !== before;
 
     if (await configChanged()) return changed;
 
     if (await branchHeld(git, branch))
       throw new Error(`branch ${branch} is held by a worktree`);
 
-    // the second digest covers config changes during the first `branchHeld`, and the last `branchHeld` covers worktree changes during that digest. config changes during the last `branchHeld` go unseen.
+    // the digest after the first `branchHeld` covers config changes during it, and the last `branchHeld` covers worktree changes during that digest. config changes during the last `branchHeld` go unseen.
     if (await configChanged()) return changed;
 
     if (await branchHeld(git, branch))
