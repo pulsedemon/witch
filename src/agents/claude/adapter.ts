@@ -963,6 +963,7 @@ class ClaudeSession implements AgentSession {
       }
 
       await this.reading;
+      await this.commands.streamClosed();
       await tools;
       await this.reloaded;
       await usageClosed;

@@ -558,7 +558,13 @@ export class ClaudeCommands {
     );
 
     for (const entry of this.entries.values()) {
-      if (this.switching?.(entry.id, entry.startedAt)) {
+      // a switch keeps running reviewers for an exit record that can still verify a receipt
+      const reviewing =
+        !!this.switching &&
+        entry.status === 'running' &&
+        admitted(entry.familiars).some(({ planReview }) => planReview);
+
+      if (reviewing || this.switching?.(entry.id, entry.startedAt)) {
         clearTimeout(entry.exitWait?.timer);
         clearTimeout(entry.unlisted);
         reviews.add(entry);
@@ -570,6 +576,15 @@ export class ClaudeCommands {
       if (!reviews.has(entry)) this.entries.delete(id);
 
     return this.finalizing?.done;
+  }
+
+  /** once the native stream has closed, no exit record can arrive for the reviewers stop kept. */
+  async streamClosed(): Promise<void> {
+    for (const entry of this.entries.values())
+      for (const familiar of admitted(entry.familiars))
+        if (familiar.planReview) familiar.end('stopped');
+
+    await pendingFamiliarVerifications(this.entries.values())?.done;
   }
 
   failPendingVerifications(): void {

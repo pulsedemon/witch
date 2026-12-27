@@ -845,9 +845,8 @@ export class CodexSession implements AgentSession {
       this.reportStopTimeout();
       this.commands.failPendingVerifications();
     } finally {
-      void this.commands.stop();
-
-      if (await this.rpc.close(options)) this.reportStopTimeout();
+      if (await this.commands.closeStream(() => this.rpc.close(options)))
+        this.reportStopTimeout();
 
       await this.options.onProcess(undefined);
     }

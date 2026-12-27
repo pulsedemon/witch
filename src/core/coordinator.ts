@@ -55,6 +55,7 @@ import type { TypedOptions } from './review/review-admission.js';
 import { FileReviews } from './review/review-run.js';
 import { Reviewers } from './review/reviewers.js';
 import { FamiliarLaunches } from './familiar-launches.js';
+import { admitChoice } from './runtime/choice-admission.js';
 import { ModelCatalog, type ModelSelection } from './runtime/models.js';
 import { AccountUsage } from './runtime/usage.js';
 import type { Conflict } from './repository/repository.js';
@@ -760,18 +761,17 @@ export class Coordinator {
       this.snapshot.sourceReserved ||
       this.pendingStops.size
     ) {
-      const wake = () => this.link.switchWork && interrupt();
-
-      if (
-        !(cross && interrupt()) &&
-        !(await this.released(selection, cross ? wake : undefined))
-      )
-        throw new Refusal('Model change canceled');
+      const restore = await admitChoice(this.publish.bind(this), selection, {
+        interrupt: () => cross && interrupt(),
+        released: () => this.released(selection, cross ? interrupt : undefined),
+        drain: () => this.link.drainForSwitch(),
+        unchanged: () => this.unchanged(),
+      });
 
       if (selection.agent === this.current().agent)
         return this.operate('starting', () => this.changeModel(selection));
 
-      return this.link.switchRuntime(interrupt, (active, idle) =>
+      return this.link.switchRuntime(!!restore, restore, (active, idle) =>
         active
           ? this.runtimes.reviewHandoff(selection, {
               stop: () =>
@@ -806,20 +806,20 @@ export class Coordinator {
     pending?: ModelSelection,
     interrupt?: () => boolean,
   ): Promise<boolean> {
-    const { operations, stops } = this;
-
     return this.runtimes.released(
       pending,
       this.task,
       this.pendingStops,
       this.delivery.drained,
       () => !pending || this.link.modelReady(pending),
-      () =>
-        this.operations === operations &&
-        this.stops === stops &&
-        !this.halted(),
-      interrupt,
+      this.unchanged(),
+      interrupt && (() => this.link.switchWork && interrupt()),
     );
+  }
+
+  private unchanged(operations = this.operations, stops = this.stops) {
+    return () =>
+      this.operations === operations && this.stops === stops && !this.halted();
   }
 
   private changeModel(selection: ModelSelection): Promise<void> {

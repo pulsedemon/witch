@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import type { FileHandle } from 'node:fs/promises';
-import { open, readdir, readFile, writeFile } from 'node:fs/promises';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeMarker } from '../../fixtures/codex-markers.js';
 import { fileURLToPath } from 'node:url';
@@ -14,108 +14,16 @@ import { running } from '../../../src/agents/shutdown.js';
 import type { AgentEvent } from '../../../src/agents/types.js';
 import { updateBackgroundActivity } from '../../../src/core/background-activity.js';
 import { taskActivity } from '../../../src/core/coordination/coordination-state.js';
+import { reviewDirectory } from '../../../src/core/review/review-files.js';
+import { stopCommands, turnFrame } from '../../fixtures/codex-adapter.js';
 import {
-  receiptFile,
-  reviewDirectory,
-} from '../../../src/core/review/review-files.js';
-import {
-  fixture,
-  stopCommands,
-  turnFrame,
-} from '../../fixtures/codex-adapter.js';
+  reportedFixture,
+  stageReviewReceipt,
+} from '../../fixtures/codex-familiar-report.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { settled, unlessAborted, within } from '../../fixtures/within.js';
 
 vi.mock('../../../src/core/review/review-files.js', { spy: true });
-
-async function reportedFixture(root?: string) {
-  const binding = {
-    directory: root ? join(root, 'control', 'familiars') : '/control/familiars',
-    conversation: 'conversation',
-    activation: randomUUID(),
-  };
-
-  const f = await fixture(undefined, {
-    mode: 'brews',
-    familiarBinding: binding,
-  });
-
-  const { cwd, session, events } = f;
-  const review = root ? await reviewDirectory(cwd) : undefined;
-  const run = randomUUID();
-  const marker = `WITCH_FAMILIAR ${JSON.stringify({ version: 1, conversation: binding.conversation, activation: binding.activation, run })}\r\n`;
-  const params = { threadId: 'native-thread', turnId: 'reported-turn' };
-
-  const item = {
-    id: 'review-command',
-    type: 'commandExecution',
-    processId: '42',
-    command: 'review',
-    cwd,
-    source: 'unifiedExecStartup',
-    status: 'inProgress',
-    commandActions: [],
-    aggregatedOutput: null,
-    exitCode: null,
-    durationMs: null,
-  };
-
-  const output = (delta: string, threadId = params.threadId) => ({
-    method: 'item/commandExecution/outputDelta',
-    params: { ...params, threadId, itemId: item.id, delta },
-  });
-
-  const register = (
-    runtime: 'claude' | 'codex' = 'claude',
-    planReview = false,
-  ) =>
-    session.familiar!.report(
-      {
-        kind: 'familiar-register',
-        run,
-        name: 'plan review',
-        runtime,
-        ...(planReview && { planReview: true }),
-      },
-      Date.now() + 5000,
-      planReview && root && review
-        ? { cwd: review.path, identity: review.identity, scratch: root }
-        : undefined,
-    );
-
-  /** answers the fixture's deferred background list read with `index`. */
-  const list = (
-    index: number,
-    ...data: { itemId: string; processId: string; command: string }[]
-  ) =>
-    writeMarker(cwd, `list-reply-${index}.json`, {
-      result: { data, nextCursor: null },
-    });
-
-  const own = { itemId: item.id, processId: '42', command: 'review' };
-
-  const familiarEvents = () =>
-    events.flatMap((event) =>
-      event.type === 'subagent' && event.subagent.id.includes('-familiar/')
-        ? [event.subagent]
-        : [],
-    );
-
-  return {
-    ...f,
-    binding,
-    run,
-    marker,
-    params,
-    item,
-    started: { method: 'item/started', params: { ...params, item } },
-    output,
-    register,
-    list,
-    own,
-    familiarEvents,
-  };
-}
 
 const cleanupNotices = (events: AgentEvent[]) =>
   events.flatMap((event) =>
@@ -727,46 +635,6 @@ for (const [status, exitCode] of [
     }
   });
 
-async function stageReviewReceipt(
-  f: Awaited<ReturnType<typeof reportedFixture>>,
-  root: string,
-) {
-  const report = JSON.stringify({
-    status: 'completed',
-    runtime: 'claude',
-    model: 'observed',
-    planSha256: 'b'.repeat(64),
-    findings: [],
-  });
-
-  const path = join(root, 'receipt.json');
-  const file = await open(path, 'wx');
-
-  try {
-    await file.writeFile(report);
-    const receipt = await receiptFile(path, file);
-
-    await f.session.familiar!.report(
-      {
-        kind: 'familiar-update',
-        run: f.run,
-        sequence: 0,
-        progress: {
-          status: 'completed',
-          model: 'observed',
-          report,
-          receiptFile: receipt,
-        },
-      },
-      Date.now() + 5000,
-    );
-
-    return { report, prototype: Object.getPrototypeOf(file) as FileHandle };
-  } finally {
-    await file.close();
-  }
-}
-
 // a later record arrives in the same chunk, during receipt verification, after confirmation or after stop
 for (const [status, commandStatus, exitCode, later] of [
   ['completed', 'completed', 0, ''],
@@ -1201,6 +1069,40 @@ for (const review of [false, true])
     } finally {
       await writeMarker(f.cwd, 'release-termination');
       await (closing ?? f.session.close());
+    }
+  });
+
+for (const exit of [true, false])
+  test(`a runtime switch keeps a stopped plan reviewer ${exit ? 'for its zero exit' : 'until the stream closes'}`, async () => {
+    const root = await scratch('witch-review-exit-');
+    const f = await reportedFixture(root);
+    const latest = () => f.familiarEvents().at(-1)!;
+
+    try {
+      await f.emit(f.started, f.output(f.marker));
+      await f.register('claude', true);
+      const { report } = await stageReviewReceipt(f, root);
+      f.session.commands!.switching = () => false;
+      stopCommands(f.session);
+      assert.equal(latest().status, 'running');
+
+      if (exit) {
+        await f.emit({
+          method: 'item/completed',
+          params: {
+            ...f.params,
+            item: { ...f.item, status: 'completed', exitCode: 0 },
+          },
+        });
+
+        await f.received(() => latest().status === 'completed');
+        assert.equal(latest().report, report);
+      } else {
+        await f.session.close();
+        assert.equal(latest().status, 'stopped');
+      }
+    } finally {
+      await f.session.close();
     }
   });
 

@@ -6,9 +6,12 @@ import { test, vi } from 'vitest';
 import { FamiliarRun } from '../../../src/agents/familiar-requests.js';
 import type {
   AgentEvent,
+  AgentSession,
   BackgroundCommand,
 } from '../../../src/agents/types.js';
 import { reviewDirectory } from '../../../src/core/review/review-files.js';
+import { SwitchWork } from '../../../src/core/switch-work.js';
+import type { Snapshot } from '../../../src/core/snapshot.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { TurnGate } from '../../fixtures/agent.js';
@@ -589,6 +592,8 @@ test('an ordinary familiar admitted before the interrupt drain keeps the turn ru
   const sending = c.send('keep working');
   await gate.entered;
   onEvent({ type: 'command', command: timer });
+  // the watcher keeps the choice able to interrupt once the worker's brew ends
+  onEvent({ type: 'command', command: { ...timer, id: 'watch' } });
   const worker = { id: 'late', name: 'ordinary', kind: 'task' };
   const reopened = Promise.withResolvers<void>();
   const drain = coordination.quiesce.bind(coordination);
@@ -619,4 +624,74 @@ test('an ordinary familiar admitted before the interrupt drain keeps the turn ru
   assert.equal((await gate.result).status, 'interrupted');
   assert.equal(c.snapshot.conversation?.agent, 'b');
   assert.equal(session.closed, true);
+});
+
+test('a choice draining admission stays reserved and Escape cancels it', async (t) => {
+  const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+  const { coordinator: c, coordination, a } = await f.start();
+  const { session, options } = a.sessions[0]!;
+  const gate = (a.gate = new TurnGate());
+  const sending = c.send('keep working');
+  await gate.entered;
+  options.onEvent({ type: 'command', command: timer });
+  const draining = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  const drain = coordination.quiesce.bind(coordination);
+
+  vi.spyOn(coordination, 'quiesce').mockImplementationOnce(async () => {
+    draining.resolve();
+    await held.promise;
+
+    return drain();
+  });
+
+  const switching = c.selectModel(choice);
+  await within(draining.promise, 3000, 'drain');
+
+  await assert.rejects(
+    c.selectModel({ agent: 'b', id: 'other-model' }),
+    /Stop the current operation first/,
+  );
+
+  await c.interrupt();
+  held.resolve();
+  await assert.rejects(switching, /Model change canceled/);
+  await sending;
+  assert.equal(c.snapshot.conversation?.agent, 'a');
+  assert.equal(session.closed, false);
+  assert.equal(c.snapshot.pendingModel, undefined);
+});
+
+test('a brew first listed during the switch is one the source stops', () => {
+  const commands: AgentSession['commands'] = {};
+
+  const snapshot = {
+    backgroundCommands: [],
+    subagents: [],
+  } as unknown as Snapshot;
+
+  const published: unknown[] = [];
+
+  new SwitchWork(
+    { commands } as AgentSession,
+    () => snapshot,
+    (event) => published.push(event),
+  ).receive(timer);
+
+  assert.equal(commands.switching?.(timer.id, timer.startedAt), true);
+  assert.deepEqual(published, [{ type: 'command', command: timer }]);
+});
+
+test('reviewers reading their own copies of one round leave one record', async (t) => {
+  const { coordinator: c, a, b, root, project } = await unitFixture();
+  t.onTestFinished(() => c.close());
+  await c.send('review');
+  const { onEvent } = a.sessions[0]!.options;
+  const first = await register(root, project, onEvent, header);
+  const second = await register(root, project, onEvent, header, 'copy.md');
+  await c.selectModel(choice);
+  await c.send('continue');
+  const context = b.inputs[0]!.context!;
+  assert.equal(context.split('Reroute the recorded round').length, 2);
+  assert.ok(context.includes(first.plan) && context.includes(second.plan));
 });

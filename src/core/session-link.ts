@@ -402,36 +402,33 @@ export class SessionLink {
     );
   }
 
+  /** shuts familiar admission before an interrupt that can close the source and stop what it carries; undefined when the drain admitted a blocking familiar. */
+  async drainForSwitch(): Promise<(() => void) | undefined> {
+    if (!this.switchWork) return () => {};
+
+    const source = this.connected;
+    const restore = (await this.coordination?.quiesce()) ?? (() => {});
+
+    if (this.connected === source && this.canInterrupt()) return restore;
+
+    restore();
+
+    if (this.connected !== source) throw new Refusal('Model change canceled');
+  }
+
   async switchRuntime(
-    interrupt: () => boolean,
+    active: boolean,
+    restore: (() => void) | undefined,
     move: (active: boolean, idle?: WorkerContinuation) => Promise<void>,
   ) {
     const session = this.connected;
 
-    if (!session || !this.switchWork) return move(interrupt());
-
-    let active = interrupt();
-    let restore: (() => void) | undefined;
-
-    // the interrupt can close the source and stop what it carries, so admission stays shut until the handoff
-    while (active) {
-      restore = await this.coordination?.quiesce();
-
-      if (this.canInterrupt()) break;
-
-      restore?.();
-      restore = undefined;
-      const stopped = () => this.host.closed() || this.host.cancelled();
-
-      await waitWhile(
-        this.host.subscribe,
-        () => !stopped() && !this.canInterrupt(),
-      );
-
-      if (stopped()) throw new Refusal('Model change canceled');
-
-      active = interrupt();
-    }
+    if (!session || !this.switchWork)
+      try {
+        return await move(active);
+      } finally {
+        restore?.();
+      }
 
     const work = new SwitchWork(
       session,

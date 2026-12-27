@@ -14,7 +14,8 @@ import { readPlanInput, reviewDirectory } from './review/review-files.js';
 import type { Snapshot } from './snapshot.js';
 import type { ConversationRecord } from './state.js';
 
-async function roundRecord({ reviewInputs, reviewDigests }: Subagent) {
+/** the round header of a reviewer whose inputs still match the digests it reported. */
+async function roundHeader({ reviewInputs, reviewDigests }: Subagent) {
   if (!reviewInputs || !reviewDigests) return;
 
   const { plan, brief, scope } = reviewInputs;
@@ -48,7 +49,7 @@ async function roundRecord({ reviewInputs, reviewDigests }: Subagent) {
   )
     return;
 
-  return JSON.stringify({ plan, brief, ...reviewDigests, round: header });
+  return header;
 }
 
 /** a source can close on its interrupt receipt, before the handoff exists. */
@@ -88,6 +89,16 @@ export class SwitchWork {
     this.started.get(id) === startedAt;
 
   receive(command: BackgroundCommand) {
+    // a brew first listed while the interrupt is in flight is still the source's to stop
+    if (
+      !this.finished &&
+      command.status === 'running' &&
+      !command.familiars?.length &&
+      !command.awaitingExit &&
+      !this.started.has(command.id)
+    )
+      this.started.set(command.id, command.startedAt);
+
     if (!this.tracks(command.id, command.startedAt)) return false;
 
     if (command.status === 'running' && command.familiars?.length)
@@ -140,24 +151,37 @@ export class SwitchWork {
 
     this.retained = true;
 
-    const groups = Map.groupBy(
-      this.reviewers.values(),
-      (reviewer) => reviewer.reviewInputs?.plan ?? reviewer.id,
+    // reviewers of one round can read their own copies of the same bytes
+    const groups = Map.groupBy(this.reviewers.values(), (reviewer) =>
+      reviewer.reviewDigests
+        ? `${reviewer.reviewDigests.planSha256} ${reviewer.reviewDigests.briefSha256}`
+        : reviewer.id,
     );
 
     const deadline = stopDeadline();
 
     for (const reviewers of groups.values()) {
-      const records = await Promise.all(
+      const headers = await Promise.all(
         reviewers.map((reviewer) =>
-          beforeDeadline(roundRecord(reviewer), deadline).catch(
+          beforeDeadline(roundHeader(reviewer), deadline).catch(
             () => undefined,
           ),
         ),
       );
 
+      const round =
+        headers.every((value) => value === headers[0]) && headers[0];
+
       const record =
-        records.every((value) => value === records[0]) && records[0];
+        round &&
+        JSON.stringify({
+          ...reviewers[0]!.reviewDigests,
+          round,
+          inputs: reviewers.map(({ reviewInputs }) => ({
+            plan: reviewInputs!.plan,
+            brief: reviewInputs!.brief,
+          })),
+        });
 
       const context = record
         ? interruptedFamiliarContext(reviewers, record)!

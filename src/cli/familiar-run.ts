@@ -91,6 +91,8 @@ export class FamiliarReports {
   async prepareReview(attempt: Awaited<ReturnType<PlanReview['openReport']>>) {
     const prepared = await attempt.prepare();
     this.reviewDigests = prepared.reviewDigests;
+    // a runtime switch waits for these digests, so they go before native startup or model loading
+    this.push({ status: 'running' });
 
     return prepared;
   }

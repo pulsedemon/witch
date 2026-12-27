@@ -358,9 +358,16 @@ export class CodexCommands {
     for (const [key, entry] of this.entries) {
       const familiars = admitted(entry.familiars);
 
-      for (const familiar of familiars) familiar.end('stopped');
+      // a switch keeps a running reviewer for an exit frame that can still verify its receipt
+      const reviewing =
+        !entry.done &&
+        !!this.switching &&
+        familiars.some(({ planReview }) => planReview);
 
-      if (!entry.done && this.switching?.(key, entry.startedAt)) continue;
+      if (!reviewing) for (const familiar of familiars) familiar.end('stopped');
+
+      if (reviewing || (!entry.done && this.switching?.(key, entry.startedAt)))
+        continue;
 
       if (!entry.done) this.publish(entry, 'stopped');
 
@@ -370,6 +377,19 @@ export class CodexCommands {
     }
 
     return this.finalizing?.done;
+  }
+
+  /** stops, then closes the native stream, after which no exit frame can arrive for the reviewers stop kept. */
+  async closeStream(close: () => Promise<boolean>): Promise<boolean> {
+    void this.stop();
+    const timedOut = await close();
+
+    for (const entry of this.entries.values())
+      for (const familiar of admitted(entry.familiars)) familiar.end('stopped');
+
+    await pendingFamiliarVerifications(this.entries.values())?.done;
+
+    return timedOut;
   }
 
   failPendingVerifications(): void {

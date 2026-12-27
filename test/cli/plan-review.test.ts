@@ -78,17 +78,16 @@ for (const runtime of ['claude', 'codex', 'opencode', 'local'] as const) {
       findings: [finding],
     });
 
-    assert.deepEqual(
-      updates.find(
-        (update) => update.status === 'running' && update.reviewDigests,
-      )?.reviewDigests,
-      {
-        planSha256,
-        briefSha256: createHash('sha256')
-          .update('Use only the authorized files.\n')
-          .digest('hex'),
-      },
-    );
+    // a switch waits for the digests, so they arrive before the native run reports its model
+    const prepared = updates.find((update) => update.reviewDigests);
+    assert.equal(prepared?.model, undefined);
+
+    assert.deepEqual(prepared?.reviewDigests, {
+      planSha256,
+      briefSha256: createHash('sha256')
+        .update('Use only the authorized files.\n')
+        .digest('hex'),
+    });
 
     assert.partialDeepStrictEqual(reviewInputs(), {
       plan: join(root, 'plan.md'),
