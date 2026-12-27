@@ -8,7 +8,12 @@ import {
   stopDeadline,
 } from '../../agents/shutdown.js';
 import type { AgentStopOptions, ReviewHold } from '../../agents/types.js';
-import type { RequestedReview, ReviewHost, Unsettled } from './review-host.js';
+import type {
+  RequestedReview,
+  ReviewHost,
+  ReviewOutcome,
+  Unsettled,
+} from './review-host.js';
 import { ReviewLifetime } from './review-lifetime.js';
 import { errorMessage } from '../../errors.js';
 import type { ReviewCarried } from '../coordination/coordination-state.js';
@@ -33,7 +38,6 @@ import {
 import { recordDirectory, ReviewLog } from './review-records.js';
 import { contextBudget, ExpandedReviewRefusal } from './review-staging.js';
 import { stagedTargets } from './staged-targets.js';
-import type { ReviewExpansion } from './expanded-review.js';
 import {
   interruptibleDirectory,
   interruptibleRead,
@@ -43,7 +47,6 @@ import {
   snapshotTargets,
   targetDigests,
   type ReviewedTargets,
-  type TargetDigests,
 } from './review-files.js';
 import {
   carriedCount,
@@ -257,22 +260,6 @@ export class FileReviews {
       }
     }
   }
-}
-
-interface ReviewOutcome {
-  stop: string;
-  /** true for a settled review. */
-  ok: boolean;
-  /** the blockers correction turns declined over the whole review. */
-  declined: number;
-  /** the non-blocking findings correction turns received over the whole review. */
-  nonBlocking: number;
-  /** the mechanical failures at the last check. */
-  remaining: number;
-  directory: string;
-  reviewed?: ReviewedTargets;
-  correctionDigests?: TargetDigests;
-  expansion?: ReviewExpansion;
 }
 
 const counted = (count: number, noun: string) =>
@@ -954,7 +941,7 @@ async function runReview(
 
       try {
         if (conflict?.push && outgoingPatch === undefined) {
-          planned = [brief(await briefInput())];
+          planned = parts.briefParts(await briefInput());
 
           if (Buffer.byteLength(planned[0]!) > parts.reviewerInputLimit) {
             host.oversizedPushBrief?.();
@@ -1036,7 +1023,7 @@ async function runReview(
 
             const briefs =
               planned ??
-              briefParts({
+              parts.briefParts({
                 ...input!,
                 uncopied: await context?.uncopiedReferences(signal),
               });
