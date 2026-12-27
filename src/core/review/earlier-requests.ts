@@ -54,11 +54,15 @@ export class EarlierRequests<Key> {
 
         const group = { key, request, round, findings, held, size: 0 };
         group.size = Buffer.byteLength(`\n${block(group)}`);
+
+        // a round no brief could hold would only evict the rounds that fit
+        if (group.size > room) return;
+
         this.groups.push(group);
         const mine = this.groups.filter((entry) => entry.key === key);
         let total = mine.reduce((sum, { size }) => sum + size, 0);
 
-        while (total > room && mine.length > 1) {
+        while (total > room) {
           const oldest = mine.shift()!;
           total -= oldest.size;
           this.groups.splice(this.groups.indexOf(oldest), 1);

@@ -201,7 +201,7 @@ function stopWithHistory(streak: ReviewStreak, binding = branch) {
 const sees = (streak: ReviewStreak, binding = branch) =>
   streak.earlier(binding)?.section();
 
-test('a branch keeps its earlier requests across blocker stops, an uncounted end and a stop that is not its own', () => {
+test('a branch keeps its earlier requests across blocker stops and an uncounted end', () => {
   const streak = new ReviewStreak();
   assert.equal(sees(streak), undefined);
   stopWithHistory(streak);

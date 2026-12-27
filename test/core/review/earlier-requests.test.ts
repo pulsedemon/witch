@@ -109,3 +109,13 @@ test("another branch's rounds do not use a branch's budget", () => {
   assert.ok(history.begin('a').section()!.includes('round 1 blocking'));
   assert.ok(history.begin('b').section()!.includes('round 1 blocking'));
 });
+
+test('a round too large for any brief is skipped and keeps the earlier rounds', () => {
+  const history = new EarlierRequests<string>();
+  const first = history.begin('a');
+  first.blocked(1, [finding('small')], []);
+  first.blocked(2, [finding('x'.repeat(600_000))], []);
+  const section = history.begin('a').section()!;
+  assert.ok(section.includes('round 1 blocking'));
+  assert.ok(!section.includes('round 2 blocking'));
+});
