@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { promises as files } from 'node:fs';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import timers from 'node:timers/promises';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { onTestFinished, test, vi } from 'vitest';
@@ -307,13 +307,17 @@ test("the wrapper retries a lost marker, preserves native inputs and saves the l
       const request = f.requests[index]!;
       const marker = boundMarker(line, request);
       assert.ok(marker);
+      assert.equal(request.action.kind, 'familiar-register');
+      const { warningCwd, ...action } = request.action;
+      assert.ok(warningCwd && isAbsolute(warningCwd));
 
-      assert.deepEqual(request.action, {
+      assert.deepEqual(action, {
         kind: 'familiar-register',
         run: marker.run,
         name: 'plan review',
         runtime: 'claude',
         pid: f.child.pid,
+        warningScope: true,
       });
     }
 
