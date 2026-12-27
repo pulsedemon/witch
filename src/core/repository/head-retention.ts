@@ -376,20 +376,33 @@ export async function deletePullRequestBranch(
   if (!tracked) return remoteChanged;
 
   const approve = () => trackingChanged(git, branch, tracked);
-  const restored = `cannot lock ref '${tracked.upstream}': reference already exists`;
+  const restored = `fatal: prepare: cannot lock ref '${tracked.upstream}': reference already exists`;
+  let locked = false;
 
   return deleteDirectBranch(
     git,
     branch,
     commit,
     { upstream: tracked.upstream, ...retained, approve },
-    prepared,
+    () => {
+      locked = true;
+      prepared?.();
+    },
   ).catch((error: unknown) => {
-    const { stderr } = error as { stderr?: unknown };
+    const { code, killed, signal, stderr } = error as Record<string, unknown>;
 
-    // a fetch after `listedHead` can restore the tracking ref before Git verifies its absence, failing the preparation
-    if (!retained && typeof stderr === 'string' && stderr.includes(restored))
-      return `${branch} is back on its remote`;
+    // a fetch after `listedHead` can restore the tracking ref before Git verifies its absence. Git's own last line
+    // names it, after anything a hook printed
+    if (
+      !retained &&
+      !locked &&
+      code === 128 &&
+      !killed &&
+      !signal &&
+      typeof stderr === 'string' &&
+      stderr.trimEnd().split('\n').at(-1) === restored
+    )
+      return `its tracking ref ${tracked.upstream} came back`;
 
     throw error;
   });
@@ -403,26 +416,22 @@ async function listedHead(
   git: Git,
   { branch }: PullRequest,
   { baseTracking, retained, tracked }: MergeCleanup,
-): Promise<{ error: unknown } | string | null | undefined> {
+): Promise<HeadFailure | string | null | undefined> {
   if (baseTracking || retained || !tracked) return;
 
   if (!(await branchPresent(git, branch))) return null;
 
   if (!sameRemote(await remoteOf(git, branch), tracked)) return remoteChanged;
 
-  const ref = `refs/heads/${branch}`;
-  let refs: string;
-
   try {
-    refs = await remoteGit(git, 'ls-remote', '--refs', '--', tracked.name, ref);
+    if (!(await goneUpstreams(git)(tracked.name, `refs/heads/${branch}`)))
+      return `${branch} is back on its remote`;
   } catch (error) {
     git.signal?.throwIfAborted();
 
     // raised once cleanup's last checkout checks pass
-    return { error };
+    return { error, tracked };
   }
-
-  if (lists(refs, ref)) return `${branch} is back on its remote`;
 }
 
 async function baseHeadProblem(
@@ -478,10 +487,6 @@ async function baseHeadProblem(
   }
 }
 
-/** ls-remote also matches suffixes at slash boundaries. */
-const lists = (refs: string, ref: string) =>
-  refs.split('\n').some((line) => line.endsWith(`\t${ref}`));
-
 /**
  * checks a gone upstream just before its deletion, so a branch recreated meanwhile is seen. the checks share one time
  * budget under the checkout lock, and a remote that fails once is not asked again.
@@ -513,7 +518,8 @@ export function goneUpstreams(git: Git, budget = 10_000) {
         ref,
       );
 
-      return !lists(refs, ref);
+      // ls-remote also matches suffixes at slash boundaries
+      return !refs.split('\n').some((line) => line.endsWith(`\t${ref}`));
     } catch (error) {
       git.signal?.throwIfAborted();
 
@@ -697,7 +703,10 @@ async function boundHead(
   return local === undefined ? changed : local;
 }
 
-type HeadFetch = HeadBinding | { error: unknown };
+/** a failed remote check of a head that tracked `tracked`. */
+type HeadFailure = { error: unknown; tracked: HeadBinding };
+
+type HeadFetch = HeadBinding | HeadFailure;
 
 /**
  * fetch before excluding peers so a turn can preempt a slow remote. save failures for `goneHead` after cleanup
@@ -726,7 +735,7 @@ export async function fetchGoneHead(
     (error: unknown) => {
       git.signal?.throwIfAborted();
 
-      return { error };
+      return { error, tracked };
     },
   );
 
@@ -746,7 +755,7 @@ export async function goneHead(
   request: PullRequest,
   progress: MergeCleanup,
   fetched?: HeadFetch,
-): Promise<{ error: unknown } | string | null | undefined> {
+): Promise<HeadFailure | string | null | undefined> {
   const { branch, commit } = request;
 
   if (!fetched) return listedHead(git, request, progress);
@@ -762,17 +771,24 @@ export async function goneHead(
   return local === undefined ? fetched : local;
 }
 
-/** why a head whose remote check failed stays, or null once it's gone. one still at the merged commit raises the failure. */
+/**
+ * why a head whose remote check failed stays, or null once it's gone. one still at the merged commit and still tracking
+ * what it did raises the failure.
+ */
 export async function failedCheck(
   git: Git,
   { branch, commit }: PullRequest,
-  { error }: { error: unknown },
+  { error, tracked }: HeadFailure,
 ): Promise<string | null> {
   const local = await localHead(git, branch, commit);
 
-  if (local === undefined) throw error;
+  if (local !== undefined) return local;
 
-  return local;
+  const changed = await trackingChanged(git, branch, tracked);
+
+  if (changed) return changed;
+
+  throw error;
 }
 
 /** GitHub's tip of `name`, null once deleted, and whether an open pr heads it, or nothing for another repository. */

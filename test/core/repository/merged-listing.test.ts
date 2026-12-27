@@ -72,7 +72,7 @@ process.exit(listed.status ?? 1);`
 
     assert.deepEqual(result, {
       cleaned: false,
-      text: '#7 merged: switched to main, but feat/x is back on its remote, so it stays.',
+      text: `#7 merged: switched to main, but ${listedFirst ? 'its tracking ref refs/remotes/origin/feat/x came back' : 'feat/x is back on its remote'}, so it stays.`,
     });
 
     assert.equal(
@@ -126,8 +126,8 @@ test('a fresh cleanup whose branch goes while its remote lists it again treats i
     root,
     ['ls-remote'],
     `if (args.at(-1) === 'refs/heads/feat/x') {
-  run(['--git-dir', ${JSON.stringify(origin)}, 'update-ref', 'refs/heads/feat/x', ${JSON.stringify(tip)}], 'ignore');
-  run(['branch', '-D', 'feat/x'], 'ignore');
+  if (run(['--git-dir', ${JSON.stringify(origin)}, 'update-ref', 'refs/heads/feat/x', ${JSON.stringify(tip)}], 'ignore').status !== 0) process.exit(1);
+  if (run(['branch', '-D', 'feat/x'], 'ignore').status !== 0) process.exit(1);
 }`,
     () => cleanUpMerge(checkout, pullRequest(tip), idle),
   );
@@ -233,6 +233,11 @@ test('a deletion that fails on its own tip stays a failure when the tracking ref
   );
 
   assert.equal(await git(checkout, 'rev-parse', 'feat/x'), newer);
+
+  assert.equal(
+    await git(checkout, 'rev-parse', 'refs/remotes/origin/feat/x'),
+    tip,
+  );
 });
 
 test('a deletion that fails after it commits stays a failure when the tracking ref returns', async () => {
@@ -254,4 +259,45 @@ test('a deletion that fails after it commits stays a failure when the tracking r
 
   assert.deepEqual(await branches(checkout), ['main']);
   assert.equal(await git(checkout, 'rev-parse', 'origin/feat/x'), tip);
+});
+
+test("a hook that prints Git's restored-ref diagnostic and rejects the deletion leaves a failure", async () => {
+  const { root, checkout, tip, progress } = await switched();
+  const hooks = join(root, 'hooks');
+
+  await write(
+    join(hooks, 'reference-transaction'),
+    `#!/bin/sh\n[ "$1" = prepared ] || exit 0\ngrep -q ' refs/heads/feat/x$' || exit 0\necho "fatal: prepare: cannot lock ref 'refs/remotes/origin/feat/x': reference already exists" >&2\nexit 1\n`,
+  );
+
+  await chmod(join(hooks, 'reference-transaction'), 0o755);
+  await git(checkout, 'config', 'core.hooksPath', hooks);
+
+  await assert.rejects(
+    cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
+    /wasn't deleted/,
+  );
+
+  assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+});
+
+test('a head retargeted on its remote while its remote check fails stays', async () => {
+  const { root, checkout, tip, plan, progress } = await switched();
+
+  const result = await withGit(
+    root,
+    ['ls-remote'],
+    `if (run(['config', 'branch.feat/x.merge', 'refs/heads/main'], 'ignore').status !== 0) process.exit(1);
+process.stderr.write('fatal: injected\\n');
+process.exit(128);`,
+    () => cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
+  );
+
+  assert.deepEqual(result, {
+    cleaned: false,
+    text: '#7 merged: switched to main, but its upstream changed, so it stays.',
+  });
+
+  assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+  assert.ok(await exists(plan));
 });
