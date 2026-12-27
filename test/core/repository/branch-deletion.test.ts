@@ -1,18 +1,30 @@
 import assert from 'node:assert/strict';
-import { appendFile } from 'node:fs/promises';
+import { appendFile, chmod, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
+import { onTestFinished, test, vi } from 'vitest';
 import { deleteDirectBranch } from '../../../src/core/repository/branch-deletion.js';
 import { gitIn } from '../../../src/core/repository/checkout-git.js';
+import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import { git } from '../../fixtures/git.js';
-import { merged, withGit } from '../../fixtures/merged.js';
+import {
+  freshMerged,
+  idle,
+  merge,
+  merged,
+  pullRequest,
+  withGit,
+  write,
+} from '../../fixtures/merged.js';
 import { exists } from '../../fixtures/within.js';
-import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
+import {
+  configureGitEnvironment,
+  execute,
+} from '../../fixtures/merged-environment.js';
 
 configureGitEnvironment();
 
 test('cancelling a prepared branch deletion releases both refs for retry', async () => {
-  const { checkout, tip } = await merged();
+  const { checkout, tip } = await withRefFormat('files');
   await git(checkout, 'switch', 'main');
   const branch = 'feat/x';
   const upstream = 'refs/remotes/origin/feat/x';
@@ -102,7 +114,120 @@ test('a branch a linked worktree checks out during approval stays', async () => 
   assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
 });
 
-test('a branch a linked worktree checks out during the final config read stays', async () => {
+/** a fresh fixture whose refs use `format`, since the shared template keeps whichever format created it. */
+async function withRefFormat(format: 'files' | 'reftable') {
+  vi.stubEnv('GIT_DEFAULT_REF_FORMAT', format);
+
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
+  return freshMerged();
+}
+
+for (const format of ['files', 'reftable'] as const)
+  test(`a branch a linked worktree checks out during the final config read stays with ${format} refs`, async (t) => {
+    const { root, checkout, tip } = await withRefFormat(format);
+
+    if (
+      format === 'reftable' &&
+      (await git(checkout, 'rev-parse', '--show-ref-format')) !== format
+    )
+      t.skip('requires reftable support');
+
+    await git(checkout, 'switch', 'main');
+    const linked = join(root, 'linked');
+    await git(checkout, 'worktree', 'add', '--detach', linked, tip);
+    const listed = join(root, 'listed');
+
+    await assert.rejects(
+      withGit(
+        root,
+        ['--list'],
+        `
+const count = existsSync(${JSON.stringify(listed)}) ? readFileSync(${JSON.stringify(listed)}, 'utf8').length : 0;
+if (count === 2 && run(['-C', ${JSON.stringify(linked)}, 'symbolic-ref', 'HEAD', 'refs/heads/feat/x']).status !== 0)
+  process.exit(1);
+writeFileSync(${JSON.stringify(listed)}, 'x'.repeat(count + 1));
+`,
+        () =>
+          deleteDirectBranch(gitIn(checkout), 'feat/x', tip, {
+            upstream: 'refs/remotes/origin/feat/x',
+            tip,
+          }),
+      ),
+      /branch feat\/x is held by a worktree/,
+    );
+
+    assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+    assert.equal(await readFile(listed, 'utf8'), 'xxx');
+  });
+
+for (const change of ['tracking', 'worktree'] as const)
+  test(`cleanup keeps a branch whose ${change} changes during the prepared worktree scan`, async () => {
+    const { root, checkout, other, tip } = await withRefFormat('files');
+    const ref = 'refs/heads/feat/x';
+    const key = 'branch.feat/x.merge';
+    const plan = join(checkout, 'docs/superpowers/plans/x.md');
+    const linked = join(root, 'linked');
+    await write(plan, '`git switch -c feat/x`.\n');
+    await merge(other, 'feat/x');
+    await git(checkout, 'worktree', 'add', '--detach', linked, tip);
+
+    const action =
+      change === 'tracking'
+        ? ['config', '--file', '.git/config', key, 'refs/heads/main']
+        : ['-C', linked, 'symbolic-ref', 'HEAD', ref];
+
+    const format = '--format=%(refname)%09%(worktreepath)';
+
+    const cleanup = withGit(
+      root,
+      [format],
+      `
+if (args[2] === ${JSON.stringify(ref)} && existsSync('.git/refs/heads/feat/x.lock') && !existsSync(${JSON.stringify(join(root, 'scanned'))})) {
+  writeFileSync(${JSON.stringify(join(root, 'scanned'))}, '');
+  const scan = run(args, 'pipe');
+  if (scan.status !== 0 || scan.stdout.toString() !== ${JSON.stringify(ref + '\t\n')}) {
+    process.stderr.write(scan.stderr + 'unexpected scan: ' + JSON.stringify(scan.stdout.toString()) + '\\n');
+    process.exit(1);
+  }
+  const acted = run(${JSON.stringify(action)}, 'pipe');
+  if (acted.status !== 0) {
+    process.stderr.write(acted.stderr);
+    process.exit(1);
+  }
+  process.stdout.write(scan.stdout);
+  process.exit(0);
+}
+`,
+      () => cleanUpMerge(checkout, pullRequest(tip), idle),
+    );
+
+    if (change === 'tracking') {
+      const result = await cleanup;
+      assert.ok(typeof result === 'object' && !result.cleaned);
+
+      assert.match(
+        result.text,
+        /Git config changed while its deletion was checked/,
+      );
+    } else {
+      await assert.rejects(cleanup, /branch feat\/x is held by a worktree/);
+      assert.equal(await git(linked, 'symbolic-ref', 'HEAD'), ref);
+    }
+
+    assert.equal(await git(checkout, 'rev-parse', ref), tip);
+
+    assert.equal(
+      await git(checkout, 'config', '--file', '.git/config', key),
+      change === 'tracking' ? 'refs/heads/main' : ref,
+    );
+
+    assert.ok(await exists(plan));
+  });
+
+test('a rebase that starts during the final config read keeps the branch', async () => {
   const { root, checkout, tip } = await merged();
   await git(checkout, 'switch', 'main');
   const linked = join(root, 'linked');
@@ -114,9 +239,12 @@ test('a branch a linked worktree checks out during the final config read stays',
       root,
       ['--list'],
       `
-if (existsSync(${JSON.stringify(listed)}))
-  run(['-C', ${JSON.stringify(linked)}, 'symbolic-ref', 'HEAD', 'refs/heads/feat/x']);
-else writeFileSync(${JSON.stringify(listed)}, '');
+const count = existsSync(${JSON.stringify(listed)}) ? readFileSync(${JSON.stringify(listed)}, 'utf8').length : 0;
+if (count === 2) {
+  require('node:fs').mkdirSync('.git/worktrees/linked/rebase-merge', { recursive: true });
+  writeFileSync('.git/worktrees/linked/rebase-merge/update-refs', 'refs/heads/feat/x\\n' + ${JSON.stringify(tip)} + '\\n' + '0'.repeat(${tip.length}) + '\\n');
+}
+writeFileSync(${JSON.stringify(listed)}, 'x'.repeat(count + 1));
 `,
       () =>
         deleteDirectBranch(gitIn(checkout), 'feat/x', tip, {
@@ -128,6 +256,35 @@ else writeFileSync(${JSON.stringify(listed)}, '');
   );
 
   assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+  assert.equal(await readFile(listed, 'utf8'), 'xxx');
+});
+
+test('a committed branch deletion hook can write unrelated Git config', async () => {
+  const { checkout, other, tip } = await merged();
+  const hook = join(checkout, '.git/hooks/reference-transaction');
+  await merge(other, 'feat/x');
+
+  await write(
+    hook,
+    `#!/bin/sh
+[ "$1" = committed ] || exit 0
+while read -r old new ref; do
+  if [ "$ref" = refs/heads/feat/x ]; then
+    git config --file .git/config witch.writer ok || exit 1
+  fi
+done
+`,
+  );
+
+  await chmod(hook, 0o755);
+  const result = await cleanUpMerge(checkout, pullRequest(tip), idle);
+  assert.ok(typeof result === 'object' && result.cleaned);
+  assert.equal(await git(checkout, 'branch', '--list', 'feat/x'), '');
+
+  assert.equal(
+    await git(checkout, 'config', '--file', '.git/config', 'witch.writer'),
+    'ok',
+  );
 });
 
 test('a config larger than the command buffer still lets a checked branch go', async () => {
@@ -208,3 +365,110 @@ test('a branch whose upstream is gone goes beside a loose parent ref that differ
 
   assert.equal(await git(checkout, 'branch', '--list', 'feat/x'), '');
 });
+
+test('a symbolic alias at the same commit cannot substitute for the checked-out base', async () => {
+  const { checkout, tip } = await merged();
+  await git(checkout, 'switch', 'main');
+  const head = await git(checkout, 'rev-parse', 'HEAD');
+  await git(checkout, 'symbolic-ref', 'refs/heads/alias', 'refs/heads/main');
+  await git(checkout, 'symbolic-ref', 'HEAD', 'refs/heads/alias');
+
+  assert.equal(
+    await deleteDirectBranch(gitIn(checkout), 'feat/x', tip, {
+      base: { branch: 'main', head },
+    }),
+    'the checkout changed',
+  );
+
+  assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+});
+
+for (const upstream of [
+  'refs/heads/main/old',
+  'refs/heads/Main/old',
+  'refs/heads/Main',
+  'refs/Heads/Main',
+])
+  test(`a gone local upstream ${upstream} can share the base lock`, async () => {
+    const { checkout, tip } = await merged();
+    await git(checkout, 'switch', 'main');
+    const head = await git(checkout, 'rev-parse', 'main');
+    await git(checkout, 'config', 'branch.feat/x.remote', '.');
+    await git(checkout, 'config', 'branch.feat/x.merge', upstream);
+
+    if (upstream.endsWith('/Main')) await git(checkout, 'pack-refs', '--all');
+
+    assert.equal(
+      await deleteDirectBranch(gitIn(checkout), 'feat/x', tip, {
+        upstream,
+        base: { branch: 'main', head },
+      }),
+      undefined,
+    );
+
+    assert.equal(await git(checkout, 'branch', '--list', 'feat/x'), '');
+    assert.equal(await git(checkout, 'rev-parse', 'main'), head);
+
+    assert.equal(
+      await git(checkout, 'reflog', '-1', '--format=%H %gs'),
+      head + ' witch: prune merged feat/x',
+    );
+  });
+
+for (const mode of ['attached', 'detached'])
+  test(`the ${mode} base stays locked until Git receives the sibling deletion commit`, async () => {
+    const detached = mode === 'detached';
+    const { root, checkout, tip } = await merged({}, [], detached);
+    const head = await git(checkout, 'rev-parse', 'main');
+    const branch = 'feat/x';
+    await git(checkout, 'switch', ...(detached ? ['--detach'] : []), 'main');
+    const target = detached ? 'HEAD' : 'refs/heads/main';
+    const real = (await execute('/usr/bin/which', ['git'])).stdout.trim();
+    const probe = join(root, 'competing-write');
+
+    const update = [
+      '-c',
+      'core.filesRefLockTimeout=0',
+      'update-ref',
+      target,
+      tip,
+      head,
+    ];
+
+    const kept = await withGit(
+      root,
+      ['update-ref'],
+      `
+const child = require('node:child_process').spawn(${JSON.stringify(real)}, args, { stdio: ['pipe', 'inherit', 'inherit'] });
+const lines = require('node:readline').createInterface({ input: process.stdin });
+const commands = [];
+lines.on('line', line => {
+  commands.push(line);
+  if (line === 'commit') {
+    const write = run(${JSON.stringify(update)}, 'pipe');
+    writeFileSync(${JSON.stringify(probe)}, commands.join('\\n') + '\\n' + write.stderr);
+  }
+  child.stdin.write(line + '\\n');
+});
+lines.on('close', () => child.stdin.end());
+child.on('exit', code => process.exit(code ?? 1));
+return;
+`,
+      () =>
+        deleteDirectBranch(gitIn(checkout), branch, tip, {
+          base: { head, branch: 'main', detached },
+        }),
+    );
+
+    assert.equal(kept, undefined);
+    const trace = await readFile(probe, 'utf8');
+    assert.match(trace, /cannot lock ref/);
+
+    if (detached)
+      assert.match(trace, /delete refs\/heads\/feat\/x .*\nupdate HEAD /);
+
+    assert.equal(await git(checkout, 'rev-parse', 'HEAD'), head);
+    assert.equal(await git(checkout, 'branch', '--list', branch), '');
+    await git(checkout, ...update);
+    assert.equal(await git(checkout, 'rev-parse', 'HEAD'), tip);
+  });

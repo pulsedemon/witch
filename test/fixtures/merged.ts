@@ -202,7 +202,7 @@ export async function duringFetch(
   root: string,
   checkout: string,
   script: string,
-  onBase = false,
+  when?: 'on-main' | 'after-deletion',
 ) {
   const realGit = (await execute('/usr/bin/which', ['git'])).stdout.trim();
   const pack = join(root, 'upload-pack.cjs');
@@ -219,9 +219,11 @@ const run = (...args) => {
   if (result.status !== 0) process.exit(result.status ?? 1);
 };
 const ready = ${
-      onBase
-        ? `spawnSync(git, ['-C', ${JSON.stringify(checkout)}, 'branch', '--show-current'], { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' }).stdout.trim() === 'main'`
-        : 'true'
+      when === 'after-deletion'
+        ? `spawnSync(git, ['-C', ${JSON.stringify(checkout)}, 'show-ref', '--verify', '--quiet', 'refs/heads/feat/x']).status === 1`
+        : when === 'on-main'
+          ? `spawnSync(git, ['-C', ${JSON.stringify(checkout)}, 'branch', '--show-current'], { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' }).stdout.trim() === 'main'`
+          : 'true'
     };
 if (!existsSync(${JSON.stringify(marker)}) && ready) {
   writeFileSync(${JSON.stringify(marker)}, '');
@@ -233,6 +235,8 @@ process.exit(spawnSync(git, ['upload-pack', ...process.argv.slice(2)], { stdio: 
 
   await chmod(pack, 0o755);
   await git(checkout, 'config', 'remote.origin.uploadpack', pack);
+
+  return marker;
 }
 
 export async function pushingOnBase(
@@ -244,7 +248,7 @@ export async function pushingOnBase(
     root,
     checkout,
     `run('-C', ${JSON.stringify(other)}, 'push', '-q', 'origin', 'main');`,
-    true,
+    'after-deletion',
   );
 }
 
@@ -276,6 +280,25 @@ export async function editAfterSwitch(
 
   await rm(hook);
   await git(checkout, 'restore', '.gitignore');
+}
+
+/** a merged feat/x with plan x.md. */
+export async function planned() {
+  const state = await merged();
+  const plan = join(state.checkout, 'docs/superpowers/plans/x.md');
+  await write(plan, 'git switch -c feat/x\n');
+  await merge(state.other, 'feat/x');
+  const progress: MergeCleanup = {};
+
+  return { ...state, plan, progress };
+}
+
+/** `planned`, with the progress of an attempt that switched to main and met a tracked edit there. */
+export async function switched() {
+  const state = await planned();
+  await editAfterSwitch(state.checkout, pullRequest(state.tip), state.progress);
+
+  return state;
 }
 
 /** runs a cleanup attempt with `progress`, aborts it once `marker` exists, and checks that the abort stopped it. */

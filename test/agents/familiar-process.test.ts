@@ -18,6 +18,7 @@ import {
 } from '../../src/agents/familiar-process.js';
 import type { ReportedProcesses } from '../../src/agents/familiar-process.js';
 import { familiarMarker } from '../../src/agents/familiar-report.js';
+import { FamiliarRun } from '../../src/agents/familiar-requests.js';
 import type { AgentEvent } from '../../src/agents/types.js';
 import type { ProcessIdentity } from '../../src/core/state.js';
 import type * as Process from '../../src/persistence/process.js';
@@ -307,7 +308,7 @@ function claude(
     () => 'session',
     (id) => id === 'parent',
     (event) => events.push(event),
-    { prefix, cleanup },
+    { prefix, familiarCleanup: cleanup },
   );
 
   const emit = (fields: object) =>
@@ -985,3 +986,22 @@ for (const [stalled, answers] of [
       'its process lookup did not answer before the 5 s cleanup deadline',
     );
   });
+
+test('a run Witch owns takes a process report whatever its runtime, since its group outlives its wrapper', () => {
+  const run = new FamiliarRun(
+    {
+      kind: 'familiar-register',
+      run: randomUUID(),
+      name: 'review',
+      runtime: 'codex',
+    },
+    () => {},
+    undefined,
+    undefined,
+    { prefix: 'witch', cleanup: new FamiliarCleanup(() => {}) },
+  );
+
+  assert.equal(run.takesProcessReport, false);
+  run.owner = { released: false, commandEnded() {}, native() {} };
+  assert.equal(run.takesProcessReport, true);
+});

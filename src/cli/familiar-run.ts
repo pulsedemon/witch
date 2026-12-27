@@ -1,3 +1,4 @@
+import { detachedRun, readerGone } from './familiar-detach.js';
 import type { ChildProcess } from 'node:child_process';
 import { fstatSync, statSync } from 'node:fs';
 import { realpath } from 'node:fs/promises';
@@ -91,10 +92,10 @@ export class FamiliarReports {
   watch(host: number | undefined): void {
     if (host === undefined) return;
 
-    // a dead host's readers close too, and an unhandled EPIPE would end the wrapper before it stops its child
+    // a dead host's readers close too, and an unhandled write error would end the wrapper before it stops its child
     for (const stream of [process.stdout, process.stderr])
       stream.on('error', (error: NodeJS.ErrnoException) => {
-        if (error.code !== 'EPIPE') throw error;
+        if (!readerGone(error)) throw error;
       });
 
     const check = () => {
@@ -575,6 +576,7 @@ export async function registerFamiliar(
   });
 
   const deadline = Date.now() + controlWindow;
+  const detached = detachedRun();
   const discarded = stdoutDiscarded();
   const registration = new AbortController();
 
@@ -617,6 +619,10 @@ export async function registerFamiliar(
           name,
           runtime,
           pid: process.pid,
+          ...(detached && {
+            detached: true as const,
+            carrier: detached.carrier,
+          }),
           ...(planReview && { planReview: true as const }),
           ...(warningScope && {
             warningScope: true as const,
@@ -633,6 +639,10 @@ export async function registerFamiliar(
       if (outcome.kind === 'error') throw new Error(outcome.message);
 
       if (outcome.kind === 'familiar-registered') {
+        // nothing would stop this wrapper once its carrying command ended
+        if (detached && !outcome.owned)
+          throw new Error('This Witch cannot own a detached familiar.');
+
         if (stopped()) throw new Error('Familiar stopped before launch.');
 
         return outcome;

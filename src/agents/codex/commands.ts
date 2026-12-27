@@ -4,7 +4,9 @@ import {
   addFamiliar,
   admitFamiliar,
   admitted,
+  carriesOnly,
   checkReporting,
+  createFamiliar,
   findFamiliar,
   pendingFamiliarVerifications,
   respondFamiliar,
@@ -25,6 +27,7 @@ import { errorMessage } from '../../errors.js';
 import type {
   AgentEvent,
   BackgroundCommand,
+  FamiliarOwner,
   SessionOptions,
   UserResponse,
 } from '../types.js';
@@ -44,6 +47,8 @@ interface Command {
   command?: BackgroundCommand;
   line: MarkerLine;
   familiars: FamiliarSlot[];
+  /** the command does nothing but launch its familiars. */
+  carrier: boolean;
   cleanup?: Promise<void>;
 }
 
@@ -71,6 +76,19 @@ export class CodexCommands {
   get active(): boolean {
     return [...this.entries.values()].some((entry) => !entry.done);
   }
+
+  /** `active` without the commands that only launched familiars Witch owns. */
+  get unownedActive(): boolean {
+    return [...this.entries.values()].some(
+      (entry) =>
+        !entry.done &&
+        !(
+          entry.carrier &&
+          entry.familiars.length &&
+          entry.familiars.every(({ familiar }) => familiar?.owner)
+        ),
+    );
+  }
   private readonly entries = new Map<string, Command>();
   private stopped = false;
   private closing = false;
@@ -78,12 +96,16 @@ export class CodexCommands {
   private readonly binding: ControlBinding | undefined;
   private readonly prefix: string | undefined;
   private readonly cleanup: FamiliarCleanup | undefined;
+  private readonly owner: FamiliarOwner | undefined;
 
   constructor(
     private readonly rpc: JsonRpc,
     options: Pick<
       SessionOptions,
-      'familiarBinding' | 'commandPrefixes' | 'familiarCleanup'
+      | 'familiarBinding'
+      | 'commandPrefixes'
+      | 'familiarCleanup'
+      | 'familiarOwner'
     >,
     private readonly mainThread: () => string,
     private readonly knownThread: (thread: string) => boolean,
@@ -93,6 +115,7 @@ export class CodexCommands {
     this.binding = options.familiarBinding;
     this.prefix = options.commandPrefixes?.familiar;
     this.cleanup = options.familiarCleanup;
+    this.owner = options.familiarOwner;
   }
 
   receive(message: Notification): void {
@@ -147,6 +170,9 @@ export class CodexCommands {
         ended: false,
         line: { partial: '', discarding: false },
         familiars: [],
+        carrier:
+          typeof item.command === 'string' &&
+          carriesOnly(item.command, this.prefix),
       });
 
       return;
@@ -236,6 +262,7 @@ export class CodexCommands {
         ...entry.command,
         status,
         ...(familiars.length ? { familiars } : {}),
+        ...(familiars.length && entry.carrier && { carrier: true as const }),
       },
     });
   }
@@ -281,7 +308,7 @@ export class CodexCommands {
     if (!found) return { kind: 'familiar-pending' };
 
     const { entry, slot } = found;
-    const { prefix, cleanup } = this;
+    const { prefix, cleanup, owner } = this;
 
     return admitFamiliar(
       slot,
@@ -302,12 +329,20 @@ export class CodexCommands {
           return { kind: 'familiar-pending' };
         }
 
-        return new FamiliarRun(
+        return createFamiliar(
           action,
-          this.emit,
-          entry.threadId === this.mainThread() ? undefined : entry.threadId,
-          scope,
-          prefix && cleanup ? { prefix, cleanup } : undefined,
+          owner,
+          prefix,
+          this.binding,
+          entry.carrier ? entry.itemId : undefined,
+          (emit = this.emit) =>
+            new FamiliarRun(
+              action,
+              emit,
+              entry.threadId === this.mainThread() ? undefined : entry.threadId,
+              scope,
+              prefix && cleanup ? { prefix, cleanup } : undefined,
+            ),
         );
       },
       () => this.publish(entry),
@@ -323,7 +358,11 @@ export class CodexCommands {
 
     await Promise.all(
       [...this.entries.values()]
-        .filter((entry) => admitted(entry.familiars).length && !entry.exited)
+        .filter(
+          (entry) =>
+            !entry.exited &&
+            admitted(entry.familiars).some(({ owner }) => !owner?.released),
+        )
         .map((entry) => this.collect(entry)),
     );
 

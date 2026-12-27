@@ -2,15 +2,15 @@ import { createInterface } from 'node:readline';
 import type { Git } from './checkout-git.js';
 import { runCommand } from './command.js';
 
-/** once prepared, git holds the ref locks until it acknowledges commit or abort. */
+/** Git holds the ref locks during approval. reftable can release them one stack at a time during commit. */
 export async function transactRefs(
   git: Pick<Git, 'cwd' | 'signal'>,
   commands: string[],
   approve: () => Promise<boolean>,
-  mode?: { message: string; args: string[] } | { directory: string },
+  mode?: { message: string; args?: string[] } | { directory: string },
 ): Promise<boolean> {
   const holding = mode && 'directory' in mode;
-  const checkout = holding ? undefined : mode;
+  const options = holding ? undefined : mode;
   let approved = false;
 
   await runCommand(
@@ -18,9 +18,9 @@ export async function transactRefs(
     [
       ...(holding
         ? [`--git-dir=${mode.directory}`, '-c', 'core.hooksPath=/dev/null']
-        : (checkout?.args ?? [])),
+        : (options?.args ?? [])),
       'update-ref',
-      ...(checkout ? ['-m', checkout.message] : []),
+      ...(options ? ['-m', options.message] : []),
       '--stdin',
     ],
     {
@@ -28,7 +28,7 @@ export async function transactRefs(
       timeout: holding ? 0 : 60_000,
       env: {
         ...process.env,
-        ...(mode && { LC_ALL: 'C' }),
+        ...((holding || options?.args) && { LC_ALL: 'C' }),
         ...(holding && {
           GIT_COMMON_DIR: undefined,
           GIT_WORK_TREE: undefined,
@@ -37,7 +37,7 @@ export async function transactRefs(
           GIT_CONFIG_NOSYSTEM: '1',
           GIT_CONFIG_GLOBAL: '/dev/null',
         }),
-        ...(checkout && {
+        ...(options?.args && {
           WITCH_GIT_PARAMETERS: process.env.GIT_CONFIG_PARAMETERS,
         }),
         GIT_TERMINAL_PROMPT: '0',

@@ -26,6 +26,9 @@ const { runLocalFamiliar, runOpencodeFamiliar } =
 const { createPlanReview } = await import('./cli/plan-review.js');
 const { hostExited } = await import('./cli/familiar-run.js');
 
+const { becomeRunner, carry, runnerExit } =
+  await import('./cli/familiar-detach.js');
+
 const { referenceFormats } =
   await import('./core/coordination/coordination-state.js');
 
@@ -164,7 +167,13 @@ try {
 
 const { values, control, familiar, spawn } = command;
 
-if (familiar) {
+if (familiar?.detach && !familiar.runner) {
+  process.exitCode = await carry();
+  await finishCommand();
+} else if (familiar) {
+  if (familiar.runner)
+    becomeRunner(familiar.runner.run, familiar.runner.carrier);
+
   try {
     const {
       runtime,
@@ -202,7 +211,9 @@ if (familiar) {
     process.exitCode = 1;
   }
 
-  await finishCommand(hostExited);
+  // the record follows the drained report, or goes out just before a replacement that fires no exit event
+  await finishCommand(hostExited, runnerExit);
+  runnerExit();
 
   // an abandoned review step, or an exchange abandoned when the host exited, can hold the event loop without a native file request
   if (familiar.review || hostExited()) process.exit();

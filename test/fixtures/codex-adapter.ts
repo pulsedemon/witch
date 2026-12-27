@@ -38,6 +38,7 @@ export async function fixture(
     familiarBinding,
     commandPrefixes,
     familiarCleanup,
+    familiarOwner,
     onClient,
     onServer,
     onAnswerProcess,
@@ -66,6 +67,7 @@ export async function fixture(
     familiarBinding?: ControlBinding;
     commandPrefixes?: CommandPrefixes;
     familiarCleanup?: SessionOptions['familiarCleanup'];
+    familiarOwner?: SessionOptions['familiarOwner'];
     onClient?: (message: RpcMessage) => void;
     onServer?: (message: RpcMessage) => void;
     onAnswerProcess?: SessionOptions['onAnswerProcess'];
@@ -140,6 +142,7 @@ export async function fixture(
     familiarBinding,
     commandPrefixes,
     familiarCleanup,
+    familiarOwner,
   });
 
   return {

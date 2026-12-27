@@ -491,6 +491,11 @@ export class PromptDelivery {
     try {
       const asking = this.repair.reviewBinding();
 
+      const earlier =
+        !pending?.batch && !pending?.conflict && !asking && continuation.binding
+          ? this.streak.earlier(continuation.binding)
+          : undefined;
+
       const result = await runRequestedReview(
         continuation,
         request,
@@ -499,6 +504,7 @@ export class PromptDelivery {
         (options) =>
           this.host.review(request.argument, {
             ...options,
+            ...(earlier && { earlier }),
             ...(asking && { repair: true as const }),
           }),
         // a blocked-merge repair can push only merges, so it cannot publish corrections
@@ -1036,7 +1042,7 @@ export class PromptDelivery {
     name: string,
     report: string,
     signal: AbortSignal,
-    source: 'Familiar report' | RetainedReview,
+    source: 'Familiar report' | RetainedReview = 'Familiar report',
   ): Promise<void> {
     return deliverFamiliarReport(
       {
@@ -1227,7 +1233,7 @@ export class PromptDelivery {
 
             await this.host.operate(async () => {
               await this.turns.run(
-                'Present any completed file review findings to the user. Leave corrections and further file review to the user. Use completed workspace familiar reports to continue the current task.',
+                'Present any completed file review findings to the user. Leave corrections and further file review to the user. Use completed familiar reports to continue the current task.',
                 'turn',
                 { silent: 'reports' },
               );

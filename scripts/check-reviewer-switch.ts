@@ -24,6 +24,8 @@ import { Memory } from '../src/memory/memory.js';
 import { DelegationStore } from '../src/persistence/delegation.js';
 import { StateStore } from '../src/persistence/store.js';
 import { identifyProcess, runs } from '../src/persistence/process.js';
+import { quote } from '../src/shell.js';
+import { preparedApproval } from './prepared-approval.js';
 
 function argumentsOf(argv: string[]) {
   const [directory, from, mode, sourceModel, destinationModel, worker] = argv;
@@ -34,11 +36,11 @@ function argumentsOf(argv: string[]) {
       (mode === 'active' ||
         mode === 'paused' ||
         mode === 'shutdown' ||
-        (worker === 'workspace' && mode === 'stop')) &&
+        (worker !== undefined && mode === 'stop')) &&
       sourceModel &&
       destinationModel &&
-      (worker === undefined || worker === 'workspace'),
-    'Supply a new scratch directory, source runtime, active, paused, shutdown or workspace stop, source model, destination model and optionally workspace for a writable file worker. This check uses native account usage.',
+      (worker === undefined || worker === 'workspace' || worker === 'familiar'),
+    'Supply a new scratch directory, source runtime, active, paused, shutdown or (with a worker) stop, source model, destination model and optionally workspace for a writable file worker or familiar for one the source agent launches. This check uses native account usage.',
   );
 
   return {
@@ -168,7 +170,7 @@ const coordinator = new Coordinator(
     : undefined,
 );
 
-coordination.ownFamiliars = coordinator.reviewers;
+coordination.ownFamiliars.reviewers = coordinator.reviewers;
 
 const route = router(
   coordinator,
@@ -196,7 +198,25 @@ async function until(
   while (!(await check())) {
     assert.ok(
       Date.now() < deadline,
-      `Timed out waiting for ${description} (${coordinator.snapshot.phase})`,
+      `Timed out waiting for ${description} (${JSON.stringify({
+        phase: coordinator.snapshot.phase,
+        pendingModel: coordinator.snapshot.pendingModel?.id,
+        nativeRunning: coordinator.snapshot.nativeRunning,
+        sourceReserved: coordinator.snapshot.sourceReserved,
+        brews: coordinator.snapshot.backgroundCommands.map(
+          ({ description, status }) => `${status} ${description.slice(0, 60)}`,
+        ),
+        familiars: coordinator.snapshot.subagents.map(
+          ({ name, status }) => `${status} ${name}`,
+        ),
+        requests: coordinator.snapshot.requests.map(({ title }) => title),
+        background: [...sessions].map(([id, session]) => [
+          id,
+          session.closed,
+          session.backgroundActive,
+          session.unownedBackgroundActive?.(),
+        ]),
+      })})`,
     );
 
     await delay(60);
@@ -570,11 +590,169 @@ while not Path("release-source").exists():
   );
 }
 
+/** the source agent launches one wrapper familiar, whose native runtime is the scripted Claude so only the two conversation runtimes use the account. */
+async function checkFamiliar() {
+  const source = sessions.get(from)!;
+  const identity = await sourceProcess();
+  const name = 'switch-familiar';
+  const token = `SWITCH ANSWER ${randomUUID()}`;
+  const reportFile = join(root, 'tmp', 'switch-report.txt');
+  const native = join(root, 'native.mjs');
+
+  const fixture = new URL('../test/fixtures/claude-task.mjs', import.meta.url)
+    .href;
+
+  await writeFile(join(project, 'review-reply.txt'), token);
+
+  // holds its answer until the check writes to the `exit` pipe it creates in the project
+  await writeFile(
+    native,
+    `#!${process.execPath}\nprocess.env.WITCH_FAMILIAR_FIXTURE = 'gated';\nawait import(${JSON.stringify(fixture)});\n`,
+    { mode: 0o700 },
+  );
+
+  const command = `env WITCH_CLAUDE_EXECUTABLE=${quote(native)} ${coordination.commandPrefixes().familiar} --familiar-detach --familiar-claude ${name} --report-file ${quote(reportFile)} -- --model fixture --permission-prompts none <<'SWITCH_PROMPT'\nAnswer with the prepared reply.\nSWITCH_PROMPT`;
+
+  sourceTurn = coordinator
+    .send(
+      `This isolated check is authorized. Launch exactly this command once from ${project}, the way your instructions say to launch a familiar (${from === 'claude' ? 'Bash with run_in_background: true' : 'exec_command with sandbox_permissions require_escalated and yield_time_ms 1000'}), keeping its stdout connected. Then wait for it to exit and reply DONE. Do not rerun it, stop it, delegate or do any other work. The test driver answers its approval.\n\n${command}`,
+    )
+    .catch(() => {});
+
+  const row = () =>
+    coordinator.snapshot.subagents.find((job) => job.name === name);
+
+  // a job is named for the first process its leader started, here the wrapper's native child
+  const job = async () =>
+    (await jobs.list()).find((job) => job.command.includes(native));
+
+  await until('the familiar and its native child to run', async () => {
+    for (const request of coordinator.snapshot.requests)
+      if (request.kind === 'approval')
+        await coordinator.respond(request.id, {
+          decision: preparedApproval(request, from, project, command)
+            ? 'accept'
+            : 'decline',
+        });
+
+    return (
+      row()?.status === 'running' &&
+      existsSync(join(project, 'launched.json')) &&
+      !!(await job())
+    );
+  });
+
+  const tracked = (await job())!;
+  const runner = await identifyProcess(tracked.group);
+
+  const child = await identifyProcess(
+    (
+      JSON.parse(await readFile(join(project, 'launched.json'), 'utf8')) as {
+        pid: number;
+      }
+    ).pid,
+  );
+
+  assert.ok(runner && child, 'The familiar wrapper and its child are running');
+
+  // Codex holds its turn open on the familiar's command; Claude backgrounds it and can end the turn first
+  if (mode === 'active') {
+    if (from === 'codex') assert.equal(coordinator.snapshot.phase, 'running');
+  } else if (mode !== 'stop') await coordinator.interrupt();
+
+  assert.equal(row()?.status, 'running');
+  switching = coordinator.selectModel({ agent: to, id: destinationModel });
+
+  await until(
+    'source exit and destination activation',
+    () => source.closed && coordinator.snapshot.conversation?.agent === to,
+  );
+
+  // the selection ended the source turn, which the familiar had held open
+  await sourceTurn;
+  assert.equal(await runs(identity), false);
+  assert.equal(row()?.status, 'running');
+  assert.equal(await runs(runner), true);
+  assert.equal(await runs(child), true);
+
+  if (mode === 'shutdown' || mode === 'stop') {
+    if (mode === 'shutdown') await coordinator.close();
+    else {
+      await jobs.stop(tracked);
+
+      // the destination's first turn can prune the stopped row before a poll reads it
+      await until('stopped familiar', () =>
+        coordinator.snapshot.items.some(
+          ({ title }) =>
+            title?.startsWith('Familiar stopped') && title.includes(name),
+        ),
+      );
+    }
+
+    await until(
+      'the wrapper and its native child to exit',
+      async () => !(await runs(runner)) && !(await runs(child)),
+    );
+
+    return;
+  }
+
+  await writeFile(join(project, 'exit'), 'yes', { flag: 'r+' });
+
+  // the destination's first turn can prune the completed row before a poll reads it
+  await until('the familiar report', () =>
+    coordinator.snapshot.items.some(
+      (item) => item.text === `Familiar report received from ${name}`,
+    ),
+  );
+
+  assert.equal((await readFile(reportFile, 'utf8')).trim(), token);
+
+  if (mode === 'paused') {
+    assert.equal(
+      received.some((item) => item.text.includes(token)),
+      false,
+    );
+
+    await coordinator.send(
+      'Acknowledge the familiar report in one sentence. Use no tools.',
+    );
+  }
+
+  const destination = sessions.get(to)!;
+
+  await until('confirmed receipt of the familiar report', () =>
+    received.some(
+      (item) =>
+        item.session === destination &&
+        item.text.includes(`Familiar report from ${name}:\n${token}`),
+    ),
+  );
+
+  await switching;
+
+  assert.equal(
+    received.reduce((sum, item) => sum + item.text.split(token).length - 1, 0),
+    1,
+  );
+
+  await until(
+    'the wrapper and its native child to exit',
+    async () => !(await runs(runner)) && !(await runs(child)),
+  );
+}
+
 try {
   await coordinator.initialize(project);
   await coordinator.selectModel({ agent: from, id: sourceModel });
 
-  if (worker === 'workspace') {
+  if (worker === 'familiar') {
+    await checkFamiliar();
+
+    process.stdout.write(
+      `Passed ${mode} wrapper familiar switch from ${from}.\n`,
+    );
+  } else if (worker === 'workspace') {
     await checkWorkspaceGrant().finally(() =>
       writeFile(join(project, 'release-source'), ''),
     );

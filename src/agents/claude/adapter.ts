@@ -343,8 +343,7 @@ class ClaudeSession implements AgentSession {
       {
         abort: this.abort,
         prefix: options.commandPrefixes?.familiar,
-        cleanup: options.familiarCleanup,
-        held: options.reviewHold,
+        ...options,
       },
     );
 
