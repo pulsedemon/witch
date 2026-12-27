@@ -32,6 +32,7 @@ import type { installNotices, InstallProgress } from './install-refresh.js';
 import { InterruptedRebuild } from './shared-rebuild.js';
 import {
   checkBaseHead,
+  checkReplacementConfig,
   baseTracking,
   bindHead,
   branchRemote,
@@ -39,11 +40,12 @@ import {
   deletePullRequestBranch,
   deleting,
   headRetention,
+  heldBranch,
   keepsBaseTracking,
   sameRemote,
   keepBranch,
   keepReplacement,
-  canPrune,
+  pruneChecks,
   fetchGoneHead,
   goneHead,
   goneUpstreams,
@@ -664,12 +666,7 @@ async function clean(
 
   if (progress.result) return progress.result;
 
-  const held = () =>
-    keepBranch(
-      pullRequest,
-      `${branch} is checked out, rebased or bisected in a worktree`,
-      progress,
-    );
+  const held = () => heldBranch(pullRequest, progress);
 
   if (
     progress.moved &&
@@ -1100,11 +1097,7 @@ async function cleanLeft(
         ? 'left the detached checkout where it was'
         : `left ${status.branch} checked out`;
 
-  const held = {
-    text: `#${number} merged, but ${branch} is checked out, rebased or bisected in a worktree, so it stays.`,
-    cleaned: false,
-  };
-
+  const held = heldBranch(pullRequest);
   const present = await branchPresent(git, branch).catch(stopped);
 
   if (!present) {
@@ -1245,21 +1238,24 @@ async function cleanLeft(
 
     if (kept) return kept;
 
-    const replacement =
-      progress.upstreamChanged &&
-      (await hasBranchConfig(git, branch).catch(fail));
-
-    status = await look();
+    const probe = progress.upstreamChanged ? branch : undefined;
+    const check = await checkReplacementConfig(git, probe, look, fail);
+    status = check.status;
 
     if (changed(status)) return 'edited';
 
     if (status.branch === branch) return held;
 
-    // tracking and status can both finish after the missing ref comes back
+    const occupied = await branchHeld(git, branch).catch(stopped);
+
     if (gone && (await branchPresent(git, branch).catch(stopped)))
       return keepBranch(pullRequest, `${branch} was recreated`);
 
-    if (replacement)
+    if (occupied) return held;
+
+    if (check.retry) throw check.retry;
+
+    if (check.replacement)
       return {
         cleaned: false,
         text: `${did()}, but its head upstream changed, so its config and plans stayed.`,
@@ -1350,12 +1346,13 @@ async function pruneMerged(
     mergedBranches(git, request.base, progress.pull!.head!, pruned);
 
   let refs = await readBranches().catch(failing(unlisted, signal));
+  const { remote } = progress;
 
   const retained = (ref: (typeof refs)[number]) =>
-    progress.remote &&
+    remote &&
     ref.track !== '[gone]' &&
     ref.upstream &&
-    ref.remote === progress.remote.name &&
+    ref.remote === remote.name &&
     ref.merges === `refs/heads/${ref.name}`;
 
   const retainedFailure = 'retained merged branches stayed:';
@@ -1365,7 +1362,7 @@ async function pruneMerged(
 
   let keptDefault: string | undefined;
 
-  if (refs.some(retained))
+  if (remote && refs.some(retained))
     try {
       const retention = await policy();
 
@@ -1373,8 +1370,6 @@ async function pruneMerged(
         retention && !retention.deletes ? retention.defaultBranch : undefined;
 
       if (name && refs.some((ref) => retained(ref) && ref.name !== name)) {
-        const remote = progress.remote!;
-
         const checkRemote = async () => {
           if ((await git('remote', 'get-url', remote.name)) !== remote.url)
             throw new Error(`${remote.name}'s URL changed during cleanup`);
@@ -1409,20 +1404,18 @@ async function pruneMerged(
       continue;
 
     try {
-      // read before the remote check, which runs outside the deletion's lock
       const config = retaining ? undefined : await configDigest(git);
 
-      const safe = retaining
-        ? await canPrune(git, request, progress.remote!, name, head, upstream)
-        : await upstreamGone(name);
+      const checks = retaining
+        ? await pruneChecks(git, request, remote!, name, head, upstream)
+        : (await upstreamGone(name)) && { upstream, config };
 
-      if (!safe) continue;
+      if (!checks) continue;
 
-      // only record an approved deletion, since another process can delete the ref after an abort
+      // another process can delete the ref after an abort
       const prepared = () =>
         void (progress.pruning = { name, head, retained: retaining });
 
-      const checks = { upstream, ...(retaining ? { tip: head } : { config }) };
       const kept = await deleteDirectBranch(git, name, head, checks, prepared);
 
       if (kept) throw new Error(kept);

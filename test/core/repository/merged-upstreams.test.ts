@@ -390,6 +390,49 @@ process.exit(128);
   assert.deepEqual(await branches(checkout), ['feat/a', 'feat/b', 'main']);
 });
 
+for (const change of ['remote URL', 'upstream source'])
+  test(`a retained sibling keeps its branch and config when its ${change} changes during the open pr lookup`, async () => {
+    const { root, checkout, origin, other, tip } = await baseTrackingMerge();
+    await git(checkout, 'branch', '--set-upstream-to=origin/feat/x');
+    const old = await git(checkout, 'rev-parse', 'main');
+    await git(checkout, 'branch', 'feat/old', 'main');
+    await git(checkout, 'push', '-u', 'origin', 'feat/old');
+    await merge(other, 'feat/x', true);
+    const remap = change === 'upstream source';
+
+    const script = answeringOpenPulls(origin, {
+      'feat/x': 'echo 0',
+      'feat/old': remap
+        ? "git config branch.feat/old.merge refs/heads/feat/new && git config remote.origin.fetch '+refs/heads/feat/new:refs/remotes/origin/feat/old' && echo 0"
+        : 'git remote set-url origin git@github.test:o/fork.git && echo 0',
+    });
+
+    const result = await withGh(root, script, () =>
+      cleanUpMerge(checkout, { ...pullRequest(tip), url }, idle),
+    );
+
+    assert.ok(typeof result === 'object' && result.cleaned);
+
+    assert.match(
+      result.text,
+      remap
+        ? /branch feat\/old stayed: its upstream changed/
+        : /branch feat\/old stayed: its head remote changed/,
+    );
+
+    assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/old'), old);
+
+    assert.equal(
+      await git(checkout, 'config', 'branch.feat/old.remote'),
+      'origin',
+    );
+
+    assert.equal(
+      await git(checkout, 'config', 'branch.feat/old.merge'),
+      remap ? 'refs/heads/feat/new' : 'refs/heads/feat/old',
+    );
+  });
+
 for (const elsewhere of [false, true])
   test(`a retained head and plan survive a remote URL change during the final peer check ${elsewhere ? 'off branch' : 'after switching'}`, async () => {
     const { root, checkout, origin, other, tip } = await baseTrackingMerge();
@@ -479,6 +522,106 @@ if (existsSync(${JSON.stringify(checked)})) {
     'refs/heads/main',
   );
 
+  assert.ok(await exists(plan));
+});
+
+test('a peer deferral off branch keeps the upstream change for the retry', async () => {
+  const { root, checkout, other, tip } = await merged();
+  await merge(other, 'feat/x', true);
+  await git(checkout, 'switch', 'main');
+  const plan = join(checkout, 'docs/superpowers/plans/x.md');
+  await write(plan, 'git switch -c feat/x\n');
+  const progress: MergeCleanup = {};
+  const reads = join(root, 'reads');
+  let peer = false;
+
+  const cleanup = () =>
+    withGh(root, answering('false\nmain\nfalse\n'), () =>
+      cleanUpMerge(
+        checkout,
+        { ...pullRequest(tip), url },
+        async () => {
+          if (!progress.upstreamChanged || peer) return false;
+
+          peer = true;
+
+          return true;
+        },
+        { progress },
+      ),
+    );
+
+  // the second read of the merge entries is the binding's, after the last tracking read
+  const deferral = await withGit(
+    root,
+    ['branch.feat/x.merge'],
+    `
+if (args.includes('--get-all')) {
+  const count = existsSync(${JSON.stringify(reads)}) ? Number(readFileSync(${JSON.stringify(reads)}, 'utf8')) + 1 : 1;
+  writeFileSync(${JSON.stringify(reads)}, String(count));
+  if (count === 2 && run(['config', 'branch.feat/x.merge', 'refs/heads/main']).status !== 0) process.exit(1);
+}
+`,
+    cleanup,
+  );
+
+  assert.equal(deferral, 'retry');
+  const result = await cleanup();
+  assert.ok(typeof result === 'object' && !result.cleaned);
+  assert.match(result.text, /upstream changed/);
+  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+
+  assert.equal(
+    await git(checkout, 'config', 'branch.feat/x.merge'),
+    'refs/heads/main',
+  );
+
+  assert.ok(await exists(plan));
+});
+
+test('a peer deferral off branch keeps the recorded head remote for the retry', async () => {
+  const { root, checkout, other, tip } = await merged();
+  await merge(other, 'feat/x', true);
+  await git(checkout, 'switch', 'main');
+  const plan = join(checkout, 'docs/superpowers/plans/x.md');
+  await write(plan, 'git switch -c feat/x\n');
+  const progress: MergeCleanup = {};
+  const fetched = join(root, 'fetched');
+  let peer = false;
+
+  const cleanup = () =>
+    withGh(root, answering('false\nmain\nfalse\n'), () =>
+      cleanUpMerge(
+        checkout,
+        { ...pullRequest(tip), url },
+        async () => {
+          if (!(await exists(fetched)) || peer) return false;
+
+          peer = true;
+
+          return true;
+        },
+        { progress },
+      ),
+    );
+
+  const deferral = await withGit(
+    root,
+    ['fetch'],
+    `
+if (!existsSync(${JSON.stringify(fetched)})) {
+  writeFileSync(${JSON.stringify(fetched)}, '');
+  if (run(['remote', 'set-url', 'origin', ${JSON.stringify(other)}]).status !== 0) process.exit(1);
+}
+`,
+    cleanup,
+  );
+
+  assert.equal(deferral, 'retry');
+  const result = await cleanup();
+  assert.ok(typeof result === 'object' && !result.cleaned);
+  assert.match(result.text, /head remote changed/);
+  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
   assert.ok(await exists(plan));
 });
 
