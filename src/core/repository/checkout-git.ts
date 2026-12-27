@@ -1389,21 +1389,21 @@ export async function branchPresent(
   );
 }
 
-/** once prepared, git holds the ref locks until it acknowledges commit or abort. */
+/** Git holds the ref locks during approval. reftable can release them one stack at a time during commit. */
 export async function transactRefs(
   git: Git,
   commands: string[],
   approve: () => Promise<boolean>,
-  checkout?: { message: string; args: string[] },
+  options?: { message: string; args?: string[] },
 ): Promise<boolean> {
   let approved = false;
 
   await runCommand(
     'git',
     [
-      ...(checkout?.args ?? []),
+      ...(options?.args ?? []),
       'update-ref',
-      ...(checkout ? ['-m', checkout.message] : []),
+      ...(options ? ['-m', options.message] : []),
       '--stdin',
     ],
     {
@@ -1411,7 +1411,7 @@ export async function transactRefs(
       timeout: 60_000,
       env: {
         ...process.env,
-        ...(checkout && {
+        ...(options?.args && {
           LC_ALL: 'C',
           WITCH_GIT_PARAMETERS: process.env.GIT_CONFIG_PARAMETERS,
         }),

@@ -39,6 +39,7 @@ export interface ReviewContinuation {
   /** discovery sent only blockers for correction and the review did not settle. */
   deferred?: true;
   stagingFailed?: StagingKind;
+  oversizedPushBrief?: true;
 }
 
 export interface ReviewReport {
@@ -172,6 +173,7 @@ export async function runRequestedReview(
         },
       }),
     screen,
+    oversizedPushBrief: () => (continuation.oversizedPushBrief = true),
     stagingFailed: (kind = 'committed review context') =>
       (continuation.stagingFailed = kind),
     ...(tipped && !batch && { admittedHead: tip }),
@@ -322,6 +324,10 @@ export function continuationInstruction(
   if (limit)
     instruction += `\n\n${stalled ? stalledLimitInstruction(stalled) : limitInstruction(!!repair)}`;
   else if (stalled) instruction += `\n\n${stallInstruction(stalled)}`;
+
+  if (continuation.oversizedPushBrief)
+    instruction +=
+      '\n\nWitch stopped before launching reviewers for this pass because the base-merge brief without --outgoing exceeds the reviewer input limit. This review authorizes no push. Apply the push review rule’s exact-change spell fallback to the entire outgoing change, including any corrections.';
 
   if (stagingFailed)
     instruction += `\n\nWitch could not stage the ${stagingFailed === 'working-tree copy' ? stagingFailed : "reviewed commit's tree"}, so this review stopped before the affected pass's reviewers launched. Use an exact-change spell review of the outgoing change only if the push review rule explicitly covers this staging failure. Otherwise report the refusal and leave the push blocked. Screen everything the spell would receive, including removed lines. Leave the push blocked if it would receive a secret or any input cannot be screened.`;

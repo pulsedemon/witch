@@ -45,6 +45,7 @@ import {
   sameRemote,
   keepBranch,
   keepReplacement,
+  failedCheck,
   pruneChecks,
   fetchGoneHead,
   goneHead,
@@ -726,14 +727,12 @@ async function clean(
       if (reason === null) progress.deleted = [];
 
       if (await blocked()) return;
-    } else if (!progress.deleted && progress.retained && remote) {
-      lookup = await recheckHead(git, pullRequest, remote).catch(stopped);
-
-      if (lookup === null) progress.deleted = [];
-
-      if (await blocked()) return;
-    } else if (fetched && typeof fetched === 'object') {
-      lookup = await goneHead(git, pullRequest, fetched).catch(stopped);
+    } else if (!progress.deleted && typeof fetched !== 'string') {
+      lookup = await (
+        progress.retained && remote
+          ? recheckHead(git, pullRequest, remote)
+          : goneHead(git, pullRequest, progress, fetched ?? undefined)
+      ).catch(stopped);
 
       if (lookup === null) progress.deleted = [];
 
@@ -751,18 +750,19 @@ async function clean(
 
     if (await branchHeld(git, branch).catch(stopped)) return held();
 
+    if (lookup instanceof RetryHeadLookup) stopped(lookup);
+    else if (lookup && typeof lookup === 'object')
+      lookup = await failedCheck(git, pullRequest, lookup).catch(stopped);
+
     if (typeof lookup === 'string') {
       if (
-        fetched === undefined ||
+        (progress.retained && remote) ||
         (await branchPresent(git, branch).catch(stopped))
       )
         return keepBranch(pullRequest, lookup, progress);
 
       progress.deleted = [];
-      lookup = null;
-    }
-
-    if (lookup) stopped('error' in lookup ? lookup.error : lookup);
+    } else if (lookup === null) progress.deleted = [];
   }
 
   if (!progress.deleted)
@@ -1341,9 +1341,11 @@ async function pruneMerged(
   const failures = (progress.failures ??= []);
   const pruned = (progress.pruned ??= []);
   await reconcilePruning(git, progress, signal);
+  const detached = !!progress.detached;
+  const base = { branch: request.base, head: progress.pull!.head!, detached };
 
   const readBranches = () =>
-    mergedBranches(git, request.base, progress.pull!.head!, pruned);
+    mergedBranches(git, base.branch, base.head, pruned);
 
   let refs = await readBranches().catch(failing(unlisted, signal));
   const { remote } = progress;
@@ -1404,6 +1406,7 @@ async function pruneMerged(
       continue;
 
     try {
+      // taken before the probe, so the deletion sees a remote URL or fetch source changed during it
       const config = retaining ? undefined : await configDigest(git);
 
       const checks = retaining
@@ -1416,7 +1419,8 @@ async function pruneMerged(
       const prepared = () =>
         void (progress.pruning = { name, head, retained: retaining });
 
-      const kept = await deleteDirectBranch(git, name, head, checks, prepared);
+      const options = { ...checks, base };
+      const kept = await deleteDirectBranch(git, name, head, options, prepared);
 
       if (kept) throw new Error(kept);
     } catch (error) {

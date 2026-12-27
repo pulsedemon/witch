@@ -484,26 +484,74 @@ export async function deletePullRequestBranch(
       prepared,
     );
 
-  const approve = async () =>
-    tracked ? trackingChanged(git, branch, tracked) : remoteChanged;
+  if (!tracked) return remoteChanged;
 
-  if (retained)
-    return deleteDirectBranch(
-      git,
-      branch,
-      commit,
-      { ...retained, approve },
-      prepared,
-    );
+  const approve = () => trackingChanged(git, branch, tracked);
+  const restored = `fatal: prepare: cannot lock ref '${tracked.upstream}': reference already exists`;
+  let locked = false;
 
-  // a head whose upstream was gone goes only while that ref is still absent, which the ref lock checks
   return deleteDirectBranch(
     git,
     branch,
     commit,
-    tracked && { upstream: tracked.upstream, approve },
-    prepared,
-  );
+    { upstream: tracked.upstream, ...retained, approve },
+    () => {
+      locked = true;
+      prepared?.();
+    },
+  ).catch((error: unknown) => {
+    if (git.signal?.aborted && error === git.signal.reason) throw error;
+
+    const { code, killed, signal, stderr } = error as Record<string, unknown>;
+
+    // a fetch after `listedHead` can restore the tracking ref before Git verifies its absence. Git's own last line
+    // names it, after anything a hook printed
+    if (
+      !retained &&
+      !locked &&
+      code === 128 &&
+      !killed &&
+      !signal &&
+      typeof stderr === 'string' &&
+      stderr.trimEnd().split('\n').at(-1) === restored
+    )
+      return `its tracking ref ${tracked.upstream} came back`;
+
+    throw error;
+  });
+}
+
+/**
+ * why a gone head stays once its remote lists it again. it lists before cleanup's last checkout read and outside the
+ * ref lock a concurrent fetch needs, so a remote recreation between the listing and the deletion's commit is missed.
+ */
+async function listedHead(
+  git: Git,
+  { branch }: PullRequest,
+  { baseTracking, retained, tracked }: MergeCleanup,
+): Promise<HeadFailure | string | null | undefined> {
+  if (baseTracking || retained || !tracked) return;
+
+  if (!(await branchPresent(git, branch))) return null;
+
+  if (!sameRemote(await remoteOf(git, branch), tracked)) return remoteChanged;
+
+  try {
+    const listed = [
+      { name: branch, remote: tracked.name, merges: `refs/heads/${branch}` },
+    ];
+
+    if (!(await goneUpstreams(git, listed)(branch)))
+      return `${branch} is back on its remote`;
+  } catch (error) {
+    git.signal?.throwIfAborted();
+
+    // raised once cleanup's last checkout checks pass
+    return { error, tracked };
+  }
+
+  // records an absence seen during the listing, so a branch recreated after it isn't taken for this one
+  if (!(await branchPresent(git, branch))) return null;
 }
 
 async function baseHeadProblem(
@@ -560,7 +608,6 @@ async function baseHeadProblem(
 }
 
 /**
- * take the config digest before probing so deletion detects a changed remote URL or fetch source.
  * the probes share one time budget under the checkout lock and skip remotes that already failed.
  */
 export function goneUpstreams(
@@ -797,7 +844,10 @@ async function boundHead(
   return local === undefined ? changed : local;
 }
 
-type HeadFetch = HeadBinding | { error: unknown };
+/** a failed remote check of a head that tracked `tracked`. */
+type HeadFailure = { error: unknown; tracked: HeadBinding };
+
+type HeadFetch = HeadBinding | HeadFailure;
 
 /**
  * fetch before excluding peers so a turn can preempt a slow remote. save failures for `goneHead` after cleanup
@@ -826,7 +876,7 @@ export async function fetchGoneHead(
     (error: unknown) => {
       git.signal?.throwIfAborted();
 
-      return { error };
+      return { error, tracked };
     },
   );
 
@@ -838,19 +888,48 @@ export async function fetchGoneHead(
 }
 
 /**
- * a branch that went while cleanup excluded peers no longer needs the failed fetch. one still at the merged commit
- * returns the failure for cleanup to raise once its worktree check passes.
+ * a head still gone locally is listed on its remote. a branch that went while cleanup excluded peers no longer needs
+ * the failed fetch; one still at the merged commit returns the failure for cleanup to raise once its worktree check passes.
  */
 export async function goneHead(
   git: Git,
-  { branch, commit }: PullRequest,
-  fetched: HeadFetch,
-): Promise<{ error: unknown } | string | null | undefined> {
-  if (!('error' in fetched)) return boundHead(git, branch, fetched, true);
+  request: PullRequest,
+  progress: MergeCleanup,
+  fetched?: HeadFetch,
+): Promise<HeadFailure | string | null | undefined> {
+  const { branch, commit } = request;
+
+  if (!fetched) return listedHead(git, request, progress);
+
+  if (!('error' in fetched)) {
+    const bound = await boundHead(git, branch, fetched, true);
+
+    return bound === undefined ? listedHead(git, request, progress) : bound;
+  }
 
   const local = await localHead(git, branch, commit);
 
   return local === undefined ? fetched : local;
+}
+
+/**
+ * why a head whose remote check failed stays, or null once it's gone. one still at the merged commit and still tracking
+ * what it did raises the failure.
+ */
+export async function failedCheck(
+  git: Git,
+  { branch, commit }: PullRequest,
+  { error, tracked }: HeadFailure,
+): Promise<string | null> {
+  const local = await localHead(git, branch, commit);
+
+  if (local !== undefined) return local;
+
+  const changed = await trackingChanged(git, branch, tracked);
+
+  if (changed) return changed;
+
+  throw error;
 }
 
 /** Git decodes SSH URIs once but sends SCP paths literally. */

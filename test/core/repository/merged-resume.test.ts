@@ -10,7 +10,6 @@ import {
 import type { CheckoutProgress } from '../../../src/core/repository/checkout-git.js';
 import { atSwitch } from '../../../src/core/repository/merged-switch.js';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
-import type { MergeCleanup } from '../../../src/core/repository/merged.js';
 import { git } from '../../fixtures/git.js';
 import {
   branches,
@@ -18,10 +17,10 @@ import {
   editAfterSwitch,
   idle,
   interrupt,
-  merge,
-  merged,
+  planned,
   pullRequest,
   pushingOnBase,
+  switched,
   url,
   withGit,
   write,
@@ -31,25 +30,6 @@ import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
 import { exists } from '../../fixtures/within.js';
 
 configureGitEnvironment();
-
-/** a merged feat/x with plan x.md. */
-async function planned() {
-  const state = await merged();
-  const plan = join(state.checkout, 'docs/superpowers/plans/x.md');
-  await write(plan, 'git switch -c feat/x\n');
-  await merge(state.other, 'feat/x');
-  const progress: MergeCleanup = {};
-
-  return { ...state, plan, progress };
-}
-
-/** `planned`, with the progress of an attempt that switched to main and met a tracked edit there. */
-async function switched() {
-  const state = await planned();
-  await editAfterSwitch(state.checkout, pullRequest(state.tip), state.progress);
-
-  return state;
-}
 
 /** a branch at main with an upstream that's gone, so pruning deletes it. */
 async function addOld(checkout: string, name = 'feat/old') {
@@ -279,7 +259,7 @@ test('a cleanup whose base was reset after the switch leaves branches that base 
 
 test('a cleanup whose pull failed after the deletion finishes where the checkout went and names its switch', async () => {
   const { root, checkout, tip, progress } = await planned();
-  await duringFetch(root, checkout, 'process.exit(1);', true);
+  await duringFetch(root, checkout, 'process.exit(1);', 'after-deletion');
 
   await assert.rejects(
     cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
@@ -592,16 +572,9 @@ test('a resumed cleanup keeps the config and plans of a replacement that lists t
 for (const replacement of [false, true])
   test(`a resumed cleanup whose branch goes right after the read that finds its upstream still gone ${replacement ? 'keeps the config and plans of an upstream that took its name' : 'removes its config and plans'}`, async () => {
     const { root, checkout, tip, plan, progress } = await switched();
-    const fetched = join(root, 'upstream-fetched');
     const read = join(root, 'upstream-read');
     // the fetch marks the reads cleanup makes once it excludes peers
-
-    await duringFetch(
-      root,
-      checkout,
-      `writeFileSync(${JSON.stringify(fetched)}, '');`,
-      true,
-    );
+    const fetched = await duringFetch(root, checkout, '', 'on-main');
 
     const result = await withGit(
       root,
@@ -799,17 +772,9 @@ for (const [change, edit, why] of [
 ] as const)
   test(`a resumed cleanup keeps a branch a peer ${change} after its upstream fetch`, async () => {
     const { root, checkout, other, tip, plan, progress } = await switched();
-    const fetched = join(root, 'upstream-fetched');
     // the remote branch is back, so the fetch brings its tracking ref back with it
     await git(other, 'push', 'origin', `${tip}:refs/heads/feat/x`);
-
-    await duringFetch(
-      root,
-      checkout,
-      `writeFileSync(${JSON.stringify(fetched)}, '');`,
-      true,
-    );
-
+    const fetched = await duringFetch(root, checkout, '', 'on-main');
     // a peer turn that edits the config after the fetch and ends before cleanup excludes peers
     let edited = false;
 
@@ -898,7 +863,7 @@ test('a resumed cleanup waits when a failed fetch overlaps a switch back to the 
     root,
     checkout,
     `run('-C', ${JSON.stringify(checkout)}, 'switch', 'feat/x'); process.exit(1);`,
-    true,
+    'on-main',
   );
 
   assert.equal(
@@ -1016,7 +981,7 @@ test('a resumed cleanup whose branch went during a failed upstream fetch removes
     root,
     checkout,
     `run('-C', ${JSON.stringify(checkout)}, 'update-ref', '-d', 'refs/heads/feat/x'); process.exit(1);`,
-    true,
+    'on-main',
   );
 
   assert.deepEqual(
@@ -1046,7 +1011,7 @@ test("a resumed cleanup's upstream fetch leaves the checkout to a turn", async (
     root,
     checkout,
     `writeFileSync(${JSON.stringify(probe)}, String(spawnSync('/usr/bin/perl', ${JSON.stringify(['-MFcntl=:flock,O_RDONLY', '-e', share, checkout])}).status));`,
-    true,
+    'on-main',
   );
 
   assert.deepEqual(
@@ -1130,7 +1095,7 @@ test('an interrupted resume leaves a branch a peer deleted during its upstream f
     root,
     checkout,
     `run('-C', ${JSON.stringify(checkout)}, 'branch', '-D', 'feat/x'); writeFileSync(${JSON.stringify(deleted)}, ''); spawnSync('/bin/sleep', ['30']);`,
-    true,
+    'on-main',
   );
 
   await interrupt(signal, checkout, tip, deleted, progress);
@@ -1275,7 +1240,7 @@ test('a worktree that takes the resumed head during a failed fetch keeps it', as
     root,
     checkout,
     `run('-C', ${JSON.stringify(checkout)}, 'worktree', 'add', ${JSON.stringify(linked)}, 'feat/x'); process.exit(1);`,
-    true,
+    'on-main',
   );
 
   assert.deepEqual(

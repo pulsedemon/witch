@@ -1,4 +1,7 @@
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import {
   branchHeld,
   checkObjectId,
@@ -67,13 +70,50 @@ async function conflictingRef(git: Git, upstream: string) {
     upstream + '/',
   );
 
-  if (descendant) return descendant.split('\t');
+  if (descendant) {
+    const [ref, oid] = descendant.split('\t');
+
+    return [ref!, oid!] as const;
+  }
+}
+
+/** packed refs can have distinct names but need the same loose lock on this volume. */
+async function baseLockAliases(git: Git, base: string, refs: string[]) {
+  const candidates = refs.filter(
+    (ref) => ref !== base && ref.split('/').length === base.split('/').length,
+  );
+
+  if (
+    !candidates.length ||
+    (await git('rev-parse', '--show-ref-format')) === 'reftable'
+  )
+    return;
+
+  const common = await git(
+    'rev-parse',
+    '--path-format=absolute',
+    '--git-common-dir',
+  );
+
+  const probe = await mkdtemp(join(common, 'witch-locks-'));
+
+  try {
+    await mkdir(join(probe, base + '.lock'), { recursive: true });
+
+    const aliases = candidates.filter((ref) =>
+      existsSync(join(probe, ref + '.lock')),
+    );
+
+    if (aliases.length) return { common, aliases };
+  } finally {
+    await rm(probe, { recursive: true, force: true });
+  }
 }
 
 /**
  * deletes `branch` at `commit`, or returns why it stays. `config` is the digest from the caller's own checks.
- * config and worktree HEADs can still change after their final reads, since the transaction locks only its refs.
- * the promise rejects when a worktree check finds the branch held.
+ * the transaction leaves config and other worktrees' HEADs unlocked, so each is rechecked across the other's read.
+ * changes during the last `branchHeld` read go unseen. the promise rejects when a worktree check finds the branch held.
  */
 export async function deleteDirectBranch(
   git: Git,
@@ -82,11 +122,13 @@ export async function deleteDirectBranch(
   {
     upstream,
     tip,
+    base,
     approve,
     config,
   }: {
     upstream?: string;
     tip?: string;
+    base?: { head: string; branch: string; detached?: boolean };
     approve?: () => Promise<string | undefined>;
     config?: string;
   } = {},
@@ -95,21 +137,84 @@ export async function deleteDirectBranch(
   const ref = `refs/heads/${branch}`;
   await git('check-ref-format', ref);
   checkObjectId(commit);
-  const commands = [];
+  let guard: readonly [string, string] | undefined;
 
   if (upstream) {
     await git('check-ref-format', upstream);
-    const expected = tip ?? '0'.repeat(commit.length);
-    const conflict = tip ? undefined : await conflictingRef(git, upstream);
-    const [ref, oid] = conflict ?? [upstream, expected];
-    checkObjectId(oid!);
-    // an existing ancestor or descendant prevents Git from creating the missing ref while it remains locked
-    commands.push('option no-deref', `verify ${ref} ${oid}`);
+
+    // a locked parent or descendant prevents Git from creating the missing ref
+    guard = (tip ? undefined : await conflictingRef(git, upstream)) ?? [
+      upstream,
+      tip ?? '0'.repeat(commit.length),
+    ];
+
+    checkObjectId(guard[1]);
   }
 
-  commands.push('option no-deref', `delete ${ref} ${commit}`);
+  const baseRef = base && `refs/heads/${base.branch}`;
+  const attached = base?.detached ? undefined : baseRef;
+
+  if (baseRef) await git('check-ref-format', baseRef);
+
+  const shared = baseRef
+    ? await baseLockAliases(
+        git,
+        baseRef,
+        attached && guard ? [ref, guard[0]] : [ref],
+      )
+    : undefined;
+
+  // deleting a packed alias would also remove the base's reflog
+  if (shared?.aliases.includes(ref)) return 'it shares the base branch lock';
+
+  // reftable commits stacks in order. publish the deletion before releasing a linked worktree's HEAD.
+  const commands = ['option no-deref', `delete ${ref} ${commit}`];
+
+  if (base) {
+    checkObjectId(base.head);
+    // a dereferenced verify writes an all-zero destination to the HEAD reflog
+    commands.push(`update HEAD ${base.head} ${base.head}`);
+  }
+
+  if (guard) {
+    const [target, oid] = guard;
+
+    if (target === attached) {
+      if (oid !== base!.head) return 'its upstream changed';
+    } else if (!shared?.aliases.includes(target))
+      commands.push('option no-deref', `verify ${target} ${oid}`);
+  }
 
   const problem = async () => {
+    if (base) {
+      const target = await unlessExit1<string | undefined>(
+        git('symbolic-ref', '--quiet', '--no-recurse', 'HEAD'),
+        undefined,
+      );
+
+      if (
+        target !== attached ||
+        (attached && (await symbolicTarget(git, base.branch)))
+      )
+        return 'the checkout changed';
+    }
+
+    if (shared) {
+      const { common, aliases } = shared;
+      const lock = await realpath(join(common, attached + '.lock'));
+
+      for (const alias of aliases)
+        if ((await realpath(join(common, alias + '.lock'))) !== lock)
+          return 'the base lock changed';
+
+      if (
+        guard &&
+        (guard[0] !== upstream || tip) &&
+        (await git('show-ref', '--verify', '--hash', guard[0])) !== guard[1]
+      )
+        return 'its upstream changed';
+    }
+
     if (await symbolicTarget(git, branch)) return `${branch} is a symbolic ref`;
 
     const changed = 'Git config changed while its deletion was checked';
@@ -151,16 +256,21 @@ export async function deleteDirectBranch(
   let kept: string | undefined;
 
   try {
-    await transactRefs(git, commands, async () => {
-      kept = await problem();
+    await transactRefs(
+      git,
+      commands,
+      async () => {
+        kept = await problem();
 
-      if (kept) return false;
+        if (kept) return false;
 
-      git.signal?.throwIfAborted();
-      prepared?.();
+        git.signal?.throwIfAborted();
+        prepared?.();
 
-      return true;
-    });
+        return true;
+      },
+      base ? { message: `witch: prune merged ${branch}` } : undefined,
+    );
   } finally {
     // a failed update-ref can return while the checks are still running
     prepared = undefined;

@@ -182,3 +182,61 @@ test("a repair's blocker stops never stall", () => {
   streak.record(branch, false, 2, repair);
   assert.deepEqual(streak.record(branch, false, 5, repair), { limit: false });
 });
+
+const blockerFinding = {
+  file: 'plan.md',
+  line: 1,
+  blocking: true,
+  summary: 'a blocker',
+  correction: 'fix it',
+};
+
+/** a counted blocker stop on `binding` that recorded one round of findings. */
+function stopWithHistory(streak: ReviewStreak, binding = branch) {
+  streak.earlier(binding)!.blocked(1, [blockerFinding], []);
+
+  return streak.record(binding, false, 1);
+}
+
+const sees = (streak: ReviewStreak, binding = branch) =>
+  streak.earlier(binding)?.section();
+
+test('a branch keeps its earlier requests across blocker stops and an uncounted end', () => {
+  const streak = new ReviewStreak();
+  assert.equal(sees(streak), undefined);
+  stopWithHistory(streak);
+  assert.match(sees(streak)!, /Request \d, round 1/);
+  streak.record(branch, false, 0);
+  assert.match(sees(streak)!, /Request \d, round 1/);
+});
+
+test('a settled review, the limit and a reset end the history', () => {
+  const streak = new ReviewStreak();
+  stopWithHistory(streak);
+  streak.record(branch, true, 0);
+  assert.equal(sees(streak), undefined);
+  stopWithHistory(streak);
+  stopWithHistory(streak);
+  assert.equal(stopWithHistory(streak).limit, true);
+  assert.equal(sees(streak), undefined);
+  stopWithHistory(streak);
+  streak.reset();
+  assert.equal(sees(streak), undefined);
+});
+
+test('a counted stop on another branch keeps that branch and drops the first', () => {
+  const streak = new ReviewStreak();
+  const other = { cwd: '/repo', head: 'refs/heads/fix/b' };
+  stopWithHistory(streak);
+  assert.equal(sees(streak, other), undefined);
+  stopWithHistory(streak, other);
+  assert.match(sees(streak, other)!, /Request \d, round 1/);
+  assert.equal(sees(streak), undefined);
+});
+
+test('a detached HEAD and a directory outside Git get no history', () => {
+  const streak = new ReviewStreak();
+  const detached = { cwd: '/repo', head: 'a1b2c3' };
+  assert.equal(streak.earlier(detached), undefined);
+  assert.equal(streak.earlier({ cwd: '/repo' }), undefined);
+});
