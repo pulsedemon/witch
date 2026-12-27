@@ -139,3 +139,19 @@ export interface ReviewHost extends Omit<ReviewRequest, 'finalCorrection'> {
   /** whether the operation settled without an error and left Witch idle. */
   idle(): boolean;
 }
+
+export interface ReviewOutcome {
+  stop: string;
+  /** true for a settled review. */
+  ok: boolean;
+  /** the recorded declines of discovery blockers, including those carried into expanded verification. */
+  declined: number;
+  /** the non-blocking findings correction turns received over the whole review. */
+  nonBlocking: number;
+  /** the mechanical failures at the last check. */
+  remaining: number;
+  directory: string;
+  reviewed?: ReviewedTargets;
+  correctionDigests?: TargetDigests;
+  expansion?: ReviewExpansion;
+}
