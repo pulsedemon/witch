@@ -8,6 +8,7 @@ import type {
   AgentEvent,
   AgentSession,
   BackgroundCommand,
+  Subagent,
 } from '../../../src/agents/types.js';
 import { brews } from '../../../src/core/background-activity.js';
 import { reviewDirectory } from '../../../src/core/review/review-files.js';
@@ -759,4 +760,167 @@ test('a tracked brew stays tracked across exit waits and is retired by its termi
   assert.equal(work.tracks(timer.id, timer.startedAt), false);
   work.receive({ ...timer, startedAt: 2 });
   assert.equal(work.tracks(timer.id, 2), true);
+});
+
+const reviewer = {
+  id: 'reviewer',
+  name: 'reviewer',
+  kind: 'familiar',
+  planReview: true,
+  status: 'running',
+} satisfies Subagent;
+
+const reviewerCases: [string, (work: SwitchWork) => void, boolean][] = [
+  [
+    'fails after admission reopens drops',
+    (work) => {
+      work.closeAdmission();
+      work.openAdmission();
+      work.observe({ ...reviewer, status: 'failed' });
+    },
+    false,
+  ],
+  [
+    'fails during a drain the switch rolls back drops',
+    (work) => {
+      work.closeAdmission();
+      work.observe({ ...reviewer, status: 'failed' });
+      work.openAdmission();
+    },
+    false,
+  ],
+  [
+    'completes then fails once admission closed keeps',
+    (work) => {
+      work.closeAdmission();
+      work.observe({ ...reviewer, status: 'completed' });
+      work.observe({ ...reviewer, status: 'failed' });
+    },
+    true,
+  ],
+  [
+    'completes then fails before admission closes keeps',
+    (work) => {
+      work.observe({ ...reviewer, status: 'completed' });
+      work.observe({ ...reviewer, status: 'failed' });
+    },
+    true,
+  ],
+];
+
+for (const [name, events, stops] of reviewerCases)
+  test(`a reviewer that ${name} its round`, () => {
+    const work = new SwitchWork(
+      { commands: {} } as AgentSession,
+      () => ({ backgroundCommands: [], subagents: [] }) as unknown as Snapshot,
+      () => {},
+    );
+
+    work.observe(reviewer);
+    events(work);
+    assert.equal(work.stops, stops);
+  });
+
+for (const late of ['listed', 'completed'] as const)
+  test(`an interrupted turn ${late === 'listed' ? 'waits when a brew first lists' : 'resumes when its listed brew completes on its own'} while an idle switch closes the source`, async (t) => {
+    const { coordinator: c, a, b } = await unitFixture();
+    t.onTestFinished(() => c.close());
+
+    const {
+      session,
+      options: { onEvent },
+    } = a.sessions[0]!;
+
+    const gate = (a.gate = new TurnGate());
+    const sending = c.send('Start');
+    await gate.entered;
+    await c.interrupt();
+    await sending;
+    a.gate = undefined;
+
+    if (late === 'completed') onEvent({ type: 'command', command: timer });
+
+    const close = session.close.bind(session);
+
+    session.close = async (stop) => {
+      onEvent({
+        type: 'command',
+        command: late === 'listed' ? timer : { ...timer, status: 'completed' },
+      });
+
+      await close(stop);
+      onEvent({ type: 'closed' });
+    };
+
+    await within(c.selectModel(choice), 3000, 'idle switch');
+    assert.equal(c.snapshot.conversation?.agent, 'b');
+    assert.equal(b.inputs.length, late === 'listed' ? 0 : 1);
+  });
+
+test('a familiar a listed brew registers just before the source disconnects keeps the switch waiting', async (t) => {
+  const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+  const { coordinator: c, coordination, a } = await f.start();
+
+  const {
+    session,
+    options: { onEvent },
+  } = a.sessions[0]!;
+
+  onEvent({ type: 'command', command: timer });
+  const worker = { id: 'late', name: 'ordinary', kind: 'task' };
+  const internal = c as unknown as { save(): Promise<void> };
+  const save = internal.save.bind(c);
+  let registered = false;
+
+  // the provisional handoff save comes just before connect
+  vi.spyOn(internal, 'save').mockImplementation(async () => {
+    if (c.snapshot.phase === 'switching' && !registered) {
+      registered = true;
+      onEvent({ type: 'subagent', subagent: { ...worker, status: 'running' } });
+
+      onEvent({
+        type: 'command',
+        command: { ...timer, familiars: [worker.id] },
+      });
+    }
+
+    return save();
+  });
+
+  let finished = false;
+
+  const finish = () => {
+    finished = true;
+    onEvent({ type: 'subagent', subagent: { ...worker, status: 'completed' } });
+
+    onEvent({
+      type: 'command',
+      command: { ...timer, familiars: [worker.id], status: 'completed' },
+    });
+  };
+
+  const drain = coordination.quiesce.bind(coordination);
+
+  // the switch reopens the mailbox and waits, so the worker can finish
+  vi.spyOn(coordination, 'quiesce').mockImplementationOnce(async () => {
+    const restore = await drain();
+
+    return () => {
+      restore();
+      finish();
+    };
+  });
+
+  const close = session.close.bind(session);
+  let closedEarly: boolean | undefined;
+
+  session.close = async (stop) => {
+    closedEarly ??= !finished;
+    await close(stop);
+  };
+
+  await within(c.selectModel(choice), 3000, 'switch after worker');
+  assert.equal(registered, true);
+  assert.equal(closedEarly, false);
+  assert.equal(c.snapshot.conversation?.agent, 'b');
 });

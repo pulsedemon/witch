@@ -539,11 +539,14 @@ export class ClaudeCommands {
       results.push(
         ...(await Promise.allSettled(
           next.map(async (entry) => {
+            // a brew that ends while its stop is pending leaves tracking, but its stop failure is still the switch's
+            const switching = this.switching?.(entry.id, entry.startedAt);
+
             try {
               await this.query.stopTask(entry.id);
             } catch (error) {
               // switching brews without a native exit get an unconfirmed row
-              if (!this.switching?.(entry.id, entry.startedAt)) throw error;
+              if (!switching) throw error;
             }
           }),
         )),

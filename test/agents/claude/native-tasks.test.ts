@@ -105,6 +105,33 @@ test('a switch stops a brew first listed while the earlier stop requests are pen
   assert.deepEqual(stopTask.mock.calls, [['build'], ['watch']]);
 });
 
+test('a stop refused after the switching brew ended keeps the switch going', async () => {
+  const { commands, receive, stopTask } = shellCommands();
+
+  receive({
+    subtype: 'background_tasks_changed',
+    tasks: [
+      {
+        task_id: 'build',
+        run_id: '2',
+        task_type: 'local_bash',
+        description: 'build',
+      },
+    ],
+  });
+
+  const tracked = new Set(['build']);
+  commands.switching = (id) => tracked.has(id);
+
+  stopTask.mockImplementationOnce(async () => {
+    tracked.delete('build');
+
+    throw new Error('task already finished');
+  });
+
+  await commands.close();
+});
+
 for (const order of ['before', 'after', 'missing after']) {
   test(`brew exit notification ${order} list removal`, () => {
     const { commands, receive, events } = shellCommands();

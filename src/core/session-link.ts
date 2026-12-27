@@ -19,7 +19,7 @@ import type { Activity } from './activity.js';
 import { SwitchWork } from './switch-work.js';
 import type { WorkerContinuation } from './handoff.js';
 import { brews, stoppedActivity } from './background-activity.js';
-import { interruptedFamiliarContext } from './handoff.js';
+import { interruptedFamiliarContext, unfinishedTurn } from './handoff.js';
 import type { Coordinator } from './coordinator.js';
 import type { SessionCoordination } from './coordination/coordination.js';
 import type { JobWatch } from './jobs/jobs.js';
@@ -414,9 +414,30 @@ export class SessionLink {
     );
   }
 
+  /** a brew can register an ordinary familiar until admission closes; one the summary turn starts is the switch's to interrupt. */
+  private carriedFamiliar(): boolean {
+    const state = this.host.snapshot();
+
+    const carried = new Set(
+      state.backgroundCommands.flatMap((command) => command.familiars ?? []),
+    );
+
+    return state.subagents.some(
+      (item) =>
+        carried.has(item.id) &&
+        (item.status === 'running' || !!state.exitingFamiliars?.has(item.id)) &&
+        !(item.planReview && item.reviewDigests) &&
+        !this.ownsFamiliar(item.id),
+    );
+  }
+
   async switchRuntime(
     active: boolean,
-    move: (active: boolean, idle?: WorkerContinuation) => Promise<void>,
+    move: (
+      active: boolean,
+      idle?: WorkerContinuation,
+      stops?: () => boolean,
+    ) => Promise<void>,
   ) {
     const session = this.connected;
     const record = this.host.record();
@@ -441,7 +462,14 @@ export class SessionLink {
         active,
         active || !stops
           ? undefined
-          : { continuation: 'idle', resume: () => false },
+          : {
+              // a brew that completes on its own no longer keeps the destination idle
+              get continuation() {
+                return work.stops ? 'idle' : 'task';
+              },
+              resume: () => !!record && unfinishedTurn(record),
+            },
+        () => !active && work.stops,
       );
     } finally {
       if (this.switching === work) this.switching = undefined;
@@ -559,9 +587,6 @@ export class SessionLink {
     } else {
       if (!admission()) return;
 
-      // an admission in flight can finish during the drain, so a switch waits out the familiar it admitted
-      const eligible = !!this.switching && this.canInterrupt();
-
       for (;;) {
         this.switching?.closeAdmission();
         restoreAdmission = await this.coordination?.quiesce();
@@ -572,14 +597,15 @@ export class SessionLink {
           return;
         }
 
-        if (!eligible || this.canInterrupt()) break;
+        if (!this.switching || !this.carriedFamiliar()) break;
 
         restoreAdmission?.();
+        this.switching.openAdmission();
         const stopped = () => this.host.closed() || this.host.cancelled();
 
         await waitWhile(
           this.host.subscribe,
-          () => !stopped() && !this.canInterrupt(),
+          () => !stopped() && this.carriedFamiliar(),
         );
 
         if (stopped() || !admission()) return;

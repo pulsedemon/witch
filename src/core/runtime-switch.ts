@@ -910,6 +910,7 @@ export class RuntimeSwitch {
     selection: ModelSelection,
     request?: PendingSwitch,
     workers?: WorkerContinuation,
+    stops?: () => boolean,
   ): Promise<void> {
     const manual = this.manualRecovery;
     const record = this.choices.get(selection);
@@ -1007,6 +1008,7 @@ export class RuntimeSwitch {
       {
         summarize: !workers && !request && !host.snapshot().sourceReserved,
         workers,
+        stops,
         prepared: prepared ?? request?.prepared,
         phase: request?.phaseResume?.phase,
         origin: request?.phaseResume?.origin,

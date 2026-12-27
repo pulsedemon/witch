@@ -59,6 +59,8 @@ export class SwitchWork {
   private finished = false;
   private retained = false;
   private closed = false;
+  private stopped = false;
+  private readonly drained = new Set<string>();
   constructor(
     private readonly source: AgentSession,
     private readonly snapshot: () => Snapshot,
@@ -81,19 +83,45 @@ export class SwitchWork {
   observe(reviewer: Subagent) {
     if (!reviewer.planReview) return;
 
-    // once the switch closes the mailbox a reviewer's failure can be the switch's, so its round stays
-    if (reviewer.status === 'running')
-      this.reviewers.set(reviewer.id, reviewer);
-    else if (
-      reviewer.status === 'completed' ||
-      (reviewer.status === 'failed' && !this.closed) ||
-      !this.reviewers.has(reviewer.id)
-    )
-      this.reviewers.delete(reviewer.id);
+    const known = this.reviewers.get(reviewer.id);
+    // a completed reviewer keeps its inputs, since a buffered exit can still fail it
+    const overturned = known?.status === 'completed';
+    const ended = reviewer.status !== 'running';
+
+    // once the switch closes the mailbox a failure can be the switch's
+    if (
+      !ended ||
+      (known && (reviewer.status === 'completed' || overturned || this.closed))
+    ) {
+      if (ended && reviewer.status !== 'completed' && !overturned)
+        this.drained.add(reviewer.id);
+
+      this.reviewers.set(reviewer.id, { ...known, ...reviewer });
+    } else this.reviewers.delete(reviewer.id);
   }
 
   closeAdmission() {
     this.closed = true;
+  }
+
+  /** a drain the switch rolls back closed nothing, so the failures seen during it are the reviewers' own. */
+  openAdmission() {
+    this.closed = false;
+
+    for (const id of this.drained) this.reviewers.delete(id);
+
+    this.drained.clear();
+  }
+
+  private interrupted() {
+    return [...this.reviewers.values()].filter(
+      ({ status }) => status !== 'completed',
+    );
+  }
+
+  /** whether the switch stops a brew or a reviewer, so an idle source stays idle. */
+  get stops(): boolean {
+    return this.started.size > 0 || this.stopped || !!this.interrupted().length;
   }
 
   readonly tracks = (id: string, startedAt: number) =>
@@ -112,6 +140,8 @@ export class SwitchWork {
     if (!this.tracks(command.id, command.startedAt)) return false;
 
     if (command.status !== 'running') this.started.delete(command.id);
+
+    if (command.status === 'stopped') this.stopped = true;
 
     this.publish({
       type: 'command',
@@ -135,6 +165,8 @@ export class SwitchWork {
 
     for (const command of this.snapshot().backgroundCommands) {
       if (!this.tracks(command.id, command.startedAt)) continue;
+
+      this.stopped = true;
 
       const confirmed = this.source.commands?.terminated?.(
         command.id,
@@ -161,7 +193,7 @@ export class SwitchWork {
     this.retained = true;
 
     // reviewers of one round can read their own copies of the same bytes
-    const groups = Map.groupBy(this.reviewers.values(), (reviewer) =>
+    const groups = Map.groupBy(this.interrupted(), (reviewer) =>
       reviewer.reviewDigests
         ? `${reviewer.reviewDigests.planSha256} ${reviewer.reviewDigests.briefSha256}`
         : reviewer.id,

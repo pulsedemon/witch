@@ -769,7 +769,7 @@ export class Coordinator {
       if (selection.agent === this.current().agent)
         return this.operate('starting', () => this.changeModel(selection));
 
-      return this.link.switchRuntime(active, (active, idle) =>
+      return this.link.switchRuntime(active, (active, idle, stops) =>
         active
           ? this.runtimes.reviewHandoff(selection, {
               stop: () =>
@@ -782,7 +782,7 @@ export class Coordinator {
                 !this.delivery.automaticHeld && !this.snapshot.queue.length,
             })
           : this.operate('switching', () =>
-              this.runtimes.handoff(selection, undefined, idle),
+              this.runtimes.handoff(selection, undefined, idle, stops),
             ),
       );
     }

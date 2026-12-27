@@ -2,7 +2,7 @@ import { Refusal } from '../../errors.js';
 import { waitWhile } from '../snapshot.js';
 import type { SwitchHost } from '../switch-host.js';
 
-/** the saved transcript rows of one accepted `/model` choice: its acceptance, then the first outcome, so each choice ends once. */
+/** the saved transcript rows of one accepted `/model` choice: its acceptance, a waiting choice's turn to interrupting, then the first outcome, so each choice ends once. */
 export class ChoiceRecord {
   private state: 'new' | 'accepted' | 'settled' = 'new';
   private saved = false;
