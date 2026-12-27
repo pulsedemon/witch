@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { constants, watch } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { promisify } from 'node:util';
 import type { Coordinator } from '../../../src/core/coordinator.js';
 import { watchMerges } from '../../../src/core/repository/merge-watch.js';
+import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import type { MergeCleanup } from '../../../src/core/repository/merged.js';
+import type { PullRequest } from '../../../src/core/repository/pull-requests.js';
 import { openLocked } from '../../../src/persistence/lock.js';
 import { quote } from '../../../src/shell.js';
 import { fixture, notices } from '../../fixtures/coordinator.js';
@@ -17,6 +19,7 @@ import { git } from '../../fixtures/git.js';
 import { psEach } from '../../fixtures/processes.js';
 import { repositoryRead } from '../../fixtures/repository.js';
 import {
+  idle,
   mergedOrigin,
   pullRequest,
   refreshStep,
@@ -26,6 +29,34 @@ function refreshSteps(calls: string[][]) {
   return calls
     .filter(([tool]) => tool === 'pnpm')
     .map(([, ...args]) => refreshStep(args));
+}
+
+/** a cleanup attempt that leaves the merged branch and stops at the tracked edit a post-checkout hook leaves there. */
+async function stopAtEdit(
+  project: string,
+  request: PullRequest,
+  progress: MergeCleanup,
+) {
+  const hook = await git(
+    project,
+    'rev-parse',
+    '--path-format=absolute',
+    '--git-path',
+    'hooks/post-checkout',
+  );
+
+  await writeFile(
+    hook,
+    '#!/bin/sh\necho edit > added.txt\ngit add added.txt\n',
+    { mode: 0o755 },
+  );
+
+  assert.equal(
+    await cleanUpMerge(project, request, idle, { progress }),
+    'edited',
+  );
+
+  await rm(hook);
 }
 
 /**
@@ -178,6 +209,7 @@ hold_after() {
   case "$stage:$1" in
     switch:switch) return 0 ;;
     pull:*) has_arg merge "$@" ;;
+    postmerge:hook) has_arg post-merge "$@" ;;
     delete:update-ref) [ "$2" = --stdin ] ;;
     prune:update-ref) [ "$2" = --stdin ] && [ "$#" -eq 2 ] && ! "$real_git" show-ref --verify --quiet refs/heads/feat/x ;;
     config:config) [ "$2" = --remove-section ] ;;
@@ -281,6 +313,7 @@ exec "$real_git" "$@"
 
   return {
     coordinator,
+    root,
     project,
     install,
     closing,
@@ -687,6 +720,100 @@ for (const changed of [
 
     assert.equal(refreshSteps(await commands()).length, 1);
   });
+
+for (const worktree of [false, true])
+  test(`a cleanup that finished away from its switch resumes its interrupted install where it left the checkout${worktree ? " of a worktree's launcher" : ''}`, async (t) => {
+    const { coordinator, project, install, tip, entered, stopped, commands } =
+      await interruptedCleanup('install', t.onTestFinished, worktree);
+
+    // a commit on an up-to-date main is ahead of its upstream, so the refresh has nothing to merge
+    if (!worktree) await git(project, 'branch', '-f', 'main', 'origin/main');
+
+    const progress: MergeCleanup = {};
+    const request = pullRequest(tip);
+    await stopAtEdit(project, request, progress);
+    await git(project, 'commit', '-m', 'away from the switch');
+    const left = await git(project, 'rev-parse', 'HEAD');
+    const first = coordinator.cleanUpMerge(request, install, progress);
+    // observed from the start, so a failure before the interrupt fails the test rather than going unhandled
+    void first.catch(() => {});
+    await entered();
+    await coordinator.interrupt();
+    assert.equal(await first, 'interrupted');
+    await stopped();
+    await git(project, 'commit', '--allow-empty', '-m', 'after cancellation');
+
+    assert.equal(
+      await coordinator.cleanUpMerge(request, install, progress),
+      'changed',
+    );
+
+    assert.equal(refreshSteps(await commands()).length, 1);
+    await git(project, 'reset', '--hard', left);
+
+    assert.equal(
+      await coordinator.cleanUpMerge(request, install, progress),
+      true,
+    );
+
+    assert.deepEqual(refreshSteps(await commands()), [
+      'install',
+      'install',
+      'build',
+    ]);
+  });
+
+test('a cleanup that finished away from its switch resumes an install interrupted after it moved the checkout', async (t) => {
+  const {
+    coordinator,
+    root,
+    project,
+    install,
+    tip,
+    entered,
+    stopped,
+    commands,
+  } = await interruptedCleanup('postmerge', t.onTestFinished);
+
+  const progress: MergeCleanup = {};
+  const request = pullRequest(tip);
+  await stopAtEdit(project, request, progress);
+  await git(project, 'rm', '-f', 'added.txt');
+  const peer = join(root, 'peer');
+
+  await git(
+    root,
+    'clone',
+    await git(project, 'remote', 'get-url', 'origin'),
+    peer,
+  );
+
+  // main moves past the switch, so cleanup finishes off it, and the remote is a commit ahead of that for the refresh
+  await git(peer, 'commit', '--allow-empty', '-m', 'main past the switch');
+  await git(peer, 'push', 'origin', 'main');
+  await git(project, 'pull', '--ff-only');
+  await git(peer, 'commit', '--allow-empty', '-m', 'ahead of main');
+  await git(peer, 'push', 'origin', 'main');
+  const first = coordinator.cleanUpMerge(request, install, progress);
+  // observed from the start, so a failure before the interrupt fails the test rather than going unhandled
+  void first.catch(() => {});
+  await entered();
+  await coordinator.interrupt();
+  assert.equal(await first, 'interrupted');
+  await stopped();
+
+  assert.equal(
+    await coordinator.cleanUpMerge(request, install, progress),
+    true,
+  );
+
+  assert.equal(
+    await git(project, 'rev-parse', 'HEAD'),
+    await git(peer, 'rev-parse', 'HEAD'),
+  );
+
+  assert.deepEqual(refreshSteps(await commands()), ['install', 'build']);
+});
 
 for (const restart of [false, true])
   test(`${restart ? 'restart' : 'close'} stops an in-flight cleanup install and its children`, async (t) => {

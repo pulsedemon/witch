@@ -3,30 +3,30 @@ import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import type { Coordinator } from '../../../src/core/coordinator.js';
 import type { Snapshot } from '../../../src/core/snapshot.js';
-import { runCommand } from '../../../src/core/repository/command.js';
 import { installNotices } from '../../../src/core/repository/install-refresh.js';
 import { watchMerges } from '../../../src/core/repository/merge-watch.js';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import type { MergeCleanup } from '../../../src/core/repository/merged.js';
-import { RepositoryWatch } from '../../../src/core/repository/repository.js';
 import type { Repository } from '../../../src/core/repository/repository.js';
 import type { PullRequest } from '../../../src/core/repository/pull-requests.js';
 import type { RegisterCleanup } from '../../fixtures/cleanup.js';
 import { git } from '../../fixtures/git.js';
 import {
   answeringHead,
+  answeringOpenPulls,
   baseTrackingMerge,
   branches,
-  freshMerged,
+  editAfterSwitch,
   idle,
   merge,
+  merged,
   pullRequest,
   url,
   withGh,
   write,
 } from '../../fixtures/merged.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
-import { repositoryRead, view } from '../../fixtures/repository.js';
+import { repositoryRead } from '../../fixtures/repository.js';
 import { exists } from '../../fixtures/within.js';
 
 configureGitEnvironment();
@@ -779,136 +779,98 @@ test('each merged pull request keeps its own wait, retry and progress', async (t
   }
 });
 
-test('a merge that lands with the checkout on the base is cleaned up through the watch', async (t) => {
-  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+for (const start of ['on main', 'after switching'] as const)
+  test(`a retained branch recreated during a peer hold ${start} keeps its tracking and plan`, async (t) => {
+    const { checkout, other, root, origin, tip } = await baseTrackingMerge();
+    const request = { ...pullRequest(tip), url };
+    const ref = 'refs/heads/feat/x';
+    const key = 'branch.feat/x.merge';
+    const plan = join(checkout, 'docs/superpowers/plans/x.md');
+    await git(checkout, 'config', key, ref);
+    await merge(other, 'feat/x', true);
+    await write(plan, 'git switch -c feat/x\n');
+    const { progress, publishRepository, settle } = fixture(t.onTestFinished);
+    const open = answeringOpenPulls(origin, { 'feat/x': 'echo 0' });
 
-  t.onTestFinished(() => {
-    vi.useRealTimers();
-  });
+    if (start === 'on main') {
+      await git(checkout, 'switch', 'main');
+      await publishRepository(following(request));
+    } else {
+      await publishRepository(status(request, { branch: 'feat/x' }));
 
-  const { checkout, other, tip } = await freshMerged();
-  let state = 'OPEN';
+      await withGh(root, open, () =>
+        editAfterSwitch(checkout, request, progress[0]!),
+      );
 
-  const answer = () =>
-    view({
-      number: 7,
-      url: 'https://x.test/7',
-      state,
-      headRefOid: tip,
-      baseRefName: 'main',
-      statusCheckRollup: [],
+      await settle('edited');
+      await publishRepository(following(request));
+    }
+
+    // the lookup deletes the branch, and the peer check that follows recreates it at the merged commit
+    const gh = answeringOpenPulls(origin, {
+      'feat/x': `git update-ref -d ${ref} && echo 0`,
     });
 
-  const watch = new RepositoryWatch(
-    checkout,
-    async (command, args, options) => {
-      if (command !== 'gh') return runCommand(command, args, options);
+    const busy = async () => {
+      if (await git(checkout, 'branch', '--list', 'feat/x')) return false;
 
-      const selector = args[2] === '--json' ? undefined : args[2];
+      await git(checkout, 'update-ref', ref, tip);
 
-      // the pull request answers by URL, for the checked-out branch, and by name only while open
-      if (
-        selector === 'https://x.test/7' ||
-        (selector === undefined &&
-          (await git(checkout, 'branch', '--show-current')) === 'feat/x') ||
-        (selector === 'feat/x' && state === 'OPEN')
-      )
-        return { stdout: answer() };
+      return true;
+    };
 
-      throw Object.assign(new Error('no pull requests found'), { code: 1 });
-    },
-    undefined,
-    { interval: 50 },
-  );
+    const attempt = start === 'on main' ? 0 : 1;
 
-  t.onTestFinished(() => watch.close());
-  const merged = Promise.withResolvers<void>();
-  const unfollowed = Promise.withResolvers<void>();
+    const result = await withGh(root, gh, () =>
+      cleanUpMerge(checkout, request, busy, { progress: progress[attempt]! }),
+    );
 
-  const cleaned =
-    Promise.withResolvers<Awaited<ReturnType<typeof cleanUpMerge>>>();
+    assert.equal(result, 'retry');
+    await settle('retry');
+    await publishRepository(following(request));
+    assert.equal(progress[attempt + 1], progress[attempt]);
 
-  const coordinator = {
-    snapshot: {
-      phase: 'running',
-      queue: [],
-      conversation: { id: 'c', cwd: checkout },
-    } as unknown as Snapshot,
-    publish: () => {},
-  };
+    const resumed = await withGh(root, open, () =>
+      cleanUpMerge(checkout, request, idle, {
+        progress: progress[attempt + 1]!,
+      }),
+    );
 
-  t.onTestFinished(
-    watch.subscribe(() => {
-      if (watch.snapshot?.followed?.[0]?.state === 'MERGED') merged.resolve();
+    assert.deepEqual(resumed, {
+      text: `#7 merged${start === 'on main' ? '' : ': switched to main'}, but feat/x was recreated, so it stays.`,
+      cleaned: false,
+    });
 
-      if (coordinator.snapshot.phase === 'idle' && !watch.snapshot?.followed)
-        unfollowed.resolve();
-    }),
-  );
-
-  const stop = watchMerges(watch, {
-    peerPaused: false,
-    get snapshot() {
-      return coordinator.snapshot;
-    },
-    subscribe: (listener) => {
-      coordinator.publish = listener;
-
-      return () => {};
-    },
-    notice: () => {},
-    installNotice: () => assert.fail('no install to report'),
-    cleaning: async () => assert.fail('no install to retry'),
-    cleanUpMerge: async (pullRequest, _install, progress = {}) => {
-      coordinator.snapshot = { ...coordinator.snapshot, phase: 'cleaning' };
-      coordinator.publish();
-
-      try {
-        const result = await cleanUpMerge(checkout, pullRequest, idle, {
-          progress,
-        });
-
-        cleaned.resolve(result);
-
-        return typeof result === 'object' ? true : (result ?? false);
-      } finally {
-        coordinator.snapshot = { ...coordinator.snapshot, phase: 'idle' };
-        coordinator.publish();
-      }
-    },
+    await settle(true);
+    assert.equal(await git(checkout, 'rev-parse', ref), tip);
+    assert.equal(await git(checkout, 'config', key), ref);
+    assert.ok(await exists(plan));
   });
 
-  t.onTestFinished(stop);
-  await watch.readPullRequest();
-  assert.equal(watch.snapshot?.pullRequest?.branch, 'feat/x');
-  await git(checkout, 'switch', 'main');
-  await watch.readPullRequest();
-  assert.equal(watch.snapshot?.branch, 'main');
-  assert.equal(watch.snapshot?.followed?.[0]?.branch, 'feat/x');
+test('cleanup resumes pruning once a tracked edit after switching clears', async (t) => {
+  const { checkout, other, tip } = await merged();
+  const request = pullRequest(tip);
+  await git(checkout, 'branch', 'feat/old', 'main');
+  await git(checkout, 'config', 'branch.feat/old.remote', 'origin');
+  await git(checkout, 'config', 'branch.feat/old.merge', 'refs/heads/feat/old');
   await merge(other, 'feat/x');
-  state = 'MERGED';
-  vi.setSystemTime(Date.now() + 90_000);
-  vi.advanceTimersByTime(50);
-  await merged.promise;
-  await watch.readPullRequest();
-  coordinator.snapshot = { ...coordinator.snapshot, phase: 'idle' };
-  coordinator.publish();
-  const result = await cleaned.promise;
+  const { progress, publishRepository, settle } = fixture(t.onTestFinished);
+  await publishRepository(status(request, { branch: 'feat/x' }));
+  await editAfterSwitch(checkout, request, progress[0]!);
+  await settle('edited');
+  await publishRepository(following(request));
+  assert.equal(progress[1], progress[0]);
 
-  assert.equal(
-    typeof result === 'object' && result.cleaned,
-    true,
-    `cleanup returned ${JSON.stringify(result)}`,
+  assert.deepEqual(
+    await cleanUpMerge(checkout, request, idle, { progress: progress[1]! }),
+    {
+      text: '#7 merged: switched to main and pulled, deleted branches feat/x and feat/old.',
+      cleaned: true,
+    },
   );
 
-  await unfollowed.promise;
-  assert.equal(watch.snapshot?.followed, undefined);
   assert.deepEqual(await branches(checkout), ['main']);
-
-  assert.equal(
-    await git(checkout, 'rev-parse', 'main'),
-    await git(other, 'rev-parse', 'HEAD'),
-  );
+  await settle(true);
 });
 
 for (const hold of [

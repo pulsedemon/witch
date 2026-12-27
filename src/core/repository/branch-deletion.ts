@@ -35,6 +35,32 @@ async function configDigest(git: Git): Promise<string> {
   return hash.digest('hex');
 }
 
+async function conflictingRef(git: Git, upstream: string) {
+  for (
+    let end = upstream.lastIndexOf('/');
+    end > 'refs'.length;
+    end = upstream.lastIndexOf('/', end - 1)
+  ) {
+    const parent = upstream.slice(0, end);
+
+    const oid = await unlessExit1(
+      git('rev-parse', '--verify', '--quiet', parent),
+      '',
+    );
+
+    if (oid) return [parent, oid] as const;
+  }
+
+  const descendant = await git(
+    'for-each-ref',
+    '--count=1',
+    '--format=%(refname)%09%(objectname)',
+    upstream + '/',
+  );
+
+  if (descendant) return descendant.split('\t');
+}
+
 /**
  * deletes `branch` at `commit`, or returns why it stays. the transaction locks its refs but not config or worktree
  * HEADs, so the config checks run between two reads of the whole config and the worktree check runs last.
@@ -62,7 +88,11 @@ export async function deleteDirectBranch(
   if (upstream) {
     await git('check-ref-format', upstream);
     const expected = tip ?? '0'.repeat(commit.length);
-    commands.push('option no-deref', `verify ${upstream} ${expected}`);
+    const conflict = tip ? undefined : await conflictingRef(git, upstream);
+    const [ref, oid] = conflict ?? [upstream, expected];
+    checkObjectId(oid!);
+    // an existing ancestor or descendant prevents Git from creating the missing ref while it remains locked
+    commands.push('option no-deref', `verify ${ref} ${oid}`);
   }
 
   commands.push('option no-deref', `delete ${ref} ${commit}`);
@@ -78,7 +108,12 @@ export async function deleteDirectBranch(
     if (
       upstream &&
       ((await git('for-each-ref', '--format=%(upstream)', ref)) !== upstream ||
-        (await unlessExit1(git('symbolic-ref', '--quiet', upstream), '')))
+        (await unlessExit1(git('symbolic-ref', '--quiet', upstream), '')) ||
+        (!tip &&
+          (await unlessExit1(
+            git('rev-parse', '--verify', '--quiet', upstream),
+            '',
+          ))))
     )
       return 'its upstream changed';
 

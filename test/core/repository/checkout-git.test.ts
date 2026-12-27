@@ -114,7 +114,14 @@ for (const mode of ['ahead', 'behind', 'annotated tag'])
     const progress: CheckoutProgress = {};
     assert.equal(await fastForward(gitIn(checkout), 'main', progress), true);
     assert.equal(await git(checkout, 'rev-parse', 'HEAD'), target);
-    assert.deepEqual(progress, { head: target, target, done: true });
+
+    // a base already ahead moves nothing, so there is no ref update to record
+    assert.deepEqual(progress, {
+      head: target,
+      target,
+      done: true,
+      ...(mode !== 'ahead' && { published: target }),
+    });
   });
 
 test('fastForward refuses a base committed ahead during its ancestry read', async () => {

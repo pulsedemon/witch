@@ -651,6 +651,30 @@ test('a branch that is already gone still loses its plans, and the base is still
   });
 });
 
+test('a branch a peer deleted as its tracking was read is already gone, and its config and plans go', async () => {
+  const { root, checkout, other, tip } = await merged();
+  await merge(other, 'feat/x');
+  await git(checkout, 'switch', 'main');
+  await write(join(plans(checkout), 'x.md'), plan);
+
+  const result = await withGit(
+    root,
+    ['for-each-ref'],
+    `
+if (args.includes('--format=%(upstream:short)%09%(upstream:track)%09%(upstream:remoteref)%09%(upstream)')) run(['update-ref', '-d', 'refs/heads/feat/x']);
+`,
+    () => cleanUpMerge(checkout, pullRequest(tip), idle),
+  );
+
+  assert.deepEqual(result, {
+    text: '#7 merged: stayed on main and pulled. feat/x was already gone; removed plan x.md.',
+    cleaned: true,
+  });
+
+  await noConfig(checkout);
+  assert.equal(await exists(join(plans(checkout), 'x.md')), false);
+});
+
 test('an interrupted cleanup on the base starts again from the top, with the base where it went since', async ({
   signal,
 }) => {
