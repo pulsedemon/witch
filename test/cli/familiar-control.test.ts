@@ -440,10 +440,9 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     input.context!,
-    /native exec_command with sandbox_permissions "require_escalated"/,
+    /Use a native exec_command and keep its stdout connected so Witch can register the familiar before it starts\. Unless your approval policy is never, give that command sandbox_permissions "require_escalated" and a justification, since the familiar runs a CLI that needs its own state and the network\. Under never Codex rejects that option, so omit it and launch only when your current permissions already let the wrapper write the control directory and its runtime start; otherwise report the launch as blocked\. On macOS an opencode or local familiar starts only outside a native sandbox, so report its launch as blocked when your native permissions keep the command sandboxed\./,
   );
 
-  assert.match(input.context!, /keep its stdout connected/);
   assert.doesNotMatch(input.context!, /run_in_background/);
 
   const rule = input
@@ -578,7 +577,7 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     client.a.inputs.at(-1)!.context!,
-    /Use native Bash with run_in_background: true and keep its stdout connected/,
+    /Use native Bash with run_in_background: true and keep its stdout connected so Witch can register the familiar before it starts\. On macOS an opencode or local familiar starts only outside a native sandbox, so report its launch as blocked when your native permissions keep the command sandboxed\./,
   );
 
   assert.match(
