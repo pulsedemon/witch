@@ -251,7 +251,7 @@ export async function runWitch(
     checkLaunch,
   );
 
-  coordination.ownFamiliars = coordinator.reviewers;
+  coordination.ownFamiliars.reviewers = coordinator.reviewers;
   // straight to the terminal, since the link screen would read image data as printed text
   const graphics = new Graphics((data) => process.stdout.write(data), staging);
 
@@ -482,6 +482,16 @@ export async function runWitch(
   for (const signal of signals) process.removeListener(signal, shutdown);
 
   process.stdout.removeListener('error', shutdown);
+
+  if (restarting && coordination.pendingRepairRollback) {
+    restarting = false;
+
+    process.stderr.write(
+      'witch: Restart stopped while releasing a repair reservation. Open Witch again to continue.\n',
+    );
+
+    process.exitCode = 1;
+  }
 
   try {
     if (restarting) await writeJson(checkpointPath, await jobs.checkpoint());

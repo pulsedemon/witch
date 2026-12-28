@@ -9,6 +9,7 @@ const receipt = z.object({
   kind: z.enum(['compact', 'context', 'input', 'steer', 'refused']),
   context: z.boolean(),
   choice: z.string().optional(),
+  repairAttempt: z.string().optional(),
 });
 
 type Kind = z.infer<typeof receipt>['kind'];
@@ -26,9 +27,10 @@ export async function prepareSubmission(
   files: ConversationStore,
   kinds: readonly Kind[],
   choice?: string,
+  repairAttempt?: string,
 ) {
   const pending = files.record.handoff?.submission;
-  const id = pending?.id ?? choice;
+  const id = pending?.id ?? choice ?? repairAttempt;
 
   if (!id) throw new Error('Missing submission identity.');
 
@@ -38,7 +40,13 @@ export async function prepareSubmission(
 
   await files.stageSubmission(async () => {
     for (const kind of kinds)
-      await writeJson(staged(kind), { id, kind, context, choice });
+      await writeJson(staged(kind), {
+        id,
+        kind,
+        context,
+        choice,
+        repairAttempt,
+      });
   });
 
   return (kind: Kind) => {

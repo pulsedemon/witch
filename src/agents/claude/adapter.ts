@@ -11,6 +11,7 @@ import { RunInputs } from './run-inputs.js';
 import { content, readImages, userMessage } from './content.js';
 import type { MessageRole } from './content.js';
 import { InputWrites, pushInitialInput } from './initial-input.js';
+import { InputQueue } from '../input-queue.js';
 import { ownsCalls, toolGuards } from './review-hold.js';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -27,7 +28,6 @@ import type {
   SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import { InputQueue } from '../input-queue.js';
 import * as turns from './turn.js';
 import { ClaudeUsage, readAccount, usageUpdate } from './usage.js';
 import { ClaudeCompaction } from './compaction.js';
@@ -132,13 +132,14 @@ class ClaudeSession implements AgentSession {
   usage: Usage = {};
   initialUsage?: Promise<void>;
   closed = false;
-  private readonly input = new InputQueue<SDKUserMessage & { uuid: string }>();
   private readonly writes = new InputWrites({
     current: () => this.turn,
     closed: () => this.closed,
+    guard: (write) => this.modes.guarded(write),
     unsent: (turn) => void this.unsent(turn, this.modes.refusal),
     idle: (turn) => this.finishIdle(turn),
   });
+  private readonly input = new InputQueue<SDKUserMessage & { uuid: string }>();
   private readonly query: Query;
   private readonly usageReader: ClaudeUsage;
   readonly readAccountUsage = () => this.usageReader.poll();
@@ -332,8 +333,7 @@ class ClaudeSession implements AgentSession {
       {
         abort: this.abort,
         prefix: options.commandPrefixes?.familiar,
-        cleanup: options.familiarCleanup,
-        held: options.reviewHold,
+        ...options,
       },
     );
 
@@ -548,8 +548,7 @@ class ClaudeSession implements AgentSession {
       skill,
     });
 
-    this.writes.initial(turn, uuid, this.modes.guarded(options.onWrite));
-    turn.initialReportDelivery = reports?.length ? 'unconfirmed' : undefined;
+    this.writes.initial(turn, uuid, options);
     turn.idle = false;
     turn.started.resolve(true);
 
@@ -846,7 +845,8 @@ class ClaudeSession implements AgentSession {
 
     turn.interrupted = true;
 
-    if (turn.placement.stop()) return turn.finished.promise.then(() => {});
+    if (turn.placement.stop() && !turns.awaitingContextReceipt(turn))
+      return turn.finished.promise.then(() => {});
 
     this.stopUntil ??= stopDeadline(options.deadline);
     const deadline = this.stopUntil;
@@ -1039,7 +1039,7 @@ class ClaudeSession implements AgentSession {
     role?: MessageRole,
   ): string {
     const input = userMessage(this.info.id, content, composed, role);
-    this.input.push(input);
+    this.input.push(input, () => this.writes.take(input.uuid));
 
     return input.uuid;
   }

@@ -8,16 +8,22 @@ import {
   unlessExit1,
 } from '../repository/checkout-git.js';
 import {
+  captureExpandedCheckout,
   captureRead,
   checkExpandedReviewBinding,
   checkReviewTip,
+  reviewGitEnv,
   reviewTip,
   type ReviewExpansion,
 } from './expanded-review.js';
 import { captureScreen } from './review-context.js';
 import type { ConflictReview } from '../repository/pr-repair.js';
 import type { ReviewBatch } from './feedback-receipts.js';
-import type { ReviewContinuation } from './review-continuation.js';
+import {
+  publishedRecovery,
+  type ReviewRecovery,
+  type ReviewContinuation,
+} from './review-continuation.js';
 
 /** where an agent's `--review` request was made. queued prompts run before the review and before its continuation, and either may leave it. */
 export interface RequestBinding {
@@ -93,10 +99,14 @@ export interface PendingCapture extends ReviewOrigin {
 export function reviewAtPublishedHead(pending?: PendingCapture) {
   if (!pending?.batch || !pending.publishedHead) return pending;
 
-  const { batch, publishedHead } = pending;
-  const pullRequest = { ...batch.pullRequest, commit: publishedHead };
+  return {
+    ...pending,
+    batch: batchAtHead(pending.batch, pending.publishedHead),
+  };
+}
 
-  return { ...pending, batch: { ...batch, pullRequest } };
+function batchAtHead(batch: ReviewBatch, commit: string) {
+  return { ...batch, pullRequest: { ...batch.pullRequest, commit } };
 }
 
 /** reads the binding, and the checked-out commit for a `tipped` request, within the control request's `deadline`. */
@@ -235,7 +245,7 @@ export async function reviewCheckoutLost(
   );
 }
 
-/** an expansion can advance the branch before a refusal. subsequent changes still invalidate dispatch. */
+/** queued work must leave the prepared tip intact. a submitted turn can commit expansion fixes or a checked correction. */
 export function dispatchCheck(
   continuation: ReviewContinuation,
   cwd: string,
@@ -253,7 +263,86 @@ export function dispatchCheck(
 
   if (!tip && !binding) return;
 
-  return async (signal: AbortSignal) => {
+  return async (signal: AbortSignal, recovery?: ReviewRecovery) => {
+    if (recovery && expanded && tip) {
+      const head = await reviewTip(cwd, signal);
+      const git = gitIn(cwd, signal, 'C', reviewGitEnv());
+
+      if (
+        head !== tip &&
+        !(await isAncestor(
+          (...args) => git('--no-replace-objects', ...args),
+          tip,
+          head,
+        ))
+      )
+        return 'the prepared review commit changed';
+
+      const { verification, correctionDigests } = continuation;
+      let instruction: string | undefined;
+
+      if (verification?.base) {
+        // capture writes a retry handoff. leave the submitted turn's evidence intact.
+        const progress = { ...continuation };
+
+        const why = await captureExpandedCheckout(
+          progress,
+          cwd,
+          control,
+          signal,
+        );
+
+        if (why) return why;
+
+        const checkout =
+          progress.handoff?.kind === 'retry' && progress.handoff.checkout;
+
+        if (!checkout || checkout.tip !== head)
+          return 'the prepared review commit changed';
+
+        const previous =
+          handoff?.kind === 'retry' ? handoff.checkout : undefined;
+
+        const pinned = previous?.published ? previous : undefined;
+
+        if (pinned && head !== pinned.tip) {
+          // a published partial correction stays pinned while the remaining local fixes advance.
+          progress.verification = {
+            ...verification,
+            batch: batchAtHead(verification.batch, pinned.tip),
+          };
+
+          checkout.published = false;
+        } else if (pinned) checkout.published = true;
+        else if (checkout.pendingCorrection) checkout.published = false;
+
+        const lost = await checkExpandedReviewBinding(
+          { ...progress, cwd, control },
+          signal,
+          correctionDigests,
+        );
+
+        if (lost) return lost;
+
+        const published = pinned ?? (checkout.published && checkout);
+
+        if (published)
+          instruction = publishedRecovery(
+            verification,
+            published,
+            correctionDigests,
+          );
+      }
+
+      const lost =
+        (binding && (await requestBindingLost(binding, cwd, signal))) ??
+        (await checkReviewTip(cwd, head, signal));
+
+      if (!lost && instruction) recovery.instruction = instruction;
+
+      return lost;
+    }
+
     const lost =
       handoff && expanded
         ? await checkExpandedReviewBinding(

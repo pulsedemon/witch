@@ -9,12 +9,13 @@ import {
   admitted,
   blocksSwitch,
   boundMarker,
+  carriesOnly,
   checkReporting,
+  createFamiliar,
   findFamiliar,
   pendingFamiliarVerifications,
   respondFamiliar,
 } from '../familiar-report.js';
-import type { FamiliarCleanup } from '../familiar-process.js';
 import { FamiliarRun } from '../familiar-requests.js';
 import { terminateGraceMs } from '../shutdown.js';
 import type {
@@ -25,7 +26,7 @@ import type {
 } from '../familiar-report.js';
 import type {
   AgentEvent,
-  ReviewHold,
+  SessionOptions,
   TaskStatus,
   UserResponse,
 } from '../types.js';
@@ -78,12 +79,20 @@ const taskOutput = z.object({ output: z.string() });
 /** native task membership owns the brew, including while the familiars it reports run. */
 export class ClaudeCommands {
   private readonly entries = new Map<string, Command>();
+  /** the Bash calls whose command does nothing but launch a familiar, by tool use id. */
+  private readonly launches = new Set<string>();
   switching?: (id: string, startedAt: number) => boolean;
+
+  /** a command that only launched familiars Witch owns leaves them running past the switch. */
   get blocksSwitch(): boolean {
     return [...this.entries.values()].some(
       (entry) =>
         entry.background &&
         entry.status === 'running' &&
+        !(
+          this.carries(entry) &&
+          entry.familiars.every(({ familiar }) => familiar?.owner)
+        ) &&
         entry.familiars.some(blocksSwitch),
     );
   }
@@ -102,14 +111,15 @@ export class ClaudeCommands {
     private readonly processes?: {
       abort?: AbortController;
       prefix?: string;
-      cleanup?: FamiliarCleanup;
-      held?: () => ReviewHold | undefined;
-    },
+    } & Pick<
+      SessionOptions,
+      'familiarCleanup' | 'familiarOwner' | 'reviewHold'
+    >,
   ) {}
 
   /** throws under a review hold: a familiar's command runs in the background, where it could change the held files after the review reads them again. */
   private launchable(): void {
-    const hold = this.processes?.held?.();
+    const hold = this.processes?.reviewHold?.();
 
     if (hold?.names.length)
       throw new Error(
@@ -118,8 +128,24 @@ export class ClaudeCommands {
   }
 
   receive(message: SDKMessage): void {
-    if (message.type !== 'system' || message.session_id !== this.session())
+    if (message.session_id !== this.session()) return;
+
+    if (message.type === 'assistant') {
+      for (const block of message.message.content)
+        if (
+          block.type === 'tool_use' &&
+          block.name === 'Bash' &&
+          carriesOnly(
+            String((block.input as { command?: unknown }).command ?? ''),
+            this.processes?.prefix,
+          )
+        )
+          this.launches.add(block.id);
+
       return;
+    }
+
+    if (message.type !== 'system') return;
 
     // buffered exits still settle switching brews and can overturn a plan review
     if (
@@ -311,12 +337,13 @@ export class ClaudeCommands {
     ) {
       previous.run ??= input.run;
       previous.parent ??= input.parent;
+      const carried = this.carries(previous);
+      const shown = previous.background;
       previous.toolUse ??= input.toolUse;
+      previous.background ||= input.background;
 
-      if (!previous.background && input.background) {
-        previous.background = true;
-        this.publish(previous);
-      }
+      // a listing can precede the start that names the command's tool call, which is what makes it a carrier
+      if (!shown || carried !== this.carries(previous)) this.publish(previous);
 
       return previous;
     }
@@ -337,6 +364,11 @@ export class ClaudeCommands {
     return entry;
   }
 
+  /** whether the command's Bash call does nothing but launch a familiar. */
+  private carries(entry: Command): boolean {
+    return entry.toolUse !== undefined && this.launches.has(entry.toolUse);
+  }
+
   private publish(entry: Command, error?: string): void {
     if (!entry.background) return;
 
@@ -355,6 +387,8 @@ export class ClaudeCommands {
         ...(entry.exitWait && { awaitingExit: true }),
         ...(entry.exitWait?.failed && { failure: reportedFailure }),
         ...(familiars.length ? { familiars } : {}),
+        ...(familiars.length &&
+          this.carries(entry) && { carrier: true as const }),
       },
     });
   }
@@ -477,7 +511,12 @@ export class ClaudeCommands {
     if (!found) return { kind: 'familiar-pending' };
 
     const { entry, slot } = found;
-    const { prefix, cleanup } = this.processes ?? {};
+
+    const {
+      prefix,
+      familiarCleanup: cleanup,
+      familiarOwner: owner,
+    } = this.processes ?? {};
 
     return admitFamiliar(
       slot,
@@ -486,14 +525,22 @@ export class ClaudeCommands {
       (action) => {
         this.launchable();
 
-        return new FamiliarRun(
+        return createFamiliar(
           action,
-          this.emit,
-          entry.parent && this.knownParent(entry.parent)
-            ? entry.parent
-            : undefined,
-          scope,
-          prefix && cleanup ? { prefix, cleanup } : undefined,
+          owner,
+          prefix,
+          this.binding,
+          this.carries(entry) ? entry.toolUse : undefined,
+          (emit = this.emit) =>
+            new FamiliarRun(
+              action,
+              emit,
+              entry.parent && this.knownParent(entry.parent)
+                ? entry.parent
+                : undefined,
+              scope,
+              prefix && cleanup ? { prefix, cleanup } : undefined,
+            ),
         );
       },
       () => this.publish(entry),
@@ -529,7 +576,7 @@ export class ClaudeCommands {
         (entry) =>
           !requested.has(entry) &&
           running(entry) &&
-          (admitted(entry.familiars).length ||
+          (admitted(entry.familiars).some(({ owner }) => !owner?.released) ||
             this.switching?.(entry.id, entry.startedAt)),
       );
 

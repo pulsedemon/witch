@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { isFamiliarAction } from '../../agents/familiar-report.js';
 import { errorMessage } from '../../errors.js';
 import type { assignGitHubTask } from './github-assignment.js';
@@ -35,6 +37,7 @@ import {
   taskReference,
   unregisteredList,
   type ClaimOwner,
+  type ClaimInput,
   type CoordinationAction,
   type CoordinationSnapshot,
   type SelectionScope,
@@ -249,6 +252,130 @@ export function answerUnserialized(
 
   if (action.kind === 'peers' && request.version === 2)
     return answerPeers(host, request);
+}
+
+export function dispatchUser(
+  host: DispatchHost,
+  active: Activation,
+  action: CoordinationAction,
+  timeout: number,
+  state?: RequestState,
+): Promise<ControlOutcome> {
+  return dispatchControl(
+    host,
+    {
+      id: randomUUID(),
+      version: 1,
+      conversation: active.conversation.id,
+      activation: active.binding.activation,
+      deadline: Date.now() + timeout,
+      action,
+    },
+    true,
+    state,
+  );
+}
+
+export async function releaseUserTask(host: DispatchHost, active: Activation) {
+  const state: RequestState = {};
+
+  // the active claim goes first, so its refusal leaves the suggestion too
+  const owned = ownEntries(
+    (await host.readLedger(state)).ledger.claims,
+    active.conversation.id,
+  );
+
+  for (const claim of [owned.active, owned.suggestion])
+    if (claim)
+      await dispatchUser(
+        host,
+        active,
+        { kind: 'release', claim: claim.id },
+        10_000,
+        state,
+      );
+
+  if (!owned.active && host.admit() === active) {
+    checkTaskRelease(host.state(), true);
+    await host.work.releaseExpired();
+  }
+}
+
+/** preserves the saved opener if admission abandons its new reservation. */
+export async function restoreOpened(
+  host: DispatchHost,
+  active: Activation,
+  input: ClaimInput,
+  verify: NonNullable<RequestState['restoreOpened']>['verify'],
+  abandon: (claim: TaskClaim, admissionFailed: boolean) => Promise<void>,
+) {
+  const restoreOpened: NonNullable<RequestState['restoreOpened']> = { verify };
+
+  try {
+    const outcome = await dispatchUser(
+      host,
+      active,
+      { kind: 'claim', openedPr: true, input },
+      transactionBudget,
+      { restoreOpened },
+    );
+
+    if (outcome.kind !== 'claimed') return { outcome };
+
+    const claim = structuredClone(outcome.claim);
+
+    return { outcome, rollback: () => abandon(claim, false) };
+  } catch (error) {
+    if (restoreOpened.claim) await abandon(restoreOpened.claim, true);
+
+    throw error;
+  }
+}
+
+async function releaseRestored(
+  host: DispatchHost,
+  claim: TaskClaim,
+  deadline: number,
+): Promise<void> {
+  const obsolete = new Error('The restored claim changed.');
+
+  try {
+    await host.change(
+      undefined,
+      (verify) =>
+        host.registry.release(claim.owner, claim.id, deadline, verify),
+      async (ledger) => {
+        const current = ledger.claims.find((item) => item.id === claim.id);
+
+        if (
+          current &&
+          !isDeepStrictEqual(
+            { ...current, transfer: undefined, automaticTransfer: undefined },
+            { ...claim, transfer: undefined, automaticTransfer: undefined },
+          )
+        )
+          throw obsolete;
+      },
+    );
+  } catch (error) {
+    if (error !== obsolete) throw error;
+  }
+}
+
+export async function releaseRestoredClaims(
+  host: DispatchHost,
+  pending: Map<string, TaskClaim>,
+  deadline?: number,
+): Promise<void> {
+  for (const [id, claim] of pending) {
+    await releaseRestored(
+      host,
+      claim,
+      deadline ?? Date.now() + transactionBudget,
+    );
+
+    pending.delete(id);
+  }
 }
 
 /** runs inside SessionCoordination.serialize; every ledger write goes through host.change. */
@@ -563,6 +690,30 @@ function admissionCheck(
         'Release the existing task in its original project before claiming in this project.',
       );
 
+    if (state.restoreOpened) {
+      const abort = new AbortController();
+
+      const ineligible = () =>
+        new Error('The saved pull request is no longer eligible for recovery.');
+
+      if (snapshot.ownClaim || snapshot.ownSelection) throw ineligible();
+
+      checkDeadline(request.deadline);
+
+      try {
+        if (
+          !(await beforeDeadline(
+            state.restoreOpened.verify(request.deadline, abort.signal),
+            request.deadline,
+          ))
+        )
+          throw ineligible();
+      } finally {
+        // read-only cleanup must not hold the ledger open after the deadline.
+        abort.abort();
+      }
+    }
+
     const holdsActive = !!snapshot.ownClaim && !snapshot.ownClaim.suggestion;
 
     if (action.kind === 'select-next') {
@@ -689,6 +840,12 @@ async function claimOutcome(
           request.deadline,
           check,
           async (current) => {
+            if (state.restoreOpened) {
+              state.restoreOpened.claim = structuredClone(current);
+
+              return;
+            }
+
             // the live bookkeeping changes before its save, so a failed save has still applied it
             try {
               await host.work.claimed(
@@ -755,6 +912,15 @@ async function claimOutcome(
       claim: error.claim,
       input: action.input,
     });
+  }
+
+  if (state.restoreOpened) {
+    if (host.admit() !== active)
+      throw new Error('The repair conversation is no longer current.');
+
+    await host.work.claimed(claim, action.input, opened);
+
+    return { kind: 'claimed', claim };
   }
 
   return {

@@ -533,6 +533,7 @@ export class FixtureAgent implements AgentAdapter {
           images = [],
           typed,
           canStart,
+          beforeInput,
           onWrite,
           canDispatch,
         } = input;
@@ -563,6 +564,7 @@ export class FixtureAgent implements AgentAdapter {
         if (
           familiarReports === false ||
           (start && !(await attempt.wait(start))) ||
+          (beforeInput && !(await attempt.wait(beforeInput))) ||
           attempt.stopped ||
           canDispatch?.() === false
         )

@@ -17,10 +17,11 @@ async function openModels(ui: ReturnType<typeof show>, command = '/model') {
   await until('model picker', () => ui.text().includes('Model M'));
 }
 
-for (const [saved, choice, keys] of [
+for (const [saved, choice, keys, grownFor] of [
   [undefined, 'default', ENTER],
   [undefined, 'maximum', `${DOWN}${ENTER}`],
   ['maximum', 'maximum', ENTER],
+  ['default', 'maximum', ENTER, 'm'],
 ] as const)
   test(`/model applies ${choice} with saved mode ${saved ?? 'unset'} after the capacity picker`, async () => {
     const { app, calls, coordinator } = fake({
@@ -41,6 +42,7 @@ for (const [saved, choice, keys] of [
         model: 'm',
         hasHistory: true,
         contextWindow: saved,
+        grownFor,
       };
 
     const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
@@ -276,18 +278,22 @@ test('a refused Codex window choice stops the remaining command batch', async ()
   }
 });
 
-for (const [contextWindow, choice] of [
-  [828400, 'maximum'],
-  [228000, 'default'],
+for (const [contextWindow, choice, grownFor, saved, model = 'm'] of [
+  [828400, 'maximum', undefined, undefined],
+  [828400, 'maximum', 'm', undefined],
+  [828400, 'maximum', 'm', 'default'],
+  [258400, 'maximum', 'm', 'default', 'rerouted'],
+  [228000, 'default', undefined, undefined],
 ] as const)
-  test(`with no saved mode and the live model at ${contextWindow} tokens, Enter keeps ${choice}`, async () => {
+  test(`at ${contextWindow} tokens with saved mode ${saved ?? 'unset'} and growth for ${grownFor ?? 'none'}, Enter keeps ${choice}`, async () => {
     const { app, calls, coordinator } = fake({
       native: {
         id: 'n',
         agent: 'a',
-        model: 'm',
+        model,
         permissionMode: 'on-request',
-        hasHistory: false,
+        hasHistory: !!grownFor,
+        grownFor,
       },
       models: [
         {
@@ -299,6 +305,15 @@ for (const [contextWindow, choice] of [
         },
       ],
     });
+
+    if (saved)
+      coordinator.snapshot.conversation!.sessions.a = {
+        id: 'n',
+        model: 'm',
+        hasHistory: true,
+        contextWindow: saved,
+        grownFor,
+      };
 
     coordinator.publish({ usage: { contextWindow } });
     const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));

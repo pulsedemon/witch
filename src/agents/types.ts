@@ -8,7 +8,9 @@ import type {
   ReviewScope,
 } from './familiar-report.js';
 import type { FamiliarCleanup } from './familiar-process.js';
+import type { FamiliarRun } from './familiar-requests.js';
 import type { CommandPrefixes, ToolTitle } from './tool-title.js';
+import type { ProcessIdentity } from '../core/state.js';
 
 export const contextWindowChoiceSchema = z.enum(['default', 'maximum']);
 
@@ -79,6 +81,8 @@ export interface SessionInfo {
   /** the requested effort in force; undefined when none was requested. */
   effort?: string;
   contextWindow?: ContextWindowChoice;
+  /** configured model whose current Codex thread grew after a compaction loop. */
+  grownFor?: string;
   /** the reported effort, including a native default. null means the agent explicitly reported no effort. */
   nativeEffort?: string | null;
   /** the model `nativeEffort` was reported for, set by an adapter whose shown model can move without a new effort report, as a Codex reroute does. */
@@ -301,6 +305,8 @@ export interface BackgroundCommand {
   failure?: string;
   /** the familiars the command launched. */
   familiars?: string[];
+  /** the command does nothing but launch its familiars, so a familiar Witch owns can outlive it. */
+  carrier?: true;
   /** what the agent said it's for, or the command when it said nothing. */
   description: string;
   status: TaskStatus;
@@ -516,6 +522,18 @@ export type TurnPurpose =
   | 'review-correction';
 
 export interface SendOptions {
+  /** ends the old native turn's resends before building context for its replacement. */
+  recoverCompaction?: () => {
+    current(): boolean;
+
+    /** a terminal failure would drop the review this turn requested. */
+    waitingForReview?(): boolean;
+
+    /** a written feedback result leaves only reconciliation, even before a reload. */
+    hasResult?(): Promise<boolean>;
+
+    build(): Promise<{ text: string; written(): void } | undefined>;
+  };
   skill?: SkillCall;
   context?: string;
   /** recheck after setup when the adapter writes context to history separately from the prompt. */
@@ -529,6 +547,8 @@ export interface SendOptions {
   reportsAfterPlacement?: boolean;
   /** wait for durable placement. Codex names the first write when it needs to inject context. */
   canStart?: (first?: 'context') => boolean | Promise<boolean>;
+  /** checks the initial prompt after placement and any separate context write. */
+  beforeInput?: () => Promise<boolean>;
   /** synchronous at the native write attempt, after all asynchronous setup and final admission checks. */
   onWrite?: (kind: 'context' | 'input' | 'compact') => void;
   /** runs after native setup, immediately before writing the turn's input. false leaves it unsent. */
@@ -548,6 +568,8 @@ export type RunInputOutcome = Readonly<
 >;
 
 export interface AgentSession {
+  /** changes when a logical send continues on another native turn. */
+  readonly steerGeneration?: number;
   familiar?: {
     warningScope?(): Pick<
       SessionOptions,
@@ -590,6 +612,7 @@ export interface AgentSession {
     switching?: (id: string, startedAt: number) => boolean;
     terminated?(id: string, startedAt: number): boolean;
   };
+
   /** native command with access to memory, including a shell whose familiar has already reported. */
   readonly commandActive?: boolean;
   /** an adapter may ignore `refresh`. */
@@ -702,6 +725,8 @@ export interface AgentSession {
     effort?: string | null,
     /** `null` restores the native window with no override. */
     contextWindow?: ContextWindowChoice | null,
+    /** a superseded phase restores the thread's maximum separately from the manual choice. */
+    restoreGrowth?: true,
   ): Promise<void>;
 
   /** refuses a new choice the runtime would accept now and fail at the next turn; restoring a model the session already ran skips it. */
@@ -729,6 +754,26 @@ export interface CommandMark {
   script?: string;
 }
 
+/** takes the familiars whose wrappers left their commands' process trees, which no native session can stop. */
+export interface FamiliarOwner {
+  /** where an owned run publishes, whatever session is live. */
+  emit(event: AgentEvent): void;
+
+  /** the wrapper's identity once Witch's own reads accept it as `prefix`'s familiar; throws the reason it is refused. */
+  verify(
+    action: Extract<FamiliarAction, { kind: 'familiar-register' }>,
+    prefix: string,
+  ): 'pending' | ProcessIdentity;
+
+  /** `tool` is the native tool call of the command, when it did nothing but launch the run. */
+  own(
+    run: FamiliarRun,
+    runner: ProcessIdentity,
+    origin: Pick<ControlBinding, 'conversation' | 'activation'>,
+    tool?: string,
+  ): void;
+}
+
 export interface SessionOptions {
   answer?: AnswerInput & {
     permissionProfile?: string;
@@ -739,9 +784,11 @@ export interface SessionOptions {
   commandPrefixes?: CommandPrefixes;
   /** watches accepted Claude familiars' native children past this session's close. */
   familiarCleanup?: FamiliarCleanup;
+  familiarOwner?: FamiliarOwner;
   cwd: string;
   executable: string;
   resume?: string;
+  grownFor?: string;
   /** a saved fallback and its origin, reconciled with native initialization. */
   resumedModel?: Pick<SessionInfo, 'model' | 'modelBeforeFallback'>;
   model?: string;

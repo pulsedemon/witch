@@ -167,6 +167,17 @@ export class FamiliarRun {
     result?: { processes: FamiliarProcesses } | { error: string };
   };
   private accepted = false;
+  /**
+   * the Witch registry that owns a wrapper outside its command's process tree. `released` is whether a runtime switch
+   * holds the run, whose command's end then no longer ends it; `commandEnded` tells the registry of that end either way,
+   * and `native` of the child Witch accepted before the prompt went out.
+   */
+  owner?: {
+    readonly released: boolean;
+    commandEnded(): void;
+
+    native(child: FamiliarProcesses['child']): void;
+  };
 
   /** `processes` lets a wrapper whose runtime reports its native child do so: the session's familiar prefix and the cleanup that watches it. */
   constructor(
@@ -203,8 +214,10 @@ export class FamiliarRun {
   }
 
   get takesProcessReport(): boolean {
+    // a detached wrapper's group outlives it, so Witch needs every runtime's child there to tell the group's members
     return (
-      !!this.processes && reportsNativeChild.has(this.subagent.runtime ?? '')
+      !!this.processes &&
+      (!!this.owner || reportsNativeChild.has(this.subagent.runtime ?? ''))
     );
   }
 
@@ -300,12 +313,18 @@ export class FamiliarRun {
 
   /** Claude can report failure before the exit summary. terminal reports can still arrive. */
   endInteraction(): void {
+    if (this.owner?.released) return;
+
     this.endedAt ??= performance.now();
     this.requests.resolveAll();
   }
 
   /** a zero exit verifies a staged review receipt. ordinary terminal reports can arrive after command exit. */
   end(status: 'completed' | 'stopped' | 'failed', failure?: string): void {
+    this.owner?.commandEnded();
+
+    if (this.owner?.released) return;
+
     this.endInteraction();
 
     if (status === 'failed' && failure) {
@@ -396,6 +415,17 @@ export class FamiliarRun {
     this.emit({ type: 'subagent', subagent: this.subagent });
   }
 
+  /** ends a run whose wrapper can no longer report. */
+  settle(status: 'stopped' | 'failed', report?: string): void {
+    if (this.subagent.status !== 'running') return;
+
+    this.progressClosed = true;
+    this.endedAt ??= performance.now();
+    this.requests.resolveAll();
+    this.subagent = { ...this.subagent, status, ...(report && { report }) };
+    this.emit({ type: 'subagent', subagent: this.subagent });
+  }
+
   private reportProcesses(
     action: Extract<FamiliarAction, { kind: 'familiar-process' }>,
   ): FamiliarOutcome {
@@ -435,6 +465,7 @@ export class FamiliarRun {
 
     if (!this.accepted) {
       this.accepted = true;
+      this.owner?.native(inspection.result.processes.child);
 
       this.processes!.cleanup.watch(
         this.subagent.name,

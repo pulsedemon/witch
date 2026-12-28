@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { aborted, errorMessage, Refusal } from '../errors.js';
 import { FamiliarCleanup } from '../agents/familiar-process.js';
-import { NativeStopTimeout } from '../agents/shutdown.js';
+import { OwnedFamiliars } from './owned-familiars.js';
+import type { OwnedFamiliarEvent } from './owned-familiars.js';
+import { NativeStopTimeout, stopDeadline } from '../agents/shutdown.js';
 import type {
   AgentEvent,
   AgentSession,
@@ -10,6 +12,7 @@ import type {
   BackgroundCommand,
   ExhaustedLimit,
   ReviewHold,
+  UserResponse,
 } from '../agents/types.js';
 import type { MemoryScope } from '../memory/memory.js';
 import type { Workspace } from '../memory/workspace.js';
@@ -93,9 +96,17 @@ interface LinkHost {
 
   publish(update: Partial<Snapshot>): void;
 
+  /** hands a familiar's report to the conversation it ran in, whatever runtime is live there now. */
+  familiarReport(
+    record: ConversationRecord,
+    name: string,
+    report: string,
+    signal: AbortSignal,
+  ): Promise<void>;
+
   subscribe(listener: () => void): () => void;
 
-  output: Pick<ConversationOutput, 'display' | 'background'>;
+  output: Pick<ConversationOutput, 'display' | 'background' | 'launchEvent'>;
 
   notice: Coordinator['notice'];
 
@@ -271,7 +282,140 @@ export class SessionLink {
     private readonly coordination?: SessionCoordination,
     private readonly jobs?: LinkJobs,
     private readonly changes?: WorkTreeChanges,
-  ) {}
+  ) {
+    if (coordination) coordination.ownFamiliars.detached = this.ownedFamiliars;
+  }
+
+  /** the familiars that outlive the session that launched them, which every session this link connects registers with. */
+  readonly ownedFamiliars = new OwnedFamiliars(
+    () =>
+      this.connected && !this.disconnecting ? this.host.record() : undefined,
+    (event, record) =>
+      this.host.record() === record && !this.host.files().closed
+        ? this.ownedFamiliarEvent(event)
+        : undefined,
+    (row, run, tool, record) => {
+      if (this.host.record() !== record || this.host.files().closed) return;
+
+      // a handoff summary leaves a marked row's text out, and output the carrying command's row takes later stays marked
+      for (const item of this.host.snapshot().items)
+        if (
+          item.reportRun === undefined &&
+          (item.id === row ||
+            (tool !== undefined &&
+              item.kind === 'tool' &&
+              item.id.endsWith(`/${tool}`)))
+        )
+          this.host.output.display({ ...item, replace: true, reportRun: run });
+    },
+    (...worker) => this.trackWorker(...worker),
+    (...report) => this.host.familiarReport(...report),
+    (error) => this.host.notice(errorMessage(error), { warning: true }),
+  );
+
+  /** whether a session's close leaves the familiar's row alone: Witch launched it, or took it for a runtime switch. */
+  private readonly keepsFamiliar = (id: string) =>
+    this.ownsFamiliar(id) || this.ownedFamiliars.released(id);
+
+  /**
+   * holds the familiars Witch owns for a runtime switch attempt, before its interrupt, so one that finishes while the
+   * source settles is not lost with it. the returned function ends the attempt with `release`: a source that is still
+   * connected gets back the familiars it still carries.
+   */
+  handingOff(release: () => void): () => void {
+    this.ownedFamiliars.release();
+
+    return () => {
+      this.ownedFamiliars.reclaim();
+      release();
+    };
+  }
+
+  /** a familiar Witch owns takes the answer whatever session is live. */
+  respond(id: string, response: UserResponse): void {
+    if (!this.ownedFamiliars.respond(id, response))
+      this.connected?.respond(id, response);
+  }
+
+  /** the transcript row of the familiar's end, which a later turn's pruning of the familiar no longer leads to. */
+  private ownedFamiliarEvent(event: OwnedFamiliarEvent): string | undefined {
+    if (event.type !== 'subagent') {
+      this.host.output.launchEvent(event);
+
+      return;
+    }
+
+    const { run, status } = event.subagent;
+
+    if (status === 'running') {
+      this.independentWrites++;
+      this.host.output.background(event);
+
+      return;
+    }
+
+    this.host.output.background(event);
+
+    return this.host
+      .snapshot()
+      .subagents.find((subagent) => subagent.run === run)?.rows.end;
+  }
+
+  /** a familiar that outlives its stop can still write, so it counts as a native writer Witch could not confirm gone. */
+  private async closeOwnedFamiliars(deadline: number): Promise<void> {
+    try {
+      await this.ownedFamiliars.close(deadline);
+    } catch (error) {
+      this.shutdownFailed(error);
+
+      throw error;
+    }
+  }
+
+  /** the stop shutdown started, which `leave` joins in place of its own. */
+  private ownedStop?: Promise<void>;
+
+  /**
+   * starts shutdown's stop of the familiars Witch owns once admission is `quiesced`, beside its other stops, so a slow
+   * interrupt spends none of their deadline. never rejects: `leave` joins the stop and reports what failed.
+   */
+  stopOwnedFamiliars(
+    quiesced: Promise<unknown> | undefined,
+    deadline: number,
+  ): Promise<void> {
+    this.ownedStop ??= Promise.resolve(quiesced)
+      .catch(() => {})
+      .then(() => this.closeOwnedFamiliars(deadline));
+
+    return this.ownedStop.catch(() => {});
+  }
+
+  /**
+   * closes the session and stops the familiars Witch owns, and returns what failed. no familiar registers once admission
+   * is quiesced, so both stops start then and neither spends the other's share of the deadline.
+   */
+  private async leave(stop?: AgentStopOptions): Promise<unknown[]> {
+    const failures: unknown[] = [];
+    const failed = (error: unknown) => void failures.push(error);
+    let quiesced = true;
+
+    await this.coordination?.quiesce().catch((error: unknown) => {
+      quiesced = false;
+      failed(error);
+    });
+
+    const stopping =
+      this.ownedStop ?? this.closeOwnedFamiliars(stopDeadline(stop?.deadline));
+
+    this.ownedStop = undefined;
+
+    await Promise.all([
+      quiesced && this.disconnect({ stop, quiesced }).catch(failed),
+      stopping.catch(failed),
+    ]);
+
+    return failures;
+  }
 
   /** a store a conversation switch is closing can't take a notice, so it waits until the switch posts it. */
   postCleanups(): void {
@@ -283,8 +427,7 @@ export class SessionLink {
   async clear(scope: MemoryScope, forget: () => void): Promise<void> {
     const conversation = this.host.conversation();
     const info = this.live(conversation.agent)?.info;
-    const failures: unknown[] = [];
-    await this.disconnect().catch((error: unknown) => failures.push(error));
+    const failures = await this.leave();
 
     // a fresh activation keeps the conversation coordinated while it reconnects, without the closed session's authority
     if (this.host.snapshot().phase !== 'closing')
@@ -363,7 +506,14 @@ export class SessionLink {
     );
   }
 
-  canInterrupt(): boolean {
+  /**
+   * whether a cross-runtime choice can leave the source now. `kept` names the familiars Witch takes past the switch: those
+   * it owns at the interrupt, and only those a switch holds while a choice waits.
+   */
+  canInterrupt(
+    kept = (id: string) =>
+      this.ownsFamiliar(id) || this.ownedFamiliars.owns(id),
+  ): boolean {
     const state = this.host.snapshot();
     const session = this.session;
 
@@ -402,13 +552,11 @@ export class SessionLink {
       state.backgroundCommands.every(
         (command) =>
           listed.has(command) ||
+          (command.carrier && command.familiars?.every(kept)) ||
           (!(command.familiars ?? []).some(carrying) && !owed(command)),
       ) &&
       state.subagents.every(
-        (item) =>
-          item.status !== 'running' ||
-          prepared(item) ||
-          this.ownsFamiliar(item.id),
+        (item) => item.status !== 'running' || prepared(item) || kept(item.id),
       )
     );
   }
@@ -426,7 +574,8 @@ export class SessionLink {
         carried.has(item.id) &&
         (item.status === 'running' || !!state.exitingFamiliars?.has(item.id)) &&
         !(item.planReview && item.reviewDigests) &&
-        !this.ownsFamiliar(item.id),
+        !this.ownsFamiliar(item.id) &&
+        !this.ownedFamiliars.owns(item.id),
     );
   }
 
@@ -489,7 +638,7 @@ export class SessionLink {
 
     if (selection.agent !== state.conversation?.agent)
       return (
-        this.canInterrupt() &&
+        this.canInterrupt(this.keepsFamiliar) &&
         !agentWorking(state.phase) &&
         !state.nativeRunning
       );
@@ -599,6 +748,7 @@ export class SessionLink {
       keepActivation: !this.connected,
       keepQuestions: true,
       quiesced: !!restoreAdmission,
+      handoff: !!selection && agent !== conversation.agent,
     });
 
     await this.coordination?.activate(conversation, scope.project);
@@ -650,6 +800,10 @@ export class SessionLink {
         cwd: conversation.cwd,
         executable: executable!,
         resume: stored?.hasHistory ? stored.id : undefined,
+        grownFor:
+          stored?.hasHistory && !selection?.contextWindow
+            ? stored.grownFor
+            : undefined,
         resumedModel:
           stored?.hasHistory && stored.modelBeforeFallback && !selection
             ? stored
@@ -748,6 +902,7 @@ export class SessionLink {
         mark: this.jobs,
         familiarBinding: this.coordination?.familiarBinding(),
         familiarCleanup: this.familiarCleanup,
+        familiarOwner: this.ownedFamiliars,
         commandPrefixes: this.coordination?.commandPrefixes(),
       });
 
@@ -875,16 +1030,21 @@ export class SessionLink {
     keepQuestions,
     stop,
     quiesced,
+    handoff,
   }: {
     keepActivation?: boolean;
     keepQuestions?: boolean;
     stop?: AgentStopOptions;
     quiesced?: boolean;
+    /** a runtime switch is leaving the session, so Witch takes the familiars held for it. */
+    handoff?: boolean;
   } = {}): Promise<void> {
     if (!keepActivation && !quiesced && this.coordination) {
       this.switching?.closeAdmission();
       await this.coordination.quiesce();
     }
+
+    if (handoff) this.ownedFamiliars.take();
 
     const source = this.host.record();
     const conversationId = source?.id;
@@ -915,7 +1075,7 @@ export class SessionLink {
     this.stopRestoring?.();
     this.stopRestoring = undefined;
     this.connected = undefined;
-    const keep = (id: string) => this.ownsFamiliar(id) || reviews.has(id);
+    const keep = (id: string) => this.keepsFamiliar(id) || reviews.has(id);
     const ended = this.ended(keep);
     const snapshot = this.host.snapshot();
 
@@ -925,9 +1085,11 @@ export class SessionLink {
           ...ended,
           skills: [],
           subagents: snapshot.subagents.filter(({ id }) => keep(id)),
-          requests: keepQuestions
-            ? snapshot.requests.filter((request) => request.replyAsPrompt)
-            : [],
+          requests: snapshot.requests.filter(
+            (request) =>
+              (keepQuestions && request.replyAsPrompt) ||
+              this.ownedFamiliars.requested(request.id),
+          ),
         });
       } finally {
         // a subscriber that throws must not leave the native process running
@@ -969,13 +1131,17 @@ export class SessionLink {
       this.connection = undefined;
       await Promise.all(this.answerUsage);
 
-      if (reviews.size) this.ended(this.ownsFamiliar, work);
+      if (reviews.size) this.ended(this.keepsFamiliar, work);
 
       this.host.publish({
         subagents: this.host
           .snapshot()
-          .subagents.filter(({ id }) => this.ownsFamiliar(id)),
-        ...(!keepQuestions && { requests: [] }),
+          .subagents.filter(({ id }) => this.keepsFamiliar(id)),
+        ...(!keepQuestions && {
+          requests: this.host
+            .snapshot()
+            .requests.filter(({ id }) => this.ownedFamiliars.requested(id)),
+        }),
       });
 
       if (conversationId)
@@ -990,9 +1156,8 @@ export class SessionLink {
    * failed around that exit, since nothing settles its workspace afterwards.
    */
   async disconnectAndPublish(stop?: AgentStopOptions): Promise<void> {
-    const failures: unknown[] = [];
+    const failures = await this.leave(stop);
     const failed = (error: unknown) => failures.push(error);
-    await this.disconnect({ stop }).catch(failed);
     const workspace = this.host.workspace();
     // a disconnect that failed before it reached the session leaves it connected
     const exited = !this.connected && !this.leaving.size && !this.unwatched;
@@ -1041,7 +1206,7 @@ export class SessionLink {
   }
 
   private ended(
-    keep = this.ownsFamiliar,
+    keep = this.keepsFamiliar,
     work = this.switching,
   ): Pick<
     Snapshot,
@@ -1128,7 +1293,11 @@ export class SessionLink {
         ...ended,
         requests: host
           .snapshot()
-          .requests.filter((request) => request.replyAsPrompt),
+          .requests.filter(
+            (request) =>
+              request.replyAsPrompt ||
+              this.ownedFamiliars.requested(request.id),
+          ),
       });
     } else if (event.type === 'request-resolved') {
       host.publish({

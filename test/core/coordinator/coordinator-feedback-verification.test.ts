@@ -97,7 +97,7 @@ async function verifying(
     report: fenced(report),
   });
 
-  x.a.coordination.ownFamiliars = x.c.reviewers;
+  x.a.coordination.ownFamiliars.reviewers = x.c.reviewers;
 
   x.a.coordination.router = async () => ({
     kind: 'route',

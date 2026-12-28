@@ -1,16 +1,20 @@
 export class InputQueue<T> implements AsyncIterable<T> {
-  private items: { value: T; consumed: () => void }[] = [];
+  private items: {
+    value: T;
+    consumed: () => void;
+    beforeTake?: () => Promise<boolean> | undefined;
+  }[] = [];
   private waiting = Promise.withResolvers<void>();
   private ended = false;
   private flushed = Promise.resolve();
 
-  push(item: T): void {
+  push(item: T, beforeTake?: () => Promise<boolean> | undefined): void {
     if (this.ended) throw new Error('Agent input is closed');
 
     const consumed = Promise.withResolvers<void>();
     // chained, so withdrawing this input can't release a flush before earlier input is processed
     this.flushed = Promise.all([this.flushed, consumed.promise]).then(() => {});
-    this.items.push({ value: item, consumed: consumed.resolve });
+    this.items.push({ value: item, consumed: consumed.resolve, beforeTake });
     this.waiting.resolve();
   }
 
@@ -54,7 +58,10 @@ export class InputQueue<T> implements AsyncIterable<T> {
 
       while (this.items.length > 0) {
         const item = this.items.shift()!;
-        yield item.value;
+        const gate = item.beforeTake?.();
+
+        if (!gate || (await gate)) yield item.value;
+
         item.consumed();
       }
     }

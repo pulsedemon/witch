@@ -29,6 +29,7 @@ const session = z.object({
   hasHistory: z.boolean(),
   effort: z.string().optional(),
   contextWindow: contextWindowChoiceSchema.optional(),
+  grownFor: z.string().optional(),
   deliveredRevision: z.string().optional(),
   deliveredInstructionsRevision: z.string().optional(),
   deliveredProject: z.string().optional(),
@@ -139,11 +140,14 @@ export const conversationRecordSchema = conversationSchema.extend({
     .optional(),
   // each pull request head and base an automatic conflict repair was started for. a base tip, null when it couldn't be
   // read, marks a turn that didn't complete: it covers that tip and reads that name none, so a new tip tries it again
+  // resumed marks the one attempt that continued a prepared merge after reopening.
   conflictRepairs: z
     .array(
-      pullRequestSchema
-        .pick({ url: true, commit: true, base: true })
-        .extend({ baseTip: z.string().nullable().optional() }),
+      pullRequestSchema.pick({ url: true, commit: true, base: true }).extend({
+        baseTip: z.string().nullable().optional(),
+        resumed: z.literal(true).optional(),
+        pendingResume: z.string().optional(),
+      }),
     )
     .optional(),
   // each pull request and base an automatic blocked-merge repair was started for
@@ -403,6 +407,7 @@ export function recordSession(
         previous?.id === info.id &&
         previous.hasHistory
       ),
+    grownFor: info.grownFor,
     ...(info.contextWindow && { contextWindow: info.contextWindow }),
   };
 

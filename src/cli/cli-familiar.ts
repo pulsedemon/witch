@@ -29,6 +29,7 @@ import {
   watchSuspension,
   startReviewTool,
 } from './familiar-run.js';
+import { runId } from './familiar-detach.js';
 import type { PlanReview } from './plan-review.js';
 import { interruptibleRead } from '../core/review/review-files.js';
 import type { FindingsTool } from '../core/review/findings-tool.js';
@@ -175,7 +176,7 @@ export async function runClaudeFamiliar(
   const marker = lean ? undefined : `witch-effort-${randomUUID()}:`;
   const argv = claudeArguments(args, lean, marker);
   let file = review ? undefined : await open(reportFile, 'wx', 0o600);
-  const run = randomUUID();
+  const run = runId();
   const preparation = new AbortController();
   let stopped: NodeJS.Signals | undefined;
   let child: ReturnType<typeof spawn> | undefined;
@@ -475,7 +476,7 @@ export async function runClaudeFamiliar(
       clearTimeout(unsent);
       clearTimeout(escalation);
 
-      // descendants can retain output pipes after Claude exits; native command cleanup owns that group.
+      // descendants can hold the output pipes open after Claude exits, so the streams are ended here, not waited on
       drain = setTimeout(() => {
         for (const stream of [child!.stdout!, child!.stderr!]) {
           stream.push(null);

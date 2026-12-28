@@ -19,11 +19,19 @@ import type { Reviewers } from '../review/reviewers.js';
 import type { Memory } from '../../memory/memory.js';
 import { isAbsolute, join, relative } from 'node:path';
 import type { LaunchAuthority } from '../familiar-launches.js';
+import type { OwnedFamiliars } from '../owned-familiars.js';
 import type { router } from '../runtime/router.js';
 import type { Snapshot } from '../snapshot.js';
 import type { Conversation } from '../state.js';
 import type { Activation } from './activation.js';
 import type { CoordinationAction } from './coordination-state.js';
+
+/** the familiars Witch owns, which answer ahead of the live session. */
+export interface OwnFamiliars {
+  reviewers?: Pick<Reviewers, 'report' | 'update'>;
+  /** the wrappers that left their commands' process trees. */
+  detached?: Pick<OwnedFamiliars, 'report'>;
+}
 
 export class FamiliarAdmission {
   launch?: (
@@ -170,13 +178,20 @@ const redirects = new Map<string, { redirected?: boolean }>();
 export async function dispatchFamiliar(
   request: ControlRequest,
   conversation: string | undefined,
-  ownedReviewers: Pick<Reviewers, 'report' | 'update'> | undefined,
+  { reviewers: ownedReviewers, detached }: OwnFamiliars,
   admit: () => Activation,
   live: () => AgentSession | undefined,
   scratch: string,
   projectLocation?: Memory['projectLocation'],
 ) {
   const { action } = request;
+
+  // an owned run outlives the activation it registered under, so it answers ahead of admission
+  if (isFamiliarAction(action) && action.kind !== 'familiar-register') {
+    const reply = detached?.report(action, request, request.deadline);
+
+    if (reply) return reply;
+  }
 
   if (
     action.kind === 'familiar-update' &&
@@ -298,11 +313,12 @@ export async function dispatchFamiliar(
     const started: { redirected?: boolean } = {};
     redirects.set(action.run, started);
 
-    void stdoutRedirected(action.pid, native, { timeout: controlWindow }).then(
-      (redirected) => {
-        started.redirected = redirected;
-      },
-    );
+    // a detached wrapper's own parent is launchd, so the walk to the native process starts at the command it left
+    void stdoutRedirected(action.carrier ?? action.pid, native, {
+      timeout: controlWindow,
+    }).then((redirected) => {
+      started.redirected = redirected;
+    });
   } else if (check.redirected) {
     redirects.delete(action.run);
 

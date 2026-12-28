@@ -242,6 +242,7 @@ export function updateBackgroundActivity(
   if (
     previous.awaitingExit === command.awaitingExit &&
     previous.failure === command.failure &&
+    previous.carrier === command.carrier &&
     (!command.familiars?.length ||
       isDeepStrictEqual(previous.familiars, command.familiars))
   )

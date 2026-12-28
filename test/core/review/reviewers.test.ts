@@ -58,7 +58,7 @@ async function setup(register: Parameters<typeof orderedCleanup>[0]) {
 
   const session = await start();
   const { coordinator, coordination, a } = session;
-  coordination.ownFamiliars = coordinator.reviewers;
+  coordination.ownFamiliars.reviewers = coordinator.reviewers;
   const root = await scratch('witch-reviewers-');
   const bin = join(root, 'bin');
   await mkdir(bin);

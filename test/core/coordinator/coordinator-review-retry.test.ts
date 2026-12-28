@@ -9,7 +9,12 @@ import { checkCommittedTexts } from '../../../src/core/review/expanded-review.js
 import * as github from '../../../src/core/review/github-reviews.js';
 import * as binding from '../../../src/core/review/request-binding.js';
 import { TurnRunner } from '../../../src/core/turn-runner.js';
-import type { SendOptions } from '../../../src/agents/types.js';
+import { createHash } from 'node:crypto';
+import type { ReviewRecovery } from '../../../src/core/review/review-continuation.js';
+import { turnFrame } from '../../fixtures/codex-adapter.js';
+import { growth } from '../../fixtures/codex-compaction.js';
+import { writeMarker } from '../../fixtures/codex-markers.js';
+import type { SendOptions, TurnResult } from '../../../src/agents/types.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
 import { holdConnect } from '../../fixtures/agent.js';
 import { holdSettlement, when } from '../../fixtures/coordinator.js';
@@ -20,9 +25,11 @@ import { unlessAborted } from '../../fixtures/within.js';
 import { scratch } from '../../fixtures/scratch.js';
 import {
   codexWrites,
+  feedbackBatch,
   firstDestinationSend,
   setup,
   setupFeedback,
+  setupRepair,
 } from '../../fixtures/review-exhaustion.js';
 import {
   follow,
@@ -769,3 +776,335 @@ test('the committed review check bounds each Git record including its last fragm
   assert.deepEqual(Object.values(await check(limit)), ['reviewed']);
   await assert.rejects(check(limit + 1), /A Git tree record exceeded 64 KiB/);
 });
+
+test.for(['the initial request', 'expansion', 'checkout validation'] as const)(
+  'a stalled feedback turn yields to its own waiting review at %s',
+  async (stage, t) => {
+    const h = await feedbackRetry(t, false);
+    const { coordinator: c, codex, source, coordination, cwd, commit } = h;
+    await c.selectModel({ agent: 'codex', id: 'gpt-6.1-astra' });
+    await c.send('seed');
+    const { session } = codex.sessions.at(-1)!;
+    const send = session.send.bind(session);
+    const initial = stage === 'the initial request';
+    const base = source.pullRequest.commit;
+    const file = join(cwd, 'plan.md');
+
+    const saved = async () =>
+      (await h.f.store.records()).records[0]!.copilotReviews![0]!;
+
+    const write = blockedWriter(saved);
+
+    const next = () =>
+      initial
+        ? h.request()
+        : coordination.requestReview!('plan.md', undefined, {
+            expandedBase: base,
+          });
+
+    if (!initial)
+      h.reviews.mockImplementationOnce(async (_, request) => {
+        const feedback = request!.feedback!;
+        const texts = { 'plan.md': 'prepare' };
+        request!.retain('Expand this review.');
+
+        feedback.handOff({
+          root: cwd,
+          tip: feedback.tip,
+          corrected: texts,
+          discovery: { texts, blockers: [], declined: [] },
+        });
+
+        return false;
+      });
+
+    vi.spyOn(github, 'readPublishedRefs').mockResolvedValue({
+      pullRequest: source.pullRequest,
+      baseCommit: base,
+    });
+
+    if (stage === 'checkout validation') {
+      const dispatch = binding.dispatchCheck;
+
+      vi.spyOn(binding, 'dispatchCheck').mockImplementation((...args) => {
+        const check = dispatch(...args);
+
+        return (
+          check &&
+          (async (signal, recovery) => {
+            const lost = await check(signal, recovery);
+
+            if (recovery) await next();
+
+            return lost;
+          })
+        );
+      });
+    }
+
+    const f = await growth({ hold: true });
+    t.onTestFinished(() => f.shutdown());
+    let receipt: TurnResult | undefined;
+
+    vi.spyOn(session, 'send').mockImplementation(async (prompt, input) => {
+      if (!initial && !prompt.startsWith(follow)) {
+        await writeFile(file, 'prepare');
+        await commit('prepare');
+        await h.request();
+
+        return send(prompt, input);
+      }
+
+      if (receipt) {
+        await write('successor handled');
+
+        return send(prompt, input);
+      }
+
+      if (!initial) {
+        await writeFile(file, 'expanded');
+        await commit('expanded');
+      }
+
+      const running = f.session.send(prompt, input);
+      await f.repeatCompaction(prompt);
+
+      if (stage !== 'checkout validation') await next();
+
+      await writeMarker(f.cwd, 'allow-interrupt');
+      await Promise.race([running, f.written('turn-2.json', t.signal)]);
+
+      if (f.starts().length > 1) await f.emit(turnFrame('turn-2'));
+
+      receipt = await running;
+
+      return receipt;
+    });
+
+    await c.feedback.observe(source);
+    await settled(h);
+    assert.equal(receipt?.status, 'interrupted', h.notices().join('\n'));
+    assert.equal(receipt.text, 'first answer');
+    assert.match(receipt.error ?? '', /pending \/review/);
+    assert.equal(receipt.inputUnsent, undefined);
+
+    if (!initial) assert.equal(receipt.familiarReportDelivery, 'consumed');
+
+    assert.equal(f.reloads().length, stage === 'checkout validation' ? 1 : 0);
+    assert.equal(f.starts().length, 1);
+    assert.equal(h.reviews.mock.calls.length, initial ? 1 : 2);
+
+    assert.ok(
+      (await saved()).items.some((item) =>
+        item.receipts.some(
+          (r) =>
+            r.disposition === 'blocked' && r.reason === 'successor handled',
+        ),
+      ),
+    );
+  },
+);
+
+test.for(['verified tip', 'checked correction'] as const)(
+  'compaction after publishing the %s resumes only replies and receipt',
+  async (stage, t) => {
+    const {
+      coordinator: c,
+      codex,
+      cwd,
+      source,
+      claim,
+      commit,
+    } = await setupFeedback(t);
+
+    await c.selectModel({ agent: 'codex', id: 'gpt-6.1-astra' });
+    await c.send('seed');
+    const { session } = codex.sessions.at(-1)!;
+    const { pullRequest } = source;
+    const base = pullRequest.commit;
+    const file = join(cwd, 'plan.md');
+    await writeFile(file, 'verified');
+    const tip = await commit('verified');
+
+    const batch = {
+      ...feedbackBatch(),
+      owner: c.snapshot.conversation!.id,
+      claim: claim.id,
+      pullRequest,
+      result: join(cwd, 'result.json'),
+    };
+
+    const checked = stage === 'checked correction';
+    const digest = createHash('sha256').update('corrected').digest('hex');
+
+    if (checked) await writeFile(file, 'corrected');
+
+    const continuation = {
+      argument: 'plan.md',
+      outcome: ['unique verification report'],
+      binding: { cwd, head: 'refs/heads/' + pullRequest.branch },
+      verification: { tip, base, batch },
+      ...(checked && { correctionDigests: { 'plan.md': digest } }),
+    };
+
+    let published = base;
+
+    vi.spyOn(github, 'readPublishedRefs').mockImplementation(async () => ({
+      pullRequest: { ...pullRequest, commit: published },
+      baseCommit: base,
+    }));
+
+    vi.spyOn(c.feedback, 'reviewBinding').mockReturnValue(batch);
+    const send = session.send.bind(session);
+    let restored: string | undefined;
+
+    vi.spyOn(session, 'send').mockImplementationOnce(async (prompt, input) => {
+      const result = await send(prompt, input);
+      published = checked ? await commit('final correction') : tip;
+      const context = await input!.recoverCompaction!().build();
+      restored = context?.text;
+      context?.written();
+
+      return result;
+    });
+
+    const delivery = c['delivery'];
+    delivery.parkReview(continuation);
+    await delivery['continueReview'](continuation);
+    assert.ok(restored);
+    assert.ok(restored.includes('already publishes ' + published));
+
+    assert.match(
+      restored,
+      /Do not push.*complete only the outstanding feedback replies and receipt/,
+    );
+
+    assert.ok(restored.includes(batch.result));
+    assert.ok(restored.includes(batch.packet));
+    assert.equal(restored.includes(digest), checked);
+
+    assert.doesNotMatch(
+      restored,
+      /unique verification report|ran out of usage/,
+    );
+
+    assert.ok(!('handoff' in continuation));
+  },
+);
+
+test('recovery preserves published partial corrections', async (t) => {
+  const { cwd, source, commit } = await setupFeedback(t);
+  const { pullRequest } = source;
+  const base = pullRequest.commit;
+  const batch = { ...feedbackBatch(), pullRequest };
+
+  const write = (path: string, text: string) =>
+    writeFile(join(cwd, path), text);
+
+  await write('a.ts', 'a');
+  await write('b.ts', 'b');
+  const tip = await commit('verified');
+  await write('a.ts', 'A');
+  const partial = await commit('first fix');
+  const checkout = { tip: partial, published: true, pendingCorrection: true };
+
+  const continuation = {
+    argument: 'a.ts b.ts',
+    outcome: ['verified'],
+    binding: { cwd, head: 'refs/heads/' + pullRequest.branch },
+    handoff: { kind: 'retry' as const, checkout },
+    verification: { tip, base, batch },
+    correctionDigests: {
+      'a.ts': createHash('sha256').update('A').digest('hex'),
+      'b.ts': createHash('sha256').update('B').digest('hex'),
+    },
+  };
+
+  const refs = vi.spyOn(github, 'readPublishedRefs').mockResolvedValue({
+    pullRequest: { ...pullRequest, commit: partial },
+    baseCommit: base,
+  });
+
+  const check = binding.dispatchCheck(continuation, cwd)!;
+  await write('b.ts', 'B');
+  assert.equal(await check(t.signal), undefined);
+
+  const fresh = binding.dispatchCheck(
+    { ...continuation, handoff: undefined },
+    cwd,
+  )!;
+
+  assert.match(
+    (await fresh(t.signal, {}))!,
+    /published pull request head changed/,
+  );
+
+  for (const state of ['partial', 'complete']) {
+    if (state === 'complete') await commit('second fix');
+
+    const recovery: ReviewRecovery = {};
+    assert.equal(await check(t.signal, recovery), undefined);
+
+    assert.match(
+      recovery.instruction!,
+      /Finish the remaining checked corrections.*Request a fresh/,
+    );
+
+    assert.doesNotMatch(
+      recovery.instruction!,
+      /complete only the outstanding|SHA-256/,
+    );
+  }
+
+  assert.deepEqual(continuation.handoff.checkout, {
+    tip: partial,
+    published: true,
+    pendingCorrection: true,
+  });
+
+  assert.equal(continuation.verification.batch.pullRequest.commit, base);
+  refs.mockResolvedValueOnce({ pullRequest, baseCommit: base });
+
+  assert.match(
+    (await check(t.signal, {}))!,
+    /published pull request head changed/,
+  );
+});
+
+test.for(['ordinary', 'repair'] as const)(
+  'a stalled %s turn yields to its admitted review',
+  async (kind, t) => {
+    const h = await setupRepair(t);
+    const { coordinator: c, codex } = h;
+    await c.selectModel({ agent: 'codex', id: 'gpt-6.1-astra' });
+    await c.send('seed');
+    const { session } = codex.sessions.at(-1)!;
+    const f = await growth({ hold: true });
+    t.onTestFinished(() => f.shutdown());
+    let result: TurnResult | undefined;
+
+    vi.spyOn(session, 'send').mockImplementationOnce(async (prompt, input) => {
+      const running = f.session.send(prompt, input);
+      await f.repeatCompaction(prompt);
+      await h.request();
+      await writeMarker(f.cwd, 'allow-interrupt');
+      await Promise.race([running, f.written('turn-2.json', t.signal)]);
+
+      if (f.starts().length > 1) await f.emit(turnFrame('turn-2'));
+
+      result = await running;
+
+      return result;
+    });
+
+    if (kind === 'repair') h.observe();
+    else await c.send('work');
+
+    await settled(h);
+    assert.equal(result?.status, 'interrupted', h.notices().join('\n'));
+    assert.equal(result.inputUnsent, undefined);
+    assert.equal(f.starts().length, 1);
+    assert.equal(f.reloads().length, 0);
+    assert.equal(h.rounds.length, 1);
+  },
+);

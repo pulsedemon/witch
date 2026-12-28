@@ -161,6 +161,7 @@ export class Coordinator {
   });
   private readonly pullRequestHost = {
     record: () => this.record,
+    save: () => this.save(),
     coordination: () => this.coordination,
     ready: () => this.delivery.automaticTurnReady(),
     queued: () => !!this.snapshot.queue.length,
@@ -177,12 +178,11 @@ export class Coordinator {
       this.pullRequestHost.ready() &&
       !this.delivery.answerReady() &&
       !this.repair.turnReady(),
-    save: () => this.save(),
     run: (batch) => this.turns.handleFeedback(batch),
   });
   readonly repair = new PullRequestRepair({
     ...this.pullRequestHost,
-    run: (repair, refused) => this.turns.repairPullRequest(repair, refused),
+    run: (...args) => this.turns.repairPullRequest(...args),
   });
   readonly merges = new MergeContinuation({
     ...this.pullRequestHost,
@@ -309,7 +309,7 @@ export class Coordinator {
           );
 
         return launches.request(record.cwd, message, authority, (...report) =>
-          this.delivery.familiarReport(record, ...report, 'Familiar report'),
+          this.delivery.familiarReport(record, ...report),
         );
       };
     }
@@ -345,6 +345,7 @@ export class Coordinator {
         holdDelivery: () => this.holdPromptDelivery(),
         addAnswerUsage: (...usage) => this.store.addAnswerUsage(...usage),
         warningStateRoot: directories.staging,
+        familiarReport: (...report) => this.delivery.familiarReport(...report),
       },
       this.catalog,
       this.accountUsage,
@@ -526,6 +527,7 @@ export class Coordinator {
 
       try {
         await recoverHandoff(files);
+        await this.repair.captureOpening(files.record);
         items = await files.items();
 
         if ('id' in target) await workspace.repairWorktree();
@@ -754,6 +756,7 @@ export class Coordinator {
       (this.fileReviews.busy ||
         this.delivery.pausedReport ||
         !!this.familiarLaunches?.running ||
+        (this.snapshot.phase === 'idle' && this.link.ownedFamiliars.running) ||
         (this.snapshot.phase === 'running' && this.turns.turnOpen));
 
     if (
@@ -776,7 +779,7 @@ export class Coordinator {
                 this.stopCurrent(this.fileReviews.prepareStop({}, true)),
               reviewing: this.fileReviews.active,
               settling: this.link.settlement.reached(this.task),
-              release: this.holdPromptDelivery(),
+              release: this.link.handingOff(this.holdPromptDelivery()),
               ready: () => this.released(selection),
               resume: () =>
                 !this.delivery.automaticHeld && !this.snapshot.queue.length,
@@ -800,10 +803,7 @@ export class Coordinator {
     }
   }
 
-  private released(
-    pending?: ModelSelection,
-    interrupt?: () => boolean,
-  ): Promise<boolean> {
+  private released(pending?: ModelSelection, wake?: () => boolean) {
     return this.runtimes.released(
       pending,
       this.task,
@@ -811,7 +811,7 @@ export class Coordinator {
       this.delivery.drained,
       () => !pending || this.link.modelReady(pending),
       this.unchanged(),
-      interrupt && (() => this.link.switchWork && interrupt()),
+      wake && (() => this.link.switchWork && wake()),
     );
   }
 
@@ -928,7 +928,7 @@ export class Coordinator {
       this.publish({
         requests: this.snapshot.requests.filter((request) => request.id !== id),
       });
-    else this.link.session?.respond(id, response);
+    else this.link.respond(id, response);
 
     // forwarded approvals can include questions the user was never shown.
     if (kind !== 'approval' && questions && response.decision === 'accept') {
@@ -1114,6 +1114,7 @@ export class Coordinator {
           quiescing,
           this.fileReviews.close(new NativeStop(stop)),
           this.familiarLaunches?.close(stop.deadline),
+          this.link.stopOwnedFamiliars(quiescing, stop.deadline),
         ];
 
         // a failed interrupt can leave the source turn waiting for its session to close.
@@ -1189,7 +1190,7 @@ export class Coordinator {
     return run;
   }
 
-  private save = (): Promise<void> => this.files!.save(this.current());
+  private save = (retry?: boolean) => this.files!.save(this.current(), retry);
 
   private persist = (operation: Promise<void>): void =>
     void operation.catch((error: unknown) => this.enterError(error));
