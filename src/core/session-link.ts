@@ -561,29 +561,29 @@ export class SessionLink {
     );
   }
 
-  /** a brew can register a familiar or come to owe its exit until admission closes, even before it is listed; one the summary turn starts is the switch's to interrupt. */
+  /** a brew can register a familiar or owe its exit until admission closes, even unlisted; a held carrier owes none, and the summary turn's familiars are the switch's to interrupt. */
   private drainPending(): boolean {
-    const state = this.host.snapshot();
-    const session = this.session;
+    const { backgroundCommands, subagents, exitingFamiliars } =
+      this.host.snapshot();
 
-    if (
-      session &&
-      !session.closed &&
-      (session.switchBlocked ||
-        state.backgroundCommands.some((command) => command.awaitingExit))
-    )
-      return true;
+    const owed = ({ awaitingExit, carrier, familiars }: BackgroundCommand) =>
+      awaitingExit && !(carrier && familiars?.every(this.keepsFamiliar));
 
     const carried = new Set(
-      state.backgroundCommands.flatMap((command) => command.familiars ?? []),
+      backgroundCommands.flatMap((command) => command.familiars ?? []),
     );
 
-    return state.subagents.some(
-      (item) =>
-        (carried.has(item.id) || this.ownedFamiliars.owns(item.id)) &&
-        (item.status === 'running' || !!state.exitingFamiliars?.has(item.id)) &&
-        !(item.planReview && item.reviewDigests) &&
-        !this.keepsFamiliar(item.id),
+    return (
+      (!!this.connected &&
+        !this.connected.closed &&
+        (this.connected.switchBlocked || backgroundCommands.some(owed))) ||
+      subagents.some(
+        (item) =>
+          (carried.has(item.id) || this.ownedFamiliars.owns(item.id)) &&
+          (item.status === 'running' || !!exitingFamiliars?.has(item.id)) &&
+          !(item.planReview && item.reviewDigests) &&
+          !this.keepsFamiliar(item.id),
+      )
     );
   }
 

@@ -313,6 +313,41 @@ test('a listed command that only launched the familiar does not hold a cross-run
   assert.deepEqual(coordinator.snapshot.backgroundCommands, []);
 });
 
+test('a listed command that only launched the familiar and comes to owe its exit at the interrupt does not hold the switch', async (t) => {
+  const f = await delegated(t);
+  const { coordinator, source } = f;
+  await listed(f, true);
+  const interrupt = source.session.interrupt.bind(source.session);
+
+  // claude drops a launch-only brew from its list without an exit as the turn stops
+  source.session.interrupt = async (options) => {
+    source.options.onEvent({
+      type: 'command',
+      command: {
+        id: 'launch',
+        description: 'witch --familiar-detach',
+        status: 'running',
+        startedAt: 1,
+        familiars: [f.run.subagent.id],
+        carrier: true,
+        awaitingExit: true,
+      },
+    });
+
+    await interrupt(options);
+  };
+
+  await within(
+    coordinator.selectModel({ agent: 'b', id: 'b-model' }),
+    3000,
+    'the switch past the held carrier',
+  );
+
+  await f.sending;
+  assert.equal(f.switched(), true);
+  assert.equal(f.row()?.status, 'running');
+});
+
 test('a listed command that launched the familiar beside other work holds a cross-runtime choice', async (t) => {
   const f = await delegated(t);
   const { coordinator, source } = f;
