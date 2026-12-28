@@ -41,6 +41,8 @@ export interface Turn {
   initialReportDelivery?: ReportDelivery;
   /** keep native idle from settling the turn before the steered command's reply is queued. */
   held: boolean;
+  /** the turn owns a steered shell reply through native settlement, even after the queue hold lifts. */
+  shellReply?: true;
   /** native idle can precede delivery of input this turn already accepted. */
   idle: boolean;
   answer?: string;

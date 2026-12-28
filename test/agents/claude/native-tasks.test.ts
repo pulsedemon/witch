@@ -10,13 +10,17 @@ import { background, result, state } from '../../fixtures/claude-background.js';
 import { within } from '../../fixtures/within.js';
 
 function shellCommands() {
+  const stopTask = vi
+    .fn<(id: string) => Promise<void>>()
+    .mockResolvedValue(undefined);
+
   const events: AgentEvent[] = [];
 
   const commands = new ClaudeCommands(
     {
       getTaskOutput: async () => ({ output: '' }),
       backgroundTasks: async () => true,
-      stopTask: async () => {},
+      stopTask,
     },
     undefined,
     () => 'session',
@@ -31,8 +35,123 @@ function shellCommands() {
       ...fields,
     } as SDKMessage);
 
-  return { commands, events, receive };
+  return { commands, events, receive, stopTask };
 }
+
+test('a switch keeps a listed brew open for a native failure buffered behind shutdown', async () => {
+  const { commands, receive, events, stopTask } = shellCommands();
+
+  receive({
+    subtype: 'background_tasks_changed',
+    tasks: [
+      {
+        task_id: 'review',
+        run_id: '2',
+        task_type: 'local_bash',
+        description: 'build',
+      },
+    ],
+  });
+
+  const command = events.find((e) => e.type === 'command')!.command;
+  assert.equal(commands.blocksSwitch, false);
+
+  commands.switching = (id, startedAt) =>
+    id === command.id && startedAt === command.startedAt;
+
+  await commands.close();
+  assert.deepEqual(stopTask.mock.calls, [['review']]);
+
+  receive({
+    subtype: 'task_updated',
+    task_id: 'review',
+    run_id: '2',
+    patch: { status: 'failed', error: 'build failed' },
+  });
+
+  assert.deepEqual(
+    events
+      .filter((e) => e.type === 'command')
+      .map((e) => [e.command.status, e.command.error]),
+    [
+      ['running', undefined],
+      ['failed', 'build failed'],
+    ],
+  );
+});
+
+test('a switch stops a brew first listed while the earlier stop requests are pending', async () => {
+  const { commands, receive, stopTask } = shellCommands();
+
+  const listed = (...ids: string[]) =>
+    receive({
+      subtype: 'background_tasks_changed',
+      tasks: ids.map((id) => ({
+        task_id: id,
+        run_id: '2',
+        task_type: 'local_bash',
+        description: id,
+      })),
+    });
+
+  listed('build');
+  commands.switching = () => true;
+
+  stopTask.mockImplementationOnce(async () => {
+    listed('build', 'watch');
+  });
+
+  await commands.close();
+  assert.deepEqual(stopTask.mock.calls, [['build'], ['watch']]);
+});
+
+test('a stop refused after the switching brew ended keeps the switch going', async () => {
+  const { commands, receive, stopTask } = shellCommands();
+
+  receive({
+    subtype: 'background_tasks_changed',
+    tasks: [
+      {
+        task_id: 'build',
+        run_id: '2',
+        task_type: 'local_bash',
+        description: 'build',
+      },
+    ],
+  });
+
+  const tracked = new Set(['build']);
+  commands.switching = (id) => tracked.has(id);
+
+  stopTask.mockImplementationOnce(async () => {
+    tracked.delete('build');
+
+    throw new Error('task already finished');
+  });
+
+  await commands.close();
+});
+
+test('a query the interrupt already closed gets no stop requests', async () => {
+  const { commands, receive, stopTask } = shellCommands();
+
+  receive({
+    subtype: 'background_tasks_changed',
+    tasks: [
+      {
+        task_id: 'build',
+        run_id: '2',
+        task_type: 'local_bash',
+        description: 'build',
+      },
+    ],
+  });
+
+  commands.switching = () => true;
+  stopTask.mockRejectedValue(new Error('query closed'));
+  await commands.close(false);
+  assert.equal(stopTask.mock.calls.length, 0);
+});
 
 for (const order of ['before', 'after', 'missing after']) {
   test(`brew exit notification ${order} list removal`, () => {

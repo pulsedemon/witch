@@ -657,6 +657,11 @@ export class TurnRunner {
       const pendingHandoff =
         !answer && handoff?.to === conversation.agent ? handoff : undefined;
 
+      const interruptedPlans =
+        kind === 'turn' && !silent && !reviewPrompt
+          ? conversation.interruptedPlans
+          : undefined;
+
       const readCoordination = () => this.coordination?.context(scope.project);
       const initial = await readCoordination();
 
@@ -678,6 +683,7 @@ export class TurnRunner {
           reference: conversation.sessions[conversation.agent]!,
           forceContext: !!resent,
           pendingHandoff: !resent && hadSummary ? undefined : pendingHandoff,
+          interruptedPlans,
           coordination: resent ? resent.coordination : initial,
           pendingContext: resent ? undefined : pendingContext,
           reviewPrompt,
@@ -809,6 +815,7 @@ export class TurnRunner {
       let steering: Promise<void> | undefined;
       let sentContext: readonly string[] | undefined;
       let inputSent = false;
+      let sentPlans: typeof interruptedPlans;
       let announced = false;
       const selected = conversation.sessions[activity.agent]?.nextTurnChoice;
       const choice = answer || kind === 'handoff' ? undefined : selected;
@@ -1098,6 +1105,8 @@ export class TurnRunner {
                 ...(typed && { typed }),
               });
 
+              sentPlans = interruptedPlans;
+
               if (command === undefined) inputSent = true;
 
               watch = watchClaimPolicy(
@@ -1201,6 +1210,8 @@ export class TurnRunner {
       // an unread reply to a command stays sent, so only the context receipt gives its context back
       if (result.inputUnsent || result.contextUnread)
         this.retain(conversation.id, sentContext);
+      else if (sentPlans && conversation.interruptedPlans === sentPlans)
+        delete conversation.interruptedPlans;
 
       this.retain(conversation.id, result.unreadContext);
 

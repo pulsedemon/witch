@@ -193,7 +193,6 @@ export class CodexSession implements AgentSession {
   usage: Usage = {};
   initialUsage?: Promise<void>;
   closed = false;
-  /** a turn ends at its own `turn/completed`, which no familiar holds back. */
   readonly replied = false;
   private reviewed?: ReviewTurn;
   private turn?: Turn;
@@ -215,7 +214,7 @@ export class CodexSession implements AgentSession {
   private native: CodexSelection = { model: '' };
   private manualWindowPending = false;
   private readonly malformed = new Set<string>();
-  private readonly commands: CodexCommands;
+  readonly commands: CodexCommands;
   private readonly familiars: CodexFamiliars;
   private spellIndex: { name: string; path: string }[] = [];
   private castIndex = new Map<string, string>();
@@ -416,10 +415,7 @@ export class CodexSession implements AgentSession {
     );
   }
 
-  /**
-   * Codex can't clear its thread's effort, so `null` only stops requesting one. during an eligible turn the choice
-   * reaches the turn's next model request, then the thread's settings for later turns; a refusal changes neither.
-   */
+  /** Codex can't clear its thread's effort, so `null` only stops requesting one. */
   async selectModel(
     model: string,
     effort?: string | null,
@@ -582,12 +578,12 @@ export class CodexSession implements AgentSession {
     return this.turn?.command !== undefined;
   }
 
-  get backgroundActive(): boolean {
-    return this.commands.active || this.familiars.active;
+  get switchBlocked(): boolean {
+    return this.commands.blocksSwitch || this.familiars.active;
   }
 
-  unownedBackgroundActive(): boolean {
-    return this.commands.unownedActive || this.familiars.active;
+  get backgroundActive(): boolean {
+    return this.commands.active || this.familiars.active;
   }
 
   /** whether the session still runs the turn and takes requests for it. */
@@ -868,9 +864,8 @@ export class CodexSession implements AgentSession {
       this.reportStopTimeout();
       this.commands.failPendingVerifications();
     } finally {
-      void this.commands.stop();
-
-      if (await this.rpc.close(options)) this.reportStopTimeout();
+      if (await this.commands.closeStream(this.rpc, options))
+        this.reportStopTimeout();
 
       await this.options.onProcess(undefined);
     }

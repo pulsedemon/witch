@@ -751,6 +751,7 @@ export async function launch(
     stdout: () => stdout,
     forwarded,
     updates,
+    reviewInputs: () => familiar?.subagent.reviewInputs,
     status: () => familiar?.subagent.status,
     pending: pending.promise,
     release: release.resolve,

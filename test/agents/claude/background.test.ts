@@ -51,6 +51,8 @@ async function commandReply(f: Awaited<ReturnType<typeof background>>) {
     summary: 'Complete',
   });
 
+  assert.equal(f.session.switchBlocked, true);
+
   return { uuid, record };
 }
 
