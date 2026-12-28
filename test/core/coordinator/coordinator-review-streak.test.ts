@@ -6,6 +6,7 @@ import { test, vi } from 'vitest';
 import { callControl } from '../../../src/persistence/control.js';
 import { deferredInstruction } from '../../../src/core/review/review-continuation.js';
 import type { ReviewedTargets } from '../../../src/core/review/review-files.js';
+import { file, json, merge, review } from '../../fixtures/conflict-review.js';
 import { when } from '../../fixtures/coordinator.js';
 import { reply, setup } from '../../fixtures/feedback-reviews.js';
 import {
@@ -38,7 +39,7 @@ const stopRead: ReviewedTargets = {
 };
 
 const limit =
-  /\n\n3 \/review requests for this (branch|repair) have stopped on blockers with no settled review between them, so Witch ends the review loop here\. [^\n]* push without another review[.:]/;
+  /Witch ends the review loop here\. [^\n]* push without another review[.:]/;
 
 /** scripts one single-round review per entry of `ends`, each requested by the turn before it, counting from the reviews and continuations already run. */
 function script({ h, binding }: Requesting, ends: End[]) {
@@ -125,7 +126,7 @@ async function reviews(
   return { ...r, limits: await ended() };
 }
 
-test("the third blocker stop in a row carries the push instruction in Witch's own instruction, and a fourth request starts a fresh count", async (t) => {
+test("the third blocker stop in a row carries the push instruction in Witch's own instruction, and a fourth request starts a fresh count whose stop gives the resume notice", async (t) => {
   const { h, limits } = await reviews(
     t,
     ['blocked', 'blocked', 'blocked', 'blocked'],
@@ -147,7 +148,7 @@ test("the third blocker stop in a row carries the push instruction in Witch's ow
 
   assert.match(
     third!.prompt,
-    / for this branch have stopped [^\n]*Before editing, verify and preserve [^\n]*raw checkout bytes, including uncommitted corrections[^\n]*CRLF comparison[^\n]*Fix each blocker[^\n]*final outgoing change differs from it only by those fixes\./,
+    /\n\n3 \/review requests have stopped on blockers with no settled review between them, so Witch ends the review loop here\. Before editing, verify and preserve [^\n]*raw checkout bytes, including uncommitted corrections[^\n]*CRLF comparison[^\n]*Fix each blocker[^\n]*final outgoing change differs from it only by those fixes\./,
   );
 
   assert.match(
@@ -177,6 +178,16 @@ test("the third blocker stop in a row carries the push instruction in Witch's ow
   assert.deepEqual(reviewedDigests(third!.prompt, 'checkout'), {
     'plan.md': sha256(reviewed),
   });
+
+  // only the fourth stop is short of the limit with no review pending
+  assert.deepEqual(
+    h
+      .notices()
+      .filter((text) => text.startsWith('Review stopped on blockers.')),
+    [
+      'Review stopped on blockers. No further /review is pending. If work remains and the follow-up gave no next step, ask Witch to resume from the blocker report.',
+    ],
+  );
 });
 
 test('a blocker stop with no fewer blockers than the stop before it tells the continuation to step back from per-blocker fixes', async (t) => {
@@ -211,7 +222,7 @@ test('the stop that reaches the limit with no fewer blockers than the stop befor
   assert.deepEqual(limits, [false, false, true]);
 
   const end =
-    "\n\n3 /review requests for this branch have stopped on blockers with no settled review between them, so Witch ends the review loop here. This review stopped on 4 blockers, no fewer than the 2 Witch counted at the previous blocker stop of this review loop. Under the push review rule's exception for a loop Witch ends, decline each outstanding blocker from this review instead of fixing it, as listed in the attached report or the reports directory it names. The reviewer reports in that directory carry each finding's blocking flag and, when verification ran, its verdicts. Together with the declines the review's correction turns recorded in their replies, they tell this review's outstanding blockers from its other findings. Make no edit. Where the task authorizes a commit, commit any target edits this review left uncommitted, or keep the existing commit when it already holds the targets as this review read them. Where it authorizes a push, push without another review: that push needs no settled outcome, but the push review rule applies to it as if this review's last round had settled the review, with the reviewed target digests below and the staged commit below when one is named, its exact-change spell requirements included. Any change that round did not read, such as one a queued prompt made or the removal of a target it read, needs a fresh review in the mode that rule selects before pushing. Report each blocker you decline in your reply, and name it in the pull request description where the task authorizes updating that description. Keep those blockers out of this task's work, exempt from in-place fixes under the cleanup, audit and bug rules and from a refactor under your rule on repeated review findings even when they share a design cause, and track each one that verifies against current code only as your follow-up rules direct, their destinations and filing authority included: where they have you file, match an existing open or closed issue or file one, and link it where you report that blocker.";
+    "\n\n3 /review requests have stopped on blockers with no settled review between them, so Witch ends the review loop here. This review stopped on 4 blockers, no fewer than the 2 Witch counted at the previous blocker stop of this review loop. Under the push review rule's exception for a loop Witch ends, decline each outstanding blocker from this review instead of fixing it, as listed in the attached report or the reports directory it names. The reviewer reports in that directory carry each finding's blocking flag and, when verification ran, its verdicts. Together with the declines the review's correction turns recorded in their replies, they tell this review's outstanding blockers from its other findings. Make no edit. Where the task authorizes a commit, commit any target edits this review left uncommitted, or keep the existing commit when it already holds the targets as this review read them. Where it authorizes a push, push without another review: that push needs no settled outcome, but the push review rule applies to it as if this review's last round had settled the review, with the reviewed target digests below and the staged commit below when one is named, its exact-change spell requirements included. Any change that round did not read, such as one a queued prompt made or the removal of a target it read, needs a fresh review in the mode that rule selects before pushing. Report each blocker you decline in your reply, and name it in the pull request description where the task authorizes updating that description. Keep those blockers out of this task's work, exempt from in-place fixes under the cleanup, audit and bug rules and from a refactor under your rule on repeated review findings even when they share a design cause, and track each one that verifies against current code only as your follow-up rules direct, their destinations and filing authority included: where they have you file, match an existing open or closed issue or file one, and link it where you report that blocker.";
 
   const digests = { 'plan.md': sha256(await readFile(join(h.cwd, 'plan.md'))) };
 
@@ -224,9 +235,9 @@ test('the stop that reaches the limit with no fewer blockers than the stop befor
 test('a stalled loop end after verification carries the digests of the targets its verification read', async (t) => {
   const { h, binding, gate } = await requesting(t, 'plan.md');
 
-  // each discovery reports one blocker that both of its verifiers leave unresolved, so every stop counts 1
+  // each discovery reports one blocker. the first correction leaves it unapplied and both verifiers of the second leave it unresolved, so each stop counts 1
   h.state.outcome = (round, { runtime }) =>
-    round % 2
+    round < 3
       ? runtime === 'claude'
         ? { findings: [{ line: 5, blocking: true }] }
         : {}
@@ -240,28 +251,23 @@ test('a stalled loop end after verification carries the digests of the targets i
           ],
         };
 
-  h.corrections.push(
-    () => h.setLines({ 5: 'first fix' }),
-    () => h.setLines({ 5: 'second fix' }),
-    () => h.setLines({ 5: 'third fix' }),
-  );
-
+  h.corrections[1] = () => h.setLines({ 5: 'the fix' });
   const correct = h.claude.onSend;
 
   h.claude.onSend = async (prompt) => {
-    if (prompt.startsWith(follow) && h.rounds.length < 6)
+    if (prompt.startsWith(follow) && h.rounds.length === 1)
       await callControl(binding, { kind: 'review', files: 'plan.md' });
     else await correct?.(prompt);
   };
 
   gate.open();
-  await when(h.coordinator, () => followUps(h).length === 3);
+  await when(h.coordinator, () => followUps(h).length === 2);
   await settled(h);
-  assert.equal(h.rounds.length, 6);
+  assert.equal(h.rounds.length, 3);
   const plan = await readFile(join(h.cwd, 'plan.md'));
-  // the third discovery read the second fix, so only what verification read matches
-  assert.match(plan.toString(), /third fix/);
-  const { prompt } = followUps(h)[2]!;
+  // the second discovery read the plan before the fix, so only what verification read matches
+  assert.match(plan.toString(), /the fix/);
+  const { prompt } = followUps(h)[1]!;
 
   assert.match(
     prompt,
@@ -276,9 +282,9 @@ test('a stalled loop end after verification carries the digests of the targets i
 test('a verification stop counts a numbered blocker both reviewers leave unresolved once and each new blocker, but not a resolved one', async (t) => {
   const { h, binding, gate } = await requesting(t, 'plan.md');
 
-  // the first review's verifiers leave its one discovery blocker unresolved. the second review's discovery reports two: its verifiers resolve the first, leave the second unresolved and report a new one each
+  // the first review's correction leaves its one discovery blocker unapplied. the second review's discovery reports two: its verifiers resolve the first, leave the second unresolved and report a new one each
   h.state.outcome = (round, { runtime }) => {
-    if (round % 2)
+    if (round < 3)
       return runtime === 'claude'
         ? {
             findings: (round === 1 ? [5] : [5, 6]).map((line) => ({
@@ -287,17 +293,6 @@ test('a verification stop counts a numbered blocker both reviewers leave unresol
             })),
           }
         : {};
-
-    if (round === 2)
-      return {
-        verdicts: [
-          {
-            blocker: 1,
-            verdict: 'blocking',
-            evidence: 'line 5 is still wrong',
-          },
-        ],
-      };
 
     return {
       verdicts: [
@@ -312,18 +307,11 @@ test('a verification stop counts a numbered blocker both reviewers leave unresol
     };
   };
 
-  h.corrections.push(
-    () => h.setLines({ 5: 'first fix' }),
-    () => h.setLines({ 5: 'second fix', 6: 'second fix' }),
-  );
-
+  h.corrections[1] = () => h.setLines({ 5: 'a fix', 6: 'a fix' });
   const correct = h.claude.onSend;
 
   h.claude.onSend = async (prompt) => {
-    if (prompt.startsWith(follow))
-      assert.equal(h.notice('Review stopped on blockers.'), undefined);
-
-    if (prompt.startsWith(follow) && h.rounds.length === 2)
+    if (prompt.startsWith(follow) && h.rounds.length === 1)
       await callControl(binding, { kind: 'review', files: 'plan.md' });
     else await correct?.(prompt);
   };
@@ -332,32 +320,11 @@ test('a verification stop counts a numbered blocker both reviewers leave unresol
   await when(h.coordinator, () => followUps(h).length === 2);
   await settled(h);
   const [first, second] = followUps(h);
-  assert.equal(h.rounds.length, 4);
+  assert.equal(h.rounds.length, 3);
 
-  for (const { prompt } of [first!, second!]) {
-    assert.match(
-      prompt,
-      /This review stopped on blockers and authorizes no push/,
-    );
-
-    assert.match(
-      prompt,
-      /reply format and ban on starting a review no longer apply/,
-    );
-
-    assert.match(
-      prompt,
-      /verify and commit any fixes, then apply the push review rule to the resulting change\. If that rule requires a \/review, end the turn once Witch admits it\./,
-    );
-  }
-
-  assert.deepEqual(
-    h
-      .notices()
-      .filter((text) => text.startsWith('Review stopped on blockers.')),
-    [
-      'Review stopped on blockers. No further /review is pending. If work remains and the follow-up gave no next step, ask Witch to resume from the blocker report.',
-    ],
+  assert.match(
+    first!.prompt,
+    /This review stopped on blockers and authorizes no push/,
   );
 
   assert.doesNotMatch(
@@ -367,7 +334,15 @@ test('a verification stop counts a numbered blocker both reviewers leave unresol
 
   assert.match(
     second!.prompt,
-    /\n\nThis review stopped on 3 blockers, no fewer than the 1 Witch counted at the previous blocker stop of this review loop\. /,
+    /\n\nThis \/review stopped on blockers, so Witch ends the review loop here\. This review stopped on 3 blockers, no fewer than the 1 Witch counted at the previous blocker stop of this review loop\. /,
+  );
+
+  // the first stop had a review pending and the second ended the loop
+  assert.deepEqual(
+    h
+      .notices()
+      .filter((text) => text.startsWith('Review stopped on blockers.')),
+    [],
   );
 });
 
@@ -418,7 +393,7 @@ test('blocker stops of reviews in a feedback batch are not counted', async (t) =
   const continuations: string[] = [];
 
   vi.spyOn(x.c, 'review').mockImplementation((_argument, request) => {
-    request?.blockerStop?.(1, stopRead);
+    request?.blockerStop?.(1, stopRead, false);
 
     return Promise.resolve(false);
   });
@@ -477,7 +452,7 @@ test.for(['conflict', 'check'] as const)(
     else
       vi.spyOn(s.x.coordinator, 'review').mockImplementation(
         (_argument, request) => {
-          request?.blockerStop?.(1, stopRead);
+          request?.blockerStop?.(1, stopRead, false);
 
           return Promise.resolve(false);
         },
@@ -548,13 +523,75 @@ test.for(['conflict', 'check'] as const)(
   },
 );
 
+test("a base-merge push's repair review reaches the limit at its third verification stop", async (t) => {
+  const m = await merge(t, '1 + 1');
+  const { s } = m;
+
+  const pullRequest = s.pullRequest({
+    commit: m.published,
+    base: 'base',
+    mergeable: 'MERGEABLE',
+  });
+
+  s.c.repair.setLive({
+    onBase: async (_, commit) => commit === m.base,
+    readPullRequestByUrl: async () => pullRequest,
+    refreshPullRequest: () => {},
+  });
+
+  const blocker = {
+    file,
+    line: 7,
+    blocking: true,
+    summary: 'the merge introduced division by zero',
+    correction: 'keep the base divisor',
+  };
+
+  const reason = 'the base already divided by zero';
+  const prompts: string[] = [];
+
+  for (let stop = 0; stop < 3; stop++) {
+    // the fixture reads the first continuation in the agent's input log
+    s.x.a.inputs.length = 0;
+
+    const { prompt, result } = await review(
+      { ...m, prefix: 'Work' },
+      (_, round) =>
+        round === 1
+          ? { findings: [blocker] }
+          : {
+              findings: [],
+              verdicts: [
+                {
+                  blocker: 1,
+                  verdict: 'blocking',
+                  evidence: 'the base divisor was two',
+                },
+              ],
+            },
+      { reply: json({ declined: [{ blocker: 1, reason }], screened: {} }) },
+    );
+
+    assert.match(result, /verification found unresolved or new blockers/);
+    prompts.push(prompt);
+  }
+
+  assert.deepEqual(
+    prompts.map((prompt) => limit.test(prompt)),
+    [false, false, true],
+  );
+
+  assert.match(prompts[1]!, /a numbered discovery blocker counts once/);
+  assert.match(prompts[2]!, /3 \/review requests have stopped on blockers/);
+});
+
 test("blocker stops of a blocked-merge repair's reviews are not counted, since it pushes only its merges", async (t) => {
   const s = await repairSetup(t);
   const continuations: string[] = [];
 
   vi.spyOn(s.x.coordinator, 'review').mockImplementation(
     (_argument, request) => {
-      request?.blockerStop?.(1, stopRead);
+      request?.blockerStop?.(1, stopRead, false);
 
       return Promise.resolve(false);
     },

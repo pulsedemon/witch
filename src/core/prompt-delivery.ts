@@ -533,6 +533,7 @@ export class PromptDelivery {
         result.settled,
         result.blockers,
         repair,
+        continuation.verifiedStop,
       );
 
       if (limit) continuation.limit = true;

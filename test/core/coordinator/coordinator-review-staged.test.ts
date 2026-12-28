@@ -322,9 +322,7 @@ test('a correction that edits a file outside the targets stops its review withou
   // the third stop is the one that edits caller.ts, so a count would end the loop there and a reset would defer it past the fourth
   assert.deepEqual(
     continuations.map(({ prompt }) =>
-      /3 \/review requests for this branch have stopped on blockers/.test(
-        prompt,
-      ),
+      prompt.includes('Witch ends the review loop here'),
     ),
     [false, false, false, true],
   );

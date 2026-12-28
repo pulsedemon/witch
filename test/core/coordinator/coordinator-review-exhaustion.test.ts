@@ -299,7 +299,7 @@ test.for([
     let count = 0;
 
     vi.spyOn(h.coordinator, 'review').mockImplementation(async (_, request) => {
-      request!.blockerStop!(1, { source: 'checkout', digests: {} });
+      request!.blockerStop!(1, { source: 'checkout', digests: {} }, false);
       request!.retain(`Review ${++count}`);
 
       if (moment === 'before compaction' && count === 3)
