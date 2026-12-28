@@ -336,8 +336,8 @@ export async function runWitch(
   const build =
     buildFile && loadedBuild ? watchBuild(buildFile, loadedBuild) : undefined;
 
-  const screen = new Screen(process.stdout);
-  const stdin = new MouseInput(process.stdin);
+  const stdin = new MouseInput(process.stdin, process.stdout);
+  const screen = new Screen(process.stdout, stdin);
   // output can scroll another link under the pointer before the release, so a click opens the one it pressed
   let pressed: string | undefined;
 
@@ -395,6 +395,7 @@ export async function runWitch(
       onRestart={restart}
       initialPrompt={prompt || undefined}
       graphics={graphics}
+      screen={screen}
       copy={(text, copied) => {
         const child = execFile('/usr/bin/pbcopy', (error) => {
           if (error) warn(error);
@@ -419,6 +420,7 @@ export async function runWitch(
     },
   );
 
+  screen.locate();
   // Screen forgets every cell on a resize, and Ink skips the rows a wider or taller frame keeps, so their links would lose
   // their targets. clearing first, ahead of Ink's own listener, makes the resized frame a full one
   process.stdout.prependListener('resize', () => application.clear());

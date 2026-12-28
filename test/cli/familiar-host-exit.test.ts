@@ -169,9 +169,11 @@ for (const runtime of ['claude', 'opencode'] as const)
 
     // the held first update carries the review digests, sent before the native run starts
     await witch.held('familiar-update', t.signal);
+    // a macOS directory watch can miss the pid write while the watch starts up.
+    await writeFile(started, '', { flag: 'a' });
 
     const read = async () => {
-      const text = await readFile(started, 'utf8').catch(() => '');
+      const text = await readFile(started, 'utf8');
 
       try {
         return runtime === 'claude'
@@ -182,7 +184,7 @@ for (const runtime of ['claude', 'opencode'] as const)
       }
     };
 
-    await written(review.checkout, async () => !!(await read()), t.signal);
+    await written(started, async () => !!(await read()), t.signal);
     const pid = (await read())!;
     const native = await identifyProcess(pid);
     assert.ok(native);
