@@ -14,6 +14,7 @@ const base: ReviewContinuation = {
 const stall = { blockers: 2, previous: 1 };
 const repository = { cwd: '/repo', head: 'refs/heads/fix/a' };
 const directory = { cwd: '/notes' };
+const detached = { cwd: '/repo', head: 'a'.repeat(40) };
 
 const publication =
   /push without another review|pull request|Commit only|Where the task authorizes/;
@@ -62,6 +63,30 @@ test('the digests of a loop end outside Git carry no push check or fresh review 
     );
 
     assert.doesNotMatch(instruction, /fresh review|outgoing Git blobs/);
+
+    assert.equal(
+      /Leave a target untouched when its bytes do not match the digests below, and report the blockers it carries as unresolved\./.test(
+        instruction,
+      ),
+      !('stalled' in extra),
+    );
+  }
+});
+
+test('the loop end of a detached HEAD names the directory its stops were counted for, and still directs a commit and a push where authorized', () => {
+  for (const extra of [{}, { stalled: stall }]) {
+    const instruction = continuationInstruction(
+      { ...base, ...extra, binding: detached },
+      { pending: false },
+    );
+
+    assert.match(instruction, /3 \/review requests for this directory have/);
+    assert.doesNotMatch(instruction, /this branch|outside a Git work tree/);
+
+    assert.match(
+      instruction,
+      /Where the task authorizes a commit|Commit only where/,
+    );
   }
 });
 
@@ -73,7 +98,7 @@ test('the loop end of a repository resumes the original task, so a commit, a pus
 
   assert.match(
     instruction,
-    /Commit only where the original task authorizes a commit, and push only where it authorizes a push\./,
+    /Commit only where the original task authorizes a commit\. Push only where it authorizes a push, and then only the changes the last round reviewed[^\n]* Before that push, verify coverage of the preserved version/,
   );
 
   assert.match(

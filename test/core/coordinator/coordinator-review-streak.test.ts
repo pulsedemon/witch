@@ -152,7 +152,7 @@ test("the third blocker stop in a row carries the push instruction in Witch's ow
 
   assert.match(
     third!.prompt,
-    /Only the changes the last round reviewed and fixes made at this stop to its outstanding blockers qualify for a push without another review\./,
+    /Push only where it authorizes a push, and then only the changes the last round reviewed and fixes made at this stop to its outstanding blockers qualify for a push without another review\./,
   );
 
   assert.match(
