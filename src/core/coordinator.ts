@@ -756,8 +756,9 @@ export class Coordinator {
       (this.fileReviews.busy ||
         this.delivery.pausedReport ||
         !!this.familiarLaunches?.running ||
-        (this.snapshot.phase === 'idle' && this.link.ownedFamiliars.running) ||
-        (this.snapshot.phase === 'running' && this.turns.turnOpen));
+        (this.snapshot.phase === 'idle'
+          ? !this.task && this.link.ownedFamiliars.running
+          : this.snapshot.phase === 'running' && this.turns.turnOpen));
 
     if (
       cross ||

@@ -459,11 +459,23 @@ test('an idle choice made during a pending stop takes the familiar past the swit
   assert.equal(f.row()?.status, 'running');
 });
 
-test('a cross-runtime choice made during a compaction waits for it and then for the familiar', async (t) => {
+test('a cross-runtime choice made during a compaction waits for it and then for the familiar, even beside a listed brew', async (t) => {
   const f = await delegated(t);
-  const { coordinator, a } = f;
+  const { coordinator, a, source } = f;
   a.gate!.open();
   await f.sending;
+
+  // a listed brew turns on the mid-operation wake
+  source.options.onEvent({
+    type: 'command',
+    command: {
+      id: 'build',
+      description: 'build',
+      status: 'running',
+      startedAt: 1,
+    },
+  });
+
   a.gate = new TurnGate();
   const compacting = coordinator.compact();
   await a.gate.entered;
@@ -475,7 +487,7 @@ test('a cross-runtime choice made during a compaction waits for it and then for 
   // an interrupt the idle publish woke would have started by now
   await settle();
   assert.ok(coordinator.snapshot.pendingModel);
-  assert.equal(f.source.session.closed, false);
+  assert.equal(source.session.closed, false);
 
   assert.equal(
     a.stops.some(({ operation }) => operation === 'interrupt'),
