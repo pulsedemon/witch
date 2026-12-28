@@ -16,9 +16,16 @@ const recheckVisibility = 2000;
 const repeatWithin = 500;
 // eslint-disable-next-line no-control-regex
 const report = /\u001b\[<(\d+);(\d+);(\d+)([Mm])|\u001b\[\?999;(\d+)n/g;
+
 // reject each Escape run once to keep non-mouse input linear
+const partial =
+  // eslint-disable-next-line no-control-regex
+  /\u001b\[\?1049;\d\$$|(?<!\u001b)\u001b+\[?$|\u001b\[(?:[<?][\d;]*|2(?:0[01]?)?)$/;
+
 // eslint-disable-next-line no-control-regex
-const partial = /(?<!\u001b)\u001b+\[?$|\u001b\[[<?][\d;]*$/;
+const cursorPrefix = /\u001b\[\d+(?:;\d*)?$/;
+// eslint-disable-next-line no-control-regex
+const response = /\u001b\[(?:(20[01])~|(\d+);\d+R|\?1049;(\d)\$y|0n)/g;
 
 export interface Cell {
   /** zero-based cell. */
@@ -54,6 +61,10 @@ interface Source {
 export class MouseInput extends EventEmitter {
   readonly isTTY = true;
   readonly onRender = () => this.emit('frame');
+  private cursor: ((row: number) => void) | undefined;
+  private redraw: ((alternate: boolean) => void) | undefined;
+  private deadline: ReturnType<typeof setTimeout> | undefined;
+  private pasting = false;
   private text = '';
   private pending = '';
   private escapeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -61,15 +72,60 @@ export class MouseInput extends EventEmitter {
   private pressed: Cell | undefined;
   private lastPress: { cell: Cell; at: number; count: number } | undefined;
 
-  constructor(private readonly source: Source) {
+  constructor(
+    private readonly source: Source,
+    private readonly output?: Pick<NodeJS.WriteStream, 'write'>,
+  ) {
     super();
     source.setEncoding('utf8');
     source.on('data', (chunk) => this.receive(chunk));
   }
 
+  /** measures the first frame once Ink has enabled raw input. */
+  locate(receive: (row: number) => void): void {
+    this.cursor = receive;
+    this.query('\u001b[6n');
+  }
+
+  /** tmux answers the status query even when it ignores the preceding mode query. */
+  checkScreen(redraw: (alternate: boolean) => void): void {
+    if (this.redraw) return;
+
+    this.redraw = redraw;
+    this.query('\u001b[?1049$p\u001b[5n');
+  }
+
+  private query(data: string): void {
+    clearTimeout(this.deadline);
+    this.deadline = setTimeout(() => this.finish(false), 100);
+    this.deadline.unref();
+    this.output?.write(data);
+  }
+
+  private finish(alternate?: boolean): void {
+    clearTimeout(this.deadline);
+    const redraw = this.redraw;
+    this.redraw = undefined;
+    this.cursor = undefined;
+
+    if (alternate !== undefined) redraw?.(alternate);
+  }
+
   read(): string | null {
     const text = this.text;
     this.text = '';
+
+    // leave the reports for Ink to consume, and pasted text for its paste handler.
+    for (const [, paste, row, mode] of text.matchAll(response)) {
+      if (paste) this.pasting = paste === '200';
+      else if (this.pasting) continue;
+      else if (row) {
+        this.cursor?.(Number(row) - 1);
+        this.cursor = undefined;
+
+        if (!this.redraw) clearTimeout(this.deadline);
+      } else if (this.redraw) this.finish(mode === '1');
+    }
 
     return text || null;
   }
@@ -79,6 +135,8 @@ export class MouseInput extends EventEmitter {
 
   setRawMode(mode: boolean): void {
     if (!mode) {
+      this.finish();
+      this.pasting = false;
       clearTimeout(this.escapeTimer);
       this.escapeTimer = undefined;
       this.pending = '';
@@ -104,9 +162,18 @@ export class MouseInput extends EventEmitter {
     clearTimeout(this.escapeTimer);
     this.escapeTimer = undefined;
     let data = this.pending + chunk;
-    this.pending = partial.exec(data)?.[0] ?? '';
 
-    if (this.pending && !/[<?]/.test(this.pending)) {
+    this.pending =
+      partial.exec(data)?.[0] ??
+      (this.cursor || this.redraw ? cursorPrefix.exec(data)?.[0] : undefined) ??
+      '';
+
+    // Ink also holds a split paste opener past the Escape deadline.
+    if (
+      this.pending &&
+      !/[<?]/.test(this.pending) &&
+      this.pending !== '\u001b[200'
+    ) {
       this.escapeTimer = setTimeout(() => {
         this.escapeTimer = undefined;
         this.text += this.pending;

@@ -6,7 +6,14 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
-import { Box, Text, measureElement, useInput, useWindowSize } from 'ink';
+import {
+  Box,
+  Text,
+  measureElement,
+  useInput,
+  useStdout,
+  useWindowSize,
+} from 'ink';
 import type { DOMElement, ElementMetrics } from 'ink';
 import stringWidth from 'string-width';
 import type { UserRequest } from '../agents/types.js';
@@ -59,6 +66,7 @@ import {
   usePointer,
 } from './terminal/mouse.js';
 import type { Cell } from './terminal/mouse.js';
+import type { Screen } from './terminal/screen.js';
 import { scrollTarget, transcriptViewport } from './transcript/viewport.js';
 import type { TranscriptViewport } from './transcript/viewport.js';
 import { visibleRows } from './transcript/visible-rows.js';
@@ -159,6 +167,7 @@ export function App({
   onRestart,
   initialPrompt,
   graphics,
+  screen,
   jobs,
   store,
   policy,
@@ -174,6 +183,7 @@ export function App({
   build?: Pick<BuildWatch, 'snapshot' | 'subscribe'>;
   /** draws images in the transcript, which leaves them out without it. */
   graphics?: Graphics;
+  screen?: Screen;
   /** the agents' and `!` commands' jobs, which /jobs lists and stops; it lists none without them. */
   jobs?: Pick<JobWatch, 'list' | 'stop'>;
   /** keeps the prompts ↑ recalls across runs; without it, ↑ recalls only this run's. */
@@ -252,6 +262,7 @@ export function App({
   );
 
   const preview = usePreview(coordinator.coordination?.preview);
+  const output = useStdout();
   const size = useWindowSize();
   const columns = Math.max(1, size.columns);
   const sidebar = columns - sidebarWidth >= 80;
@@ -976,6 +987,10 @@ export function App({
 
   useInput((input, key) => {
     if (key.eventType === 'release') return;
+
+    // keep a buffered Ctrl+L in its text event. splitting it out can turn a pasted carriage return into Enter.
+    if ((key.ctrl && input === 'l') || input.includes('\f'))
+      return screen?.redraw(output);
 
     if (key.ctrl && input === 'c') {
       const live = coordinator.snapshot;
