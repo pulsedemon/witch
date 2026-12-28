@@ -265,7 +265,18 @@ export async function fastForward(
   progress.head = head;
   progress.target = next;
 
-  if (!(await advanceCheckout(git, base, head, target, next, progress, ready)))
+  if (
+    !(await advanceCheckout(
+      git,
+      base,
+      head,
+      target,
+      next,
+      progress,
+      ready,
+      from !== undefined,
+    ))
+  )
     return false;
 
   if (head !== next) await postMerge(git, progress);
@@ -320,14 +331,16 @@ async function clearToMerge(git: Git, installing: boolean) {
 
 export async function pendingMerge(git: Git) {
   git.signal?.throwIfAborted();
-  const merge = await gitPath(git, 'MERGE_HEAD');
 
-  if (
-    await stat(merge).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== 'ENOENT') throw error;
-    })
-  )
-    return 'MERGE_HEAD';
+  for (const name of [
+    'MERGE_HEAD',
+    'REVERT_HEAD',
+    'sequencer',
+    'rebase-merge',
+    'rebase-apply',
+  ]) {
+    if (await unlessGone(stat(await gitPath(git, name)))) return name;
+  }
 
   try {
     await git('show-ref', '--exists', 'CHERRY_PICK_HEAD');
@@ -714,6 +727,7 @@ async function advanceCheckout(
   next: string,
   progress: CheckoutProgress,
   matches: () => Promise<boolean>,
+  untracked: boolean,
 ): Promise<boolean> {
   for (const commit of [head, target]) checkObjectId(commit);
 
@@ -811,6 +825,17 @@ async function advanceCheckout(
           replaced = true;
           signal.throwIfAborted();
           await notify(gitIn(git.cwd, signal), 'prepared');
+          // a target chosen without an upstream can't publish once the hook sets one
+          const ref = `refs/heads/${base}`;
+          const runner = gitIn(git.cwd, signal, undefined, git.env);
+
+          if (
+            untracked &&
+            (await runner('for-each-ref', '--format=%(upstream)', '--', ref))
+          )
+            throw new Error(
+              `${base} gained an upstream while its fast-forward was prepared`,
+            );
         }
 
         signal.throwIfAborted();
@@ -1426,31 +1451,3 @@ export function reconcilePull(progress: CheckoutProgress, head: string): void {
     progress.done = true;
   }
 }
-
-export const mergedBranches = async (
-  git: Git,
-  base: string,
-  head: string,
-  pruned: string[],
-) =>
-  (
-    await git(
-      'for-each-ref',
-      '--merged',
-      head,
-      // :short would print heads/<name> for a branch a tag shares a name with
-      '--format=%(refname:lstrip=2)%09%(upstream:track)%09%(worktreepath)%09%(objectname)%09%(upstream)%09%(upstream:remotename)%09%(upstream:remoteref)',
-      'refs/heads',
-    )
-  )
-    .split('\n')
-    .map((line) => {
-      const [name, track, worktree, head, upstream, remote, merges] =
-        line.split('\t');
-
-      return { name, track, worktree, head, upstream, remote, merges };
-    })
-    .filter(
-      ({ name, head, worktree }) =>
-        name && head && name !== base && !worktree && !pruned.includes(name),
-    );

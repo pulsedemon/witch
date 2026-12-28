@@ -15,7 +15,8 @@ import { test } from 'vitest';
 import stripAnsi from 'strip-ansi';
 import { openLocked } from '../../src/persistence/lock.js';
 import { scratch } from '../fixtures/scratch.js';
-import { eventually } from '../fixtures/within.js';
+import { onChange, written } from '../fixtures/within.js';
+import { writeMarker } from '../fixtures/codex-markers.js';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const suiteFiles = ['test/first.test.ts', 'test/second.test.ts'];
@@ -66,6 +67,7 @@ async function fixture(
     'test/fixtures/suite-gate.ts',
     'test/fixtures/scratch.ts',
     'test/fixtures/cleanup.ts',
+    'test/fixtures/native-markers.mjs',
   ]) {
     const target = join(root, file);
     await mkdir(dirname(target), { recursive: true });
@@ -106,6 +108,11 @@ async function fixture(
     });
 
     let output = '';
+    let ended = false;
+
+    child.once('close', () => {
+      ended = true;
+    });
 
     for (const stream of [child.stdout, child.stderr])
       stream.on('data', (chunk: Buffer) => {
@@ -120,6 +127,31 @@ async function fixture(
       closed,
       group: child.pid!,
       output: () => stripAnsi(output),
+      waitFor(text: string, signal: AbortSignal, offset = 0) {
+        return onChange(
+          (notify) => {
+            child.stdout.on('data', notify);
+            child.stderr.on('data', notify);
+            child.on('close', notify);
+
+            return () => {
+              child.stdout.off('data', notify);
+              child.stderr.off('data', notify);
+              child.off('close', notify);
+            };
+          },
+          () => {
+            const log = stripAnsi(output);
+
+            if (log.includes(text, offset)) return true;
+
+            assert.equal(ended, false, log);
+
+            return false;
+          },
+          signal,
+        );
+      },
       async stop() {
         if (child.exitCode === null && child.signalCode === null)
           process.kill(-child.pid!, 'SIGKILL');
@@ -312,44 +344,46 @@ test('a later Vitest run recovers killed-worker scratch while another live run r
   const live = await fixture(firstFile, killed.tmp);
   const recovery = await fixture(firstFile, killed.tmp);
 
-  const held = `import { appendFileSync, existsSync } from 'node:fs';
-import { setTimeout as delay } from 'node:timers/promises';
+  const held = `import { appendFileSync } from 'node:fs';
+import { marker } from './fixtures/native-markers.mjs';
 import { test } from 'vitest';
 import { scratch } from './fixtures/scratch.js';
 test('holds scratch until released', async () => {
   const directory = await scratch('held-');
   appendFileSync(process.env.MARKERS, 'held:' + JSON.stringify({directory, pid: process.pid}) + '\\n');
-  while (!existsSync('release')) await delay(20);
+  await marker('release');
 });
 `;
 
   for (const f of [killed, live])
     await writeFile(join(f.root, suiteFiles[0]!), held);
 
-  // starting a nested run under load outlasts a short poll, so this waits until that run ends or holds scratch
   const owner = async (f: typeof killed, running: ReturnType<typeof f.run>) => {
-    let ended: string | undefined;
-    let line: string | undefined;
+    const ended = new AbortController();
 
     void running.then(
-      (result) => {
-        ended = result.output;
-      },
-      (error: unknown) => {
-        ended = String(error);
-      },
+      (result) =>
+        ended.abort(
+          new Error(
+            'Vitest run ended without holding scratch:\n' + result.output,
+          ),
+        ),
+      (error: unknown) => ended.abort(error),
     );
 
-    await eventually(signal, 'the run holding scratch', async () => {
-      line = (await readFile(f.markers, 'utf8'))
-        .split('\n')
-        .find((line) => line.startsWith('held:'));
+    let line: string | undefined;
 
-      if (line === undefined && ended !== undefined)
-        assert.fail(`Vitest run ended without holding scratch:\n${ended}`);
+    await written(
+      f.markers,
+      async () => {
+        line = (await readFile(f.markers, 'utf8'))
+          .split('\n')
+          .find((line) => line.startsWith('held:'));
 
-      return line !== undefined;
-    });
+        return line !== undefined;
+      },
+      AbortSignal.any([signal, ended.signal]),
+    );
 
     return JSON.parse(line!.slice('held:'.length)) as {
       directory: string;
@@ -383,13 +417,12 @@ test('recovers a dead worker', async () => { await scratch('next-'); });
     assert.equal(recovered.code, 0, recovered.output);
     assert.equal(existsSync(dirname(dead.directory)), false);
     assert.equal(existsSync(survivor.directory), true);
-    await writeFile(join(live.root, 'release'), 'release');
+    await writeMarker(live.root, 'release');
     const finished = await surviving;
     assert.equal(finished.code, 0, finished.output);
     assert.equal(existsSync(dirname(survivor.directory)), false);
   } finally {
-    for (const f of [killed, live])
-      await writeFile(join(f.root, 'release'), 'release');
+    for (const f of [killed, live]) await writeMarker(f.root, 'release');
 
     await Promise.allSettled([dying, surviving]);
   }
@@ -522,23 +555,6 @@ async function finished(
   );
 }
 
-/** fails with the run's output when it ends before printing the waiting line. */
-async function waits(signal: AbortSignal, running: Running) {
-  let ended = false;
-
-  void running.closed.then(() => {
-    ended = true;
-  });
-
-  await eventually(signal, 'the waiting line', () => {
-    if (running.output().includes(waiting)) return true;
-
-    assert.equal(ended, false, running.output());
-
-    return false;
-  });
-}
-
 // the gate's cap: a run of this many files skips the gate whatever its worker limit, and one more waits
 const cap = process.platform === 'darwin' ? 12 : 8;
 
@@ -553,12 +569,12 @@ test('a suite-sized run waits while another holds the gate and runs once the hol
 
   await writeFile(
     join(holder.root, suiteFiles[0]!),
-    `import { appendFileSync, existsSync } from 'node:fs';
-import { setTimeout as delay } from 'node:timers/promises';
+    `import { appendFileSync } from 'node:fs';
+import { marker } from './fixtures/native-markers.mjs';
 import { test } from 'vitest';
 test('holds the gate', async () => {
   appendFileSync(process.env.MARKERS, 'holding\\n');
-  while (!existsSync('release')) await delay(20);
+  await marker('release');
 });
 `,
   );
@@ -567,20 +583,22 @@ test('holds the gate', async () => {
   let waiter: Running | undefined;
 
   try {
-    await eventually(signal, 'the holder running its tests', async () =>
-      (await readFile(holder.markers, 'utf8')).includes('holding'),
+    await written(
+      holder.markers,
+      async () => (await readFile(holder.markers, 'utf8')).includes('holding'),
+      signal,
     );
 
     waiter = await queued.start(suiteSized, {
       WITCH_TEST_SUITE_GATE: holder.gate,
     });
 
-    await waits(signal, waiter);
+    await waiter.waitFor(waiting, signal);
     assert.equal(await readFile(queued.markers, 'utf8'), '');
     await holding.stop();
     await finished(waiter, queued.markers);
   } finally {
-    await writeFile(join(holder.root, 'release'), 'release');
+    await writeMarker(holder.root, 'release');
     await holding.stop();
     await waiter?.stop();
   }
@@ -628,7 +646,7 @@ test('a run one file over the platform cap waits for a held gate below its worke
   const running = await f.start(vitest('run', '--maxWorkers=18'));
 
   try {
-    await waits(signal, running);
+    await running.waitFor(waiting, signal);
     assert.equal(await readFile(f.markers, 'utf8'), '');
   } finally {
     await running.stop();
@@ -644,10 +662,7 @@ test('Ctrl-C ends a run waiting for the gate before its tests start', async ({
   const running = await f.start(suiteSized);
 
   try {
-    await eventually(signal, 'the waiting line', () =>
-      running.output().includes(waiting),
-    );
-
+    await running.waitFor(waiting, signal);
     process.kill(-running.group, 'SIGINT');
     const [code, interrupted] = await running.closed;
     assert.ok(code !== 0 || interrupted !== null, running.output());
@@ -682,21 +697,46 @@ test('observes the child result', () => {
 `,
   );
 
-  const watching = await f.start(
-    vitest('--watch', suiteFiles[0]!, '--clearScreen=false'),
+  // the first run can finish before the directory watcher starts delivering edits on macOS.
+  await writeFile(
+    join(f.root, 'watch.config.ts'),
+    `import { once } from 'node:events';
+import { join } from 'node:path';
+import { mergeConfig } from 'vitest/config';
+import config from './vitest.config';
+export default mergeConfig(config, {
+  server: { watch: { useFsEvents: false, usePolling: false } },
+  plugins: [{
+    name: 'wait-for-child-watch',
+    async configureServer({ watcher, config }) {
+      if (!config.server.watch) return;
+      const dir = join(config.root, 'test/fixtures');
+      if (!watcher.getWatched()[dir]?.includes('child.mjs')) await once(watcher, 'ready');
+    },
+  }],
+});
+`,
   );
 
-  // the poll sees the abort only after Vitest has failed the test, so the output goes out here
+  const watching = await f.start(
+    vitest(
+      '--config',
+      'watch.config.ts',
+      '--watch',
+      suiteFiles[0]!,
+      '--clearScreen=false',
+    ),
+  );
+
   const abort = () => process.stderr.write(watching.output());
   signal.addEventListener('abort', abort, { once: true });
   let offset = 0;
 
   async function completed(expected: 'PASS' | 'FAIL') {
-    await eventually(signal, 'completed watch run', () =>
-      watching
-        .output()
-        .slice(offset)
-        .includes('press h to show help, press q to quit'),
+    await watching.waitFor(
+      'press h to show help, press q to quit',
+      signal,
+      offset,
     );
 
     const output = watching.output().slice(offset);

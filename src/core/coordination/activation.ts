@@ -2,6 +2,7 @@ import type { Ledger } from '../../persistence/coordination.js';
 import type { ControlBinding } from '../../persistence/control.js';
 import type { ConversationRecord } from '../state.js';
 import type { Discovery } from './discovery.js';
+import type { TaskClaim } from './coordination-state.js';
 
 export interface Activation {
   conversation: ConversationRecord;
@@ -30,6 +31,10 @@ export interface LedgerView {
 
 export interface RequestState {
   deadline?: number;
+  restoreOpened?: {
+    verify(deadline: number, signal: AbortSignal): Promise<boolean>;
+    claim?: TaskClaim;
+  };
   /** a ledger call the control action made for itself resolved; housekeeping writes leave it unset. */
   applied?: boolean;
   ledger?: LedgerView;

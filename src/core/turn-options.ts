@@ -2,7 +2,10 @@ import type { TurnResult } from '../agents/types.js';
 import type { WorkPhase } from './runtime/balancing.js';
 import type { TurnNotice } from './conversation-output.js';
 import type { TurnPlacement } from './handoff.js';
-import type { ReviewReport } from './review/review-continuation.js';
+import type {
+  ReviewRecovery,
+  ReviewReport,
+} from './review/review-continuation.js';
 
 export interface TurnOptions extends TurnNotice {
   placement?: TurnPlacement;
@@ -30,7 +33,9 @@ export interface TurnOptions extends TurnNotice {
   continues?: boolean;
   /** a repair or /review continuation refused before native input, with the ownership check's error when it threw. `moved` marks a blocked repair whose pull request head changed, which spends no attempt. */
   refused?: (error: string, moved?: boolean) => void;
-  checkTip?: () => Promise<string | undefined>;
+  checkTip?: (recovery?: ReviewRecovery) => Promise<string | undefined>;
+  checkRepairCheckout?: () => Promise<string | undefined>;
+  repairAttempt?: string;
   report?: ReviewReport;
   /** saved images the turn sends as they are, as a handoff's continuation resends its unfinished turn's. */
   images?: readonly string[];

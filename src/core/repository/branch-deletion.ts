@@ -1,16 +1,20 @@
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, type BigIntStats } from 'node:fs';
 import {
+  lstat,
   mkdir,
   mkdtemp,
   readdir,
   realpath,
   rm,
+  stat,
   symlink,
   writeFile,
 } from 'node:fs/promises';
-import { join, relative } from 'node:path';
-import { unlessGone } from '../../persistence/json.js';
+import { basename, dirname, join, relative } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
+import type { Readable } from 'node:stream';
+import { gone, unlessGone } from '../../persistence/json.js';
 import {
   branchHeld,
   checkObjectId,
@@ -248,10 +252,144 @@ async function holdBranchName(
   }
 }
 
+/** undefined for a path that cannot reach the target reflog: missing, unsearchable, looping or too long. */
+const reachable = <T>(read: Promise<T>) =>
+  read.catch((error: unknown) => {
+    const { code } = error as NodeJS.ErrnoException;
+
+    if (gone(error) || ['EACCES', 'ELOOP', 'ENAMETOOLONG'].includes(code!))
+      return undefined;
+
+    throw error;
+  });
+
+const identity = async (path: string) => {
+  const found = await reachable(stat(path, { bigint: true }));
+
+  return found && `${found.dev}:${found.ino}`;
+};
+
+/** Git's LF-delimited records; `readline` also splits at U+2028 and U+2029, which refnames may hold. */
+async function* records(output: Readable) {
+  const decoder = new StringDecoder('utf8');
+  let rest = '';
+
+  for await (const chunk of output) {
+    const lines = (rest + decoder.write(chunk as Buffer)).split('\n');
+    rest = lines.pop()!;
+    yield* lines;
+  }
+
+  rest += decoder.end();
+
+  if (rest) yield rest;
+}
+
+const mark = (found: BigIntStats | undefined) =>
+  found && `${found.dev}:${found.ino}:${found.size}:${found.ctimeNs}`;
+
+/**
+ * a sibling Git creates through a shared reflog path appends to the file, which changes its size and change time. Git
+ * appends through a symlinked reflog to its target, so a symlink's target counts too.
+ */
+const reflogMark = async (path: string, entry: BigIntStats | undefined) =>
+  `${mark(entry)}|${entry?.isSymbolicLink() ? mark(await reachable(stat(path, { bigint: true }))) : ''}`;
+
+/**
+ * `owner` is the branch whose loose reflog is the directory entry Git unlinks for `ref`, through a case-insensitive name
+ * or a symlinked parent. separate hard links to that entry's inode keep their own entries, so they don't count.
+ * `unchanged` reads the entry again, so a sibling created after the scan read it still keeps the branch.
+ */
+async function sharedReflog(
+  git: Git,
+  ref: string,
+): Promise<{ owner?: string; unchanged: () => Promise<boolean> }> {
+  const logs = join(await commonDirectory(git), 'logs');
+  const path = join(logs, ref);
+  const look = async () => reachable(lstat(path, { bigint: true }));
+  const entry = await look();
+  const before = await reflogMark(path, entry);
+
+  const unchanged = async () =>
+    (await reflogMark(path, await look())) === before;
+
+  if (!entry) return { unchanged };
+
+  // firmlinks give one directory two canonical paths, so parents compare by identity
+  const parent = await identity(dirname(path));
+  const parents = new Map<string, Promise<string | undefined>>();
+  let listed: Promise<Set<string> | undefined> | undefined;
+
+  /** whether `other` is a separate hard link. when that can't be settled, the entry counts as shared. */
+  const separate = async (other: string) => {
+    if (entry.nlink === 1n) return false;
+
+    // macOS `realpath` returns the stored spelling, so a case alias resolves to the same path
+    if (!entry.isSymbolicLink()) {
+      const [mine, theirs] = await Promise.all(
+        [path, other].map((link) => reachable(realpath(link))),
+      );
+
+      return !!mine && !!theirs && mine !== theirs;
+    }
+
+    // a symlink's stored name can only be read from its directory
+    listed ??= reachable(readdir(dirname(path))).then(
+      (names) => names && new Set(names),
+    );
+
+    const names = await listed;
+    const [mine, theirs] = [basename(path), basename(other)];
+
+    return !!names && mine !== theirs && names.has(mine) && names.has(theirs);
+  };
+
+  const args = ['for-each-ref', '--format=%(refname)', 'refs/heads/'];
+
+  const read = streamCommand('git', args, {
+    cwd: git.cwd,
+    timeout: 60_000,
+    env: gitEnv(args, git.env ?? process.env),
+    signal: git.signal ?? new AbortController().signal,
+  });
+
+  read.input.end();
+
+  try {
+    for await (const head of records(read.output)) {
+      if (head === ref) continue;
+
+      const other = join(logs, head);
+      const directory = dirname(other);
+
+      if (!parents.has(directory)) parents.set(directory, identity(directory));
+
+      if ((await parents.get(directory)) !== parent) continue;
+
+      const found = await reachable(lstat(other, { bigint: true }));
+
+      if (
+        found?.dev === entry.dev &&
+        found.ino === entry.ino &&
+        !(await separate(other))
+      )
+        return { owner: head, unchanged };
+    }
+
+    await read.finished;
+  } finally {
+    await read.close();
+  }
+
+  return { unchanged };
+}
+
 /**
  * deletes `branch` at `commit`, or returns why it stays. `config` is the digest from the caller's own checks.
  * the transaction leaves config and other worktrees' HEADs unlocked, so each is rechecked across the other's read.
- * config changes during the last `branchHeld` read go unseen. the promise rejects when a worktree check finds the branch held.
+ * config changes during the reflog rescan and the last `branchHeld` read go unseen, and so does a sibling that starts sharing
+ * the reflog after the rescan passes it without appending to the entry, or after the entry's last read.
+ * the promise rejects when a worktree check finds the branch held.
  */
 export async function deleteDirectBranch(
   git: Git,
@@ -382,9 +520,21 @@ export async function deleteDirectBranch(
     if (await branchHeld(git, branch))
       throw new Error(`branch ${branch} is held by a worktree`);
 
-    // the digest after the first `branchHeld` covers config changes during it, and the last `branchHeld` covers worktree changes during that digest.
+    // the digest after the first scan covers config changes during it, and the rescan covers sharing during that digest
+    const reflog = await sharedReflog(git, ref);
+
+    if (reflog.owner) return `it shares a reflog with ${reflog.owner}`;
+
     if (await configChanged()) return changed;
 
+    const rescan = await sharedReflog(git, ref);
+
+    if (rescan.owner) return `it shares a reflog with ${rescan.owner}`;
+
+    if (!(await reflog.unchanged()))
+      return 'its reflog changed while its deletion was checked';
+
+    // last, so a worktree that takes the branch during the reflog reads still keeps it
     if (await branchHeld(git, branch))
       throw new Error(`branch ${branch} is held by a worktree`);
 
@@ -407,7 +557,11 @@ export async function deleteDirectBranch(
 
         return true;
       },
-      base ? { message: `witch: prune merged ${branch}` } : undefined,
+      {
+        ...(base && { message: `witch: prune merged ${branch}` }),
+        // the reflog scans and the repeated config and worktree checks all run while Git waits to commit
+        timeout: 120_000,
+      },
     );
   } finally {
     // a failed update-ref can return while the checks are still running

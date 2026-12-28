@@ -1,0 +1,209 @@
+import { lstat, readdir, realpath } from 'node:fs/promises';
+import { join } from 'node:path';
+import { remaining } from '../../persistence/coordination.js';
+import { reviewGitEnv } from '../review/expanded-review.js';
+import { runCommand, streamCommand } from './command.js';
+import { pendingMerge } from './checkout-git.js';
+import type { Repair } from './pr-repair.js';
+import { statusArgs, statusEnv, type Run } from './repository.js';
+
+function repairGit(run: Run, cwd: string, signal: AbortSignal) {
+  return Object.assign(
+    async (...args: string[]) =>
+      (
+        await run('git', ['--no-replace-objects', ...args], {
+          cwd,
+          timeout: 10_000,
+          env: reviewGitEnv(),
+        })
+      ).stdout.replace(/\n$/, ''),
+    { cwd, signal },
+  );
+}
+
+/** reads index flags and gitlinks without buffering the rest of the tracked paths. */
+async function repairGitlinks(
+  cwd: string,
+  signal: AbortSignal,
+  deadline?: number,
+) {
+  const read = streamCommand('git', ['ls-files', '-v', '--stage', '-z'], {
+    cwd,
+    signal,
+    timeout: remaining(deadline) ?? 10_000,
+    env: reviewGitEnv(),
+  });
+
+  read.input.end();
+  const links: { path: string; head: string }[] = [];
+  let tail = '';
+
+  try {
+    for await (const chunk of read.output.setEncoding('latin1')) {
+      const entries = (tail + chunk).split('\0');
+      tail = entries.pop()!;
+
+      for (const entry of entries) {
+        // lowercase marks assume-unchanged. S marks skip-worktree.
+        if (/^[a-zS] /.test(entry)) return;
+
+        const link = /^[A-Z] 160000 ([0-9a-f]+) 0\t([\s\S]+)$/.exec(entry);
+
+        if (link)
+          links.push({
+            head: link[1]!,
+            path: new TextDecoder('utf-8', {
+              fatal: true,
+              ignoreBOM: true,
+            }).decode(Buffer.from(link[2]!, 'latin1')),
+          });
+      }
+    }
+
+    await read.finished;
+
+    return links;
+  } finally {
+    await read.close();
+  }
+}
+
+async function cleanRepairCheckout(
+  run: Run,
+  cwd: string,
+  head: string,
+  signal: AbortSignal,
+  deadline?: number,
+  branch?: string,
+): Promise<boolean> {
+  if (await pendingMerge(repairGit(run, cwd, signal))) return false;
+
+  const links = await repairGitlinks(cwd, signal, deadline);
+
+  if (!links) return false;
+
+  for (const link of links) {
+    const path = join(cwd, link.path);
+
+    const directory = await lstat(path).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error;
+      },
+    );
+
+    if (!directory) continue;
+
+    if (
+      !directory.isDirectory() ||
+      (await realpath(path)) !== join(await realpath(cwd), link.path)
+    )
+      return false;
+
+    const entries = await readdir(path);
+
+    if (!entries.length) continue;
+
+    if (!entries.includes('.git')) return false;
+
+    const child = await run('git', ['rev-parse', '--show-toplevel'], {
+      cwd: path,
+      timeout: 10_000,
+      env: reviewGitEnv(),
+    });
+
+    if (
+      child.stdout.replace(/\n$/, '') !== path ||
+      !(await cleanRepairCheckout(run, path, link.head, signal, deadline))
+    )
+      return false;
+  }
+
+  const checkout = await run(
+    'git',
+    [
+      '--no-replace-objects',
+      ...statusArgs,
+      '--untracked-files=normal',
+      '--ignore-submodules=dirty',
+    ],
+    { cwd, timeout: 10_000, env: await statusEnv(run, cwd) },
+  );
+
+  const lines = checkout.stdout.trim().split('\n');
+
+  return (
+    lines.includes(`# branch.oid ${head}`) &&
+    (branch === undefined || lines.includes(`# branch.head ${branch}`)) &&
+    lines.every((line) => line.startsWith('# '))
+  );
+}
+
+export async function openingCheckout(cwd: string, signal: AbortSignal) {
+  const run: Run = (command, args, options) => {
+    signal.throwIfAborted();
+
+    return runCommand(command, args, { ...options, signal, timeout: 1000 });
+  };
+
+  try {
+    const result = await run(
+      'git',
+      [...statusArgs, '-uno', '--ignore-submodules=all'],
+      { cwd, timeout: 1000, env: await statusEnv(run, cwd) },
+    );
+
+    const branch = /^# branch\.head (.+)$/m.exec(result.stdout)?.[1];
+    const commit = /^# branch\.oid ([a-f0-9]+)$/m.exec(result.stdout)?.[1];
+
+    if (
+      branch &&
+      commit &&
+      (branch !== '(detached)' ||
+        (await repairGit(run, cwd, signal)('symbolic-ref', '-q', 'HEAD')) ===
+          'refs/heads/(detached)')
+    )
+      return { branch, commit };
+  } catch {
+    // a failed opening read leaves recovery ineligible.
+  }
+}
+
+export async function preparedBase(
+  directory: string,
+  repair: Repair,
+  signal: AbortSignal,
+  deadline?: number,
+): Promise<string | undefined> {
+  const { branch, commit } = repair.pullRequest;
+
+  const run: Run = (command, args, options) => {
+    signal.throwIfAborted();
+
+    return runCommand(command, args, {
+      ...options,
+      signal,
+      timeout: remaining(deadline) ?? options.timeout,
+    });
+  };
+
+  const root = await run('git', ['rev-parse', '--show-toplevel'], {
+    cwd: directory,
+    timeout: 10_000,
+    env: reviewGitEnv(),
+  });
+
+  const cwd = root.stdout.replace(/\n$/, '');
+  const git = repairGit(run, cwd, signal);
+
+  const [head, first, second, extra] = (
+    await git('rev-list', '--parents', '-1', 'HEAD', '--')
+  ).split(' ');
+
+  if (!head || head !== repair.prepared || first !== commit || !second || extra)
+    return;
+
+  if (!(await cleanRepairCheckout(run, cwd, head, signal, deadline, branch)))
+    return;
+
+  return second;
+}

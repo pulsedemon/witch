@@ -19,6 +19,7 @@ import {
   watchClaimPolicy,
   type ClaimPolicyWatch,
 } from './coordination/coordination-policy.js';
+import type { ReviewAdmission } from './review/review-admission.js';
 import type { FeedbackController } from './review/feedback-controller.js';
 import {
   continuationInstruction,
@@ -26,6 +27,7 @@ import {
   reviewReport,
   stoppedOnOrdinaryBlockers,
   type ReviewContinuation,
+  type ReviewRecovery,
 } from './review/review-continuation.js';
 import {
   reviewInstruction,
@@ -150,6 +152,7 @@ export class TurnRunner {
   answeringCommand = false;
   private readonly pendingContext = new Map<string, string[]>();
   readonly reports: ReportInboxes;
+  reviewAdmission?: Pick<ReviewAdmission, 'pending'>;
   private openTurns = 0;
   private readonly resends = new Set<Promise<void>>();
 
@@ -195,6 +198,8 @@ export class TurnRunner {
   async repairPullRequest(
     repair: Repair,
     refused: (error: string, moved?: boolean) => void,
+    checkRepairCheckout?: TurnOptions['checkRepairCheckout'],
+    repairAttempt?: string,
   ): Promise<TurnResult | undefined> {
     let result: TurnResult | undefined;
 
@@ -202,6 +207,8 @@ export class TurnRunner {
       result = await this.run(repairInstruction(repair), 'repair', {
         repair,
         refused,
+        checkRepairCheckout,
+        repairAttempt,
       });
     });
 
@@ -224,7 +231,7 @@ export class TurnRunner {
   async continueReview(
     continuation: ReviewContinuation,
     owner: {
-      checkTip?: () => Promise<string | undefined>;
+      checkTip?: TurnOptions['checkTip'];
       pending(): boolean;
 
       inputWaiting(): boolean;
@@ -713,23 +720,24 @@ export class TurnRunner {
         this.coordination?.observedPullRequest(scope.project, bound)?.commit !==
           repair.pullRequest.commit;
 
+      const stillOwned = (reason?: (why: string) => void) =>
+        !owned ||
+        (owned.owner === conversation.id &&
+          this.coordination?.reviews.owns(
+            owned.claim,
+            owned.pullRequest,
+            scope.project,
+            undefined,
+            reason,
+            bound && (review ? 'feedback' : 'repair'),
+          ));
+
       if (owned) {
         let refusal: string | undefined;
         let reason = '';
 
         try {
-          if (
-            owned.owner !== conversation.id ||
-            !(await this.coordination?.reviews.owns(
-              owned.claim,
-              owned.pullRequest,
-              scope.project,
-              undefined,
-              // an initial turn's refusal keeps its general notice
-              bound && ((why) => (reason = why)),
-              bound && (review ? 'feedback' : 'repair'),
-            ))
-          )
+          if (!(await stillOwned(bound ? (why) => (reason = why) : undefined)))
             refusal = reason;
         } catch (error) {
           if (!refused) throw error;
@@ -838,20 +846,20 @@ export class TurnRunner {
           // the user's typed review checks past an earlier Escape's hold; a new Escape cancels it instead
           const heldBack = () => !throughHold && checking.aborted;
 
-          const checked = async () => {
+          const hasResult =
+            review &&
+            (() =>
+              this.feedback.hasResult(
+                review,
+                throughHold ? undefined : checking,
+              ));
+
+          const checked = async (check = options.checkTip) => {
             // the checkout can change while the receipt lookup is pending.
-            if (
-              report?.handoff &&
-              review &&
-              (await this.feedback.hasResult(review, checking))
-            )
+            if (report?.handoff && hasResult && (await hasResult()))
               return false;
 
-            const tip =
-              options.checkTip && !over() && !heldBack()
-                ? await options.checkTip()
-                : undefined;
-
+            const tip = !over() && !heldBack() ? await check?.() : undefined;
             const refusal = tip ?? lost();
 
             if (refusal !== undefined && !over() && !heldBack())
@@ -945,7 +953,23 @@ export class TurnRunner {
               const dispatch = () => {
                 if (unavailable() || (bound && heldBack())) return false;
 
-                const why = lost();
+                const current =
+                  options.repairAttempt &&
+                  this.coordination?.observedPullRequest(scope.project);
+
+                const why =
+                  lost() ??
+                  (options.repairAttempt &&
+                  repair &&
+                  (!current ||
+                    current.commit !== repair.pullRequest.commit ||
+                    current.url !== repair.pullRequest.url ||
+                    current.branch !== repair.pullRequest.branch ||
+                    current.base !== repair.pullRequest.base ||
+                    current.state !== 'OPEN' ||
+                    current.mergeable !== 'CONFLICTING')
+                    ? 'The pull request changed before the repair prompt was sent.'
+                    : undefined);
 
                 if (why !== undefined) refused?.(why);
 
@@ -957,7 +981,7 @@ export class TurnRunner {
               };
 
               const submission =
-                pendingHandoff || choice || workPhase
+                pendingHandoff || choice || workPhase || options.repairAttempt
                   ? turnSubmission(
                       files,
                       session,
@@ -967,6 +991,7 @@ export class TurnRunner {
                       {
                         submitted: join,
                         choice,
+                        repairAttempt: options.repairAttempt,
                         beforeContext,
                         phase: !!workPhase,
                       },
@@ -974,8 +999,66 @@ export class TurnRunner {
                   : undefined;
 
               const stop = answer && AbortSignal.any([checking, answer.signal]);
+              const waiting = this.reviewAdmission?.pending;
+
+              // initial dispatch can park an unread report. recovery already owns a submitted receipt.
+              const recoverCompaction =
+                'replaceTurn' in recovery && session.info.agent === 'codex'
+                  ? () => {
+                      const build = recovery.replaceTurn();
+
+                      const waitingForReview = () => {
+                        const pending = this.reviewAdmission?.pending;
+
+                        return !!pending && pending !== waiting;
+                      };
+
+                      const current = () =>
+                        !waitingForReview() &&
+                        !this.host.cancelled() &&
+                        this.link.session === session &&
+                        (!bound || !heldBack()) &&
+                        lost() === undefined &&
+                        !headChanged();
+
+                      return {
+                        current,
+                        waitingForReview,
+                        hasResult,
+                        async build() {
+                          const prepared = await build();
+                          const progress: ReviewRecovery = {};
+
+                          if (
+                            !prepared ||
+                            !current() ||
+                            !(await stillOwned()) ||
+                            !current() ||
+                            (await options.checkTip?.(progress)) !==
+                              undefined ||
+                            !current() ||
+                            (hasResult && (await hasResult()))
+                          )
+                            return;
+
+                          if (progress.instruction)
+                            prepared.text += '\n\n' + progress.instruction;
+
+                          if (typed)
+                            prepared.text +=
+                              "\n\nThe interrupted task is the user's latest request. Any earlier Witch request to summarize for a model switch applied only to that switch. If the user asked you to resume work, take the next authorized step now. If blocked, identify what prevents progress.";
+                          else if (kind === 'handoff')
+                            prepared.text +=
+                              '\n\nThe interrupted task is only to finish the handoff summary for a model switch. Do not run tools or change files.';
+
+                          return prepared;
+                        },
+                      };
+                    }
+                  : undefined;
 
               const sending = session.send(input.prompt, {
+                recoverCompaction,
                 ...submission,
                 ...(stop && {
                   canStart: () =>
@@ -990,8 +1073,16 @@ export class TurnRunner {
                 skill: skillCall(prompt, this.host.snapshot().skills),
                 context: turnContext,
                 refreshContext: recovery.refreshContext,
+                beforeInput: options.checkRepairCheckout
+                  ? () => checked(options.checkRepairCheckout)
+                  : undefined,
                 canDispatch:
-                  placement || canDispatch || typed ? dispatch : undefined,
+                  placement ||
+                  canDispatch ||
+                  typed ||
+                  options.checkRepairCheckout
+                    ? dispatch
+                    : undefined,
                 ...(reserved
                   ? {
                       familiarReports: reserved.prepare,

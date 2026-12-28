@@ -66,14 +66,21 @@ export class CodexPermissions {
     return true;
   }
 
-  async open(open: OpenThread): Promise<unknown> {
+  /** a cancelled preparation must not change the live thread's permission report. */
+  async prepare() {
+    const reasons = await restrictions(this.rpc, this.options.cwd);
+
+    return (open: OpenThread) => this.open(open, reasons);
+  }
+
+  async open(open: OpenThread, prepared?: string[]): Promise<unknown> {
     // a notification in the same chunk as the reply is read after it, so the reply is taken here and nowhere later
     const accept = (reply: unknown) => {
       this.actual = reported(reply);
       this.opened(reply);
     };
 
-    this.reasons = await restrictions(this.rpc, this.options.cwd);
+    this.reasons = prepared ?? (await restrictions(this.rpc, this.options.cwd));
 
     if (this.reasons.length) return open({}, accept);
 

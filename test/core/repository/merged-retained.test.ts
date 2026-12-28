@@ -411,6 +411,37 @@ test('the fallback fetch leaves main alone if it gains an upstream', async () =>
   assert.equal(await git(checkout, 'rev-parse', 'main'), before);
 });
 
+test('the fallback pull leaves main alone if its prepared hook adds an upstream', async () => {
+  const { checkout, clean } = await fallbackCheckout();
+  const before = await git(checkout, 'rev-parse', 'main');
+  assert.notEqual(before, await git(checkout, 'rev-parse', 'origin/main'));
+  const hook = join(checkout, '.git/hooks/reference-transaction');
+
+  await write(
+    hook,
+    `#!/bin/sh
+if [ "$1" = prepared ] && grep -q ' refs/heads/main$'; then
+  git config branch.main.remote origin && git config branch.main.merge refs/heads/main
+fi
+`,
+  );
+
+  await chmod(hook, 0o755);
+
+  await assert.rejects(
+    clean('echo 0'),
+    /main didn't fast-forward: main gained an upstream while its fast-forward was prepared/,
+  );
+
+  assert.equal(await git(checkout, 'rev-parse', 'main'), before);
+  assert.equal(await git(checkout, 'status', '--porcelain', '-uno'), '');
+
+  assert.equal(
+    await git(checkout, 'rev-parse', '--abbrev-ref', 'main@{upstream}'),
+    'origin/main',
+  );
+});
+
 test('a deletion handoff fetches the base even when its tracking ref maps to release', async () => {
   const { checkout, origin, tip, clean } = await fallbackCheckout();
   const target = await git(origin, 'rev-parse', 'refs/heads/main');

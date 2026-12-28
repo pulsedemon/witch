@@ -17,6 +17,24 @@ export class PhaseIneligible extends Refusal {}
 /** new input overtook the change, and the prior model, effort and window are back. */
 export class PhaseSuperseded extends Refusal {}
 
+/** both a superseded selection and a superseded save need the window from before the switch. */
+export function phaseRestore(
+  session: AgentSession,
+  saved: Parameters<typeof selectedModel>[1],
+): ModelSelection {
+  const { agent, grownFor, effort, nativeEffort, contextWindow } = session.info;
+
+  // Codex cannot clear an effort, so restore its native value when there was no override.
+  return {
+    agent,
+    id: grownFor ?? selectedModel(session, saved),
+    effort: effort ?? nativeEffort ?? undefined,
+    contextWindow,
+    restoreGrowth: grownFor ? true : undefined,
+    automatic: true,
+  };
+}
+
 export async function applyModel(
   host: SwitchHost,
   session: AgentSession,
@@ -63,23 +81,24 @@ export async function applyModel(
   )
     throw new PhaseIneligible('The phase change is no longer eligible.');
 
-  const before = selectedModel(session, previous);
-  // Codex can't clear an effort, so a rollback with no override restores the native one explicitly
-  const beforeEffort = session.info.effort ?? session.info.nativeEffort;
-  const beforeWindow = session.info.contextWindow;
+  const before = phaseRestore(session, previous);
   const effort = modelEffort(selection, host.snapshot().models);
 
   await session.selectModel(
     id,
     selection.automatic ? (effort ?? null) : effort,
-    selection.contextWindow,
+    selection.restoreGrowth
+      ? (selection.contextWindow ?? null)
+      : selection.contextWindow,
+    selection.restoreGrowth,
   );
 
   if (current && !current()) {
     await session.selectModel(
-      before,
-      beforeEffort ?? null,
-      beforeWindow ?? null,
+      before.id,
+      before.effort ?? null,
+      before.contextWindow ?? null,
+      before.restoreGrowth,
     );
 
     throw new PhaseSuperseded('The phase change was superseded.');
@@ -181,7 +200,8 @@ export function phaseChoice(
   if (keepsLongContext(session, conversation.sessions[agent], choice.id !== id))
     return { ...choice, automatic: true, id: longContext(choice.id) };
 
-  if (choice.id === id) return { ...choice, automatic: true };
+  if (choice.id === (session.info.grownFor ?? id))
+    return { ...choice, automatic: true };
 
   // a phase model never shrinks the window the conversation runs on
   if (agent !== 'claude') {

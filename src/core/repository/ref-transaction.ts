@@ -7,7 +7,9 @@ export async function transactRefs(
   git: Pick<Git, 'cwd' | 'signal'>,
   commands: string[],
   approve: () => Promise<boolean>,
-  mode?: { message: string; args?: string[] } | { directory: string },
+  mode?:
+    | { message?: string; args?: string[]; timeout?: number }
+    | { directory: string },
 ): Promise<boolean> {
   const holding = mode && 'directory' in mode;
   const options = holding ? undefined : mode;
@@ -20,12 +22,12 @@ export async function transactRefs(
         ? [`--git-dir=${mode.directory}`, '-c', 'core.hooksPath=/dev/null']
         : (options?.args ?? [])),
       'update-ref',
-      ...(options ? ['-m', options.message] : []),
+      ...(options?.message ? ['-m', options.message] : []),
       '--stdin',
     ],
     {
       cwd: git.cwd,
-      timeout: holding ? 0 : 60_000,
+      timeout: holding ? 0 : (options?.timeout ?? 60_000),
       env: {
         ...process.env,
         ...((holding || options?.args) && { LC_ALL: 'C' }),
