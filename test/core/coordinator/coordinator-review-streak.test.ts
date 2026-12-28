@@ -217,7 +217,7 @@ test('the stop that reaches the limit with no fewer blockers than the stop befor
 
   assert.equal(
     followUps(h)[2]!.prompt,
-    `${follow}, using its outcome in the attached report.\n\n${deferredInstruction}${end}\n\nBefore pushing under this review, verify the outgoing Git blobs against the applicable digests under the push review rule. Missing or mismatched evidence requires a fresh review. Reviewed target SHA-256 digests by checkout-relative path (checkout): ${JSON.stringify(digests)}`,
+    `${follow}, using its outcome in the attached report.\n\n${deferredInstruction}${end}\n\nBefore pushing under this review, verify the outgoing Git blobs against the applicable digests under the push review rule. Missing or mismatched evidence requires a fresh review before any push. Reviewed target SHA-256 digests by checkout-relative path (checkout): ${JSON.stringify(digests)}`,
   );
 });
 

@@ -32,12 +32,38 @@ for (const [name, extra] of [
 
     assert.match(
       instruction,
-      /outside a Git work tree, so make no commit or push/,
+      /This review was requested outside a Git work tree, so make no commit or push for it\./,
     );
 
+    assert.match(instruction, /3 \/review requests for this directory have/);
+    assert.doesNotMatch(instruction, /this branch|This directory is/);
     assert.match(instruction, /in your reply/);
     assert.doesNotMatch(instruction, publication);
   });
+
+test('the digests of a loop end outside Git carry no push check or fresh review direction', () => {
+  const digests = { 'plan.md': 'a'.repeat(64) };
+
+  for (const extra of [{}, { stalled: stall }]) {
+    const instruction = continuationInstruction(
+      {
+        ...base,
+        ...extra,
+        binding: directory,
+        stopReviewed: { source: 'checkout', digests },
+      },
+      { pending: false },
+    );
+
+    assert.ok(
+      instruction.includes(
+        `\n\nReviewed target SHA-256 digests by checkout-relative path (checkout): ${JSON.stringify(digests)}`,
+      ),
+    );
+
+    assert.doesNotMatch(instruction, /fresh review|outgoing Git blobs/);
+  }
+});
 
 test('the loop end of a repository resumes the original task, so a commit, a push and a pull request description each need its authorization', () => {
   const instruction = continuationInstruction(
