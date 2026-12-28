@@ -29,6 +29,7 @@ const session = z.object({
   hasHistory: z.boolean(),
   effort: z.string().optional(),
   contextWindow: contextWindowChoiceSchema.optional(),
+  grownFor: z.string().optional(),
   deliveredRevision: z.string().optional(),
   deliveredInstructionsRevision: z.string().optional(),
   deliveredProject: z.string().optional(),
@@ -401,6 +402,7 @@ export function recordSession(
         previous?.id === info.id &&
         previous.hasHistory
       ),
+    grownFor: info.grownFor,
     ...(info.contextWindow && { contextWindow: info.contextWindow }),
   };
 

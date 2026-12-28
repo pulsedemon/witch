@@ -80,6 +80,8 @@ export interface SessionInfo {
   /** the requested effort in force; undefined when none was requested. */
   effort?: string;
   contextWindow?: ContextWindowChoice;
+  /** configured model whose current Codex thread grew after a compaction loop. */
+  grownFor?: string;
   /** the reported effort, including a native default. null means the agent explicitly reported no effort. */
   nativeEffort?: string | null;
   /** the model `nativeEffort` was reported for, set by an adapter whose shown model can move without a new effort report, as a Codex reroute does. */
@@ -516,6 +518,18 @@ export type TurnPurpose =
   | 'review-correction';
 
 export interface SendOptions {
+  /** ends the old native turn's resends before building context for its replacement. */
+  recoverCompaction?: () => {
+    current(): boolean;
+
+    /** a terminal failure would drop the review this turn requested. */
+    waitingForReview?(): boolean;
+
+    /** a written feedback result leaves only reconciliation, even before a reload. */
+    hasResult?(): Promise<boolean>;
+
+    build(): Promise<{ text: string; written(): void } | undefined>;
+  };
   skill?: SkillCall;
   context?: string;
   /** recheck after setup when the adapter writes context to history separately from the prompt. */
@@ -548,6 +562,8 @@ export type RunInputOutcome = Readonly<
 >;
 
 export interface AgentSession {
+  /** changes when a logical send continues on another native turn. */
+  readonly steerGeneration?: number;
   familiar?: {
     warningScope?(): Pick<
       SessionOptions,
@@ -700,6 +716,8 @@ export interface AgentSession {
     effort?: string | null,
     /** `null` restores the native window with no override. */
     contextWindow?: ContextWindowChoice | null,
+    /** a superseded phase restores the thread's maximum separately from the manual choice. */
+    restoreGrowth?: true,
   ): Promise<void>;
 
   /** refuses a new choice the runtime would accept now and fail at the next turn; restoring a model the session already ran skips it. */
@@ -761,6 +779,7 @@ export interface SessionOptions {
   cwd: string;
   executable: string;
   resume?: string;
+  grownFor?: string;
   /** a saved fallback and its origin, reconciled with native initialization. */
   resumedModel?: Pick<SessionInfo, 'model' | 'modelBeforeFallback'>;
   model?: string;

@@ -673,6 +673,10 @@ export class SessionLink {
         cwd: conversation.cwd,
         executable: executable!,
         resume: stored?.hasHistory ? stored.id : undefined,
+        grownFor:
+          stored?.hasHistory && !selection?.contextWindow
+            ? stored.grownFor
+            : undefined,
         resumedModel:
           stored?.hasHistory && stored.modelBeforeFallback && !selection
             ? stored
