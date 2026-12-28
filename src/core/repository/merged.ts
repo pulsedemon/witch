@@ -5,13 +5,18 @@ import { within } from '../../paths.js';
 import { runs } from '../../persistence/process.js';
 import type { StateStore } from '../../persistence/store.js';
 import { branchInOperation, operationIn } from './branch-operations.js';
-import { configDigest, deleteDirectBranch } from './branch-deletion.js';
+import {
+  configDigest,
+  deleteDirectBranch,
+  siblingPresent,
+} from './branch-deletion.js';
 import {
   advanceBase,
   branchHeld,
   branchPresent,
   changed,
   commitAt,
+  commonDirectory,
   configValue,
   fastForward,
   fetchRemote,
@@ -98,7 +103,7 @@ export interface MergeCleanup {
   configured?: string[];
   failures?: string[];
   pruned?: string[];
-  pruning?: { name: string; head: string; retained: boolean };
+  pruning?: { name: string; retained: boolean };
   result?: { text: string; cleaned: boolean };
   install?: InstallProgress;
   /** the post-abort reconcile failed, so the checkpoints above may trail the checkout and resuming could repeat a step. */
@@ -400,7 +405,6 @@ export async function cleanUpMerge(
         gitIn(cwd, reconcile),
         pullRequest,
         progress,
-        reconcile,
       ).catch(() => (progress.unconfirmed = true));
     }
 
@@ -839,6 +843,8 @@ async function clean(
       ? `${moved} and pulled`
       : moved;
 
+  await reconcilePruning(git, progress, 'resume');
+
   if (here)
     await pruneMerged(
       git,
@@ -869,10 +875,6 @@ async function clean(
     text: `#${number} merged: ${pulled}${branches}${absent()}${removed()}${left && `, but ${left}`}.`,
     cleaned: true,
   });
-}
-
-function commonDirectory(git: Git) {
-  return git('rev-parse', '--path-format=absolute', '--git-common-dir');
 }
 
 async function leaveBranch(
@@ -1335,7 +1337,6 @@ async function reconcileCleanup(
   git: Git,
   request: PullRequest,
   progress: MergeCleanup,
-  signal: AbortSignal,
 ): Promise<void> {
   const status = await read(git);
   const head = await git('rev-parse', 'HEAD');
@@ -1358,7 +1359,7 @@ async function reconcileCleanup(
 
   if (progress.pull) reconcilePull(progress.pull, head);
 
-  await reconcilePruning(git, progress, signal);
+  await reconcilePruning(git, progress, 'interrupt');
 }
 
 async function pruneMerged(
@@ -1372,7 +1373,6 @@ async function pruneMerged(
   progress.configured ??= [];
   const failures = (progress.failures ??= []);
   const pruned = (progress.pruned ??= []);
-  await reconcilePruning(git, progress, signal);
   const detached = !!progress.detached;
   const base = { branch: request.base, head: progress.pull!.head!, detached };
 
@@ -1449,7 +1449,7 @@ async function pruneMerged(
 
       // another process can delete the ref after an abort
       const prepared = () =>
-        void (progress.pruning = { name, head, retained: retaining });
+        void (progress.pruning = { name, retained: retaining });
 
       const options = { ...checks, base };
       const kept = await deleteDirectBranch(git, name, head, options, prepared);
@@ -1458,11 +1458,13 @@ async function pruneMerged(
     } catch (error) {
       if (error === signal?.reason) throw error;
 
-      const current = await refHead(git, name).catch((lookup: unknown) => {
-        if (lookup === signal?.reason) throw lookup;
+      const current = await siblingPresent(git, name).catch(
+        (lookup: unknown) => {
+          if (lookup === signal?.reason) throw lookup;
 
-        return head;
-      });
+          return true;
+        },
+      );
 
       // a prepared deletion can commit and still fail, as when git times out afterwards
       if (current || !progress.pruning) {
@@ -1477,6 +1479,6 @@ async function pruneMerged(
       }
     }
 
-    await recordPruned(git, progress, name, retaining, signal);
+    await recordPruned(git, progress);
   }
 }

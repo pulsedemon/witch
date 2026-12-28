@@ -29,6 +29,7 @@ import { checkoutFiles } from './checkout-recovery.js';
 import type { BaseTracking } from './head-retention.js';
 import { holdIndex } from './lock-guard.js';
 import { runCommand } from './command.js';
+import { transactRefs } from './ref-transaction.js';
 
 /** a password prompt would draw over the TUI, and nothing could answer it. */
 export const gitIn = (
@@ -312,7 +313,11 @@ async function ignoreHookExit(git: Git, hook: Promise<string>) {
   }
 }
 
-const gitPath = (git: Git, name: string) =>
+export function commonDirectory(git: Git) {
+  return git('rev-parse', '--path-format=absolute', '--git-common-dir');
+}
+
+export const gitPath = (git: Git, name: string) =>
   git('rev-parse', '--path-format=absolute', '--git-path', name);
 
 async function clearToMerge(git: Git, installing: boolean) {
@@ -349,6 +354,24 @@ export async function pendingMerge(git: Git) {
 
 function quoted(value: string) {
   return '"' + value.replace(/["\\]/g, '\\$&').replaceAll('\n', '\\n') + '"';
+}
+
+/** a bare key enables group sharing, while an explicit empty value uses the umask. */
+export async function sharedRepositorySetting(git: Git) {
+  const settings = await unlessExit1(
+    git('config', '--null', '--get-regexp', '^core\\.sharedrepository$'),
+    '',
+  );
+
+  const last = settings.split('\0').at(-2);
+
+  if (!last) return '';
+
+  const newline = last.indexOf('\n');
+
+  return newline < 0
+    ? 'sharedRepository\n'
+    : `sharedRepository = ${quoted(last.slice(newline + 1))}\n`;
 }
 
 function silentHooks(entries: string[]) {
@@ -528,12 +551,7 @@ async function checkoutSettings(
   const override = join(directory, 'overrides');
   await writeFile(join(directory, 'config'), local.join(''), { mode: 0o600 });
   await writeFile(override, command.join(''), { mode: 0o600 });
-
-  const common = await git(
-    'rev-parse',
-    '--path-format=absolute',
-    '--git-common-dir',
-  );
+  const common = await commonDirectory(git);
 
   const quiet = [
     '-c',
@@ -943,7 +961,6 @@ async function advanceCheckout(
 
 type BuildGuard = NonNullable<Parameters<Run>[2]['checkout']>;
 
-/** the guard inherits Git's input. EOF aborts the transaction only after the last build member exits. */
 /** a null code means the guard closed its report without a result, as when it died before running Git. */
 function guardFailure(code: number | null, diagnostic: string) {
   const outcome = code === null ? 'ended without a result' : `exited ${code}`;
@@ -951,6 +968,7 @@ function guardFailure(code: number | null, diagnostic: string) {
   return `Git checkout guard ${outcome}: ${diagnostic.trim()}`;
 }
 
+/** the guard inherits Git's input. EOF aborts the transaction only after the last build member exits. */
 export async function guardBuild(
   git: Git,
   base: string,
@@ -1379,11 +1397,7 @@ export async function refHead(
 }
 
 export async function branchHeld(git: Git, branch: string): Promise<boolean> {
-  const common = await git(
-    'rev-parse',
-    '--path-format=absolute',
-    '--git-common-dir',
-  );
+  const common = await commonDirectory(git);
 
   if (await branchInOperation(common, branch)) return true;
 
@@ -1412,64 +1426,6 @@ export async function branchPresent(
   return !!(
     (await refHead(git, branch)) || (await symbolicTarget(git, branch))
   );
-}
-
-/** Git holds the ref locks during approval. reftable can release them one stack at a time during commit. */
-export async function transactRefs(
-  git: Git,
-  commands: string[],
-  approve: () => Promise<boolean>,
-  options?: { message?: string; args?: string[]; timeout?: number },
-): Promise<boolean> {
-  let approved = false;
-
-  await runCommand(
-    'git',
-    [
-      ...(options?.args ?? []),
-      'update-ref',
-      ...(options?.message ? ['-m', options.message] : []),
-      '--stdin',
-    ],
-    {
-      cwd: git.cwd,
-      timeout: options?.timeout ?? 60_000,
-      env: {
-        ...process.env,
-        ...(options?.args && {
-          LC_ALL: 'C',
-          WITCH_GIT_PARAMETERS: process.env.GIT_CONFIG_PARAMETERS,
-        }),
-        GIT_TERMINAL_PROMPT: '0',
-      },
-      killSignal: 'SIGTERM',
-      signal: git.signal,
-    },
-    async (stdin, stdout) => {
-      const lines = createInterface({ input: stdout });
-      let action: 'commit' | 'abort' | undefined;
-
-      try {
-        stdin.write(['start', ...commands, 'prepare', ''].join('\n'));
-
-        for await (const line of lines) {
-          if (action && line === `${action}: ok`) return;
-
-          if (line !== 'prepare: ok' || action) continue;
-
-          approved = await approve();
-          action = approved ? 'commit' : 'abort';
-          stdin.write(`${action}\n`);
-        }
-
-        throw new Error('Git did not confirm the ref transaction');
-      } finally {
-        lines.close();
-      }
-    },
-  );
-
-  return approved;
 }
 
 export function checkObjectId(commit: string) {
