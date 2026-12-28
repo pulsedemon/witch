@@ -6,6 +6,7 @@ import { errorNoticeText } from './error-notice.js';
 import { CodexPermissions } from './permissions.js';
 import { CodexModelSettings } from './model-settings.js';
 import { readModels } from './models.js';
+import { CompactionItems } from './compaction-items.js';
 import { readContextCatalog, withContextWindows } from './compaction-policy.js';
 import type {
   CodexCompactionPolicy,
@@ -33,7 +34,9 @@ import {
   prepareInput,
   startInput,
   reportErrorDelivery,
+  requestInterrupt,
   steerTurn,
+  stopping,
   type SteeringInput,
   type Turn,
 } from './input.js';
@@ -225,7 +228,7 @@ export class CodexSession implements AgentSession {
   private readonly account = new CodexAccount();
   private limitsRead?: Promise<void>;
   private automaticCompaction?: CodexCompactionPolicy;
-  private compacting?: { item: string; turn: string };
+  private readonly compacting: CompactionItems;
 
   constructor(
     private readonly rpc: JsonRpc,
@@ -234,6 +237,15 @@ export class CodexSession implements AgentSession {
     private readonly contextCatalog: typeof readContextCatalog,
   ) {
     this.checkoutStopped = rpc.closed;
+
+    this.compacting = new CompactionItems(
+      rpc,
+      () => this.info.id,
+      options.onEvent,
+      (turn) => this.running(turn),
+      (deadline) => this.abandon({ deadline }),
+    );
+
     this.answers = new AnswerTurn(options, connect);
     this.settings = new CodexModelSettings(rpc, () => this.info.id);
     this.answerUsage = options.answer ? new AnswerUsage() : undefined;
@@ -370,11 +382,11 @@ export class CodexSession implements AgentSession {
       !this.closed &&
       !this.closing &&
       !this.answers.busy &&
-      !this.compacting &&
+      this.compacting.turn === undefined &&
       !!turn?.id &&
       !turn.compaction &&
       turn.command === undefined &&
-      !turn.interrupted
+      !stopping(turn)
     );
   }
 
@@ -592,10 +604,13 @@ export class CodexSession implements AgentSession {
     return this.commands.unownedActive || this.familiars.active;
   }
 
+  /** whether the session still runs the turn and takes requests for it. */
+  private running(turn: Turn) {
+    return this.turn === turn && !this.closed && !this.closing;
+  }
+
   private active(turn: Turn) {
-    return (
-      this.turn === turn && !this.closed && !this.closing && !turn.interrupted
-    );
+    return this.running(turn) && !stopping(turn);
   }
 
   private async configureCompaction(): Promise<void> {
@@ -746,6 +761,8 @@ export class CodexSession implements AgentSession {
 
     if (this.interrupting) return this.interrupting;
 
+    if (this.rpc.inputEnded) return turn.finished.promise.then(() => {});
+
     turn.interrupted = true;
     turn.placement.stop();
     this.stopUntil ??= stopDeadline(options.deadline);
@@ -767,12 +784,9 @@ export class CodexSession implements AgentSession {
     const stopped = (async () => {
       const id = await turn.started.promise;
 
-      if (id && this.turn === turn)
+      if (id && this.turn === turn && !this.rpc.inputEnded)
         try {
-          await this.rpc.request('turn/interrupt', {
-            threadId: this.info.id,
-            turnId: id,
-          });
+          await requestInterrupt(this.rpc, this.info.id, turn);
         } catch (error) {
           // an exit, or a completion Codex sent ahead of its reply, has ended the turn by the time its rejection lands
           if (!this.closed && this.turn === turn) throw error;
@@ -788,11 +802,16 @@ export class CodexSession implements AgentSession {
     } catch (error) {
       if (!(error instanceof NativeStopTimeout)) throw error;
 
-      this.reportStopTimeout();
-      this.closing = true;
-      this.commands.failPendingVerifications();
-      await this.rpc.close(options);
+      await this.abandon(options);
     }
+  }
+
+  /** ends the process under a turn that outlasted its stop. */
+  private async abandon(options: AgentStopOptions): Promise<void> {
+    this.reportStopTimeout();
+    this.closing = true;
+    this.commands.failPendingVerifications();
+    await this.rpc.close(options);
   }
 
   readonly familiar = {
@@ -1058,10 +1077,11 @@ export class CodexSession implements AgentSession {
         const item = message.item!;
         const id = stringValue.parse(item.id);
         const type = stringValue.parse(item.type);
+        const done = message.method === 'item/completed';
 
         // a review message's ID completing as another item type contradicts that message
         if (
-          message.method === 'item/completed' &&
+          done &&
           type !== 'agentMessage' &&
           data.threadId === this.info.id &&
           (this.turn ?? this.reviewed)?.completedMessages?.has(id)
@@ -1082,47 +1102,22 @@ export class CodexSession implements AgentSession {
             this.findings?.name,
           );
 
-        if (type === 'contextCompaction') {
-          const turn = this.turn;
-          const compact = turn?.compaction;
+        this.compacting.receive(
+          this.turn,
+          { id, type, kind: item.kind },
+          data.turnId,
+          done,
+        );
 
-          if (message.method === 'item/started') {
-            if (compact && data.turnId === turn.id) compact.item = id;
-
-            this.compacting = {
-              item: id,
-              turn: stringValue.parse(data.turnId),
-            };
-
-            this.options.onEvent({ type: 'compacting', compacting: true });
-          } else {
-            if (compact && data.turnId === turn.id && compact.item === id)
-              compact.completed = true;
-
-            if (
-              this.compacting?.item === id &&
-              this.compacting.turn === data.turnId
-            )
-              this.endCompaction();
-
-            this.options.onEvent({ type: 'compacted' });
-          }
-        } else if (type === 'agentMessage') {
-          this.agentMessage(
-            item,
-            id,
-            message.method === 'item/completed',
-            data,
-          );
+        if (type === 'agentMessage') {
+          this.agentMessage(item, id, done, data);
         } else if (type === 'reasoning') {
-          // Codex reports a reasoning step only when it ends
-          if (message.method === 'item/completed')
-            this.options.onEvent({ type: 'reasoned' });
+          if (done) this.options.onEvent({ type: 'reasoned' });
         } else if (!untooled.includes(type)) {
           this.options.onEvent(
             itemTool(
               item,
-              message.method === 'item/completed',
+              done,
               this.options.cwd,
               this.options.commandPrefixes,
               diff,
@@ -1438,8 +1433,8 @@ export class CodexSession implements AgentSession {
     const turn = this.turn;
 
     // an interrupted or failed attempt can end without a compaction completion item
-    if (this.closed || this.compacting?.turn === completedTurnId)
-      this.endCompaction();
+    if (this.closed || this.compacting.turn === completedTurnId)
+      this.compacting.end();
 
     if (turn?.interrupted && (turn.compaction || this.reportedStopTimeout))
       status = 'interrupted';
@@ -1451,6 +1446,16 @@ export class CodexSession implements AgentSession {
       status = 'failed';
       error = 'Codex ended compaction without confirming history replacement';
     }
+
+    // a session close can time out independently of the compaction guard
+    if (
+      turn?.stalled &&
+      !turn.interrupted &&
+      (status === 'interrupted'
+        ? turn.interruptAccepted || turn.stallEscalated
+        : this.closed && turn.stallEscalated)
+    )
+      [status, error, errorInfo] = ['failed', turn.stalled, undefined];
 
     if (turn) this.rpc.drainOnBrokenPipe = status === 'completed';
 
@@ -1488,12 +1493,5 @@ export class CodexSession implements AgentSession {
       ...(error ? { error } : {}),
       ...(status === 'failed' && turnErrorCodes(errorInfo)),
     });
-  }
-
-  private endCompaction(): void {
-    if (!this.compacting) return;
-
-    this.compacting = undefined;
-    this.options.onEvent({ type: 'compacting', compacting: false });
   }
 }

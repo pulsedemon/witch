@@ -25,8 +25,20 @@ export interface Turn extends ReviewTurn {
   finished: PromiseWithResolvers<TurnResult>;
   messages: TurnText;
   interrupted: boolean;
+  /** the `turn/interrupt` request in flight, which a user's stop and Witch's own share. */
+  interruptRequest?: Promise<void>;
+  /** Codex accepted an interrupt of this turn, recorded as that reply's line arrives. */
+  interruptAccepted?: true;
   submitted: boolean;
   compaction?: { item?: string; completed: boolean };
+  /** automatic compactions in a row with no model item between them. */
+  compactions: number;
+  /** the compaction and model items already counted, so an item's later frames count once. */
+  counted: Set<string>;
+  /** why Witch stops the turn itself, reported as its failure when that stop is what ends it. */
+  stalled?: string;
+  /** the compaction guard initiated process shutdown for this turn. */
+  stallEscalated?: true;
   /** the user's `!` command this turn runs, as typed. */
   command?: string;
 }
@@ -44,7 +56,50 @@ export function createTurn(reviewModel?: string): Turn {
     }),
     interrupted: false,
     submitted: false,
+    compactions: 0,
+    counted: new Set(),
   };
+}
+
+/** whether a stop, the user's or Witch's own, is ending the turn. */
+export function stopping(turn: Turn): boolean {
+  return turn.interrupted || turn.stalled !== undefined;
+}
+
+/**
+ * asks Codex to interrupt the turn, joining a request already in flight. rejects only with Codex's refusal.
+ * `interruptAccepted` records an acceptance before the next frame.
+ */
+export function requestInterrupt(
+  rpc: JsonRpc,
+  threadId: string,
+  turn: Turn,
+): Promise<void> {
+  return (turn.interruptRequest ??= rpc
+    .request(
+      'turn/interrupt',
+      { threadId, turnId: turn.id },
+      {
+        accept: () => {
+          turn.interruptAccepted = true;
+        },
+        // a stop waiting on a running turn still gets a late refusal. once the turn ends Codex may never answer
+        deadline: {
+          until: turn.finished.promise,
+          message: 'Codex did not answer turn/interrupt.',
+          optionalReply: true,
+        },
+      },
+    )
+    .then(
+      () => {},
+      (error: unknown) => {
+        if (error instanceof RpcResponseError) throw error;
+      },
+    )
+    .finally(() => {
+      turn.interruptRequest = undefined;
+    }));
 }
 
 export interface SteeringInput {

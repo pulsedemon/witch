@@ -12,6 +12,10 @@ import {
   probeAccountUsage,
   rateLimits,
 } from '../../../src/agents/codex/limits.js';
+import {
+  createTurn,
+  requestInterrupt,
+} from '../../../src/agents/codex/input.js';
 import { JsonRpc } from '../../../src/agents/codex/json-rpc.js';
 import type { RpcMessage } from '../../../src/agents/codex/json-rpc.js';
 import { scratch } from '../../fixtures/scratch.js';
@@ -458,6 +462,92 @@ test('a timed-out optional account read permits one late reply on a strict conne
     assert.equal(errors.length, 1);
   } finally {
     vi.useRealTimers();
+    await rpc.close();
+  }
+});
+
+test('a deadline that ends with a promise drops the request and permits one late reply on a strict connection', async () => {
+  const child = server();
+  const rpc = new JsonRpc(child, true);
+  const errors: Error[] = [];
+  rpc.onProtocolError = (error) => errors.push(error);
+  const ended = Promise.withResolvers<void>();
+  const accept = vi.fn();
+
+  try {
+    const request = rpc.request(
+      'hold',
+      {},
+      {
+        accept,
+        deadline: {
+          until: ended.promise,
+          message: 'gave up',
+          optionalReply: true,
+        },
+      },
+    );
+
+    ended.resolve();
+    await assert.rejects(within(request, 2000, 'expiry'), /gave up/);
+    const reply = '{"id":1,"result":{}}\n';
+    child.stdout.emit('data', reply);
+    assert.equal(accept.mock.calls.length, 0);
+    assert.equal(errors.length, 0);
+    child.stdout.emit('data', reply);
+    assert.equal(errors.length, 1);
+  } finally {
+    await rpc.close();
+  }
+});
+
+test('a promise deadline that settles after the reply leaves no late-reply allowance', async () => {
+  const child = server();
+  const rpc = new JsonRpc(child, true);
+  const errors: Error[] = [];
+  rpc.onProtocolError = (error) => errors.push(error);
+  const ended = Promise.withResolvers<void>();
+
+  try {
+    const request = rpc.request(
+      'hold',
+      {},
+      {
+        deadline: {
+          until: ended.promise,
+          message: 'gave up',
+          optionalReply: true,
+        },
+      },
+    );
+
+    const reply = '{"id":1,"result":{"ok":true}}\n';
+    child.stdout.emit('data', reply);
+    assert.deepEqual(await request, { ok: true });
+    ended.resolve();
+    await ended.promise;
+    child.stdout.emit('data', reply);
+    assert.equal(errors.length, 1);
+  } finally {
+    await rpc.close();
+  }
+});
+
+test('an interrupt Codex never answers expires when its turn ends, and a strict connection ignores the late reply', async () => {
+  const child = server();
+  const rpc = new JsonRpc(child, true);
+  const errors: Error[] = [];
+  rpc.onProtocolError = (error) => errors.push(error);
+
+  try {
+    const held = { ...createTurn(), id: 'turn-1' };
+    const asked = requestInterrupt(rpc, 'native-thread', held);
+    held.finished.resolve({ status: 'completed', text: '' });
+    await within(asked, 2000, 'the unanswered interrupt');
+    assert.equal(held.interruptRequest, undefined);
+    child.stdout.emit('data', '{"id":1,"result":{}}\n');
+    assert.equal(errors.length, 0);
+  } finally {
     await rpc.close();
   }
 });
