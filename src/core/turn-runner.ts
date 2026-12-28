@@ -198,6 +198,8 @@ export class TurnRunner {
   async repairPullRequest(
     repair: Repair,
     refused: (error: string, moved?: boolean) => void,
+    checkRepairCheckout?: TurnOptions['checkRepairCheckout'],
+    repairAttempt?: string,
   ): Promise<TurnResult | undefined> {
     let result: TurnResult | undefined;
 
@@ -205,6 +207,8 @@ export class TurnRunner {
       result = await this.run(repairInstruction(repair), 'repair', {
         repair,
         refused,
+        checkRepairCheckout,
+        repairAttempt,
       });
     });
 
@@ -850,16 +854,12 @@ export class TurnRunner {
                 throughHold ? undefined : checking,
               ));
 
-          const checked = async () => {
+          const checked = async (check = options.checkTip) => {
             // the checkout can change while the receipt lookup is pending.
             if (report?.handoff && hasResult && (await hasResult()))
               return false;
 
-            const tip =
-              options.checkTip && !over() && !heldBack()
-                ? await options.checkTip()
-                : undefined;
-
+            const tip = !over() && !heldBack() ? await check?.() : undefined;
             const refusal = tip ?? lost();
 
             if (refusal !== undefined && !over() && !heldBack())
@@ -953,7 +953,23 @@ export class TurnRunner {
               const dispatch = () => {
                 if (unavailable() || (bound && heldBack())) return false;
 
-                const why = lost();
+                const current =
+                  options.repairAttempt &&
+                  this.coordination?.observedPullRequest(scope.project);
+
+                const why =
+                  lost() ??
+                  (options.repairAttempt &&
+                  repair &&
+                  (!current ||
+                    current.commit !== repair.pullRequest.commit ||
+                    current.url !== repair.pullRequest.url ||
+                    current.branch !== repair.pullRequest.branch ||
+                    current.base !== repair.pullRequest.base ||
+                    current.state !== 'OPEN' ||
+                    current.mergeable !== 'CONFLICTING')
+                    ? 'The pull request changed before the repair prompt was sent.'
+                    : undefined);
 
                 if (why !== undefined) refused?.(why);
 
@@ -965,7 +981,7 @@ export class TurnRunner {
               };
 
               const submission =
-                pendingHandoff || choice || workPhase
+                pendingHandoff || choice || workPhase || options.repairAttempt
                   ? turnSubmission(
                       files,
                       session,
@@ -975,6 +991,7 @@ export class TurnRunner {
                       {
                         submitted: join,
                         choice,
+                        repairAttempt: options.repairAttempt,
                         beforeContext,
                         phase: !!workPhase,
                       },
@@ -1027,6 +1044,13 @@ export class TurnRunner {
                           if (progress.instruction)
                             prepared.text += '\n\n' + progress.instruction;
 
+                          if (typed)
+                            prepared.text +=
+                              "\n\nThe interrupted task is the user's latest request. Any earlier Witch request to summarize for a model switch applied only to that switch. If the user asked you to resume work, take the next authorized step now. If blocked, identify what prevents progress.";
+                          else if (kind === 'handoff')
+                            prepared.text +=
+                              '\n\nThe interrupted task is only to finish the handoff summary for a model switch. Do not run tools or change files.';
+
                           return prepared;
                         },
                       };
@@ -1049,8 +1073,16 @@ export class TurnRunner {
                 skill: skillCall(prompt, this.host.snapshot().skills),
                 context: turnContext,
                 refreshContext: recovery.refreshContext,
+                beforeInput: options.checkRepairCheckout
+                  ? () => checked(options.checkRepairCheckout)
+                  : undefined,
                 canDispatch:
-                  placement || canDispatch || typed ? dispatch : undefined,
+                  placement ||
+                  canDispatch ||
+                  typed ||
+                  options.checkRepairCheckout
+                    ? dispatch
+                    : undefined,
                 ...(reserved
                   ? {
                       familiarReports: reserved.prepare,

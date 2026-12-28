@@ -186,7 +186,13 @@ export async function sendInput(
       }
     }
 
-    if (reports === false || !active() || options.canDispatch?.() === false) {
+    if (
+      reports === false ||
+      !active() ||
+      (options.beforeInput && !(await placement.wait(options.beforeInput))) ||
+      !active() ||
+      options.canDispatch?.() === false
+    ) {
       finish('interrupted');
     } else {
       await startInput(rpc, turn, {

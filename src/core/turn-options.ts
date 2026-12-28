@@ -34,6 +34,8 @@ export interface TurnOptions extends TurnNotice {
   /** a repair or /review continuation refused before native input, with the ownership check's error when it threw. `moved` marks a blocked repair whose pull request head changed, which spends no attempt. */
   refused?: (error: string, moved?: boolean) => void;
   checkTip?: (recovery?: ReviewRecovery) => Promise<string | undefined>;
+  checkRepairCheckout?: () => Promise<string | undefined>;
+  repairAttempt?: string;
   report?: ReviewReport;
   /** saved images the turn sends as they are, as a handoff's continuation resends its unfinished turn's. */
   images?: readonly string[];

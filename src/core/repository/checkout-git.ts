@@ -326,14 +326,16 @@ async function clearToMerge(git: Git, installing: boolean) {
 
 export async function pendingMerge(git: Git) {
   git.signal?.throwIfAborted();
-  const merge = await gitPath(git, 'MERGE_HEAD');
 
-  if (
-    await stat(merge).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== 'ENOENT') throw error;
-    })
-  )
-    return 'MERGE_HEAD';
+  for (const name of [
+    'MERGE_HEAD',
+    'REVERT_HEAD',
+    'sequencer',
+    'rebase-merge',
+    'rebase-apply',
+  ]) {
+    if (await unlessGone(stat(await gitPath(git, name)))) return name;
+  }
 
   try {
     await git('show-ref', '--exists', 'CHERRY_PICK_HEAD');
