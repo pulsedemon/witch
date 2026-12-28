@@ -11,9 +11,8 @@ import { RunInputs } from './run-inputs.js';
 import { content, readImages, userMessage } from './content.js';
 import type { MessageRole } from './content.js';
 import { InputWrites, pushInitialInput } from './initial-input.js';
+import { InputQueue } from '../input-queue.js';
 import { ownsCalls, toolGuards } from './review-hold.js';
-import { spawn } from 'node:child_process';
-import { nativeLaunch } from '../native-launch.js';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { AbortError, query } from '@anthropic-ai/claude-agent-sdk';
@@ -29,13 +28,13 @@ import type {
   SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import { InputQueue } from '../input-queue.js';
 import * as turns from './turn.js';
 import { ClaudeUsage, readAccount, usageUpdate } from './usage.js';
 import { ClaudeCompaction } from './compaction.js';
 import { ClaudeModes } from './permission-mode.js';
 import { ClaudeContext } from './context.js';
 import {
+  launch,
   promptless,
   reloadBundled,
   sideQuery,
@@ -76,16 +75,6 @@ import type {
   UserResponse,
   SendOptions,
 } from '../types.js';
-
-const launch: ClaudeLaunch = (options) =>
-  nativeLaunch(options.command, (command) =>
-    spawn(command, options.args, {
-      cwd: options.cwd,
-      env: options.env,
-      signal: options.signal,
-      stdio: 'pipe',
-    }),
-  );
 
 const effortLevel = z.enum(['low', 'medium', 'high', 'xhigh', 'max']);
 
@@ -143,13 +132,14 @@ class ClaudeSession implements AgentSession {
   usage: Usage = {};
   initialUsage?: Promise<void>;
   closed = false;
-  private readonly input = new InputQueue<SDKUserMessage & { uuid: string }>();
   private readonly writes = new InputWrites({
     current: () => this.turn,
     closed: () => this.closed,
+    guard: (write) => this.modes.guarded(write),
     unsent: (turn) => void this.unsent(turn, this.modes.refusal),
     idle: (turn) => this.finishIdle(turn),
   });
+  private readonly input = new InputQueue<SDKUserMessage & { uuid: string }>();
   private readonly query: Query;
   private readonly usageReader: ClaudeUsage;
   readonly readAccountUsage = () => this.usageReader.poll();
@@ -191,7 +181,7 @@ class ClaudeSession implements AgentSession {
   private readonly context: ClaudeContext;
   readonly restoreCompactionContext?: AgentSession['restoreCompactionContext'];
   private readonly userShell: ClaudeShell;
-  private readonly commands: ClaudeCommands;
+  readonly commands: ClaudeCommands;
   private readonly projection: ClaudeProjection;
   private connected = false;
   private messageLifecycle = false;
@@ -424,6 +414,14 @@ class ClaudeSession implements AgentSession {
     return this.userShell.running;
   }
 
+  get switchBlocked(): boolean {
+    return (
+      this.backgroundActive ||
+      this.commands.blocksSwitch ||
+      !!this.turn?.shellReply
+    );
+  }
+
   get commandActive(): boolean {
     return this.commands.backgroundRunning(false);
   }
@@ -550,8 +548,7 @@ class ClaudeSession implements AgentSession {
       skill,
     });
 
-    this.writes.initial(turn, uuid, this.modes.guarded(options.onWrite));
-    turn.initialReportDelivery = reports?.length ? 'unconfirmed' : undefined;
+    this.writes.initial(turn, uuid, options);
     turn.idle = false;
     turn.started.resolve(true);
 
@@ -731,6 +728,7 @@ class ClaudeSession implements AgentSession {
 
     options.onWrite?.();
     turn.held = true;
+    turn.shellReply = true;
     void this.reply(turn, command, prompt);
 
     return true;
@@ -847,7 +845,8 @@ class ClaudeSession implements AgentSession {
 
     turn.interrupted = true;
 
-    if (turn.placement.stop()) return turn.finished.promise.then(() => {});
+    if (turn.placement.stop() && !turns.awaitingContextReceipt(turn))
+      return turn.finished.promise.then(() => {});
 
     this.stopUntil ??= stopDeadline(options.deadline);
     const deadline = this.stopUntil;
@@ -941,6 +940,7 @@ class ClaudeSession implements AgentSession {
   private async closeSession(deadline: number): Promise<void> {
     const tools = this.checkoutStopped;
     this.userShell.abort();
+    const queryOpen = !this.closed;
     const usageClosed = this.markClosed();
     void usageClosed.catch(() => {});
 
@@ -954,7 +954,7 @@ class ClaudeSession implements AgentSession {
       }
 
       try {
-        await this.commands.close();
+        await this.commands.close(queryOpen);
       } catch (error) {
         cleanupError = error;
       } finally {
@@ -963,6 +963,7 @@ class ClaudeSession implements AgentSession {
       }
 
       await this.reading;
+      await this.commands.streamClosed();
       await tools;
       await this.reloaded;
       await usageClosed;
@@ -1038,7 +1039,7 @@ class ClaudeSession implements AgentSession {
     role?: MessageRole,
   ): string {
     const input = userMessage(this.info.id, content, composed, role);
-    this.input.push(input);
+    this.input.push(input, () => this.writes.take(input.uuid));
 
     return input.uuid;
   }

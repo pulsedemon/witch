@@ -24,11 +24,13 @@ export function turnSubmission(
     phase,
     submitted,
     choice,
+    repairAttempt,
     beforeContext,
   }: {
     phase?: boolean;
     submitted?: () => void;
     choice?: string;
+    repairAttempt?: string;
     beforeContext?: SendOptions['canStart'];
   } = {},
 ): Pick<SendOptions, 'canStart' | 'onWrite'> {
@@ -39,7 +41,7 @@ export function turnSubmission(
       ? record.handoff
       : undefined;
 
-  if (!move && !choice && !phase) return {};
+  if (!move && !choice && !phase && !repairAttempt) return {};
 
   const thread = session.info.id;
   let publish: Awaited<ReturnType<typeof prepareSubmission>>;
@@ -51,7 +53,7 @@ export function turnSubmission(
 
       if (!ready()) return false;
 
-      if (!move && !choice) return true;
+      if (!move && !choice && !repairAttempt) return true;
 
       if (move) move.submission = { id: randomUUID(), session: thread };
 
@@ -63,6 +65,7 @@ export function turnSubmission(
             ? ['context', 'input']
             : [first],
         choice,
+        repairAttempt,
       );
 
       if (
@@ -84,7 +87,7 @@ export function turnSubmission(
       )
         throw new Refusal('The task phase was superseded before delivery.');
 
-      if (!move && (!choice || kind !== 'input')) return;
+      if (!move && ((!choice && !repairAttempt) || kind !== 'input')) return;
 
       const reference = record.sessions[record.agent];
 
@@ -92,6 +95,17 @@ export function turnSubmission(
         throw new Refusal('The destination is no longer ready for input.');
 
       publish(kind);
+
+      if (kind === 'input' && repairAttempt) {
+        const repair = record.conflictRepairs?.find(
+          (entry) => entry.pendingResume === repairAttempt,
+        );
+
+        if (repair) {
+          delete repair.pendingResume;
+          repair.resumed = true;
+        }
+      }
 
       if (move) {
         if (kind === 'context') placement?.writingContext();

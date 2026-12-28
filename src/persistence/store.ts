@@ -605,8 +605,8 @@ export class ConversationStore {
     return file;
   }
 
-  save(record: ConversationRecord): Promise<void> {
-    return this.enqueueRecord(record);
+  save(record: ConversationRecord, retryable = false): Promise<void> {
+    return this.enqueueRecord(record, undefined, retryable);
   }
 
   /** a cancelled turn can finish staging late. keep its receipt writes ahead of the next save. */
@@ -617,6 +617,7 @@ export class ConversationStore {
   private enqueueRecord(
     record: ConversationRecord,
     stage?: () => Promise<void>,
+    retryable = false,
   ): Promise<void> {
     const captured = JSON.parse(JSON.stringify(record)) as ConversationRecord;
     this.drainHistory();
@@ -624,7 +625,7 @@ export class ConversationStore {
     return this.enqueue(async () => {
       await writeJson(recordPath(this.directory), captured);
       await stage?.();
-    });
+    }, retryable);
   }
 
   append(update: DisplayUpdate): Promise<void> {
@@ -797,7 +798,10 @@ export class ConversationStore {
     }
   }
 
-  private enqueue(operation: () => Promise<void>): Promise<void> {
+  private enqueue(
+    operation: () => Promise<void>,
+    retryable = false,
+  ): Promise<void> {
     if (this.released)
       return Promise.reject(new Error('This conversation is no longer open.'));
 
@@ -808,7 +812,9 @@ export class ConversationStore {
     });
 
     this.queue = next.catch((error: unknown) => {
-      this.failure = error instanceof Error ? error : new Error(String(error));
+      if (!retryable)
+        this.failure =
+          error instanceof Error ? error : new Error(String(error));
     });
 
     return next;

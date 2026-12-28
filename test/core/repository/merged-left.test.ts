@@ -13,6 +13,7 @@ import {
   branches,
   duringFetch,
   idle,
+  interrupt,
   merge,
   merged,
   pullRequest,
@@ -23,7 +24,7 @@ import {
 } from '../../fixtures/merged.js';
 import { git } from '../../fixtures/git.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
-import { eventually, exists } from '../../fixtures/within.js';
+import { exists } from '../../fixtures/within.js';
 
 configureGitEnvironment();
 const plans = (checkout: string) => join(checkout, 'docs/superpowers/plans');
@@ -37,6 +38,11 @@ const held = {
 const recreated = {
   text: '#7 merged, but feat/x was recreated, so it stays.',
   cleaned: false,
+};
+
+const retracked = {
+  cleaned: false,
+  text: '#7 merged: feat/x was already gone, but its base tracking changed, so its config and plans stayed.',
 };
 
 beforeEach(() => {
@@ -74,7 +80,6 @@ async function gone(checkout: string, name: string) {
   await git(checkout, 'push', 'origin', '--delete', name);
 }
 
-/** a `withGit` script that fails the one command whose arguments are exactly `command`. */
 const failing = (command: string) =>
   `if (args.join(' ') === ${JSON.stringify(command)}) { process.stderr.write('fatal: injected\\n'); process.exit(128); }`;
 
@@ -86,7 +91,6 @@ const holdBaseFetch = (root: string, checkout: string) =>
     'after-deletion',
   );
 
-/** a hook in `checkout` named `name` that runs `body`. */
 async function hook(
   root: string,
   checkout: string,
@@ -97,32 +101,6 @@ async function hook(
   await write(join(hooks, name), `#!/bin/sh\n${body}\n`);
   await chmod(join(hooks, name), 0o755);
   await git(checkout, 'config', 'core.hooksPath', hooks);
-}
-
-/** starts a cleanup, aborts it once `marker` appears, and returns its progress after it rejects. */
-async function interrupt(
-  signal: AbortSignal,
-  checkout: string,
-  tip: string,
-  marker: string,
-  progress: MergeCleanup = {},
-) {
-  const controller = new AbortController();
-
-  const first = cleanUpMerge(checkout, pullRequest(tip), idle, {
-    signal: controller.signal,
-    progress,
-  });
-
-  try {
-    await eventually(signal, 'the held command', () => exists(marker));
-  } finally {
-    controller.abort();
-  }
-
-  await assert.rejects(first);
-
-  return progress;
 }
 
 test('a pull request that merges while its checkout sits on the base is cleaned up from there', async () => {
@@ -674,7 +652,8 @@ test('an interrupted cleanup on the base starts again from the top, with the bas
   await merge(other, 'feat/x');
   await git(checkout, 'switch', 'main');
   const marker = await holdBaseFetch(root, checkout);
-  const progress = await interrupt(signal, checkout, tip, marker);
+  const progress: MergeCleanup = {};
+  await interrupt(signal, checkout, tip, marker, progress);
   assert.deepEqual(await branches(checkout), ['main']);
   await git(checkout, 'config', '--unset', 'remote.origin.uploadpack');
   await git(other, 'commit', '--allow-empty', '-m', 'newer');
@@ -712,7 +691,8 @@ test('a deletion interrupted off the merged branch is recorded, and a branch rec
     `[ "$1" = committed ] || exit 0\ngrep -q ' refs/heads/feat/x$' || exit 0\ntouch ${quote(marker)}\nsleep 30`,
   );
 
-  const progress = await interrupt(signal, checkout, tip, marker);
+  const progress: MergeCleanup = {};
+  await interrupt(signal, checkout, tip, marker, progress);
   await git(checkout, 'config', '--unset', 'core.hooksPath');
   assert.deepEqual(await branches(checkout), ['feat/y', 'main']);
   assert.deepEqual(progress.deleted, ['feat/x']);
@@ -765,7 +745,8 @@ test('a branch recreated during the peer check after a confirmed off-branch dele
     `[ "$1" = committed ] || exit 0\ngrep -q ' refs/heads/feat/x$' || exit 0\ntouch ${quote(marker)}\nsleep 30`,
   );
 
-  const progress = await interrupt(signal, checkout, tip, marker);
+  const progress: MergeCleanup = {};
+  await interrupt(signal, checkout, tip, marker, progress);
   await git(checkout, 'config', '--unset', 'core.hooksPath');
   assert.deepEqual(progress.deleted, ['feat/x']);
   await git(checkout, 'switch', 'main');
@@ -990,11 +971,7 @@ for (const change of ['retracked', 'unborn'])
 
       assert.equal(await git(checkout, 'config', key), 'refs/heads/main');
     } else {
-      assert.deepEqual(result, {
-        cleaned: false,
-        text: '#7 merged: feat/x was already gone, but its base tracking changed, so its config and plans stayed.',
-      });
-
+      assert.deepEqual(result, retracked);
       assert.equal(await git(checkout, 'config', key), 'refs/heads/other');
     }
 
@@ -1007,6 +984,7 @@ for (const [change, during] of [
   ['recreated', 'worktree scan'],
   ['recreated in a linked worktree', 'tracking'],
   ['recreated', 'status'],
+  ['retracked', 'status'],
 ] as const)
   test(`off-branch cleanup keeps the config and plan of a branch ${change} during ${during}`, async () => {
     const { checkout, other, root, tip, origin } = await baseTrackingMerge();
@@ -1047,12 +1025,16 @@ for (const [change, during] of [
       ? ['switch', '--orphan', 'feat/x']
       : take
         ? ['worktree', 'add', '-b', 'feat/x', linked, tip]
-        : ['update-ref', ref, tip];
+        : change === 'retracked'
+          ? ['config', key, 'refs/heads/other']
+          : ['update-ref', ref, tip];
 
     const trigger =
       during === 'status'
-        ? `if (args.join(' ') === ${JSON.stringify(tracking)}) writeFileSync(${JSON.stringify(marker)}, '');
-         const ready = args.includes('status') && existsSync(${JSON.stringify(marker)});`
+        ? `const marker = ${JSON.stringify(marker)};
+         if (args.join(' ') === ${JSON.stringify(tracking)} && !existsSync(marker)) writeFileSync(marker, 'ready');
+         const ready = args.includes('status') && existsSync(marker) && readFileSync(marker, 'utf8') === 'ready';
+         if (ready) writeFileSync(marker, 'done');`
         : `const ready = args.join(' ') === ${JSON.stringify(during === 'tracking' ? tracking : scan)};`;
 
     const result = await withGit(
@@ -1063,7 +1045,30 @@ for (const [change, during] of [
       () => cleanUpMerge(checkout, pr, idle, { progress }),
     );
 
-    assert.deepEqual(result, unborn ? held : recreated);
+    assert.ok(await exists(file));
+
+    if (change === 'retracked') {
+      assert.equal(result, 'retry');
+
+      assert.deepEqual(
+        await cleanUpMerge(checkout, pr, idle, { progress }),
+        retracked,
+      );
+
+      assert.ok(await exists(file));
+      assert.deepEqual(await branches(checkout), ['main']);
+      assert.equal(await git(checkout, 'config', key), 'refs/heads/other');
+
+      return;
+    }
+
+    // a reftable update of the ref changes the stack the stamp covers, so the first attempt defers
+    const settled =
+      result === 'retry' && change === 'recreated' && during === 'status'
+        ? await cleanUpMerge(checkout, pr, idle, { progress })
+        : result;
+
+    assert.deepEqual(settled, unborn ? held : recreated);
 
     if (unborn) {
       assert.equal(await git(checkout, 'symbolic-ref', 'HEAD'), ref);
@@ -1076,7 +1081,6 @@ for (const [change, during] of [
     }
 
     assert.equal(await git(checkout, 'config', key), 'refs/heads/main');
-    assert.ok(await exists(file));
   });
 
 for (const change of ['recreated', 'retracked', 'removed'])
@@ -1132,11 +1136,7 @@ for (const change of ['recreated', 'retracked', 'removed'])
       assert.equal(await git(checkout, 'rev-parse', ref), tip);
       assert.equal(await git(checkout, 'config', key), 'refs/heads/main');
     } else if (change === 'retracked') {
-      assert.deepEqual(result, {
-        cleaned: false,
-        text: '#7 merged: feat/x was already gone, but its base tracking changed, so its config and plans stayed.',
-      });
-
+      assert.deepEqual(result, retracked);
       assert.equal(await git(checkout, 'config', key), 'refs/heads/other');
       assert.deepEqual(await branches(checkout), ['main']);
     } else {
@@ -1197,7 +1197,8 @@ test('an already gone branch interrupted inside the fast-forward counts the base
   await git(checkout, 'branch', '-D', 'feat/x');
   const marker = join(root, 'merging');
   await hook(root, checkout, 'post-merge', `touch ${quote(marker)}\nsleep 30`);
-  const progress = await interrupt(signal, checkout, tip, marker);
+  const progress: MergeCleanup = {};
+  await interrupt(signal, checkout, tip, marker, progress);
   await git(checkout, 'config', '--unset', 'core.hooksPath');
 
   assert.equal(
@@ -1258,7 +1259,8 @@ test("an already gone branch interrupted inside the fast-forward's fetch doesn't
   await git(checkout, 'switch', 'main');
   await git(checkout, 'branch', '-D', 'feat/x');
   const marker = await holdBaseFetch(root, checkout);
-  const progress = await interrupt(signal, checkout, tip, marker);
+  const progress: MergeCleanup = {};
+  await interrupt(signal, checkout, tip, marker, progress);
   await git(checkout, 'config', '--unset', 'remote.origin.uploadpack');
   await git(checkout, 'switch', 'feat/y');
 

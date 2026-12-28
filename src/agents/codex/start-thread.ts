@@ -90,7 +90,10 @@ export async function startThread(
         ...parameters,
         config: {
           ...base.config,
-          ...automaticCompaction?.configuration(model),
+          ...automaticCompaction?.configuration(
+            model,
+            automaticCompaction.initialChoice,
+          ),
           ...(!options.resume && effort && { model_reasoning_effort: effort }),
         },
         ...fields,

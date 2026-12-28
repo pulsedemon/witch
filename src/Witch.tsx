@@ -483,6 +483,16 @@ export async function runWitch(
 
   process.stdout.removeListener('error', shutdown);
 
+  if (restarting && coordination.pendingRepairRollback) {
+    restarting = false;
+
+    process.stderr.write(
+      'witch: Restart stopped while releasing a repair reservation. Open Witch again to continue.\n',
+    );
+
+    process.exitCode = 1;
+  }
+
   try {
     if (restarting) await writeJson(checkpointPath, await jobs.checkpoint());
   } catch (error) {

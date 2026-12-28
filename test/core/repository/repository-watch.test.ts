@@ -4,7 +4,6 @@ import { watch as watchFiles } from 'node:fs';
 import type { FSWatcher } from 'node:fs';
 import { mkdir, realpath, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { test, vi } from 'vitest';
 import { RepositoryWatch } from '../../../src/core/repository/repository.js';
@@ -78,10 +77,6 @@ function recursiveRoots() {
       .filter(([, recursive]) => recursive)
       .map(([directory]) => directory);
 }
-
-/** waits for a canary event, but not past 2 s, since macOS may drop a watch's events while another opens; `node:timers/promises` isn't faked, so the bound holds under a fake clock. */
-const bounded = (arrived: Promise<void>) =>
-  Promise.race([arrived, delay(2000, undefined, { ref: false })]);
 
 /** delegates Git to `execFile` and refuses gh, counting status reads as they start and finish, and every Git call as it starts. */
 function counting(hold?: (started: number) => Promise<void> | undefined) {
@@ -163,44 +158,57 @@ watching(
   'a burst of changes reads at most once per interval and shows the final state',
   async (t) => {
     const work = await workTree();
-    await flushed(dirname(work), t.signal);
-    const finishes: number[] = [];
+    // a missing pull request on a named branch starts a separate status read to confirm its absence.
+    await git(work, 'switch', '--quiet', '--detach');
 
-    const { run, status } = counting(() => {
-      finishes.push(performance.now());
-
-      return undefined;
+    vi.useFakeTimers({
+      toFake: [
+        'setTimeout',
+        'clearTimeout',
+        'setInterval',
+        'clearInterval',
+        'performance',
+      ],
     });
 
+    const { run, status } = counting();
     const watch = new RepositoryWatch(work, run, undefined, { interval: 400 });
     t.onTestFinished(() => watch.close());
-    await widened(status);
-    const first = performance.now();
-    const arrivals = new Map<string, () => void>();
 
-    // each file waits for its own event, so the burst runs at the pace the events arrive
-    const canary = watchFiles(work, { recursive: true }, (_, name) =>
-      arrivals.get(name ?? '')?.(),
+    const locate = vi.spyOn(
+      watch as unknown as { locate(): Promise<void> },
+      'locate',
     );
 
-    t.onTestFinished(() => canary.close());
+    await watch['refreshing'];
+    await locate.mock.results[0]!.value;
+    const changes = listeners(watch);
+    assert.ok(changes.length);
 
-    for (let index = 0; index < 30; index++) {
-      const file = `burst-${index}.txt`;
+    // deliver the same burst on every run, regardless of which events macOS coalesces.
+    for (const watcher of watch['watchers']!)
+      watcher.removeAllListeners('change');
 
-      const arrived = new Promise<void>((resolve) =>
-        arrivals.set(file, resolve),
-      );
+    await vi.advanceTimersByTimeAsync(400);
+    await watch['refreshing'];
+    assert.equal(status.finished, 2);
 
+    for (let count = 1; count <= 30; count++) {
+      const file = 'burst-' + count + '.txt';
       await writeFile(join(work, file), 'x\n');
-      await bounded(arrived);
+
+      for (const change of changes) change('rename', file);
+
+      await vi.advanceTimersByTimeAsync(20);
+      await watch['refreshing'];
+      assert.equal(status.started, count < 20 ? 2 : 3);
     }
 
-    await until('every burst file', () => watch.snapshot?.untracked === 30);
-    // a read is counted as it finishes, a few milliseconds after it starts
-    // reads start at least 400 ms apart, so no more than two finish in any 450 ms
-    const early = finishes.filter((at) => at > first && at < first + 450);
-    assert.ok(early.length <= 2, `${early.length} reads in 450 ms`);
+    assert.equal(watch.snapshot?.untracked, 20);
+    await vi.advanceTimersByTimeAsync(200);
+    await watch['refreshing'];
+    assert.equal(status.finished, 4);
+    assert.equal(watch.snapshot?.untracked, 30);
   },
 );
 

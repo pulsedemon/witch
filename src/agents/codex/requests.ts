@@ -191,9 +191,8 @@ export class RequestBook {
 }
 
 /**
- * retires the requests of the turn that ended, or every request once the session closed, and marks each
- * surviving managed approval replayed unless `owns` says the dispatched turn stops it. Several
- * retirements, or an ownership change, publish as one event, so no listener sees a half-settled queue.
+ * retires the requests of the turn that ended, or all once the session closed, and marks each surviving
+ * managed approval replayed unless `owns` says the dispatched turn stops it. One event carries them all.
  */
 export function settleRequests(
   requests: Map<string, OpenRequest>,
@@ -370,7 +369,12 @@ export function parseRequest(
 
     return {
       ...request,
-      ...(shown !== undefined && { title: literal(shown), commandTitle: true }),
+      ...(shown !== undefined && {
+        title: literal(shown),
+        commandTitle: true,
+        // the escaped title is the one place the command shows
+        detail: JSON.stringify({ ...data, command: undefined }, null, 2),
+      }),
       kind: 'approval',
       instance: randomUUID(),
       declineFirst: true,

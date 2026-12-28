@@ -451,7 +451,7 @@ export async function withGh<T>(
 
 /**
  * runs `body` with a `git` first on PATH that runs node `script` before passing on a command
- * with an argument in `words`, and execs the real git for the rest, since node starts are slow.
+ * with an argument in `words` (`*` for every command), and execs the real git for the rest, since node starts are slow.
  */
 export async function withGit<T>(
   root: string,
@@ -468,7 +468,7 @@ export async function withGit<T>(
     join(bin, 'git'),
     `#!/bin/sh
 for arg do
-  case $arg in ${words.map(quote).join('|')}) exec ${quote(process.execPath)} ${quote(node)} "$@" ;; esac
+  case $arg in ${words.map((word) => (word === '*' ? word : quote(word))).join('|')}) exec ${quote(process.execPath)} ${quote(node)} "$@" ;; esac
 done
 exec ${quote(realGit)} "$@"
 `,

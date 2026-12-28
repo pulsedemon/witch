@@ -154,7 +154,11 @@ export function Request({
   const canAllowWithY = (first: number) =>
     allowOffered && !declineFirst && first === 0;
 
-  const stopHint = independent ? 'CTRL+C CANCEL REQUEST' : 'CTRL+C STOP TURN';
+  const stopHint = !independent
+    ? 'CTRL+C STOP TURN'
+    : offers('cancel')
+      ? 'CTRL+C CANCEL REQUEST'
+      : 'CTRL+C DECLINE REQUEST';
 
   const requestHints = (first: number) =>
     [

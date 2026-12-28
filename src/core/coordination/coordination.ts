@@ -32,11 +32,12 @@ import {
   isReviewAction,
   type FailureSource,
   type Failure,
+  type ClaimInput,
   type ClaimOwner,
-  type CoordinationAction,
   type CoordinationSnapshot,
   type RequestReview,
   type SelectionScope,
+  type TaskClaim,
 } from './coordination-state.js';
 import { interruptibleRead } from '../review/review-files.js';
 import {
@@ -70,6 +71,10 @@ import {
   answerUnserialized,
   controlConcurrency,
   dispatchControl,
+  dispatchUser,
+  releaseRestoredClaims,
+  releaseUserTask,
+  restoreOpened,
   type DispatchHost,
 } from './control-dispatch.js';
 import { PresencePublisher } from './presence.js';
@@ -101,11 +106,11 @@ export class SessionCoordination {
   private readonly presence: PresencePublisher;
   private readonly writes: QueuedWrites;
   private readonly transfers: TransferResponder;
-  private saveWork?: () => Promise<void>;
+  private saveWork?: (retryable?: boolean) => Promise<void>;
   readonly work = new PullRequestWork(
     () => this.saveWork && this.active?.conversation,
-    async () => {
-      await this.saveWork?.();
+    async (retryable) => {
+      await this.saveWork?.(retryable);
 
       for (const listener of this.listeners) listener();
     },
@@ -182,6 +187,7 @@ export class SessionCoordination {
   private phaseTurn?: string;
   private cancellations = new Map<string, SelectionScope>();
   private claimReleases = new Set<string>();
+  private readonly restoredReleases = new Map<string, TaskClaim>();
   /** suggestions left in an earlier project, by claim id; the rest of the conversation's claims stay. */
   private suggestionReleases = new Map<string, ClaimOwner>();
   private maintaining?: Promise<void>;
@@ -381,7 +387,7 @@ export class SessionCoordination {
 
   attach(
     live: (() => AgentSession | undefined) | undefined,
-    saveWork?: () => Promise<void>,
+    saveWork?: (retryable?: boolean) => Promise<void>,
   ): void {
     this.live = live;
 
@@ -698,6 +704,12 @@ export class SessionCoordination {
   /** drain releases before reactivation so a retry cannot remove a newer claim. */
   private async finishCleanup(state?: RequestState): Promise<void> {
     try {
+      await releaseRestoredClaims(
+        this.control,
+        this.restoredReleases,
+        state?.deadline,
+      );
+
       for (const [id, scope] of this.cancellations) {
         await this.change(state, (verify) =>
           this.registry.cancelSelection(
@@ -755,6 +767,7 @@ export class SessionCoordination {
       this.closed ||
       (!this.cancellations.size &&
         !this.claimReleases.size &&
+        !this.restoredReleases.size &&
         !this.suggestionReleases.size)
     )
       return Promise.resolve();
@@ -843,36 +856,39 @@ export class SessionCoordination {
     };
   }
 
+  restoreOpened(
+    input: ClaimInput,
+    current: NonNullable<RequestState['restoreOpened']>['verify'],
+  ) {
+    return this.serialize(() =>
+      restoreOpened(
+        this.control,
+        this.admit(),
+        input,
+        current,
+        (claim, failed) => {
+          this.restoredReleases.set(claim.id, claim);
+
+          return failed
+            ? this.finishCleanup().catch(() => {})
+            : this.maintain();
+        },
+      ),
+    );
+  }
+
   async releaseTask(): Promise<void> {
     const active = this.admit();
     checkTaskRelease(this.state, true);
-
-    await this.serialize(async () => {
-      const state: RequestState = {};
-
-      // the active claim goes first, so its refusal leaves the suggestion too
-      const owned = ownEntries(
-        (await this.readLedger(state)).ledger.claims,
-        active.conversation.id,
-      );
-
-      for (const claim of [owned.active, owned.suggestion])
-        if (claim)
-          await this.dispatchUser(
-            active,
-            { kind: 'release', claim: claim.id },
-            10_000,
-            state,
-          );
-    });
+    await this.serialize(() => releaseUserTask(this.control, active));
   }
-
   async takeTask(reference: string, timeout = 10_000): Promise<void> {
     const active = this.admit();
     checkTaskTake(this.state);
 
     await this.serialize(() =>
-      this.dispatchUser(
+      dispatchUser(
+        this.control,
         active,
         { kind: 'take', input: { reference } },
         timeout,
@@ -880,25 +896,8 @@ export class SessionCoordination {
     );
   }
 
-  private dispatchUser(
-    active: Activation,
-    action: CoordinationAction,
-    timeout: number,
-    state?: RequestState,
-  ): Promise<ControlOutcome> {
-    return dispatchControl(
-      this.control,
-      {
-        id: randomUUID(),
-        version: 1,
-        conversation: active.conversation.id,
-        activation: active.binding.activation,
-        deadline: Date.now() + timeout,
-        action,
-      },
-      true,
-      state,
-    );
+  get pendingRepairRollback(): boolean {
+    return this.restoredReleases.size > 0;
   }
 
   async close(options: { restart?: boolean } = {}): Promise<void> {

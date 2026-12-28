@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import type { FileHandle } from 'node:fs/promises';
-import { open, readdir, readFile, writeFile } from 'node:fs/promises';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeMarker } from '../../fixtures/codex-markers.js';
 import { fileURLToPath } from 'node:url';
@@ -14,108 +14,16 @@ import { running } from '../../../src/agents/shutdown.js';
 import type { AgentEvent } from '../../../src/agents/types.js';
 import { updateBackgroundActivity } from '../../../src/core/background-activity.js';
 import { taskActivity } from '../../../src/core/coordination/coordination-state.js';
+import { reviewDirectory } from '../../../src/core/review/review-files.js';
+import { stopCommands, turnFrame } from '../../fixtures/codex-adapter.js';
 import {
-  receiptFile,
-  reviewDirectory,
-} from '../../../src/core/review/review-files.js';
-import {
-  fixture,
-  stopCommands,
-  turnFrame,
-} from '../../fixtures/codex-adapter.js';
+  reportedFixture,
+  stageReviewReceipt,
+} from '../../fixtures/codex-familiar-report.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { settled, unlessAborted, within } from '../../fixtures/within.js';
 
 vi.mock('../../../src/core/review/review-files.js', { spy: true });
-
-async function reportedFixture(root?: string) {
-  const binding = {
-    directory: root ? join(root, 'control', 'familiars') : '/control/familiars',
-    conversation: 'conversation',
-    activation: randomUUID(),
-  };
-
-  const f = await fixture(undefined, {
-    mode: 'brews',
-    familiarBinding: binding,
-  });
-
-  const { cwd, session, events } = f;
-  const review = root ? await reviewDirectory(cwd) : undefined;
-  const run = randomUUID();
-  const marker = `WITCH_FAMILIAR ${JSON.stringify({ version: 1, conversation: binding.conversation, activation: binding.activation, run })}\r\n`;
-  const params = { threadId: 'native-thread', turnId: 'reported-turn' };
-
-  const item = {
-    id: 'review-command',
-    type: 'commandExecution',
-    processId: '42',
-    command: 'review',
-    cwd,
-    source: 'unifiedExecStartup',
-    status: 'inProgress',
-    commandActions: [],
-    aggregatedOutput: null,
-    exitCode: null,
-    durationMs: null,
-  };
-
-  const output = (delta: string, threadId = params.threadId) => ({
-    method: 'item/commandExecution/outputDelta',
-    params: { ...params, threadId, itemId: item.id, delta },
-  });
-
-  const register = (
-    runtime: 'claude' | 'codex' = 'claude',
-    planReview = false,
-  ) =>
-    session.familiar!.report(
-      {
-        kind: 'familiar-register',
-        run,
-        name: 'plan review',
-        runtime,
-        ...(planReview && { planReview: true }),
-      },
-      Date.now() + 5000,
-      planReview && root && review
-        ? { cwd: review.path, identity: review.identity, scratch: root }
-        : undefined,
-    );
-
-  /** answers the fixture's deferred background list read with `index`. */
-  const list = (
-    index: number,
-    ...data: { itemId: string; processId: string; command: string }[]
-  ) =>
-    writeMarker(cwd, `list-reply-${index}.json`, {
-      result: { data, nextCursor: null },
-    });
-
-  const own = { itemId: item.id, processId: '42', command: 'review' };
-
-  const familiarEvents = () =>
-    events.flatMap((event) =>
-      event.type === 'subagent' && event.subagent.id.includes('-familiar/')
-        ? [event.subagent]
-        : [],
-    );
-
-  return {
-    ...f,
-    binding,
-    run,
-    marker,
-    params,
-    item,
-    started: { method: 'item/started', params: { ...params, item } },
-    output,
-    register,
-    list,
-    own,
-    familiarEvents,
-  };
-}
 
 const cleanupNotices = (events: AgentEvent[]) =>
   events.flatMap((event) =>
@@ -727,46 +635,6 @@ for (const [status, exitCode] of [
     }
   });
 
-async function stageReviewReceipt(
-  f: Awaited<ReturnType<typeof reportedFixture>>,
-  root: string,
-) {
-  const report = JSON.stringify({
-    status: 'completed',
-    runtime: 'claude',
-    model: 'observed',
-    planSha256: 'b'.repeat(64),
-    findings: [],
-  });
-
-  const path = join(root, 'receipt.json');
-  const file = await open(path, 'wx');
-
-  try {
-    await file.writeFile(report);
-    const receipt = await receiptFile(path, file);
-
-    await f.session.familiar!.report(
-      {
-        kind: 'familiar-update',
-        run: f.run,
-        sequence: 0,
-        progress: {
-          status: 'completed',
-          model: 'observed',
-          report,
-          receiptFile: receipt,
-        },
-      },
-      Date.now() + 5000,
-    );
-
-    return { report, prototype: Object.getPrototypeOf(file) as FileHandle };
-  } finally {
-    await file.close();
-  }
-}
-
 // a later record arrives in the same chunk, during receipt verification, after confirmation or after stop
 for (const [status, commandStatus, exitCode, later] of [
   ['completed', 'completed', 0, ''],
@@ -1158,39 +1026,146 @@ test('a failed list read leaves the familiar unterminated and reports cleanup', 
   }
 });
 
-test('a familiar command that exits 0 while close is cleaning it up keeps the cleanup notice', async () => {
-  const f = await reportedFixture();
-  let closing: Promise<void> | undefined;
+for (const review of [false, true])
+  test(`a familiar command that exits 0 while close is cleaning it up keeps the cleanup notice${review ? ', and a runtime switch keeps its review receipt' : ''}`, async () => {
+    const root = review ? await scratch('witch-review-exit-') : undefined;
+    const f = await reportedFixture(root);
+    let closing: Promise<void> | undefined;
 
-  try {
-    await f.emit(f.started, f.output(f.marker));
-    assert.equal((await f.register()).kind, 'familiar-registered');
-    await f.list(1, f.own);
-    await writeFile(join(f.cwd, 'terminal-gone'), '');
-    await writeFile(join(f.cwd, 'hold-termination'), '');
-    closing = f.session.close();
-    await f.written('terminated.jsonl');
+    try {
+      await f.emit(f.started, f.output(f.marker));
+      f.session.commands!.switching = () => false;
 
-    await f.emit({
-      method: 'item/completed',
-      params: {
-        ...f.params,
-        item: { ...f.item, status: 'completed', exitCode: 0 },
-      },
-    });
+      assert.equal(
+        (await f.register('claude', review)).kind,
+        'familiar-registered',
+      );
 
-    await writeMarker(f.cwd, 'release-termination');
-    await closing;
-    assert.equal((await terminateRequests(f.cwd)).length, 1);
+      const staged = root && (await stageReviewReceipt(f, root));
+      await f.list(1, f.own);
+      await writeFile(join(f.cwd, 'terminal-gone'), '');
+      await writeFile(join(f.cwd, 'hold-termination'), '');
+      closing = f.session.close();
+      await f.written('terminated.jsonl');
 
-    assert.deepEqual(cleanupNotices(f.events), [
-      'Witch could not confirm cleanup of plan review: The native terminal was not found; check remaining jobs.',
-    ]);
-  } finally {
-    await writeMarker(f.cwd, 'release-termination');
-    await (closing ?? f.session.close());
-  }
-});
+      await f.emit({
+        method: 'item/completed',
+        params: {
+          ...f.params,
+          item: { ...f.item, status: 'completed', exitCode: 0 },
+        },
+      });
+
+      await writeMarker(f.cwd, 'release-termination');
+      await closing;
+      assert.equal((await terminateRequests(f.cwd)).length, 1);
+
+      assert.deepEqual(cleanupNotices(f.events), [
+        'Witch could not confirm cleanup of plan review: The native terminal was not found; check remaining jobs.',
+      ]);
+
+      if (staged)
+        assert.equal(f.familiarEvents().at(-1)!.report, staged.report);
+    } finally {
+      await writeMarker(f.cwd, 'release-termination');
+      await (closing ?? f.session.close());
+    }
+  });
+
+for (const review of [false, true])
+  test(`an unlisted command ${review ? 'carrying a running plan reviewer lets a runtime switch through' : 'holds a runtime switch after its ordinary familiar reports'}`, async () => {
+    const root = review ? await scratch('witch-review-exit-') : undefined;
+    const f = await reportedFixture(root);
+
+    try {
+      await f.emit(f.started, f.output(f.marker));
+      await f.register('claude', review);
+
+      if (!review)
+        await f.session.familiar!.report(
+          {
+            kind: 'familiar-update',
+            run: f.run,
+            sequence: 0,
+            progress: { status: 'completed', report: 'done' },
+          },
+          Date.now() + 5000,
+        );
+
+      assert.equal(f.session.switchBlocked, !review);
+    } finally {
+      await f.session.close();
+    }
+  });
+
+for (const end of ['exit', 'close', 'slow receipt'] as const)
+  test(`a runtime switch keeps a stopped plan reviewer until ${end === 'exit' ? 'its zero exit' : end === 'close' ? 'the stream closes' : 'the shutdown deadline'}`, async () => {
+    const root = await scratch('witch-review-exit-');
+    const f = await reportedFixture(root);
+    const latest = () => f.familiarEvents().at(-1)!;
+    const release = Promise.withResolvers<void>();
+
+    const exited = () =>
+      f.emit({
+        method: 'item/completed',
+        params: {
+          ...f.params,
+          item: { ...f.item, status: 'completed', exitCode: 0 },
+        },
+      });
+
+    try {
+      await f.emit(f.started, f.output(f.marker));
+      await f.register('claude', true);
+      const { report, prototype } = await stageReviewReceipt(f, root);
+      const commands = f.session.commands!;
+      commands.switching = () => false;
+      stopCommands(f.session);
+      assert.equal(latest().status, 'running');
+
+      if (end === 'exit') {
+        await exited();
+        await f.received(() => latest().status === 'completed');
+        assert.equal(latest().report, report);
+      } else if (end === 'close') {
+        await f.session.close();
+        assert.equal(latest().status, 'stopped');
+      } else {
+        const original = prototype.read;
+        const reading = Promise.withResolvers<void>();
+
+        vi.spyOn(prototype, 'read').mockImplementationOnce(async function (
+          this: FileHandle,
+          ...args: Parameters<FileHandle['read']>
+        ) {
+          reading.resolve();
+          await release.promise;
+
+          return (await Reflect.apply(original, this, args)) as Awaited<
+            ReturnType<FileHandle['read']>
+          >;
+        });
+
+        await exited();
+        await within(reading.promise, 3000, 'receipt read');
+        const deadline = performance.now() + 50;
+
+        assert.equal(
+          await within(
+            commands.closeStream({ close: async () => false }, { deadline }),
+            3000,
+            'bounded settlement',
+          ),
+          true,
+        );
+
+        assert.notEqual(latest().status, 'completed');
+      }
+    } finally {
+      release.resolve();
+      await f.session.close();
+    }
+  });
 
 test('a listed brew that exits while close is listing it keeps its native result, and its record is left for the parent to read', async () => {
   const f = await reportedFixture();

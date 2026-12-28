@@ -4,6 +4,7 @@ import {
   addFamiliar,
   admitFamiliar,
   admitted,
+  blocksSwitch,
   carriesOnly,
   checkReporting,
   createFamiliar,
@@ -21,11 +22,13 @@ import type {
   MarkerLine,
   ReviewScope,
 } from '../familiar-report.js';
+import { beforeDeadline, NativeStopTimeout } from '../shutdown.js';
 import { pages } from './json-rpc.js';
 import type { JsonRpc, RpcMessage } from './json-rpc.js';
 import { errorMessage } from '../../errors.js';
 import type {
   AgentEvent,
+  AgentStopOptions,
   BackgroundCommand,
   FamiliarOwner,
   SessionOptions,
@@ -44,6 +47,7 @@ interface Command {
   interrupted?: boolean;
   done?: boolean;
   exited?: boolean;
+  terminated?: true;
   command?: BackgroundCommand;
   line: MarkerLine;
   familiars: FamiliarSlot[];
@@ -71,25 +75,39 @@ const backgroundList = z.object({
   nextCursor: z.string().nullish(),
 });
 
+function ownedCarrier(entry: Command): boolean {
+  return (
+    entry.carrier &&
+    !!entry.familiars.length &&
+    entry.familiars.every(({ familiar }) => familiar?.owner)
+  );
+}
+
 /** one native command owns its brew and the familiars it reports, including after its turn ends. */
 export class CodexCommands {
   get active(): boolean {
     return [...this.entries.values()].some((entry) => !entry.done);
   }
 
-  /** `active` without the commands that only launched familiars Witch owns. */
-  get unownedActive(): boolean {
+  private readonly entries = new Map<string, Command>();
+  switching?: (id: string, startedAt: number) => boolean;
+
+  /** a command that only launched familiars Witch owns leaves them running past the switch. */
+  get blocksSwitch(): boolean {
     return [...this.entries.values()].some(
       (entry) =>
         !entry.done &&
-        !(
-          entry.carrier &&
-          entry.familiars.length &&
-          entry.familiars.every(({ familiar }) => familiar?.owner)
-        ),
+        !ownedCarrier(entry) &&
+        (entry.familiars.some(blocksSwitch) ||
+          // an unlisted command can outlive its familiar, so only a running reviewer the switch reroutes lets it go
+          (!entry.command &&
+            !entry.familiars.some(
+              ({ familiar }) =>
+                familiar?.planReview && familiar.subagent.status === 'running',
+            ))),
     );
   }
-  private readonly entries = new Map<string, Command>();
+
   private stopped = false;
   private closing = false;
   private finalizing?: ReturnType<typeof pendingFamiliarVerifications>;
@@ -119,7 +137,7 @@ export class CodexCommands {
   }
 
   receive(message: Notification): void {
-    // after stop only exit records apply, to the ended plan reviews stop keeps
+    // buffered exits still settle switching brews and can overturn a plan review
     if (this.stopped && message.method !== 'item/completed') return;
 
     const { params, item } = message;
@@ -226,8 +244,11 @@ export class CodexCommands {
           item.exitCode === 0 &&
           (!familiar.planReview || item.status === 'completed');
 
+        // a runtime switch stops the turn, not a reviewer that already finished
+        const finished = success && familiar.planReview && !!this.switching;
+
         familiar.end(
-          stopped ? 'stopped' : success ? 'completed' : 'failed',
+          stopped && !finished ? 'stopped' : success ? 'completed' : 'failed',
           failure,
         );
       }
@@ -357,13 +378,14 @@ export class CodexCommands {
     this.closing = true;
 
     await Promise.all(
-      [...this.entries.values()]
+      [...this.entries]
         .filter(
-          (entry) =>
+          ([id, entry]) =>
             !entry.exited &&
-            admitted(entry.familiars).some(({ owner }) => !owner?.released),
+            (admitted(entry.familiars).some(({ owner }) => !owner?.released) ||
+              (!entry.done && this.switching?.(id, entry.startedAt))),
         )
-        .map((entry) => this.collect(entry)),
+        .map(([, entry]) => this.collect(entry)),
     );
 
     await this.stop();
@@ -378,7 +400,16 @@ export class CodexCommands {
     for (const [key, entry] of this.entries) {
       const familiars = admitted(entry.familiars);
 
-      for (const familiar of familiars) familiar.end('stopped');
+      // a switch keeps a running reviewer for an exit frame that can still verify its receipt
+      const reviewing =
+        !entry.done &&
+        !!this.switching &&
+        familiars.some(({ planReview }) => planReview);
+
+      if (!reviewing) for (const familiar of familiars) familiar.end('stopped');
+
+      if (reviewing || (!entry.done && this.switching?.(key, entry.startedAt)))
+        continue;
 
       if (!entry.done) this.publish(entry, 'stopped');
 
@@ -388,6 +419,32 @@ export class CodexCommands {
     }
 
     return this.finalizing?.done;
+  }
+
+  /** stops, then closes the native stream, after which no exit frame can arrive for the reviewers stop kept. */
+  async closeStream(
+    rpc: Pick<JsonRpc, 'close'>,
+    options: AgentStopOptions & { deadline: number },
+  ): Promise<boolean> {
+    void this.stop();
+    const timedOut = await rpc.close(options);
+
+    for (const entry of this.entries.values())
+      for (const familiar of admitted(entry.familiars)) familiar.end('stopped');
+
+    const pending = pendingFamiliarVerifications(this.entries.values());
+
+    try {
+      if (pending) await beforeDeadline(pending.done, options.deadline);
+    } catch (error) {
+      if (!(error instanceof NativeStopTimeout)) throw error;
+
+      pending?.fail();
+
+      return true;
+    }
+
+    return timedOut;
   }
 
   failPendingVerifications(): void {
@@ -402,6 +459,8 @@ export class CodexCommands {
   private collect(entry: Command): Promise<void> {
     entry.cleanup ??= this.terminate(entry).catch((error: unknown) => {
       if (this.stopped) return;
+
+      if (!admitted(entry.familiars).length) return;
 
       const names = admitted(entry.familiars)
         .map(({ subagent }) => subagent.name)
@@ -429,17 +488,26 @@ export class CodexCommands {
       throw new Error(
         'The native terminal was not found; check remaining jobs.',
       );
+
+    entry.terminated = true;
+  }
+
+  terminated(id: string, startedAt: number): boolean {
+    const entry = this.entries.get(id);
+
+    return entry?.startedAt === startedAt && !!entry.terminated;
   }
 
   private async listed(entry: Command): Promise<boolean> {
-    for await (const data of this.backgroundPages(entry.threadId))
-      if (
-        data.some(
-          ({ itemId, processId }) =>
-            itemId === entry.itemId && processId === entry.processId,
-        )
-      )
-        return true;
+    for await (const data of this.backgroundPages(entry.threadId)) {
+      const terminal = data.find(({ itemId }) => itemId === entry.itemId);
+
+      if (!terminal?.processId) continue;
+
+      entry.processId ??= terminal.processId;
+
+      return terminal.processId === entry.processId;
+    }
 
     return false;
   }

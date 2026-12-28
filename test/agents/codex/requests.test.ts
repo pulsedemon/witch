@@ -159,6 +159,24 @@ test('a managed command shows the characters a terminal would hide as escapes, a
   assert.equal(plain(title), title);
 });
 
+test('a managed command shows only in its escaped title, not again raw in the detail', () => {
+  const request = parseRequest(
+    {
+      id: 15,
+      method: 'item/commandExecution/requestApproval',
+      params: { kind: 'humanCommand', command: 'ls \u202e', cwd: '/work' },
+    },
+    proposals,
+  )!;
+
+  assert.equal(request.title, 'ls \\u{202e}');
+
+  assert.deepEqual(JSON.parse(request.detail), {
+    kind: 'humanCommand',
+    cwd: '/work',
+  });
+});
+
 test('a managed command approval is marked replayed unless the dispatched turn owns it', () => {
   const replayed = (owns?: (turn: unknown) => boolean) =>
     parseRequest(

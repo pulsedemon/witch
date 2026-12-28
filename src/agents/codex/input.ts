@@ -1,13 +1,17 @@
-import { familiarReportPrompt } from '../familiar-report.js';
+import {
+  familiarReportPrompt,
+  pendingReportReceipt,
+} from '../familiar-report.js';
 import { randomUUID } from 'node:crypto';
 import { Placement } from '../placement.js';
 import { TurnText } from '../turn-text.js';
 import { errorMessage } from '../../errors.js';
 import { z } from 'zod';
 import { object } from './config.js';
-import { readTurnStart } from './items.js';
+import { readTurnStart, turnErrorCodes } from './items.js';
 import {
   recordReviewStart,
+  reviewTurnResult,
   reviewDispatchDeadline,
   type ReviewTurn,
 } from './review-turn.js';
@@ -42,8 +46,24 @@ export interface Turn extends ReviewTurn {
   readonly messages: TurnText;
   messagesFor(turnId: unknown): TurnText | undefined;
   interrupted: boolean;
+  /** the `turn/interrupt` request in flight, which a user's stop and Witch's own share. */
+  interruptRequest?: Promise<void>;
+  /** Codex accepted an interrupt of this turn, recorded as that reply's line arrives. */
+  interruptAccepted?: true;
   submitted: boolean;
+  /** only turn/start carries this id. a context steer can complete a userMessage first. */
+  pendingInput?: string;
+  recover?: SendOptions['recoverCompaction'];
+  continuation?: Turn;
   compaction?: { item?: string; completed: boolean };
+  /** automatic compactions in a row with no model item between them. */
+  compactions: number;
+  /** the compaction and model items already counted, so an item's later frames count once. */
+  counted: Set<string>;
+  /** why Witch stops the turn itself, reported as its failure when that stop is what ends it. */
+  stalled?: string;
+  /** the compaction guard initiated process shutdown for this turn. */
+  stallEscalated?: true;
   /** the user's `!` command this turn runs, as typed. */
   command?: string;
 }
@@ -135,6 +155,8 @@ export function createTurn(
     }),
     interrupted: false,
     submitted: false,
+    compactions: 0,
+    counted: new Set(),
   };
 }
 
@@ -156,6 +178,47 @@ export function completionResult(
   ];
 }
 
+/** whether a stop, the user's or Witch's own, is ending the turn. */
+export function stopping(turn: Turn): boolean {
+  return turn.interrupted || turn.stalled !== undefined;
+}
+
+/**
+ * asks Codex to interrupt the turn, joining a request already in flight. rejects only with Codex's refusal.
+ * `interruptAccepted` records an acceptance before the next frame.
+ */
+export function requestInterrupt(
+  rpc: JsonRpc,
+  threadId: string,
+  turn: Turn,
+): Promise<void> {
+  return (turn.interruptRequest ??= rpc
+    .request(
+      'turn/interrupt',
+      { threadId, turnId: turn.id },
+      {
+        accept: () => {
+          turn.interruptAccepted = true;
+        },
+        // a stop waiting on a running turn still gets a late refusal. once the turn ends Codex may never answer
+        deadline: {
+          until: turn.finished.promise,
+          message: 'Codex did not answer turn/interrupt.',
+          optionalReply: true,
+        },
+      },
+    )
+    .then(
+      () => {},
+      (error: unknown) => {
+        if (error instanceof RpcResponseError) throw error;
+      },
+    )
+    .finally(() => {
+      turn.interruptRequest = undefined;
+    }));
+}
+
 export interface SteeringInput {
   text: string;
   images?: readonly string[];
@@ -163,8 +226,135 @@ export interface SteeringInput {
   onWrite?: () => void;
 }
 
+export async function sendInput(
+  rpc: JsonRpc,
+  turn: Turn,
+  prompt: string,
+  options: SendOptions,
+  {
+    path,
+    review,
+    answer,
+    ready,
+    info,
+    active,
+    recordHistory,
+    finish,
+  }: {
+    path?: string;
+    review?: string;
+    answer: SessionOptions['answer'];
+    ready(): Promise<void>;
+
+    info(): SessionInfo;
+
+    active(): boolean;
+
+    recordHistory(): void;
+
+    finish(status: 'failed' | 'interrupted', error?: string): boolean;
+  },
+): Promise<TurnResult> {
+  const receipt: Pick<TurnResult, 'familiarReportDelivery' | 'contextUnread'> =
+    pendingReportReceipt(options.familiarReports);
+
+  if (!review && !answer && options.recoverCompaction) {
+    turn.recover = options.recoverCompaction;
+    turn.pendingInput = randomUUID();
+  }
+
+  try {
+    await ready();
+    // a reload of a thread without history replaces it, and its ID
+    const threadId = info().id;
+    const { placement } = turn;
+
+    const check = (options: SendOptions) =>
+      prepare(
+        rpc,
+        threadId,
+        options,
+        receipt,
+        placement,
+        active,
+        recordHistory,
+      );
+
+    let reports = active() && (await check(options));
+
+    if (reports !== false && options.context === undefined && active()) {
+      const refresh = options.refreshContext?.();
+
+      if (refresh) {
+        const context = await placement.wait(() => refresh);
+
+        reports =
+          context !== false &&
+          active() &&
+          (await check({ ...options, context }));
+      }
+    }
+
+    if (
+      reports === false ||
+      !active() ||
+      (options.beforeInput && !(await placement.wait(options.beforeInput))) ||
+      !active() ||
+      options.canDispatch?.() === false
+    ) {
+      finish('interrupted');
+    } else {
+      await startInput(rpc, turn, {
+        thread: threadId,
+        prompt,
+        input: options,
+        path,
+        reports,
+        receipt,
+        info: info(),
+        review,
+        answer,
+      });
+
+      recordHistory();
+    }
+  } catch (error) {
+    if (error instanceof RpcResponseError && error.refused)
+      turn.submitted = false;
+
+    if (receipt.familiarReportDelivery === 'unconfirmed')
+      receipt.familiarReportDelivery = reportErrorDelivery(error);
+
+    if (!finish('failed', errorMessage(error)) && review) throw error;
+  }
+
+  const original = await turn.finished.promise;
+  let result = original;
+
+  if (turn.continuation) {
+    const next = await turn.continuation.finished.promise;
+    const final = next.final || original.final;
+
+    result = {
+      ...next,
+      text: [original.text, next.text].filter(Boolean).join('\n\n'),
+      ...(final && { final }),
+    };
+  }
+
+  const reviewed = review && reviewTurnResult(turn, result);
+
+  if (reviewed) return { ...reviewed, ...receipt };
+
+  return {
+    ...result,
+    ...(!turn.submitted && { inputUnsent: true }),
+    ...receipt,
+  };
+}
+
 /** context injection persists even when a later check cancels turn/start. */
-export async function prepareInput(
+async function prepare(
   rpc: JsonRpc,
   threadId: string,
   options: SendOptions,
@@ -263,7 +453,7 @@ function reportContext(reports: readonly string[]) {
   return entries;
 }
 
-export function reportErrorDelivery(error: unknown): ReportDelivery {
+function reportErrorDelivery(error: unknown): ReportDelivery {
   return error instanceof RpcResponseError && error.refused
     ? 'unread'
     : 'unconfirmed';
@@ -281,7 +471,7 @@ function turnInput(
   ];
 }
 
-export function startInput(
+function startInput(
   rpc: JsonRpc,
   turn: Turn,
   {
@@ -310,6 +500,7 @@ export function startInput(
     'turn/start',
     {
       threadId: thread,
+      ...(turn.pendingInput && { clientUserMessageId: turn.pendingInput }),
       additionalContext: reportContext(reports),
       input: turnInput(
         prompt,
@@ -402,5 +593,140 @@ export async function steerTurn(
       });
 
     return outcome;
+  }
+}
+
+export function resolveTurn(
+  turn: Turn,
+  {
+    status,
+    error,
+    errorInfo,
+    closed,
+    timeout,
+    answer,
+  }: {
+    status: TurnResult['status'];
+    error?: string;
+    errorInfo?: unknown;
+    closed: boolean;
+    timeout: boolean;
+    answer: boolean;
+  },
+) {
+  let recover: Turn['recover'];
+
+  if (turn.interrupted && (turn.compaction || timeout)) status = 'interrupted';
+  else if (
+    turn.compaction &&
+    status === 'completed' &&
+    !turn.compaction.completed
+  ) {
+    status = 'failed';
+    error = 'Codex ended compaction without confirming history replacement';
+  }
+
+  // only an accepted interrupt leaves a live thread for recovery. escalation ends the process.
+  if (
+    turn.stalled &&
+    !turn.interrupted &&
+    (status === 'interrupted'
+      ? turn.interruptAccepted || turn.stallEscalated
+      : closed && turn.stallEscalated)
+  ) {
+    if (!closed && !turn.stallEscalated && !turn.pendingInput && turn.submitted)
+      recover = turn.recover;
+
+    status = 'failed';
+    error = turn.stalled;
+    errorInfo = undefined;
+  }
+
+  turn.placement.stop();
+  // a shell command's turn may end without ever reporting its start.
+  turn.started.resolve('');
+
+  turn.finished.resolve({
+    status,
+    text: turn.compaction
+      ? ''
+      : answer
+        ? turn.messages.last
+        : turn.messages.text,
+    ...(!turn.compaction && turn.messages.final
+      ? { final: turn.messages.final }
+      : {}),
+    ...(error ? { error } : {}),
+    ...(status === 'failed' && turnErrorCodes(errorInfo)),
+  });
+
+  return { status, recover };
+}
+
+export async function continueInput(
+  rpc: JsonRpc,
+  turn: Turn,
+  recover: NonNullable<Turn['recover']>,
+  {
+    grow,
+    active,
+    stalled,
+    finish,
+  }: {
+    grow(
+      recovery: ReturnType<typeof recover>,
+    ): Promise<SessionInfo | undefined>;
+
+    active(): boolean;
+
+    stalled?: string;
+    finish(status: 'failed' | 'interrupted', reason?: string): void;
+  },
+) {
+  let failure: string | undefined;
+  let recovery: ReturnType<typeof recover> | undefined;
+
+  try {
+    recovery = recover();
+    const { build, current, hasResult } = recovery;
+
+    if (!current()) return;
+
+    if (
+      hasResult &&
+      ((await turn.placement.wait(hasResult)) || !active() || !current())
+    )
+      return;
+
+    const info = await grow(recovery);
+
+    if (!info || !active() || !current()) return;
+
+    const context = await turn.placement.wait(build);
+
+    if (!context || !active() || !current()) return;
+
+    await startInput(rpc, turn, {
+      thread: info.id,
+      prompt:
+        context.text +
+        '\n\nContinue the interrupted task from its last completed step. Keep the original constraints and do not repeat completed actions.',
+      input: { onWrite: context.written },
+      reports: [],
+      receipt: {},
+      info,
+      review: undefined,
+      answer: undefined,
+    });
+  } catch (error) {
+    turn.submitted = false;
+    failure = errorMessage(error);
+  } finally {
+    if (!turn.submitted) {
+      if (turn.interrupted || (!failure && !active())) finish('interrupted');
+      else if (recovery?.waitingForReview?.())
+        finish('interrupted', 'The turn yielded to its pending /review.');
+      else finish('failed', failure ? `${stalled} ${failure}` : stalled);
+    }
   }
 }

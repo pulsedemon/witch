@@ -1,7 +1,12 @@
-/** the saved transcript rows of one accepted `/model` choice: its acceptance, then the first outcome, so each choice ends once. */
+import { Refusal } from '../../errors.js';
+import { waitWhile } from '../snapshot.js';
+import type { SwitchHost } from '../switch-host.js';
+
+/** the saved transcript rows of one accepted `/model` choice: its acceptance, a waiting choice's turn to interrupting, then the first outcome, so each choice ends once. */
 export class ChoiceRecord {
   private state: 'new' | 'accepted' | 'settled' = 'new';
   private saved = false;
+  private waiting = false;
 
   /** `notice` returns whether it saved the row. */
   constructor(
@@ -14,11 +19,22 @@ export class ChoiceRecord {
     return this.saved;
   }
 
-  /** the first call writes; a later one, such as the retry after memory recovery, writes nothing. */
+  /** the first call writes, and so does a waiting choice's first interrupt; any other later call, such as the retry after memory recovery, writes nothing. */
   accept(timing?: 'waits' | 'interrupts'): void {
+    if (this.state === 'accepted' && this.waiting && timing === 'interrupts') {
+      this.waiting = false;
+
+      this.notice(
+        `Model choice: ${this.label}, now interrupts the current work`,
+      );
+
+      return;
+    }
+
     if (this.state !== 'new') return;
 
     this.state = 'accepted';
+    this.waiting = timing === 'waits';
 
     const next =
       timing === 'waits'
@@ -46,4 +62,72 @@ export class ChoiceRecord {
     this.state = 'settled';
     this.saved = this.notice(text);
   }
+}
+
+export async function waitForWork(
+  host: SwitchHost,
+  record: ChoiceRecord | undefined,
+  work: (Promise<unknown> | undefined)[],
+  current: () => boolean,
+  ready: () => boolean,
+  interrupt?: () => boolean,
+): Promise<boolean> {
+  const settled = Promise.allSettled(work);
+
+  while (interrupt && current()) {
+    const eligible = Promise.withResolvers<void>();
+
+    const check = () => {
+      if (current() && interrupt()) eligible.resolve();
+    };
+
+    // registration publishes the familiar before filling the command slot
+    const unsubscribe = host.subscribe(() => queueMicrotask(check));
+
+    try {
+      check();
+
+      if (await Promise.race([settled, eligible.promise])) break;
+
+      if (current() && interrupt()) return true;
+    } finally {
+      unsubscribe();
+    }
+  }
+
+  if ((await settled).some(({ status }) => status === 'rejected')) {
+    record?.canceled('the work it waited for failed');
+
+    return false;
+  }
+
+  await waitWhile(host.subscribe, () => current() && !ready());
+
+  if (!current() && !host.closed())
+    record?.canceled(
+      host.halted()
+        ? 'the work it waited for failed'
+        : 'the work it waited for stopped',
+    );
+
+  return current();
+}
+
+/** whether a choice interrupts; a wake that loses its eligibility before the switch starts waits again while the operation runs. */
+export async function interrupts(
+  interrupt: (() => boolean) | undefined,
+  released: () => Promise<boolean>,
+  running: () => boolean,
+): Promise<boolean> {
+  let active = !!interrupt?.();
+
+  while (!active) {
+    if (!(await released())) throw new Refusal('Model change canceled');
+
+    active = !!interrupt?.();
+
+    if (!interrupt || !running()) return active;
+  }
+
+  return true;
 }

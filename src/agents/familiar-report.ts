@@ -40,6 +40,12 @@ const familiarProgressSchema = z.object({
   tools: z.number().int().nonnegative().optional(),
   report: z.string().optional(),
   receiptFile: reviewReceiptFileSchema.optional(),
+  reviewDigests: z
+    .object({
+      planSha256: z.string().length(64),
+      briefSha256: z.string().length(64),
+    })
+    .optional(),
   /** the transient notices its native session posted, oldest first. */
   notices: z.array(z.string()).optional(),
   spells: z.array(z.object({ id: z.string(), name: z.string() })).optional(),
@@ -68,6 +74,7 @@ export const familiarActionSchema = z.discriminatedUnion('kind', [
     /** the wrapper's runtime, since either runtime's session can launch either wrapper. */
     runtime: familiarRuntimeSchema,
     planReview: z.literal(true).optional(),
+    reviewInputs: z.object({ plan: z.string(), brief: z.string() }).optional(),
     warningScope: z.literal(true).optional(),
     warningCwd: z.string().optional(),
     /** the wrapper's pid, so a pending registration can tell a stdout redirected away from the native command's output. */
@@ -256,6 +263,14 @@ export function addFamiliar(
 ): void {
   if (!slots.some(({ run }) => run === marker.run))
     slots.push({ run: marker.run, relayed: marker.relayed });
+}
+
+/** an unresolved marker or a running ordinary familiar keeps a runtime switch on its source. */
+export function blocksSwitch({ familiar }: FamiliarSlot): boolean {
+  return (
+    !familiar ||
+    (!familiar.planReview && familiar.subagent.status === 'running')
+  );
 }
 
 export function admitted(slots: readonly FamiliarSlot[]): FamiliarRun[] {

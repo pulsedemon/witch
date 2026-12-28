@@ -18,7 +18,7 @@ import {
 } from './snapshot.js';
 import { randomUUID } from 'node:crypto';
 import type { AgentRegistration } from '../agents/registry.js';
-import { aborted, errorMessage, failureOf, Refusal } from '../errors.js';
+import { errorMessage, failureOf, Refusal } from '../errors.js';
 import { joinStops, NativeStop, stopDeadline } from '../agents/shutdown.js';
 import type { AgentStopOptions, UserResponse } from '../agents/types.js';
 import { noticeText, type Memory, type MemoryScope } from '../memory/memory.js';
@@ -55,6 +55,7 @@ import type { TypedOptions } from './review/review-admission.js';
 import { FileReviews } from './review/review-run.js';
 import { Reviewers } from './review/reviewers.js';
 import { FamiliarLaunches } from './familiar-launches.js';
+import { interrupts } from './runtime/choice-record.js';
 import { ModelCatalog, type ModelSelection } from './runtime/models.js';
 import { AccountUsage } from './runtime/usage.js';
 import type { Conflict } from './repository/repository.js';
@@ -160,6 +161,7 @@ export class Coordinator {
   });
   private readonly pullRequestHost = {
     record: () => this.record,
+    save: () => this.save(),
     coordination: () => this.coordination,
     ready: () => this.delivery.automaticTurnReady(),
     queued: () => !!this.snapshot.queue.length,
@@ -176,12 +178,11 @@ export class Coordinator {
       this.pullRequestHost.ready() &&
       !this.delivery.answerReady() &&
       !this.repair.turnReady(),
-    save: () => this.save(),
     run: (batch) => this.turns.handleFeedback(batch),
   });
   readonly repair = new PullRequestRepair({
     ...this.pullRequestHost,
-    run: (repair, refused) => this.turns.repairPullRequest(repair, refused),
+    run: (...args) => this.turns.repairPullRequest(...args),
   });
   readonly merges = new MergeContinuation({
     ...this.pullRequestHost,
@@ -341,6 +342,7 @@ export class Coordinator {
         subscribe: this.subscribe,
         output: this.output,
         retain: (id, context) => this.turns.retain(id, context),
+        holdDelivery: () => this.holdPromptDelivery(),
         addAnswerUsage: (...usage) => this.store.addAnswerUsage(...usage),
         warningStateRoot: directories.staging,
         familiarReport: (...report) => this.delivery.familiarReport(...report),
@@ -525,6 +527,7 @@ export class Coordinator {
 
       try {
         await recoverHandoff(files);
+        await this.repair.captureOpening(files.record);
         items = await files.items();
 
         if ('id' in target) await workspace.repairWorktree();
@@ -718,18 +721,7 @@ export class Coordinator {
     try {
       await this.operate('starting', async () => {
         this.modelRefresh = refresh;
-        const { cwd, agent } = this.current();
-
-        try {
-          const models = await this.catalog.read(cwd, this.link.live(agent), {
-            refresh: true,
-          });
-
-          if (!refresh.cancelled)
-            this.publish({ models, latest: this.catalog.latest });
-        } catch (error) {
-          if (!refresh.cancelled || this.closed || !aborted(error)) throw error;
-        }
+        await this.link.refreshModels(refresh);
       });
 
       return !refresh.cancelled;
@@ -756,39 +748,47 @@ export class Coordinator {
   }
 
   private async route(selection: ModelSelection): Promise<void> {
-    if (
-      selection.agent !== this.current().agent &&
-      this.link.onlyOwnedFamiliarsWorking() &&
+    const cross = selection.agent !== this.current().agent;
+
+    const interrupt = () =>
+      !this.pendingStops.size &&
+      this.link.canInterrupt() &&
       (this.fileReviews.busy ||
         this.delivery.pausedReport ||
-        this.familiarLaunches?.running ||
-        (this.snapshot.phase === 'idle' && this.link.ownedFamiliars.running) ||
-        (this.snapshot.phase === 'running' && this.turns.turnOpen))
-    )
-      return this.runtimes.reviewHandoff(selection, {
-        stop: () => this.stopCurrent(this.fileReviews.prepareStop({}, true)),
-        reviewing: this.fileReviews.active,
-        settling: this.link.settlement.reached(this.task),
-        release: this.link.handingOff(this.holdPromptDelivery()),
-        ready: () => this.released(selection),
-        resume: () =>
-          !this.delivery.automaticHeld && !this.snapshot.queue.length,
-      });
+        !!this.familiarLaunches?.running ||
+        (this.snapshot.phase === 'idle'
+          ? !this.task && this.link.ownedFamiliars.running
+          : this.snapshot.phase === 'running' && this.turns.turnOpen));
 
     if (
+      cross ||
       !this.link.takesModel(selection) ||
       this.snapshot.sourceReserved ||
-      this.pendingStops.size > 0
+      this.pendingStops.size
     ) {
-      if (!(await this.released(selection)))
-        throw new Refusal('Model change canceled');
+      const wake = cross ? interrupt : undefined;
+      const released = () => this.released(selection, wake);
+      const active = await interrupts(wake, released, () => !!this.task);
 
-      if (selection.agent !== this.current().agent)
-        return this.operate('switching', () =>
-          this.runtimes.handoff(selection),
-        );
+      if (selection.agent === this.current().agent)
+        return this.operate('starting', () => this.changeModel(selection));
 
-      return this.operate('starting', () => this.changeModel(selection));
+      return this.link.switchRuntime(active, (active, stops) =>
+        active
+          ? this.runtimes.reviewHandoff(selection, {
+              stop: () =>
+                this.stopCurrent(this.fileReviews.prepareStop({}, true)),
+              reviewing: this.fileReviews.active,
+              settling: this.link.settlement.reached(this.task),
+              release: this.link.handingOff(this.holdPromptDelivery()),
+              ready: () => this.released(selection),
+              resume: () =>
+                !this.delivery.automaticHeld && !this.snapshot.queue.length,
+            })
+          : this.operate('switching', () =>
+              this.runtimes.handoff(selection, undefined, undefined, stops),
+            ),
+      );
     }
 
     this.changingModel = this.changeModel(selection);
@@ -804,19 +804,20 @@ export class Coordinator {
     }
   }
 
-  private released(pending?: ModelSelection): Promise<boolean> {
-    const { operations, stops } = this;
+  /** a wait that starts during a stop can end on the interrupt route once the stop settles and the source is idle. */
+  private released(pending?: ModelSelection, wake?: () => boolean) {
+    const { operations: ops, stops, pendingStops } = this;
+    const stopping = !!pendingStops.size;
+    const idle = () => stopping && this.snapshot.phase === 'idle' && !!wake?.();
 
     return this.runtimes.released(
       pending,
       this.task,
-      this.pendingStops,
+      pendingStops,
       this.delivery.drained,
-      () => !pending || this.link.modelReady(pending),
-      () =>
-        this.operations === operations &&
-        this.stops === stops &&
-        !this.halted(),
+      () => !pending || this.link.modelReady(pending) || idle(),
+      () => this.operations === ops && this.stops === stops && !this.halted(),
+      wake && (() => this.link.switchWork && wake()),
     );
   }
 
@@ -917,11 +918,8 @@ export class Coordinator {
     if (!request || request.decisions?.includes(response.decision) === false)
       return;
 
-    if (this.familiarLaunches?.respond(id, response.decision)) {
-      if (response.decision === 'cancel') await this.interrupt();
-
-      return;
-    }
+    if (this.familiarLaunches?.respond(id, response.decision))
+      return response.decision === 'cancel' ? this.interrupt() : undefined;
 
     const { kind, questions, replyAsPrompt, replayed } = request;
 
@@ -1191,7 +1189,7 @@ export class Coordinator {
     return run;
   }
 
-  private save = (): Promise<void> => this.files!.save(this.current());
+  private save = (retry?: boolean) => this.files!.save(this.current(), retry);
 
   private persist = (operation: Promise<void>): void =>
     void operation.catch((error: unknown) => this.enterError(error));

@@ -1284,7 +1284,14 @@ for (const [decisions, decision] of [
 
     try {
       await until('the request', () => ui.text().includes(approval.title));
-      assert.match(ui.text(), /CTRL\+C CANCEL REQUEST/);
+
+      assert.match(
+        ui.text(),
+        decision === 'cancel'
+          ? /CTRL\+C CANCEL REQUEST/
+          : /CTRL\+C DECLINE REQUEST/,
+      );
+
       ui.stdin.write(CTRL_P);
       await settle();
       assert.ok(ui.text().includes(approval.title));

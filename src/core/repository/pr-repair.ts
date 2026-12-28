@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { errorMessage } from '../../errors.js';
 import type { TurnResult } from '../../agents/types.js';
 import { quote } from '../../shell.js';
@@ -19,6 +20,7 @@ import {
 import type { ConversationRecord } from '../state.js';
 import { FollowedReview } from '../review/followed-review.js';
 import { branchPrefix } from '../review/request-binding.js';
+import { openingCheckout, preparedBase } from './repair-checkout.js';
 import { repairDiff, repairHistory } from '../review/expanded-review.js';
 import { branchStop, reconstructMerge, repairCause } from '../review/review.js';
 
@@ -43,6 +45,7 @@ export function blockedContext({ url }: PullRequest): string {
  * merge GitHub blocks though the reported checks pass.
  */
 export interface Repair extends PullRequestBinding {
+  prepared?: string;
   baseTip?: string;
   failed?: NonNullable<PullRequest['failed']>;
   blocked?: true;
@@ -101,8 +104,8 @@ const foregroundReview = `Finish the repair's checks in the foreground and ${req
 const verifyRepairHistory =
   'After the checks pass, verify that the outgoing history for the exact tip contains only this repair and its base merges.';
 
-const conflictSteps = (pullRequest: MergeTarget) =>
-  `${foregroundReview} ${fetchBase(pullRequest)} ${mergeBase(pullRequest.base)} Resolve each conflict so both sides' changes survive. Stop on one that needs a product decision. ${mergeChecks} ${verifyRepairHistory} Review any new resolutions under the push review rule. Stop if verification fails. Repeat for every new tip. ${pushRepair(pullRequest, 'verified tip')}`;
+const conflictSteps = (pullRequest: MergeTarget, prepared?: string) =>
+  `${foregroundReview} ${fetchBase(pullRequest)} ${prepared ? 'Reconcile the prior repair and its findings. Stop on unrelated changes or a decision requiring approval. Skip the merge if the checkout already contains the fetched commit. Otherwise follow the merge instructions.' : ''} ${mergeBase(pullRequest.base)} Resolve each conflict so both sides' changes survive. Stop on one that needs a product decision. ${mergeChecks} ${verifyRepairHistory} ${prepared ? 'Obtain fresh review coverage for all existing and new resolutions on the final tip.' : 'Review any new resolutions under the push review rule.'} Stop if verification fails. Repeat for every new tip. ${pushRepair(pullRequest, 'verified tip')}`;
 
 export const checkMergeCoverage = `For an automatic check repair whose first outgoing commit merges the base without other edits, /review can cover that merge's differing intermediate version of a regular UTF-8 target. Use the screened --repair-context you will supply. ${reconstructMerge} Verify the result matches the merge blob byte for byte. If those comparisons are missing or the match fails, use the exact-change spell for the whole push instead of /review. All other differing intermediate versions and Git mode changes still require the spell.`;
 
@@ -165,9 +168,13 @@ export function repairInstruction(repair: Repair): string {
   if (repair.blocked) return blockedRepairInstruction(repair);
 
   const { url, commit, base } = repair.pullRequest;
-  const { baseTip } = repair;
+  const { baseTip, prepared } = repair;
 
-  return `Witch started this turn to repair the merge conflict on your existing task's pull request ${url}: head ${commit} conflicts with ${base}${baseTip ? `, whose tip was ${baseTip}` : ''}. This is not a new user request. First run gh pr view ${url} --json state,headRefOid,baseRefName,mergeable. Stop on any failed read, a pull request no longer open at head ${commit} into ${base}, or MERGEABLE. For UNKNOWN, recheck in the foreground every 10 seconds for up to one minute. Proceed only on CONFLICTING with the local branch at ${commit}. Otherwise report the blocker and stop without merging. ${untouched} ${conflictSteps(repair.pullRequest)} ${boundaries} When the repair can't finish, keep the merge and its resolution in the checkout unpushed and report the specific blocker. Report the merge commit and check results. ${conflictReviewInstructions(commit)}`;
+  const checkout = prepared
+    ? `the clean local branch at prepared merge ${prepared} whose parents are the published head ${commit} and a commit on the first-parent history of ${base}`
+    : `the local branch at ${commit}`;
+
+  return `Witch started this turn to repair the merge conflict on your existing task's pull request ${url}: head ${commit} conflicts with ${base}${baseTip ? `, whose tip was ${baseTip}` : ''}. This is not a new user request. First run gh pr view ${url} --json state,headRefOid,baseRefName,mergeable. Stop on any failed read, a pull request no longer open at head ${commit} into ${base}, or MERGEABLE. For UNKNOWN, recheck in the foreground every 10 seconds for up to one minute. Proceed only on CONFLICTING with ${checkout}. Otherwise report the blocker and stop without merging. ${untouched} ${conflictSteps(repair.pullRequest, prepared)} ${boundaries} When the repair can't finish, keep the merge and its resolution in the checkout unpushed and report the specific blocker. Report the merge commit and check results. ${conflictReviewInstructions(commit)}`;
 }
 
 /** the admission conditions of a blocked repair, as an agent reads them; the published head stays put until its push. */
@@ -247,7 +254,7 @@ const conflictKey = ({
   commit,
   base,
 }: Pick<PullRequest, 'url' | 'commit' | 'base'>) =>
-  JSON.stringify(['conflict', url, commit, base]);
+  JSON.stringify(['conflict', claimReference(url, '') ?? url, commit, base]);
 
 type ConflictReceipt = NonNullable<
   ConversationRecord['conflictRepairs']
@@ -263,18 +270,24 @@ const attempted = (receipt: ConflictReceipt, conflict: Conflict) =>
 /** a completed conflict repair covers its head and base at every tip, so one receipt without a tip replaces its attempts. */
 export function completeConflictRepair(
   record: ConversationRecord,
-  { pullRequest, failed, blocked }: Repair,
+  { pullRequest, failed, blocked, prepared }: Repair,
 ): void {
   if (failed || blocked) return;
 
   const { url, commit, base } = pullRequest;
   const key = conflictKey(pullRequest);
 
+  const resumed =
+    prepared !== undefined ||
+    record.conflictRepairs?.some(
+      (entry) => conflictKey(entry) === key && entry.resumed,
+    );
+
   record.conflictRepairs = [
     ...(record.conflictRepairs ?? []).filter(
       (entry) => conflictKey(entry) !== key,
     ),
-    { url, commit, base },
+    { url, commit, base, ...(resumed ? { resumed: true } : {}) },
   ];
 }
 
@@ -336,6 +349,8 @@ const otherPush =
 interface RepairHost {
   record(): ConversationRecord | undefined;
 
+  save(): Promise<void>;
+
   coordination(): SessionCoordination | undefined;
 
   /** idle for an automatic turn, with nothing queued. */
@@ -350,6 +365,8 @@ interface RepairHost {
   run(
     repair: Repair,
     refused: (error: string, moved?: boolean) => void,
+    checkCheckout?: () => Promise<string | undefined>,
+    repairAttempt?: string,
   ): Promise<TurnResult | undefined>;
 
   /** keeps context for conversation `id`'s next user-started turn. */
@@ -372,6 +389,11 @@ export class PullRequestRepair {
   private refresh?: () => Promise<void>;
   private live?: LiveReads;
   private readonly declined = new Set<string>();
+  private readonly opening = new WeakMap<
+    ConversationRecord,
+    { branch: string; commit: string }
+  >();
+  private readonly started = new WeakMap<ConversationRecord, Set<string>>();
   private readonly noticed = new Set<string>();
   /** the stalled repairs reported, by conversation, conflicting head and base, and checkout commit. */
   private readonly stalls = new Set<string>();
@@ -396,6 +418,15 @@ export class PullRequestRepair {
     this.live = live;
   }
 
+  /** captures the opening checkout before the conversation can admit any turns. */
+  async captureOpening(record: ConversationRecord): Promise<void> {
+    if (!record.conflictRepairs?.length) return;
+
+    const opening = await openingCheckout(record.cwd, this.closing.signal);
+
+    if (opening) this.opening.set(record, opening);
+  }
+
   observe(repository: Repository | undefined): void {
     this.repository = repository;
     this.checkBinding();
@@ -403,8 +434,7 @@ export class PullRequestRepair {
     if (!this.host.queued() && this.ready()) this.host.changed();
   }
 
-  /** the open pull request this session's claim holds on the checked-out branch, as last read. */
-  private owned() {
+  private observed() {
     const record = this.host.record();
     const coordination = this.host.coordination();
     const repository = this.repository;
@@ -420,22 +450,133 @@ export class PullRequestRepair {
     if (
       current.state !== 'OPEN' ||
       repository.branch !== current.branch ||
-      !claim ||
-      claim.suggestion ||
-      reference === undefined ||
-      !claim.references.includes(reference)
+      reference === undefined
     )
       return;
 
-    return { record, claim, repository, current, project };
+    return {
+      record,
+      claim,
+      repository,
+      current,
+      project,
+      reference,
+      coordination,
+    };
+  }
+
+  /** the open pull request this session's claim holds on the checked-out branch, as last read. */
+  private owned() {
+    const observed = this.observed();
+    const claim = observed?.claim;
+
+    if (
+      !observed ||
+      !claim ||
+      claim.suggestion ||
+      !claim.references.includes(observed.reference)
+    )
+      return;
+
+    return { ...observed, claim };
+  }
+
+  private recovery() {
+    const observed = this.observed();
+
+    if (
+      !observed ||
+      !this.refresh ||
+      !this.live ||
+      this.executing ||
+      this.reviewBinding()
+    )
+      return;
+
+    const {
+      record,
+      claim,
+      repository,
+      current,
+      project,
+      reference,
+      coordination,
+    } = observed;
+
+    const { commit: prepared, conflict } = repository;
+    const opening = this.opening.get(record);
+    const key = conflictKey(current);
+
+    const id = JSON.stringify([
+      record.id,
+      project,
+      current.branch,
+      key,
+      prepared,
+    ]);
+
+    const receipts = record.conflictRepairs?.filter(
+      (item) => conflictKey(item) === key,
+    );
+
+    if (
+      current.mergeable !== 'CONFLICTING' ||
+      !conflict ||
+      conflictKey(conflict.pullRequest) !== key ||
+      repository.pullRequestProject !== project ||
+      !prepared ||
+      prepared === current.commit ||
+      prepared !== opening?.commit ||
+      current.branch !== opening.branch ||
+      repository.staged ||
+      repository.modified ||
+      repository.untracked ||
+      repository.conflicts ||
+      !receipts?.length ||
+      receipts.some((item) => item.resumed) ||
+      this.started.get(record)?.has(key) ||
+      this.declined.has(id) ||
+      this.declined.has(key) ||
+      coordination.snapshot.error ||
+      coordination.work.blocked(reference)
+    )
+      return;
+
+    if (claim) {
+      if (
+        claim.owner.project !== project ||
+        !coordination.work
+          .opened(claim)
+          .some((url) => claimReference(url, project) === reference)
+      )
+        return;
+    } else if (
+      coordination.snapshot.ownSelection ||
+      coordination.work.restorable()?.key !== reference
+    )
+      return;
+
+    const repair: Repair = {
+      owner: record.id,
+      claim: claim?.id ?? '',
+      pullRequest: current,
+      prepared,
+      baseTip: conflict.baseTip,
+    };
+
+    return { record, id, repair, stalled: undefined };
   }
 
   /**
    * a conflict goes first, then failed checks, then a blocked merge. the latest read must still conflict at the recorded
    * head, so a conflict kept through an `UNKNOWN` read isn't repaired. a checkout off that head after an attempt that is
-   * no longer running or under review is `stalled`, with the notice that says why the repair can't run again.
+   * no longer running or under review gets a stall notice unless a reopened repair qualifies for recovery.
    */
   private candidate() {
+    const recovery = this.recovery();
+
+    if (recovery) return recovery;
+
     const owned = this.owned();
 
     if (!owned) return;
@@ -558,12 +699,13 @@ export class PullRequestRepair {
     let { repair } = found;
 
     if (stalled) {
-      await this.reportStall(record, id, repair, stalled.key);
+      await this.reportStall(record, repair, stalled.key);
 
       return false;
     }
 
     let refusal: string | undefined;
+    let rollback: (() => Promise<void>) | undefined;
 
     try {
       if (!repair.failed) {
@@ -577,12 +719,82 @@ export class PullRequestRepair {
         repair = fresh.repair;
       }
 
+      if (repair.prepared) {
+        const baseParent = await preparedBase(
+          record.cwd,
+          repair,
+          this.closing.signal,
+        );
+
+        if (
+          !baseParent ||
+          !(await this.live!.onBase(
+            repair.pullRequest,
+            baseParent,
+            this.closing.signal,
+          ))
+        )
+          throw new Error(
+            'The checkout does not confirm a clean repair merge onto the published head.',
+          );
+
+        if (!this.recheck(record, repair.claim, id)) return false;
+
+        if (!repair.claim) {
+          const coordination = this.host.coordination()!;
+          const item = coordination.work.restorable()!;
+
+          const reservation = await coordination.restoreOpened(
+            {
+              reference: item.reference,
+              aliases: item.aliases,
+              summary: `Resume conflict repair for #${repair.pullRequest.number}`,
+            },
+            async (deadline, signal) =>
+              !!this.recheck(record, '', id) &&
+              (await preparedBase(
+                record.cwd,
+                repair,
+                AbortSignal.any([signal, this.closing.signal]),
+                deadline,
+              )) === baseParent &&
+              !!this.recheck(record, '', id),
+          );
+
+          const { outcome } = reservation;
+          rollback = reservation.rollback;
+
+          if (outcome.kind !== 'claimed')
+            throw new Error(
+              outcome.kind === 'conflict' || outcome.kind === 'error'
+                ? outcome.message
+                : 'Could not restore the saved pull request claim.',
+            );
+
+          const restored = this.recheck(record, outcome.claim.id, id);
+
+          if (!restored) {
+            await rollback?.();
+
+            return false;
+          }
+
+          repair = restored.repair;
+        }
+      }
+
       if (
         !(await this.host
           .coordination()!
           .reviews.owns(repair.claim, repair.pullRequest))
       )
         refusal = '';
+
+      if (
+        repair.prepared &&
+        !(await preparedBase(record.cwd, repair, this.closing.signal))
+      )
+        refusal = 'The checkout changed during repair admission.';
     } catch (error) {
       refusal = errorMessage(error);
     }
@@ -590,20 +802,24 @@ export class PullRequestRepair {
     // nothing may await between this check and the turn's admission
     const latest = this.recheck(record, repair.claim, id);
 
-    if (!latest) return false;
+    // a stall can arise during the ownership read.
+    if (!latest || latest.stalled) {
+      await rollback?.();
 
-    // a stall that arose during the ownership read
-    if (latest.stalled) return false;
+      return false;
+    }
 
     repair = latest.repair;
 
     if (refusal !== undefined) {
-      this.decline(record, repair, refusal);
+      this.decline(record, repair, refusal, repair.prepared ? [id] : undefined);
+      await rollback?.();
 
       return false;
     }
 
     const { url, commit, base } = repair.pullRequest;
+    const repairAttempt = repair.prepared ? randomUUID() : undefined;
     let receipt: ConflictReceipt | undefined;
 
     if (repair.failed)
@@ -614,36 +830,79 @@ export class PullRequestRepair {
       );
     else if (repair.blocked) (record.blockedRepairs ??= []).push({ url, base });
     else {
-      receipt = { url, commit, base, baseTip: repair.baseTip ?? null };
+      receipt = {
+        url,
+        commit,
+        base,
+        baseTip: repair.baseTip ?? null,
+        ...(repairAttempt ? { pendingResume: repairAttempt } : {}),
+      };
+
+      const started = this.started.get(record) ?? new Set<string>();
+      started.add(conflictKey(repair.pullRequest));
+      this.started.set(record, started);
       (record.conflictRepairs ??= []).push(receipt);
     }
 
     this.executing = repair;
 
     try {
-      await this.host.run(repair, (error, moved) => {
-        const keys = repairKeys(repair);
+      await this.host.run(
+        repair,
+        (error, moved) => {
+          const keys = repairKeys(repair);
 
-        record.checkRepairs = record.checkRepairs?.filter(
-          (entry) => !keys.includes(checkKey(entry)),
-        );
+          record.checkRepairs = record.checkRepairs?.filter(
+            (entry) => !keys.includes(checkKey(entry)),
+          );
 
-        // earlier attempts at other base tips stay
-        record.conflictRepairs = record.conflictRepairs?.filter(
-          (entry) => entry !== receipt,
-        );
+          // earlier attempts at other base tips stay
+          record.conflictRepairs = record.conflictRepairs?.filter(
+            (entry) => entry !== receipt || entry.resumed,
+          );
 
-        record.blockedRepairs = record.blockedRepairs?.filter(
-          (entry) => !keys.includes(blockedKey(entry)),
-        );
+          record.blockedRepairs = record.blockedRepairs?.filter(
+            (entry) => !keys.includes(blockedKey(entry)),
+          );
 
-        // a head that moved gave back its attempt above, and the new head is its own candidate
-        if (!moved) this.decline(record, repair, error);
-      });
+          // a head that moved gave back its attempt above, and the new head is its own candidate
+          if (!moved)
+            this.decline(
+              record,
+              repair,
+              error,
+              repair.prepared ? [id] : undefined,
+            );
+        },
+        repair.prepared
+          ? async () => {
+              try {
+                if (await preparedBase(record.cwd, repair, this.closing.signal))
+                  return;
+              } catch (error) {
+                return errorMessage(error);
+              }
+
+              return 'The prepared repair checkout changed before input.';
+            }
+          : undefined,
+        repairAttempt,
+      );
     } finally {
       this.executing = undefined;
 
       if (this.revoked === repair) this.dropRequest(repair);
+
+      if (repairAttempt && !receipt?.resumed) {
+        record.conflictRepairs = record.conflictRepairs?.filter(
+          (entry) => entry !== receipt,
+        );
+
+        this.started.get(record)?.delete(conflictKey(repair.pullRequest));
+        await rollback?.();
+
+        if (this.host.record() === record) await this.host.save();
+      }
     }
 
     return true;
@@ -651,12 +910,11 @@ export class PullRequestRepair {
 
   /**
    * after a fresh read, since one from before a repair's push still shows the head it replaced, and only while delivery
-   * would admit a turn, so a stop or queued input during the read leaves it for a later pass. a failed read declines
+   * would admit a turn, so a stop or queued input during the read leaves it for a later pass. a rejected refresh declines
    * only this stall.
    */
   private async reportStall(
     record: ConversationRecord,
-    id: string,
     repair: Repair,
     key: string,
   ): Promise<void> {
@@ -677,7 +935,6 @@ export class PullRequestRepair {
     if (
       latest?.record !== record ||
       latest.repair.claim !== repair.claim ||
-      latest.id !== id ||
       latest.stalled?.key !== key
     )
       return;

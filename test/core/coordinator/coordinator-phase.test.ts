@@ -645,6 +645,88 @@ for (const [where, smaller] of [
     assert.ok(!claude.inputs.some(({ prompt }) => /plan phase/.test(prompt)));
   });
 
+test.for(['switch', 'reroute'] as const)(
+  'a prompt arriving during a phase save keeps growth after a %s',
+  async (mode, t) => {
+    const rerouted = mode === 'reroute';
+
+    const { h, c, codex, executor, planner } = await setup(t, true, false, {
+      on: rerouted ? 'planner' : 'executor',
+    });
+
+    const configured = rerouted ? planner : executor;
+    const { session, options } = codex.sessions.at(-1)!;
+    const target = c.snapshot.models.find((m) => m.id === planner)!;
+
+    if (!rerouted) target.contextWindows = { default: 900000, maximum: 950000 };
+
+    const select = session.selectModel.bind(session);
+
+    const report = (grownFor?: string) => {
+      session.info.grownFor = grownFor;
+
+      const windows = c.snapshot.models.find(
+        (m) => m.id === session.info.model,
+      )!.contextWindows!;
+
+      session.usage.contextWindow =
+        session.info.model === grownFor ? windows.maximum : windows.default;
+
+      options.onEvent({ type: 'info', info: session.info });
+      options.onEvent({ type: 'usage', usage: session.usage });
+    };
+
+    session.info.contextWindow = 'default';
+    session.info.model = executor;
+    report(configured);
+
+    session.selectModel = async (model, effort, window, growth) => {
+      await select(model, effort, window);
+
+      if (model === executor) assert.equal(window, 'default');
+
+      const retained = window === undefined && model === session.info.grownFor;
+      report(growth || retained ? model : undefined);
+    };
+
+    const save = c['save'].bind(c);
+    let queued: Promise<void> | undefined;
+    let observed: [string, number | undefined] | undefined;
+
+    c['save'] = async () => {
+      if (
+        c.snapshot.conversation?.sessions.codex?.automatic?.model === planner
+      ) {
+        c['save'] = save;
+        queued = c.send('new direction');
+      }
+
+      await save();
+    };
+
+    codex.onSend = async (prompt) => {
+      if (prompt === 'new direction')
+        observed = [session.info.model, session.usage.contextWindow];
+      else if (prompt === 'plan this')
+        assert.equal(await request(h, codex, 'plan'), 'yield');
+    };
+
+    await c.send('plan this');
+    await queued;
+    assert.deepEqual(observed, [configured, 828400]);
+    assert.equal(c.snapshot.conversation?.sessions.codex?.grownFor, configured);
+
+    assert.equal(
+      c.snapshot.conversation?.sessions.codex?.contextWindow,
+      'default',
+    );
+
+    assert.ok(
+      !codex.inputs.some(({ prompt }) => prompt.includes('plan phase')),
+    );
+  },
+);
+
 test('a [1m] phase target that Claude reports on a smaller window does not continue', async (t) => {
   const { h, c, claude, planner } = await setup(t, false, false, {
     long: true,

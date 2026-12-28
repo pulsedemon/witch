@@ -3,6 +3,7 @@ import { readFile, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeMarker } from '../../fixtures/codex-markers.js';
 import { test, vi } from 'vitest';
+import type { RpcMessage } from '../../../src/agents/codex/json-rpc.js';
 import { fixture, close, replyTo } from '../../fixtures/codex-adapter.js';
 import { settled, unlessAborted, within } from '../../fixtures/within.js';
 
@@ -110,6 +111,47 @@ test('Codex restart does not acquire the interrupt escalation deadline', async (
   } finally {
     vi.useRealTimers();
     await close(session, cwd);
+  }
+});
+
+test('a Codex restart still gets a refusal that arrives long after it asked', async ({
+  signal,
+}) => {
+  const asked: RpcMessage[] = [];
+
+  const f = await fixture(undefined, {
+    mode: 'brews',
+    onClient: (message) => {
+      if (message.method === 'turn/interrupt') asked.push(message);
+    },
+  });
+
+  try {
+    const turn = f.session.send('work');
+    await f.written('turn-1.json', signal);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+    const refused = assert.rejects(
+      f.session.interrupt({ restart: true }),
+      /no active turn to interrupt/,
+    );
+
+    await f.written('interrupt.json', signal);
+    await vi.advanceTimersByTimeAsync(60_000);
+    vi.useRealTimers();
+
+    await f.emit({
+      id: asked[0]!.id,
+      error: { code: -32600, message: 'no active turn to interrupt' },
+    });
+
+    await within(refused, 2000, 'refused restart');
+    await writeMarker(f.cwd, 'allow-interrupt');
+    assert.equal((await within(turn, 2000, 'turn')).status, 'interrupted');
+  } finally {
+    vi.useRealTimers();
+    await writeMarker(f.cwd, 'exit');
+    await close(f.session, f.cwd);
   }
 });
 
