@@ -561,7 +561,7 @@ export class SessionLink {
     );
   }
 
-  /** a brew can register an ordinary familiar until admission closes; one the summary turn starts is the switch's to interrupt. */
+  /** a brew can register a familiar the switch doesn't hold until admission closes; one the summary turn starts is the switch's to interrupt. */
   private carriedFamiliar(): boolean {
     const state = this.host.snapshot();
 
@@ -574,8 +574,7 @@ export class SessionLink {
         carried.has(item.id) &&
         (item.status === 'running' || !!state.exitingFamiliars?.has(item.id)) &&
         !(item.planReview && item.reviewDigests) &&
-        !this.ownsFamiliar(item.id) &&
-        !this.ownedFamiliars.owns(item.id),
+        !this.keepsFamiliar(item.id),
     );
   }
 

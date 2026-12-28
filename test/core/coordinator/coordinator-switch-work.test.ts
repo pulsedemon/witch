@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -14,7 +15,9 @@ import { brews } from '../../../src/core/background-activity.js';
 import { reviewDirectory } from '../../../src/core/review/review-files.js';
 import { SwitchWork } from '../../../src/core/switch-work.js';
 import type { Snapshot } from '../../../src/core/snapshot.js';
+import { identifyProcess } from '../../../src/persistence/process.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
+import { killRecorded } from '../../fixtures/processes.js';
 import { unitCoordinationFixture } from '../../fixtures/coordination.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { fixture, unitFixture } from '../../fixtures/coordinator.js';
@@ -860,73 +863,127 @@ for (const late of ['listed', 'completed'] as const)
     assert.equal(b.inputs.length, late === 'listed' ? 0 : 1);
   });
 
-test('a familiar a listed brew registers just before the source disconnects keeps the switch waiting', async (t) => {
-  const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
-  const { coordinator: c, coordination, a } = await f.start();
+for (const owned of [false, true])
+  test(`${owned ? 'a familiar Witch owns' : 'a familiar'} a listed brew registers just before the source disconnects keeps the switch waiting`, async (t) => {
+    const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+    const { coordinator: c, coordination, a } = await f.start();
 
-  const {
-    session,
-    options: { onEvent },
-  } = a.sessions[0]!;
+    const {
+      session,
+      options: { onEvent, familiarOwner },
+    } = a.sessions[0]!;
 
-  onEvent({ type: 'command', command: timer });
-  const worker = { id: 'late', name: 'ordinary', kind: 'task' };
-  const internal = c as unknown as { save(): Promise<void> };
-  const save = internal.save.bind(c);
-  let registered = false;
+    onEvent({ type: 'command', command: timer });
+    const internal = c as unknown as { save(): Promise<void> };
+    const save = internal.save.bind(c);
+    let registered = false;
+    let worker = { id: 'late', name: 'ordinary', kind: 'task' };
+    let run: FamiliarRun | undefined;
 
-  // the provisional handoff save comes just before connect
-  vi.spyOn(internal, 'save').mockImplementation(async () => {
-    if (c.snapshot.phase === 'switching' && !registered) {
-      registered = true;
-      onEvent({ type: 'subagent', subagent: { ...worker, status: 'running' } });
+    // a detached familiar the switch never held, since it registered after the switch started
+    const identity = owned
+      ? await (async () => {
+          const runner = spawn(
+            process.execPath,
+            ['-e', 'setInterval(() => {}, 1 << 30)'],
+            { detached: true, stdio: 'ignore' },
+          );
+
+          runner.unref();
+          const found = await identifyProcess(runner.pid!);
+          assert.ok(found);
+          t.onTestFinished(async () => void (await killRecorded(found)));
+
+          return found;
+        })()
+      : undefined;
+
+    // the provisional handoff save comes just before connect
+    vi.spyOn(internal, 'save').mockImplementation(async () => {
+      if (c.snapshot.phase === 'switching' && !registered) {
+        registered = true;
+
+        if (identity) {
+          run = new FamiliarRun(
+            {
+              kind: 'familiar-register',
+              run: randomUUID(),
+              name: 'late',
+              runtime: 'codex',
+            },
+            (event) => familiarOwner!.emit(event),
+          );
+
+          familiarOwner!.own(run, identity, {
+            conversation: 'origin',
+            activation: 'origin',
+          });
+
+          worker = run.subagent;
+        } else
+          onEvent({
+            type: 'subagent',
+            subagent: { ...worker, status: 'running' },
+          });
+
+        onEvent({
+          type: 'command',
+          command: { ...timer, familiars: [worker.id] },
+        });
+      }
+
+      return save();
+    });
+
+    let finished = false;
+
+    const finish = () => {
+      finished = true;
+
+      if (run)
+        run.report({
+          kind: 'familiar-update',
+          run: run.subagent.run!,
+          sequence: 0,
+          progress: { status: 'completed', report: 'Late report.' },
+        });
+      else
+        onEvent({
+          type: 'subagent',
+          subagent: { ...worker, status: 'completed' },
+        });
 
       onEvent({
         type: 'command',
-        command: { ...timer, familiars: [worker.id] },
+        command: { ...timer, familiars: [worker.id], status: 'completed' },
       });
-    }
-
-    return save();
-  });
-
-  let finished = false;
-
-  const finish = () => {
-    finished = true;
-    onEvent({ type: 'subagent', subagent: { ...worker, status: 'completed' } });
-
-    onEvent({
-      type: 'command',
-      command: { ...timer, familiars: [worker.id], status: 'completed' },
-    });
-  };
-
-  const drain = coordination.quiesce.bind(coordination);
-
-  // the switch reopens the mailbox and waits, so the worker can finish
-  vi.spyOn(coordination, 'quiesce').mockImplementationOnce(async () => {
-    const restore = await drain();
-
-    return () => {
-      restore();
-      finish();
     };
+
+    const drain = coordination.quiesce.bind(coordination);
+
+    // the switch reopens the mailbox and waits, so the worker can finish
+    vi.spyOn(coordination, 'quiesce').mockImplementationOnce(async () => {
+      const restore = await drain();
+
+      return () => {
+        restore();
+        finish();
+      };
+    });
+
+    const close = session.close.bind(session);
+    let closedEarly: boolean | undefined;
+
+    session.close = async (stop) => {
+      closedEarly ??= !finished;
+      await close(stop);
+    };
+
+    await within(c.selectModel(choice), 3000, 'switch after worker');
+    assert.equal(registered, true);
+    assert.equal(closedEarly, false);
+    assert.equal(c.snapshot.conversation?.agent, 'b');
   });
-
-  const close = session.close.bind(session);
-  let closedEarly: boolean | undefined;
-
-  session.close = async (stop) => {
-    closedEarly ??= !finished;
-    await close(stop);
-  };
-
-  await within(c.selectModel(choice), 3000, 'switch after worker');
-  assert.equal(registered, true);
-  assert.equal(closedEarly, false);
-  assert.equal(c.snapshot.conversation?.agent, 'b');
-});
 
 test('digests that first arrive with a staged receipt reach a running reviewer', async (t) => {
   const { coordinator: c, root, project } = await unitFixture();
