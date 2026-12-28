@@ -561,9 +561,18 @@ export class SessionLink {
     );
   }
 
-  /** a brew can register a familiar the switch doesn't hold until admission closes; one the summary turn starts is the switch's to interrupt. */
-  private carriedFamiliar(): boolean {
+  /** a brew can register a familiar or come to owe its exit until admission closes, even before it is listed; one the summary turn starts is the switch's to interrupt. */
+  private drainPending(): boolean {
     const state = this.host.snapshot();
+    const session = this.session;
+
+    if (
+      session &&
+      !session.closed &&
+      (session.switchBlocked ||
+        state.backgroundCommands.some((command) => command.awaitingExit))
+    )
+      return true;
 
     const carried = new Set(
       state.backgroundCommands.flatMap((command) => command.familiars ?? []),
@@ -571,7 +580,7 @@ export class SessionLink {
 
     return state.subagents.some(
       (item) =>
-        carried.has(item.id) &&
+        (carried.has(item.id) || this.ownedFamiliars.owns(item.id)) &&
         (item.status === 'running' || !!state.exitingFamiliars?.has(item.id)) &&
         !(item.planReview && item.reviewDigests) &&
         !this.keepsFamiliar(item.id),
@@ -727,7 +736,7 @@ export class SessionLink {
           return;
         }
 
-        if (!this.switching || !this.carriedFamiliar()) break;
+        if (!this.switching || !this.drainPending()) break;
 
         restoreAdmission?.();
         this.switching.openAdmission();
@@ -735,7 +744,7 @@ export class SessionLink {
 
         await waitWhile(
           this.host.subscribe,
-          () => !stopped() && this.carriedFamiliar(),
+          () => !stopped() && this.drainPending(),
         );
 
         if (stopped() || !admission()) return;

@@ -863,8 +863,14 @@ for (const late of ['listed', 'completed'] as const)
     assert.equal(b.inputs.length, late === 'listed' ? 0 : 1);
   });
 
-for (const owned of [false, true])
-  test(`${owned ? 'a familiar Witch owns' : 'a familiar'} a listed brew registers just before the source disconnects keeps the switch waiting`, async (t) => {
+for (const [late, owned, listed] of [
+  ['a familiar a listed brew registers', false, true],
+  ['a familiar Witch owns that a listed brew registers', true, true],
+  ['a familiar an unlisted terminal registers', false, false],
+  ['a familiar Witch owns that an unlisted terminal registers', true, false],
+  ['an exit a listed brew comes to owe', undefined, true],
+] as const)
+  test(`${late} just before the source disconnects keeps the switch waiting`, async (t) => {
     const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
     const { coordinator: c, coordination, a } = await f.start();
 
@@ -879,6 +885,8 @@ for (const owned of [false, true])
     let registered = false;
     let worker = { id: 'late', name: 'ordinary', kind: 'task' };
     let run: FamiliarRun | undefined;
+    let blocked = false;
+    Object.defineProperty(session, 'switchBlocked', { get: () => blocked });
 
     // a detached familiar the switch never held, since it registered after the switch started
     const identity = owned
@@ -903,6 +911,15 @@ for (const owned of [false, true])
       if (c.snapshot.phase === 'switching' && !registered) {
         registered = true;
 
+        if (owned === undefined) {
+          onEvent({
+            type: 'command',
+            command: { ...timer, awaitingExit: true },
+          });
+
+          return save();
+        }
+
         if (identity) {
           run = new FamiliarRun(
             {
@@ -920,16 +937,21 @@ for (const owned of [false, true])
           });
 
           worker = run.subagent;
-        } else
+        } else {
+          // an unlisted codex terminal blocks the switch in its adapter before it has a command row
+          blocked = !listed;
+
           onEvent({
             type: 'subagent',
             subagent: { ...worker, status: 'running' },
           });
+        }
 
-        onEvent({
-          type: 'command',
-          command: { ...timer, familiars: [worker.id] },
-        });
+        if (listed)
+          onEvent({
+            type: 'command',
+            command: { ...timer, familiars: [worker.id] },
+          });
       }
 
       return save();
@@ -939,6 +961,13 @@ for (const owned of [false, true])
 
     const finish = () => {
       finished = true;
+      blocked = false;
+
+      if (owned === undefined)
+        return onEvent({
+          type: 'command',
+          command: { ...timer, status: 'completed' },
+        });
 
       if (run)
         run.report({
@@ -953,10 +982,11 @@ for (const owned of [false, true])
           subagent: { ...worker, status: 'completed' },
         });
 
-      onEvent({
-        type: 'command',
-        command: { ...timer, familiars: [worker.id], status: 'completed' },
-      });
+      if (listed)
+        onEvent({
+          type: 'command',
+          command: { ...timer, familiars: [worker.id], status: 'completed' },
+        });
     };
 
     const drain = coordination.quiesce.bind(coordination);
