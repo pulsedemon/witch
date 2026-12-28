@@ -236,9 +236,29 @@ export async function recoverHandoff(files: ConversationStore): Promise<void> {
   const move = record.handoff;
   const session = record.sessions[record.agent];
   const choice = session?.nextTurnChoice;
+  const repairs = record.conflictRepairs;
+  const pendingRepair = repairs?.some((entry) => entry.pendingResume);
 
   const receipt =
-    choice || move?.submission ? await readSubmission(files) : undefined;
+    choice || move?.submission || pendingRepair
+      ? await readSubmission(files)
+      : undefined;
+
+  if (pendingRepair)
+    record.conflictRepairs = repairs?.filter((entry) => {
+      if (!entry.pendingResume) return true;
+
+      if (
+        receipt?.kind !== 'input' ||
+        receipt.repairAttempt !== entry.pendingResume
+      )
+        return false;
+
+      delete entry.pendingResume;
+      entry.resumed = true;
+
+      return true;
+    });
 
   if (choice && receipt?.kind === 'input' && receipt.choice === choice)
     delete session.nextTurnChoice;

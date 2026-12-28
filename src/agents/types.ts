@@ -543,6 +543,8 @@ export interface SendOptions {
   reportsAfterPlacement?: boolean;
   /** wait for durable placement. Codex names the first write when it needs to inject context. */
   canStart?: (first?: 'context') => boolean | Promise<boolean>;
+  /** checks the initial prompt after placement and any separate context write. */
+  beforeInput?: () => Promise<boolean>;
   /** synchronous at the native write attempt, after all asynchronous setup and final admission checks. */
   onWrite?: (kind: 'context' | 'input' | 'compact') => void;
   /** runs after native setup, immediately before writing the turn's input. false leaves it unsent. */

@@ -160,6 +160,7 @@ export class Coordinator {
   });
   private readonly pullRequestHost = {
     record: () => this.record,
+    save: () => this.save(),
     coordination: () => this.coordination,
     ready: () => this.delivery.automaticTurnReady(),
     queued: () => !!this.snapshot.queue.length,
@@ -176,12 +177,11 @@ export class Coordinator {
       this.pullRequestHost.ready() &&
       !this.delivery.answerReady() &&
       !this.repair.turnReady(),
-    save: () => this.save(),
     run: (batch) => this.turns.handleFeedback(batch),
   });
   readonly repair = new PullRequestRepair({
     ...this.pullRequestHost,
-    run: (repair, refused) => this.turns.repairPullRequest(repair, refused),
+    run: (...args) => this.turns.repairPullRequest(...args),
   });
   readonly merges = new MergeContinuation({
     ...this.pullRequestHost,
@@ -525,6 +525,7 @@ export class Coordinator {
 
       try {
         await recoverHandoff(files);
+        await this.repair.captureOpening(files.record);
         items = await files.items();
 
         if ('id' in target) await workspace.repairWorktree();
@@ -1190,7 +1191,7 @@ export class Coordinator {
     return run;
   }
 
-  private save = (): Promise<void> => this.files!.save(this.current());
+  private save = (retry?: boolean) => this.files!.save(this.current(), retry);
 
   private persist = (operation: Promise<void>): void =>
     void operation.catch((error: unknown) => this.enterError(error));
