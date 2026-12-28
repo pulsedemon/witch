@@ -21,7 +21,8 @@ import type { ConversationStore, StateStore } from '../persistence/store.js';
 import type { Activity } from './activity.js';
 import { SwitchWork } from './switch-work.js';
 import { brews, stoppedActivity } from './background-activity.js';
-import { interruptedFamiliarContext } from './handoff.js';
+import { addInterruptedContext } from './handoff.js';
+import { StartupRequests } from './startup-requests.js';
 import type { Coordinator } from './coordinator.js';
 import type { SessionCoordination } from './coordination/coordination.js';
 import type { JobWatch } from './jobs/jobs.js';
@@ -333,6 +334,10 @@ export class SessionLink {
 
   /** a familiar Witch owns takes the answer whatever session is live. */
   respond(id: string, response: UserResponse): void {
+    // the answer lets a native turn no Witch turn owns write, which a memory change under way can't share
+    if (this.settlement.active && StartupRequests.replayed(this.host, id))
+      throw new Refusal('Wait for the memory change to finish first');
+
     if (!this.ownedFamiliars.respond(id, response))
       this.connected?.respond(id, response);
   }
@@ -804,6 +809,19 @@ export class SessionLink {
 
       const stored = conversation.sessions[agent];
 
+      const startup = new StartupRequests((event) => {
+        if (!files.closed)
+          this.receive(
+            conversation,
+            agent,
+            event,
+            tools,
+            commands,
+            files,
+            this.connection === connection,
+          );
+      });
+
       const session = await adapter.connect({
         cwd: conversation.cwd,
         executable: executable!,
@@ -848,6 +866,7 @@ export class SessionLink {
         },
         automaticCompaction: true,
         autoReview: true,
+        requiredHumanApproval: true,
         signal: this.aborter.signal,
         onEvent: (event) => {
           if (event.type === 'exhausted') {
@@ -893,16 +912,7 @@ export class SessionLink {
           )
             return;
 
-          if (!files.closed)
-            this.receive(
-              conversation,
-              agent,
-              event,
-              tools,
-              commands,
-              files,
-              this.connection === connection,
-            );
+          startup.receive(event);
         },
         ...processReports(conversation, files, (pid) => this.jobs?.track(pid)),
         onAnswerUsage: (tokens) =>
@@ -915,6 +925,7 @@ export class SessionLink {
       });
 
       this.connected = session;
+      startup.release();
 
       this.stopWatchingBackground = session.onBackgroundSettled?.(() => {
         this.observeCheckout();
@@ -1233,23 +1244,7 @@ export class SessionLink {
         !work?.tracks(event.command.id, event.command.startedAt),
     );
 
-    const record = this.host.record();
-    const handoff = record?.handoff;
-
-    if (handoff && !handoff.activated && handoff.from === record?.agent) {
-      const context = interruptedFamiliarContext(
-        events.flatMap((event) =>
-          event.type === 'subagent' && !(work && event.subagent.planReview)
-            ? [event.subagent]
-            : [],
-        ),
-      );
-
-      if (context)
-        handoff.summary = [handoff.summary, context]
-          .filter(Boolean)
-          .join('\n\n');
-    }
+    addInterruptedContext(this.host.record(), events, !!work);
 
     for (const event of events) this.host.output.background(event);
 
@@ -1310,6 +1305,10 @@ export class SessionLink {
     } else if (event.type === 'request-resolved') {
       host.publish({
         requests: host.snapshot().requests.filter(({ id }) => id !== event.id),
+      });
+    } else if (event.type === 'requests-changed') {
+      host.publish({
+        requests: StartupRequests.change(host.snapshot().requests, event),
       });
     } else if (event.type === 'notice') {
       host.notice(event.text, { save: !event.transient });

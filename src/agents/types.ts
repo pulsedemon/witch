@@ -366,10 +366,18 @@ export const userRequestSchema = z.object({
   replyAsPrompt: z.boolean().optional(),
   /** the adapter resolves this request explicitly; settling a Witch turn keeps it. */
   survivesTurn: z.boolean().optional(),
-  /** the request opens on its decline choice and takes no one-key approval. */
+  /** the request opens on its offered refusal and takes no one-key approval. */
   declineFirst: z.boolean().optional(),
   /** an approval's warning, shown on the rows the view has above the choices; Allow once needs all of it on screen. */
   warning: z.string().optional(),
+  /** the decisions an approval offers when its runtime narrows them; the view shows only these, and any other is dropped before it stops a turn. */
+  decisions: z.array(z.enum(['accept', 'decline', 'cancel'])).optional(),
+  /** the title is the command an approval would run, so Allow once needs a row of it on screen. */
+  commandTitle: z.boolean().optional(),
+  /** stable across ownership updates, distinct when Codex reuses an RPC id. */
+  instance: z.string().optional(),
+  /** asked for a turn its session has not dispatched, or left open past that turn, so Ctrl+C answers the request itself and its cancel stops nothing in Witch. */
+  replayed: z.boolean().optional(),
   schema: z.record(z.string(), z.unknown()).optional(),
   url: z.string().optional(),
 });
@@ -411,6 +419,8 @@ export type AgentEvent =
     })
   | { type: 'request'; request: UserRequest }
   | { type: 'request-resolved'; id: string }
+  /** requests retired together, with the surviving ones whose owner changed. */
+  | { type: 'requests-changed'; resolved: string[]; updated: UserRequest[] }
   | { type: 'closed' }
   | { type: 'compacting'; compacting: boolean }
   | { type: 'compacted' }
@@ -819,6 +829,8 @@ export interface SessionOptions {
    * `SessionLink.connect` is the only production caller that sets it; peer answers, reviewers and lean sessions never run under it.
    */
   autoReview?: true;
+  /** Codex only. managed command approvals must reach a person. */
+  requiredHumanApproval?: boolean;
   /** Codex only: starts the thread with no MCP server but `findingsTool` and every spell disabled, and fails if it can't list the spells or Codex still exposes another server. */
   lean?: boolean;
   /** Codex only: Witch's findings tool, the one MCP server a lean thread keeps. */

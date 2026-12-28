@@ -55,8 +55,13 @@ const approvals = [
 ] as const;
 
 /** `first` is the first choice offered: 1 leaves Allow once out. */
-function approvalChoices(width: number, selection: number, first: number) {
-  const labels = approvals
+function approvalChoices(
+  choices: readonly (typeof approvals)[number][],
+  width: number,
+  selection: number,
+  first: number,
+) {
+  const labels = choices
     .flatMap(({ label }, index) =>
       index < first ? [] : [`${index === selection ? '› ' : '  '}${label}`],
     )
@@ -64,7 +69,7 @@ function approvalChoices(width: number, selection: number, first: number) {
 
   if (wrapLines(labels, width).length === 1) return labels;
 
-  const selected = approvals[selection]!.label;
+  const selected = choices[selection]!.label;
 
   return width < 4 ? wrapLines(selected, width)[0] : `› ${selected}`;
 }
@@ -93,11 +98,20 @@ export function Request({
   current,
   active = true,
 }: Props) {
-  // a request the runtime marks decline-first opens on Decline and takes no single key that approves it
+  // a request the runtime marks decline-first opens on its refusal and takes no single key that approves it
   const declineFirst = request.kind === 'approval' && !!request.declineFirst;
 
+  const offers = (decision: (typeof approvals)[number]['decision']) =>
+    !request.decisions || request.decisions.includes(decision);
+
+  const choices = approvals.filter(({ decision }) => offers(decision));
+  // `first` and the warning check withhold Allow once only from the head of the choices
+  const allowOffered = offers('accept');
+  const refusal = offers('decline') ? 'decline' : 'cancel';
+  const refusalHint = refusal === 'decline' ? 'DECLINE' : 'CANCEL TURN';
+
   const [selection, selectionRef, setSelection] = useLiveState(
-    declineFirst ? 1 : 0,
+    declineFirst && allowOffered ? 1 : 0,
   );
 
   const [questionIndex, questionIndexRef, setQuestionIndex] = useLiveState(0);
@@ -111,6 +125,8 @@ export function Request({
   const [full, setFull] = useState(false);
   const ready = useKeysReady(active);
   const approval = request.kind === 'approval';
+  // no Witch turn owns the request, so Ctrl+C answers it instead
+  const independent = recovering || !!request.replayed;
   const form = !request.url || !!request.schema;
   const questions = approval ? undefined : request.questions;
   const question = questions?.[questionIndex];
@@ -135,8 +151,14 @@ export function Request({
     Math.max(0, height - controlRows - headingRows),
   );
 
-  const canAllowWithY = (first: number) => !declineFirst && first === 0;
-  const stopHint = recovering ? 'CTRL+C CANCEL REQUEST' : 'CTRL+C STOP TURN';
+  const canAllowWithY = (first: number) =>
+    allowOffered && !declineFirst && first === 0;
+
+  const stopHint = !independent
+    ? 'CTRL+C STOP TURN'
+    : offers('cancel')
+      ? 'CTRL+C CANCEL REQUEST'
+      : 'CTRL+C DECLINE REQUEST';
 
   const requestHints = (first: number) =>
     [
@@ -146,8 +168,8 @@ export function Request({
             '↑/↓ CHOOSE',
             'ENTER CONFIRM',
             ...(canAllowWithY(first) ? ['y ALLOW'] : []),
-            'n DECLINE',
-            'ESC DECLINE',
+            `n ${refusalHint}`,
+            `ESC ${refusalHint}`,
             stopHint,
           ])
         : question
@@ -172,10 +194,11 @@ export function Request({
   );
 
   const fields = `${request.detail}${request.schema ? `\n\nRequested fields:\n${JSON.stringify(request.schema, null, 2)}` : ''}`;
+  const command = request.commandTitle ? request.title : undefined;
 
   const detail = question
     ? `${question.title}\n\n${options.map((option, index) => `${index === selection ? '›' : ' '} ${index + 1}. ${option}`).join('\n')}`
-    : `${request.title}\n\n${request.url ?? ''}\n${fields}`;
+    : `${command === undefined ? `${request.title}\n` : ''}\n${request.url ?? ''}\n${fields}`;
 
   const differences = request.diff;
 
@@ -185,32 +208,47 @@ export function Request({
     [differences, cwd, full],
   );
 
-  const lines = useMemo(() => {
+  const { lines, commandRows } = useMemo(() => {
     const wrap = (text: string) => wrapSourceLines(linkify(text, cwd), width);
 
-    if (question || !renderDiff) return wrap(detail);
+    if (command !== undefined) {
+      // the title is printable ASCII, so each slice occupies exactly its length in columns
+      const columns = Math.max(1, width);
+      const title = [];
 
-    return [
-      ...wrap(`${request.title}\n\n${request.url ?? ''}`),
-      ...renderDiff(width),
-      [{ text: '', offset: 0 }],
-      ...wrap(fields),
-    ];
-  }, [request, detail, fields, question, width, cwd, renderDiff]);
+      for (let offset = 0; offset < command.length; offset += columns)
+        title.push({ text: command.slice(offset, offset + columns), offset });
+
+      return { lines: [title, ...wrap(detail)], commandRows: title.length };
+    }
+
+    return {
+      lines:
+        question || !renderDiff
+          ? wrap(detail)
+          : [
+              ...wrap(`${request.title}\n\n${request.url ?? ''}`),
+              ...renderDiff(width),
+              [{ text: '', offset: 0 }],
+              ...wrap(fields),
+            ],
+      commandRows: undefined,
+    };
+  }, [command, request, detail, fields, question, width, cwd, renderDiff]);
 
   const rows = useMemo(() => lines.flat(), [lines]);
   const allocation = previewLayout(detailBudget, rows.length, width, preview);
   const bodyHeight = allocation.body;
 
   const firstChoiceAt = (position: PagePosition) => {
-    if (!warningLines.length) return 0;
+    if (!allowOffered || !warningLines.length) return 0;
 
     if (warningRows < warningLines.length) return 1;
 
     const top = pageTop(lines, position, rows.length, bodyHeight);
 
     return rows
-      .slice(top, top + bodyHeight)
+      .slice(top, Math.min(top + bodyHeight, commandRows ?? rows.length))
       .some(({ text }) => textEnd(text) !== undefined)
       ? 0
       : 1;
@@ -219,7 +257,7 @@ export function Request({
   const firstChoice = firstChoiceAt(scroll);
   const hints = firstChoice ? requestHints(firstChoice) : fullHints;
   const chosen = Math.max(firstChoice, selection);
-  const drawnFirstChoice = useRef(warningLines.length ? 1 : 0);
+  const drawnFirstChoice = useRef(warningLines.length && allowOffered ? 1 : 0);
 
   useFrame(() => {
     drawnFirstChoice.current = firstChoice;
@@ -278,12 +316,7 @@ export function Request({
   useInput((input, key) => {
     if (!active || key.eventType === 'release') return;
 
-    // an independent run has no Witch turn to interrupt.
-    if (recovering && key.ctrl && input === 'c') {
-      if (current?.() ?? true) respond({ decision: 'cancel' });
-
-      return;
-    }
+    if (key.ctrl && input === 'c') return;
 
     if (key.ctrl && input === 'o' && expandable) {
       flushSync(() => {
@@ -297,13 +330,13 @@ export function Request({
     if (!ready) return;
 
     if (key.escape) {
-      respond({ decision: 'decline' });
+      respond({ decision: refusal });
 
       return;
     }
 
     const count = approval
-      ? approvals.length
+      ? choices.length
       : questions?.[questionIndexRef.current]?.options.length;
 
     if (!count) return;
@@ -328,13 +361,13 @@ export function Request({
       if (unmodified && input === 'y' && canAllowWithY(first))
         respond({ decision: 'accept' });
 
-      if (unmodified && input === 'n') respond({ decision: 'decline' });
+      if (unmodified && input === 'n') respond({ decision: refusal });
 
       if (key.return) {
-        // only explicit paging can select Decline before the replacement frame is drawn
+        // only explicit paging can select the refusal before the replacement frame is drawn
         if (at < first && pagedToBlank.current !== scrollRef.current) return;
 
-        respond({ decision: approvals[Math.max(first, at)]!.decision });
+        respond({ decision: choices[Math.max(first, at)]!.decision });
       }
     }
   });
@@ -443,7 +476,7 @@ export function Request({
       />
       <ScrollPage
         width={width}
-        identity={question ?? request}
+        identity={question ?? request.instance ?? request}
         copy={copy}
         current={() =>
           (current?.() ?? true) && questionIndexRef.current === questionIndex
@@ -478,7 +511,7 @@ export function Request({
           </Box>
           <Box height={1} flexShrink={0}>
             <Text wrap="truncate-end">
-              {approvalChoices(width, chosen, firstChoice)}
+              {approvalChoices(choices, width, chosen, firstChoice)}
             </Text>
           </Box>
         </>

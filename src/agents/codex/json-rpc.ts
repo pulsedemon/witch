@@ -38,10 +38,16 @@ interface PendingRequest {
 }
 
 /** the app-server handshake every connection opens with. */
-export async function initializeRpc(rpc: JsonRpc): Promise<void> {
+export async function initializeRpc(
+  rpc: JsonRpc,
+  requiredHumanApproval = false,
+): Promise<void> {
   await rpc.request('initialize', {
     clientInfo: { name: 'witch', title: 'Witch', version: '0.1.0' },
-    capabilities: { experimentalApi: true },
+    capabilities: {
+      experimentalApi: true,
+      ...(requiredHumanApproval && { requiredHumanApproval }),
+    },
   });
 
   rpc.notify('initialized');

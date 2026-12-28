@@ -49,13 +49,18 @@ export async function fixture(
     contextCatalog,
     contextWindow,
     autoReview,
+    requiredHumanApproval,
     lean,
     reviewControlDirectory,
     warningStateRoot,
     permissionScript,
   }: Pick<
     SessionOptions,
-    'autoReview' | 'lean' | 'reviewControlDirectory' | 'warningStateRoot'
+    | 'requiredHumanApproval'
+    | 'autoReview'
+    | 'lean'
+    | 'reviewControlDirectory'
+    | 'warningStateRoot'
   > & {
     /** written as the fixture's `permissions.json`. */
     permissionScript?: Record<string, unknown>;
@@ -121,6 +126,7 @@ export async function fixture(
     cwd,
     executable: 'codex',
     autoReview,
+    requiredHumanApproval,
     lean,
     reviewControlDirectory,
     model,
@@ -204,7 +210,7 @@ export const turnFrame = (
   threadId = 'native-thread',
 ): RpcMessage => ({
   method: status === 'inProgress' ? 'turn/started' : 'turn/completed',
-  params: { threadId, turn: { id, status, error: null } },
+  params: { threadId, turn: { id, items: [], status, error: null } },
 });
 
 /** wait for the consumer to process the notice following the entire batch. */

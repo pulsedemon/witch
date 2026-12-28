@@ -427,23 +427,23 @@ for (const loss of [false, true])
         },
       );
 
-      assert.equal(
-        f.events.some((event) => event.type === 'request-resolved'),
-        false,
-      );
+      const resolved = () =>
+        f.events.flatMap((event) =>
+          event.type === 'request-resolved'
+            ? [event.id]
+            : event.type === 'requests-changed'
+              ? event.resolved
+              : [],
+        );
+
+      assert.deepEqual(resolved(), []);
 
       if (loss) await writeMarker(f.cwd, 'exit');
       else await f.session.close();
 
       await f.received((event) => event.type === 'closed');
       assert.equal(f.session.closed, true);
-
-      assert.deepEqual(
-        f.events.flatMap((event) =>
-          event.type === 'request-resolved' ? [event.id] : [],
-        ),
-        ['930', '931'],
-      );
+      assert.deepEqual(resolved(), ['930', '931']);
 
       for (const id of [930, 931]) {
         assert.doesNotThrow(() =>

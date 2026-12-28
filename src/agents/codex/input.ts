@@ -6,6 +6,8 @@ import { randomUUID } from 'node:crypto';
 import { Placement } from '../placement.js';
 import { TurnText } from '../turn-text.js';
 import { errorMessage } from '../../errors.js';
+import { z } from 'zod';
+import { object } from './config.js';
 import { readTurnStart, turnErrorCodes } from './items.js';
 import {
   recordReviewStart,
@@ -27,7 +29,22 @@ export interface Turn extends ReviewTurn {
   placement: Placement;
   started: PromiseWithResolvers<string>;
   finished: PromiseWithResolvers<TurnResult>;
-  messages: TurnText;
+  readonly resultId?: string;
+  /** whether the result carries this native turn's error; undefined until the dispatch reply names the send's turn. */
+  carries(id: string): boolean | undefined;
+
+  bindReply(id: string): void;
+
+  /** live usage can precede the dispatch reply that identifies a send; a shell command's turn is named by its item instead. */
+  observeStart(id: string): void;
+
+  /** a shell command's turn is the one that ran its `userShell` item. */
+  bindCommand(id: string): void;
+
+  deferCompletion(id: string, finish: () => void): boolean;
+
+  readonly messages: TurnText;
+  messagesFor(turnId: unknown): TurnText | undefined;
   interrupted: boolean;
   /** the `turn/interrupt` request in flight, which a user's stop and Witch's own share. */
   interruptRequest?: Promise<void>;
@@ -51,12 +68,86 @@ export interface Turn extends ReviewTurn {
   command?: string;
 }
 
-export function createTurn(reviewModel?: string): Turn {
+export function createTurn(
+  reviewModel?: string,
+  /** runs once the dispatch reply names the turn. */
+  onBind?: () => void,
+): Turn {
+  // notifications can precede the dispatch reply that identifies this turn
+  const pending = new Map<string, TurnText>();
+  const messages = new TurnText();
+  const completions = new Map<string, () => void>();
+  let repliedId: string | undefined;
+
+  const ordinary = (turn: Turn) =>
+    turn.command === undefined && !turn.compaction && !turn.reviewAnswers;
+
   return {
     placement: new Placement(),
     started: Promise.withResolvers<string>(),
     finished: Promise.withResolvers<TurnResult>(),
-    messages: new TurnText(),
+    bindReply(id) {
+      repliedId = id;
+      this.id = id;
+      this.started.resolve(id);
+      completions.get(id)?.();
+      completions.clear();
+      onBind?.();
+    },
+    observeStart(id) {
+      if (!this.submitted || this.command !== undefined || this.id) return;
+
+      this.id = id;
+
+      if (this.resultId) this.started.resolve(id);
+    },
+    bindCommand(id) {
+      if (this.command === undefined || !this.submitted || this.id) return;
+
+      this.id = id;
+      this.started.resolve(id);
+      completions.get(id)?.();
+      completions.clear();
+    },
+    deferCompletion(id, finish) {
+      if (!this.submitted) return true;
+
+      // a shell turn settles only on the completion of the turn its item ran in
+      if (this.command !== undefined) {
+        if (!this.id) completions.set(id, finish);
+
+        return id !== this.id;
+      }
+
+      if (!ordinary(this)) return false;
+
+      if (!repliedId) completions.set(id, finish);
+
+      return id !== repliedId;
+    },
+    carries(id) {
+      if (this.resultId !== undefined) return id === this.resultId;
+
+      return this.submitted && ordinary(this) ? undefined : false;
+    },
+    get resultId() {
+      return ordinary(this) ? repliedId : this.id;
+    },
+    get messages() {
+      return (this.resultId && pending.get(this.resultId)) || messages;
+    },
+    messagesFor(turnId) {
+      if (!this.submitted) return undefined;
+
+      if (typeof turnId !== 'string') return this.messages;
+
+      if (this.resultId)
+        return this.resultId === turnId ? this.messages : undefined;
+
+      if (!pending.has(turnId)) pending.set(turnId, new TurnText());
+
+      return pending.get(turnId);
+    },
     ...(reviewModel !== undefined && {
       reviewAnswers: new Map(),
       reviewModels: new Map(),
@@ -67,6 +158,24 @@ export function createTurn(reviewModel?: string): Turn {
     compactions: 0,
     counted: new Set(),
   };
+}
+
+export function completionResult(
+  turn: Record<string, unknown>,
+): [TurnResult['status'], string | undefined, string | undefined, unknown?] {
+  const id = typeof turn.id === 'string' ? turn.id : undefined;
+  const status = z.string().parse(turn.status);
+  const error = turn.error == null ? undefined : object.parse(turn.error);
+
+  if (status !== 'completed' && status !== 'interrupted' && status !== 'failed')
+    return ['failed', `Codex ended the turn with status ${status}`, id];
+
+  return [
+    status,
+    typeof error?.message === 'string' ? error.message : undefined,
+    id,
+    error?.codexErrorInfo,
+  ];
 }
 
 /** whether a stop, the user's or Witch's own, is ending the turn. */
@@ -415,8 +524,7 @@ function startInput(
 
         if (review) recordReviewStart(turn, 'repliedId', id);
 
-        turn.id = id;
-        turn.started.resolve(id);
+        turn.bindReply(id);
 
         if (reports.length) receipt.familiarReportDelivery = 'consumed';
       },

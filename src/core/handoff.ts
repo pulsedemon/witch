@@ -1,5 +1,6 @@
 import type { WorkPhase } from './runtime/balancing.js';
 import type { Activity } from './activity.js';
+import type { stoppedActivity } from './background-activity.js';
 import type { AgentSession, Subagent, TurnResult } from '../agents/types.js';
 import { NativeStopTimeout } from '../agents/shutdown.js';
 import { errorMessage, Refusal } from '../errors.js';
@@ -793,6 +794,28 @@ export async function handoff(
 
     if (balancing && failure) throw failure;
   }
+}
+
+/** tells a handoff that has not activated which familiars the stop interrupted. */
+export function addInterruptedContext(
+  record: ConversationRecord | undefined,
+  events: ReturnType<typeof stoppedActivity>,
+  planReviews: boolean,
+): void {
+  const handoff = record?.handoff;
+
+  if (!handoff || handoff.activated || handoff.from !== record?.agent) return;
+
+  const context = interruptedFamiliarContext(
+    events.flatMap((event) =>
+      event.type === 'subagent' && !(planReviews && event.subagent.planReview)
+        ? [event.subagent]
+        : [],
+    ),
+  );
+
+  if (context)
+    handoff.summary = [handoff.summary, context].filter(Boolean).join('\n\n');
 }
 
 export function interruptedFamiliarContext(

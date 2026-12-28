@@ -12,10 +12,12 @@ import {
 import { writeMarker } from '../../fixtures/codex-markers.js';
 import type { UserRequest } from '../../../src/agents/types.js';
 import { Coordinator } from '../../../src/core/coordinator.js';
+import type { MemorySettlement } from '../../../src/core/memory-settlement.js';
 import { StateStore } from '../../../src/persistence/store.js';
 import { holdConnect, TurnGate } from '../../fixtures/agent.js';
 import { unitFixture, turns } from '../../fixtures/coordinator.js';
 import { scratch } from '../../fixtures/scratch.js';
+import { record } from '../../fixtures/store.js';
 import { seededMemory } from '../../fixtures/seeded-memory.js';
 import { eventLog, onChange, within } from '../../fixtures/within.js';
 
@@ -96,7 +98,7 @@ async function codexFixture() {
     await coordinator.close();
   };
 
-  return { project, coordinator, emit, written, receipt, close };
+  return { project, store, coordinator, emit, written, receipt, close };
 }
 
 const nativeExit = (coordinator: Coordinator) =>
@@ -142,7 +144,12 @@ for (const completed of [false, true])
                 method: 'turn/completed',
                 params: {
                   threadId: 'native-thread',
-                  turn: { id: 'turn-1', status: 'completed', error: null },
+                  turn: {
+                    id: 'turn-1',
+                    items: [],
+                    status: 'completed',
+                    error: null,
+                  },
                 },
               },
             ]
@@ -179,6 +186,353 @@ for (const completed of [false, true])
           replyAsPrompt: true,
         },
       ]);
+    } finally {
+      await close();
+    }
+  });
+
+test('Codex conversations opt into managed commands and return the human decision', async () => {
+  const { project, coordinator, written, emit, receipt, close } =
+    await codexFixture();
+
+  try {
+    await coordinator.initialize(project);
+    const sending = coordinator.send('hold');
+    await written('prompt.json');
+
+    assert.partialDeepStrictEqual(
+      JSON.parse(await readFile(join(project, 'initialize.json'), 'utf8')),
+      { capabilities: { experimentalApi: true, requiredHumanApproval: true } },
+    );
+
+    await emit({
+      id: 904,
+      method: 'item/commandExecution/requestApproval',
+      params: {
+        threadId: 'native-thread',
+        turnId: 'turn-1',
+        itemId: 'managed',
+        startedAtMs: 1,
+        kind: 'humanCommand',
+        command: 'echo managed',
+        cwd: project,
+      },
+    });
+
+    const managed = coordinator.snapshot.requests.find(
+      ({ id }) => id === '904',
+    );
+
+    assert.partialDeepStrictEqual(managed, {
+      kind: 'approval',
+      title: 'echo managed',
+      declineFirst: true,
+      warning:
+        'Codex requires your approval. The command may continue off screen.',
+    });
+
+    // the running turn owns it
+    assert.equal(managed?.replayed, undefined);
+    await coordinator.respond('904', { decision: 'decline' });
+
+    assert.deepEqual(await receipt(904), {
+      id: 904,
+      result: { decision: 'decline' },
+    });
+
+    await emit({
+      id: 906,
+      method: 'item/commandExecution/requestApproval',
+      params: {
+        threadId: 'native-thread',
+        turnId: 'turn-1',
+        itemId: 'refuse-only',
+        startedAtMs: 1,
+        kind: 'humanCommand',
+        command: 'echo refuse',
+        cwd: project,
+        availableDecisions: ['decline'],
+      },
+    });
+
+    // a decision Codex didn't offer never reaches it or stops the turn, and the request waits for one it did
+    for (const decision of ['accept', 'cancel'] as const) {
+      await coordinator.respond('906', { decision });
+      assert.ok(coordinator.snapshot.requests.some(({ id }) => id === '906'));
+      assert.equal(coordinator.snapshot.phase, 'running');
+    }
+
+    await coordinator.respond('906', { decision: 'decline' });
+
+    assert.deepEqual(await receipt(906), {
+      id: 906,
+      result: { decision: 'decline' },
+    });
+
+    const child = {
+      id: 907,
+      method: 'item/commandExecution/requestApproval',
+      params: {
+        threadId: 'child-thread',
+        turnId: 'child-turn',
+        itemId: 'child',
+        startedAtMs: 1,
+        kind: 'humanCommand',
+        command: 'echo child',
+        cwd: project,
+      },
+    };
+
+    await emit({
+      method: 'turn/started',
+      params: {
+        threadId: 'child-thread',
+        turn: {
+          id: 'child-turn',
+          rootTurnId: 'turn-1',
+          items: [],
+          status: 'inProgress',
+        },
+      },
+    });
+
+    await emit(child);
+    assert.equal(coordinator.snapshot.requests[0]?.replayed, undefined);
+
+    await emit({
+      method: 'turn/completed',
+      params: {
+        threadId: 'native-thread',
+        turn: { id: 'turn-1', items: [], status: 'completed', error: null },
+      },
+    });
+
+    await sending;
+
+    // the turn that could stop it is gone, so the same request now answers for itself
+    assert.partialDeepStrictEqual(coordinator.snapshot.requests, [
+      { id: '907', title: 'echo child', replayed: true },
+    ]);
+
+    assert.equal(coordinator.snapshot.requests.length, 1);
+    await coordinator.respond('907', { decision: 'cancel' });
+
+    assert.deepEqual(await receipt(907), {
+      id: 907,
+      result: { decision: 'cancel' },
+    });
+  } finally {
+    await close();
+  }
+});
+
+test('a managed request Codex replays while resuming a thread shows once its answer can reach Codex', async () => {
+  const { project, store, coordinator, written, emit, receipt, close } =
+    await codexFixture();
+
+  try {
+    const saved = record('resumed', project, 'codex');
+
+    saved.sessions.codex = {
+      id: 'native-thread',
+      model: 'model-a',
+      hasHistory: true,
+    };
+
+    await (await store.create(saved)).close();
+    await writeMarker(project, 'hold-open');
+
+    const initializing = coordinator.initialize(project, {
+      conversation: 'resumed',
+    });
+
+    await written('connect.json');
+
+    assert.equal(
+      JSON.parse(await readFile(join(project, 'connect.json'), 'utf8')).method,
+      'thread/resume',
+    );
+
+    await emit({
+      id: 905,
+      method: 'item/commandExecution/requestApproval',
+      params: {
+        threadId: 'native-thread',
+        turnId: 'turn-0',
+        itemId: 'replayed',
+        startedAtMs: 1,
+        kind: 'humanCommand',
+        reason: 'Replayed from an earlier connection',
+        command: 'echo replayed',
+        cwd: project,
+      },
+    });
+
+    assert.deepEqual(coordinator.snapshot.requests, []);
+    await writeMarker(project, 'release-open');
+    await initializing;
+
+    assert.partialDeepStrictEqual(coordinator.snapshot.requests, [
+      { id: '905', title: 'echo replayed', declineFirst: true, replayed: true },
+    ]);
+
+    await coordinator.respond('905', { decision: 'decline' });
+
+    assert.deepEqual(await receipt(905), {
+      id: 905,
+      result: { decision: 'decline' },
+    });
+  } finally {
+    await close();
+  }
+});
+
+test('a replayed approval that arrives during a memory change waits for the change before it can be answered', async () => {
+  const { project, coordinator, emit, receipt, close } = await codexFixture();
+
+  try {
+    await coordinator.initialize(project);
+
+    const { settlement } = (
+      coordinator as unknown as { link: { settlement: MemorySettlement } }
+    ).link;
+
+    const held = Promise.withResolvers<void>();
+    const change = settlement.exclusive(() => held.promise);
+
+    await emit({
+      id: 912,
+      method: 'item/commandExecution/requestApproval',
+      params: {
+        threadId: 'native-thread',
+        turnId: 'older-turn',
+        itemId: 'replayed',
+        startedAtMs: 1,
+        kind: 'humanCommand',
+        command: 'echo replayed',
+        cwd: project,
+      },
+    });
+
+    await assert.rejects(
+      coordinator.respond('912', { decision: 'accept' }),
+      /memory change/,
+    );
+
+    assert.partialDeepStrictEqual(coordinator.snapshot.requests, [
+      { id: '912', replayed: true },
+    ]);
+
+    held.resolve();
+    await change;
+    await coordinator.respond('912', { decision: 'decline' });
+
+    assert.deepEqual(await receipt(912), {
+      id: 912,
+      result: { decision: 'decline' },
+    });
+  } finally {
+    await close();
+  }
+});
+
+for (const answer of ['cancel', 'stop'] as const)
+  test(`a ${answer} while the first replayed approval is published ${answer === 'stop' ? 'leaves no later one to answer' : 'keeps the later one answerable'}`, async () => {
+    const { project, store, coordinator, written, emit, receipt, close } =
+      await codexFixture();
+
+    try {
+      const saved = record('resumed', project, 'codex');
+
+      saved.sessions.codex = {
+        id: 'native-thread',
+        model: 'model-a',
+        hasHistory: true,
+      };
+
+      await (await store.create(saved)).close();
+      await writeMarker(project, 'hold-open');
+
+      const initializing = coordinator.initialize(project, {
+        conversation: 'resumed',
+      });
+
+      await written('connect.json');
+
+      const replayed = (id: number, threadId = 'native-thread') => ({
+        id,
+        method: 'item/commandExecution/requestApproval',
+        params: {
+          threadId,
+          turnId: `${threadId}-turn-0`,
+          itemId: `replayed-${id}`,
+          startedAtMs: 1,
+          kind: 'humanCommand',
+          command: `echo ${id}`,
+          cwd: project,
+        },
+      });
+
+      // Codex's cancel ends the first request's turn, so the later one asks from another
+      await emit(replayed(905), replayed(906, 'child-thread'));
+      const shown = new Set<string>();
+      let cancelled = false;
+
+      const stop = coordinator.subscribe(() => {
+        for (const { id } of coordinator.snapshot.requests) shown.add(id);
+
+        if (!cancelled && shown.has('905')) {
+          cancelled = true;
+
+          void (answer === 'stop'
+            ? coordinator.interrupt()
+            : coordinator.respond('905', { decision: 'cancel' }));
+        }
+      });
+
+      const interrupted = {
+        method: 'turn/completed',
+        params: {
+          threadId: 'native-thread',
+          turn: {
+            id: 'native-thread-turn-0',
+            items: [],
+            status: 'interrupted',
+            error: null,
+          },
+        },
+      };
+
+      try {
+        await writeMarker(project, 'release-open');
+
+        // the answer resumed the native turn, and the connection settles once it ends
+        if (answer === 'cancel') {
+          assert.deepEqual(await receipt(905), {
+            id: 905,
+            result: { decision: 'cancel' },
+          });
+
+          // the native turn ends interrupted, which must not retire the later request
+          await emit(interrupted);
+        }
+
+        await initializing.catch(() => undefined);
+      } finally {
+        stop();
+      }
+
+      assert.ok(cancelled);
+
+      if (answer === 'stop')
+        return assert.ok(!shown.has('906'), [...shown].join(', '));
+
+      await coordinator.respond('906', { decision: 'decline' });
+
+      assert.deepEqual(await receipt(906), {
+        id: 906,
+        result: { decision: 'decline' },
+      });
     } finally {
       await close();
     }
@@ -233,7 +587,7 @@ for (const ending of ['answer', 'resolve', 'exit'])
           method: 'turn/completed',
           params: {
             threadId: 'native-thread',
-            turn: { id: 'turn-1', status: 'completed', error: null },
+            turn: { id: 'turn-1', items: [], status: 'completed', error: null },
           },
         },
       );
@@ -306,6 +660,100 @@ for (const ending of ['answer', 'resolve', 'exit'])
       await close();
     }
   });
+
+test('a turn that ends never publishes its approval beside a surviving one marked replayed', async () => {
+  const { project, coordinator, emit, receipt, close } = await codexFixture();
+
+  try {
+    await coordinator.initialize(project);
+    const sending = coordinator.send('Start');
+
+    await onChange(
+      coordinator.subscribe,
+      () =>
+        coordinator.snapshot.requests.some((request) => request.id === '77'),
+      'the main request',
+    );
+
+    const ask = (id: number, threadId: string, turnId: string) => ({
+      id,
+      method: 'item/commandExecution/requestApproval',
+      params: {
+        threadId,
+        turnId,
+        itemId: `item-${id}`,
+        startedAtMs: 1,
+        kind: 'humanCommand',
+        command: `echo ${id}`,
+        cwd: project,
+      },
+    });
+
+    await emit({
+      method: 'turn/started',
+      params: {
+        threadId: 'child-thread',
+        turn: {
+          id: 'child-turn',
+          rootTurnId: 'turn-1',
+          items: [],
+          status: 'inProgress',
+        },
+      },
+    });
+
+    await emit(ask(910, 'native-thread', 'turn-1'));
+    await emit(ask(911, 'child-thread', 'child-turn'));
+
+    assert.equal(
+      coordinator.snapshot.requests.find(({ id }) => id === '911')?.replayed,
+      undefined,
+    );
+
+    const mixed: string[] = [];
+
+    const stop = coordinator.subscribe(() => {
+      const shown = coordinator.snapshot.requests;
+
+      if (
+        shown.some(({ id }) => id === '910') &&
+        shown.some(({ id, replayed }) => id === '911' && replayed)
+      )
+        mixed.push(shown.map(({ id }) => id).join(','));
+    });
+
+    try {
+      await emit({
+        method: 'turn/completed',
+        params: {
+          threadId: 'native-thread',
+          turn: { id: 'turn-1', items: [], status: 'completed', error: null },
+        },
+      });
+
+      await within(sending, 3000, 'the settled turn');
+    } finally {
+      stop();
+    }
+
+    assert.deepEqual(mixed, []);
+
+    assert.partialDeepStrictEqual(
+      coordinator.snapshot.requests.filter(({ id }) => id === '911'),
+      [{ id: '911', replayed: true }],
+    );
+
+    assert.ok(coordinator.snapshot.requests.every(({ id }) => id !== '910'));
+    await coordinator.respond('911', { decision: 'decline' });
+
+    assert.deepEqual(await receipt(911), {
+      id: 911,
+      result: { decision: 'decline' },
+    });
+  } finally {
+    await close();
+  }
+});
 
 test('answering retained questions resumes once and preserves the remaining questions', async () => {
   const { coordinator, a } = await unitFixture();
