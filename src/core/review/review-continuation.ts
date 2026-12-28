@@ -214,15 +214,29 @@ const outstandingBlockers =
 const checkBeforeFixes =
   "Before editing, verify and preserve the last round's target bytes against the digests below. For checkout digests use the raw checkout bytes, including uncommitted corrections, and apply the push review rule's CRLF comparison when comparing them with Git blobs. For commit digests use the reviewed Git blobs.";
 
-const limitInstruction = (repair: boolean) =>
-  `${loopEnd(repair)}${repair ? '' : ` ${checkBeforeFixes}`} Fix each blocker from this review, as listed in the attached report or the reports directory it names, or decline it with a reason. ${outstandingBlockers} ${repair ? `Commit. This loop end covers only the repair as this review read it, the fixes to its outstanding blockers and later merges that bring in only changes inherited from the base. When the outgoing change holds nothing else, push without another review: that push needs no settled outcome, and those fixes need no further review. Commit blocker fixes separately from later base merges. Any conflict resolution or other edit during such a merge requires fresh review of the whole repair, even if it fixes an outstanding blocker. When it holds anything else within the repair, including any edit made during a later merge, even in a file that merged cleanly, or you can't establish that it doesn't, as when you can't tell which blockers remain outstanding, this instruction ends no review loop for that push and grants it no exception: request a fresh review of the whole repair in the mode the push review rule selects before pushing, covering every file it edits, including all blocker fixes and conflict resolutions. An outgoing commit outside the repair, such as one a queued prompt added, still stops this turn with the branch unpushed, as the repair's instruction below says.` : 'Commit. Only the changes the last round reviewed and fixes made at this stop to its outstanding blockers qualify for a push without another review. That push needs no settled outcome. Verify coverage of the preserved version under the push review rule as for a settled review and confirm the final outgoing change differs from it only by those fixes. Repository context does not count as target coverage. If any other edit lacks coverage, including an earlier correction outside the targets, or you cannot establish coverage, request a fresh review of the whole outgoing change in the mode the push review rule selects before pushing.'} The push review rule's secret checks, its check of the destination branch and its spell review of Git file mode changes still apply. ${repair ? 'List each finding you leave unresolved or decline in your reply with its reason. Track one that verifies against current code only as your bug and follow-up rules direct, their destinations and filing authority included: where they have you file, match an existing open or closed issue or file one, and link it in the reply.' : 'Name each finding you leave unresolved or decline in the pull request description for the follow-up audit.'}`;
+const outsideGitEnd =
+  'This directory is outside a Git work tree, so make no commit or push.';
+
+/** a task authorizes a commit and a push separately, and a directory outside Git has neither. */
+const ordinaryPublication = (outsideGit: boolean) =>
+  outsideGit
+    ? outsideGitEnd
+    : 'Commit only where the original task authorizes a commit, and push only where it authorizes a push. Only the changes the last round reviewed and fixes made at this stop to its outstanding blockers qualify for a push without another review. That push needs no settled outcome. Verify coverage of the preserved version under the push review rule as for a settled review and confirm the final outgoing change differs from it only by those fixes. Repository context does not count as target coverage. If any other edit lacks coverage, including an earlier correction outside the targets, or you cannot establish coverage, request a fresh review of the whole outgoing change in the mode the push review rule selects before pushing.';
+
+const ordinaryReport = (outsideGit: boolean) =>
+  outsideGit
+    ? 'Report each finding you leave unresolved or decline in your reply with its reason.'
+    : 'Report each finding you leave unresolved or decline in your reply with its reason, and name it in the pull request description for the follow-up audit only where the task authorizes updating that description.';
+
+const limitInstruction = (repair: boolean, outsideGit: boolean) =>
+  `${loopEnd(repair)}${repair ? '' : ` ${checkBeforeFixes}`} Fix each blocker from this review, as listed in the attached report or the reports directory it names, or decline it with a reason. ${outstandingBlockers} ${repair ? `Commit. This loop end covers only the repair as this review read it, the fixes to its outstanding blockers and later merges that bring in only changes inherited from the base. When the outgoing change holds nothing else, push without another review: that push needs no settled outcome, and those fixes need no further review. Commit blocker fixes separately from later base merges. Any conflict resolution or other edit during such a merge requires fresh review of the whole repair, even if it fixes an outstanding blocker. When it holds anything else within the repair, including any edit made during a later merge, even in a file that merged cleanly, or you can't establish that it doesn't, as when you can't tell which blockers remain outstanding, this instruction ends no review loop for that push and grants it no exception: request a fresh review of the whole repair in the mode the push review rule selects before pushing, covering every file it edits, including all blocker fixes and conflict resolutions. An outgoing commit outside the repair, such as one a queued prompt added, still stops this turn with the branch unpushed, as the repair's instruction below says.` : ordinaryPublication(outsideGit)}${outsideGit ? '' : " The push review rule's secret checks, its check of the destination branch and its spell review of Git file mode changes still apply to any push."} ${repair ? 'List each finding you leave unresolved or decline in your reply with its reason. Track one that verifies against current code only as your bug and follow-up rules direct, their destinations and filing authority included: where they have you file, match an existing open or closed issue or file one, and link it in the reply.' : ordinaryReport(outsideGit)}`;
 
 const stallCounts = ({ blockers, previous }: Stall) =>
   `This review stopped on ${blockers} blocker${blockers === 1 ? '' : 's'}, no fewer than the ${previous} Witch counted at the previous blocker stop of this review loop.`;
 
 /** fixes made at a stop whose count did not shrink would go out unreviewed, so the push holds only what the review read. */
-const stalledLimitInstruction = (stall: Stall) =>
-  `${loopEnd(false)} ${stallCounts(stall)} Under the push review rule's exception for a loop Witch ends, decline each outstanding blocker from this review instead of fixing it, as listed in the attached report or the reports directory it names. ${outstandingBlockers} Make no edit. Commit any target edits this review left uncommitted, or keep the existing commit when it already holds the targets as this review read them, then push without another review: that push needs no settled outcome, but the push review rule applies to it as if this review's last round had settled the review, with the reviewed target digests below and the staged commit below when one is named, its exact-change spell requirements included. Any change that round did not read, such as one a queued prompt made or the removal of a target it read, needs a fresh review in the mode that rule selects before pushing. Name each blocker you decline in the pull request description. Keep those blockers out of this pull request's work, exempt from in-place fixes under the cleanup, audit and bug rules and from a refactor under your rule on repeated review findings even when they share a design cause, and track each one that verifies against current code only as your follow-up rules direct, their destinations and filing authority included: where they have you file, match an existing open or closed issue or file one, and link it in the description.`;
+const stalledLimitInstruction = (stall: Stall, outsideGit: boolean) =>
+  `${loopEnd(false)} ${stallCounts(stall)} Under the push review rule's exception for a loop Witch ends, decline each outstanding blocker from this review instead of fixing it, as listed in the attached report or the reports directory it names. ${outstandingBlockers} Make no edit. ${outsideGit ? outsideGitEnd : "Where the task authorizes a commit, commit any target edits this review left uncommitted, or keep the existing commit when it already holds the targets as this review read them. Where it authorizes a push, push without another review: that push needs no settled outcome, but the push review rule applies to it as if this review's last round had settled the review, with the reviewed target digests below and the staged commit below when one is named, its exact-change spell requirements included. Any change that round did not read, such as one a queued prompt made or the removal of a target it read, needs a fresh review in the mode that rule selects before pushing."} Report each blocker you decline in your reply${outsideGit ? '' : ', and name it in the pull request description where the task authorizes updating that description'}. Keep those blockers out of this task's work, exempt from in-place fixes under the cleanup, audit and bug rules and from a refactor under your rule on repeated review findings even when they share a design cause, and track each one that verifies against current code only as your follow-up rules direct, their destinations and filing authority included: where they have you file, match an existing open or closed issue or file one, and link it where you report that blocker.`;
 
 /** another round of per-blocker fixes tends to trade each blocker for new ones that cite the fix. */
 const stallInstruction = (stall: Stall) =>
@@ -296,6 +310,9 @@ export function continuationInstruction(
     stagingFailed,
   } = continuation;
 
+  const outsideGit =
+    continuation.binding?.head === undefined && !!continuation.binding;
+
   const retry = handoff?.kind === 'retry' ? handoff : undefined;
   const correction = handoff?.kind === 'correction' ? handoff : undefined;
   const published = retry?.checkout?.published ? retry.checkout : undefined;
@@ -360,7 +377,7 @@ export function continuationInstruction(
 
   // a repair's count never stalls
   if (limit)
-    instruction += `\n\n${stalled ? stalledLimitInstruction(stalled) : limitInstruction(!!repair)}`;
+    instruction += `\n\n${stalled ? stalledLimitInstruction(stalled, outsideGit) : limitInstruction(!!repair, outsideGit)}`;
   else if (stalled) instruction += `\n\n${stallInstruction(stalled)}`;
 
   if (continuation.oversizedPushBrief)
@@ -377,7 +394,7 @@ export function continuationInstruction(
 
     const check =
       limit && !stalled
-        ? 'Missing or mismatched evidence requires a fresh review.'
+        ? 'Missing or mismatched evidence requires a fresh review before any push.'
         : 'Before pushing under this review, verify the outgoing Git blobs against the applicable digests under the push review rule. Missing or mismatched evidence requires a fresh review.';
 
     instruction += `\n\n${check} Reviewed target SHA-256 digests by checkout-relative path (${source}): ${JSON.stringify(digests)}`;
