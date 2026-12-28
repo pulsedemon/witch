@@ -668,7 +668,7 @@ async function checkFamiliar() {
     () => source.closed && coordinator.snapshot.conversation?.agent === to,
   );
 
-  // the selection ended the source turn, which the familiar had held open
+  // the selection ended a Codex source turn the familiar held open; a Claude one may have ended first
   await sourceTurn;
   assert.equal(await runs(identity), false);
   assert.equal(row()?.status, 'running');

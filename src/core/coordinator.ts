@@ -803,15 +803,16 @@ export class Coordinator {
     }
   }
 
-  /** an idle source takes the interrupt route only once its pending stops settle, so the wait also ends there. */
+  /** a wait that starts during a stop can end on the interrupt route once the stop settles and the source is idle. */
   private released(pending?: ModelSelection, wake?: () => boolean) {
-    const { operations: ops, stops } = this;
-    const idle = () => this.snapshot.phase === 'idle' && !!wake?.();
+    const { operations: ops, stops, pendingStops } = this;
+    const stopping = !!pendingStops.size;
+    const idle = () => stopping && this.snapshot.phase === 'idle' && !!wake?.();
 
     return this.runtimes.released(
       pending,
       this.task,
-      this.pendingStops,
+      pendingStops,
       this.delivery.drained,
       () => !pending || this.link.modelReady(pending) || idle(),
       () => this.operations === ops && this.stops === stops && !this.halted(),

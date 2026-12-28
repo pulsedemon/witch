@@ -8,6 +8,7 @@ import { identifyProcess, runs } from '../../../src/persistence/process.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { unitFixture, when } from '../../fixtures/coordinator.js';
 import { killRecorded } from '../../fixtures/processes.js';
+import { settle } from '../../fixtures/ui.js';
 import { eventually, within } from '../../fixtures/within.js';
 
 const report = 'Keep the foreign key.';
@@ -470,7 +471,17 @@ test('a cross-runtime choice made during a compaction waits for it and then for 
   await when(coordinator, () => !!coordinator.snapshot.pendingModel);
   a.gate.open();
   assert.equal(await compacting, true);
-  assert.equal(f.switched(), false);
+  await when(coordinator, () => coordinator.snapshot.phase === 'idle');
+  // an interrupt the idle publish woke would have started by now
+  await settle();
+  assert.ok(coordinator.snapshot.pendingModel);
+  assert.equal(f.source.session.closed, false);
+
+  assert.equal(
+    a.stops.some(({ operation }) => operation === 'interrupt'),
+    false,
+  );
+
   f.complete();
   await within(switching, 5000, 'the switch after the familiar ended');
   assert.equal(f.switched(), true);
