@@ -70,6 +70,7 @@ export const conversationSchema = z.object({
   agent: z.string(),
   sessions: z.record(z.string(), session),
   createdAt: z.string(),
+  interruptedPlans: z.array(z.string()).optional(),
   handoff: handoffState
     .extend({
       previous: handoffState.optional(),
@@ -326,6 +327,7 @@ export function clearConversationContext(
   };
 
   delete record.handoff;
+  delete record.interruptedPlans;
   delete record.lastTurn;
 }
 

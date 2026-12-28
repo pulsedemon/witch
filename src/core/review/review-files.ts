@@ -156,6 +156,30 @@ export async function readBytes(
   return buffer.subarray(0, offset);
 }
 
+const inputLimit = 2 * 1024 * 1024;
+
+export async function readPlanInput(
+  path: string,
+  roots: readonly string[],
+  control: string,
+) {
+  const { file, size } = await openReviewFile(path, roots, control);
+
+  try {
+    if (size > inputLimit)
+      throw new Error(`Plan review inputs must fit within 2 MiB: ${path}`);
+
+    const bytes = await readBytes(file, size + 1);
+
+    if (bytes.length > size)
+      throw new Error(`Plan review input grew while being read: ${path}`);
+
+    return bytes;
+  } finally {
+    await file.close();
+  }
+}
+
 export const reviewReceiptFileSchema = z.object({
   path: z.string().min(1),
   device: z.string().regex(/^\d+$/),

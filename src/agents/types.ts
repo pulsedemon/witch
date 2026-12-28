@@ -4,6 +4,7 @@ import type { ControlBinding } from '../persistence/control.js';
 import type {
   FamiliarAction,
   FamiliarOutcome,
+  FamiliarProgress,
   ReviewScope,
 } from './familiar-report.js';
 import type { FamiliarCleanup } from './familiar-process.js';
@@ -277,6 +278,8 @@ export interface Subagent {
   /** the run this state belongs to; a running start under another run is a restart. */
   run?: string;
   planReview?: true;
+  reviewInputs?: { plan: string; brief: string; scope: ReviewScope };
+  reviewDigests?: FamiliarProgress['reviewDigests'];
   /** its latest tool call, titled as the transcript titles one. */
   activity?: string;
   /** the tool calls it has made. */
@@ -293,6 +296,7 @@ export interface Subagent {
 
 /** a running event starts a background command or updates its familiars or exit wait. any other status ends it. */
 export interface BackgroundCommand {
+  runtimeSwitch?: true;
   id: string;
   error?: string;
   /** Claude still owes this command's exit report, after dropping it from its list or reporting a failure without detail. */
@@ -602,9 +606,12 @@ export interface AgentSession {
   readonly takesModel: boolean;
   /** native work that a disconnect would discard, including commands not yet shown as brews. */
   readonly backgroundActive: boolean;
-
-  /** `backgroundActive` without the commands that do nothing but launch familiars Witch owns, where the two differ. */
-  unownedBackgroundActive?(): boolean;
+  /** native work an explicit runtime switch must leave on its source. */
+  readonly switchBlocked?: boolean;
+  readonly commands?: {
+    switching?: (id: string, startedAt: number) => boolean;
+    terminated?(id: string, startedAt: number): boolean;
+  };
 
   /** native command with access to memory, including a shell whose familiar has already reported. */
   readonly commandActive?: boolean;

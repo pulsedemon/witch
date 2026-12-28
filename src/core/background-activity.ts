@@ -79,7 +79,7 @@ function covered(
   return command.coveredUntilExit || hasFamiliar(state, command);
 }
 
-function hasFamiliar(
+export function hasFamiliar(
   state: Pick<BackgroundState, 'subagents' | 'exitingFamiliars'>,
   command: BackgroundCommand,
 ): boolean {
@@ -222,7 +222,11 @@ export function updateBackgroundActivity(
               brewRow(
                 cwd,
                 command,
-                `Brew ${command.status}`,
+                command.runtimeSwitch
+                  ? command.status === 'stopped'
+                    ? 'Brew stopped for runtime switch'
+                    : 'Brew shutdown unconfirmed'
+                  : `Brew ${command.status}`,
                 command.status === 'failed',
               ),
             ],
