@@ -58,13 +58,22 @@ export class CompactionItems {
   /** stops the turn once its automatic compactions repeat with no model item between them. */
   receive(
     turn: Turn | undefined,
-    item: { id: string; type: string; kind?: unknown },
+    item: { id: string; type: string; kind?: unknown; clientId?: unknown },
     turnId: unknown,
     completed: boolean,
   ): void {
     const own = turn?.id !== undefined && turnId === turn.id;
 
     if (item.type !== 'contextCompaction') {
+      if (
+        own &&
+        completed &&
+        item.type === 'userMessage' &&
+        turn.pendingInput &&
+        item.clientId === turn.pendingInput
+      )
+        turn.pendingInput = undefined;
+
       // an item's later frames, re-sent context, hook prompts and a child's reports arrive without the model moving
       if (own && produced(item) && !turn.counted.has(item.id)) {
         turn.counted.add(item.id);

@@ -15,6 +15,8 @@ export type ModelSelection = Pick<ModelChoice, 'agent' | 'id'> & {
   effort?: string;
   contextWindow?: ContextWindowChoice;
   automatic?: boolean;
+  /** a phase rollback restores automatic growth independently of the saved window. */
+  restoreGrowth?: true;
 };
 
 export function modelEffort(

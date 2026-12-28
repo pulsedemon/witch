@@ -235,6 +235,46 @@ export function stoppedOnOrdinaryBlockers(
   return !!stopReviewed && !limit && !review && !repair;
 }
 
+export interface ReviewRecovery {
+  instruction?: string;
+}
+
+function publicationInstruction(
+  verification: ReviewVerification,
+  published: ExpandedCheckout,
+) {
+  return published.pendingCorrection
+    ? `The pull request publishes ${published.tip} without the full checked correction to ${verification.tip}. This outcome does not authorize another push. Finish the remaining checked corrections, verify them and commit them. Request a fresh /review of the remaining changes against the current published head under the push review rule. End this turn after admission without pushing, posting fix replies or writing the receipt. If verification or admission fails, record the affected findings as blocked with the reason.`
+    : `The pull request already publishes ${published.tip}. Do not push. Verify the published commit against the settled review of ${verification.tip}, including any final correction's digests and coverage. Recheck the published head and base and complete only the outstanding feedback replies and receipt. Record any failed check as blocked.`;
+}
+
+function correctionInstruction(
+  correctionDigests: TargetDigests,
+  published: boolean,
+) {
+  return `\n\nWitch mechanically checked the final target snapshot. ${published ? 'Before replying' : 'Before pushing without another review'}, verify that each edit since the reviewers read the targets fixes a non-blocking finding the final correction received. Checked target SHA-256 digests by checkout-relative path: ${JSON.stringify(correctionDigests)}`;
+}
+
+export function publishedRecovery(
+  verification: ReviewVerification,
+  published: ExpandedCheckout,
+  digests?: TargetDigests,
+) {
+  const { packet, result } = verification.batch;
+  let instruction = publicationInstruction(verification, published);
+
+  if (digests && !published.pendingCorrection)
+    instruction += correctionInstruction(digests, true);
+
+  return (
+    instruction +
+    '\n\nFeedback packet: ' +
+    packet +
+    '\nBatch result file: ' +
+    result
+  );
+}
+
 /** repeat the owner's publication rules after a handoff unless another review must run first. */
 export function continuationInstruction(
   continuation: ReviewContinuation,
@@ -309,10 +349,8 @@ export function continuationInstruction(
 
   if (expansion && review)
     instruction += `\n\nWitch requires expanded verification for this batch. This outcome does not authorize a push. Recheck the numbered blockers and the authority for each fix. Finish the authorized fixes, verify them, and commit only this batch's changes on ${expansion.tip}. Query GitHub GraphQL once for the bound pull request's baseRef.target.oid. Use that exact ID for coverage and secret screening, then pass it as --expanded-base <full commit ID> with --review from the checkout root. Cover the union of paths changed by outgoing commits outside the published base's history and paths changed from each merge base of the published base and prepared tip to that tip. Include paths in the published pull request's diff whose entries changed between its published head and the prepared tip. Outgoing merge commits contribute paths that differ from all parents. Name every path in that union still present at the tip, including paths changed on the published pull request before this batch. Use --review '' only when the union contains deletions and no paths still present at the tip. Pass no --outgoing, which this review ignores. End this turn after admission without pushing, posting fix replies, or writing the receipt. If you cannot make the required fix or the request is refused, record the affected findings as blocked and give the reason.`;
-  else if (published?.pendingCorrection)
-    instruction += `\n\nThe pull request publishes ${published.tip} without the full checked correction to ${verification!.tip}. This outcome does not authorize another push. Finish the remaining checked corrections, verify them and commit them. Request a fresh /review of the remaining changes against the current published head under the push review rule. End this turn after admission without pushing, posting fix replies or writing the receipt. If verification or admission fails, record the affected findings as blocked with the reason.`;
   else if (published)
-    instruction += `\n\nThe pull request already publishes ${published.tip}. Do not push. Verify the published commit against the settled review of ${verification!.tip}, including any final correction's digests and coverage. Recheck the published head and base and complete only the outstanding feedback replies and receipt. Record any failed check as blocked.`;
+    instruction += '\n\n' + publicationInstruction(verification!, published);
   else if (verification)
     instruction += `\n\n${verificationInstruction(verification)}`;
 
@@ -349,7 +387,7 @@ export function continuationInstruction(
   }
 
   if (correctionDigests && !published?.pendingCorrection)
-    instruction += `\n\nWitch mechanically checked the final target snapshot. ${published ? 'Before replying' : 'Before pushing without another review'}, verify that each edit since the reviewers read the targets fixes a non-blocking finding the final correction received. Checked target SHA-256 digests by checkout-relative path: ${JSON.stringify(correctionDigests)}`;
+    instruction += correctionInstruction(correctionDigests, !!published);
 
   if (review)
     instruction += `\n\nThe review-feedback turn this continues had this instruction:\n${reviewInstruction(review)}`;

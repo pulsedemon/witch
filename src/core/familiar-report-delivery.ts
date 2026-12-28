@@ -41,6 +41,7 @@ export async function deliverFamiliarReport(
   try {
     const session = link.session;
     const activity = record.activity;
+    const generation = session?.steerGeneration;
 
     const eligible = () =>
       !host.closed() &&
@@ -48,6 +49,7 @@ export async function deliverFamiliarReport(
       !signal.aborted &&
       host.record() === record &&
       link.session === session &&
+      session?.steerGeneration === generation &&
       record.activity === activity &&
       !runtimes.reviewSwitchPending &&
       !turns.reports.signal.aborted &&

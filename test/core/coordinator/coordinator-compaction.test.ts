@@ -1,3 +1,15 @@
+import {
+  applyModel,
+  PhaseSuperseded,
+} from '../../../src/core/runtime/selection.js';
+import {
+  createConversation,
+  clearConversationContext,
+  conversationRecordSchema,
+} from '../../../src/core/state.js';
+import { dispatchCheck } from '../../../src/core/review/request-binding.js';
+import * as github from '../../../src/core/review/github-reviews.js';
+import { createHash, randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -9,6 +21,10 @@ import {
   unitFixture,
 } from '../../fixtures/coordinator.js';
 import { TurnGate } from '../../fixtures/agent.js';
+import {
+  feedbackBatch,
+  setupFeedback,
+} from '../../fixtures/review-exhaustion.js';
 import { setup as balancing } from '../../fixtures/coordinator-balancing.js';
 import { within } from '../../fixtures/within.js';
 import type { TurnResult } from '../../../src/agents/types.js';
@@ -994,3 +1010,482 @@ for (const interrupted of [false, true]) {
     }
   });
 }
+
+test('a delayed context resend and the prompt waiting for it cannot steer into a Codex continuation', async (t) => {
+  const { coordinator: c, codex, f } = await balancing(t);
+  await c.selectModel({ agent: 'codex', id: 'gpt-6.2-astra' });
+  await c.send('first');
+  const { session, options } = codex.sessions.at(-1)!;
+  const gate = (codex.gate = new TurnGate());
+  const send = vi.spyOn(session, 'send');
+  const blocked = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const snapshot = f.memory.snapshot.bind(f.memory);
+
+  try {
+    const parent = c.send('long task');
+    await gate.entered;
+    const input = send.mock.calls[0]![1]!;
+    await input.refreshContext!();
+
+    vi.spyOn(f.memory, 'snapshot').mockImplementationOnce(async (...args) => {
+      blocked.resolve();
+      await release.promise;
+
+      return snapshot(...args);
+    });
+
+    options.onEvent({ type: 'compacted' });
+    await blocked.promise;
+    const follow = c.send('next prompt');
+    Object.assign(session, { steerGeneration: 1 });
+    const recovery = input.recoverCompaction!();
+    assert.equal(recovery.current(), true);
+    const context = await recovery.build();
+    assert.match(context!.text, /You are running inside Witch/);
+    assert.doesNotMatch(context!.text, /Pending task context from|long task/);
+    context!.written();
+    await follow;
+    assert.deepEqual(c.snapshot.queue, ['next prompt']);
+    release.resolve();
+    options.onEvent({ type: 'compacted' });
+    await c['turns'].contextResent;
+    assert.equal(codex.contextSteers.length, 1);
+    gate.open();
+    await parent;
+    assert.deepEqual(codex.steers, []);
+
+    assert.equal(
+      codex.inputs.filter((i) => i.prompt === 'next prompt').length,
+      1,
+    );
+  } finally {
+    release.resolve();
+    gate.open();
+  }
+});
+
+test('an effort rollback preserves growth on this thread while fresh conversations keep the manual window', async (t) => {
+  const { coordinator: c, codex } = await balancing(t);
+  const choice = { agent: 'codex', id: 'gpt-6.2-astra' };
+  await c.selectModel(choice);
+  await c.send('first');
+  const { session, options } = codex.sessions.at(-1)!;
+  session.info.grownFor = choice.id;
+  session.info.contextWindow = 'default';
+  options.onEvent({ type: 'info', info: session.info });
+  const host = c['runtimes']['host'];
+  const saved = conversationRecordSchema.parse(host.conversation());
+  assert.equal(saved.sessions.codex?.grownFor, choice.id);
+  const change = vi.spyOn(session, 'selectModel');
+
+  await assert.rejects(
+    applyModel(
+      host,
+      session,
+      { ...choice, automatic: true, effort: 'high' },
+      false,
+      () => !change.mock.calls.length,
+    ),
+    PhaseSuperseded,
+  );
+
+  assert.equal(change.mock.calls.length, 2);
+  assert.deepEqual(change.mock.calls[1]!.slice(2), ['default', true]);
+  const fresh = createConversation(saved.cwd, 'codex', saved);
+  clearConversationContext(saved, session.info);
+
+  for (const { sessions } of [fresh, saved]) {
+    assert.equal(sessions.codex?.grownFor, undefined);
+    assert.equal(sessions.codex?.contextWindow, 'default');
+  }
+});
+
+test('a review retry checks its checkout after growth without parking the submitted report behind a shell command', async (t) => {
+  const { coordinator: c, codex } = await balancing(t);
+  await c.selectModel({ agent: 'codex', id: 'gpt-6.2-astra' });
+  await c.send('seed');
+  const { session } = codex.sessions.at(-1)!;
+  let waiting = false;
+  let checkedAfterSubmission = false;
+  let checkedQueueAfterSubmission = false;
+  const send = session.send.bind(session);
+
+  vi.spyOn(session, 'send').mockImplementationOnce(async (prompt, input) => {
+    const result = await send(prompt, input);
+    waiting = true;
+    const recovery = input!.recoverCompaction!();
+    assert.ok(recovery.current());
+    const rebuilt = await recovery.build();
+    assert.ok(rebuilt);
+    assert.doesNotMatch(rebuilt.text, /unique review evidence/);
+    rebuilt.written();
+
+    return { ...result, status: 'interrupted' };
+  });
+
+  const attempt = await c['turns'].continueReview(
+    {
+      argument: 'file.ts',
+      outcome: ['unique review evidence'],
+      handoff: { kind: 'retry' },
+    },
+    {
+      pending: () => false,
+      inputWaiting: () => {
+        if (waiting) checkedQueueAfterSubmission = true;
+
+        return waiting;
+      },
+      refused: (reason) => assert.fail(reason),
+      checkTip: async () => {
+        if (waiting) checkedAfterSubmission = true;
+
+        return undefined;
+      },
+    },
+  );
+
+  assert.equal(checkedAfterSubmission, true);
+  assert.equal(checkedQueueAfterSubmission, false);
+  assert.equal(attempt.recompose, undefined);
+
+  assert.equal(
+    codex.inputs.filter((i) =>
+      i.familiarReports?.some((s) => s.includes('unique review evidence')),
+    ).length,
+    1,
+  );
+});
+
+test('a superseded model switch restores the growth it cleared', async (t) => {
+  const { coordinator: c, codex } = await balancing(t);
+  await c.selectModel({ agent: 'codex', id: 'gpt-6.2-astra' });
+  await c.send('seed');
+  const { session } = codex.sessions.at(-1)!;
+  session.info.grownFor = session.info.model;
+  session.info.contextWindow = 'default';
+  const select = session.selectModel.bind(session);
+
+  const change = vi
+    .spyOn(session, 'selectModel')
+    .mockImplementationOnce(async (...args) => {
+      await select(...args);
+      session.info.grownFor = undefined;
+    });
+
+  await assert.rejects(
+    applyModel(
+      c['runtimes']['host'],
+      session,
+      { agent: 'codex', id: 'gpt-6-astra', automatic: true },
+      false,
+      () => !change.mock.calls.length,
+    ),
+    PhaseSuperseded,
+  );
+
+  assert.equal(change.mock.calls[0]![0], 'gpt-6-astra');
+  assert.deepEqual(change.mock.calls[1]!.slice(2), ['default', true]);
+  assert.equal(session.info.model, 'gpt-6.2-astra');
+});
+
+for (const kind of [
+  'initial',
+  'continuation',
+  'retry',
+  'typed through hold',
+  'a receipt written during checkout',
+] as const)
+  test(`compaction recovery checks the feedback receipt for ${kind}`, async (t) => {
+    const {
+      coordinator: c,
+      codex,
+      cwd,
+      claim,
+      source,
+    } = await setupFeedback(t);
+
+    await c.selectModel({ agent: 'codex', id: 'gpt-6.1-astra' });
+    await c.send('seed');
+    const { session } = codex.sessions.at(-1)!;
+
+    const review = {
+      ...feedbackBatch(),
+      owner: c.snapshot.conversation!.id,
+      claim: claim.id,
+      pullRequest: source.pullRequest,
+      result: join(cwd, 'receipt.json'),
+    };
+
+    const send = session.send.bind(session);
+    const typed = kind === 'typed through hold';
+    const late = kind === 'a receipt written during checkout';
+    const receipt = JSON.stringify({ batch: review.id, items: [] });
+    let checked = false;
+
+    vi.spyOn(session, 'send').mockImplementationOnce(async (prompt, input) => {
+      const result = await send(prompt, input);
+      const recovery = input!.recoverCompaction!();
+      assert.equal(await recovery.hasResult!(), false);
+
+      if (!typed && !late) await writeFile(review.result, receipt);
+
+      assert.equal(recovery.current(), true);
+      assert.equal(await recovery.hasResult!(), !typed && !late);
+      assert.equal(!!(await recovery.build()), typed);
+      checked = true;
+
+      return { ...result, status: 'failed' };
+    });
+
+    if (kind === 'initial') {
+      const result = await c['turns'].handleFeedback(review);
+      assert.equal(result?.status, 'failed');
+      assert.equal(result?.inputUnsent, undefined);
+    } else {
+      if (typed) c['turns'].reports.hold(true);
+
+      const attempt = await c['turns'].continueReview(
+        {
+          argument: 'file.ts',
+          outcome: ['submitted evidence'],
+          ...(kind === 'retry' && { handoff: { kind: 'retry' as const } }),
+          ...(typed && { typed: true as const }),
+        },
+        {
+          review,
+          ...(typed && { throughHold: true as const }),
+          checkTip: async (recovery) => {
+            if (late && recovery) await writeFile(review.result, receipt);
+
+            return undefined;
+          },
+          pending: () => false,
+          inputWaiting: () => false,
+          refused: (reason) => assert.fail(reason),
+        },
+      );
+
+      assert.equal(attempt.recompose, undefined);
+      assert.equal(attempt.result?.familiarReportDelivery, 'consumed');
+    }
+
+    assert.equal(checked, true);
+  });
+
+test('compaction recovery restores the task named only in the handoff', async (t) => {
+  const { coordinator: c, codex } = await balancing(t);
+  const task = 'Check the totals without changing the ledger.';
+  await c.send(task);
+  codex.failNext = true;
+  await c.send('Moved');
+  const { session, options } = codex.sessions.at(-1)!;
+  const move = c.snapshot.conversation!.handoff!;
+  assert.equal(move.contextSession, session.info.id);
+  assert.ok(move.summary?.includes(task));
+  const prompt = 'Continue the task described in the handoff.';
+  const send = session.send.bind(session);
+  let restored: string | undefined;
+
+  vi.spyOn(session, 'send').mockImplementationOnce(async (text, input) => {
+    const result = await send(text, input);
+    options.onEvent({ type: 'compacted' });
+    assert.equal(move.contextSession, undefined);
+    const context = await input!.recoverCompaction!().build();
+    restored = context?.text;
+    context?.written();
+
+    return result;
+  });
+
+  await c.send(prompt);
+  assert.ok(restored);
+  assert.equal(restored.split(task).length, 2);
+  assert.ok(!restored.includes(prompt));
+  assert.equal(codex.inputs.filter((i) => i.prompt === prompt).length, 1);
+  assert.equal(c.snapshot.conversation!.handoff, undefined);
+});
+
+test('a submitted expansion recovers after committing fixes on its bound branch', async (t) => {
+  const {
+    coordinator: c,
+    codex,
+    cwd,
+    claim,
+    source,
+    commit,
+    at,
+  } = await setupFeedback(t);
+
+  await c.selectModel({ agent: 'codex', id: 'gpt-6.1-astra' });
+  await c.send('seed');
+  const { session } = codex.sessions.at(-1)!;
+  const { pullRequest } = source;
+
+  const review = {
+    ...feedbackBatch(),
+    owner: c.snapshot.conversation!.id,
+    claim: claim.id,
+    pullRequest,
+    result: join(cwd, 'receipt.json'),
+  };
+
+  await writeFile(join(cwd, 'file.ts'), 'corrected');
+
+  const continuation = {
+    argument: 'file.ts',
+    outcome: ['expand the verification'],
+    binding: { cwd, head: 'refs/heads/' + pullRequest.branch },
+    expansion: {
+      root: cwd,
+      tip: pullRequest.commit,
+      corrected: { 'file.ts': 'corrected' },
+      discovery: {
+        texts: { 'file.ts': 'original' },
+        blockers: [],
+        declined: [],
+      },
+    },
+  };
+
+  const send = session.send.bind(session);
+  let restored: string | undefined;
+  vi.spyOn(c.feedback, 'reviewBinding').mockReturnValue(review);
+
+  vi.spyOn(session, 'send').mockImplementationOnce(async (prompt, input) => {
+    const result = await send(prompt, input);
+    await commit('expanded correction');
+    const context = await input!.recoverCompaction!().build();
+    restored = context?.text;
+    context?.written();
+
+    return result;
+  });
+
+  const delivery = c['delivery'];
+  delivery.parkReview(continuation);
+  await delivery['continueReview'](continuation);
+  assert.ok(restored);
+  const check = dispatchCheck(continuation, cwd)!;
+  assert.equal(await check(t.signal), 'the prepared review commit changed');
+  await at('switch', '-c', 'elsewhere');
+  assert.match((await check(t.signal, {}))!, /checkout left/);
+  const unrelated = await at('commit-tree', 'HEAD^{tree}', '-m', 'unrelated');
+  await at('update-ref', continuation.binding.head, unrelated);
+  await at('switch', pullRequest.branch);
+  assert.equal(await check(t.signal, {}), 'the prepared review commit changed');
+});
+
+test('recovery accepts only checked final corrections with the same published refs', async (t) => {
+  const { cwd, source, commit, at } = await setupFeedback(t);
+  const { pullRequest } = source;
+  const file = join(cwd, 'file.ts');
+  await writeFile(file, 'original');
+  const tip = await commit('verified');
+  const base = pullRequest.commit;
+  const batch = { ...feedbackBatch(), pullRequest };
+
+  const continuation = {
+    argument: 'file.ts',
+    outcome: ['verified'],
+    binding: { cwd, head: 'refs/heads/' + pullRequest.branch },
+    verification: { tip, base, batch },
+    correctionDigests: {
+      'file.ts': createHash('sha256').update('checked').digest('hex'),
+    },
+  };
+
+  const refs = vi
+    .spyOn(github, 'readPublishedRefs')
+    .mockResolvedValue({ pullRequest, baseCommit: base });
+
+  const check = dispatchCheck(continuation, cwd)!;
+  const recover = () => check(t.signal, {});
+  await writeFile(file, 'checked');
+  assert.equal(await check(t.signal), undefined);
+  await commit('final correction');
+  assert.equal(await check(t.signal), 'the prepared review commit changed');
+  assert.equal(await recover(), undefined);
+  assert.ok(!('handoff' in continuation));
+  refs.mockResolvedValueOnce({ pullRequest, baseCommit: tip });
+  assert.match((await recover())!, /published base changed/);
+
+  refs.mockResolvedValueOnce({
+    pullRequest: { ...pullRequest, commit: tip },
+    baseCommit: base,
+  });
+
+  assert.match((await recover())!, /published pull request head changed/);
+  await writeFile(file, 'unchecked');
+  assert.match((await recover())!, /checked correction changed/);
+  await writeFile(file, 'checked');
+  await at('switch', '-c', 'other');
+  assert.match((await recover())!, /checkout left/);
+  await at('switch', pullRequest.branch);
+  await writeFile(join(cwd, 'outside.ts'), 'unrelated change');
+  await commit('outside the correction');
+  assert.match((await recover())!, /outside the checked final correction/);
+});
+
+test('recovery restores merge notices and peer answer IDs after compaction', async (t) => {
+  const { coordinator: c, codex, coordination } = await balancing(t);
+  const { events } = coordination;
+  await c.selectModel({ agent: 'codex', id: 'gpt-6.2-astra' });
+  const from = c.snapshot.conversation!.id;
+  const project = 'projects/fixture';
+  const id = randomUUID();
+  const observedAt = new Date().toISOString();
+
+  vi.spyOn(events, 'mergeEvents').mockReturnValue([
+    {
+      id: 'merged-event',
+      project,
+      source: 'other',
+      observedAt,
+      recipients: [from],
+      pullRequest: {
+        ...feedbackBatch().pullRequest,
+        state: 'MERGED',
+        mergedAt: observedAt,
+      },
+    },
+  ]);
+
+  vi.spyOn(events, 'peerRequests').mockReturnValue([
+    {
+      id,
+      project,
+      from,
+      to: 'other',
+      claim: randomUUID(),
+      reference: 'task:fixture',
+      message: 'What changed?',
+      askedAt: observedAt,
+      answer: { message: 'peer answer body', answeredAt: observedAt },
+    },
+  ]);
+
+  await c.send('seed');
+  const { session, options } = codex.sessions.at(-1)!;
+  const send = session.send.bind(session);
+  let restored: string | undefined;
+
+  vi.spyOn(session, 'send').mockImplementationOnce(async (prompt, input) => {
+    const result = await send(prompt, input);
+    assert.ok(!input?.context?.includes(id));
+    assert.ok(!input?.context?.includes('merged-event'));
+    options.onEvent({ type: 'compacted' });
+    const context = await input!.recoverCompaction!().build();
+    restored = context?.text;
+    context?.written();
+
+    return result;
+  });
+
+  await c.send('Resume this job');
+  assert.ok(restored);
+  assert.ok(restored.includes(id));
+  assert.match(restored, /merged-event/);
+  assert.doesNotMatch(restored, /peer answer body|Resume this job/);
+});

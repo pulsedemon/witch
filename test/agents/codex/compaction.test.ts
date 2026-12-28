@@ -1,11 +1,20 @@
 import assert from 'node:assert/strict';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { scratch } from '../../fixtures/scratch.js';
 import { writeMarker } from '../../fixtures/codex-markers.js';
 import { test, vi } from 'vitest';
 import { CodexCommands } from '../../../src/agents/codex/commands.js';
 import type { RpcMessage } from '../../../src/agents/codex/json-rpc.js';
-import { close, fixture } from '../../fixtures/codex-adapter.js';
+import {
+  automatic,
+  growth,
+  item,
+  output,
+  resumeUsage,
+  userInput,
+} from '../../fixtures/codex-compaction.js';
+import { close, commandFrame, fixture } from '../../fixtures/codex-adapter.js';
 import {
   settled,
   unlessAborted,
@@ -39,23 +48,6 @@ const turn = (
   method,
   params: { threadId: 'native-thread', turn: { id, status, error } },
 });
-
-const item = (
-  method: string,
-  id: string,
-  turnId = 'compact-1',
-  threadId = 'native-thread',
-  type = 'contextCompaction',
-  kind?: string,
-): RpcMessage => ({
-  method,
-  params: { threadId, turnId, item: { id, type, ...(kind && { kind }) } },
-});
-
-const automatic = (id: string) => [
-  item('item/started', id, 'turn-1'),
-  item('item/completed', id, 'turn-1'),
-];
 
 const started = (id: string, type: string, kind?: string) =>
   item('item/started', id, 'turn-1', 'native-thread', type, kind);
@@ -912,4 +904,588 @@ test('Codex clears automatic compaction when its process closes without a turn e
   } finally {
     await close(f.session, f.cwd);
   }
+});
+
+for (const [initial, usable] of [
+  [272_000, 258_400],
+  [600_000, 570_000],
+] as const)
+  test(`Codex continues once from ${initial} at maximum without replaying input`, async () => {
+    const f = await growth({ initial });
+
+    try {
+      const { running } = await f.stall();
+      await f.written('turn-2.json');
+      const [reload] = f.reloads();
+      assert.equal(f.reloads().length, 1);
+
+      const { config, threadId } = reload!.params as {
+        config: Record<string, unknown>;
+        threadId: string;
+      };
+
+      assert.equal(threadId, 'native-thread');
+      assert.equal(config.model_context_window, 872_000);
+      assert.equal(config.model_auto_compact_token_limit, 400_000);
+      assert.equal(f.session.usage.contextWindow, 828_400);
+      assert.equal(f.session.info.contextWindow, undefined);
+      assert.equal(f.session.info.grownFor, 'model-a');
+      assert.deepEqual(f.writes, ['input', 'restored']);
+
+      const second = f.starts()[1]!.params as {
+        input: { type: string; text: string }[];
+        additionalContext?: unknown;
+      };
+
+      assert.equal(second.additionalContext, undefined);
+      assert.equal(second.input.length, 1);
+      assert.match(second.input[0]!.text, /^restored rules\n\nContinue/);
+      assert.doesNotMatch(second.input[0]!.text, /original work/);
+      await f.emit(turn('turn/completed', 'turn-2'));
+      const result = await running;
+      assert.equal(result.text, 'first answer');
+      assert.equal(result.final, 'first answer');
+      assert.equal(result.status, 'completed');
+      assert.equal(result.inputUnsent, undefined);
+      assert.equal(result.familiarReportDelivery, 'consumed');
+      await f.session.selectModel('model-a', 'high');
+      const later = f.session.send('later');
+      await f.written('turn-3.json');
+      await f.emit(turn('turn/completed', 'turn-3'));
+      assert.equal((await later).status, 'completed');
+      assert.equal(f.reloads().length, 1);
+      await f.session.selectModel('model-a', 'high', 'default');
+      assert.equal(f.session.info.grownFor, undefined);
+      assert.equal(f.session.usage.contextWindow, usable);
+    } finally {
+      await f.shutdown();
+    }
+  });
+
+test('a second compaction loop fails the submitted send at maximum', async () => {
+  const f = await growth();
+
+  try {
+    const { running } = await f.stall();
+    await f.written('turn-2.json');
+
+    await f.emit(
+      ...['a', 'b', 'c'].map((id) => item('item/completed', id, 'turn-2')),
+    );
+
+    const result = await running;
+    assert.equal(result.status, 'failed');
+    assert.match(result.error ?? '', /compacted 3 times/);
+    assert.equal(result.familiarReportDelivery, 'consumed');
+    assert.equal(f.starts().length, 2);
+    assert.equal(f.reloads().length, 1);
+  } finally {
+    await f.shutdown();
+  }
+});
+
+for (const reason of ['no larger window', 'resume refused'] as const)
+  test(`Codex keeps the stall failure with ${reason}`, async () => {
+    const f = await growth(
+      reason === 'no larger window' ? { maximum: 272_000 } : {},
+    );
+
+    try {
+      if (reason === 'resume refused') await writeMarker(f.cwd, 'resume-fail');
+
+      const { running } = await f.stall();
+      const result = await running;
+      assert.equal(result.status, 'failed');
+      assert.match(result.error ?? '', /compacted 3 times/);
+      assert.equal(f.starts().length, 1);
+      assert.equal(f.session.info.grownFor, undefined);
+      assert.equal(result.text, 'first answer');
+      assert.equal(result.final, 'first answer');
+
+      if (reason === 'resume refused')
+        assert.match(result.error ?? '', /resume refused/);
+
+      assert.equal(f.reloads().length, reason === 'no larger window' ? 0 : 1);
+    } finally {
+      await f.shutdown();
+    }
+  });
+
+test.for(['thread/unsubscribe', 'thread/resume'] as const)(
+  'Stop at %s keeps the restored subscription and any replayed usage',
+  async (stage) => {
+    const sent = Promise.withResolvers<RpcMessage>();
+
+    const f = await growth({
+      onClient: (message) => {
+        if (message.method === stage) {
+          f.child.stdout.pause();
+          sent.resolve(message);
+        }
+      },
+    });
+
+    try {
+      const { running } = await f.stall();
+      const { id } = await sent.promise;
+
+      if (stage === 'thread/resume')
+        f.child.stdout.emit('data', chunk(...resumeUsage(id)));
+
+      const stopped = f.session.interrupt();
+      f.child.stdout.resume();
+      await stopped;
+
+      if (stage === 'thread/resume')
+        assert.equal(await f.session.contextUsage(), 50);
+
+      assert.equal((await running).status, 'interrupted');
+      assert.equal(f.starts().length, 1);
+      assert.equal(f.reloads().length, 1);
+      assert.equal(f.session.usage.contextWindow, 828_400);
+      const later = f.session.send('new prompt');
+      await f.written('turn-2.json');
+      await f.emit(turn('turn/completed', 'turn-2'));
+      assert.equal((await later).status, 'completed');
+      assert.equal(f.reloads().length, 1);
+    } finally {
+      await f.shutdown();
+    }
+  },
+);
+
+test('Stop releases a suspended recovery context read without a late write', async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const f = await growth();
+
+  try {
+    const { running } = await f.stall(async () => {
+      entered.resolve();
+      await release.promise;
+
+      return {
+        text: 'late context',
+        written: () => assert.fail('late context sent'),
+      };
+    });
+
+    await entered.promise;
+    await f.session.interrupt();
+    assert.equal((await running).status, 'interrupted');
+    release.resolve();
+    await f.emit();
+    assert.equal(f.starts().length, 1);
+  } finally {
+    release.resolve();
+    await f.shutdown();
+  }
+});
+
+for (const when of ['before', 'immediately after'] as const)
+  test(`a user stop ${when} guard completion prevents the replacement write`, async () => {
+    const f = await growth({ hold: true });
+
+    try {
+      const { running } = await f.stall();
+      const stop = when === 'before' ? f.session.interrupt() : undefined;
+
+      const interrupt = f.calls.find(
+        (call) => call.method === 'turn/interrupt',
+      )!;
+
+      f.child.stdout.emit(
+        'data',
+        chunk(
+          { id: interrupt.id, result: {} },
+          turn('turn/completed', 'turn-1', 'interrupted'),
+        ),
+      );
+
+      await (stop ?? f.session.interrupt());
+      assert.equal((await running).status, 'interrupted');
+      assert.equal(f.starts().length, 1);
+      assert.equal(f.reloads().length, 0);
+    } finally {
+      await f.shutdown();
+    }
+  });
+
+test('a command still running when the guard stops the turn prevents growth', async () => {
+  const f = await growth({ hold: true });
+
+  try {
+    const { running } = await f.stall();
+    await f.emit(commandFrame('busy', 'another'));
+    assert.equal(f.session.backgroundActive, true);
+    await writeMarker(f.cwd, 'allow-interrupt');
+    assert.match((await running).error ?? '', /compacted 3 times/);
+    assert.equal(f.reloads().length, 0);
+    assert.equal(f.starts().length, 1);
+  } finally {
+    await f.shutdown();
+  }
+});
+
+test('reopening a grown Codex thread retains maximum without changing the manual choice', async () => {
+  const f = await growth();
+
+  try {
+    const { running } = await f.stall();
+    await f.written('turn-2.json');
+    await f.emit(turn('turn/completed', 'turn-2'));
+    await running;
+    const { id, model, grownFor } = f.session.info;
+    await f.shutdown();
+    // the old fixture directory holds the previous process's exit and event markers.
+    const cwd = await scratch('witch-codex-resume-');
+
+    const resumed = await f.adapter.connect({
+      cwd,
+      executable: 'codex',
+      resume: id,
+      model,
+      grownFor,
+      contextWindow: 'default',
+      automaticCompaction: true,
+      onEvent: () => {},
+      onProcess: async () => {},
+      memoryDirectories: [],
+    });
+
+    try {
+      const reload = f.reloads().at(-1)!.params as {
+        config: Record<string, unknown>;
+      };
+
+      assert.equal(reload.config.model_context_window, 872_000);
+      assert.equal(resumed.info.contextWindow, 'default');
+      assert.equal(resumed.usage.contextWindow, 828_400);
+      assert.equal(resumed.info.grownFor, model);
+    } finally {
+      await writeMarker(cwd, 'exit');
+      await close(resumed, cwd);
+    }
+  } finally {
+    if (!f.session.closed) await f.shutdown();
+  }
+});
+
+test('a context steer during a pre-input loop cannot authorize continuation', async () => {
+  const f = await growth();
+
+  try {
+    const running = f.session.send('new work', {
+      recoverCompaction: () => ({
+        current: () => true,
+        build: async () => ({ text: 'context', written: () => {} }),
+      }),
+    });
+
+    await f.written('turn-1.json');
+
+    await f.emit(
+      ...automatic('one'),
+      userInput(
+        null,
+        'Witch context, sent again after the conversation compacted',
+      ),
+      ...automatic('two'),
+      ...automatic('three'),
+    );
+
+    await f.written('interrupt.json');
+    await writeMarker(f.cwd, 'allow-interrupt');
+    assert.match((await running).error ?? '', /compacted 3 times/);
+    assert.equal(f.reloads().length, 0);
+    assert.equal(f.starts().length, 1);
+  } finally {
+    await f.shutdown();
+  }
+});
+
+test('a stalled reload retires the connection without another start', async ({
+  signal,
+}) => {
+  const sent = Promise.withResolvers<void>();
+
+  const f = await growth({
+    hold: true,
+    onClient: ({ method }) => {
+      if (method === 'thread/unsubscribe') {
+        f.child.stdout.pause();
+        sent.resolve();
+      }
+    },
+  });
+
+  try {
+    const { running } = await f.stall();
+    fakeTimers();
+    await writeMarker(f.cwd, 'allow-interrupt');
+    await unlessAborted(sent.promise, signal);
+    await vi.advanceTimersByTimeAsync(stopWait);
+    vi.useRealTimers();
+    const result = await unlessAborted(running, signal);
+    assert.match(result.error ?? '', /compacted 3 times/);
+    await assert.rejects(f.session.send('too early'), /closed/);
+    assert.equal(f.starts().length, 1);
+  } finally {
+    vi.useRealTimers();
+    await f.shutdown();
+  }
+});
+
+test('a pending model change can enable growth on a thread that was at maximum', async () => {
+  const f = await growth({ hold: true });
+  const pending = Promise.withResolvers<void>();
+  const read = Promise.withResolvers<void>();
+
+  const settings = (model: string, effort: string) => ({
+    method: 'thread/settings/updated',
+    params: { threadId: 'native-thread', threadSettings: { model, effort } },
+  });
+
+  try {
+    await f.emit(settings('model-b', 'low'));
+    const { running } = await f.stall();
+
+    const saved = vi
+      .spyOn(f.session['settings'], 'saved', 'get')
+      .mockImplementationOnce(() => {
+        read.resolve();
+
+        return pending.promise;
+      });
+
+    await writeMarker(f.cwd, 'allow-interrupt');
+    await read.promise;
+    assert.equal(f.reloads().length, 0);
+    saved.mockRestore();
+    await f.emit(settings('model-a', 'high'));
+    f.session.info.effort = 'high';
+    pending.resolve();
+    await f.written('turn-2.json');
+    assert.equal((f.starts()[1]!.params as { effort?: string }).effort, 'high');
+    assert.equal(f.session.info.grownFor, 'model-a');
+
+    await f.emit(
+      output('turn-2', 'second answer'),
+      turn('turn/completed', 'turn-2'),
+    );
+
+    const result = await running;
+    assert.equal(result.status, 'completed');
+    assert.equal(result.text, 'first answer\n\nsecond answer');
+    assert.equal(result.final, 'second answer');
+  } finally {
+    pending.resolve();
+    await f.shutdown();
+  }
+});
+
+test('Stop during settings save leaves the subscription and process intact', async () => {
+  const f = await growth({ hold: true });
+  const pending = Promise.withResolvers<void>();
+  const read = Promise.withResolvers<void>();
+
+  try {
+    const { running } = await f.stall();
+
+    vi.spyOn(f.session['settings'], 'saved', 'get').mockImplementationOnce(
+      () => {
+        read.resolve();
+
+        return pending.promise;
+      },
+    );
+
+    await writeMarker(f.cwd, 'allow-interrupt');
+    await read.promise;
+    await within(f.session.interrupt(), 2000, 'cancel pending settings wait');
+    assert.equal((await running).status, 'interrupted');
+    pending.resolve();
+    await f.emit();
+    assert.equal(f.session.closed, false);
+    assert.equal(f.unsubscribed(), false);
+    assert.equal(f.starts().length, 1);
+  } finally {
+    pending.resolve();
+    await f.shutdown();
+  }
+});
+
+test('a cross-model rollback restores the grown capacity separately from Default', async () => {
+  const f = await growth();
+
+  try {
+    await f.session.selectModel('model-a', undefined, 'default');
+    const { running } = await f.stall();
+    await f.written('turn-2.json');
+    await f.emit(turn('turn/completed', 'turn-2'));
+    await running;
+    await f.session.selectModel('model-b', 'high');
+    assert.equal(f.session.info.grownFor, undefined);
+    assert.equal(f.session.usage.contextWindow, 258400);
+    await f.session.selectModel('model-a', 'low', 'default', true);
+    assert.equal(f.session.info.grownFor, 'model-a');
+    assert.equal(f.session.info.contextWindow, 'default');
+    assert.equal(f.session.usage.contextWindow, 828400);
+
+    const { config } = f.reloads().at(-1)!.params as {
+      config: Record<string, unknown>;
+    };
+
+    assert.equal(config.model_context_window, 872000);
+  } finally {
+    await f.shutdown();
+  }
+});
+
+for (const action of [
+  'cancel',
+  'timeout',
+  'answer',
+  'receipt',
+  'review',
+] as const)
+  test(`permission discovery before growth keeps the thread on ${action}`, async ({
+    signal,
+  }) => {
+    const pending = Promise.withResolvers<RpcMessage>();
+    let hold = false;
+    let arrived = false;
+
+    const f = await growth({
+      hold: true,
+      autoReview: true,
+      hasResult: async () => arrived && action === 'receipt',
+      waitingForReview: () => arrived && action === 'review',
+      onClient(message) {
+        if (hold && message.method === 'permissionProfile/list')
+          pending.resolve(message);
+      },
+    });
+
+    try {
+      const { running } = await f.stall();
+
+      await writeFile(
+        join(f.cwd, 'permissions.json'),
+        JSON.stringify({ mute: ['permissionProfile/list'] }),
+      );
+
+      hold = true;
+      fakeTimers();
+      await writeMarker(f.cwd, 'allow-interrupt');
+      const read = await unlessAborted(pending.promise, signal);
+      await vi.advanceTimersByTimeAsync(stopWait);
+      assert.equal(f.unsubscribed(), false);
+
+      if (action === 'cancel') await f.session.interrupt();
+
+      if (action === 'review' || action === 'receipt')
+        await writeMarker(f.cwd, 'resume-fail');
+
+      arrived = true;
+
+      if (action === 'timeout')
+        await vi.advanceTimersByTimeAsync(10000 - stopWait);
+      else
+        f.child.stdout.emit(
+          'data',
+          chunk({
+            id: read.id,
+            result: { data: [{ id: ':workspace', allowed: true }] },
+          }),
+        );
+
+      vi.useRealTimers();
+
+      if (action === 'cancel' || action === 'receipt' || action === 'review') {
+        const result = await unlessAborted(running, signal);
+
+        assert.equal(
+          result.status,
+          action === 'receipt' ? 'failed' : 'interrupted',
+        );
+
+        assert.equal(result.familiarReportDelivery, 'consumed');
+
+        if (action === 'cancel') await f.emit();
+
+        assert.equal(f.unsubscribed(), false);
+        assert.equal(f.starts().length, 1);
+      } else {
+        await f.written('turn-2.json');
+        const params = f.reloads()[0]!.params as { approvalsReviewer?: string };
+
+        assert.equal(
+          params.approvalsReviewer,
+          action === 'timeout' ? undefined : 'auto_review',
+        );
+
+        await f.emit(turn('turn/completed', 'turn-2'));
+        assert.equal((await running).status, 'completed');
+      }
+
+      assert.equal(f.session.closed, false);
+    } finally {
+      vi.useRealTimers();
+      await f.shutdown();
+    }
+  });
+
+test('a written feedback result prevents permission discovery and reload after a stall', async () => {
+  const f = await growth({ autoReview: true, hasResult: async () => true });
+
+  const permissions = () =>
+    f.calls.filter((c) => c.method === 'permissionProfile/list').length;
+
+  try {
+    await writeMarker(f.cwd, 'resume-fail');
+    const before = permissions();
+    const { running } = await f.stall();
+    const result = await running;
+    assert.equal(result.status, 'failed');
+    assert.match(result.error ?? '', /compacted 3 times/);
+    assert.equal(result.text, 'first answer');
+    assert.equal(result.final, 'first answer');
+    assert.equal(result.familiarReportDelivery, 'consumed');
+    assert.equal(result.inputUnsent, undefined);
+    assert.equal(permissions(), before);
+    assert.equal(f.unsubscribed(), false);
+    assert.equal(f.reloads().length, 0);
+    assert.equal(f.starts().length, 1);
+    assert.equal(f.session.closed, false);
+  } finally {
+    await f.shutdown();
+  }
+});
+
+test('a refused shrink keeps growth until the next send applies Default', async (t) => {
+  const f = await growth();
+  t.onTestFinished(() => f.shutdown());
+  await f.session.selectModel('model-a', undefined, 'default');
+  const { running } = await f.stall();
+  await f.written('turn-2.json');
+  await f.emit(turn('turn/completed', 'turn-2'));
+  await running;
+  const fail = join(f.cwd, 'resume-fail');
+  await writeMarker(f.cwd, 'resume-fail');
+
+  await assert.rejects(
+    f.session.selectModel('model-a', undefined, 'default'),
+    /resume refused/,
+  );
+
+  assert.equal(f.session.info.grownFor, 'model-a');
+  assert.equal(f.session.usage.contextWindow, 828400);
+  await rename(fail, join(f.cwd, 'refused'));
+  const retry = f.session.send('retry');
+  await f.written('turn-3.json');
+  assert.equal(f.session.info.grownFor, undefined);
+  assert.equal(f.session.usage.contextWindow, 258400);
+  await f.emit(turn('turn/completed', 'turn-3'));
+  assert.equal((await retry).status, 'completed');
 });

@@ -19,6 +19,7 @@ import {
   watchClaimPolicy,
   type ClaimPolicyWatch,
 } from './coordination/coordination-policy.js';
+import type { ReviewAdmission } from './review/review-admission.js';
 import type { FeedbackController } from './review/feedback-controller.js';
 import {
   continuationInstruction,
@@ -26,6 +27,7 @@ import {
   reviewReport,
   stoppedOnOrdinaryBlockers,
   type ReviewContinuation,
+  type ReviewRecovery,
 } from './review/review-continuation.js';
 import {
   reviewInstruction,
@@ -150,6 +152,7 @@ export class TurnRunner {
   answeringCommand = false;
   private readonly pendingContext = new Map<string, string[]>();
   readonly reports: ReportInboxes;
+  reviewAdmission?: Pick<ReviewAdmission, 'pending'>;
   private openTurns = 0;
   private readonly resends = new Set<Promise<void>>();
 
@@ -224,7 +227,7 @@ export class TurnRunner {
   async continueReview(
     continuation: ReviewContinuation,
     owner: {
-      checkTip?: () => Promise<string | undefined>;
+      checkTip?: TurnOptions['checkTip'];
       pending(): boolean;
 
       inputWaiting(): boolean;
@@ -713,23 +716,24 @@ export class TurnRunner {
         this.coordination?.observedPullRequest(scope.project, bound)?.commit !==
           repair.pullRequest.commit;
 
+      const stillOwned = (reason?: (why: string) => void) =>
+        !owned ||
+        (owned.owner === conversation.id &&
+          this.coordination?.reviews.owns(
+            owned.claim,
+            owned.pullRequest,
+            scope.project,
+            undefined,
+            reason,
+            bound && (review ? 'feedback' : 'repair'),
+          ));
+
       if (owned) {
         let refusal: string | undefined;
         let reason = '';
 
         try {
-          if (
-            owned.owner !== conversation.id ||
-            !(await this.coordination?.reviews.owns(
-              owned.claim,
-              owned.pullRequest,
-              scope.project,
-              undefined,
-              // an initial turn's refusal keeps its general notice
-              bound && ((why) => (reason = why)),
-              bound && (review ? 'feedback' : 'repair'),
-            ))
-          )
+          if (!(await stillOwned(bound ? (why) => (reason = why) : undefined)))
             refusal = reason;
         } catch (error) {
           if (!refused) throw error;
@@ -838,13 +842,17 @@ export class TurnRunner {
           // the user's typed review checks past an earlier Escape's hold; a new Escape cancels it instead
           const heldBack = () => !throughHold && checking.aborted;
 
+          const hasResult =
+            review &&
+            (() =>
+              this.feedback.hasResult(
+                review,
+                throughHold ? undefined : checking,
+              ));
+
           const checked = async () => {
             // the checkout can change while the receipt lookup is pending.
-            if (
-              report?.handoff &&
-              review &&
-              (await this.feedback.hasResult(review, checking))
-            )
+            if (report?.handoff && hasResult && (await hasResult()))
               return false;
 
             const tip =
@@ -974,8 +982,59 @@ export class TurnRunner {
                   : undefined;
 
               const stop = answer && AbortSignal.any([checking, answer.signal]);
+              const waiting = this.reviewAdmission?.pending;
+
+              // initial dispatch can park an unread report. recovery already owns a submitted receipt.
+              const recoverCompaction =
+                'replaceTurn' in recovery && session.info.agent === 'codex'
+                  ? () => {
+                      const build = recovery.replaceTurn();
+
+                      const waitingForReview = () => {
+                        const pending = this.reviewAdmission?.pending;
+
+                        return !!pending && pending !== waiting;
+                      };
+
+                      const current = () =>
+                        !waitingForReview() &&
+                        !this.host.cancelled() &&
+                        this.link.session === session &&
+                        (!bound || !heldBack()) &&
+                        lost() === undefined &&
+                        !headChanged();
+
+                      return {
+                        current,
+                        waitingForReview,
+                        hasResult,
+                        async build() {
+                          const prepared = await build();
+                          const progress: ReviewRecovery = {};
+
+                          if (
+                            !prepared ||
+                            !current() ||
+                            !(await stillOwned()) ||
+                            !current() ||
+                            (await options.checkTip?.(progress)) !==
+                              undefined ||
+                            !current() ||
+                            (hasResult && (await hasResult()))
+                          )
+                            return;
+
+                          if (progress.instruction)
+                            prepared.text += '\n\n' + progress.instruction;
+
+                          return prepared;
+                        },
+                      };
+                    }
+                  : undefined;
 
               const sending = session.send(input.prompt, {
+                recoverCompaction,
                 ...submission,
                 ...(stop && {
                   canStart: () =>
