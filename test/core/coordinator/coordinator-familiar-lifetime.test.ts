@@ -436,6 +436,28 @@ test.for(['clear', 'newConversation'] as const)(
   },
 );
 
+test('an idle choice made during a pending stop takes the familiar past the switch once the stop settles', async (t) => {
+  const f = await delegated(t);
+  const { coordinator, a } = f;
+  a.gate!.open();
+  await f.sending;
+  const stop = Promise.withResolvers<void>();
+
+  const { pendingStops } = coordinator as unknown as {
+    pendingStops: Set<Promise<void>>;
+  };
+
+  pendingStops.add(stop.promise);
+  const switching = coordinator.selectModel({ agent: 'b', id: 'b-model' });
+  await when(coordinator, () => !!coordinator.snapshot.pendingModel);
+  pendingStops.delete(stop.promise);
+  stop.resolve();
+  await within(switching, 3000, 'the switch after the stop settled');
+  assert.equal(f.switched(), true);
+  assert.equal(await runs(f.identity), true);
+  assert.equal(f.row()?.status, 'running');
+});
+
 test('a cross-runtime choice made during a compaction waits for it and then for the familiar', async (t) => {
   const f = await delegated(t);
   const { coordinator, a } = f;
