@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { parseCommand } from '../../src/cli/cli-control.js';
-import { ps, runs } from '../../src/persistence/process.js';
+import * as processes from '../../src/persistence/process.js';
 import { detachedFamiliar } from '../fixtures/detached-familiar.js';
 import { eventually, exists } from '../fixtures/within.js';
 
@@ -14,7 +14,7 @@ test('a familiar asked to detach leaves the process tree of its command and lead
   const { action, pid } = await f.registered();
   assert.equal(action.detached, true);
   assert.equal(action.carrier, f.child.pid);
-  const [row] = await ps('ppid=,pgid=', [pid]);
+  const [row] = await processes.ps('ppid=,pgid=', [pid]);
   const [parent, group] = row!.trim().split(/\s+/).map(Number);
   assert.notEqual(pid, f.child.pid);
   assert.notEqual(parent, f.child.pid);
@@ -27,6 +27,45 @@ test('a familiar asked to detach leaves the process tree of its command and lead
   assert.ok(f.output().stdout.includes(report.trim().slice(0, 200)));
 });
 
+test('teardown stops a native child that appeared after the first group snapshot', async ({
+  signal,
+  onTestFinished,
+}) => {
+  let child: processes.ProcessRow | undefined = undefined;
+
+  // registered first so the check runs after fixture cleanup
+  onTestFinished(async () => {
+    if (!child) return;
+
+    const alive = await processes.runsBefore(child, performance.now() + 30_000);
+    assert.notEqual(alive, undefined, 'native child lookup timed out');
+
+    if (alive) {
+      process.kill(child.pid, 'SIGKILL');
+      assert.fail('the native child survived teardown');
+    }
+  });
+
+  // this child never writes to the runner, so losing its reader cannot end it.
+  const f = await detachedFamiliar('claude-closes-input-on-stop');
+  const { pid } = await f.registered();
+
+  await eventually(signal, 'native launch', () =>
+    exists(join(f.root, 'started')),
+  );
+
+  const group = (await processes.processTable()).filter(
+    (row) => row.pgid === pid && !row.zombie,
+  );
+
+  child = group.find((row) => row.pid !== pid);
+  assert.ok(child);
+
+  vi.spyOn(processes, 'processTable').mockResolvedValueOnce(
+    group.filter((row) => row.pid === pid),
+  );
+});
+
 test('a detached familiar outlives its killed carrier and still reports', async ({
   signal,
 }) => {
@@ -34,9 +73,15 @@ test('a detached familiar outlives its killed carrier and still reports', async 
   const { identity } = await f.registered();
   f.child.kill('SIGKILL');
   await f.exited();
-  assert.equal(await runs(identity), true);
+  assert.equal(await processes.runs(identity), true);
   await f.finish(signal);
-  await eventually(signal, 'runner exit', async () => !(await runs(identity)));
+
+  await eventually(
+    signal,
+    'runner exit',
+    async () => !(await processes.runs(identity)),
+  );
+
   assert.equal(f.statuses.at(-1), 'completed');
 
   assert.match(
