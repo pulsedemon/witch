@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { appendFile, chmod, readFile, rm } from 'node:fs/promises';
+import { appendFile, chmod, link, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { onTestFinished, test, vi } from 'vitest';
 import { deleteDirectBranch } from '../../../src/core/repository/branch-deletion.js';
@@ -140,29 +140,61 @@ test('a loose branch a linked worktree checks out under another capitalization s
   assert.equal(await git(linked, 'rev-parse', '--verify', 'HEAD'), tip);
 });
 
-test('a packed branch goes while a linked worktree checks out a separate packed ref that differs in case', async () => {
+for (const descendant of [false, true])
+  test(`a packed branch goes while a linked worktree checks out a separate packed ref that differs in case${descendant ? ' beside a loose descendant of a third spelling' : ''}`, async () => {
+    const { root, checkout, tip } = await withRefFormat('files');
+    await git(checkout, 'switch', 'main');
+    const main = await git(checkout, 'rev-parse', 'main');
+    await git(checkout, 'pack-refs', '--all');
+    // a case-insensitive volume would give Feat/X the reflog of feat/x, which keeps the branch on its own
+    await rm(join(checkout, '.git/logs/refs/heads/feat/x'));
+    const unlogged = ['-c', 'core.logAllRefUpdates=false'];
+    await git(checkout, ...unlogged, 'update-ref', 'refs/heads/Feat/X', main);
+    await git(checkout, 'pack-refs', '--all');
+
+    // on a case-insensitive volume both packed spellings then name this directory
+    if (descendant)
+      await git(
+        checkout,
+        ...unlogged,
+        '-c',
+        'core.ignorecase=false',
+        'update-ref',
+        'refs/heads/FEAT/X/child',
+        main,
+      );
+
+    const linked = join(root, 'linked');
+    await git(checkout, 'worktree', 'add', linked, 'Feat/X');
+
+    assert.equal(
+      await deleteDirectBranch(gitIn(checkout), 'feat/x', tip, {
+        upstream: 'refs/remotes/origin/feat/x',
+        tip,
+      }),
+      undefined,
+    );
+
+    assert.equal(await git(checkout, 'branch', '--list', 'feat/x'), '');
+    assert.equal(await git(linked, 'rev-parse', '--verify', 'HEAD'), main);
+  });
+
+test('a loose branch goes while a linked worktree checks out a separate hard link to its file', async () => {
   const { root, checkout, tip } = await withRefFormat('files');
   await git(checkout, 'switch', 'main');
-  const main = await git(checkout, 'rev-parse', 'main');
-  await git(checkout, 'pack-refs', '--all');
-  // a case-insensitive volume would give Feat/X the reflog of feat/x, which keeps the branch on its own
-  await rm(join(checkout, '.git/logs/refs/heads/feat/x'));
-  const unlogged = ['-c', 'core.logAllRefUpdates=false'];
-  await git(checkout, ...unlogged, 'update-ref', 'refs/heads/Feat/X', main);
-  await git(checkout, 'pack-refs', '--all');
+  const heads = join(checkout, '.git/refs/heads');
+  await link(join(heads, 'feat/x'), join(heads, 'drop'));
   const linked = join(root, 'linked');
-  await git(checkout, 'worktree', 'add', linked, 'Feat/X');
+  await git(checkout, 'worktree', 'add', linked, 'feat/x');
 
   assert.equal(
-    await deleteDirectBranch(gitIn(checkout), 'feat/x', tip, {
-      upstream: 'refs/remotes/origin/feat/x',
-      tip,
-    }),
+    await deleteDirectBranch(gitIn(checkout), 'drop', tip),
     undefined,
   );
 
-  assert.equal(await git(checkout, 'branch', '--list', 'feat/x'), '');
-  assert.equal(await git(linked, 'rev-parse', '--verify', 'HEAD'), main);
+  assert.equal(await git(checkout, 'branch', '--list', 'drop'), '');
+  assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+  assert.equal(await git(linked, 'rev-parse', '--verify', 'HEAD'), tip);
 });
 
 /** a fresh fixture whose refs use `format`, since the shared template keeps whichever format created it. */

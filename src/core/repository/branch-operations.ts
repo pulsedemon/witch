@@ -1,4 +1,4 @@
-import { readFile, readdir, stat } from 'node:fs/promises';
+import { readFile, readdir, realpath, stat } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import { errorMessage } from '../../errors.js';
 import { unlessGone } from '../../persistence/json.js';
@@ -59,19 +59,35 @@ export async function worktreeNames(
   ref: string,
   common?: string,
 ): Promise<boolean> {
-  const loose = common && (await unlessGone(stat(join(common, ref), big)));
+  const path = common === undefined ? undefined : join(common, ref);
+
+  const found =
+    path === undefined ? undefined : await unlessGone(stat(path, big));
+
+  // a directory there holds descendants, not this branch
+  const loose = found?.isFile() ? found : undefined;
   const wanted = Buffer.from(ref);
 
   const names = async (name: Buffer) => {
     if (name.equals(wanted)) return true;
 
-    if (!loose) return false;
+    if (!path || !loose) return false;
 
-    const other = await unlessGone(
-      stat(Buffer.concat([Buffer.from(common + sep), name]), big),
+    const other = Buffer.concat([Buffer.from(common + sep), name]);
+    const alias = await unlessGone(stat(other, big));
+
+    if (alias?.dev !== loose.dev || alias.ino !== loose.ino) return false;
+
+    if (loose.nlink === 1n) return true;
+
+    // a separate hard link keeps its own entry. macOS `realpath` returns the stored spelling, so a case alias matches
+    const [mine, theirs] = await Promise.all(
+      [path, other].map((link) =>
+        unlessGone(realpath(link, { encoding: 'buffer' })),
+      ),
     );
 
-    return other?.dev === loose.dev && other.ino === loose.ino;
+    return !mine || !theirs || mine.equals(theirs);
   };
 
   try {
