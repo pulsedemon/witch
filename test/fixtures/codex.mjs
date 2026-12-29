@@ -1057,7 +1057,7 @@ for await (const line of lines) {
 
     if (familiar?.startsWith('question-')) {
       reply({ turn: { id: `turn-${++questionTurn}` } });
-      scriptedQuestion(familiar, questionTurn, { notify, send, file });
+      scriptedQuestion(familiar, questionTurn, notify, file);
 
       if (questionTurn > 1) {
         record('question-answer.json', request);
@@ -1405,9 +1405,9 @@ for await (const line of lines) {
     else finish('completed');
   }
 
-  if ([88, 89, 91, 94].includes(request.id) && request.result) {
+  if ([78, 88, 89, 91, 94].includes(request.id) && request.result) {
     record(`response-${request.id}.json`, request.result);
-    finish('completed');
+    finish('completed', null, request.id === 78 ? 'turn-sub' : undefined);
   }
 
   if ([90, 92].includes(request.id) && request.error) {

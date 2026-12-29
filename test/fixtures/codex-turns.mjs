@@ -1238,7 +1238,42 @@ async function scriptedFrames(context) {
   finish('completed');
 }
 
+/**
+ * a subagent turn withdraws a managed approval and asks another under the same RPC id, which outlives the dispatched
+ * turn; its answer resumes that turn, which then completes.
+ */
+function managedApproval({ notify, send, finish }) {
+  notify('turn/started', {
+    threadId: 'native-thread',
+    turn: { id: 'turn-sub', rootTurnId: 'turn-1', status: 'inProgress' },
+  });
+
+  for (const command of ['withdrawn command', 'deploy production']) {
+    send({
+      id: 78,
+      method: 'item/commandExecution/requestApproval',
+      params: {
+        threadId: 'native-thread',
+        turnId: 'turn-sub',
+        itemId: 'managed',
+        kind: 'humanCommand',
+        command,
+        availableDecisions: ['accept', 'decline'],
+      },
+    });
+
+    if (command === 'withdrawn command')
+      notify('serverRequest/resolved', {
+        threadId: 'native-thread',
+        requestId: 78,
+      });
+  }
+
+  finish('completed');
+}
+
 export const turns = {
+  'managed approval': managedApproval,
   'scripted frames': scriptedFrames,
   'effort changes': effortChanges,
   'exit when idle': exitWhenIdle,
@@ -1281,28 +1316,7 @@ export const turns = {
 };
 
 /** the `question-scripted` familiar replays frames.json on its first turn and runs a tool on its follow-up, which publishes its wrapper's progress. */
-export function scriptedQuestion(familiar, turn, { notify, send, file }) {
-  // a subagent turn's managed approval outlives the dispatched turn, while the question holds the familiar open
-  if (familiar === 'question-managed' && turn === 1) {
-    notify('turn/started', {
-      threadId: 'native-thread',
-      turn: { id: 'turn-sub', rootTurnId: 'turn-1', status: 'inProgress' },
-    });
-
-    send({
-      id: 78,
-      method: 'item/commandExecution/requestApproval',
-      params: {
-        threadId: 'native-thread',
-        turnId: 'turn-sub',
-        itemId: 'managed',
-        kind: 'humanCommand',
-        command: 'deploy production',
-        availableDecisions: ['accept', 'decline'],
-      },
-    });
-  }
-
+export function scriptedQuestion(familiar, turn, notify, file) {
   if (familiar !== 'question-scripted') return;
 
   if (turn === 1)

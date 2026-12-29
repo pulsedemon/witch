@@ -18,6 +18,7 @@ import { scratch } from './scratch.js';
 export async function launchCodexFamiliar(
   mode: string,
   reply: (request: ControlRequest, root: string) => Promise<ControlOutcome>,
+  prompt = 'implement',
 ) {
   const root = await scratch('codex-familiar-');
   const bin = join(root, 'codex');
@@ -88,7 +89,7 @@ export async function launchCodexFamiliar(
   for (const stream of [child.stdout, child.stderr])
     stream.on('data', (chunk: Buffer) => (output += chunk.toString()));
 
-  child.stdin.end('implement');
+  child.stdin.end(prompt);
 
   return { root, child, closed, output: () => output };
 }
