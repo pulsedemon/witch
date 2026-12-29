@@ -1,9 +1,10 @@
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { remaining } from '../../persistence/coordination.js';
+import { unlessGone } from '../../persistence/json.js';
 import { reviewGitEnv } from '../review/expanded-review.js';
 import { runCommand, streamCommand } from './command.js';
-import { pendingMerge } from './checkout-git.js';
+import { gitPath, pendingMerge } from './checkout-git.js';
 import type { Repair } from './pr-repair.js';
 import { statusArgs, statusEnv, type Run } from './repository.js';
 
@@ -76,7 +77,12 @@ async function cleanRepairCheckout(
   deadline?: number,
   branch?: string,
 ): Promise<boolean> {
-  if (await pendingMerge(repairGit(run, cwd, signal))) return false;
+  const git = repairGit(run, cwd, signal);
+
+  if (await pendingMerge(git)) return false;
+
+  if (await unlessGone(lstat(await gitPath(git, 'BISECT_START'))))
+    throw new Error(`A Git bisect is active in ${cwd}.`);
 
   const links = await repairGitlinks(cwd, signal, deadline);
 
