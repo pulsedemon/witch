@@ -294,6 +294,19 @@ export async function reviewTargets(
   return files;
 }
 
+/** the targets whose names no longer resolve, by the same lookup the reread makes. a target the lookup can't reach for another reason is left to the reread to report. */
+export async function missingTargets(cwd: string, files: readonly string[]) {
+  const lookups = await Promise.allSettled(
+    files.map((file) => realpath(resolve(cwd, file))),
+  );
+
+  return files.filter((_, index) => {
+    const lookup = lookups[index]!;
+
+    return lookup.status === 'rejected' && gone(lookup.reason);
+  });
+}
+
 export interface TargetSnapshot {
   texts: Readonly<Record<string, string>>;
   canonical: Readonly<Record<string, string>>;

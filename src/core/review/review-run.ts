@@ -1,22 +1,9 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
-import {
-  joinStops,
-  NativeStop,
-  NativeStopTimeout,
-  stopDeadline,
-} from '../../agents/shutdown.js';
-import type { AgentStopOptions, ReviewHold } from '../../agents/types.js';
-import type {
-  RequestedReview,
-  ReviewHost,
-  ReviewOutcome,
-  Unsettled,
-} from './review-host.js';
-import { ReviewLifetime } from './review-lifetime.js';
+import { joinStops, NativeStopTimeout } from '../../agents/shutdown.js';
+import type { ReviewHost, ReviewOutcome, Unsettled } from './review-host.js';
 import { errorMessage } from '../../errors.js';
-import type { ReviewCarried } from '../coordination/coordination-state.js';
 import {
   checkCommittedTexts,
   repairEvidence,
@@ -41,6 +28,7 @@ import { stagedTargets } from './staged-targets.js';
 import {
   interruptibleDirectory,
   interruptibleRead,
+  missingTargets,
   reviewDirectory,
   ReviewInputError,
   reviewTargets,
@@ -51,7 +39,6 @@ import {
 import {
   carriedCount,
   correctionPrompt,
-  describeCarried,
   describeCheckFailure,
   describeDiscoveryBlockers,
   describeFinding,
@@ -105,174 +92,11 @@ import { modelName } from '../runtime/models.js';
 import { agentLabel } from '../snapshot.js';
 import { untitled } from '../state.js';
 
-export class FileReviews {
-  private current?: ReviewLifetime;
-  private retained = new Set<ReviewLifetime>();
-  private pending?: RequestedReview & { argument: string };
-
-  constructor(
-    private readonly failed: (error: unknown) => void,
-    private readonly retainReviewers: (deadline: number) => boolean,
-  ) {}
-
-  get active(): boolean {
-    return !!this.current;
-  }
-
-  /** the files the running review reads. reviewers retained past a stop have no outcome left to protect. */
-  get hold(): ReviewHold | undefined {
-    return this.current?.retained ? undefined : this.current?.held;
-  }
-
-  /** closes reviewer admission before preserving the batch, under the caller's stop deadline. */
-  prepareStop(options: AgentStopOptions, switching = false): AgentStopOptions {
-    const stop = { ...options, deadline: stopDeadline(options.deadline) };
-    const review = this.current;
-
-    if (!review) return stop;
-
-    review.stoppedBy(switching ? 'a runtime switch' : 'an interruption');
-
-    if (!this.retainReviewers(stop.deadline) && !switching) return stop;
-
-    const batch = review.preserve(new NativeStop(stop));
-
-    if (!batch) return stop;
-
-    this.retained.add(review);
-    const forget = () => this.retained.delete(review);
-    void batch.then(forget, forget);
-
-    return stop;
-  }
-
-  get carrying(): boolean {
-    return this.retained.size > 0;
-  }
-
-  get busy(): boolean {
-    return this.active || this.carrying;
-  }
-
-  /** the agent's request that hasn't started. */
-  get requested() {
-    return this.pending;
-  }
-
-  request(
-    argument: string,
-    expanding: boolean,
-    { declined, outgoingPatch, expandedBase }: ReviewCarried,
-    agent: string,
-  ): void {
-    if (this.active)
-      throw new Error(
-        'A /review is already running. Request another once it ends.',
-      );
-
-    if (this.pending !== undefined)
-      throw new Error(
-        `A /review of ${this.pending.argument} is already waiting to run. That request stands.`,
-      );
-
-    if (expanding && !expandedBase)
-      throw new Error(
-        'Expanded verification requires --expanded-base with the screened base commit ID.',
-      );
-
-    if (!expanding && expandedBase !== undefined)
-      throw new Error(
-        'Only expanded feedback verification can supply --expanded-base.',
-      );
-
-    if (!(expanding && argument === '') && !reviewNames(argument).some(Boolean))
-      throw new Error('Name the files to review.');
-
-    this.pending = { argument, agent, declined, outgoingPatch, expandedBase };
-  }
-
-  takeRequest() {
-    const request = this.pending;
-    this.pending = undefined;
-
-    return request;
-  }
-
-  stop(reason: Error): Promise<void> | undefined {
-    if (!this.current?.retained) return this.current?.stop(reason);
-  }
-
-  async close(reason: Error): Promise<void> {
-    await joinStops([...this.retained].map((review) => review.stop(reason)));
-  }
-
-  async run(
-    argument: string,
-    host: Omit<ReviewHost, 'lifetime' | 'failed' | 'summary' | 'deferred'>,
-  ): Promise<boolean> {
-    const lifetime = new ReviewLifetime();
-    this.current ??= lifetime;
-    const reasons: string[] = [];
-    let summarized = false;
-    let settled = false;
-
-    const review: ReviewHost = {
-      ...host,
-      lifetime,
-      failed: this.failed,
-      notice: (text) => {
-        reasons.push(text);
-        host.notice(text);
-      },
-      summary: (text) => {
-        summarized = true;
-        host.retain(text);
-      },
-    };
-
-    try {
-      settled = await runReviewCommand(argument, review);
-
-      return settled;
-    } catch (error) {
-      if (!host.requested) throw error;
-
-      reasons.push(errorMessage(error));
-      this.failed(error);
-
-      return false;
-    } finally {
-      if (this.current === lifetime) this.current = undefined;
-
-      const interrupted = lifetime.interruptedRound?.summary;
-
-      // this can follow reviewers or a correction turn, so it doesn't say the review never ran
-      if (!summarized && (host.requested || interrupted))
-        host.retain(
-          `Witch could not complete /review ${argument}: ${interrupted ?? (lifetime.signal.aborted ? 'it was stopped' : (reasons.at(-1) ?? 'it did not start'))}`,
-        );
-
-      if (!settled && review.deferred) {
-        host.deferredStop?.();
-        const { suggestions, discovery, verified } = review.deferred;
-        const carry = verified ?? discoveryCarry(suggestions, discovery);
-
-        if (!review.deferred.listed) {
-          if (!review.deferred.reportedBlockers && discovery.declined.length)
-            host.retain(describeDiscoveryBlockers(discovery));
-
-          if (carriedCount(carry)) host.retain(describeCarried(carry));
-        }
-      }
-    }
-  }
-}
-
 const counted = (count: number, noun: string) =>
   `${count} ${noun}${count === 1 ? '' : 's'}`;
 
 /** `/review`'s rounds as one operation; true once they settle and the operation settles cleanly. */
-async function runReviewCommand(
+export async function runReviewCommand(
   argument: string,
   host: ReviewHost,
 ): Promise<boolean> {
@@ -565,6 +389,39 @@ async function runReview(
   const modeStop = (reason = 'a correction changed a target’s file mode') =>
     withBlockers(stopped(reason));
 
+  /** checks the directories on both sides of the lookup, so a replaced checkout isn't reported as missing targets. */
+  const missingAfterCorrection = async () => {
+    await verifyDirectories();
+    const missing = await bounded(() => missingTargets(cwd, files));
+    await verifyDirectories();
+
+    return missing;
+  };
+
+  /** the reread can't open a missing target, and edits outside the targets or a missing one need a fresh review of the remaining code. */
+  const correctionStop = (
+    outside: readonly string[],
+    missing: readonly string[],
+  ) => {
+    const outcome = stopped(
+      outside.length
+        ? 'the correction edited files outside the review targets'
+        : 'review targets went missing during the correction',
+    );
+
+    if (outside.length)
+      host.retain(
+        `Files the correction edited outside the review targets: ${JSON.stringify(outside)}`,
+      );
+
+    if (missing.length)
+      host.retain(
+        `Review targets that went missing during the correction: ${JSON.stringify(missing)}`,
+      );
+
+    return withBlockers(outcome);
+  };
+
   /** the report prepared for a correction turn that was refused for usage. */
   let refused: string | undefined;
 
@@ -798,6 +655,10 @@ async function runReview(
         );
 
         if (typeof answer !== 'string') return unanswered(incomplete, answer);
+
+        const missing = await missingAfterCorrection();
+
+        if (missing.length) return correctionStop([], missing);
 
         const before = snapshot;
         snapshot = await read(snapshot.texts);
@@ -1290,21 +1151,26 @@ async function runReview(
 
       if (withholds) host.deferred!.discovery.declined = declined;
 
-      const outside = changes ? await changes() : [];
+      const missing = corrects ? await missingAfterCorrection() : [];
 
-      // before the reread, which a renamed target fails. edits outside the targets can't be verified here, and a blocker count could push them unreviewed at the loop limit
-      if (outside.length) {
-        verification = { texts: checkedOut, blockers: sentBlockers, declined };
+      const named = new Set(
+        missing.map((file) => relative(root, resolve(cwd, file))),
+      );
 
-        const outcome = stopped(
-          'the correction edited files outside the review targets',
-        );
+      // the outside scan skips a link target by its resolved path, so a removed link's own name comes back here
+      const outside = (changes ? await changes() : []).filter(
+        (path) => !named.has(path),
+      );
 
-        host.retain(
-          `Files the correction edited outside the review targets: ${JSON.stringify(outside)}`,
-        );
+      // before the reread, which a renamed or missing target fails. edits outside the targets can't be verified here, and a blocker count could push them unreviewed at the loop limit. a verification round keeps its own record
+      if (outside.length || missing.length) {
+        verification ??= {
+          texts: checkedOut,
+          blockers: sentBlockers,
+          declined,
+        };
 
-        return withBlockers(outcome);
+        return correctionStop(outside, missing);
       }
 
       // without a correction, settle only the bytes just compared so a later edit can't pass unreviewed.
