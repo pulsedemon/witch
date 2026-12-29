@@ -111,7 +111,7 @@ export class RequestBook {
   private unfinished = false;
 
   constructor(
-    private readonly rpc: Pick<JsonRpc, 'respond' | 'reject'>,
+    private readonly rpc: Pick<JsonRpc, 'respond' | 'reject' | 'requireInput'>,
     private readonly proposals: ReadonlyMap<string, { diff: FileDiff[] }>,
     dispatched: () => string | undefined,
     private readonly emit: (event: AgentEvent) => void,
@@ -133,6 +133,8 @@ export class RequestBook {
   /** a replayed request's answer lets its native turn run on, so the run is reported before the answer is sent. */
   respond(id: string, response: UserResponse): void {
     answerRequest(this.rpc, this.requests, id, response, this.emit, (turn) => {
+      this.rpc.requireInput();
+
       if (
         typeof turn !== 'string' ||
         !this.requests.get(id)?.request.replayed ||

@@ -91,6 +91,8 @@ export class JsonRpc {
   private failure?: Error;
   private inputError?: Error;
   drainOnBrokenPipe = false;
+  // a transport error can close the session before the child closes.
+  processClosed = false;
   private readonly child: ChildExit;
   private closing?: Promise<boolean>;
 
@@ -115,6 +117,8 @@ export class JsonRpc {
     process.on('error', (error) => this.fail(error));
 
     process.on('close', (code, signal) => {
+      this.processClosed = true;
+
       this.fail(
         new Error(
           withTail(
@@ -122,7 +126,6 @@ export class JsonRpc {
             this.child.tail(),
           ),
         ),
-        true,
       );
     });
   }
@@ -205,6 +208,10 @@ export class JsonRpc {
     return this.process.stdin.writableEnded;
   }
 
+  requireInput(): void {
+    if (this.inputEnded) throw new Error('Codex input has ended.');
+  }
+
   get closed(): Promise<void> {
     return this.child.closed;
   }
@@ -235,6 +242,10 @@ export class JsonRpc {
   private write(message: RpcMessage, onWrite?: () => void): void {
     if (this.failure) throw this.failure;
     if (this.inputError) throw this.inputError;
+
+    if (message.id !== undefined && message.method !== undefined)
+      this.requireInput();
+    else if (this.inputEnded) return;
 
     const line = `${JSON.stringify(message)}\n`;
     onWrite?.();
@@ -296,12 +307,12 @@ export class JsonRpc {
     }
   }
 
-  private fail(error: Error, exited = false): void {
+  private fail(error: Error): void {
     if (this.failure) return;
 
     this.failure = error;
 
-    if (!exited) this.familiar?.onFailure(error);
+    if (!this.processClosed) this.familiar?.onFailure(error);
 
     // a failed spawn has already set exitCode
     if (this.process.exitCode === null && this.process.signalCode === null)
@@ -311,7 +322,7 @@ export class JsonRpc {
     this.onExit(error);
   }
 
-  private rejectPending(error: Error): void {
+  rejectPending(error: unknown): void {
     for (const [id, request] of this.pending) {
       if (!this.failure && this.strict) this.lateOptionalReplies.add(id);
 

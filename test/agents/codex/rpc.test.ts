@@ -58,6 +58,33 @@ test('a synchronous write error rejects its request and clears the deadline', as
   }
 });
 
+test('ended stdin skips writes while pending replies still reach strict RPC', async () => {
+  const child = server();
+  const rpc = new JsonRpc(child, true);
+
+  try {
+    const pending = rpc.request('hold', {});
+    child.stdin.end();
+    const write = vi.spyOn(child.stdin, 'write');
+    const onWrite = vi.fn();
+    rpc.notify('initialized');
+    rpc.respond(91, {});
+    rpc.reject(92, 'unsupported');
+
+    await assert.rejects(
+      rpc.request('thread/read', {}, { onWrite }),
+      /input has ended/,
+    );
+
+    assert.equal(write.mock.calls.length, 0);
+    assert.equal(onWrite.mock.calls.length, 0);
+    child.stdout.emit('data', '{"id":1,"result":"late"}\n');
+    assert.equal(await pending, 'late');
+  } finally {
+    await rpc.close();
+  }
+});
+
 test('a familiar still checks stdout after a completed turn loses stdin', async () => {
   const child = server();
   const kill = vi.spyOn(child, 'kill');
