@@ -35,7 +35,7 @@ type Origin = Pick<ControlBinding, 'conversation' | 'activation'>;
 
 export type OwnedFamiliarEvent = Extract<
   AgentEvent,
-  { type: 'request' | 'request-resolved' | 'subagent' }
+  { type: 'request' | 'request-resolved' | 'requests-changed' | 'subagent' }
 >;
 
 interface Owned {
@@ -523,14 +523,21 @@ export class OwnedFamiliars implements FamiliarOwner {
     if (
       event.type !== 'subagent' &&
       event.type !== 'request' &&
-      event.type !== 'request-resolved'
+      event.type !== 'request-resolved' &&
+      event.type !== 'requests-changed'
     )
       return;
 
     const owned =
       event.type === 'subagent'
         ? this.owned.get(event.subagent.run ?? '')
-        : this.asker(event.type === 'request' ? event.request.id : event.id);
+        : this.asker(
+            event.type === 'request'
+              ? event.request.id
+              : event.type === 'requests-changed'
+                ? (event.updated[0]?.id ?? '')
+                : event.id,
+          );
 
     // a run publishes its start before it is owned, in the conversation that is registering it
     const record = owned ? owned.record : this.record();
@@ -630,6 +637,7 @@ export class OwnedFamiliars implements FamiliarOwner {
       if (!owned.released && (owned.ended || running(owned))) continue;
 
       owned.released = 'taken';
+      owned.run.requests.detach();
       this.deliverReport(owned);
       this.forget(owned);
     }
