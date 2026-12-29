@@ -1,15 +1,20 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { TestContext } from 'vitest';
-import type { FileReview, Finding } from '../../src/core/review/review.js';
+import type { Finding } from '../../src/core/review/review.js';
 import { callControl } from '../../src/persistence/control.js';
 import { git } from './coordination.js';
 import { when } from './coordinator.js';
 import { identity } from './git.js';
 import { checkPrefix, failing, repairPrefix, setup } from './pr-repair.js';
 import { claudeRoute, codexRoute, follow } from './review-harness.js';
+import { scratch } from './scratch.js';
+
+export const sha256 = (text: string | Buffer) =>
+  createHash('sha256').update(text).digest('hex');
 
 export const file = 'ratio.js';
 
@@ -72,27 +77,81 @@ export async function branches(
   await write('helper.js', padding + 'export const scale = 3;\n');
   const base = await commit('change divisor on base');
   await at('switch', 'feat/x');
+  // compute the requester's digest independently of the host and the checkout's merge settings
+  const cwd = await scratch('screened-merge-');
 
-  const patch = (from: string, to: string, ...options: string[]) =>
-    at(
-      '--no-replace-objects',
-      'diff',
-      '--patch',
-      '--text',
-      '--no-ext-diff',
-      '--no-textconv',
-      '--no-color',
-      '--no-renames',
-      '--ignore-submodules=none',
-      '--no-relative',
-      ...options,
-      from,
-      to,
-      '--',
+  const env = {
+    PATH: process.env.PATH,
+    LC_ALL: 'C',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_ATTR_NOSYSTEM: '1',
+    GIT_GRAFT_FILE: '/dev/null',
+    GIT_NO_LAZY_FETCH: '1',
+    GIT_ALLOW_PROTOCOL: '',
+    GIT_TERMINAL_PROMPT: '0',
+  };
+
+  const objects = (
+    await at('rev-parse', '--path-format=absolute', '--git-path', 'objects')
+  ).trimEnd();
+
+  const format = published.length === 64 ? 'sha256' : 'sha1';
+
+  execFileSync(
+    'git',
+    ['init', '--bare', '--template=', '--object-format=' + format],
+    {
+      cwd,
+      env,
+      stdio: 'pipe',
+    },
+  );
+
+  const log = (published: string, tip: string) =>
+    execFileSync(
+      'git',
+      [
+        '--no-replace-objects',
+        '-c',
+        'core.attributesFile=/dev/null',
+        '-c',
+        'core.abbrev=' + tip.length,
+        '-c',
+        'core.quotePath=false',
+        'log',
+        '--first-parent',
+        '--reverse',
+        '--remerge-diff',
+        '--patch',
+        '--text',
+        '--no-ext-diff',
+        '--no-textconv',
+        '--no-color',
+        '--no-renames',
+        '--ignore-submodules=none',
+        '--unified=0',
+        '--no-relative',
+        '--full-index',
+        '--no-notes',
+        '--no-decorate',
+        '--no-show-signature',
+        '--format=commit %H %P',
+        '--src-prefix=a/',
+        '--dst-prefix=b/',
+        published + '..' + tip,
+        '--',
+      ],
+      {
+        cwd,
+        env: {
+          ...env,
+          GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(objects),
+        },
+        maxBuffer: 4 * 1024 * 1024,
+        stdio: 'pipe',
+      },
     );
-
-  const compare = async (role: string, from: string, to: string) =>
-    `${role} ${from} ${to}\n${await patch(from, to, '--unified=0')}`;
 
   return {
     s,
@@ -100,8 +159,7 @@ export async function branches(
     write,
     head,
     commit,
-    patch,
-    compare,
+    log,
     base,
     published,
   };
@@ -124,8 +182,6 @@ export async function merge(
     ...m,
     prefix: repairPrefix,
     tip,
-    outgoingPatch: await m.patch(m.published, tip),
-    repairContext: await m.compare('merged-base', m.base, tip),
   };
 }
 
@@ -137,11 +193,10 @@ export async function checkMerge(
   mergeFirst = true,
 ) {
   const m = await branches(t, source('original', baseDivisor));
-  const { at, write, head, commit, patch, compare, base, published } = m;
+  const { at, write, commit, base } = m;
 
   if (mergeFirst) await at('merge', '--no-ff', '--no-edit', base);
 
-  const parent = await head();
   await write(file, fixed);
   const tip = await commit('fix the check');
 
@@ -149,20 +204,13 @@ export async function checkMerge(
     ...m,
     prefix: checkPrefix,
     tip,
-    outgoingPatch: await patch(published, tip),
-    repairContext: mergeFirst
-      ? (await compare('merged-base', base, parent)) +
-        (await compare('first-parent', parent, tip)) +
-        (await compare('latest-base', base, tip))
-      : await compare('first-parent', published, tip),
   };
 }
 
 type Merge = Awaited<ReturnType<typeof merge>>;
 
-export type Report = {
+type Report = {
   findings: Finding[];
-  verdicts?: FileReview['verdicts'];
 };
 
 export const json = (value: unknown) =>
@@ -174,53 +222,45 @@ export const json = (value: unknown) =>
  */
 export async function review(
   m: Merge,
-  report: (brief: string, round: number) => Report | Promise<Report>,
+  report: (brief: string) => Report | Promise<Report>,
   {
     files = file,
     repairHead = m.tip,
-    repairContext = m.repairContext,
-    outgoingPatch = m.outgoingPatch,
+    repairDigest,
+    inspect,
     correct,
     declined,
     reply,
-    failRound,
+    failReviewer,
     drift,
   }: {
     files?: string;
     repairHead?: string;
-    repairContext?: string | null;
-    outgoingPatch?: string | null;
+    repairDigest?: string;
+    inspect?: (cwd: string, brief: string) => Promise<void>;
     correct?: string;
     declined?: string;
     reply?: string;
-    failRound?: 1 | 2;
+    failReviewer?: boolean;
     drift?: string;
   } = {},
 ) {
   const { s, write } = m;
+  const digest = repairDigest ?? sha256(m.log(m.published, repairHead));
 
   const rounds: {
     brief: string;
     prepared: string;
     helper: string;
     targets?: readonly string[];
-    blockers?: number;
   }[] = [];
 
   s.x.coordination.router = async () => ({
     kind: 'route',
-    routes:
-      failRound === rounds.length + 1
-        ? [claudeRoute, codexRoute]
-        : [claudeRoute],
+    routes: failReviewer ? [claudeRoute, codexRoute] : [claudeRoute],
   });
 
-  s.c.reviewers.run = async ({
-    cwd,
-    reviewers,
-    targets,
-    verificationBlockers,
-  }) => {
+  s.c.reviewers.run = async ({ cwd, reviewers, targets }) => {
     const path = /< '([^']+)'$/.exec(reviewers[0]!.command)![1]!;
     const brief = await readFile(path, 'utf8');
 
@@ -229,10 +269,10 @@ export async function review(
       prepared: await readFile(join(cwd, file), 'utf8'),
       helper: await readFile(join(cwd, 'helper.js'), 'utf8'),
       targets,
-      blockers: verificationBlockers,
     });
 
-    const answer = await report(brief, rounds.length);
+    await inspect?.(cwd, brief);
+    const answer = await report(brief);
 
     return reviewers.map((reviewer, index) =>
       index === 0
@@ -256,29 +296,34 @@ export async function review(
 
     if (reply !== undefined) return reply;
 
-    if (correct === undefined) return json({ declined: [], screened: {} });
+    if (correct === undefined)
+      return json({ fixed: [], declined: [], screened: {} });
 
     return json({
+      fixed: [],
       declined: [],
-      screened: { [files]: createHash('sha256').update(correct).digest('hex') },
+      screened: { [files]: sha256(correct) },
     });
   };
 
   const binding = await s.x.binding();
   const inputs = s.x.a.inputs;
   const continuation = () => inputs.find((i) => i.prompt.startsWith(follow));
-  const helper = await readFile(join(s.cwd, 'helper.js'), 'utf8');
+
+  const helper = files.split(' ').includes('helper.js')
+    ? undefined
+    : await readFile(join(s.cwd, 'helper.js'), 'utf8');
+
   let refused: string | undefined;
 
   s.x.a.onSend = async (prompt) => {
     if (prompt.startsWith(m.prefix)) {
       const result = await callControl(binding, {
-        kind: 'review-repair',
+        kind: 'review-remerge',
         files,
         declined,
         repairHead,
-        repairContext: repairContext ?? undefined,
-        outgoingPatch: outgoingPatch ?? undefined,
+        repairDigest: digest,
       }).catch(String);
 
       // an ordinary turn that throws here ends idle with no error and no continuation to wait for
@@ -288,12 +333,13 @@ export async function review(
         return;
       }
 
-      await write('helper.js', 'temporary edit\n');
+      if (helper !== undefined) await write('helper.js', 'temporary edit\n');
 
       if (drift) await write(file, drift);
     } else if (prompt.startsWith('Witch review:') && correct !== undefined) {
       await write(files, correct);
-    } else if (prompt.startsWith(follow)) await write('helper.js', helper);
+    } else if (prompt.startsWith(follow) && helper !== undefined)
+      await write('helper.js', helper);
   };
 
   const fields = { commit: m.published, base: 'base' };

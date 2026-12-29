@@ -17,7 +17,7 @@ export const cliOptions = {
   outgoing: { type: 'string' },
   'expanded-base': { type: 'string' },
   'repair-head': { type: 'string' },
-  'repair-context': { type: 'string' },
+  'repair-digest': { type: 'string' },
   declined: { type: 'string' },
   peers: { type: 'boolean' },
   claim: { type: 'string' },

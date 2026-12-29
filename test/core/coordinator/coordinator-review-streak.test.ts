@@ -6,14 +6,13 @@ import { test, vi } from 'vitest';
 import { callControl } from '../../../src/persistence/control.js';
 import { deferredInstruction } from '../../../src/core/review/review-continuation.js';
 import type { ReviewedTargets } from '../../../src/core/review/review-files.js';
-import { file, json, merge, review } from '../../fixtures/conflict-review.js';
+import { file, merge, review } from '../../fixtures/conflict-review.js';
 import { when } from '../../fixtures/coordinator.js';
 import { reply, setup } from '../../fixtures/feedback-reviews.js';
 import {
   blockedPrefix,
   checkPrefix,
   failing,
-  repairPrefix,
   setup as repairSetup,
 } from '../../fixtures/pr-repair.js';
 import {
@@ -442,89 +441,66 @@ async function checkReviewWithSuggestion(
   ];
 }
 
-test.for(['conflict', 'check'] as const)(
-  'the third blocker stop tells the %s repair when to push and what to report in its reply',
-  async (kind, t) => {
-    const s = await repairSetup(t);
-    const continuations: string[] = [];
+test('the third blocker stop tells an ordinary check repair when to push and what to report', async (t) => {
+  const s = await repairSetup(t);
+  const continuations: string[] = [];
+  await checkReviewWithSuggestion(s);
 
-    if (kind === 'check') await checkReviewWithSuggestion(s);
-    else
-      vi.spyOn(s.x.coordinator, 'review').mockImplementation(
-        (_argument, request) => {
-          request?.blockerStop?.(1, stopRead, false);
+  s.x.a.onSend = async (prompt) => {
+    if (prompt.startsWith(follow)) continuations.push(prompt);
+    else if (!prompt.startsWith(checkPrefix)) return;
 
-          return Promise.resolve(false);
-        },
-      );
+    if (continuations.length < 3) await s.requestReview(false);
+  };
 
-    s.x.a.onSend = async (prompt) => {
-      if (prompt.startsWith(follow)) continuations.push(prompt);
-      else if (
-        !prompt.startsWith(kind === 'check' ? checkPrefix : repairPrefix)
-      )
-        return;
+  s.observe(failing(s));
+  await s.afterAutomatic(() => continuations.length === 3);
 
-      if (continuations.length < 3) await s.requestReview(kind === 'conflict');
-    };
+  const rule =
+    / When the review stopped on blockers and Witch's instruction above doesn't end the review loop, that outcome authorizes no push: fix or decline each outstanding blocker, commit any fixes and apply the push review rule to the resulting change\. End this turn once Witch admits a \/review that rule calls for, and where the rule sends the change to a spell review of the exact outgoing change, push only after that review\. /;
 
-    s.observe(kind === 'check' ? failing(s) : s.read());
-    await s.afterAutomatic(() => continuations.length === 3);
+  const [first, second, third] = continuations as [string, string, string];
 
-    const rule =
-      / When the review stopped on blockers and Witch's instruction above doesn't end the review loop, that outcome authorizes no push: fix or decline each outstanding blocker, commit any fixes and apply the push review rule to the resulting change\. End this turn once Witch admits a \/review that rule calls for, and where the rule sends the change to a spell review of the exact outgoing change, push only after that review\. /;
-
-    const [first, second, third] = continuations as [string, string, string];
-
-    for (const early of [first, second]) {
-      assert.match(early, rule);
-
-      assert.doesNotMatch(
-        early,
-        /ends the review loop here|at the previous blocker stop of this review loop/,
-      );
-    }
-
-    assert.match(
-      third,
-      /\n\n3 \/review requests for this repair have stopped on blockers with no settled review between them, so Witch ends the review loop here\. [^\n]* The reviewer reports in that directory carry each finding's blocking flag and, when verification ran, its verdicts\. Together with the declines the review's correction turns recorded in their replies, [^\n]* Commit\. This loop end covers only the repair as this review read it, the fixes to its outstanding blockers and later merges that bring in only changes inherited from the base\. When the outgoing change holds nothing else, push without another review: [^\n]* Commit blocker fixes separately from later base merges\. Any conflict resolution or other edit during such a merge requires fresh review of the whole repair, even if it fixes an outstanding blocker\. When it holds anything else within the repair, including any edit made during a later merge, even in a file that merged cleanly, [^.]*, as when you can't tell which blockers remain outstanding, this instruction ends no review loop for that push and grants it no exception: request a fresh review of the whole repair in the mode the push review rule selects before pushing, covering every file it edits, including all blocker fixes and conflict resolutions\. An outgoing commit outside the repair, such as one a queued prompt added, still stops this turn with the branch unpushed, as the repair's instruction below says\. [^\n]* List each finding you leave unresolved or decline in your reply with its reason\. [^\n]* link it in the reply\.\n\nWitch started this turn to finish the /,
-    );
-
-    for (const guard of [
-      / its head commit is no longer [0-9a-f]{40} or its base branch is no longer main\. Push only the repair: /,
-      /Witch's instruction above ends the review loop for this repair, within the scope it states\./,
-      /Don't merge or edit the pull request/,
-    ])
-      assert.match(third, guard);
-
-    assert.doesNotMatch(third, /pull request description/);
-    assert.equal(third.includes(deferredInstruction), kind === 'check');
-
-    if (kind === 'check') {
-      const outcome = s.x.a.inputs.find(({ prompt }) => prompt === third);
-
-      assert.match(
-        outcome!.familiarReports!.join('\n'),
-        /Deferred from discovery[^\n]*\n- plan\.md:2: issue on line 2/,
-      );
-
-      assert.match(third, /reporting and authorized issue tracking only/);
-    }
+  for (const early of [first, second]) {
+    assert.match(early, rule);
 
     assert.doesNotMatch(
-      third,
-      /the updated outgoing change|the resulting change/,
+      early,
+      /ends the review loop here|at the previous blocker stop of this review loop/,
     );
+  }
 
-    assert.match(
-      third,
-      /If Witch explicitly ends the review loop and its stated exception covers the entire push, follow that instruction without another review\. Otherwise, push only the exact reviewed repair: after committing any later edits, request fresh review of the whole repair and push none of it until the whole repair satisfies the push review rule\./,
-    );
-  },
-);
+  assert.match(
+    third,
+    /\n\n3 \/review requests for this repair have stopped on blockers with no settled review between them, so Witch ends the review loop here\. [^\n]* The reviewer reports in that directory carry each finding's blocking flag and, when verification ran, its verdicts\. Together with the declines the review's correction turns recorded in their replies, [^\n]* Commit\. This loop end covers only the repair as this review read it, the fixes to its outstanding blockers and later merges that bring in only changes inherited from the base\. When the outgoing change holds nothing else, push without another review: [^\n]* Commit blocker fixes separately from later base merges\. Any conflict resolution or other edit during such a merge requires fresh review of the whole repair, even if it fixes an outstanding blocker\. When it holds anything else within the repair, including any edit made during a later merge, even in a file that merged cleanly, [^.]*, as when you can't tell which blockers remain outstanding, this instruction ends no review loop for that push and grants it no exception: request a fresh review of the whole repair in the mode the push review rule selects before pushing, covering every file it edits, including all blocker fixes and conflict resolutions\. An outgoing commit outside the repair, such as one a queued prompt added, still stops this turn with the branch unpushed, as the repair's instruction below says\. [^\n]* List each finding you leave unresolved or decline in your reply with its reason\. [^\n]* link it in the reply\.\n\nWitch started this turn to finish the /,
+  );
 
-test("a base-merge push's repair review reaches the limit at its third verification stop", async (t) => {
-  const m = await merge(t, '1 + 1');
+  for (const guard of [
+    / its head commit is no longer [0-9a-f]{40} or its base branch is no longer main\. Push only the repair: /,
+    /Witch's instruction above ends the review loop for this repair, within the scope it states\./,
+    /Don't merge or edit the pull request/,
+  ])
+    assert.match(third, guard);
+
+  assert.doesNotMatch(third, /pull request description/);
+  assert.ok(third.includes(deferredInstruction));
+  const outcome = s.x.a.inputs.find(({ prompt }) => prompt === third);
+
+  assert.match(
+    outcome!.familiarReports!.join('\n'),
+    /Deferred from discovery[^\n]*\n- plan\.md:2: issue on line 2/,
+  );
+
+  assert.match(third, /reporting and authorized issue tracking only/);
+
+  assert.doesNotMatch(
+    third,
+    /the updated outgoing change|the resulting change/,
+  );
+});
+
+test('a settled manual merge clears two ordinary blocker stops and their earlier findings', async (t) => {
+  const m = await merge(t);
   const { s } = m;
 
   const pullRequest = s.pullRequest({
@@ -539,50 +515,69 @@ test("a base-merge push's repair review reaches the limit at its third verificat
     refreshPullRequest: () => {},
   });
 
-  const blocker = {
-    file,
-    line: 7,
-    blocking: true,
-    summary: 'the merge introduced division by zero',
-    correction: 'keep the base divisor',
-  };
+  const earlier: (string | undefined)[] = [];
 
-  const reason = 'the base already divided by zero';
-  const prompts: string[] = [];
+  const ordinary = async () => {
+    const stub = vi
+      .spyOn(s.x.coordinator, 'review')
+      .mockImplementation(async (_, request) => {
+        earlier.push(request?.earlier?.section());
 
-  for (let stop = 0; stop < 3; stop++) {
-    // the fixture reads the first continuation in the agent's input log
+        request?.earlier?.blocked(
+          1,
+          [
+            {
+              file,
+              line: 1,
+              blocking: true,
+              summary: 'old finding',
+              correction: 'correct it',
+            },
+          ],
+          [],
+        );
+
+        request?.blockerStop?.(1, stopRead, false);
+
+        return false;
+      });
+
     s.x.a.inputs.length = 0;
 
-    const { prompt, result } = await review(
-      { ...m, prefix: 'Work' },
-      (_, round) =>
-        round === 1
-          ? { findings: [blocker] }
-          : {
-              findings: [],
-              verdicts: [
-                {
-                  blocker: 1,
-                  verdict: 'blocking',
-                  evidence: 'the base divisor was two',
-                },
-              ],
-            },
-      { reply: json({ declined: [{ blocker: 1, reason }], screened: {} }) },
+    s.x.a.onSend = async (prompt) => {
+      if (prompt === 'ordinary') await s.x.coordination.requestReview!(file);
+    };
+
+    await s.c.send('ordinary');
+
+    await s.afterAutomatic(() =>
+      s.x.a.inputs.some(({ prompt }) => prompt.startsWith(follow)),
     );
 
-    assert.match(result, /verification found unresolved or new blockers/);
-    prompts.push(prompt);
-  }
+    stub.mockRestore();
 
-  assert.deepEqual(
-    prompts.map((prompt) => limit.test(prompt)),
-    [false, false, true],
+    return s.x.a.inputs.find(({ prompt }) => prompt.startsWith(follow))!.prompt;
+  };
+
+  await ordinary();
+  assert.match(await ordinary(), /previous blocker stop/);
+  s.x.a.inputs.length = 0;
+
+  const { prompt, rounds } = await review({ ...m, prefix: 'Work' }, () => ({
+    findings: [],
+  }));
+
+  assert.match(prompt, /The merge review settled/);
+  assert.doesNotMatch(rounds[0]!.brief, /old finding/);
+
+  assert.doesNotMatch(
+    await ordinary(),
+    /ends the review loop|previous blocker stop/,
   );
 
-  assert.match(prompts[1]!, /a numbered discovery blocker counts once/);
-  assert.match(prompts[2]!, /3 \/review requests have stopped on blockers/);
+  assert.equal(earlier[0], undefined);
+  assert.match(earlier[1]!, /old finding/);
+  assert.equal(earlier[2], undefined);
 });
 
 test("blocker stops of a blocked-merge repair's reviews are not counted, since it pushes only its merges", async (t) => {

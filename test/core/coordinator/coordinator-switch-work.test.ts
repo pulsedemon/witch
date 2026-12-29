@@ -92,7 +92,12 @@ test('a switch after Escape stays idle, preserving late native exits and naming 
   );
 
   await c.send('Resume');
-  assert.match(b.inputs.at(0)?.context ?? '', /Start/);
+  assert.equal(b.inputs[0]?.prompt, 'Resume');
+
+  assert.match(
+    b.inputs[0]?.context ?? '',
+    /Pending task context from a:\na: finish the migration/,
+  );
 });
 
 test('an active choice waits for the ordinary familiar, then interrupts without waiting for the brew', async (t) => {
