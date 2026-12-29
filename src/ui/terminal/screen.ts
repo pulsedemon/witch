@@ -41,6 +41,8 @@ export class Screen {
   private offset = 0;
   /** a resize can move the frame, as a taller tmux pane does by bringing history into view above it. */
   private resized = false;
+  /** a queued relocation has yet to start its measurement. */
+  private relocating = false;
   /** the cell the pointer is over, from the last report that named one. */
   private pointer: { column: number; row: number } | undefined;
   /** mouse reporting starts the terminal on the arrow. */
@@ -66,6 +68,8 @@ export class Screen {
 
   /** a resize can move the frame either way, so the last measurement stands until the terminal reports the new one. */
   private relocate(): void {
+    this.relocating = false;
+
     this.input?.locate(() => {
       const y = this.frameRow;
 
@@ -94,7 +98,9 @@ export class Screen {
       write('');
     };
 
-    this.input?.afterLocate(redraw);
+    // the measurement queued by a resize starts in a microtask, and the redraw has to follow its reply
+    if (this.relocating) queueMicrotask(() => this.input?.afterLocate(redraw));
+    else this.input?.afterLocate(redraw);
   }
 
   /** replays Ink's output and returns the pointer change to append. */
@@ -149,7 +155,10 @@ export class Screen {
       this.offset = Math.min(this.offset, this.rows - 1 - this.y);
 
       // the query has to follow the frame this write is still sending
-      if (this.resized) queueMicrotask(() => this.relocate());
+      if (this.resized) {
+        this.relocating = true;
+        queueMicrotask(() => this.relocate());
+      }
 
       this.resized = false;
     }

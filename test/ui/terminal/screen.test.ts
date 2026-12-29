@@ -197,11 +197,14 @@ test('a mode report inside a bracketed paste cannot change where Ctrl+L redraws'
     await instance.waitUntilRenderFlush();
     display.write(link('previous command', shell) + '\n' + tty.output);
     reportCursor(tty, keys, 1);
+    display.write('\u001b[3;80H' + link('^', docs + '/stray'));
+    assert.equal(display.linkAt(79, 2), docs + '/stray');
     tty.output = '';
     keys.emit('data', '\u000c\u001b[200');
     keys.emit('data', '~\u001b[?1049;1$y\u001b[201~');
     await instance.waitUntilRenderFlush();
     display.write(tty.output);
+    assert.equal(display.linkAt(79, 2), undefined);
     assert.equal(display.linkAt(0, 0), shell);
     assert.equal(display.linkAt(0, 3), docs);
   } finally {
@@ -252,7 +255,7 @@ test('Ctrl+L still clears a scrolled alternate screen when a key precedes a spli
     assert.equal(screen.linkAt(79, row - 4), undefined);
     assert.equal(screen.linkAt(0, row - 2), undefined);
     assert.equal(screen.linkAt(0, row), docs);
-    assert.ok(tty.output.includes('\u001b[?1049l'));
+    assert.ok(tty.output.includes('\u001b[?1049l\u001b[?1049h'));
   } finally {
     instance.unmount();
   }
@@ -314,7 +317,7 @@ test('Ctrl+L keeps the shell rows above a compact frame when switching is ignore
   }
 });
 
-test('Ctrl+L replaces a scrolled compact frame when tmux gives no mode reply', async () => {
+test('Ctrl+L replaces a scrolled compact frame in tmux', async () => {
   const { tty, keys, instance } = renderWithLink({
     isScreenReaderEnabled: true,
   });
@@ -395,6 +398,32 @@ test('a queued resize measures the frame painted when the query goes out', async
   keys.emit('data', '\u001b[11;1R');
   screen.redraw({ stdout: options.stdout, write() {} });
   assert.ok(tty.output.endsWith('\u001b[11;1H'));
+});
+
+test('Ctrl+L right after a resize waits for the frame to be measured', async () => {
+  const { tty, keys, instance } = renderWithLink({
+    isScreenReaderEnabled: true,
+  });
+
+  try {
+    await instance.waitUntilRenderFlush();
+    const row = reportCursor(tty, keys, 3);
+    tty.prependListener('resize', () => instance.clear());
+    Object.assign(tty, { rows: tty.rows + 5 });
+    tty.output = '';
+    tty.emit('resize');
+    keys.emit('data', '\u000c');
+    await instance.waitUntilRenderFlush();
+    assert.ok(tty.output.includes('\u001b[6n'));
+    assert.ok(!tty.output.includes('\u001b[?1049l'));
+    keys.emit('data', `\u001b[${row + 5};1R`);
+    await instance.waitUntilRenderFlush();
+    // eslint-disable-next-line no-control-regex
+    const entry = /\u001b\[\?1049h\u001b\[(\d+);1H/.exec(tty.output);
+    assert.equal(entry?.[1], String(row + 5));
+  } finally {
+    instance.unmount();
+  }
 });
 
 test('Ctrl+L redraws a compact frame where a taller pane moved it', async () => {
