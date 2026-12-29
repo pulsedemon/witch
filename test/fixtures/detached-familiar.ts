@@ -6,16 +6,18 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { onTestFinished } from 'vitest';
 import type { FamiliarAction } from '../../src/agents/familiar-report.js';
+import type { ProcessIdentity } from '../../src/core/state.js';
 import { ControlHost } from '../../src/persistence/control.js';
 import type {
   ControlOutcome,
   ControlRequest,
 } from '../../src/persistence/control.js';
 import {
+  answeredWithin,
   identifyProcess,
   processArguments,
   processTable,
-  runs,
+  runsBefore,
 } from '../../src/persistence/process.js';
 import { quote } from '../../src/shell.js';
 import { releaseClaude } from './claude-familiar.js';
@@ -38,7 +40,7 @@ sys.exit(child.wait())`;
 
 /**
  * runs the compiled Claude familiar wrapper, asked to detach unless `detach` is false, against the scripted
- * `claude-task.mjs`. `handle` answers its mailbox; without one the host owns every detached run. with `terminal` the
+ * `claude-task.mjs`. without a custom `handle` the host owns every detached run. with `terminal` the
  * wrapper writes to a terminal that `hangUp` closes.
  */
 export async function detachedFamiliar(
@@ -57,7 +59,7 @@ export async function detachedFamiliar(
   await chmod(join(root, 'bin/claude'), 0o700);
   const registered = Promise.withResolvers<Registration>();
   const statuses: string[] = [];
-  let runner: number | undefined;
+  let runner: ProcessIdentity | undefined;
 
   const binding = {
     directory: join(root, 'control'),
@@ -71,7 +73,21 @@ export async function detachedFamiliar(
       const { action } = request;
 
       if (action.kind === 'familiar-register') {
-        if (action.detached) runner = action.pid;
+        if (action.detached && !runner) {
+          const { pid } = action;
+          assert.ok(pid);
+
+          runner = await answeredWithin(
+            'Detached runner identity',
+            30_000,
+            async (timeout) => {
+              const identity = await identifyProcess(pid, { timeout });
+              assert.ok(identity);
+
+              return identity;
+            },
+          );
+        }
 
         registered.resolve(action);
       }
@@ -156,32 +172,62 @@ export async function detachedFamiliar(
 
     if (runner === undefined) return;
 
-    // the runner leads the group its native child runs in, and a gated child never exits by itself. a group that
-    // already emptied can have given its id away, so only members run from this scratch directory are killed
-    const group = (await processTable()).filter(
-      ({ pgid, zombie }) => pgid === runner && !zombie,
-    );
+    const { pid: groupId, started } = runner;
+    const workerUid = process.geteuid!();
+    const deadline = performance.now() + 30_000;
 
-    const argv = await processArguments(group.map(({ pid }) => pid));
+    const remaining = () => {
+      const left = Math.ceil(deadline - performance.now());
+      assert.ok(left > 0, 'the detached group did not exit');
 
-    const left = group.filter(({ pid }) =>
-      argv.get(pid)?.some((word) => word.includes(root)),
-    );
+      return left;
+    };
 
-    for (const member of left)
-      if (await runs(member))
+    // the runner can spawn after a snapshot. a different leader means the original group emptied.
+    for (;;) {
+      const rows = await processTable({ timeout: remaining() });
+      const leader = rows.find(({ pid }) => pid === groupId);
+
+      if (leader && leader.started !== started) return;
+
+      const group = rows.filter(
+        ({ pgid, uid, zombie }) =>
+          pgid === groupId && uid === workerUid && !zombie,
+      );
+
+      if (!group.length) return;
+
+      const argv = await answeredWithin(
+        'Detached group arguments',
+        remaining(),
+        (timeout) =>
+          processArguments(
+            group.map(({ pid }) => pid),
+            { timeout },
+          ),
+      );
+
+      const members = group.filter(({ pid }) =>
+        argv.get(pid)?.some((word) => word.includes(root)),
+      );
+
+      // a missing argv can mean the runner exited between reads, leaving a new child.
+      if (!members.length && group.every(({ pid }) => argv.get(pid)?.length))
+        return;
+
+      for (const member of members) {
+        const alive = await runsBefore(member, deadline);
+        assert.notEqual(alive, undefined, 'detached process lookup timed out');
+
+        if (!alive) continue;
+
         try {
           process.kill(member.pid, 'SIGKILL');
-        } catch {
-          // it exited after the look
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
         }
-
-    await eventually(
-      AbortSignal.timeout(30_000),
-      'the detached group to exit',
-      async () =>
-        !(await Promise.all(left.map((member) => runs(member)))).some(Boolean),
-    );
+      }
+    }
   });
 
   return {
@@ -220,7 +266,7 @@ export async function detachedFamiliar(
 
       const { pid } = action;
       assert.ok(pid);
-      const identity = await identifyProcess(pid);
+      const identity = runner ?? (await identifyProcess(pid));
       assert.ok(identity);
 
       return { action, pid, identity };
