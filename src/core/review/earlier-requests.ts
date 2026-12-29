@@ -13,11 +13,16 @@ export interface EarlierRequest {
   /** the brief section for the requests before this one, or undefined when none reported a blocker. */
   section(): string | undefined;
 
+  stalledDiscovery(
+    count: number,
+  ): { previous: number; report: string } | undefined;
+
   /** records a round's reported blockers and the discovery blockers it held, including a round a failed reviewer stopped. a round with neither records nothing. */
   blocked(
     round: number,
     findings: readonly Finding[],
     held: readonly HeldBlocker[],
+    partialDiscovery?: boolean,
   ): void;
 }
 
@@ -25,6 +30,7 @@ interface Group {
   key: unknown;
   request: number;
   round: number;
+  partialDiscovery: boolean;
   findings: readonly Finding[];
   held: readonly HeldBlocker[];
   /** the bytes its block and separator take in a section. */
@@ -49,10 +55,31 @@ export class EarlierRequests<Key> {
 
     return {
       section: () => (section ??= describe(earlier)),
-      blocked: (round, findings, held) => {
+      stalledDiscovery: (count) => {
+        const discovery = earlier.findLast(
+          (group) => group.round === 1 && !group.partialDiscovery,
+        );
+
+        if (!discovery || count < discovery.findings.length) return undefined;
+
+        return {
+          previous: discovery.findings.length,
+          report: block(discovery).toWellFormed(),
+        };
+      },
+      blocked: (round, findings, held, partialDiscovery = false) => {
         if (!findings.length && !held.length) return;
 
-        const group = { key, request, round, findings, held, size: 0 };
+        const group = {
+          key,
+          request,
+          round,
+          partialDiscovery,
+          findings,
+          held,
+          size: 0,
+        };
+
         group.size = Buffer.byteLength(`\n${block(group)}`);
 
         // a round no brief could hold would only evict the rounds that fit

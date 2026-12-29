@@ -13,6 +13,7 @@ import { runCommand } from '../repository/command.js';
 import type { ConflictReview } from '../repository/pr-repair.js';
 import type { Reviewer, ReviewerResult } from './reviewers.js';
 import type { CheckFailure } from './review-checks.js';
+import type { EarlierRequest } from './earlier-requests.js';
 import type { Declined } from './correction-replies.js';
 import { screeningCommand } from './repair-evidence.js';
 import { fenced } from './fence.js';
@@ -839,6 +840,7 @@ export function correctionPrompt(
   input: {
     targets: readonly string[];
     conflict?: ConflictReview;
+    stalled?: ReturnType<EarlierRequest['stalledDiscovery']>;
     /** the request's text of findings earlier requests declined. */
     declined?: string;
     outgoingPatch?: string;
@@ -886,7 +888,7 @@ export function correctionPrompt(
       : 'While the reason still applies, decline a repeated blocker again with it, and for a repeated non-blocking finding make no edit and reuse or create no issue. Otherwise handle the finding under the rules above.';
 
   const instruction = [
-    `Witch review: ${carries ? "this review's" : "this round's"} reviewers reported findings, attached as a report. Edit only the review targets listed in the report${input.allowOutside ? " and any other file a blocker's fix needs, as described below" : ''}, and start no review of your own.`,
+    `Witch review: ${carries ? "this review's" : "this round's"} reviewers reported findings, attached as a report. Edit only the review targets listed in the report${input.allowOutside ? " and any other file a blocker's fix needs, as described below" : ''}. Start no code review of your own. Required plan reviews still apply.`,
     ...(input.checkoutRoot
       ? [
           'Resolve all review targets and citations relative to the checkout root.',
@@ -909,6 +911,11 @@ export function correctionPrompt(
     ...(!conflict && blockers.length
       ? [
           '',
+          ...(input.stalled
+            ? [
+                `Discovery blocker count did not fall (earlier ${input.stalled.previous}, now ${blockers.length}). Before editing, check citations to earlier corrections against the actual fixes, including any proposed reversal. If two or more distinct findings or fix attempts trace to one design cause in code the change already modifies and that cause explains a verified current blocker, fix that cause instead of patching each symptom. Apply or decline only current blockers. If the fix needs a plan review and the active review prevents it (as on Claude), stop before applying the instructions below. Leave the blocker open, leave all files unchanged and report the shared cause and required plan review for the continuation. Still use the reply format below.`,
+              ]
+            : []),
           `Blocking, numbered from 1 in the report. Verify each one against the code it cites and apply it. Decline one only when you verify it is false or fails this bar: ${findingBar} You may also decline one whose matter your user decided in this conversation, or a real one that an issue tracks when its fix can't be completed within ${input.allowOutside ? '' : 'the review targets and '}the task's authorization. In the reason, name the decision, or name the issue and what keeps the fix out of ${input.allowOutside ? '' : 'the targets or '}your authorization.`,
           ...(hasPatch
             ? [
@@ -992,7 +999,7 @@ export function correctionPrompt(
       ? [
           'Blocking:',
           ...blockers.map((finding, index) =>
-            describeFinding(finding, `${index + 1}.`),
+            describeFinding(finding, `${index + 1}.`).toWellFormed(),
           ),
         ]
       : []),
@@ -1018,6 +1025,9 @@ export function correctionPrompt(
               `${describeFinding(finding)}\n  Declined: ${reason}`,
           ),
         ]
+      : []),
+    ...(input.stalled
+      ? ['', 'Earlier discovery for comparison only:', input.stalled.report]
       : []),
     ...(hasPatch ? outgoingPatchSection(outgoingPatch) : []),
     ...(hasPatch && mechanicalDiff
