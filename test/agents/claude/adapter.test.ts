@@ -312,10 +312,7 @@ test('discovered aliases use native routing while text aliases stay text on init
     for (const name of ['allow-report', 'allow-idle'])
       await writeMarker(cwd, name);
 
-    assert.equal(
-      (await within(held, 2000, 'the held turn')).status,
-      'completed',
-    );
+    assert.equal((await within(held, 'the held turn')).status, 'completed');
   } finally {
     await session.close();
   }
@@ -416,43 +413,43 @@ test('a stored session resumes by its id instead of starting a new one', async (
   }
 });
 
-test(
-  'a result followed by running and requires_action waits for native idle',
-  { timeout: 3000 },
-  async () => {
-    const progress = new Map(
-      ['running', 'requires_action'].map((state) => [
-        state,
-        Promise.withResolvers<void>(),
-      ]),
-    );
+test('a result followed by running and requires_action waits for native idle', async () => {
+  const progress = new Map(
+    ['running', 'requires_action'].map((state) => [
+      state,
+      Promise.withResolvers<void>(),
+    ]),
+  );
 
-    const { session, cwd } = await fixture((event) => {
-      if (event.type === 'text') progress.get(event.text)?.resolve();
+  const { session, cwd } = await fixture((event) => {
+    if (event.type === 'text') progress.get(event.text)?.resolve();
+  });
+
+  try {
+    let completed = false;
+
+    const turn = session.send('wait for idle').then((value) => {
+      completed = true;
+
+      return value;
     });
 
-    try {
-      let completed = false;
-
-      const turn = session.send('wait for idle').then((value) => {
-        completed = true;
-
-        return value;
-      });
-
-      for (const [state, observed] of progress) {
-        await writeMarker(cwd, `allow-${state}`);
-        await observed.promise;
-        assert.equal(completed, false, `turn completed at ${state}`);
-      }
-
-      await writeMarker(cwd, 'allow-idle');
-      assert.deepEqual(await turn, { status: 'completed', text: 'Finished.' });
-    } finally {
-      await session.close();
+    for (const [state, observed] of progress) {
+      await writeMarker(cwd, `allow-${state}`);
+      await within(observed.promise, state);
+      assert.equal(completed, false, `turn completed at ${state}`);
     }
-  },
-);
+
+    await writeMarker(cwd, 'allow-idle');
+
+    assert.deepEqual(await within(turn, 'native idle'), {
+      status: 'completed',
+      text: 'Finished.',
+    });
+  } finally {
+    await session.close();
+  }
+});
 
 for (const decision of ['accept', 'decline'] as const) {
   test(`Claude approval ${decision} returns the matching tool decision`, async () => {
@@ -574,10 +571,10 @@ test('a mid-turn interrupt ends the turn with the native result', async () => {
 
   try {
     const turn = session.send('wait');
-    await within(seen, 2000, 'first output');
-    await within(session.interrupt(), 2000, 'interrupt');
+    await within(seen, 'first output');
+    await within(session.interrupt(), 'interrupt');
 
-    assert.deepEqual(await within(turn, 2000, 'turn'), {
+    assert.deepEqual(await within(turn, 'turn'), {
       status: 'interrupted',
       text: 'Finished.',
     });
@@ -594,9 +591,9 @@ test('a connection cancellation keeps its native abort diagnostic', async () => 
 
   try {
     const turn = session.send('wait');
-    await within(seen, 2000, 'first output');
+    await within(seen, 'first output');
     controller.abort();
-    const result = await within(turn, 3000, 'connection cancellation');
+    const result = await within(turn, 'connection cancellation');
     assert.equal(result.status, 'failed');
 
     assert.match(
@@ -615,8 +612,8 @@ test('an interrupt that leaves the prompt queued closes the session', async () =
   try {
     const exited = once(child, 'exit');
     const turn = session.send('still queued');
-    await within(seen, 2000, 'first output');
-    await within(session.interrupt(), 2000, 'interrupt');
+    await within(seen, 'first output');
+    await within(session.interrupt(), 'interrupt');
     assert.equal(session.closed, true);
 
     assert.deepEqual(await turn, {
@@ -625,7 +622,7 @@ test('an interrupt that leaves the prompt queued closes the session', async () =
       unread: [],
     });
 
-    await within(exited, 1000, 'CLI exit');
+    await within(exited, 'CLI exit');
   } finally {
     await session.close();
   }
@@ -646,10 +643,10 @@ test('a prompt steered into a turn reaches Claude Code, and none is taken with n
   try {
     assert.equal(await session.steer('too early'), false);
     const turn = session.send('steerable');
-    await within(seen, 2000, 'first output');
+    await within(seen, 'first output');
     assert.equal(await session.steer('also this'), true);
     assert.equal(await session.steer('wrap up'), true);
-    assert.equal((await within(turn, 2000, 'turn')).status, 'completed');
+    assert.equal((await within(turn, 'turn')).status, 'completed');
 
     assert.deepEqual(await jsonLines(join(cwd, 'steered.jsonl')), [
       'also this',
@@ -658,13 +655,13 @@ test('a prompt steered into a turn reaches Claude Code, and none is taken with n
 
     const waiting = session.send('wait for idle');
     await writeMarker(cwd, 'allow-running');
-    await within(awaitingIdle.promise, 2000, 'the result');
+    await within(awaitingIdle.promise, 'the result');
     assert.equal(await session.steer('too late'), false);
 
     for (const state of ['requires_action', 'idle'])
       await writeMarker(cwd, `allow-${state}`);
 
-    await within(waiting, 2000, 'idle');
+    await within(waiting, 'idle');
   } finally {
     await session.close();
   }
@@ -684,11 +681,11 @@ test('without message lifecycle a command steer is refused until the turn has re
 
   try {
     const first = session.send('steerable');
-    await within(seen, 2000, 'first output');
+    await within(seen, 'first output');
     assert.equal(await session.steer('/review now', { skill }), false);
     assert.equal(await session.steer('plain'), true);
     assert.equal(await session.steer('wrap up'), true);
-    assert.equal((await within(first, 2000, 'turn')).status, 'completed');
+    assert.equal((await within(first, 'turn')).status, 'completed');
     assert.deepEqual(await jsonLines(steered), ['plain', 'wrap up']);
     const second = session.send('reporting familiar');
     await received((event) => event.type === 'skills' && session.replied);
@@ -703,7 +700,7 @@ test('without message lifecycle a command steer is refused until the turn has re
     for (const file of ['allow-report', 'allow-idle'])
       await writeMarker(cwd, file);
 
-    assert.equal((await within(second, 2000, 'turn')).status, 'completed');
+    assert.equal((await within(second, 'turn')).status, 'completed');
   } finally {
     await session.close();
   }
@@ -748,7 +745,7 @@ for (const [kind, reply, report] of [
       assert.equal(finished(), false);
       assert.equal(await session.steer('after the report'), false);
       await writeMarker(cwd, 'allow-idle');
-      assert.equal((await within(turn, 2000, 'turn')).status, 'completed');
+      assert.equal((await within(turn, 'turn')).status, 'completed');
 
       if (kind === 'workflow')
         assert.ok(!events.some((event) => event.type === 'subagent'));
@@ -795,7 +792,7 @@ test('dropping a background familiar and workflow releases the turn while the br
 
     assert.equal(await session.steer('after the drop'), false);
     await writeMarker(cwd, 'allow-idle');
-    assert.equal((await within(turn, 2000, 'turn')).status, 'completed');
+    assert.equal((await within(turn, 'turn')).status, 'completed');
 
     assert.deepEqual(subagents, [
       ['fore', 'running'],
@@ -819,15 +816,15 @@ test('no prompt is steered into a turn once it is interrupted or its session clo
 
   try {
     const turn = session.send('steerable');
-    await within(seen, 2000, 'first output');
+    await within(seen, 'first output');
     const interrupting = session.interrupt();
     assert.equal(await session.steer('after the interrupt'), false);
-    await within(interrupting, 2000, 'interrupt');
+    await within(interrupting, 'interrupt');
     assert.equal((await turn).status, 'interrupted');
     const next = session.send('wait');
     const closing = session.close();
     assert.equal(await session.steer('after the close'), false);
-    await within(closing, 2000, 'close');
+    await within(closing, 'close');
     assert.equal((await next).status, 'failed');
   } finally {
     await session.close();
@@ -842,7 +839,7 @@ test('an interrupt closes the session and returns only the cancelled image promp
     const exited = once(child, 'exit');
     await writeFile(join(cwd, 'shot.png'), 'png bytes');
     const turn = session.send('steerable');
-    await within(seen, 2000, 'first output');
+    await within(seen, 'first output');
     assert.equal(await session.steer('also this'), true);
 
     assert.equal(
@@ -852,7 +849,7 @@ test('an interrupt closes the session and returns only the cancelled image promp
 
     await child.reached('both-steered');
     assert.equal((await jsonLines(join(cwd, 'steered.jsonl'))).length, 2);
-    await within(session.interrupt(), 2000, 'interrupt');
+    await within(session.interrupt(), 'interrupt');
     assert.equal(session.closed, true);
 
     assert.deepEqual(await turn, {
@@ -861,7 +858,7 @@ test('an interrupt closes the session and returns only the cancelled image promp
       unread: ['and this'],
     });
 
-    await within(exited, 1000, 'CLI exit');
+    await within(exited, 'CLI exit');
   } finally {
     await session.close();
   }
@@ -873,7 +870,7 @@ test('a dispatch failure reports its transport cause', async () => {
   try {
     assert.equal(child.kill('SIGTERM'), true);
 
-    assert.deepEqual(await within(session.send('hello'), 3000, 'dispatch'), {
+    assert.deepEqual(await within(session.send('hello'), 'dispatch'), {
       status: 'failed',
       text: '',
       error: 'Cannot write to terminated process',
@@ -892,7 +889,7 @@ test('prompts steered behind input a dead CLI never wrote come back unread', asy
     const turn = session.send('hello');
     assert.equal(await session.steer('follow'), true);
 
-    assert.deepEqual(await within(turn, 3000, 'dispatch'), {
+    assert.deepEqual(await within(turn, 'dispatch'), {
       status: 'failed',
       text: '',
       error: 'Cannot write to terminated process',
@@ -939,14 +936,14 @@ test('a CLI that exits mid-turn ends the turn only once its stderr is complete, 
       return result;
     });
 
-    await within(seen, 2000, 'first output');
-    await within(exited, 2000, 'CLI exit');
+    await within(seen, 'first output');
+    await within(exited, 'CLI exit');
     await marked.promise;
     assert.ok(session.closed);
     assert.equal(finished, false);
     await assert.rejects(session.send('again'), /closed/);
-    await within(session.interrupt(), 2000, 'interrupt');
-    const result = await within(turn, 2000, 'turn');
+    await within(session.interrupt(), 'interrupt');
+    const result = await within(turn, 'turn');
     assert.equal(result.status, 'interrupted');
     assert.match(result.error ?? '', /fixture stderr text/);
     assert.match(result.error ?? '', /grandchild line/);
@@ -966,10 +963,10 @@ test('an interrupt after the CLI died resolves and the turn ends', async () => {
   try {
     const exited = once(child, 'exit');
     const turn = session.send('die');
-    await within(seen, 2000, 'first output');
-    await within(exited, 2000, 'CLI exit');
-    await within(session.interrupt(), 2000, 'interrupt');
-    assert.equal((await within(turn, 2000, 'turn')).status, 'interrupted');
+    await within(seen, 'first output');
+    await within(exited, 'CLI exit');
+    await within(session.interrupt(), 'interrupt');
+    assert.equal((await within(turn, 'turn')).status, 'interrupted');
   } finally {
     await session.close();
   }
@@ -1000,12 +997,7 @@ test('a CLI that exits cleanly before idle fails the turn with its stderr', asyn
   });
 
   try {
-    const result = await within(
-      session.send('quit early'),
-      2000,
-      'quit early turn',
-    );
-
+    const result = await within(session.send('quit early'), 'quit early turn');
     assert.equal(result.status, 'failed');
     assert.match(result.error ?? '', /exited before reporting idle/);
     assert.match(result.error ?? '', /quitting early/);
@@ -1031,7 +1023,7 @@ test('a CLI that dies while idle posts its stderr as a notice', async () => {
     assert.equal((await session.send('hello')).status, 'completed');
 
     assert.match(
-      await within(notice.promise, 2000, 'exit notice'),
+      await within(notice.promise, 'exit notice'),
       /grandchild line/,
     );
 
@@ -1054,7 +1046,7 @@ test('a clean idle EOF reports closure once', async () => {
     assert.equal((await session.send('hello')).status, 'completed');
     const closed = once(child, 'close');
     child.stdin.end();
-    await within(closed, 2000, 'clean idle exit');
+    await within(closed, 'clean idle exit');
     await closures.received(() => true, 'closure notification');
     assert.equal(child.exitCode, 0);
     assert.equal(session.closed, true);
@@ -1335,11 +1327,7 @@ test('a CLI that exits during initialize fails the connect without a notice', as
   const { connect } = await launcher('exit-on-init');
 
   await assert.rejects(
-    within(
-      connect({ onEvent: (event) => events.push(event) }),
-      3000,
-      'connect',
-    ),
+    within(connect({ onEvent: (event) => events.push(event) }), 'connect'),
     /init exit text/,
   );
 
@@ -1353,17 +1341,14 @@ test('an aborted connect rejects', async () => {
   controller.abort();
 
   try {
-    await assert.rejects(
-      within(connecting, 3000, 'connect'),
-      (error: unknown) => {
-        assert.ok(error instanceof Error);
-        assert.equal(error.name, 'AbortError');
-        assert.match(error.message, /aborted/);
-        assert.ok(error.cause instanceof AbortError);
+    await assert.rejects(within(connecting, 'connect'), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.name, 'AbortError');
+      assert.match(error.message, /aborted/);
+      assert.ok(error.cause instanceof AbortError);
 
-        return true;
-      },
-    );
+      return true;
+    });
   } finally {
     for (const child of children) child.kill('SIGKILL');
   }
