@@ -1,4 +1,5 @@
 import {
+  answered,
   answerUsage,
   codedFailures,
   dispatchReply,
@@ -523,7 +524,8 @@ for await (const line of lines) {
   }
 
   if (request.method === 'initialize') {
-    if (mode === 'file-approvals') record('initialize.json', request.params);
+    if (mode === 'file-approvals' || familiar)
+      record('initialize.json', request.params);
 
     if (familiar === 'hang-on-init') {
       process.stderr.write('init hang text\n');
@@ -1404,15 +1406,9 @@ for await (const line of lines) {
     else finish('completed');
   }
 
-  if ([88, 89, 91, 94].includes(request.id) && request.result) {
-    record(`response-${request.id}.json`, request.result);
-    finish('completed');
-  }
+  const ending = answered(request, record);
 
-  if ([90, 92].includes(request.id) && request.error) {
-    record(`error-${request.id}.json`, request.error);
-    finish('completed');
-  }
+  if (ending) finish(...ending);
 
   if (request.method === 'turn/steer') {
     const { expectedTurnId, input } = request.params;

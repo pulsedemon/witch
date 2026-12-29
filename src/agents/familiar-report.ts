@@ -161,6 +161,8 @@ export const familiarOutcomeSchema = z.discriminatedUnion('kind', [
     processReport: z.literal(true).optional(),
     /** the pid of the Witch hosting the mailbox; a wrapper without it can't tell when its host exits. */
     host: z.number().int().positive().optional(),
+    /** the host keeps a forwarded request's `decisions`, `commandTitle` and `replayed` updates; a Codex wrapper without it never asks for managed approvals. */
+    managedApprovals: z.literal(true).optional(),
   }),
   z.object({
     kind: z.enum([
@@ -376,6 +378,7 @@ export function admitFamiliar(
         }),
         ...processReport(slot.familiar),
         ...(slot.familiar.owner && { owned: true as const }),
+        managedApprovals: true,
       };
     }
 
@@ -394,6 +397,7 @@ export function admitFamiliar(
       }),
       ...processReport(created),
       ...(created.owner && { owned: true as const }),
+      managedApprovals: true,
     };
   }
 

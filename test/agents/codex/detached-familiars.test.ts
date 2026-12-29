@@ -122,6 +122,7 @@ test('a detached registration waits for Witch to verify its wrapper, then belong
 
     assert.deepEqual(await f.register(), {
       kind: 'familiar-registered',
+      managedApprovals: true,
       owned: true,
     });
 
@@ -136,6 +137,7 @@ test('a detached registration waits for Witch to verify its wrapper, then belong
     // a repeated registration, whose reply was lost, takes the same run
     assert.deepEqual(await f.register(), {
       kind: 'familiar-registered',
+      managedApprovals: true,
       owned: true,
     });
 
