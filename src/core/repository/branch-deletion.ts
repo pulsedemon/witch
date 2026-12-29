@@ -25,6 +25,7 @@ import {
   unlessExit1,
 } from './checkout-git.js';
 import type { Git } from './checkout-git.js';
+import { branchTarget, headGit } from './branch-refs.js';
 import { holdRef, transactRefs } from './ref-transaction.js';
 import { streamCommand } from './command.js';
 import { gitEnv } from './repository.js';
@@ -129,9 +130,12 @@ async function baseLockAliases(git: Git, base: string, refs: string[]) {
 }
 
 /** Git can name a blocker that for-each-ref omits, including a dangling symref in reftable. */
-async function blockingBranch(git: Git, name: string, error: unknown) {
-  const diagnostic = String((error as { stderr?: string })?.stderr ?? '');
-
+export async function blockingBranch(
+  git: Git,
+  name: string,
+  diagnostic: string,
+  present = siblingPresent,
+) {
   const hint = /'refs\/heads\/([^ ]+)' exists; cannot create '/.exec(
     diagnostic,
   )?.[1];
@@ -139,7 +143,18 @@ async function blockingBranch(git: Git, name: string, error: unknown) {
   if (hint && (hint.startsWith(name + '/') || name.startsWith(hint + '/'))) {
     await git('check-ref-format', `refs/heads/${hint}`);
 
-    if (await siblingPresent(git, hint)) return hint;
+    if (await present(git, hint)) return hint;
+  }
+
+  // a parent stored as a symlink can give only a directory creation error
+  for (
+    let end = name.lastIndexOf('/');
+    end > 0;
+    end = name.lastIndexOf('/', end - 1)
+  ) {
+    const parent = name.slice(0, end);
+
+    if (await present(git, parent)) return parent;
   }
 
   // APFS can resolve a different spelling and Git reports only a nonempty directory.
@@ -160,7 +175,7 @@ async function blockingBranch(git: Git, name: string, error: unknown) {
         git('check-ref-format', `refs/heads/${child}`).then(() => true),
         false,
       )) &&
-      (await siblingPresent(git, child))
+      (await present(git, child))
     )
       return child;
   }
@@ -239,7 +254,8 @@ async function holdBranchName(
 
     if (started) throw error;
 
-    const blocker = await blockingBranch(git, name, error);
+    const diagnostic = String((error as { stderr?: string })?.stderr ?? '');
+    const blocker = await blockingBranch(git, name, diagnostic);
 
     if (!blocker) throw error;
 
@@ -411,6 +427,7 @@ export async function deleteDirectBranch(
   prepared?: () => void,
 ): Promise<string | undefined> {
   const ref = `refs/heads/${branch}`;
+  const read = base ? git : headGit(git, branch);
   await git('check-ref-format', ref);
   checkObjectId(commit);
   let guard: readonly [string, string] | undefined;
@@ -419,7 +436,7 @@ export async function deleteDirectBranch(
     await git('check-ref-format', upstream);
 
     // a locked parent or descendant prevents Git from creating the missing ref
-    guard = (tip ? undefined : await conflictingRef(git, upstream)) ?? [
+    guard = (tip ? undefined : await conflictingRef(read, upstream)) ?? [
       upstream,
       tip ?? '0'.repeat(commit.length),
     ];
@@ -491,7 +508,10 @@ export async function deleteDirectBranch(
         return 'its upstream changed';
     }
 
-    if (await symbolicTarget(git, branch)) return `${branch} is a symbolic ref`;
+    // pruning supplies the base. the pr branch uses the exact spelling verified before deletion.
+    const target = base ? symbolicTarget : branchTarget;
+
+    if (await target(git, branch)) return `${branch} is a symbolic ref`;
 
     const changed = 'Git config changed while its deletion was checked';
 
@@ -506,9 +526,9 @@ export async function deleteDirectBranch(
 
     if (
       upstream &&
-      ((await git('for-each-ref', '--format=%(upstream)', ref)) !== upstream ||
-        (await unlessExit1(git('symbolic-ref', '--quiet', upstream), '')) ||
-        (!tip && (await refExists(git, upstream))))
+      ((await read('for-each-ref', '--format=%(upstream)', ref)) !== upstream ||
+        (await unlessExit1(read('symbolic-ref', '--quiet', upstream), '')) ||
+        (!tip && (await refExists(read, upstream))))
     )
       return 'its upstream changed';
 
@@ -517,7 +537,7 @@ export async function deleteDirectBranch(
 
     if (await configChanged()) return changed;
 
-    if (await branchHeld(git, branch))
+    if (await branchHeld(read, branch))
       throw new Error(`branch ${branch} is held by a worktree`);
 
     // the digest after the first scan covers config changes during it, and the rescan covers sharing during that digest
@@ -535,7 +555,7 @@ export async function deleteDirectBranch(
       return 'its reflog changed while its deletion was checked';
 
     // last, so a worktree that takes the branch during the reflog reads still keeps it
-    if (await branchHeld(git, branch))
+    if (await branchHeld(read, branch))
       throw new Error(`branch ${branch} is held by a worktree`);
 
     return undefined;

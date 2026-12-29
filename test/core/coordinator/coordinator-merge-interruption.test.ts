@@ -201,7 +201,7 @@ reconciling() {
     [ "$1" = rev-parse ] && [ "$2" = HEAD ]
   else
     { has_arg --no-optional-locks "$@" && has_arg status "$@"; } ||
-      { [ "$stage" = delete ] && [ "$1" = rev-parse ] && has_arg --verify "$@"; }
+      { [ "$stage" = delete ] && has_arg show-ref "$@" && has_arg --exists "$@"; }
   fi
 }
 
@@ -853,8 +853,14 @@ for (const stage of ['delete', 'prune'])
 
     assert.equal(
       await coordinator.cleanUpMerge(request, project, progress),
-      stage === 'delete' ? 'changed' : true,
+      true,
     );
+
+    if (stage === 'delete')
+      assert.equal(
+        notices(coordinator).at(-1),
+        '#7 merged: switched to main, but feat/x was recreated, so it stays.',
+      );
 
     assert.equal(await git(project, 'rev-parse', name), head);
 
