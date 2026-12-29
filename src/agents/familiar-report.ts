@@ -385,6 +385,7 @@ export function admitFamiliar(
 
     slot.familiar = created;
     registered(created);
+    created.owner?.carrierRegistered?.();
     const { reviewScope } = created;
 
     return {

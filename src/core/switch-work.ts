@@ -11,6 +11,7 @@ import { brews, hasFamiliar } from './background-activity.js';
 import type { ConversationOutput } from './conversation-output.js';
 import { interruptedFamiliarContext } from './handoff.js';
 import { readPlanInput, reviewDirectory } from './review/review-files.js';
+import type { OwnedFamiliars } from './owned-familiars.js';
 import type { Snapshot } from './snapshot.js';
 import type { ConversationRecord } from './state.js';
 
@@ -133,6 +134,38 @@ export class SwitchWork {
 
       this.reviewers.set(reviewer.id, { ...known, ...reviewer });
     } else this.reviewers.delete(reviewer.id);
+  }
+
+  /** keep admission open for native work. recheck command exits and late familiars after draining. */
+  drainPending(
+    detached: OwnedFamiliars,
+    kept: (id: string) => boolean,
+    drained: boolean,
+  ): boolean {
+    const state = this.snapshot();
+    const live = !this.source.closed;
+
+    if (live && (state.nativeRunning || detached.admitting)) return true;
+
+    if (!drained) return false;
+
+    const commands = state.backgroundCommands;
+
+    const owed = ({ awaitingExit, carrier, familiars }: BackgroundCommand) =>
+      awaitingExit && !(carrier && familiars?.every(kept));
+
+    const carried = new Set(commands.flatMap((c) => c.familiars ?? []));
+
+    return (
+      (live && (this.source.switchBlocked || commands.some(owed))) ||
+      state.subagents.some(
+        (item) =>
+          (carried.has(item.id) || detached.owns(item.id)) &&
+          (item.status === 'running' || state.exitingFamiliars?.has(item.id)) &&
+          !(item.planReview && item.reviewDigests) &&
+          !kept(item.id),
+      )
+    );
   }
 
   closeAdmission() {

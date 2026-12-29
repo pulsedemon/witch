@@ -174,6 +174,8 @@ export class FamiliarRun {
    */
   owner?: {
     readonly released: boolean;
+    carrierRegistered?(): void;
+
     commandEnded(): void;
 
     native(child: FamiliarProcesses['child']): void;

@@ -1,30 +1,66 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { test } from 'vitest';
-import type { TestContext } from 'vitest';
+import { promises as files } from 'node:fs';
+import { removalWindow } from '../../../src/persistence/control-window.js';
+import { join } from 'node:path';
+import { test, vi, type TestContext } from 'vitest';
+import {
+  admitFamiliar,
+  type FamiliarAction,
+  type FamiliarSlot,
+} from '../../../src/agents/familiar-report.js';
 import { FamiliarRun } from '../../../src/agents/familiar-requests.js';
+import { SwitchWork } from '../../../src/core/switch-work.js';
+import { OwnedFamiliars } from '../../../src/core/owned-familiars.js';
+import {
+  callControl,
+  ControlTimeoutError,
+  type ControlBinding,
+} from '../../../src/persistence/control.js';
+import { orderedCleanup } from '../../fixtures/cleanup.js';
+import {
+  serveControlRequests,
+  unitCoordinationFixture,
+} from '../../fixtures/coordination.js';
 import { identifyProcess, runs } from '../../../src/persistence/process.js';
 import { TurnGate } from '../../fixtures/agent.js';
-import { unitFixture, when } from '../../fixtures/coordinator.js';
+import { fixture, unitFixture, when } from '../../fixtures/coordinator.js';
 import { killRecorded } from '../../fixtures/processes.js';
 import { settle } from '../../fixtures/ui.js';
 import { eventually, within } from '../../fixtures/within.js';
 
 const report = 'Keep the foreign key.';
 
-/** a turn held open on runtime `a` while a familiar Witch owns runs, its runner a process leading its own group. */
-async function delegated(t: TestContext) {
-  const f = await unitFixture();
-  const { coordinator, a, b } = f;
-  t.onTestFinished(() => coordinator.close());
+/** holds the source turn open with a detached runner ready to register. */
+async function delegating(t: TestContext, dirtyMemory = false) {
+  const f = await (dirtyMemory ? fixture() : unitFixture());
+  t.onTestFinished(() => f.coordinator.close());
+
+  return launch(t, f, dirtyMemory);
+}
+
+async function launch(
+  t: TestContext,
+  f: Pick<Awaited<ReturnType<typeof unitFixture>>, 'coordinator' | 'a' | 'b'>,
+  dirtyMemory = false,
+) {
+  const { coordinator, a } = f;
   a.gate = new TurnGate();
-  const sending = coordinator.send('Delegate a review');
+
+  const sending = coordinator.send(
+    dirtyMemory ? 'remember-port' : 'Delegate a review',
+  );
+
   await a.gate.entered;
   const source = a.sessions[0]!;
   const owner = source.options.familiarOwner;
-  assert.ok(owner);
+  assert.ok(owner instanceof OwnedFamiliars);
 
+  return { ...f, source, sending, owner, ...(await runnerFor(t)) };
+}
+
+async function runnerFor(t: TestContext) {
   const runner = spawn(
     process.execPath,
     ['-e', 'setInterval(() => {}, 1 << 30)'],
@@ -35,28 +71,59 @@ async function delegated(t: TestContext) {
   const identity = await identifyProcess(runner.pid!);
   assert.ok(identity);
   t.onTestFinished(async () => void (await killRecorded(identity)));
-  const id = randomUUID();
+  const slot: FamiliarSlot = { run: randomUUID() };
 
-  const run = new FamiliarRun(
-    { kind: 'familiar-register', run: id, name: 'review', runtime: 'codex' },
-    (event) => owner.emit(event),
+  const action = {
+    kind: 'familiar-register',
+    run: slot.run,
+    name: 'review',
+    runtime: 'codex',
+    detached: true,
+    pid: identity.pid,
+    carrier: process.pid,
+  } as const;
+
+  return { identity, slot, action };
+}
+
+function admit(
+  f: Awaited<ReturnType<typeof launch>>,
+  action: FamiliarAction,
+  origin: Pick<ControlBinding, 'conversation' | 'activation'>,
+  carrier = true,
+) {
+  const { owner, identity, slot } = f;
+
+  return admitFamiliar(
+    slot,
+    false,
+    action,
+    (action) => {
+      const run = new FamiliarRun(action, (event) => owner.emit(event));
+      owner.own(run, identity, origin, carrier ? 'launch' : undefined);
+
+      return run;
+    },
+    () => {},
+  );
+}
+
+function register(f: Awaited<ReturnType<typeof launch>>) {
+  const { coordinator, b, owner, slot } = f;
+  const id = slot.run;
+  const published = owner.registration(id, Date.now() + 30000);
+
+  published(
+    admit(f, f.action, { conversation: 'origin', activation: 'origin' }),
   );
 
-  owner.own(
-    run,
-    identity,
-    { conversation: 'origin', activation: 'origin' },
-    'launch',
-  );
-
+  const run = slot.familiar;
+  assert.ok(run);
   let sequence = 0;
 
   return {
     ...f,
-    source,
-    sending,
     run,
-    identity,
     row: () =>
       coordinator.snapshot.subagents.find(
         (subagent) => subagent.id === run.subagent.id,
@@ -75,6 +142,122 @@ async function delegated(t: TestContext) {
     switched: () => coordinator.snapshot.conversation?.agent === 'b',
   };
 }
+
+async function delegated(t: TestContext) {
+  return register(await delegating(t));
+}
+
+test('a self-started run completes before an idle choice takes the familiar', async (t) => {
+  const f = await delegated(t);
+  const { coordinator, a, source } = f;
+  a.gate!.open();
+  await f.sending;
+  source.options.onEvent({ type: 'running', running: true });
+  const switching = coordinator.selectModel({ agent: 'b', id: 'b-model' });
+  await when(coordinator, () => !!coordinator.snapshot.pendingModel);
+  await settle();
+  assert.deepEqual(a.stops, []);
+  assert.equal(f.run.owner?.released, false);
+  source.options.onEvent({ type: 'running', running: false, run: 'completed' });
+  assert.ok(coordinator.snapshot.completedRun);
+  source.options.onEvent({ type: 'running', running: true });
+  await settle();
+  assert.equal(coordinator.snapshot.phase, 'idle');
+  assert.ok(coordinator.snapshot.pendingModel);
+  assert.deepEqual(a.stops, []);
+  source.options.onEvent({ type: 'running', running: false, run: 'completed' });
+  await within(switching, 'switch after native idle');
+  assert.equal(f.switched(), true);
+  assert.equal(f.row()?.status, 'running');
+});
+
+test('admitting a detached carrier wakes a waiting choice during the turn', async (t) => {
+  const f = await delegating(t);
+  const { coordinator, source, a } = f;
+
+  Object.defineProperty(source.session, 'switchBlocked', {
+    get: () => !f.slot.familiar?.owner,
+  });
+
+  const switching = coordinator.selectModel({ agent: 'b', id: 'b-model' });
+  await when(coordinator, () => !!coordinator.snapshot.pendingModel);
+  assert.deepEqual(a.stops, []);
+  const launched = register(f);
+  await within(switching, 'switch after admission');
+  await f.sending;
+  assert.equal((await a.gate!.result).status, 'interrupted');
+  assert.equal(launched.switched(), true);
+  assert.equal(launched.row()?.status, 'running');
+});
+
+test('a carrier admitted while another familiar blocks the choice cannot wake it later', async (t) => {
+  const f = await delegating(t);
+  const { coordinator, source, a } = f;
+  const worker = { id: 'other', name: 'other', kind: 'familiar' } as const;
+
+  source.options.onEvent({
+    type: 'subagent',
+    subagent: { ...worker, status: 'running' },
+  });
+
+  const switching = coordinator.selectModel({ agent: 'b', id: 'b-model' });
+  await when(coordinator, () => !!coordinator.snapshot.pendingModel);
+  const launched = register(f);
+
+  source.options.onEvent({
+    type: 'subagent',
+    subagent: { ...worker, status: 'completed' },
+  });
+
+  await settle();
+  assert.deepEqual(a.stops, []);
+  assert.ok(coordinator.snapshot.pendingModel);
+  a.gate!.open();
+  await f.sending;
+  launched.complete();
+  await within(switching, 'switch after both familiars finish');
+  assert.equal(launched.switched(), true);
+});
+
+for (const finished of [false, true])
+  test(`canceling in recovery keeps a ${finished ? 'finished' : 'running'} familiar after its source closes`, async (t) => {
+    const f = register(await delegating(t, true));
+    const { coordinator, a, source, run } = f;
+    const { session, options } = source;
+    const interrupt = session.interrupt.bind(session);
+
+    session.interrupt = async (stop) => {
+      session.interrupt = interrupt;
+      await interrupt(stop);
+      await session.close();
+      options.onEvent({ type: 'closed' });
+
+      if (finished) f.complete();
+
+      run.end('stopped');
+    };
+
+    const switching = coordinator.selectModel({ agent: 'b', id: 'b-model' });
+    await f.sending;
+    assert.equal(coordinator.snapshot.phase, 'recovery');
+    assert.equal(session.closed, true);
+    await coordinator.interrupt();
+    await switching;
+    assert.equal(f.switched(), false);
+    assert.equal(run.owner?.released, true);
+
+    if (!finished) {
+      assert.equal(f.row()?.status, 'running');
+      assert.equal(await runs(f.identity), true);
+      f.complete();
+    }
+
+    a.gate!.open();
+    await coordinator.recoverMemory('discard');
+    await coordinator.send('Continue');
+    assert.equal(f.reported(a.inputs), true);
+    assert.equal(JSON.stringify(a.inputs).split(report).length - 1, 1);
+  });
 
 test('a cross-runtime choice interrupts a turn whose familiar still runs, and the familiar reports to the destination', async (t) => {
   const f = await delegated(t);
@@ -563,4 +746,697 @@ test('a cross-runtime choice with no turn open applies while a familiar runs, an
   assert.equal(f.b.inputs.length, 0);
   f.complete();
   await when(coordinator, () => f.reported());
+});
+
+async function registering(t: TestContext) {
+  serveControlRequests();
+  const setup = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+  const client = await setup.start();
+  const f = await launch(t, client);
+  const { coordinator, a, source } = f;
+  const binding = client.coordination.familiarBinding();
+
+  Object.defineProperty(source.session, 'switchBlocked', {
+    get: () => !f.slot.familiar?.owner,
+  });
+
+  source.session.familiar = {
+    warningScope: () => source.options,
+    report: async (action) => admit(f, action, binding),
+  };
+
+  const switching = coordinator.selectModel({ agent: 'b', id: 'b-model' });
+  await when(coordinator, () => !!coordinator.snapshot.pendingModel);
+  const host = client.coordination['familiarHost'];
+
+  const mailbox = host as unknown as {
+    handle: (typeof host)['handle'];
+    reply: (typeof host)['reply'];
+  };
+
+  return {
+    f,
+    coordinator,
+    a,
+    source,
+    binding,
+    switching,
+    setup,
+    mailbox,
+    host,
+  };
+}
+
+for (const exit of ['before receipt', 'after receipt', 'no worker'] as const)
+  test(`overlapping carriers keep only eligible wakes (${exit})`, async (t) => {
+    const { f, a, coordinator, source, binding, mailbox, switching } =
+      await registering(t);
+
+    const second = { ...f, ...(await runnerFor(t)) };
+
+    source.session.familiar = {
+      report: async (action) =>
+        admit(action.run === f.action.run ? f : second, action, binding),
+    };
+
+    const worker = (status: 'running' | 'completed') =>
+      source.options.onEvent({
+        type: 'subagent',
+        subagent: { id: 'other', name: 'other', kind: 'familiar', status },
+      });
+
+    const reply = mailbox.reply.bind(mailbox);
+    const writes = vi.spyOn(mailbox, 'reply');
+
+    const hold = () => {
+      const gate = {
+        ready: Promise.withResolvers<void>(),
+        send: Promise.withResolvers<void>(),
+      };
+
+      writes.mockImplementationOnce(async (...args) => {
+        gate.ready.resolve();
+        await gate.send.promise;
+
+        return reply(...args);
+      });
+
+      return gate;
+    };
+
+    const first = hold();
+    const last = hold();
+    const validated = Promise.withResolvers<void>();
+
+    const one = callControl(
+      binding,
+      f.action,
+      Date.now() + 30000,
+      new AbortController().signal,
+      false,
+      () => {
+        if (exit === 'before receipt') worker('completed');
+
+        validated.resolve();
+      },
+    );
+
+    await within(first.ready.promise, 'first admission');
+
+    if (exit !== 'no worker') worker('running');
+
+    const two = callControl(binding, second.action);
+    await within(last.ready.promise, 'second admission');
+    first.send.resolve();
+    await within(validated.promise, 'first client receipt');
+    assert.equal((await one).kind, 'familiar-registered');
+
+    await within(
+      when(coordinator, () => !f.owner['registrations'].has(f.slot.run)),
+      'first acknowledgement',
+    );
+
+    if (exit === 'after receipt') worker('completed');
+
+    await settle();
+    assert.deepEqual(a.stops, []);
+    last.send.resolve();
+    assert.equal((await two).kind, 'familiar-registered');
+
+    await within(
+      when(coordinator, () => !f.owner.admitting),
+      'second acknowledgement',
+    );
+
+    await settle();
+
+    if (exit !== 'no worker') {
+      assert.deepEqual(a.stops, []);
+      assert.ok(coordinator.snapshot.pendingModel);
+      a.gate!.open();
+
+      for (const { slot } of [f, second])
+        slot.familiar!.report({
+          kind: 'familiar-update',
+          run: slot.run,
+          sequence: 0,
+          progress: { status: 'completed', report },
+        });
+    }
+
+    await within(switching, 'switch after overlapping carriers');
+    await f.sending;
+
+    assert.equal(
+      (await a.gate!.result).status,
+      exit === 'no worker' ? 'interrupted' : 'completed',
+    );
+  });
+
+test('a carrier reply read past the deadline cannot interrupt a turn', async (t) => {
+  const { f, a, source, binding, switching, mailbox, host } =
+    await registering(t);
+
+  const deadline = Date.now() + 30000;
+  const read = files.readFile;
+  const written = Promise.withResolvers<void>();
+  const probing = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const late = Promise.withResolvers<void>();
+  const stat = files.lstat;
+  const reply = mailbox.reply.bind(mailbox);
+
+  vi.spyOn(mailbox, 'reply').mockImplementationOnce(async (...args) => {
+    vi.useFakeTimers({
+      now: deadline - 1,
+      toFake: ['setTimeout', 'clearTimeout', 'Date'],
+    });
+
+    vi.spyOn(files, 'lstat').mockImplementation(
+      async (...args: Parameters<typeof files.lstat>) => {
+        if (!String(args[0]).startsWith(join(binding.directory, 'inbox')))
+          return stat(...args);
+
+        probing.resolve();
+        await release.promise;
+        late.resolve();
+
+        throw Object.assign(new Error('expired'), { code: 'ENOENT' });
+      },
+    );
+
+    await reply(...args);
+    written.resolve();
+  });
+
+  vi.spyOn(files, 'readFile').mockImplementation(
+    async (...args: Parameters<typeof files.readFile>) => {
+      if (String(args[0]).startsWith(join(binding.directory, 'replies'))) {
+        await written.promise;
+        const text = await read(...args);
+        vi.setSystemTime(deadline);
+
+        return text;
+      }
+
+      return read(...args);
+    },
+  );
+
+  try {
+    await assert.rejects(
+      callControl(binding, f.action, deadline, new AbortController().signal),
+      ControlTimeoutError,
+    );
+
+    await host.drain();
+    await within(probing.promise, 'receipt check');
+    await vi.advanceTimersByTimeAsync(1 + removalWindow);
+    assert.equal(f.owner.admitting, false);
+  } finally {
+    release.resolve();
+    vi.useRealTimers();
+  }
+
+  await within(late.promise, 'late receipt check');
+  await settle();
+  assert.equal(f.owner.unblockedCarriers, 0);
+  assert.equal(f.owner.registering, false);
+  assert.equal(f.owner.running, false);
+  assert.deepEqual(a.stops, []);
+  assert.equal(source.session.closed, false);
+
+  f.slot.familiar!.report({
+    kind: 'familiar-update',
+    run: f.slot.run,
+    sequence: 0,
+    progress: { status: 'failed', report: 'expired' },
+  });
+
+  a.gate!.open();
+  await f.sending;
+  await within(switching, 'turn completion after timeout');
+});
+
+test('a timely validation with delayed unlink still wakes a choice', async (t) => {
+  const { f, a, binding, switching, host } = await registering(t);
+  const deadline = Date.now() + 30000;
+  const now = vi.spyOn(Date, 'now');
+  const validated = Promise.withResolvers<void>();
+  const unlink = Promise.withResolvers<void>();
+  const remove = files.rm;
+
+  vi.spyOn(files, 'rm').mockImplementation(async (...args) => {
+    if (String(args[0]).startsWith(join(binding.directory, 'inbox')))
+      await unlink.promise;
+
+    return remove(...args);
+  });
+
+  const registration = callControl(
+    binding,
+    f.action,
+    deadline,
+    new AbortController().signal,
+    false,
+    validated.resolve,
+  );
+
+  try {
+    await within(validated.promise, 'client validation');
+    await host.drain();
+    now.mockReturnValue(deadline + 1);
+    await settle();
+    assert.deepEqual(a.stops, []);
+    assert.equal(f.owner.registering, true);
+    unlink.resolve();
+
+    await within(
+      when(f.coordinator, () => !f.owner.admitting),
+      'receipt after delayed unlink',
+    );
+  } finally {
+    unlink.resolve();
+    now.mockRestore();
+  }
+
+  assert.equal((await registration).kind, 'familiar-registered');
+  await within(switching, 'accepted reply');
+  await f.sending;
+  assert.equal((await a.gate!.result).status, 'interrupted');
+});
+
+async function holdLookup({
+  setup,
+  source,
+}: Pick<Awaited<ReturnType<typeof registering>>, 'setup' | 'source'>) {
+  const sibling = join(setup.root, 'B');
+  const looking = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const locate = setup.memory.projectLocation.bind(setup.memory);
+  const root = await locate(source.options.cwd);
+
+  vi.spyOn(setup.memory, 'projectLocation').mockImplementation(
+    async (cwd, signal) => {
+      if (cwd === source.options.cwd) return root;
+
+      if (cwd !== sibling) return locate(cwd, signal);
+
+      looking.resolve();
+      await release.promise;
+
+      return { ...root, cwd };
+    },
+  );
+
+  return { sibling, looking, release };
+}
+
+test('a waiting choice lets the carrier finish its warning lookup and publish the reply before interrupting', async (t) => {
+  const { f, coordinator, a, source, binding, switching, setup, mailbox } =
+    await registering(t);
+
+  const { sibling, looking, release } = await holdLookup({ setup, source });
+  const writing = Promise.withResolvers<void>();
+  const publish = Promise.withResolvers<void>();
+  const replyTo = mailbox.reply.bind(mailbox);
+
+  vi.spyOn(mailbox, 'reply').mockImplementation(async (...args) => {
+    writing.resolve();
+    await publish.promise;
+    await replyTo(...args);
+  });
+
+  const registration = callControl(binding, {
+    ...f.action,
+    warningScope: true,
+    warningCwd: sibling,
+  });
+
+  try {
+    await within(looking.promise, 'sibling lookup');
+    await settle();
+    assert.deepEqual(a.stops, []);
+    assert.equal(f.slot.familiar?.owner?.released, false);
+  } finally {
+    release.resolve();
+  }
+
+  try {
+    await within(writing.promise, 'registration reply write');
+    await settle();
+    assert.deepEqual(a.stops, []);
+    assert.equal(f.slot.familiar?.owner?.released, false);
+  } finally {
+    publish.resolve();
+  }
+
+  const reply = await registration;
+  assert.equal(reply.kind, 'familiar-registered');
+  assert.equal(reply.owned, true);
+  assert.equal(reply.warnings?.cwd, sibling);
+  await within(switching, 'switch after the reply');
+  await f.sending;
+  assert.equal(coordinator.snapshot.conversation?.agent, 'b');
+  assert.equal(f.slot.familiar?.owner?.released, true);
+  assert.equal(await runs(f.identity), true);
+});
+
+test('a successful registration dropped at expiry cannot interrupt a turn', async (t) => {
+  const { f, a, source, binding, switching, mailbox, host } =
+    await registering(t);
+
+  const dispatch = mailbox.handle;
+  const now = vi.spyOn(Date, 'now');
+  const writes = vi.spyOn(mailbox, 'reply');
+  let owned = false;
+
+  vi.spyOn(mailbox, 'handle').mockImplementation(async (...args) => {
+    const result = await dispatch(...args);
+    owned = result.kind === 'familiar-registered' && !!result.owned;
+    now.mockReturnValue(args[0].deadline);
+
+    return result;
+  });
+
+  try {
+    await assert.rejects(callControl(binding, f.action), ControlTimeoutError);
+    await host.drain();
+  } finally {
+    now.mockRestore();
+  }
+
+  await settle();
+  assert.equal(owned, true);
+  assert.equal(writes.mock.calls.length, 0);
+  assert.equal(f.owner.registering, false);
+  assert.equal(f.owner.admitting, false);
+  assert.equal(f.owner.running, false);
+  assert.deepEqual(a.stops, []);
+  assert.equal(source.session.closed, false);
+  assert.equal(f.slot.familiar?.owner?.released, false);
+
+  f.slot.familiar!.report({
+    kind: 'familiar-update',
+    run: f.slot.run,
+    sequence: 0,
+    progress: { status: 'failed', report: 'expired' },
+  });
+
+  a.gate!.open();
+  await f.sending;
+  await within(switching, 'switch on turn completion');
+});
+
+async function savingHandoff(t: TestContext) {
+  serveControlRequests();
+  const setup = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+  const client = await setup.start();
+  const f = register(await launch(t, client));
+  const { coordinator, a, source } = f;
+  const { coordination } = client;
+  const { onEvent } = source.options;
+  a.gate!.open();
+  await f.sending;
+  const binding = coordination.familiarBinding();
+  const worker = { id: 'other', name: 'other', kind: 'familiar' } as const;
+  onEvent({ type: 'subagent', subagent: { ...worker, status: 'running' } });
+  const switching = coordinator.selectModel({ agent: 'b', id: 'b-model' });
+  await when(coordinator, () => !!coordinator.snapshot.pendingModel);
+
+  const internal = coordinator as unknown as {
+    save(): Promise<void>;
+
+    current(): { handoff?: unknown };
+  };
+
+  const save = internal.save;
+  const saving = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+
+  vi.spyOn(internal, 'save').mockImplementation(async () => {
+    if (
+      internal.current().handoff &&
+      coordinator.snapshot.phase === 'switching'
+    ) {
+      saving.resolve();
+      await resume.promise;
+    }
+
+    await save();
+  });
+
+  onEvent({ type: 'subagent', subagent: { ...worker, status: 'completed' } });
+  await within(saving.promise, 'handoff save');
+
+  return {
+    f,
+    source,
+    coordination,
+    binding,
+    switching,
+    onEvent,
+    resume,
+    setup,
+  };
+}
+
+test('an idle choice reopens admission for a native run started during quiesce', async (t) => {
+  const { f, source, coordination, binding, switching, onEvent, resume } =
+    await savingHandoff(t);
+
+  const worker = { ...f, ...(await runnerFor(t)) };
+  const reviewer: FamiliarSlot = { run: randomUUID() };
+
+  source.session.familiar = {
+    report: async (action, _deadline, scope) =>
+      action.run === reviewer.run
+        ? admitFamiliar(
+            reviewer,
+            false,
+            action,
+            (request) => new FamiliarRun(request, onEvent, undefined, scope),
+            () => {},
+          )
+        : admit(worker, action, binding),
+  };
+
+  const restored = Promise.withResolvers<void>();
+  const reopen = SwitchWork.prototype.openAdmission;
+
+  vi.spyOn(SwitchWork.prototype, 'openAdmission').mockImplementationOnce(
+    function (this: SwitchWork) {
+      reopen.call(this);
+      restored.resolve();
+    },
+  );
+
+  const draining = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const tasks = coordination['host'];
+  const drain = tasks.drain.bind(tasks);
+
+  vi.spyOn(tasks, 'drain').mockImplementationOnce(async () => {
+    draining.resolve();
+    await release.promise;
+    await drain();
+  });
+
+  resume.resolve();
+  await within(draining.promise, 'task drain');
+  onEvent({ type: 'running', running: true });
+
+  try {
+    const reply = await callControl(binding, worker.action);
+    assert.equal(reply.kind, 'familiar-registered');
+    assert.equal(reply.owned, true);
+
+    const registration = await callControl(binding, {
+      kind: 'familiar-register',
+      run: reviewer.run,
+      runtime: 'claude',
+      name: 'plan reviewer',
+      planReview: true,
+      reviewInputs: {
+        plan: join(source.options.cwd, 'plan'),
+        brief: join(source.options.cwd, 'brief'),
+      },
+    });
+
+    assert.equal(registration.kind, 'familiar-registered');
+
+    const reviewDigests = {
+      planSha256: 'a'.repeat(64),
+      briefSha256: 'b'.repeat(64),
+    };
+
+    const update = await callControl(binding, {
+      kind: 'familiar-update',
+      run: reviewer.run,
+      sequence: 0,
+      progress: { status: 'running', reviewDigests },
+    });
+
+    assert.equal(update.kind, 'familiar-updated');
+    assert.deepEqual(reviewer.familiar?.subagent.reviewDigests, reviewDigests);
+    assert.throws(() => coordination.commandPrefixes(), /no longer current/);
+  } finally {
+    release.resolve();
+  }
+
+  await within(restored.promise, 'admission restored');
+  assert.equal(source.session.closed, false);
+  assert.deepEqual(coordination.familiarBinding(), binding);
+  assert.equal(f.run.owner?.released, true);
+  onEvent({ type: 'running', running: false, run: 'completed' });
+
+  worker.slot.familiar!.report({
+    kind: 'familiar-update',
+    run: worker.slot.run,
+    sequence: 0,
+    progress: { status: 'completed', report },
+  });
+
+  reviewer.familiar!.report({
+    kind: 'familiar-update',
+    run: reviewer.run,
+    sequence: 1,
+    progress: { status: 'failed', report: 'stopped' },
+  });
+
+  await within(switching, 'switch after new run');
+  assert.equal(f.switched(), true);
+  assert.equal(f.row()?.status, 'running');
+});
+
+for (const mode of ['native run', 'carrier poll', 'mixed command'] as const)
+  test(`a handoff save keeps admission open for a new ${mode}`, async (t) => {
+    const {
+      f,
+      source,
+      coordination,
+      binding,
+      switching,
+      onEvent,
+      resume,
+      setup,
+    } = await savingHandoff(t);
+
+    const worker = { ...f, ...(await runnerFor(t)) };
+    const { sibling, looking, release } = await holdLookup({ setup, source });
+    const inspected = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<void>();
+    const checked = Promise.withResolvers<void>();
+    const drain = SwitchWork.prototype.drainPending;
+
+    vi.spyOn(SwitchWork.prototype, 'drainPending').mockImplementation(function (
+      this: SwitchWork,
+      ...args
+    ) {
+      checked.resolve();
+
+      return drain.apply(this, args);
+    });
+
+    const quiesce = vi.spyOn(coordination, 'quiesce');
+    let first = true;
+
+    source.session.familiar = {
+      warningScope: () => source.options,
+      report: async (action) => {
+        if (first && mode !== 'native run') {
+          first = false;
+          inspected.resolve();
+          await pending.promise;
+
+          return { kind: 'familiar-pending' };
+        }
+
+        return admit(worker, action, binding, mode !== 'mixed command');
+      },
+    };
+
+    const deadline = Date.now() + 30000;
+
+    const poll = () =>
+      callControl(
+        binding,
+        { ...worker.action, warningScope: true, warningCwd: sibling },
+        deadline,
+      );
+
+    onEvent({ type: 'running', running: true });
+    const initial = poll();
+
+    try {
+      if (mode === 'native run')
+        await within(looking.promise, 'held warning lookup');
+      else {
+        await within(inspected.promise, 'adapter inspection');
+        onEvent({ type: 'running', running: false, run: 'completed' });
+      }
+
+      resume.resolve();
+      await within(checked.promise, 'switch drain check');
+      assert.equal(quiesce.mock.calls.length, 0);
+
+      if (mode !== 'native run') {
+        pending.resolve();
+        assert.equal((await initial).kind, 'familiar-pending');
+        await settle();
+        assert.equal(quiesce.mock.calls.length, 0);
+      }
+
+      const registration = mode === 'native run' ? initial : poll();
+      await within(looking.promise, 'sibling warning lookup');
+      assert.equal(source.session.closed, false);
+      assert.equal(quiesce.mock.calls.length, 0);
+      release.resolve();
+      const reply = await registration;
+      assert.equal(reply.kind, 'familiar-registered');
+      assert.equal(reply.owned, true);
+      assert.equal(reply.warnings?.cwd, sibling);
+      assert.equal(source.session.closed, false);
+      assert.equal(await runs(worker.identity), true);
+      assert.equal(worker.slot.familiar?.owner?.released, false);
+
+      if (mode === 'native run') {
+        await settle();
+        assert.equal(quiesce.mock.calls.length, 0);
+        onEvent({ type: 'running', running: false, run: 'completed' });
+      }
+
+      worker.slot.familiar!.report({
+        kind: 'familiar-update',
+        run: worker.slot.run,
+        sequence: 0,
+        progress: { status: 'completed', report },
+      });
+
+      await within(switching, 'switch after new familiar');
+      assert.equal(f.switched(), true);
+      assert.equal(f.row()?.status, 'running');
+    } finally {
+      pending.resolve();
+      release.resolve();
+    }
+  });
+
+test('a detached registration with no further poll releases admission at its deadline', async (t) => {
+  const f = await delegating(t);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+
+  try {
+    const publish = f.owner.registration(f.slot.run, Date.now() + 100);
+    publish({ kind: 'familiar-pending' });
+    vi.advanceTimersByTime(99);
+    assert.equal(f.owner.admitting, true);
+    vi.advanceTimersByTime(1);
+    assert.equal(f.owner.admitting, false);
+  } finally {
+    vi.useRealTimers();
+  }
+
+  f.a.gate!.open();
+  await f.sending;
 });

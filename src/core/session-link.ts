@@ -312,21 +312,23 @@ export class SessionLink {
     (...worker) => this.trackWorker(...worker),
     (...report) => this.host.familiarReport(...report),
     (error) => this.host.notice(errorMessage(error), { warning: true }),
+    () => this.canInterrupt(),
+    () => this.host.publish({}),
   );
 
   /** whether a session's close leaves the familiar's row alone: Witch launched it, or took it for a runtime switch. */
   private readonly keepsFamiliar = (id: string) =>
     this.ownsFamiliar(id) || this.ownedFamiliars.released(id);
 
-  /**
-   * holds the familiars Witch owns for a runtime switch attempt, before its interrupt, so one that finishes while the
-   * source settles is not lost with it. the returned function ends the attempt with `release`: a source that is still
-   * connected gets back the familiars it still carries.
-   */
   handingOff(release: () => void): () => void {
+    const source = this.connected;
     this.ownedFamiliars.release();
 
     return () => {
+      // Claude can close on the interrupt receipt before a canceled switch reaches disconnect
+      if (source?.closed && this.connected === source)
+        this.ownedFamiliars.take();
+
       this.ownedFamiliars.reclaim();
       release();
     };
@@ -566,32 +568,6 @@ export class SessionLink {
     );
   }
 
-  /** a brew can register a familiar or owe its exit until admission closes, even unlisted; a held carrier owes none, and the summary turn's familiars are the switch's to interrupt. */
-  private drainPending(): boolean {
-    const { backgroundCommands, subagents, exitingFamiliars } =
-      this.host.snapshot();
-
-    const owed = ({ awaitingExit, carrier, familiars }: BackgroundCommand) =>
-      awaitingExit && !(carrier && familiars?.every(this.keepsFamiliar));
-
-    const carried = new Set(
-      backgroundCommands.flatMap((command) => command.familiars ?? []),
-    );
-
-    return (
-      (!!this.connected &&
-        !this.connected.closed &&
-        (this.connected.switchBlocked || backgroundCommands.some(owed))) ||
-      subagents.some(
-        (item) =>
-          (carried.has(item.id) || this.ownedFamiliars.owns(item.id)) &&
-          (item.status === 'running' || !!exitingFamiliars?.has(item.id)) &&
-          !(item.planReview && item.reviewDigests) &&
-          !this.keepsFamiliar(item.id),
-      )
-    );
-  }
-
   async switchRuntime(
     active: boolean,
     move: (active: boolean, stops?: () => boolean) => Promise<void>,
@@ -724,35 +700,54 @@ export class SessionLink {
     if (scope) await workspace.prepare(scope);
     else scope = await workspace.scope(conversation.cwd);
 
-    let restoreAdmission;
+    let finishDrain;
 
     if (admission === 'opening') {
       if (this.host.cancelled()) return;
     } else {
-      if (!admission()) return;
+      const stopped = () => this.host.closed() || this.host.cancelled();
+
+      const pending = (drained: boolean) =>
+        this.switching?.drainPending(
+          this.ownedFamiliars,
+          this.keepsFamiliar,
+          drained,
+        ) ?? false;
+
+      let drained = false;
 
       for (;;) {
+        if (!admission()) return;
+
+        if (pending(drained)) {
+          await waitWhile(
+            this.host.subscribe,
+            () => !stopped() && pending(drained),
+          );
+
+          if (stopped()) return;
+
+          continue;
+        }
+
         this.switching?.closeAdmission();
-        restoreAdmission = await this.coordination?.quiesce();
+        finishDrain = await this.coordination?.quiesce(!!this.switching);
 
         if (!admission()) {
-          restoreAdmission?.();
+          finishDrain?.();
 
           return;
         }
 
-        if (!this.switching || !this.drainPending()) break;
+        if (!pending(true)) {
+          if (this.switching) finishDrain?.('disconnect');
 
-        restoreAdmission?.();
-        this.switching.openAdmission();
-        const stopped = () => this.host.closed() || this.host.cancelled();
+          break;
+        }
 
-        await waitWhile(
-          this.host.subscribe,
-          () => !stopped() && this.drainPending(),
-        );
-
-        if (stopped() || !admission()) return;
+        finishDrain?.();
+        this.switching?.openAdmission();
+        drained = true;
       }
     }
 
@@ -760,7 +755,7 @@ export class SessionLink {
     await this.disconnect({
       keepActivation: !this.connected,
       keepQuestions: true,
-      quiesced: !!restoreAdmission,
+      quiesced: !!finishDrain,
       handoff: !!selection && agent !== conversation.agent,
     });
 

@@ -21,7 +21,7 @@ import type {
   UserResponse,
 } from '../agents/types.js';
 import { errorMessage } from '../errors.js';
-import type { ControlBinding } from '../persistence/control.js';
+import type { ControlBinding, ControlOutcome } from '../persistence/control.js';
 import { checkDeadline } from '../persistence/coordination.js';
 import {
   processesWithEnvironment,
@@ -66,6 +66,9 @@ interface Owned {
   endRow?: string;
   /** the native tool call of the command that did nothing but launch the run, whose output is the wrapper's alone. */
   tool?: string;
+  /** set while the carrier's registration still needs its reply, with eligibility at slot admission. */
+  wakeOnReply?: boolean;
+  registrationFailed?: true;
 }
 
 interface Inspection {
@@ -142,8 +145,13 @@ export class OwnedFamiliars implements FamiliarOwner {
   /** each registering run's inspection, so its repeated polls start only one. */
   private readonly inspections = new Map<string, Inspection>();
   private readonly owned = new Map<string, Owned>();
+  private readonly registrations = new Map<
+    string,
+    NodeJS.Timeout | undefined
+  >();
   /** the runtime switch attempts holding the released runs, since a replaced attempt ends after its replacement began. */
   private holds = 0;
+  unblockedCarriers = 0;
 
   constructor(
     /** undefined while no connected session can launch a familiar. */
@@ -172,11 +180,68 @@ export class OwnedFamiliars implements FamiliarOwner {
       signal: AbortSignal,
     ) => Promise<void>,
     private readonly failed: (error: unknown) => void,
+    private readonly canInterrupt?: () => boolean,
+    private readonly registrationSettled?: () => void,
   ) {}
+
+  get admitting(): boolean {
+    return this.registrations.size > 0;
+  }
+
+  /** a detached wrapper retries pending replies with the same deadline. keep admission open between polls. */
+  registration(run: string, deadline: number) {
+    clearTimeout(this.registrations.get(run));
+    this.registrations.set(run, undefined);
+
+    return (outcome: ControlOutcome | undefined) => {
+      if (outcome?.kind === 'familiar-pending') {
+        const timer = setTimeout(
+          () => this.registered(run, false),
+          deadline - Date.now(),
+        );
+
+        this.registrations.set(run, timer.unref());
+
+        return;
+      }
+
+      this.registered(
+        run,
+        outcome?.kind === 'familiar-registered' && !!outcome.owned,
+      );
+    };
+  }
+
+  get registering(): boolean {
+    return [...this.owned.values()].some(
+      (item) => item.wakeOnReply !== undefined && !item.closed && running(item),
+    );
+  }
+
+  /** a worker can start and finish before the host sees the wrapper's acknowledgement. */
+  cancelCarrierWakes(): void {
+    for (const item of this.owned.values())
+      if (item.wakeOnReply) item.wakeOnReply = false;
+  }
+
+  private registered(run: string, accepted: boolean): void {
+    this.registrations.delete(run);
+    const item = this.owned.get(run);
+
+    if (item?.wakeOnReply !== undefined) {
+      if (!accepted) item.registrationFailed = true;
+      else if (item.wakeOnReply && !item.closed && running(item))
+        this.unblockedCarriers++;
+
+      delete item.wakeOnReply;
+    }
+
+    this.registrationSettled?.();
+  }
 
   get running(): boolean {
     return [...this.owned.values()].some(
-      (owned) => !owned.closed && running(owned),
+      (owned) => !owned.closed && !owned.registrationFailed && running(owned),
     );
   }
 
@@ -270,6 +335,9 @@ export class OwnedFamiliars implements FamiliarOwner {
     };
 
     run.owner = {
+      carrierRegistered: () => {
+        if (tool !== undefined) owned.wakeOnReply = !!this.canInterrupt?.();
+      },
       get released() {
         return !!owned.released;
       },
@@ -654,6 +722,10 @@ export class OwnedFamiliars implements FamiliarOwner {
   /** stops every owned runner and drops the reports not yet delivered, for a conversation that is closing, clearing or changing. */
   async close(deadline: number): Promise<void> {
     this.inspections.clear();
+
+    for (const timer of this.registrations.values()) clearTimeout(timer);
+
+    this.registrations.clear();
     const all = [...this.owned.values()];
 
     for (const owned of all) {
