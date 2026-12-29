@@ -7,12 +7,12 @@ import {
   readdir,
   realpath,
   rm,
+  rmdir,
   stat,
   symlink,
   writeFile,
 } from 'node:fs/promises';
 import { basename, dirname, join, relative } from 'node:path';
-import { StringDecoder } from 'node:string_decoder';
 import type { Readable } from 'node:stream';
 import { gone, unlessGone } from '../../persistence/json.js';
 import {
@@ -279,24 +279,21 @@ const reachable = <T>(read: Promise<T>) =>
     throw error;
   });
 
-const identity = async (path: string) => {
+const identity = async (path: string | Buffer) => {
   const found = await reachable(stat(path, { bigint: true }));
 
   return found && `${found.dev}:${found.ino}`;
 };
 
-/** Git's LF-delimited records; `readline` also splits at U+2028 and U+2029, which refnames may hold. */
+/** latin1 keeps one character per byte, including refnames that aren't UTF-8. */
 async function* records(output: Readable) {
-  const decoder = new StringDecoder('utf8');
   let rest = '';
 
   for await (const chunk of output) {
-    const lines = (rest + decoder.write(chunk as Buffer)).split('\n');
+    const lines = (rest + (chunk as Buffer).toString('latin1')).split('\n');
     rest = lines.pop()!;
     yield* lines;
   }
-
-  rest += decoder.end();
 
   if (rest) yield rest;
 }
@@ -312,7 +309,7 @@ const reflogMark = async (path: string, entry: BigIntStats | undefined) =>
   `${mark(entry)}|${entry?.isSymbolicLink() ? mark(await reachable(stat(path, { bigint: true }))) : ''}`;
 
 /**
- * `owner` is the branch whose loose reflog is the directory entry Git unlinks for `ref`, through a case-insensitive name
+ * `owner` is the ref whose loose reflog is the directory entry Git unlinks for `ref`, through a case-insensitive name
  * or a symlinked parent. separate hard links to that entry's inode keep their own entries, so they don't count.
  * `unchanged` reads the entry again, so a sibling created after the scan read it still keeps the branch.
  */
@@ -320,7 +317,8 @@ async function sharedReflog(
   git: Git,
   ref: string,
 ): Promise<{ owner?: string; unchanged: () => Promise<boolean> }> {
-  const logs = join(await commonDirectory(git), 'logs');
+  const gitDirectory = await commonDirectory(git);
+  const logs = join(gitDirectory, 'logs');
   const path = join(logs, ref);
   const look = async () => reachable(lstat(path, { bigint: true }));
   const entry = await look();
@@ -334,33 +332,51 @@ async function sharedReflog(
   // firmlinks give one directory two canonical paths, so parents compare by identity
   const parent = await identity(dirname(path));
   const parents = new Map<string, Promise<string | undefined>>();
-  let listed: Promise<Set<string> | undefined> | undefined;
+  const target = Buffer.from(ref).toString('latin1');
+  const common = Buffer.from(logs + '/');
+  let local: typeof common | undefined;
 
-  /** whether `other` is a separate hard link. when that can't be settled, the entry counts as shared. */
-  const separate = async (other: string) => {
+  /** compare names on the parent volume without following either hard-linked symlink. */
+  const separate = async (other: Buffer) => {
     if (entry.nlink === 1n) return false;
 
-    // macOS `realpath` returns the stored spelling, so a case alias resolves to the same path
     if (!entry.isSymbolicLink()) {
       const [mine, theirs] = await Promise.all(
-        [path, other].map((link) => reachable(realpath(link))),
+        [path, other].map((link) =>
+          reachable(realpath(link, { encoding: 'buffer' })),
+        ),
       );
 
-      return !!mine && !!theirs && mine !== theirs;
+      return !!mine && !!theirs && !mine.equals(theirs);
     }
 
-    // a symlink's stored name can only be read from its directory
-    listed ??= reachable(readdir(dirname(path))).then(
-      (names) => names && new Set(names),
-    );
+    // keep the probe prefix shorter than logs/refs/heads/ when the log shares Git's volume.
+    const root =
+      (await stat(gitDirectory, { bigint: true })).dev === entry.dev
+        ? gitDirectory
+        : dirname(path);
 
-    const names = await listed;
-    const [mine, theirs] = [basename(path), basename(other)];
+    const probe = await mkdtemp(join(root, '.witch-'));
+    const mine = join(probe, basename(path));
 
-    return !!names && mine !== theirs && names.has(mine) && names.has(theirs);
+    try {
+      await mkdir(mine);
+
+      try {
+        const leaf = other.subarray(other.lastIndexOf('/'));
+
+        return !(await unlessGone(
+          lstat(Buffer.concat([Buffer.from(probe), leaf])),
+        ));
+      } finally {
+        await rmdir(mine);
+      }
+    } finally {
+      await rmdir(probe);
+    }
   };
 
-  const args = ['for-each-ref', '--format=%(refname)', 'refs/heads/'];
+  const args = ['for-each-ref', '--format=%(refname)'];
 
   const read = streamCommand('git', args, {
     cwd: git.cwd,
@@ -372,15 +388,27 @@ async function sharedReflog(
   read.input.end();
 
   try {
-    for await (const head of records(read.output)) {
-      if (head === ref) continue;
+    for await (const candidate of records(read.output)) {
+      if (candidate === target) continue;
 
-      const other = join(logs, head);
-      const directory = dirname(other);
+      let root = common;
 
-      if (!parents.has(directory)) parents.set(directory, identity(directory));
+      if (/^refs\/(?:bisect|rewritten|worktree)\//.test(candidate)) {
+        local ??= Buffer.from(
+          join(await git('rev-parse', '--absolute-git-dir'), 'logs') + '/',
+        );
 
-      if ((await parents.get(directory)) !== parent) continue;
+        root = local;
+      }
+
+      const name = Buffer.from(candidate, 'latin1');
+      const other = Buffer.concat([root, name]);
+      const directory = other.subarray(0, other.lastIndexOf('/'));
+      const key = directory.toString('latin1');
+
+      if (!parents.has(key)) parents.set(key, identity(directory));
+
+      if ((await parents.get(key)) !== parent) continue;
 
       const found = await reachable(lstat(other, { bigint: true }));
 
@@ -389,7 +417,7 @@ async function sharedReflog(
         found.ino === entry.ino &&
         !(await separate(other))
       )
-        return { owner: head, unchanged };
+        return { owner: name.toString(), unchanged };
     }
 
     await read.finished;
