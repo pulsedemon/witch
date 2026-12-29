@@ -62,6 +62,7 @@ const inspected = new Set([
   'XDG_DATA_HOME',
   'OPENROUTER_API_KEY',
   'OPENCODE_CONFIG_CONTENT',
+  'WITCH_FAMILIAR_RUN',
 ]);
 
 writeFileSync(

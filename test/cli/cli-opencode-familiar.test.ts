@@ -103,6 +103,13 @@ test('an opencode familiar runs its prompt on a read-only agent at the routed mo
   });
 });
 
+test('the opencode server inherits WITCH_FAMILIAR_RUN from its wrapper', async () => {
+  const run = randomUUID();
+  const f = await fixture({ env: { WITCH_FAMILIAR_RUN: run } });
+  assert.equal(await f.closed, 0, f.output());
+  assert.equal((await f.launch()).env.WITCH_FAMILIAR_RUN, run);
+});
+
 test('a local familiar uses the model defaults without a key or effort', async () => {
   // no stored key, which a local launch never reads
   const f = await fixture({ local: true, mode: 'no-key' });
