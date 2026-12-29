@@ -1237,6 +1237,19 @@ export class CodexSession implements AgentSession {
         const result = completionResult(turn);
         const [status, text, id] = result;
 
+        if (
+          status === 'completed' &&
+          id &&
+          this.turn?.requireFinalAnswer &&
+          data.threadId === this.info.id
+        ) {
+          try {
+            this.turn.messagesFor(id)?.confirmAnswer(turn);
+          } catch (error) {
+            this.malformedNotice('turn/completed', errorMessage(error));
+          }
+        }
+
         if (status === 'failed' && text && id && !review)
           this.errors.report(id, text);
 
@@ -1300,8 +1313,9 @@ export class CodexSession implements AgentSession {
   ): void {
     const { text } = item;
     const turn = this.turn;
+    const correction = turn?.requireFinalAnswer;
 
-    if (completed && this.options.reviewControlDirectory) {
+    if (completed && (this.options.reviewControlDirectory || correction)) {
       const message = readReviewMessage(item, id, data);
 
       if (!message) {
@@ -1315,11 +1329,12 @@ export class CodexSession implements AgentSession {
 
       if (
         message.threadId !== this.info.id ||
-        (turn?.id && turn.id !== message.turnId)
+        (turn?.resultId && turn.resultId !== message.turnId)
       )
         return;
 
-      if (turn) recordReviewAnswer(turn, message);
+      if (correction) turn.messagesFor(message.turnId)?.recordAnswer(message);
+      else if (turn) recordReviewAnswer(turn, message);
       else if (this.reviewed?.id === message.turnId)
         checkLateReviewAnswer(this.reviewed, message);
     }
@@ -1456,6 +1471,7 @@ export class CodexSession implements AgentSession {
         ended === turn.id
       ) {
         const next = this.beginTurn();
+        next.requireFinalAnswer = turn.requireFinalAnswer;
         turn.continuation = next;
         this.steerGeneration++;
 

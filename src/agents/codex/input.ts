@@ -10,7 +10,9 @@ import { z } from 'zod';
 import { object } from './config.js';
 import { readTurnStart, turnErrorCodes } from './items.js';
 import {
+  recordReviewAnswer,
   recordReviewStart,
+  reviewCompletes,
   reviewTurnResult,
   reviewDispatchDeadline,
   type ReviewTurn,
@@ -24,6 +26,28 @@ import type {
   TurnResult,
 } from '../types.js';
 import { RpcResponseError, type JsonRpc } from './json-rpc.js';
+
+class Messages extends TurnText {
+  private correction?: ReviewTurn & { id: string };
+  completedAnswer = '';
+
+  recordAnswer(message: Parameters<typeof recordReviewAnswer>[1]): void {
+    const correction = (this.correction ??= {
+      id: message.turnId,
+      reviewAnswers: new Map(),
+    });
+
+    recordReviewAnswer(correction, message);
+  }
+
+  confirmAnswer(turn: Record<string, unknown>): void {
+    const { correction } = this;
+
+    if (correction && reviewCompletes(correction, turn))
+      this.completedAnswer =
+        correction.reviewAnswers?.get(correction.id)?.text ?? '';
+  }
+}
 
 export interface Turn extends ReviewTurn {
   placement: Placement;
@@ -43,8 +67,9 @@ export interface Turn extends ReviewTurn {
 
   deferCompletion(id: string, finish: () => void): boolean;
 
-  readonly messages: TurnText;
-  messagesFor(turnId: unknown): TurnText | undefined;
+  readonly messages: Messages;
+  messagesFor(turnId: unknown): Messages | undefined;
+  requireFinalAnswer?: true;
   interrupted: boolean;
   /** the `turn/interrupt` request in flight, which a user's stop and Witch's own share. */
   interruptRequest?: Promise<void>;
@@ -74,8 +99,8 @@ export function createTurn(
   onBind?: () => void,
 ): Turn {
   // notifications can precede the dispatch reply that identifies this turn
-  const pending = new Map<string, TurnText>();
-  const messages = new TurnText();
+  const pending = new Map<string, Messages>();
+  const messages = new Messages();
   const completions = new Map<string, () => void>();
   let repliedId: string | undefined;
 
@@ -144,7 +169,7 @@ export function createTurn(
       if (this.resultId)
         return this.resultId === turnId ? this.messages : undefined;
 
-      if (!pending.has(turnId)) pending.set(turnId, new TurnText());
+      if (!pending.has(turnId)) pending.set(turnId, new Messages());
 
       return pending.get(turnId);
     },
@@ -258,6 +283,8 @@ export async function sendInput(
   const receipt: Pick<TurnResult, 'familiarReportDelivery' | 'contextUnread'> =
     pendingReportReceipt(options.familiarReports);
 
+  turn.requireFinalAnswer = options.requireFinalAnswer;
+
   if (!review && !answer && options.recoverCompaction) {
     turn.recover = options.recoverCompaction;
     turn.pendingInput = randomUUID();
@@ -348,6 +375,9 @@ export async function sendInput(
 
   return {
     ...result,
+    ...(options.requireFinalAnswer && {
+      final: (turn.continuation ?? turn).messages.completedAnswer,
+    }),
     ...(!turn.submitted && { inputUnsent: true }),
     ...receipt,
   };

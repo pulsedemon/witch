@@ -45,7 +45,7 @@ export interface ReviewContinuation {
   mergeReview?: { published: string; head: string };
 }
 
-export interface ReviewReport {
+export interface ReviewReport extends Pick<SendOptions, 'requireFinalAnswer'> {
   /** untrusted review text sent through the familiar-report channel. */
   text: string;
   check?: () => Promise<boolean>;
@@ -57,15 +57,19 @@ export interface ReviewReport {
 }
 
 export function reviewInput(
-  { text, handoff, check }: ReviewReport,
+  { text, handoff, check, requireFinalAnswer }: ReviewReport,
   checked: () => Promise<boolean>,
 ): Pick<
   SendOptions,
-  'familiarReports' | 'reportsAfterPlacement' | 'canInjectContext'
+  | 'familiarReports'
+  | 'reportsAfterPlacement'
+  | 'canInjectContext'
+  | 'requireFinalAnswer'
 > {
   const ready = handoff ? checked : check;
 
   return {
+    ...(requireFinalAnswer && { requireFinalAnswer }),
     ...(ready && { canInjectContext: ready }),
     ...(check && { reportsAfterPlacement: true }),
     familiarReports: ready

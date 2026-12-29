@@ -731,6 +731,7 @@ function located({ file, line }: { file: string; line: number }): string {
 export interface Correction {
   instruction: string;
   report: string;
+  byFile?: true;
   check?: () => Promise<boolean>;
   /** a usage refusal of this turn hands the review's continuation to another runtime. */
   continues?: boolean;
