@@ -23,7 +23,11 @@ import { trackRestartChild } from '../../restart-children.js';
 import { quote } from '../../shell.js';
 import { configEnv, gitEnv, parseStatus, statusArgs } from './repository.js';
 import type { Repository, Run } from './repository.js';
-import { branchInOperation, worktreeNames } from './branch-operations.js';
+import {
+  branchInOperation,
+  worktreeAliases,
+  worktreeNames,
+} from './branch-operations.js';
 import { checkoutFiles } from './checkout-recovery.js';
 import type { BaseTracking } from './head-retention.js';
 import { holdIndex } from './lock-guard.js';
@@ -1426,6 +1430,8 @@ export async function branchHeld(git: Git, branch: string): Promise<boolean> {
 
   // once the ref is gone for-each-ref has no row, but a worktree's unborn HEAD still names it
   if (!holder && (await worktreeNames(git, ref))) return true;
+
+  if (holder && (await worktreeAliases(common, ref))) return true;
 
   return branchInOperation(common, branch);
 }

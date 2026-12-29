@@ -1,5 +1,5 @@
-import { readFile, readdir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { lstat, readFile, readdir, stat } from 'node:fs/promises';
+import { join, sep } from 'node:path';
 import { errorMessage } from '../../errors.js';
 import { unlessGone } from '../../persistence/json.js';
 import type { Git } from './checkout-git.js';
@@ -36,19 +36,102 @@ export async function branchInOperation(
   common: string,
   name: string,
 ): Promise<boolean> {
+  for (const admin of await admins(common))
+    if (await operationIn(admin, name)) return true;
+
+  return false;
+}
+
+/** the Git directories of every checkout: the common one and each linked worktree's. */
+async function admins(common: string) {
   const worktrees = join(common, 'worktrees');
 
-  const admins = [
+  return [
     common,
     ...((await unlessGone(readdir(worktrees))) ?? []).map((entry) =>
       join(worktrees, entry),
     ),
   ];
+}
 
-  for (const admin of admins) if (await operationIn(admin, name)) return true;
+/**
+ * whether a checkout's HEAD names another spelling of loose `ref`, such as a case-insensitive volume opens as the same
+ * entry. for-each-ref leaves such a checkout out of the ref's row. HEAD files are read directly, so unreadable lock
+ * reasons don't matter.
+ */
+export async function worktreeAliases(
+  common: string,
+  ref: string,
+): Promise<boolean> {
+  const wanted = Buffer.from(ref);
+  const prefix = Buffer.from('ref: ');
+
+  for (const admin of await admins(common)) {
+    const head = await unlessGone(readFile(join(admin, 'HEAD')));
+
+    if (!head?.subarray(0, prefix.length).equals(prefix)) continue;
+
+    const name = head.subarray(
+      prefix.length,
+      head.at(-1) === 10 ? -1 : undefined,
+    );
+
+    if (!name.equals(wanted) && (await sameEntry(common, wanted, name)))
+      return true;
+  }
 
   return false;
 }
+
+/** whether refs `ref` and `other` reach the same loose entry, the one Git would unlink to delete `ref`. */
+async function sameEntry(common: string, ref: Buffer, other: Buffer) {
+  const root = Buffer.from(common + sep);
+  const path = Buffer.concat([root, ref]);
+  const alias = Buffer.concat([root, other]);
+
+  const [mine, theirs] = await Promise.all([
+    unlessGone(lstat(path, big)),
+    unlessGone(lstat(alias, big)),
+  ]);
+
+  // a directory there holds descendants, not this branch
+  if (!mine || mine.isDirectory()) return false;
+
+  if (theirs?.dev !== mine.dev || theirs.ino !== mine.ino) return false;
+
+  if (mine.nlink === 1n) return true;
+
+  // firmlinks give one directory two canonical paths, so parents compare by identity
+  const [here, there] = await Promise.all([
+    identity(parent(path)),
+    identity(parent(alias)),
+  ]);
+
+  if (!here || here !== there) return false;
+
+  // a separate hard link keeps its own stored name. a case alias isn't stored
+  const [leaf, aliasLeaf] = [base(path), base(alias)];
+
+  if (leaf.equals(aliasLeaf)) return true;
+
+  const names = await readdir(parent(path), { encoding: 'buffer' });
+
+  return !(
+    names.some((name) => name.equals(leaf)) &&
+    names.some((name) => name.equals(aliasLeaf))
+  );
+}
+
+const identity = async (path: Buffer) => {
+  const found = await unlessGone(stat(path, big));
+
+  return found && `${found.dev}:${found.ino}`;
+};
+
+const big = { bigint: true } as const;
+const slash = '/'.charCodeAt(0);
+const parent = (path: Buffer) => path.subarray(0, path.lastIndexOf(slash));
+const base = (path: Buffer) => path.subarray(path.lastIndexOf(slash) + 1);
 
 /** whether a worktree's HEAD names `ref`, which Git still lists for an unborn HEAD once the ref is gone. */
 export async function worktreeNames(git: Git, ref: string): Promise<boolean> {
