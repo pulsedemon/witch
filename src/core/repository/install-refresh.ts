@@ -4,8 +4,8 @@ import { basename, join } from 'node:path';
 import { z } from 'zod';
 import { errorMessage } from '../../errors.js';
 import { replaceFile, unlessGone } from '../../persistence/json.js';
+import { holdBranchAbsence } from './branch-hold.js';
 import {
-  branchPresent,
   CheckoutBusy,
   changed,
   fastForward,
@@ -170,7 +170,7 @@ export async function clearDeletedBases(
       if (!lock) continue;
 
       try {
-        // a fresh request waits 5 s for admission, so the branch read under it gets 1 s
+        // a fresh request waits 5 s for admission, so the branch hold gets 1 s
         const git = gitIn(
           root,
           AbortSignal.any([
@@ -180,13 +180,12 @@ export async function clearDeletedBases(
         );
 
         // a newer request or a local branch made during the lookup can still come due
-        if (
-          (await unlessGone(readFile(path, 'utf8'))) === generation &&
-          !(await branchPresent(git, base))
-        ) {
-          signal?.throwIfAborted();
+        if ((await unlessGone(readFile(path, 'utf8'))) !== generation) continue;
+
+        await holdBranchAbsence(git, base, async (held) => {
+          held.signal?.throwIfAborted();
           await rm(path, { force: true });
-        }
+        });
       } finally {
         await lock.close();
       }

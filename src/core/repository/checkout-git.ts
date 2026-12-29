@@ -1430,15 +1430,6 @@ export async function branchHeld(git: Git, branch: string): Promise<boolean> {
   return branchInOperation(common, branch);
 }
 
-export async function branchPresent(
-  git: Git,
-  branch: string,
-): Promise<boolean> {
-  return !!(
-    (await refHead(git, branch)) || (await symbolicTarget(git, branch))
-  );
-}
-
 export function checkObjectId(commit: string) {
   if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(commit))
     throw new Error('the branch tip was not a Git object ID');
