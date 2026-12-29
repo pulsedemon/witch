@@ -33,11 +33,7 @@ export async function within<T>(
     const signal = live();
 
     return signal
-      ? unlessAborted(promise, signal).catch((error: unknown) => {
-          throw error === signal.reason
-            ? new Error(`${limit} timed out`)
-            : error;
-        })
+      ? unlessAborted(promise, signal, () => new Error(`${limit} timed out`))
       : within(promise, 3000, limit);
   }
 
@@ -64,10 +60,17 @@ export async function until(
   const signal = attempts === undefined ? live() : undefined;
   const limit = attempts ?? (signal ? Infinity : 150);
 
+  const expired = () =>
+    new assert.AssertionError({ message: `timed out waiting for ${what}` });
+
+  // a read still running when the test ends must not keep the wait pending or report success after it
+  const bounded = <T>(work: Promise<T>) =>
+    signal ? unlessAborted(work, signal, expired) : work;
+
   for (let attempt = 0; attempt < limit && !signal?.aborted; attempt++) {
-    if (await predicate()) {
+    if (await bounded(Promise.resolve(predicate()))) {
       // a view shown after an await attaches its Ink input listeners in a later React task, so keys sent before it reach the previous view
-      await setImmediate();
+      await bounded(setImmediate());
 
       return;
     }
@@ -75,7 +78,7 @@ export async function until(
     await delay(20);
   }
 
-  assert.fail(`timed out waiting for ${what}`);
+  throw expired();
 }
 
 /** `until` bounded by `signal`, which also holds in hooks the setup doesn't bind, and fails at once when it has already aborted. */
@@ -94,13 +97,14 @@ export const eventually = (
     Infinity,
   );
 
-/** `promise`, or a rejection with the signal's reason once it aborts, such as a test's `signal` at its timeout. */
+/** `promise`, or a rejection once the signal aborts, with its reason unless `rejection` makes another, such as a test's `signal` at its timeout. */
 export async function unlessAborted<T>(
   promise: Promise<T>,
   signal: AbortSignal,
+  rejection: () => unknown = () => signal.reason,
 ) {
   const aborted = Promise.withResolvers<never>();
-  const stop = () => aborted.reject(signal.reason);
+  const stop = () => aborted.reject(rejection());
   signal.addEventListener('abort', stop, { once: true });
 
   try {

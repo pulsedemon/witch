@@ -25,9 +25,16 @@ await symlink(
 process.env.PATH = `${git}${delimiter}${process.env.PATH}`;
 
 beforeEach((context) => {
-  // ends the waits a finished case left running, after its own cleanups
+  // a wait ends before the runner's timeout starts the case's teardown, and after its own cleanups once the case finishes
   const finished = new AbortController();
-  follow(AbortSignal.any([context.signal, finished.signal]));
+
+  follow(
+    AbortSignal.any([
+      context.signal,
+      finished.signal,
+      AbortSignal.timeout(context.task.timeout * 0.9),
+    ]),
+  );
 
   context.onTestFinished(() => {
     finished.abort();

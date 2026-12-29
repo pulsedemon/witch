@@ -671,12 +671,24 @@ test('acknowledgement between reply lookup and request read cannot dispatch the 
   let host = await open();
   const calling = callControl(bound, { kind: 'release', claim: randomUUID() });
 
+  // the client gives up after its own deadline, which a stalled step would otherwise outlast unobserved
+  const beforeCallEnds = (step: Promise<unknown>, what: string) =>
+    within(
+      Promise.race([
+        step,
+        calling.then((result) => {
+          throw new Error(`the call ended with ${result.kind} before ${what}`);
+        }),
+      ]),
+      what,
+    );
+
   try {
-    await within(replyRead.promise, 'reply read');
+    await beforeCallEnds(replyRead.promise, 'reply read');
     // a host looks up the reply only of a request it hasn't parsed, so a reopened host meets the race
     await host.close();
     host = await open();
-    await within(lookup.promise, 'next reply lookup');
+    await beforeCallEnds(lookup.promise, 'next reply lookup');
     acknowledge.resolve();
     assert.equal((await calling).kind, 'released');
     resumeLookup.resolve();

@@ -45,6 +45,11 @@ test('a settled wait stops listening to the bound signal, and an ended one to it
       (error) => error === failure,
     );
 
+    await assert.rejects(
+      within(Promise.reject(undefined), 'the empty rejection'),
+      (error) => error === undefined,
+    );
+
     assert.equal(getEventListeners(ended.signal, 'abort').length, 0);
 
     const waiting = assert.rejects(
@@ -136,3 +141,29 @@ test('until that starts after the bound signal aborts keeps its poll count', asy
     vi.resetModules();
   }
 });
+
+test('until ends while its predicate is still running when the signal aborts', async () => {
+  const ended = new AbortController();
+  const read = Promise.withResolvers<boolean>();
+  follow(ended.signal);
+
+  const waiting = assert.rejects(
+    until('the read', () => read.promise),
+    /timed out waiting for the read/,
+  );
+
+  ended.abort();
+  read.resolve(true);
+  await waiting;
+});
+
+test(
+  'a wait that names no bound ends before the runner times the case out',
+  { timeout: 300 },
+  async () => {
+    await assert.rejects(
+      within(new Promise<never>(() => {}), 'the held promise'),
+      /the held promise timed out/,
+    );
+  },
+);
