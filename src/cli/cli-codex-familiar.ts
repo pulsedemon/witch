@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { open } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CodexAdapter, type CodexSession } from '../agents/codex/adapter.js';
@@ -132,6 +133,8 @@ export async function runCodexFamiliar(
   const retired: Promise<void>[] = [];
   /** an answered replayed approval let its native turn run on. */
   let resumed = false;
+  /** a turn an answer resumed ended without completing. */
+  let unfinished = false;
   let changed = Promise.withResolvers<void>();
 
   const change = () => {
@@ -205,7 +208,8 @@ export async function runCodexFamiliar(
 
     const pending = {
       input,
-      mailbox: input.instance ?? input.id,
+      // the host keeps a retired id, so a request under a reused RPC id needs a new one
+      mailbox: input.instance ?? (earlier ? randomUUID() : input.id),
       sent: false,
       acknowledged: false,
       resolved: false,
@@ -375,6 +379,7 @@ export async function runCodexFamiliar(
       return;
     } else if (event.type === 'running') {
       resumed = event.running;
+      unfinished ||= event.run === 'unfinished';
       change();
 
       return;
@@ -636,10 +641,9 @@ export async function runCodexFamiliar(
 
       answer = result.final ?? '';
       await saveCheckpoint(file!, report, shutdown.signal);
+      const completed = result.status === 'completed';
 
-      if (result.status !== 'completed') break;
-
-      // a question's answer is the next prompt; a surviving approval's answer resumes its native turn
+      // a question's answer is the next prompt, which only a completed turn takes; a surviving approval's answer resumes its own native turn
       while (
         !prompts.length &&
         !stopped &&
@@ -648,12 +652,13 @@ export async function runCodexFamiliar(
           [...requests.values()].some(
             ({ input, resolved }) =>
               !resolved &&
-              (input.replyAsPrompt || input.instance !== undefined),
+              (input.instance !== undefined ||
+                (completed && input.replyAsPrompt)),
           ))
       )
         await changed.promise;
 
-      if (stopped || failure || !prompts.length) break;
+      if (!completed || stopped || failure || !prompts.length) break;
 
       prompt = prompts.splice(0).join('\n');
     }
@@ -694,6 +699,9 @@ export async function runCodexFamiliar(
 
     if (status === 'completed' && rpcFailure)
       failure ??= withTail(rpcFailure.message, childExit?.tail ?? '');
+
+    if (unfinished)
+      failure ??= 'A native turn that an approval resumed did not finish.';
 
     if (stopped) status = 'stopped';
     else if (failure) status = 'failed';

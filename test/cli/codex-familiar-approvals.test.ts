@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
-import type { UserRequest } from '../../src/agents/types.js';
+import type { UserRequest, UserResponse } from '../../src/agents/types.js';
 import { launchCodexFamiliar } from '../fixtures/codex-familiar-launch.js';
 
 const capability = async (root: string) =>
@@ -12,7 +12,8 @@ const capability = async (root: string) =>
     }
   ).capabilities.requiredHumanApproval;
 
-test('a managed approval asked under a reused RPC id outlives its native turn, holds the familiar open, reaches the host again as replayed, and its answer resumes that turn', async () => {
+/** runs `prompt`'s managed approval scenario, answering with `decision` once the host holds the replayed copy. */
+async function managed(prompt: string, decision: UserResponse['decision']) {
   const approvals: UserRequest[] = [];
   const resolved: string[] = [];
 
@@ -30,30 +31,41 @@ test('a managed approval asked under a reused RPC id outlives its native turn, h
 
       if (action.kind === 'familiar-request-resolved') resolved.push(action.id);
 
-      // answered only once the host holds the replayed copy
       if (action.kind === 'familiar-request-poll')
         return approvals.at(-1)?.replayed
-          ? { kind: 'familiar-response', response: { decision: 'accept' } }
+          ? { kind: 'familiar-response', response: { decision } }
           : { kind: 'familiar-request-pending' };
 
       return { kind: 'familiar-updated' };
     },
-    'managed approval',
+    prompt,
   );
 
-  assert.equal(await f.closed, 0, f.output());
+  const code = await f.closed;
+
+  const answer = async () =>
+    JSON.parse(
+      await readFile(join(f.root, 'response-78.json'), 'utf8'),
+    ) as UserResponse;
+
+  return { ...f, code, approvals, resolved, answer };
+}
+
+test('a managed approval asked under a reused RPC id outlives its native turn, holds the familiar open, reaches the host again as replayed, and its answer resumes that turn', async () => {
+  const f = await managed('managed approval', 'accept');
+  assert.equal(f.code, 0, f.output());
   assert.equal(await capability(f.root), true);
 
   // the withdrawn request's mailbox call can land after the next one's
-  const [withdrawn, ...others] = approvals.filter(
+  const [withdrawn, ...others] = f.approvals.filter(
     ({ title }) => title === 'withdrawn command',
   );
 
   assert.deepEqual(others, []);
-  const [asked, replayed, ...rest] = approvals.filter((r) => r !== withdrawn);
+  const [asked, replayed, ...rest] = f.approvals.filter((r) => r !== withdrawn);
   assert.deepEqual(rest, []);
   assert.notEqual(asked!.id, withdrawn!.id);
-  assert.deepEqual(resolved.sort(), [asked!.id, withdrawn!.id].sort());
+  assert.deepEqual(f.resolved.sort(), [asked!.id, withdrawn!.id].sort());
 
   for (const request of [asked!, replayed!]) {
     assert.equal(request.title, 'deploy production');
@@ -64,11 +76,20 @@ test('a managed approval asked under a reused RPC id outlives its native turn, h
   assert.equal(replayed!.id, asked!.id);
   assert.equal(asked!.replayed, undefined);
   assert.equal(replayed!.replayed, true);
+  assert.deepEqual(await f.answer(), { decision: 'accept' });
+});
 
-  assert.deepEqual(
-    JSON.parse(await readFile(join(f.root, 'response-78.json'), 'utf8')),
-    { decision: 'accept' },
-  );
+test('a turn resumed by an approval that ends unfinished fails the familiar', async () => {
+  const f = await managed('managed approval', 'decline');
+  assert.notEqual(f.code, 0);
+  assert.deepEqual(await f.answer(), { decision: 'decline' });
+  assert.match(f.output(), /approval resumed did not finish/);
+});
+
+test('a surviving managed approval holds the familiar open after its dispatched turn fails, and reaches Codex', async () => {
+  const f = await managed('managed approval after failure', 'accept');
+  assert.notEqual(f.code, 0);
+  assert.deepEqual(await f.answer(), { decision: 'accept' });
 });
 
 test('a Codex familiar asks for no managed approvals under a host that would ignore their ownership updates', async () => {

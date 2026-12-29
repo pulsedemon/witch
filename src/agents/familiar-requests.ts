@@ -43,6 +43,8 @@ interface Request {
 class FamiliarRequests {
   /** keyed by the familiar's own request ID. */
   private readonly requests = new Map<string, Request>();
+  /** no Witch turn owns the familiar, so none of its requests stops one. */
+  private independent = false;
 
   constructor(
     private readonly run: string,
@@ -78,6 +80,7 @@ class FamiliarRequests {
           id: `familiar/${this.run}/${id}`,
           replyAsPrompt: false,
           survivesTurn: true,
+          ...(this.independent && { replayed: true }),
         },
         resolved: false,
       };
@@ -90,21 +93,8 @@ class FamiliarRequests {
       throw new Error('The familiar request is not pending.');
 
     // a managed approval left open past its native turn is sent again as replayed
-    if (
-      action.kind === 'familiar-request' &&
-      !!action.request.replayed !== !!request.shown.replayed
-    ) {
-      request.shown = {
-        ...request.shown,
-        replayed: action.request.replayed || undefined,
-      };
-
-      this.emit({
-        type: 'requests-changed',
-        resolved: [],
-        updated: [request.shown],
-      });
-    }
+    if (action.kind === 'familiar-request')
+      this.update([request], !!action.request.replayed || this.independent);
 
     return request.response
       ? { kind: 'familiar-response', response: request.response }
@@ -121,6 +111,25 @@ class FamiliarRequests {
       }
 
     return false;
+  }
+
+  /** a runtime switch took the familiar from the turn that launched it. */
+  detach(): void {
+    this.independent = true;
+    this.update([...this.requests.values()], true);
+  }
+
+  private update(requests: Request[], replayed: boolean): void {
+    const updated: UserRequest[] = [];
+
+    for (const request of requests)
+      if (!request.resolved && replayed !== !!request.shown.replayed) {
+        request.shown = { ...request.shown, replayed: replayed || undefined };
+        updated.push(request.shown);
+      }
+
+    if (updated.length)
+      this.emit({ type: 'requests-changed', resolved: [], updated });
   }
 
   resolveAll(): void {

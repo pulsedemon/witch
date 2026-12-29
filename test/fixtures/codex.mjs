@@ -1,4 +1,5 @@
 import {
+  answered,
   answerUsage,
   codedFailures,
   dispatchReply,
@@ -1405,15 +1406,9 @@ for await (const line of lines) {
     else finish('completed');
   }
 
-  if ([78, 88, 89, 91, 94].includes(request.id) && request.result) {
-    record(`response-${request.id}.json`, request.result);
-    finish('completed', null, request.id === 78 ? 'turn-sub' : undefined);
-  }
+  const ending = answered(request, record);
 
-  if ([90, 92].includes(request.id) && request.error) {
-    record(`error-${request.id}.json`, request.error);
-    finish('completed');
-  }
+  if (ending) finish(...ending);
 
   if (request.method === 'turn/steer') {
     const { expectedTurnId, input } = request.params;

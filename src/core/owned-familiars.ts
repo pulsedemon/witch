@@ -637,6 +637,7 @@ export class OwnedFamiliars implements FamiliarOwner {
       if (!owned.released && (owned.ended || running(owned))) continue;
 
       owned.released = 'taken';
+      owned.run.requests.detach();
       this.deliverReport(owned);
       this.forget(owned);
     }

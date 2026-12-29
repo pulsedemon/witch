@@ -407,7 +407,11 @@ test("a released familiar's pending request keeps its row through the switch, an
   await coordinator.selectModel({ agent: 'b', id: 'b-model' });
   await f.sending;
   assert.equal(f.switched(), true);
-  assert.deepEqual(coordinator.snapshot.requests, [request]);
+
+  assert.deepEqual(coordinator.snapshot.requests, [
+    { ...request, replayed: true },
+  ]);
+
   await coordinator.respond(request!.id, { decision: 'accept' });
 
   assert.deepEqual(
@@ -459,6 +463,35 @@ test("an owned familiar's managed approval sent again as replayed keeps its deci
   assert.deepEqual(
     run.report({ kind: 'familiar-request-poll', run: id, id: 'managed' }),
     { kind: 'familiar-response', response: { decision: 'cancel' } },
+  );
+});
+
+test("a switch that takes a familiar makes its shown and later requests independent of any Witch turn, whatever the familiar's own turn reports", async (t) => {
+  const f = await delegated(t);
+  const { coordinator, run } = f;
+  const id = run.subagent.run!;
+
+  const request = (name: string) => ({
+    id: name,
+    kind: 'approval' as const,
+    title: 'deploy production',
+    detail: '{}',
+  });
+
+  run.report({ kind: 'familiar-request', run: id, request: request('shown') });
+  await when(coordinator, () => coordinator.snapshot.requests.length === 1);
+  assert.equal(coordinator.snapshot.requests[0]!.replayed, undefined);
+  await coordinator.selectModel({ agent: 'b', id: 'b-model' });
+  await f.sending;
+  assert.equal(f.switched(), true);
+  // the familiar's own turn still owns both, so neither arrives replayed
+  run.report({ kind: 'familiar-request', run: id, request: request('shown') });
+  run.report({ kind: 'familiar-request', run: id, request: request('later') });
+  await when(coordinator, () => coordinator.snapshot.requests.length === 2);
+
+  assert.deepEqual(
+    coordinator.snapshot.requests.map(({ replayed }) => replayed),
+    [true, true],
   );
 });
 
