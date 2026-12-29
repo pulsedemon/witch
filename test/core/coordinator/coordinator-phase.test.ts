@@ -78,8 +78,9 @@ async function setup(
   return { h, c, claude, codex, agent, planner, executor, astra, sol };
 }
 
-for (const action of ['halt', 'yield'] as const)
+for (const action of ['halt', 'yield', 'yield then halt'] as const)
   test(`Codex compaction recovery stops on ${action} without losing the submitted report`, async (t) => {
+    const halts = action !== 'yield';
     const { h, c, codex, planner, executor } = await setup(t, true);
     const { session, options } = codex.sessions.at(-1)!;
     const native = await growth({ hold: true });
@@ -101,13 +102,7 @@ for (const action of ['halt', 'yield'] as const)
 
         await native.repeatCompaction(prompt);
 
-        if (action === 'halt') {
-          vi.spyOn(c['files']!, 'save').mockRejectedValueOnce(
-            new Error('disk full'),
-          );
-
-          options.onEvent({ type: 'compacted' });
-        } else {
+        if (action !== 'halt') {
           const turn = input?.context?.match(/--phase-turn ([a-f0-9-]+)/)?.[1];
           assert.ok(turn);
 
@@ -123,6 +118,14 @@ for (const action of ['halt', 'yield'] as const)
           assert.equal(result.decision, 'yield');
         }
 
+        if (halts) {
+          vi.spyOn(c['files']!, 'save').mockRejectedValueOnce(
+            new Error('disk full'),
+          );
+
+          options.onEvent({ type: 'compacted' });
+        }
+
         await writeMarker(native.cwd, 'allow-interrupt');
 
         return running;
@@ -133,18 +136,14 @@ for (const action of ['halt', 'yield'] as const)
       const result = await send.mock.results[0]!.value;
       assert.equal(result.familiarReportDelivery, 'consumed');
       assert.ok(!result.inputUnsent);
-      assert.equal(result.status, action === 'halt' ? 'failed' : 'completed');
+      assert.equal(result.status, halts ? 'failed' : 'completed');
 
-      if (action === 'halt') assert.match(c.snapshot.error!, /disk full/);
+      if (halts) assert.match(c.snapshot.error!, /disk full/);
       else assert.match(codex.inputs.at(-1)!.prompt, /plan phase/);
 
       assert.equal(native.starts().length, 1);
       assert.equal(native.unsubscribed(), false);
-
-      assert.deepEqual(
-        seen,
-        action === 'halt' ? [executor] : [executor, planner],
-      );
+      assert.deepEqual(seen, halts ? [executor] : [executor, planner]);
     } finally {
       await native.shutdown();
     }

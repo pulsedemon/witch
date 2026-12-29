@@ -1032,7 +1032,8 @@ export class TurnRunner {
 
                       return {
                         current,
-                        phasePending: this.host.phasePending,
+                        phasePending: () =>
+                          !this.host.halted() && this.host.phasePending(),
                         waitingForReview,
                         hasResult,
                         async build() {
