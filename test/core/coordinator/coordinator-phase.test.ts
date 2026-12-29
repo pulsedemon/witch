@@ -2,7 +2,9 @@ import { coordinationFixture } from '../../fixtures/coordination.js';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { png } from '../../fixtures/png.js';
-import { test, type TestContext } from 'vitest';
+import { growth } from '../../fixtures/codex-compaction.js';
+import { writeMarker } from '../../fixtures/codex-markers.js';
+import { test, vi, type TestContext } from 'vitest';
 import assert from 'node:assert/strict';
 import { notices } from '../../fixtures/coordinator.js';
 import { until } from '../../fixtures/within.js';
@@ -75,6 +77,95 @@ async function setup(
 
   return { h, c, claude, codex, agent, planner, executor, astra, sol };
 }
+
+for (const action of [
+  'halt',
+  'yield',
+  'yield then halt',
+  'yield then escape',
+] as const)
+  test(`Codex compaction recovery stops on ${action} without losing the submitted report`, async (t) => {
+    const halts = action.endsWith('halt');
+    const escapes = action === 'yield then escape';
+    const { h, c, codex, planner, executor } = await setup(t, true);
+    const { session, options } = codex.sessions.at(-1)!;
+    const native = await growth({ hold: true });
+    const seen: (string | undefined)[] = [];
+
+    codex.onSend = async () => {
+      seen.push(c.snapshot.native?.model);
+    };
+
+    const send = vi
+      .spyOn(session, 'send')
+      .mockImplementationOnce(async (prompt, input) => {
+        seen.push(c.snapshot.native?.model);
+
+        const running = native.session.send(prompt, {
+          ...input,
+          familiarReports: ['original report'],
+        });
+
+        await native.repeatCompaction(prompt);
+
+        if (action !== 'halt') {
+          const turn = input?.context?.match(/--phase-turn ([a-f0-9-]+)/)?.[1];
+          assert.ok(turn);
+
+          const result = await callControl(
+            await h.binding(),
+            { kind: 'phase', turn, phase: 'plan' },
+            undefined,
+            undefined,
+            true,
+          );
+
+          assert.equal(result.kind, 'phase');
+          assert.equal(result.decision, 'yield');
+        }
+
+        if (halts) {
+          vi.spyOn(c['files']!, 'save').mockRejectedValueOnce(
+            new Error('disk full'),
+          );
+
+          options.onEvent({ type: 'compacted' });
+        }
+
+        await writeMarker(native.cwd, 'allow-interrupt');
+
+        if (!escapes) return running;
+
+        const result = await running;
+        void c.interrupt();
+
+        return result;
+      });
+
+    try {
+      await c.send('stalled');
+      const result = await send.mock.results[0]!.value;
+      assert.equal(result.familiarReportDelivery, 'consumed');
+      assert.ok(!result.inputUnsent);
+      assert.equal(result.status, halts ? 'failed' : 'completed');
+
+      if (halts) assert.match(c.snapshot.error!, /disk full/);
+      else if (escapes) {
+        assert.equal(c['current']().lastTurn?.status, 'interrupted');
+        assert.equal(c.snapshot.completedTurn, undefined);
+      } else assert.match(codex.inputs.at(-1)!.prompt, /plan phase/);
+
+      assert.equal(native.starts().length, 1);
+      assert.equal(native.unsubscribed(), false);
+
+      assert.deepEqual(
+        seen,
+        halts || escapes ? [executor] : [executor, planner],
+      );
+    } finally {
+      await native.shutdown();
+    }
+  });
 
 for (const mode of [
   'separate',
