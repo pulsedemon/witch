@@ -1263,7 +1263,7 @@ test('coordination context stays before the exact user request and raw steered s
   const sending = a.coordinator.send('Start');
 
   try {
-    await within(gate.entered, 5000, 'held turn');
+    await within(gate.entered, 'held turn');
     a.a.replied = true;
     await a.coordinator.send(input);
     assert.deepEqual(a.a.steers, ['/review alpha\n  beta with spaces']);

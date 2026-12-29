@@ -3,21 +3,52 @@ import { watch } from 'node:fs';
 import { access } from 'node:fs/promises';
 import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 
+// on globalThis, since a file that resets its modules imports a fresh copy of this one after the setup bound it
+const bound = Symbol.for('witch.test.signal');
+const scope = globalThis as { [bound]?: AbortSignal };
+
+/** bounds the waits that name no bound by the running test, which `vitest-setup.ts` binds for each case. */
+export function follow(signal: AbortSignal) {
+  scope[bound] = signal;
+}
+
+/** a wait outside a case, or in cleanup after its timeout, keeps a fixed bound so it still ends. */
+const live = () => (scope[bound]?.aborted === false ? scope[bound] : undefined);
+
+/** `promise` until the running test ends, or for `milliseconds` when given, failing with `what` timed out. */
+export async function within<T>(promise: Promise<T>, what: string): Promise<T>;
+
 export async function within<T>(
   promise: Promise<T>,
   milliseconds: number,
   what: string,
+): Promise<T>;
+
+export async function within<T>(
+  promise: Promise<T>,
+  limit: number | string,
+  named?: string,
 ): Promise<T> {
+  if (typeof limit === 'string') {
+    const signal = live();
+
+    return signal
+      ? unlessAborted(promise, signal).catch((error: unknown) => {
+          throw error === signal.reason
+            ? new Error(`${limit} timed out`)
+            : error;
+        })
+      : within(promise, 3000, limit);
+  }
+
+  const what = named!;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   try {
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`${what} timed out`)),
-          milliseconds,
-        );
+        timer = setTimeout(() => reject(new Error(`${what} timed out`)), limit);
       }),
     ]);
   } finally {
@@ -28,9 +59,12 @@ export async function within<T>(
 export async function until(
   what: string,
   predicate: () => boolean | Promise<boolean>,
-  attempts = 150,
+  attempts?: number,
 ) {
-  for (let attempt = 0; attempt < attempts; attempt++) {
+  const signal = attempts === undefined ? live() : undefined;
+  const limit = attempts ?? (signal ? Infinity : 150);
+
+  for (let attempt = 0; attempt < limit && !signal?.aborted; attempt++) {
     if (await predicate()) {
       // a view shown after an await attaches its Ink input listeners in a later React task, so keys sent before it reach the previous view
       await setImmediate();
@@ -44,7 +78,7 @@ export async function until(
   assert.fail(`timed out waiting for ${what}`);
 }
 
-/** `until` bounded only by the test timeout, since a stall of unknown cause can outlast any attempt count; it stops once the test's `signal` aborts. */
+/** `until` bounded by `signal`, which also holds in hooks the setup doesn't bind, and fails at once when it has already aborted. */
 export const eventually = (
   signal: AbortSignal,
   what: string,
@@ -107,7 +141,7 @@ export async function onChange(
 
   try {
     return await (typeof limit === 'string'
-      ? within(wait(), 3000, limit)
+      ? within(wait(), limit)
       : unlessAborted(wait(), limit));
   } finally {
     waiting = false;

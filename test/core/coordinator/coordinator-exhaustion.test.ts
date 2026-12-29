@@ -333,10 +333,10 @@ test('the status shows switching until the destination resumes the task, running
   try {
     claude.exhaust = (prompt) => prompt.includes('Migrate the store');
     const sending = coordinator.send('Migrate the store');
-    await within(refreshing.promise, 2000, 'the forced refresh');
+    await within(refreshing.promise, 'the forced refresh');
     assert.equal(sessionStatus(coordinator.snapshot), 'switching');
     refreshed.resolve();
-    await within(gate.entered, 2000, 'the continuation');
+    await within(gate.entered, 'the continuation');
     assert.equal(sessionStatus(coordinator.snapshot), 'running');
     gate.open();
     await sending;
@@ -748,7 +748,7 @@ test('with conflicting memory, the switch runs once recovery settles, and a prom
     assert.equal(codex.sessions.length, 0);
     codex.gate = gate;
     const recovering = coordinator.recoverMemory('discard');
-    await within(gate.entered, 2000, 'the continuation');
+    await within(gate.entered, 'the continuation');
     await coordinator.send('During');
     assert.deepEqual(coordinator.snapshot.queue, ['During']);
     gate.open();

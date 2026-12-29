@@ -672,11 +672,11 @@ test('acknowledgement between reply lookup and request read cannot dispatch the 
   const calling = callControl(bound, { kind: 'release', claim: randomUUID() });
 
   try {
-    await within(replyRead.promise, 3000, 'reply read');
+    await within(replyRead.promise, 'reply read');
     // a host looks up the reply only of a request it hasn't parsed, so a reopened host meets the race
     await host.close();
     host = await open();
-    await within(lookup.promise, 3000, 'next reply lookup');
+    await within(lookup.promise, 'next reply lookup');
     acknowledge.resolve();
     assert.equal((await calling).kind, 'released');
     resumeLookup.resolve();

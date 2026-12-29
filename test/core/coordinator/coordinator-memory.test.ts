@@ -823,10 +823,10 @@ describe('an interrupted moved-project reconnect leaves the prompt queued withou
           });
 
           const sending = coordinator.send('Queued');
-          await within(connecting.promise, 2000, 'the reconnect');
+          await within(connecting.promise, 'the reconnect');
           await coordinator.interrupt();
           release.resolve();
-          await within(sending, 2000, 'the send');
+          await within(sending, 'the send');
           assert.equal(coordinator.snapshot.phase, 'idle');
           assert.equal(coordinator.snapshot.error, undefined);
           assert.deepEqual(coordinator.snapshot.queue, ['Queued']);
@@ -865,12 +865,12 @@ describe('an unrelated reconnect failure after interrupt remains visible', () =>
 
           a.beforeConnect = holdConnect(entered, release, { failure });
           const sending = coordinator.send('Moved');
-          await within(entered.promise, 2000, 'the reconnect');
+          await within(entered.promise, 'the reconnect');
 
           if (interrupt) await coordinator.interrupt();
 
           release.resolve();
-          await within(sending, 2000, 'the send');
+          await within(sending, 'the send');
           assert.equal(coordinator.snapshot.error, failure.message);
           assert.deepEqual(coordinator.snapshot.queue, ['Moved']);
           assert.equal(a.inputs.length, 1);

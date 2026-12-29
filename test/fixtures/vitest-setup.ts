@@ -3,6 +3,7 @@ import { symlink } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
 import { afterAll, beforeEach, vi } from 'vitest';
 import { cleanScratch, scratch } from './scratch.js';
+import { follow } from './within.js';
 
 // commits would otherwise start git's background maintenance, which nothing under test relies on
 const count = Number(process.env.GIT_CONFIG_COUNT) || 0;
@@ -24,7 +25,12 @@ await symlink(
 process.env.PATH = `${git}${delimiter}${process.env.PATH}`;
 
 beforeEach((context) => {
+  // ends the waits a finished case left running, after its own cleanups
+  const finished = new AbortController();
+  follow(AbortSignal.any([context.signal, finished.signal]));
+
   context.onTestFinished(() => {
+    finished.abort();
     vi.restoreAllMocks();
     vi.useRealTimers();
   });

@@ -202,15 +202,15 @@ test('a model choice after a busy compaction waits for the finished turn to sett
     native.compactDuringTurn = () =>
       Promise.resolve({ status: 'completed', text: '' });
 
-    assert.equal(await within(c.compact(), 3000, 'busy compact'), true);
+    assert.equal(await within(c.compact(), 'busy compact'), true);
     const before = f.a.selections.length;
     gate.open();
-    await within(settlement.entered, 2000, 'the post-turn save');
+    await within(settlement.entered, 'the post-turn save');
     assert.equal(c.snapshot.phase, 'running');
     assert.equal(native.replied, false);
     const choice = c.selectModel({ agent: 'a', id: 'a-big' });
     settlement.release();
-    await within(choice, 2000, 'the model choice');
+    await within(choice, 'the model choice');
     assert.equal(native.info.model, 'a-big');
     assert.deepEqual(f.a.selections.slice(before), [['a-big', undefined]]);
     assert.equal(c.snapshot.phase, 'idle');

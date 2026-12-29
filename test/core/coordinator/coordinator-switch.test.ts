@@ -1202,7 +1202,7 @@ test('a handoff cancelled during the continuation stays with the destination', a
       effort: 'high',
     });
 
-    await within(gate.entered, 2000, 'the continuation');
+    await within(gate.entered, 'the continuation');
 
     assert.ok(
       coordinator.snapshot.items.some(
@@ -1211,7 +1211,7 @@ test('a handoff cancelled during the continuation stays with the destination', a
     );
 
     await coordinator.interrupt();
-    await within(switching, 2000, 'the handoff');
+    await within(switching, 'the handoff');
     const conversation = coordinator.snapshot.conversation!;
     assert.equal(conversation.agent, 'b');
     assert.equal(conversation.handoff?.activated, true);
