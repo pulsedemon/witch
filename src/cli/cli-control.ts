@@ -93,6 +93,8 @@ type CommandValues = ReturnType<
 
 const reviewOptions = [
   'review-plan',
+  'review-previous',
+  'review-findings',
   'review-brief',
   'review-model',
   'review-effort',
@@ -202,13 +204,26 @@ function familiarMode(
           : 'Plan review needs --review-plan, --review-brief, --review-model and --review-effort.',
       );
 
+    const previous = values['review-previous'];
+    const findings = values['review-findings'];
+
+    if (findings !== undefined && !previous)
+      throw new Error('--review-findings requires --review-previous.');
+
     if (model.startsWith('-'))
       throw new Error('Plan review needs a routed model ID.');
 
     if (effort?.startsWith('-'))
       throw new Error('Plan review needs a routed effort.');
 
-    reviewInput = { plan: resolve(plan), brief: resolve(brief), model };
+    reviewInput = {
+      plan: resolve(plan),
+      brief: resolve(brief),
+      model,
+      ...(previous !== undefined && { previous: resolve(previous) }),
+      ...(findings !== undefined && { findings: resolve(findings) }),
+    };
+
     native = reviewerArguments(runtime, model, effort);
   } else {
     nativeArguments[runtime](positionals);

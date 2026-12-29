@@ -72,6 +72,15 @@ for (const runtime of ['codex', 'claude'] as const) {
       'claim its full URL through Witch',
       '--review-plan <draft> --review-brief <brief> --review-model <routed-model>',
       'Run that command with its working directory in the session directory',
+      'Add --review-previous <earlier-draft> only if that runtime has a matching completed report',
+      'Give a runtime without that coverage a full read',
+      'use the last byte-distinct draft before the current one in the same plan',
+      'For a same-draft return, reuse that comparison',
+      'Give their absolute paths',
+      "Match a revision receipt's previousSha256",
+      "match the receipt's findingsSha256 to the staged blocker list digest",
+      'add --review-findings <file>',
+      'only when the revision introduces the defect or makes it worse',
     ])
       assert.ok(context.includes(rule), rule);
 

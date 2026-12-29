@@ -22,6 +22,7 @@ import { runCodexFamiliar } from '../../src/cli/cli-codex-familiar.js';
 import { runClaudeFamiliar } from '../../src/cli/cli-familiar.js';
 import { runOpencodeFamiliar } from '../../src/cli/cli-opencode-familiar.js';
 import { createPlanReview } from '../../src/cli/plan-review.js';
+import { structuredAnswer } from '../../src/core/review/review.js';
 import { reviewDirectory } from '../../src/core/review/review-files.js';
 import { errorMessage } from '../../src/errors.js';
 import * as json from '../../src/persistence/json.js';
@@ -171,6 +172,15 @@ export async function launch(
   runtime: Runtime,
   fault?: Fault,
   studio?: { replaceOnRead: 1 | 2 | 3 } | { blockLock: true },
+  scenario?: {
+    brief?: string;
+    rounds?: true;
+    previous?: string;
+    blockers?: string;
+    answer?: object;
+    resend?: object;
+    tool?: object;
+  },
 ) {
   // exercise single-quote escaping in the generated shell scripts.
   const root = await scratch("witch-plan-review-'");
@@ -255,6 +265,17 @@ export async function launch(
     await mkdir(dirname(draftFile), { recursive: true });
 
   await stageInputs(root, draftFile, fault);
+  const previous = join(root, 'earlier.md');
+  const blockers = join(root, 'blockers.json');
+
+  if (scenario?.brief !== undefined)
+    await writeFile(join(root, 'brief.md'), scenario.brief);
+
+  if (scenario?.previous !== undefined)
+    await writeFile(previous, scenario.previous);
+
+  if (scenario?.blockers !== undefined)
+    await writeFile(blockers, scenario.blockers);
 
   if (fault === 'hard-linked-input') {
     await mkdir(join(root, 'control'), { recursive: true });
@@ -484,6 +505,24 @@ export async function launch(
       : replyText,
   );
 
+  if (scenario?.answer)
+    await writeFile(
+      join(checkout, 'review-reply.txt'),
+      structuredAnswer(JSON.stringify(scenario.answer)),
+    );
+
+  if (scenario?.resend)
+    await writeFile(
+      join(checkout, 'review-resend.txt'),
+      structuredAnswer(JSON.stringify(scenario.resend)),
+    );
+
+  if (scenario?.tool)
+    await writeFile(
+      join(checkout, 'review-tool-calls.json'),
+      JSON.stringify([scenario.tool]),
+    );
+
   const activation = randomUUID();
 
   const control = join(
@@ -519,6 +558,7 @@ export async function launch(
               ? { ...admitted.identity, inode: '0' }
               : admitted.identity,
           scratch: fault === 'wrong-scratch' ? checkout : root,
+          ...(scenario?.rounds && { rounds: scenario.rounds }),
         };
 
         familiar = new FamiliarRun(action, () => {}, undefined, reviewScope);
@@ -626,6 +666,12 @@ export async function launch(
             ? join(root, arg)
             : arg,
     ),
+    ...(scenario?.previous !== undefined
+      ? ['--review-previous', previous]
+      : []),
+    ...(scenario?.blockers !== undefined
+      ? ['--review-findings', blockers]
+      : []),
   ];
 
   const env = {
