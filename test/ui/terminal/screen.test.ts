@@ -248,7 +248,11 @@ test('Ctrl+L still clears a scrolled alternate screen when a key precedes a spli
     assert.equal(screen.linkAt(0, row - 2), docs);
     tty.output = '';
     keys.emit('data', '\u000c');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     keys.emit('data', 'x\u001b[?1u\u001b[?1049;1$');
+    // past Ink's Escape deadline, so a held half would reach it alone
+    vi.advanceTimersByTime(100);
+    vi.useRealTimers();
     keys.emit('data', 'y');
     await instance.waitUntilRenderFlush();
     assert.deepEqual(drafts.at(-1), ['c', 'x']);

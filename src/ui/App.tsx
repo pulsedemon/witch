@@ -989,8 +989,11 @@ export function App({
     if (key.eventType === 'release') return;
 
     // keep a buffered Ctrl+L in its text event. splitting it out can turn a pasted carriage return into Enter.
-    if ((key.ctrl && input === 'l') || input.includes('\f'))
+    if ((key.ctrl && input === 'l') || input.includes('\f')) {
+      if (screen) graphics?.retransmit();
+
       return screen?.redraw(output);
+    }
 
     if (key.ctrl && input === 'c') {
       const live = coordinator.snapshot;

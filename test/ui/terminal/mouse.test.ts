@@ -711,6 +711,7 @@ test('a missing status releases the redraw without guessing which row arrived', 
     mouse.locate(() => (row) => events.push('second ' + row));
     mouse.afterLocate(() => events.push('redraw'));
     vi.advanceTimersByTime(200);
+    assert.deepEqual(events, ['redraw']);
     source.emit('data', '\u001b[5;1R');
     assert.equal(sent(), 1);
     assert.deepEqual(events, ['redraw']);

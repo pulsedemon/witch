@@ -74,7 +74,7 @@ export class MouseInput extends EventEmitter {
   private sentStatus = 0;
   private receivedStatus = 0;
   private cursorDeadline: ReturnType<typeof setTimeout> | undefined;
-  /** a compact frame's redraw waits for the cursor reply that places it. */
+  /** a redraw waits for the cursor reply that places its frame. */
   private heldRedraw: (() => void) | undefined;
   private pasting = false;
   private text = '';
