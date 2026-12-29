@@ -1039,6 +1039,7 @@ async function cleanLeft(
         : `left ${status.branch} checked out`;
 
   const held = heldBranch(pullRequest);
+  const common = await commonDirectory(git).catch(stopped);
   const present = await branchExists(git, branch).catch(stopped);
 
   if (!present) {
@@ -1050,7 +1051,8 @@ async function cleanLeft(
       return keepBranch(pullRequest, `${branch} was recreated`);
 
     // the checkout is still the branch's while it rebases or bisects it, so its cleanup waits for it to come back
-    if (await operationIn(gitDir, branch).catch(stopped)) return 'changed';
+    if (await operationIn(gitDir, branch, common).catch(stopped))
+      return 'changed';
 
     const name = await configValue(head, `branch.${branch}.remote`).catch(
       stopped,
@@ -1086,7 +1088,6 @@ async function cleanLeft(
       if (await blocked()) return undefined;
     }
 
-    const common = await commonDirectory(git).catch(stopped);
     const tip = await branchTip(git, branch).catch(stopped);
 
     if (await branchTarget(git, branch).catch(stopped))
@@ -1111,7 +1112,8 @@ async function cleanLeft(
         if (status.branch === branch) return 'changed';
 
         // again: one this checkout started during the fetch is its own to finish, not a worktree's hold
-        if (await operationIn(gitDir, branch).catch(stopped)) return 'changed';
+        if (await operationIn(gitDir, branch, common).catch(stopped))
+          return 'changed';
 
         if (await branchInOperation(common, branch).catch(stopped)) return held;
 
@@ -1219,7 +1221,8 @@ async function cleanLeft(
     failing(`${did()}, but could not read its config`, signal)(error);
 
   if (!present || gone) {
-    if (await operationIn(gitDir, branch).catch(stopped)) return 'changed';
+    if (await operationIn(gitDir, branch, common).catch(stopped))
+      return 'changed';
 
     if (await branchHeld(head, branch).catch(stopped)) return held;
 

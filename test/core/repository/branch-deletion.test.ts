@@ -13,7 +13,11 @@ import {
 import { join } from 'node:path';
 import { onTestFinished, test, vi } from 'vitest';
 import { deleteDirectBranch } from '../../../src/core/repository/branch-deletion.js';
-import { gitIn } from '../../../src/core/repository/checkout-git.js';
+import {
+  branchHeld,
+  gitIn,
+} from '../../../src/core/repository/checkout-git.js';
+import { resumeCheck } from '../../../src/core/repository/merged-switch.js';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import { git } from '../../fixtures/git.js';
 import {
@@ -125,30 +129,161 @@ test('a branch a linked worktree checks out during approval stays', async () => 
   assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
 });
 
-test('a loose branch a linked worktree checks out under another capitalization stays', async ({
-  skip,
-}) => {
-  const { root, checkout, tip } = await withRefFormat('files');
-  await git(checkout, 'switch', 'main');
+for (const heldBy of [
+  'checkout',
+  'deletion spelling',
+  'bisect',
+  'rebase update',
+])
+  test(`a linked worktree keeps a loose branch across case aliases (${heldBy})`, async ({
+    skip,
+  }) => {
+    const { root, checkout, tip } = await withRefFormat('files');
+    await git(checkout, 'switch', 'main');
 
-  skip(
-    !(await exists(join(checkout, '.git', 'refs/heads/Feat/X'))),
-    'needs a case-insensitive filesystem',
+    skip(
+      !(await exists(join(checkout, '.git', 'refs/heads/Feat/X'))),
+      'needs a case-insensitive filesystem',
+    );
+
+    const linked = join(root, 'linked');
+    const reversed = heldBy === 'deletion spelling';
+    const branch = reversed ? 'Feat/X' : 'feat/x';
+
+    await git(
+      checkout,
+      'worktree',
+      'add',
+      linked,
+      reversed ? 'feat/x' : 'Feat/X',
+    );
+
+    if (heldBy === 'bisect') {
+      await git(linked, 'bisect', 'start');
+      await git(linked, 'switch', '--detach', tip);
+    } else if (heldBy === 'rebase update') {
+      await git(linked, 'switch', '--detach', tip);
+      const admin = await git(linked, 'rev-parse', '--absolute-git-dir');
+
+      await write(
+        join(admin, 'rebase-merge/update-refs'),
+        `refs/heads/Feat/X\n${tip}\n${'0'.repeat(tip.length)}\n`,
+      );
+    }
+
+    await assert.rejects(deleteDirectBranch(gitIn(checkout), branch, tip), {
+      message: `branch ${branch} is held by a worktree`,
+    });
+
+    assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+    assert.equal(await git(linked, 'rev-parse', '--verify', 'HEAD'), tip);
+  });
+
+test('bisect keeps a branch whose short name starts with refs/heads/', async () => {
+  const { checkout, tip } = await withRefFormat('files');
+  await git(checkout, 'switch', '-c', 'refs/heads/keep');
+  await git(checkout, 'branch', 'keep');
+  await git(checkout, 'bisect', 'start');
+  await git(checkout, 'switch', '--detach', tip);
+  assert.equal(await branchHeld(gitIn(checkout), 'refs/heads/keep'), true);
+  assert.equal(await branchHeld(gitIn(checkout), 'keep'), false);
+});
+
+for (const symlinked of [false, true])
+  test(`a bisect through a case alias holds only its own hard link to a ${symlinked ? 'symlink' : 'file'}`, async (t) => {
+    const { checkout, tip } = await withRefFormat('files');
+    const heads = join(checkout, '.git/refs/heads');
+
+    if (symlinked) {
+      await write(join(checkout, '.git/tip'), tip + '\n');
+      await symlink('../../tip', join(heads, 'keep'));
+    } else await git(checkout, 'branch', 'keep');
+
+    if (!(await exists(join(heads, 'Keep'))))
+      t.skip('needs a case-insensitive filesystem');
+
+    await execute('ln', ['-P', 'keep', 'drop'], { cwd: heads });
+    await git(checkout, 'switch', 'Keep');
+    await git(checkout, 'bisect', 'start');
+    await git(checkout, 'switch', '--detach', tip);
+    assert.equal(await branchHeld(gitIn(checkout), 'drop'), false);
+    assert.equal(await branchHeld(gitIn(checkout), 'keep'), true);
+  });
+
+test('a loop in the bisected ref path leaves unrelated branches free', async () => {
+  const { checkout } = await withRefFormat('files');
+  const common = join(checkout, '.git');
+  await write(join(common, 'BISECT_START'), 'alias/topic\n');
+  await symlink('alias', join(common, 'refs/heads/alias'));
+  assert.equal(await branchHeld(gitIn(checkout), 'main'), false);
+});
+
+test('a bisect of a non-UTF-8 ref leaves a replacement character branch free', async () => {
+  const { checkout } = await withRefFormat('files');
+  const common = join(checkout, '.git');
+  await git(checkout, 'branch', 'topic/\uFFFD');
+  await symlink('topic', join(common, 'refs/heads/alias'));
+
+  await writeFile(
+    join(common, 'BISECT_START'),
+    Buffer.from('alias/\xff\n', 'latin1'),
   );
+
+  assert.equal(await branchHeld(gitIn(checkout), 'topic/\uFFFD'), false);
+});
+
+test('a bisect name longer than a loose ref path leaves other branches free', async (t) => {
+  const { checkout } = await withRefFormat('reftable');
+
+  if ((await git(checkout, 'rev-parse', '--show-ref-format')) !== 'reftable')
+    t.skip('requires reftable support');
+
+  const name = 'x'.repeat(1200);
+  await git(checkout, 'branch', name);
+  await write(join(checkout, '.git/BISECT_START'), name + '\n');
+  assert.equal(await branchHeld(gitIn(checkout), 'main'), false);
+  assert.equal(await branchHeld(gitIn(checkout), name), true);
+});
+
+test('a bare default branch is free while a linked checkout holds its own branch by either spelling', async (t) => {
+  const { root, origin } = await withRefFormat('files');
+
+  if (!(await exists(join(origin, 'refs/heads/Main'))))
+    t.skip('needs a case-insensitive filesystem');
 
   const linked = join(root, 'linked');
-  await git(checkout, 'worktree', 'add', linked, 'Feat/X');
+  await git(origin, 'worktree', 'add', linked, 'feat/x');
 
-  await assert.rejects(
-    deleteDirectBranch(gitIn(checkout), 'feat/x', tip, {
-      upstream: 'refs/remotes/origin/feat/x',
-      tip,
+  const explicit = gitIn(linked, undefined, undefined, {
+    ...process.env,
+    GIT_WORK_TREE: linked,
+  });
+
+  assert.equal(await branchHeld(explicit, 'Main'), false);
+  assert.equal(await branchHeld(gitIn(linked), 'Main'), false);
+  assert.equal(await branchHeld(gitIn(linked), 'Feat/X'), true);
+});
+
+test('resuming a switch checks bisect aliases in the common directory Git resolves through a symlink', async (t) => {
+  const { root, checkout, tip } = await withRefFormat('files');
+
+  if (!(await exists(join(checkout, '.git/refs/heads/Feat/X'))))
+    t.skip('needs a case-insensitive filesystem');
+
+  const linked = join(root, 'linked');
+  await git(checkout, 'worktree', 'add', '--detach', linked, tip);
+  const admin = await git(linked, 'rev-parse', '--absolute-git-dir');
+  await symlink(join(checkout, '.git/refs'), join(admin, 'link'));
+  await write(join(admin, 'commondir'), 'link/..\n');
+  await write(join(admin, 'BISECT_START'), 'Feat/X\n');
+
+  assert.equal(
+    await resumeCheck(gitIn(linked), admin, pullRequest(tip), {
+      switchHead: tip,
+      moved: true,
     }),
-    /branch feat\/x is held by a worktree/,
+    'changed',
   );
-
-  assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
-  assert.equal(await git(linked, 'rev-parse', '--verify', 'HEAD'), tip);
 });
 
 for (const descendant of [false, true])
@@ -232,6 +367,31 @@ test('a multiply linked loose branch a linked worktree reaches through a firmlin
 
   assert.equal(await git(linked, 'rev-parse', '--verify', 'HEAD'), tip);
 });
+
+for (const bare of [false, true])
+  test(`an unreadable peer lock leaves the ${bare ? 'bare default branch free' : 'main checkout held'} across case aliases`, async (t) => {
+    if (process.getuid?.() === 0) t.skip('root reads any lock reason');
+
+    const { root, checkout, origin } = await withRefFormat('files');
+    const repo = bare ? origin : checkout;
+    const common = bare ? origin : join(checkout, '.git');
+
+    if (!(await exists(join(common, 'refs/heads/Main'))))
+      t.skip('needs a case-insensitive filesystem');
+
+    const peer = join(root, 'peer');
+    await git(repo, 'worktree', 'add', '-b', 'peer', peer, 'main');
+    await git(repo, 'symbolic-ref', 'HEAD', 'refs/heads/Main');
+    await git(repo, 'worktree', 'lock', '--reason', 'away', peer);
+    const reason = join(common, 'worktrees/peer/locked');
+    await chmod(reason, 0);
+
+    try {
+      assert.equal(await branchHeld(gitIn(peer), 'main'), !bare);
+    } finally {
+      await chmod(reason, 0o644);
+    }
+  });
 
 test("a peer's unreadable lock reason leaves a free branch deletable", async ({
   skip,

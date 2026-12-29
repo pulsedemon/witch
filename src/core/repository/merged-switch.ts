@@ -1,6 +1,11 @@
 import { operationIn } from './branch-operations.js';
 import { branchExists } from './branch-refs.js';
-import { changed, read, reconcilePull } from './checkout-git.js';
+import {
+  changed,
+  commonDirectory,
+  read,
+  reconcilePull,
+} from './checkout-git.js';
 import type { CheckoutProgress, Git } from './checkout-git.js';
 import type { MergeCleanup } from './merged.js';
 import type { PullRequest } from './pull-requests.js';
@@ -120,7 +125,8 @@ export async function resumeCheck(
     if (
       progress.result
         ? !atFinish(progress, base, status)
-        : status.branch === branch || (await operationIn(gitDir, branch))
+        : status.branch === branch ||
+          (await operationIn(gitDir, branch, await commonDirectory(git)))
     )
       return 'changed';
   } else if (!here && (status.branch !== branch || status.commit !== commit))

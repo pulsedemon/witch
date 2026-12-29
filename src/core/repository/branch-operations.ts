@@ -1,4 +1,12 @@
-import { lstat, readFile, readdir, stat } from 'node:fs/promises';
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rmdir,
+  stat,
+} from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import { errorMessage } from '../../errors.js';
 import { unlessGone } from '../../persistence/json.js';
@@ -10,25 +18,44 @@ import { gitEnv } from './repository.js';
 export async function operationIn(
   admin: string,
   name: string,
+  common: string,
 ): Promise<boolean> {
+  // latin1 preserves every ref byte while splitting Git's records.
   const [merge, apply, bisect, updates] = await Promise.all(
     [
       'rebase-merge/head-name',
       'rebase-apply/head-name',
       'BISECT_START',
       'rebase-merge/update-refs',
-    ].map((file) => unlessGone(readFile(join(admin, file), 'utf8'))),
+    ].map((file) => unlessGone(readFile(join(admin, file), 'latin1'))),
   );
 
-  return (
-    [merge, apply, bisect].some(
-      (branch) =>
-        branch?.replace(/\n+$/, '').replace(/^refs\/heads\//, '') === name,
-    ) ||
-    !!updates
+  const refs =
+    updates
       ?.split('\n')
-      .some((ref, index) => index % 3 === 0 && ref === `refs/heads/${name}`)
-  );
+      .filter(
+        (ref, index) => index % 3 === 0 && ref.startsWith('refs/heads/'),
+      ) ?? [];
+
+  // Git records the short name even for a branch named refs/heads/topic.
+  if (bisect) refs.push(`refs/heads/${bisect.replace(/\n+$/, '')}`);
+
+  for (const branch of [merge, apply]) {
+    if (!branch) continue;
+
+    const ref = branch.replace(/\n+$/, '');
+    refs.push(ref.startsWith('refs/heads/') ? ref : `refs/heads/${ref}`);
+  }
+
+  const target = Buffer.from(`refs/heads/${name}`);
+
+  if (refs.includes(target.toString('latin1'))) return true;
+
+  for (const ref of refs)
+    if (await sameEntry(common, target, Buffer.from(ref, 'latin1')))
+      return true;
+
+  return false;
 }
 
 /** keep branches owned by rebase or bisect; their detached HEADs are absent from %(worktreepath). */
@@ -37,7 +64,7 @@ export async function branchInOperation(
   name: string,
 ): Promise<boolean> {
   for (const admin of await admins(common))
-    if (await operationIn(admin, name)) return true;
+    if (await operationIn(admin, name, common)) return true;
 
   return false;
 }
@@ -56,10 +83,10 @@ async function admins(common: string) {
 
 /**
  * whether a checkout's HEAD names another spelling of loose `ref`, such as a case-insensitive volume opens as the same
- * entry. for-each-ref leaves such a checkout out of the ref's row. HEAD files are read directly, so unreadable lock
- * reasons don't matter.
+ * entry. for-each-ref leaves such a checkout out of the ref's row.
  */
 export async function worktreeAliases(
+  git: Git,
   common: string,
   ref: string,
 ): Promise<boolean> {
@@ -76,8 +103,10 @@ export async function worktreeAliases(
       head.at(-1) === 10 ? -1 : undefined,
     );
 
-    if (!name.equals(wanted) && (await sameEntry(common, wanted, name)))
-      return true;
+    if (name.equals(wanted) || !(await sameEntry(common, wanted, name)))
+      continue;
+
+    if (admin !== common || !(await scanWorktrees(git, null))) return true;
   }
 
   return false;
@@ -90,8 +119,8 @@ async function sameEntry(common: string, ref: Buffer, other: Buffer) {
   const alias = Buffer.concat([root, other]);
 
   const [mine, theirs] = await Promise.all([
-    unlessGone(lstat(path, big)),
-    unlessGone(lstat(alias, big)),
+    looseEntry(path),
+    looseEntry(alias),
   ]);
 
   // a directory there holds descendants, not this branch
@@ -109,17 +138,35 @@ async function sameEntry(common: string, ref: Buffer, other: Buffer) {
 
   if (!here || here !== there) return false;
 
-  // a separate hard link keeps its own stored name. a case alias isn't stored
-  const [leaf, aliasLeaf] = [base(path), base(alias)];
+  if (base(path).equals(base(alias))) return true;
 
-  if (leaf.equals(aliasLeaf)) return true;
+  // a child inherits the parent's case folding. probe the names without following either link.
+  const probe = await mkdtemp(join(parent(path).toString(), '.witch-'));
+  const leaf = join(probe, base(path).toString());
 
-  const names = await readdir(parent(path), { encoding: 'buffer' });
+  try {
+    await mkdir(leaf);
 
-  return !(
-    names.some((name) => name.equals(leaf)) &&
-    names.some((name) => name.equals(aliasLeaf))
-  );
+    try {
+      return !!(await looseEntry(
+        Buffer.concat([Buffer.from(probe + sep), base(alias)]),
+      ));
+    } finally {
+      await rmdir(leaf);
+    }
+  } finally {
+    await rmdir(probe);
+  }
+}
+
+async function looseEntry(path: Buffer) {
+  try {
+    return await unlessGone(lstat(path, big));
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+
+    if (code !== 'ENAMETOOLONG' && code !== 'ELOOP') throw error;
+  }
 }
 
 const identity = async (path: Buffer) => {
@@ -147,7 +194,7 @@ export async function worktreeNames(git: Git, ref: string): Promise<boolean> {
 }
 
 /** streamed, since lock reasons can exceed the command buffer, and matched as bytes, which Git keeps in refnames. */
-async function scanWorktrees(git: Git, ref: string): Promise<boolean> {
+async function scanWorktrees(git: Git, ref: string | null): Promise<boolean> {
   const args = ['worktree', 'list', '--porcelain', '-z'];
 
   const read = streamCommand('git', args, {
@@ -160,7 +207,8 @@ async function scanWorktrees(git: Git, ref: string): Promise<boolean> {
 
   read.input.end();
   // every field ends in a NUL, so a leading one frames the first field like the rest
-  const field = Buffer.from(`\0branch ${ref}\0`);
+  // the first worktree says bare or HEAD before Git reads any peer lock reasons.
+  const field = Buffer.from(ref === null ? '\0bare\0' : `\0branch ${ref}\0`);
   let carry = Buffer.from('\0');
 
   try {
@@ -168,6 +216,8 @@ async function scanWorktrees(git: Git, ref: string): Promise<boolean> {
       const seen = Buffer.concat([carry, chunk as Buffer]);
 
       if (seen.includes(field)) return true;
+
+      if (ref === null && seen.includes('\0HEAD ')) return false;
 
       carry = seen.subarray(Math.max(0, seen.length - field.length + 1));
     }
