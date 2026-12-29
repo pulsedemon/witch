@@ -12,6 +12,7 @@ import {
   readdir,
 } from 'node:fs/promises';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { onTestFinished, test, vi } from 'vitest';
 import {
   configValue,
@@ -22,8 +23,9 @@ import {
   unlessExit1,
 } from '../../../src/core/repository/checkout-git.js';
 import type { CheckoutProgress } from '../../../src/core/repository/checkout-git.js';
-import { runCommand } from '../../../src/core/repository/command.js';
-import { git, identity } from '../../fixtures/git.js';
+import { NativeStop, stopOptions } from '../../../src/agents/shutdown.js';
+import * as commands from '../../../src/core/repository/command.js';
+import { git, identity, refFormat } from '../../fixtures/git.js';
 import {
   freshMerged,
   merge,
@@ -517,9 +519,14 @@ fi
 
 test('a Git input failure preserves a null rejection after successful EOF', async () => {
   await assert.rejects(
-    runCommand('cat', [], { cwd: process.cwd(), timeout: 5000 }, async () => {
-      throw null;
-    }),
+    commands.runCommand(
+      'cat',
+      [],
+      { cwd: process.cwd(), timeout: 5000 },
+      async () => {
+        throw null;
+      },
+    ),
     (reason) => reason === null,
   );
 });
@@ -1005,6 +1012,247 @@ test('cancelling a smudge filter restores the tracked file and releases the chec
   assert.equal(await exists(join(checkout, '.git/index.lock')), false);
 });
 
+async function guardedCheckout() {
+  vi.stubEnv('GIT_DEFAULT_REF_FORMAT', 'files');
+
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const { checkout } = await freshMerged();
+  await git(checkout, 'switch', 'main');
+
+  return checkout;
+}
+
+for (const phase of ['preparing', 'releasing'])
+  test(`a stall while ${phase} the HEAD guard reports a timeout and releases the index`, async () => {
+    const checkout = await guardedCheckout();
+    const run = commands.runCommand;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+    vi.spyOn(commands, 'runCommand').mockImplementation(
+      async (command, args, options, input) => {
+        if (!input || options.timeout !== 0)
+          return run(command, args, options, input);
+
+        if (phase === 'releasing') {
+          const output = new PassThrough();
+          const sent = input(new PassThrough(), output);
+          output.write('prepare: ok\nabort: ok\n');
+          await sent;
+        }
+
+        vi.advanceTimersByTime(60_000);
+        assert.ok(options.signal?.aborted);
+
+        throw options.signal.reason;
+      },
+    );
+
+    await assert.rejects(
+      fastForward(gitIn(checkout), 'main'),
+      new RegExp(`Timed out ${phase} the Git HEAD guard`),
+    );
+
+    assert.equal(await exists(join(checkout, '.git/index.lock')), false);
+  });
+
+for (const cause of ['guard exit', 'caller deadline'])
+  test(`${cause} waits for the ORIG_HEAD command to stop before unlocking the index`, async () => {
+    const checkout = await guardedCheckout();
+    const controller = new AbortController();
+    const run = commands.runCommand;
+    const entered = Promise.withResolvers<void>();
+    const failure = new Error('guard exited');
+    const reason = new NativeStop({ deadline: performance.now() });
+    const lock = join(checkout, '.git/index.lock');
+    const order: string[] = [];
+    const unlink = files.unlink;
+
+    const watch = vi.spyOn(files, 'unlink').mockImplementation((path) => {
+      if (path === lock) order.push('unlock');
+
+      return unlink(path);
+    });
+
+    syncBuiltinESMExports();
+
+    onTestFinished(() => {
+      watch.mockRestore();
+      syncBuiltinESMExports();
+    });
+
+    vi.spyOn(commands, 'runCommand').mockImplementation(
+      async (command, args, options, input) => {
+        if (!input) return run(command, args, options);
+
+        if (options.timeout === 0) {
+          const output = new PassThrough();
+          const sent = input(new PassThrough(), output);
+          output.write('prepare: ok\n');
+          await Promise.race([entered.promise, sent]);
+
+          if (cause === 'guard exit') {
+            void sent.catch(() => {});
+
+            throw failure;
+          }
+
+          controller.abort(reason);
+          await sent;
+          assert.fail('the cancelled command committed');
+        }
+
+        const signal = options.signal!;
+        const stopped = Promise.withResolvers<void>();
+
+        signal.addEventListener('abort', () => stopped.resolve(), {
+          once: true,
+        });
+
+        entered.resolve();
+        await stopped.promise;
+        assert.equal(stopOptions(signal), undefined);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        order.push('settled');
+
+        throw signal.reason;
+      },
+    );
+
+    await assert.rejects(
+      fastForward(gitIn(checkout, controller.signal), 'main'),
+      (error) => error === (cause === 'guard exit' ? failure : reason),
+    );
+
+    assert.deepEqual(order, ['settled', 'unlock']);
+    assert.equal(await exists(lock), false);
+  });
+
+for (const replacement of ['direct', 'symbolic'])
+  test(`an up-to-date pull keeps a competing ${replacement} ORIG_HEAD and completes`, async () => {
+    vi.stubEnv('GIT_DEFAULT_REF_FORMAT', 'files');
+
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+
+    const { root, checkout, tip } = await freshMerged();
+    await git(checkout, 'switch', 'main');
+    const head = await git(checkout, 'rev-parse', 'HEAD');
+
+    if (replacement === 'symbolic')
+      await git(checkout, 'update-ref', 'ORIG_HEAD', tip);
+    else await git(checkout, 'tag', 'ORIG_HEAD', tip);
+
+    const command =
+      replacement === 'symbolic'
+        ? ['symbolic-ref', 'ORIG_HEAD', 'refs/heads/feat/x']
+        : ['update-ref', 'ORIG_HEAD', tip];
+
+    const progress: CheckoutProgress = {};
+
+    const result = await withGit(
+      root,
+      ['update-ref'],
+      `if (existsSync('.git/HEAD.lock') &&
+    run(${JSON.stringify([...identity, ...command])}).status !== 0) process.exit(1);`,
+      () => fastForward(gitIn(checkout), 'main', progress),
+    );
+
+    assert.equal(result, true);
+    assert.equal(progress.done, true);
+    assert.equal(await git(checkout, 'rev-parse', 'HEAD'), head);
+    await git(checkout, 'show-ref', '--exists', 'ORIG_HEAD');
+    assert.equal(await git(checkout, 'rev-parse', 'ORIG_HEAD'), tip);
+
+    if (replacement === 'symbolic')
+      assert.equal(
+        await git(checkout, 'symbolic-ref', 'ORIG_HEAD'),
+        'refs/heads/feat/x',
+      );
+  });
+
+test('a soft reset cannot move HEAD while an up-to-date pull publishes ORIG_HEAD', async () => {
+  vi.stubEnv('GIT_DEFAULT_REF_FORMAT', 'files');
+
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const { checkout } = await freshMerged();
+  await git(checkout, 'switch', 'main');
+  const head = await git(checkout, 'rev-parse', 'HEAD');
+  const next = await git(checkout, 'commit-tree', 'HEAD^{tree}', '-m', 'next');
+
+  const reset = () =>
+    git(checkout, '-c', 'core.filesRefLockTimeout=0', 'reset', '--soft', next);
+
+  const lstat = files.lstat;
+  let attempted = false;
+
+  const watch = vi
+    .spyOn(files, 'lstat')
+    .mockImplementation(async (path, options) => {
+      if (
+        path === join(checkout, '.git/ORIG_HEAD') &&
+        (await exists(path + '.lock'))
+      ) {
+        attempted = true;
+        await assert.rejects(reset(), /HEAD\.lock/);
+      }
+
+      return lstat(path, options);
+    });
+
+  syncBuiltinESMExports();
+
+  try {
+    assert.equal(await fastForward(gitIn(checkout), 'main'), true);
+  } finally {
+    watch.mockRestore();
+    syncBuiltinESMExports();
+  }
+
+  assert.equal(attempted, true);
+  assert.equal(await git(checkout, 'rev-parse', 'HEAD'), head);
+  assert.equal(await git(checkout, 'rev-parse', 'ORIG_HEAD'), head);
+  await reset();
+  assert.equal(await git(checkout, 'rev-parse', 'HEAD'), next);
+  assert.equal(await git(checkout, 'rev-parse', 'ORIG_HEAD'), head);
+});
+
+test('an up-to-date pull replaces a dangling ORIG_HEAD without creating its target', async () => {
+  const { checkout } = await merged();
+  await git(checkout, 'switch', 'main');
+  const head = await git(checkout, 'rev-parse', 'HEAD');
+  await git(checkout, 'symbolic-ref', 'ORIG_HEAD', 'refs/heads/missing');
+  assert.equal(await fastForward(gitIn(checkout), 'main'), true);
+  assert.equal(await git(checkout, 'rev-parse', 'ORIG_HEAD'), head);
+  assert.equal(await git(checkout, 'branch', '--list', 'missing'), '');
+});
+
+test('an up-to-date pull replaces a recovery point whose object was pruned', async () => {
+  vi.stubEnv('GIT_DEFAULT_REF_FORMAT', 'files');
+
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const { checkout } = await freshMerged();
+  await git(checkout, 'switch', 'main');
+  const head = await git(checkout, 'rev-parse', 'HEAD');
+
+  await writeFile(
+    join(checkout, '.git/ORIG_HEAD'),
+    '1'.repeat(head.length) + '\n',
+  );
+
+  assert.equal(await fastForward(gitIn(checkout), 'main'), true);
+  assert.equal(await git(checkout, 'rev-parse', 'ORIG_HEAD'), head);
+});
+
 test('an empty checkout without an index keeps its squash message and branch merge options', async () => {
   const checkout = await scratch('empty-checkout-');
   await git(checkout, 'init');
@@ -1029,9 +1277,16 @@ test('an empty checkout without an index keeps its squash message and branch mer
   assert.equal(await readFile(join(checkout, 'file'), 'utf8'), 'content');
   assert.equal(await git(checkout, 'status', '--short'), '');
   assert.equal(await readFile(message, 'utf8'), 'existing');
-  const log = await git(checkout, 'reflog');
+
+  // git reflog skips entries with a zero destination.
+  const readLog =
+    (await refFormat(checkout)) === 'files'
+      ? () => readFile(join(checkout, '.git/logs/HEAD'), 'utf8')
+      : () => git(checkout, 'reflog');
+
+  const log = await readLog();
   assert.equal(await run(), true);
-  assert.equal(await git(checkout, 'reflog'), log);
+  assert.equal(await readLog(), log);
   assert.equal(await git(checkout, 'rev-parse', 'ORIG_HEAD'), target);
 });
 
