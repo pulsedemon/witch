@@ -1,5 +1,6 @@
 import { operationIn } from './branch-operations.js';
-import { branchPresent, changed, read, reconcilePull } from './checkout-git.js';
+import { branchExists } from './branch-refs.js';
+import { changed, read, reconcilePull } from './checkout-git.js';
 import type { CheckoutProgress, Git } from './checkout-git.js';
 import type { MergeCleanup } from './merged.js';
 import type { PullRequest } from './pull-requests.js';
@@ -93,8 +94,9 @@ function atFinish(
 
 /**
  * whether a cleanup that recorded its switch can go on. an unfinished one the switch moved finishes wherever the checkout
- * went since, except on an unborn branch, on the merged branch, or while it rebases or bisects that branch. a finished one
- * is back for its install refresh, which waits for the checkout to stay where cleanup left it.
+ * went since, except on an unborn branch, on the merged branch, or while it rebases or bisects that branch, and reports a
+ * branch recreated after its deletion. a finished one is back for its install refresh, which waits for the checkout to
+ * stay where cleanup left it, and for a recreated branch to go.
  */
 export async function resumeCheck(
   git: Git,
@@ -132,6 +134,10 @@ export async function resumeCheck(
     if (progress.pull) reconcilePull(progress.pull, status.commit);
   }
 
-  if (progress.deleted?.length && (await branchPresent(git, branch)))
+  if (
+    progress.result &&
+    progress.deleted?.length &&
+    (await branchExists(git, branch))
+  )
     return 'changed';
 }
