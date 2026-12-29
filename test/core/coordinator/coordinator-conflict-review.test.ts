@@ -1264,3 +1264,25 @@ test('a correction can break an unchanged inbound link with no diagnostic on the
     /including unchanged callers and inbound links, even with zero diagnostics/,
   );
 });
+
+test('a conflict repair whose merge brief exceeds the reviewer input limit is sent to the exact-change spell', async (t) => {
+  const m = await merge(t);
+  await m.write('note.js', 'z'.repeat(1024 * 1024 - 1000) + '\n');
+  const tip = await m.commit('large edit');
+  // so the refusal comes from the assembled brief, not from the log alone
+  assert.ok(m.log(m.published, tip).length < 1024 * 1024);
+
+  const { rounds, prompt, result } = await review(
+    { ...m, tip },
+    () => ({ findings: [] }),
+    { files: `${file} note.js` },
+  );
+
+  assert.deepEqual(rounds, []);
+  assert.match(result, /base-merge brief too large/);
+
+  assert.match(
+    prompt,
+    /merge brief exceeded the reviewer input limit.*single exact-change spell fallback[^]*Witch started this turn to finish the conflict repair/,
+  );
+});

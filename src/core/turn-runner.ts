@@ -200,8 +200,10 @@ export class TurnRunner {
     refused: (error: string, moved?: boolean) => void,
     checkRepairCheckout?: TurnOptions['checkRepairCheckout'],
     repairAttempt?: string,
+    left?: () => Promise<void>,
   ): Promise<TurnResult | undefined> {
     let result: TurnResult | undefined;
+    let delivered = false;
 
     await this.steerableTurn(async () => {
       result = await this.run(repairInstruction(repair), 'repair', {
@@ -209,7 +211,11 @@ export class TurnRunner {
         refused,
         checkRepairCheckout,
         repairAttempt,
+        delivered: () => (delivered = true),
       });
+
+      // inside the operation, since a command that closes the conversation can run once it ends
+      if (delivered) await left?.();
     });
 
     return result;

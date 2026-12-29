@@ -241,7 +241,7 @@ for (const mergeable of ['MERGEABLE', 'CONFLICTING'] as const) {
       );
 
       assert.deepEqual((await savedRecord(f, x)).conflictRepairs, [
-        { url, commit: current, base: 'main' },
+        { url, commit: current, base: 'main', left: current },
       ]);
     } else {
       await until('resolution', () => c.conflict === undefined);
