@@ -420,6 +420,44 @@ test('a vanished output during rollback does not strand unrelated backups', asyn
   assert.equal(await readFile(join(checkout, 'tracked'), 'utf8'), 'old');
 });
 
+test('a base that tracks nothing fetches from its named remote the module commit the new tip records', async () => {
+  const root = await scratch('named-module-');
+  const allow = ['-c', 'protocol.file.allow=always'];
+  const origin = join(root, 'origin.git');
+  const modules = join(root, 'module.git');
+  await git(root, 'init', '--bare', origin);
+  await git(root, 'init', '--bare', modules);
+  const module = join(root, 'module');
+  await git(root, 'clone', modules, module);
+  await git(module, 'commit', '--allow-empty', '-m', 'old');
+  await git(module, 'push', 'origin', 'HEAD:main');
+  const writer = join(root, 'writer');
+  await git(root, 'clone', origin, writer);
+  await git(writer, ...allow, 'submodule', 'add', modules, 'sub');
+  await git(writer, 'commit', '-m', 'start');
+  await git(writer, 'push', 'origin', 'HEAD:main');
+  const checkout = join(root, 'checkout');
+  await git(root, ...allow, 'clone', '--recurse-submodules', origin, checkout);
+  await git(checkout, 'branch', '--unset-upstream', 'main');
+  await git(checkout, 'remote', 'rename', 'origin', 'up');
+  await git(join(checkout, 'sub'), 'config', 'protocol.file.allow', 'always');
+  await git(module, 'commit', '--allow-empty', '-m', 'new');
+  await git(module, 'push', 'origin', 'HEAD:main');
+  const next = await git(module, 'rev-parse', 'HEAD');
+  await git(join(writer, 'sub'), 'pull', 'origin', 'main');
+  await git(writer, 'commit', '-am', 'update');
+  await git(writer, 'push', 'origin', 'HEAD:main');
+  await fastForward(gitIn(checkout), 'main', {}, undefined, 'up');
+
+  assert.equal(
+    await git(checkout, 'rev-parse', 'HEAD'),
+    await git(writer, 'rev-parse', 'HEAD'),
+  );
+
+  // a fetch with --porcelain skips submodules, so the module would lack it
+  await git(join(checkout, 'sub'), 'cat-file', '-e', `${next}^{commit}`);
+});
+
 test('a recursive gitlink change leaves the initialized module bound to its original directory', async () => {
   const root = await scratch('recursive-link-');
   await git(root, 'init');
