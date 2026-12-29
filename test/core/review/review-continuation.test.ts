@@ -29,15 +29,16 @@ for (const [name, extra] of [
       { pending: false },
     );
 
-    assert.match(instruction, /Witch ends the review loop here/);
+    assert.match(
+      instruction,
+      /3 \/review requests have stopped on blockers with no settled review between them, so Witch ends the review loop here\./,
+    );
 
     assert.match(
       instruction,
       /This review was requested outside a Git work tree, so make no commit or push for it\./,
     );
 
-    assert.match(instruction, /3 \/review requests for this directory have/);
-    assert.doesNotMatch(instruction, /this branch|This directory is/);
     assert.match(instruction, /in your reply/);
     assert.doesNotMatch(instruction, publication);
   });
@@ -73,19 +74,20 @@ test('the digests of a loop end outside Git carry no push check or fresh review 
   }
 });
 
-test('the loop end of a detached HEAD names the directory its stops were counted for, and still directs a commit and a push where authorized', () => {
+test('the loop end of a detached HEAD still directs a commit and a push where authorized', () => {
   for (const extra of [{}, { stalled: stall }]) {
     const instruction = continuationInstruction(
       { ...base, ...extra, binding: detached },
       { pending: false },
     );
 
-    assert.match(instruction, /3 \/review requests for this directory have/);
-    assert.doesNotMatch(instruction, /this branch|outside a Git work tree/);
+    assert.doesNotMatch(instruction, /outside a Git work tree/);
 
     assert.match(
       instruction,
-      /Where the task authorizes a commit|Commit only where/,
+      'stalled' in extra
+        ? /Where the task authorizes a commit, commit any target edits[^\n]* Where it authorizes a push, push without another review:/
+        : /Commit only where the original task authorizes a commit\. Push only where it authorizes a push,/,
     );
   }
 });
