@@ -1,5 +1,5 @@
 // a scripted stand-in for `opencode serve`: the routes the familiar wrapper calls, with abbreviated responses and events.
-// the first argument is the mode, which the launcher script supplies since the wrapper passes the server no Witch variables.
+// the launcher passes the fixture mode in argv because the server inherits only allowlisted variables.
 import {
   appendFileSync,
   existsSync,

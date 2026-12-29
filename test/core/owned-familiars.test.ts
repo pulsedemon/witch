@@ -1,24 +1,36 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
-import { test } from 'vitest';
+import { onTestFinished, test, vi } from 'vitest';
 import { ClaudeCommands } from '../../src/agents/claude/commands.js';
 import type { FamiliarCleanup } from '../../src/agents/familiar-process.js';
 import type { FamiliarAction } from '../../src/agents/familiar-report.js';
+import { FamiliarRun } from '../../src/agents/familiar-requests.js';
 import { stopDeadline } from '../../src/agents/shutdown.js';
 import type { BackgroundCommand, Subagent } from '../../src/agents/types.js';
 import { groupOf, OwnedFamiliars } from '../../src/core/owned-familiars.js';
 import type { OwnedFamiliarEvent } from '../../src/core/owned-familiars.js';
 import type { ConversationRecord } from '../../src/core/state.js';
+import * as processes from '../../src/persistence/process.js';
 import { identifyProcess, runs } from '../../src/persistence/process.js';
 import { detachedFamiliar } from '../fixtures/detached-familiar.js';
-import { eventually } from '../fixtures/within.js';
+import { eventually, written } from '../fixtures/within.js';
+
+vi.mock('node:timers/promises', { spy: true });
 
 /**
  * a detached Claude familiar whose command a Claude session's registry carries, with the registry that owns it. with
  * `reporting` the session takes the wrapper's report of its native child and leaves the child's cleanup to the registry.
  */
-async function owned(beside = '', listedFirst = false, reporting = false) {
+async function owned({
+  beside = '',
+  listedFirst = false,
+  reporting = false,
+  mode = 'gated',
+} = {}) {
   let acceptedChild: number | undefined;
   const record = {} as ConversationRecord;
   const published: OwnedFamiliarEvent[] = [];
@@ -72,7 +84,12 @@ async function owned(beside = '', listedFirst = false, reporting = false) {
   let output = () => '';
   const listed: BackgroundCommand[] = [];
 
-  const f = await detachedFamiliar('gated', async (request) => {
+  // teardown runs in reverse. let the fixture stop its group, then join the watchers before the next test installs spies.
+  onTestFinished(async () => {
+    await Promise.all(tracked.map(({ exit }) => exit));
+  });
+
+  const f = await detachedFamiliar(mode, async (request) => {
     const action = request.action as FamiliarAction;
 
     if (!commands) {
@@ -249,7 +266,7 @@ test.for([
 ] as const)(
   'a Claude command that launches a familiar with %j after it is a carrier: %s',
   async ([beside, carrier], { signal }) => {
-    const o = await owned(beside);
+    const o = await owned({ beside });
     const row = await o.row(signal);
     const command = o.listed.at(-1)!;
     assert.deepEqual(command.familiars, [row.id]);
@@ -369,6 +386,8 @@ test("a process is stopped as the runner's only when the runner's row or one kno
     verified: true,
   });
 
+  assert.equal(left([late], [`12 ${old.started}`]).verified, false);
+
   // members nothing vouches for may belong to a group that took the id after its leader came and went
   assert.deepEqual(left([old, late]), {
     alive: false,
@@ -389,7 +408,7 @@ test("a process is stopped as the runner's only when the runner's row or one kno
 test('a Claude command listed before the start that names its tool call becomes a carrier once that start arrives', async ({
   signal,
 }) => {
-  const o = await owned('', true);
+  const o = await owned({ listedFirst: true });
   const row = await o.row(signal);
   assert.deepEqual(o.listed.at(-1)!.familiars, [row.id]);
   assert.equal(o.listed.at(-1)!.carrier, undefined);
@@ -442,10 +461,186 @@ test('a familiar whose command ended during a switch attempt is stopped when the
   await o.row(signal, 'stopped');
 });
 
+test('a stop finds an unreported child after the runner was reaped before the first group observation', async ({
+  signal,
+}) => {
+  const observe = Promise.withResolvers<void>();
+  const table = processes.processTable;
+
+  vi.spyOn(processes, 'processTable').mockImplementationOnce(
+    async (options) => {
+      await observe.promise;
+
+      return table(options);
+    },
+  );
+
+  // this child stays alive after its reader dies and ignores TERM
+  const o = await owned({ mode: 'claude-closes-input-on-stop' });
+  onTestFinished(() => observe.resolve());
+  const started = join(o.f.root, 'started');
+  await writeFile(started, '', { flag: 'a' });
+  const pid = async () => Number(await readFile(started, 'utf8'));
+  await written(started, async () => !!(await pid()), signal);
+  const child = await identifyProcess(await pid());
+  assert.ok(child);
+  assert.equal(o.acceptedChild(), undefined);
+  process.kill(o.identity.pid, 'SIGKILL');
+  await o.f.exited();
+
+  await eventually(
+    signal,
+    'runner reaped',
+    async () => !(await table()).some(({ pid }) => pid === o.identity.pid),
+  );
+
+  assert.equal(await runs(child), true);
+  const aliveAtRelease = o.tracked[0]!.exit.then(() => runs(child));
+  const closing = o.registry.close(stopDeadline());
+  observe.resolve();
+  await closing;
+  assert.equal(await aliveAtRelease, false);
+  assert.equal(o.rows().at(-1)?.status, 'stopped');
+});
+
+for (const failure of ['reject', 'timeout'] as const)
+  test(`one command end stops the runner after a lookup ${failure}`, async ({
+    signal,
+  }) => {
+    const o = await owned();
+    await o.row(signal);
+    const lookup = vi.spyOn(processes, 'runsBefore');
+
+    if (failure === 'reject')
+      lookup.mockRejectedValueOnce(new Error('lookup failed'));
+    else lookup.mockResolvedValueOnce(undefined);
+
+    const kill = vi.spyOn(process, 'kill');
+    await o.commands().stop();
+    await o.tracked[0]!.exit;
+    assert.deepEqual(lookup.mock.calls[0]?.[0], o.identity);
+
+    assert.deepEqual(
+      kill.mock.calls.filter(([pid]) => pid === o.identity.pid),
+      [[o.identity.pid, 'SIGTERM']],
+    );
+
+    assert.equal(await runs(o.identity), false);
+    assert.equal(o.rows().at(-1)?.status, 'stopped');
+    assert.deepEqual(o.failures, []);
+  });
+
+/** hold the group observation open so only runner lookups and signals can affect the stop. */
+function stoppingRunner() {
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+
+  vi.mocked(delay).mockImplementation(
+    (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+  );
+
+  const table = Promise.withResolvers<processes.ProcessRow[]>();
+  vi.spyOn(processes, 'processTable').mockReturnValue(table.promise);
+  const lookup = vi.spyOn(processes, 'runsBefore').mockResolvedValue(true);
+  const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
+  const runner = { pid: 424242, started: 'Sun Dec 27 05:00:12 2026' };
+
+  const run = new FamiliarRun(
+    {
+      kind: 'familiar-register',
+      run: randomUUID(),
+      name: 'check',
+      runtime: 'claude',
+    },
+    () => {},
+  );
+
+  const registry = new OwnedFamiliars(
+    () => ({}) as ConversationRecord,
+    () => undefined,
+    () => {},
+    (_, __, exit) => {
+      onTestFinished(async () => {
+        vi.mocked(delay).mockReset();
+        table.resolve([]);
+        await exit;
+      });
+    },
+    async () => {},
+    (error) => {
+      throw error;
+    },
+  );
+
+  registry.own(run, runner, {
+    conversation: 'conversation',
+    activation: randomUUID(),
+  });
+
+  return { registry, lookup, kill, runner };
+}
+
+test('lookup retries leave the runner its grace from SIGTERM', async () => {
+  const { registry, lookup, kill, runner } = stoppingRunner();
+
+  const timeout = async () => {
+    await delay(1000);
+
+    return undefined;
+  };
+
+  lookup.mockImplementationOnce(timeout).mockImplementationOnce(timeout);
+
+  const closed = assert.rejects(
+    registry.close(stopDeadline()),
+    /has not stopped/,
+  );
+
+  await vi.advanceTimersByTimeAsync(4000);
+  assert.deepEqual(kill.mock.calls, [[runner.pid, 'SIGTERM']]);
+  await vi.advanceTimersByTimeAsync(200);
+  assert.deepEqual(kill.mock.calls.at(-1), [-runner.pid, 'SIGKILL']);
+  await vi.runAllTimersAsync();
+  await closed;
+});
+
+test('a runner exiting between lookup and SIGTERM leaves no signal error on a group timeout', async () => {
+  const { registry, kill } = stoppingRunner();
+
+  kill.mockImplementationOnce(() => {
+    throw Object.assign(new Error('runner gone'), { code: 'ESRCH' });
+  });
+
+  const closed = assert.rejects(
+    registry.close(performance.now()),
+    /has not stopped/,
+  );
+
+  await vi.advanceTimersByTimeAsync(0);
+  await closed;
+  assert.equal(kill.mock.calls.length, 1);
+});
+
+test('a confirmed runner exit clears the failed lookup from a group timeout', async () => {
+  const { registry, lookup } = stoppingRunner();
+
+  lookup
+    .mockRejectedValueOnce(new Error('lookup failed'))
+    .mockResolvedValueOnce(false);
+
+  const closed = assert.rejects(
+    registry.close(stopDeadline()),
+    /has not stopped/,
+  );
+
+  await vi.runAllTimersAsync();
+  await closed;
+  assert.equal(lookup.mock.calls.length, 2);
+});
+
 test('a runner killed as soon as Witch accepted its native child takes the child with it before the job is let go', async ({
   signal,
 }) => {
-  const o = await owned('', false, true);
+  const o = await owned({ reporting: true });
   await o.row(signal);
   await eventually(signal, 'the accepted child', () => !!o.acceptedChild());
   const child = await identifyProcess(o.acceptedChild()!);
