@@ -26,6 +26,7 @@ import {
   coordinationActionSchema,
   outgoingPatchBytes,
   referenceInput,
+  repairDigest,
   repairHead,
   reviewDeclinesBytes,
   selectionStatus,
@@ -102,7 +103,7 @@ const reviewEvidence = [
   'outgoing',
   'expanded-base',
   'repair-head',
-  'repair-context',
+  'repair-digest',
 ] as const;
 
 /** each runtime's check of the native arguments after `--`. */
@@ -475,16 +476,24 @@ export function parseCommand(args = process.argv.slice(2)) {
       throw new Error(`--${option} requires --review.`);
 
   if (
-    values['repair-context'] !== undefined &&
+    values['repair-digest'] !== undefined &&
     values['repair-head'] === undefined
   )
-    throw new Error('--repair-context requires --repair-head.');
+    throw new Error('--repair-digest requires --repair-head.');
 
   if (
     values['expanded-base'] !== undefined &&
     values['repair-head'] !== undefined
   )
     throw new Error('--expanded-base cannot accompany --repair-head.');
+
+  if (values['repair-head'] !== undefined) {
+    if (values['repair-digest'] === undefined)
+      throw new Error('--repair-head requires --repair-digest.');
+
+    if (values.outgoing !== undefined)
+      throw new Error('--outgoing cannot accompany --repair-head.');
+  }
 
   if (values.reference && values.release === undefined)
     throw new Error('--reference requires --release.');
@@ -598,7 +607,7 @@ export function parseCommand(args = process.argv.slice(2)) {
                   '--expanded-base requires a full GitHub commit ID.',
               }),
             head: repairHead.optional().parse(values['repair-head']),
-            context: values['repair-context'],
+            digest: repairDigest.optional().parse(values['repair-digest']),
           }
         : coordinationActionSchema.parse(controlAction(name, values));
 
@@ -882,13 +891,13 @@ export async function readReviewText(
   return text;
 }
 
-async function readPatch(path: string | undefined, option: string) {
+async function readPatch(path: string | undefined) {
   if (path === undefined) return;
 
-  const text = await readReviewText(path, outgoingPatchBytes, option);
+  const text = await readReviewText(path, outgoingPatchBytes, '--outgoing');
 
   if (text.includes('\0'))
-    throw new Error(`The ${option} file contains a NUL byte.`);
+    throw new Error('The --outgoing file contains a NUL byte.');
 
   return text;
 }
@@ -946,12 +955,10 @@ export async function runControl(
         document: JSON.parse(bytes.toString('utf8')),
       };
     } else if (call.action.kind === 'review-files') {
-      const { files, outgoing, head, context, expandedBase } = call.action;
+      const { files, outgoing, head, digest, expandedBase } = call.action;
 
       const outgoingPatch =
-        expandedBase === undefined
-          ? await readPatch(outgoing, '--outgoing')
-          : undefined;
+        expandedBase === undefined ? await readPatch(outgoing) : undefined;
 
       const declined =
         call.action.declined === undefined
@@ -971,12 +978,11 @@ export async function runControl(
         };
       else if (head !== undefined)
         action = {
-          kind: 'review-repair' as const,
+          kind: 'review-remerge' as const,
           files,
-          outgoingPatch,
           declined,
           repairHead: head,
-          repairContext: await readPatch(context, '--repair-context'),
+          repairDigest: digest!,
         };
       else if (declined !== undefined)
         action = {
@@ -992,7 +998,7 @@ export async function runControl(
 
     if (
       (action.kind === 'review-declined' ||
-        action.kind === 'review-repair' ||
+        action.kind === 'review-remerge' ||
         action.kind === 'review-expanded') &&
       outcome.kind === 'error' &&
       refusedActionKind(outcome.message)
@@ -1002,7 +1008,7 @@ export async function runControl(
         message:
           action.kind === 'review-expanded'
             ? 'This Witch predates --expanded-base. Ask your user to run /restart and resume feedback. Wait for a fresh expansion request before using --expanded-base.'
-            : `This Witch predates ${action.kind === 'review-repair' ? '--repair-head' : '--declined'}. Ask your user to run /restart, then request the review again.`,
+            : `This Witch predates ${action.kind === 'review-remerge' ? '--repair-digest' : '--declined'}. Ask your user to run /restart, then request the review again.`,
       };
 
     let position: number | undefined;

@@ -41,7 +41,8 @@ export interface ReviewContinuation {
   /** discovery sent only blockers for correction and the review did not settle. */
   deferred?: true;
   stagingFailed?: StagingKind;
-  oversizedPushBrief?: true;
+  oversizedRepairBrief?: true;
+  mergeReview?: { published: string; head: string };
 }
 
 export interface ReviewReport {
@@ -99,6 +100,12 @@ export async function runRequestedReview(
   const conflict = pending?.conflict;
   const tipped = !!batch || !!conflict || outgoingPatch !== undefined;
   const { outcome } = continuation;
+
+  if (conflict)
+    continuation.mergeReview = {
+      published: conflict.published,
+      head: conflict.head,
+    };
 
   if (pending?.priorOutcome) {
     continuation.handoff = { kind: 'successor', tip };
@@ -160,12 +167,13 @@ export async function runRequestedReview(
     retain: (text) => outcome.push(text),
     reviewed: (targets) => (continuation.reviewed = targets),
     finalCorrection: (digests) => (continuation.correctionDigests = digests),
-    blockerStop: (count, reviewed, afterVerification) => {
-      blockers = count;
-      continuation.stopReviewed = reviewed;
-      // a base-merge push has no automatic repair owner, but its review still counts to three
-      continuation.verifiedStop = afterVerification && !conflict;
-    },
+    blockerStop: conflict
+      ? undefined
+      : (count, reviewed, afterVerification) => {
+          blockers = count;
+          continuation.stopReviewed = reviewed;
+          continuation.verifiedStop = afterVerification;
+        },
     deferredStop: () => (continuation.deferred = true),
     // only the continuation holding the expansion can request expanded verification again
     ...(switching &&
@@ -177,7 +185,7 @@ export async function runRequestedReview(
         },
       }),
     screen,
-    oversizedPushBrief: () => (continuation.oversizedPushBrief = true),
+    oversizedRepairBrief: () => (continuation.oversizedRepairBrief = true),
     stagingFailed: (kind = 'committed review context') =>
       (continuation.stagingFailed = kind),
     ...(tipped && !batch && { admittedHead: tip }),
@@ -194,6 +202,11 @@ export async function runRequestedReview(
         },
       }),
   });
+
+  if (conflict && !settled) {
+    delete continuation.reviewed;
+    delete continuation.correctionDigests;
+  }
 
   if (batch && pending.expansion && tip)
     continuation.verification = {
@@ -337,7 +350,38 @@ export function continuationInstruction(
   if (pending)
     instruction +=
       ' Another review is already pending. Leave its changes unpushed and end this turn for that review to run.';
-  else if (correction) {
+  else if (continuation.mergeReview) {
+    const { published, head } = continuation.mergeReview;
+    instruction += `\n\nApply the merge section of the push review rule for published head ${published} and screened tip ${head}.`;
+
+    if (correction) {
+      instruction += ` This correction stopped before its screening reply. This review authorizes no push. ${repair ? 'First run the live gh pr view check in the repair instruction below and stop unless it passes. ' : ''}Inspect any partial edits and the correction report. Finish only authorized fixes, screen them and obtain fresh coverage under that rule. The prior correction's reply format and ban on requesting review no longer apply.`;
+    } else if (continuation.oversizedRepairBrief || stagingFailed) {
+      instruction += ` Witch stopped before launching reviewers because ${stagingFailed ? 'the committed context could not be staged' : 'the merge brief exceeded the reviewer input limit'}. This review authorizes no push. Use the single exact-change spell fallback under that rule.`;
+    } else if (
+      reviewed?.stagedCommit === head &&
+      reviewed.source === 'checkout'
+    ) {
+      instruction += ` The merge review settled. Staged commit ${head}. Verify the findings, dispositions and mechanical diagnostics on the exact candidate before publication. Reviewed target SHA-256 digests by checkout-relative path (checkout): ${JSON.stringify(reviewed.digests)}`;
+
+      if (correctionDigests)
+        instruction += `\nWitch checked the single correction. Commit only its covered fixes as one direct child. Checked target SHA-256 digests by checkout-relative path: ${JSON.stringify(correctionDigests)}`;
+    } else {
+      instruction +=
+        ' The merge review did not establish publication coverage. Report the stop and leave the branch unpushed. Do not retry unresolved blockers.';
+    }
+
+    if (retry)
+      instruction +=
+        ' Check work already completed and resume only unfinished steps. Do not repeat a completed push.';
+
+    if (repair) instruction += `\n\n${repairContinuation(repair, false, true)}`;
+
+    if (correction)
+      instruction += `\n\nThe interrupted correction had this instruction:\n${correction.instruction}`;
+
+    return instruction;
+  } else if (correction) {
     instruction += ` The report holds the correction report prepared for that turn, and the previous model may have applied part of it. ${repair ? 'First run the live gh pr view check in the repair instruction below. Stop unless it passes. Only then check the working files and commits.' : 'Check the working files and commits first.'} Then carry out that turn's instruction, quoted at the end.`;
     instruction += ' Its reply requirements no longer apply.';
 
@@ -388,10 +432,6 @@ export function continuationInstruction(
       ? stalledLimitInstruction(stalled, outsideGit)
       : limitInstruction(!!repair, outsideGit);
   } else if (stalled) instruction += `\n\n${stallInstruction(stalled)}`;
-
-  if (continuation.oversizedPushBrief)
-    instruction +=
-      '\n\nWitch stopped before launching reviewers for this pass because the base-merge brief without --outgoing exceeds the reviewer input limit. This review authorizes no push. Apply the push review rule’s exact-change spell fallback to the entire outgoing change, including any corrections.';
 
   if (stagingFailed)
     instruction += `\n\nWitch could not stage the ${stagingFailed === 'working-tree copy' ? stagingFailed : "reviewed commit's tree"}, so this review stopped before the affected pass's reviewers launched. Use an exact-change spell review of the outgoing change only if the push review rule explicitly covers this staging failure. Otherwise report the refusal and leave the push blocked. Screen everything the spell would receive, including removed lines. Leave the push blocked if it would receive a secret or any input cannot be screened.`;

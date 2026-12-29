@@ -580,7 +580,13 @@ test.for(['batch', 'conflict', 'successor'] as const)(
   async (owner) => {
     const { continuation, result, refusal, switching } = await offerCorrection(
       owner === 'conflict'
-        ? { conflict: { published: 'published', head: 'tip' } }
+        ? {
+            conflict: {
+              published: 'published',
+              head: 'tip',
+              digest: 'a'.repeat(64),
+            },
+          }
         : {
             batch: feedbackBatch(),
             priorOutcome: owner === 'successor' ? 'Earlier outcome' : undefined,

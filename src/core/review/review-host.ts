@@ -61,7 +61,7 @@ export interface ReviewRequest {
 
   screen?: ScreenedReview;
   stagingFailed?: (kind?: StagingKind) => void;
-  oversizedPushBrief?(): void;
+  oversizedRepairBrief?(): void;
 
   feedback?: {
     batch: ReviewBatch;

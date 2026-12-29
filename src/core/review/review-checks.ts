@@ -21,6 +21,7 @@ import type { TargetSnapshot } from './review-files.js';
 import { openBlock } from './open-block.js';
 import {
   checkWriting,
+  type Texts,
   citedLines,
   committedReference,
   committedFiles,
@@ -1331,4 +1332,75 @@ async function readText(
 
     if (!gone(error)) throw error;
   }
+}
+
+/** ordinary corrections get one attempt per failure. a merge review attributes the diagnostics at publication. */
+export function mechanicalFindings(files: readonly string[]) {
+  const identities = (failures: CheckFailure[], texts: Texts) => {
+    const lines = new Map(
+      files.map((file) => [file, texts[file]!.split(/\r?\n/)]),
+    );
+
+    return failures.map(
+      (failure) =>
+        `${failure.file}\0${failure.message}\0${lines.get(failure.file)?.[failure.line - 1] ?? ''}`,
+    );
+  };
+
+  const countsFor = (seen: string[]) => {
+    const counts = new Map<string, number>();
+
+    for (const identity of seen)
+      counts.set(identity, (counts.get(identity) ?? 0) + 1);
+
+    return counts;
+  };
+
+  /** how many copies of each failure a correction turn received, so each gets one attempt. */
+  let sent = new Map<string, number>();
+
+  /**
+   * the failures with more copies than a correction received, every copy, since which one is new can't be told apart.
+   * copies that are gone are forgotten first, so one that comes back counts as new.
+   */
+  const unsent = (failures: CheckFailure[], texts: Texts, sending = false) => {
+    const seen = identities(failures, texts);
+    const counts = countsFor(seen);
+    const previous = sent;
+
+    sent = sending
+      ? counts
+      : new Map(
+          [...counts].map(([identity, count]) => [
+            identity,
+            Math.min(count, previous.get(identity) ?? 0),
+          ]),
+        );
+
+    return failures.filter(
+      (_, index) =>
+        counts.get(seen[index]!)! > (previous.get(seen[index]!) ?? 0),
+    );
+  };
+
+  function introduced(
+    before: CheckFailure[],
+    texts: Texts,
+    final: CheckFailure[],
+    corrected: Texts,
+  ) {
+    const previous = countsFor(identities(before, texts));
+
+    return identities(final, corrected).findIndex((identity) => {
+      const remaining = previous.get(identity) ?? 0;
+
+      if (!remaining) return true;
+
+      previous.set(identity, remaining - 1);
+
+      return false;
+    });
+  }
+
+  return { unsent, introduced };
 }

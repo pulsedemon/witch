@@ -6,6 +6,20 @@ import type { Reviewer } from './reviewers.js';
 /** Codex refuses a prompt over this many characters. briefs are measured in UTF-8 bytes, which are never fewer. */
 export const reviewerInputLimit = 1_048_576;
 
+export function repairBrief(input: Parameters<typeof brief>[0]) {
+  let size = Buffer.byteLength(input.conflict!.log);
+
+  for (const [file, text] of Object.entries(input.texts)) {
+    if (!input.staged?.includes(file)) size += Buffer.byteLength(text);
+
+    if (size > reviewerInputLimit) return;
+  }
+
+  const parts = briefParts(input);
+
+  if (Buffer.byteLength(parts[0]!) <= reviewerInputLimit) return parts;
+}
+
 /** the targets a working-tree copy staged from `listing` holds at their listed paths. a name that resolves elsewhere, as through a symbolic link, has no file there. */
 export function copiedTargets(
   root: string,

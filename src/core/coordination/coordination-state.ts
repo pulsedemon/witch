@@ -76,21 +76,18 @@ export const outgoingPatchBytes = 512 * 1024;
 export const rankingLifetime = 30 * 60_000;
 export const runnersUpLimit = 30;
 
-const patch = (label: string) =>
-  z
-    .string()
-    .refine(
-      (text) => Buffer.byteLength(text) <= outgoingPatchBytes,
-      `The ${label} must fit within ${outgoingPatchBytes / 1024} KiB.`,
-    )
-    .refine(
-      (text) => text.isWellFormed() && !text.includes('\0'),
-      `The ${label} must use UTF-8 without NUL bytes.`,
-    )
-    .refine((text) => text.trim() !== '', `The ${label} is blank.`)
-    .optional();
-
-const outgoingPatch = patch('outgoing patch');
+const outgoingPatch = z
+  .string()
+  .refine(
+    (text) => Buffer.byteLength(text) <= outgoingPatchBytes,
+    `The outgoing patch must fit within ${outgoingPatchBytes / 1024} KiB.`,
+  )
+  .refine(
+    (text) => text.isWellFormed() && !text.includes('\0'),
+    'The outgoing patch must use UTF-8 without NUL bytes.',
+  )
+  .refine((text) => text.trim() !== '', 'The outgoing patch is blank.')
+  .optional();
 
 const declined = z
   .string()
@@ -99,6 +96,13 @@ const declined = z
     `Declines must fit within ${reviewDeclinesBytes / 1024} KiB.`,
   )
   .refine((text) => text.trim() !== '', 'Declines are blank.');
+
+export const repairDigest = z
+  .string()
+  .regex(
+    /^[a-f0-9]{64}$/,
+    '--repair-digest requires a lowercase SHA-256 digest.',
+  );
 
 export const repairHead = z
   .string()
@@ -123,13 +127,12 @@ export const coordinationActionSchema = z.discriminatedUnion('kind', [
     outgoingPatch,
     declined,
   }),
-  z.object({
-    kind: z.literal('review-repair'),
+  z.strictObject({
+    kind: z.literal('review-remerge'),
     files: z.string(),
-    outgoingPatch,
     declined: declined.optional(),
     repairHead,
-    repairContext: patch('repair context'),
+    repairDigest,
   }),
   z.object({
     kind: z.literal('review-expanded'),
@@ -294,7 +297,7 @@ export type RouteAction = Extract<CoordinationAction, { kind: 'route' }>;
 export const isReviewAction = (action: CoordinationAction) =>
   action.kind === 'review' ||
   action.kind === 'review-declined' ||
-  action.kind === 'review-repair' ||
+  action.kind === 'review-remerge' ||
   action.kind === 'review-expanded';
 
 /** the evidence for a single review request. */
@@ -303,7 +306,7 @@ export interface ReviewCarried {
   outgoingPatch?: string;
   expandedBase?: string;
   repairHead?: string;
-  repairContext?: string;
+  repairDigest?: string;
 }
 
 /** records an agent's `--review` request, or throws the reason it can't run. */
