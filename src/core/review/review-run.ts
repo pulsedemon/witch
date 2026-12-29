@@ -403,10 +403,14 @@ async function runReview(
     outside: readonly string[],
     missing: readonly string[],
   ) => {
+    const reason = outside.length
+      ? 'the correction edited files outside the review targets'
+      : 'review targets went missing during the correction';
+
+    // a typed review's user sees only the notice
     const outcome = stopped(
-      outside.length
-        ? 'the correction edited files outside the review targets'
-        : 'review targets went missing during the correction',
+      reason,
+      `${reason}: ${JSON.stringify(outside.length ? outside : missing)}`,
     );
 
     if (outside.length)
@@ -1164,6 +1168,9 @@ async function runReview(
 
       // before the reread, which a renamed or missing target fails. edits outside the targets can't be verified here, and a blocker count could push them unreviewed at the loop limit. a verification round keeps its own record
       if (outside.length || missing.length) {
+        // the outside scan follows the last directory check, so a replaced checkout could supply its paths
+        await verifyDirectories();
+
         verification ??= {
           texts: checkedOut,
           blockers: sentBlockers,

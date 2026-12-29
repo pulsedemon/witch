@@ -859,10 +859,9 @@ async function deletingCorrection(
     false,
   );
 
-  assert.ok(
-    h.notice(
-      'Review stopped: review targets went missing during the correction',
-    ),
+  assert.equal(
+    h.notice('Review stopped: review targets went missing'),
+    'Review stopped: review targets went missing during the correction: ["other.md"]',
   );
 
   const retained = reports.join('\n');
