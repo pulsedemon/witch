@@ -388,7 +388,7 @@ test('task release refuses running or background work in chat without changing p
   const sending = a.coordinator.send('Held work');
 
   try {
-    await within(gate.entered, 5000, 'held turn');
+    await within(gate.entered, 'held turn');
     await a.coordinator.send('queued followup');
 
     await until('queued followup', () =>
@@ -474,7 +474,7 @@ test('a refused /task take stays in chat and leaves queued prompts runnable', as
   const sending = a.coordinator.send('Held work');
 
   try {
-    await within(gate.entered, 5000, 'held turn');
+    await within(gate.entered, 'held turn');
     await a.coordinator.send('queued followup');
 
     await until('queued followup', () =>

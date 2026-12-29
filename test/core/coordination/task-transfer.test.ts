@@ -209,7 +209,7 @@ test('a running turn, a native run, a running brew and memory recovery each refu
   const gate = new TurnGate();
   a.a.gate = gate;
   const sending = a.coordinator.send('Held work');
-  await within(gate.entered, 5000, 'held turn');
+  await within(gate.entered, 'held turn');
 
   await refuses(
     /It is running\. Wait for it to go idle or stop its turn there/,

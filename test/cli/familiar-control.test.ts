@@ -337,7 +337,7 @@ test('an explicit control deadline reaches the host and the client gives up at i
   let now: ReturnType<typeof vi.spyOn> | undefined;
 
   try {
-    await within(entered.promise, 3000, 'report arrival');
+    await within(entered.promise, 'report arrival');
     assert.equal(received, deadline);
     assert.equal(settled, false, 'the call is pending before its deadline');
     now = vi.spyOn(Date, 'now').mockReturnValue(deadline);

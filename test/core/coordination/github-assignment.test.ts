@@ -391,7 +391,7 @@ for (const [name, endpoint, expected] of [
     });
 
     try {
-      const claimed = await within(claiming, 5000, 'timeout warning');
+      const claimed = await within(claiming, 'timeout warning');
 
       if (claimed.kind !== 'claimed') assert.fail(JSON.stringify(claimed));
 
