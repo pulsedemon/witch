@@ -10,12 +10,15 @@ import type { PullRequest } from '../../../src/core/repository/pull-requests.js'
 import { git } from '../../fixtures/coordination.js';
 import { identity } from '../../fixtures/git.js';
 import { setup } from '../../fixtures/pr-repair.js';
+import { repositoryRead } from '../../fixtures/repository.js';
 
 for (const mode of [
   'recover',
   'pending recovery at reopen',
   'written recovery at reopen',
   'published head moves at input',
+  'detached at input',
+  'mergeability unknown at input',
   'runtime refuses after write',
   'released',
   'reserved',
@@ -334,6 +337,8 @@ for (const mode of [
 
     if (
       mode === 'published head moves at input' ||
+      mode === 'detached at input' ||
+      mode === 'mergeability unknown at input' ||
       mode === 'runtime refuses after write'
     ) {
       const session = reopened.coordinator['link'].session;
@@ -357,8 +362,34 @@ for (const mode of [
             ...options,
             beforeInput: async () => {
               const allowed = await check();
-              const moved = s.read({ commit: base }, undefined, base);
-              s.observe({ ...moved, commit: prepared }, reopened);
+
+              // coordination takes each snapshot as the watch publishes it, and the repair only on the next immediate
+              if (mode === 'detached at input')
+                reopened.coordination.updateRepository(
+                  repositoryRead({
+                    branch: 'HEAD',
+                    commit: prepared,
+                    pullRequestAbsent: true,
+                    followed: [pr],
+                    followedProject: read.pullRequestProject,
+                  }),
+                );
+              else if (mode === 'mergeability unknown at input')
+                s.observe(
+                  {
+                    ...s.read(
+                      { commit: published, mergeable: 'UNKNOWN' },
+                      pr,
+                      base,
+                    ),
+                    commit: prepared,
+                  },
+                  reopened,
+                );
+              else {
+                const moved = s.read({ commit: base }, undefined, base);
+                s.observe({ ...moved, commit: prepared }, reopened);
+              }
 
               return allowed;
             },
@@ -390,6 +421,23 @@ for (const mode of [
       }
     } else s.observe(read, reopened);
 
+    if (mode === 'mergeability unknown at input') {
+      await s.quiet(reopened.coordinator);
+      assert.equal(s.repairs(reopened.a).length, 0);
+
+      assert.deepEqual((await s.record(reopened)).conflictRepairs, [
+        previousAttempt,
+      ]);
+
+      assert.ok(
+        !s
+          .notices(reopened.coordinator)
+          .some((text) => text.startsWith("Witch didn't repair")),
+      );
+
+      s.observe(read, reopened);
+    }
+
     if (mode === 'runtime refuses after write') {
       await s.quiet(reopened.coordinator);
       assert.equal(s.repairs(reopened.a).length, 1);
@@ -405,6 +453,7 @@ for (const mode of [
     } else if (
       mode === 'recover' ||
       mode === 'pending recovery at reopen' ||
+      mode === 'mergeability unknown at input' ||
       mode === 'clean submodule'
     ) {
       await s.afterAutomatic(
@@ -466,6 +515,15 @@ for (const mode of [
 
       if (mode === 'claim lock close failed')
         assert.equal(vi.mocked(registry.claim).mock.calls.length, 1);
+
+      if (mode === 'detached at input')
+        assert.ok(
+          s
+            .notices(reopened.coordinator)
+            .includes(
+              "Witch didn't repair the conflict on #7: the repository status shows another branch than its pull request's",
+            ),
+        );
 
       assert.equal(s.repairs(reopened.a).length, 0);
       assert.equal((await reopened.query()).ownClaim, undefined);
