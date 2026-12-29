@@ -914,23 +914,43 @@ test('a repair cannot settle a screened target when the correction also edits an
   assert.doesNotMatch(prompt, /Staged commit|digests by/);
 });
 
-test.for(['unchanged', 'edited'] as const)(
-  'a repair of .gitignore leaves files that change visibility %s',
-  async (state, t) => {
+test.for([
+  ['unchanged', []],
+  ['mixed case', []],
+  ['visibility edits', ['local.txt', 'new.txt', 'original.txt', 'public.txt']],
+  ['ignored edit', ['.gitignore.local']],
+  ['ignored addition', ['new.local']],
+] as const)(
+  'a repair of .gitignore checks outside files (%s)',
+  async ([state, outside], t) => {
     const m = await branches(t, source('original', '2'));
     await m.at('merge', '--no-ff', '--no-edit', 'base');
-    const rules = '.gitignore';
-    await m.write(rules, 'public.txt\n');
+    const rules = state === 'mixed case' ? '.GitIgnore' : '.gitignore';
+    await m.write(rules, 'public.txt\n.gitignore.local\n');
+
+    if (
+      state === 'mixed case' &&
+      !(await fs.stat(join(m.s.cwd, '.gitignore')).catch(() => undefined))
+    )
+      t.skip('requires case-insensitive paths');
+
     const tip = await m.commit('ignore the wrong file');
+    await m.write('.gitignore.local', 'build-output/\n');
     await m.write('local.txt', 'local\n');
     await m.write('public.txt', 'public\n');
     await m.write('original.txt', 'original\n');
-    const correct = 'local.txt\n';
+    const correct = 'local.txt\n.gitignore.local\nnew.local\n';
 
     const write = async (name: string, text: string) => {
       await m.write(name, text);
 
-      if (name !== rules || state === 'unchanged') return;
+      if (name !== rules || !outside.length) return;
+
+      if (state === 'ignored addition')
+        return m.write('new.local', 'created\n');
+
+      if (state === 'ignored edit')
+        return m.write('.gitignore.local', 'build/\n');
 
       await m.write('local.txt', 'rewritten and hidden\n');
       await m.write('public.txt', 'rewritten and visible\n');
@@ -956,13 +976,18 @@ test.for(['unchanged', 'edited'] as const)(
     assert.equal(rounds.length, 1);
     assert.equal(corrections.length, 1);
 
-    if (state === 'unchanged') {
+    if (!outside.length) {
       assert.match(result, /settled after one merge review/);
       assert.ok(prompt.includes(sha256(correct)));
     } else {
+      assert.match(
+        result,
+        /^Witch ran \/review \.gitignore: the correction edited files outside the review targets ·/m,
+      );
+
       assert.ok(
         result.includes(
-          'Files the correction edited outside the review targets: ["local.txt","new.txt","original.txt","public.txt"]',
+          `Files the correction edited outside the review targets: ${JSON.stringify(outside)}`,
         ),
         result,
       );
