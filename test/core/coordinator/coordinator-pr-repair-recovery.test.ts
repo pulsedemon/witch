@@ -35,6 +35,7 @@ for (const mode of [
   'replacement tree',
   'untracked',
   'merging',
+  'bisecting',
   'clean submodule',
   'dirty submodule',
   'reverting submodule',
@@ -196,6 +197,8 @@ for (const mode of [
       await g('update-index', '--assume-unchanged', 'tracked.txt');
       await writeFile(join(s.cwd, 'tracked.txt'), 'modified');
     }
+
+    if (mode === 'bisecting') await g('bisect', 'start');
 
     if (mode === 'merging' || mode === 'reverting') {
       const path = (
@@ -598,6 +601,15 @@ for (const mode of [
 
       if (mode === 'claim lock close failed')
         assert.equal(vi.mocked(registry.claim).mock.calls.length, 1);
+
+      if (mode === 'bisecting')
+        assert.ok(
+          s
+            .notices(reopened.coordinator)
+            .includes(
+              `Witch didn't repair the conflict on #7: A Git bisect is active in ${s.cwd}.`,
+            ),
+        );
 
       if (mode === 'detached at input')
         assert.ok(
