@@ -23,6 +23,15 @@ for (const mode of [
   'released',
   'reserved',
   'unrelated',
+  'saved corrections',
+  'moved since saved',
+  'saved foreign merge',
+  'saved merge off the base',
+  'saved off the published head',
+  'saved commit before the merge',
+  'saved second base merge',
+  'saved octopus merge',
+  'saved elsewhere',
   'replacement tree',
   'untracked',
   'merging',
@@ -83,12 +92,71 @@ for (const mode of [
 
     await commit('base work');
     const base = await head();
-    await g('switch', 'feat/x');
-    await g(...identity, 'merge', '--no-ff', base);
 
-    if (mode === 'unrelated') await commit('unrelated work');
+    const later =
+      mode === 'saved second base merge' || mode === 'saved octopus merge';
+
+    if (later) await commit('later base work');
+
+    const bases = [base, ...(later ? [await head()] : [])];
+    await g('switch', 'feat/x');
+
+    if (mode === 'saved off the published head')
+      await g('reset', '--hard', 'repair-base~1');
+
+    if (mode === 'saved commit before the merge') await commit('earlier work');
+
+    if (mode === 'saved merge off the base') {
+      await g('switch', '-c', 'foreign', 'repair-base~1');
+      await commit('foreign work');
+      await g('switch', 'feat/x');
+      await g(...identity, 'merge', '--no-ff', 'foreign');
+    }
+
+    await g(...identity, 'merge', '--no-ff', base);
+    const merged = await head();
+
+    if (
+      mode === 'unrelated' ||
+      mode === 'saved corrections' ||
+      mode === 'moved since saved' ||
+      mode === 'saved second base merge'
+    )
+      await commit('later work');
+
+    if (mode === 'saved foreign merge' || mode === 'saved octopus merge') {
+      // built on the merged base in one mode, so only GitHub's answer for it refuses the checkout
+      await g(
+        'switch',
+        '-c',
+        'foreign',
+        mode === 'saved foreign merge' ? base : 'repair-base~1',
+      );
+
+      await commit('foreign work');
+      await g('switch', 'feat/x');
+    }
+
+    if (mode === 'saved foreign merge')
+      await g(...identity, 'merge', '--no-ff', 'foreign');
+
+    if (mode === 'saved second base merge')
+      await g(...identity, 'merge', '--no-ff', bases[1]!);
+
+    // its second parent is on the base, so only its third parent sets it apart
+    if (mode === 'saved octopus merge')
+      await g(...identity, 'merge', '--no-ff', bases[1]!, 'foreign');
 
     const prepared = await head();
+
+    const left =
+      mode === 'saved elsewhere'
+        ? base
+        : mode.startsWith('saved ')
+          ? prepared
+          : mode === 'moved since saved'
+            ? merged
+            : undefined;
 
     if (mode === 'replacement tree') {
       await writeFile(join(s.cwd, 'tracked.txt'), 'replacement');
@@ -168,7 +236,13 @@ for (const mode of [
     if (cwd !== s.cwd) await mkdir(cwd);
 
     const directory = join(s.f.store.root, 'conversations', id);
-    const previousAttempt = { url: savedUrl, commit: published, base: pr.base };
+
+    const previousAttempt = {
+      url: savedUrl,
+      commit: published,
+      base: pr.base,
+      ...(left ? { left } : {}),
+    };
 
     const pendingResume = mode.endsWith('recovery at reopen')
       ? 'attempt'
@@ -201,7 +275,7 @@ for (const mode of [
 
       client.coordinator.repair.setLive({
         onBase: async (request: PullRequest, second: string) =>
-          request.url === pr.url && second === base,
+          request.url === pr.url && second === bases.at(-1),
         readPullRequestByUrl: async () => pr,
         refreshPullRequest: () => {},
       });
@@ -454,7 +528,10 @@ for (const mode of [
       mode === 'recover' ||
       mode === 'pending recovery at reopen' ||
       mode === 'mergeability unknown at input' ||
-      mode === 'clean submodule'
+      mode === 'clean submodule' ||
+      mode === 'saved corrections' ||
+      mode === 'saved second base merge' ||
+      mode === 'saved elsewhere'
     ) {
       await s.afterAutomatic(
         () => s.repairs(reopened.a).length > 0,
@@ -468,7 +545,13 @@ for (const mode of [
       const record = await s.record(reopened);
 
       const expected = [
-        { url: pr.url, commit: published, base: pr.base, resumed: true },
+        {
+          url: pr.url,
+          commit: published,
+          base: pr.base,
+          resumed: true,
+          left: prepared,
+        },
       ];
 
       assert.deepEqual(record.conflictRepairs, expected);

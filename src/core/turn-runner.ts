@@ -200,6 +200,7 @@ export class TurnRunner {
     refused: (error: string, moved?: boolean) => void,
     checkRepairCheckout?: TurnOptions['checkRepairCheckout'],
     repairAttempt?: string,
+    left?: () => Promise<void>,
   ): Promise<TurnResult | undefined> {
     let result: TurnResult | undefined;
 
@@ -209,6 +210,7 @@ export class TurnRunner {
         refused,
         checkRepairCheckout,
         repairAttempt,
+        afterDelivery: left,
       });
     });
 
@@ -540,6 +542,7 @@ export class TurnRunner {
       placement,
       canDispatch,
       delivered,
+      afterDelivery,
       showing,
       unsent,
       queued = false,
@@ -1187,7 +1190,10 @@ export class TurnRunner {
       if (!inputSent || (command === undefined && result.inputUnread))
         result = { ...result, inputUnsent: true };
 
-      if (command === undefined && !result.inputUnsent) delivered?.();
+      if (command === undefined && !result.inputUnsent) {
+        delivered?.();
+        await afterDelivery?.();
+      }
 
       // before the save below, since a throw from the cleanup in `finally` loses a completed result
       if (repair && result.status === 'completed' && !result.inputUnsent)

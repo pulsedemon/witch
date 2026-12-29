@@ -255,7 +255,12 @@ test('a child merge preserves the parent claim and automatically admits its late
   assert.deepEqual((await s.x.query()).ownClaim, s.claim);
 
   assert.deepEqual((await record(s.f, s.x)).conflictRepairs, [
-    { url: parentUrl, commit: s.parent().commit, base: 'main' },
+    {
+      url: parentUrl,
+      commit: s.parent().commit,
+      base: 'main',
+      left: s.parent().commit,
+    },
   ]);
 
   s.observe();

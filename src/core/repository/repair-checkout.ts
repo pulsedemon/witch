@@ -138,7 +138,7 @@ async function cleanRepairCheckout(
   );
 }
 
-export async function openingCheckout(cwd: string, signal: AbortSignal) {
+export async function checkoutHead(cwd: string, signal: AbortSignal) {
   const run: Run = (command, args, options) => {
     signal.throwIfAborted();
 
@@ -164,7 +164,7 @@ export async function openingCheckout(cwd: string, signal: AbortSignal) {
     )
       return { branch, commit };
   } catch {
-    // a failed opening read leaves recovery ineligible.
+    // a failed read returns no checkout.
   }
 }
 
@@ -195,15 +195,46 @@ export async function preparedBase(
   const cwd = root.stdout.replace(/\n$/, '');
   const git = repairGit(run, cwd, signal);
 
-  const [head, first, second, extra] = (
-    await git('rev-list', '--parents', '-1', 'HEAD', '--')
-  ).split(' ');
+  const commits = (
+    await git(
+      'rev-list',
+      '--first-parent',
+      '--parents',
+      `${commit}..HEAD`,
+      '--',
+    )
+  )
+    .split('\n')
+    .map((row) => row.split(' '));
 
-  if (!head || head !== repair.prepared || first !== commit || !second || extra)
+  const head = commits[0]?.[0];
+  const [base, ...earlier] = commits.flatMap(([, , second]) => second ?? []);
+
+  if (
+    !head ||
+    head !== repair.prepared ||
+    commits.at(-1)![1] !== commit ||
+    commits.some((row) => row.length < 2 || row.length > 3) ||
+    commits.at(-1)!.length !== 3 ||
+    (!repair.left && commits.length > 1)
+  )
     return;
+
+  // GitHub confirms only the last merged commit, so each earlier one must be an older tip of the same branch
+  for (const tip of earlier) {
+    const path = await git(
+      'rev-list',
+      '--first-parent',
+      '--parents',
+      `${tip}..${base}`,
+      '--',
+    );
+
+    if (path.split('\n').at(-1)?.split(' ')[1] !== tip) return;
+  }
 
   if (!(await cleanRepairCheckout(run, cwd, head, signal, deadline, branch)))
     return;
 
-  return second;
+  return base;
 }
