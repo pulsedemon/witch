@@ -78,9 +78,15 @@ async function setup(
   return { h, c, claude, codex, agent, planner, executor, astra, sol };
 }
 
-for (const action of ['halt', 'yield', 'yield then halt'] as const)
+for (const action of [
+  'halt',
+  'yield',
+  'yield then halt',
+  'yield then escape',
+] as const)
   test(`Codex compaction recovery stops on ${action} without losing the submitted report`, async (t) => {
-    const halts = action !== 'yield';
+    const halts = action.endsWith('halt');
+    const escapes = action === 'yield then escape';
     const { h, c, codex, planner, executor } = await setup(t, true);
     const { session, options } = codex.sessions.at(-1)!;
     const native = await growth({ hold: true });
@@ -128,7 +134,12 @@ for (const action of ['halt', 'yield', 'yield then halt'] as const)
 
         await writeMarker(native.cwd, 'allow-interrupt');
 
-        return running;
+        if (!escapes) return running;
+
+        const result = await running;
+        void c.interrupt();
+
+        return result;
       });
 
     try {
@@ -139,11 +150,18 @@ for (const action of ['halt', 'yield', 'yield then halt'] as const)
       assert.equal(result.status, halts ? 'failed' : 'completed');
 
       if (halts) assert.match(c.snapshot.error!, /disk full/);
-      else assert.match(codex.inputs.at(-1)!.prompt, /plan phase/);
+      else if (escapes) {
+        assert.equal(c['current']().lastTurn?.status, 'interrupted');
+        assert.equal(c.snapshot.completedTurn, undefined);
+      } else assert.match(codex.inputs.at(-1)!.prompt, /plan phase/);
 
       assert.equal(native.starts().length, 1);
       assert.equal(native.unsubscribed(), false);
-      assert.deepEqual(seen, halts ? [executor] : [executor, planner]);
+
+      assert.deepEqual(
+        seen,
+        halts || escapes ? [executor] : [executor, planner],
+      );
     } finally {
       await native.shutdown();
     }

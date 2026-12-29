@@ -539,7 +539,7 @@ export interface SendOptions {
     /** a terminal failure would drop the review this turn requested. */
     waitingForReview?(): boolean;
 
-    /** only a completed source turn can hand off to the selected phase. */
+    /** true completes the stalled turn as a yield to its pending phase, which only a completed source turn hands off to. */
     phasePending?(): boolean;
 
     /** a written feedback result leaves only reconciliation, even before a reload. */

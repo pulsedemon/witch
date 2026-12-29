@@ -821,6 +821,9 @@ export class TurnRunner {
       const choice = answer || kind === 'handoff' ? undefined : selected;
       let reserved: ReturnType<ReportInboxes['reserve']> | undefined;
       let shellHeld = false;
+      // escape can clear the pending phase after recovery completed the turn for it
+      let recoveryYielded = false;
+      const yielded = () => recoveryYielded || this.host.phasePending();
 
       try {
         const files = this.host.files();
@@ -1033,7 +1036,8 @@ export class TurnRunner {
                       return {
                         current,
                         phasePending: () =>
-                          !this.host.halted() && this.host.phasePending(),
+                          (recoveryYielded =
+                            !this.host.halted() && this.host.phasePending()),
                         waitingForReview,
                         hasResult,
                         async build() {
@@ -1238,12 +1242,12 @@ export class TurnRunner {
 
         conversation.lastTurn = {
           id: activity.id,
-          status: this.host.phasePending() ? 'interrupted' : result.status,
+          status: yielded() ? 'interrupted' : result.status,
           ...(sent.length ? { images: sent } : {}),
         };
       } else if (workPhase && !back && conversation.lastTurn)
         // the yielding turn left the user's task to this continuation, whose outcome a later handoff reads
-        conversation.lastTurn.status = this.host.phasePending()
+        conversation.lastTurn.status = yielded()
           ? 'interrupted'
           : result.status;
       else if (
@@ -1288,7 +1292,7 @@ export class TurnRunner {
       if (
         (kind === 'turn' || steerable?.taken) &&
         result.status === 'completed' &&
-        !this.host.phasePending()
+        !yielded()
       )
         this.host.publish({ completedTurn: activity.id });
 
