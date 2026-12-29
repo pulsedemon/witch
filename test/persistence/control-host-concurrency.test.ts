@@ -197,9 +197,15 @@ test("a familiar's requests wait behind its own run's only", async () => {
       runtime: 'claude',
     });
 
-    await until('the held registration', () =>
-      events.includes('start familiar-register first'),
-    );
+    // the call gives up after its own deadline, which an unheld registration would otherwise outlast unobserved
+    await Promise.race([
+      until('the held registration', () =>
+        events.includes('start familiar-register first'),
+      ),
+      registration.then(() => {
+        throw new Error('the registration ended before the host held it');
+      }),
+    ]);
 
     const queued = callControl(bound, update(first));
     const other = await callControl(bound, update(second));

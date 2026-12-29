@@ -27,13 +27,17 @@ process.env.PATH = `${git}${delimiter}${process.env.PATH}`;
 beforeEach((context) => {
   // a wait ends before the runner's timeout starts the case's teardown, and after its own cleanups once the case finishes
   const finished = new AbortController();
+  const { timeout } = context.task;
 
+  // a disabled runner timeout (`--testTimeout=0`) leaves the waits their fixed bounds
   follow(
-    AbortSignal.any([
-      context.signal,
-      finished.signal,
-      AbortSignal.timeout(context.task.timeout * 0.9),
-    ]),
+    timeout > 0 && Number.isFinite(timeout)
+      ? AbortSignal.any([
+          context.signal,
+          finished.signal,
+          AbortSignal.timeout(Math.floor(timeout * 0.9)),
+        ])
+      : undefined,
   );
 
   context.onTestFinished(() => {

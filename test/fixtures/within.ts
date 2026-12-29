@@ -7,8 +7,8 @@ import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 const bound = Symbol.for('witch.test.signal');
 const scope = globalThis as { [bound]?: AbortSignal };
 
-/** bounds the waits that name no bound by the running test, which `vitest-setup.ts` binds for each case. */
-export function follow(signal: AbortSignal) {
+/** bounds the waits that name no bound by the running test, which `vitest-setup.ts` binds for each case, or by nothing, which leaves them their fixed bounds. */
+export function follow(signal?: AbortSignal) {
   scope[bound] = signal;
 }
 

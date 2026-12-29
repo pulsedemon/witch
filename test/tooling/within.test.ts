@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
 import type * as timers from 'node:timers/promises';
-import { test, vi } from 'vitest';
+import { setTimeout as delay } from 'node:timers/promises';
+import { beforeEach, describe, test, vi } from 'vitest';
 import {
   eventLog,
   follow,
@@ -166,4 +167,27 @@ test(
       /the held promise timed out/,
     );
   },
+);
+
+describe('a case without a runner timeout', () => {
+  let held: Promise<never>;
+
+  // starts before the case, so it is running when a watchdog set for zero milliseconds would fire
+  beforeEach(() => {
+    vi.useFakeTimers();
+    held = within(new Promise<never>(() => {}), 'the held promise');
+    held.catch(() => {});
+  });
+
+  test('keeps the fixed bounds', { timeout: 0 }, async () => {
+    const done = settled(held);
+    await delay(50);
+    assert.equal(done(), false);
+  });
+});
+
+test(
+  'a runner timeout that is not a whole tenth of a second still binds the case',
+  { timeout: 1001 },
+  () => {},
 );
