@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
 import {
   copyFile,
+  lstat,
   mkdir,
   mkdtemp,
   rename,
@@ -852,7 +853,7 @@ async function advanceCheckout(
         signal.throwIfAborted();
         checked = true;
 
-        return moving;
+        return true;
       } catch (error) {
         await rollback();
 
@@ -875,6 +876,7 @@ async function advanceCheckout(
       },
     );
 
+    let deadline: NodeJS.Timeout | undefined;
     const preparing = new AbortController();
     const cancel = () => preparing.abort(git.signal?.reason);
     git.signal?.addEventListener('abort', cancel, { once: true });
@@ -886,41 +888,83 @@ async function advanceCheckout(
 
       if (hadIndex) await copyFile(index, original);
 
+      const recoveryUpdate = ['option no-deref', `update ORIG_HEAD ${head}`];
+
+      const args = [
+        ...disabled,
+        '-c',
+        `core.hooksPath=${moving ? directory : '/dev/null'}`,
+      ];
+
+      const guard = `verify HEAD ${head}`;
+
+      const separate =
+        !moving && (await git('rev-parse', '--show-ref-format')) !== 'reftable';
+
+      let work = approve;
+
+      if (separate) {
+        const path = await gitPath(git, 'ORIG_HEAD');
+        const snapshot = () => unlessGone(lstat(path, { bigint: true }));
+        const previous = await snapshot();
+
+        // Git replaces the loose ref by rename. a newer recovery point wins without invalidating the checkout.
+        const unchanged = async () => {
+          const current = await snapshot();
+
+          return (
+            current?.ino === previous?.ino &&
+            current?.ctimeNs === previous?.ctimeNs
+          );
+        };
+
+        const limit = (phase: string) => {
+          const expire = () =>
+            preparing.abort(new Error(`Timed out ${phase} the Git HEAD guard`));
+
+          return setTimeout(expire, 60_000);
+        };
+
+        deadline = limit('preparing');
+        // forward cancellation without the caller's deadline. HEAD must stay locked until Git exits.
+        const child = gitIn(git.cwd, stop.signal);
+        const cancelUpdate = () => stop.abort();
+
+        work = async () => {
+          git.signal?.addEventListener('abort', cancelUpdate, { once: true });
+
+          try {
+            if (await approve())
+              await transactRefs(child, recoveryUpdate, unchanged, { args });
+
+            // committing this guard writes a zero destination to the HEAD reflog on the files backend.
+            return false;
+          } finally {
+            git.signal?.removeEventListener('abort', cancelUpdate);
+            deadline = limit('releasing');
+          }
+        };
+      }
+
       const committed = await transactRefs(
         gitIn(git.cwd, preparing.signal),
-        [
-          'option no-deref',
-          `update ORIG_HEAD ${head}`,
-          `update HEAD ${next} ${head}`,
-        ],
+        separate
+          ? [guard]
+          : [...recoveryUpdate, moving ? `update HEAD ${next} ${head}` : guard],
         () => {
+          preparing.signal.throwIfAborted();
+          stop.signal.throwIfAborted();
           prepared();
+          clearTimeout(deadline);
 
-          return (approval = approve());
+          return (approval = work());
         },
-        {
-          message: `merge ${target}: Fast-forward`,
-          args: [
-            ...disabled,
-            '-c',
-            `core.hooksPath=${moving ? directory : '/dev/null'}`,
-          ],
-        },
+        separate
+          ? { args, timeout: 0 }
+          : { message: `merge ${target}: Fast-forward`, args },
       );
 
-      if (committed) published();
-      else if (checked && !moving) {
-        // committing a verify of HEAD writes a reflog entry on the files backend.
-        await transaction(
-          ...disabled,
-          '-c',
-          'core.hooksPath=/dev/null',
-          'update-ref',
-          '--no-deref',
-          'ORIG_HEAD',
-          head,
-        );
-      }
+      if (committed && moving) published();
 
       return checked;
     } catch (error) {
@@ -950,13 +994,14 @@ async function advanceCheckout(
       git.signal?.throwIfAborted();
       const failure = error as { code?: unknown; stderr?: unknown } | null;
 
-      if (!approval && refBusy(failure?.code, failure?.stderr))
+      if ((!approval || !moving) && refBusy(failure?.code, failure?.stderr))
         throw new CheckoutBusy('The checkout reference is locked.', {
           cause: error,
         });
 
       throw error;
     } finally {
+      clearTimeout(deadline);
       prepared();
       await unlink(lock);
 
