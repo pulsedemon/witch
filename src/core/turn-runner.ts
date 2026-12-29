@@ -203,7 +203,6 @@ export class TurnRunner {
     left?: () => Promise<void>,
   ): Promise<TurnResult | undefined> {
     let result: TurnResult | undefined;
-    let delivered = false;
 
     await this.steerableTurn(async () => {
       result = await this.run(repairInstruction(repair), 'repair', {
@@ -211,11 +210,8 @@ export class TurnRunner {
         refused,
         checkRepairCheckout,
         repairAttempt,
-        delivered: () => (delivered = true),
+        afterDelivery: left,
       });
-
-      // inside the operation, since a command that closes the conversation can run once it ends
-      if (delivered) await left?.();
     });
 
     return result;
@@ -546,6 +542,7 @@ export class TurnRunner {
       placement,
       canDispatch,
       delivered,
+      afterDelivery,
       showing,
       unsent,
       queued = false,
@@ -1193,7 +1190,10 @@ export class TurnRunner {
       if (!inputSent || (command === undefined && result.inputUnread))
         result = { ...result, inputUnsent: true };
 
-      if (command === undefined && !result.inputUnsent) delivered?.();
+      if (command === undefined && !result.inputUnsent) {
+        delivered?.();
+        await afterDelivery?.();
+      }
 
       // before the save below, since a throw from the cleanup in `finally` loses a completed result
       if (repair && result.status === 'completed' && !result.inputUnsent)

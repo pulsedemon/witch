@@ -12,6 +12,8 @@ export interface TurnOptions extends TurnNotice {
   /** after setup, cancel dispatch for a superseding switch or review, or input a retry must yield to. */
   canDispatch?: () => boolean;
   delivered?: () => void;
+  /** runs when the input was delivered, before the turn's cleanup, which can wait while another process commits. */
+  afterDelivery?: () => Promise<void>;
   /** takes the batch out of the saved queue when publishing its row. */
   showing?: (row: string) => void;
   /** the agent never read the prompt, before the unread prompts go back to the queue. */

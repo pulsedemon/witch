@@ -104,6 +104,33 @@ test('a conflict repair that ends unpushed resumes once in its session and then 
   ]);
 });
 
+test('a commit made while a repair turn waits on its cleanup is not the commit the turn left', async (t) => {
+  const { s, head, commit, published, read, repair } = await opened(t);
+  const coordination = s.x.coordination;
+  const endTurn = coordination.endTurn.bind(coordination);
+  let prepared = '';
+  let child = '';
+
+  s.x.a.onSend = async (prompt) => {
+    if (!prompt.startsWith(repairPrefix) || prepared) return;
+
+    prepared = await repair();
+    s.observe({ ...read, commit: prepared });
+  };
+
+  vi.spyOn(coordination, 'endTurn').mockImplementationOnce(async (turn) => {
+    await commit('unrelated work');
+    child = await head();
+    s.observe({ ...read, commit: child });
+    await endTurn(turn);
+  });
+
+  s.observe(read);
+  await s.afterAutomatic(() => s.notices().includes(stalled(child, published)));
+  assert.equal(s.repairs().length, 1);
+  assert.equal((await s.record()).conflictRepairs?.[0]?.left, prepared);
+});
+
 test('a repair whose review ends unpushed resumes from the commit its turn left', async (t) => {
   const { s, g, head, base, read } = await opened(t);
   const follow = 'Continue the task that requested /review';

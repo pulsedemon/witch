@@ -358,7 +358,7 @@ interface RepairHost {
     refused: (error: string, moved?: boolean) => void,
     checkCheckout?: () => Promise<string | undefined>,
     repairAttempt?: string,
-    /** runs before the turn's operation ends, once its input was delivered. */
+    /** runs once the turn's input was delivered, before its cleanup. */
     left?: () => Promise<void>,
   ): Promise<TurnResult | undefined>;
 
@@ -1084,11 +1084,7 @@ export class PullRequestRepair {
     const left = (await checkoutHead(record.cwd, AbortSignal.timeout(5000)))
       ?.commit;
 
-    if (!latest || !left) return;
-
-    latest.left = left;
-
-    if (this.host.record() === record) await this.host.save();
+    if (latest && left) latest.left = left;
   }
 
   reviewDropped(): void {
