@@ -504,6 +504,11 @@ test('only a supporting session receives familiar instructions and the exact use
 
   assert.match(
     rule,
+    /by making the decision in the plan\. Before staging a revision that ends, stops or replaces an operation, check how the operation ends\. Trace what happens to each waiting caller, queued request and retained result\. Check what resumes, stays on hold or gets canceled\. For each delivery, verify what triggers it and which destination the caller selects after the wait\. Carry/,
+  );
+
+  assert.match(
+    rule,
     /Carry each finding you decline into the next round's brief as a short decision with its reason, never the earlier report/,
   );
 
