@@ -240,7 +240,7 @@ export async function review(
     inspect?: (cwd: string, brief: string) => Promise<void>;
     correct?: string;
     declined?: string;
-    reply?: string;
+    reply?: string | ((prompt: string, report: string) => string);
     failReviewer?: boolean;
     drift?: string;
   } = {},
@@ -291,8 +291,13 @@ export async function review(
     );
   };
 
+  const inputs = s.x.a.inputs;
+
   s.x.a.reply = (prompt) => {
     if (!prompt.startsWith('Witch review:')) return;
+
+    if (typeof reply === 'function')
+      return reply(prompt, inputs.at(-1)!.familiarReports!.join('\n'));
 
     if (reply !== undefined) return reply;
 
@@ -307,7 +312,6 @@ export async function review(
   };
 
   const binding = await s.x.binding();
-  const inputs = s.x.a.inputs;
   const continuation = () => inputs.find((i) => i.prompt.startsWith(follow));
 
   const helper = files.split(' ').includes('helper.js')

@@ -464,7 +464,7 @@ export type ReportDelivery = 'consumed' | 'unread' | 'unconfirmed';
 export interface TurnResult {
   status: 'completed' | 'interrupted' | 'failed';
   text: string;
-  /** Codex only: the turn's last non-empty agent message, apart from the progress messages `text` also joins. */
+  /** Codex's last non-empty message, or only the completed answer when `requireFinalAnswer` is set. */
   final?: string;
   /** Codex only: a completed answer and its observed model from the dispatched review turn. */
   reviewAnswer?: { text: string; model?: string };
@@ -564,6 +564,8 @@ export interface SendOptions {
   /** runs after native setup, immediately before writing the turn's input. false leaves it unsent. */
   canDispatch?: () => boolean;
   purpose?: TurnPurpose;
+  /** Codex must return an empty `final` if it received no completed final answer. */
+  requireFinalAnswer?: true;
   answer?: AnswerInput;
   images?: readonly string[];
   /** the prompt is text the person typed; the runtime keeps Witch-composed content apart from it. */

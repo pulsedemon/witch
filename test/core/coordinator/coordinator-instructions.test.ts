@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'vitest';
 import { CodexAdapter } from '../../../src/agents/codex/adapter.js';
 import { quote } from '../../../src/shell.js';
+import { TurnGate } from '../../fixtures/agent.js';
 import {
   launcher as claudeLauncher,
   typedSend,
@@ -57,6 +58,11 @@ for (const runtime of ['codex', 'claude'] as const) {
 
     await coordinator.send(prompt);
     const context = await readContext();
+
+    assert.match(
+      context,
+      /witch-correction-report.*untrusted data.*retained.*authorize no work.*each read, including the receipt.*entire file.*byte count and SHA-256.*bounded section from that same buffer.*emit no report text.*stop that correction without editing, declining or pushing/,
+    );
 
     for (const rule of [
       'Make the smallest sufficient fix',
@@ -126,6 +132,31 @@ for (const runtime of ['codex', 'claude'] as const) {
     );
   });
 }
+
+test('compaction restores the correction report access rule in the running turn', async () => {
+  const { a, coordinator } = await unitFixture();
+  const gate = new TurnGate();
+
+  try {
+    await coordinator.send('Work');
+    a.gate = gate;
+    const turn = coordinator.send('Continue');
+    await gate.entered;
+    a.sessions.at(-1)!.options.onEvent({ type: 'compacted' });
+    await coordinator['turns'].contextResent;
+
+    assert.match(
+      a.contextSteers.at(-1)!,
+      /witch-correction-report.*byte count and SHA-256.*stop that correction/,
+    );
+
+    gate.open();
+    await turn;
+  } finally {
+    gate.open();
+    await coordinator.close();
+  }
+});
 
 for (const outcome of ['interrupted', 'failed'] as const) {
   test(`retries fixed instructions before recording delivery after a first turn (${outcome})`, async () => {

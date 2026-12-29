@@ -74,6 +74,7 @@ import {
   parseExpansion,
   parseRepairCorrection,
 } from './correction-replies.js';
+import { correctionReply, prepareCorrection } from './correction-report.js';
 import {
   checkTargets,
   reviewRoot,
@@ -736,9 +737,18 @@ async function runReview(
         return checkCorrectionInputs(snapshot, read, inputs);
       };
 
-      const send = async (correction: Correction, delivered?: () => void) => {
+      const send = async (input: Correction, delivered?: () => void) => {
+        const { correction, receipt } =
+          outgoingPatch !== undefined || conflict
+            ? await bounded(() => prepareCorrection(input, directory, signal))
+            : { correction: input, receipt: undefined };
+
+        signal.throwIfAborted();
         correction.continues = !!host.correctionExhausted;
         const answer = await host.turn(correction, delivered);
+
+        if (receipt && typeof answer === 'string')
+          return correctionReply(answer, receipt);
 
         if (typeof answer !== 'object' || 'unsettled' in answer) return answer;
 
