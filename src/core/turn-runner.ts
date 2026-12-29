@@ -965,25 +965,35 @@ export class TurnRunner {
                   this.coordination?.observedPullRequest(scope.project);
 
                 // the status check refuses a checkout that left the branch but still follows its pull request.
-                // GitHub reads UNKNOWN while it computes mergeability, which the repair prompt rechecks.
                 const why =
                   lost() ??
+                  (options.repairAttempt && repair
+                    ? this.coordination?.reviews.unconfirmed(
+                        repair.pullRequest,
+                        'repair',
+                      )
+                    : undefined) ??
                   (options.repairAttempt &&
                   repair &&
-                  (this.coordination?.reviews.unconfirmed(
-                    repair.pullRequest,
-                    'repair',
-                  ) !== undefined ||
-                    !current ||
+                  (!current ||
                     current.commit !== repair.pullRequest.commit ||
+                    current.branch !== repair.pullRequest.branch ||
                     (current.mergeable !== 'CONFLICTING' &&
                       current.mergeable !== 'UNKNOWN'))
                     ? 'The pull request changed before the repair prompt was sent.'
                     : undefined);
 
-                if (why !== undefined) refused?.(why);
+                // GitHub reads UNKNOWN while it computes mergeability. like a moved head, the attempt goes back
+                // undeclined and unspent, so the next CONFLICTING read selects the recovery again.
+                const computing =
+                  why === undefined &&
+                  !!current &&
+                  current.mergeable === 'UNKNOWN';
 
-                return why === undefined;
+                if (why !== undefined) refused?.(why);
+                else if (computing) refused?.('', true);
+
+                return why === undefined && !computing;
               };
 
               const join = () => {

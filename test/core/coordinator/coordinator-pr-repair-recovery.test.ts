@@ -421,6 +421,23 @@ for (const mode of [
       }
     } else s.observe(read, reopened);
 
+    if (mode === 'mergeability unknown at input') {
+      await s.quiet(reopened.coordinator);
+      assert.equal(s.repairs(reopened.a).length, 0);
+
+      assert.deepEqual((await s.record(reopened)).conflictRepairs, [
+        previousAttempt,
+      ]);
+
+      assert.ok(
+        !s
+          .notices(reopened.coordinator)
+          .some((text) => text.startsWith("Witch didn't repair")),
+      );
+
+      s.observe(read, reopened);
+    }
+
     if (mode === 'runtime refuses after write') {
       await s.quiet(reopened.coordinator);
       assert.equal(s.repairs(reopened.a).length, 1);
@@ -498,6 +515,15 @@ for (const mode of [
 
       if (mode === 'claim lock close failed')
         assert.equal(vi.mocked(registry.claim).mock.calls.length, 1);
+
+      if (mode === 'detached at input')
+        assert.ok(
+          s
+            .notices(reopened.coordinator)
+            .includes(
+              "Witch didn't repair the conflict on #7: the repository status shows another branch than its pull request's",
+            ),
+        );
 
       assert.equal(s.repairs(reopened.a).length, 0);
       assert.equal((await reopened.query()).ownClaim, undefined);
