@@ -730,7 +730,10 @@ test('a resumed cleanup keeps a branch whose upstream a hook retargets while its
 });
 
 for (const [change, why] of [
-  ['back on its remote', 'feat/x is back on its remote'],
+  [
+    'back on its remote',
+    'its tracking ref refs/remotes/origin/feat/x came back',
+  ],
   ['retargeted to main', 'its upstream changed'],
 ] as const)
   test(`a resumed cleanup keeps a branch whose gone upstream is ${change}`, async () => {

@@ -96,3 +96,24 @@ async function scanWorktrees(git: Git, ref: string): Promise<boolean> {
     await read.close();
   }
 }
+
+/**
+ * the `refs/heads/<branch>\t<worktree path>` row of the branch itself, or '' once it is gone. the pattern also matches
+ * descendants, which only exist once the branch doesn't, and NUL keeps a path's newline whole.
+ */
+export async function ownerRow(git: Git, branch: string): Promise<string> {
+  const prefix = `refs/heads/${branch}\t`;
+
+  return (
+    (
+      await git(
+        'for-each-ref',
+        '--format=%(refname)%09%(worktreepath)%00',
+        `refs/heads/${branch}`,
+      )
+    )
+      .split('\0')
+      .map((row) => row.replace(/^\n/, ''))
+      .find((row) => row.startsWith(prefix)) ?? ''
+  );
+}

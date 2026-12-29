@@ -425,7 +425,7 @@ function changeOwners(
     root,
     ['for-each-ref'],
     `
-if (args[0] === 'for-each-ref' && args[1] === '--format=%(refname)%09%(worktreepath)') {
+if (args[0] === 'for-each-ref' && args[1] === '--format=%(refname)%09%(worktreepath)%00') {
   for (const command of ${JSON.stringify(commands)}) {
     const started = run(command, 'pipe');
     if (started.status) { process.stderr.write(started.stderr); process.exit(started.status); }
