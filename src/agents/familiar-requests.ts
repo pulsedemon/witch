@@ -23,13 +23,18 @@ import {
   stopDeadline,
   terminateGraceMs,
 } from './shutdown.js';
-import type { AgentEvent, Subagent, UserResponse } from './types.js';
+import type {
+  AgentEvent,
+  Subagent,
+  UserRequest,
+  UserResponse,
+} from './types.js';
 
 /** how long a wrapper stopping with its command may still send progress; past it a refusal makes a survivor stop itself. */
 const lateProgressMs = 5 * terminateGraceMs;
 
 interface Request {
-  id: string;
+  shown: UserRequest;
   response?: UserResponse;
   resolved: boolean;
 }
@@ -67,22 +72,39 @@ class FamiliarRequests {
     }
 
     if (!request && action.kind === 'familiar-request') {
-      request = { id: `familiar/${this.run}/${id}`, resolved: false };
-      this.requests.set(id, request);
-
-      this.emit({
-        type: 'request',
-        request: {
+      request = {
+        shown: {
           ...action.request,
-          id: request.id,
+          id: `familiar/${this.run}/${id}`,
           replyAsPrompt: false,
           survivesTurn: true,
         },
-      });
+        resolved: false,
+      };
+
+      this.requests.set(id, request);
+      this.emit({ type: 'request', request: request.shown });
     }
 
     if (!request || request.resolved)
       throw new Error('The familiar request is not pending.');
+
+    // a managed approval left open past its native turn is sent again as replayed
+    if (
+      action.kind === 'familiar-request' &&
+      !!action.request.replayed !== !!request.shown.replayed
+    ) {
+      request.shown = {
+        ...request.shown,
+        replayed: action.request.replayed || undefined,
+      };
+
+      this.emit({
+        type: 'requests-changed',
+        resolved: [],
+        updated: [request.shown],
+      });
+    }
 
     return request.response
       ? { kind: 'familiar-response', response: request.response }
@@ -92,7 +114,7 @@ class FamiliarRequests {
   /** true when `id` names one of this familiar's pending requests. */
   respond(id: string, response: UserResponse): boolean {
     for (const request of this.requests.values())
-      if (request.id === id && !request.resolved) {
+      if (request.shown.id === id && !request.resolved) {
         request.response ??= response;
 
         return true;
@@ -109,7 +131,7 @@ class FamiliarRequests {
     if (request.resolved) return;
 
     request.resolved = true;
-    this.emit({ type: 'request-resolved', id: request.id });
+    this.emit({ type: 'request-resolved', id: request.shown.id });
   }
 }
 

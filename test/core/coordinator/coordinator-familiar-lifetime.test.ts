@@ -416,6 +416,52 @@ test("a released familiar's pending request keeps its row through the switch, an
   );
 });
 
+test("an owned familiar's managed approval sent again as replayed keeps its decisions and command, and its cancel stops no Witch turn", async (t) => {
+  const f = await delegated(t);
+  const { coordinator, run, a } = f;
+  const id = run.subagent.run!;
+
+  const request = {
+    id: 'managed',
+    kind: 'approval' as const,
+    title: 'deploy production',
+    detail: '{}',
+    commandTitle: true,
+    decisions: ['decline' as const, 'cancel' as const],
+  };
+
+  run.report({ kind: 'familiar-request', run: id, request });
+  await when(coordinator, () => coordinator.snapshot.requests.length === 1);
+  assert.equal(coordinator.snapshot.requests[0]!.replayed, undefined);
+
+  run.report({
+    kind: 'familiar-request',
+    run: id,
+    request: { ...request, replayed: true },
+  });
+
+  await when(
+    coordinator,
+    () => coordinator.snapshot.requests[0]?.replayed === true,
+  );
+
+  const [shown, ...rest] = coordinator.snapshot.requests;
+  assert.deepEqual(rest, []);
+  assert.equal(shown!.commandTitle, true);
+  assert.deepEqual(shown!.decisions, ['decline', 'cancel']);
+  await coordinator.respond(shown!.id, { decision: 'cancel' });
+
+  assert.equal(
+    a.stops.some(({ operation }) => operation === 'interrupt'),
+    false,
+  );
+
+  assert.deepEqual(
+    run.report({ kind: 'familiar-request-poll', run: id, id: 'managed' }),
+    { kind: 'familiar-response', response: { decision: 'cancel' } },
+  );
+});
+
 test.for(['clear', 'newConversation'] as const)(
   '%s stops a released familiar and delivers no report',
   async (leave, t) => {

@@ -118,6 +118,8 @@ export async function runCodexFamiliar(
     string,
     {
       input: UserRequest;
+      /** the host holds `input` as it is now. */
+      sent: boolean;
       acknowledged: boolean;
       resolved: boolean;
       work: Promise<void>;
@@ -186,6 +188,7 @@ export async function runCodexFamiliar(
 
     const pending = {
       input,
+      sent: false,
       acknowledged: false,
       resolved: false,
       work: Promise.resolve(),
@@ -194,13 +197,13 @@ export async function runCodexFamiliar(
     requests.set(input.id, pending);
 
     pending.work = (async () => {
-      let action: FamiliarAction = {
-        kind: 'familiar-request',
-        run,
-        request: input,
-      };
-
       while (!pending.resolved && !signal.aborted) {
+        const action: FamiliarAction = pending.sent
+          ? { kind: 'familiar-request-poll', run, id: input.id }
+          : { kind: 'familiar-request', run, request: pending.input };
+
+        pending.sent = true;
+
         const outcome = await interruptibleRead(
           () =>
             reports.whileHostRuns((validated) =>
@@ -235,7 +238,6 @@ export async function runCodexFamiliar(
         if (outcome.kind !== 'familiar-request-pending')
           throw new Error(`Unexpected familiar request reply: ${outcome.kind}`);
 
-        action = { kind: 'familiar-request-poll', run, id: input.id };
         await delay(100, undefined, { signal });
       }
     })().catch((error: unknown) => {
@@ -318,6 +320,16 @@ export async function runCodexFamiliar(
       event.type === 'request-resolved' ||
       event.type === 'requests-changed'
     ) {
+      if (event.type === 'requests-changed')
+        for (const update of event.updated) {
+          const pending = requests.get(update.id);
+
+          if (pending && !pending.resolved) {
+            pending.input = update;
+            pending.sent = false;
+          }
+        }
+
       for (const id of event.type === 'request-resolved'
         ? [event.id]
         : event.resolved) {
@@ -493,6 +505,9 @@ export async function runCodexFamiliar(
             ? registration.warnings
             : undefined,
         lean,
+        // an older host would drop the fields that limit a managed approval's answers
+        requiredHumanApproval:
+          !readOnlyReview && registration.managedApprovals === true,
         findingsTool: tool && {
           url: tool.url,
           authorization: tool.authorization,

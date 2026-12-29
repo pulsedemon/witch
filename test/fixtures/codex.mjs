@@ -523,7 +523,8 @@ for await (const line of lines) {
   }
 
   if (request.method === 'initialize') {
-    if (mode === 'file-approvals') record('initialize.json', request.params);
+    if (mode === 'file-approvals' || familiar)
+      record('initialize.json', request.params);
 
     if (familiar === 'hang-on-init') {
       process.stderr.write('init hang text\n');
@@ -1056,7 +1057,7 @@ for await (const line of lines) {
 
     if (familiar?.startsWith('question-')) {
       reply({ turn: { id: `turn-${++questionTurn}` } });
-      scriptedQuestion(familiar, questionTurn, notify, file);
+      scriptedQuestion(familiar, questionTurn, { notify, send, file });
 
       if (questionTurn > 1) {
         record('question-answer.json', request);

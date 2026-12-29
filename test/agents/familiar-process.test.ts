@@ -431,6 +431,7 @@ test('a wrapper lost while its carrier still runs has its accepted native child 
 
   assert.deepEqual(await f.register(), {
     kind: 'familiar-registered',
+    managedApprovals: true,
     processReport: true,
   });
 
@@ -709,6 +710,7 @@ test('a Codex familiar is offered no process report and has one refused', async 
 
   assert.deepEqual(await f.register('codex'), {
     kind: 'familiar-registered',
+    managedApprovals: true,
   });
 
   await assert.rejects(f.report(w.reported), /takes no process report/);
@@ -722,6 +724,7 @@ test('an opencode familiar is offered a process report for its server', async ({
 
   assert.deepEqual(await f.register('opencode'), {
     kind: 'familiar-registered',
+    managedApprovals: true,
     processReport: true,
   });
 });
@@ -742,6 +745,7 @@ test('a relayed Claude familiar whose wrapper is lost while the outer command ru
 
   assert.deepEqual(await f.register(), {
     kind: 'familiar-registered',
+    managedApprovals: true,
     processReport: true,
   });
 
@@ -828,7 +832,11 @@ test('a Claude familiar under a Codex session has its native child stopped once 
         name: 'review',
         runtime: 'claude',
       }),
-      { kind: 'familiar-registered', processReport: true },
+      {
+        kind: 'familiar-registered',
+        managedApprovals: true,
+        processReport: true,
+      },
     );
 
     await accept(

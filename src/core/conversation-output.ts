@@ -6,6 +6,7 @@ import {
   updateBackgroundActivity,
 } from './background-activity.js';
 import type { Snapshot } from './snapshot.js';
+import { StartupRequests } from './startup-requests.js';
 import {
   applyDisplayUpdate,
   type ConversationRecord,
@@ -73,18 +74,23 @@ export class ConversationOutput {
   readonly launchEvent = (
     event: Extract<
       AgentEvent,
-      { type: 'request' | 'request-resolved' | 'subagent' }
+      { type: 'request' | 'request-resolved' | 'requests-changed' | 'subagent' }
     >,
   ): void => {
     if (event.type === 'subagent')
       this.background(event, this.cwd(), event.subagent.run);
-    else
+    else {
+      const { requests } = this.host.snapshot();
+
       this.host.publish({
         requests:
           event.type === 'request'
-            ? [...this.host.snapshot().requests, event.request]
-            : this.host.snapshot().requests.filter(({ id }) => id !== event.id),
+            ? [...requests, event.request]
+            : event.type === 'requests-changed'
+              ? StartupRequests.change(requests, event)
+              : requests.filter(({ id }) => id !== event.id),
       });
+    }
   };
 
   readonly background = (
