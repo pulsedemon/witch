@@ -908,8 +908,11 @@ export function watchAbsence(git: Git, branch: string, progress: MergeCleanup) {
     try {
       value = await step;
     } catch (error) {
-      // a failed check must not replace the step's own failure, which can be a listing retry
-      await record().catch(() => undefined);
+      // keep the original failure, but never retry with an unverified branch
+      await record().catch(() => {
+        progress.unconfirmed = true;
+      });
+
       git.signal?.throwIfAborted();
 
       throw error;

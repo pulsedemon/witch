@@ -101,7 +101,7 @@ export interface MergeCleanup {
   pruning?: { name: string; head: string; retained: boolean };
   result?: { text: string; cleaned: boolean };
   install?: InstallProgress;
-  /** the post-abort reconcile failed, so the checkpoints above may trail the checkout and resuming could repeat a step. */
+  /** cleanup could not verify its progress, so resuming could repeat a step. */
   unconfirmed?: boolean;
   /** where a cleanup off the merged branch found the checkout, for the steps an unconfirmed one names. */
   left?: 'base' | 'elsewhere';
@@ -387,6 +387,12 @@ export async function cleanUpMerge(
     return result ?? deferred();
   } catch (error) {
     if (error instanceof RetryHeadLookup) {
+      if (progress.unconfirmed)
+        return {
+          cleaned: false,
+          text: "Witch couldn't confirm whether the branch still exists, so it won't resume merge cleanup.",
+        };
+
       progress.deferred = error.message;
 
       return 'retry';

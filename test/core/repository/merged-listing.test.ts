@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { chmod, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import { git } from '../../fixtures/git.js';
 import {
@@ -363,6 +363,34 @@ test('off-branch cleanup retries a failed listing before deleting the branch and
 
   assert.deepEqual(await branches(checkout), ['main']);
   assert.equal(await exists(plan), false);
+});
+
+test('off-branch cleanup stops when a failed listing leaves the local branch unconfirmed', async () => {
+  const { root, checkout, tip, plan, progress } = await planned();
+  await git(checkout, 'switch', 'main');
+  const timeout = AbortSignal.timeout;
+
+  vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) =>
+    ms === 1000
+      ? AbortSignal.abort(new Error('probe unavailable'))
+      : timeout(ms),
+  );
+
+  const result = await withGit(
+    root,
+    ['ls-remote'],
+    "process.stderr.write('listing unavailable\\n'); process.exit(128);",
+    () => cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
+  );
+
+  assert.deepEqual(result, {
+    cleaned: false,
+    text: "Witch couldn't confirm whether the branch still exists, so it won't resume merge cleanup.",
+  });
+
+  assert.equal(progress.unconfirmed, true);
+  assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+  assert.ok(await exists(plan));
 });
 
 test('a tracked edit made while the off-branch remote listing runs keeps the branch and plan', async () => {
