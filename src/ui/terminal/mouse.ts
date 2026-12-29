@@ -25,7 +25,7 @@ const partial =
 // eslint-disable-next-line no-control-regex
 const cursorPrefix = /\u001b\[\d+(?:;\d*)?$/;
 // eslint-disable-next-line no-control-regex
-const response = /\u001b\[(?:(20[01])~|(\d+);\d+R|\?1049;(\d)\$y|0n)/g;
+const response = /\u001b\[(?:(20[01])~|(\d+);\d+R|0n)/g;
 
 export interface Cell {
   /** zero-based cell. */
@@ -73,12 +73,9 @@ export class MouseInput extends EventEmitter {
   private nextCursor: Measurement | undefined;
   private sentStatus = 0;
   private receivedStatus = 0;
-  private screenStatus = 0;
   private cursorDeadline: ReturnType<typeof setTimeout> | undefined;
-  private redraw: ((alternate: boolean) => void) | undefined;
   /** a compact frame's redraw waits for the cursor reply that places it. */
   private heldRedraw: (() => void) | undefined;
-  private deadline: ReturnType<typeof setTimeout> | undefined;
   private pasting = false;
   private text = '';
   private pending = '';
@@ -116,14 +113,12 @@ export class MouseInput extends EventEmitter {
     this.output?.write('\u001b[5n');
   }
 
-  /** tmux answers the status query even when it ignores the preceding mode query. */
-  checkScreen(redraw: (alternate: boolean) => void): void {
-    if (this.redraw || this.heldRedraw) return;
+  /** runs `redraw` once the frame's placement settles, so it positions from the measured row. */
+  afterLocate(redraw: () => void): void {
+    if (this.heldRedraw) return;
 
-    this.redraw = redraw;
-    this.screenStatus = ++this.sentStatus;
-    this.deadline = this.expire(() => this.finish(false));
-    this.output?.write('\u001b[?1049$p\u001b[5n');
+    if (this.cursor?.receive || this.nextCursor) this.heldRedraw = redraw;
+    else redraw();
   }
 
   private measure(start: Measurement): void {
@@ -167,41 +162,21 @@ export class MouseInput extends EventEmitter {
     redraw?.();
   }
 
-  private finish(alternate: boolean): void {
-    clearTimeout(this.deadline);
-    const redraw = this.redraw!;
-    this.redraw = undefined;
-
-    if (alternate && this.cursor) {
-      clearTimeout(this.cursorDeadline);
-      this.cursor.receive = this.nextCursor = undefined;
-    }
-
-    if (!alternate && (this.cursor?.receive || this.nextCursor))
-      this.heldRedraw = () => redraw(false);
-    else redraw(alternate);
-  }
-
   read(): string | null {
     const text = this.text;
     this.text = '';
 
     // leave the reports for Ink to consume, and pasted text for its paste handler.
-    for (const [, paste, row, mode] of text.matchAll(response)) {
+    for (const [, paste, row] of text.matchAll(response)) {
       if (paste) this.pasting = paste === '200';
       else if (this.pasting) continue;
       else if (row) {
         if (this.cursor) this.located(Number(row) - 1);
-      } else if (mode) {
-        if (this.redraw) this.finish(mode === '1');
       } else if (this.receivedStatus < this.sentStatus) {
         this.receivedStatus++;
 
         if (this.cursor && this.receivedStatus > this.cursor.priorStatus)
           this.located();
-
-        if (this.redraw && this.receivedStatus === this.screenStatus)
-          this.finish(false);
       }
     }
 
@@ -213,9 +188,8 @@ export class MouseInput extends EventEmitter {
 
   setRawMode(mode: boolean): void {
     if (!mode) {
-      clearTimeout(this.deadline);
       clearTimeout(this.cursorDeadline);
-      this.redraw = this.heldRedraw = this.cursor = this.nextCursor = undefined;
+      this.heldRedraw = this.cursor = this.nextCursor = undefined;
       this.receivedStatus = this.sentStatus;
       this.pasting = false;
       clearTimeout(this.escapeTimer);
@@ -246,7 +220,7 @@ export class MouseInput extends EventEmitter {
 
     this.pending =
       partial.exec(data)?.[0] ??
-      (this.cursor || this.redraw ? cursorPrefix.exec(data)?.[0] : undefined) ??
+      (this.cursor ? cursorPrefix.exec(data)?.[0] : undefined) ??
       '';
 
     // Ink also holds a split paste opener past the Escape deadline.

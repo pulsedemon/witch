@@ -686,17 +686,17 @@ test('a missing cursor reply needs a later status before the next query', () => 
 
   try {
     const { source, mouse, events, sent, output } = queries();
-    mouse.checkScreen((alternate) => events.push('redraw ' + alternate));
     mouse.locate(() => (row) => events.push('first ' + row));
     mouse.locate(() => (row) => events.push('second ' + row));
+    mouse.afterLocate(() => events.push('redraw'));
+    mouse.afterLocate(() => events.push('coalesced'));
     vi.advanceTimersByTime(100);
     assert.ok(output().endsWith('\u001b[6n\u001b[5n'));
-    source.emit('data', '\u001b[0n');
     assert.equal(sent(), 1);
     source.emit('data', '\u001b[0n');
     assert.equal(sent(), 2);
     source.emit('data', '\u001b[9;1R');
-    assert.deepEqual(events, ['second 8', 'redraw false']);
+    assert.deepEqual(events, ['second 8', 'redraw']);
   } finally {
     vi.useRealTimers();
   }
@@ -709,25 +709,23 @@ test('a missing status releases the redraw without guessing which row arrived', 
     const { source, mouse, events, sent } = queries();
     mouse.locate(() => (row) => events.push('first ' + row));
     mouse.locate(() => (row) => events.push('second ' + row));
-    mouse.checkScreen((alternate) => events.push('redraw ' + alternate));
+    mouse.afterLocate(() => events.push('redraw'));
     vi.advanceTimersByTime(200);
     source.emit('data', '\u001b[5;1R');
     assert.equal(sent(), 1);
-    assert.deepEqual(events, ['redraw false']);
+    assert.deepEqual(events, ['redraw']);
   } finally {
     vi.useRealTimers();
   }
 });
 
-test('a compact screen check waits for the cursor reply due after it, and an alternate one does not', () => {
+test('a redraw waits for the cursor reply due before it and otherwise runs at once', () => {
   const { source, mouse, events } = queries();
-  mouse.checkScreen((alternate) => events.push(`redraw ${alternate}`));
+  mouse.afterLocate(() => events.push('idle'));
   mouse.locate(() => (row) => events.push(`row ${row}`));
+  mouse.afterLocate(() => events.push('redraw'));
   source.emit('data', '\u001b[0n\u001b[7;1R');
-  mouse.checkScreen((alternate) => events.push(`redraw ${alternate}`));
-  mouse.locate(() => (row) => events.push(`row ${row}`));
-  source.emit('data', '\u001b[?1049;1$y\u001b[0n\u001b[3;1R');
-  assert.deepEqual(events, ['row 6', 'redraw false', 'redraw true']);
+  assert.deepEqual(events, ['idle', 'row 6', 'redraw']);
 });
 
 test('raw mode reaches the terminal', () => {

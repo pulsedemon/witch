@@ -78,7 +78,7 @@ export class Screen {
   redraw({ stdout, write }: ReturnType<typeof useStdout>): void {
     if (this.frameRow === undefined) return;
 
-    this.input?.checkScreen((alternate) => {
+    const redraw = () => {
       if (this.frameRow === undefined) return;
 
       const row =
@@ -86,14 +86,15 @@ export class Screen {
 
       this.offset = 0;
 
-      if (alternate) return write('\u001b[H\u001b[J');
-
-      // reenter a clean alternate screen in tmux. with switching disabled, keep Ink's erase within its frame.
+      // a terminal may have left the alternate screen behind our back or ignore switching, and mode reports can't be
+      // trusted either way. reenter, then keep Ink's erase within its frame.
       for (const cells of this.cells) cells.fill(undefined);
 
       stdout.write(`\u001b[?2026h\u001b[?1049l\u001b[?1049h\u001b[${row};1H`);
       write('');
-    });
+    };
+
+    this.input?.afterLocate(redraw);
   }
 
   /** replays Ink's output and returns the pointer change to append. */
