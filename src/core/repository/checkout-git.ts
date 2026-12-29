@@ -1424,8 +1424,9 @@ export async function branchHeld(git: Git, branch: string): Promise<boolean> {
 
   if (holder?.slice(ref.length + 1)) return true;
 
-  // once the ref is gone for-each-ref has no row, but a worktree's unborn HEAD still names it
-  if (!holder && (await worktreeNames(git, ref))) return true;
+  // once the ref is gone for-each-ref has no row, but a worktree's unborn HEAD still names it. a row without a path can
+  // still be checked out under another capitalization that opens the same loose file
+  if (await worktreeNames(git, ref, holder && common)) return true;
 
   return branchInOperation(common, branch);
 }

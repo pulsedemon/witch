@@ -1,5 +1,5 @@
-import { readFile, readdir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { readFile, readdir, stat } from 'node:fs/promises';
+import { join, sep } from 'node:path';
 import { errorMessage } from '../../errors.js';
 import { unlessGone } from '../../persistence/json.js';
 import type { Git } from './checkout-git.js';
@@ -50,21 +50,48 @@ export async function branchInOperation(
   return false;
 }
 
-/** whether a worktree's HEAD names `ref`, which Git still lists for an unborn HEAD once the ref is gone. */
-export async function worktreeNames(git: Git, ref: string): Promise<boolean> {
+/**
+ * whether a worktree's HEAD names `ref`, which Git still lists for an unborn HEAD once the ref is gone. with `common`, also
+ * a spelling that the volume resolves to the same loose ref file, which for-each-ref doesn't attribute to that worktree.
+ */
+export async function worktreeNames(
+  git: Git,
+  ref: string,
+  common?: string,
+): Promise<boolean> {
+  const loose = common && (await unlessGone(stat(join(common, ref), big)));
+  const wanted = Buffer.from(ref);
+
+  const names = async (name: Buffer) => {
+    if (name.equals(wanted)) return true;
+
+    if (!loose) return false;
+
+    const other = await unlessGone(
+      stat(Buffer.concat([Buffer.from(common + sep), name]), big),
+    );
+
+    return other?.dev === loose.dev && other.ino === loose.ino;
+  };
+
   try {
-    return await scanWorktrees(git, ref);
+    return await scanWorktrees(git, names);
   } catch (error) {
     // Git aborts the listing when another worktree's lock file goes between its existence check and its read
     if (!/failed to read '.*\/locked': No such file/.test(errorMessage(error)))
       throw error;
 
-    return scanWorktrees(git, ref);
+    return scanWorktrees(git, names);
   }
 }
 
+const big = { bigint: true } as const;
+
 /** streamed, since lock reasons can exceed the command buffer, and matched as bytes, which Git keeps in refnames. */
-async function scanWorktrees(git: Git, ref: string): Promise<boolean> {
+async function scanWorktrees(
+  git: Git,
+  names: (ref: Buffer) => Promise<boolean>,
+): Promise<boolean> {
   const args = ['worktree', 'list', '--porcelain', '-z'];
 
   const read = streamCommand('git', args, {
@@ -76,17 +103,32 @@ async function scanWorktrees(git: Git, ref: string): Promise<boolean> {
   });
 
   read.input.end();
-  // every field ends in a NUL, so a leading one frames the first field like the rest
-  const field = Buffer.from(`\0branch ${ref}\0`);
-  let carry = Buffer.from('\0');
+  const prefix = Buffer.from('branch ');
+  // only a field that can still start with the prefix is kept, so a long lock reason isn't copied
+  let field: Buffer | undefined = Buffer.alloc(0);
+
+  const extend = (piece: Buffer) => {
+    if (!field) return;
+
+    field = Buffer.concat([field, piece]);
+    const head = field.subarray(0, prefix.length);
+
+    if (!prefix.subarray(0, head.length).equals(head)) field = undefined;
+  };
 
   try {
-    for await (const chunk of read.output) {
-      const seen = Buffer.concat([carry, chunk as Buffer]);
+    for await (const chunk of read.output as AsyncIterable<Buffer>) {
+      let start = 0;
 
-      if (seen.includes(field)) return true;
+      for (let end; (end = chunk.indexOf(0, start)) >= 0; start = end + 1) {
+        extend(chunk.subarray(start, end));
 
-      carry = seen.subarray(Math.max(0, seen.length - field.length + 1));
+        if (field && (await names(field.subarray(prefix.length)))) return true;
+
+        field = Buffer.alloc(0);
+      }
+
+      extend(chunk.subarray(start));
     }
 
     await read.finished;
