@@ -5,6 +5,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  readFile,
   rename,
   rm,
   stat,
@@ -100,27 +101,20 @@ export const fetchRemote = async (git: Git, ...args: string[]) => {
 
     const { code, stderr, killed } = error as Error & Record<string, unknown>;
 
-    const diagnostics =
-      typeof stderr === 'string'
-        ? stderr
-            .split(/\r?\n/)
-            .filter((line) => /^(?:remote: )?(?:error|fatal):/.test(line))
-        : [];
+    if (code !== 1 || killed || typeof stderr !== 'string') throw error;
 
-    if (
-      code === 1 &&
-      !killed &&
-      diagnostics.length &&
-      diagnostics.every(
-        (line) =>
-          /^error: cannot lock ref 'refs\/remotes\/[^\r\n]+': is at [0-9a-f]+ but expected [0-9a-f]+$/.test(
-            line,
-          ) ||
-          /^error: fetching ref refs\/remotes\/[^\r\n]+ failed: incorrect old value provided$/.test(
-            line,
-          ),
-      )
-    )
+    const diagnostics = stderr
+      .split(/\r?\n/)
+      .filter((line) => /^(?:remote: )?(?:error|fatal):/.test(line));
+
+    const conflicts = [
+      /^error: cannot lock ref 'refs\/remotes\/[^\r\n]+': is at [0-9a-f]+ but expected [0-9a-f]+$/,
+      /^error: fetching ref refs\/remotes\/[^\r\n]+ failed: incorrect old value provided$/,
+    ];
+
+    const matches = (line: string) => conflicts.some((re) => re.test(line));
+
+    if (diagnostics.length && diagnostics.every(matches))
       throw new FetchRefConflict(error.message, { cause: error });
 
     throw error;
@@ -233,10 +227,22 @@ export async function fastForward(
     await verify();
     target = /^\* 0+ ([a-f0-9]+) FETCH_HEAD$/.exec(row)?.[1] ?? '';
     checkObjectId(target);
+  } else if (from) {
+    // fetches the base itself for the same reason. --porcelain turns off submodule recursion, so the commit comes from
+    // FETCH_HEAD, which another fetch in this worktree can overwrite before the read
+    const ref = `refs/heads/${base}`;
+    const args = ['--write-fetch-head', '--no-tags', '--no-prune', '--refmap='];
+    await fetchRemote(git, ...args, '--', from, ref);
+    const written = await readFile(await gitPath(git, 'FETCH_HEAD'), 'utf8');
+    const row = /^([a-f0-9]+)\t\tbranch '(.*)' of [^\n]*\n$/.exec(written);
+
+    if (row?.[2] !== base) throw new Error(`could not read the fetched ${ref}`);
+
+    target = row[1]!;
+    checkObjectId(target);
   } else {
-    const ref = from ? `refs/remotes/${from}/${base}` : `${base}@{upstream}`;
-    await fetchRemote(git, ...(from ? ['--', from] : []));
-    target = await commitAt(git, `${ref}^{commit}`);
+    await fetchRemote(git);
+    target = await commitAt(git, `${base}@{upstream}^{commit}`);
   }
 
   const head = before.commit;

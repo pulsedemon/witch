@@ -190,7 +190,13 @@ test("a checkout on a base that tracks nothing, as a push by commit ID leaves it
   await git(checkout, 'branch', '--unset-upstream', 'main');
   // no remote is named origin, so a cleanup that assumed one fails
   await git(checkout, 'remote', 'rename', 'origin', 'up');
+  // release maps onto up/main, so only a fetch of main itself reads main's tip
+  await git(checkout, 'remote', 'set-branches', 'up', 'feat/*');
+  const release = '+refs/heads/release:refs/remotes/up/main';
+  await git(checkout, 'config', '--add', 'remote.up.fetch', release);
   await merge(other, 'feat/x');
+  await git(other, 'commit', '--allow-empty', '-m', 'release');
+  await git(other, 'push', 'origin', 'HEAD:release');
 
   assert.deepEqual(await cleanUpMerge(checkout, pullRequest(tip), idle), {
     text: '#7 merged: stayed on main and pulled, deleted branch feat/x.',
@@ -199,7 +205,7 @@ test("a checkout on a base that tracks nothing, as a push by commit ID leaves it
 
   assert.equal(
     await git(checkout, 'rev-parse', 'main'),
-    await git(other, 'rev-parse', 'HEAD'),
+    await git(other, 'rev-parse', 'origin/main'),
   );
 
   assert.equal(
