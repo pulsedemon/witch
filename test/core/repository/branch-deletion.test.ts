@@ -21,6 +21,7 @@ import {
   idle,
   merge,
   merged,
+  planned,
   pullRequest,
   withGit,
   write,
@@ -290,6 +291,85 @@ test('a prepared deletion keeps a decomposed symbolic branch that points to the 
   assert.equal(await git(checkout, ...symbolic), 'refs/heads/feat/x');
 });
 
+for (const scan of [2, 3])
+  test(`retargeting the pr branch during reflog scan ${scan} keeps its tip, upstream and plan`, async (t) => {
+    const { root, checkout, tip, plan } = await planned();
+
+    if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
+      t.skip('requires loose reflogs');
+
+    const scans = join(root, 'scans');
+
+    const result = await withGit(
+      root,
+      ['--format=%(refname)'],
+      `
+const scans = ${JSON.stringify(scans)};
+writeFileSync(scans, 'x', { flag: 'a' });
+if (readFileSync(scans).length === ${scan} && run(['config', 'branch.feat/x.merge', 'refs/heads/main']).status !== 0) process.exit(1);
+`,
+      () => cleanUpMerge(checkout, pullRequest(tip), idle),
+    );
+
+    assert.ok(
+      typeof result === 'object' && !result.cleaned,
+      JSON.stringify(result),
+    );
+
+    assert.match(result.text, /Git config changed/);
+    assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+
+    assert.equal(
+      await git(
+        checkout,
+        'rev-parse',
+        '--symbolic-full-name',
+        'feat/x@{upstream}',
+      ),
+      'refs/remotes/origin/main',
+    );
+
+    assert.ok(await exists(plan));
+  });
+
+const finalConfigRead = 4;
+
+for (const created of ['before', 'during'])
+  test(`a sibling created ${created} the final config read and moved onto the branch reflog keeps both branches`, async () => {
+    const { root, checkout, tip } = await withRefFormat('files');
+    const logs = join(checkout, '.git', 'logs', 'refs', 'heads');
+    const listed = join(root, 'listed');
+    await git(checkout, 'branch', 'one/topic', tip);
+
+    if (created === 'before') await git(checkout, 'branch', 'two/topic', tip);
+
+    const original = await readFile(join(logs, 'one', 'topic'));
+
+    const kept = await withGit(
+      root,
+      ['--list'],
+      `
+const listed = ${JSON.stringify(listed)};
+writeFileSync(listed, 'x', { flag: 'a' });
+if (readFileSync(listed).length === ${finalConfigRead}) {
+  if (${created === 'during'} && run(['update-ref', 'refs/heads/two/topic', ${JSON.stringify(tip)}]).status !== 0) process.exit(1);
+  const sibling = ${JSON.stringify(join(logs, 'two'))};
+  require('node:fs').renameSync(sibling, ${JSON.stringify(join(root, 'aside'))});
+  require('node:fs').symlinkSync('one', sibling);
+}
+`,
+      () =>
+        deleteDirectBranch(gitIn(checkout), 'one/topic', tip, {
+          approve: async () => undefined,
+        }),
+    );
+
+    assert.equal(kept, 'its reflog changed while its deletion was checked');
+    assert.equal(await git(checkout, 'rev-parse', 'one/topic'), tip);
+    assert.equal(await git(checkout, 'rev-parse', 'two/topic'), tip);
+    assert.deepEqual(await readFile(join(logs, 'two', 'topic')), original);
+  });
+
 for (const format of ['files', 'reftable'] as const)
   test(`a branch a linked worktree checks out during the final config read stays with ${format} refs`, async (t) => {
     const { root, checkout, tip } = await withRefFormat(format);
@@ -311,7 +391,7 @@ for (const format of ['files', 'reftable'] as const)
         ['--list'],
         `
 const count = existsSync(${JSON.stringify(listed)}) ? readFileSync(${JSON.stringify(listed)}, 'utf8').length : 0;
-if (count === 2 && run(['-C', ${JSON.stringify(linked)}, 'symbolic-ref', 'HEAD', 'refs/heads/feat/x']).status !== 0)
+if (count + 1 === ${finalConfigRead} && run(['-C', ${JSON.stringify(linked)}, 'symbolic-ref', 'HEAD', 'refs/heads/feat/x']).status !== 0)
   process.exit(1);
 writeFileSync(${JSON.stringify(listed)}, 'x'.repeat(count + 1));
 `,
@@ -325,7 +405,7 @@ writeFileSync(${JSON.stringify(listed)}, 'x'.repeat(count + 1));
     );
 
     assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
-    assert.equal(await readFile(listed, 'utf8'), 'xxx');
+    assert.equal(await readFile(listed, 'utf8'), 'x'.repeat(finalConfigRead));
   });
 
 for (const change of ['tracking', 'worktree'] as const)
@@ -405,7 +485,7 @@ test('a rebase that starts during the final config read keeps the branch', async
       ['--list'],
       `
 const count = existsSync(${JSON.stringify(listed)}) ? readFileSync(${JSON.stringify(listed)}, 'utf8').length : 0;
-if (count === 2) {
+if (count + 1 === ${finalConfigRead}) {
   require('node:fs').mkdirSync('.git/worktrees/linked/rebase-merge', { recursive: true });
   writeFileSync('.git/worktrees/linked/rebase-merge/update-refs', 'refs/heads/feat/x\\n' + ${JSON.stringify(tip)} + '\\n' + '0'.repeat(${tip.length}) + '\\n');
 }
@@ -421,7 +501,7 @@ writeFileSync(${JSON.stringify(listed)}, 'x'.repeat(count + 1));
   );
 
   assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
-  assert.equal(await readFile(listed, 'utf8'), 'xxx');
+  assert.equal(await readFile(listed, 'utf8'), 'x'.repeat(finalConfigRead));
 });
 
 test('a committed branch deletion hook can write unrelated Git config', async () => {
