@@ -8,19 +8,23 @@ import { CodexCommands } from '../../../src/agents/codex/commands.js';
 import type { RpcMessage } from '../../../src/agents/codex/json-rpc.js';
 import {
   automatic,
+  chunk,
+  interrupts,
+  stopWait,
+  turn,
   growth,
   item,
   output,
   resumeUsage,
   userInput,
 } from '../../fixtures/codex-compaction.js';
-import { close, commandFrame, fixture } from '../../fixtures/codex-adapter.js';
 import {
-  settled,
-  unlessAborted,
-  until,
-  within,
-} from '../../fixtures/within.js';
+  close,
+  commandFrame,
+  fixture,
+  turnFrame,
+} from '../../fixtures/codex-adapter.js';
+import { settled, unlessAborted, within } from '../../fixtures/within.js';
 
 async function scripted() {
   const f = await fixture(undefined, { mode: 'compaction' });
@@ -39,16 +43,6 @@ async function scripted() {
   return { ...f, compact };
 }
 
-const turn = (
-  method: string,
-  id: string,
-  status = 'completed',
-  error: { message: string; codexErrorInfo: string } | null = null,
-): RpcMessage => ({
-  method,
-  params: { threadId: 'native-thread', turn: { id, status, error } },
-});
-
 const started = (id: string, type: string, kind?: string) =>
   item('item/started', id, 'turn-1', 'native-thread', type, kind);
 
@@ -57,29 +51,6 @@ const completed = (id: string, type: string, kind?: string) =>
 
 const fakeTimers = () =>
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
-
-/** the stop deadline less the reserve kept for terminating the process. */
-const stopWait = 5100;
-
-/** frames as one stdout chunk, which dispatches them without a microtask between. */
-const chunk = (...frames: RpcMessage[]) =>
-  frames.map((frame) => `${JSON.stringify(frame)}\n`).join('');
-
-/** records each interrupt Witch asks for, so a test can answer one the fixture holds. */
-function interrupts() {
-  const asked: RpcMessage[] = [];
-
-  return {
-    asked,
-    onClient: (message: RpcMessage) => {
-      if (message.method === 'turn/interrupt') asked.push(message);
-    },
-    refuse: (request: RpcMessage): RpcMessage => ({
-      id: request.id,
-      error: { code: -32600, message: 'no active turn to interrupt' },
-    }),
-  };
-}
 
 test('Codex stops a turn whose compactions repeat with no model item between them', async () => {
   const sent: (string | undefined)[] = [];
@@ -253,8 +224,10 @@ test("a user's stop that shares an unanswered interrupt settles when the turn en
   }
 });
 
-test("the stop for repeated compactions asks again when Codex refuses the user's interrupt it joined", async () => {
-  const { asked, onClient, refuse } = interrupts();
+test("the stop for repeated compactions asks again when Codex refuses the user's interrupt it joined", async ({
+  signal,
+}) => {
+  const { asked, onClient, refuse, received } = interrupts();
   const f = await fixture(undefined, { mode: 'brews', onClient });
 
   try {
@@ -272,7 +245,8 @@ test("the stop for repeated compactions asks again when Codex refuses the user's
     assert.equal(asked.length, 1);
     await f.emit(refuse(asked[0]!));
     await within(stopped, 2000, 'refused stop');
-    await until('the second interrupt', () => asked.length === 2);
+    await received((message) => message.id !== asked[0]!.id, signal);
+    assert.equal(asked.length, 2);
     await writeMarker(f.cwd, 'allow-interrupt');
     const result = await within(running, 2000, 'stopped turn');
     assert.equal(result.status, 'interrupted');
@@ -613,8 +587,14 @@ test('a user stop after the compaction guard ends stdin waits for the native res
     await f.emit({ id: asked[0]!.id, result: {} });
     let stopped: Promise<void> | undefined;
     let stoppedEarly: boolean | undefined;
+    const writes = vi.spyOn(f.child.stdin, 'write');
 
     f.child.stdin.once('finish', () => {
+      f.child.stdout.emit(
+        'data',
+        chunk(turnFrame('child-turn', 'inProgress', 'child')),
+      );
+
       stopped = f.session.interrupt();
       const done = settled(stopped);
 
@@ -627,6 +607,7 @@ test('a user stop after the compaction guard ends stdin waits for the native res
     await vi.advanceTimersByTimeAsync(stopWait);
     vi.useRealTimers();
     const result = await within(running, 2500, 'completed turn');
+    assert.equal(writes.mock.calls.length, 0);
     assert.equal(stoppedEarly, false);
     assert.ok(stopped);
     await within(stopped, 2500, 'stop');

@@ -56,7 +56,10 @@ export async function startReviewTool(
   if (!check) return;
 
   try {
-    return await startFindingsTool(verificationBlockers !== undefined, check);
+    return await startFindingsTool(
+      review?.verification ?? verificationBlockers !== undefined,
+      check,
+    );
   } catch {
     return;
   }

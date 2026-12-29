@@ -206,12 +206,39 @@ async function register(
   round: string,
   filename = 'plan.md',
   prepared = true,
+  revision = false,
 ) {
   const directory = await reviewDirectory(project);
   const plan = join(directory.path, filename);
   const brief = join(directory.path, 'brief.md');
   await writeFile(plan, 'the draft');
-  const notes = round + '\nprivate notes for reviewers';
+
+  const comparisons = revision
+    ? {
+        previous: join(directory.path, 'previous.md'),
+        findings: join(directory.path, 'blockers.json'),
+      }
+    : {};
+
+  const previousSha256 = createHash('sha256')
+    .update('earlier draft')
+    .digest('hex');
+
+  const blockerFile =
+    '{"findings":[{"summary":"Missing check","correction":"Add the check"}]}';
+
+  const findingsSha256 = createHash('sha256').update(blockerFile).digest('hex');
+
+  const notes =
+    (revision
+      ? `${round} previous-sha256=${previousSha256} findings-sha256=${findingsSha256}`
+      : round) + '\nprivate notes for reviewers';
+
+  if (comparisons.previous && comparisons.findings) {
+    await writeFile(comparisons.previous, 'earlier draft');
+    await writeFile(comparisons.findings, blockerFile);
+  }
+
   await writeFile(brief, notes);
   const run = randomUUID();
 
@@ -222,7 +249,7 @@ async function register(
       name: 'reviewer',
       runtime: 'claude',
       planReview: true,
-      reviewInputs: { plan, brief },
+      reviewInputs: { plan, brief, ...comparisons },
     },
     emit,
     undefined,
@@ -240,17 +267,71 @@ async function register(
         reviewDigests: {
           planSha256: createHash('sha256').update('the draft').digest('hex'),
           briefSha256: createHash('sha256').update(notes).digest('hex'),
+          ...(revision && { previousSha256, findingsSha256 }),
         },
       },
     });
 
   if (prepared) prepare();
 
-  return { run, plan, brief, prepare, subagent: familiar.subagent };
+  return {
+    run,
+    plan,
+    brief,
+    prepare,
+    ...comparisons,
+    subagent: familiar.subagent,
+  };
 }
 
 const header =
   'Review round 3, return, unfrozen, 1 earlier round with verified blockers, author codex:model-a, no selector or sit-outs, no prior coverage';
+
+for (const changed of [undefined, 'previous', 'findings'] as const)
+  test(`a switch ${changed ? `rejects a changed ${changed} file` : 'keeps the verified revision paths from a digest-only brief'}`, async (t) => {
+    const { coordinator: c, a, b, root, project } = await unitFixture();
+    t.onTestFinished(() => c.close());
+    await c.send('review');
+
+    const round = await register(
+      root,
+      project,
+      a.sessions[0]!.options.onEvent,
+      'Review round 3 plan=f72ccd80-4d9f-450d-90d7-e440e494062f attempt=1',
+      'plan.md',
+      true,
+      true,
+    );
+
+    if (changed) await writeFile(round[changed]!, 'different bytes');
+
+    await c.selectModel(choice);
+    await c.send('continue');
+    const context = b.inputs[0]!.context!;
+
+    if (changed) {
+      assert.match(context, /could not verify its round record/);
+
+      return;
+    }
+
+    const line = context
+      .split('\n')
+      .find((entry) => entry.startsWith('{"planSha256"'));
+
+    assert.ok(line);
+
+    assert.deepEqual(JSON.parse(line).inputs, [
+      {
+        plan: round.plan,
+        brief: round.brief,
+        previous: round.previous,
+        findings: round.findings,
+        previousSha256: round.subagent.reviewDigests?.previousSha256,
+        findingsSha256: round.subagent.reviewDigests?.findingsSha256,
+      },
+    ]);
+  });
 
 test('admission unblocks a choice during a turn and the destination reruns only the latest interrupted round', async (t) => {
   const { coordinator: c, a, b, root, project } = await unitFixture();

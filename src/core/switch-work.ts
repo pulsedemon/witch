@@ -14,11 +14,16 @@ import { readPlanInput, reviewDirectory } from './review/review-files.js';
 import type { Snapshot } from './snapshot.js';
 import type { ConversationRecord } from './state.js';
 
-/** the round header of a reviewer whose inputs still match the digests it reported. */
-async function roundHeader({ reviewInputs, reviewDigests }: Subagent) {
+/** the inputs of a reviewer whose files still match the digests it reported. */
+async function verifiedRound({ reviewInputs, reviewDigests }: Subagent) {
   if (!reviewInputs || !reviewDigests) return;
 
-  const { plan, brief, scope } = reviewInputs;
+  const { scope, ...inputs } = reviewInputs;
+  const { plan, brief, previous, findings } = inputs;
+
+  const { planSha256, briefSha256, previousSha256, findingsSha256 } =
+    reviewDigests;
+
   const directory = await reviewDirectory(scope.cwd, scope.identity);
 
   const read = (file: string) =>
@@ -28,7 +33,24 @@ async function roundHeader({ reviewInputs, reviewDigests }: Subagent) {
       join(scope.scratch, 'control'),
     );
 
-  const [draft, notes] = await Promise.all([read(plan), read(brief)]);
+  const digest = (bytes: Buffer) =>
+    createHash('sha256').update(bytes).digest('hex');
+
+  const matches = async (
+    path: string | undefined,
+    expected: string | undefined,
+  ) =>
+    path === undefined || expected === undefined
+      ? path === expected
+      : digest(await read(path)) === expected;
+
+  const [draft, notes, previousMatches, findingsMatch] = await Promise.all([
+    read(plan),
+    read(brief),
+    matches(previous, previousSha256),
+    matches(findings, findingsSha256),
+  ]);
+
   await directory.verify();
   const header = notes.toString('utf8').split('\n', 1)[0]!;
 
@@ -40,16 +62,24 @@ async function roundHeader({ reviewInputs, reviewDigests }: Subagent) {
   )
     return;
 
-  const digest = (bytes: Buffer) =>
-    createHash('sha256').update(bytes).digest('hex');
-
   if (
-    digest(draft) !== reviewDigests.planSha256 ||
-    digest(notes) !== reviewDigests.briefSha256
+    digest(draft) !== planSha256 ||
+    digest(notes) !== briefSha256 ||
+    !previousMatches ||
+    !findingsMatch
   )
     return;
 
-  return header;
+  return {
+    header,
+    planSha256,
+    briefSha256,
+    inputs: {
+      ...inputs,
+      ...(previousSha256 && { previousSha256 }),
+      ...(findingsSha256 && { findingsSha256 }),
+    },
+  };
 }
 
 /** a source can close on its interrupt receipt, before the handoff exists. */
@@ -207,27 +237,34 @@ export class SwitchWork {
     const deadline = stopDeadline();
 
     for (const reviewers of groups.values()) {
-      const headers = await Promise.all(
+      const copies = await Promise.all(
         reviewers.map((reviewer) =>
-          beforeDeadline(roundHeader(reviewer), deadline).catch(
+          beforeDeadline(verifiedRound(reviewer), deadline).catch(
             () => undefined,
           ),
         ),
       );
 
-      // equal digests mean equal briefs, so every copy that still verifies has the same header
-      const verified = reviewers.filter((_, index) => headers[index]);
-      const round = headers.find(Boolean);
+      const verified = copies.filter((copy) => copy !== undefined);
+      const first = verified[0];
+
+      const hasRevision = reviewers.some(
+        ({ reviewInputs }) => reviewInputs?.previous,
+      );
+
+      const hasBlockers = reviewers.some(
+        ({ reviewInputs }) => reviewInputs?.findings,
+      );
 
       const record =
-        round &&
+        first &&
+        (!hasRevision || verified.some(({ inputs }) => inputs.previous)) &&
+        (!hasBlockers || verified.some(({ inputs }) => inputs.findings)) &&
         JSON.stringify({
-          ...reviewers[0]!.reviewDigests,
-          round,
-          inputs: verified.map(({ reviewInputs }) => ({
-            plan: reviewInputs!.plan,
-            brief: reviewInputs!.brief,
-          })),
+          planSha256: first.planSha256,
+          briefSha256: first.briefSha256,
+          round: first.header,
+          inputs: verified.map(({ inputs }) => inputs),
         });
 
       const context = record

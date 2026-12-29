@@ -5,6 +5,7 @@ import {
   mkdir,
   mkdtemp,
   readdir,
+  readlink,
   realpath,
   rm,
   rmdir,
@@ -298,6 +299,9 @@ async function* records(output: Readable) {
   if (rest) yield rest;
 }
 
+const perWorktree = /^refs\/(?:bisect|rewritten|worktree)\//;
+const rootRef = /^[A-Z_-]+$/;
+
 const mark = (found: BigIntStats | undefined) =>
   found && `${found.dev}:${found.ino}:${found.size}:${found.ctimeNs}`;
 
@@ -311,7 +315,7 @@ const reflogMark = async (path: string, entry: BigIntStats | undefined) =>
 /**
  * `owner` is the ref whose loose reflog is the directory entry Git unlinks for `ref`, through a case-insensitive name
  * or a symlinked parent. separate hard links to that entry's inode keep their own entries, so they don't count.
- * `unchanged` reads the entry again, so a sibling created after the scan read it still keeps the branch.
+ * a parent swap can make two refs share a reflog without changing the entry itself.
  */
 async function sharedReflog(
   git: Git,
@@ -393,7 +397,7 @@ async function sharedReflog(
 
       let root = common;
 
-      if (/^refs\/(?:bisect|rewritten|worktree)\//.test(candidate)) {
+      if (perWorktree.test(candidate)) {
         local ??= Buffer.from(
           join(await git('rev-parse', '--absolute-git-dir'), 'logs') + '/',
         );
@@ -425,14 +429,97 @@ async function sharedReflog(
     await read.close();
   }
 
-  return { unchanged };
+  return { owner: await linkedOwner(gitDirectory, ref), unchanged };
+}
+
+/**
+ * the ref whose own log path is the entry `ref` reaches through a symlinked log directory. the listing misses HEAD,
+ * other worktrees' private refs and dangling symbolic refs. Git keeps each of those loose, so its file shows it exists.
+ */
+async function linkedOwner(gitDirectory: string, ref: string) {
+  const logs = join(gitDirectory, 'logs');
+  const parts = ref.split('/');
+  let linked = false;
+
+  for (let end = 1; end < parts.length && !linked; end++)
+    linked = !!(
+      await reachable(lstat(join(logs, ...parts.slice(0, end))))
+    )?.isSymbolicLink();
+
+  if (!linked) return undefined;
+
+  const resolved = await reachable(
+    realpath(join(logs, dirname(ref)), { encoding: 'buffer' }),
+  );
+
+  if (!resolved) return undefined;
+
+  // the main worktree's private refs share the common directory
+  const roots = new Map([
+    [await identity(logs), { refs: gitDirectory, prefix: 'main-worktree/' }],
+  ]);
+
+  const linkedRoots = join(gitDirectory, 'worktrees');
+
+  for (const id of (await unlessGone(readdir(linkedRoots))) ?? [])
+    roots.set(await identity(join(linkedRoots, id, 'logs')), {
+      refs: join(linkedRoots, id),
+      prefix: `worktrees/${id}/`,
+    });
+
+  roots.delete(undefined);
+  const location = resolved.toString('latin1');
+
+  const rootOf = async (path: string) =>
+    roots.get(await identity(Buffer.from(path, 'latin1')));
+
+  let root = location;
+  let found = await rootOf(root);
+
+  while (!found) {
+    if (root === dirname(root)) return undefined;
+
+    root = dirname(root);
+    found = await rootOf(root);
+  }
+
+  const leaf = Buffer.from(basename(ref)).toString('latin1');
+  const below = location.slice(root.length + 1);
+  const name = below ? `${below}/${leaf}` : leaf;
+  const shared = name.startsWith('refs/') && !perWorktree.test(name);
+
+  // Git logs a worktree's private refs and root refs such as HEAD in its own directory, the rest in the common one
+  if (
+    shared
+      ? found.prefix !== 'main-worktree/'
+      : !perWorktree.test(name) && !rootRef.test(name)
+  )
+    return undefined;
+
+  const loose = Buffer.concat([
+    Buffer.from(found.refs + '/'),
+    Buffer.from(name, 'latin1'),
+  ]);
+
+  const file = await reachable(lstat(loose));
+
+  if (!file || file.isDirectory()) return undefined;
+
+  // Git reads refs/... links as symbolic refs even when their filesystem targets are missing.
+  if (
+    file.isSymbolicLink() &&
+    !(await readlink(loose)).startsWith('refs/') &&
+    !(await reachable(stat(loose)))?.isFile()
+  )
+    return undefined;
+
+  return (shared ? '' : found.prefix) + Buffer.from(name, 'latin1').toString();
 }
 
 /**
  * deletes `branch` at `commit`, or returns why it stays. `config` is the digest from the caller's own checks.
- * the transaction leaves config and other worktrees' HEADs unlocked, so each is rechecked across the other's read.
- * config changes during the reflog rescan and the last `branchHeld` read go unseen, and so does a sibling that starts sharing
- * the reflog after the rescan passes it without appending to the entry, or after the entry's last read.
+ * config and other worktrees' HEADs stay unlocked and can change after their last reads.
+ * reflog paths can also change after their last reads.
  * the promise rejects when a worktree check finds the branch held.
  */
 export async function deleteDirectBranch(
@@ -565,9 +652,12 @@ export async function deleteDirectBranch(
 
     if (await configChanged()) return changed;
 
-    if (await branchHeld(read, branch))
-      throw new Error(`branch ${branch} is held by a worktree`);
+    const checkWorktrees = async () => {
+      if (await branchHeld(read, branch))
+        throw new Error(`branch ${branch} is held by a worktree`);
+    };
 
+    await checkWorktrees();
     // the digest after the first scan covers config changes during it, and the rescan covers sharing during that digest
     const reflog = await sharedReflog(git, ref);
 
@@ -579,12 +669,32 @@ export async function deleteDirectBranch(
 
     if (rescan.owner) return `it shares a reflog with ${rescan.owner}`;
 
-    if (!(await reflog.unchanged()))
-      return 'its reflog changed while its deletion was checked';
+    const changedLog = 'its reflog changed while its deletion was checked';
+
+    if (before !== undefined) {
+      if (!(await reflog.unchanged())) return changedLog;
+
+      // Git replaces the local config on a tracking change. watch it across the last owner scan.
+      const local = await gitPath(git, 'config');
+
+      const stamp = async () =>
+        mark(await unlessGone(stat(local, { bigint: true })));
+
+      const prior = await stamp();
+
+      if (await configChanged()) return changed;
+
+      await checkWorktrees();
+
+      if ((await sharedReflog(git, ref)).owner) return changedLog;
+
+      if ((await stamp()) !== prior) return changed;
+    }
+
+    if (!(await reflog.unchanged())) return changedLog;
 
     // last, so a worktree that takes the branch during the reflog reads still keeps it
-    if (await branchHeld(read, branch))
-      throw new Error(`branch ${branch} is held by a worktree`);
+    await checkWorktrees();
 
     return undefined;
   };

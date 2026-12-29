@@ -38,6 +38,7 @@ function produced(item: { type: string; kind?: unknown }): boolean {
 
 /** follows the thread's compaction items: the one in flight, and a turn's automatic ones that repeat, which it stops. */
 export class CompactionItems {
+  shutdown?: { done: Promise<void>; joined: boolean; join(): Promise<void> };
   private running?: { item: string; turn: string };
 
   constructor(
@@ -48,6 +49,7 @@ export class CompactionItems {
     private readonly runs: (turn: Turn) => boolean,
     /** ends the process under a turn still running at its stop's deadline. */
     private readonly abandon: (deadline: number) => Promise<void>,
+    private readonly fail: (error: string) => void,
   ) {}
 
   /** the turn whose compaction is in flight. */
@@ -129,10 +131,31 @@ export class CompactionItems {
       if (!(error instanceof NativeStopTimeout)) throw error;
 
       // a closing session ends the turn by its own deadline
-      if (this.runs(turn)) {
-        turn.stallEscalated = true;
-        await this.abandon(deadline);
-      }
+      if (!this.runs(turn)) return;
+
+      // the timeout notice can synchronously trigger a stop or deliver the final frame.
+      const shutdown = Promise.withResolvers<void>();
+
+      this.shutdown = {
+        done: shutdown.promise,
+        joined: false,
+        join() {
+          this.joined = true;
+
+          return this.done;
+        },
+      };
+
+      shutdown.resolve(
+        this.abandon(deadline).catch((cause: unknown) => {
+          this.fail(`${turn.stalled} ${errorMessage(cause)}`);
+          this.rpc.rejectPending(cause);
+
+          throw cause;
+        }),
+      );
+
+      await shutdown.promise;
     }
   }
 

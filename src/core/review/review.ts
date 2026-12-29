@@ -13,6 +13,7 @@ import { runCommand } from '../repository/command.js';
 import type { ConflictReview } from '../repository/pr-repair.js';
 import type { Reviewer, ReviewerResult } from './reviewers.js';
 import type { CheckFailure } from './review-checks.js';
+import type { EarlierRequest } from './earlier-requests.js';
 import type { Declined } from './correction-replies.js';
 import { screeningCommand } from './repair-evidence.js';
 import { fenced } from './fence.js';
@@ -58,15 +59,14 @@ const discoverySchema = findingsSchema.transform(({ findings }) => ({
   verdicts: [],
 }));
 
+const verdict = z.strictObject({
+  blocker: z.number().int().positive(),
+  verdict: z.enum(['resolved', 'declined', 'blocking']),
+  evidence: z.string().trim().min(1),
+});
+
 const verificationSchema = findingsSchema.extend({
-  verdicts: z.array(
-    z.strictObject({
-      blocker: z.number().int().positive(),
-      verdict: z.enum(['resolved', 'declined', 'blocking']),
-      evidence: z.string().trim().min(1),
-      causeOnly: z.boolean().optional(),
-    }),
-  ),
+  verdicts: z.array(verdict.extend({ causeOnly: z.boolean().optional() })),
 });
 
 /** the zod schema a findings report must match, which the findings tool also publishes as its input schema. */
@@ -85,7 +85,21 @@ export interface FileReview {
 }
 
 const completedReceipt = z.strictObject({
-  findings: z.array(z.strictObject(finding)),
+  findings: z.array(
+    z.strictObject({ ...finding, revised: z.literal(true).optional() }),
+  ),
+  round: z.number().int().positive().optional(),
+  planId: z.uuid().optional(),
+  attempt: z.number().int().positive().optional(),
+  previousSha256: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
+  findingsSha256: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
+  verdicts: z.array(verdict).optional(),
   status: z.literal('completed'),
   runtime: familiarRuntimeSchema,
   model: z.string().min(1),
@@ -130,7 +144,7 @@ export const findingsFormat = [
   '```',
 ].join('\n');
 
-const verificationFormat = [
+export const verificationFormat = [
   '```json',
   '{"findings":[],"verdicts":[{"blocker":1,"verdict":"resolved","evidence":"what in the current snapshot proves the verdict"}]}',
   '```',
@@ -826,6 +840,7 @@ export function correctionPrompt(
   input: {
     targets: readonly string[];
     conflict?: ConflictReview;
+    stalled?: ReturnType<EarlierRequest['stalledDiscovery']>;
     /** the request's text of findings earlier requests declined. */
     declined?: string;
     outgoingPatch?: string;
@@ -873,7 +888,7 @@ export function correctionPrompt(
       : 'While the reason still applies, decline a repeated blocker again with it, and for a repeated non-blocking finding make no edit and reuse or create no issue. Otherwise handle the finding under the rules above.';
 
   const instruction = [
-    `Witch review: ${carries ? "this review's" : "this round's"} reviewers reported findings, attached as a report. Edit only the review targets listed in the report${input.allowOutside ? " and any other file a blocker's fix needs, as described below" : ''}, and start no review of your own.`,
+    `Witch review: ${carries ? "this review's" : "this round's"} reviewers reported findings, attached as a report. Edit only the review targets listed in the report${input.allowOutside ? " and any other file a blocker's fix needs, as described below" : ''}. Start no code review of your own. Required plan reviews still apply.`,
     ...(input.checkoutRoot
       ? [
           'Resolve all review targets and citations relative to the checkout root.',
@@ -896,6 +911,11 @@ export function correctionPrompt(
     ...(!conflict && blockers.length
       ? [
           '',
+          ...(input.stalled
+            ? [
+                `Discovery blocker count did not fall (earlier ${input.stalled.previous}, now ${blockers.length}). Before editing, check citations to earlier corrections against the actual fixes, including any proposed reversal. If two or more distinct findings or fix attempts trace to one design cause in code the change already modifies and that cause explains a verified current blocker, fix that cause instead of patching each symptom. Apply or decline only current blockers. If the fix needs a plan review and the active review prevents it (as on Claude), stop before applying the instructions below. Leave the blocker open, leave all files unchanged and report the shared cause and required plan review for the continuation. Still use the reply format below.`,
+              ]
+            : []),
           `Blocking, numbered from 1 in the report. Verify each one against the code it cites and apply it. Decline one only when you verify it is false or fails this bar: ${findingBar} You may also decline one whose matter your user decided in this conversation, or a real one that an issue tracks when its fix can't be completed within ${input.allowOutside ? '' : 'the review targets and '}the task's authorization. In the reason, name the decision, or name the issue and what keeps the fix out of ${input.allowOutside ? '' : 'the targets or '}your authorization.`,
           ...(hasPatch
             ? [
@@ -979,7 +999,7 @@ export function correctionPrompt(
       ? [
           'Blocking:',
           ...blockers.map((finding, index) =>
-            describeFinding(finding, `${index + 1}.`),
+            describeFinding(finding, `${index + 1}.`).toWellFormed(),
           ),
         ]
       : []),
@@ -1005,6 +1025,9 @@ export function correctionPrompt(
               `${describeFinding(finding)}\n  Declined: ${reason}`,
           ),
         ]
+      : []),
+    ...(input.stalled
+      ? ['', 'Earlier discovery for comparison only:', input.stalled.report]
       : []),
     ...(hasPatch ? outgoingPatchSection(outgoingPatch) : []),
     ...(hasPatch && mechanicalDiff

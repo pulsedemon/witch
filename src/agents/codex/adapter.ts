@@ -34,7 +34,7 @@ import {
   resolveTurn,
   continueInput,
   sendInput,
-  requestInterrupt,
+  waitForInterrupt,
   steerTurn,
   stopping,
   type SteeringInput,
@@ -244,6 +244,9 @@ export class CodexSession implements AgentSession {
       options.onEvent,
       (turn) => this.running(turn),
       (deadline) => this.abandon({ deadline }),
+      (error) => {
+        if (this.turn) this.finish('failed', error);
+      },
     );
 
     this.answers = new AnswerTurn(options, connect);
@@ -777,6 +780,11 @@ export class CodexSession implements AgentSession {
 
     const turn = this.turn;
 
+    if (this.compacting.shutdown)
+      return this.rpc.processClosed
+        ? Promise.resolve()
+        : this.compacting.shutdown.join();
+
     if (!turn) return Promise.resolve();
 
     if (this.interrupting) return this.interrupting;
@@ -801,29 +809,20 @@ export class CodexSession implements AgentSession {
     turn: Turn,
     options: AgentStopOptions & { deadline: number },
   ): Promise<void> {
-    const stopped = (async () => {
-      const id = await turn.started.promise;
-
-      if (id && this.turn === turn && !this.rpc.inputEnded)
-        try {
-          await requestInterrupt(this.rpc, this.info.id, turn);
-        } catch (error) {
-          // an exit, or a completion Codex sent ahead of its reply, has ended the turn by the time its rejection lands
-          if (!this.closed && this.turn === turn) throw error;
-        }
-
-      await turn.finished.promise;
-    })();
+    const stopped = waitForInterrupt(this.rpc, turn, () =>
+      this.turn === turn && !this.closed ? this.info.id : undefined,
+    );
 
     try {
       if (options.restart) await stopped;
       else
         await beforeDeadline(stopped, options.deadline - terminationReserveMs);
     } catch (error) {
-      if (!(error instanceof NativeStopTimeout)) throw error;
-
-      await this.abandon(options);
+      if (error instanceof NativeStopTimeout) await this.abandon(options);
+      else if (!this.compacting.shutdown) throw error;
     }
+
+    await this.compacting.shutdown?.done;
   }
 
   /** ends the process under a turn that outlasted its stop. */
@@ -867,7 +866,7 @@ export class CodexSession implements AgentSession {
     try {
       const stopped = this.answers.interrupt(options).finally(async () => {
         await this.commands.close();
-        await this.interrupt(options);
+        await (this.compacting.shutdown?.done ?? this.interrupt(options));
       });
 
       await beforeDeadline(stopped, options.deadline - terminationReserveMs);
@@ -1452,7 +1451,10 @@ export class CodexSession implements AgentSession {
         error,
         errorInfo,
         closed: this.closed,
-        timeout: this.reportedStopTimeout,
+        timeout:
+          this.reportedStopTimeout &&
+          !(this.compacting.shutdown && completedTurnId !== undefined),
+        guardShutdown: this.compacting.shutdown,
         answer: !!this.options.answer,
       });
 

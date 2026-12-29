@@ -110,6 +110,57 @@ for my $record (@records) {
 }
 `;
 
+async function procFields(pid: number, file: 'cmdline' | 'environ') {
+  try {
+    const content = await readFile(`/proc/${pid}/${file}`, 'utf8');
+
+    if (content) return content.split('\0').slice(0, -1);
+  } catch (error) {
+    if (
+      !['ENOENT', 'ESRCH', 'EACCES', 'EPERM'].includes(
+        (error as NodeJS.ErrnoException).code ?? '',
+      )
+    )
+      throw error;
+  }
+}
+
+const environmentQuery = `${argumentsReader}
+my $entry = shift;
+for my $pid (@ARGV) {
+  my ($count, @fields) = arguments($pid) or refused() ? next : die "Cannot read environment for $pid: $!";
+  for (my $i = $count; $i < @fields && $fields[$i] ne ''; $i++) {
+    if ($fields[$i] eq $entry) { print "$pid\\n"; last }
+  }
+}
+`;
+
+/** only matches whole environment entries. command text loses the boundary between argv and the environment. */
+export function processesWithEnvironment(
+  pids: readonly number[],
+  entry: string,
+  timeout: number,
+): Promise<Set<number>> {
+  return answeredWithin('Process environments', timeout, async (timeout) => {
+    if (process.platform !== 'linux') {
+      const { stdout } = await execute(
+        '/usr/bin/perl',
+        ['-e', environmentQuery, '--', entry, ...pids.map(String)],
+        kernelOptions({ timeout }),
+      );
+
+      return new Set(stdout.split('\n').filter(Boolean).map(Number));
+    }
+
+    const matches = new Set<number>();
+
+    for (const pid of pids)
+      if ((await procFields(pid, 'environ'))?.includes(entry)) matches.add(pid);
+
+    return matches;
+  });
+}
+
 const argumentsQuery = `${argumentsReader}
 for my $pid (@ARGV) {
   my ($count, @args) = arguments($pid) or refused() ? next : die "Cannot read arguments for $pid: $!";
@@ -128,18 +179,9 @@ export async function processArguments(
 
   if (process.platform === 'linux') {
     for (const pid of pids) {
-      try {
-        const content = await readFile(`/proc/${pid}/cmdline`, 'utf8');
+      const argv = await procFields(pid, 'cmdline');
 
-        if (content) result.set(pid, content.split('\0').slice(0, -1));
-      } catch (error) {
-        if (
-          !['ENOENT', 'ESRCH', 'EACCES', 'EPERM'].includes(
-            (error as NodeJS.ErrnoException).code ?? '',
-          )
-        )
-          throw error;
-      }
+      if (argv) result.set(pid, argv);
     }
 
     return result;

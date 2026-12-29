@@ -1359,3 +1359,68 @@ for (const finish of ['shutdown', 'timeout'])
       vi.useRealTimers();
     }
   });
+
+test('the host advertises rounds and stages a strict revision receipt', async () => {
+  const root = await scratch('witch-review-revision-');
+  const f = commands(root);
+  f.start('review', '2');
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const registration = await f.register('claude', true);
+    assert.equal(registration.kind, 'familiar-registered');
+    assert.equal(registration.reviewScope?.rounds, true);
+  }
+
+  const report = JSON.stringify({
+    ...completedReceipt,
+    round: 2,
+    planId: 'f72ccd80-4d9f-450d-90d7-e440e494062f',
+    attempt: 2,
+    previousSha256: 'b'.repeat(64),
+    findingsSha256: 'c'.repeat(64),
+    verdicts: [
+      { blocker: 1, verdict: 'resolved', evidence: 'The step was added' },
+    ],
+    findings: [
+      {
+        file: 'plan.md',
+        line: 2,
+        blocking: false,
+        summary: 'Name the check',
+        correction: 'Name lint',
+        revised: true,
+      },
+    ],
+  });
+
+  const file = await open(join(root, 'receipt.json'), 'wx');
+
+  try {
+    await file.writeFile(report);
+    const receipt = await receiptFile(join(root, 'receipt.json'), file);
+
+    await assert.rejects(
+      f.update(
+        0,
+        'completed',
+        JSON.stringify({ ...JSON.parse(report), extra: true }),
+        receipt,
+      ),
+      /did not supply a completed receipt/,
+    );
+
+    await f.update(1, 'completed', report, receipt);
+    assert.equal(f.familiars().at(-1)?.status, 'running');
+  } finally {
+    await file.close();
+  }
+
+  f.emit(zeroExit);
+
+  await until(
+    'the confirmed revision receipt',
+    () => f.familiars().at(-1)?.status === 'completed',
+  );
+
+  assert.equal(f.familiars().at(-1)?.report, report);
+});

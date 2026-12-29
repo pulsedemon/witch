@@ -23,6 +23,7 @@ import { writeMarker } from '../../fixtures/codex-markers.js';
 import { drainShell, shellGate } from '../../fixtures/shell-gate.js';
 import {
   eventLog,
+  follow,
   onChange,
   settled,
   within,
@@ -534,25 +535,20 @@ test('missing shell events and file writes release the waiting test before teard
   await writeFile(file, '');
   const log = eventLog<string>();
   const matches = vi.fn(() => false);
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const ended = new AbortController();
+  follow(ended.signal);
+  const event = assert.rejects(log.received(matches), /timed out/);
 
-  try {
-    const event = assert.rejects(log.received(matches), /timed out/);
+  const output = assert.rejects(
+    written(file, async () => false),
+    /output timed out/,
+  );
 
-    const output = assert.rejects(
-      written(file, async () => false),
-      /output timed out/,
-    );
-
-    await vi.runOnlyPendingTimersAsync();
-    await Promise.all([event, output]);
-    log.record('late');
-    await tick();
-    assert.equal(matches.mock.calls.length, 0);
-    assert.equal(vi.getTimerCount(), 0);
-  } finally {
-    vi.useRealTimers();
-  }
+  ended.abort();
+  await Promise.all([event, output]);
+  log.record('late');
+  await tick();
+  assert.equal(matches.mock.calls.length, 0);
 });
 
 test('an already cancelled wait skips the file watch and the first read', async () => {

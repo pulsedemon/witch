@@ -87,8 +87,6 @@ export interface Turn extends ReviewTurn {
   counted: Set<string>;
   /** why Witch stops the turn itself, reported as its failure when that stop is what ends it. */
   stalled?: string;
-  /** the compaction guard initiated process shutdown for this turn. */
-  stallEscalated?: true;
   /** the user's `!` command this turn runs, as typed. */
   command?: string;
 }
@@ -217,6 +215,8 @@ export function requestInterrupt(
   threadId: string,
   turn: Turn,
 ): Promise<void> {
+  if (turn.interruptAccepted) return Promise.resolve();
+
   return (turn.interruptRequest ??= rpc
     .request(
       'turn/interrupt',
@@ -242,6 +242,25 @@ export function requestInterrupt(
     .finally(() => {
       turn.interruptRequest = undefined;
     }));
+}
+
+export async function waitForInterrupt(
+  rpc: JsonRpc,
+  turn: Turn,
+  currentThread: () => string | undefined,
+): Promise<void> {
+  const id = await turn.started.promise;
+  const thread = currentThread();
+
+  if (id && thread !== undefined && !rpc.inputEnded)
+    try {
+      await requestInterrupt(rpc, thread, turn);
+    } catch (error) {
+      // a completion or exit can precede the refusal in the same chunk.
+      if (currentThread() !== undefined) throw error;
+    }
+
+  await turn.finished.promise;
 }
 
 export interface SteeringInput {
@@ -634,6 +653,7 @@ export function resolveTurn(
     errorInfo,
     closed,
     timeout,
+    guardShutdown,
     answer,
   }: {
     status: TurnResult['status'];
@@ -641,6 +661,7 @@ export function resolveTurn(
     errorInfo?: unknown;
     closed: boolean;
     timeout: boolean;
+    guardShutdown?: { joined: boolean };
     answer: boolean;
   },
 ) {
@@ -656,15 +677,17 @@ export function resolveTurn(
     error = 'Codex ended compaction without confirming history replacement';
   }
 
+  const guardInterrupted = guardShutdown
+    ? !guardShutdown.joined
+    : turn.interruptAccepted;
+
   // only an accepted interrupt leaves a live thread for recovery. escalation ends the process.
   if (
     turn.stalled &&
     !turn.interrupted &&
-    (status === 'interrupted'
-      ? turn.interruptAccepted || turn.stallEscalated
-      : closed && turn.stallEscalated)
+    (status === 'interrupted' ? guardInterrupted : closed && guardShutdown)
   ) {
-    if (!closed && !turn.stallEscalated && !turn.pendingInput && turn.submitted)
+    if (!closed && !guardShutdown && !turn.pendingInput && turn.submitted)
       recover = turn.recover;
 
     status = 'failed';
@@ -710,7 +733,7 @@ export async function continueInput(
     active(): boolean;
 
     stalled?: string;
-    finish(status: 'failed' | 'interrupted', reason?: string): void;
+    finish(status: TurnResult['status'], reason?: string): void;
   },
 ) {
   let failure: string | undefined;
@@ -756,6 +779,7 @@ export async function continueInput(
       if (turn.interrupted || (!failure && !active())) finish('interrupted');
       else if (recovery?.waitingForReview?.())
         finish('interrupted', 'The turn yielded to its pending /review.');
+      else if (!failure && recovery?.phasePending?.()) finish('completed');
       else finish('failed', failure ? `${stalled} ${failure}` : stalled);
     }
   }

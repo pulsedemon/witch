@@ -5,6 +5,7 @@ import type {
   FamiliarAction,
   FamiliarOutcome,
   FamiliarProgress,
+  PlanReviewInputs,
   ReviewScope,
 } from './familiar-report.js';
 import type { FamiliarCleanup } from './familiar-process.js';
@@ -278,7 +279,7 @@ export interface Subagent {
   /** the run this state belongs to; a running start under another run is a restart. */
   run?: string;
   planReview?: true;
-  reviewInputs?: { plan: string; brief: string; scope: ReviewScope };
+  reviewInputs?: PlanReviewInputs & { scope: ReviewScope };
   reviewDigests?: FamiliarProgress['reviewDigests'];
   /** its latest tool call, titled as the transcript titles one. */
   activity?: string;
@@ -538,6 +539,9 @@ export interface SendOptions {
 
     /** a terminal failure would drop the review this turn requested. */
     waitingForReview?(): boolean;
+
+    /** true completes the stalled turn as a yield to its pending phase, which only a completed source turn hands off to. */
+    phasePending?(): boolean;
 
     /** a written feedback result leaves only reconciliation, even before a reload. */
     hasResult?(): Promise<boolean>;
