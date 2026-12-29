@@ -5,6 +5,7 @@ import {
   mkdir,
   mkdtemp,
   readdir,
+  readlink,
   realpath,
   rm,
   rmdir,
@@ -298,6 +299,9 @@ async function* records(output: Readable) {
   if (rest) yield rest;
 }
 
+const perWorktree = /^refs\/(?:bisect|rewritten|worktree)\//;
+const rootRef = /^[A-Z_-]+$/;
+
 const mark = (found: BigIntStats | undefined) =>
   found && `${found.dev}:${found.ino}:${found.size}:${found.ctimeNs}`;
 
@@ -393,7 +397,7 @@ async function sharedReflog(
 
       let root = common;
 
-      if (/^refs\/(?:bisect|rewritten|worktree)\//.test(candidate)) {
+      if (perWorktree.test(candidate)) {
         local ??= Buffer.from(
           join(await git('rev-parse', '--absolute-git-dir'), 'logs') + '/',
         );
@@ -425,7 +429,91 @@ async function sharedReflog(
     await read.close();
   }
 
-  return { unchanged };
+  return { owner: await linkedOwner(gitDirectory, ref), unchanged };
+}
+
+/**
+ * the ref whose own log path is the entry `ref` reaches through a symlinked log directory. the listing misses HEAD,
+ * other worktrees' private refs and dangling symbolic refs. Git keeps each of those loose, so its file shows it exists.
+ */
+async function linkedOwner(gitDirectory: string, ref: string) {
+  const logs = join(gitDirectory, 'logs');
+  const parts = ref.split('/');
+  let linked = false;
+
+  for (let end = 1; end < parts.length && !linked; end++)
+    linked = !!(
+      await reachable(lstat(join(logs, ...parts.slice(0, end))))
+    )?.isSymbolicLink();
+
+  if (!linked) return undefined;
+
+  const resolved = await reachable(
+    realpath(join(logs, dirname(ref)), { encoding: 'buffer' }),
+  );
+
+  if (!resolved) return undefined;
+
+  // the main worktree's private refs share the common directory
+  const roots = new Map([
+    [await identity(logs), { refs: gitDirectory, prefix: 'main-worktree/' }],
+  ]);
+
+  const linkedRoots = join(gitDirectory, 'worktrees');
+
+  for (const id of (await unlessGone(readdir(linkedRoots))) ?? [])
+    roots.set(await identity(join(linkedRoots, id, 'logs')), {
+      refs: join(linkedRoots, id),
+      prefix: `worktrees/${id}/`,
+    });
+
+  roots.delete(undefined);
+  const location = resolved.toString('latin1');
+
+  const rootOf = async (path: string) =>
+    roots.get(await identity(Buffer.from(path, 'latin1')));
+
+  let root = location;
+  let found = await rootOf(root);
+
+  while (!found) {
+    if (root === dirname(root)) return undefined;
+
+    root = dirname(root);
+    found = await rootOf(root);
+  }
+
+  const leaf = Buffer.from(basename(ref)).toString('latin1');
+  const below = location.slice(root.length + 1);
+  const name = below ? `${below}/${leaf}` : leaf;
+  const shared = name.startsWith('refs/') && !perWorktree.test(name);
+
+  // Git logs a worktree's private refs and root refs such as HEAD in its own directory, the rest in the common one
+  if (
+    shared
+      ? found.prefix !== 'main-worktree/'
+      : !perWorktree.test(name) && !rootRef.test(name)
+  )
+    return undefined;
+
+  const loose = Buffer.concat([
+    Buffer.from(found.refs + '/'),
+    Buffer.from(name, 'latin1'),
+  ]);
+
+  const file = await reachable(lstat(loose));
+
+  if (!file || file.isDirectory()) return undefined;
+
+  // Git reads refs/... links as symbolic refs even when their filesystem targets are missing.
+  if (
+    file.isSymbolicLink() &&
+    !(await readlink(loose)).startsWith('refs/') &&
+    !(await reachable(stat(loose)))?.isFile()
+  )
+    return undefined;
+
+  return (shared ? '' : found.prefix) + Buffer.from(name, 'latin1').toString();
 }
 
 /**
