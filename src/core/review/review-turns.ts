@@ -49,7 +49,7 @@ interface Window {
 }
 
 const reading =
-  "A /review is still running. This turn can read and answer, but leave the working tree and the checked-out commit unchanged until Witch reports the review's outcome: a change to a reviewed file stops the review. Take up edits and commands on a later prompt.";
+  "A /review is still running. This turn can read and answer, but leave the working tree and the checked-out commit unchanged until Witch reports the review's outcome: a change to a reviewed file stops the review. Take up checkout work on a later prompt.";
 
 /** the turns that run inside a /review's operation: its corrections, and the user's prompts while its reviewers run. */
 export class ReviewTurns {
@@ -184,7 +184,13 @@ export class ReviewTurns {
     if (!this.open(window) || !this.prompts.ready()) return false;
 
     turn.dispatched = true;
-    const { delivered, result } = await this.prompts.run(reading);
+
+    const { delivered, result } = await this.prompts.run(
+      reading +
+        (this.host.conversation().agent === 'claude'
+          ? ' Use mcp__witch_review_issues__issue for its supported actions under the standing issue rules. Defer other issue actions until the review ends.'
+          : ' For GitHub issue work under the standing issue rules, run gh from outside the checkout with an explicit repository.'),
+    );
 
     if (!delivered) return false;
 

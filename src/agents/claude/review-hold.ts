@@ -4,11 +4,13 @@ import type {
   HookCallback,
   HookCallbackMatcher,
   HookJSONOutput,
+  Options,
 } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import { unlessGone } from '../../persistence/json.js';
 import type { ReviewHold, SessionOptions } from '../types.js';
 import { memoryWarnings, toolTarget } from './memory-warnings.js';
+import { reviewIssues } from './review-issues.js';
 import { pendingInput } from './turn.js';
 import type { Turn } from './turn.js';
 
@@ -91,7 +93,7 @@ export function reviewHold(
     `A /review is reading ${names.join(', ')}. Edits to those files and every shell command are refused until it ends. Leave the files and the checked-out commit as they are, and take this work up again on a later prompt.`;
 
   const reading =
-    'While /review runs, this turn can read, answer, and edit memory. Edits outside memory and every shell command are refused until it ends. Take this work up again on a later prompt.';
+    'While /review runs, this turn can read, answer, and edit memory. Edits outside memory and every shell command are refused until it ends. Use mcp__witch_review_issues__issue for its supported actions. Defer other commands and edits until the review ends.';
 
   const foreground = ({ names }: ReviewHold) =>
     `Run this command in the foreground. A /review reads ${names.join(', ')} again when this turn ends, and a command still running then could change them.`;
@@ -308,5 +310,49 @@ export function toolGuards(
   return {
     PreToolUse: [...first, ...(guard ? [{ hooks: [guard] }] : [])],
     ...(hold && { PreSkillShellCommand: [{ hooks: [hold.skillShell] }] }),
+  };
+}
+
+export function interactiveTools(
+  options: SessionOptions,
+  owned: () => Turn | undefined,
+  effort: (
+    agent: string,
+    level: NonNullable<Parameters<HookCallback>[0]['effort']>['level'],
+  ) => void,
+  signal: AbortSignal,
+  contextHooks: Options['hooks'],
+): Pick<Options, 'hooks' | 'mcpServers'> {
+  if (options.answer) return {};
+
+  // task hooks carry the task id and effort. a post-tool hook would keep tools from detaching.
+  const report: HookCallbackMatcher[] = [
+    {
+      hooks: [
+        async ({ agent_id, effort: reported }) => {
+          if (agent_id && reported) effort(agent_id, reported.level);
+
+          return {};
+        },
+      ],
+    },
+  ];
+
+  const issueServer =
+    options.reviewHold &&
+    reviewIssues(() => {
+      const turn = owned();
+
+      return () =>
+        !!turn && owned() === turn && !!options.reviewHold?.()?.prompt;
+    }, signal);
+
+  return {
+    hooks: {
+      ...(options.automaticCompaction && contextHooks),
+      ...toolGuards(options, () => !!owned(), report),
+      SubagentStop: report,
+    },
+    ...(issueServer && { mcpServers: { witch_review_issues: issueServer } }),
   };
 }

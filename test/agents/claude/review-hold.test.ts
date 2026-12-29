@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, symlink, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { test, vi } from 'vitest';
@@ -15,7 +15,15 @@ import {
   createTurn,
 } from '../../../src/agents/claude/turn.js';
 import { familiarMarker } from '../../../src/agents/familiar-report.js';
-import type { ReviewHold } from '../../../src/agents/types.js';
+import type { AgentEvent, ReviewHold } from '../../../src/agents/types.js';
+import {
+  frameWriter,
+  jsonLines,
+  launcher,
+  reportsMarker,
+} from '../../fixtures/claude-adapter.js';
+import { result } from '../../fixtures/claude-background.js';
+import { written } from '../../fixtures/within.js';
 import { hookSession } from '../../fixtures/claude-hooks.js';
 import { scratch } from '../../fixtures/scratch.js';
 
@@ -135,7 +143,7 @@ test("a prompt turn's shell commands and edits outside memory are refused, and i
 
     assert.equal(
       decision.permissionDecisionReason,
-      'While /review runs, this turn can read, answer, and edit memory. Edits outside memory and every shell command are refused until it ends. Take this work up again on a later prompt.',
+      'While /review runs, this turn can read, answer, and edit memory. Edits outside memory and every shell command are refused until it ends. Use mcp__witch_review_issues__issue for its supported actions. Defer other commands and edits until the review ends.',
     );
   };
 
@@ -577,6 +585,11 @@ test('a session given a hold refuses through its registered hooks without spendi
   });
 
   try {
+    const initialize = JSON.parse(
+      await readFile(join(s.cwd, 'initialize.json'), 'utf8'),
+    );
+
+    assert.ok(initialize.sdkMcpServers.includes('witch_review_issues'));
     const plan = join(s.cwd, 'plan.md');
     await writeFile(plan, 'plan\n');
     hold = { names: ['plan.md'], paths: [plan] };
@@ -606,6 +619,119 @@ test('a session given a hold refuses through its registered hooks without spendi
     );
   } finally {
     await s.agent.close();
+  }
+});
+
+test('the registered issue tool follows an acknowledged Claude turn through its result', async (t) => {
+  const { cwd, children, connect } = await launcher(
+    'background',
+    'background',
+    { sessionState: false },
+  );
+
+  await writeFile(
+    join(cwd, 'gh'),
+    String.raw`#!/bin/sh
+printf '%s\n' '{"data":{"search":{"nodes":[]}}}'
+`,
+    { mode: 0o700 },
+  );
+
+  vi.stubEnv('PATH', `${cwd}:${process.env.PATH}`);
+
+  t.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const events: AgentEvent[] = [];
+
+  const session = await connect({
+    reviewHold: () => ({
+      names: ['plan.md'],
+      paths: [join(cwd, 'plan.md')],
+      prompt: true,
+    }),
+    onEvent: (event) => events.push(event),
+  });
+
+  try {
+    const child = children[0]!;
+
+    const emit = frameWriter(
+      cwd,
+      (name) => events.some(reportsMarker(name)),
+      child,
+      t.signal,
+    );
+
+    const wire = join(cwd, 'wire.jsonl');
+    let id = 0;
+
+    const mcp = async (method: string, params: object) => {
+      const request_id = `mcp-${++id}`;
+
+      await emit({
+        type: 'control_request',
+        request_id,
+        request: {
+          subtype: 'mcp_message',
+          server_name: 'witch_review_issues',
+          message: { jsonrpc: '2.0', id, method, params },
+        },
+      });
+
+      let reply: unknown;
+
+      await written(
+        wire,
+        async () => {
+          reply = (
+            (await jsonLines(wire)) as {
+              type: string;
+              response?: { request_id: string };
+            }[]
+          ).find(
+            (line) =>
+              line.type === 'control_response' &&
+              line.response?.request_id === request_id,
+          );
+
+          return reply !== undefined;
+        },
+        t.signal,
+      );
+
+      return JSON.stringify(reply);
+    };
+
+    await mcp('initialize', {
+      protocolVersion: '2025-11-25',
+      capabilities: {},
+      clientInfo: { name: 'fixture', version: '1' },
+    });
+
+    const search = () =>
+      mcp('tools/call', {
+        name: 'issue',
+        arguments: {
+          request: {
+            owner: 'example',
+            name: 'project',
+            action: 'search',
+            terms: 'review',
+          },
+        },
+      });
+
+    assert.match(await search(), /works only during a prompt answered while/);
+    const finished = session.send('Search GitHub issues.');
+    const [prompt] = await child.inputs(1, t.signal);
+    assert.match(await search(), /"isError":false/);
+    await emit(result('Searched.', [prompt!.uuid!]));
+    assert.equal((await finished).status, 'completed');
+    assert.match(await search(), /works only during a prompt answered while/);
+  } finally {
+    await session.close();
   }
 });
 

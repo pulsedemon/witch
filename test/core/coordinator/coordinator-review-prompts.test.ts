@@ -1,5 +1,13 @@
 import assert from 'node:assert/strict';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { test, vi } from 'vitest';
+import {
+  interactiveTools,
+  ownsCalls,
+} from '../../../src/agents/claude/review-hold.js';
+import { createTurn } from '../../../src/agents/claude/turn.js';
+import { scratch } from '../../fixtures/scratch.js';
 import { NativeStopTimeout } from '../../../src/agents/shutdown.js';
 import type { TurnResult } from '../../../src/agents/types.js';
 import type { Workspace } from '../../../src/memory/workspace.js';
@@ -8,6 +16,7 @@ import type { ReviewTurnsHost } from '../../../src/core/review/review-turns.js';
 import type { ConversationRecord } from '../../../src/core/state.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { git } from '../../fixtures/coordination.js';
+import { identity } from '../../fixtures/git.js';
 import { when } from '../../fixtures/coordinator.js';
 import { setup } from '../../fixtures/coordinator-balancing.js';
 import {
@@ -112,6 +121,271 @@ test("a prompt sent while reviewers run is answered before the review's outcome,
     prompts(h).map((prompt) => prompt.slice(0, follow.length)),
     ['Work', 'typed meanwhile', follow],
   );
+});
+
+test('a queued review prompt can file a GitHub issue while checkout writes stay blocked', async (t) => {
+  const h = await harness(t);
+  const reviewers = held(h, t.signal);
+  const bin = await scratch('witch-review-issues-');
+  const log = join(bin, 'requests');
+  const url = 'https://github.com/example/project/issues/17';
+
+  await writeFile(
+    join(bin, 'gh'),
+    String.raw`#!${process.execPath}
+    const fs = require('node:fs');
+    const request = JSON.parse(fs.readFileSync(0, 'utf8'));
+    fs.appendFileSync(process.env.ISSUE_LOG, JSON.stringify({
+      cwd: process.cwd(), args: process.argv.slice(2), ...request,
+    }) + '\n');
+    const { query } = request;
+    const issue = { url: '${url}' };
+    const search = { nodes: [{ ...issue, state: 'CLOSED', repository: { nameWithOwner: 'example/project' } }] };
+    if (query.includes('search(')) console.log(JSON.stringify({ data: { search } }));
+    else if (query.includes('createIssue(') && request.variables.input.title === 'Missing receipt') {
+      console.log(JSON.stringify({ data: { createIssue: { issue: null } } }));
+    } else if (query.includes('createIssue(')) {
+      console.log(JSON.stringify({ data: { createIssue: { issue } }, errors: [{ message: 'Field read failed' }] }));
+      process.exitCode = 1;
+    } else console.log(JSON.stringify({ data: { repository: { id: 'repository-id' } } }));
+  `,
+    { mode: 0o700 },
+  );
+
+  vi.stubEnv('PATH', `${bin}:${process.env.PATH}`);
+  vi.stubEnv('ISSUE_LOG', log);
+
+  t.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+
+  await git('-C', h.cwd, ...identity, 'commit', '--allow-empty', '-m', 'base');
+  const review = requestAndContinue(h);
+  await reviewers.running;
+  t.signal.addEventListener('abort', reviewers.release, { once: true });
+  let searchAfterReview: (() => Promise<unknown>) | undefined;
+
+  try {
+    const { options } = h.claude.sessions.at(-1)!;
+    const turn = createTurn();
+    turn.initialInput = 'prompt';
+    turn.inputs.set('prompt', { pending: true });
+    const owned = vi.fn(() => (ownsCalls(turn, true) ? turn : undefined));
+
+    const { hooks, mcpServers } = interactiveTools(
+      options,
+      owned,
+      () => {},
+      t.signal,
+      undefined,
+    );
+
+    const server = mcpServers?.witch_review_issues;
+    assert.ok(server?.type === 'sdk');
+    const { instance } = server;
+
+    type Transport = Parameters<typeof instance.connect>[0];
+
+    let reply = Promise.withResolvers<unknown>();
+
+    const transport: Transport = {
+      start: async () => {},
+      close: async () => transport.onclose?.(),
+      send: async (message) =>
+        reply.resolve('result' in message ? message.result : message),
+    };
+
+    await instance.connect(transport);
+    t.onTestFinished(() => instance.close());
+    let id = 0;
+
+    const rpc = async (method: string, params?: Record<string, unknown>) => {
+      reply = Promise.withResolvers<unknown>();
+      transport.onmessage!({ jsonrpc: '2.0', id: ++id, method, params });
+
+      return reply.promise;
+    };
+
+    await rpc('initialize', {
+      protocolVersion: '2025-11-25',
+      capabilities: {},
+      clientInfo: { name: 'fixture', version: '1' },
+    });
+
+    assert.match(JSON.stringify(await rpc('tools/list')), /"name":"issue"/);
+
+    const issueCall = (request: object) =>
+      rpc('tools/call', {
+        name: 'issue',
+        arguments: {
+          request: { owner: 'example', name: 'project', ...request },
+        },
+      });
+
+    const search = { action: 'search', terms: 'review prompt' };
+    searchAfterReview = () => issueCall(search);
+    assert.match(JSON.stringify(await searchAfterReview()), /"isError":true/);
+    const head = await git('-C', h.cwd, 'rev-parse', 'HEAD');
+    const target = join(h.cwd, 'plan.md');
+    const bytes = await readFile(target);
+    const onSend = h.claude.onSend;
+
+    let result:
+      | {
+          search: unknown;
+          created: unknown;
+          missingReceipt: unknown;
+          afterOwnershipChanged: unknown;
+          beforeAcknowledgement: unknown;
+          decisions: unknown[];
+        }
+      | undefined;
+
+    h.claude.onSend = async (prompt) => {
+      if (prompt !== 'file the issue') return onSend?.(prompt);
+
+      const beforeAcknowledgement = await issueCall(search);
+      turn.inputs.get('prompt')!.pending = false;
+      const hook = hooks!.PreToolUse!.at(-1)!.hooks[0]!;
+
+      const decisions = await Promise.all(
+        [
+          ['Bash', { command: 'git checkout --detach' }],
+          ['Edit', { file_path: target }],
+        ].map(([tool_name, tool_input]) =>
+          hook(
+            {
+              hook_event_name: 'PreToolUse',
+              cwd: h.cwd,
+              tool_name,
+              tool_input,
+            } as never,
+            undefined,
+            { signal: t.signal },
+          ),
+        ),
+      );
+
+      result = {
+        decisions,
+        beforeAcknowledgement,
+        afterOwnershipChanged: undefined,
+        search: await issueCall(search),
+        created: await issueCall({
+          action: 'create',
+          title: 'Review prompt issue',
+          body: 'Literal @- input',
+          issueTypeId: 'bug-id',
+          issueFields: [
+            { fieldId: 'priority-id', singleSelectOptionId: 'medium-id' },
+          ],
+        }),
+        missingReceipt: await issueCall({
+          action: 'create',
+          title: 'Missing receipt',
+          body: 'Test null issue',
+        }),
+      };
+
+      owned
+        .mockReturnValueOnce(turn)
+        .mockReturnValueOnce(turn)
+        .mockReturnValueOnce(createTurn());
+
+      result.afterOwnershipChanged = await issueCall({
+        action: 'create',
+        title: 'Previous turn',
+        body: 'Must never reach the mutation',
+      });
+
+      turn.spent = true;
+    };
+
+    await h.coordinator.send('file the issue');
+    await answered(h, 'file the issue');
+    assert.equal(h.notice('Review finished'), undefined);
+
+    assert.match(
+      h.claude.inputs.find(({ prompt }) => prompt === 'file the issue')!
+        .context!,
+      /mcp__witch_review_issues__issue for its supported actions.*Defer other issue actions until the review ends/,
+    );
+
+    assert.ok(result);
+    assert.equal(result.decisions.length, 2);
+
+    for (const decision of result.decisions)
+      assert.match(JSON.stringify(decision), /"permissionDecision":"deny"/);
+
+    for (const denial of [
+      result.beforeAcknowledgement,
+      result.afterOwnershipChanged,
+    ])
+      assert.match(
+        JSON.stringify(denial),
+        /works only during a prompt answered while/,
+      );
+
+    assert.match(JSON.stringify(result.search), /CLOSED/);
+    assert.match(JSON.stringify(result.created), /"isError":false/);
+    assert.ok(JSON.stringify(result.created).includes(url));
+    assert.ok(JSON.stringify(result.created).includes('Field read failed'));
+    assert.match(JSON.stringify(result.missingReceipt), /"isError":true/);
+
+    assert.match(
+      JSON.stringify(result.missingReceipt),
+      /before retrying the write/,
+    );
+
+    const requests = (await readFile(log, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+
+    assert.equal(requests.length, 6);
+    assert.match(requests[5].query, /query.*repository/);
+
+    for (const request of requests) {
+      assert.equal(request.cwd, '/');
+
+      assert.deepEqual(request.args, [
+        'api',
+        'graphql',
+        '--hostname',
+        'github.com',
+        '--input',
+        '-',
+      ]);
+    }
+
+    assert.equal(
+      requests[0].variables.query,
+      'repo:example/project is:issue review prompt',
+    );
+
+    assert.deepEqual(requests[2].variables.input, {
+      repositoryId: 'repository-id',
+      title: 'Review prompt issue',
+      body: 'Literal @- input',
+      issueTypeId: 'bug-id',
+      issueFields: [
+        { fieldId: 'priority-id', singleSelectOptionId: 'medium-id' },
+      ],
+    });
+
+    assert.equal(
+      (await git('-C', h.cwd, 'rev-parse', 'HEAD')).stdout,
+      head.stdout,
+    );
+
+    assert.deepEqual(await readFile(target), bytes);
+  } finally {
+    reviewers.release();
+    await review;
+  }
+
+  assert.match(JSON.stringify(await searchAfterReview!()), /"isError":true/);
+  assert.ok(h.notice('Review finished'));
 });
 
 test('the correction turn waits for a prompt turn that outlasts the reviewers', async (t) => {
