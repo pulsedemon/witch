@@ -455,6 +455,29 @@ test('a review a check repair requests keeps leaving an out-of-target fix to its
 test('a later request on a branch carries the blocking findings of its earlier unsettled requests, and the first request carries none', async (t) => {
   const { h, patch, summary } = await outsideFix(t, 3);
   await patchReviews(h, patch, 3);
+  const prompts = h.correctionPrompts();
+  assert.doesNotMatch(prompts[0]!, /Discovery blocker count/);
+
+  assert.match(
+    prompts[1]!,
+    /Start no code review of your own. Required plan reviews still apply/,
+  );
+
+  assert.match(
+    prompts[1]!,
+    /earlier 1, now 1.*check citations to earlier corrections.*verified current blocker.*fix that cause.*plan review.*Claude.*leave all files unchanged.*continuation/,
+  );
+
+  const reports = h.correctionReports();
+  assert.doesNotMatch(reports[0]!, /Earlier discovery/);
+
+  assert.match(
+    reports[1]!,
+    /Earlier discovery for comparison only:\n\nRequest 1, round 1/,
+  );
+
+  assert.match(reports[2]!, /Request 2, round 1/);
+  assert.doesNotMatch(reports[2]!, /Request 1, round 1/);
 
   const [first, second, third] = h.rounds.map(({ brief }) => brief) as [
     string,

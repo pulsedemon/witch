@@ -1015,11 +1015,13 @@ async function runReview(
         );
 
         if (!stale && !signal.aborted) {
-          recordRound(host, number, sentBlockers, verification, outstanding);
-
-          if (verification)
+          if (verification) {
+            recordRound(host, number, sentBlockers, verification, outstanding);
             retainVerification(host, verification, findings, reviews, true);
-          else retainDiscovery(host, findings);
+          } else {
+            host.earlier?.blocked(number, sentBlockers, [], true);
+            retainDiscovery(host, findings);
+          }
         }
 
         return outcome;
@@ -1119,6 +1121,9 @@ async function runReview(
               targets: files,
               conflict,
               findings: correcting,
+              stalled: withholds
+                ? host.earlier?.stalledDiscovery(sentBlockers.length)
+                : undefined,
               declined: host.declined,
               outgoingPatch,
               mechanicalDiff,
