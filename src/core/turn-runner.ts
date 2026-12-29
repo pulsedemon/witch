@@ -964,17 +964,20 @@ export class TurnRunner {
                   options.repairAttempt &&
                   this.coordination?.observedPullRequest(scope.project);
 
+                // the status check refuses a checkout that left the branch but still follows its pull request.
+                // GitHub reads UNKNOWN while it computes mergeability, which the repair prompt rechecks.
                 const why =
                   lost() ??
                   (options.repairAttempt &&
                   repair &&
-                  (!current ||
+                  (this.coordination?.reviews.unconfirmed(
+                    repair.pullRequest,
+                    'repair',
+                  ) !== undefined ||
+                    !current ||
                     current.commit !== repair.pullRequest.commit ||
-                    current.url !== repair.pullRequest.url ||
-                    current.branch !== repair.pullRequest.branch ||
-                    current.base !== repair.pullRequest.base ||
-                    current.state !== 'OPEN' ||
-                    current.mergeable !== 'CONFLICTING')
+                    (current.mergeable !== 'CONFLICTING' &&
+                      current.mergeable !== 'UNKNOWN'))
                     ? 'The pull request changed before the repair prompt was sent.'
                     : undefined);
 
