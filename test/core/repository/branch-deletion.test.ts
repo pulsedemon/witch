@@ -1,5 +1,13 @@
 import assert from 'node:assert/strict';
-import { appendFile, chmod, link, readFile, rm } from 'node:fs/promises';
+import {
+  appendFile,
+  chmod,
+  link,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+} from 'node:fs/promises';
 import { join } from 'node:path';
 import { onTestFinished, test, vi } from 'vitest';
 import { deleteDirectBranch } from '../../../src/core/repository/branch-deletion.js';
@@ -195,6 +203,58 @@ test('a loose branch goes while a linked worktree checks out a separate hard lin
   assert.equal(await git(checkout, 'branch', '--list', 'drop'), '');
   assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
   assert.equal(await git(linked, 'rev-parse', '--verify', 'HEAD'), tip);
+});
+
+test('a multiply linked loose branch a linked worktree reaches through a firmlinked parent stays', async ({
+  skip,
+}) => {
+  const data = '/System/Volumes/Data';
+  const { root, checkout, tip } = await withRefFormat('files');
+  await git(checkout, 'switch', 'main');
+  const heads = join(checkout, '.git/refs/heads');
+  const parent = await realpath(join(heads, 'feat'));
+  skip(!(await exists(join(data, parent))), 'needs a macOS firmlink');
+  await link(join(heads, 'feat/x'), join(checkout, '.git/extra-link'));
+  await symlink(join(data, parent), join(heads, 'alias'));
+  const linked = join(root, 'linked');
+  await git(checkout, 'worktree', 'add', linked, 'alias/x');
+
+  await assert.rejects(
+    deleteDirectBranch(gitIn(checkout), 'feat/x', tip, {
+      upstream: 'refs/remotes/origin/feat/x',
+      tip,
+    }),
+    /branch feat\/x is held by a worktree/,
+  );
+
+  assert.equal(await git(linked, 'rev-parse', '--verify', 'HEAD'), tip);
+});
+
+test("a peer's unreadable lock reason leaves a free branch deletable", async ({
+  skip,
+}) => {
+  skip(process.getuid?.() === 0, 'root reads any lock reason');
+  const { root, checkout, tip } = await withRefFormat('files');
+  await git(checkout, 'switch', 'main');
+  const peer = join(root, 'peer');
+  await git(checkout, 'worktree', 'add', '-b', 'peer', peer, 'main');
+  await git(checkout, 'worktree', 'lock', '--reason', 'away', peer);
+  const reason = join(checkout, '.git/worktrees/peer/locked');
+  await chmod(reason, 0);
+
+  onTestFinished(async () => {
+    await chmod(reason, 0o644);
+  });
+
+  assert.equal(
+    await deleteDirectBranch(gitIn(checkout), 'feat/x', tip, {
+      upstream: 'refs/remotes/origin/feat/x',
+      tip,
+    }),
+    undefined,
+  );
+
+  assert.equal(await git(checkout, 'branch', '--list', 'feat/x'), '');
 });
 
 /** a fresh fixture whose refs use `format`, since the shared template keeps whichever format created it. */

@@ -1,4 +1,4 @@
-import { readFile, readdir, realpath, stat } from 'node:fs/promises';
+import { lstat, readFile, readdir, stat } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import { errorMessage } from '../../errors.js';
 import { unlessGone } from '../../persistence/json.js';
@@ -36,78 +36,118 @@ export async function branchInOperation(
   common: string,
   name: string,
 ): Promise<boolean> {
+  for (const admin of await admins(common))
+    if (await operationIn(admin, name)) return true;
+
+  return false;
+}
+
+/** the Git directories of every checkout: the common one and each linked worktree's. */
+async function admins(common: string) {
   const worktrees = join(common, 'worktrees');
 
-  const admins = [
+  return [
     common,
     ...((await unlessGone(readdir(worktrees))) ?? []).map((entry) =>
       join(worktrees, entry),
     ),
   ];
+}
 
-  for (const admin of admins) if (await operationIn(admin, name)) return true;
+/**
+ * whether a checkout's HEAD names another spelling of loose `ref`, such as a case-insensitive volume opens as the same
+ * entry. for-each-ref leaves such a checkout out of the ref's row. HEAD files are read directly, so unreadable lock
+ * reasons don't matter.
+ */
+export async function worktreeAliases(
+  common: string,
+  ref: string,
+): Promise<boolean> {
+  const wanted = Buffer.from(ref);
+  const prefix = Buffer.from('ref: ');
+
+  for (const admin of await admins(common)) {
+    const head = await unlessGone(readFile(join(admin, 'HEAD')));
+
+    if (!head?.subarray(0, prefix.length).equals(prefix)) continue;
+
+    const name = head.subarray(
+      prefix.length,
+      head.at(-1) === 10 ? -1 : undefined,
+    );
+
+    if (!name.equals(wanted) && (await sameEntry(common, wanted, name)))
+      return true;
+  }
 
   return false;
 }
 
-/**
- * whether a worktree's HEAD names `ref`, which Git still lists for an unborn HEAD once the ref is gone. with `common`, also
- * a spelling that the volume resolves to the same loose ref file, which for-each-ref doesn't attribute to that worktree.
- */
-export async function worktreeNames(
-  git: Git,
-  ref: string,
-  common?: string,
-): Promise<boolean> {
-  const path = common === undefined ? undefined : join(common, ref);
+/** whether refs `ref` and `other` reach the same loose entry, the one Git would unlink to delete `ref`. */
+async function sameEntry(common: string, ref: Buffer, other: Buffer) {
+  const root = Buffer.from(common + sep);
+  const path = Buffer.concat([root, ref]);
+  const alias = Buffer.concat([root, other]);
 
-  const found =
-    path === undefined ? undefined : await unlessGone(stat(path, big));
+  const [mine, theirs] = await Promise.all([
+    unlessGone(lstat(path, big)),
+    unlessGone(lstat(alias, big)),
+  ]);
 
   // a directory there holds descendants, not this branch
-  const loose = found?.isFile() ? found : undefined;
-  const wanted = Buffer.from(ref);
+  if (!mine || mine.isDirectory()) return false;
 
-  const names = async (name: Buffer) => {
-    if (name.equals(wanted)) return true;
+  if (theirs?.dev !== mine.dev || theirs.ino !== mine.ino) return false;
 
-    if (!path || !loose) return false;
+  if (mine.nlink === 1n) return true;
 
-    const other = Buffer.concat([Buffer.from(common + sep), name]);
-    const alias = await unlessGone(stat(other, big));
+  // firmlinks give one directory two canonical paths, so parents compare by identity
+  const [here, there] = await Promise.all([
+    identity(parent(path)),
+    identity(parent(alias)),
+  ]);
 
-    if (alias?.dev !== loose.dev || alias.ino !== loose.ino) return false;
+  if (!here || here !== there) return false;
 
-    if (loose.nlink === 1n) return true;
+  // a separate hard link keeps its own stored name. a case alias isn't stored
+  const [leaf, aliasLeaf] = [base(path), base(alias)];
 
-    // a separate hard link keeps its own entry. macOS `realpath` returns the stored spelling, so a case alias matches
-    const [mine, theirs] = await Promise.all(
-      [path, other].map((link) =>
-        unlessGone(realpath(link, { encoding: 'buffer' })),
-      ),
-    );
+  if (leaf.equals(aliasLeaf)) return true;
 
-    return !mine || !theirs || mine.equals(theirs);
-  };
+  const names = await readdir(parent(path), { encoding: 'buffer' });
 
+  return !(
+    names.some((name) => name.equals(leaf)) &&
+    names.some((name) => name.equals(aliasLeaf))
+  );
+}
+
+const identity = async (path: Buffer) => {
+  const found = await unlessGone(stat(path, big));
+
+  return found && `${found.dev}:${found.ino}`;
+};
+
+const big = { bigint: true } as const;
+const slash = '/'.charCodeAt(0);
+const parent = (path: Buffer) => path.subarray(0, path.lastIndexOf(slash));
+const base = (path: Buffer) => path.subarray(path.lastIndexOf(slash) + 1);
+
+/** whether a worktree's HEAD names `ref`, which Git still lists for an unborn HEAD once the ref is gone. */
+export async function worktreeNames(git: Git, ref: string): Promise<boolean> {
   try {
-    return await scanWorktrees(git, names);
+    return await scanWorktrees(git, ref);
   } catch (error) {
     // Git aborts the listing when another worktree's lock file goes between its existence check and its read
     if (!/failed to read '.*\/locked': No such file/.test(errorMessage(error)))
       throw error;
 
-    return scanWorktrees(git, names);
+    return scanWorktrees(git, ref);
   }
 }
 
-const big = { bigint: true } as const;
-
 /** streamed, since lock reasons can exceed the command buffer, and matched as bytes, which Git keeps in refnames. */
-async function scanWorktrees(
-  git: Git,
-  names: (ref: Buffer) => Promise<boolean>,
-): Promise<boolean> {
+async function scanWorktrees(git: Git, ref: string): Promise<boolean> {
   const args = ['worktree', 'list', '--porcelain', '-z'];
 
   const read = streamCommand('git', args, {
@@ -119,32 +159,17 @@ async function scanWorktrees(
   });
 
   read.input.end();
-  const prefix = Buffer.from('branch ');
-  // only a field that can still start with the prefix is kept, so a long lock reason isn't copied
-  let field: Buffer | undefined = Buffer.alloc(0);
-
-  const extend = (piece: Buffer) => {
-    if (!field) return;
-
-    field = Buffer.concat([field, piece]);
-    const head = field.subarray(0, prefix.length);
-
-    if (!prefix.subarray(0, head.length).equals(head)) field = undefined;
-  };
+  // every field ends in a NUL, so a leading one frames the first field like the rest
+  const field = Buffer.from(`\0branch ${ref}\0`);
+  let carry = Buffer.from('\0');
 
   try {
-    for await (const chunk of read.output as AsyncIterable<Buffer>) {
-      let start = 0;
+    for await (const chunk of read.output) {
+      const seen = Buffer.concat([carry, chunk as Buffer]);
 
-      for (let end; (end = chunk.indexOf(0, start)) >= 0; start = end + 1) {
-        extend(chunk.subarray(start, end));
+      if (seen.includes(field)) return true;
 
-        if (field && (await names(field.subarray(prefix.length)))) return true;
-
-        field = Buffer.alloc(0);
-      }
-
-      extend(chunk.subarray(start));
+      carry = seen.subarray(Math.max(0, seen.length - field.length + 1));
     }
 
     await read.finished;
