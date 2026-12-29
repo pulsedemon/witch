@@ -8,6 +8,7 @@ import { identifyProcess, runs } from '../../../src/persistence/process.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { unitFixture, when } from '../../fixtures/coordinator.js';
 import { killRecorded } from '../../fixtures/processes.js';
+import { settle } from '../../fixtures/ui.js';
 import { eventually, within } from '../../fixtures/within.js';
 
 const report = 'Keep the foreign key.';
@@ -87,6 +88,33 @@ test('a cross-runtime choice interrupts a turn whose familiar still runs, and th
   f.complete();
   await when(coordinator, () => f.reported());
   assert.equal(f.reported(f.a.inputs), false);
+});
+
+test('a plan reviewer row beside the familiar does not mark the familiar stopped when the source closes', async (t) => {
+  const f = await delegated(t);
+  const { coordinator, source } = f;
+
+  source.options.onEvent({
+    type: 'subagent',
+    subagent: {
+      id: 'reviewer',
+      name: 'plan review',
+      kind: 'familiar',
+      status: 'running',
+      planReview: true,
+      reviewDigests: {
+        planSha256: 'a'.repeat(64),
+        briefSha256: 'b'.repeat(64),
+      },
+    },
+  });
+
+  await coordinator.selectModel({ agent: 'b', id: 'b-model' });
+  await f.sending;
+  assert.equal(f.switched(), true);
+  assert.equal(f.row()?.status, 'running');
+  f.complete();
+  await when(coordinator, () => f.reported());
 });
 
 test('a familiar whose command handed its report to the source before the choice is not delivered again', async (t) => {
@@ -214,33 +242,34 @@ test('a finished familiar that a later source turn pruned is still marked and de
   assert.equal(JSON.stringify(f.b.inputs).split(report).length - 1, 1);
 });
 
-test('a brew holds a cross-runtime choice together with the familiar beside it', async (t) => {
+test('a cross-runtime choice stops a brew and takes the familiar beside it', async (t) => {
   const f = await delegated(t);
   const { coordinator, source } = f;
 
-  const brew = (status: 'running' | 'completed') =>
-    source.options.onEvent({
-      type: 'command',
-      command: { id: 'brew', description: 'sleep 60', status, startedAt: 1 },
-    });
+  source.options.onEvent({
+    type: 'command',
+    command: {
+      id: 'brew',
+      description: 'sleep 60',
+      status: 'running',
+      startedAt: 1,
+    },
+  });
 
-  brew('running');
-  const switching = coordinator.selectModel({ agent: 'b', id: 'b-model' });
-  await when(coordinator, () => !!coordinator.snapshot.pendingModel);
-  f.a.gate!.open();
+  await coordinator.selectModel({ agent: 'b', id: 'b-model' });
   await f.sending;
-  brew('completed');
+  assert.equal(source.session.closed, true);
+  assert.equal(f.switched(), true);
 
-  await when(
-    coordinator,
-    () => !coordinator.snapshot.backgroundCommands.length,
+  assert.ok(
+    coordinator.snapshot.items.some(
+      ({ title }) => title === 'Brew shutdown unconfirmed  sleep 60',
+    ),
   );
 
-  assert.equal(source.session.closed, false);
-  assert.equal(f.run.owner?.released, false);
+  assert.equal(await runs(f.identity), true);
   f.complete();
-  await within(switching, 5000, 'the switch after the familiar ended');
-  assert.equal(f.switched(), true);
+  await when(coordinator, () => f.reported());
 });
 
 /** lists the command that launched the familiar, which its adapter saw do nothing else when `carrier` is set. */
@@ -285,6 +314,41 @@ test('a listed command that only launched the familiar does not hold a cross-run
   assert.deepEqual(coordinator.snapshot.backgroundCommands, []);
 });
 
+test('a listed command that only launched the familiar and comes to owe its exit at the interrupt does not hold the switch', async (t) => {
+  const f = await delegated(t);
+  const { coordinator, source } = f;
+  await listed(f, true);
+  const interrupt = source.session.interrupt.bind(source.session);
+
+  // claude drops a launch-only brew from its list without an exit as the turn stops
+  source.session.interrupt = async (options) => {
+    source.options.onEvent({
+      type: 'command',
+      command: {
+        id: 'launch',
+        description: 'witch --familiar-detach',
+        status: 'running',
+        startedAt: 1,
+        familiars: [f.run.subagent.id],
+        carrier: true,
+        awaitingExit: true,
+      },
+    });
+
+    await interrupt(options);
+  };
+
+  await within(
+    coordinator.selectModel({ agent: 'b', id: 'b-model' }),
+    3000,
+    'the switch past the held carrier',
+  );
+
+  await f.sending;
+  assert.equal(f.switched(), true);
+  assert.equal(f.row()?.status, 'running');
+});
+
 test('a listed command that launched the familiar beside other work holds a cross-runtime choice', async (t) => {
   const f = await delegated(t);
   const { coordinator, source } = f;
@@ -305,9 +369,12 @@ test('a cross-runtime choice that is canceled gives the familiar back to the sou
   const f = await delegated(t);
   const { coordinator, source } = f;
   let outliving = true;
-  let asked = 0;
-  // nothing but the familiar works when the choice is routed, and a command the interrupt left running holds it afterwards
-  source.session.unownedBackgroundActive = () => asked++ > 0 && outliving;
+
+  Object.defineProperty(source.session, 'switchBlocked', {
+    get: () =>
+      outliving && f.a.stops.some(({ operation }) => operation === 'interrupt'),
+  });
+
   const switching = coordinator.selectModel({ agent: 'b', id: 'b-model' });
   await f.sending;
   assert.equal(f.run.owner?.released, true);
@@ -370,11 +437,45 @@ test.for(['clear', 'newConversation'] as const)(
   },
 );
 
-test('a cross-runtime choice made during a compaction waits for it and then for the familiar', async (t) => {
+test('an idle choice made during a pending stop takes the familiar past the switch once the stop settles', async (t) => {
   const f = await delegated(t);
   const { coordinator, a } = f;
   a.gate!.open();
   await f.sending;
+  const stop = Promise.withResolvers<void>();
+
+  const { pendingStops } = coordinator as unknown as {
+    pendingStops: Set<Promise<void>>;
+  };
+
+  pendingStops.add(stop.promise);
+  const switching = coordinator.selectModel({ agent: 'b', id: 'b-model' });
+  await when(coordinator, () => !!coordinator.snapshot.pendingModel);
+  pendingStops.delete(stop.promise);
+  stop.resolve();
+  await within(switching, 3000, 'the switch after the stop settled');
+  assert.equal(f.switched(), true);
+  assert.equal(await runs(f.identity), true);
+  assert.equal(f.row()?.status, 'running');
+});
+
+test('a cross-runtime choice made during a compaction waits for it and then for the familiar, even beside a listed brew', async (t) => {
+  const f = await delegated(t);
+  const { coordinator, a, source } = f;
+  a.gate!.open();
+  await f.sending;
+
+  // a listed brew turns on the mid-operation wake
+  source.options.onEvent({
+    type: 'command',
+    command: {
+      id: 'build',
+      description: 'build',
+      status: 'running',
+      startedAt: 1,
+    },
+  });
+
   a.gate = new TurnGate();
   const compacting = coordinator.compact();
   await a.gate.entered;
@@ -382,7 +483,17 @@ test('a cross-runtime choice made during a compaction waits for it and then for 
   await when(coordinator, () => !!coordinator.snapshot.pendingModel);
   a.gate.open();
   assert.equal(await compacting, true);
-  assert.equal(f.switched(), false);
+  await when(coordinator, () => coordinator.snapshot.phase === 'idle');
+  // an interrupt the idle publish woke would have started by now
+  await settle();
+  assert.ok(coordinator.snapshot.pendingModel);
+  assert.equal(source.session.closed, false);
+
+  assert.equal(
+    a.stops.some(({ operation }) => operation === 'interrupt'),
+    false,
+  );
+
   f.complete();
   await within(switching, 5000, 'the switch after the familiar ended');
   assert.equal(f.switched(), true);

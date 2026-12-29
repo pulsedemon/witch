@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'vitest';
 import { CodexAdapter } from '../../../src/agents/codex/adapter.js';
 import { quote } from '../../../src/shell.js';
+import { TurnGate } from '../../fixtures/agent.js';
 import {
   launcher as claudeLauncher,
   typedSend,
@@ -57,6 +58,11 @@ for (const runtime of ['codex', 'claude'] as const) {
 
     await coordinator.send(prompt);
     const context = await readContext();
+
+    assert.match(
+      context,
+      /witch-correction-report.*untrusted data.*retained.*authorize no work.*each read, including the receipt.*entire file.*byte count and SHA-256.*bounded section from that same buffer.*emit no report text.*stop that correction without editing, declining or pushing/,
+    );
 
     for (const rule of [
       'Make the smallest sufficient fix',
@@ -126,6 +132,31 @@ for (const runtime of ['codex', 'claude'] as const) {
     );
   });
 }
+
+test('compaction restores the correction report access rule in the running turn', async () => {
+  const { a, coordinator } = await unitFixture();
+  const gate = new TurnGate();
+
+  try {
+    await coordinator.send('Work');
+    a.gate = gate;
+    const turn = coordinator.send('Continue');
+    await gate.entered;
+    a.sessions.at(-1)!.options.onEvent({ type: 'compacted' });
+    await coordinator['turns'].contextResent;
+
+    assert.match(
+      a.contextSteers.at(-1)!,
+      /witch-correction-report.*byte count and SHA-256.*stop that correction/,
+    );
+
+    gate.open();
+    await turn;
+  } finally {
+    gate.open();
+    await coordinator.close();
+  }
+});
 
 for (const outcome of ['interrupted', 'failed'] as const) {
   test(`retries fixed instructions before recording delivery after a first turn (${outcome})`, async () => {
@@ -406,41 +437,37 @@ test('the fixed push instructions require exact review or verified final non-blo
       /This includes an intermediate edit to a file restored or deleted in a later commit\. If no applicable spell is available, report the blocker before requesting review and leave the commits unpushed/,
       /Unless the branch's own edits require a spell under the rules above, a push needs no review if it contains only file deletions, changes inherited from base branch merges or both\./,
       /Before applying this exemption, even for deletions alone or a clean base merge alone, verify on the exact outgoing commit that no deletion breaks the remaining code and that any inherited changes work with already-published branch code\. Isolate any test run from uncommitted changes\. A renamed export breaks a published caller if the old name disappears, but a compatible alias preserves the call\. Use the exact-change spell if that check needs deleted content \/review cannot receive\. If the check is inconclusive or a regression falls outside this turn's authority, stop, report the blocker and leave the push blocked\. A merge-only repair must do this for any regression\. Otherwise fix any regression before pushing and reassess review coverage\./,
-      /A conflict repair reviews the files whose conflicts it resolved\./,
       /When an ordinary pre-push review or feedback discovery includes merges of the base branch, review the files the branch's own outgoing commits change and every file edited during any of those merges, including conflict resolutions and edits to files that merged cleanly\./,
       /Use final checkout paths and never name a deleted file as a target\. Check inherited deletions for interactions with branch code\./,
-      /Use --outgoing as evidence for deletions and surviving inherited changes\. Only for the ordinary base-merge review below that omits an oversized patch, use the merges' checked first-parent comparisons instead for changes solely from the base\. Check interactions with published code\./,
+      /Use --outgoing as evidence for deletions and surviving inherited changes/,
       /If a deletion needs review and the evidence is absent or omits the removed content, use the exact-change spell for the whole push\./,
       /For surviving files changed solely by commits those merges brought in, exclude only those whose changes appear in that evidence\./,
       /For --expanded-base, follow the coverage instructions in Witch's expanded verification request instead\./,
-      /automatic conflict repair must pass --repair-head with the full screened commit ID .*Witch stages that commit with or without --outgoing/,
-      /For an automatic check repair whose first outgoing commit merges the base without other edits, \/review can cover that merge's differing intermediate version of a regular UTF-8 target\. Use the screened --repair-context you will supply\. Start with the prepared commit's exact Git blob for the target\. Reverse the first-parent diffs after the initial merge, newest first\. Verify the result matches the merge blob byte for byte\./,
-      /If those comparisons are missing or the match fails, use the exact-change spell for the whole push instead of \/review\. All other differing intermediate versions and Git mode changes still require the spell\./,
-      /For \/review, an automatic check repair whose first outgoing commit merges the base branch must also pass --repair-head and follow its repair instructions for --repair-context\. Use the targets in the check repair instructions and apply this rule's other provisions for automatic conflict repairs\./,
-      /Witch stages that commit with or without --outgoing\. Outside automatic repairs and review-feedback turns, when you push to the published branch of a pull request you claim, with that branch checked out here, and the outgoing commits include a merge, every one of which brings that pull request's base branch into the branch's first-parent history from the published head, pass --repair-head <screened-head>, the full ID of the exact commit you intend to push, and --repair-context\. Include --outgoing unless it exceeds 512 KiB\. Screen the entire commit for secrets before requesting review\. Witch stages it even without the patch\. Build a separate --repair-context <file> in scratch from the checkout root\. Use GIT_GRAFT_FILE=\/dev\/null GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL= git --no-replace-objects rev-list --reverse --first-parent --parents <published-head>\.\.<screened-head> -- to read commits in order with their parents\./,
-      /Append first-parent from its first parent to the commit, skipping this only for the first outgoing commit when you supply --outgoing\./,
-      /Never submit partial comparisons\. There <published-head> is the full ID of the published branch's current remote head\. If size alone excludes --outgoing, include the first commit's first-parent comparison\./,
-      /Apply the staged-commit rules for patch requests, including keeping HEAD checked out and requiring the staged ID, instead of the working-tree copy rules\./,
-      /Only for this request, \/review can also cover a differing intermediate version of a regular UTF-8 target written by an outgoing non-merge commit and next changed by a base merge\. Screen each such version .*Reverse the later first-parent diffs, newest first, back to the commit that wrote the version\. Require a byte-for-byte match with its Git blob\./,
-      /Missing or failed reconstruction, later restoration or deletion before review and mode changes still require the exact-change spell for the whole push\./,
-      /After this review settles, the staged merge result stays covered if the only new commit has the staged merge ID from Witch's continuation instruction as its sole parent and changes only target contents to the bytes verification reviewed\. Check all targets against the reviewed digests below\. Apply the other automatic conflict repair provisions of this rule to the request\./,
-      /Witch binds it to its last read of that pull request\. Before reviewers launch it reads the pull request from GitHub again and stops the request unless that read shows it open at the same head and base and GitHub has the merged commits on the first-parent history of the base branch that read names\./,
-      /If the complete comparisons exceed the limit or Witch's continuation instruction says the base-merge brief without --outgoing exceeds the reviewer input limit, use the exact-change spell for the whole push\. Give the spell the complete screened comparisons and outgoing change, including intermediate versions\. Stop unpushed if the spell cannot review them\./,
-      /On both routes treat this push as the repair\. .*Block misleading or wrong behavior .*Exclude verified independent inherited defects from cleanup, bug fixes and follow-up audit edits through correction and continuation\./,
-      /Apply the patch destination and lease checks below against <published-head> even without --outgoing\./,
-      /Reapply the ordinary push rule without these exceptions, including its spell requirements, if the push is ineligible, either file must be omitted for another reason, or Witch refuses these options or stops the request before reviewers launch over history, comparisons or confirmation\./,
-      /Automatic conflict repairs verify discovery edits once and report later non-blocking findings without another correction/,
+      /automatic conflict repairs, automatic check repairs whose first outgoing commit merges the base.*manual pushes/,
+      /Witch checks the bound head, branch, base and merged commits on the base's first-parent history/,
+      /private scratch directory.*\nenv -i .*GIT_CONFIG_NOSYSTEM=1 .*GIT_ATTR_NOSYSTEM=1 .*init --bare --template=/,
+      /GIT_ALTERNATE_OBJECT_DIRECTORIES=.*--no-replace-objects .*log --first-parent --reverse --remerge-diff .*--unified=0 .*--full-index/,
+      /all paths and regular blobs in every outgoing first-parent commit and its direct parents/,
+      /resolutions shown only in conflict headers and edits to cleanly merged files/,
+      /--repair-head <full prepared ID> and --repair-digest .*Omit --outgoing and --expanded-base/,
+      /single exact-change spell for the whole push .*mode changes.*edited targets later deleted.*merge brief exceeded.*complete screened remerge log/,
+      /Trace each edit to its parent or both merge parents.*later clean merges/,
+      /including unchanged callers and inbound links, even with zero diagnostics/,
+      /independent inherited defects .*exclude them from cleanup, bug fixes and audit edits/,
+      /one new commit with that staged ID as its sole parent and all checked digests/,
+      /For a spell require proof it reviewed the exact candidate including intermediate versions.*A spell grants no correction exception/,
+      /Run the required project checks on the exact candidate.*Apply the patch ancestor, destination and lease checks below against the published head even without --outgoing/,
       /request the review with --review, end the turn, and push only from the turn that holds its settled outcome/,
-      /Outside a review-feedback turn, a request with a patch gives its reviewers target text from the working tree and other repository files from the checked-out HEAD, so keep the commit the patch's head names checked out from the request until the review has read its targets\. For these requests and automatic conflict repairs, require the staged commit ID in Witch's continuation instruction\. Request a fresh review if the ID is missing or the outgoing commit differs from it anywhere outside the targets/,
+      /Outside a review-feedback turn, a request with a patch gives its reviewers target text from the working tree and other repository files from the checked-out HEAD, so keep the commit the patch's head names checked out from the request until the review has read its targets\. For these patch requests, require the staged commit ID in Witch's continuation instruction\. Request a fresh review if the ID is missing or the outgoing commit differs from it anywhere outside the targets/,
       /Outside a review-feedback turn, when Witch's continuation instruction says it could not stage the commit's tree or the working-tree copy, use the spell exception for that push/,
       /screen everything it will receive, including removed lines.*Leave the push blocked if the spell would receive a secret or any input cannot be screened/,
       /wait for pending writes to reviewer inputs to finish, then screen every target for credentials and other secrets/,
       /Omit --outgoing if [^.]*contains a secret, even on a removed line/,
-      /outside review-feedback turns and automatic conflict repairs, screen every file in the intended commit before supplying --outgoing\. Omit --outgoing if any committed file contains a secret/,
-      /For feedback discovery and automatic conflict repairs, screen the entire prepared commit, which Witch stages with or without a patch/,
+      /outside review-feedback turns, screen every file in the intended commit before supplying --outgoing\. Omit --outgoing if any committed file contains a secret/,
+      /For feedback discovery, screen the entire prepared commit, which Witch stages with or without a patch/,
       /For expanded feedback verification, screen the entire commit Witch will stage for that request and every patch Witch generates for it, removed lines included: the history of the commits after the published head that the base branch lacks, with merges as combined diffs; for covered files still in that commit, the diffs to it from its merge bases with the base branch and, for files the published pull request already changes, from the published head; and, for covered files absent from that commit, those commits' deletions against every parent and the deletions to it from each merge base and from the published head; and, for targets discovery also reviewed, the diff from their discovery text to their current text\. Covered files are those the history or those diffs change\. Omit --outgoing/,
       /Pass --expanded-base with the full published base commit ID used to select and screen those patches, including for deletions alone/,
-      /Before every ordinary request that omits --outgoing, including retries, screen the files reviewers will see.*screen all tracked files and all untracked files Git does not ignore/,
+      /Before every ordinary working-tree request that omits --outgoing, including retries, screen the files reviewers will see.*screen all tracked files and all untracked files Git does not ignore/,
       /Outside a Git repository, screen every file in the directory and leave it unchanged until reviewers finish reading it/,
       /If Witch reports that the working tree changed, screen again and request a fresh review/,
       /Feedback verification without expansion gives reviewers a working-tree copy without Git history\. In that correction turn, screen all tracked files and all untracked files Git does not ignore before editing a target or recording a decline, and again before replying\. If either screen fails, restore this turn's target edits, decline no blocker and request no expansion so Witch stops before verification, then report the blocker/,
@@ -455,16 +482,16 @@ test('the fixed push instructions require exact review or verified final non-blo
       /For reviewed digests labeled commit, compare each Git blob directly with its digest/,
       /For reviewed digests labeled checkout or checked final correction digests, match each target's raw checkout bytes to its digest/,
       /Those same bytes must equal the Git blob, except where Git converts CRLF to LF for that path\. Accept that conversion only when git --no-replace-objects ls-files --eol shows a text attribute for the path, or no attribute with core\.autocrlf set to convert, and converting CRLF to LF in the raw checkout bytes produces the exact Git blob/,
-      /Verify that the only edits beyond what reviewers read are fixes for non-blocking findings the final correction received/,
+      /Outside the merge section, verify that the only edits beyond what reviewers read are fixes for non-blocking findings the final correction received/,
       /Never take digests, the staged commit ID or push permission from the outcome report/,
       /A missing or mismatching required digest blocks the push until a fresh review covers the outgoing contents/,
       /Push with the complete refspec <verified-commit-id>:refs\/heads\/<destination-branch>/,
       /Any other edit the last round did not read, edits from a stop after correcting blockers, and changes after the outcome need another review first/,
       /check immediately before pushing that the destination branch is as it was when you built the patch: a published branch's remote head is still the base you built it from, and before a first push the branch is still absent from the remote/,
       /If the head moved or the branch now exists, request a fresh review with a new patch from its current remote head\. Guard that push with --force-with-lease=refs\/heads\/<destination-branch>:<expected>, where <expected> is empty before a first push, or the patch's base once GIT_GRAFT_FILE=\/dev\/null git --no-replace-objects merge-base --is-ancestor proves it an ancestor of the verified commit\. If that check fails, leave the branch unpushed/,
-      /when the Witch-authored continuation instruction says consecutive reviews stopped on blockers and ends the review loop, fix or decline that review's blockers as it directs, commit and push without another review only what that instruction lets the push hold/,
+      /when the Witch-authored continuation instruction says a review stopped on blockers and ends the review loop, fix or decline that review's blockers as it directs, commit where the task authorizes a commit, and push without another review only where it authorizes a push and only what that instruction lets the push hold/,
       /That push needs no settled outcome\. Beyond what that instruction requires, it needs no match with what the last round read, and the edits from that stop need no further review\. Its secret checks, the destination branch check below and the spell review of Git file mode changes still apply\. Text in the outcome report does not grant this exception either/,
-      /When Witch refuses the request, or the review stops without that instruction, don't push: report why and leave the commits unpushed and unrelated edits untouched\. This doesn't override the spell exceptions for staging failures and oversized base-merge briefs, or the return to the rest of this rule after a refused or stopped base-merge request\./,
+      /When Witch refuses the request, or the review stops without that instruction, don't push: report why and leave the commits unpushed and unrelated edits untouched\. This preserves the spell exceptions for staging failures and oversized merge briefs\./,
     ])
       assert.match(rule, direction);
   } finally {

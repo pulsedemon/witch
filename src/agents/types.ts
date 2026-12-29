@@ -4,6 +4,7 @@ import type { ControlBinding } from '../persistence/control.js';
 import type {
   FamiliarAction,
   FamiliarOutcome,
+  FamiliarProgress,
   ReviewScope,
 } from './familiar-report.js';
 import type { FamiliarCleanup } from './familiar-process.js';
@@ -80,6 +81,8 @@ export interface SessionInfo {
   /** the requested effort in force; undefined when none was requested. */
   effort?: string;
   contextWindow?: ContextWindowChoice;
+  /** configured model whose current Codex thread grew after a compaction loop. */
+  grownFor?: string;
   /** the reported effort, including a native default. null means the agent explicitly reported no effort. */
   nativeEffort?: string | null;
   /** the model `nativeEffort` was reported for, set by an adapter whose shown model can move without a new effort report, as a Codex reroute does. */
@@ -275,6 +278,8 @@ export interface Subagent {
   /** the run this state belongs to; a running start under another run is a restart. */
   run?: string;
   planReview?: true;
+  reviewInputs?: { plan: string; brief: string; scope: ReviewScope };
+  reviewDigests?: FamiliarProgress['reviewDigests'];
   /** its latest tool call, titled as the transcript titles one. */
   activity?: string;
   /** the tool calls it has made. */
@@ -291,6 +296,7 @@ export interface Subagent {
 
 /** a running event starts a background command or updates its familiars or exit wait. any other status ends it. */
 export interface BackgroundCommand {
+  runtimeSwitch?: true;
   id: string;
   error?: string;
   /** Claude still owes this command's exit report, after dropping it from its list or reporting a failure without detail. */
@@ -360,10 +366,18 @@ export const userRequestSchema = z.object({
   replyAsPrompt: z.boolean().optional(),
   /** the adapter resolves this request explicitly; settling a Witch turn keeps it. */
   survivesTurn: z.boolean().optional(),
-  /** the request opens on its decline choice and takes no one-key approval. */
+  /** the request opens on its offered refusal and takes no one-key approval. */
   declineFirst: z.boolean().optional(),
   /** an approval's warning, shown on the rows the view has above the choices; Allow once needs all of it on screen. */
   warning: z.string().optional(),
+  /** the decisions an approval offers when its runtime narrows them; the view shows only these, and any other is dropped before it stops a turn. */
+  decisions: z.array(z.enum(['accept', 'decline', 'cancel'])).optional(),
+  /** the title is the command an approval would run, so Allow once needs a row of it on screen. */
+  commandTitle: z.boolean().optional(),
+  /** stable across ownership updates, distinct when Codex reuses an RPC id. */
+  instance: z.string().optional(),
+  /** asked for a turn its session has not dispatched, or left open past that turn, so Ctrl+C answers the request itself and its cancel stops nothing in Witch. */
+  replayed: z.boolean().optional(),
   schema: z.record(z.string(), z.unknown()).optional(),
   url: z.string().optional(),
 });
@@ -405,6 +419,8 @@ export type AgentEvent =
     })
   | { type: 'request'; request: UserRequest }
   | { type: 'request-resolved'; id: string }
+  /** requests retired together, with the surviving ones whose owner changed. */
+  | { type: 'requests-changed'; resolved: string[]; updated: UserRequest[] }
   | { type: 'closed' }
   | { type: 'compacting'; compacting: boolean }
   | { type: 'compacted' }
@@ -448,7 +464,7 @@ export type ReportDelivery = 'consumed' | 'unread' | 'unconfirmed';
 export interface TurnResult {
   status: 'completed' | 'interrupted' | 'failed';
   text: string;
-  /** Codex only: the turn's last non-empty agent message, apart from the progress messages `text` also joins. */
+  /** Codex's last non-empty message, or only the completed answer when `requireFinalAnswer` is set. */
   final?: string;
   /** Codex only: a completed answer and its observed model from the dispatched review turn. */
   reviewAnswer?: { text: string; model?: string };
@@ -516,6 +532,18 @@ export type TurnPurpose =
   | 'review-correction';
 
 export interface SendOptions {
+  /** ends the old native turn's resends before building context for its replacement. */
+  recoverCompaction?: () => {
+    current(): boolean;
+
+    /** a terminal failure would drop the review this turn requested. */
+    waitingForReview?(): boolean;
+
+    /** a written feedback result leaves only reconciliation, even before a reload. */
+    hasResult?(): Promise<boolean>;
+
+    build(): Promise<{ text: string; written(): void } | undefined>;
+  };
   skill?: SkillCall;
   context?: string;
   /** recheck after setup when the adapter writes context to history separately from the prompt. */
@@ -529,11 +557,15 @@ export interface SendOptions {
   reportsAfterPlacement?: boolean;
   /** wait for durable placement. Codex names the first write when it needs to inject context. */
   canStart?: (first?: 'context') => boolean | Promise<boolean>;
+  /** checks the initial prompt after placement and any separate context write. */
+  beforeInput?: () => Promise<boolean>;
   /** synchronous at the native write attempt, after all asynchronous setup and final admission checks. */
   onWrite?: (kind: 'context' | 'input' | 'compact') => void;
   /** runs after native setup, immediately before writing the turn's input. false leaves it unsent. */
   canDispatch?: () => boolean;
   purpose?: TurnPurpose;
+  /** Codex must return an empty `final` if it received no completed final answer. */
+  requireFinalAnswer?: true;
   answer?: AnswerInput;
   images?: readonly string[];
   /** the prompt is text the person typed; the runtime keeps Witch-composed content apart from it. */
@@ -548,6 +580,8 @@ export type RunInputOutcome = Readonly<
 >;
 
 export interface AgentSession {
+  /** changes when a logical send continues on another native turn. */
+  readonly steerGeneration?: number;
   familiar?: {
     warningScope?(): Pick<
       SessionOptions,
@@ -584,9 +618,12 @@ export interface AgentSession {
   readonly takesModel: boolean;
   /** native work that a disconnect would discard, including commands not yet shown as brews. */
   readonly backgroundActive: boolean;
-
-  /** `backgroundActive` without the commands that do nothing but launch familiars Witch owns, where the two differ. */
-  unownedBackgroundActive?(): boolean;
+  /** native work an explicit runtime switch must leave on its source. */
+  readonly switchBlocked?: boolean;
+  readonly commands?: {
+    switching?: (id: string, startedAt: number) => boolean;
+    terminated?(id: string, startedAt: number): boolean;
+  };
 
   /** native command with access to memory, including a shell whose familiar has already reported. */
   readonly commandActive?: boolean;
@@ -700,6 +737,8 @@ export interface AgentSession {
     effort?: string | null,
     /** `null` restores the native window with no override. */
     contextWindow?: ContextWindowChoice | null,
+    /** a superseded phase restores the thread's maximum separately from the manual choice. */
+    restoreGrowth?: true,
   ): Promise<void>;
 
   /** refuses a new choice the runtime would accept now and fail at the next turn; restoring a model the session already ran skips it. */
@@ -761,6 +800,7 @@ export interface SessionOptions {
   cwd: string;
   executable: string;
   resume?: string;
+  grownFor?: string;
   /** a saved fallback and its origin, reconciled with native initialization. */
   resumedModel?: Pick<SessionInfo, 'model' | 'modelBeforeFallback'>;
   model?: string;
@@ -791,6 +831,8 @@ export interface SessionOptions {
    * `SessionLink.connect` is the only production caller that sets it; peer answers, reviewers and lean sessions never run under it.
    */
   autoReview?: true;
+  /** Codex only. managed command approvals must reach a person. */
+  requiredHumanApproval?: boolean;
   /** Codex only: starts the thread with no MCP server but `findingsTool` and every spell disabled, and fails if it can't list the spells or Codex still exposes another server. */
   lean?: boolean;
   /** Codex only: Witch's findings tool, the one MCP server a lean thread keeps. */

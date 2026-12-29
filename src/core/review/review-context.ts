@@ -1,14 +1,19 @@
 import { isUtf8 } from 'node:buffer';
 import { constants, type BigIntStats } from 'node:fs';
 import { lstat, readdir, realpath } from 'node:fs/promises';
-import { dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { errorMessage } from '../../errors.js';
 import { gone, unlessGone } from '../../persistence/json.js';
 import { openWithoutSymlinks } from '../../persistence/open-file.js';
 import { gitIn, outsideRepository } from '../repository/checkout-git.js';
 import type { RetainedReview } from './retained-review.js';
-import { stageCommit, gitRecords, reviewTip } from './expanded-review.js';
+import {
+  stageCommit,
+  gitRecords,
+  reviewTip,
+  type RepairHistory,
+} from './expanded-review.js';
 import {
   contextBudget,
   contextWriter,
@@ -134,13 +139,27 @@ async function* checkoutEntries(
   { root, git, control }: ReviewSource,
   signal: AbortSignal,
   track?: (finished: Promise<void>) => void,
+  ignoredUnder?: string[],
 ) {
   if (!git.length) return yield* directoryEntries(root, control, signal);
 
   const excluded = [...git, control];
   const seen = new Set<string>();
   const parents = new Map<string, boolean>();
-  const args = ['ls-files', '-z', '--cached', '--others', '--exclude-standard'];
+
+  const args = ignoredUnder
+    ? [
+        '--literal-pathspecs',
+        'ls-files',
+        '-z',
+        '--others',
+        '--ignored',
+        '--exclude-standard',
+        '--',
+        ...ignoredUnder,
+      ]
+    : ['ls-files', '-z', '--cached', '--others', '--exclude-standard'];
+
   let finished: Promise<void> | undefined;
 
   const paths = gitRecords(root, args, signal, (done) => {
@@ -489,22 +508,63 @@ async function checkCheckout(
 export const checkoutListing = (source: ReviewSource, signal: AbortSignal) =>
   checkCheckout(source, signal, new Map(), undefined);
 
-/** the checkout paths outside `targets` that a turn since `listing`, a `checkoutListing` taken before it, added, removed or rewrote. */
+/** an ignore rule can expose an existing file. record only its identity, never its contents. */
+export async function watchCorrection(
+  source: ReviewSource,
+  signal: AbortSignal,
+  targets: Snapshot['metadata'],
+) {
+  const before = await checkoutListing(source, signal);
+
+  const dirs = [...targets.keys()]
+    .filter((file) => basename(file) === '.gitignore')
+    .map((file) => relative(source.root, dirname(file)) || '.');
+
+  if (!source.git.length || !dirs.length)
+    return () => checkoutChanges(source, signal, before, targets);
+
+  const ignored: Listing = new Map();
+
+  for await (const { path, stat } of checkoutEntries(
+    source,
+    signal,
+    undefined,
+    dirs,
+  ))
+    if (stat) ignored.set(path, identity(stat));
+
+  return () => checkoutChanges(source, signal, before, targets, ignored);
+}
+
+/** compare paths visible on either side of the correction. */
 export async function checkoutChanges(
   source: ReviewSource,
   signal: AbortSignal,
   listing: Listing,
   targets: Snapshot['metadata'],
+  ignored?: Listing,
 ) {
   const current = await checkoutListing(source, signal);
+  const changes: string[] = [];
 
-  return [...new Set([...listing.keys(), ...current.keys()])]
-    .filter(
-      (path) =>
-        listing.get(path) !== current.get(path) &&
-        !targets.has(resolve(source.root, path)),
-    )
-    .sort();
+  for (const path of new Set([...listing.keys(), ...current.keys()])) {
+    const file = resolve(source.root, path);
+
+    if (targets.has(file)) continue;
+
+    let after = current.get(path);
+
+    // a previously visible file can now be ignored even if it was also rewritten
+    if (ignored && after === undefined) {
+      const stat = await interruptibleRead(() => checkoutStat(file), signal);
+
+      if (stat) after = identity(stat);
+    }
+
+    if ((listing.get(path) ?? ignored?.get(path)) !== after) changes.push(path);
+  }
+
+  return changes.sort();
 }
 
 export function reviewContext({
@@ -660,7 +720,11 @@ export function reviewContext({
 
       return [...uncopied];
     },
-    async stage(snapshot: Snapshot, track: (finished: Promise<void>) => void) {
+    async stage(
+      snapshot: Snapshot,
+      track: (finished: Promise<void>) => void,
+      history?: RepairHistory,
+    ) {
       if (tip)
         return stageCommit(
           root,
@@ -669,6 +733,7 @@ export function reviewContext({
           signal,
           { kind: 'committed review context' },
           track,
+          history,
         ).catch(failed);
 
       listing = await checkCheckout(

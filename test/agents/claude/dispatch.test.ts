@@ -192,6 +192,72 @@ test('a canceled initial write takes back the steer and report queued behind it'
   assert.equal(await report, 'unread');
 });
 
+test('a checkout refusal at queue consumption leaves the prompt and its follower unsent', async (t) => {
+  const f = await background();
+  t.onTestFinished(() => f.session.close());
+  await f.emit(state('idle'));
+  await f.turn;
+  const checking = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<boolean>();
+
+  const sending = f.session.send('repair', {
+    beforeInput: () => {
+      checking.resolve();
+
+      return release.promise;
+    },
+  });
+
+  await checking.promise;
+  const following = f.session.steer('following');
+  release.resolve(false);
+  const result = await sending;
+  assert.equal(result.inputUnsent, true);
+  assert.equal(await following, true);
+  assert.deepEqual(result.unread, ['following']);
+  assert.equal((await f.inputs()).length, 1);
+});
+
+test('Escape interrupts the context while the typed prompt waits for its final check', async (t) => {
+  const { session, cwd } = await fixture(undefined, 'hold-initial');
+  t.onTestFinished(() => session.close());
+  const checking = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<boolean>();
+  const writes: string[] = [];
+
+  const sending = session.send('request', {
+    typed: true,
+    context: 'summary',
+    beforeInput: () => {
+      checking.resolve();
+
+      return gate.promise;
+    },
+    onWrite: (kind) => {
+      writes.push(kind);
+    },
+  });
+
+  try {
+    await checking.promise;
+    const follower = session.steer('following');
+    await session.interrupt();
+    const result = await sending;
+    assert.deepEqual(writes, ['context']);
+    assert.equal(result.inputUnsent, true);
+    assert.equal(result.contextUnread, true);
+    assert.equal(await follower, true);
+    assert.deepEqual(result.unread, ['following']);
+
+    assert.equal(
+      await readFile(join(cwd, 'interrupts.log'), 'utf8'),
+      'interrupt\n',
+    );
+  } finally {
+    gate.resolve(false);
+  }
+});
+
 test('an interrupted correction restores its inline summary without queuing a held steer or policy text', async () => {
   const { session, cwd } = await fixture(undefined, 'hold-initial');
   const written = Promise.withResolvers<string>();

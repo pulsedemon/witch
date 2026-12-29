@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { errorMessage, Refusal } from '../errors.js';
+import { aborted, errorMessage, Refusal } from '../errors.js';
 import { FamiliarCleanup } from '../agents/familiar-process.js';
 import { OwnedFamiliars } from './owned-familiars.js';
 import type { OwnedFamiliarEvent } from './owned-familiars.js';
@@ -9,6 +9,7 @@ import type {
   AgentSession,
   AgentStopOptions,
   AnswerTokens,
+  BackgroundCommand,
   ExhaustedLimit,
   ReviewHold,
   UserResponse,
@@ -18,21 +19,23 @@ import type { Workspace } from '../memory/workspace.js';
 import { nativeProcessKeys, processReports } from '../persistence/process.js';
 import type { ConversationStore, StateStore } from '../persistence/store.js';
 import type { Activity } from './activity.js';
-import { stoppedActivity } from './background-activity.js';
-import { interruptedFamiliarContext } from './handoff.js';
+import { SwitchWork } from './switch-work.js';
+import { brews, stoppedActivity } from './background-activity.js';
+import { addInterruptedContext } from './handoff.js';
+import { StartupRequests } from './startup-requests.js';
 import type { Coordinator } from './coordinator.js';
 import type { SessionCoordination } from './coordination/coordination.js';
-import { sessionWorking } from './coordination/coordination-state.js';
 import type { JobWatch } from './jobs/jobs.js';
 import {
   modelEffort,
   type ModelCatalog,
   type ModelSelection,
 } from './runtime/models.js';
-import { agentLabel, type Snapshot } from './snapshot.js';
+import { agentLabel, type Snapshot, waitWhile } from './snapshot.js';
 import { castRow } from './spells.js';
 import {
   agentDisplay,
+  agentWorking,
   clearConversationContext,
   recordCompaction,
   recordSession,
@@ -73,6 +76,10 @@ interface LinkHost {
   snapshot(): Snapshot;
 
   cancelled(): boolean;
+
+  closed(): boolean;
+
+  holdDelivery(): () => void;
 
   exhausted(session: AgentSession, limit?: ExhaustedLimit): void;
 
@@ -118,6 +125,7 @@ interface LinkHost {
 /** the open conversation's native session: connecting it, closing it and taking in its events. */
 export class SessionLink {
   private connected?: AgentSession;
+  private switching?: SwitchWork;
   private unconfirmed?: Error;
   private connection?: object;
   private disconnecting = false;
@@ -326,6 +334,10 @@ export class SessionLink {
 
   /** a familiar Witch owns takes the answer whatever session is live. */
   respond(id: string, response: UserResponse): void {
+    // the answer lets a native turn no Witch turn owns write, which a memory change under way can't share
+    if (this.settlement.active && StartupRequests.replayed(this.host, id))
+      throw new Refusal('Wait for the memory change to finish first');
+
     if (!this.ownedFamiliars.respond(id, response))
       this.connected?.respond(id, response);
   }
@@ -472,30 +484,151 @@ export class SessionLink {
     this.host.publish({ conversation, native: session.info });
   }
 
-  onlyOwnedFamiliarsWorking(): boolean {
-    const state = this.host.snapshot();
-    const session = this.session;
+  async refreshModels(refresh: { cancelled: boolean }) {
+    const { cwd, agent } = this.host.conversation();
 
-    const owned = (id: string) =>
-      this.ownsFamiliar(id) || this.ownedFamiliars.owns(id);
+    try {
+      const models = await this.catalog.read(cwd, this.live(agent), {
+        refresh: true,
+      });
+
+      if (!refresh.cancelled)
+        this.host.publish({ models, latest: this.catalog.latest });
+    } catch (error) {
+      if (!refresh.cancelled || this.host.closed() || !aborted(error))
+        throw error;
+    }
+  }
+
+  get switchWork(): boolean {
+    const state = this.host.snapshot();
 
     return (
-      !(session?.unownedBackgroundActive?.() ?? session?.backgroundActive) &&
-      !this.brewing(state, owned) &&
-      state.subagents.every(
-        (item) => item.status !== 'running' || owned(item.id),
+      !!brews(state).length ||
+      state.subagents.some(
+        (item) => item.planReview && item.status === 'running',
       )
     );
   }
 
-  /** whether a command runs beyond those its adapter saw do nothing but launch familiars passing `kept`. */
-  private brewing(
-    state: Pick<Snapshot, 'backgroundCommands'>,
-    kept: (id: string) => boolean,
+  /**
+   * whether a cross-runtime choice can leave the source now. `kept` names the familiars Witch takes past the switch: those
+   * it owns at the interrupt, and only those a switch holds while a choice waits.
+   */
+  canInterrupt(
+    kept = (id: string) =>
+      this.ownsFamiliar(id) || this.ownedFamiliars.owns(id),
   ): boolean {
-    return state.backgroundCommands.some(
-      ({ carrier, familiars }) => !carrier || !familiars?.every(kept),
+    const state = this.host.snapshot();
+    const session = this.session;
+
+    if (
+      session &&
+      !session.closed &&
+      (session.switchBlocked ?? session.backgroundActive)
+    )
+      return false;
+
+    // a reviewer is reroutable once Witch has the digests of the inputs it read
+    const prepared = (item: Snapshot['subagents'][number]) =>
+      !!item.planReview && !!item.reviewDigests;
+
+    // a closed source owes no exit, so switch cleanup reports the brew unconfirmed
+    const owed = (command: BackgroundCommand) =>
+      !!command.awaitingExit &&
+      !(
+        (!session || session.closed) &&
+        this.switching?.tracks(command.id, command.startedAt)
+      );
+
+    // a listed brew's historical familiars have ended, so only a running or exiting ordinary one keeps it on the source
+    const carrying = (id: string) => {
+      const item = state.subagents.find((familiar) => familiar.id === id);
+
+      return item
+        ? !prepared(item) &&
+            (item.status === 'running' || !!state.exitingFamiliars?.has(id))
+        : !!state.exitingFamiliars?.has(id);
+    };
+
+    const listed = new Set(brews(state));
+
+    return (
+      state.backgroundCommands.every(
+        (command) =>
+          listed.has(command) ||
+          (command.carrier && command.familiars?.every(kept)) ||
+          (!(command.familiars ?? []).some(carrying) && !owed(command)),
+      ) &&
+      state.subagents.every(
+        (item) => item.status !== 'running' || prepared(item) || kept(item.id),
+      )
     );
+  }
+
+  /** a brew can register a familiar or owe its exit until admission closes, even unlisted; a held carrier owes none, and the summary turn's familiars are the switch's to interrupt. */
+  private drainPending(): boolean {
+    const { backgroundCommands, subagents, exitingFamiliars } =
+      this.host.snapshot();
+
+    const owed = ({ awaitingExit, carrier, familiars }: BackgroundCommand) =>
+      awaitingExit && !(carrier && familiars?.every(this.keepsFamiliar));
+
+    const carried = new Set(
+      backgroundCommands.flatMap((command) => command.familiars ?? []),
+    );
+
+    return (
+      (!!this.connected &&
+        !this.connected.closed &&
+        (this.connected.switchBlocked || backgroundCommands.some(owed))) ||
+      subagents.some(
+        (item) =>
+          (carried.has(item.id) || this.ownedFamiliars.owns(item.id)) &&
+          (item.status === 'running' || !!exitingFamiliars?.has(item.id)) &&
+          !(item.planReview && item.reviewDigests) &&
+          !this.keepsFamiliar(item.id),
+      )
+    );
+  }
+
+  async switchRuntime(
+    active: boolean,
+    move: (active: boolean, stops?: () => boolean) => Promise<void>,
+  ) {
+    const session = this.connected;
+    const record = this.host.record();
+
+    if (!session) return move(active);
+
+    // the next prompt waits until an interrupted round is saved with its conversation
+    const release = this.switchWork ? this.host.holdDelivery() : () => {};
+
+    const work = new SwitchWork(
+      session,
+      this.host.snapshot,
+      this.host.output.background,
+    );
+
+    this.switching = work;
+
+    try {
+      // a brew that completes on its own no longer keeps the destination idle
+      await move(active, () => !active && work.stops);
+    } finally {
+      if (this.switching === work) this.switching = undefined;
+
+      // the source can close on its interrupt receipt and then fail before or during disconnect
+      const closed = session.closed || this.connected !== session;
+      work.finish(closed ? 'disconnected' : 'cancelled');
+
+      try {
+        if (closed && record && (await work.retain(record)))
+          await this.host.files().save(record);
+      } finally {
+        release();
+      }
+    }
   }
 
   /** whether the running session takes the choice during its turn. */
@@ -518,17 +651,9 @@ export class SessionLink {
 
     if (selection.agent !== state.conversation?.agent)
       return (
-        (!session ||
-          session.closed ||
-          !(session.unownedBackgroundActive?.() ?? session.backgroundActive)) &&
-        !this.brewing(state, this.keepsFamiliar) &&
-        !sessionWorking({
-          ...state,
-          backgroundCommands: [],
-          subagents: state.subagents.filter(
-            ({ id }) => !this.keepsFamiliar(id),
-          ),
-        })
+        this.canInterrupt(this.keepsFamiliar) &&
+        !agentWorking(state.phase) &&
+        !state.nativeRunning
       );
 
     return (
@@ -606,13 +731,28 @@ export class SessionLink {
     } else {
       if (!admission()) return;
 
-      if (this.coordination)
-        restoreAdmission = await this.coordination.quiesce();
+      for (;;) {
+        this.switching?.closeAdmission();
+        restoreAdmission = await this.coordination?.quiesce();
 
-      if (!admission()) {
+        if (!admission()) {
+          restoreAdmission?.();
+
+          return;
+        }
+
+        if (!this.switching || !this.drainPending()) break;
+
         restoreAdmission?.();
+        this.switching.openAdmission();
+        const stopped = () => this.host.closed() || this.host.cancelled();
 
-        return;
+        await waitWhile(
+          this.host.subscribe,
+          () => !stopped() && this.drainPending(),
+        );
+
+        if (stopped() || !admission()) return;
       }
     }
 
@@ -669,10 +809,27 @@ export class SessionLink {
 
       const stored = conversation.sessions[agent];
 
+      const startup = new StartupRequests((event) => {
+        if (!files.closed)
+          this.receive(
+            conversation,
+            agent,
+            event,
+            tools,
+            commands,
+            files,
+            this.connection === connection,
+          );
+      });
+
       const session = await adapter.connect({
         cwd: conversation.cwd,
         executable: executable!,
         resume: stored?.hasHistory ? stored.id : undefined,
+        grownFor:
+          stored?.hasHistory && !selection?.contextWindow
+            ? stored.grownFor
+            : undefined,
         resumedModel:
           stored?.hasHistory && stored.modelBeforeFallback && !selection
             ? stored
@@ -709,6 +866,7 @@ export class SessionLink {
         },
         automaticCompaction: true,
         autoReview: true,
+        requiredHumanApproval: true,
         signal: this.aborter.signal,
         onEvent: (event) => {
           if (event.type === 'exhausted') {
@@ -754,16 +912,7 @@ export class SessionLink {
           )
             return;
 
-          if (!files.closed)
-            this.receive(
-              conversation,
-              agent,
-              event,
-              tools,
-              commands,
-              files,
-              this.connection === connection,
-            );
+          startup.receive(event);
         },
         ...processReports(conversation, files, (pid) => this.jobs?.track(pid)),
         onAnswerUsage: (tokens) =>
@@ -776,9 +925,13 @@ export class SessionLink {
       });
 
       this.connected = session;
+      startup.release();
 
       this.stopWatchingBackground = session.onBackgroundSettled?.(() => {
         this.observeCheckout();
+
+        if (this.switching || this.host.snapshot().pendingModel)
+          this.host.publish({});
       });
 
       const granted = scope;
@@ -905,13 +1058,18 @@ export class SessionLink {
     /** a runtime switch is leaving the session, so Witch takes the familiars held for it. */
     handoff?: boolean;
   } = {}): Promise<void> {
-    if (!keepActivation && !quiesced && this.coordination)
+    if (!keepActivation && !quiesced && this.coordination) {
+      this.switching?.closeAdmission();
       await this.coordination.quiesce();
+    }
 
     if (handoff) this.ownedFamiliars.take();
 
-    const conversationId = this.host.record()?.id;
+    const source = this.host.record();
+    const conversationId = source?.id;
     const session = this.connected;
+    const work = this.switching;
+    work?.capture();
 
     // plan reviews stay while the old connection closes, since its native exit can still fail one
     const reviews = new Set(
@@ -963,17 +1121,36 @@ export class SessionLink {
 
       const record = this.host.record();
 
+      if (work) {
+        work.finish('disconnected');
+        this.switching = undefined;
+
+        if (source && (await work.retain(source)) && source !== record)
+          await this.host.files().save(source);
+      }
+
       if (!session || !record) return;
 
       delete record.process;
       await this.host.save();
+    } catch (error) {
+      // a failed close still stopped the reviewers, so their round goes with the source conversation
+      if (work && this.switching === work) {
+        this.switching = undefined;
+        work.finish('disconnected');
+
+        if (source && (await work.retain(source)))
+          await this.host.files().save(source);
+      }
+
+      throw error;
     } finally {
       this.disconnecting = false;
       this.checkout.observe(undefined);
       this.connection = undefined;
       await Promise.all(this.answerUsage);
 
-      if (reviews.size) this.ended();
+      if (reviews.size) this.ended(this.keepsFamiliar, work);
 
       this.host.publish({
         subagents: this.host
@@ -1049,6 +1226,7 @@ export class SessionLink {
 
   private ended(
     keep = this.keepsFamiliar,
+    work = this.switching,
   ): Pick<
     Snapshot,
     | 'native'
@@ -1059,22 +1237,14 @@ export class SessionLink {
   > {
     this.settleRunOwnership();
     this.turnOwnedRun = false;
-    const events = stoppedActivity(this.host.snapshot(), keep);
-    const record = this.host.record();
-    const handoff = record?.handoff;
 
-    if (handoff && !handoff.activated && handoff.from === record?.agent) {
-      const context = interruptedFamiliarContext(
-        events.flatMap((event) =>
-          event.type === 'subagent' ? [event.subagent] : [],
-        ),
-      );
+    const events = stoppedActivity(this.host.snapshot(), keep).filter(
+      (event) =>
+        event.type !== 'command' ||
+        !work?.tracks(event.command.id, event.command.startedAt),
+    );
 
-      if (context)
-        handoff.summary = [handoff.summary, context]
-          .filter(Boolean)
-          .join('\n\n');
-    }
+    addInterruptedContext(this.host.record(), events, !!work);
 
     for (const event of events) this.host.output.background(event);
 
@@ -1119,6 +1289,7 @@ export class SessionLink {
       if (this.connected)
         this.checkout.retainUntil(this.connected.checkoutStopped);
 
+      this.switching?.capture();
       const ended = this.ended();
 
       host.publish({
@@ -1135,6 +1306,10 @@ export class SessionLink {
       host.publish({
         requests: host.snapshot().requests.filter(({ id }) => id !== event.id),
       });
+    } else if (event.type === 'requests-changed') {
+      host.publish({
+        requests: StartupRequests.change(host.snapshot().requests, event),
+      });
     } else if (event.type === 'notice') {
       host.notice(event.text, { save: !event.transient });
     } else if (event.type === 'skills') {
@@ -1144,6 +1319,8 @@ export class SessionLink {
 
       if (this.live(agent)) host.publish({ usage: event.usage });
     } else if (event.type === 'subagent') {
+      this.switching?.observe(event.subagent);
+
       if (event.subagent.status === 'running') this.independentWrites++;
 
       // a closing session can still end its listed rows, and fail a plan review whose start arrived while it wasn't live
@@ -1163,7 +1340,8 @@ export class SessionLink {
     } else if (event.type === 'command') {
       if (event.command.status === 'running') this.independentWrites++;
 
-      if (this.live(agent)) host.output.background(event, conversation.cwd);
+      if (!this.switching?.receive(event.command) && this.live(agent))
+        host.output.background(event, conversation.cwd);
     } else if (event.type === 'running') {
       const live = this.live(agent);
 

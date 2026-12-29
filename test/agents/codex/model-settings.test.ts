@@ -518,3 +518,59 @@ for (const next of ['send', 'compact'] as const)
       await close(f.session, f.cwd);
     }
   });
+
+test('a completed older turn cannot accept a model choice while dispatch waits for its reply', async () => {
+  const f = await codex(['step-switching', 'hold-start']);
+
+  try {
+    const running = f.session.send('waiting for dispatch');
+    await f.written('prompt.json');
+    await f.featureRead();
+
+    const reply = JSON.parse(
+      await readFile(join(f.cwd, 'prompt.json'), 'utf8'),
+    ) as { id: number };
+
+    const oldTurn = { id: 'older', items: [], status: 'inProgress' };
+
+    await f.emit(
+      {
+        method: 'turn/started',
+        params: { threadId: 'native-thread', turn: oldTurn },
+      },
+      {
+        method: 'turn/completed',
+        params: {
+          threadId: 'native-thread',
+          turn: { ...oldTurn, status: 'completed' },
+        },
+      },
+    );
+
+    await f.assertChoiceRefused('before the dispatch reply');
+
+    await f.emit({
+      id: reply.id,
+      result: { turn: { id: 'current', items: [], status: 'inProgress' } },
+    });
+
+    await f.session.selectModel('model-b', 'high');
+
+    assert.deepEqual(
+      f.requests('turn/settings/update').map(({ params }) => params),
+      [
+        {
+          threadId: 'native-thread',
+          turnId: 'current',
+          model: 'model-b',
+          effort: 'high',
+        },
+      ],
+    );
+
+    await f.emit(turnFrame('current'));
+    assert.equal((await running).status, 'completed');
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});

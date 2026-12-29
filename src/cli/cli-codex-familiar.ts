@@ -314,17 +314,24 @@ export async function runCodexFamiliar(
       else request(event.request);
 
       return;
-    } else if (event.type === 'request-resolved') {
-      const pending = requests.get(event.id);
+    } else if (
+      event.type === 'request-resolved' ||
+      event.type === 'requests-changed'
+    ) {
+      for (const id of event.type === 'request-resolved'
+        ? [event.id]
+        : event.resolved) {
+        const pending = requests.get(id);
 
-      if (pending && !pending.resolved) {
-        pending.resolved = true;
+        if (pending && !pending.resolved) {
+          pending.resolved = true;
 
-        pending.work = pending.work
-          .then(() => resolveRequest(event.id))
-          .catch((error: unknown) => {
-            if (!ending) fail(error);
-          });
+          pending.work = pending.work
+            .then(() => resolveRequest(id))
+            .catch((error: unknown) => {
+              if (!ending) fail(error);
+            });
+        }
       }
 
       return;
@@ -356,7 +363,7 @@ export async function runCodexFamiliar(
       name,
       'codex',
       () => stopped,
-      !!review,
+      review?.inputs,
       !lean && !readOnlyReview,
     );
 
@@ -403,7 +410,7 @@ export async function runCodexFamiliar(
 
     reports.push(progress);
     heartbeat = setInterval(() => reports.push(progress), 2000);
-    const prepared = await attempt?.prepare();
+    const prepared = attempt ? await reports.prepareReview(attempt) : undefined;
     let prompt = prepared?.prompt ?? '';
 
     if (!review) {

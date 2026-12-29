@@ -191,6 +191,7 @@ Check these native interfaces when upgrading a runtime. Some are experimental or
 | Codex    | `config/read`, `permissionProfile/list`, `configRequirements/read`           | Whether a thread may be asked for automatic review.                          |
 | Codex    | `sandbox`, `sandboxPolicy`, `runtimeWorkspaceRoots` and `environments`       | What a thread reports it can write without review.                           |
 | Codex    | `additionalContext` on `turn/start` and `turn/steer`                         | Deliver familiar reports separately from user input.                         |
+| Codex    | `requiredHumanApproval` on `initialize`, `humanCommand` command approvals    | Managed command approvals that default to a refusal.                         |
 | Claude   | `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS`                                      | Native idle and turn completion.                                             |
 | Claude   | `usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET`                  | Session and account usage.                                                   |
 | Claude   | `command_lifecycle`                                                          | Input consumption acknowledgements, outside the SDK message union.           |

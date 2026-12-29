@@ -25,7 +25,7 @@ import {
   type WorkerContinuation,
   type PreparedSummary,
 } from './handoff.js';
-import { ChoiceRecord } from './runtime/choice-record.js';
+import { ChoiceRecord, waitForWork } from './runtime/choice-record.js';
 import { lateReading, waited } from './late-reading.js';
 import { alone } from './queue.js';
 import {
@@ -777,6 +777,7 @@ export class RuntimeSwitch {
     draining: Promise<void> | undefined,
     ready: () => boolean,
     unchanged: () => boolean,
+    interrupt?: () => boolean,
   ): Promise<boolean> {
     const host = this.host;
     const record = pending && this.choices.get(pending);
@@ -787,32 +788,20 @@ export class RuntimeSwitch {
       return true;
     }
 
-    const settling = [task, draining, ...stops];
     const current = () => unchanged() && !host.closed();
     record?.accept('waits');
 
     if (pending) host.publish({ pendingModel: pending });
 
     try {
-      const settled = await Promise.allSettled(settling);
-
-      if (settled.some(({ status }) => status === 'rejected')) {
-        record?.canceled('the work it waited for failed');
-
-        return false;
-      }
-
-      if (current() && !ready())
-        await waitWhile(host.subscribe, () => current() && !ready());
-
-      if (!current() && !host.closed())
-        record?.canceled(
-          host.halted()
-            ? 'the work it waited for failed'
-            : 'the work it waited for stopped',
-        );
-
-      return current();
+      return await waitForWork(
+        host,
+        record,
+        [task, draining, ...stops],
+        current,
+        ready,
+        task && !stops.size ? interrupt : undefined,
+      );
     } finally {
       if (pending) host.publish({ pendingModel: undefined });
     }
@@ -921,6 +910,7 @@ export class RuntimeSwitch {
     selection: ModelSelection,
     request?: PendingSwitch,
     workers?: WorkerContinuation,
+    stops?: () => boolean,
   ): Promise<void> {
     const manual = this.manualRecovery;
     const record = this.choices.get(selection);
@@ -930,6 +920,8 @@ export class RuntimeSwitch {
       manual.selection === selection
         ? manual.prepared
         : undefined;
+
+    if (prepared?.idle) stops = () => true;
 
     if (manual?.selection !== selection)
       manual?.record?.canceled('replaced by another switch');
@@ -1016,6 +1008,7 @@ export class RuntimeSwitch {
       {
         summarize: !workers && !request && !host.snapshot().sourceReserved,
         workers,
+        stops,
         prepared: prepared ?? request?.prepared,
         phase: request?.phaseResume?.phase,
         origin: request?.phaseResume?.origin,

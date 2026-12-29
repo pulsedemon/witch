@@ -2,10 +2,11 @@ import { AnswerTurn } from '../answer-turn.js';
 import { answerOptions, checkNoMcpTools, AnswerUsage } from './answer.js';
 import { startThread } from './start-thread.js';
 import { object } from './config.js';
-import { errorNoticeText } from './error-notice.js';
+import { McpFailures, TurnErrors } from './error-notice.js';
 import { CodexPermissions } from './permissions.js';
 import { CodexModelSettings } from './model-settings.js';
 import { readModels } from './models.js';
+import { CompactionItems } from './compaction-items.js';
 import { readContextCatalog, withContextWindows } from './compaction-policy.js';
 import type {
   CodexCompactionPolicy,
@@ -24,16 +25,18 @@ import { z } from 'zod';
 import {
   initializeRpc,
   JsonRpc,
-  RpcResponseError,
   type FamiliarShutdown,
   type RpcMessage,
 } from './json-rpc.js';
 import {
   createTurn,
-  prepareInput,
-  startInput,
-  reportErrorDelivery,
+  completionResult,
+  resolveTurn,
+  continueInput,
+  sendInput,
+  requestInterrupt,
   steerTurn,
+  stopping,
   type SteeringInput,
   type Turn,
 } from './input.js';
@@ -45,11 +48,10 @@ import {
   FileChangeProposals,
   messageQuestions,
   itemTool,
-  turnErrorCodes,
   turnId,
   untooled,
 } from './items.js';
-import { parseRequest, requestResult } from './requests.js';
+import { RequestBook } from './requests.js';
 import {
   checkLateReviewAnswer,
   checkReviewTurn,
@@ -60,7 +62,6 @@ import {
   recordReviewCall,
   recordReviewStart,
   reviewCompletes,
-  reviewTurnResult,
 } from './review-turn.js';
 import type { ReviewTurn } from './review-turn.js';
 import { diffLines } from '../file-diff.js';
@@ -96,12 +97,6 @@ import type {
 const stringValue = z.string();
 const nullishString = stringValue.nullish();
 const turnDiff = z.object({ turnId: stringValue, diff: stringValue });
-
-const mcpStartup = z.object({
-  name: stringValue,
-  status: stringValue,
-  error: nullishString,
-});
 
 type Launch = (
   executable: string,
@@ -193,13 +188,20 @@ export class CodexSession implements AgentSession {
   usage: Usage = {};
   initialUsage?: Promise<void>;
   closed = false;
-  /** a turn ends at its own `turn/completed`, which no familiar holds back. */
   readonly replied = false;
   private reviewed?: ReviewTurn;
   private turn?: Turn;
-  private requests = new Map<string, RpcMessage>();
-  /** the notice last posted for each failed MCP server, so a repeated report stays quiet. */
-  private readonly mcpFailures = new Map<string, string>();
+  steerGeneration = 0;
+  private readonly requests: RequestBook;
+  private readonly errors = new TurnErrors(
+    (text) => this.options.onEvent({ type: 'notice', text }),
+    () => this.turn,
+  );
+
+  private readonly mcpFailures = new McpFailures((text) =>
+    this.options.onEvent({ type: 'notice', text, transient: true }),
+  );
+
   private readonly proposals = new FileChangeProposals();
   private closing = false;
   private closeTask?: Promise<void>;
@@ -212,8 +214,9 @@ export class CodexSession implements AgentSession {
   private readonly settings: CodexModelSettings;
   /** model and effort retain Codex settings across reroutes; Witch's requested window survives failed reloads. */
   private native: CodexSelection = { model: '' };
+  private manualWindowPending = false;
   private readonly malformed = new Set<string>();
-  private readonly commands: CodexCommands;
+  readonly commands: CodexCommands;
   private readonly familiars: CodexFamiliars;
   private spellIndex: { name: string; path: string }[] = [];
   private castIndex = new Map<string, string>();
@@ -225,7 +228,7 @@ export class CodexSession implements AgentSession {
   private readonly account = new CodexAccount();
   private limitsRead?: Promise<void>;
   private automaticCompaction?: CodexCompactionPolicy;
-  private compacting?: { item: string; turn: string };
+  private readonly compacting: CompactionItems;
 
   constructor(
     private readonly rpc: JsonRpc,
@@ -234,8 +237,25 @@ export class CodexSession implements AgentSession {
     private readonly contextCatalog: typeof readContextCatalog,
   ) {
     this.checkoutStopped = rpc.closed;
+
+    this.compacting = new CompactionItems(
+      rpc,
+      () => this.info.id,
+      options.onEvent,
+      (turn) => this.running(turn),
+      (deadline) => this.abandon({ deadline }),
+    );
+
     this.answers = new AnswerTurn(options, connect);
     this.settings = new CodexModelSettings(rpc, () => this.info.id);
+
+    this.requests = new RequestBook(
+      rpc,
+      this.proposals,
+      () => (this.turn?.submitted ? this.turn.resultId : undefined),
+      options.onEvent,
+    );
+
     this.answerUsage = options.answer ? new AnswerUsage() : undefined;
     const { answer, autoReview, lean, reviewControlDirectory } = options;
 
@@ -303,7 +323,7 @@ export class CodexSession implements AgentSession {
   }
 
   async initialize(): Promise<void> {
-    await initializeRpc(this.rpc);
+    await initializeRpc(this.rpc, this.options.requiredHumanApproval);
 
     const { started, automaticCompaction, findings } = await startThread(
       this.rpc,
@@ -324,6 +344,14 @@ export class CodexSession implements AgentSession {
     if (holder) await checkNoMcpTools(this.rpc, this.info.id, holder, findings);
 
     this.connected = true;
+
+    if (
+      automaticCompaction?.initialChoice === 'maximum' &&
+      this.options.resume === this.info.id &&
+      this.options.grownFor === this.native.model
+    )
+      this.setInfo({ ...this.info, grownFor: this.native.model });
+
     this.publishContext();
 
     if (!answer) this.initialUsage = this.readAccountUsage();
@@ -370,23 +398,22 @@ export class CodexSession implements AgentSession {
       !this.closed &&
       !this.closing &&
       !this.answers.busy &&
-      !this.compacting &&
-      !!turn?.id &&
+      this.compacting.turn === undefined &&
+      !!turn?.resultId &&
       !turn.compaction &&
       turn.command === undefined &&
-      !turn.interrupted
+      !stopping(turn)
     );
   }
 
   /** `null` checks the reset to the launch window, which an omitted window would read as the current override. */
   canSelectModel(
     model: string,
-    contextWindow: ContextWindowChoice | null = this.native.contextWindow ??
-      null,
+    contextWindow?: ContextWindowChoice | null,
   ): boolean {
     const reload = !!this.automaticCompaction?.requiresReload(
       model,
-      contextWindow ?? undefined,
+      this.windowFor(model, contextWindow),
     );
 
     return (
@@ -398,25 +425,24 @@ export class CodexSession implements AgentSession {
     );
   }
 
-  /**
-   * Codex can't clear its thread's effort, so `null` only stops requesting one. during an eligible turn the choice
-   * reaches the turn's next model request, then the thread's settings for later turns; a refusal changes neither.
-   */
+  /** Codex can't clear its thread's effort, so `null` only stops requesting one. */
   async selectModel(
     model: string,
     effort?: string | null,
-    requested: ContextWindowChoice | null = this.native.contextWindow ?? null,
+    requested?: ContextWindowChoice | null,
+    restoreGrowth?: true,
   ): Promise<void> {
-    const [turn, contextWindow] = [this.turn, requested ?? undefined];
+    const turn = this.turn;
+    const window = restoreGrowth ? 'maximum' : requested;
 
-    if (this.answers.busy || (turn && !this.canSelectModel(model, requested)))
+    if (this.answers.busy || (turn && !this.canSelectModel(model, window)))
       throw new Error('Stop the current turn before changing models');
 
     if (!turn) {
       this.automaticCompaction?.assertIdle(
         model,
         this.backgroundActive,
-        contextWindow,
+        this.windowFor(model, window),
       );
 
       await this.configureCompaction();
@@ -428,18 +454,21 @@ export class CodexSession implements AgentSession {
       () =>
         model !== this.native.model ||
         (effort != null && effort !== this.native.effort),
-      turn?.id === undefined
+      turn?.resultId === undefined
         ? undefined
         : {
-            id: turn.id,
+            id: turn.resultId,
             restore: { model: this.native.model, effort: this.native.effort },
           },
     );
 
-    this.native.contextWindow = contextWindow;
+    if (requested !== undefined) {
+      this.native.contextWindow = requested ?? undefined;
+      this.manualWindowPending = true;
+    }
 
-    if (turn) this.publishContext();
-    else await this.configureCompaction();
+    if (turn) this.publishContext(restoreGrowth);
+    else await this.configureCompaction(restoreGrowth);
 
     this.setInfo({
       ...this.info,
@@ -457,6 +486,10 @@ export class CodexSession implements AgentSession {
 
     const turn = createTurn(
       this.options.reviewControlDirectory ? this.info.model : undefined,
+      () => {
+        this.requests.settle();
+        this.errors.settle(this.turn?.resultId);
+      },
     );
 
     this.turn = turn;
@@ -470,11 +503,6 @@ export class CodexSession implements AgentSession {
   async send(prompt: string, options: SendOptions = {}): Promise<TurnResult> {
     const { skill, purpose = 'user' } = options;
 
-    const receipt: Pick<
-      TurnResult,
-      'familiarReportDelivery' | 'contextUnread'
-    > = pendingReportReceipt(options.familiarReports);
-
     if (purpose === 'peer-answer' && !this.options.answer) {
       const result = await this.answers.run(
         {
@@ -487,93 +515,73 @@ export class CodexSession implements AgentSession {
         options,
       );
 
-      return { ...result, ...receipt };
+      return { ...result, ...pendingReportReceipt(options.familiarReports) };
     }
-
-    const path =
-      skill && this.spellIndex.find(({ name }) => name === skill.name)?.path;
 
     const turn = this.beginTurn();
-    const review = this.options.reviewControlDirectory;
 
+    return sendInput(this.rpc, turn, prompt, options, {
+      path:
+        skill && this.spellIndex.find(({ name }) => name === skill.name)?.path,
+      review: this.options.reviewControlDirectory,
+      answer: this.options.answer,
+      ready: async () => {
+        await this.settings.saved;
+        await this.configureCompaction();
+      },
+      info: () => this.info,
+      active: () => this.active(turn),
+      recordHistory: () => this.recordHistory(),
+      finish: (status, error) => {
+        if (this.turn !== turn) return false;
+
+        this.finish(status, error);
+
+        return true;
+      },
+    });
+  }
+
+  private async grow(
+    turn: Turn,
+    { current, hasResult }: ReturnType<NonNullable<Turn['recover']>>,
+  ) {
+    await turn.placement.wait(() => this.settings.saved);
+
+    const eligible = () =>
+      this.active(turn) &&
+      current() &&
+      !this.backgroundActive &&
+      this.automaticCompaction?.canGrow(this.native.model);
+
+    if (!eligible()) return;
+
+    const open = await turn.placement.wait(() => this.permissions?.prepare());
+
+    if (open === false || !eligible()) return;
+
+    if (hasResult && ((await turn.placement.wait(hasResult)) || !eligible()))
+      return;
+
+    // once unsubscribed, finish restoring the subscription even if Stop vetoes the next write.
     try {
-      await this.settings.saved;
-      await this.configureCompaction();
-      // a reload of a thread without history replaces it, and its ID
-      const thread = this.info.id;
-      const active = () => this.active(turn);
+      await beforeDeadline(
+        this.configureCompaction(true, open),
+        stopDeadline() - terminationReserveMs,
+      );
 
-      const prepare = (options: SendOptions) =>
-        prepareInput(
-          this.rpc,
-          thread,
-          options,
-          receipt,
-          turn.placement,
-          active,
-          () => this.recordHistory(),
+      return this.info;
+    } catch (error) {
+      this.closing = true;
+
+      void this.rpc
+        .close()
+        .catch((cause: unknown) =>
+          this.options.onEvent({ type: 'notice', text: errorMessage(cause) }),
         );
 
-      let reports = active() && (await prepare(options));
-
-      if (reports !== false && options.context === undefined && active()) {
-        const refresh = options.refreshContext?.();
-
-        if (refresh) {
-          const context = await turn.placement.wait(() => refresh);
-
-          reports =
-            context !== false &&
-            active() &&
-            (await prepare({ ...options, context }));
-        }
-      }
-
-      if (reports === false || !active() || options.canDispatch?.() === false) {
-        if (this.turn === turn) this.finish('interrupted');
-
-        return {
-          ...(await turn.finished.promise),
-          inputUnsent: true,
-          ...receipt,
-        };
-      }
-
-      await startInput(this.rpc, turn, {
-        thread,
-        prompt,
-        input: options,
-        path,
-        reports,
-        receipt,
-        info: this.info,
-        review,
-        answer: this.options.answer,
-      });
-
-      this.recordHistory();
-    } catch (error) {
-      // an explicit refusal of turn/start proves the input never reached the thread
-      if (error instanceof RpcResponseError && error.refused)
-        turn.submitted = false;
-
-      if (receipt.familiarReportDelivery === 'unconfirmed')
-        receipt.familiarReportDelivery = reportErrorDelivery(error);
-
-      if (this.turn === turn) this.finish('failed', errorMessage(error));
-      else if (review) throw error;
+      throw error;
     }
-
-    const result = await turn.finished.promise;
-    const reviewed = review && reviewTurnResult(turn, result);
-
-    if (reviewed) return { ...reviewed, ...receipt };
-
-    return {
-      ...result,
-      ...(!turn.submitted && { inputUnsent: true }),
-      ...receipt,
-    };
   }
 
   async contextUsage(): Promise<number | undefined> {
@@ -584,47 +592,69 @@ export class CodexSession implements AgentSession {
     return this.turn?.command !== undefined;
   }
 
+  get switchBlocked(): boolean {
+    return this.commands.blocksSwitch || this.familiars.active;
+  }
+
   get backgroundActive(): boolean {
     return this.commands.active || this.familiars.active;
   }
 
-  unownedBackgroundActive(): boolean {
-    return this.commands.unownedActive || this.familiars.active;
+  /** whether the session still runs the turn and takes requests for it. */
+  private running(turn: Turn) {
+    return this.turn === turn && !this.closed && !this.closing;
   }
 
   private active(turn: Turn) {
-    return (
-      this.turn === turn && !this.closed && !this.closing && !turn.interrupted
-    );
+    return this.running(turn) && !stopping(turn);
   }
 
-  private async configureCompaction(): Promise<void> {
-    const { permissions } = this;
+  private windowFor(
+    model = this.native.model,
+    requested?: ContextWindowChoice | null,
+  ) {
+    if (requested !== undefined) return requested ?? undefined;
+
+    return this.grownFor === model ? 'maximum' : this.native.contextWindow;
+  }
+
+  private get grownFor() {
+    return this.manualWindowPending ? undefined : this.info.grownFor;
+  }
+
+  private async configureCompaction(
+    growing = false,
+    open = this.permissions?.open.bind(this.permissions),
+  ): Promise<void> {
+    const { id } = this.info;
+    const { model } = this.native;
 
     const response = await this.automaticCompaction?.apply(
       this.info,
-      this.native,
+      { ...this.native, contextWindow: growing ? 'maximum' : this.windowFor() },
       this.backgroundActive,
-      permissions && ((request) => permissions.open(request)),
+      open,
     );
 
-    if (response && !permissions) this.updateInfo(response);
+    if (response && !this.permissions) this.updateInfo(response);
 
-    this.publishContext();
+    if (growing && (this.info.id !== id || this.native.model !== model))
+      throw new Error('Codex did not restore the stalled thread.');
+
+    this.publishContext(growing);
   }
 
-  private publishContext(): void {
-    if (!this.automaticCompaction) return;
-
-    const contextWindow = this.automaticCompaction.capacity(
-      this.native.model,
-      this.native.contextWindow,
-    );
+  private publishContext(growing = false): void {
+    const { model, contextWindow: manual } = this.native;
+    const contextWindow = this.automaticCompaction?.appliedCapacity(model);
 
     if (contextWindow === undefined) return;
 
-    if (this.info.contextWindow !== this.native.contextWindow)
-      this.setInfo({ ...this.info, contextWindow: this.native.contextWindow });
+    const grownFor = growing ? model : this.grownFor;
+    this.manualWindowPending = false;
+
+    if (this.info.contextWindow !== manual || this.info.grownFor !== grownFor)
+      this.setInfo({ ...this.info, contextWindow: manual, grownFor });
 
     if (contextWindow !== this.usage.contextWindow)
       this.report({ context: undefined, contextWindow });
@@ -689,7 +719,12 @@ export class CodexSession implements AgentSession {
       await this.rpc.request(
         'thread/shellCommand',
         { threadId: this.info.id, command },
-        { onWrite },
+        {
+          onWrite() {
+            onWrite?.();
+            turn.submitted = true;
+          },
+        },
       );
 
       this.recordHistory();
@@ -730,7 +765,7 @@ export class CodexSession implements AgentSession {
     )
       return 'unread';
 
-    const id = input.report ? turn.id : await turn.started.promise;
+    const id = input.report ? turn.resultId : await turn.started.promise;
 
     if (!id || !this.active(turn)) return 'unread';
 
@@ -745,6 +780,8 @@ export class CodexSession implements AgentSession {
     if (!turn) return Promise.resolve();
 
     if (this.interrupting) return this.interrupting;
+
+    if (this.rpc.inputEnded) return turn.finished.promise.then(() => {});
 
     turn.interrupted = true;
     turn.placement.stop();
@@ -767,12 +804,9 @@ export class CodexSession implements AgentSession {
     const stopped = (async () => {
       const id = await turn.started.promise;
 
-      if (id && this.turn === turn)
+      if (id && this.turn === turn && !this.rpc.inputEnded)
         try {
-          await this.rpc.request('turn/interrupt', {
-            threadId: this.info.id,
-            turnId: id,
-          });
+          await requestInterrupt(this.rpc, this.info.id, turn);
         } catch (error) {
           // an exit, or a completion Codex sent ahead of its reply, has ended the turn by the time its rejection lands
           if (!this.closed && this.turn === turn) throw error;
@@ -788,11 +822,16 @@ export class CodexSession implements AgentSession {
     } catch (error) {
       if (!(error instanceof NativeStopTimeout)) throw error;
 
-      this.reportStopTimeout();
-      this.closing = true;
-      this.commands.failPendingVerifications();
-      await this.rpc.close(options);
+      await this.abandon(options);
     }
+  }
+
+  /** ends the process under a turn that outlasted its stop. */
+  private async abandon(options: AgentStopOptions): Promise<void> {
+    this.reportStopTimeout();
+    this.closing = true;
+    this.commands.failPendingVerifications();
+    await this.rpc.close(options);
   }
 
   readonly familiar = {
@@ -808,13 +847,7 @@ export class CodexSession implements AgentSession {
   respond(id: string, response: UserResponse): void {
     if (this.commands.respond(id, response)) return;
 
-    const request = this.requests.get(id);
-
-    if (!request || request.id === undefined) return;
-
-    this.rpc.respond(request.id, requestResult(request, response));
-    this.requests.delete(id);
-    this.options.onEvent({ type: 'request-resolved', id });
+    this.requests.respond(id, response);
   }
 
   close(options: AgentStopOptions = {}): Promise<void> {
@@ -844,9 +877,8 @@ export class CodexSession implements AgentSession {
       this.reportStopTimeout();
       this.commands.failPendingVerifications();
     } finally {
-      void this.commands.stop();
-
-      if (await this.rpc.close(options)) this.reportStopTimeout();
+      if (await this.commands.closeStream(this.rpc, options))
+        this.reportStopTimeout();
 
       await this.options.onProcess(undefined);
     }
@@ -866,6 +898,10 @@ export class CodexSession implements AgentSession {
   private setInfo(info: SessionInfo): void {
     this.info = {
       ...info,
+      grownFor:
+        info.grownFor === this.native.model && info.id === this.info.id
+          ? info.grownFor
+          : undefined,
       effortModel: this.native.model,
       ...(this.permissions && { permissions: this.permissions.state }),
     };
@@ -935,6 +971,15 @@ export class CodexSession implements AgentSession {
       )
         checkReviewTurn(params, message.method, this.reviewed?.id);
 
+      if (
+        message.method === 'turn/started' ||
+        message.method === 'turn/completed'
+      ) {
+        this.requests.observe(message.method, params.turn);
+        // before any subscriber sees the turn start, so none answers an approval by its old owner
+        this.requests.settle();
+      }
+
       // familiar approvals need their proposal even when no main transcript row owns it
       const diff = this.proposals.observe(notification);
       this.commands.receive(notification);
@@ -942,6 +987,8 @@ export class CodexSession implements AgentSession {
 
       if (child) this.familiars.receive(notification, child);
       else this.notification(notification, diff);
+
+      if (message.method === 'turn/started') this.requests.settle();
     } catch (error) {
       const text = `Witch could not read Codex's ${message.method} notification: ${errorMessage(error)}`;
 
@@ -1020,11 +1067,7 @@ export class CodexSession implements AgentSession {
         if (this.turn && this.options.reviewControlDirectory)
           recordReviewStart(this.turn, 'notifiedId', id);
 
-        // a send learned the id from `turn/start` already, and a shell command learns it here
-        if (this.turn && !this.turn.id) {
-          this.turn.id = id;
-          this.turn.started.resolve(id);
-        }
+        this.turn?.observeStart(id);
 
         break;
       }
@@ -1046,7 +1089,7 @@ export class CodexSession implements AgentSession {
       case 'item/agentMessage/delta': {
         const id = stringValue.parse(data.itemId);
         const text = stringValue.parse(data.delta);
-        this.turn?.messages.append(id, text);
+        this.turn?.messagesFor(data.turnId)?.append(id, text);
         this.options.onEvent({ type: 'text', id, text });
 
         break;
@@ -1058,10 +1101,14 @@ export class CodexSession implements AgentSession {
         const item = message.item!;
         const id = stringValue.parse(item.id);
         const type = stringValue.parse(item.type);
+        const done = message.method === 'item/completed';
+
+        if (item.source === 'userShell' && data.threadId === this.info.id)
+          this.turn?.bindCommand(stringValue.parse(data.turnId));
 
         // a review message's ID completing as another item type contradicts that message
         if (
-          message.method === 'item/completed' &&
+          done &&
           type !== 'agentMessage' &&
           data.threadId === this.info.id &&
           (this.turn ?? this.reviewed)?.completedMessages?.has(id)
@@ -1082,47 +1129,22 @@ export class CodexSession implements AgentSession {
             this.findings?.name,
           );
 
-        if (type === 'contextCompaction') {
-          const turn = this.turn;
-          const compact = turn?.compaction;
+        this.compacting.receive(
+          this.turn,
+          { id, type, kind: item.kind, clientId: item.clientId },
+          data.turnId,
+          done,
+        );
 
-          if (message.method === 'item/started') {
-            if (compact && data.turnId === turn.id) compact.item = id;
-
-            this.compacting = {
-              item: id,
-              turn: stringValue.parse(data.turnId),
-            };
-
-            this.options.onEvent({ type: 'compacting', compacting: true });
-          } else {
-            if (compact && data.turnId === turn.id && compact.item === id)
-              compact.completed = true;
-
-            if (
-              this.compacting?.item === id &&
-              this.compacting.turn === data.turnId
-            )
-              this.endCompaction();
-
-            this.options.onEvent({ type: 'compacted' });
-          }
-        } else if (type === 'agentMessage') {
-          this.agentMessage(
-            item,
-            id,
-            message.method === 'item/completed',
-            data,
-          );
+        if (type === 'agentMessage') {
+          this.agentMessage(item, id, done, data);
         } else if (type === 'reasoning') {
-          // Codex reports a reasoning step only when it ends
-          if (message.method === 'item/completed')
-            this.options.onEvent({ type: 'reasoned' });
+          if (done) this.options.onEvent({ type: 'reasoned' });
         } else if (!untooled.includes(type)) {
           this.options.onEvent(
             itemTool(
               item,
-              message.method === 'item/completed',
+              done,
               this.options.cwd,
               this.options.commandPrefixes,
               diff,
@@ -1156,10 +1178,7 @@ export class CodexSession implements AgentSession {
 
         // keep the applied capacity when resume replays an older turn's usage
         const applied = restored
-          ? this.automaticCompaction?.capacity(
-              this.native.model,
-              this.native.contextWindow,
-            )
+          ? this.automaticCompaction?.appliedCapacity(this.native.model)
           : undefined;
 
         const contextWindow = applied ?? usage.modelContextWindow;
@@ -1215,23 +1234,26 @@ export class CodexSession implements AgentSession {
         )
           break;
 
-        const status = stringValue.parse(turn.status);
-        const error = turn.error == null ? undefined : object.parse(turn.error);
-        const completed = turnId.safeParse(data).data?.turn.id;
+        const result = completionResult(turn);
+        const [status, text, id] = result;
 
-        if (['completed', 'interrupted', 'failed'].includes(status))
-          this.finish(
-            status as TurnResult['status'],
-            typeof error?.message === 'string' ? error.message : undefined,
-            completed,
-            error?.codexErrorInfo,
-          );
-        else
-          this.finish(
-            'failed',
-            `Codex ended the turn with status ${status}`,
-            completed,
-          );
+        if (
+          status === 'completed' &&
+          id &&
+          this.turn?.requireFinalAnswer &&
+          data.threadId === this.info.id
+        ) {
+          try {
+            this.turn.messagesFor(id)?.confirmAnswer(turn);
+          } catch (error) {
+            this.malformedNotice('turn/completed', errorMessage(error));
+          }
+        }
+
+        if (status === 'failed' && text && id && !review)
+          this.errors.report(id, text);
+
+        this.finish(...result);
 
         break;
       }
@@ -1263,26 +1285,14 @@ export class CodexSession implements AgentSession {
         break;
       }
 
-      case 'mcpServer/startupStatus/updated': {
-        const { name, status, error } = mcpStartup.parse(data);
-
-        if (status === 'ready') this.mcpFailures.delete(name);
-
-        if (status === 'failed') {
-          const text = `Codex could not start MCP server ${name}${error ? `: ${error}` : '.'}`;
-
-          if (this.mcpFailures.get(name) !== text) {
-            this.mcpFailures.set(name, text);
-            this.options.onEvent({ type: 'notice', text, transient: true });
-          }
-        }
+      case 'mcpServer/startupStatus/updated':
+        this.mcpFailures.receive(data);
 
         break;
-      }
 
       case 'serverRequest/resolved': {
         const id = String(data.requestId);
-        this.requests.delete(id);
+        this.requests.forget(id);
         this.options.onEvent({ type: 'request-resolved', id });
 
         break;
@@ -1291,9 +1301,7 @@ export class CodexSession implements AgentSession {
       case 'error':
         if (this.options.reviewControlDirectory)
           reportReviewError(data, this.options.onEvent);
-        // a final error comes back as the failed turn's error, which the coordinator posts
-        else if (data.willRetry || !this.turn)
-          this.options.onEvent({ type: 'notice', text: errorNoticeText(data) });
+        else this.errors.notification(data);
     }
   }
 
@@ -1305,8 +1313,9 @@ export class CodexSession implements AgentSession {
   ): void {
     const { text } = item;
     const turn = this.turn;
+    const correction = turn?.requireFinalAnswer;
 
-    if (completed && this.options.reviewControlDirectory) {
+    if (completed && (this.options.reviewControlDirectory || correction)) {
       const message = readReviewMessage(item, id, data);
 
       if (!message) {
@@ -1320,17 +1329,18 @@ export class CodexSession implements AgentSession {
 
       if (
         message.threadId !== this.info.id ||
-        (turn?.id && turn.id !== message.turnId)
+        (turn?.resultId && turn.resultId !== message.turnId)
       )
         return;
 
-      if (turn) recordReviewAnswer(turn, message);
+      if (correction) turn.messagesFor(message.turnId)?.recordAnswer(message);
+      else if (turn) recordReviewAnswer(turn, message);
       else if (this.reviewed?.id === message.turnId)
         checkLateReviewAnswer(this.reviewed, message);
     }
 
     if (typeof text === 'string') {
-      this.turn?.messages.replace(id, text);
+      turn?.messagesFor(data.turnId)?.replace(id, text);
 
       this.options.onEvent({
         type: 'text',
@@ -1390,26 +1400,7 @@ export class CodexSession implements AgentSession {
       return;
     }
 
-    const refuse = (text: string) => {
-      this.rpc.reject(message.id!, text);
-      this.options.onEvent({ type: 'notice', text, protocolError: true });
-    };
-
-    let request;
-
-    try {
-      request = parseRequest(message, this.proposals);
-    } catch (error) {
-      return refuse(
-        `Witch could not read Codex's ${message.method} request: ${errorMessage(error)}`,
-      );
-    }
-
-    if (!request)
-      return refuse(`Unsupported native request: ${message.method}`);
-
-    this.requests.set(request.id, message);
-    this.options.onEvent({ type: 'request', request });
+    this.requests.open(message);
   }
 
   private report(update: Usage): void {
@@ -1432,68 +1423,76 @@ export class CodexSession implements AgentSession {
   private finish(
     status: TurnResult['status'],
     error?: string,
-    completedTurnId = this.turn?.id,
+    completedTurnId?: string,
     errorInfo?: unknown,
   ): void {
     const turn = this.turn;
+    const ended = completedTurnId ?? turn?.id;
 
     // an interrupted or failed attempt can end without a compaction completion item
-    if (this.closed || this.compacting?.turn === completedTurnId)
-      this.endCompaction();
+    if (this.closed || this.compacting.turn === ended) this.compacting.end();
 
-    if (turn?.interrupted && (turn.compaction || this.reportedStopTimeout))
-      status = 'interrupted';
-    else if (
-      turn?.compaction &&
-      status === 'completed' &&
-      !turn.compaction.completed
+    if (
+      turn &&
+      completedTurnId !== undefined &&
+      turn.deferCompletion(completedTurnId, () => {
+        if (this.turn === turn)
+          this.finish(status, error, completedTurnId, errorInfo);
+      })
     ) {
-      status = 'failed';
-      error = 'Codex ended compaction without confirming history replacement';
+      return this.requests.settle({
+        thread: this.info.id,
+        turn: completedTurnId,
+      });
     }
 
-    if (turn) this.rpc.drainOnBrokenPipe = status === 'completed';
+    if (turn) {
+      const result = resolveTurn(turn, {
+        status,
+        error,
+        errorInfo,
+        closed: this.closed,
+        timeout: this.reportedStopTimeout,
+        answer: !!this.options.answer,
+      });
 
-    this.turn = undefined;
-    turn?.placement.stop();
-    // a shell command's turn that never reported its start would hold an interrupt waiting for it
-    turn?.started.resolve('');
+      this.rpc.drainOnBrokenPipe = result.status === 'completed';
 
-    for (const [id, request] of this.requests) {
-      const { threadId, turnId } = object.parse(request.params);
+      if (result.status === 'completed' && turn.reviewAnswers)
+        this.reviewed = turn;
+
+      this.turn = undefined;
 
       if (
-        this.closed ||
-        (completedTurnId !== undefined &&
-          threadId === this.info.id &&
-          turnId === completedTurnId)
+        result.recover &&
+        !this.closing &&
+        this.info.hasHistory &&
+        this.automaticCompaction &&
+        ended === turn.id
       ) {
-        this.requests.delete(id);
-        this.options.onEvent({ type: 'request-resolved', id });
+        const next = this.beginTurn();
+        next.requireFinalAnswer = turn.requireFinalAnswer;
+        turn.continuation = next;
+        this.steerGeneration++;
+
+        void continueInput(this.rpc, next, result.recover, {
+          grow: (recovery) => this.grow(next, recovery),
+          active: () => this.active(next),
+          stalled: turn.stalled,
+          finish: (status, reason) => {
+            if (this.turn === next) this.finish(status, reason);
+          },
+        });
       }
     }
 
-    if (status === 'completed' && turn?.reviewAnswers) this.reviewed = turn;
+    this.requests.settle(
+      this.closed || {
+        thread: this.info.id,
+        turn: completedTurnId ?? turn?.resultId,
+      },
+    );
 
-    turn?.finished.resolve({
-      status,
-      text: turn.compaction
-        ? ''
-        : this.options.answer
-          ? turn.messages.last
-          : turn.messages.text,
-      ...(!turn.compaction && turn.messages.final
-        ? { final: turn.messages.final }
-        : {}),
-      ...(error ? { error } : {}),
-      ...(status === 'failed' && turnErrorCodes(errorInfo)),
-    });
-  }
-
-  private endCompaction(): void {
-    if (!this.compacting) return;
-
-    this.compacting = undefined;
-    this.options.onEvent({ type: 'compacting', compacting: false });
+    this.errors.settle(turn?.resultId);
   }
 }

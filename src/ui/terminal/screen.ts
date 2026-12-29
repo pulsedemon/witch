@@ -1,4 +1,6 @@
+import type { useStdout } from 'ink';
 import stringWidth from 'string-width';
+import type { MouseInput } from './mouse.js';
 import { imageFile } from '../transcript/images.js';
 
 const escape =
@@ -32,20 +34,60 @@ export class Screen {
   private y = 0;
   private link: string | undefined;
   private pending = '';
+  private synchronized = false;
+  private painted = false;
+  private frameRow: number | undefined;
+  private offset = 0;
   /** the cell the pointer is over, from the last report that named one. */
   private pointer: { column: number; row: number } | undefined;
   /** mouse reporting starts the terminal on the arrow. */
   private shape: 'default' | 'pointer' = 'default';
 
-  constructor(private readonly size: { columns: number; rows: number }) {}
+  constructor(
+    private readonly size: { columns: number; rows: number },
+    private readonly input?: MouseInput,
+  ) {}
 
-  /** replays `data`, returning the pointer's shape change as `point` does. */
+  /** the first compact frame can start below row one. without a reply, assume it ended at the bottom. */
+  locate(): void {
+    const y = this.frameRow;
+
+    if (y === undefined || y === this.rows - 1) return;
+
+    this.offset = this.rows - 1 - y;
+
+    this.input?.locate((row) => {
+      if (row >= y) this.offset = Math.min(this.offset, row - y);
+    });
+  }
+
+  redraw({ stdout, write }: ReturnType<typeof useStdout>): void {
+    if (this.frameRow === undefined) return;
+
+    this.input?.checkScreen((alternate) => {
+      if (this.frameRow === undefined) return;
+
+      const row = this.frameRow + this.offset + 1;
+      this.offset = 0;
+
+      if (alternate) return write('\u001b[H\u001b[J');
+
+      // reenter a clean alternate screen in tmux. with switching disabled, keep Ink's erase within its frame.
+      for (const cells of this.cells) cells.fill(undefined);
+
+      stdout.write(`\u001b[?2026h\u001b[?1049l\u001b[?1049h\u001b[${row};1H`);
+      write('');
+    });
+  }
+
+  /** replays Ink's output and returns the pointer change to append. */
   write(data: string): string {
     // a tty that reports no size is drawn at 80x24, Ink's last fallback; Ink redraws the whole screen after a resize
     const columns = this.size.columns || 80;
     const rows = this.size.rows || 24;
 
     if (columns !== this.columns || rows !== this.rows) {
+      this.frameRow = undefined;
       this.columns = columns;
       this.rows = rows;
       this.cells = Array.from({ length: this.rows }, () => this.row());
@@ -81,6 +123,13 @@ export class Screen {
 
     this.print(data.slice(text));
 
+    // empty screen-reader updates leave the last frame's cursor row unchanged.
+    if (this.painted && !this.synchronized && !this.pending) {
+      this.painted = false;
+      this.frameRow = this.y;
+      this.offset = Math.min(this.offset, this.rows - 1 - this.y);
+    }
+
     return this.reshape();
   }
 
@@ -97,13 +146,15 @@ export class Screen {
   }
 
   private reshape(): string {
+    // wait for the whole escape sequence and for Ink to finish a synchronized erase and redraw.
+    if (this.pending || this.synchronized) return '';
+
     const shape =
       this.pointer && this.linkAt(this.pointer.column, this.pointer.row)
         ? 'pointer'
         : 'default';
 
-    // OSC 22 inside an unfinished sequence would corrupt it, so the write that finishes it makes the change
-    if (this.pending || shape === this.shape) return '';
+    if (shape === this.shape) return '';
 
     this.shape = shape;
 
@@ -116,6 +167,8 @@ export class Screen {
 
   /** batches printable ASCII to avoid grapheme iteration for ordinary text. */
   private print(text: string): void {
+    if (text && this.synchronized) this.painted = true;
+
     for (const [run] of text.matchAll(textRuns)) {
       if (/^[ -~]+$/.test(run)) {
         for (let start = 0; start < run.length;) {
@@ -170,8 +223,13 @@ export class Screen {
   }
 
   private control(parameters: string, final: string): void {
+    if (parameters === '?2026' && (final === 'h' || final === 'l'))
+      this.synchronized = final === 'h';
+
     // private modes such as cursor visibility move nothing
     if (/^[<=>?]/.test(parameters)) return;
+
+    if (this.synchronized) this.painted = true;
 
     const [first = 0, second = 0] = parameters.split(';').map(Number);
     const count = first || 1;
@@ -257,7 +315,7 @@ export class Screen {
   }
 }
 
-/** `stream`, with what Ink writes to it replayed into `screen` as well, each write followed by the pointer shape change it makes. */
+/** `stream`, with what Ink writes to it replayed into `screen` as well, appending its pointer changes. */
 export function recorded(
   stream: NodeJS.WriteStream,
   screen: Screen,

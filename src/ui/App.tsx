@@ -6,9 +6,17 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
-import { Box, Text, measureElement, useInput, useWindowSize } from 'ink';
+import {
+  Box,
+  Text,
+  measureElement,
+  useInput,
+  useStdout,
+  useWindowSize,
+} from 'ink';
 import type { DOMElement, ElementMetrics } from 'ink';
 import stringWidth from 'string-width';
+import type { UserRequest } from '../agents/types.js';
 import type { Coordinator } from '../core/coordinator.js';
 import type { Snapshot } from '../core/snapshot.js';
 import type { JobWatch } from '../core/jobs/jobs.js';
@@ -58,6 +66,7 @@ import {
   usePointer,
 } from './terminal/mouse.js';
 import type { Cell } from './terminal/mouse.js';
+import type { Screen } from './terminal/screen.js';
 import { scrollTarget, transcriptViewport } from './transcript/viewport.js';
 import type { TranscriptViewport } from './transcript/viewport.js';
 import { visibleRows } from './transcript/visible-rows.js';
@@ -126,14 +135,23 @@ function queueMerges(
   );
 }
 
-/** a native run that asks during recovery holds the decisions that wait for it. */
-const requestCoversRecovery = (snapshot: Snapshot) =>
-  !!snapshot.nativeRunning && snapshot.requests.length > 0;
+/** the request the view draws: the head, or over recovery the head a native run asked, else the first no Witch turn owns. */
+const drawnRequest = ({ phase, nativeRunning, requests }: Snapshot) =>
+  phase !== 'recovery' || nativeRunning
+    ? requests[0]
+    : requests.find(({ replayed }) => replayed);
+
+function sameRequest(request: UserRequest, current?: UserRequest) {
+  return request.instance
+    ? request.instance === current?.instance
+    : request === current;
+}
 
 function coversRequest(view: View, snapshot: Snapshot) {
   if (view.kind === 'page')
     return (
-      !!view.coveredRequest && view.coveredRequest === snapshot.requests[0]
+      !!view.coveredRequest &&
+      sameRequest(view.coveredRequest, snapshot.requests[0])
     );
 
   return (
@@ -149,6 +167,7 @@ export function App({
   onRestart,
   initialPrompt,
   graphics,
+  screen,
   jobs,
   store,
   policy,
@@ -164,6 +183,7 @@ export function App({
   build?: Pick<BuildWatch, 'snapshot' | 'subscribe'>;
   /** draws images in the transcript, which leaves them out without it. */
   graphics?: Graphics;
+  screen?: Screen;
   /** the agents' and `!` commands' jobs, which /jobs lists and stops; it lists none without them. */
   jobs?: Pick<JobWatch, 'list' | 'stop'>;
   /** keeps the prompts ↑ recalls across runs; without it, ↑ recalls only this run's. */
@@ -242,6 +262,7 @@ export function App({
   );
 
   const preview = usePreview(coordinator.coordination?.preview);
+  const output = useStdout();
   const size = useWindowSize();
   const columns = Math.max(1, size.columns);
   const sidebar = columns - sidebarWidth >= 80;
@@ -396,10 +417,10 @@ export function App({
   const recovering = state.phase === 'recovery';
 
   const requestHidden = recovering
-    ? !requestCoversRecovery(state)
+    ? !drawnRequest(state)
     : coversRequest(view, state);
 
-  const request = requestHidden ? undefined : state.requests[0];
+  const request = requestHidden ? undefined : drawnRequest(state);
   const chat = view.kind === 'chat' && !request && !recovering;
   const toolHint = toolFocus.focused ? toolHintLines(bodyWidth, diffHint) : [];
 
@@ -958,22 +979,61 @@ export function App({
     if (tool) toolFocus.toggle(tool, transcript.members(tool.id));
   });
 
+  const stopTurn = () => {
+    run(coordinator.interrupt());
+    batches.cancel();
+    dismissPicker(false);
+  };
+
   useInput((input, key) => {
     if (key.eventType === 'release') return;
 
-    if (key.ctrl && input === 'c') {
-      if (recovering && request) return;
+    // keep a buffered Ctrl+L in its text event. splitting it out can turn a pasted carriage return into Enter.
+    if ((key.ctrl && input === 'l') || input.includes('\f'))
+      return screen?.redraw(output);
 
-      if (state.phase === 'closing' || recovering) onExit();
+    if (key.ctrl && input === 'c') {
+      const live = coordinator.snapshot;
+
+      if (live.phase === 'closing') return onExit();
+
+      if (request) {
+        if (!currentConversation()) return;
+
+        const first = drawnRequest(live);
+
+        if (first && sameRequest(request, first)) {
+          if (live.phase === 'recovery' || first.replayed)
+            run(
+              coordinator.respond(first.id, {
+                decision:
+                  first.decisions?.includes('cancel') === false
+                    ? 'decline'
+                    : 'cancel',
+              }),
+            );
+          else stopTurn();
+        } else if (
+          !recovering &&
+          live.phase !== 'recovery' &&
+          !request.replayed &&
+          (agentWorking(live.phase) || live.nativeRunning)
+        )
+          stopTurn();
+
+        return;
+      }
+
+      if (recovering && drawnRequest(live)) return;
+
+      if (recovering) onExit();
       else if (
         busy ||
         state.requests.length ||
         batches.pending ||
         coordinator.snapshot.waitingForUsage
       ) {
-        run(coordinator.interrupt());
-        batches.cancel();
-        dismissPicker(false);
+        stopTurn();
       } else if (
         viewRef.current.kind === 'chat' &&
         !toolFocus.focusedRef.current &&
@@ -998,6 +1058,8 @@ export function App({
     const modified = key.ctrl || key.meta || key.super;
 
     if (state.phase === 'recovery') {
+      if (drawnRequest(coordinator.snapshot)) return;
+
       if (
         key.escape &&
         !modified &&
@@ -1130,22 +1192,32 @@ export function App({
   if (request)
     body = (
       <Request
-        key={request.id}
+        key={request.instance ?? request.id}
         request={request}
         recovering={recovering}
         copy={copySelection}
         current={() =>
           currentConversation() &&
-          coordinator.snapshot.requests[0]?.id === request.id
+          sameRequest(request, drawnRequest(coordinator.snapshot))
         }
         preview={preview}
         previewHandle={previewHandle}
         width={bodyWidth}
         height={bodyHeight}
         cwd={cwd}
-        respond={(response, failed) =>
-          run(coordinator.respond(request.id, response), failed)
-        }
+        respond={(response, failed) => {
+          const { snapshot } = coordinator;
+          const live = snapshot.requests.find(({ id }) => id === request.id);
+
+          if (
+            (request.instance || live?.instance) &&
+            (!currentConversation() ||
+              !sameRequest(request, drawnRequest(snapshot)))
+          )
+            return failed();
+
+          run(coordinator.respond(request.id, response), failed);
+        }}
       />
     );
   else if (state.phase === 'recovery') {
@@ -1161,7 +1233,7 @@ export function App({
           currentConversation() &&
           coordinator.snapshot.phase === 'recovery' &&
           coordinator.snapshot.recovery === recovery &&
-          !requestCoversRecovery(coordinator.snapshot)
+          !drawnRequest(coordinator.snapshot)
         }
         conflict={conflict}
         lines={pageLines}

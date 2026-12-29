@@ -167,15 +167,25 @@ for (const runtime of ['claude', 'opencode'] as const)
       runtime === 'claude' ? 'started' : 'opencode-launch.json',
     );
 
-    // both stand-ins write their pid before emitting the first progress update
+    // the held first update carries the review digests, sent before the native run starts
     await witch.held('familiar-update', t.signal);
-    const text = await readFile(started, 'utf8');
+    // a macOS directory watch can miss the pid write while the watch starts up.
+    await writeFile(started, '', { flag: 'a' });
 
-    const pid =
-      runtime === 'claude'
-        ? Number(text)
-        : (JSON.parse(text) as { pid: number }).pid;
+    const read = async () => {
+      const text = await readFile(started, 'utf8');
 
+      try {
+        return runtime === 'claude'
+          ? Number(text) || undefined
+          : (JSON.parse(text) as { pid: number }).pid;
+      } catch {
+        return undefined;
+      }
+    };
+
+    await written(started, async () => !!(await read()), t.signal);
+    const pid = (await read())!;
     const native = await identifyProcess(pid);
     assert.ok(native);
 

@@ -2,21 +2,26 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { test, vi } from 'vitest';
 import { Box, Text, render } from 'ink';
+import type { RenderOptions } from 'ink';
 import { createElement } from 'react';
+import stripAnsi from 'strip-ansi';
+import { App } from '../../../src/ui/App.js';
 import { hyperlink } from '../../../src/ui/links.js';
+import { MouseInput } from '../../../src/ui/terminal/mouse.js';
 import { Screen, recorded } from '../../../src/ui/terminal/screen.js';
-import { until } from '../../fixtures/within.js';
+import { fake } from '../../fixtures/ui.js';
 
-/** a terminal Ink treats as interactive, so it draws with cursor movement and erasing. */
 class Tty extends EventEmitter {
   readonly isTTY = true;
+  output = '';
   constructor(
     readonly columns: number,
     readonly rows: number,
   ) {
     super();
   }
-  write(_data: string, callback?: () => void) {
+  write(data: string, callback?: () => void) {
+    this.output += data;
     callback?.();
 
     return true;
@@ -24,8 +29,6 @@ class Tty extends EventEmitter {
 }
 
 class Keys extends EventEmitter {
-  readonly isTTY = true;
-  read = () => null;
   setEncoding() {}
   setRawMode() {}
   ref() {}
@@ -37,9 +40,320 @@ const docs = 'https://example.com/docs';
 const link = (text: string, target: string) =>
   `\u001b]8;;${target}\u0007${text}\u001b]8;;\u0007`;
 
+function terminal(columns: number, rows: number) {
+  const tty = new Tty(columns, rows);
+  const keys = new Keys();
+  const stream = tty as unknown as NodeJS.WriteStream;
+  const stdin = new MouseInput(keys, stream);
+  const screen = new Screen(tty, stdin);
+
+  const options = {
+    stdout: recorded(stream, screen),
+    stdin: stdin as unknown as NodeJS.ReadStream,
+    onRender: stdin.onRender,
+    interactive: true,
+    alternateScreen: true,
+    isScreenReaderEnabled: false,
+    exitOnCtrlC: false,
+    patchConsole: false,
+  };
+
+  return { tty, screen, keys, options };
+}
+
+function renderWithLink(
+  mode: Pick<RenderOptions, 'interactive' | 'isScreenReaderEnabled'> = {},
+  previousOutput = '',
+) {
+  const { tty, screen, keys, options } = terminal(80, 24);
+
+  if (previousOutput) options.stdout.write(previousOutput);
+
+  const { app, calls, drafts } = fake({
+    items: [
+      { id: 'a', kind: 'assistant', text: `[docs](${docs})`, cwd: '/work' },
+    ],
+  });
+
+  const instance = render(
+    createElement(App, { coordinator: app, screen, onExit() {} }),
+    { ...options, ...mode, incrementalRendering: true },
+  );
+
+  screen.locate();
+
+  return { tty, screen, keys, stdout: options.stdout, instance, calls, drafts };
+}
+
+/** the compact frame ends on its last line. only the terminal sees the shell rows above it. */
+function reportCursor(tty: Tty, keys: Keys, shellRows: number) {
+  const query = tty.output.indexOf('\u001b[6n');
+  assert.notEqual(query, -1);
+  const lines = stripAnsi(tty.output.slice(0, query)).split('\n');
+  const row = Math.min(tty.rows, shellRows + lines.length);
+  keys.emit('data', `\u001b[${row};`);
+  keys.emit('data', `${lines.at(-1)!.length + 1}R`);
+}
+
+test('Ctrl+L in a read with text clears stray output without changing the pointer over a link', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+  const { tty, screen, keys, stdout, instance, drafts } = renderWithLink();
+
+  try {
+    await instance.waitUntilRenderFlush();
+    assert.match(stripAnsi(tty.output), /^ IDLE\b/);
+    assert.equal(screen.linkAt(1, 2), docs);
+    assert.equal(screen.point(1, 2), hand);
+    // tag the stray byte with a link so Screen can track its cell independently of Ink.
+    stdout.write(`\u001b[H${link('^', docs + '/stray')}`);
+    tty.output = '';
+    vi.advanceTimersByTime(5000);
+    await instance.waitUntilRenderFlush();
+    assert.equal(screen.linkAt(0, 0), docs + '/stray');
+    keys.emit('data', '\u000cx');
+    keys.emit('data', '\u001b[?1049;1$y');
+    await instance.waitUntilRenderFlush();
+    assert.deepEqual(drafts.at(-1), ['c', 'x']);
+    assert.equal(screen.linkAt(0, 0), undefined);
+    const frame = tty.output.replace('\u001b[?1049$p', '');
+    assert.match(stripAnsi(frame), /^ IDLE\b/);
+    assert.equal(screen.linkAt(1, 2), docs);
+    assert.ok(!tty.output.includes('\u001b]22;'));
+    assert.equal(screen.point(0, 0), arrow);
+  } finally {
+    instance.unmount();
+  }
+});
+
+test('Ctrl+L leaves the shell untouched on a TTY when Ink is noninteractive', async () => {
+  const { tty, keys, instance, drafts } = renderWithLink({
+    interactive: false,
+  });
+
+  try {
+    await instance.waitUntilRenderFlush();
+    tty.output = '';
+    keys.emit('data', '\u000c');
+    await instance.waitUntilRenderFlush();
+    assert.equal(tty.output, '');
+    keys.emit('data', 'x');
+    await instance.waitUntilRenderFlush();
+    assert.deepEqual(drafts.at(-1), ['c', 'x']);
+  } finally {
+    instance.unmount();
+  }
+});
+
+test('Ctrl+L preserves shell rows and the saved cursor when the terminal ignores the screen switch', async () => {
+  const shell = docs + '/shell';
+
+  const { tty, keys, stdout, instance } = renderWithLink({
+    isScreenReaderEnabled: true,
+  });
+
+  const display = new Screen(tty);
+
+  try {
+    await instance.waitUntilRenderFlush();
+    assert.ok(tty.output.includes('\u001b[?1049h'));
+    assert.ok(!tty.output.includes('\u001b7'));
+    display.write(link('previous command', shell) + '\n\n\n' + tty.output);
+    reportCursor(tty, keys, 3);
+    assert.equal(display.linkAt(0, 5), docs);
+
+    display.write(
+      '\u001b[4;80H' + link('^', docs + '/stray') + '\u001b[H\u001b7',
+    );
+
+    assert.equal(display.linkAt(79, 3), docs + '/stray');
+    tty.output = '';
+    stdout.write('\u001b[?2026h');
+    stdout.write('\u001b[?2026l');
+    assert.equal(tty.output, '\u001b[?2026h\u001b[?2026l');
+    tty.output = '';
+    keys.emit('data', '\u000c');
+    keys.emit('data', '\u001b[0n');
+    await instance.waitUntilRenderFlush();
+    assert.ok(!tty.output.includes('\u001b8'));
+    assert.ok(!tty.output.includes('\u001b7'));
+    display.write(tty.output);
+    assert.equal(display.linkAt(0, 0), shell);
+    assert.equal(display.linkAt(79, 3), undefined);
+    assert.equal(display.linkAt(0, 5), docs);
+  } finally {
+    instance.unmount();
+  }
+});
+
+test('a mode report inside a bracketed paste cannot make Ctrl+L erase the shell', async () => {
+  const shell = docs + '/shell';
+
+  const { tty, keys, instance } = renderWithLink({
+    isScreenReaderEnabled: true,
+  });
+
+  const display = new Screen(tty);
+
+  try {
+    await instance.waitUntilRenderFlush();
+    display.write(link('previous command', shell) + '\n' + tty.output);
+    reportCursor(tty, keys, 1);
+    tty.output = '';
+    keys.emit('data', '\u000c\u001b[200');
+    assert.ok(tty.output.includes('\u001b[?1049$p'));
+    keys.emit('data', '~\u001b[?1049;1$y\u001b[201~');
+    keys.emit('data', '\u001b[0n');
+    await instance.waitUntilRenderFlush();
+    display.write(tty.output);
+    assert.equal(display.linkAt(0, 0), shell);
+    assert.equal(display.linkAt(0, 3), docs);
+  } finally {
+    instance.unmount();
+  }
+});
+
+test('a form feed before a carriage return in an unbracketed paste keeps the newline in the draft', async () => {
+  const { keys, instance, calls, drafts } = renderWithLink();
+
+  try {
+    await instance.waitUntilRenderFlush();
+    keys.emit('data', 'abc\f\r');
+    await instance.waitUntilRenderFlush();
+    assert.deepEqual(calls, []);
+    assert.deepEqual(drafts.at(-1), ['c', 'abc\n']);
+  } finally {
+    instance.unmount();
+  }
+});
+
+test('Ctrl+L still clears a scrolled alternate screen when a key precedes the mode reply', async () => {
+  const { tty, screen, keys, stdout, instance, drafts } = renderWithLink(
+    { isScreenReaderEnabled: true },
+    '\n'.repeat(23),
+  );
+
+  try {
+    await instance.waitUntilRenderFlush();
+
+    const row = Array.from({ length: tty.rows }, (_, i) => i).find(
+      (i) => screen.linkAt(0, i) === docs,
+    );
+
+    assert.ok(row !== undefined && row > 4);
+    const stray = docs + '/stray';
+    stdout.write(`\u001b[${row - 1};80H${link('^', stray)}\u001b[24;1H`);
+    assert.equal(screen.linkAt(79, row - 2), stray);
+    stdout.write('\n\n');
+    assert.equal(screen.linkAt(79, row - 4), stray);
+    assert.equal(screen.linkAt(0, row - 2), docs);
+    tty.output = '';
+    keys.emit('data', '\u000c');
+    assert.ok(tty.output.includes('\u001b[?1049$p'));
+    keys.emit('data', 'x\u001b[?1u\u001b[?1049;1$');
+    keys.emit('data', 'y');
+    await instance.waitUntilRenderFlush();
+    assert.deepEqual(drafts.at(-1), ['c', 'x']);
+    assert.equal(screen.linkAt(79, row - 4), undefined);
+    assert.equal(screen.linkAt(0, row - 2), undefined);
+    assert.equal(screen.linkAt(0, 2), docs);
+    assert.ok(!tty.output.includes('\u001b[?1049l'));
+  } finally {
+    instance.unmount();
+  }
+});
+
+test('a previous alternate screen reply cannot authorize erasing the shell after a switch', async () => {
+  const { tty, keys, instance } = renderWithLink({
+    isScreenReaderEnabled: true,
+  });
+
+  const shell = new Screen(tty);
+  shell.write(link('previous command', docs + '/shell') + '\n');
+
+  try {
+    await instance.waitUntilRenderFlush();
+    keys.emit('data', '\u000c');
+    keys.emit('data', '\u001b[?1049;1$y\u001b[0n');
+    assert.ok(tty.output.includes('\u001b[H\u001b[J'));
+    // an outside writer switches back to the shell without going through recorded().
+    tty.output = '\u001b[?1049l';
+    keys.emit('data', '\u000c');
+    assert.ok(tty.output.includes('\u001b[?1049$p'));
+    keys.emit('data', '\u001b[?1049;2$y\u001b[0n');
+    await instance.waitUntilRenderFlush();
+    const [primary, alternate] = tty.output.split('\u001b[?1049h');
+    shell.write(primary!);
+    assert.equal(shell.linkAt(0, 0), docs + '/shell');
+    assert.ok(alternate);
+    const display = new Screen(tty);
+    display.write(alternate);
+    assert.equal(display.linkAt(0, 2), docs);
+  } finally {
+    instance.unmount();
+  }
+});
+
+test('Ctrl+L replaces a scrolled compact frame when tmux gives no mode reply', async () => {
+  const { tty, keys, instance } = renderWithLink({
+    isScreenReaderEnabled: true,
+  });
+
+  const scrolled = new Screen(tty);
+
+  try {
+    await instance.waitUntilRenderFlush();
+    reportCursor(tty, keys, tty.rows - 1);
+    scrolled.write('\n'.repeat(tty.rows - 1) + tty.output);
+
+    const row = Array.from({ length: tty.rows }, (_, i) => i).find(
+      (i) => scrolled.linkAt(0, i) === docs,
+    );
+
+    assert.ok(row !== undefined && row > 4);
+    scrolled.write('\u001b[24;1H\n\n\n\n');
+    assert.equal(scrolled.linkAt(0, row - 4), docs);
+    tty.output = '';
+    keys.emit('data', '\u000c');
+    keys.emit('data', '\u001b[0n');
+    await instance.waitUntilRenderFlush();
+    // tmux ignores a second entry while already on the alternate screen.
+    const [before, after] = tty.output.split('\u001b[?1049l\u001b[?1049h');
+    scrolled.write(before!);
+    const display = after === undefined ? scrolled : new Screen(tty);
+
+    if (after !== undefined) display.write(after);
+
+    assert.equal(display.linkAt(0, row - 4), undefined);
+    assert.equal(display.linkAt(0, row), docs);
+  } finally {
+    instance.unmount();
+  }
+});
+
+test('Ctrl+L restores the compact screen-reader frame at the top after the cursor moves below it', async () => {
+  const { tty, screen, keys, stdout, instance } = renderWithLink({
+    isScreenReaderEnabled: true,
+  });
+
+  try {
+    await instance.waitUntilRenderFlush();
+    assert.equal(screen.linkAt(0, 2), docs);
+    reportCursor(tty, keys, 0);
+    stdout.write(`\u001b[1;80H${link('^', docs + '/stray')}\u001b[24;1H`);
+    assert.equal(screen.linkAt(79, 0), docs + '/stray');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    keys.emit('data', '\u000c');
+    vi.advanceTimersByTime(100);
+    await instance.waitUntilRenderFlush();
+    assert.equal(screen.linkAt(79, 0), undefined);
+    assert.equal(screen.linkAt(0, 2), docs);
+  } finally {
+    instance.unmount();
+  }
+});
+
 test('a link Ink draws is found at its cells, and a redraw that moves it leaves no link behind', async () => {
-  const tty = new Tty(40, 6);
-  const screen = new Screen(tty);
+  const { screen, options } = terminal(40, 6);
 
   const frame = (row: number) =>
     createElement(
@@ -56,24 +370,17 @@ test('a link Ink draws is found at its cells, and a redraw that moves it leaves 
       ),
     );
 
-  const instance = render(frame(1), {
-    stdout: recorded(tty as unknown as NodeJS.WriteStream, screen),
-    stdin: new Keys() as unknown as NodeJS.ReadStream,
-    interactive: true,
-    alternateScreen: true,
-    exitOnCtrlC: false,
-    patchConsole: false,
-  });
+  const instance = render(frame(1), options);
 
   try {
-    await until('the first link', () => screen.linkAt(8, 2) === docs);
+    await instance.waitUntilRenderFlush();
     // `see ` starts at column 4, so the link fills columns 8 to 11
     assert.equal(screen.linkAt(7, 2), undefined);
     assert.equal(screen.linkAt(8, 2), docs);
     assert.equal(screen.linkAt(11, 2), docs);
     assert.equal(screen.linkAt(12, 2), undefined);
     instance.rerender(frame(3));
-    await until('the moved link', () => screen.linkAt(8, 4) === docs);
+    await instance.waitUntilRenderFlush();
     assert.equal(screen.linkAt(8, 4), docs);
     assert.equal(screen.linkAt(8, 2), undefined);
   } finally {
@@ -112,7 +419,7 @@ test('repeated graphemes reuse their widths across writes and resize', () => {
     assert.equal(screen.linkAt(11, 0), undefined);
   }
 
-  // string-width segments each grapheme; Screen's own calls receive the whole run.
+  // string-width segments each grapheme. Screen's own calls receive the whole run.
   for (const grapheme of graphemes)
     assert.equal(
       segmentation.mock.calls.filter((call) => call[0] === grapheme).length,
@@ -222,6 +529,15 @@ test('only http, https, vscode and image file links open, since open would launc
 
 const hand = '\u001b]22;pointer\u0007';
 const arrow = '\u001b]22;default\u0007';
+
+test('a synchronized redraw that removes a hovered link changes the pointer when the frame ends', () => {
+  const screen = new Screen({ columns: 20, rows: 2 });
+  screen.write(link('AB', docs));
+  assert.equal(screen.point(0, 0), hand);
+  assert.equal(screen.write('\u001b[?2026h\u001b[H\u001b[J'), '');
+  assert.equal(screen.write('plain'), '');
+  assert.equal(screen.write('\u001b[?2026l'), arrow);
+});
 
 test('styles preserve link cells and pointer positions', () => {
   const screen = new Screen({ columns: 20, rows: 2 });

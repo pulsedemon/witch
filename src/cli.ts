@@ -62,7 +62,7 @@ Agent control (use the prefix supplied in the current Witch context):
   --outgoing <file>   carry the outgoing patch into --review
   --expanded-base <sha> bind expanded feedback verification to the screened base
   --repair-head <sha> bind a repair or base-merge review to the screened commit
-  --repair-context <file>  supply screened merge and correction comparisons
+  --repair-digest <sha256>  bind the screened first-parent remerge log
   --declined <file>   carry earlier declined findings and reasons into --review
   --peers             list this project's sessions and reservations
   --claim <ref>       claim ${referenceFormats}

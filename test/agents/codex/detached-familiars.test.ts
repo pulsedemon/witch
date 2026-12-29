@@ -158,15 +158,15 @@ test('a detached registration is refused by a session with no owner for it', asy
   }
 });
 
-test("a command that only launched owned familiars is no unowned background work, and the open turn's other commands still are", async () => {
+test('only the owned familiar launch stops blocking a switch after admission', async () => {
   const f = await carried();
 
   try {
-    assert.equal(f.session.unownedBackgroundActive!(), true);
+    assert.equal(f.session.switchBlocked, true);
     f.verify();
     await f.register();
     assert.equal(f.session.backgroundActive, true);
-    assert.equal(f.session.unownedBackgroundActive!(), false);
+    assert.equal(f.session.switchBlocked, false);
 
     await f.emit({
       method: 'item/started',
@@ -174,13 +174,13 @@ test("a command that only launched owned familiars is no unowned background work
     });
 
     await f.received((e) => e.type === 'tool' && e.id === 'foreground');
-    assert.equal(f.session.unownedBackgroundActive!(), true);
+    assert.equal(f.session.switchBlocked, true);
   } finally {
     await f.session.close();
   }
 });
 
-test('a command that launches an owned familiar beside other work stays unowned background work', async () => {
+test('a command that launches an owned familiar beside other work still blocks a switch', async () => {
   const f = await carried(
     true,
     'witch --familiar-detach --familiar-claude review --report-file /scratch/report & pnpm build',
@@ -190,7 +190,7 @@ test('a command that launches an owned familiar beside other work stays unowned 
     f.verify();
     await f.register();
     assert.equal(f.owned.length, 1);
-    assert.equal(f.session.unownedBackgroundActive!(), true);
+    assert.equal(f.session.switchBlocked, true);
   } finally {
     await f.session.close();
   }

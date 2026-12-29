@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { link, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
@@ -379,6 +380,7 @@ test.for([
     reason: /verification found unresolved or new blockers/,
     finding:
       /1\. plan\.md: missing a required section[^]*Verification for blocker 1: the required section is still missing/,
+    loopEnd: true,
   },
   {
     name: 'a fix creates a regression on an unchanged line',
@@ -395,6 +397,7 @@ test.for([
     },
     reason: /verification found unresolved or new blockers/,
     finding: /plan\.md:12: line 12 reads the wrong section after the edit/,
+    loopEnd: true,
   },
   {
     name: 'a verifier omits a discovery blocker',
@@ -403,10 +406,11 @@ test.for([
     reason:
       /did not report verification: expected one verdict for each blocker from 1 to 1/,
     finding: /plan\.md: missing a required section/,
+    loopEnd: false,
   },
 ])(
   'a requested review stops when $name',
-  async ({ edited, verification, reason, finding }, t) => {
+  async ({ edited, verification, reason, finding, loopEnd }, t) => {
     const { h, gate } = await requesting(t, 'plan.md');
 
     h.state.outcome = (round, { runtime }) =>
@@ -436,11 +440,23 @@ test.for([
     assert.equal((await h.lines())[11], 'line 12');
     assert.match(reported(h), reason);
     assert.match(reported(h), finding);
+    const { prompt } = followUps(h)[0]!;
+    // the reviewers' text stays in the untrusted report
+    assert.doesNotMatch(prompt, /missing a required section|line 12 reads/);
 
-    assert.doesNotMatch(
-      followUps(h)[0]!.prompt,
-      /SHA-256|missing a required section|line 12 reads/,
-    );
+    // a stop on verification's blockers ends the loop with what verification read. a stop for another reason authorizes no push
+    if (loopEnd) {
+      assert.match(
+        prompt,
+        /\n\nThis \/review stopped on blockers, so Witch ends the review loop here\. /,
+      );
+
+      assert.deepEqual(reviewedDigests(prompt, 'checkout'), {
+        'plan.md': createHash('sha256')
+          .update(await readFile(join(h.cwd, 'plan.md')))
+          .digest('hex'),
+      });
+    } else assert.doesNotMatch(prompt, /SHA-256|ends the review loop/);
 
     assert.equal(h.notice('Review finished'), undefined);
   },

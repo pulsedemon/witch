@@ -7,6 +7,7 @@ import {
   addFamiliar,
   admitFamiliar,
   admitted,
+  blocksSwitch,
   boundMarker,
   carriesOnly,
   checkReporting,
@@ -80,6 +81,22 @@ export class ClaudeCommands {
   private readonly entries = new Map<string, Command>();
   /** the Bash calls whose command does nothing but launch a familiar, by tool use id. */
   private readonly launches = new Set<string>();
+  switching?: (id: string, startedAt: number) => boolean;
+
+  /** a command that only launched familiars Witch owns leaves them running past the switch. */
+  get blocksSwitch(): boolean {
+    return [...this.entries.values()].some(
+      (entry) =>
+        entry.background &&
+        entry.status === 'running' &&
+        !(
+          this.carries(entry) &&
+          entry.familiars.every(({ familiar }) => familiar?.owner)
+        ) &&
+        entry.familiars.some(blocksSwitch),
+    );
+  }
+
   private stopped = false;
   private closing = false;
   private finalizing?: ReturnType<typeof pendingFamiliarVerifications>;
@@ -130,7 +147,7 @@ export class ClaudeCommands {
 
     if (message.type !== 'system') return;
 
-    // after stop only task records apply, to the ended plan reviews stop keeps
+    // buffered exits still settle switching brews and can overturn a plan review
     if (
       this.stopped &&
       message.subtype !== 'task_updated' &&
@@ -547,18 +564,42 @@ export class ClaudeCommands {
     return respondFamiliar(this.entries.values(), id, response);
   }
 
-  async close(): Promise<void> {
+  /** `queryOpen` is false once an interrupt closed the query, which then rejects every stop request. */
+  async close(queryOpen = true): Promise<void> {
     this.closing = true;
+    const requested = new Set<Command>();
+    const results: PromiseSettledResult<void>[] = [];
 
-    const results = await Promise.allSettled(
-      [...this.entries.values()]
-        .filter(
-          (entry) =>
-            running(entry) &&
-            admitted(entry.familiars).some(({ owner }) => !owner?.released),
-        )
-        .map((entry) => this.query.stopTask(entry.id)),
-    );
+    // a brew first listed while the stop requests are pending needs its own
+    while (queryOpen) {
+      const next = [...this.entries.values()].filter(
+        (entry) =>
+          !requested.has(entry) &&
+          running(entry) &&
+          (admitted(entry.familiars).some(({ owner }) => !owner?.released) ||
+            this.switching?.(entry.id, entry.startedAt)),
+      );
+
+      if (!next.length) break;
+
+      for (const entry of next) requested.add(entry);
+
+      results.push(
+        ...(await Promise.allSettled(
+          next.map(async (entry) => {
+            // a brew that ends while its stop is pending leaves tracking, but its stop failure is still the switch's
+            const switching = this.switching?.(entry.id, entry.startedAt);
+
+            try {
+              await this.query.stopTask(entry.id);
+            } catch (error) {
+              // switching brews without a native exit get an unconfirmed row
+              if (!switching) throw error;
+            }
+          }),
+        )),
+      );
+    }
 
     await this.stop();
 
@@ -580,7 +621,19 @@ export class ClaudeCommands {
       ),
     );
 
-    for (const entry of this.entries.values()) this.end(entry, 'stopped');
+    for (const entry of this.entries.values()) {
+      // a switch keeps running reviewers for an exit record that can still verify a receipt
+      const reviewing =
+        !!this.switching &&
+        entry.status === 'running' &&
+        admitted(entry.familiars).some(({ planReview }) => planReview);
+
+      if (reviewing || this.switching?.(entry.id, entry.startedAt)) {
+        clearTimeout(entry.exitWait?.timer);
+        clearTimeout(entry.unlisted);
+        reviews.add(entry);
+      } else this.end(entry, 'stopped');
+    }
 
     // an ended plan review stays until the stream closes, since a buffered record can still contradict its exit
     for (const [id, entry] of this.entries)
@@ -589,8 +642,19 @@ export class ClaudeCommands {
     return this.finalizing?.done;
   }
 
+  /** once the native stream has closed, no exit record can arrive for the reviewers stop kept. */
+  async streamClosed(): Promise<void> {
+    for (const entry of this.entries.values())
+      for (const familiar of admitted(entry.familiars))
+        if (familiar.planReview) familiar.end('stopped');
+
+    await pendingFamiliarVerifications(this.entries.values())?.done;
+  }
+
   failPendingVerifications(): void {
     void this.stop();
     this.finalizing?.fail();
+    // a buffered zero exit after stop starts a receipt read the earlier snapshot lacks
+    pendingFamiliarVerifications(this.entries.values())?.fail();
   }
 }

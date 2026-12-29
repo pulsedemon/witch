@@ -1,67 +1,112 @@
 import { errorMessage } from '../../errors.js';
-import { configDigest, deleteDirectBranch } from './branch-deletion.js';
 import {
-  fetchRemote,
-  hasBranchConfig,
-  isFetchRefConflict,
-  refHead,
-  symbolicTarget,
-} from './checkout-git.js';
+  configDigest,
+  deleteDirectBranch,
+  holdMissingBranch,
+  siblingPresent,
+} from './branch-deletion.js';
+import { branchInOperation, worktreeNames } from './branch-operations.js';
+import { hasBranchConfig } from './branch-refs.js';
+import { fetchRemote, isFetchRefConflict } from './checkout-git.js';
 import type { Git } from './checkout-git.js';
-import { failing, goneUpstreams, pruneChecks } from './head-retention.js';
+import { goneUpstreams, pruneChecks } from './head-retention.js';
 import type { headRetention } from './head-retention.js';
-import type { MergeCleanup } from './merged.js';
+import { failing } from './merged-leftovers.js';
 import type { PullRequest } from './pull-requests.js';
+import type { MergeCleanup } from './merged.js';
+
+function noteDeletion(progress: MergeCleanup, name: string) {
+  if (!progress.deleted!.includes(name)) progress.deleted!.push(name);
+}
+
+const recreated = (name: string) =>
+  `branch ${name} was recreated, so config cleanup skipped it`;
+
+function finishPruning(progress: MergeCleanup, skipped?: string) {
+  if (skipped) progress.failures!.push(skipped);
+
+  progress.pruned!.push(progress.pruning!.name);
+  delete progress.pruning;
+}
 
 export async function reconcilePruning(
   git: Git,
   progress: MergeCleanup,
-  signal?: AbortSignal,
+  phase: 'interrupt' | 'resume',
 ): Promise<void> {
   if (!progress.pruning) return;
 
-  const { name, head, retained } = progress.pruning;
-  const symbolic = await symbolicTarget(git, name);
-  const current = await refHead(git, name);
+  const { name } = progress.pruning;
 
-  // the loop records a fresh checkpoint once the branch passes its checks again
-  if (!symbolic && current === head) return void delete progress.pruning;
-
-  if (!symbolic && !current)
-    return recordPruned(git, progress, name, retained, signal);
-
-  progress.failures!.push(
-    `branch ${name} stayed: ${symbolic ? 'it is a symbolic ref' : 'its last commit changed'}`,
-  );
-
-  progress.pruned!.push(name);
-  delete progress.pruning;
+  // Git may have committed before the interruption, even if the same tip is back.
+  if (await siblingPresent(git, name)) {
+    finishPruning(
+      progress,
+      progress.deleted!.includes(name)
+        ? recreated(name)
+        : `branch ${name} exists after interruption, so pruning skipped it`,
+    );
+  } else if (phase === 'resume') await recordPruned(git, progress);
+  // leave the ref lock wait out of the interruption deadline
+  else noteDeletion(progress, name);
 }
 
-async function recordPruned(
+export async function recordPruned(
   git: Git,
   progress: MergeCleanup,
-  name: string,
-  retained: boolean,
-  signal?: AbortSignal,
 ): Promise<void> {
-  if (!progress.deleted!.includes(name)) progress.deleted!.push(name);
+  const { name, retained } = progress.pruning!;
+  let settled = false;
+  let skipped: string | undefined;
+  noteDeletion(progress, name);
 
   try {
     if (await hasBranchConfig(git, name))
-      await git('config', '--remove-section', `branch.${name}`);
-  } catch (error) {
-    if (error === signal?.reason) throw error;
+      await holdMissingBranch(
+        git,
+        name,
+        async (common) => {
+          if (await siblingPresent(git, name)) skipped = recreated(name);
+          else if (
+            (await branchInOperation(common, name)) ||
+            (await worktreeNames(git, `refs/heads/${name}`)) ||
+            (await branchInOperation(common, name))
+          )
+            skipped = `a worktree holds branch ${name}, so its config stayed`;
+          else await git('config', '--remove-section', `branch.${name}`);
 
-    if (retained)
-      progress.failures!.push(
-        `config section branch.${name} stayed: ${errorMessage(error).trim()}`,
+          settled = true;
+        },
+        (directory, error) => {
+          progress.failures!.push(
+            `could not remove temporary Git directory ${directory}: ${errorMessage(error).trim()}`,
+          );
+        },
       );
-    else progress.configured!.push(`branch.${name}`);
+  } catch (error) {
+    git.signal?.throwIfAborted();
+
+    if (settled)
+      progress.failures!.push(
+        `could not confirm release of the ref lock for ${name}: ${errorMessage(error).trim()}`,
+      );
+    else {
+      const present = await siblingPresent(git, name).catch(() => {
+        git.signal?.throwIfAborted();
+
+        return false;
+      });
+
+      if (present) skipped = recreated(name);
+      else if (retained)
+        progress.failures!.push(
+          `config section branch.${name} stayed: ${errorMessage(error).trim()}`,
+        );
+      else progress.configured!.push(`branch.${name}`);
+    }
   }
 
-  progress.pruned!.push(name);
-  delete progress.pruning;
+  finishPruning(progress, skipped);
 }
 
 const mergedBranches = async (
@@ -103,7 +148,6 @@ export async function pruneMerged(
   progress.configured ??= [];
   const failures = (progress.failures ??= []);
   const pruned = (progress.pruned ??= []);
-  await reconcilePruning(git, progress, signal);
   const detached = !!progress.detached;
   const base = { branch: request.base, head: progress.pull!.head!, detached };
 
@@ -180,7 +224,7 @@ export async function pruneMerged(
 
       // another process can delete the ref after an abort
       const prepared = () =>
-        void (progress.pruning = { name, head, retained: retaining });
+        void (progress.pruning = { name, retained: retaining });
 
       const options = { ...checks, base };
       const kept = await deleteDirectBranch(git, name, head, options, prepared);
@@ -189,11 +233,13 @@ export async function pruneMerged(
     } catch (error) {
       if (error === signal?.reason) throw error;
 
-      const current = await refHead(git, name).catch((lookup: unknown) => {
-        if (lookup === signal?.reason) throw lookup;
+      const current = await siblingPresent(git, name).catch(
+        (lookup: unknown) => {
+          if (lookup === signal?.reason) throw lookup;
 
-        return head;
-      });
+          return true;
+        },
+      );
 
       // a prepared deletion can commit and still fail, as when git times out afterwards
       if (current || !progress.pruning) {
@@ -208,6 +254,6 @@ export async function pruneMerged(
       }
     }
 
-    await recordPruned(git, progress, name, retaining, signal);
+    await recordPruned(git, progress);
   }
 }

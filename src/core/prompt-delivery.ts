@@ -164,6 +164,7 @@ export class PromptDelivery {
       () => this.continuing,
     );
 
+    turns.reviewAdmission = this.admission;
     this.requestReview = this.admission.request;
     this.typedReview = this.admission.typed;
 
@@ -532,6 +533,7 @@ export class PromptDelivery {
         result.settled,
         result.blockers,
         repair,
+        continuation.verifiedStop,
       );
 
       if (limit) continuation.limit = true;
@@ -644,7 +646,12 @@ export class PromptDelivery {
       attempt = await this.turns.continueReview(continuation, {
         checkTip:
           check &&
-          (() => this.reviewPreflights.run(id, check, this.openConversation)),
+          ((recovery) =>
+            this.reviewPreflights.run(
+              id,
+              (signal) => check(signal, recovery),
+              this.openConversation,
+            )),
         pending: () => !continuation.typed && !!this.host.reviews.requested,
         inputWaiting: () => {
           const { queue, skills } = this.host.snapshot();
@@ -914,12 +921,14 @@ export class PromptDelivery {
     if (composer && record) delete record.draft;
 
     this.saveQueue();
-
     // a steer can wait on the agent, so each prompt steers or queues only after those sent before it
+    const generation = this.link.session?.steerGeneration;
+
     const admitted = this.admitting
       .then(async () => {
         const steered =
           !reserved &&
+          this.link.session?.steerGeneration === generation &&
           !waitsBehind(
             this.host.snapshot().queue,
             this.host.snapshot().skills,
@@ -1409,6 +1418,8 @@ export class PromptDelivery {
   steerQueued(): Promise<void> {
     if (this.reviewTurns.prompting) return Promise.resolve();
 
+    const generation = this.link.session?.steerGeneration;
+
     const steering = this.admitting.then(async () => {
       if (
         this.deliveryHeld ||
@@ -1431,6 +1442,8 @@ export class PromptDelivery {
         followers,
         this.host.snapshot().skills,
         async () => {
+          if (this.link.session?.steerGeneration !== generation) return false;
+
           const follower = taken[next++]!;
 
           if (!(await this.foreground.steer(follower))) return false;

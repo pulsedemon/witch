@@ -21,7 +21,6 @@ import { tryOpenLocked } from '../../persistence/lock.js';
 import { unlessGone } from '../../persistence/json.js';
 import { trackRestartChild } from '../../restart-children.js';
 import { quote } from '../../shell.js';
-import { escapeRegExp } from '../../regexp.js';
 import { configEnv, gitEnv, parseStatus, statusArgs } from './repository.js';
 import type { Repository, Run } from './repository.js';
 import { branchInOperation, worktreeNames } from './branch-operations.js';
@@ -29,6 +28,7 @@ import { checkoutFiles } from './checkout-recovery.js';
 import type { BaseTracking } from './head-retention.js';
 import { holdIndex } from './lock-guard.js';
 import { runCommand } from './command.js';
+import { transactRefs } from './ref-transaction.js';
 
 /** a password prompt would draw over the TUI, and nothing could answer it. */
 export const gitIn = (
@@ -312,7 +312,11 @@ async function ignoreHookExit(git: Git, hook: Promise<string>) {
   }
 }
 
-const gitPath = (git: Git, name: string) =>
+export function commonDirectory(git: Git) {
+  return git('rev-parse', '--path-format=absolute', '--git-common-dir');
+}
+
+export const gitPath = (git: Git, name: string) =>
   git('rev-parse', '--path-format=absolute', '--git-path', name);
 
 async function clearToMerge(git: Git, installing: boolean) {
@@ -326,14 +330,16 @@ async function clearToMerge(git: Git, installing: boolean) {
 
 export async function pendingMerge(git: Git) {
   git.signal?.throwIfAborted();
-  const merge = await gitPath(git, 'MERGE_HEAD');
 
-  if (
-    await stat(merge).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== 'ENOENT') throw error;
-    })
-  )
-    return 'MERGE_HEAD';
+  for (const name of [
+    'MERGE_HEAD',
+    'REVERT_HEAD',
+    'sequencer',
+    'rebase-merge',
+    'rebase-apply',
+  ]) {
+    if (await unlessGone(stat(await gitPath(git, name)))) return name;
+  }
 
   try {
     await git('show-ref', '--exists', 'CHERRY_PICK_HEAD');
@@ -349,15 +355,34 @@ function quoted(value: string) {
   return '"' + value.replace(/["\\]/g, '\\$&').replaceAll('\n', '\\n') + '"';
 }
 
-function silentHooks(entries: string[]) {
+/** a bare key enables group sharing, while an explicit empty value uses the umask. */
+export async function sharedRepositorySetting(git: Git) {
+  const settings = await unlessExit1(
+    git('config', '--null', '--get-regexp', '^core\\.sharedrepository$'),
+    '',
+  );
+
+  const last = settings.split('\0').at(-2);
+
+  if (!last) return '';
+
+  const newline = last.indexOf('\n');
+
+  return newline < 0
+    ? 'sharedRepository\n'
+    : `sharedRepository = ${quoted(last.slice(newline + 1))}\n`;
+}
+
+/** the keys of `config --null --list --show-scope` entries, which alternate scope and `key\nvalue`. */
+const listedKeys = (entries: string[]) =>
+  entries.filter((_, i) => i % 2).map((entry) => entry.split('\n', 1)[0]!);
+
+export function silentHooks(keys: string[]) {
   const hooks = new Set<string>();
 
-  for (let i = 1; i < entries.length; i += 2) {
-    const key = entries[i]!.split('\n', 1)[0]!;
-
+  for (const key of keys)
     if (key.startsWith('hook.') && key.endsWith('.event'))
       hooks.add(key.replace(/\.event$/, '.enabled'));
-  }
 
   // Git splits --config-env at the last equals sign, so a hook name can itself contain one.
   return [...hooks].map((key) => `--config-env=${key}=GIT_TERMINAL_PROMPT`);
@@ -526,12 +551,7 @@ async function checkoutSettings(
   const override = join(directory, 'overrides');
   await writeFile(join(directory, 'config'), local.join(''), { mode: 0o600 });
   await writeFile(override, command.join(''), { mode: 0o600 });
-
-  const common = await git(
-    'rev-parse',
-    '--path-format=absolute',
-    '--git-common-dir',
-  );
+  const common = await commonDirectory(git);
 
   const quiet = [
     '-c',
@@ -542,7 +562,7 @@ async function checkoutSettings(
     'core.fsmonitor=false',
   ];
 
-  const disabled = silentHooks(entries);
+  const disabled = silentHooks(listedKeys(entries));
 
   const options = [
     '-c',
@@ -688,14 +708,21 @@ esac
 
 export class CheckoutBusy extends Error {}
 
-function refBusy(code: unknown, stderr: unknown) {
-  return (
-    code === 128 &&
-    typeof stderr === 'string' &&
-    /^fatal: prepare: (?:cannot lock references$|cannot lock ref .*\.lock': File exists\.$)/m.test(
+/** Git's prepare failure for a ref lock another writer holds. the quoted lock path can hold a newline. */
+export function refBusy(code: unknown, stderr: unknown) {
+  if (code !== 128 || typeof stderr !== 'string') return false;
+
+  // a preparing hook can report its own files-backend error before reftable fails
+  if (/(?:^|\n)fatal: prepare: cannot lock references\n?$/.test(stderr))
+    return true;
+
+  // the path itself can contain a quoted lock error, so read the errno after the last delimiter
+  const failure =
+    /^fatal: prepare: (?:cannot lock ref [^]*|Unable to create '[^]*\/packed-refs)\.lock': ([^\n]*)/m.exec(
       stderr,
-    )
-  );
+    );
+
+  return failure?.[1] === 'File exists.';
 }
 
 /** a switch writes files before taking HEAD.lock. hold index.lock too, including through rollback. */
@@ -941,7 +968,6 @@ async function advanceCheckout(
 
 type BuildGuard = NonNullable<Parameters<Run>[2]['checkout']>;
 
-/** the guard inherits Git's input. EOF aborts the transaction only after the last build member exits. */
 /** a null code means the guard closed its report without a result, as when it died before running Git. */
 function guardFailure(code: number | null, diagnostic: string) {
   const outcome = code === null ? 'ended without a result' : `exited ${code}`;
@@ -949,6 +975,7 @@ function guardFailure(code: number | null, diagnostic: string) {
   return `Git checkout guard ${outcome}: ${diagnostic.trim()}`;
 }
 
+/** the guard inherits Git's input. EOF aborts the transaction only after the last build member exits. */
 export async function guardBuild(
   git: Git,
   base: string,
@@ -961,7 +988,7 @@ export async function guardBuild(
   const { env, entries } = await effectiveConfig(git);
 
   const args = [
-    ...silentHooks(entries),
+    ...silentHooks(listedKeys(entries)),
     '-c',
     'core.hooksPath=/dev/null',
     'update-ref',
@@ -1155,9 +1182,13 @@ export const isAncestor = (git: GitRead, ancestor: string, commit: string) =>
   );
 
 /** the ref a symbolic branch points at, even one that doesn't exist yet, or nothing for an ordinary branch. */
-export const symbolicTarget = (git: Git, branch: string) =>
+export const symbolicTarget = (
+  git: Git,
+  branch: string,
+  ...options: string[]
+) =>
   unlessExit1<string | undefined>(
-    git('symbolic-ref', '--quiet', `refs/heads/${branch}`),
+    git(...options, 'symbolic-ref', '--quiet', `refs/heads/${branch}`),
     undefined,
   );
 
@@ -1377,11 +1408,7 @@ export async function refHead(
 }
 
 export async function branchHeld(git: Git, branch: string): Promise<boolean> {
-  const common = await git(
-    'rev-parse',
-    '--path-format=absolute',
-    '--git-common-dir',
-  );
+  const common = await commonDirectory(git);
 
   if (await branchInOperation(common, branch)) return true;
 
@@ -1412,79 +1439,9 @@ export async function branchPresent(
   );
 }
 
-/** Git holds the ref locks during approval. reftable can release them one stack at a time during commit. */
-export async function transactRefs(
-  git: Git,
-  commands: string[],
-  approve: () => Promise<boolean>,
-  options?: { message?: string; args?: string[]; timeout?: number },
-): Promise<boolean> {
-  let approved = false;
-
-  await runCommand(
-    'git',
-    [
-      ...(options?.args ?? []),
-      'update-ref',
-      ...(options?.message ? ['-m', options.message] : []),
-      '--stdin',
-    ],
-    {
-      cwd: git.cwd,
-      timeout: options?.timeout ?? 60_000,
-      env: {
-        ...process.env,
-        ...(options?.args && {
-          LC_ALL: 'C',
-          WITCH_GIT_PARAMETERS: process.env.GIT_CONFIG_PARAMETERS,
-        }),
-        GIT_TERMINAL_PROMPT: '0',
-      },
-      killSignal: 'SIGTERM',
-      signal: git.signal,
-    },
-    async (stdin, stdout) => {
-      const lines = createInterface({ input: stdout });
-      let action: 'commit' | 'abort' | undefined;
-
-      try {
-        stdin.write(['start', ...commands, 'prepare', ''].join('\n'));
-
-        for await (const line of lines) {
-          if (action && line === `${action}: ok`) return;
-
-          if (line !== 'prepare: ok' || action) continue;
-
-          approved = await approve();
-          action = approved ? 'commit' : 'abort';
-          stdin.write(`${action}\n`);
-        }
-
-        throw new Error('Git did not confirm the ref transaction');
-      } finally {
-        lines.close();
-      }
-    },
-  );
-
-  return approved;
-}
-
 export function checkObjectId(commit: string) {
   if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(commit))
     throw new Error('the branch tip was not a Git object ID');
-}
-
-export async function hasBranchConfig(
-  git: Git,
-  branch: string,
-): Promise<boolean> {
-  const section = `^branch\\.${escapeRegExp(branch)}\\.[^.]+$`;
-
-  return unlessExit1(
-    git('config', '--get-regexp', section).then(() => true),
-    false,
-  );
 }
 
 export function reconcilePull(progress: CheckoutProgress, head: string): void {

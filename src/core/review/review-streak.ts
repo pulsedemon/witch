@@ -1,7 +1,7 @@
 import { EarlierRequests, type EarlierRequest } from './earlier-requests.js';
 import { branchPrefix, type RequestBinding } from './request-binding.js';
 
-/** consecutive blocker stops of one change before Witch ends the review loop with a push. */
+/** consecutive blocker stops of one change before Witch ends the review loop with a push. outside a repair, a stop recorded as `verified` ends it at once. */
 export const stopLimit = 3;
 
 /** a blocker stop that left no fewer blockers than the stop before it in the same count. */
@@ -22,15 +22,15 @@ class Stops<Key> {
   private stops = 0;
   private blockers = 0;
 
-  /** `blockers` is the stop's blocker count, or 0 for a settled review. */
-  record(key: Key, blockers: number): StreakEnd {
+  /** `blockers` is the stop's blocker count, or 0 for a settled review. a `verified` stop reaches the limit whatever its count. */
+  record(key: Key, blockers: number, verified: boolean): StreakEnd {
     if (key !== this.key) this.reset();
 
     const previous = this.blockers;
     this.key = key;
     this.stops = blockers ? this.stops + 1 : 0;
     this.blockers = blockers;
-    const limit = this.stops >= stopLimit;
+    const limit = this.stops >= (verified ? 1 : stopLimit);
 
     if (limit) this.reset();
 
@@ -62,19 +62,21 @@ export class ReviewStreak {
       : undefined;
   }
 
-  /** records a review's end, with `blockers` counted at a blocker stop and 0 for a settled review, which starts the count over. a review in a feedback batch or of a blocked-merge repair passes no `binding`, since a batch ends an unsettled review its own way and that repair pushes only its merges, and a stop for any other reason leaves the counts as they were. a repair never stalls, since its turns push only the repair and can neither redesign the change nor split it. */
+  /** records a review's end, with `blockers` counted at a blocker stop and 0 for a settled review, which starts the count over. a review in a feedback batch or of a blocked-merge repair passes no `binding`, since a batch ends an unsettled review its own way and that repair pushes only its merges, and a stop for any other reason leaves the counts as they were. a repair never stalls, since its turns push only the repair and can neither redesign the change nor split it. `verified` marks a blocker stop after verification outside a repair review, which reaches the limit at once: another request would review that stop's fixes as new text, and ending the loop at a later stop would leave that stop's fixes just as unreviewed. any other stop counts toward `stopLimit`, as every stop of a repair does. */
   record(
     binding: RequestBinding | false | undefined,
     settled: boolean,
     blockers: number,
     repair?: object,
+    verified = false,
   ): StreakEnd {
     if (!binding || (!settled && !blockers)) return { limit: false };
 
-    if (repair) return { limit: this.repairs.record(repair, blockers).limit };
+    if (repair)
+      return { limit: this.repairs.record(repair, blockers, false).limit };
 
     const key = ordinaryKey(binding);
-    const end = this.ordinary.record(key, blockers);
+    const end = this.ordinary.record(key, blockers, verified);
 
     if (blockers && !end.limit) this.earlierRequests.keep(key);
     else this.earlierRequests.clear();

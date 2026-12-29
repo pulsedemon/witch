@@ -172,6 +172,39 @@ test('a continuation that loses dispatch permission during context setup stays u
   }
 });
 
+test('the initial prompt check runs after context injection and preserves placement', async () => {
+  const writes: string[] = [];
+
+  const f = await fixture(undefined, {
+    onClient({ method }) {
+      if (method === 'thread/inject_items' || method === 'turn/start')
+        writes.push(method);
+    },
+  });
+
+  try {
+    const result = await f.session.send('Repair', {
+      context: 'Prior work',
+      canStart: async () => {
+        writes.push('placement');
+
+        return true;
+      },
+      beforeInput: async () => {
+        writes.push('check');
+
+        return false;
+      },
+    });
+
+    assert.deepEqual(writes, ['placement', 'thread/inject_items', 'check']);
+    assert.equal(result.status, 'interrupted');
+    assert.equal(result.inputUnsent, true);
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
 async function turnReports(cwd: string): Promise<string[]> {
   const { params } = JSON.parse(
     await readFile(join(cwd, 'prompt.json'), 'utf8'),

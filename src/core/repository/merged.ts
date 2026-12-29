@@ -1,4 +1,3 @@
-import { basename } from 'node:path';
 import { errorMessage } from '../../errors.js';
 import type { Memory } from '../../memory/memory.js';
 import { within } from '../../paths.js';
@@ -10,16 +9,22 @@ import {
   ownerRow,
 } from './branch-operations.js';
 import {
+  branchExists,
+  branchTarget,
+  branchTip,
+  hasBranchConfig,
+  headGit,
+} from './branch-refs.js';
+import {
   advanceBase,
   branchHeld,
-  branchPresent,
   changed,
   commitAt,
+  commonDirectory,
   configValue,
   fastForward,
   fetchRemote,
   gitIn,
-  hasBranchConfig,
   isFetchRefConflict,
   lockCheckout,
   read,
@@ -56,12 +61,11 @@ import {
   remoteChanged,
   sharedHeadProblem,
   RetryHeadLookup,
-  failing,
   waitForHeadDeletion,
 } from './head-retention.js';
 import { trackingStamp } from './tracking-stamp.js';
 import type { BaseTracking, HeadBinding, HeadCheck } from './head-retention.js';
-import { removePlans } from './merged-plans.js';
+import { failing, list, removeLeftovers } from './merged-leftovers.js';
 import { pruneMerged, reconcilePruning } from './merged-pruning.js';
 import type { PlanRemoval } from './merged-plans.js';
 import { arrived, atSwitch, resumable, resumeCheck } from './merged-switch.js';
@@ -98,7 +102,7 @@ export interface MergeCleanup {
   configured?: string[];
   failures?: string[];
   pruned?: string[];
-  pruning?: { name: string; head: string; retained: boolean };
+  pruning?: { name: string; retained: boolean };
   result?: { text: string; cleaned: boolean };
   install?: InstallProgress;
   /** cleanup could not verify its progress, so resuming could repeat a step. */
@@ -293,11 +297,6 @@ export async function peerTurnIn(
   return undefined;
 }
 
-const list = (items: string[]) =>
-  items.length > 1
-    ? `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`
-    : items[0]!;
-
 /** switches off the merged branch before pruning. a resumed cleanup pulls and prunes only at that switch. */
 export async function cleanUpMerge(
   cwd: string,
@@ -351,7 +350,7 @@ export async function cleanUpMerge(
   try {
     const stopped = stopping(pullRequest, signal);
 
-    if (await symbolicTarget(git, pullRequest.branch).catch(stopped))
+    if (await branchTarget(git, pullRequest.branch).catch(stopped))
       return keepBranch(
         pullRequest,
         `${pullRequest.branch} is a symbolic ref`,
@@ -359,7 +358,7 @@ export async function cleanUpMerge(
       );
 
     if (progress.upstreamChanged && !progress.deleted) {
-      if (await branchPresent(git, pullRequest.branch).catch(stopped))
+      if (await branchExists(git, pullRequest.branch).catch(stopped))
         return keepBranch(pullRequest, 'its upstream changed');
 
       progress.deleted = [];
@@ -406,7 +405,6 @@ export async function cleanUpMerge(
         gitIn(cwd, reconcile),
         pullRequest,
         progress,
-        reconcile,
       ).catch(() => (progress.unconfirmed = true));
     }
 
@@ -447,7 +445,8 @@ async function headRemote(
   const { signal } = git;
   const { branch } = pullRequest;
   delete progress.retained;
-  const original = await branchRemote(git, branch, remote).catch(stopped);
+  const head = headGit(git, branch);
+  const original = await branchRemote(head, branch, remote).catch(stopped);
 
   if (progress.remote && !sameRemote(original, progress.remote))
     return { eligible: false, unread: '', problem: remoteChanged };
@@ -476,7 +475,7 @@ async function headRemote(
     );
 
     const current =
-      original && (await branchRemote(git, branch).catch(stopped));
+      original && (await branchRemote(head, branch).catch(stopped));
 
     if (original && !sameRemote(current, original)) {
       problem = remoteChanged;
@@ -485,7 +484,7 @@ async function headRemote(
     }
 
     return (
-      await git(
+      await head(
         'for-each-ref',
         '--format=%(upstream:short)%09%(upstream:track)%09%(upstream:remoteref)%09%(upstream)',
         `refs/heads/${branch}`,
@@ -528,7 +527,7 @@ async function headRemote(
 
   const tracked =
     progress.tracked ??
-    (await bindHead(git, branch, original, ref).catch(stopped));
+    (await bindHead(head, branch, original, ref).catch(stopped));
 
   if (tracked && ref && tracked.merge.split('\n', 1)[0] !== merges) {
     progress.upstreamChanged = true;
@@ -582,69 +581,6 @@ function staying(
     };
 }
 
-/**
- * removes the merged branch's config section and its plans. returns the plans it removed, named, and what stayed with
- * the reason. `did` opens the error for a config it couldn't read or plans it couldn't locate.
- */
-async function removeLeftovers(
-  git: Git,
-  branch: string,
-  progress: MergeCleanup,
-  did: string,
-): Promise<{ plans: string; kept: string }> {
-  const { signal } = git;
-
-  const hasConfig =
-    progress.unset === undefined &&
-    (await hasBranchConfig(git, branch).catch(
-      failing(`${did}, but could not read its config`, signal),
-    ));
-
-  const unset = (progress.unset ??= hasConfig
-    ? await git('config', '--remove-section', `branch.${branch}`).then(
-        () => '',
-        (error: unknown) => {
-          if (error === signal?.reason) throw error;
-
-          return `config section branch.${branch} stayed: ${errorMessage(error).trim()}`;
-        },
-      )
-    : '');
-
-  const { removed, stayed, mentioned, reason, unlisted } = await removePlans(
-    git,
-    branch,
-    (progress.plans ??= {
-      removed: [],
-      stayed: [],
-      mentioned: [],
-      ledgers: [],
-    }),
-    signal,
-  ).catch(
-    failing(
-      `${did}${unset && ` (${unset})`}, but could not locate its plans`,
-      signal,
-    ),
-  );
-
-  const named = (paths: string[]) =>
-    `${paths.length > 1 ? 'plans' : 'plan'} ${list(paths.map((path) => basename(path)))}`;
-
-  return {
-    plans: removed.length ? named(removed) : '',
-    kept: [
-      unset,
-      reason && `${named(stayed)} stayed: ${reason}`,
-      mentioned.length &&
-        `${named(mentioned)} stayed: not recognized as for ${branch} alone`,
-      unlisted && `plans stayed: ${unlisted}`,
-    ]
-      .filter(Boolean)
-      .join(' and '),
-  };
-}
-
 type CheckoutLock = NonNullable<Awaited<ReturnType<typeof lockCheckout>>>;
 
 async function clean(
@@ -658,6 +594,7 @@ async function clean(
 > {
   const { cwd, signal } = git;
   const { number, branch, base } = pullRequest;
+  const head = headGit(git, branch);
   let retention: ReturnType<typeof headRetention> | undefined;
   const policy = () => (retention ??= headRetention(pullRequest, cwd, signal));
   const stopped = stopping(pullRequest, signal);
@@ -672,7 +609,7 @@ async function clean(
   if (
     progress.moved &&
     !progress.deleted &&
-    (await branchHeld(git, branch).catch(stopped))
+    (await branchHeld(head, branch).catch(stopped))
   )
     return held();
 
@@ -748,7 +685,7 @@ async function clean(
 
     if (resumed) return resumed;
 
-    if (await branchHeld(git, branch).catch(stopped)) return held();
+    if (await branchHeld(head, branch).catch(stopped)) return held();
 
     if (lookup instanceof RetryHeadLookup) stopped(lookup);
     else if (lookup && typeof lookup === 'object')
@@ -757,7 +694,7 @@ async function clean(
     if (typeof lookup === 'string') {
       if (
         (progress.retained && remote) ||
-        (await branchPresent(git, branch).catch(stopped))
+        (await branchExists(git, branch).catch(stopped))
       )
         return keepBranch(pullRequest, lookup, progress);
 
@@ -767,10 +704,10 @@ async function clean(
 
   if (!progress.deleted)
     try {
-      if (await symbolicTarget(git, branch))
+      if (await branchTarget(git, branch))
         return keepBranch(pullRequest, `${branch} is a symbolic ref`, progress);
 
-      if (await branchPresent(git, branch)) {
+      if (await branchExists(git, branch)) {
         const reason = await deletePullRequestBranch(
           git,
           pullRequest,
@@ -802,7 +739,11 @@ async function clean(
 
   if (replacement) return replacement;
 
-  const { plans, kept } = await removeLeftovers(git, branch, progress, did);
+  const leftovers = await removeLeftovers(git, pullRequest, progress, did);
+
+  if ('text' in leftovers) return leftovers;
+
+  const { plans, kept } = leftovers;
 
   const removed = () =>
     plans && (absent() ? `; removed ${plans}` : `, and ${plans}`);
@@ -834,6 +775,8 @@ async function clean(
     !progress.detached && (pull.done || pull.published)
       ? `${moved} and pulled`
       : moved;
+
+  await reconcilePruning(git, progress, 'resume');
 
   if (here)
     await pruneMerged(
@@ -867,10 +810,6 @@ async function clean(
   });
 }
 
-function commonDirectory(git: Git) {
-  return git('rev-parse', '--path-format=absolute', '--git-common-dir');
-}
-
 async function leaveBranch(
   git: Git,
   { gitDir, top }: CheckoutLock,
@@ -884,9 +823,10 @@ async function leaveBranch(
   const stopped = stopping(pullRequest, signal);
   const commonDir = await commonDirectory(git).catch(stopped);
 
-  const remoteName = await configValue(git, `branch.${branch}.remote`).catch(
-    stopped,
-  );
+  const remoteName = await configValue(
+    headGit(git, branch),
+    `branch.${branch}.remote`,
+  ).catch(stopped);
 
   // a linked worktree never takes the base, which would leave the main checkout unable to switch back to it. the main
   // checkout detaches only while the base is held, rebased or bisected in a worktree, or symbolic, and keeps that
@@ -930,7 +870,7 @@ async function leaveBranch(
   if (
     problem === null ||
     (progress.upstreamChanged &&
-      !(await branchPresent(git, branch).catch(stopped)))
+      !(await branchExists(git, branch).catch(stopped)))
   )
     return handOff();
 
@@ -1062,6 +1002,7 @@ async function cleanLeft(
 ): ReturnType<typeof clean> {
   const { cwd, signal } = git;
   const { number, branch, base } = pullRequest;
+  const head = headGit(git, branch);
 
   const stopped = progress.deleted?.includes(branch)
     ? failing(
@@ -1098,7 +1039,7 @@ async function cleanLeft(
         : `left ${status.branch} checked out`;
 
   const held = heldBranch(pullRequest);
-  const present = await branchPresent(git, branch).catch(stopped);
+  const present = await branchExists(git, branch).catch(stopped);
 
   if (!present) {
     progress.deleted ??= [];
@@ -1111,7 +1052,7 @@ async function cleanLeft(
     // the checkout is still the branch's while it rebases or bisects it, so its cleanup waits for it to come back
     if (await operationIn(gitDir, branch).catch(stopped)) return 'changed';
 
-    const name = await configValue(git, `branch.${branch}.remote`).catch(
+    const name = await configValue(head, `branch.${branch}.remote`).catch(
       stopped,
     );
 
@@ -1129,7 +1070,7 @@ async function cleanLeft(
     if (
       'baseTracking' in remote
         ? remote.reason === null
-        : !(await branchPresent(git, branch).catch(stopped))
+        : !(await branchExists(git, branch).catch(stopped))
     )
       progress.deleted = [];
 
@@ -1146,9 +1087,9 @@ async function cleanLeft(
     }
 
     const common = await commonDirectory(git).catch(stopped);
-    const tip = await refHead(git, branch).catch(stopped);
+    const tip = await branchTip(git, branch).catch(stopped);
 
-    if (await symbolicTarget(git, branch).catch(stopped))
+    if (await branchTarget(git, branch).catch(stopped))
       return keepBranch(pullRequest, `${branch} is a symbolic ref`);
 
     if (tip) {
@@ -1175,7 +1116,7 @@ async function cleanLeft(
         if (await branchInOperation(common, branch).catch(stopped)) return held;
 
         // tells this checkout, which went back onto the branch, from another worktree holding it
-        line = await ownerRow(git, branch).catch(stopped);
+        line = await ownerRow(head, branch).catch(stopped);
 
         if (!line) progress.deleted = [];
 
@@ -1252,7 +1193,7 @@ async function cleanLeft(
           const check = AbortSignal.timeout(1000);
 
           // a failed check must not replace the interruption
-          await branchPresent(gitIn(cwd, check), branch).then(
+          await branchExists(gitIn(cwd, check), branch).then(
             (present) => {
               if (!present) progress.deleted = [branch];
             },
@@ -1280,7 +1221,7 @@ async function cleanLeft(
   if (!present || gone) {
     if (await operationIn(gitDir, branch).catch(stopped)) return 'changed';
 
-    if (await branchHeld(git, branch).catch(stopped)) return held;
+    if (await branchHeld(head, branch).catch(stopped)) return held;
 
     const unchanged = progress.baseTracking
       ? await trackingStamp(git, top).catch(fail)
@@ -1305,9 +1246,9 @@ async function cleanLeft(
       throw new RetryHeadLookup('Git config changed during the checkout check');
 
     const owned = async () => {
-      const occupied = await branchHeld(git, branch).catch(stopped);
+      const occupied = await branchHeld(head, branch).catch(stopped);
 
-      if (gone && (await branchPresent(git, branch).catch(stopped)))
+      if (gone && (await branchExists(git, branch).catch(stopped)))
         return keepBranch(pullRequest, `${branch} was recreated`);
 
       if (occupied) return held;
@@ -1340,7 +1281,11 @@ async function cleanLeft(
     if (progress.upstreamChanged) progress.unset = '';
   }
 
-  const { plans, kept } = await removeLeftovers(git, branch, progress, did());
+  const leftovers = await removeLeftovers(git, pullRequest, progress, did());
+
+  if ('text' in leftovers) return leftovers;
+
+  const { plans, kept } = leftovers;
   const removed = plans && (gone ? `; removed ${plans}` : `, and ${plans}`);
   const onBase = status.branch === base;
 
@@ -1379,7 +1324,6 @@ async function reconcileCleanup(
   git: Git,
   request: PullRequest,
   progress: MergeCleanup,
-  signal: AbortSignal,
 ): Promise<void> {
   const status = await read(git);
   const head = await git('rev-parse', 'HEAD');
@@ -1388,7 +1332,7 @@ async function reconcileCleanup(
 
   if (!progress.moved) return;
 
-  if (!progress.deleted && !(await branchPresent(git, request.branch)))
+  if (!progress.deleted && !(await branchExists(git, request.branch)))
     progress.deleted = progress.deletionLocked ? [request.branch] : [];
 
   delete progress.deletionLocked;
@@ -1396,11 +1340,11 @@ async function reconcileCleanup(
   if (
     progress.deleted &&
     progress.unset === undefined &&
-    !(await hasBranchConfig(git, request.branch))
+    !(await hasBranchConfig(headGit(git, request.branch), request.branch))
   )
     progress.unset = '';
 
   if (progress.pull) reconcilePull(progress.pull, head);
 
-  await reconcilePruning(git, progress, signal);
+  await reconcilePruning(git, progress, 'interrupt');
 }

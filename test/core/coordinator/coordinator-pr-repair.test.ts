@@ -110,18 +110,6 @@ test('conflict and check repairs require foreground checks and review in the sam
   }
 });
 
-test('only a conflict or check repair says what follows a blocker stop that leaves the review loop open', () => {
-  const binding = { owner: 'o', claim: 'c', pullRequest: openPullRequest() };
-
-  const again =
-    " When the review stopped on blockers and Witch's instruction above doesn't end the review loop, that outcome authorizes no push: fix or decline each outstanding blocker, commit any fixes and apply the push review rule to the resulting change. End this turn once Witch admits a /review that rule calls for, and where the rule sends the change to a spell review of the exact outgoing change, push only after that review. ";
-
-  for (const repair of [binding, { ...binding, failed: [{ name: 'verify' }] }])
-    assert.ok(repairContinuation(repair).includes(again));
-
-  assert.ok(!repairContinuation({ ...binding, blocked: true }).includes(again));
-});
-
 test('a conflict on the claimed pull request starts one repair turn per head and base, with its own instruction', async (t) => {
   const s = await setup(t);
   s.observe(s.read());
@@ -1414,7 +1402,9 @@ test.for([
       `${kind} repair on your existing task's pull request https://github.com/o/r/pull/7`,
       `stop if the pull request is no longer open, its head commit is no longer ${head(1)} or its base branch is no longer main.`,
       "Push only the repair: when an outgoing commit isn't part of it, such as one a queued prompt added, stop and leave the branch unpushed.",
-      "When the outcome is a refused review, or one left incomplete by anything but its blockers or a correction turn's usage refusal that Witch's instruction above continues, report it and leave the repair unpushed, unless Witch's instruction above offers an exact-change spell review under the push review rule's staging exception.",
+      kind === 'conflict'
+        ? 'Apply the merge section of the push review rule and the result above.'
+        : "When the outcome is a refused review, or one left incomplete by anything but its blockers or a correction turn's usage refusal that Witch's instruction above continues, report it and leave the repair unpushed, unless Witch's instruction above offers an exact-change spell review under the push review rule's staging exception.",
       kind === 'check'
         ? 'push without force'
         : 'merge only when main has advanced again',

@@ -207,13 +207,13 @@ export class ReviewTurns {
 
   /** the review's correction turn: its final answer once it and its memory publication settle, what kept a completed turn from settling, or the usage refusal of a correction whose review continues elsewhere. */
   async correction(
-    { instruction, report, check, continues }: Correction,
+    { instruction, report, byFile, check, continues }: Correction,
     delivered?: () => void,
   ): Promise<string | TurnResult | Unsettled | undefined> {
     const turn = await this.turns.run(instruction, 'correction', {
       silent: 'correction',
       delivered,
-      report: { text: report, check },
+      report: { text: report, check, requireFinalAnswer: byFile },
       continues,
     });
 

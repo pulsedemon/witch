@@ -54,14 +54,25 @@ export function chooseModel(
       const shown =
         native?.agent === selection.agent && native.model === selection.id;
 
-      // with no stored choice the window is the configured one, which matches a choice's usable tokens or neither
-      const current =
-        conversation!.sessions[selection.agent]?.contextWindow ??
-        (shown && usage.contextWindow === windows.maximum
+      const liveWindow = shown ? usage.contextWindow : undefined;
+
+      const effective =
+        liveWindow === windows.maximum
           ? 'maximum'
-          : shown && usage.contextWindow === windows.default
+          : liveWindow === windows.default
             ? 'default'
-            : undefined);
+            : undefined;
+
+      const saved = conversation!.sessions[selection.agent];
+
+      const grown =
+        native?.agent === selection.agent
+          ? native.grownFor === selection.id
+          : saved?.hasHistory && saved.grownFor === selection.id;
+
+      const current = grown
+        ? (effective ?? 'maximum')
+        : (saved?.contextWindow ?? effective);
 
       return picker(
         `Context window for ${modelName(coordinator.snapshot, selection.agent, selection.id)}`,

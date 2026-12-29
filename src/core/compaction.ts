@@ -139,7 +139,7 @@ export function resendAfterCompaction(
   let beforeWrite = session.info.agent === 'codex';
   let stopped = false;
   let restored: { policy?: CoordinationSnapshot } | undefined;
-  const ended = Promise.withResolvers<void>();
+  let ended = Promise.withResolvers<void>();
   const live = () => !stopped && !host.cancelled() && link.session === session;
 
   const stopHook = session.restoreCompactionContext?.(async () => {
@@ -153,9 +153,11 @@ export function resendAfterCompaction(
   });
 
   const resend = async () => {
+    const origin = ended;
+    const currentTurn = () => origin === ended && live();
     const { text, policy } = await context();
 
-    if (!text || !live()) return;
+    if (!text || !currentTurn()) return;
 
     const steer = () =>
       session.steer(
@@ -168,10 +170,10 @@ export function resendAfterCompaction(
 
     if (!accepted) {
       await compaction.busy;
-      accepted = live() && (await steer());
+      accepted = currentTurn() && (await steer());
     }
 
-    if (accepted && policy) delivered(policy);
+    if (accepted && policy && origin === ended) delivered(policy);
   };
 
   const unsubscribe = link.onCompacted(() => {
@@ -200,6 +202,26 @@ export function resendAfterCompaction(
   });
 
   return {
+    replaceTurn() {
+      ended.resolve();
+      ended = Promise.withResolvers<void>();
+      beforeWrite = true;
+
+      return async () => {
+        const { text, policy } = await context();
+
+        if (!text || !live()) return;
+
+        return {
+          text,
+          written() {
+            beforeWrite = false;
+
+            if (policy) delivered(policy);
+          },
+        };
+      };
+    },
     refreshContext() {
       if (!current()) return rebuild();
 

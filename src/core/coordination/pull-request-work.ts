@@ -1,5 +1,6 @@
 import type { ConversationRecord } from '../state.js';
 import {
+  claimReference,
   referenceInput,
   referenceLabel,
   taskReference,
@@ -21,7 +22,7 @@ export function openedPullRequest(reference: string): string {
 export class PullRequestWork {
   constructor(
     private readonly record: () => ConversationRecord | undefined,
-    private readonly save: () => Promise<void>,
+    private readonly save: (retryable?: boolean) => Promise<void>,
   ) {}
 
   private work(claim: TaskClaim | undefined): Work | undefined {
@@ -41,6 +42,51 @@ export class PullRequestWork {
     return Object.entries(work.items).flatMap(([reference, item]) =>
       item.opened && claim.references.includes(reference) ? [item.opened] : [],
     );
+  }
+
+  /** the one expired opened item whose references can be restored without its original project. */
+  restorable() {
+    const work = this.record()?.taskWork;
+
+    if (!work || work.unassigned?.length) return;
+
+    const entries = Object.entries(work.items);
+
+    if (entries.length !== 1) return;
+
+    const [key, item] = entries[0]!;
+
+    if (
+      !item.opened ||
+      this.blocked(key) ||
+      claimReference(item.opened, '') !== key ||
+      !key.startsWith('github:') ||
+      !item.references.every((value) =>
+        claimReference(value, '')?.startsWith('github:'),
+      ) ||
+      !item.references.some((value) => claimReference(value, '') === key)
+    )
+      return;
+
+    return { key, reference: item.opened, aliases: item.references };
+  }
+
+  async releaseExpired(): Promise<void> {
+    const record = this.record();
+    const item = this.restorable();
+
+    if (!record || !item) return;
+
+    const previous = record.releasedPullRequests;
+    record.releasedPullRequests = [...(previous ?? []), item.key];
+
+    try {
+      await this.save(true);
+    } catch (error) {
+      record.releasedPullRequests = previous;
+
+      throw error;
+    }
   }
 
   blocked(reference: string): boolean {

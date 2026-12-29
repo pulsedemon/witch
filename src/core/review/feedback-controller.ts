@@ -160,12 +160,16 @@ export class FeedbackController {
 
   /** drops only the batch's own waiting request, so an unrelated turn running meanwhile carries on. */
   private dropRequest(batch: ReviewBatch, why: string): void {
-    if (this.review.pending === batch) this.host.dropReview(why);
+    if (this.waitingForReview(batch)) this.host.dropReview(why);
   }
 
   /** delivery admitted a /review request, which belongs to a batch whose turn or review continuation is running. */
   reviewRequested(): void {
     this.review.request(this.executing);
+  }
+
+  private waitingForReview(batch: ReviewBatch): boolean {
+    return this.review.pending === batch;
   }
 
   reviewRequester(): ReviewBatch | undefined {
@@ -260,10 +264,10 @@ export class FeedbackController {
     if (!batch || this.awaiting !== batch) return;
 
     const waiting =
-      this.review.pending === batch &&
+      this.waitingForReview(batch) &&
       (verificationWaiting || !(await this.hasResult(batch)));
 
-    if (waiting && this.review.pending === batch && this.revoked !== batch.id)
+    if (waiting && this.waitingForReview(batch) && this.revoked !== batch.id)
       return;
 
     if (this.revoked === batch.id)
@@ -743,7 +747,7 @@ export class FeedbackController {
 
   /** waits for the batch's own pre-push /review when its turn requested one and wrote no result; a revoked batch drops it instead. */
   private async awaitReview(batch: ReviewBatch): Promise<boolean> {
-    if (this.review.pending === batch) {
+    if (this.waitingForReview(batch)) {
       // awaiting before the read keeps a poll from recovering the batch as abandoned meanwhile
       this.awaiting = batch;
       const unwritten = !(await this.hasResult(batch));
@@ -753,7 +757,7 @@ export class FeedbackController {
 
       if (
         unwritten &&
-        this.review.pending === batch &&
+        this.waitingForReview(batch) &&
         this.revoked !== batch.id
       )
         return true;
@@ -762,7 +766,7 @@ export class FeedbackController {
 
       if (
         !unwritten &&
-        this.review.pending === batch &&
+        this.waitingForReview(batch) &&
         this.revoked !== batch.id
       )
         this.dropRequest(

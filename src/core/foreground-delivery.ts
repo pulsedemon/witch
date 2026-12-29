@@ -15,6 +15,7 @@ import { reportsModel } from './runtime/models.js';
 import {
   PhaseIneligible,
   PhaseSuperseded,
+  phaseRestore,
   selectedModel,
 } from './runtime/selection.js';
 import { steerPrompt } from './runtime/submission.js';
@@ -326,12 +327,12 @@ export class ForegroundDelivery {
       await this.host.operate(async () => {
         const choice = this.runtimes.phaseChoice(phase);
 
-        const before = selectedModel(
+        const restore = phaseRestore(
           source,
           conversation.sessions[source.info.agent],
         );
 
-        const beforeEffort = source.info.effort ?? source.info.nativeEffort;
+        const before = restore.id;
         let dispatchable = current;
 
         if (choice?.id === target) {
@@ -352,13 +353,6 @@ export class ForegroundDelivery {
                 !source.closed &&
                 !this.host.cancelled()
               ) {
-                const restore = {
-                  agent: source.info.agent,
-                  id: before,
-                  ...(beforeEffort && { effort: beforeEffort }),
-                  automatic: true,
-                };
-
                 await this.runtimes
                   .changeModel(restore, (apply) =>
                     this.link.changeModel(restore, apply),
@@ -495,6 +489,7 @@ export class ForegroundDelivery {
 
     const session = this.link.session;
     const turn = this.turns.steerable;
+    const generation = session?.steerGeneration;
     const command = shellCommand(prompt);
     const skill = skillCall(prompt, this.host.snapshot().skills);
     const ordinary = direct && command === undefined && !skill;
@@ -505,6 +500,7 @@ export class ForegroundDelivery {
     const moved = () =>
       !this.steerable(ordinary) ||
       this.turns.steerable !== turn ||
+      session.steerGeneration !== generation ||
       this.link.session !== session;
 
     // everything steered in, `!` commands too, follows the context resent after a compaction no hook restored

@@ -116,8 +116,28 @@ export class CodexCompactionPolicy {
     private readonly configuredWindow: unknown,
     private readonly base: ThreadBase,
   ) {
-    this.appliedWindow = this.window();
-    this.appliedTarget = this.target();
+    this.appliedWindow = this.window(model, this.initialChoice);
+    this.appliedTarget = this.target(model, this.initialChoice);
+  }
+
+  get initialChoice() {
+    return this.options.resume &&
+      !this.options.answer &&
+      this.model &&
+      this.options.grownFor === this.model
+      ? 'maximum'
+      : this.options.contextWindow;
+  }
+
+  canGrow(model: string): boolean {
+    const entry = this.catalog.models.find(({ slug }) => slug === model);
+
+    return !!(
+      entry?.max_context_window &&
+      this.appliedWindow &&
+      usableWindow(entry, entry.max_context_window) >
+        usableWindow(entry, this.appliedWindow)
+    );
   }
 
   static async read(
@@ -184,20 +204,20 @@ export class CodexCompactionPolicy {
       : (entry.context_window ?? entry.max_context_window ?? undefined);
   }
 
-  capacity(
-    model = this.model,
-    choice = this.options.contextWindow,
-  ): number | undefined {
+  private capacity(model: string | undefined, window: number | undefined) {
     const entry = this.catalog.models.find(({ slug }) => slug === model);
-    const window = this.window(model, choice);
 
     return entry && window !== undefined
       ? usableWindow(entry, window)
       : undefined;
   }
 
+  appliedCapacity(model: string): number | undefined {
+    return this.capacity(model, this.appliedWindow);
+  }
+
   private target(model = this.model, choice = this.options.contextWindow) {
-    const window = this.capacity(model, choice);
+    const window = this.capacity(model, this.window(model, choice));
 
     return window === undefined
       ? undefined
@@ -251,7 +271,7 @@ export class CodexCompactionPolicy {
     this.assertIdle(model, busy, contextWindow);
     await this.rpc.request('thread/unsubscribe', { threadId: info.id });
 
-    const response = await open((permissions, accept) =>
+    return open((permissions, accept) =>
       this.rpc.request(
         info.hasHistory ? 'thread/resume' : 'thread/start',
         {
@@ -267,13 +287,15 @@ export class CodexCompactionPolicy {
           },
           ...(info.hasHistory ? { threadId: info.id, excludeTurns: true } : {}),
         },
-        { accept },
+        {
+          // a resume can replay usage on the next line of this same chunk.
+          accept: (reply) => {
+            accept?.(reply);
+            this.appliedWindow = this.window(model, contextWindow);
+            this.appliedTarget = this.target(model, contextWindow);
+          },
+        },
       ),
     );
-
-    this.appliedWindow = this.window(model, contextWindow);
-    this.appliedTarget = this.target(model, contextWindow);
-
-    return response;
   }
 }

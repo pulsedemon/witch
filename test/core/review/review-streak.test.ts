@@ -7,7 +7,7 @@ const branch = { cwd: '/repo', head: 'refs/heads/fix/a' };
 const blocked = (streak: ReviewStreak, binding = branch) =>
   streak.record(binding, false, 1).limit;
 
-test('the limit is reached at the third blocker stop on one branch and not before', () => {
+test('blocker stops before verification reach the limit at the third on one branch and not sooner', () => {
   const streak = new ReviewStreak();
 
   assert.deepEqual(
@@ -20,6 +20,24 @@ test('reaching the limit starts the count over', () => {
   const streak = new ReviewStreak();
   const ends = Array.from({ length: 6 }, () => blocked(streak));
   assert.deepEqual(ends, [false, false, true, false, false, true]);
+});
+
+test('a blocker stop after verification reaches the limit at once, and the next stop starts a new count', () => {
+  const streak = new ReviewStreak();
+
+  assert.deepEqual(streak.record(branch, false, 2, undefined, true), {
+    limit: true,
+  });
+
+  // a count that carried over would reach the limit at the second of these
+  assert.deepEqual([blocked(streak), blocked(streak)], [false, false]);
+});
+
+test("a repair's blocker stops after verification reach its limit at the third", () => {
+  const streak = new ReviewStreak();
+  const repair = {};
+  const stopped = () => streak.record(branch, false, 1, repair, true).limit;
+  assert.deepEqual([stopped(), stopped(), stopped()], [false, false, true]);
 });
 
 test('a settled review between blocker stops starts the count over', () => {
@@ -144,6 +162,23 @@ test('the stop that reaches the limit stalls when its count did not shrink', () 
   shrank.record(branch, false, 2);
   shrank.record(branch, false, 3);
   assert.deepEqual(shrank.record(branch, false, 2), { limit: true });
+});
+
+test('a blocker stop after verification stalls at the limit when the stop before it counted no more blockers', () => {
+  const grew = new ReviewStreak();
+  grew.record(branch, false, 2);
+
+  assert.deepEqual(grew.record(branch, false, 3, undefined, true), {
+    limit: true,
+    stalled: { blockers: 3, previous: 2 },
+  });
+
+  const shrank = new ReviewStreak();
+  shrank.record(branch, false, 3);
+
+  assert.deepEqual(shrank.record(branch, false, 2, undefined, true), {
+    limit: true,
+  });
 });
 
 test('a settled review, another branch or a reset between stops leaves the next stop unstalled', () => {

@@ -61,6 +61,7 @@ export function pushInitialInput(
   }
 
   turn.initialInput = uuid;
+  turn.initialReportDelivery = reports?.length ? 'unconfirmed' : undefined;
   turn.inputs.set(uuid, { pending: true });
 
   turn.commandRecords.set(uuid, {
@@ -74,12 +75,15 @@ export function pushInitialInput(
 /** the SDK consumes its queue asynchronously. only a matching stdin write can spend a prompt. */
 export class InputWrites {
   private readonly pending = new Map<string, () => void | false>();
+  private readonly gates = new Map<string, () => Promise<boolean>>();
 
   constructor(
     private readonly session: {
       current(): Turn | undefined;
 
       closed(): boolean;
+
+      guard(write: SendOptions['onWrite']): SendOptions['onWrite'];
 
       unsent(turn: Turn): void;
 
@@ -118,13 +122,44 @@ export class InputWrites {
     };
   }
 
-  initial(turn: Turn, uuid: string, onWrite: SendOptions['onWrite']) {
-    if (!onWrite) return;
+  take(uuid: string) {
+    const gate = this.gates.get(uuid);
+    this.gates.delete(uuid);
+
+    return gate?.();
+  }
+
+  initial(turn: Turn, uuid: string, options: SendOptions) {
+    const { beforeInput, canDispatch } = options;
+    const onWrite = this.session.guard(options.onWrite);
+
+    if (beforeInput)
+      this.gates.set(uuid, async () => {
+        if (
+          this.active(turn) &&
+          (await turn.placement.wait(beforeInput).catch(() => false)) &&
+          this.active(turn)
+        )
+          return true;
+
+        this.pending.delete(uuid);
+
+        if (this.session.current() === turn) this.session.unsent(turn);
+
+        return false;
+      });
+
+    if (!onWrite && !beforeInput) return;
 
     if (turn.context && turn.context !== uuid)
-      this.before(turn, turn.context, () => onWrite('context'));
+      this.before(turn, turn.context, () => onWrite?.('context'));
 
-    this.before(turn, uuid, () => onWrite('input'));
+    this.before(turn, uuid, () => {
+      if (beforeInput && canDispatch?.() === false)
+        throw new Refusal('The initial prompt is no longer current.');
+
+      onWrite?.('input');
+    });
   }
 
   /** followers of an unsent request must not run on their own when the SDK resumes draining. */
@@ -133,6 +168,7 @@ export class InputWrites {
 
     return withdrawn.map(({ uuid }) => {
       this.pending.delete(uuid);
+      this.gates.delete(uuid);
 
       return uuid;
     });
