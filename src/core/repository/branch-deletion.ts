@@ -311,7 +311,7 @@ const reflogMark = async (path: string, entry: BigIntStats | undefined) =>
 /**
  * `owner` is the ref whose loose reflog is the directory entry Git unlinks for `ref`, through a case-insensitive name
  * or a symlinked parent. separate hard links to that entry's inode keep their own entries, so they don't count.
- * `unchanged` reads the entry again, so a sibling created after the scan read it still keeps the branch.
+ * a parent swap can make two refs share a reflog without changing the entry itself.
  */
 async function sharedReflog(
   git: Git,
@@ -430,9 +430,8 @@ async function sharedReflog(
 
 /**
  * deletes `branch` at `commit`, or returns why it stays. `config` is the digest from the caller's own checks.
- * the transaction leaves config and other worktrees' HEADs unlocked, so each is rechecked across the other's read.
- * config changes during the reflog rescan and the last `branchHeld` read go unseen, and so does a sibling that starts sharing
- * the reflog after the rescan passes it without appending to the entry, or after the entry's last read.
+ * config and other worktrees' HEADs stay unlocked and can change after their last reads.
+ * reflog paths can also change after their last reads.
  * the promise rejects when a worktree check finds the branch held.
  */
 export async function deleteDirectBranch(
@@ -565,9 +564,12 @@ export async function deleteDirectBranch(
 
     if (await configChanged()) return changed;
 
-    if (await branchHeld(read, branch))
-      throw new Error(`branch ${branch} is held by a worktree`);
+    const checkWorktrees = async () => {
+      if (await branchHeld(read, branch))
+        throw new Error(`branch ${branch} is held by a worktree`);
+    };
 
+    await checkWorktrees();
     // the digest after the first scan covers config changes during it, and the rescan covers sharing during that digest
     const reflog = await sharedReflog(git, ref);
 
@@ -579,12 +581,32 @@ export async function deleteDirectBranch(
 
     if (rescan.owner) return `it shares a reflog with ${rescan.owner}`;
 
-    if (!(await reflog.unchanged()))
-      return 'its reflog changed while its deletion was checked';
+    const changedLog = 'its reflog changed while its deletion was checked';
+
+    if (before !== undefined) {
+      if (!(await reflog.unchanged())) return changedLog;
+
+      // Git replaces the local config on a tracking change. watch it across the last owner scan.
+      const local = await gitPath(git, 'config');
+
+      const stamp = async () =>
+        mark(await unlessGone(stat(local, { bigint: true })));
+
+      const prior = await stamp();
+
+      if (await configChanged()) return changed;
+
+      await checkWorktrees();
+
+      if ((await sharedReflog(git, ref)).owner) return changedLog;
+
+      if ((await stamp()) !== prior) return changed;
+    }
+
+    if (!(await reflog.unchanged())) return changedLog;
 
     // last, so a worktree that takes the branch during the reflog reads still keeps it
-    if (await branchHeld(read, branch))
-      throw new Error(`branch ${branch} is held by a worktree`);
+    await checkWorktrees();
 
     return undefined;
   };
