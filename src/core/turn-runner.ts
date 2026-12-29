@@ -1021,6 +1021,8 @@ export class TurnRunner {
                       };
 
                       const current = () =>
+                        !this.host.halted() &&
+                        !this.host.phasePending() &&
                         !waitingForReview() &&
                         !this.host.cancelled() &&
                         this.link.session === session &&
@@ -1030,6 +1032,7 @@ export class TurnRunner {
 
                       return {
                         current,
+                        phasePending: this.host.phasePending,
                         waitingForReview,
                         hasResult,
                         async build() {

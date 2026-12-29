@@ -539,6 +539,9 @@ export interface SendOptions {
     /** a terminal failure would drop the review this turn requested. */
     waitingForReview?(): boolean;
 
+    /** only a completed source turn can hand off to the selected phase. */
+    phasePending?(): boolean;
+
     /** a written feedback result leaves only reconciliation, even before a reload. */
     hasResult?(): Promise<boolean>;
 

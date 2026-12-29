@@ -710,7 +710,7 @@ export async function continueInput(
     active(): boolean;
 
     stalled?: string;
-    finish(status: 'failed' | 'interrupted', reason?: string): void;
+    finish(status: TurnResult['status'], reason?: string): void;
   },
 ) {
   let failure: string | undefined;
@@ -756,6 +756,7 @@ export async function continueInput(
       if (turn.interrupted || (!failure && !active())) finish('interrupted');
       else if (recovery?.waitingForReview?.())
         finish('interrupted', 'The turn yielded to its pending /review.');
+      else if (!failure && recovery?.phasePending?.()) finish('completed');
       else finish('failed', failure ? `${stalled} ${failure}` : stalled);
     }
   }
