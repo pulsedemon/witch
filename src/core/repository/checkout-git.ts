@@ -228,8 +228,8 @@ export async function fastForward(
     target = /^\* 0+ ([a-f0-9]+) FETCH_HEAD$/.exec(row)?.[1] ?? '';
     checkObjectId(target);
   } else if (from) {
-    // fetch the base directly because a custom refspec can map another branch to origin/main. --porcelain disables
-    // submodule recursion, so read FETCH_HEAD despite the risk of another fetch overwriting it in this worktree.
+    // fetches the base itself for the same reason. --porcelain turns off submodule recursion, so the commit comes from
+    // FETCH_HEAD, which another fetch in this worktree can overwrite before the read
     const ref = `refs/heads/${base}`;
     const args = ['--write-fetch-head', '--no-tags', '--no-prune', '--refmap='];
     await fetchRemote(git, ...args, '--', from, ref);
