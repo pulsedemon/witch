@@ -44,6 +44,8 @@ const familiarProgressSchema = z.object({
     .object({
       planSha256: z.string().length(64),
       briefSha256: z.string().length(64),
+      previousSha256: z.string().length(64).optional(),
+      findingsSha256: z.string().length(64).optional(),
     })
     .optional(),
   /** the transient notices its native session posted, oldest first. */
@@ -74,7 +76,14 @@ export const familiarActionSchema = z.discriminatedUnion('kind', [
     /** the wrapper's runtime, since either runtime's session can launch either wrapper. */
     runtime: familiarRuntimeSchema,
     planReview: z.literal(true).optional(),
-    reviewInputs: z.object({ plan: z.string(), brief: z.string() }).optional(),
+    reviewInputs: z
+      .object({
+        plan: z.string(),
+        brief: z.string(),
+        previous: z.string().optional(),
+        findings: z.string().optional(),
+      })
+      .optional(),
     warningScope: z.literal(true).optional(),
     warningCwd: z.string().optional(),
     /** the wrapper's pid, so a pending registration can tell a stdout redirected away from the native command's output. */
@@ -116,10 +125,15 @@ export const familiarActionSchema = z.discriminatedUnion('kind', [
 
 export type FamiliarAction = z.infer<typeof familiarActionSchema>;
 
+export type PlanReviewInputs = NonNullable<
+  Extract<FamiliarAction, { kind: 'familiar-register' }>['reviewInputs']
+>;
+
 const reviewScopeSchema = z.object({
   cwd: z.string().min(1),
   identity: identitySchema,
   scratch: z.string().min(1),
+  rounds: z.literal(true).optional(),
 });
 
 export type ReviewScope = z.infer<typeof reviewScopeSchema>;
@@ -357,7 +371,9 @@ export function admitFamiliar(
 
       return {
         kind: 'familiar-registered',
-        ...(reviewScope && { reviewScope }),
+        ...(reviewScope && {
+          reviewScope: { ...reviewScope, rounds: true as const },
+        }),
         ...processReport(slot.familiar),
         ...(slot.familiar.owner && { owned: true as const }),
       };
@@ -373,7 +389,9 @@ export function admitFamiliar(
 
     return {
       kind: 'familiar-registered',
-      ...(reviewScope && { reviewScope }),
+      ...(reviewScope && {
+        reviewScope: { ...reviewScope, rounds: true as const },
+      }),
       ...processReport(created),
       ...(created.owner && { owned: true as const }),
     };

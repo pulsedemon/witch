@@ -109,9 +109,12 @@ Delegated tasks (use the familiar prefix supplied in the current Witch context):
   --opencode-homes <dir> --familiar-local <name> --report-file <file> -- --model <model>
                       report a read-only opencode task on a model LM Studio serves on this machine as a familiar; read its prompt from stdin
   --familiar-codex <name> --report-file <file> --review-plan <file>
+      [--review-previous <file> [--review-findings <file>]]
       --review-brief <file> --review-model <model> --review-effort <effort>
                       use the read-only preset. --familiar-claude and --familiar-opencode also accept this form
+                      revision inputs require SHA-256 bindings in the brief's Review round header
   --familiar-local <name> --report-file <file> --review-plan <file>
+      [--review-previous <file> [--review-findings <file>]]
       --review-brief <file> --review-model <model>
                       review a plan on LM Studio without --review-effort, -- or native arguments
 

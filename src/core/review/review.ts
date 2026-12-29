@@ -58,15 +58,14 @@ const discoverySchema = findingsSchema.transform(({ findings }) => ({
   verdicts: [],
 }));
 
+const verdict = z.strictObject({
+  blocker: z.number().int().positive(),
+  verdict: z.enum(['resolved', 'declined', 'blocking']),
+  evidence: z.string().trim().min(1),
+});
+
 const verificationSchema = findingsSchema.extend({
-  verdicts: z.array(
-    z.strictObject({
-      blocker: z.number().int().positive(),
-      verdict: z.enum(['resolved', 'declined', 'blocking']),
-      evidence: z.string().trim().min(1),
-      causeOnly: z.boolean().optional(),
-    }),
-  ),
+  verdicts: z.array(verdict.extend({ causeOnly: z.boolean().optional() })),
 });
 
 /** the zod schema a findings report must match, which the findings tool also publishes as its input schema. */
@@ -85,7 +84,21 @@ export interface FileReview {
 }
 
 const completedReceipt = z.strictObject({
-  findings: z.array(z.strictObject(finding)),
+  findings: z.array(
+    z.strictObject({ ...finding, revised: z.literal(true).optional() }),
+  ),
+  round: z.number().int().positive().optional(),
+  planId: z.uuid().optional(),
+  attempt: z.number().int().positive().optional(),
+  previousSha256: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
+  findingsSha256: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
+  verdicts: z.array(verdict).optional(),
   status: z.literal('completed'),
   runtime: familiarRuntimeSchema,
   model: z.string().min(1),
@@ -130,7 +143,7 @@ export const findingsFormat = [
   '```',
 ].join('\n');
 
-const verificationFormat = [
+export const verificationFormat = [
   '```json',
   '{"findings":[],"verdicts":[{"blocker":1,"verdict":"resolved","evidence":"what in the current snapshot proves the verdict"}]}',
   '```',

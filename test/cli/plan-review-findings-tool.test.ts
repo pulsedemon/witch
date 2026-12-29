@@ -1,18 +1,23 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { Server } from 'node:net';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { claudeFamiliar } from '../fixtures/claude-familiar.js';
 import { startReviewTool } from '../../src/cli/familiar-run.js';
+import { createPlanReview } from '../../src/cli/plan-review.js';
 import { findingsDelivery } from '../../src/core/review/review.js';
 import {
+  draft,
   finding,
   followUps,
   launch,
   model,
   planSha256,
 } from '../fixtures/plan-review-launch.js';
+import type { Runtime } from '../fixtures/plan-review-launch.js';
+import { exists } from '../fixtures/within.js';
 
 for (const runtime of ['claude', 'codex', 'opencode', 'local'] as const) {
   for (const fault of [
@@ -237,4 +242,436 @@ test('a Claude file reviewer whose terminal update Witch rejects still saves its
   const saved = await readFile(join(f.root, 'report.txt'), 'utf8');
   assert.ok(saved.includes(JSON.stringify(call)), saved);
   assert.match(saved, /publish error/);
+});
+
+for (const numbered of [true, false]) {
+  test(`the findings tool selects the advertised revision schema before preparation (numbered: ${numbered})`, async (t) => {
+    const review = createPlanReview(
+      'claude',
+      {
+        plan: 'plan.md',
+        brief: 'brief.md',
+        previous: 'earlier.md',
+        ...(numbered && { findings: 'blockers.json' }),
+        model: model.claude,
+      },
+      'control/familiars',
+    );
+
+    const tool = await startReviewTool(review, {});
+    assert.ok(tool);
+    t.onTestFinished(tool.close);
+
+    const response = await fetch(tool.url, {
+      method: 'POST',
+      headers: {
+        authorization: tool.authorization,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    });
+
+    assert.equal(response.status, 200);
+    const { result } = await response.json();
+    assert.equal(result.tools[0].name, 'report_findings');
+
+    assert.equal(
+      result.tools[0].inputSchema.required.includes('verdicts'),
+      numbered,
+    );
+
+    assert.equal(
+      Object.hasOwn(result.tools[0].inputSchema.properties, 'verdicts'),
+      numbered,
+    );
+  });
+}
+
+test('a revision completes using a verdict acknowledged by the findings tool', async (t) => {
+  const verdicts = [
+    {
+      blocker: 1,
+      verdict: 'resolved',
+      evidence: 'Line 3 requires checking the bytes',
+    },
+  ];
+
+  const { checkout, outcome } = await launch(
+    t,
+    'claude',
+    undefined,
+    undefined,
+    {
+      ...boundRevision(
+        '# Review probe\n',
+        JSON.stringify({
+          findings: [
+            { summary: 'No check', correction: 'Check the exact bytes' },
+          ],
+        }),
+      ),
+      answer: { findings: [] },
+      tool: { findings: [finding], verdicts },
+    },
+  );
+
+  assert.partialDeepStrictEqual(await outcome(0), {
+    findings: [finding],
+    verdicts,
+  });
+
+  assert.deepEqual(await followUps('claude', checkout), []);
+
+  const reply = JSON.parse(
+    (await readFile(join(checkout, 'tool-replies.jsonl'), 'utf8')).trim(),
+  );
+
+  assert.match(reply.result.content[0].text, /^Recorded\./);
+});
+
+const earlierDraft = '# Review probe\n\nSkip the check.\n';
+
+const digest = (text: string) =>
+  createHash('sha256').update(text).digest('hex');
+
+const earlierSha256 = digest(earlierDraft);
+const planId = 'f72ccd80-4d9f-450d-90d7-e440e494062f';
+
+function boundRevision(
+  previous: string,
+  blockers?: string,
+  round = 2,
+  attempt = 1,
+) {
+  const bindings =
+    blockers === undefined ? '' : ` findings-sha256=${digest(blockers)}`;
+
+  return {
+    previous,
+    blockers,
+    rounds: true as const,
+    brief: `Review round ${round} plan=${planId} attempt=${attempt} previous-sha256=${digest(previous)}${bindings}\nThe brief requires this title.\n`,
+  };
+}
+
+const numberedBlockers = JSON.stringify({
+  findings: [
+    {
+      ...finding,
+      summary: 'The check is missing',
+      correction: 'Add the check.\n2. An example item\n```',
+    },
+    {
+      summary: 'Rename the heading',
+      correction: 'Use a new heading',
+      declined: 'The brief requires this title',
+    },
+  ],
+});
+
+const addedFinding = {
+  ...finding,
+  line: 3,
+  summary: 'The check needs an expected result',
+};
+
+const verdicts = [
+  {
+    blocker: 1,
+    verdict: 'resolved',
+    evidence: 'Line 3 now asks for the check',
+  },
+  {
+    blocker: 2,
+    verdict: 'declined',
+    evidence: 'The brief requires this title',
+  },
+];
+
+for (const rounds of [true, undefined] as const) {
+  test(`a first-read receipt records its round when the host advertises support (${rounds})`, async (t) => {
+    const { outcome } = await launch(t, 'codex', undefined, undefined, {
+      brief: `Review round 1 plan=${planId} attempt=1\nUse only the authorized files.\n`,
+      rounds,
+    });
+
+    assert.deepEqual(await outcome(0), {
+      planSha256,
+      runtime: 'codex',
+      model: model.codex,
+      status: 'completed',
+      findings: [finding],
+      ...(rounds && { round: 1, planId, attempt: 1 }),
+    });
+  });
+}
+
+async function revisionPrompt(
+  runtime: Runtime,
+  checkout: string,
+): Promise<string> {
+  if (runtime === 'claude')
+    return JSON.parse(await readFile(join(checkout, 'launched.json'), 'utf8'))
+      .prompt;
+
+  if (runtime === 'codex')
+    return JSON.parse(await readFile(join(checkout, 'prompt.json'), 'utf8'))
+      .params.input[0].text;
+
+  const requests = (
+    await readFile(join(checkout, 'opencode-requests.jsonl'), 'utf8')
+  )
+    .trim()
+    .split('\n');
+
+  return JSON.parse(requests[2]!).body.text;
+}
+
+for (const runtime of ['claude', 'codex', 'opencode', 'local'] as const) {
+  test(`${runtime} reviews a revision with numbered blockers and records which cited lines changed`, async (t) => {
+    const { checkout, outcome, reviewInputs, root, updates } = await launch(
+      t,
+      runtime,
+      undefined,
+      undefined,
+      {
+        ...boundRevision(earlierDraft, numberedBlockers),
+        answer: {
+          findings: [finding, addedFinding, { ...finding, line: 0 }],
+          verdicts: [verdicts[1], { ...verdicts[0], causeOnly: true }],
+        },
+      },
+    );
+
+    assert.deepEqual(await outcome(0), {
+      planSha256,
+      runtime,
+      model: model[runtime],
+      status: 'completed',
+      round: 2,
+      planId,
+      attempt: 1,
+      previousSha256: earlierSha256,
+      findingsSha256: digest(numberedBlockers),
+      findings: [
+        finding,
+        { ...addedFinding, revised: true },
+        { ...finding, line: 0 },
+      ],
+      verdicts,
+    });
+
+    assert.partialDeepStrictEqual(reviewInputs(), {
+      previous: join(root, 'earlier.md'),
+      findings: join(root, 'blockers.json'),
+    });
+
+    assert.partialDeepStrictEqual(
+      updates.find(({ reviewDigests }) => reviewDigests)?.reviewDigests,
+      {
+        previousSha256: earlierSha256,
+        findingsSha256: digest(numberedBlockers),
+      },
+    );
+
+    assert.deepEqual(await followUps(runtime, checkout), []);
+    const prompt = await revisionPrompt(runtime, checkout);
+
+    assert.match(
+      prompt,
+      /^Review the frozen plan draft below, which revises an earlier draft\./,
+    );
+
+    assert.match(
+      prompt,
+      /For each numbered blocker give exactly one verdict with evidence/,
+    );
+
+    assert.match(prompt, /introduces the defect or makes it worse/);
+
+    assert.match(
+      prompt,
+      /"verdicts":\[\{"blocker":1,"verdict":"resolved","evidence":/,
+    );
+
+    assert.match(
+      prompt,
+      /Revision diff:\n```diff[\s\S]*\n-Skip the check\.\n\+Check exact bytes\.\n```/,
+    );
+
+    const list = /Numbered blockers:\n(`{3,})json\n([\s\S]*?)\n\1\n/.exec(
+      prompt,
+    );
+
+    assert.ok(list);
+
+    assert.deepEqual(JSON.parse(list[2]!), [
+      {
+        blocker: 1,
+        summary: 'The check is missing',
+        correction: 'Add the check.\n2. An example item\n```',
+      },
+      {
+        blocker: 2,
+        summary: 'Rename the heading',
+        correction: 'Use a new heading',
+        declined: 'The brief requires this title',
+      },
+    ]);
+
+    assert.ok(prompt.endsWith(`Frozen plan draft:\n${draft}`));
+  });
+}
+
+test('a revision missing a verdict completes after one resend naming the blocker count', async (t) => {
+  const { checkout, outcome } = await launch(t, 'codex', undefined, undefined, {
+    ...boundRevision(earlierDraft, numberedBlockers),
+    answer: { findings: [finding], verdicts: [verdicts[0]] },
+    resend: { findings: [], verdicts },
+  });
+
+  assert.partialDeepStrictEqual(await outcome(0), { findings: [], verdicts });
+  const requests = await followUps('codex', checkout);
+  assert.equal(requests.length, 1);
+
+  assert.match(
+    requests[0]!,
+    /Include one verdict with evidence for each blocker from 1 to 2\./,
+  );
+});
+
+test('a revision resends an unsupported decline and retains the corrected verdict', async (t) => {
+  const { checkout, outcome } = await launch(t, 'codex', undefined, undefined, {
+    ...boundRevision(earlierDraft, numberedBlockers),
+    answer: {
+      findings: [],
+      verdicts: [{ ...verdicts[0], verdict: 'declined' }, verdicts[1]],
+    },
+    resend: { findings: [], verdicts },
+  });
+
+  assert.partialDeepStrictEqual(await outcome(0), { verdicts });
+  const requests = await followUps('codex', checkout);
+  assert.equal(requests.length, 1);
+  assert.match(requests[0]!, /Blocker 1 has no recorded decline reason/);
+});
+
+test('a revision without numbered blockers uses the plain findings report', async (t) => {
+  const { checkout, outcome } = await launch(
+    t,
+    'claude',
+    undefined,
+    undefined,
+    boundRevision(earlierDraft),
+  );
+
+  assert.deepEqual(await outcome(0), {
+    planSha256,
+    runtime: 'claude',
+    model: model.claude,
+    status: 'completed',
+    round: 2,
+    planId,
+    attempt: 1,
+    previousSha256: earlierSha256,
+    findings: [finding],
+  });
+
+  const prompt = await revisionPrompt('claude', checkout);
+  assert.match(prompt, /Revision diff:\n```diff/);
+  assert.match(prompt, /"findings":\[\{"file":"path"/);
+  assert.doesNotMatch(prompt, /Numbered blockers:|"verdicts":/);
+});
+
+for (const [description, previous, blockers, reason] of [
+  ['an identical earlier draft', draft, undefined, /matches the earlier draft/],
+  [
+    'a malformed blocker entry',
+    earlierDraft,
+    '{"findings":[{"summary":"   ","correction":"Add a check"}]}',
+    /Invalid plan review findings:.*findings\.0\.summary/,
+  ],
+  [
+    'an empty blocker list',
+    earlierDraft,
+    '{"findings":[]}',
+    /Invalid plan review findings:.*findings/,
+  ],
+] as const) {
+  test(`a revision with ${description} fails before launching the reviewer`, async (t) => {
+    const { checkout, outcome } = await launch(
+      t,
+      'claude',
+      undefined,
+      undefined,
+      boundRevision(previous, blockers),
+    );
+
+    assert.match((await outcome(1)).reason, reason);
+    assert.equal(await exists(join(checkout, 'launched.json')), false);
+  });
+}
+
+for (const [description, scenario, reason] of [
+  [
+    'changed earlier bytes',
+    { ...boundRevision(earlierDraft), previous: earlierDraft + '\n' },
+    /does not match previous-sha256/,
+  ],
+  [
+    'changed blocker bytes',
+    {
+      ...boundRevision(earlierDraft, numberedBlockers),
+      blockers: numberedBlockers + '\n',
+    },
+    /do not match findings-sha256/,
+  ],
+  [
+    'a bound blocker list without the findings flag',
+    { ...boundRevision(earlierDraft, numberedBlockers), blockers: undefined },
+    /Use --review-findings and findings-sha256 together/,
+  ],
+  [
+    'an older host',
+    { ...boundRevision(earlierDraft), rounds: undefined },
+    /host cannot accept revision reviews/,
+  ],
+] as const) {
+  test(`a revision refuses ${description} before launching the reviewer`, async (t) => {
+    const { checkout, outcome } = await launch(
+      t,
+      'claude',
+      undefined,
+      undefined,
+      scenario,
+    );
+
+    assert.match((await outcome(1)).reason, reason);
+    assert.equal(await exists(join(checkout, 'launched.json')), false);
+  });
+}
+
+test('a same-draft return can take a full read and records the resumed attempt', async (t) => {
+  const { brief, rounds } = boundRevision(earlierDraft, numberedBlockers, 3, 2);
+
+  const { checkout, outcome } = await launch(t, 'codex', undefined, undefined, {
+    brief,
+    rounds,
+  });
+
+  assert.deepEqual(await outcome(0), {
+    planSha256,
+    runtime: 'codex',
+    model: model.codex,
+    status: 'completed',
+    round: 3,
+    planId,
+    attempt: 2,
+    findings: [finding],
+  });
+
+  assert.match(
+    await revisionPrompt('codex', checkout),
+    /^Review the complete frozen plan/,
+  );
 });

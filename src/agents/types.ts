@@ -5,6 +5,7 @@ import type {
   FamiliarAction,
   FamiliarOutcome,
   FamiliarProgress,
+  PlanReviewInputs,
   ReviewScope,
 } from './familiar-report.js';
 import type { FamiliarCleanup } from './familiar-process.js';
@@ -278,7 +279,7 @@ export interface Subagent {
   /** the run this state belongs to; a running start under another run is a restart. */
   run?: string;
   planReview?: true;
-  reviewInputs?: { plan: string; brief: string; scope: ReviewScope };
+  reviewInputs?: PlanReviewInputs & { scope: ReviewScope };
   reviewDigests?: FamiliarProgress['reviewDigests'];
   /** its latest tool call, titled as the transcript titles one. */
   activity?: string;

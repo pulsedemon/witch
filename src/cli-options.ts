@@ -59,6 +59,8 @@ export const cliOptions = {
   'opencode-homes': { type: 'string' },
   'report-file': { type: 'string' },
   'review-plan': { type: 'string' },
+  'review-previous': { type: 'string' },
+  'review-findings': { type: 'string' },
   'review-brief': { type: 'string' },
   'review-model': { type: 'string' },
   'review-effort': { type: 'string' },
