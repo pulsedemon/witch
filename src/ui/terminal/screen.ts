@@ -37,7 +37,10 @@ export class Screen {
   private synchronized = false;
   private painted = false;
   private frameRow: number | undefined;
+  /** rows the terminal shows the frame below where the replay put it, negative when above. */
   private offset = 0;
+  /** a resize can move the frame, as a taller tmux pane does by bringing history into view above it. */
+  private resized = false;
   /** the cell the pointer is over, from the last report that named one. */
   private pointer: { column: number; row: number } | undefined;
   /** mouse reporting starts the terminal on the arrow. */
@@ -56,8 +59,19 @@ export class Screen {
 
     this.offset = this.rows - 1 - y;
 
-    this.input?.locate((row) => {
+    this.input?.locate(() => (row) => {
       if (row >= y) this.offset = Math.min(this.offset, row - y);
+    });
+  }
+
+  /** a resize can move the frame either way, so the last measurement stands until the terminal reports the new one. */
+  private relocate(): void {
+    this.input?.locate(() => {
+      const y = this.frameRow;
+
+      return (row) => {
+        if (y !== undefined) this.offset = row - y;
+      };
     });
   }
 
@@ -67,7 +81,9 @@ export class Screen {
     this.input?.checkScreen((alternate) => {
       if (this.frameRow === undefined) return;
 
-      const row = this.frameRow + this.offset + 1;
+      const row =
+        Math.max(0, Math.min(this.rows - 1, this.frameRow + this.offset)) + 1;
+
       this.offset = 0;
 
       if (alternate) return write('\u001b[H\u001b[J');
@@ -87,6 +103,8 @@ export class Screen {
     const rows = this.size.rows || 24;
 
     if (columns !== this.columns || rows !== this.rows) {
+      // Witch locates the first frame once Ink has enabled raw input
+      this.resized = this.columns > 0;
       this.frameRow = undefined;
       this.columns = columns;
       this.rows = rows;
@@ -128,6 +146,11 @@ export class Screen {
       this.painted = false;
       this.frameRow = this.y;
       this.offset = Math.min(this.offset, this.rows - 1 - this.y);
+
+      // the query has to follow the frame this write is still sending
+      if (this.resized) queueMicrotask(() => this.relocate());
+
+      this.resized = false;
     }
 
     return this.reshape();

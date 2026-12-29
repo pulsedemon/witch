@@ -36,6 +36,8 @@ export interface Cell {
 /** what the left button did at a cell: went down, moved there held, or came up. */
 export type Pointer = 'press' | 'drag' | 'release';
 
+type Measurement = () => (row: number) => void;
+
 interface Source {
   setEncoding(encoding: 'utf8'): unknown;
 
@@ -61,8 +63,21 @@ interface Source {
 export class MouseInput extends EventEmitter {
   readonly isTTY = true;
   readonly onRender = () => this.emit('frame');
-  private cursor: ((row: number) => void) | undefined;
+  /** a late row belongs to this query until a later status reply proves the terminal has passed it. */
+  private cursor:
+    | {
+        receive: ((row: number) => void) | undefined;
+        priorStatus: number;
+      }
+    | undefined;
+  private nextCursor: Measurement | undefined;
+  private sentStatus = 0;
+  private receivedStatus = 0;
+  private screenStatus = 0;
+  private cursorDeadline: ReturnType<typeof setTimeout> | undefined;
   private redraw: ((alternate: boolean) => void) | undefined;
+  /** a compact frame's redraw waits for the cursor reply that places it. */
+  private heldRedraw: (() => void) | undefined;
   private deadline: ReturnType<typeof setTimeout> | undefined;
   private pasting = false;
   private text = '';
@@ -81,34 +96,90 @@ export class MouseInput extends EventEmitter {
     source.on('data', (chunk) => this.receive(chunk));
   }
 
-  /** measures the first frame once Ink has enabled raw input. */
-  locate(receive: (row: number) => void): void {
-    this.cursor = receive;
-    this.query('\u001b[6n');
+  /** measures the frame once Ink has enabled raw input. */
+  locate(start: Measurement): void {
+    if (!this.cursor) return this.measure(start);
+
+    const waiting = this.nextCursor;
+    this.nextCursor = start;
+
+    if (!waiting && !this.cursor.receive) this.awaitStatus();
+  }
+
+  private awaitStatus(): void {
+    this.cursorDeadline = this.expire(() => {
+      this.nextCursor = undefined;
+      this.releaseRedraw();
+    });
+
+    this.sentStatus++;
+    this.output?.write('\u001b[5n');
   }
 
   /** tmux answers the status query even when it ignores the preceding mode query. */
   checkScreen(redraw: (alternate: boolean) => void): void {
-    if (this.redraw) return;
+    if (this.redraw || this.heldRedraw) return;
 
     this.redraw = redraw;
-    this.query('\u001b[?1049$p\u001b[5n');
+    this.screenStatus = ++this.sentStatus;
+    this.deadline = this.expire(() => this.finish(false));
+    this.output?.write('\u001b[?1049$p\u001b[5n');
   }
 
-  private query(data: string): void {
-    clearTimeout(this.deadline);
-    this.deadline = setTimeout(() => this.finish(false), 100);
-    this.deadline.unref();
-    this.output?.write(data);
+  private measure(start: Measurement): void {
+    this.cursor = { receive: start(), priorStatus: this.sentStatus };
+
+    this.cursorDeadline = this.expire(() => {
+      this.cursor!.receive = undefined;
+
+      if (this.nextCursor) this.awaitStatus();
+      else this.releaseRedraw();
+    });
+
+    this.output?.write('\u001b[6n');
   }
 
-  private finish(alternate?: boolean): void {
+  private expire(end: () => void): ReturnType<typeof setTimeout> {
+    const deadline = setTimeout(end, 100);
+    deadline.unref();
+
+    return deadline;
+  }
+
+  /** a row or a later status ends the query, even if its receiver expired. */
+  private located(row?: number): void {
+    clearTimeout(this.cursorDeadline);
+    const { receive, priorStatus } = this.cursor!;
+    this.receivedStatus = Math.max(this.receivedStatus, priorStatus);
+    const next = this.nextCursor;
+    this.cursor = this.nextCursor = undefined;
+
+    if (next) return this.measure(next);
+
+    if (row !== undefined) receive?.(row);
+
+    this.releaseRedraw();
+  }
+
+  private releaseRedraw(): void {
+    const redraw = this.heldRedraw;
+    this.heldRedraw = undefined;
+    redraw?.();
+  }
+
+  private finish(alternate: boolean): void {
     clearTimeout(this.deadline);
-    const redraw = this.redraw;
+    const redraw = this.redraw!;
     this.redraw = undefined;
-    this.cursor = undefined;
 
-    if (alternate !== undefined) redraw?.(alternate);
+    if (alternate && this.cursor) {
+      clearTimeout(this.cursorDeadline);
+      this.cursor.receive = this.nextCursor = undefined;
+    }
+
+    if (!alternate && (this.cursor?.receive || this.nextCursor))
+      this.heldRedraw = () => redraw(false);
+    else redraw(alternate);
   }
 
   read(): string | null {
@@ -120,11 +191,18 @@ export class MouseInput extends EventEmitter {
       if (paste) this.pasting = paste === '200';
       else if (this.pasting) continue;
       else if (row) {
-        this.cursor?.(Number(row) - 1);
-        this.cursor = undefined;
+        if (this.cursor) this.located(Number(row) - 1);
+      } else if (mode) {
+        if (this.redraw) this.finish(mode === '1');
+      } else if (this.receivedStatus < this.sentStatus) {
+        this.receivedStatus++;
 
-        if (!this.redraw) clearTimeout(this.deadline);
-      } else if (this.redraw) this.finish(mode === '1');
+        if (this.cursor && this.receivedStatus > this.cursor.priorStatus)
+          this.located();
+
+        if (this.redraw && this.receivedStatus === this.screenStatus)
+          this.finish(false);
+      }
     }
 
     return text || null;
@@ -135,7 +213,10 @@ export class MouseInput extends EventEmitter {
 
   setRawMode(mode: boolean): void {
     if (!mode) {
-      this.finish();
+      clearTimeout(this.deadline);
+      clearTimeout(this.cursorDeadline);
+      this.redraw = this.heldRedraw = this.cursor = this.nextCursor = undefined;
+      this.receivedStatus = this.sentStatus;
       this.pasting = false;
       clearTimeout(this.escapeTimer);
       this.escapeTimer = undefined;
