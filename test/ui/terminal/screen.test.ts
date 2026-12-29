@@ -113,12 +113,10 @@ test('Ctrl+L in a read with text clears stray output without changing the pointe
     await instance.waitUntilRenderFlush();
     assert.equal(screen.linkAt(0, 0), docs + '/stray');
     keys.emit('data', '\u000cx');
-    keys.emit('data', '\u001b[?1049;1$y');
     await instance.waitUntilRenderFlush();
     assert.deepEqual(drafts.at(-1), ['c', 'x']);
     assert.equal(screen.linkAt(0, 0), undefined);
-    const frame = tty.output.replace('\u001b[?1049$p', '');
-    assert.match(stripAnsi(frame), /^ IDLE\b/);
+    assert.match(stripAnsi(tty.output), /^ IDLE\b/);
     assert.equal(screen.linkAt(1, 2), docs);
     assert.ok(!tty.output.includes('\u001b]22;'));
     assert.equal(screen.point(0, 0), arrow);
@@ -174,7 +172,6 @@ test('Ctrl+L preserves shell rows and the saved cursor when the terminal ignores
     assert.equal(tty.output, '\u001b[?2026h\u001b[?2026l');
     tty.output = '';
     keys.emit('data', '\u000c');
-    keys.emit('data', '\u001b[0n');
     await instance.waitUntilRenderFlush();
     assert.ok(!tty.output.includes('\u001b8'));
     assert.ok(!tty.output.includes('\u001b7'));
@@ -187,7 +184,7 @@ test('Ctrl+L preserves shell rows and the saved cursor when the terminal ignores
   }
 });
 
-test('a mode report inside a bracketed paste cannot make Ctrl+L erase the shell', async () => {
+test('a mode report inside a bracketed paste cannot change where Ctrl+L redraws', async () => {
   const shell = docs + '/shell';
 
   const { tty, keys, instance } = renderWithLink({
@@ -200,13 +197,14 @@ test('a mode report inside a bracketed paste cannot make Ctrl+L erase the shell'
     await instance.waitUntilRenderFlush();
     display.write(link('previous command', shell) + '\n' + tty.output);
     reportCursor(tty, keys, 1);
+    display.write('\u001b[3;80H' + link('^', docs + '/stray'));
+    assert.equal(display.linkAt(79, 2), docs + '/stray');
     tty.output = '';
     keys.emit('data', '\u000c\u001b[200');
-    assert.ok(tty.output.includes('\u001b[?1049$p'));
     keys.emit('data', '~\u001b[?1049;1$y\u001b[201~');
-    keys.emit('data', '\u001b[0n');
     await instance.waitUntilRenderFlush();
     display.write(tty.output);
+    assert.equal(display.linkAt(79, 2), undefined);
     assert.equal(display.linkAt(0, 0), shell);
     assert.equal(display.linkAt(0, 3), docs);
   } finally {
@@ -228,7 +226,7 @@ test('a form feed before a carriage return in an unbracketed paste keeps the new
   }
 });
 
-test('Ctrl+L still clears a scrolled alternate screen when a key precedes the mode reply', async () => {
+test('Ctrl+L still clears a scrolled alternate screen when a key precedes a split mode reply', async () => {
   const { tty, screen, keys, stdout, instance, drafts } = renderWithLink(
     { isScreenReaderEnabled: true },
     '\n'.repeat(23),
@@ -250,21 +248,24 @@ test('Ctrl+L still clears a scrolled alternate screen when a key precedes the mo
     assert.equal(screen.linkAt(0, row - 2), docs);
     tty.output = '';
     keys.emit('data', '\u000c');
-    assert.ok(tty.output.includes('\u001b[?1049$p'));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     keys.emit('data', 'x\u001b[?1u\u001b[?1049;1$');
+    // past Ink's Escape deadline, so a held half would reach it alone
+    vi.advanceTimersByTime(100);
+    vi.useRealTimers();
     keys.emit('data', 'y');
     await instance.waitUntilRenderFlush();
     assert.deepEqual(drafts.at(-1), ['c', 'x']);
     assert.equal(screen.linkAt(79, row - 4), undefined);
     assert.equal(screen.linkAt(0, row - 2), undefined);
-    assert.equal(screen.linkAt(0, 2), docs);
-    assert.ok(!tty.output.includes('\u001b[?1049l'));
+    assert.equal(screen.linkAt(0, row), docs);
+    assert.ok(tty.output.includes('\u001b[?1049l\u001b[?1049h'));
   } finally {
     instance.unmount();
   }
 });
 
-test('a previous alternate screen reply cannot authorize erasing the shell after a switch', async () => {
+test('Ctrl+L keeps the shell after an outside writer left the alternate screen, whatever the mode reply says', async () => {
   const { tty, keys, instance } = renderWithLink({
     isScreenReaderEnabled: true,
   });
@@ -275,14 +276,10 @@ test('a previous alternate screen reply cannot authorize erasing the shell after
   try {
     await instance.waitUntilRenderFlush();
     reportCursor(tty, keys, 1);
-    keys.emit('data', '\u000c');
-    keys.emit('data', '\u001b[?1049;1$y\u001b[0n');
-    assert.ok(tty.output.includes('\u001b[H\u001b[J'));
     // an outside writer switches back to the shell without going through recorded().
     tty.output = '\u001b[?1049l';
     keys.emit('data', '\u000c');
-    assert.ok(tty.output.includes('\u001b[?1049$p'));
-    keys.emit('data', '\u001b[?1049;2$y\u001b[0n');
+    keys.emit('data', '\u001b[?1049;1$y');
     await instance.waitUntilRenderFlush();
     const [primary, alternate] = tty.output.split('\u001b[?1049h');
     shell.write(primary!);
@@ -290,13 +287,41 @@ test('a previous alternate screen reply cannot authorize erasing the shell after
     assert.ok(alternate);
     const display = new Screen(tty);
     display.write(alternate);
-    assert.equal(display.linkAt(0, 2), docs);
+    assert.equal(display.linkAt(0, 3), docs);
   } finally {
     instance.unmount();
   }
 });
 
-test('Ctrl+L replaces a scrolled compact frame when tmux gives no mode reply', async () => {
+test('Ctrl+L keeps the shell rows above a compact frame when switching is ignored and a mode report claims the alternate screen', async () => {
+  const shell = docs + '/shell';
+
+  const { tty, keys, instance } = renderWithLink({
+    isScreenReaderEnabled: true,
+  });
+
+  const display = new Screen(tty);
+
+  try {
+    await instance.waitUntilRenderFlush();
+    display.write(link('previous command', shell) + '\n\n\n' + tty.output);
+    reportCursor(tty, keys, 3);
+    display.write('\u001b[4;80H' + link('^', docs + '/stray'));
+    tty.output = '';
+    keys.emit('data', '\u000c');
+    keys.emit('data', '\u001b[?1049;1$y');
+    await instance.waitUntilRenderFlush();
+    assert.ok(!tty.output.includes('\u001b[H\u001b[J'));
+    display.write(tty.output);
+    assert.equal(display.linkAt(0, 0), shell);
+    assert.equal(display.linkAt(79, 3), undefined);
+    assert.equal(display.linkAt(0, 5), docs);
+  } finally {
+    instance.unmount();
+  }
+});
+
+test('Ctrl+L replaces a scrolled compact frame in tmux', async () => {
   const { tty, keys, instance } = renderWithLink({
     isScreenReaderEnabled: true,
   });
@@ -317,7 +342,6 @@ test('Ctrl+L replaces a scrolled compact frame when tmux gives no mode reply', a
     assert.equal(scrolled.linkAt(0, row - 4), docs);
     tty.output = '';
     keys.emit('data', '\u000c');
-    keys.emit('data', '\u001b[0n');
     await instance.waitUntilRenderFlush();
     // tmux ignores a second entry while already on the alternate screen.
     const [before, after] = tty.output.split('\u001b[?1049l\u001b[?1049h');
@@ -354,7 +378,6 @@ async function redrawAt(
 ) {
   tty.output = '';
   keys.emit('data', '\u000c');
-  keys.emit('data', '\u001b[0n');
   await instance.waitUntilRenderFlush();
 
   // eslint-disable-next-line no-control-regex
@@ -378,8 +401,33 @@ test('a queued resize measures the frame painted when the query goes out', async
   assert.ok(tty.output.endsWith('\u001b[6n'));
   keys.emit('data', '\u001b[11;1R');
   screen.redraw({ stdout: options.stdout, write() {} });
-  keys.emit('data', '\u001b[0n');
   assert.ok(tty.output.endsWith('\u001b[11;1H'));
+});
+
+test('Ctrl+L right after a resize waits for the frame to be measured', async () => {
+  const { tty, keys, instance } = renderWithLink({
+    isScreenReaderEnabled: true,
+  });
+
+  try {
+    await instance.waitUntilRenderFlush();
+    const row = reportCursor(tty, keys, 3);
+    tty.prependListener('resize', () => instance.clear());
+    Object.assign(tty, { rows: tty.rows + 5 });
+    tty.output = '';
+    tty.emit('resize');
+    keys.emit('data', '\u000c');
+    await instance.waitUntilRenderFlush();
+    assert.ok(tty.output.includes('\u001b[6n'));
+    assert.ok(!tty.output.includes('\u001b[?1049l'));
+    keys.emit('data', `\u001b[${row + 5};1R`);
+    await instance.waitUntilRenderFlush();
+    // eslint-disable-next-line no-control-regex
+    const entry = /\u001b\[\?1049h\u001b\[(\d+);1H/.exec(tty.output);
+    assert.equal(entry?.[1], String(row + 5));
+  } finally {
+    instance.unmount();
+  }
 });
 
 test('Ctrl+L redraws a compact frame where a taller pane moved it', async () => {

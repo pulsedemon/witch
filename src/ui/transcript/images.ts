@@ -150,6 +150,19 @@ export class Graphics {
     return isLoaded(image) ? image.id : undefined;
   }
 
+  /** sends every loaded image again, as a terminal that reenters the alternate screen drops what it held. */
+  retransmit(): void {
+    const { signal } = this.controller;
+
+    for (const [key, image] of this.entries) {
+      if (!isLoaded(image)) continue;
+
+      // a stamp that matches the file would end the load before it sends anything
+      image.stamp = undefined;
+      this.queue = this.queue.then(() => this.load(key, signal));
+    }
+  }
+
   /**
    * frees the images this instance sent; the terminal keeps them until then, even after the alternate screen.
    * it also stops the running conversion and drops queued loads, so none writes to the restored terminal.

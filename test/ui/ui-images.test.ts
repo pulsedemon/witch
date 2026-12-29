@@ -90,3 +90,28 @@ test('a reopened conversation still draws the image a message was sent with afte
     await reopened.close();
   }
 });
+
+test('retransmit sends a loaded image again under a new id and frees the old one', async () => {
+  const directory = await scratch('witch-ui-images-');
+  await writeFile(join(directory, 'shot.png'), png(160, 80));
+  const writes: string[] = [];
+  const graphics = new Graphics((data) => writes.push(data), directory);
+
+  try {
+    graphics.rows('shot.png', directory, 40);
+    await until('the first load', () => graphics.version === 1);
+    const first = graphics.id('shot.png', directory);
+    assert.ok(first !== undefined);
+    graphics.retransmit();
+    await until('the second load', () => graphics.version === 2);
+    const second = graphics.id('shot.png', directory);
+    assert.ok(second !== undefined && second !== first);
+    // eslint-disable-next-line no-control-regex
+    const sent = writes.filter((data) => /^\u001b_Ga=t/.test(data));
+    assert.equal(sent.length, 2);
+    assert.ok(sent[1]!.includes(`i=${second},`));
+    assert.ok(writes.includes(`\u001b_Ga=d,d=I,i=${first},q=2\u001b\\`));
+  } finally {
+    graphics.release();
+  }
+});
