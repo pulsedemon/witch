@@ -145,7 +145,7 @@ async function* checkoutEntries(
 
   const excluded = [...git, control];
   const seen = new Set<string>();
-  const parents = new Map<string, boolean>();
+  const parents = ignoredUnder ? undefined : new Map<string, boolean>();
 
   const args = ignoredUnder
     ? [
@@ -508,60 +508,75 @@ async function checkCheckout(
 export const checkoutListing = (source: ReviewSource, signal: AbortSignal) =>
   checkCheckout(source, signal, new Map(), undefined);
 
-/** an ignore rule can expose an existing file. record only its identity, never its contents. */
+/** a rule change can hide or expose a file without changing its identity. */
+async function correctionListing(
+  source: ReviewSource,
+  signal: AbortSignal,
+  dirs: string[],
+) {
+  const listing = await checkoutListing(source, signal);
+
+  if (dirs.length) {
+    for await (const { path, stat } of checkoutEntries(
+      source,
+      signal,
+      undefined,
+      dirs,
+    ))
+      if (stat) listing.set(path, identity(stat));
+  }
+
+  return listing;
+}
+
 export async function watchCorrection(
   source: ReviewSource,
   signal: AbortSignal,
   targets: Snapshot['metadata'],
 ) {
-  const before = await checkoutListing(source, signal);
+  const dirs: string[] = [];
 
-  const dirs = [...targets.keys()]
-    .filter((file) => basename(file) === '.gitignore')
-    .map((file) => relative(source.root, dirname(file)) || '.');
+  if (source.git.length) {
+    for (const [file, target] of targets) {
+      const name = basename(file);
 
-  if (!source.git.length || !dirs.length)
-    return () => checkoutChanges(source, signal, before, targets);
+      if (name.toLowerCase() !== '.gitignore') continue;
 
-  const ignored: Listing = new Map();
+      if (name !== '.gitignore') {
+        const rules = await interruptibleRead(
+          () =>
+            unlessGone(
+              lstat(join(dirname(file), '.gitignore'), { bigint: true }),
+            ),
+          signal,
+        );
 
-  for await (const { path, stat } of checkoutEntries(
-    source,
-    signal,
-    undefined,
-    dirs,
-  ))
-    if (stat) ignored.set(path, identity(stat));
+        if (rules?.dev !== target.dev || rules.ino !== target.ino) continue;
+      }
 
-  return () => checkoutChanges(source, signal, before, targets, ignored);
+      dirs.push(relative(source.root, dirname(file)) || '.');
+    }
+  }
+
+  const before = await correctionListing(source, signal, dirs);
+
+  return () => checkoutChanges(source, signal, before, targets, dirs);
 }
 
-/** compare paths visible on either side of the correction. */
 export async function checkoutChanges(
   source: ReviewSource,
   signal: AbortSignal,
   listing: Listing,
   targets: Snapshot['metadata'],
-  ignored?: Listing,
+  dirs: string[] = [],
 ) {
-  const current = await checkoutListing(source, signal);
+  const current = await correctionListing(source, signal, dirs);
   const changes: string[] = [];
 
   for (const path of new Set([...listing.keys(), ...current.keys()])) {
-    const file = resolve(source.root, path);
+    if (targets.has(resolve(source.root, path))) continue;
 
-    if (targets.has(file)) continue;
-
-    let after = current.get(path);
-
-    // a previously visible file can now be ignored even if it was also rewritten
-    if (ignored && after === undefined) {
-      const stat = await interruptibleRead(() => checkoutStat(file), signal);
-
-      if (stat) after = identity(stat);
-    }
-
-    if ((listing.get(path) ?? ignored?.get(path)) !== after) changes.push(path);
+    if (listing.get(path) !== current.get(path)) changes.push(path);
   }
 
   return changes.sort();
