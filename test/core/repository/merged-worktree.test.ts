@@ -349,29 +349,69 @@ for (const change of ['branch', 'edit'])
       assert.equal(await git(checkout, 'branch', '--show-current'), 'feat/x');
   });
 
-test("a worktree whose stacked base exists only on its remote detaches at the remote's commit", async () => {
+for (const tagged of [false, true])
+  test(`a worktree whose stacked base exists only on its remote detaches at the remote's commit${tagged ? ', named apart from a tag of its short name' : ''}`, async () => {
+    const { launcher, checkout, other, tip } = await merged({}, [], true);
+    await git(launcher, 'push', 'origin', 'main:stack');
+    await git(other, 'fetch');
+    await git(other, 'switch', 'stack');
+    await git(other, 'merge', '--no-ff', '-m', 'merge feat/x', 'origin/feat/x');
+    await git(other, 'push', 'origin', 'stack');
+    await git(other, 'push', 'origin', '--delete', 'feat/x');
+
+    if (tagged) await git(checkout, 'tag', 'origin/stack', 'main');
+
+    assert.deepEqual(
+      await cleanUpMerge(
+        checkout,
+        { ...pullRequest(tip), base: 'stack' },
+        idle,
+      ),
+      {
+        text: `#7 merged: detached at ${tagged ? 'stack on origin' : 'origin/stack'}, deleted branch feat/x.`,
+        cleaned: true,
+      },
+    );
+
+    assert.equal(
+      await git(checkout, 'rev-parse', 'HEAD'),
+      await git(other, 'rev-parse', 'HEAD'),
+    );
+
+    assert.deepEqual(await branches(checkout), ['main']);
+  });
+
+test("a worktree whose untracked base has a remapped remote-tracking ref detaches at the base's own remote tip", async () => {
   const { launcher, checkout, other, tip } = await merged({}, [], true);
-  await git(launcher, 'push', 'origin', 'main:stack');
-  await git(other, 'fetch');
-  await git(other, 'switch', 'stack');
-  await git(other, 'merge', '--no-ff', '-m', 'merge feat/x', 'origin/feat/x');
-  await git(other, 'push', 'origin', 'stack');
-  await git(other, 'push', 'origin', '--delete', 'feat/x');
+  await git(launcher, 'branch', '--unset-upstream', 'main');
+  // release maps onto origin/main, so only a fetch of main itself reads main's tip
+  await git(checkout, 'remote', 'set-branches', 'origin', 'feat/*');
+  const release = '+refs/heads/release:refs/remotes/origin/main';
+  await git(checkout, 'config', '--add', 'remote.origin.fetch', release);
+  await merge(other, 'feat/x');
+  const main = await git(other, 'rev-parse', 'HEAD');
+  await git(other, 'commit', '--allow-empty', '-m', 'release');
+  await git(other, 'push', 'origin', 'HEAD:release');
+
+  assert.deepEqual(await cleanUpMerge(checkout, pullRequest(tip), idle), {
+    text: '#7 merged: detached at main on origin, deleted branch feat/x.',
+    cleaned: true,
+  });
+
+  assert.equal(await git(checkout, 'rev-parse', 'HEAD'), main);
+});
+
+test('a worktree branch that stays reports why even when its stacked base is gone from the remote', async () => {
+  const { checkout, tip } = await merged({}, [], true);
+  await git(checkout, 'commit', '--allow-empty', '-m', 'after');
 
   assert.deepEqual(
     await cleanUpMerge(checkout, { ...pullRequest(tip), base: 'stack' }, idle),
     {
-      text: '#7 merged: detached at origin/stack, deleted branch feat/x.',
-      cleaned: true,
+      text: "#7 merged, but feat/x's last commit isn't the one it merged, so it stays.",
+      cleaned: false,
     },
   );
-
-  assert.equal(
-    await git(checkout, 'rev-parse', 'HEAD'),
-    await git(other, 'rev-parse', 'HEAD'),
-  );
-
-  assert.deepEqual(await branches(checkout), ['main']);
 });
 
 test('a worktree whose base is named like an option detaches at its remote branch', async () => {
