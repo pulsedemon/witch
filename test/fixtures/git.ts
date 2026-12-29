@@ -20,6 +20,13 @@ export const git = async (cwd: string, ...args: string[]) =>
     )
   ).stdout.trim();
 
+/** the repository's ref format. Git before 2.45 knows only files refs and echoes the unknown flag. */
+export async function refFormat(root: string) {
+  const format = await git(root, 'rev-parse', '--show-ref-format');
+
+  return format === '--show-ref-format' ? 'files' : format;
+}
+
 export type GitHook = (
   command: readonly string[],
   run: () => Promise<GitResult>,

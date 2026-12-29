@@ -37,7 +37,7 @@ test('cancelling a prepared branch deletion releases both refs for retry', async
 
   const interrupted = Object.assign(
     async (...args: string[]) => {
-      if (args[0] === 'symbolic-ref') {
+      if (args.includes('symbolic-ref')) {
         assert.deepEqual(await Promise.all(locks.map(exists)), [true, true]);
         controller.abort();
       }
@@ -124,6 +124,26 @@ async function withRefFormat(format: 'files' | 'reftable') {
 
   return freshMerged();
 }
+
+test('a prepared deletion keeps a decomposed symbolic branch that points to the expected tip', async (t) => {
+  const { checkout, tip } = await withRefFormat('reftable');
+
+  if ((await git(checkout, 'rev-parse', '--show-ref-format')) !== 'reftable')
+    t.skip('requires reftable support');
+
+  const branch = 'cafe\u0301';
+  const ref = `refs/heads/${branch}`;
+  const symbolic = ['-c', 'core.precomposeUnicode=false', 'symbolic-ref', ref];
+  await git(checkout, 'config', 'core.precomposeUnicode', 'true');
+  await git(checkout, ...symbolic, 'refs/heads/feat/x');
+
+  assert.equal(
+    await deleteDirectBranch(gitIn(checkout), branch, tip),
+    `${branch} is a symbolic ref`,
+  );
+
+  assert.equal(await git(checkout, ...symbolic), 'refs/heads/feat/x');
+});
 
 for (const format of ['files', 'reftable'] as const)
   test(`a branch a linked worktree checks out during the final config read stays with ${format} refs`, async (t) => {

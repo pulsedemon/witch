@@ -5,16 +5,19 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { errorMessage } from '../../errors.js';
 import { unlessGone } from '../../persistence/json.js';
 import {
-  branchPresent,
-  changed,
+  branchExists,
+  branchTarget,
+  branchTip,
   hasBranchConfig,
+  headGit,
+} from './branch-refs.js';
+import {
+  changed,
   configValue,
   fatalLine,
   fetchRemote,
   gitIn,
-  refHead,
   remoteGit,
-  symbolicTarget,
   unlessExit1,
 } from './checkout-git.js';
 import type { Git } from './checkout-git.js';
@@ -228,10 +231,11 @@ export async function baseTracking(
   request: PullRequest,
 ): Promise<BaseTracking | undefined> {
   const { branch, base } = request;
+  const head = headGit(git, branch);
 
-  if ((await mergesOf(git, branch)) !== `refs/heads/${base}`) return;
+  if ((await mergesOf(head, branch)) !== `refs/heads/${base}`) return;
 
-  const remote = await branchRemote(git, branch);
+  const remote = await branchRemote(head, branch);
 
   if (remote && matchesGitHub(remote.url, request)) return remote;
 }
@@ -635,7 +639,8 @@ export async function checkReplacementConfig(
   if (branch === undefined || stopped(status))
     return { status, replacement: false };
 
-  const configured = () => hasBranchConfig(git, branch).catch(fail);
+  const head = headGit(git, branch);
+  const configured = () => hasBranchConfig(head, branch).catch(fail);
   const replacement = await configured();
   const after = await look();
 
@@ -665,7 +670,7 @@ export async function keepReplacement(
 
   // a branch recreated during these reads can share the recorded binding or have no config yet
   const recreated = async () =>
-    (await branchPresent(git, request.branch))
+    (await branchExists(git, request.branch))
       ? keepBranch(request, `${request.branch} was recreated`, progress)
       : undefined;
 
@@ -674,17 +679,18 @@ export async function keepReplacement(
   if (kept) return kept;
 
   const binding = progress.baseTracking ?? progress.remote ?? progress.tracked;
+  const head = headGit(git, request.branch);
 
   if (
     !binding ||
     unset !== undefined ||
-    !(await hasBranchConfig(git, request.branch))
+    !(await hasBranchConfig(head, request.branch))
   )
     return recreated();
 
   const current = progress.baseTracking
     ? await baseTracking(git, request)
-    : await remoteOf(git, request.branch);
+    : await remoteOf(head, request.branch);
 
   const remoteSame = sameRemote(current, binding);
   const { tracked } = progress;
@@ -693,7 +699,7 @@ export async function keepReplacement(
   const upstreamSame =
     !tracked ||
     !!progress.baseTracking ||
-    (await mergesOf(git, request.branch)) === tracked.merge;
+    (await mergesOf(head, request.branch)) === tracked.merge;
 
   if (remoteSame && upstreamSame) return recreated();
 
@@ -766,7 +772,7 @@ export async function deletePullRequestBranch(
   prepared?: () => void,
 ): Promise<string | undefined> {
   const { branch, commit } = request;
-  const tip = await refHead(git, branch);
+  const tip = await branchTip(git, branch);
 
   // a commit made since the last check keeps the branch, as it does a fresh cleanup's
   if (tip && tip !== commit)
@@ -788,7 +794,7 @@ export async function deletePullRequestBranch(
 
   if (!tracked) return remoteChanged;
 
-  const approve = () => trackingChanged(git, branch, tracked);
+  const approve = () => trackingChanged(headGit(git, branch), branch, tracked);
   const restored = `fatal: prepare: cannot lock ref '${tracked.upstream}': reference already exists`;
   let locked = false;
 
@@ -834,16 +840,17 @@ async function listedHead(
 ): Promise<HeadFailure | string | null | undefined> {
   if (baseTracking || retained || !tracked) return;
 
-  if (!(await branchPresent(git, branch))) return null;
+  if (!(await branchExists(git, branch))) return null;
 
-  if (!sameRemote(await remoteOf(git, branch), tracked)) return remoteChanged;
+  if (!sameRemote(await remoteOf(headGit(git, branch), branch), tracked))
+    return remoteChanged;
 
   try {
     const listed = [
       { name: branch, remote: tracked.name, merges: `refs/heads/${branch}` },
     ];
 
-    if (!(await goneUpstreams(git, listed)(branch)))
+    if (!(await goneUpstreams(git, listed)(branch, headGit)))
       return `${branch} is back on its remote`;
   } catch (error) {
     git.signal?.throwIfAborted();
@@ -853,7 +860,7 @@ async function listedHead(
   }
 
   // records an absence seen during the listing, so a branch recreated after it isn't taken for this one
-  if (!(await branchPresent(git, branch))) return null;
+  if (!(await branchExists(git, branch))) return null;
 }
 
 async function baseHeadProblem(
@@ -892,7 +899,7 @@ async function baseHeadProblem(
       return 'its remote head is a fork or the default branch';
 
     if (policy.head === null)
-      return (await branchPresent(git, branch)) ? undefined : null;
+      return (await branchExists(git, branch)) ? undefined : null;
 
     if (policy.head !== commit)
       return `${branch}'s remote branch has changed since`;
@@ -921,12 +928,13 @@ export function goneUpstreams(
   const failed = new Set<string>();
   const late = 'its remote branch could not be checked in time';
 
-  return async (branch: string) => {
+  return async (branch: string, forHead?: typeof headGit) => {
     if (remaining <= 0) throw new Error(late);
 
     const deadline = AbortSignal.timeout(Math.ceil(remaining));
     const signals = git.signal ? [git.signal, deadline] : [deadline];
-    const bounded = gitIn(git.cwd, AbortSignal.any(signals));
+    const runner = gitIn(git.cwd, AbortSignal.any(signals), undefined, git.env);
+    const bounded = forHead ? forHead(runner, branch) : runner;
     const { remote, merges } = listed.find(({ name }) => name === branch) ?? {};
     const started = performance.now();
     let probing = false;
@@ -1077,10 +1085,10 @@ async function lookupHead(
   );
 
   // one read, so a branch deleted between two reads can't pass for a newer commit
-  const tip = await refHead(git, branch);
+  const tip = await branchTip(git, branch);
 
   if (!tip)
-    return (await symbolicTarget(git, branch))
+    return (await branchTarget(git, branch))
       ? `${branch} is a symbolic ref`
       : null;
 
@@ -1104,7 +1112,10 @@ export async function recheckHead(
 
   if (lookup !== undefined) return lookup;
 
-  const current = await branchRemote(git, request.branch);
+  const current = await branchRemote(
+    headGit(git, request.branch),
+    request.branch,
+  );
 
   if (current && !sameRemote(current, remote)) return remoteChanged;
 }
@@ -1115,14 +1126,14 @@ async function localHead(
   branch: string,
   merged?: string,
 ): Promise<string | null | undefined> {
-  const tip = await refHead(git, branch);
+  const tip = await branchTip(git, branch);
 
   if (tip)
     return merged && tip !== merged
       ? `${branch}'s last commit isn't the one it merged`
       : undefined;
 
-  return (await symbolicTarget(git, branch))
+  return (await branchTarget(git, branch))
     ? `${branch} is a symbolic ref`
     : null;
 }
@@ -1137,7 +1148,12 @@ async function boundHead(
   tracked: HeadBinding,
   gone = false,
 ): Promise<string | null | undefined> {
-  const changed = await trackingChanged(git, branch, tracked, gone);
+  const changed = await trackingChanged(
+    headGit(git, branch),
+    branch,
+    tracked,
+    gone,
+  );
 
   if (!changed) return;
 
@@ -1227,7 +1243,7 @@ export async function failedCheck(
 
   if (local !== undefined) return local;
 
-  const changed = await trackingChanged(git, branch, tracked);
+  const changed = await trackingChanged(headGit(git, branch), branch, tracked);
 
   if (changed) return changed;
 

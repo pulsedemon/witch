@@ -1,7 +1,7 @@
 import { errorMessage } from '../../errors.js';
 import { holdMissingBranch, siblingPresent } from './branch-deletion.js';
 import { branchInOperation, worktreeNames } from './branch-operations.js';
-import { hasBranchConfig } from './checkout-git.js';
+import { hasBranchConfig } from './branch-refs.js';
 import type { Git } from './checkout-git.js';
 import type { MergeCleanup } from './merged.js';
 
