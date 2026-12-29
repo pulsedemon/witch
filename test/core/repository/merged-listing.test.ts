@@ -383,10 +383,12 @@ test('off-branch cleanup stops when a failed listing leaves the local branch unc
     () => cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
   );
 
-  assert.deepEqual(result, {
-    cleaned: false,
-    text: "Witch couldn't confirm whether the branch still exists, so it won't resume merge cleanup.",
-  });
+  assert.ok(typeof result === 'object' && !result.cleaned);
+
+  assert.match(
+    result.text,
+    /^#7 merged, but Witch couldn't confirm whether feat\/x still exists after this error, so it stays and cleanup won't resume: could not check feat\/x on its remote: [^]*listing unavailable\.$/,
+  );
 
   assert.equal(progress.unconfirmed, true);
   assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);

@@ -389,7 +389,7 @@ export async function cleanUpMerge(
       if (progress.unconfirmed)
         return {
           cleaned: false,
-          text: "Witch couldn't confirm whether the branch still exists, so it won't resume merge cleanup.",
+          text: `#${pullRequest.number} merged, but Witch couldn't confirm whether ${pullRequest.branch} still exists after this error, so it stays and cleanup won't resume: ${errorMessage(error).trim()}.`,
         };
 
       progress.deferred = error.message;
@@ -1174,7 +1174,7 @@ async function cleanLeft(
       if (!progress.deleted && typeof lookup === 'string')
         return keepBranch(pullRequest, lookup);
 
-      if (line && lookup !== null && !progress.deleted) {
+      if (line && !progress.deleted) {
         try {
           const reason = await deletePullRequestBranch(
             git,
