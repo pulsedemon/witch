@@ -15,8 +15,8 @@ class Tty extends EventEmitter {
   readonly isTTY = true;
   output = '';
   constructor(
-    readonly columns: number,
-    readonly rows: number,
+    public columns: number,
+    public rows: number,
   ) {
     super();
   }
@@ -85,7 +85,7 @@ function renderWithLink(
   return { tty, screen, keys, stdout: options.stdout, instance, calls, drafts };
 }
 
-/** the compact frame ends on its last line. only the terminal sees the shell rows above it. */
+/** the compact frame ends on its last line. only the terminal sees the shell rows above it. returns the one-based row reported. */
 function reportCursor(tty: Tty, keys: Keys, shellRows: number) {
   const query = tty.output.indexOf('\u001b[6n');
   assert.notEqual(query, -1);
@@ -93,6 +93,8 @@ function reportCursor(tty: Tty, keys: Keys, shellRows: number) {
   const row = Math.min(tty.rows, shellRows + lines.length);
   keys.emit('data', `\u001b[${row};`);
   keys.emit('data', `${lines.at(-1)!.length + 1}R`);
+
+  return row;
 }
 
 test('Ctrl+L in a read with text clears stray output without changing the pointer over a link', async () => {
@@ -272,6 +274,7 @@ test('a previous alternate screen reply cannot authorize erasing the shell after
 
   try {
     await instance.waitUntilRenderFlush();
+    reportCursor(tty, keys, 1);
     keys.emit('data', '\u000c');
     keys.emit('data', '\u001b[?1049;1$y\u001b[0n');
     assert.ok(tty.output.includes('\u001b[H\u001b[J'));
@@ -326,6 +329,106 @@ test('Ctrl+L replaces a scrolled compact frame when tmux gives no mode reply', a
     assert.equal(display.linkAt(0, row - 4), undefined);
     assert.equal(display.linkAt(0, row), docs);
   } finally {
+    instance.unmount();
+  }
+});
+
+/** a resize as Witch handles it: clearing ahead of Ink's listener makes the resized frame a full one. */
+async function resize(
+  tty: Tty,
+  instance: ReturnType<typeof render>,
+  size: { columns?: number; rows?: number },
+) {
+  tty.prependListener('resize', () => instance.clear());
+  tty.output = '';
+  Object.assign(tty, size);
+  tty.emit('resize');
+  await instance.waitUntilRenderFlush();
+  assert.ok(tty.output.includes('\u001b[?2026l\u001b[6n'));
+}
+
+async function redrawAt(
+  tty: Tty,
+  keys: Keys,
+  instance: ReturnType<typeof render>,
+) {
+  tty.output = '';
+  keys.emit('data', '\u000c');
+  keys.emit('data', '\u001b[0n');
+  await instance.waitUntilRenderFlush();
+
+  // eslint-disable-next-line no-control-regex
+  return /\u001b\[\?1049h\u001b\[(\d+);1H/.exec(tty.output)?.[1];
+}
+
+test('a queued resize measures the frame painted when the query goes out', async () => {
+  const { tty, keys, options, screen } = terminal(80, 40);
+
+  const paint = (row: number) =>
+    options.stdout.write('\u001b[?2026h\u001b[' + row + ';1Htext\u001b[?2026l');
+
+  keys.on('data', () => options.stdin.read());
+  paint(9);
+  screen.locate();
+  tty.rows = 45;
+  paint(9);
+  await Promise.resolve();
+  paint(11);
+  keys.emit('data', '\u001b[5;1R');
+  assert.ok(tty.output.endsWith('\u001b[6n'));
+  keys.emit('data', '\u001b[11;1R');
+  screen.redraw({ stdout: options.stdout, write() {} });
+  keys.emit('data', '\u001b[0n');
+  assert.ok(tty.output.endsWith('\u001b[11;1H'));
+});
+
+test('Ctrl+L redraws a compact frame where a taller pane moved it', async () => {
+  const { tty, keys, instance } = renderWithLink({
+    isScreenReaderEnabled: true,
+  });
+
+  try {
+    await instance.waitUntilRenderFlush();
+    const row = reportCursor(tty, keys, 3);
+    // tmux brings five history rows into view above the frame
+    await resize(tty, instance, { rows: tty.rows + 5 });
+    keys.emit('data', `\u001b[${row + 5};1R`);
+    assert.equal(await redrawAt(tty, keys, instance), String(row + 5));
+  } finally {
+    instance.unmount();
+  }
+});
+
+test('Ctrl+L redraws a compact frame a shorter pane moved above its replayed row', async () => {
+  const { tty, keys, instance } = renderWithLink({
+    isScreenReaderEnabled: true,
+  });
+
+  try {
+    await instance.waitUntilRenderFlush();
+    reportCursor(tty, keys, 0);
+    await resize(tty, instance, { rows: tty.rows - 5 });
+    keys.emit('data', '\u001b[2;1R');
+    assert.equal(await redrawAt(tty, keys, instance), '2');
+  } finally {
+    instance.unmount();
+  }
+});
+
+test('a resize whose cursor query goes unanswered keeps the measured frame row', async () => {
+  const { tty, keys, instance } = renderWithLink({
+    isScreenReaderEnabled: true,
+  });
+
+  try {
+    await instance.waitUntilRenderFlush();
+    const row = reportCursor(tty, keys, 3);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    await resize(tty, instance, { columns: tty.columns + 10 });
+    vi.advanceTimersByTime(100);
+    assert.equal(await redrawAt(tty, keys, instance), String(row));
+  } finally {
+    vi.useRealTimers();
     instance.unmount();
   }
 });

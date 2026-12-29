@@ -638,6 +638,98 @@ test('motion with no button held and middle or right reports are hovers at their
   assert.deepEqual(pointer, []);
 });
 
+function queries() {
+  const source = new Source();
+  let output = '';
+
+  const mouse = new MouseInput(source, {
+    write: (data: string) => ((output += data), true),
+  });
+
+  mouse.on('readable', () => {
+    while (mouse.read() !== null);
+  });
+
+  const events: string[] = [];
+
+  return {
+    source,
+    mouse,
+    events,
+    output: () => output,
+    sent: () => output.split('\u001b[6n').length - 1,
+  };
+}
+
+test('a late cursor reply releases the queued measurement without placing it', () => {
+  vi.useFakeTimers();
+
+  try {
+    const { source, mouse, events, sent } = queries();
+    mouse.locate(() => (row) => events.push('first ' + row));
+    vi.advanceTimersByTime(90);
+    mouse.locate(() => (row) => events.push('second ' + row));
+    mouse.locate(() => (row) => events.push('third ' + row));
+    vi.advanceTimersByTime(10);
+    assert.equal(sent(), 1);
+    source.emit('data', '\u001b[5;1R');
+    assert.equal(sent(), 2);
+    source.emit('data', '\u001b[0n\u001b[10;1R');
+    assert.deepEqual(events, ['third 9']);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('a missing cursor reply needs a later status before the next query', () => {
+  vi.useFakeTimers();
+
+  try {
+    const { source, mouse, events, sent, output } = queries();
+    mouse.checkScreen((alternate) => events.push('redraw ' + alternate));
+    mouse.locate(() => (row) => events.push('first ' + row));
+    mouse.locate(() => (row) => events.push('second ' + row));
+    vi.advanceTimersByTime(100);
+    assert.ok(output().endsWith('\u001b[6n\u001b[5n'));
+    source.emit('data', '\u001b[0n');
+    assert.equal(sent(), 1);
+    source.emit('data', '\u001b[0n');
+    assert.equal(sent(), 2);
+    source.emit('data', '\u001b[9;1R');
+    assert.deepEqual(events, ['second 8', 'redraw false']);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('a missing status releases the redraw without guessing which row arrived', () => {
+  vi.useFakeTimers();
+
+  try {
+    const { source, mouse, events, sent } = queries();
+    mouse.locate(() => (row) => events.push('first ' + row));
+    mouse.locate(() => (row) => events.push('second ' + row));
+    mouse.checkScreen((alternate) => events.push('redraw ' + alternate));
+    vi.advanceTimersByTime(200);
+    source.emit('data', '\u001b[5;1R');
+    assert.equal(sent(), 1);
+    assert.deepEqual(events, ['redraw false']);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('a compact screen check waits for the cursor reply due after it, and an alternate one does not', () => {
+  const { source, mouse, events } = queries();
+  mouse.checkScreen((alternate) => events.push(`redraw ${alternate}`));
+  mouse.locate(() => (row) => events.push(`row ${row}`));
+  source.emit('data', '\u001b[0n\u001b[7;1R');
+  mouse.checkScreen((alternate) => events.push(`redraw ${alternate}`));
+  mouse.locate(() => (row) => events.push(`row ${row}`));
+  source.emit('data', '\u001b[?1049;1$y\u001b[0n\u001b[3;1R');
+  assert.deepEqual(events, ['row 6', 'redraw false', 'redraw true']);
+});
+
 test('raw mode reaches the terminal', () => {
   const { source, mouse } = input();
   mouse.setRawMode(true);
