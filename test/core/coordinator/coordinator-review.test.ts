@@ -293,7 +293,7 @@ test('a correction turn is Witch-authored and the findings reach the agent only 
   ]);
 });
 
-test('a final correction that removes a target the checks skip fails the review', async (t) => {
+test('a final correction that removes a target the checks skip stops the review', async (t) => {
   const h = await harness(t);
 
   const finding = {
@@ -314,8 +314,15 @@ test('a final correction that removes a target the checks skip fails the review'
       : {};
 
   h.corrections.push(() => rm(join(h.cwd, 'plan.ts')));
-  await assert.rejects(h.coordinator.review('plan.ts'), { code: 'ENOENT' });
+  assert.equal(await h.coordinator.review('plan.ts'), false);
   assert.equal(h.correctionPrompts().length, 1);
+
+  assert.ok(
+    h.notice(
+      'Review stopped: review targets went missing during the correction',
+    ),
+  );
+
   assert.ok(!h.notice('Review finished'), h.notices().join('\n'));
 });
 

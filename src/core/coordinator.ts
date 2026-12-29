@@ -52,7 +52,7 @@ import {
 } from './activity.js';
 import type { ReviewDirectories, ReviewRequest } from './review/review-host.js';
 import type { TypedOptions } from './review/review-admission.js';
-import { FileReviews } from './review/review-run.js';
+import { FileReviews } from './review/file-reviews.js';
 import { Reviewers } from './review/reviewers.js';
 import { FamiliarLaunches } from './familiar-launches.js';
 import { interrupts } from './runtime/choice-record.js';

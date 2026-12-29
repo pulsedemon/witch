@@ -373,6 +373,12 @@ test('a correction that renames a target stops its review with the blockers and 
     ),
   );
 
+  assert.ok(
+    outcome.includes(
+      'Review targets that went missing during the correction: ["plan.md"]',
+    ),
+  );
+
   assert.ok(outcome.includes(`1. plan.md:15: ${summary}`));
 });
 
