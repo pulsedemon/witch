@@ -408,10 +408,10 @@ for (const dispatch of [true, false])
 
         if (!dispatch) {
           await when(coordinator, () => session?.replied === true);
-          await within(coordinator.interrupt(), 4000, 'interrupt');
+          await within(coordinator.interrupt(), 'interrupt');
         }
 
-        await within(turn, 5000, 'turn');
+        await within(turn, 'turn');
 
         assert.deepEqual(
           result,
@@ -465,8 +465,8 @@ test('an unread shell result survives reconnect as context without rerunning its
     await coordinator.send(`!${command}`);
     await written(steered, async () => (await jsonLines(steered)).length === 1);
     const original = await content(cwd);
-    await within(coordinator.interrupt(), 4000, 'interrupt');
-    await within(turn, 4000, 'the interrupted turn');
+    await within(coordinator.interrupt(), 'interrupt');
+    await within(turn, 'the interrupted turn');
     assert.equal(coordinator.snapshot.phase, 'idle');
     assert.deepEqual(coordinator.snapshot.queue, []);
     assert.equal(args.length, 1);
@@ -602,7 +602,7 @@ for (const mode of [
 
           assert.deepEqual(await jsonLines(join(cwd, 'steered.jsonl')), []);
           assert.deepEqual(await jsonLines(join(cwd, 'early.jsonl')), []);
-          await within(coordinator.interrupt(), 5000, 'interrupt');
+          await within(coordinator.interrupt(), 'interrupt');
         } else {
           turn = coordinator.send(`!${command}`);
 
@@ -614,11 +614,11 @@ for (const mode of [
               ),
             );
 
-            await within(coordinator.interrupt(), 5000, 'interrupt');
+            await within(coordinator.interrupt(), 'interrupt');
           }
         }
 
-        await within(turn, 5000, 'the interrupted turn');
+        await within(turn, 'the interrupted turn');
         assert.equal(coordinator.snapshot.phase, 'idle');
         assert.deepEqual(coordinator.snapshot.queue, []);
         const native = coordinator.snapshot.native!.id;

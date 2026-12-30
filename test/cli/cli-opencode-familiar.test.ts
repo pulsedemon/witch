@@ -19,6 +19,7 @@ import { ps } from '../../src/persistence/process.js';
 import { scratch } from '../fixtures/scratch.js';
 import { gone, hostLossBound, standInHost } from '../fixtures/stand-in-host.js';
 import { exists, within, written } from '../fixtures/within.js';
+import { testWait } from '../fixtures/probe-clock.js';
 import {
   fixture,
   localModel,
@@ -709,8 +710,8 @@ test.for([
       },
     });
 
-    // measure the response to EOF without charging wrapper startup against it
     const ended = join(f.work, 'event-stream-ended');
+    const closed = f.closed.then((code) => ({ code, at: Date.now() }));
 
     await written(
       ended,
@@ -718,11 +719,10 @@ test.for([
       signal,
     );
 
-    assert.equal(
-      await within(f.closed, 5000, 'the familiar exit'),
-      1,
-      f.output(),
-    );
+    const { code, at } = await testWait(closed, 'the familiar exit');
+    const elapsed = at - (await stat(ended)).mtimeMs;
+    assert.ok(elapsed < 5000, `exit after EOF took ${elapsed} ms`);
+    assert.equal(code, 1, f.output());
 
     assert.match(
       await readFile(f.report, 'utf8'),

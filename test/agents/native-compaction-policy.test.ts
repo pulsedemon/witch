@@ -1014,8 +1014,8 @@ for (const stop of ['interrupt', 'close'] as const) {
       const steering = session.steer('following input');
       const stopping = session[stop]();
       ready.resolve();
-      const result = await within(sending, 2000, 'unsent interrupted input');
-      await within(stopping, 2000, 'stop during configuration');
+      const result = await within(sending, 'unsent interrupted input');
+      await within(stopping, 'stop during configuration');
       assert.equal(result.status, 'interrupted');
       assert.equal(result.inputUnsent, true);
       assert.equal(await steering, false);

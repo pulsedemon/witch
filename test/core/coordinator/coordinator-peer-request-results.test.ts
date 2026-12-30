@@ -32,9 +32,10 @@ import {
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { onChange, within } from '../../fixtures/within.js';
+import { onChange } from '../../fixtures/within.js';
 import { pullRequest, repositoryRead } from '../../fixtures/repository.js';
 import type { Client } from '../../fixtures/coordinator-peer-requests.js';
+import { testWait } from '../../fixtures/probe-clock.js';
 import {
   answerTurns,
   ask,
@@ -904,7 +905,7 @@ test("Claude answer turns are labeled as Witch's", async (t) => {
   const content = async () =>
     JSON.parse(await readFile(join(cwd, 'content.json'), 'utf8')) as string;
 
-  await within(owner.coordinator.send('user turn'), 10_000, 'user turn');
+  await testWait(owner.coordinator.send('user turn'), 'user turn', 10_000);
   const user = await typedSend(cwd);
   assert.match(user.context, /Delegate work only through Witch/);
   assert.equal(user.prompt, 'user turn');

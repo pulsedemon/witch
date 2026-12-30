@@ -1,3 +1,4 @@
+import { setImmediate } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -20,7 +21,7 @@ import { orderedCleanup } from '../fixtures/cleanup.js';
 import { turns } from '../fixtures/coordinator.js';
 import { selectionTurn } from '../fixtures/task-selection.js';
 import { fake, forgedLink, show, sidebarTerminal } from '../fixtures/ui.js';
-import { until, within } from '../fixtures/within.js';
+import { onChange, until, within } from '../fixtures/within.js';
 
 beforeEach(() => serveControlRequests());
 
@@ -477,18 +478,24 @@ test('a refused /task take stays in chat and leaves queued prompts runnable', as
     await within(gate.entered, 'held turn');
     await a.coordinator.send('queued followup');
 
-    await until('queued followup', () =>
-      ui.text().includes('❯ queued followup'),
+    await onChange(
+      ui.onFrame,
+      () => ui.text().includes('❯ queued followup'),
+      'queued followup',
     );
 
+    await setImmediate();
     enter(ui, '/task take task:other');
 
-    await until('idle refusal', () =>
-      ui
-        .text()
-        .includes(
-          'Wait for idle and resolve memory recovery before taking a task.',
-        ),
+    await onChange(
+      ui.onFrame,
+      () =>
+        ui
+          .text()
+          .includes(
+            'Wait for idle and resolve memory recovery before taking a task.',
+          ),
+      'idle refusal',
     );
 
     assert.ok(!ui.text().includes('Current task'), ui.text());

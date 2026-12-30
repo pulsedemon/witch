@@ -6,12 +6,14 @@ import type { CoordinationAction } from '../../../src/core/coordination/coordina
 import { CoordinationStore } from '../../../src/persistence/coordination.js';
 import { callControl } from '../../../src/persistence/control.js';
 import {
+  beforeReply,
   measureControl,
   pauseDiscovery,
   unitCoordinationFixture,
+  presenceWritten,
 } from '../../fixtures/coordination.js';
 import { selectionTurn } from '../../fixtures/task-selection.js';
-import { until, within } from '../../fixtures/within.js';
+import { onChange, within } from '../../fixtures/within.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { resume } from '../../fixtures/coordination-request-races.js';
 
@@ -282,14 +284,14 @@ for (const stage of ['acquisition', 'completion'] as const)
     const refreshing = a.coordination['refreshing']!.promise;
 
     try {
-      await within(entered.promise, 5000, 'background read paused');
+      await within(entered.promise, 'background read paused');
 
       if (stage === 'acquisition') {
         request = a.query();
 
-        await within(
+        await beforeReply(
+          request,
           Promise.all([requestRead.promise, discovering.promise]),
-          5000,
           'request reads before background',
         );
       }
@@ -303,7 +305,12 @@ for (const stage of ['acquisition', 'completion'] as const)
       if (stage === 'completion') await request;
       else {
         finishRead.resolve();
-        await within(refreshing, 5000, 'background reads the latest ledger');
+
+        await beforeReply(
+          request,
+          refreshing,
+          'background reads the latest ledger',
+        );
       }
 
       const peerClaim = () =>
@@ -320,7 +327,7 @@ for (const stage of ['acquisition', 'completion'] as const)
 
       finishRead.resolve();
       finishDiscovery.resolve();
-      await within(refreshing, 5000, 'background refresh completes');
+      await within(refreshing, 'background refresh completes');
       const response = await request;
 
       assert.deepEqual(
@@ -411,28 +418,23 @@ test('an older successful ledger read cannot clear a later read failure', async 
   const refreshing = a.coordination['refreshing']!.promise;
 
   try {
-    await within(entered.promise, 5000, 'background read paused');
+    await within(entered.promise, 'background read paused');
     request = callControl(binding, { kind: 'peers' });
 
-    await within(
+    await beforeReply(
+      request,
       Promise.all([requestRead.promise, discovering.promise]),
-      5000,
       'request read before background',
     );
 
     await writeFile(file, '{broken');
     finishRead.resolve();
-    await within(refreshing, 5000, 'later ledger read fails');
+    await beforeReply(request, refreshing, 'later ledger read fails');
     assert.ok(failure instanceof SyntaxError);
     const error = a.coordination.snapshot.error;
     assert.ok(error, 'ledger read failure is visible');
     finishDiscovery.resolve();
-
-    const result = await within(
-      request,
-      5000,
-      'request completes after failed read',
-    );
+    const result = await within(request, 'request completes after failed read');
 
     if (result.kind !== 'error') assert.fail(JSON.stringify(result));
 
@@ -447,7 +449,7 @@ test('an older successful ledger read cannot clear a later read failure', async 
     finishRead.resolve();
     finishDiscovery.resolve();
     await writeFile(file, original);
-    await request;
+    await request?.catch(() => {});
     await refreshing;
     observing.mockRestore();
     reading.mockRestore();
@@ -582,9 +584,10 @@ test('claim finalization preserves newer background observations', async (t) => 
     b = await start('B');
 
   const peerId = b.coordinator.snapshot.conversation!.id;
-
   // the peer's own idle write would otherwise replace the title written below
-  await until('peer idle presence written', async () =>
+  await presenceWritten(b.coordination);
+
+  assert.ok(
     (await registry.presences()).some(
       (peer) => peer.id === peerId && peer.phase === 'idle',
     ),
@@ -593,7 +596,7 @@ test('claim finalization preserves newer background observations', async (t) => 
   const claiming = a.claim('task:chosen');
 
   try {
-    await within(entered.promise, 5000, 'assignment');
+    await beforeReply(claiming, entered.promise, 'assignment');
 
     const peer = (await registry.presences()).find(
       (entry) => entry.id === peerId,
@@ -602,11 +605,17 @@ test('claim finalization preserves newer background observations', async (t) => 
     await registry.publish({ ...peer, title: 'Changed during assignment' });
     refreshes[0]!();
 
-    await until(
+    await beforeReply(
+      claiming,
+      (signal) =>
+        onChange(
+          a.coordination.subscribe,
+          () =>
+            a.coordination.snapshot.peers[0]?.presence.title ===
+            'Changed during assignment',
+          signal,
+        ),
       'new peer title published',
-      () =>
-        a.coordination.snapshot.peers[0]?.presence.title ===
-        'Changed during assignment',
     );
 
     assert.equal(a.coordination.snapshot.ownClaim?.summary, 'A task');
@@ -623,7 +632,7 @@ test('claim finalization preserves newer background observations', async (t) => 
     );
   } finally {
     finish.resolve();
-    await claiming;
+    await claiming.catch(() => {});
   }
 });
 
@@ -655,16 +664,24 @@ test('claim finalization preserves a newer discovery failure until recovery', as
   const claiming = a.claim();
 
   try {
-    await within(entered.promise, 5000, 'assignment');
+    await beforeReply(claiming, entered.promise, 'assignment');
     await writeFile(file, '{broken');
     refreshes[0]!();
 
-    await until('new discovery failure published', () =>
-      Boolean(
-        a.coordination.snapshot.error?.includes(
-          'Cannot determine session ownership',
+    await beforeReply(
+      claiming,
+      (signal) =>
+        onChange(
+          a.coordination.subscribe,
+          () =>
+            Boolean(
+              a.coordination.snapshot.error?.includes(
+                'Cannot determine session ownership',
+              ),
+            ),
+          signal,
         ),
-      ),
+      'new discovery failure published',
     );
 
     const error = a.coordination.snapshot.error;
@@ -678,16 +695,17 @@ test('claim finalization preserves a newer discovery failure until recovery', as
     await writeFile(file, original);
     refreshes[0]!();
 
-    await until(
-      'discovery failure clears after repair',
+    await onChange(
+      a.coordination.subscribe,
       () => a.coordination.snapshot.error === undefined,
+      'discovery failure clears after repair',
     );
 
     assert.deepEqual(a.coordination.snapshot.ownClaim, result.claim);
   } finally {
     finish.resolve();
     await writeFile(file, original);
-    await claiming;
+    await claiming.catch(() => {});
   }
 });
 

@@ -11,6 +11,7 @@ import { CoordinationStore } from '../../../src/persistence/coordination.js';
 import { callControl } from '../../../src/persistence/control.js';
 import {
   fixedProjectScopes,
+  flushPresence,
   presenceWritten,
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
@@ -20,6 +21,7 @@ import { selectionTurn } from '../../fixtures/task-selection.js';
 import {
   eventually,
   unlessAborted,
+  onChange,
   until,
   within,
 } from '../../fixtures/within.js';
@@ -170,16 +172,15 @@ test('clones expose current task metadata without themselves or another project,
   assert.ok(!peerText.includes('Changed summary'));
   assert.ok(!peerText.includes('"sessions"'));
   a.coordination.updateRepository(parseStatus('# branch.head feature-one'));
+  await presenceWritten(a.coordination);
 
-  await until('branch published', async () =>
+  assert.ok(
     (await registry.presences()).some((p) => p.branch === 'feature-one'),
   );
 
   a.coordination.updateRepository(undefined);
-
-  await until('failed repository read clears branch', async () =>
-    (await registry.presences()).every((p) => p.branch === undefined),
-  );
+  await presenceWritten(a.coordination);
+  assert.ok((await registry.presences()).every((p) => p.branch === undefined));
 });
 
 test('in-place title, cwd and agent changes publish without a phase change', async (t) => {
@@ -450,8 +451,8 @@ for (const mailbox of ['task', 'familiar'] as const) {
     });
 
     await ring(directory);
-    await within(failed.promise, 3000, 'mailbox read failure');
-    await within(recovered.promise, 3000, 'mailbox read recovery');
+    await within(failed.promise, 'mailbox read failure');
+    await within(recovered.promise, 'mailbox read recovery');
     assert.equal(a.coordination.snapshot.error, undefined);
   });
 }
@@ -558,8 +559,9 @@ test('a slow presence retry preserves newer state without accumulating retries',
     b = await start('B');
 
   const bound = await a.binding();
+  await presenceWritten(a.coordination);
 
-  await until('initial idle presence', async () =>
+  assert.ok(
     (await registry.presences()).some(
       (p) => p.activation === bound.activation && p.phase === 'idle',
     ),
@@ -613,19 +615,21 @@ test('a slow presence retry preserves newer state without accumulating retries',
       request: { id: 'first', kind: 'approval', title: 'First', detail: '' },
     });
 
-    await until(
-      'presence write failure',
+    flushPresence(a.coordination);
+
+    await onChange(
+      a.coordination.subscribe,
       () => !!a.coordination.snapshot.error,
+      'presence write failure',
     );
 
     await vi.advanceTimersByTimeAsync(2000);
-    await within(entered.promise, 5000, 'presence retry');
+    await within(entered.promise, 'presence retry');
     await vi.advanceTimersByTimeAsync(4000);
     assert.deepEqual(requests, [1, 1]);
 
     const query = await within(
       callControl(bound, { kind: 'peers' }),
-      3000,
       'control reply during a slow presence write',
     );
 
@@ -636,13 +640,10 @@ test('a slow presence retry preserves newer state without accumulating retries',
       request: { id: 'second', kind: 'approval', title: 'Second', detail: '' },
     });
 
-    await until(
-      'the newer presence write to queue',
-      () => !a.coordination['presence']['scheduled'],
-    );
-
+    flushPresence(a.coordination);
+    assert.ok(!a.coordination['presence']['scheduled']);
     release.resolve();
-    await within(latest.promise, 3000, 'newer presence write');
+    await within(latest.promise, 'newer presence write');
     await vi.advanceTimersByTimeAsync(2000);
     await a.coordination['presence'].idle();
 
@@ -668,10 +669,12 @@ test('a slow presence retry preserves newer state without accumulating retries',
 
     if (a.coordination.snapshot.error) {
       a.coordination.updateRepository(parseStatus('# branch.head cleanup'));
+      flushPresence(a.coordination);
 
-      await until(
-        'cleanup presence write',
+      await onChange(
+        a.coordination.subscribe,
         () => !a.coordination.snapshot.error,
+        'cleanup presence write',
       );
     }
   }

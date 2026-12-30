@@ -793,8 +793,6 @@ test('a Codex familiar with discarded stdout fails on its first pending registra
     {
       pending: true,
       discardStdout: true,
-      // keeps a regression to the window's timeout inside the test timeout
-      preload: ['--import', cliDeadlineHook('control-window')],
     },
     1,
   );

@@ -25,6 +25,7 @@ import {
 } from '../fixtures/plan-review-launch.js';
 import { releaseClaude } from '../fixtures/claude-familiar.js';
 import { scratch } from '../fixtures/scratch.js';
+import { testWait } from '../fixtures/probe-clock.js';
 import { exists, within, written } from '../fixtures/within.js';
 
 const signaled = (path: string, signal: AbortSignal) =>
@@ -660,7 +661,7 @@ for (const [fault, marker] of [
 ] as const)
   test(`a Claude ${fault} fails at the startup deadline without launching`, async (t) => {
     const run = await launch(t, 'claude', fault);
-    const stderr = await within(run.errors(1), 20_000, 'deadline exit');
+    const stderr = await testWait(run.errors(1), 'deadline exit', 20_000);
     assert.match(stderr, startupDeadline);
     await access(join(run.root, marker));
 
@@ -721,7 +722,7 @@ for (const fault of [
       release();
     }
 
-    const stderr = await within(run.errors(1), 20_000, 'the wrapper exit');
+    const stderr = await testWait(run.errors(1), 'the wrapper exit', 20_000);
     assert.match(run.stdout(), /Checking the plan review draft timed out/);
     assert.ok(run.stdout().includes('o'.repeat(backpressured)));
     assert.ok(stderr.includes('e'.repeat(backpressured)));

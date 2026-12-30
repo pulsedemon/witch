@@ -17,10 +17,10 @@ import { openLocked } from '../../../src/persistence/lock.js';
 import { StateStore } from '../../../src/persistence/store.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import {
+  beforeReply,
   pauseDiscovery,
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
-import { within } from '../../fixtures/within.js';
 
 const peers = { kind: 'peers' } as const;
 
@@ -50,23 +50,29 @@ test('a version 2 --peers is answered while a claim holds the task mailbox', asy
 
   const a = await f.start();
   const claim = a.claim('task:held');
-  await within(assigning.promise, 10_000, 'the claim reaching assignment');
-  const deadline = Date.now() + 5000;
 
-  const result = await callControl(
-    await a.binding(),
-    peers,
-    deadline,
-    undefined,
-    true,
-  );
+  try {
+    await beforeReply(claim, assigning.promise, 'assignment');
+    const deadline = Date.now() + 5000;
 
-  assert.ok(Date.now() < deadline);
+    const result = await callControl(
+      await a.binding(),
+      peers,
+      deadline,
+      undefined,
+      true,
+    );
 
-  if (result.kind !== 'peers') assert.fail(JSON.stringify(result));
+    assert.ok(Date.now() < deadline);
 
-  assert.equal(result.snapshot.ownClaim?.summary, 'A task');
-  gate.resolve();
+    if (result.kind !== 'peers') assert.fail(JSON.stringify(result));
+
+    assert.equal(result.snapshot.ownClaim?.summary, 'A task');
+  } finally {
+    gate.resolve();
+    await claim.catch(() => {});
+  }
+
   assert.equal((await claim).kind, 'claimed');
 });
 

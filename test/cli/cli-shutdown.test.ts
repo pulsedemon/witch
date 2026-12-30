@@ -1,3 +1,4 @@
+import { terminationReserveMs } from '../../src/agents/shutdown.js';
 import { quote } from '../../src/shell.js';
 import assert from 'node:assert/strict';
 import { spawn, execFile } from 'node:child_process';
@@ -14,10 +15,11 @@ import { scratch } from '../fixtures/scratch.js';
 import { compiledCli } from '../fixtures/compiled-cli.js';
 import { cliDeadlineHook, shortStopWindow } from '../fixtures/cli-deadline.js';
 import { readRecord } from '../fixtures/coordinator.js';
-import { eventually, exists, within } from '../fixtures/within.js';
+import { eventually, exists, within, written } from '../fixtures/within.js';
 import { promisify, stripVTControlCharacters } from 'node:util';
 import { StateStore } from '../../src/persistence/store.js';
 import { identifyProcess, sameProcess } from '../../src/persistence/process.js';
+import { testWait } from '../fixtures/probe-clock.js';
 import type { ProcessIdentity } from '../../src/core/state.js';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
@@ -73,6 +75,9 @@ async function check(
 
   await files.close();
   await writeFile(join(project, 'hold-interrupt'), '');
+  const trace = join(project, 'stop.jsonl');
+
+  if (action !== 'restart') await writeFile(trace, '');
 
   const child = spawn(
     process.execPath,
@@ -80,6 +85,9 @@ async function check(
       '--import',
       join(repo, 'test/fixtures/cli-terminal.mjs'),
       ...(ignoresTerm ? [] : ['--import', cliDeadlineHook('stop-window')]),
+      ...(action === 'restart'
+        ? []
+        : ['--import', join(repo, 'test/fixtures/cli-stop.mjs')]),
       cli,
       '--state-dir',
       store.root,
@@ -110,7 +118,10 @@ async function check(
     },
   );
 
-  const closed = once(child, 'close');
+  const closed = once(child, 'close').then(() =>
+    Number(process.hrtime.bigint() / 1_000_000n),
+  );
+
   void closed.catch(() => {});
   let output = '';
   let stderr = '';
@@ -162,10 +173,7 @@ async function check(
       stripVTControlCharacters(output.slice(start)).includes(text),
     );
 
-    const submitted = performance.now();
     child.stdin.write('\r');
-
-    return submitted;
   };
 
   const input = async (text: string) => {
@@ -238,13 +246,11 @@ async function check(
 
   if (action === 'restart') await writeFile(staged, 'report');
 
-  const start =
-    action === 'escape' ? performance.now() : await submit(`/${action}`);
-
   if (action === 'escape') child.stdin.write('\x1b');
+  else await submit(`/${action}`);
 
   if (action === 'exit') {
-    await within(closed, 11000, 'CLI exit');
+    await testWait(closed, 'CLI exit', 11_000);
     assert.equal(child.exitCode, 0, stderr);
     assert.deepEqual(await readdir(join(store.root, 'changes')), []);
   } else if (action === 'restart') {
@@ -257,14 +263,67 @@ async function check(
     });
   }
 
-  // a restart's gate also waits on the replacement's startup; Claude's stop is the same without `restart`, which the exit case bounds
   if (action !== 'restart') {
-    const elapsedMs = Math.round(performance.now() - start);
+    type Marker = {
+      event: string;
+      time: number;
+      at: number;
+      deadline: number;
+      pid?: number;
+    };
 
-    assert.ok(
-      elapsedMs < (ignoresTerm ? 10_000 : shortStopWindow + 2000),
-      `${runtime} ${action}: ${elapsedMs} ms`,
+    const markers = async (): Promise<Marker[]> =>
+      (await readFile(trace, 'utf8'))
+        .split('\n')
+        .slice(0, -1)
+        .map((line) => JSON.parse(line));
+
+    if (action === 'escape')
+      await written(
+        trace,
+        async () => (await markers()).some((m) => m.event === 'interrupted'),
+        signal,
+      );
+
+    const events = await markers();
+
+    const start = events.find(
+      (m) => m.event === (action === 'exit' ? 'exit' : 'interrupt'),
     );
+
+    assert.ok(start);
+
+    if (action === 'exit') {
+      const elapsed = (await closed) - start.time;
+      const limit = ignoresTerm ? 10_000 : shortStopWindow + 2000;
+      assert.ok(elapsed < limit, `${runtime} exit: ${elapsed} ms`);
+    }
+
+    if (!ignoresTerm) {
+      const expired = events.findIndex(
+        (m) =>
+          m.event === 'expired' &&
+          m.deadline === start.deadline - terminationReserveMs,
+      );
+
+      const entry = events.findIndex(
+        (m) => m.event === 'terminateChild-entry' && m.pid === native.pid,
+      );
+
+      assert.ok(expired >= 0 && entry > expired, JSON.stringify(events));
+      assert.equal(events[entry]!.deadline, start.deadline);
+
+      const end = events.find(
+        (m) => m.event === (action === 'exit' ? 'joined' : 'interrupted'),
+      );
+
+      assert.ok(end);
+
+      assert.ok(
+        start.deadline <= start.at + shortStopWindow && end.at < start.deadline,
+        JSON.stringify(events),
+      );
+    }
   }
 
   assert.equal(sameProcess(await identifyProcess(native.pid), native), false);
@@ -348,7 +407,7 @@ async function check(
     );
 
     await submit('/exit');
-    await (action === 'restart' ? closed : within(closed, 5000, 'final exit'));
+    await (action === 'restart' ? closed : testWait(closed, 'final exit'));
     assert.equal(child.exitCode, 0, stderr);
 
     if (action === 'restart') await assert.rejects(readFile(staged));

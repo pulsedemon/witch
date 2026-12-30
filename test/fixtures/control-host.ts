@@ -1,4 +1,6 @@
+import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { promises as files } from 'node:fs';
 import { join } from 'node:path';
 import { ControlHost } from '../../src/persistence/control.js';
@@ -7,6 +9,7 @@ import type {
   ControlRequest,
 } from '../../src/persistence/control.js';
 import { identifyProcess } from '../../src/persistence/process.js';
+import { testWait } from './probe-clock.js';
 import { scratch } from './scratch.js';
 
 export const identity = (await identifyProcess(process.pid))!;
@@ -53,4 +56,42 @@ export function ring(directory: string): Promise<void> {
   const now = new Date();
 
   return files.lutimes(join(directory, 'doorbell'), now, now);
+}
+
+/** a missing or silent watch leaves the next inbox read to the host's timer. */
+export async function ringHost(host: ControlHost) {
+  const started = Promise.withResolvers<void>();
+  const read = host['read'];
+
+  host['read'] = (pass) => {
+    started.resolve();
+
+    return read.call(host, pass);
+  };
+
+  try {
+    await ring(host.directory);
+    await testWait(started.promise, 'next inbox read');
+  } finally {
+    host['read'] = read;
+  }
+}
+
+/** a dropped or deferred event needn't start a read. */
+export async function ringWatcher(host: ControlHost) {
+  const watcher = host['watcher'];
+  assert.ok(watcher);
+  const controller = new AbortController();
+
+  try {
+    await testWait(
+      Promise.all([
+        once(watcher, 'change', { signal: controller.signal }),
+        ring(host.directory),
+      ]),
+      'doorbell event',
+    );
+  } finally {
+    controller.abort();
+  }
 }
