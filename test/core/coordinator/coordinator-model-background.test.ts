@@ -172,7 +172,11 @@ for (const scenario of ['carried context', 'handoff', 'hold during rebuild'])
     assert.equal(text.includes('prior shell output'), carried);
 
     if (move) {
-      assert.match(text, /resume the draft/);
+      assert.equal(
+        items[1]!.content[0]!.text,
+        'Pending task context from claude:\nresume the draft',
+      );
+
       assert.equal(move.contextSession, reference.id);
     }
 

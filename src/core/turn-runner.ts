@@ -4,7 +4,10 @@ import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { aborted, errorMessage } from '../errors.js';
 import type { AgentSession, TurnResult } from '../agents/types.js';
-import { unreadAfterBackgroundExhaustion } from '../agents/types.js';
+import {
+  contextSeparator,
+  unreadAfterBackgroundExhaustion,
+} from '../agents/types.js';
 import type { Memory, MemoryScope } from '../memory/memory.js';
 import type { Workspace } from '../memory/workspace.js';
 import type { ConversationStore } from '../persistence/store.js';
@@ -922,7 +925,9 @@ export class TurnRunner {
 
             const withReportInstruction = (text?: string) =>
               reserved?.instruction
-                ? [text, reserved.instruction].filter(Boolean).join('\n\n')
+                ? [text, reserved.instruction]
+                    .filter(Boolean)
+                    .join(contextSeparator)
                 : text;
 
             const recovery = answer // answers run in a separate process, so only their project check needs cleanup here
@@ -1103,6 +1108,7 @@ export class TurnRunner {
                 }),
                 skill: skillCall(prompt, this.host.snapshot().skills),
                 context: turnContext,
+                handoffRange: () => input.handoffRange,
                 refreshContext: recovery.refreshContext,
                 beforeInput: options.checkRepairCheckout
                   ? () => checked(options.checkRepairCheckout)

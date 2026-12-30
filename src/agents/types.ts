@@ -532,6 +532,13 @@ export type TurnPurpose =
   | 'review-continuation'
   | 'review-correction';
 
+export const contextSeparator = '\n\n';
+
+export interface HandoffRange {
+  start: number;
+  end: number;
+}
+
 export interface SendOptions {
   /** ends the old native turn's resends before building context for its replacement. */
   recoverCompaction?: () => {
@@ -550,6 +557,11 @@ export interface SendOptions {
   };
   skill?: SkillCall;
   context?: string;
+  /**
+   * read after refreshContext. context.slice(start, end) must contain exactly the handoff.
+   * contextSeparator must separate it from any immediately preceding or following text.
+   */
+  handoffRange?: () => HandoffRange | undefined;
   /** recheck after setup when the adapter writes context to history separately from the prompt. */
   canInjectContext?: () => Promise<boolean>;
   /** undefined admits the first write synchronously. after compaction, await the rebuilt context or cancel on false. */
