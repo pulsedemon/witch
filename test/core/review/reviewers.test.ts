@@ -37,6 +37,7 @@ import { unitFixture } from '../../fixtures/coordinator.js';
 import { followUps } from '../../fixtures/plan-review-launch.js';
 import { releaseClaude } from '../../fixtures/claude-familiar.js';
 import { scratch } from '../../fixtures/scratch.js';
+import { testWait } from '../../fixtures/probe-clock.js';
 import {
   onChange,
   settled,
@@ -979,7 +980,7 @@ test('abort stops every reviewer', async (t) => {
   ];
 
   run.controller.abort();
-  const results = await within(run.running, 10_000, 'the stop');
+  const results = await testWait(run.running, 'the stop', 10_000);
 
   for (const result of results) assert.notEqual(result.code, 0);
 

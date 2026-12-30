@@ -97,7 +97,7 @@ test.for([
   ['deleted', /ENOENT: .*plan\.md/],
   ['invalid UTF-8', /Review target must use UTF-8: plan\.md/],
 ] as const)(
-  'a manual verification with a failed reviewer reports a %s target',
+  'a manual verification with a failed reviewer reports when the target is %s',
   async ([damage, reason], t) => {
     const h = await harness(t);
     const plan = join(h.cwd, 'plan.md');

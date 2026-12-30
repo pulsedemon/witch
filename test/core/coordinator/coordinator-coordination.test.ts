@@ -1108,7 +1108,7 @@ for (const name of ['claude', 'codex'] as const) {
             },
           ]);
 
-          await within(turn, 5000, 'Codex main reply');
+          await within(turn, 'Codex main reply');
           assert.ok(coordinator.snapshot.completedTurn);
         }
 
@@ -1124,8 +1124,8 @@ for (const name of ['claude', 'codex'] as const) {
         assert.equal(coordinator.pentacle.active, true);
         const closed = once(child!, 'close');
         assert.equal(child!.kill('SIGKILL'), true);
-        await within(closed, 3000, 'fixture exit');
-        await within(turn, 5000, 'settled Witch turn');
+        await within(closed, 'fixture exit');
+        await within(turn, 'settled Witch turn');
         assert.equal(coordinator.snapshot.phase, 'idle');
         assert.equal(coordinator.snapshot.recovery, undefined);
 

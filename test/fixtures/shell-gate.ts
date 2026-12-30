@@ -149,8 +149,8 @@ export async function drainShell<T>(
   result: Promise<T>,
   exited: Promise<unknown>,
   milliseconds: number,
+  signal = AbortSignal.timeout(milliseconds),
 ) {
-  const signal = AbortSignal.timeout(milliseconds);
   mock.timers.enable({ apis: ['setTimeout'] });
 
   try {

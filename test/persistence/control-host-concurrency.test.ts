@@ -13,7 +13,7 @@ import type {
 import { writeJson } from '../../src/persistence/json.js';
 import { binding, envelope } from '../fixtures/control-host.js';
 import { perl } from '../fixtures/held-perl.js';
-import { until } from '../fixtures/within.js';
+import { until, within } from '../fixtures/within.js';
 
 vi.mock('node:child_process', async (original) =>
   (await import('../fixtures/held-perl.js')).heldPerl(original),
@@ -166,6 +166,7 @@ test('a stalled entry read holds no other entry of its pass', async () => {
 test("a familiar's requests wait behind its own run's only", async () => {
   const bound = await binding();
   const [first, second] = [randomUUID(), randomUUID()];
+  const held = Promise.withResolvers<void>();
   const events: string[] = [];
   const release = Promise.withResolvers<void>();
 
@@ -173,7 +174,11 @@ test("a familiar's requests wait behind its own run's only", async () => {
     const label = `${action.kind} ${'run' in action && action.run === first ? 'first' : 'second'}`;
     events.push(`start ${label}`);
 
-    if (action.kind === 'familiar-register') await release.promise;
+    if (action.kind === 'familiar-register') {
+      assert.equal(action.run, first);
+      held.resolve();
+      await release.promise;
+    }
 
     events.push(`end ${label}`);
 
@@ -199,29 +204,32 @@ test("a familiar's requests wait behind its own run's only", async () => {
 
     // the call gives up after its own deadline, which an unheld registration would otherwise outlast unobserved
     await Promise.race([
-      until('the held registration', () =>
-        events.includes('start familiar-register first'),
-      ),
+      within(held.promise, 'the held registration'),
       registration.then(() => {
         throw new Error('the registration ended before the host held it');
       }),
     ]);
 
-    const queued = callControl(bound, update(first));
-    const other = await callControl(bound, update(second));
-    assert.equal(other.kind, 'familiar-updated');
-    release.resolve();
-    await Promise.all([registration, queued]);
+    await Promise.all([
+      registration,
+      callControl(bound, update(first)),
+      callControl(bound, update(second)).then((other) => {
+        assert.equal(other.kind, 'familiar-updated');
+        release.resolve();
+      }),
+    ]);
 
     assert.ok(
-      events.indexOf('start familiar-update first') >
-        events.indexOf('end familiar-register first'),
+      events.includes('end familiar-register first') &&
+        events.indexOf('start familiar-update first') >
+          events.indexOf('end familiar-register first'),
       events.join('\n'),
     );
 
     assert.ok(
-      events.indexOf('end familiar-update second') <
-        events.indexOf('end familiar-register first'),
+      events.includes('end familiar-update second') &&
+        events.indexOf('end familiar-update second') <
+          events.indexOf('end familiar-register first'),
       events.join('\n'),
     );
 

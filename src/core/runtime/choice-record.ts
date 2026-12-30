@@ -1,5 +1,6 @@
 import { Refusal } from '../../errors.js';
 import { waitWhile } from '../snapshot.js';
+import type { SessionLink } from '../session-link.js';
 import type { SwitchHost } from '../switch-host.js';
 
 /** the saved transcript rows of one accepted `/model` choice: its acceptance, a waiting choice's turn to interrupting, then the first outcome, so each choice ends once. */
@@ -64,6 +65,33 @@ export class ChoiceRecord {
   }
 }
 
+export function interruptOnWork(link: SessionLink, wake: () => boolean) {
+  const { ownedFamiliars } = link;
+  let admissions = ownedFamiliars.unblockedCarriers;
+
+  return () => {
+    if (ownedFamiliars.registering) {
+      if (!link.canInterrupt()) {
+        ownedFamiliars.cancelCarrierWakes();
+        admissions = ownedFamiliars.unblockedCarriers;
+      }
+
+      return false;
+    }
+
+    if (
+      (link.switchWork || admissions !== ownedFamiliars.unblockedCarriers) &&
+      wake()
+    )
+      return true;
+
+    // an admission that lost eligibility cannot wake the choice on a later exit
+    admissions = ownedFamiliars.unblockedCarriers;
+
+    return false;
+  };
+}
+
 export async function waitForWork(
   host: SwitchHost,
   record: ChoiceRecord | undefined,
@@ -113,21 +141,20 @@ export async function waitForWork(
   return current();
 }
 
-/** whether a choice interrupts; a wake that loses its eligibility before the switch starts waits again while the operation runs. */
-export async function interrupts(
+/** start the chosen route before another native update can invalidate it. */
+export async function routeChoice<T>(
   interrupt: (() => boolean) | undefined,
   released: () => Promise<boolean>,
-  running: () => boolean,
-): Promise<boolean> {
-  let active = !!interrupt?.();
+  blocked: () => boolean,
+  start: (active: boolean) => T,
+): Promise<T> {
+  if (interrupt?.()) return start(true);
 
-  while (!active) {
+  for (;;) {
     if (!(await released())) throw new Refusal('Model change canceled');
 
-    active = !!interrupt?.();
+    if (interrupt?.()) return start(true);
 
-    if (!interrupt || !running()) return active;
+    if (!interrupt || !blocked()) return start(false);
   }
-
-  return true;
 }

@@ -458,16 +458,18 @@ test('a later request on a branch carries the blocking findings of its earlier u
   const prompts = h.correctionPrompts();
   assert.doesNotMatch(prompts[0]!, /Discovery blocker count/);
 
-  assert.match(
-    prompts[1]!,
-    /Start no code review of your own. Required plan reviews still apply/,
-  );
+  for (const prompt of prompts.slice(0, 2))
+    assert.match(
+      prompt,
+      /Start no code review of your own. Required plan reviews still apply. On Claude, stage its draft and brief in session scratch, not the checkout, and launch it in the background .* keep this turn open until it ends: poll with foreground commands.*within 10 minutes after its output stops growing, the attempt failed. Only a completed notice with exit code 0 counts/,
+    );
 
   assert.match(
     prompts[1]!,
-    /earlier 1, now 1.*check citations to earlier corrections.*verified current blocker.*fix that cause.*plan review.*Claude.*leave all files unchanged.*continuation/,
+    /earlier 1, now 1.*check citations to earlier corrections.*verified current blocker.*fix that cause/,
   );
 
+  assert.doesNotMatch(prompts[1]!, /plan review[^.]*prevent/);
   const reports = h.correctionReports();
   assert.doesNotMatch(reports[0]!, /Earlier discovery/);
 

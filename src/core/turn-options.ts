@@ -64,3 +64,9 @@ export interface PhaseResume {
   current(): boolean;
   images?: readonly string[];
 }
+
+/** the checks a /review continuation's owner passes to its turn. */
+export type ContinuationChecks = Pick<
+  TurnOptions,
+  'checkTip' | 'checkRepairCheckout' | 'afterDelivery'
+>;

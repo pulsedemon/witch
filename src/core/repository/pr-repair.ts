@@ -543,12 +543,12 @@ export class PullRequestRepair {
     )
       return;
 
+    // a live claim proves ownership as it does for the first attempt; only restoring a claim needs the opened record
     if (claim) {
       if (
         claim.owner.project !== project ||
-        !coordination.work
-          .opened(claim)
-          .some((url) => claimReference(url, project) === reference)
+        claim.suggestion ||
+        !claim.references.includes(reference)
       )
         return;
     } else if (

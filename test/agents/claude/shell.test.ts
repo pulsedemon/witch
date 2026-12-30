@@ -358,7 +358,10 @@ test('closing the session during a shell command kills it, and the shell settles
   }
 });
 
-test('close waits for the interrupted command record when a detached child holds its output pipe', async () => {
+test('close waits for the interrupted command record when a detached child holds its output pipe', async ({
+  signal,
+  task,
+}) => {
   const seen = observe();
   const { session, cwd, child, gate } = await gatedFixture(seen);
   const done = join(cwd, 'done');
@@ -388,7 +391,14 @@ spawn('/bin/sh', ['-c', 'echo partial-output; read -r answer <&3; echo done >don
 
     started = true;
     const exited = Promise.all([gate.exited, once(child, 'close')]);
-    await drainShell(session.close(), exited, 3000);
+
+    // the drain mocks setTimeout, so a disabled runner timeout needs its own real clock.
+    const watchdog =
+      task.timeout > 0 && Number.isFinite(task.timeout)
+        ? signal
+        : AbortSignal.timeout(3000);
+
+    await drainShell(session.close(), exited, 3000, watchdog);
 
     assert.deepEqual(session.takeUnreadContext!(), [
       `<bash-input>${command}</bash-input>\n<bash-stdout></bash-stdout><bash-stderr>partial-output\n[Request interrupted by user]</bash-stderr>`,

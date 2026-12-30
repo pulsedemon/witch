@@ -3,6 +3,7 @@ import {
   pendingReportReceipt,
 } from '../familiar-report.js';
 import { randomUUID } from 'node:crypto';
+import { contextSeparator } from '../types.js';
 import { Placement } from '../placement.js';
 import { TurnText } from '../turn-text.js';
 import { errorMessage } from '../../errors.js';
@@ -438,18 +439,31 @@ async function prepare(
       context = rebuilt;
     }
 
+    // native approval history can truncate a capacity handoff inside a large context message.
+    const range = options.handoffRange?.();
+
+    const messages = range
+      ? [
+          ...(range.start
+            ? [context.slice(0, range.start - contextSeparator.length)]
+            : []),
+          context.slice(range.start, range.end),
+          ...(range.end < context.length
+            ? [context.slice(range.end + contextSeparator.length)]
+            : []),
+        ]
+      : [context];
+
     await rpc
       .request(
         'thread/inject_items',
         {
           threadId,
-          items: [
-            {
-              type: 'message',
-              role: 'user',
-              content: [{ type: 'input_text', text: context }],
-            },
-          ],
+          items: messages.map((text) => ({
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text }],
+          })),
         },
         { onWrite: () => onWrite?.('context') },
       )

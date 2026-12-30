@@ -11,7 +11,9 @@ import {
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
 import { selectionTurn } from '../../fixtures/task-selection.js';
-import { until, within } from '../../fixtures/within.js';
+import { writeMarker } from '../../fixtures/codex-markers.js';
+import { captureDeadline } from '../../fixtures/probe-clock.js';
+import { written, within } from '../../fixtures/within.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import type { RegisterCleanup } from '../../fixtures/cleanup.js';
 
@@ -57,18 +59,16 @@ async function fixture(register: RegisterCleanup) {
   };
 }
 
-async function processFixture(
-  register: RegisterCleanup,
-  assign = assignGitHubTask,
-) {
-  const f = await unitCoordinationFixture(register, assign, {
+async function processFixture(register: RegisterCleanup) {
+  const f = await unitCoordinationFixture(register, assignGitHubTask, {
     nativeProcesses: false,
   });
 
   const bin = join(f.root, 'bin');
   const policy = join(f.root, 'github-policy.json');
   const calls = join(f.root, 'github-calls.jsonl');
-  const release = join(f.root, 'github-release');
+  const ready = join(f.root, 'github-ready');
+  await writeFile(ready, '');
   await mkdir(bin);
   await writeFile(policy, '{}');
   await writeFile(calls, '');
@@ -90,11 +90,11 @@ function reply() {
 }
 if (policy.hold === endpoint) {
   process.on('SIGTERM', () => {});
-  const timer = setInterval(() => {
-    if (!fs.existsSync(${JSON.stringify(release)})) return;
-    clearInterval(timer);
-    reply();
-  }, 10);
+  process.chdir(${JSON.stringify(f.root)});
+  import(${JSON.stringify(new URL('../../fixtures/native-markers.mjs', import.meta.url).href)}).then(({ once }) => {
+    once('github-release', reply, true);
+    fs.writeFileSync(${JSON.stringify(ready)}, endpoint);
+  });
 } else reply();
 `,
     { mode: 0o700 },
@@ -107,11 +107,55 @@ if (policy.hold === endpoint) {
     process.env.PATH = previous;
   });
 
+  let expire: (() => void) | undefined;
+
   return {
     ...f,
-    configure: (value: { hold: string }) =>
-      writeFile(policy, JSON.stringify(value)),
-    release: () => writeFile(release, ''),
+    async hold(endpoint: string) {
+      await writeFile(policy, JSON.stringify({ hold: endpoint }));
+      const run = command.runCommand;
+
+      vi.spyOn(command, 'runCommand').mockImplementation((...args) => {
+        if (args[0] !== 'gh' || args[1][3] !== endpoint) return run(...args);
+
+        const { result, fire, milliseconds } = captureDeadline(() =>
+          run(...args),
+        );
+
+        expire = () => {
+          assert.equal(milliseconds, args[2].timeout);
+          fire();
+        };
+
+        return result.finally(() => {
+          expire = undefined;
+        });
+      });
+    },
+    async held(operation: Promise<unknown>) {
+      const stop = new AbortController();
+
+      try {
+        await within(
+          Promise.race([
+            written(
+              ready,
+              async () => (await readFile(ready)).length > 0,
+              stop.signal,
+            ),
+            operation.then(() => assert.fail('command ended before the hold')),
+          ]),
+          'GitHub command held',
+        );
+      } finally {
+        stop.abort();
+      }
+    },
+    expire() {
+      assert.ok(expire);
+      expire();
+    },
+    release: () => writeMarker(f.root, 'github-release'),
     async calls(): Promise<{ args: string[]; pid: number }[]> {
       const text = (await readFile(calls, 'utf8')).trim();
 
@@ -376,13 +420,9 @@ for (const [name, endpoint, expected] of [
 ] as const) {
   test(`${name} timeout returns a warning with ownership intact`, async (t) => {
     const cleanup = orderedCleanup(t.onTestFinished);
-
-    const f = await processFixture(cleanup, (references, cwd, deadline) =>
-      assignGitHubTask(references, cwd, Math.min(deadline, Date.now() + 2000)),
-    );
-
+    const f = await processFixture(cleanup);
     const a = await f.start();
-    await f.configure({ hold: endpoint });
+    await f.hold(endpoint);
     cleanup(f.release);
 
     const claiming = callControl(await a.binding(), {
@@ -391,6 +431,8 @@ for (const [name, endpoint, expected] of [
     });
 
     try {
+      await f.held(claiming);
+      f.expire();
       const claimed = await within(claiming, 'timeout warning');
 
       if (claimed.kind !== 'claimed') assert.fail(JSON.stringify(claimed));
@@ -404,7 +446,7 @@ for (const [name, endpoint, expected] of [
         assert.ok(claimed.warning?.includes(`${issue}: Timed out after `));
 
       assert.deepEqual(await f.registry.claims(), [claimed.claim]);
-      const snapshot = await a.query();
+      const snapshot = await within(a.query(), 'ownership after timeout');
       assert.equal(snapshot.ownClaim?.id, claimed.claim.id);
       assert.equal(snapshot.error, undefined);
       const calls = await f.calls();
@@ -419,7 +461,7 @@ for (const [name, endpoint, expected] of [
       });
     } finally {
       await f.release();
-      await claiming;
+      await claiming.catch(() => {});
     }
   });
 }
@@ -431,21 +473,13 @@ test('a pending GitHub assignment leaves the shared ledger available and drains 
   const a = await f.start(),
     b = await f.start('B');
 
-  await f.configure({ hold: issue });
+  await f.hold(issue);
   cleanup(f.release);
   const claiming = a.claim(input.reference);
 
   try {
-    await until(
-      'assignment started',
-      async () => (await f.calls()).length === 2,
-    );
-
-    const other = await within(
-      b.claim('task:other'),
-      5000,
-      'independent claim',
-    );
+    await f.held(claiming);
+    const other = await within(b.claim('task:other'), 'independent claim');
 
     if (other.kind !== 'claimed') assert.fail(JSON.stringify(other));
 
@@ -466,7 +500,7 @@ test('a pending GitHub assignment leaves the shared ledger available and drains 
     );
   } finally {
     await f.release();
-    await claiming;
+    await claiming.catch(() => {});
   }
 });
 
@@ -480,20 +514,33 @@ test('an expired assignment starts no command and a stalled GitHub command is re
   );
 
   assert.deepEqual(await f.calls(), []);
-  await f.configure({ hold: issue });
+  await f.hold(issue);
   cleanup(f.release);
+  // only this direct call needs a fixed budget across login and assignment. mailbox deadlines must keep advancing.
+  vi.useFakeTimers({ toFake: ['Date'] });
 
-  const stalled = await within(
-    assignGitHubTask([issueReference], f.root, Date.now() + 2000),
-    5000,
-    'assignment deadline',
+  const assignment = assignGitHubTask(
+    [issueReference],
+    f.root,
+    Date.now() + 2000,
   );
+
+  let stalled;
+
+  try {
+    await f.held(assignment);
+    f.expire();
+    stalled = await within(assignment, 'assignment deadline');
+  } finally {
+    await f.release();
+    await assignment;
+  }
 
   assert.deepEqual(stalled.assigned, []);
 
   assert.match(
     stalled.failure ?? '',
-    /^repos\/acme\/widget\/issues\/42\/assignees: Timed out after \d+ ms: Command failed/,
+    /^repos\/acme\/widget\/issues\/42\/assignees: Timed out after 2000 ms: Command failed/,
   );
 
   const calls = await f.calls();

@@ -14,7 +14,12 @@ import {
   acknowledgeInput,
   createTurn,
 } from '../../../src/agents/claude/turn.js';
-import { familiarMarker } from '../../../src/agents/familiar-report.js';
+import {
+  familiarMarker,
+  planReviewPrefix,
+} from '../../../src/agents/familiar-report.js';
+import { controlPrefix } from '../../../src/cli/cli-control.js';
+import { quote } from '../../../src/shell.js';
 import type { AgentEvent, ReviewHold } from '../../../src/agents/types.js';
 import {
   frameWriter,
@@ -38,6 +43,7 @@ interface Decision {
 async function reviewed(
   lookup?: (path: string) => Promise<string>,
   checkoutReady?: () => Promise<boolean>,
+  familiarPrefix?: string,
 ) {
   const cwd = await scratch('witch-review-hold-');
   const plan = join(cwd, 'plan.md');
@@ -73,6 +79,7 @@ async function reviewed(
     checkoutReady,
     () => !!state.settling,
     [linked, project],
+    familiarPrefix,
   );
 
   const decide = async (
@@ -244,6 +251,65 @@ test("the review's own turn edits and runs foreground commands, and a command th
   }
 });
 
+test("the review's own turn sends a bare plan-review launch to the background, and names that form when refusing a near miss", async () => {
+  const compiled = planReviewLaunch();
+  const r = await reviewed(undefined, undefined, compiled.prefix);
+  r.state.turnOpen = true;
+
+  const run = (command: string) =>
+    r.call('Bash', { command, run_in_background: true });
+
+  const source = planReviewLaunch('/w/src/cli.ts');
+
+  for (const command of [
+    compiled.launch,
+    `${compiled.launch} --familiar-detach`,
+    compiled.launch.replace(
+      '--review-plan /s/plan.md',
+      '--review-plan=/s/plan.md',
+    ),
+  ])
+    assert.equal(await run(command), undefined);
+
+  const near = [
+    `${compiled.launch}; true`,
+    `cd /x && ${compiled.launch}`,
+    `NODE_OPTIONS=x ${compiled.launch}`,
+    `${compiled.launch} --opencode-homes /x`,
+    compiled.launch.replace('gpt', '$(true)'),
+    compiled.launch.replace('gpt', '"x"'),
+    compiled.launch.replace('gpt', '*'),
+    compiled.launch.replace('gpt', 'a\\b'),
+  ];
+
+  for (const command of near) {
+    const decision = await run(command);
+    assert.equal(decision?.permissionDecision, 'deny', command);
+
+    assert.match(
+      decision.permissionDecisionReason!,
+      /plan reviewer launches now only as/,
+    );
+  }
+
+  for (const command of [
+    compiled.launch.replace('--review-plan /s/plan.md ', ''),
+    `bash -c ${quote(compiled.launch)}`,
+  ])
+    assert.match(
+      (await run(command))!.permissionDecisionReason!,
+      /in the foreground/,
+    );
+
+  const s = await reviewed(undefined, undefined, source.prefix);
+  s.state.turnOpen = true;
+
+  assert.equal(
+    await s.call('Bash', { command: source.launch, run_in_background: true }),
+    undefined,
+  );
+});
+
 test('a turn owns the calls from its input being taken until its result, or from sending it where input goes unacknowledged', () => {
   const turn = createTurn();
   assert.equal(ownsCalls(undefined, true), false);
@@ -377,8 +443,34 @@ test('a context-only update taken after the result does not give the turn its ca
   assert.equal(ownsCalls(turn, true), true);
 });
 
-/** `read` runs during each output read of the command carrying the familiar's marker. */
-function familiarCommand(background: boolean, read: () => void) {
+/** the familiar prefix a session gets, and a plan-review launch from it with a receipt path that needs quoting. */
+function planReviewLaunch(entry = '/w/dist/cli.js') {
+  const prefix = controlPrefix(
+    { directory: '/s/control/familiars', conversation: 'c', activation: 'a' },
+    entry,
+    false,
+    '/h/opencode',
+  );
+
+  return {
+    prefix,
+    launch: `${prefix} --familiar-detach --familiar-codex review --report-file ${quote("/s/it's here/r.json")} --review-plan /s/plan.md --review-brief /s/brief.md --review-model gpt --review-effort high`,
+  };
+}
+
+/**
+ * `read` runs during each output read of the command carrying the familiar's marker. a `command` registers a plan reviewer
+ * carried by that Bash call, and `listed` makes the task known first from a listing with no tool use.
+ */
+function familiarCommand(
+  background: boolean,
+  read: () => void,
+  {
+    command,
+    listed,
+    cwd = '/repo',
+  }: { command?: string; listed?: boolean; cwd?: string } = {},
+) {
   const binding = {
     directory: '/control',
     conversation: 'owner',
@@ -409,29 +501,72 @@ function familiarCommand(background: boolean, read: () => void) {
     () => 'session',
     () => false,
     () => {},
-    { reviewHold: () => state.hold },
+    { reviewHold: () => state.hold, prefix: planReviewLaunch().prefix, cwd },
   );
 
-  owner.receive({
-    type: 'system',
-    session_id: 'session',
-    uuid: randomUUID(),
-    subtype: 'task_started',
-    task_id: 'review',
-    run_id: '2',
-    task_type: 'local_bash',
-    tool_use_id: 'toolu_review',
-    description: 'review',
-    is_backgrounded: background,
-  } as SDKMessage);
+  if (command)
+    owner.receive({
+      type: 'assistant',
+      session_id: 'session',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_review',
+            name: 'Bash',
+            input: { command },
+          },
+        ],
+      },
+    } as SDKMessage);
+
+  const started = () =>
+    owner.receive({
+      type: 'system',
+      session_id: 'session',
+      uuid: randomUUID(),
+      subtype: 'task_started',
+      task_id: 'review',
+      run_id: '2',
+      task_type: 'local_bash',
+      tool_use_id: 'toolu_review',
+      description: 'review',
+      is_backgrounded: background,
+    } as SDKMessage);
+
+  if (listed)
+    owner.receive({
+      type: 'system',
+      session_id: 'session',
+      uuid: randomUUID(),
+      subtype: 'background_tasks_changed',
+      tasks: [
+        {
+          task_id: 'review',
+          run_id: '2',
+          task_type: 'local_bash',
+          description: 'review',
+        },
+      ],
+    } as SDKMessage);
+  else started();
 
   const register = () =>
     owner.report(
-      { kind: 'familiar-register', run, name: 'review', runtime: 'codex' },
+      {
+        kind: 'familiar-register',
+        run,
+        name: 'review',
+        runtime: 'codex',
+        ...(command && { planReview: true as const }),
+      },
       Date.now() + 5000,
+      command
+        ? ({ cwd: '/repo', identity: {}, scratch: '/s' } as never)
+        : undefined,
     );
 
-  return { state, backgrounded, register };
+  return { state, backgrounded, register, started };
 }
 
 const held = { names: ['plan.md'], paths: ['/repo/plan.md'] };
@@ -448,6 +583,64 @@ test('a hold that begins while a registration reads its command keeps a foregrou
   const f = familiarCommand(false, () => (f.state.hold = held));
   await assert.rejects(f.register(), launchRefused);
   assert.deepEqual(f.backgrounded, []);
+});
+
+test('under a hold, a plan reviewer whose Bash call is a bare launch registers, from the background or after a foreground move', async () => {
+  const { launch } = planReviewLaunch();
+
+  for (const background of [true, false]) {
+    const f = familiarCommand(background, () => (f.state.hold = held), {
+      command: launch,
+    });
+
+    // a moved command's familiar is admitted on a later poll, once its task update arrives
+    assert.equal(
+      (await f.register()).kind,
+      background ? 'familiar-registered' : 'familiar-pending',
+    );
+
+    assert.deepEqual(f.backgrounded, background ? [] : ['toolu_review']);
+  }
+});
+
+test('under a hold, a plan reviewer carried by a chained command is refused with the accepted form and stays in the foreground', async () => {
+  const f = familiarCommand(false, () => (f.state.hold = held), {
+    command: `${planReviewLaunch().launch} && true`,
+  });
+
+  await assert.rejects(f.register(), /plan reviewer launches now only as/);
+  assert.deepEqual(f.backgrounded, []);
+});
+
+test('under a hold, a plan reviewer whose prefix runs from the reviewed checkout gets the ordinary refusal', async () => {
+  const f = familiarCommand(true, () => (f.state.hold = held), {
+    command: planReviewLaunch().launch,
+    cwd: '/w',
+  });
+
+  await assert.rejects(f.register(), launchRefused);
+});
+
+test('the plan-review exemption keeps a prefix with no path in the checkout, and withholds one whose code or opencode homes lie in it', () => {
+  const compiled = planReviewLaunch().prefix;
+  const source = planReviewLaunch('/repo/src/cli.ts').prefix;
+  assert.equal(planReviewPrefix(compiled, '/repo'), compiled);
+  assert.equal(planReviewPrefix(compiled, '/w'), undefined);
+  assert.equal(planReviewPrefix(compiled, '/h'), undefined);
+  assert.equal(planReviewPrefix(source, '/repo'), undefined);
+  assert.equal(planReviewPrefix(compiled, undefined), undefined);
+});
+
+test('under a hold, a plan reviewer known only from a listing waits for its tool use, then registers', async () => {
+  const f = familiarCommand(true, () => {}, {
+    command: planReviewLaunch().launch,
+    listed: true,
+  });
+
+  f.state.hold = held;
+  assert.equal((await f.register()).kind, 'familiar-pending');
+  f.started();
+  assert.equal((await f.register()).kind, 'familiar-registered');
 });
 
 test('a familiar registered before a hold keeps its registration under it', async () => {
