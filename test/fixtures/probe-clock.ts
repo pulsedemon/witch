@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { createHook } from 'node:async_hooks';
 import type * as childProcess from 'node:child_process';
 import { promisify } from 'node:util';
-import { onTestFinished, vi } from 'vitest';
+import { onTestFinished, TestRunner, vi } from 'vitest';
+import { within } from './within.js';
 
 const { setTimeout: arm, clearTimeout: cancel } = globalThis;
 
@@ -13,15 +14,36 @@ type Deadline = NodeJS.Timeout & { _idleTimeout: number };
 let pending: Probes | undefined;
 
 /** a stalled prerequisite can't rely on the clock that waits for it to finish. */
-function bounded<T>(work: Promise<T>, phase: string) {
+function bounded<T>(
+  work: Promise<T>,
+  phase: string,
+  milliseconds = 5000,
+): Promise<T> {
   const expired = Promise.withResolvers<never>();
 
   const timer = arm(
     () => expired.reject(new Error(`Timed out waiting for ${phase}.`)),
-    5000,
+    milliseconds,
   );
 
   return Promise.race([work, expired.promise]).finally(() => cancel(timer));
+}
+
+export function hasTestTimeout() {
+  const timeout = TestRunner.getCurrentTest()?.timeout;
+
+  return timeout !== undefined && timeout > 0 && Number.isFinite(timeout);
+}
+
+/** a disabled test timeout leaves no signal, and a mocked clock can't time out its own prerequisites. */
+export function testWait<T>(
+  work: Promise<T>,
+  phase: string,
+  milliseconds = 5000,
+) {
+  return hasTestTimeout()
+    ? within(work, phase)
+    : bounded(work, phase, milliseconds);
 }
 
 /** execFile can reject on a spawn error before the child's pipes close. */
@@ -35,7 +57,39 @@ function track(probes: Probes, child: childProcess.ChildProcess) {
   });
 }
 
-/** execFile captures setTimeout before Vitest installs its clock. move Node's own kill callback and delay onto that clock. */
+/** execFile captures setTimeout before Vitest installs its clock. keep Node's own kill callback and delay. */
+export function captureDeadline<T extends Promise<unknown>>(start: () => T) {
+  const timers: Deadline[] = [];
+
+  const hook = createHook({
+    init(_id, type, _trigger, resource) {
+      if (type === 'Timeout') timers.push(resource as Deadline);
+    },
+  });
+
+  let result;
+  hook.enable();
+
+  try {
+    result = start();
+  } finally {
+    hook.disable();
+  }
+
+  const [deadline] = timers;
+
+  if (!deadline || timers.length !== 1) {
+    void result.catch(() => {});
+    assert.fail(`expected one execFile timer, got ${timers.length}`);
+  }
+
+  const fire = deadline._onTimeout;
+  const milliseconds = deadline._idleTimeout;
+  cancel(deadline);
+
+  return { result, fire, milliseconds };
+}
+
 export async function clockedProbes(
   original: () => Promise<typeof childProcess>,
 ) {
@@ -56,33 +110,14 @@ export async function clockedProbes(
 
     if (!probes || !args[2]?.timeout) return run(...args);
 
-    const timers: Deadline[] = [];
+    const { result, fire, milliseconds } = captureDeadline(() => {
+      const probe = run(...args);
+      track(probes, probe.child);
 
-    const hook = createHook({
-      init(_id, type, _trigger, resource) {
-        if (type === 'Timeout') timers.push(resource as Deadline);
-      },
+      return probe;
     });
 
-    let result;
-    hook.enable();
-
-    try {
-      result = run(...args);
-    } finally {
-      hook.disable();
-    }
-
-    track(probes, result.child);
-    const [deadline] = timers;
-
-    if (!deadline || timers.length !== 1) {
-      void result.catch(() => {});
-      assert.fail(`expected one execFile timer, got ${timers.length}`);
-    }
-
-    const timer = setTimeout(deadline._onTimeout, deadline._idleTimeout);
-    cancel(deadline);
+    const timer = setTimeout(fire, milliseconds);
     result.child.once('close', () => clearTimeout(timer));
 
     return result;
@@ -110,7 +145,10 @@ export async function closeProbes(request?: Promise<void>) {
   );
 }
 
-export function useProbeClock() {
+let wait = bounded;
+
+export function useProbeClock(bound = bounded) {
+  wait = bound;
   pending = new Map();
 
   onTestFinished(async () => {
@@ -118,6 +156,7 @@ export function useProbeClock() {
       await closeProbes();
     } finally {
       pending = undefined;
+      wait = bounded;
       vi.useRealTimers();
     }
   });
@@ -132,7 +171,7 @@ export function waitForProbe(
   operation: Promise<unknown>,
   name: string,
 ) {
-  return bounded(
+  return wait(
     Promise.race([
       started,
       operation.then(() =>
@@ -153,7 +192,7 @@ export async function expireProbe(
 
   await Promise.all(
     siblings.map(([probe, closed]) =>
-      bounded(closed, `sibling ${probe.spawnfile} (${probe.pid}) to close`),
+      wait(closed, `sibling ${probe.spawnfile} (${probe.pid}) to close`),
     ),
   );
 
