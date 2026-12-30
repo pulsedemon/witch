@@ -41,6 +41,7 @@ import { instanceDirectory } from './persistence/instance.js';
 import { writeJson } from './persistence/json.js';
 import { SharedUsageStore } from './persistence/account-usage.js';
 import { DelegationStore } from './persistence/delegation.js';
+import { reconcileNotes } from './agents/local/reconcile.js';
 import { localAvailable } from './agents/local/connection.js';
 import { checkConnections } from './core/runtime/familiar-only.js';
 import type { LaunchCheck } from './core/runtime/familiar-only.js';
@@ -180,6 +181,7 @@ export async function runWitch(
   timing.mark('directories');
   process.env.TMPDIR = scratch.directory;
   const memory = new Memory(memoryRepository(store.root));
+  memory.reconcile = reconcileNotes(opencodeHomes);
   const controlDirectory = join(scratch.directory, 'control');
 
   const coordination = await SessionCoordination.open(

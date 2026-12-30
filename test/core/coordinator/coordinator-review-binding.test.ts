@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {
+  mkdir,
   readdir,
   readFile,
   rename,
@@ -20,7 +21,11 @@ import * as checks from '../../../src/core/review/review-checks.js';
 import { callControl } from '../../../src/persistence/control.js';
 import type { ControlOutcome } from '../../../src/persistence/control.js';
 import { TurnGate } from '../../fixtures/agent.js';
-import { git, unitCoordinationFixture } from '../../fixtures/coordination.js';
+import {
+  coordinationFixture,
+  git,
+  unitCoordinationFixture,
+} from '../../fixtures/coordination.js';
 import { when } from '../../fixtures/coordinator.js';
 import {
   claudeRoute,
@@ -746,4 +751,190 @@ test('a credit refusal stops the review when Codex has since run out, and a serv
     h.notice('Route refused')!,
     /codex ran out of usage.*the round already used claude and opencode$/,
   );
+});
+
+async function publishAgentNote(
+  h: Awaited<ReturnType<typeof harness>>,
+  text: string,
+) {
+  const directory = join(h.f.root, 'state', 'conversations', 'outsider');
+  await mkdir(directory, { recursive: true });
+  const other = h.f.memory.workspace(directory, 'outsider');
+  await other.ensureWorktree();
+  const { project } = await other.scope(h.cwd);
+  const note = join(other.root, project, 'notes.md');
+  await mkdir(dirname(note), { recursive: true });
+  await writeFile(note, text);
+
+  await other.commit(
+    'chore(memory): save codex notes\n\nconversation: outsider\nturn: ' +
+      (await other.revision()),
+  );
+
+  assert.equal(await other.publish(), 'published');
+}
+
+test('a review requested before a memory conflict runs through continuation and accepts the next prompt', async (t) => {
+  const h = await harness(t, undefined, coordinationFixture);
+
+  h.f.memory.reconcile = async ([part]) => {
+    assert.equal(part?.accepted, 'Use Node 24.\n');
+    assert.equal(part?.mine, 'Check before commit.\n');
+
+    return ['Check with Node 24 before commit.'];
+  };
+
+  const [, project] = await h.coordinator.memoryDirectories();
+  const note = join(project!, 'notes.md');
+
+  await requestAndContinue(h, undefined, async () => {
+    await publishAgentNote(h, 'Use Node 24.\n');
+    await writeFile(note, 'Check before commit.\n');
+  });
+
+  assert.equal(h.rounds.length, 1);
+  assert.equal(followUps(h).length, 1);
+
+  assert.equal(
+    await readFile(note, 'utf8'),
+    'Check with Node 24 before commit.\n',
+  );
+
+  await h.coordinator.send('Next');
+  assert.equal(h.claude.inputs.at(-1)?.prompt, 'Next');
+  assert.equal(h.coordinator.snapshot.recovery, undefined);
+});
+
+test('a rejected correction merge stays in recovery when the review settles', async (t) => {
+  const h = await harness(t, undefined, coordinationFixture);
+  const [, project] = await h.coordinator.memoryDirectories();
+  const note = join(project!, 'notes.md');
+  let calls = 0;
+
+  h.f.memory.reconcile = async () => {
+    calls++;
+
+    return calls === 1 ? undefined : ['Unexpected merge.'];
+  };
+
+  h.state.outcome = (_, { runtime }) =>
+    runtime === 'claude' ? { findings: [{ line: 5, blocking: true }] } : {};
+
+  h.corrections.push(async () => {
+    await h.setLines({ 5: 'corrected' });
+    await publishAgentNote(h, 'Accepted.\n');
+    await writeFile(note, 'Local.\n');
+  });
+
+  assert.equal(await h.coordinator.review('plan.md'), false);
+  assert.equal(calls, 1);
+  assert.equal(h.coordinator.snapshot.recovery?.kind, 'conflict');
+  assert.equal(await readFile(note, 'utf8'), 'Local.\n');
+  const scope = await h.f.memory.scopePaths(h.cwd);
+
+  assert.equal(
+    await h.f.memory.read('main', join(scope.project, 'notes.md')),
+    'Accepted.\n',
+  );
+});
+
+test('manual editing leaves an earlier agent conflict in recovery', async (t) => {
+  const h = await harness(t, undefined, coordinationFixture);
+  const { id } = h.coordinator.snapshot.conversation!;
+
+  const mine = h.f.memory.workspace(
+    join(h.f.root, 'state', 'conversations', id),
+    id,
+  );
+
+  const [, project] = await h.coordinator.memoryDirectories();
+  const note = join(project!, 'notes.md');
+  await writeFile(note, 'Local.\n');
+
+  await mine.commit(
+    `chore(memory): save claude notes\n\nconversation: ${id}\nturn: previous`,
+  );
+
+  await publishAgentNote(h, 'Accepted.\n');
+  let calls = 0;
+
+  h.f.memory.reconcile = async () => {
+    calls++;
+
+    return ['Unexpected merge.'];
+  };
+
+  await assert.rejects(h.coordinator.editMemory(), /conflict/);
+  assert.equal(calls, 0);
+  assert.equal(h.coordinator.snapshot.recovery?.kind, 'conflict');
+  assert.equal(await readFile(note, 'utf8'), 'Local.\n');
+});
+
+test('a stale discard refreshes the memory conflict without asking the model again', async (t) => {
+  const h = await harness(t, undefined, coordinationFixture);
+  const [, project] = await h.coordinator.memoryDirectories();
+  const note = join(project!, 'notes.md');
+  let calls = 0;
+
+  h.f.memory.reconcile = async () => {
+    calls++;
+
+    return calls === 1 ? undefined : ['Unexpected merge.'];
+  };
+
+  h.claude.onSend = async () => {
+    await publishAgentNote(h, 'First.\n');
+    await writeFile(note, 'Local.\n');
+  };
+
+  await h.coordinator.send('Work');
+  assert.equal(h.coordinator.snapshot.recovery?.kind, 'conflict');
+  await publishAgentNote(h, 'Second.\n');
+  const latest = await h.f.memory.resolve('main');
+  await h.coordinator.recoverMemory('discard');
+  assert.equal(calls, 1);
+  assert.equal(h.coordinator.snapshot.recovery?.identity, latest);
+  assert.equal(await h.f.memory.resolve('main'), latest);
+  assert.equal(await readFile(note, 'utf8'), 'Local.\n');
+});
+
+test('Escape cancels publication and a new turn gets a fresh reconciliation signal', async (t) => {
+  const h = await harness(t, undefined, coordinationFixture);
+  const [, project] = await h.coordinator.memoryDirectories();
+  const note = join(project!, 'notes.md');
+  const started = Promise.withResolvers<AbortSignal>();
+  const reply = Promise.withResolvers<string[]>();
+
+  h.f.memory.reconcile = async (_, signal) => {
+    started.resolve(signal);
+
+    return reply.promise;
+  };
+
+  h.claude.onSend = async () => {
+    await publishAgentNote(h, 'First.\n');
+    await writeFile(note, 'Local.\n');
+  };
+
+  const sending = h.coordinator.send('Work');
+  const signal = await started.promise;
+  const stopping = h.coordinator.interrupt();
+  reply.resolve(['Late']);
+  await Promise.all([sending, stopping]);
+  assert.equal(signal.aborted, true);
+  assert.equal(h.coordinator.snapshot.recovery?.kind, 'conflict');
+  assert.equal(await readFile(note, 'utf8'), 'Local.\n');
+  await h.coordinator.recoverMemory('discard');
+
+  h.f.memory.reconcile = async (_, next) =>
+    next.aborted ? undefined : ['Combined.'];
+
+  h.claude.onSend = async () => {
+    await publishAgentNote(h, 'Second.\n');
+    await writeFile(note, 'New local.\n');
+  };
+
+  await h.coordinator.send('Again');
+  assert.equal(h.coordinator.snapshot.recovery, undefined);
+  assert.equal(await readFile(note, 'utf8'), 'Combined.\n');
 });

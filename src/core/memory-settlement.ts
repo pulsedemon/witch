@@ -298,6 +298,7 @@ export const recoveryKey = (recovery: Recovery): object =>
 export async function settleMemory(
   workspace: Workspace,
   beside = false,
+  editing = false,
 ): Promise<{ recovery?: Recovery; failure?: string }> {
   let dirty = false;
   let conflict: MemoryConflict | undefined;
@@ -310,14 +311,17 @@ export async function settleMemory(
 
     if ((base || !(dirty || beside)) && status.ahead !== 0) {
       try {
-        const result = await workspace.publish(base ?? null);
+        const result = await workspace.publish(
+          base ?? null,
+          editing ? undefined : workspace.memory.reconcile,
+        );
 
         if (result !== 'published') conflict = result;
       } catch (error) {
         failure = errorMessage(error);
       }
 
-      if (base && !conflict) dirty = await workspace.isDirty();
+      if (!conflict) dirty = await workspace.isDirty();
     }
 
     // accept or keep mine would publish the markers a stuck rebase leaves
