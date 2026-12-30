@@ -77,6 +77,7 @@ import {
   defaultCompactionPercent,
 } from './compaction-policy.js';
 import type { CompactOptions, TurnOptions } from './turn-options.js';
+import type { ContinuationCallbacks } from './turn-options.js';
 import { purposes, unsentInput, type TurnKind } from './turn-purposes.js';
 import { sameProject } from './answer-project.js';
 
@@ -235,8 +236,7 @@ export class TurnRunner {
   /** recheck the originating repair or feedback batch's binding before sending its /review continuation. */
   async continueReview(
     continuation: ReviewContinuation,
-    owner: {
-      checkTip?: TurnOptions['checkTip'];
+    owner: ContinuationCallbacks & {
       pending(): boolean;
 
       inputWaiting(): boolean;

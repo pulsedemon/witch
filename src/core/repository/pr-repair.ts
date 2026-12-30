@@ -17,6 +17,7 @@ import {
   type PullRequestBinding,
 } from './review-ownership.js';
 import type { ConversationRecord } from '../state.js';
+import type { TurnOptions } from '../turn-options.js';
 import { FollowedReview } from '../review/followed-review.js';
 import { branchPrefix } from '../review/request-binding.js';
 import { checkoutHead, preparedBase } from './repair-checkout.js';
@@ -417,7 +418,11 @@ export class PullRequestRepair {
 
     const opening = await checkoutHead(record.cwd, this.closing.signal);
 
-    if (opening) this.opening.set(record, opening);
+    if (opening?.branch)
+      this.opening.set(record, {
+        branch: opening.branch,
+        commit: opening.commit,
+      });
   }
 
   observe(repository: Repository | undefined): void {
@@ -1072,19 +1077,54 @@ export class PullRequestRepair {
     this.review.end();
   }
 
-  /** saves the commit a conflict repair's turn left checked out, which recovery requires unchanged. */
-  private async leave(record: ConversationRecord, repair: Repair) {
+  /**
+   * saves the commit a conflict repair's turn left checked out on the pull request's branch, which recovery requires
+   * unchanged. `from` is the commit a review continuation dispatched at, which must be the saved one, since a queued prompt
+   * can commit before it.
+   */
+  private async leave(
+    record: ConversationRecord,
+    repair: Repair,
+    from?: string,
+  ) {
     const key = conflictKey(repair.pullRequest);
 
     const latest = record.conflictRepairs?.findLast(
       (entry) => conflictKey(entry) === key,
     );
 
-    // close aborts the shared signal before the turn it stops ends
-    const left = (await checkoutHead(record.cwd, AbortSignal.timeout(5000)))
-      ?.commit;
+    if (from !== undefined && latest?.left !== from) return;
 
-    if (latest && left) latest.left = left;
+    // close aborts the shared signal before the turn it stops ends
+    const left = await checkoutHead(record.cwd, AbortSignal.timeout(5000));
+
+    if (latest && left?.branch === repair.pullRequest.branch)
+      latest.left = left.commit;
+  }
+
+  /** the options that let a conflict repair's review continuation advance the commit its turn left. */
+  continuing(
+    repair: Repair,
+  ): Pick<TurnOptions, 'checkRepairCheckout' | 'afterDelivery'> | undefined {
+    const record = this.host.record();
+
+    if (!record || repair.failed || repair.blocked) return;
+
+    let dispatched: Awaited<ReturnType<typeof checkoutHead>>;
+
+    return {
+      checkRepairCheckout: async () => {
+        dispatched = await checkoutHead(record.cwd, AbortSignal.timeout(5000));
+
+        // a failed read can't confirm a switch, and the turn it would stop reports an unreadable checkout itself
+        return dispatched && dispatched.branch !== repair.pullRequest.branch
+          ? `the checkout left ${repair.pullRequest.branch}.`
+          : undefined;
+      },
+      afterDelivery: async () => {
+        if (dispatched) await this.leave(record, repair, dispatched.commit);
+      },
+    };
   }
 
   reviewDropped(): void {

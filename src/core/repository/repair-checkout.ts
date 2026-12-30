@@ -144,7 +144,11 @@ async function cleanRepairCheckout(
   );
 }
 
-export async function checkoutHead(cwd: string, signal: AbortSignal) {
+/** the checked-out branch and commit; a checkout with no confirmed branch has none, and a failed read returns nothing. */
+export async function checkoutHead(
+  cwd: string,
+  signal: AbortSignal,
+): Promise<{ branch?: string; commit: string } | undefined> {
   const run: Run = (command, args, options) => {
     signal.throwIfAborted();
 
@@ -158,17 +162,28 @@ export async function checkoutHead(cwd: string, signal: AbortSignal) {
       { cwd, timeout: 1000, env: await statusEnv(run, cwd) },
     );
 
-    const branch = /^# branch\.head (.+)$/m.exec(result.stdout)?.[1];
+    // only LF ends a record; a branch name can hold other line separators
+    const branch = /(?:^|\n)# branch\.head ([^\n]+)/.exec(result.stdout)?.[1];
     const commit = /^# branch\.oid ([a-f0-9]+)$/m.exec(result.stdout)?.[1];
 
-    if (
-      branch &&
-      commit &&
-      (branch !== '(detached)' ||
-        (await repairGit(run, cwd, signal)('symbolic-ref', '-q', 'HEAD')) ===
-          'refs/heads/(detached)')
-    )
-      return { branch, commit };
+    if (!branch || !commit) return;
+
+    if (branch !== '(detached)') return { branch, commit };
+
+    // one read for both, so a branch named (detached) gets its own commit
+    const [oid, head] = (
+      await repairGit(run, cwd, signal)(
+        'rev-parse',
+        'HEAD',
+        '--symbolic-full-name',
+        'HEAD',
+      )
+    ).split('\n');
+
+    // any other answer is a detach or a switch since the status read
+    return head === 'refs/heads/(detached)' && oid
+      ? { branch, commit: oid }
+      : { commit };
   } catch {
     // a failed read returns no checkout.
   }
