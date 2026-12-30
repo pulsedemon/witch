@@ -1177,11 +1177,25 @@ test('a requested review that stops without edits reports every numbered blocker
 test('queued work keeps its requester, a moved correction becomes the producer, and verification has one follow-up report', async (t) => {
   const h = await setup(t);
   const { coordinator: c, coordination, claude, codex } = h;
+  const request = 'Open the PR';
+  const handoffs: (string | undefined)[] = [];
+
+  onConnection(codex, (session) => {
+    const send = session.send.bind(session);
+
+    vi.spyOn(session, 'send').mockImplementation((prompt, options) => {
+      const range = options?.handoffRange?.();
+      handoffs.push(range && options?.context?.slice(range.start, range.end));
+
+      return send(prompt, options);
+    });
+  });
+
   const gate = (claude.gate = new TurnGate());
   claude.refuseSteer = true;
 
   claude.onSend = async (prompt) => {
-    if (prompt === 'Review') await coordination.requestReview!('plan.md');
+    if (prompt === request) await coordination.requestReview!('plan.md');
   };
 
   h.state.outcome = (round, { runtime }) =>
@@ -1196,7 +1210,7 @@ test('queued work keeps its requester, a moved correction becomes the producer, 
       await h.setLines({ 5: 'corrected' });
   };
 
-  const sending = c.send('Review');
+  const sending = c.send(request);
   await gate.entered;
   await c.send('Queued question');
   gate.open();
@@ -1205,7 +1219,7 @@ test('queued work keeps its requester, a moved correction becomes the producer, 
 
   assert.deepEqual(
     claude.inputs.map((i) => i.prompt),
-    ['Review', 'Queued question'],
+    [request, 'Queued question'],
   );
 
   assert.deepEqual(
@@ -1222,7 +1236,19 @@ test('queued work keeps its requester, a moved correction becomes the producer, 
   );
 
   const [correction, followUp] = codex.inputs;
-  assert.match(correction!.context!, /User: Queued question/);
+
+  assert.deepEqual(handoffs, [
+    [
+      'Pending task context from claude:\nWitch moved this turn for capacity and rebuilt context from the conversation transcript.',
+      `User: ${request}`,
+      'claude: Done.',
+      'User: Queued question',
+      'claude: Done.',
+      'claude asked Witch to run: /review plan.md',
+    ].join('\n\n'),
+    undefined,
+  ]);
+
   assert.match(correction!.familiarReports!.join(''), /issue on line 5/);
   assert.equal(followUp!.familiarReports!.length, 1);
   assert.match(followUp!.familiarReports![0]!, /settled: round 2/);

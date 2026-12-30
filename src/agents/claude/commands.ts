@@ -10,6 +10,8 @@ import {
   blocksSwitch,
   boundMarker,
   carriesOnly,
+  launchesPlanReview,
+  planReviewPrefix,
   checkReporting,
   createFamiliar,
   findFamiliar,
@@ -17,6 +19,7 @@ import {
   respondFamiliar,
 } from '../familiar-report.js';
 import { FamiliarRun } from '../familiar-requests.js';
+import { planReviewForm } from './review-hold.js';
 import { terminateGraceMs } from '../shutdown.js';
 import type {
   FamiliarAction,
@@ -81,6 +84,8 @@ export class ClaudeCommands {
   private readonly entries = new Map<string, Command>();
   /** the Bash calls whose command does nothing but launch a familiar, by tool use id. */
   private readonly launches = new Set<string>();
+  /** the Bash calls whose command is a bare plan-review launch, which a review hold admits. */
+  private readonly planReviews = new Set<string>();
   switching?: (id: string, startedAt: number) => boolean;
 
   /** a command that only launched familiars Witch owns leaves them running past the switch. */
@@ -114,33 +119,56 @@ export class ClaudeCommands {
     } & Pick<
       SessionOptions,
       'familiarCleanup' | 'familiarOwner' | 'reviewHold'
-    >,
+    > &
+      Partial<Pick<SessionOptions, 'cwd'>>,
   ) {}
 
-  /** throws under a review hold: a familiar's command runs in the background, where it could change the held files after the review reads them again. */
-  private launchable(): void {
+  /**
+   * throws under a review hold: a familiar's command runs in the background, where it could change the held files after the
+   * review reads them again. a bare plan-review launch can't, so it passes, and waits while its tool use is unknown.
+   */
+  private launchable(action: FamiliarAction, entry: Command): boolean {
     const hold = this.processes?.reviewHold?.();
 
-    if (hold?.names.length)
-      throw new Error(
-        `A /review is reading ${hold.names.join(', ')}. Launch this familiar once it ends, since its command could change those files after the review reads them again.`,
-      );
+    if (!hold?.names.length) return true;
+
+    if (action.kind === 'familiar-register' && action.planReview) {
+      if (entry.toolUse === undefined) return false;
+
+      if (this.planReviews.has(entry.toolUse)) return true;
+
+      if (planReviewPrefix(this.processes?.prefix, this.processes?.cwd))
+        throw new Error(planReviewForm(hold));
+    }
+
+    throw new Error(
+      `A /review is reading ${hold.names.join(', ')}. Launch this familiar once it ends, since its command could change those files after the review reads them again.`,
+    );
   }
 
   receive(message: SDKMessage): void {
     if (message.session_id !== this.session()) return;
 
     if (message.type === 'assistant') {
-      for (const block of message.message.content)
+      for (const block of message.message.content) {
+        if (block.type !== 'tool_use' || block.name !== 'Bash') continue;
+
+        const command = String(
+          (block.input as { command?: unknown }).command ?? '',
+        );
+
+        const { prefix } = this.processes ?? {};
+
+        if (carriesOnly(command, prefix)) this.launches.add(block.id);
+
         if (
-          block.type === 'tool_use' &&
-          block.name === 'Bash' &&
-          carriesOnly(
-            String((block.input as { command?: unknown }).command ?? ''),
-            this.processes?.prefix,
+          launchesPlanReview(
+            command,
+            planReviewPrefix(prefix, this.processes?.cwd),
           )
         )
-          this.launches.add(block.id);
+          this.planReviews.add(block.id);
+      }
 
       return;
     }
@@ -490,7 +518,7 @@ export class ClaudeCommands {
             (line) => boundMarker(line, this.binding!)?.run === action.run,
           )
         ) {
-          this.launchable();
+          this.launchable(action, entry);
 
           // the move arrives as task_updated, and a later poll admits the familiar once its command no longer blocks
           await beforeDeadline(
@@ -523,7 +551,8 @@ export class ClaudeCommands {
       ended(entry),
       action,
       (action) => {
-        this.launchable();
+        if (!this.launchable(action, entry))
+          return { kind: 'familiar-pending' };
 
         return createFamiliar(
           action,

@@ -1136,7 +1136,10 @@ for (const fits of [false, true])
                 items: { content: { text: string }[] }[];
               };
 
-              included = injected.items[0]!.content[0]!.text.includes(question);
+              included = injected.items.some(({ content }) =>
+                content[0]!.text.includes(question),
+              );
+
               follower = c.send('Yes, proceed.');
             }
           },

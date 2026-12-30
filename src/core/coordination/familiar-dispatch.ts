@@ -7,6 +7,7 @@ import type { AgentSession } from '../../agents/types.js';
 import type {
   ControlOutcome,
   ControlRequest,
+  OnReply,
 } from '../../persistence/control.js';
 import { controlWindow } from '../../persistence/control-window.js';
 import { stdoutRedirected } from '../../persistence/process.js';
@@ -30,7 +31,7 @@ import type { CoordinationAction } from './coordination-state.js';
 export interface OwnFamiliars {
   reviewers?: Pick<Reviewers, 'report' | 'update'>;
   /** the wrappers that left their commands' process trees. */
-  detached?: Pick<OwnedFamiliars, 'report'>;
+  detached?: Pick<OwnedFamiliars, 'report' | 'registration'>;
 }
 
 export class FamiliarAdmission {
@@ -41,6 +42,7 @@ export class FamiliarAdmission {
   ) => Promise<string>;
 
   private authority?: AbortController;
+  private source?: Activation;
 
   constructor(
     private readonly admit: (request: ControlRequest) => Activation,
@@ -65,6 +67,25 @@ export class FamiliarAdmission {
     authority?.abort(
       new Error('This familiar launch no longer belongs to the current turn.'),
     );
+  }
+
+  draining(active: Activation): boolean {
+    return active === this.source && this.live()?.closed === false;
+  }
+
+  quiesce(active: Activation | undefined, switching: boolean) {
+    const accepting = !!active?.accepting;
+    this.source = switching && accepting ? active : undefined;
+
+    if (active) active.accepting = false;
+
+    this.revoke();
+
+    return (restore: boolean) => {
+      if (this.source === active) this.source = undefined;
+
+      if (restore && active) active.accepting = accepting;
+    };
   }
 
   observe(snapshot: Snapshot): void {
@@ -183,6 +204,7 @@ export async function dispatchFamiliar(
   live: () => AgentSession | undefined,
   scratch: string,
   projectLocation?: Memory['projectLocation'],
+  onReply?: OnReply,
 ) {
   const { action } = request;
 
@@ -217,6 +239,9 @@ export async function dispatchFamiliar(
   if (!familiar)
     throw new Error('This runtime cannot report delegated familiars.');
 
+  if (action.kind === 'familiar-register' && action.detached && detached)
+    onReply?.(detached.registration(action.run, request.deadline));
+
   let scope: ReviewScope | undefined;
 
   if (action.kind === 'familiar-register' && action.planReview) {
@@ -230,7 +255,7 @@ export async function dispatchFamiliar(
     scope = { cwd: path, identity, scratch };
   }
 
-  const outcome = await familiar.report(action, request.deadline, scope);
+  let outcome = await familiar.report(action, request.deadline, scope);
 
   if (action.kind !== 'familiar-register') return outcome;
 
@@ -289,14 +314,14 @@ export async function dispatchFamiliar(
 
         admit();
 
-        return hosted({
+        outcome = {
           ...outcome,
           warnings: {
             stateRoot: warnings.warningStateRoot,
             directories: [...warnings.memoryDirectories],
             cwd,
           },
-        });
+        };
       }
     }
 
