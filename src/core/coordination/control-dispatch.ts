@@ -846,6 +846,12 @@ async function claimOutcome(
               return;
             }
 
+            // taken before the save, which can cross a reflog second
+            const at = Date.now();
+
+            const fresh =
+              opened !== undefined && host.work.fresh(current, action.input);
+
             // the live bookkeeping changes before its save, so a failed save has still applied it
             try {
               await host.work.claimed(
@@ -856,6 +862,9 @@ async function claimOutcome(
                 action.withClaim !== undefined,
                 previous,
               );
+
+              if (fresh)
+                host.work.witness(current.owner.conversation, opened, at);
             } finally {
               state.applied = true;
             }

@@ -239,7 +239,7 @@ export function watchMerges(
     const pullRequest = [...candidates.values()].find((candidate) => {
       const merge = merges.get(key(candidate));
 
-      return candidate.state === 'MERGED' && !merge?.settled && !merge?.waiting;
+      return due(candidate) && !merge?.waiting;
     });
 
     if (!pullRequest) return;
@@ -251,9 +251,18 @@ export function watchMerges(
     merge.waiting = true;
     merge.running = true;
 
+    const openedAt = owner
+      ? coordination?.work.registeredAt(owner, pullRequest.url)
+      : undefined;
+
     const work = merge.continuation ?? {
       request: pullRequest,
-      progress: {},
+      progress:
+        openedAt !== undefined &&
+        status?.branch === pullRequest.branch &&
+        status.commit === pullRequest.commit
+          ? { openedAt }
+          : {},
       owner,
     };
 
@@ -428,13 +437,27 @@ export function watchMerges(
     ? setInterval(() => void refresh().catch(() => undefined), 30_000).unref()
     : undefined;
 
+  const observed = () => {
+    const status = repository.snapshot;
+    const open = status?.pullRequest;
+
+    if (
+      open?.state === 'OPEN' &&
+      status?.branch === open.branch &&
+      status.upstream !== undefined
+    )
+      coordination?.work.observeUpstream(open.url);
+
+    retry();
+  };
+
   const stops = [
-    repository.subscribe(retry),
+    repository.subscribe(observed),
     coordinator.subscribe(schedule),
     ...(coordination ? [coordination.subscribe(schedule)] : []),
   ];
 
-  schedule();
+  observed();
 
   return () => {
     stopped = true;

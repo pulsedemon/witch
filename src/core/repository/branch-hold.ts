@@ -23,7 +23,7 @@ import { RetryHeadLookup } from './head-retention.js';
  * options and environment for a ref transaction that runs no hooks. it disables the hooks configured when it reads
  * them, so one registered after that read still runs.
  */
-async function hooklessRefs(git: Git) {
+export async function hooklessRefs(git: Git) {
   const keys = await unlessExit1(
     git(
       'config',

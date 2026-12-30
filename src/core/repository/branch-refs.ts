@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { escapeRegExp } from '../../regexp.js';
 import { gitIn, symbolicTarget, unlessExit1 } from './checkout-git.js';
 import type { Git } from './checkout-git.js';
@@ -5,11 +6,29 @@ import type { Git } from './checkout-git.js';
 // match the spelling sent to update-ref on stdin, even when macOS Git precomposes arguments
 const exact = ['-c', 'core.precomposeUnicode=false'];
 
+export const branchSpelling = (branch: string) =>
+  branch.normalize('NFC') === branch ? [] : exact;
+
+export const branchLogArgs = (branch: string) => [
+  ...branchSpelling(branch),
+  'reflog',
+  'show',
+  '--date=unix',
+  '--format=%gD%x00%gs',
+  `refs/heads/${branch}`,
+  '--',
+];
+
+export const branchLogDigest = (log: string) =>
+  createHash('sha256').update(log).digest('hex');
+
 /** preserve a decomposed argument. composed names need Git's own directory entry conversion on HFS+. */
 export function headGit(git: Git, branch: string): Git {
-  if (branch.normalize('NFC') === branch) return git;
+  const spelling = branchSpelling(branch);
 
-  return Object.assign((...args: string[]) => git(...exact, ...args), git);
+  return spelling.length
+    ? Object.assign((...args: string[]) => git(...spelling, ...args), git)
+    : git;
 }
 
 /** --verify checks the object, which can fetch it. older Git needs the transport ban too. */
@@ -24,9 +43,9 @@ export const branchTarget = (git: Git, branch: string) =>
   symbolicTarget(git, branch, ...exact);
 
 /** --exists reads the ref itself, including a dangling symbolic ref, without looking up its object. */
-export async function branchExists(git: Git, branch: string) {
+export async function refExists(git: Git, ref: string) {
   try {
-    await showRef(git, '--exists', `refs/heads/${branch}`);
+    await showRef(git, '--exists', ref);
 
     return true;
   } catch (error) {
@@ -48,6 +67,9 @@ export async function branchExists(git: Git, branch: string) {
     throw error;
   }
 }
+
+export const branchExists = (git: Git, branch: string) =>
+  refExists(git, `refs/heads/${branch}`);
 
 /** the tip of the branch's own ref, never a tag named like it. only Git's missing-ref failure reads as absence. */
 export async function branchTip(

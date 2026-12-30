@@ -68,15 +68,26 @@ import {
 import { trackingStamp } from './tracking-stamp.js';
 import type { BaseTracking, HeadBinding, HeadCheck } from './head-retention.js';
 import { failing, list, removeLeftovers } from './merged-leftovers.js';
+import { publishRegisteredUpstream } from './merged-upstream.js';
 import { pruneMerged, reconcilePruning } from './merged-pruning.js';
 import type { PlanRemoval } from './merged-plans.js';
 import { arrived, atSwitch, resumable, resumeCheck } from './merged-switch.js';
 import type { Conversation } from '../state.js';
+import { fetchPinnedBase } from './pinned-fetch.js';
 import { gitHubRepository } from './pull-requests.js';
 import type { PullRequest } from './pull-requests.js';
 
 export interface MergeCleanup {
   cwd?: string;
+  /** when this conversation first registered the checked-out pull request, in milliseconds. */
+  openedAt?: number;
+  /** the exact binding kept from the first attempt to set up tracking. */
+  upstreamWritten?: BaseTracking & {
+    /** the first `remote.<name>.url` after the last empty reset, before rewriting. a change to it is a changed remote even when it resolves to the same destination. */
+    configured: string;
+    reflog: string;
+    state: 'declined' | 'writing' | 'published';
+  };
   /**
    * the base's upstream, such as `origin/main`, or the merged branch's remote copy of a base with no upstream, where
    * a linked worktree detaches, or a checkout whose base another worktree holds, rebases or bisects, or is symbolic.
@@ -154,7 +165,7 @@ export async function runMergeCleanup(
 
         return !!peer;
       },
-      { signal, progress },
+      { signal, progress, closing: options.closing },
     );
 
     if (typeof outcome !== 'object') return outcome ?? false;
@@ -307,7 +318,13 @@ export async function cleanUpMerge(
   {
     signal,
     progress = {},
-  }: { signal?: AbortSignal; progress?: MergeCleanup } = {},
+    closing,
+  }: {
+    signal?: AbortSignal;
+    progress?: MergeCleanup;
+    /** aborts when the conversation closes, which detaches the upstream write's worker from its caller. */
+    closing?: AbortSignal;
+  } = {},
 ): Promise<
   | { text: string; cleaned: boolean }
   | 'changed'
@@ -383,7 +400,15 @@ export async function cleanUpMerge(
     if (onBranch) delete progress.left;
 
     const run = onBranch ? clean : cleanLeft;
-    const result = await run(git, lock, pullRequest, occupied, progress);
+
+    const result = await run(
+      git,
+      lock,
+      pullRequest,
+      occupied,
+      progress,
+      closing,
+    );
 
     return result ?? deferred();
   } catch (error) {
@@ -456,6 +481,10 @@ async function headRemote(
   const binding =
     progress.baseTracking ??
     (await baseTracking(git, pullRequest).catch(stopped));
+
+  // a head cleanup published an upstream for never takes the base's path, even once the user points it at the base
+  if (binding && progress.upstreamWritten)
+    return { eligible: false, unread: '', problem: 'its upstream changed' };
 
   if (binding) {
     progress.baseTracking = binding;
@@ -533,7 +562,7 @@ async function headRemote(
 
   if (tracked && ref && tracked.merge.split('\n', 1)[0] !== merges) {
     progress.upstreamChanged = true;
-    progress.baseRemote = tracked;
+    progress.baseRemote = progress.upstreamWritten ?? tracked;
     problem = 'its upstream changed';
   } else progress.tracked = tracked;
 
@@ -591,6 +620,7 @@ async function clean(
   pullRequest: PullRequest,
   blocked: () => Promise<boolean>,
   progress: MergeCleanup,
+  closing?: AbortSignal,
 ): Promise<
   { text: string; cleaned: boolean } | 'changed' | 'edited' | undefined
 > {
@@ -638,6 +668,7 @@ async function clean(
       progress,
       policy,
       signal,
+      closing,
     );
 
     if (result === 'blocked') return undefined;
@@ -814,16 +845,30 @@ async function clean(
 
 async function leaveBranch(
   git: Git,
-  { gitDir, top }: CheckoutLock,
+  lock: CheckoutLock,
   pullRequest: PullRequest,
   blocked: () => Promise<boolean>,
   progress: MergeCleanup,
   policy: () => ReturnType<typeof headRetention>,
   signal?: AbortSignal,
+  closing?: AbortSignal,
 ): Promise<ReturnType<typeof staying> | 'changed' | 'edited' | 'blocked'> {
+  const { gitDir, top } = lock;
   const { branch, commit, base } = pullRequest;
   const stopped = stopping(pullRequest, signal);
   const commonDir = await commonDirectory(git).catch(stopped);
+
+  const published = await publishRegisteredUpstream(
+    git,
+    lock,
+    pullRequest,
+    blocked,
+    progress,
+    stopped,
+    closing,
+  );
+
+  if (published) return published;
 
   const remoteName = await configValue(
     headGit(git, branch),
@@ -878,7 +923,7 @@ async function leaveBranch(
 
   if (problem) return keepBranch(pullRequest, problem);
 
-  // fetch before excluding peers so a turn can still preempt a slow fetch
+  // a peer can preempt these fetches unless the upstream write already took the writer lock
   const [local, tracking] = await Promise.all([
     refHead(git, base),
     git(
@@ -906,13 +951,18 @@ async function leaveBranch(
 
   // a remote-tracking ref can hold another branch under a custom refspec. a failure waits for the keep-branch check,
   // since a kept branch whose stacked base was deleted still says why it stays
+  const fetchBase = () =>
+    progress.upstreamWritten
+      ? fetchPinnedBase(git, progress.upstreamWritten, base)
+      : fetchBranch(
+          git,
+          progress.remote ?? progress.tracked ?? remoteName,
+          base,
+        );
+
   const fetched =
     (progress.detached ? !upstream : !local) &&
-    (await fetchBranch(
-      git,
-      progress.remote ?? progress.tracked ?? remoteName,
-      base,
-    ).then(
+    (await fetchBase().then(
       (tip) => ({ tip }),
       (error: unknown) => {
         if (error === signal?.reason) throw error;
@@ -1017,7 +1067,9 @@ async function leaveBranch(
       if (ref && (await peeled(ref).catch(stopped)) === created) track = ref;
     }
 
-    progress.baseRemote = remoteName === '.' ? undefined : remoteName;
+    progress.baseRemote =
+      progress.upstreamWritten ?? (remoteName === '.' ? undefined : remoteName);
+
     progress.switchHead = current ?? created;
   }
 
@@ -1065,6 +1117,14 @@ async function cleanLeft(
   const { cwd, signal } = git;
   const { number, branch, base } = pullRequest;
   const head = headGit(git, branch);
+
+  if (
+    progress.upstreamWritten &&
+    progress.upstreamWritten.state !== 'published'
+  )
+    return keepBranch(pullRequest, 'its upstream write was never confirmed');
+
+  if (progress.upstreamWritten) progress.baseRemote = progress.upstreamWritten;
 
   const stopped = progress.deleted?.includes(branch)
     ? failing(
@@ -1120,7 +1180,8 @@ async function cleanLeft(
       stopped,
     );
 
-    progress.baseRemote = name === '.' ? undefined : name;
+    progress.baseRemote =
+      progress.upstreamWritten ?? (name === '.' ? undefined : name);
 
     let remote = await headRemote(
       git,

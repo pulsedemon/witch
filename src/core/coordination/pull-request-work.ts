@@ -20,6 +20,10 @@ export function openedPullRequest(reference: string): string {
 }
 
 export class PullRequestWork {
+  /** when this process first registered each pull request, by conversation. a registration it didn't witness has no entry. */
+  private readonly registered = new Map<string, number>();
+  private readonly sawUpstream = new Set<string>();
+
   constructor(
     private readonly record: () => ConversationRecord | undefined,
     private readonly save: (retryable?: boolean) => Promise<void>,
@@ -42,6 +46,35 @@ export class PullRequestWork {
     return Object.entries(work.items).flatMap(([reference, item]) =>
       item.opened && claim.references.includes(reference) ? [item.opened] : [],
     );
+  }
+
+  /** whether this is a first registration of this item, which a restart or a repeated registration is not. */
+  fresh(claim: TaskClaim, input: ClaimInput): boolean {
+    const key = taskReference(input.reference, claim.owner.project);
+
+    // a claim dropped with its dead process leaves the saved opener under another claim id
+    return !this.record()?.taskWork?.items[key]?.opened && !this.blocked(key);
+  }
+
+  /** records the registration this process just made. */
+  witness(conversation: string, url: string, at: number): void {
+    this.registered.set(`${conversation}\n${claimReference(url, '')}`, at);
+  }
+
+  /** when this process registered the pull request, unless its open head showed an upstream before or since. */
+  registeredAt(conversation: string, url: string): number | undefined {
+    const key = claimReference(url, '');
+
+    if (!key || this.sawUpstream.has(key)) return;
+
+    return this.registered.get(`${conversation}\n${key}`);
+  }
+
+  /** an open head can show tracking before or after the tool registers the pull request. */
+  observeUpstream(url: string): void {
+    const key = claimReference(url, '');
+
+    if (key) this.sawUpstream.add(key);
   }
 
   /** the one expired opened item whose references can be restored without its original project. */
