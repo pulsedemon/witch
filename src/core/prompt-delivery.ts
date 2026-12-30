@@ -640,10 +640,12 @@ export class PromptDelivery {
     const check = dispatchCheck(continuation, cwd, control);
     const waiting = this.admission.pending;
     this.reviewStep = { turn: reviewOrigin(review, continuation) };
+    const repair = review ? undefined : this.repair.reviewBinding();
     let attempt: Awaited<ReturnType<TurnRunner['continueReview']>> | undefined;
 
     try {
       attempt = await this.turns.continueReview(continuation, {
+        ...(repair && this.repair.continuing(repair)),
         checkTip:
           check &&
           ((recovery) =>
@@ -662,7 +664,7 @@ export class PromptDelivery {
         },
         ...(typed && { throughHold: true }),
         review,
-        repair: review ? undefined : this.repair.reviewBinding(),
+        repair,
         refused: (error) => this.stopNotice(continuation, error || unbound),
       });
     } finally {

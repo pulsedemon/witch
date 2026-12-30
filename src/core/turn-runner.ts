@@ -232,8 +232,10 @@ export class TurnRunner {
   /** recheck the originating repair or feedback batch's binding before sending its /review continuation. */
   async continueReview(
     continuation: ReviewContinuation,
-    owner: {
-      checkTip?: TurnOptions['checkTip'];
+    owner: Pick<
+      TurnOptions,
+      'checkTip' | 'checkRepairCheckout' | 'afterDelivery'
+    > & {
       pending(): boolean;
 
       inputWaiting(): boolean;

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { test, vi, type TestContext } from 'vitest';
 import { callControl } from '../../../src/persistence/control.js';
 import type { PullRequest } from '../../../src/core/repository/pull-requests.js';
+import { checkoutHead } from '../../../src/core/repository/repair-checkout.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { git } from '../../fixtures/coordination.js';
 import { identity } from '../../fixtures/git.js';
@@ -154,6 +155,148 @@ test('a repair whose review ends unpushed resumes from the commit its turn left'
     s.repairs()[1]!.prompt,
     new RegExp(`local branch at ${prepared}`),
   );
+});
+
+/**
+ * a repair turn that merges and requests /review, and a continuation that commits a correction. a `queued` prompt sent
+ * during the repair turn commits unrelated work before the continuation, and `then` runs in the continuation after it
+ * commits.
+ */
+function reviewedRepair(
+  { s, g, head, commit, base, read }: Awaited<ReturnType<typeof opened>>,
+  queued?: string,
+  then?: () => Promise<unknown>,
+) {
+  const follow = 'Continue the task that requested /review';
+  vi.spyOn(s.c, 'review').mockImplementation(async () => true);
+  const commits = { merged: '', unrelated: '', corrected: '' };
+
+  const made = async (key: keyof typeof commits, message?: string) => {
+    if (message) await commit(message);
+
+    commits[key] = await head();
+    s.observe({ ...read, commit: commits[key] });
+  };
+
+  s.x.a.onSend = async (prompt) => {
+    if (prompt.startsWith(repairPrefix) && !commits.merged) {
+      await g(...identity, 'merge', '--no-ff', base);
+      await s.requestReview();
+      await made('merged');
+
+      if (queued) void s.c.send(queued);
+    } else if (prompt === queued) await made('unrelated', 'unrelated work');
+    else if (prompt.startsWith(follow) && !commits.corrected) {
+      await made('corrected', 'correction');
+      await then?.();
+    }
+  };
+
+  return commits;
+}
+
+test('a repair whose review continuation commits a correction and ends unpushed resumes from that correction', async (t) => {
+  const session = await opened(t);
+  const { s, read } = session;
+  const commits = reviewedRepair(session);
+  s.observe(read);
+  await s.afterAutomatic(() => s.repairs().length === 2);
+  assert.ok(commits.corrected);
+
+  assert.match(
+    s.repairs()[1]!.prompt,
+    new RegExp(`local branch at ${commits.corrected}`),
+  );
+});
+
+test("a commit a queued prompt makes before a repair's review continuation is not saved as the repair's", async (t) => {
+  const session = await opened(t);
+  const { s, published, read } = session;
+  const commits = reviewedRepair(session, 'commit unrelated work');
+  s.observe(read);
+
+  await s.afterAutomatic(() =>
+    s.notices().includes(stalled(commits.corrected, published)),
+  );
+
+  assert.ok(commits.unrelated);
+  assert.equal(s.repairs().length, 1);
+  assert.equal((await s.record()).conflictRepairs?.[0]?.left, commits.merged);
+});
+
+test('a review continuation that ends off the pull request branch keeps the saved repair commit', async (t) => {
+  const session = await opened(t);
+  const { s, g, read } = session;
+
+  const commits = reviewedRepair(session, undefined, () =>
+    g('switch', '-c', 'elsewhere'),
+  );
+
+  s.observe(read);
+  await s.afterAutomatic(() => !!commits.corrected);
+  await s.idle();
+  assert.equal(s.repairs().length, 1);
+  assert.equal((await s.record()).conflictRepairs?.[0]?.left, commits.merged);
+});
+
+test('a repair turn that ends on another branch saves no commit', async (t) => {
+  const { s, g, base, read } = await opened(t);
+
+  s.x.a.onSend = async (prompt) => {
+    if (!prompt.startsWith(repairPrefix)) return;
+
+    await g(...identity, 'merge', '--no-ff', base);
+    await g('switch', 'repair-base');
+  };
+
+  s.observe(read);
+  await s.afterAutomatic(() => s.repairs().length === 1);
+  await s.idle();
+  assert.equal((await s.record()).conflictRepairs?.[0]?.left, undefined);
+});
+
+for (const [left, args] of [
+  ['detaches', ['--detach']],
+  ['switches branch', ['-c', 'elsewhere']],
+] as const)
+  test(`a repair's review continuation whose checkout ${left} after its binding checks sends no input`, async (t) => {
+    const session = await opened(t);
+    const { s, g, read } = session;
+    const commits = reviewedRepair(session);
+    const continuing = s.c.repair.continuing.bind(s.c.repair);
+
+    // after the live binding read, with the watched branch unchanged
+    vi.spyOn(s.c.repair, 'continuing').mockImplementation((repair) => {
+      const options = continuing(repair)!;
+
+      return {
+        ...options,
+        checkRepairCheckout: async () => {
+          await g('switch', ...args);
+
+          return options.checkRepairCheckout!();
+        },
+      };
+    });
+
+    s.observe(read);
+
+    await s.afterAutomatic(() =>
+      s.notices().some((text) => text.endsWith('the checkout left feat/x.')),
+    );
+
+    assert.equal(commits.corrected, '');
+    assert.equal((await s.record()).conflictRepairs?.[0]?.left, commits.merged);
+  });
+
+test('the checkout read keeps a branch name with a line separator, and a branch named (detached) with its commit', async (t) => {
+  const { s, g, head } = await opened(t);
+  const read = () => checkoutHead(s.cwd, AbortSignal.timeout(5000));
+
+  for (const branch of ['feat/review\u2028fix', '(detached)']) {
+    await g('switch', '-c', branch);
+    assert.deepEqual(await read(), { branch, commit: await head() });
+  }
 });
 
 test('a conflict repair a restart stops after its merge and a correction resumes on reopening', async (t) => {
