@@ -5,7 +5,6 @@ import {
   lstat,
   mkdir,
   mkdtemp,
-  readFile,
   rename,
   rm,
   stat,
@@ -30,6 +29,7 @@ import {
   worktreeAliases,
   worktreeNames,
 } from './branch-operations.js';
+import { fetchBranch } from './branch-fetch.js';
 import { checkoutFiles } from './checkout-recovery.js';
 import type { BaseTracking } from './head-retention.js';
 import { holdIndex } from './lock-guard.js';
@@ -227,20 +227,8 @@ export async function fastForward(
     await verify();
     target = /^\* 0+ ([a-f0-9]+) FETCH_HEAD$/.exec(row)?.[1] ?? '';
     checkObjectId(target);
-  } else if (from) {
-    // fetches the base itself for the same reason. --porcelain turns off submodule recursion, so the commit comes from
-    // FETCH_HEAD, which another fetch in this worktree can overwrite before the read
-    const ref = `refs/heads/${base}`;
-    const args = ['--write-fetch-head', '--no-tags', '--no-prune', '--refmap='];
-    await fetchRemote(git, ...args, '--', from, ref);
-    const written = await readFile(await gitPath(git, 'FETCH_HEAD'), 'utf8');
-    const row = /^([a-f0-9]+)\t\tbranch '(.*)' of [^\n]*\n$/.exec(written);
-
-    if (row?.[2] !== base) throw new Error(`could not read the fetched ${ref}`);
-
-    target = row[1]!;
-    checkObjectId(target);
-  } else {
+  } else if (from) target = await fetchBranch(git, from, base);
+  else {
     await fetchRemote(git);
     target = await commitAt(git, `${base}@{upstream}^{commit}`);
   }

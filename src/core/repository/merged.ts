@@ -32,8 +32,10 @@ import {
   refHead,
   symbolicTarget,
   topLevel,
+  unlessExit1,
 } from './checkout-git.js';
 import type { CheckoutProgress, Git } from './checkout-git.js';
+import { fetchBranch, trackingRef } from './branch-fetch.js';
 import { refreshInstall } from './install-refresh.js';
 import type { installNotices, InstallProgress } from './install-refresh.js';
 import { InterruptedRebuild } from './shared-rebuild.js';
@@ -881,12 +883,17 @@ async function leaveBranch(
     refHead(git, base),
     git(
       'for-each-ref',
-      '--format=%(upstream)%09%(upstream:short)%09%(upstream:remotename)',
+      '--format=%(refname)%09%(upstream)%09%(upstream:short)%09%(upstream:remotename)',
       `refs/heads/${base}`,
     ),
   ]).catch(stopped);
 
-  const [upstream, upstreamName, upstreamRemote] = tracking.split('\t');
+  // the pattern also lists branches under `<base>/`
+  const [, upstream, upstreamName, upstreamRemote] =
+    tracking
+      .split('\n')
+      .map((row) => row.split('\t'))
+      .find(([ref]) => ref === `refs/heads/${base}`) ?? [];
 
   if (
     local &&
@@ -896,6 +903,28 @@ async function leaveBranch(
     upstreamRemote !== remoteName
   )
     await fetchRemote(git, upstreamRemote).catch(stopped);
+
+  // a remote-tracking ref can hold another branch under a custom refspec. a failure waits for the keep-branch check,
+  // since a kept branch whose stacked base was deleted still says why it stays
+  const fetched =
+    (progress.detached ? !upstream : !local) &&
+    (await fetchBranch(
+      git,
+      progress.remote ?? progress.tracked ?? remoteName,
+      base,
+    ).then(
+      (tip) => ({ tip }),
+      (error: unknown) => {
+        if (error === signal?.reason) throw error;
+
+        return { error };
+      },
+    ));
+
+  const baseTip = () =>
+    fetched && 'tip' in fetched
+      ? fetched.tip
+      : stopped(fetched && fetched.error);
 
   if (await blocked()) return 'blocked';
 
@@ -925,17 +954,35 @@ async function leaveBranch(
   if (stays) return stays;
 
   let created: string | undefined;
+  let track: string | undefined;
+
+  const peeled = (ref: string) =>
+    unlessExit1(
+      git(
+        'rev-parse',
+        '--verify',
+        '--quiet',
+        '--end-of-options',
+        `${ref}^{commit}`,
+      ),
+      '',
+    );
 
   if (progress.detached) {
-    progress.detached =
-      local && upstream ? upstreamName! : `${remoteName}/${base}`;
+    const target = upstream
+      ? await commitAt(git, `${base}@{upstream}^{commit}`).catch(stopped)
+      : baseTip();
 
-    const targetRef =
-      local && upstream
-        ? `${base}@{upstream}`
-        : `refs/remotes/${progress.detached}`;
+    // a tag or a remote-tracking ref of the remote branch's short name can hold another commit
+    const named = `${remoteName}/${base}`;
+    const resolved = await peeled(named).catch(stopped);
 
-    const target = await commitAt(git, `${targetRef}^{commit}`).catch(stopped);
+    progress.detached = upstream
+      ? upstreamName!
+      : resolved === target
+        ? named
+        : `${base} on ${remoteName}`;
+
     progress.switchHead = target;
     // already at the fetched upstream, so there's nothing to fast-forward
     progress.pull = { head: target, target, done: true };
@@ -954,22 +1001,37 @@ async function leaveBranch(
       return 'blocked';
     }
 
-    // a stacked pull request's base can exist only on the merged branch's remote, and the switch creates it from there
-    if (!current) created = `refs/remotes/${remoteName}/${base}`;
+    // a base deleted since the fetch decision gets its fetch, ahead of the checkout checks, on the next attempt
+    if (!current && local) {
+      progress.deferred = `${base} was deleted during cleanup`;
+
+      return 'blocked';
+    }
+
+    // a stacked pull request's base can exist only on the merged branch's remote, and the switch creates it from there.
+    // git sets up tracking only from the ref the remote's refspec maps the base to, when that ref holds the fetched tip
+    if (!current) {
+      created = baseTip();
+      const ref = await trackingRef(git, remoteName, base).catch(stopped);
+
+      if (ref && (await peeled(ref).catch(stopped)) === created) track = ref;
+    }
 
     progress.baseRemote = remoteName === '.' ? undefined : remoteName;
-
-    progress.switchHead =
-      current ?? (await commitAt(git, `${created}^{commit}`).catch(stopped));
+    progress.switchHead = current ?? created;
   }
 
   // a plain switch overwrites an ignored file the base tracks, and that file was never committed
   const failed = await git(
     'switch',
     '--no-overwrite-ignore',
-    ...(progress.detached ? ['--detach'] : created ? ['--track'] : []),
+    ...(progress.detached
+      ? ['--detach']
+      : created
+        ? ['--create', base, ...(track ? ['--track=direct'] : [])]
+        : []),
     '--end-of-options',
-    progress.detached ? progress.switchHead : (created ?? base),
+    track ?? (progress.detached || created ? progress.switchHead! : base),
   ).then(
     () => undefined,
     (error: unknown) => {
