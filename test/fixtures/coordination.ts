@@ -29,7 +29,7 @@ import { EmptyMemory } from './empty-memory.js';
 import { ephemeralFiles } from './ephemeral-files.js';
 import { openFamiliarHost } from './familiar-host.js';
 import type { RegisterCleanup } from './cleanup.js';
-import { unlessAborted, until } from './within.js';
+import { unlessAborted, within } from './within.js';
 
 const execute = promisify(execFile);
 export const git = (...args: string[]) => execute('git', args);
@@ -121,6 +121,27 @@ export function pauseDiscovery(spyOn: typeof vi.spyOn) {
   );
 
   return refreshes;
+}
+
+/** a mailbox deadline can expire before the test reaches the gate that releases the request. */
+export async function beforeReply<T>(
+  request: Promise<unknown>,
+  gate: Promise<T> | ((signal: AbortSignal) => Promise<T>),
+  phase: string,
+) {
+  const stop = new AbortController();
+
+  try {
+    return await within(
+      Promise.race([
+        typeof gate === 'function' ? gate(stop.signal) : gate,
+        request.then(() => assert.fail(`request ended before ${phase}`)),
+      ]),
+      phase,
+    );
+  } finally {
+    stop.abort();
+  }
 }
 
 export async function measureControl<T>(
@@ -688,6 +709,17 @@ export function expireAfterLock(): void {
   });
 }
 
+/** fire the native debounce timer without advancing discovery or waiting on a queued write. */
+export function flushPresence(coordination: SessionCoordination) {
+  const timer = coordination['presence']['scheduled'];
+
+  if (!timer) return;
+
+  const fire = timer._onTimeout;
+  clearTimeout(timer);
+  fire();
+}
+
 /** waits for the debounced presence write to land, so a read after it sees everything published so far. */
 export async function presenceWritten(coordination: SessionCoordination) {
   const presence = coordination['presence'];
@@ -695,7 +727,7 @@ export async function presenceWritten(coordination: SessionCoordination) {
 
   // an update scheduled while an earlier write drains lands in a later write
   do {
-    await until('presence write started', () => !presence['scheduled']);
+    flushPresence(coordination);
     writing = presence['writing'];
     await writing;
   } while (presence['scheduled'] || presence['writing'] !== writing);

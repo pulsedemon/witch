@@ -376,7 +376,11 @@ test("a submodule's own filter driver never runs, and changes inside its work tr
       'moved',
     );
 
-    await until('moved submodule', () => watch.snapshot?.modified === 1);
+    await onChange(
+      watch.subscribe,
+      () => watch.snapshot?.modified === 1,
+      'moved submodule',
+    );
   } finally {
     watch.close();
   }

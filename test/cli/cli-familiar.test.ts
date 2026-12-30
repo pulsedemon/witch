@@ -31,6 +31,7 @@ import {
 } from '../fixtures/cli-deadline.js';
 import { killRecorded } from '../fixtures/processes.js';
 import { scratch } from '../fixtures/scratch.js';
+import { testWait } from '../fixtures/probe-clock.js';
 import { exists, within, written } from '../fixtures/within.js';
 
 const closedInput = ['--import', cliDeadlineHook('closed-input')];
@@ -143,7 +144,7 @@ test('a familiar launched from a foreground Claude command is backgrounded, regi
 
   try {
     assert.equal(
-      await within(f.closed, 20_000, 'foreground familiar'),
+      await testWait(f.closed, 'foreground familiar', 20_000),
       0,
       f.output().stderr,
     );
@@ -171,8 +172,6 @@ test('a Claude familiar with discarded stdout fails on its first pending registr
     [],
     {
       discardStdout: true,
-      // keeps a regression to the window's timeout inside the test timeout
-      preload: ['--import', cliDeadlineHook('control-window')],
     },
   );
 
@@ -443,7 +442,7 @@ globalThis.setTimeout = (callback, milliseconds, ...rest) =>
   });
 
   try {
-    assert.equal(await within(f.closed, 10_000, 'the deadline'), 1);
+    assert.equal(await testWait(f.closed, 'the deadline', 10_000), 1);
     const { progress } = f.updates().at(-1)!;
     assert.equal(progress.status, 'failed');
 
@@ -991,7 +990,7 @@ test('a completed familiar saves only its answer while its denials stay in stdou
 
   try {
     assert.equal(
-      await within(f.closed, 5000, 'denied completion'),
+      await testWait(f.closed, 'denied completion'),
       0,
       f.output().stderr,
     );
@@ -1074,7 +1073,7 @@ test('SIGTERM escalates for an unresponsive child and reports stopped without ac
   await f.ready();
   assert.ok(f.child.kill('SIGTERM'));
   await escalate(f, signal);
-  assert.equal(await within(f.closed, 4000, 'signal escalation'), 130);
+  assert.equal(await testWait(f.closed, 'signal escalation', 4000), 130);
   assert.equal(f.updates().at(-1)!.progress.status, 'stopped');
   assert.match(f.updates().at(-1)!.progress.report!, /stopped \(SIGTERM\)/);
   assert.equal(await runs(child), false);
@@ -1171,7 +1170,7 @@ test('an explicit reporting rejection stops its child and exits failed', async (
   await f.ready();
   reject.resolve();
   await escalate(f, signal);
-  assert.equal(await within(f.closed, 4000, 'rejected reporter cleanup'), 1);
+  assert.equal(await testWait(f.closed, 'reporter cleanup', 4000), 1);
 
   assert.match(
     await readFile(join(f.root, 'report.txt'), 'utf8'),

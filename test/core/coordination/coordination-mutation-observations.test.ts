@@ -11,11 +11,13 @@ import type { Ledger } from '../../../src/persistence/coordination.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { StateStore } from '../../../src/persistence/store.js';
 import {
+  beforeReply,
   pauseDiscovery,
   signalControlWrites,
   unitCoordinationFixture,
+  presenceWritten,
 } from '../../fixtures/coordination.js';
-import { unlessAborted, until, within } from '../../fixtures/within.js';
+import { unlessAborted, onChange, within } from '../../fixtures/within.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { resume } from '../../fixtures/coordination-request-races.js';
 
@@ -58,8 +60,9 @@ test('a pre-mutation refresh cannot publish old ownership after commit', async (
     b = await start('B');
 
   await a.query();
+  await presenceWritten(b.coordination);
 
-  await until('peer idle presence written', async () =>
+  assert.ok(
     (await registry.presences()).some(
       (entry) =>
         entry.id === b.coordinator.snapshot.conversation!.id &&
@@ -119,9 +122,14 @@ test('a pre-mutation refresh cannot publish old ownership after commit', async (
   let unsubscribe = () => {};
 
   try {
-    await within(readEntered.promise, 5000, 'old refresh read');
+    await within(readEntered.promise, 'old refresh read');
     claiming = a.claim('task:chosen');
-    const reserved = await within(committed.promise, 5000, 'claim committed');
+
+    const reserved = await beforeReply(
+      claiming,
+      committed.promise,
+      'claim committed',
+    );
 
     assert.deepEqual(
       (await registry.claims()).find((entry) => entry.id === reserved.id),
@@ -135,9 +143,9 @@ test('a pre-mutation refresh cannot publish old ownership after commit', async (
     });
 
     finishRead.resolve();
-    await within(refreshing, 5000, 'old refresh completed');
+    await beforeReply(claiming, refreshing, 'old refresh completed');
     finishMutation.resolve();
-    const result = await within(claiming, 5000, 'claim completed');
+    const result = await within(claiming, 'claim completed');
     assert.equal(result.kind, 'claimed');
     assert.deepEqual(a.coordination.snapshot.ownClaim, reserved);
 
@@ -156,9 +164,7 @@ test('a pre-mutation refresh cannot publish old ownership after commit', async (
     unsubscribe();
     finishRead.resolve();
     finishMutation.resolve();
-
-    if (claiming) await claiming;
-
+    await claiming?.catch(() => {});
     await refreshing;
     reading.mockRestore();
     reserving.mockRestore();
@@ -187,8 +193,9 @@ for (const outcome of ['success', 'failure'] as const)
       b = await start('B');
 
     const peerId = b.coordinator.snapshot.conversation!.id;
+    await presenceWritten(b.coordination);
 
-    await until('peer idle presence written', async () =>
+    assert.ok(
       (await registry.presences()).some(
         (peer) => peer.id === peerId && peer.phase === 'idle',
       ),
@@ -221,7 +228,11 @@ for (const outcome of ['success', 'failure'] as const)
     const claiming = a.claim('task:chosen');
 
     try {
-      const reserved = await within(committed.promise, 5000, 'claim committed');
+      const reserved = await beforeReply(
+        claiming,
+        committed.promise,
+        'claim committed',
+      );
 
       if (outcome === 'failure') await writeFile(file, '{broken');
       else {
@@ -237,20 +248,40 @@ for (const outcome of ['success', 'failure'] as const)
 
       reading.arm();
       refreshes[0]!();
-      await within(observed.promise, 5000, 'background discovery observed');
+
+      await beforeReply(
+        claiming,
+        observed.promise,
+        'background discovery observed',
+      );
+
       finishMutation.resolve();
-      await within(assignmentEntered.promise, 5000, 'mutation completed');
+
+      await beforeReply(
+        claiming,
+        assignmentEntered.promise,
+        'mutation completed',
+      );
+
       finishDiscovery.resolve();
 
-      await until('newer background discovery published', () =>
-        outcome === 'failure'
-          ? Boolean(
-              a.coordination.snapshot.error?.includes(
-                'Cannot determine session ownership',
-              ),
-            )
-          : a.coordination.snapshot.peers[0]?.presence.title ===
-            'Newer overlapping observation',
+      await beforeReply(
+        claiming,
+        (signal) =>
+          onChange(
+            a.coordination.subscribe,
+            () =>
+              outcome === 'failure'
+                ? Boolean(
+                    a.coordination.snapshot.error?.includes(
+                      'Cannot determine session ownership',
+                    ),
+                  )
+                : a.coordination.snapshot.peers[0]?.presence.title ===
+                  'Newer overlapping observation',
+            signal,
+          ),
+        'newer background discovery published',
       );
 
       if (outcome === 'success')
@@ -270,9 +301,10 @@ for (const outcome of ['success', 'failure'] as const)
         await writeFile(file, original);
         refreshes[0]!();
 
-        await until(
-          'discovery recovers',
+        await onChange(
+          a.coordination.subscribe,
           () => a.coordination.snapshot.error === undefined,
+          'discovery recovers',
         );
       } else
         assert.equal(
@@ -284,7 +316,7 @@ for (const outcome of ['success', 'failure'] as const)
       finishMutation.resolve();
       finishAssignment.resolve();
       await writeFile(file, original);
-      await claiming;
+      await claiming.catch(() => {});
       reading.mockRestore();
       reserving.mockRestore();
     }
@@ -300,8 +332,9 @@ for (const stage of ['waiting', 'verifying'] as const)
       b = await start('B');
 
     const peerId = b.coordinator.snapshot.conversation!.id;
+    await presenceWritten(b.coordination);
 
-    await until('peer idle presence written', async () =>
+    assert.ok(
       (await registry.presences()).some(
         (peer) => peer.id === peerId && peer.phase === 'idle',
       ),
@@ -759,17 +792,17 @@ for (const kind of ['claim', 'release'] as const)
     const refreshing = a.coordination['refreshing']!.promise;
 
     try {
-      await within(entered.promise, 5000, 'background read begins');
+      await within(entered.promise, 'background read begins');
       request = callControl(binding, action);
-      await within(committed.promise, 5000, 'mutation commits');
+      await beforeReply(request, committed.promise, 'mutation commits');
       saved = await readFile(file, 'utf8');
       await writeFile(file, '{broken');
       finishRead.resolve();
-      await within(refreshing, 5000, 'background ledger read fails');
+      await beforeReply(request, refreshing, 'background ledger read fails');
       const failure = a.coordination.snapshot.error;
       assert.ok(failure);
       finishMutation.resolve();
-      const result = await within(request, 5000, 'control result');
+      const result = await within(request, 'control result');
       assert.equal(result.kind, kind === 'claim' ? 'claimed' : 'released');
       const expected = result.kind === 'claimed' ? result.claim : undefined;
       assert.deepEqual(a.coordination.snapshot.ownClaim, expected);
@@ -782,7 +815,7 @@ for (const kind of ['claim', 'release'] as const)
     } finally {
       finishRead.resolve();
       finishMutation.resolve();
-      await request;
+      await request?.catch(() => {});
       await refreshing;
 
       if (saved !== undefined) await writeFile(file, saved);
@@ -801,8 +834,9 @@ test('a newer discovery survives rejected mutation completion', async (t) => {
     b = await start('B');
 
   const peerId = b.coordinator.snapshot.conversation!.id;
+  await presenceWritten(b.coordination);
 
-  await until('peer idle presence written', async () =>
+  assert.ok(
     (await registry.presences()).some(
       (peer) => peer.id === peerId && peer.phase === 'idle',
     ),
@@ -864,7 +898,7 @@ test('a newer discovery survives rejected mutation completion', async (t) => {
   const claiming = a.claim('task:chosen');
 
   try {
-    await within(verified.promise, 5000, 'request discovery');
+    await beforeReply(claiming, verified.promise, 'request discovery');
 
     const peer = (await registry.presences()).find(
       (entry) => entry.id === peerId,
@@ -878,18 +912,18 @@ test('a newer discovery survives rejected mutation completion', async (t) => {
     reading.arm();
     refreshes[0]!();
     const refreshing = a.coordination['refreshing']!.promise;
-    await within(observed.promise, 5000, 'background discovery');
+    await beforeReply(claiming, observed.promise, 'background discovery');
     finalizing = true;
     finishMutation.resolve();
 
-    await within(
+    await beforeReply(
+      claiming,
       finalReadEntered.promise,
-      5000,
       'failed mutation finalization',
     );
 
     finishDiscovery.resolve();
-    await within(refreshing, 5000, 'background refresh completed');
+    await beforeReply(claiming, refreshing, 'background refresh completed');
     finishFinalRead.resolve();
     const result = await claiming;
 
@@ -911,7 +945,7 @@ test('a newer discovery survives rejected mutation completion', async (t) => {
     finishMutation.resolve();
     finishDiscovery.resolve();
     finishFinalRead.resolve();
-    await claiming;
+    await claiming.catch(() => {});
     finalRead.mockRestore();
     reading.mockRestore();
     reserving.mockRestore();
@@ -949,7 +983,7 @@ test('a refresh that read the old ledger cannot erase a committed claim', async 
 
   try {
     refreshes[0]!();
-    await within(entered.promise, 5000, 'old ledger read');
+    await within(entered.promise, 'old ledger read');
     const result = await a.claim();
 
     if (result.kind !== 'claimed') assert.fail(JSON.stringify(result));

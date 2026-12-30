@@ -13,13 +13,16 @@ import { writeJson } from '../../src/persistence/json.js';
 import { openLocked } from '../../src/persistence/lock.js';
 import { scratch } from '../fixtures/scratch.js';
 import { openFamiliarHost } from '../fixtures/familiar-host.js';
-import { exists, until, within } from '../fixtures/within.js';
+import { exists, within } from '../fixtures/within.js';
+import { testWait } from '../fixtures/probe-clock.js';
 import {
   binding,
   countingHost,
   envelope,
   identity,
   ring,
+  ringHost,
+  ringWatcher,
 } from '../fixtures/control-host.js';
 
 const timers = [
@@ -194,7 +197,7 @@ test('expiry after asynchronous authority verification removes the exchange with
     );
 
     await ring(bound.directory);
-    await within(verified.promise, 3000, 'authority verification');
+    await within(verified.promise, 'authority verification');
     vi.advanceTimersByTime(5001);
     proceed.resolve();
     await host.drain();
@@ -224,9 +227,8 @@ test('invalid envelopes never reach the action handler', async () => {
       const id = randomUUID();
       const request = { ...envelope(bound), id, ...fields };
       await writeJson(join(bound.directory, 'inbox', `${id}.json`), request);
-      await ring(bound.directory);
+      await ringHost(host);
       const reply = join(bound.directory, 'replies', `${id}.json`);
-      await until('error reply', () => exists(reply));
       await host.drain();
 
       const result = JSON.parse(await files.readFile(reply, 'utf8')) as {
@@ -472,7 +474,7 @@ test('an unread successful reply expires without undoing its claim', async () =>
 
     const request = {
       ...envelope(bound),
-      deadline: 1500,
+      deadline: 2500,
       action: {
         kind: 'claim',
         input: { reference: 'task:expiry', summary: 'Keep the claim' },
@@ -483,9 +485,7 @@ test('an unread successful reply expires without undoing its claim', async () =>
     const inbox = join(bound.directory, 'inbox');
     const replies = join(bound.directory, 'replies');
     await writeJson(join(inbox, name), request);
-    // the ring is the only event, so once its read is done only the deadline timer can trigger expiry
-    await ring(bound.directory);
-    await until('reply', () => exists(join(replies, name)));
+    vi.advanceTimersByTime(1000);
     await host.drain();
     const claims = await store.claims();
     assert.equal(claims.length, 1);
@@ -528,15 +528,9 @@ test('an expired unanswered request is removed without dispatch', async () => {
       request,
     );
 
-    await ring(bound.directory);
-
-    await until(
-      'empty inbox',
-      async () =>
-        (await files.readdir(join(bound.directory, 'inbox'))).length === 0,
-    );
-
+    vi.advanceTimersByTime(1000);
     await host.drain();
+    assert.deepEqual(await files.readdir(join(bound.directory, 'inbox')), []);
     assert.deepEqual(await files.readdir(join(bound.directory, 'replies')), []);
     assert.equal(calls(), 0);
     assert.equal(created(), 0);
@@ -549,7 +543,7 @@ test('an expired unanswered request is removed without dispatch', async () => {
 test('a handler finishing after expiry leaves no late reply', async () => {
   clock();
   const bound = await binding();
-  let entered = false;
+  const entered = Promise.withResolvers<void>();
   const proceed = Promise.withResolvers<void>();
   const work = join(bound.directory, 'handled');
   const failures: unknown[] = [];
@@ -557,7 +551,7 @@ test('a handler finishing after expiry leaves no late reply', async () => {
   const host = await ControlHost.open(
     bound.directory,
     async () => {
-      entered = true;
+      entered.resolve();
       await proceed.promise;
       await files.appendFile(work, 'handled\n');
 
@@ -583,7 +577,7 @@ test('a handler finishing after expiry leaves no late reply', async () => {
     );
 
     await ring(bound.directory);
-    await until('handler entry', () => entered);
+    await testWait(entered.promise, 'handler entry');
     vi.advanceTimersByTime(500);
     proceed.resolve();
     await host.drain();
@@ -605,6 +599,8 @@ test('expiry cleanup tolerates concurrent acknowledgement', async () => {
   const replies = join(bound.directory, 'replies');
   const acknowledge = Promise.withResolvers<void>();
   const resumeHost = Promise.withResolvers<void>();
+  const clientRead = Promise.withResolvers<void>();
+  const hostRead = Promise.withResolvers<void>();
   let clientWaiting = false;
   let hostWaiting = false;
   const originalRead = files.readFile;
@@ -615,6 +611,7 @@ test('expiry cleanup tolerates concurrent acknowledgement', async () => {
 
       if (String(args[0]).startsWith(replies) && !clientWaiting) {
         clientWaiting = true;
+        clientRead.resolve();
         await acknowledge.promise;
       } else if (
         typeof args[0] === 'object' &&
@@ -623,6 +620,7 @@ test('expiry cleanup tolerates concurrent acknowledgement', async () => {
         !hostWaiting
       ) {
         hostWaiting = true;
+        hostRead.resolve();
         await resumeHost.promise;
       }
 
@@ -654,12 +652,25 @@ test('expiry cleanup tolerates concurrent acknowledgement', async () => {
   );
 
   try {
-    await until('client reply read', () => clientWaiting);
+    const premature = calling.then(() => {
+      throw new Error('call ended before acknowledgement');
+    });
+
+    await testWait(
+      Promise.race([clientRead.promise, premature]),
+      'client reply read',
+    );
+
     // a host rereads only a request it hasn't parsed, so a host reopened past the deadline reads it while expiring it
     await host.close();
     vi.advanceTimersByTime(10_000);
     host = await open();
-    await until('host request read', () => hostWaiting);
+
+    await testWait(
+      Promise.race([hostRead.promise, premature]),
+      'host request read',
+    );
+
     acknowledge.resolve();
     assert.equal((await calling).kind, 'released');
     resumeHost.resolve();
@@ -705,25 +716,16 @@ for (const redirect of ['inbox', 'replies', 'reply'] as const)
       if (redirect !== 'inbox')
         await writeJson(join(bound.directory, 'inbox', name), request);
 
-      // the redirect is in place before the ring starts the read
-      await ring(bound.directory);
+      vi.advanceTimersByTime(1000);
+      await host.drain();
 
       if (redirect === 'inbox')
-        await until('a refused redirect', () =>
+        assert.ok(
           failures.some(
             (error) => (error as NodeJS.ErrnoException).code === 'ELOOP',
           ),
         );
-      else if (redirect === 'replies')
-        await until('a failure', () => failures.length > 0);
-      else
-        await until(
-          'empty inbox',
-          async () =>
-            (await files.readdir(join(bound.directory, 'inbox'))).length === 0,
-        );
 
-      await host.drain();
       assert.equal(await files.readFile(outside, 'utf8'), contents);
       assert.equal(calls(), 0);
 
@@ -759,13 +761,13 @@ test('a failed expiry deletion leaves the request available for retry', async ()
     const replies = join(bound.directory, 'replies');
     await files.mkdir(join(replies, name));
     await writeJson(join(inbox, name), request);
-    await ring(bound.directory);
-    await until('a failure', () => failures.length > 0);
+    await ringWatcher(host);
     await host.drain();
+    assert.equal(failures.length, 1);
     // a change during the backoff starts no read
     const delivered = spy.delivered;
-    await ring(bound.directory);
-    await until('the ring event', () => spy.delivered > delivered);
+    await ringWatcher(host);
+    assert.ok(spy.delivered > delivered);
     await host.drain();
     assert.equal(failures.length, 1);
     vi.advanceTimersByTime(249);
@@ -1022,8 +1024,8 @@ test('a host whose watch stays silent answers a request at its next timed read',
     const request = envelope(bound);
     const name = `${request.id}.json`;
     await writeJson(join(bound.directory, 'inbox', name), request);
-    await ring(bound.directory);
-    await until('the dropped ring', () => spy.dropped > 0);
+    await ringWatcher(host);
+    assert.ok(spy.dropped > 0);
     vi.advanceTimersByTime(999);
     await host.drain();
     assert.equal(await exists(join(bound.directory, 'replies', name)), false);
@@ -1069,6 +1071,8 @@ test('a request written during a read is answered after it', async () => {
     await host.drain();
     const readdir = files.readdir;
     let listings = 0;
+    const firstListing = Promise.withResolvers<void>();
+    const nextListing = Promise.withResolvers<void>();
 
     // the first listing is held once it has its snapshot, which lacks the second request
     vi.spyOn(files, 'readdir').mockImplementation((async (
@@ -1076,23 +1080,27 @@ test('a request written during a read is answered after it', async () => {
     ) => {
       const names = await readdir(...args);
 
-      if (String(args[0]) === inbox && ++listings === 1) await hold.promise;
+      if (String(args[0]) === inbox) {
+        if (++listings === 1) {
+          firstListing.resolve();
+          await hold.promise;
+        } else nextListing.resolve();
+      }
 
       return names;
     }) as typeof files.readdir);
 
     await writeJson(join(inbox, `${first.id}.json`), first);
     await ring(bound.directory);
-    // `within` would arm a faked timer here
-    await until('the first listing', () => listings > 0);
+    await testWait(firstListing.promise, 'the first listing');
     const delivered = spy.delivered;
     await writeJson(join(inbox, `${second.id}.json`), second);
-    await ring(bound.directory);
-    await until('an event during the read', () => spy.delivered > delivered);
+    await ringWatcher(host);
+    assert.ok(spy.delivered > delivered);
     spy.dropping = true;
     hold.resolve();
     // the first handler is still blocked, so only the ring can have started this listing
-    await until('the next listing', () => listings > 1);
+    await testWait(nextListing.promise, 'the next listing');
 
     assert.equal(
       await exists(join(bound.directory, 'replies', `${first.id}.json`)),
@@ -1100,7 +1108,7 @@ test('a request written during a read is answered after it', async () => {
     );
 
     release.resolve();
-    // no until: drain must cover the re-read
+    // drain must cover the re-read
     await host.drain();
 
     for (const request of [first, second])
@@ -1215,12 +1223,8 @@ for (const failure of ['open', 'error'] as const)
         const name = `${request.id}.json`;
         await writeJson(join(bound.directory, 'inbox', name), request);
         vi.advanceTimersByTime(250);
-
-        await until('its reply', () =>
-          exists(join(bound.directory, 'replies', name)),
-        );
-
         await host.drain();
+        assert.ok(await exists(join(bound.directory, 'replies', name)));
       }
 
       assert.deepEqual(failures, []);
@@ -1239,8 +1243,8 @@ test('a request answered before the host reads it expires at its deadline', asyn
     const access = vi.spyOn(files, 'access');
     const inbox = join(bound.directory, 'inbox');
     const replies = join(bound.directory, 'replies');
-    const later = { ...envelope(bound), deadline: 1700 };
-    const earlier = { ...envelope(bound), deadline: 1400 };
+    const later = { ...envelope(bound), deadline: 3700 };
+    const earlier = { ...envelope(bound), deadline: 3400 };
 
     for (const request of [later, earlier]) {
       const name = `${request.id}.json`;
@@ -1251,16 +1255,15 @@ test('a request answered before the host reads it expires at its deadline', asyn
       });
 
       await writeJson(join(inbox, name), request);
-      await ring(bound.directory);
+      vi.advanceTimersByTime(1000);
+      await host.drain();
 
       // its reply lookup shows the host has listed it
-      await until('the host lists it', () =>
+      assert.ok(
         access.mock.calls.some(([path]) =>
           String(path).endsWith(join('replies', name)),
         ),
       );
-
-      await host.drain();
     }
 
     const names = (requests: ControlRequest[]) =>
@@ -1312,16 +1315,12 @@ test('a closed host keeps no timer or watch', async () => {
     const name = `${request.id}.json`;
     const inbox = join(bound.directory, 'inbox');
     await writeJson(join(inbox, name), request);
-    await ring(bound.directory);
-
-    await until('its reply', () =>
-      exists(join(bound.directory, 'replies', name)),
-    );
-
+    await ringWatcher(host);
     await host.drain();
+    assert.ok(await exists(join(bound.directory, 'replies', name)));
     const delivered = spy.delivered;
-    await ring(bound.directory);
-    await until('the ring event', () => spy.delivered > delivered);
+    await ringWatcher(host);
+    assert.ok(spy.delivered > delivered);
     await host.drain();
     // the re-read replaced the expiry timer rather than adding one
     assert.equal(vi.getTimerCount(), 1);
@@ -1350,16 +1349,12 @@ test('a far deadline sets no 1 ms timer', async () => {
     const request = { ...envelope(bound), deadline: Date.now() + 2 ** 32 };
     const name = `${request.id}.json`;
     await writeJson(join(bound.directory, 'inbox', name), request);
-    await ring(bound.directory);
-
-    await until('its reply', () =>
-      exists(join(bound.directory, 'replies', name)),
-    );
-
+    vi.advanceTimersByTime(1000);
     await host.drain();
+    assert.ok(await exists(join(bound.directory, 'replies', name)));
     const readdir = vi.spyOn(files, 'readdir');
     // synchronous, so only a timer could start a read here
-    vi.advanceTimersByTime(999);
+    vi.advanceTimersByTime(host['watcher'] ? 999 : 249);
     assert.equal(readdir.mock.calls.length, 0);
   } finally {
     await host.close();

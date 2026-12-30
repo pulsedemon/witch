@@ -18,6 +18,7 @@ import { compiledCli } from './compiled-cli.js';
 import { notifyOnPost, openFamiliarHost } from './familiar-host.js';
 import { scratch } from './scratch.js';
 import { killFixtureGroup } from './shell-gate.js';
+import { hasTestTimeout } from './probe-clock.js';
 import { eventLog, written, within } from './within.js';
 
 /** keep a reader open during the write so a child that already exited cannot block cleanup. */
@@ -167,7 +168,9 @@ export async function claudeFamiliar(
       if (manualEscalation) await killFixtureGroup(child);
       else if (running(child)) child.kill('SIGTERM');
 
-      await within(closed, 4000, 'wrapper cleanup');
+      if (finished.signal.aborted || !hasTestTimeout())
+        await within(closed, 4000, 'wrapper cleanup');
+      else await within(closed, 'wrapper cleanup');
     } finally {
       await host.close();
     }
@@ -198,7 +201,7 @@ export async function claudeFamiliar(
       written(
         sent,
         async () => (await readFile(sent)).length > 0,
-        AbortSignal.timeout(30_000),
+        hasTestTimeout() ? undefined : AbortSignal.timeout(30_000),
       ),
     launch: async () =>
       JSON.parse(await readFile(join(root, 'launched.json'), 'utf8')) as {
