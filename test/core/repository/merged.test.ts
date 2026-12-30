@@ -1200,35 +1200,36 @@ test('a base that tracks another remote is brought up to date from it', async ()
 
 test('a stacked base that exists only on the remote is created from it and switched to', async () => {
   const { checkout, other, tip } = await merged();
-  await git(checkout, 'push', 'origin', 'main:stack');
+  // $& must stay literal when Git's wildcard expands to the branch name
+  const base = 'stack$&';
+  await git(checkout, 'push', 'origin', `main:${base}`);
   await git(other, 'fetch');
-  await git(other, 'switch', 'stack');
+  await git(other, 'switch', base);
   await git(other, 'merge', '--no-ff', '-m', 'merge feat/x', 'origin/feat/x');
-  await git(other, 'push', 'origin', 'stack');
+  await git(other, 'push', 'origin', base);
   await git(other, 'push', 'origin', '--delete', 'feat/x');
-  // a tag of the remote branch's short name makes `origin/stack` ambiguous to the switch
-  await git(checkout, 'tag', 'origin/stack', 'main');
+  // a tag of the remote branch's short name makes `origin/stack$&` ambiguous to the switch
+  await git(checkout, 'tag', `origin/${base}`, 'main');
   await git(checkout, 'config', 'branch.autoSetupRebase', 'always');
-  // records the tracking the switch's post-checkout hook sees
   const hooks = join(checkout, '.git/hooks');
   await git(checkout, 'config', 'core.hooksPath', hooks);
 
   await write(
     join(hooks, 'post-checkout'),
-    `#!/bin/sh\ngit config branch.stack.merge > '${join(hooks, 'seen')}'\n`,
+    `#!/bin/sh\ngit config 'branch.${base}.merge' > '${join(hooks, 'seen')}'\n`,
   );
 
   await execute('chmod', ['+x', join(hooks, 'post-checkout')]);
 
   assert.deepEqual(
-    await cleanUpMerge(checkout, { ...pullRequest(tip), base: 'stack' }, idle),
+    await cleanUpMerge(checkout, { ...pullRequest(tip), base }, idle),
     {
-      text: '#7 merged: switched to stack and pulled, deleted branch feat/x.',
+      text: '#7 merged: switched to stack$& and pulled, deleted branch feat/x.',
       cleaned: true,
     },
   );
 
-  assert.equal(await git(checkout, 'branch', '--show-current'), 'stack');
+  assert.equal(await git(checkout, 'branch', '--show-current'), base);
 
   assert.equal(
     await git(checkout, 'rev-parse', 'HEAD'),
@@ -1240,18 +1241,18 @@ test('a stacked base that exists only on the remote is created from it and switc
       checkout,
       'for-each-ref',
       '--format=%(upstream)',
-      'refs/heads/stack',
+      `refs/heads/${base}`,
     ),
-    'refs/remotes/origin/stack',
+    'refs/remotes/origin/stack$&',
   );
 
   assert.equal(
     await readFile(join(hooks, 'seen'), 'utf8'),
-    'refs/heads/stack\n',
+    'refs/heads/stack$&\n',
   );
 
-  assert.equal(await git(checkout, 'config', 'branch.stack.rebase'), 'true');
-  assert.deepEqual(await branches(checkout), ['main', 'stack']);
+  assert.equal(await git(checkout, 'config', `branch.${base}.rebase`), 'true');
+  assert.deepEqual(await branches(checkout), ['main', base]);
 });
 
 test('a stacked base whose remote-tracking ref holds another branch is created at its own remote tip and tracks nothing', async () => {

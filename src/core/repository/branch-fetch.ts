@@ -90,6 +90,6 @@ export async function trackingRef(git: Git, remote: string, branch: string) {
     const matched = spec.startsWith('^') ? undefined : match(source!);
 
     if (destination && matched !== undefined)
-      return destination.replace('*', matched);
+      return destination.replaceAll('*', () => matched);
   }
 }
