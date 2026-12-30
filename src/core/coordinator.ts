@@ -55,7 +55,7 @@ import type { TypedOptions } from './review/review-admission.js';
 import { FileReviews } from './review/file-reviews.js';
 import { Reviewers } from './review/reviewers.js';
 import { FamiliarLaunches } from './familiar-launches.js';
-import { interrupts } from './runtime/choice-record.js';
+import { interruptOnWork, routeChoice } from './runtime/choice-record.js';
 import { ModelCatalog, type ModelSelection } from './runtime/models.js';
 import { AccountUsage } from './runtime/usage.js';
 import type { Conflict } from './repository/repository.js';
@@ -747,51 +747,59 @@ export class Coordinator {
     return this.runtimes.choose(selection, () => this.route(selection));
   }
 
-  private async route(selection: ModelSelection): Promise<void> {
-    const cross = selection.agent !== this.current().agent;
+  private async route(model: ModelSelection): Promise<void> {
+    const { link, runtimes, fileReviews: reviews, delivery } = this;
+    const owned = link.ownedFamiliars;
+    const busy = this.snapshot.sourceReserved || this.pendingStops.size;
+    const cross = model.agent !== this.current().agent;
+
+    const change = () =>
+      runtimes.changeModel(model, (apply) => link.changeModel(model, apply));
 
     const interrupt = () =>
       !this.pendingStops.size &&
-      this.link.canInterrupt() &&
-      (this.fileReviews.busy ||
-        this.delivery.pausedReport ||
+      !owned.registering &&
+      link.canInterrupt() &&
+      (reviews.busy ||
+        delivery.pausedReport ||
         !!this.familiarLaunches?.running ||
         (this.snapshot.phase === 'idle'
-          ? !this.task && this.link.ownedFamiliars.running
+          ? !this.task && !this.snapshot.nativeRunning && owned.running
           : this.snapshot.phase === 'running' && this.turns.turnOpen));
 
-    if (
-      cross ||
-      !this.link.takesModel(selection) ||
-      this.snapshot.sourceReserved ||
-      this.pendingStops.size
-    ) {
+    if (cross || !link.takesModel(model) || busy) {
       const wake = cross ? interrupt : undefined;
-      const released = () => this.released(selection, wake);
-      const active = await interrupts(wake, released, () => !!this.task);
 
-      if (selection.agent === this.current().agent)
-        return this.operate('starting', () => this.changeModel(selection));
+      return routeChoice(
+        wake,
+        () => this.released(model, wake),
+        () =>
+          !!this.task ||
+          (this.snapshot.phase === 'idle' && !link.modelReady(model)),
+        (active) => {
+          if (model.agent === this.current().agent)
+            return this.operate('starting', change);
 
-      return this.link.switchRuntime(active, (active, stops) =>
-        active
-          ? this.runtimes.reviewHandoff(selection, {
-              stop: () =>
-                this.stopCurrent(this.fileReviews.prepareStop({}, true)),
-              reviewing: this.fileReviews.active,
-              settling: this.link.settlement.reached(this.task),
-              release: this.link.handingOff(this.holdPromptDelivery()),
-              ready: () => this.released(selection),
-              resume: () =>
-                !this.delivery.automaticHeld && !this.snapshot.queue.length,
-            })
-          : this.operate('switching', () =>
-              this.runtimes.handoff(selection, undefined, undefined, stops),
-            ),
+          return link.switchRuntime(active, (active, stops) =>
+            active
+              ? runtimes.reviewHandoff(model, {
+                  stop: () => this.stopCurrent(reviews.prepareStop({}, true)),
+                  reviewing: reviews.active,
+                  settling: link.settlement.reached(this.task),
+                  release: link.handingOff(this.holdPromptDelivery()),
+                  ready: () => this.released(model),
+                  resume: () =>
+                    !delivery.automaticHeld && !this.snapshot.queue.length,
+                })
+              : this.operate('switching', () =>
+                  runtimes.handoff(model, undefined, undefined, stops),
+                ),
+          );
+        },
       );
     }
 
-    this.changingModel = this.changeModel(selection);
+    this.changingModel = change();
 
     try {
       await this.changingModel;
@@ -804,11 +812,11 @@ export class Coordinator {
     }
   }
 
-  /** a wait that starts during a stop can end on the interrupt route once the stop settles and the source is idle. */
+  /** only a choice made during a stop or without a task can wake to interrupt at native idle. */
   private released(pending?: ModelSelection, wake?: () => boolean) {
     const { operations: ops, stops, pendingStops } = this;
-    const stopping = !!pendingStops.size;
-    const idle = () => stopping && this.snapshot.phase === 'idle' && !!wake?.();
+    const idleWait = pendingStops.size > 0 || !this.task;
+    const idle = () => idleWait && this.snapshot.phase === 'idle' && !!wake?.();
 
     return this.runtimes.released(
       pending,
@@ -817,13 +825,7 @@ export class Coordinator {
       this.delivery.drained,
       () => !pending || this.link.modelReady(pending) || idle(),
       () => this.operations === ops && this.stops === stops && !this.halted(),
-      wake && (() => this.link.switchWork && wake()),
-    );
-  }
-
-  private changeModel(selection: ModelSelection): Promise<void> {
-    return this.runtimes.changeModel(selection, (apply) =>
-      this.link.changeModel(selection, apply),
+      wake && interruptOnWork(this.link, wake),
     );
   }
 
