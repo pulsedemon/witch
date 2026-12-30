@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { promises as files } from 'node:fs';
 import { removalWindow } from '../../../src/persistence/control-window.js';
@@ -7,26 +6,27 @@ import { join } from 'node:path';
 import { test, vi, type TestContext } from 'vitest';
 import {
   admitFamiliar,
-  type FamiliarAction,
   type FamiliarSlot,
 } from '../../../src/agents/familiar-report.js';
 import { FamiliarRun } from '../../../src/agents/familiar-requests.js';
 import { SwitchWork } from '../../../src/core/switch-work.js';
-import { OwnedFamiliars } from '../../../src/core/owned-familiars.js';
 import {
   callControl,
   ControlTimeoutError,
-  type ControlBinding,
 } from '../../../src/persistence/control.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import {
   serveControlRequests,
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
-import { identifyProcess, runs } from '../../../src/persistence/process.js';
+import { runs } from '../../../src/persistence/process.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { fixture, unitFixture, when } from '../../fixtures/coordinator.js';
-import { killRecorded } from '../../fixtures/processes.js';
+import {
+  admit,
+  launch,
+  runnerFor,
+} from '../../fixtures/coordinator-familiar.js';
 import { settle } from '../../fixtures/ui.js';
 import { eventually, within } from '../../fixtures/within.js';
 
@@ -38,74 +38,6 @@ async function delegating(t: TestContext, dirtyMemory = false) {
   t.onTestFinished(() => f.coordinator.close());
 
   return launch(t, f, dirtyMemory);
-}
-
-async function launch(
-  t: TestContext,
-  f: Pick<Awaited<ReturnType<typeof unitFixture>>, 'coordinator' | 'a' | 'b'>,
-  dirtyMemory = false,
-) {
-  const { coordinator, a } = f;
-  a.gate = new TurnGate();
-
-  const sending = coordinator.send(
-    dirtyMemory ? 'remember-port' : 'Delegate a review',
-  );
-
-  await a.gate.entered;
-  const source = a.sessions[0]!;
-  const owner = source.options.familiarOwner;
-  assert.ok(owner instanceof OwnedFamiliars);
-
-  return { ...f, source, sending, owner, ...(await runnerFor(t)) };
-}
-
-async function runnerFor(t: TestContext) {
-  const runner = spawn(
-    process.execPath,
-    ['-e', 'setInterval(() => {}, 1 << 30)'],
-    { detached: true, stdio: 'ignore' },
-  );
-
-  runner.unref();
-  const identity = await identifyProcess(runner.pid!);
-  assert.ok(identity);
-  t.onTestFinished(async () => void (await killRecorded(identity)));
-  const slot: FamiliarSlot = { run: randomUUID() };
-
-  const action = {
-    kind: 'familiar-register',
-    run: slot.run,
-    name: 'review',
-    runtime: 'codex',
-    detached: true,
-    pid: identity.pid,
-    carrier: process.pid,
-  } as const;
-
-  return { identity, slot, action };
-}
-
-function admit(
-  f: Awaited<ReturnType<typeof launch>>,
-  action: FamiliarAction,
-  origin: Pick<ControlBinding, 'conversation' | 'activation'>,
-  carrier = true,
-) {
-  const { owner, identity, slot } = f;
-
-  return admitFamiliar(
-    slot,
-    false,
-    action,
-    (action) => {
-      const run = new FamiliarRun(action, (event) => owner.emit(event));
-      owner.own(run, identity, origin, carrier ? 'launch' : undefined);
-
-      return run;
-    },
-    () => {},
-  );
 }
 
 function register(f: Awaited<ReturnType<typeof launch>>) {
@@ -336,6 +268,8 @@ test('the row of the command that only launched a taken familiar is left out wit
   const f = await delegated(t);
   const { coordinator, source } = f;
   f.complete();
+  const completion = f.row()?.rows.end;
+  assert.ok(completion);
 
   const output = (text: string, done: boolean) =>
     source.options.onEvent({
@@ -365,12 +299,17 @@ test('the row of the command that only launched a taken familiar is left out wit
     text.includes(report),
   );
 
-  assert.deepEqual(
-    holding.map(({ kind, reportRun }) => [kind, reportRun]),
-    [
-      ['tool', f.run.subagent.run],
-      [holding[1]?.kind, f.run.subagent.run],
-    ],
+  assert.equal(holding.length, 2);
+
+  assert.equal(
+    holding.find(({ id }) => id === completion)?.reportRun,
+    f.slot.run,
+  );
+
+  assert.equal(
+    holding.find(({ id, kind }) => kind === 'tool' && id.endsWith('/launch'))
+      ?.reportRun,
+    f.slot.run,
   );
 
   assert.equal(JSON.stringify(f.b.inputs).split(report).length - 1, 1);
@@ -841,27 +780,32 @@ for (const exit of ['before receipt', 'after receipt', 'no worker'] as const)
       },
     );
 
-    await within(first.ready.promise, 'first admission');
+    try {
+      await within(first.ready.promise, 'first admission');
 
-    if (exit !== 'no worker') worker('running');
+      if (exit !== 'no worker') worker('running');
 
-    const two = callControl(binding, second.action);
-    await within(last.ready.promise, 'second admission');
-    first.send.resolve();
-    await within(validated.promise, 'first client receipt');
-    assert.equal((await one).kind, 'familiar-registered');
+      const two = callControl(binding, second.action);
+      await within(last.ready.promise, 'second admission');
+      first.send.resolve();
+      await within(validated.promise, 'first client receipt');
+      assert.equal((await one).kind, 'familiar-registered');
 
-    await within(
-      when(coordinator, () => !f.owner['registrations'].has(f.slot.run)),
-      'first acknowledgement',
-    );
+      await within(
+        when(coordinator, () => !f.owner['registrations'].has(f.slot.run)),
+        'first acknowledgement',
+      );
 
-    if (exit === 'after receipt') worker('completed');
+      if (exit === 'after receipt') worker('completed');
 
-    await settle();
-    assert.deepEqual(a.stops, []);
-    last.send.resolve();
-    assert.equal((await two).kind, 'familiar-registered');
+      await settle();
+      assert.deepEqual(a.stops, []);
+      last.send.resolve();
+      assert.equal((await two).kind, 'familiar-registered');
+    } finally {
+      first.send.resolve();
+      last.send.resolve();
+    }
 
     await within(
       when(coordinator, () => !f.owner.admitting),
