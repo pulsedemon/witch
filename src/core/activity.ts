@@ -75,7 +75,12 @@ export async function startActivity(
     root,
   );
 
-  const begun = await workspace.begin(scope, ledger, former);
+  const begun = await workspace.begin(
+    scope,
+    ledger,
+    former,
+    kind === 'memory-edit' ? undefined : workspace.memory.reconcile,
+  );
 
   const activity = {
     id: randomUUID(),

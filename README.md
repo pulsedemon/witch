@@ -91,6 +91,8 @@ A successful run the agent starts on its own, such as after a familiar or brew r
 
 Ghostty controls banners, sound and dock attention. It suppresses notifications for its focused tab in the active window; macOS notification permission and Focus settings also apply. Other state directories and unrelated programs can still collide with Witch's sends. Terminal buffering or a crash between output and schedule persistence can also defeat spacing. Manual tab titles can override Witch's title, and notification forwarding through tmux is not guaranteed.
 
+For [eligible conflicts between committed agent edits](docs/rules.md#shared-memory), Witch asks Qwen3 Coder Next in LM Studio to reconcile the memory passage before publication. Reconciliation requires the same [LM Studio server settings as local familiars](#local-familiars). Changes to warning frontmatter skip this step. If the local model is unavailable or reconciliation fails, Witch opens memory recovery. It never sends the conflict to a hosted model for reconciliation.
+
 Keep the memory repository local or back it up yourself; the app never pushes it. Conversations retain native session IDs, so native session storage must remain available for resume.
 
 The lifecycle, recovery rules and scope are defined in the [rules](docs/rules.md).

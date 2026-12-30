@@ -114,11 +114,15 @@ test('an executable note publishes both additions and stays executable', async (
   await write(theirs, 'base\n');
   await theirs.publish();
   const { workspace: mine } = await open('mine');
-  await write(mine, 'base\nmine\n');
+  await write(mine, 'base\n<<<<<<< example\n');
   await write(theirs, 'base\ntheirs\n');
   await theirs.publish();
   assert.equal(await mine.publish(), 'published');
-  assert.equal(await memory.read(main, 'global/n.md'), 'base\ntheirs\nmine\n');
+
+  assert.equal(
+    await memory.read(main, 'global/n.md'),
+    'base\ntheirs\n<<<<<<< example\n',
+  );
 
   assert.match(
     await git(memory.root, 'ls-tree', main, 'global/n.md'),
@@ -485,7 +489,7 @@ test('keep mine on a conflicting note leaves an index the merge settles as merge
   );
 
   assert.ok(published !== 'published');
-  assert.ok(published.paths.includes(note));
+  assert.deepEqual(published.paths, [note]);
   await mine.resolveConflict('keep', published.identity);
   assert.equal(await mine.publish(), 'published');
 
@@ -1192,4 +1196,303 @@ test('a failed dirty check after publication cannot classify the checkout as cle
   await assert.rejects(settleMemory(workspace), /status unavailable/);
   assert.equal(await memory.read(main, 'global/refused.md'), 'accepted');
   assert.match((await settleMemory(workspace)).recovery!.diff, /late/);
+});
+
+const agentSave =
+  'chore(memory): save codex notes\n\nconversation: mine\nturn: t1';
+
+const saveOther = (
+  workspace: Workspace,
+  files: Record<string, string | null>,
+) => save(workspace, files, agentSave.replace('mine', 'other'));
+
+const notePath = 'global/note.md';
+
+test('settlement combines same-line edits to a note and its index without handing off resolved edits', async () => {
+  const { memory, open, project, begin } = await fixture();
+  const { workspace: other } = await open('other');
+  const tail = 'x'.repeat(5940);
+
+  await saveOther(other, {
+    [index]: indexOf('one', 'two', 'three', tail, 'Checks'),
+    [notePath]: lines(),
+  });
+
+  await other.publish();
+  const { workspace: mine } = await open('mine');
+
+  await saveOther(other, {
+    [index]: indexOf('one', '3', tail, 'Node 24 checks'),
+    [notePath]: lines({ 1: 'Use Node 24', 5: 'accepted tail' }),
+  });
+
+  await other.publish();
+
+  await save(
+    mine,
+    {
+      [index]: indexOf('one', 'three', tail, 'Pre-commit checks'),
+      [notePath]: lines({ 1: 'Check before commit' }),
+    },
+    agentSave,
+  );
+
+  const label = 'Run all pre-commit checks on Node 24';
+  let calls = 0;
+
+  memory.reconcile = async (parts) => {
+    calls++;
+
+    assert.deepEqual(parts, [
+      {
+        id: 0,
+        file: 0,
+        index: true,
+        base: '- Checks\n',
+        accepted: '- Node 24 checks\n',
+        mine: '- Pre-commit checks\n',
+      },
+      {
+        id: 1,
+        file: 1,
+        index: false,
+        base: 'line 1\n',
+        accepted: 'Use Node 24\n',
+        mine: 'Check before commit\n',
+      },
+    ]);
+
+    return ['- ' + label, 'Use Node 24 before commit'];
+  };
+
+  const settled = await settleMemory(mine);
+  assert.equal(settled.failure, undefined);
+  assert.equal(settled.recovery, undefined);
+  assert.equal(calls, 1);
+
+  assert.equal(
+    await memory.read(main, index),
+    indexOf('one', '3', tail, label),
+  );
+
+  assert.equal(
+    await memory.read(main, notePath),
+    lines({ 1: 'Use Node 24 before commit', 5: 'accepted tail' }),
+  );
+
+  assert.equal(
+    (await git(memory.root, 'log', '-1', '--format=%B', main)).trim(),
+    agentSave,
+  );
+
+  for (const workspace of [other, mine]) {
+    const { revision, scope } = await begin(workspace, project);
+    assert.equal(revision, await memory.resolve(main));
+
+    assert.match(
+      await memory.snapshot(revision, workspace.root, scope),
+      /exceeds the inline budget/,
+    );
+
+    assert.equal(await workspace.isDirty(), false);
+  }
+});
+
+test('a rejected catch-up leaves the commit for recovery without retrying at settlement', async () => {
+  const { memory, open, project } = await fixture();
+  const { workspace: other } = await open('other');
+  const { workspace: mine } = await open('mine');
+  await saveOther(other, { [notePath]: 'published\n' });
+  await other.publish();
+  await save(mine, { [notePath]: 'local\n' }, agentSave);
+  const head = await mine.revision();
+  const accepted = await memory.resolve(main);
+  let calls = 0;
+
+  memory.reconcile = async () => {
+    calls++;
+
+    return undefined;
+  };
+
+  await assert.rejects(
+    mine.begin(
+      await memory.scopePaths(project),
+      undefined,
+      [],
+      memory.reconcile,
+    ),
+    /conflict/,
+  );
+
+  const result = await settleMemory(mine);
+  assert.equal(result.recovery?.kind, 'conflict');
+  assert.equal(calls, 1);
+  assert.equal(await mine.revision(), head);
+  assert.equal(await memory.resolve(main), accepted);
+  assert.equal(await mine.isDirty(), false);
+});
+
+test('closing cancels an in-flight reconciliation and rejects a late reply', async () => {
+  const { memory, open } = await fixture();
+  const { workspace: other } = await open('other');
+  const { workspace: mine } = await open('mine');
+  await saveOther(other, { [notePath]: 'published' });
+  await other.publish();
+  await save(mine, { [notePath]: 'local' }, agentSave);
+  let seen: AbortSignal | undefined;
+
+  memory.reconcile = async (_parts, signal) => {
+    seen = signal;
+    mine.closing.abort();
+
+    return ['late result'];
+  };
+
+  const { recovery } = await settleMemory(mine);
+  assert.equal(seen?.aborted, true);
+  assert.equal(recovery?.kind, 'conflict');
+  assert.equal(await memory.read(main, notePath), 'published');
+  assert.equal(await readFile(join(mine.root, notePath), 'utf8'), 'local');
+});
+
+test('the index passage omits a line removed on both sides of a rewrite', async () => {
+  const { memory, open } = await fixture();
+  const { workspace: other } = await open('other');
+  await saveOther(other, { [index]: indexOf('A', 'B', 'C') });
+  await other.publish();
+  const { workspace: mine } = await open('mine');
+  await saveOther(other, { [index]: indexOf('Accepted A', 'B') });
+  await other.publish();
+  await save(mine, { [index]: indexOf('Mine') }, agentSave);
+
+  memory.reconcile = async ([part]) => {
+    assert.equal(part?.base, '- A\n- B\n- C\n');
+    assert.equal(part?.accepted, '- Accepted A\n- B\n');
+    assert.equal(part?.mine, '- Mine\n');
+
+    return ['- Combined'];
+  };
+
+  assert.equal((await settleMemory(mine)).recovery, undefined);
+  assert.equal(await memory.read(main, index), indexOf('Combined'));
+});
+
+for (const retry of ['accepted', 'rejected'])
+  test(`catch-up retries the original edit after main moves and the retry is ${retry}`, async () => {
+    const { memory, open, project } = await fixture();
+    const { workspace: other } = await open('other');
+    const { workspace: mine } = await open('mine');
+    await saveOther(other, { [notePath]: 'first\n' });
+    await other.publish();
+    await save(mine, { [notePath]: 'local\n' }, agentSave);
+    const head = await mine.revision();
+    const inputs: string[][] = [];
+
+    memory.reconcile = async ([part]) => {
+      inputs.push([part!.accepted, part!.mine]);
+
+      if (inputs.length === 1) {
+        await saveOther(other, { [notePath]: 'second\n' });
+        await other.publish();
+      } else if (retry === 'rejected') return undefined;
+
+      return [part!.accepted.trim() + ' and local'];
+    };
+
+    const setup = mine.begin(
+      await memory.scopePaths(project),
+      undefined,
+      [],
+      memory.reconcile,
+    );
+
+    if (retry === 'rejected') {
+      await assert.rejects(setup, /conflict/);
+      const { recovery } = await settleMemory(mine);
+      assert.equal(recovery?.kind, 'conflict');
+      assert.equal(await mine.revision(), head);
+      assert.ok(recovery.identity);
+      assert.ok(await mine.resolveConflict('keep', recovery.identity));
+      assert.equal(await mine.publish(), 'published');
+      assert.equal(await memory.read(main, notePath), 'local\n');
+    } else {
+      assert.equal((await setup).revision, await memory.resolve(main));
+      assert.equal(await memory.read(main, notePath), 'second and local\n');
+    }
+
+    assert.deepEqual(inputs, [
+      ['first\n', 'local\n'],
+      ['second\n', 'local\n'],
+    ]);
+  });
+
+test('a refused turn reconciles from its saved tree without overwriting a later writer', async () => {
+  const { memory, open } = await fixture();
+  const { workspace: other } = await open('other');
+  await saveOther(other, { [notePath]: 'a\r\nb\r\nc\r\nend\r\n' });
+  await other.publish();
+  const { workspace: mine } = await open('mine');
+  const file = join(mine.root, notePath);
+  await writeFile(file, 'a\r\nend\r\n');
+
+  await mine.commitCaptured(
+    (await mine.capture())!,
+    agentSave,
+    undefined,
+    true,
+  );
+
+  await saveOther(other, { [notePath]: 'c\r\nend\r\n' });
+  await other.publish();
+
+  memory.reconcile = async (parts) => {
+    assert.equal(parts[0]?.base, 'a\r\nb\r\nc\r\n');
+    await writeFile(file, 'later');
+
+    return [''];
+  };
+
+  const result = await settleMemory(mine);
+  assert.equal(result.recovery?.kind, 'pending');
+  assert.equal(await memory.read(main, notePath), 'end\r\n');
+  assert.equal(await readFile(file, 'utf8'), 'later');
+});
+
+test('a refused conflict lists only the unresolved note when its index merges', async () => {
+  const { memory, open } = await fixture();
+  const { workspace: other } = await open('other');
+  await saveOther(other, { [index]: indexOf('one', 'two', 'three') });
+  await other.publish();
+  const { workspace: mine } = await open('mine');
+  await writeFile(join(mine.root, index), indexOf('one', 'three'));
+  await writeFile(join(mine.root, notePath), 'mine\n');
+
+  await mine.commitCaptured(
+    (await mine.capture())!,
+    agentSave,
+    undefined,
+    true,
+  );
+
+  await saveOther(other, {
+    [index]: indexOf('one', 'three by theirs'),
+    [notePath]: 'other\n',
+  });
+
+  await other.publish();
+  const before = await memory.resolve(main);
+  let calls = 0;
+
+  memory.reconcile = async () => {
+    calls++;
+
+    throw new Error('unavailable');
+  };
+
+  const { recovery } = await settleMemory(mine);
+  assert.deepEqual(recovery?.paths, [notePath]);
+  assert.equal(calls, 1);
+  assert.equal(await memory.resolve(main), before);
+  assert.equal(await memory.read(await mine.revision(), notePath), 'mine\n');
 });

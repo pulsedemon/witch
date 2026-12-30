@@ -1,5 +1,4 @@
 import { isUtf8 } from 'node:buffer';
-import { randomUUID } from 'node:crypto';
 import {
   lstat,
   mkdir,
@@ -14,12 +13,15 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { errorMessage } from '../errors.js';
 import { escapeRegExp } from '../regexp.js';
 import { temporaryIndex } from './index-files.js';
+import { mergeLines } from './merge.js';
 import {
-  conflictCounts,
-  mergeIndex,
-  mergeLines,
-  onlyAdditions,
-} from './merge.js';
+  publicationAttempt,
+  resolveNotes,
+  resolvedTree,
+  indexMerges,
+  previewDiff,
+} from './reconcile.js';
+import type { Reconcile, Attempt } from './reconcile.js';
 import { branchOf, indexNote, main, notePath, printable } from './names.js';
 import type { Memory, MemoryScope } from './memory.js';
 import { within } from '../paths.js';
@@ -223,6 +225,14 @@ function mergeResult(output: Buffer) {
 /** one conversation's memory: a worktree of the shared bare repository on its own branch. ignore rules never apply, so no `.gitignore` or user excludes file can hide a note. */
 export class Workspace {
   private readonly branch: string;
+  operation?: AbortSignal;
+  readonly closing = new AbortController();
+  private rejected?: {
+    operation?: AbortSignal;
+    head: string;
+    receipt?: string;
+    conflict: MemoryConflict;
+  };
 
   constructor(
     readonly memory: Memory,
@@ -406,36 +416,30 @@ export class Workspace {
     scope: MemoryScope,
     ledger?: Ledger,
     former: readonly string[] = [],
+    reconcile?: Reconcile,
   ): Promise<{ revision: string; repointed: number; notice?: string }> {
+    this.rejected = undefined;
     const { dirty, head, ahead, behind } = await this.status();
 
     if (dirty)
       throw new Error('Resolve pending memory before running another task');
 
     const base = await this.refusalBase();
+    const latest = ahead === 0 && behind === 0 ? head : await this.latest();
 
-    if (base) {
-      if ((await this.publish(base)) !== 'published')
+    if (base || (head !== latest && !(await this.isAncestor(head, latest)))) {
+      const result = await this.publish(base ?? null, reconcile);
+
+      if (result !== 'published')
         throw new Error(
-          'Resolve conflicting memory before running another task',
+          base
+            ? 'Resolve conflicting memory before running another task'
+            : 'Your memory changes conflict with another conversation. Keep yours or discard them.',
         );
 
-      await this.alignSettledRefusal();
+      if (base) await this.alignSettledRefusal();
 
-      return this.begin(scope, ledger, former);
-    }
-
-    // level with main, HEAD names main's commit
-    let latest = ahead === 0 && behind === 0 ? head : await this.latest();
-
-    // a worktree at or behind main has nothing to publish
-    if (head !== latest && !(await this.isAncestor(head, latest))) {
-      if ((await this.publish(null)) !== 'published')
-        throw new Error(
-          'Your memory changes conflict with another conversation. Keep yours or discard them.',
-        );
-
-      latest = await this.latest();
+      return this.begin(scope, ledger, former, reconcile);
     }
 
     return this.beginFrom(head, latest, scope, ledger, former);
@@ -812,6 +816,7 @@ export class Workspace {
   private async settleRefusal(
     base: string,
     decision?: { action: 'keep' | 'discard'; revision: string },
+    reconcile?: Attempt,
   ): Promise<{ conflict?: MemoryConflict; stale?: true }> {
     const head = await this.revision();
 
@@ -841,6 +846,11 @@ export class Workspace {
 
     for (const snapshot of commits) {
       for (let attempt = 1; ; attempt++) {
+        if (attempt > 50)
+          throw new Error(
+            'Memory publishing kept losing to other conversations',
+          );
+
         const latest = await this.latest();
 
         if (decision && latest !== decision.revision) return { stale: true };
@@ -855,12 +865,26 @@ export class Workspace {
           else if (decision?.action === 'keep')
             next = await this.keptCommit(latest, base, snapshot);
           else {
-            const applied = await this.applySnapshot(base, latest, snapshot);
+            const applied = await this.applySnapshot(
+              base,
+              latest,
+              snapshot,
+              head,
+              reconcile,
+            );
+
+            if (applied === undefined) continue;
 
             if (typeof applied !== 'string') return { conflict: applied };
 
             next = applied;
           }
+        }
+
+        if (reconcile?.cancelled()) {
+          reconcile = undefined;
+
+          continue;
         }
 
         // both refs move together, so a retry resumes at the first unhandled commit
@@ -879,11 +903,6 @@ export class Workspace {
           throw new Error(
             result.stderr.trim() || 'Could not settle the refusal snapshot',
           );
-
-        if (attempt === 50)
-          throw new Error(
-            'Memory publishing kept losing to other conversations',
-          );
       }
 
       decision = undefined;
@@ -893,68 +912,50 @@ export class Workspace {
     return {};
   }
 
-  /** merge Git objects so publication never checks out unrelated projects' files. */
+  /** merge Git objects to avoid checking out other projects' files. retry on undefined if accepted memory moved. */
   private async applySnapshot(
     base: string,
     latest: string,
     snapshot: string,
-  ): Promise<string | MemoryConflict> {
-    const merged = await this.mergeTree(
-      `--merge-base=${base}`,
-      latest,
-      snapshot,
-    );
-
+    head: string,
+    reconcile?: Attempt,
+    published?: string,
+  ): Promise<string | MemoryConflict | undefined> {
+    const parent = `--merge-base=${base}`;
+    const merged = await this.mergeTree(parent, latest, snapshot);
     let tree = merged.tree;
 
     if (merged.conflict) {
-      const resolved = await this.resolvedBlobs(merged.entries);
+      const identity = published ?? latest;
 
-      if (!resolved)
-        return {
-          identity: latest,
-          paths: [
-            ...new Set(
-              merged.paths.map((path) => merged.relocated.get(path) ?? path),
-            ),
-          ],
-          diff: await this.patch([base, snapshot]),
-        };
+      const { resolved, complete } = await resolveNotes(
+        this.memory,
+        this.root,
+        merged.entries,
+        reconcile && { run: reconcile.run, snapshot, accepted: latest },
+      );
 
-      const env = {
-        GIT_INDEX_FILE: await temporaryIndex(this.memory, this.root),
-      };
+      if (!complete) {
+        const conflict = await this.conflictPreview(
+          identity,
+          merged,
+          resolved,
+          base,
+          snapshot,
+          published === undefined,
+        );
 
-      try {
-        await this.git(['read-tree', tree], { env });
-        const updates: string[] = [];
-        const entries = await this.git(['ls-files', '--stage', '-z'], { env });
+        if ((await this.latest()) !== identity) return;
 
-        for (const entry of entries.split('\0')) {
-          const tab = entry.indexOf('\t');
-          const path = entry.slice(tab + 1);
-          const blob = resolved.get(path);
+        const receipt = published ? undefined : base;
+        const { operation } = this;
 
-          if (blob)
-            updates.push(
-              `${entry.slice(0, entry.indexOf(' '))} ${blob}\t${path}\0`,
-            );
-        }
+        if (reconcile) this.rejected = { operation, head, receipt, conflict };
 
-        if (updates.length !== resolved.size)
-          throw new Error(
-            'Could not locate every conflicting note in the merge tree',
-          );
-
-        await this.git(['update-index', '-z', '--index-info'], {
-          env,
-          input: updates.join(''),
-        });
-
-        tree = (await this.git(['write-tree'], { env })).trim();
-      } finally {
-        await rm(env.GIT_INDEX_FILE, { force: true });
+        return conflict;
       }
+
+      tree = await resolvedTree(this.memory, this.root, tree, resolved);
     }
 
     if (tree === (await this.git(['rev-parse', `${latest}^{tree}`])).trim())
@@ -982,46 +983,140 @@ export class Workspace {
     if (!(await this.rebaseStopped()))
       throw new Error(rebase.stderr.trim() || 'Memory rebase failed');
 
-    let merged = false;
+    let finished = false;
 
     try {
-      merged = await this.resolveStops();
+      const resolved = await this.resolveStops();
 
-      if (!merged) return await this.rebaseConflict(latest);
+      if (resolved) {
+        const blocked = (await this.git(['rev-parse', 'REBASE_HEAD'])).trim();
+
+        const merged = await this.mergeTree(
+          '--merge-base=' + blocked + '^',
+          await this.revision(),
+          blocked,
+        );
+
+        return await this.conflictPreview(
+          latest,
+          merged,
+          resolved,
+          blocked + '^',
+          blocked,
+        );
+      }
+
+      finished = true;
     } finally {
-      if (!merged) await this.git(['rebase', '--abort']);
+      if (!finished) await this.git(['rebase', '--abort']);
     }
   }
 
   async publish(
     knownBase?: string | null,
+    agent?: Reconcile,
   ): Promise<'published' | MemoryConflict> {
+    const { operation, rejected } = this;
+
+    const signal = operation
+      ? AbortSignal.any([this.closing.signal, operation])
+      : this.closing.signal;
+
+    let reconcile = agent && publicationAttempt(agent, signal);
     const base = knownBase === undefined ? await this.refusalBase() : knownBase;
 
-    if (base) return (await this.settleRefusal(base)).conflict ?? 'published';
+    if (
+      rejected &&
+      agent &&
+      rejected.operation === operation &&
+      rejected.receipt === (base ?? undefined) &&
+      rejected.head === (await this.revision()) &&
+      rejected.conflict.identity === (await this.latest())
+    ) {
+      if (!operation) this.rejected = undefined;
+
+      return rejected.conflict;
+    }
+
+    this.rejected = undefined;
+
+    if (base)
+      return (
+        (await this.settleRefusal(base, undefined, reconcile)).conflict ??
+        'published'
+      );
 
     // git resolves main itself, sparing the usual case a process to read it first
     if (await this.isAncestor('HEAD', main)) return 'published';
 
-    for (let attempt = 0; attempt < 50; attempt++) {
+    retry: for (let attempt = 0; attempt < 50; attempt++) {
       const latest = await this.latest();
 
       // an idle worktree behind main stays where its last turn left it
       if (await this.isAncestor('HEAD', latest)) return 'published';
 
-      if (!(await this.isAncestor(latest, 'HEAD'))) {
-        const conflict = await this.rebase(latest);
+      let input: string | undefined;
 
-        if (conflict) return conflict;
+      if (!(await this.isAncestor(latest, 'HEAD'))) {
+        if (reconcile) {
+          const original = await this.revision();
+
+          const commits = await this.git([
+            'rev-list',
+            '--cherry-pick',
+            '--right-only',
+            '--no-merges',
+            '--reverse',
+            latest + '...' + original,
+          ]);
+
+          let next = latest;
+
+          for (const snapshot of commits.trim().split(/\s+/).filter(Boolean)) {
+            const applied = await this.applySnapshot(
+              snapshot + '^',
+              next,
+              snapshot,
+              original,
+              reconcile,
+              latest,
+            );
+
+            if (applied === undefined) continue retry;
+
+            if (typeof applied !== 'string') return applied;
+
+            next = applied;
+          }
+
+          if (reconcile.cancelled()) {
+            reconcile = undefined;
+
+            continue;
+          }
+
+          // a crash before alignment leaves the original saves marked as published.
+          input = `verify HEAD ${original}\nupdate ${main} ${next} ${latest}\ncreate ${this.refusalRef} ${original}\n`;
+        } else {
+          const conflict = await this.rebase(latest);
+
+          if (conflict) return conflict;
+        }
       }
 
       const update = await this.memory.run(
         this.root,
-        ['update-ref', main, 'HEAD', latest],
-        { codes: [0, 1, 128] },
+        input
+          ? ['update-ref', '--stdin']
+          : ['update-ref', main, 'HEAD', latest],
+        { codes: [0, 1, 128], input },
       );
 
-      if (update.code === 0) return 'published';
+      if (update.code === 0) {
+        if (input) await this.alignSettledRefusal();
+
+        return 'published';
+      }
 
       if ((await this.latest()) === latest)
         throw new Error(
@@ -1111,19 +1206,19 @@ export class Workspace {
     return [tracked, ...additions].filter(Boolean).join('\n\n');
   }
 
-  /**
-   * finishes a stopped rebase when `resolvedBlobs` settles every replayed commit's conflicts. returns false, leaving
-   * the rebase stopped, at the first it can't.
-   */
-  private async resolveStops(): Promise<boolean> {
+  private async resolveStops(): Promise<Map<string, string> | undefined> {
     for (;;) {
       const entries = (await this.git(['ls-files', '--unmerged', '-z']))
         .split('\0')
         .filter(Boolean);
 
-      const resolved = await this.resolvedBlobs(entries);
+      const { resolved, complete } = await resolveNotes(
+        this.memory,
+        this.root,
+        entries,
+      );
 
-      if (!resolved) return false;
+      if (!complete) return resolved;
 
       for (const [path, blob] of resolved) {
         const content = await this.memory.run(this.root, [
@@ -1133,7 +1228,7 @@ export class Workspace {
         ]);
 
         await writeFile(await this.checkedPath(path), content.stdout);
-        await this.git(['add', '--', path]);
+        await this.git(['--literal-pathspecs', 'add', '--', path]);
       }
 
       const resumed = await this.memory.run(
@@ -1145,98 +1240,11 @@ export class Workspace {
         },
       );
 
-      if (resumed.code === 0) return true;
+      if (resumed.code === 0) return;
 
       if (!(await this.rebaseStopped()))
         throw new Error(resumed.stderr.trim() || 'Memory rebase failed');
     }
-  }
-
-  /**
-   * the merged blob of each conflicting note, or undefined when one can't be settled: an index merges by line, any
-   * other note only when both sides added lines at the same place.
-   */
-  private async resolvedBlobs(
-    entries: string[],
-  ): Promise<Map<string, string> | undefined> {
-    const stages = new Map<string, Map<string, string>>();
-
-    for (const entry of entries) {
-      const [, mode, blob, stage, path] = /^(\d+) (\S+) (\d)\t(.*)$/s.exec(
-        entry,
-      )!;
-
-      if (mode !== '100644' && mode !== '100755') return undefined;
-
-      stages.set(path!, (stages.get(path!) ?? new Map()).set(stage!, blob!));
-    }
-
-    // a stop without unmerged notes, such as a file/directory conflict, isn't one this can settle
-    if (!stages.size) return undefined;
-
-    const resolved = new Map<string, string>();
-
-    for (const [path, blobs] of stages) {
-      const [base, ours, theirs] = ['1', '2', '3'].map((s) => blobs.get(s));
-
-      if (posix.basename(path) === indexNote) {
-        if (!ours || !theirs) return undefined;
-
-        const merged = mergeIndex(
-          base && (await this.blobText(base)),
-          await this.blobText(ours),
-          await this.blobText(theirs),
-        );
-
-        if (merged === undefined) return undefined;
-
-        resolved.set(path, await this.writeBlob(merged));
-
-        continue;
-      }
-
-      if (!base || !ours || !theirs) return undefined;
-
-      // a label no note contains marks the conflict hunks unambiguously
-      const label = randomUUID();
-
-      const diff3 = await this.memory.run(
-        this.root,
-        [
-          'merge-file',
-          '--object-id',
-          '-p',
-          '--diff3',
-          ...['-L', label, '-L', label, '-L', label],
-          ours,
-          base,
-          theirs,
-        ],
-        { codes: [...conflictCounts, 255] },
-      );
-
-      // 255 is merge-file refusing a binary note, which goes to recovery
-      if (diff3.code === 255) return undefined;
-
-      if (!onlyAdditions(diff3.stdout.toString('utf8'), label, diff3.code))
-        return undefined;
-
-      const union = await this.memory.run(
-        this.root,
-        ['merge-file', '--object-id', '--union', ours, base, theirs],
-        { codes: conflictCounts },
-      );
-
-      resolved.set(path, union.stdout.toString().trim());
-    }
-
-    return resolved;
-  }
-
-  private async blobText(blob: string): Promise<string> {
-    return (
-      await this.memory.run(this.root, ['cat-file', 'blob', blob])
-    ).stdout.toString('utf8');
   }
 
   private async writeBlob(text: string): Promise<string> {
@@ -1245,22 +1253,48 @@ export class Workspace {
     ).trim();
   }
 
-  /** the original branch can undo the commit that stopped replay. */
-  private async rebaseConflict(latest: string): Promise<MemoryConflict> {
-    const blocked = (await this.git(['rev-parse', 'REBASE_HEAD'])).trim();
-    const replayed = await this.revision();
+  private async conflictPreview(
+    identity: string,
+    stopped: ReturnType<typeof mergeResult>,
+    resolved: Map<string, string>,
+    parent: string,
+    snapshot: string,
+    refusal = false,
+  ): Promise<MemoryConflict> {
+    const head = refusal ? snapshot : 'refs/heads/' + this.branch;
 
-    const { paths, relocated } = await this.mergeTree(
-      `--merge-base=${blocked}^`,
-      replayed,
-      blocked,
+    const base = refusal
+      ? parent
+      : (await this.git(['merge-base', head, identity])).trim();
+
+    const decision = refusal ? stopped : await this.mergeTree(head, identity);
+
+    const indexes = decision.paths.filter(
+      (path) => posix.basename(path) === indexNote,
     );
 
-    return {
-      identity: latest,
-      paths: [...new Set(paths.map((path) => relocated.get(path) ?? path))],
-      diff: await this.patch([`${blocked}^`, blocked]),
-    };
+    const paths = new Set(
+      stopped.paths
+        .filter(
+          (path) => posix.basename(path) !== indexNote || !resolved.has(path),
+        )
+        .map((path) => stopped.relocated.get(path) ?? path),
+    );
+
+    if (indexes.length) {
+      const automatic = await indexMerges(this, base, head, identity, false);
+
+      for (const path of indexes)
+        if (!automatic.has(path))
+          paths.add(decision.relocated.get(path) ?? path);
+    }
+
+    const diff =
+      indexes.length && !refusal
+        ? await previewDiff(this, parent, snapshot, base, head)
+        : await this.patch([parent, snapshot]);
+
+    return { identity, paths: [...paths].sort(), diff };
   }
 
   /** show note bytes even when Git attributes mark them binary or supply a converter. */
@@ -1368,16 +1402,9 @@ export class Workspace {
         );
 
       // `-X ours` would also drop their side of a change that only touches mine
-      for (const path of await this.bothChangedIndexes(base, head, latest)) {
-        const merged = mergeIndex(
-          (await this.has(base, path))
-            ? await this.blobText(`${base}:${path}`)
-            : undefined,
-          await this.blobText(`${latest}:${path}`),
-          await this.blobText(`${head}:${path}`),
-          true,
-        )!;
+      const indexes = await indexMerges(this, base, head, latest, true);
 
+      for (const [path, merged] of indexes) {
         const [mode] = (
           await this.git(
             ['--literal-pathspecs', 'ls-files', '--stage', '-z', '--', path],
@@ -1432,33 +1459,6 @@ export class Workspace {
     await mkdir(dirname(destination), { recursive: true });
     await writeFile(destination, content);
     await this.commit(`chore(memory): restore ${file}`);
-  }
-
-  /** the index notes present on both sides that each side changed since `base`. */
-  private async bothChangedIndexes(
-    base: string,
-    head: string,
-    latest: string,
-  ): Promise<string[]> {
-    const changed = async (revision: string) =>
-      (
-        await this.git([
-          'diff',
-          '--no-renames',
-          '--diff-filter=AM',
-          '--name-only',
-          '-z',
-          base,
-          revision,
-          '--',
-        ])
-      )
-        .split('\0')
-        .filter((path) => posix.basename(path) === indexNote);
-
-    const mine = new Set(await changed(head));
-
-    return (await changed(latest)).filter((path) => mine.has(path));
   }
 
   private async has(revision: string, path: string): Promise<boolean> {

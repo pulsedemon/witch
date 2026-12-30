@@ -85,7 +85,8 @@ export class Coordinator {
     return () => this.listeners.delete(listener);
   };
   private task?: Promise<unknown>;
-  private cancelled = false;
+  private operationStop = new AbortController();
+  private readonly stopped = () => this.operationStop.signal.aborted;
   /** memory recovery must keep a failed turn's queue held for the composer. */
   private turnFailed = false;
   private readonly halted = () => !!this.snapshot.error || this.turnFailed;
@@ -193,7 +194,7 @@ export class Coordinator {
     conversation: () => this.current(),
     workspace: () => this.workspace!,
     snapshot: () => this.snapshot,
-    cancelled: () => this.cancelled,
+    cancelled: this.stopped,
     closed: () => this.closed,
     save: () => this.save(),
     publish: (update: Partial<Snapshot>) => this.publish(update),
@@ -262,7 +263,6 @@ export class Coordinator {
     exhaustion: () => this.runtimes.backgroundSettled,
   });
   private opening = false;
-  private editorCancellation?: AbortController;
   private readonly cleanupStops = new CleanupStops();
   readonly installNotice = installNotices(this.notice);
   private readonly fileReviews = new FileReviews(
@@ -383,7 +383,7 @@ export class Coordinator {
             this.files!,
           ),
         acceptMemory: (agent) =>
-          !this.cancelled && this.runtimes.acceptMemory(agent),
+          !this.stopped() && this.runtimes.acceptMemory(agent),
       },
       memory,
       this.link,
@@ -561,6 +561,7 @@ export class Coordinator {
       this.feedback.activate();
       this.repair.resume();
       this.merges.resume();
+      workspace.operation = this.operationStop.signal;
       this.workspace = workspace;
       const queue = (this.record.queue ?? []).map(unnumbered);
       this.delivery.restore(queue);
@@ -870,7 +871,7 @@ export class Coordinator {
 
     if (refresh) refresh.cancelled = true;
 
-    this.cancelled = true;
+    this.operationStop.abort();
     this.compaction.cancel();
     this.attachments.cancel();
     this.runtimes.stop();
@@ -883,7 +884,6 @@ export class Coordinator {
 
     this.link.connecting?.abort(new NativeStop(stop));
     this.catalog.cancel(new NativeStop(stop));
-    this.editorCancellation?.abort();
     this.cleanupStops.stop();
     this.link.checkout.cancel();
     const reason = new NativeStop(stop);
@@ -980,16 +980,9 @@ export class Coordinator {
       });
 
       await this.beginActivity('memory-edit', scope);
-      const abort = (this.editorCancellation = new AbortController());
-
-      if (this.cancelled) abort.abort();
-
-      const saved = await editNote(
-        this.workspace!,
-        note,
-        this.editFile,
-        abort.signal,
-      ).finally(() => (this.editorCancellation = undefined));
+      const { signal } = this.operationStop;
+      const { workspace, editFile } = this;
+      const saved = await editNote(workspace!, note, editFile, signal);
 
       if (!saved) return;
 
@@ -1006,7 +999,7 @@ export class Coordinator {
     let result: T;
 
     return this.operate({ phase: 'cleaning', cleaningTitle }, async () => {
-      result = await this.cleanupStops.run(this.cancelled, (signal, closing) =>
+      result = await this.cleanupStops.run(this.stopped(), (signal, closing) =>
         work(signal, this.store, closing),
       );
     }).then(() => result);
@@ -1067,7 +1060,7 @@ export class Coordinator {
       await this.beginActivity('memory-edit');
 
       // a stop can reach a restore admitted after its pending row last rendered
-      if (this.cancelled) return;
+      if (this.stopped()) return;
 
       await this.workspace!.restore(path, revision);
       delete this.current().activity;
@@ -1095,6 +1088,7 @@ export class Coordinator {
 
     const reserved = this.snapshot.sourceReserved;
     this.closed = true;
+    this.workspace?.closing.abort();
     this.pauses.close();
     this.feedback.close();
     this.merges.close();
@@ -1175,13 +1169,13 @@ export class Coordinator {
     this.requireFreeSource();
     const record = this.current();
 
-    if (kind !== 'memory-edit' && !this.cancelled)
+    if (kind !== 'memory-edit' && !this.stopped())
       await this.link.checkout.enter(record.cwd);
 
     const run = await this.link.beginActivity(
       kind,
       () => startActivity(this.workspace!, record, kind, this.store.root, read),
-      () => this.cancelled || this.halted(),
+      () => this.stopped() || this.halted(),
     );
 
     if (run.notice) this.notice(run.notice, { save: false });
@@ -1209,7 +1203,7 @@ export class Coordinator {
     return this.record;
   }
 
-  private async settle(report?: string, run?: number): Promise<void> {
+  private async settle(report?: string, run?: number, editing = false) {
     if (this.closed || this.link.shutdownError) return;
 
     if (this.snapshot.sourceReserved) return this.publish({ phase: 'idle' });
@@ -1219,7 +1213,8 @@ export class Coordinator {
     await this.files!.flush();
 
     await this.link.settlement.run(async (beside, overlapped) => {
-      const { recovery, failure } = await settleMemory(this.workspace!, beside);
+      const result = await settleMemory(this.workspace!, beside, editing);
+      const { recovery, failure } = result;
       conversation.pendingNotes = recovery?.kind === 'pending' || undefined;
 
       if (recovery?.kind !== 'pending' || overlapped) {
@@ -1350,7 +1345,10 @@ export class Coordinator {
       );
     }
 
-    this.cancelled = false;
+    this.operationStop = new AbortController();
+
+    if (this.workspace) this.workspace.operation = this.operationStop.signal;
+
     this.operations++;
     this.compaction.beginActivity();
 
@@ -1370,8 +1368,8 @@ export class Coordinator {
 
       await this.changingModel?.catch(() => {});
 
-      await this.settle(undefined, run).catch((error: unknown) => {
-        const restart = this.enterError(error);
+      await this.settle(undefined, run, phase === 'editing').catch((e) => {
+        const restart = this.enterError(e);
 
         throw phase === 'switching' ? (failure ?? restart) : restart;
       });
@@ -1430,7 +1428,7 @@ export class Coordinator {
         let refused: string | undefined;
 
         await commitNotes(this.workspace!, this.current(), agent, id, () => {
-          refused ??= this.cancelled
+          refused ??= this.stopped()
             ? 'a stop was asked as they saved'
             : !this.runtimes.acceptMemory(agent)
               ? 'a usage-limit switch is pending'

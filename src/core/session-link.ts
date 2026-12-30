@@ -1184,7 +1184,7 @@ export class SessionLink {
         if (conflict && this.host.snapshot().phase !== 'closing')
           failed(
             new Error(
-              `The conversation you left has memory that conflicts with accepted memory in ${conflict.paths.join(', ')}. Reopen it to keep or discard those changes.`,
+              `The conversation you left has memory that conflicts with accepted memory in ${conflict.paths.join(', ')}. Reopen it so Witch can settle those changes.`,
             ),
           );
       }, failed);
