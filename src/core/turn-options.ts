@@ -65,8 +65,8 @@ export interface PhaseResume {
   images?: readonly string[];
 }
 
-/** the checks a /review continuation's owner passes to its turn. */
-export type ContinuationChecks = Pick<
+/** a /review continuation owner's dispatch checks, and the callback that runs once its input reached the agent. */
+export type ContinuationCallbacks = Pick<
   TurnOptions,
   'checkTip' | 'checkRepairCheckout' | 'afterDelivery'
 >;
