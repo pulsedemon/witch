@@ -272,6 +272,7 @@ test("the review's own turn sends a bare plan-review launch to the background, a
     assert.equal(await run(command), undefined);
 
   const near = [
+    `bash -c ${quote(compiled.launch)}`,
     `${compiled.launch}; true`,
     `cd /x && ${compiled.launch}`,
     `NODE_OPTIONS=x ${compiled.launch}`,
@@ -292,14 +293,12 @@ test("the review's own turn sends a bare plan-review launch to the background, a
     );
   }
 
-  for (const command of [
-    compiled.launch.replace('--review-plan /s/plan.md ', ''),
-    `bash -c ${quote(compiled.launch)}`,
-  ])
-    assert.match(
-      (await run(command))!.permissionDecisionReason!,
-      /in the foreground/,
-    );
+  const withoutPlan = compiled.launch.replace('--review-plan /s/plan.md ', '');
+
+  assert.match(
+    (await run(withoutPlan))!.permissionDecisionReason!,
+    /Defer other familiars until \/review ends/,
+  );
 
   const s = await reviewed(undefined, undefined, source.prefix);
   s.state.turnOpen = true;
