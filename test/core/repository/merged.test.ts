@@ -1208,6 +1208,17 @@ test('a stacked base that exists only on the remote is created from it and switc
   await git(other, 'push', 'origin', '--delete', 'feat/x');
   // a tag of the remote branch's short name makes `origin/stack` ambiguous to the switch
   await git(checkout, 'tag', 'origin/stack', 'main');
+  await git(checkout, 'config', 'branch.autoSetupRebase', 'always');
+  // records the tracking the switch's post-checkout hook sees
+  const hooks = join(checkout, '.git/hooks');
+  await git(checkout, 'config', 'core.hooksPath', hooks);
+
+  await write(
+    join(hooks, 'post-checkout'),
+    `#!/bin/sh\ngit config branch.stack.merge > '${join(hooks, 'seen')}'\n`,
+  );
+
+  await execute('chmod', ['+x', join(hooks, 'post-checkout')]);
 
   assert.deepEqual(
     await cleanUpMerge(checkout, { ...pullRequest(tip), base: 'stack' }, idle),
@@ -1234,6 +1245,12 @@ test('a stacked base that exists only on the remote is created from it and switc
     'refs/remotes/origin/stack',
   );
 
+  assert.equal(
+    await readFile(join(hooks, 'seen'), 'utf8'),
+    'refs/heads/stack\n',
+  );
+
+  assert.equal(await git(checkout, 'config', 'branch.stack.rebase'), 'true');
   assert.deepEqual(await branches(checkout), ['main', 'stack']);
 });
 

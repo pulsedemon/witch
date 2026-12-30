@@ -35,7 +35,7 @@ import {
   unlessExit1,
 } from './checkout-git.js';
 import type { CheckoutProgress, Git } from './checkout-git.js';
-import { fetchBranch } from './branch-fetch.js';
+import { fetchBranch, trackingRef } from './branch-fetch.js';
 import { refreshInstall } from './install-refresh.js';
 import type { installNotices, InstallProgress } from './install-refresh.js';
 import { InterruptedRebuild } from './shared-rebuild.js';
@@ -883,12 +883,17 @@ async function leaveBranch(
     refHead(git, base),
     git(
       'for-each-ref',
-      '--format=%(upstream)%09%(upstream:short)%09%(upstream:remotename)',
+      '--format=%(refname)%09%(upstream)%09%(upstream:short)%09%(upstream:remotename)',
       `refs/heads/${base}`,
     ),
   ]).catch(stopped);
 
-  const [upstream, upstreamName, upstreamRemote] = tracking.split('\t');
+  // the pattern also lists branches under `<base>/`
+  const [, upstream, upstreamName, upstreamRemote] =
+    tracking
+      .split('\n')
+      .map((row) => row.split('\t'))
+      .find(([ref]) => ref === `refs/heads/${base}`) ?? [];
 
   if (
     local &&
@@ -901,25 +906,25 @@ async function leaveBranch(
 
   // a remote-tracking ref can hold another branch under a custom refspec. a failure waits for the keep-branch check,
   // since a kept branch whose stacked base was deleted still says why it stays
-  const fetchBase = () =>
-    fetchBranch(git, progress.remote ?? remoteName, base).then(
+  const fetched =
+    (progress.detached ? !upstream : !local) &&
+    (await fetchBranch(
+      git,
+      progress.remote ?? progress.tracked ?? remoteName,
+      base,
+    ).then(
       (tip) => ({ tip }),
       (error: unknown) => {
         if (error === signal?.reason) throw error;
 
         return { error };
       },
-    );
+    ));
 
-  let fetched = (progress.detached ? !upstream : !local)
-    ? await fetchBase()
-    : undefined;
-
-  const baseTip = async () => {
-    const result = (fetched ??= await fetchBase());
-
-    return 'tip' in result ? result.tip : stopped(result.error);
-  };
+  const baseTip = () =>
+    fetched && 'tip' in fetched
+      ? fetched.tip
+      : stopped(fetched && fetched.error);
 
   if (await blocked()) return 'blocked';
 
@@ -949,25 +954,28 @@ async function leaveBranch(
   if (stays) return stays;
 
   let created: string | undefined;
+  let track: string | undefined;
 
-  if (progress.detached) {
-    const target = upstream
-      ? await commitAt(git, `${base}@{upstream}^{commit}`).catch(stopped)
-      : await baseTip();
-
-    // a tag or a remote-tracking ref of the remote branch's short name can hold another commit
-    const named = `${remoteName}/${base}`;
-
-    const resolved = await unlessExit1(
+  const peeled = (ref: string) =>
+    unlessExit1(
       git(
         'rev-parse',
         '--verify',
         '--quiet',
         '--end-of-options',
-        `${named}^{commit}`,
+        `${ref}^{commit}`,
       ),
       '',
-    ).catch(stopped);
+    );
+
+  if (progress.detached) {
+    const target = upstream
+      ? await commitAt(git, `${base}@{upstream}^{commit}`).catch(stopped)
+      : baseTip();
+
+    // a tag or a remote-tracking ref of the remote branch's short name can hold another commit
+    const named = `${remoteName}/${base}`;
+    const resolved = await peeled(named).catch(stopped);
 
     progress.detached = upstream
       ? upstreamName!
@@ -993,8 +1001,21 @@ async function leaveBranch(
       return 'blocked';
     }
 
-    // a stacked pull request's base can exist only on the merged branch's remote, and the switch creates it from there
-    if (!current) created = await baseTip();
+    // a base deleted since the fetch decision gets its fetch, ahead of the checkout checks, on the next attempt
+    if (!current && local) {
+      progress.deferred = `${base} was deleted during cleanup`;
+
+      return 'blocked';
+    }
+
+    // a stacked pull request's base can exist only on the merged branch's remote, and the switch creates it from there.
+    // git sets up tracking only from the ref the remote's refspec maps the base to, when that ref holds the fetched tip
+    if (!current) {
+      created = baseTip();
+      const ref = await trackingRef(git, remoteName, base).catch(stopped);
+
+      if (ref && (await peeled(ref).catch(stopped)) === created) track = ref;
+    }
 
     progress.baseRemote = remoteName === '.' ? undefined : remoteName;
     progress.switchHead = current ?? created;
@@ -1004,9 +1025,13 @@ async function leaveBranch(
   const failed = await git(
     'switch',
     '--no-overwrite-ignore',
-    ...(progress.detached ? ['--detach'] : created ? ['--create', base] : []),
+    ...(progress.detached
+      ? ['--detach']
+      : created
+        ? ['--create', base, ...(track ? ['--track=direct'] : [])]
+        : []),
     '--end-of-options',
-    progress.detached || created ? progress.switchHead! : base,
+    track ?? (progress.detached || created ? progress.switchHead! : base),
   ).then(
     () => undefined,
     (error: unknown) => {
@@ -1027,40 +1052,6 @@ async function leaveBranch(
   }
 
   progress.moved = true;
-
-  if (created && (await mapsBranch(git, remoteName, base).catch(stopped))) {
-    await git('config', `branch.${base}.remote`, remoteName).catch(stopped);
-
-    await git('config', `branch.${base}.merge`, `refs/heads/${base}`).catch(
-      stopped,
-    );
-  }
-}
-
-/** whether the remote's fetch refspecs map `refs/heads/<branch>` to a remote-tracking ref, which tracking needs. */
-async function mapsBranch(git: Git, remote: string, branch: string) {
-  const env = { ...(git.env ?? process.env) };
-  let count = Number(env.GIT_CONFIG_COUNT) || 0;
-
-  // `-c` splits its key at the first `=`, which a branch name can hold
-  for (const [key, value] of [
-    [`branch.${branch}.remote`, remote],
-    [`branch.${branch}.merge`, `refs/heads/${branch}`],
-  ]) {
-    env[`GIT_CONFIG_KEY_${count}`] = key;
-    env[`GIT_CONFIG_VALUE_${count++}`] = value;
-  }
-
-  env.GIT_CONFIG_COUNT = String(count);
-
-  const upstream = await gitIn(
-    git.cwd,
-    git.signal,
-    undefined,
-    env,
-  )('for-each-ref', '--format=%(upstream)', `refs/heads/${branch}`);
-
-  return !!upstream;
 }
 
 /** retries start from the top, so progress.deleted must distinguish a recreated branch from the original. */

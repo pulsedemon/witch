@@ -349,8 +349,8 @@ for (const change of ['branch', 'edit'])
       assert.equal(await git(checkout, 'branch', '--show-current'), 'feat/x');
   });
 
-for (const tagged of [false, true])
-  test(`a worktree whose stacked base exists only on its remote detaches at the remote's commit${tagged ? ', named apart from a tag of its short name' : ''}`, async () => {
+for (const local of ['none', 'tag', 'child'])
+  test(`a worktree whose stacked base exists only on its remote detaches at the remote's commit${{ none: '', tag: ', named apart from a tag of its short name', child: ', past a tracked branch under its name' }[local]}`, async () => {
     const { launcher, checkout, other, tip } = await merged({}, [], true);
     await git(launcher, 'push', 'origin', 'main:stack');
     await git(other, 'fetch');
@@ -359,7 +359,10 @@ for (const tagged of [false, true])
     await git(other, 'push', 'origin', 'stack');
     await git(other, 'push', 'origin', '--delete', 'feat/x');
 
-    if (tagged) await git(checkout, 'tag', 'origin/stack', 'main');
+    if (local === 'tag') await git(checkout, 'tag', 'origin/stack', 'main');
+
+    if (local === 'child')
+      await git(checkout, 'branch', '--track', 'stack/next', 'origin/main');
 
     assert.deepEqual(
       await cleanUpMerge(
@@ -368,7 +371,7 @@ for (const tagged of [false, true])
         idle,
       ),
       {
-        text: `#7 merged: detached at ${tagged ? 'stack on origin' : 'origin/stack'}, deleted branch feat/x.`,
+        text: `#7 merged: detached at ${local === 'tag' ? 'stack on origin' : 'origin/stack'}, deleted branch feat/x.`,
         cleaned: true,
       },
     );
@@ -378,7 +381,10 @@ for (const tagged of [false, true])
       await git(other, 'rev-parse', 'HEAD'),
     );
 
-    assert.deepEqual(await branches(checkout), ['main']);
+    assert.deepEqual(
+      await branches(checkout),
+      local === 'child' ? ['main', 'stack/next'] : ['main'],
+    );
   });
 
 test("a worktree whose untracked base has a remapped remote-tracking ref detaches at the base's own remote tip", async () => {
