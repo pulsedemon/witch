@@ -1,10 +1,16 @@
+import { isAbsolute, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { reviewReceiptFileSchema } from '../core/review/review-files.js';
 import type { ControlBinding } from '../persistence/control.js';
 import { checkDeadline } from '../persistence/coordination.js';
 import { identitySchema } from '../persistence/directories.js';
 import { FamiliarRun } from './familiar-requests.js';
-import { familiarRuntimeSchema } from './familiar-runtime.js';
+import {
+  familiarOption,
+  familiarRuntimeSchema,
+  familiarRuntimes,
+} from './familiar-runtime.js';
 import { boundCommandTitle, shellScript, shellWords } from './tool-title.js';
 import type {
   AgentEvent,
@@ -453,6 +459,121 @@ export function carriesOnly(
       : script;
 
   return !!boundCommandTitle(launch, { control: '', familiar: prefix });
+}
+
+const planReviewOptions = new Set<string>([
+  ...familiarRuntimes.map(familiarOption),
+  'report-file',
+  'review-plan',
+  'review-brief',
+  'review-model',
+  'review-effort',
+  'review-previous',
+  'review-findings',
+]);
+
+/** a segment `quote` writes: a single-quoted run, its escaped apostrophe, plain characters no shell expands, or the space between words. */
+const segment = /'([^']*)'|\\(')|([A-Za-z0-9_\-./=:@%+,]+)|( )/y;
+
+/** the words after `prefix`, decoded, when the rest of `command` is nothing but words in the forms `quote` writes. */
+function literalWords(command: string, prefix: string): string[] | undefined {
+  if (!command.startsWith(`${prefix} `)) return;
+
+  const words: string[] = [];
+  let word: string | undefined;
+  segment.lastIndex = prefix.length + 1;
+
+  while (segment.lastIndex < command.length) {
+    const match = segment.exec(command);
+
+    if (!match) return;
+
+    const [, quoted, apostrophe, plain, space] = match;
+
+    if (space !== undefined) {
+      if (word === undefined) return;
+
+      words.push(word);
+      word = undefined;
+    } else {
+      // zsh expands a word that starts with =
+      if (word === undefined && plain?.startsWith('=')) return;
+
+      word = (word ?? '') + (quoted ?? apostrophe ?? plain);
+    }
+  }
+
+  if (word === undefined) return;
+
+  words.push(word);
+
+  return words;
+}
+
+/**
+ * `prefix` when none of its paths lies in `checkout`, so a plan reviewer it launches runs no code from the reviewed files
+ * and keeps its opencode homes outside them; undefined otherwise, which leaves such a launch to the ordinary hold refusal.
+ */
+export function planReviewPrefix(
+  prefix: string | undefined,
+  checkout: string | undefined,
+): string | undefined {
+  const words = prefix && shellWords(prefix)?.words;
+
+  if (!words || !checkout) return;
+
+  const inside = (path: string) => {
+    const from = relative(checkout, path);
+
+    return !from.startsWith('..') && !isAbsolute(from);
+  };
+
+  return words.some((word) => {
+    const value = word.replace(/^[A-Za-z_][A-Za-z_0-9]*=/, '');
+
+    if (value.startsWith('file:')) return inside(fileURLToPath(value));
+
+    return isAbsolute(value) && inside(value);
+  })
+    ? undefined
+    : prefix;
+}
+
+/**
+ * whether `command` only launches a plan reviewer: the bound prefix byte for byte, then plan-review options alone.
+ * the preset runs its reviewer read-only and writes its receipt as a new file in session scratch, so the command can't change a review target.
+ */
+export function launchesPlanReview(
+  command: string,
+  prefix: string | undefined,
+): boolean {
+  const words = prefix && literalWords(command.trim(), prefix);
+
+  if (!words) return false;
+
+  const seen = new Set<string>();
+
+  for (let at = 0; at < words.length; at++) {
+    if (words[at] === '--familiar-detach') continue;
+
+    const [, option, inline] = /^--([^=]+)(=[\s\S]*)?$/.exec(words[at]!) ?? [];
+
+    if (
+      !option ||
+      !planReviewOptions.has(option) ||
+      seen.has(option) ||
+      (inline === undefined && ++at >= words.length)
+    )
+      return false;
+
+    seen.add(option);
+  }
+
+  return (
+    seen.has('review-plan') &&
+    familiarRuntimes.filter((runtime) => seen.has(familiarOption(runtime)))
+      .length === 1
+  );
 }
 
 export function respondFamiliar(

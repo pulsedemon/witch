@@ -8,6 +8,7 @@ import type {
 } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import { unlessGone } from '../../persistence/json.js';
+import { launchesPlanReview, planReviewPrefix } from '../familiar-report.js';
 import type { ReviewHold, SessionOptions } from '../types.js';
 import { memoryWarnings, toolTarget } from './memory-warnings.js';
 import { reviewIssues } from './review-issues.js';
@@ -15,6 +16,11 @@ import { pendingInput } from './turn.js';
 import type { Turn } from './turn.js';
 
 const background = z.object({ run_in_background: z.literal(true) });
+const shell = z.object({ command: z.string() });
+
+/** the one launch a review hold admits, named so a correction can retry a refused one in that form. */
+export const planReviewForm = ({ names }: ReviewHold) =>
+  `A /review is reading ${names.join(', ')}. A plan reviewer launches now only as the familiar prefix exactly as given followed only by plan-review options, from the current directory, with no cd, assignment, redirect, stdin or chaining.`;
 
 /** stop at a dangling link so a new note can't inherit permission from the link's parent. */
 async function destination(path: string): Promise<string | undefined> {
@@ -82,6 +88,7 @@ export function reviewHold(
   checkoutReady?: SessionOptions['checkoutReady'],
   memorySettling?: SessionOptions['memorySettling'],
   memoryDirectories: readonly string[] = [],
+  familiarPrefix?: string,
 ): { tool: HookCallback; skillShell: HookCallback } {
   const busy =
     'Witch is updating this checkout. Wait for it to finish before using tools.';
@@ -156,9 +163,20 @@ export function reviewHold(
 
     if (hold.prompt) return reading;
 
-    return name === 'Monitor' || background.safeParse(input).success
-      ? foreground(hold)
-      : undefined;
+    if (name === 'Monitor') return foreground(hold);
+
+    if (!background.safeParse(input).success) return undefined;
+
+    const command =
+      (name === 'Bash' && shell.safeParse(input).data?.command) || '';
+
+    if (launchesPlanReview(command, familiarPrefix)) return undefined;
+
+    return familiarPrefix &&
+      command.includes(familiarPrefix) &&
+      command.includes('--review-plan')
+      ? planReviewForm(hold)
+      : foreground(hold);
   };
 
   const deny = (
@@ -282,6 +300,7 @@ export function toolGuards(
     | 'memorySettling'
     | 'memoryRecovery'
     | 'memoryDirectories'
+    | 'commandPrefixes'
     | 'cwd'
   >,
   turnOpen: () => boolean,
@@ -299,6 +318,7 @@ export function toolGuards(
       options.checkoutReady,
       options.memorySettling,
       options.memoryDirectories,
+      planReviewPrefix(options.commandPrefixes?.familiar, options.cwd),
     );
 
   const inner = hold?.tool ?? warnings;

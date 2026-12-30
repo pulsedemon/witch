@@ -835,6 +835,10 @@ function outgoingPatchSection(patch: string, followed = false): string[] {
   ];
 }
 
+/** a reply ends the correction's span, and the review hold refuses edits to the run that would deliver a later result. */
+const planReviewWait =
+  "On Claude, stage its draft and brief in session scratch, not the checkout, and launch it in the background as the plan review rules describe, as the familiar prefix exactly as given followed only by plan-review options, from the current directory, with no cd, assignment, redirect, stdin or chaining. Then keep this turn open until it ends: poll with foreground commands, each with a Bash timeout above its own wait and at most 600000 ms, until the task's notice arrives, whether completed, failed or stopped. If no notice arrives within 10 minutes after its output stops growing, the attempt failed. Only a completed notice with exit code 0 counts; then check its JSON receipt as the plan review rules require. Ending this reply first leaves the reviewer's result outside this turn, where the hold refuses edits.";
+
 /** the turn that applies a round's findings, or fixes the mechanical failures before any reviewer reads the text. */
 export function correctionPrompt(
   input: {
@@ -888,7 +892,7 @@ export function correctionPrompt(
       : 'While the reason still applies, decline a repeated blocker again with it, and for a repeated non-blocking finding make no edit and reuse or create no issue. Otherwise handle the finding under the rules above.';
 
   const instruction = [
-    `Witch review: ${carries ? "this review's" : "this round's"} reviewers reported findings, attached as a report. Edit only the review targets listed in the report${input.allowOutside ? " and any other file a blocker's fix needs, as described below" : ''}. Start no code review of your own. Required plan reviews still apply.`,
+    `Witch review: ${carries ? "this review's" : "this round's"} reviewers reported findings, attached as a report. Edit only the review targets listed in the report${input.allowOutside ? " and any other file a blocker's fix needs, as described below" : ''}. Start no code review of your own. Required plan reviews still apply. ${planReviewWait}`,
     ...(input.checkoutRoot
       ? [
           'Resolve all review targets and citations relative to the checkout root.',
@@ -913,7 +917,7 @@ export function correctionPrompt(
           '',
           ...(input.stalled
             ? [
-                `Discovery blocker count did not fall (earlier ${input.stalled.previous}, now ${blockers.length}). Before editing, check citations to earlier corrections against the actual fixes, including any proposed reversal. If two or more distinct findings or fix attempts trace to one design cause in code the change already modifies and that cause explains a verified current blocker, fix that cause instead of patching each symptom. Apply or decline only current blockers. If the fix needs a plan review and the active review prevents it (as on Claude), stop before applying the instructions below. Leave the blocker open, leave all files unchanged and report the shared cause and required plan review for the continuation. Still use the reply format below.`,
+                `Discovery blocker count did not fall (earlier ${input.stalled.previous}, now ${blockers.length}). Before editing, check citations to earlier corrections against the actual fixes, including any proposed reversal. If two or more distinct findings or fix attempts trace to one design cause in code the change already modifies and that cause explains a verified current blocker, fix that cause instead of patching each symptom. Apply or decline only current blockers.`,
               ]
             : []),
           `Blocking, numbered from 1 in the report. Verify each one against the code it cites and apply it. Decline one only when you verify it is false or fails this bar: ${findingBar} You may also decline one whose matter your user decided in this conversation, or a real one that an issue tracks when its fix can't be completed within ${input.allowOutside ? '' : 'the review targets and '}the task's authorization. In the reason, name the decision, or name the issue and what keeps the fix out of ${input.allowOutside ? '' : 'the targets or '}your authorization.`,
@@ -934,7 +938,7 @@ export function correctionPrompt(
             : []),
           ...(input.allowExpansion
             ? [
-                'If a verified blocker requires an authorized edit outside these targets or removal of a target, record its number and reason under "expand", not as a decline, even when an issue tracks the defect. Leave that fix to the feedback continuation. Do not put a blocker in both lists or request a review from this turn.',
+                'If a verified blocker requires an authorized edit outside these targets or removal of a target, record its number and reason under "expand", not as a decline, even when an issue tracks the defect. Leave that fix to the feedback continuation. Do not put a blocker in both lists or request a /review from this turn.',
               ]
             : []),
         ]
