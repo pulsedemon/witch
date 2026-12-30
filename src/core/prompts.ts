@@ -3,11 +3,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type {
   AgentSession,
+  HandoffRange,
   Question,
   Skill,
   SkillCall,
   UserResponse,
 } from '../agents/types.js';
+import { contextSeparator } from '../agents/types.js';
 import { indexByteLimit } from '../memory/memory.js';
 import { indexNote } from '../memory/names.js';
 import type { Memory, MemoryScope } from '../memory/memory.js';
@@ -265,6 +267,7 @@ export async function nativePrompt({
 }): Promise<{
   prompt: string;
   context: string | undefined;
+  handoffRange?: HandoffRange;
   merges: string[];
   answers: string[];
   instructionsRevision: string;
@@ -313,7 +316,7 @@ export async function nativePrompt({
   const directories = memoryDirectoriesLine(root, scope);
 
   // an answer turn gets only what answering needs, and leaves the fixed instructions undelivered
-  const context = [
+  const prefix = [
     ...(requests
       ? [witch, vulnerabilityPrivacy, directories]
       : instructions.text
@@ -321,11 +324,15 @@ export async function nativePrompt({
         : []),
     ...(snapshot ? [snapshot] : []),
     ...(interruptedPlans ?? []),
-    ...(pendingHandoff?.summary
-      ? [
-          `Pending task context from ${pendingHandoff.from}:\n${pendingHandoff.summary}`,
-        ]
-      : []),
+  ];
+
+  const handoff = pendingHandoff?.summary
+    ? `Pending task context from ${pendingHandoff.from}:\n${pendingHandoff.summary}`
+    : undefined;
+
+  const context = [
+    ...prefix,
+    ...(handoff ? [handoff] : []),
     ...(coordination && !requests ? [coordination.context] : []),
     ...(phaseCommand
       ? [
@@ -376,11 +383,23 @@ export async function nativePrompt({
         ]
       : []),
     ...(command === undefined ? [] : [ranCommand]),
-  ].join('\n\n');
+  ].join(contextSeparator);
+
+  let handoffRange: HandoffRange | undefined;
+
+  if (handoff && pendingHandoff?.balanced) {
+    const start = prefix.reduce(
+      (offset, part) => offset + part.length + contextSeparator.length,
+      0,
+    );
+
+    handoffRange = { start, end: start + handoff.length };
+  }
 
   return {
     prompt,
     context: context || undefined,
+    handoffRange,
     merges: pendingMerges.map(({ id }) => id),
     answers: pendingAnswers.map(({ id }) => id),
     instructionsRevision: instructions.revision,
