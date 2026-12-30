@@ -23,20 +23,20 @@ export const arrived = (
     : branch === base;
 
 /**
- * progress the next attempt keeps: a fresh start would adopt base tracking, a head remote or a head upstream changed
- * since, clean up off the branch after a switch, or take a branch recreated at the merged commit for the original it saw
- * gone.
+ * keep the branch and remote already checked when retrying, including during upstream setup and after a switch.
  */
 export const resumable = ({
   baseTracking,
   remote,
   upstreamChanged,
+  upstreamWritten,
   moved,
   deleted,
 }: MergeCleanup) =>
   !!baseTracking ||
   !!remote ||
   !!upstreamChanged ||
+  !!upstreamWritten ||
   !!moved ||
   deleted?.length === 0;
 

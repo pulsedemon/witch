@@ -1,17 +1,20 @@
-import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { readFile, realpath } from 'node:fs/promises';
-import { promisify } from 'node:util';
 import { errorMessage } from '../../errors.js';
 import { lockedFiles } from '../../persistence/lock.js';
 import type { Coordinator } from '../coordinator.js';
 import { gitIn, lockCheckout, topLevel, unlessExit1 } from './checkout-git.js';
 import type { Git } from './checkout-git.js';
 import { runCommand } from './command.js';
-import { baseTracking, matchesGitHub } from './head-retention.js';
+import {
+  baseTracking,
+  publishedAt,
+  pushesToRequest,
+  soleFetchRemote,
+  unconfiguredRemote,
+} from './head-retention.js';
 import { busy } from './merge-watch.js';
 import type { PullRequest } from './pull-requests.js';
 import { configEnv } from './repository.js';
+import { publishTracking } from './tracking-write.js';
 import type { Repository, RepositoryWatch, Run } from './repository.js';
 
 type Candidate = Repository & { pullRequest: PullRequest };
@@ -35,16 +38,10 @@ const candidate = (status: Repository): status is Candidate => {
   );
 };
 
-/** an empty value is still someone's setting, so the exit status answers, not the text. */
-const configured = (git: Git, key: string) =>
-  unlessExit1(
-    git('config', '--get-all', key).then(() => true),
-    false,
-  );
-
 /**
  * the remote-tracking ref `status`'s branch should take as its upstream: its open pull request's branch at the
- * checked-out commit, on the checkout's only remote. nothing when the branch tracks anything but that pull request's base.
+ * checked-out commit, on the checkout's only remote. the branch qualifies with no upstream settings, or while it tracks
+ * the pull request's base, and with nothing else.
  */
 export async function publishedRef(
   git: Git,
@@ -52,19 +49,13 @@ export async function publishedRef(
 ): Promise<string | undefined> {
   if (!candidate(status)) return;
 
-  const { branch, commit, upstream, pullRequest } = status;
-  // with several remotes, which one the branch follows and pushes to is the user's call
-  const [remote, ...others] = (await git('remote')).split('\n').filter(Boolean);
+  const { branch, upstream, pullRequest } = status;
+  const remote = await soleFetchRemote(git);
 
-  if (!remote || others.length) return;
+  if (!remote) return;
 
   if (upstream === undefined) {
-    if (
-      (await configured(git, `branch.${branch}.remote`)) ||
-      (await configured(git, `branch.${branch}.merge`)) ||
-      !matchesGitHub(await git('remote', 'get-url', '--', remote), pullRequest)
-    )
-      return;
+    if (!(await unconfiguredRemote(git, branch, remote, pullRequest))) return;
   } else if (
     (await baseTracking(git, pullRequest))?.name !== remote ||
     (await unlessExit1(
@@ -80,133 +71,12 @@ export async function publishedRef(
   )
     return;
 
-  // a matching upstream can enable a plain push to every push URL on the remote
-  const destinations = await git(
-    'remote',
-    'get-url',
-    '--push',
-    '--all',
-    '--',
-    remote,
-  );
-
-  if (!destinations.split('\n').every((url) => matchesGitHub(url, pullRequest)))
-    return;
-
-  const ref = `refs/remotes/${remote}/${branch}`;
-
-  // any other mapping can put a different remote branch at this ref
-  const mapped =
-    (await unlessExit1(
-      git('config', '--get-all', `remote.${remote}.fetch`),
-      '',
-    )) === `+refs/heads/*:refs/remotes/${remote}/*`;
-
-  const at = (name: string) =>
-    unlessExit1(
-      git('rev-parse', '--verify', '--quiet', `${name}^{commit}`),
-      '',
-    );
+  if (!(await pushesToRequest(git, remote, pullRequest))) return;
 
   // the snapshot can trail a commit a turn just made, so the branch itself is read too
-  if (
-    mapped &&
-    (await at(`refs/heads/${branch}`)) === commit &&
-    (await unlessExit1(git('symbolic-ref', '-q', ref), '')) === '' &&
-    (await at(ref)) === commit
-  )
-    return ref;
+  if (await publishedAt(git, branch, remote, pullRequest.commit))
+    return `refs/remotes/${remote}/${branch}`;
 }
-
-/** the guard can outlive Witch. only its child owns config.lock, including on first setup. */
-const writeTracking = String.raw`
-const fs = require('node:fs');
-const { createHash } = require('node:crypto');
-const exec = require('node:util').promisify(require('node:child_process').execFile);
-const [logical, target, digest, branch, remote, base, settings, commit] = process.argv.slice(1);
-const lock = target + '.lock';
-const remoteKey = 'branch.' + branch + '.remote';
-const mergeKey = 'branch.' + branch + '.merge';
-let stopped = false;
-for (const signal of ['SIGTERM', 'SIGHUP', 'SIGINT'])
-  process.on(signal, () => { stopped = true; });
-process.stderr.on('error', () => {});
-
-async function config(...args) {
-  if (stopped) throw new Error('stopped');
-  const { stdout } = await exec('git', ['config', ...args], { encoding: 'buffer' });
-  return stdout.toString('latin1');
-}
-
-const bytes = value => Buffer.from(value).toString('latin1');
-const entries = async file => (await config(
-  ...(file ? ['--file', file, '--no-includes'] : ['--includes']), '--null', '--list',
-)).split('\0');
-const other = (list, key, expected) => {
-  const prefix = bytes(key) + '\n';
-  const matches = list.filter(item => item === bytes(key) || item.startsWith(prefix));
-  if (expected === undefined ? matches.length !== 0 :
-      matches.length !== 1 || matches[0] !== prefix + bytes(expected)) return;
-  return list.filter(item => !matches.includes(item));
-};
-function unchanged(list) {
-  return other(list, remoteKey, base ? remote : undefined) &&
-    other(list, mergeKey, base || undefined);
-}
-
-async function stillPublished() {
-  const local = 'refs/heads/' + branch;
-  const tracking = 'refs/remotes/' + remote + '/' + branch;
-  const { stdout } = await exec('git', [
-    'for-each-ref', '--sort=refname', '--format=%(HEAD)%(refname)%00%(objectname)%00%(symref)', local, tracking,
-  ]);
-  const direct = '\0' + commit + '\0\n';
-  return stdout === '*' + local + direct + ' ' + tracking + direct;
-}
-
-async function update() {
-  const fd = fs.openSync(lock, 'wx', 0o600);
-  let published = false;
-  try {
-    fs.closeSync(fd);
-    if (fs.realpathSync(logical) !== target) return;
-    const original = fs.readFileSync(target);
-    const effective = await entries();
-    if (createHash('sha256').update(original).digest('hex') !== digest ||
-        createHash('sha256').update(effective.join('\0'), 'latin1').digest('hex') !== settings ||
-        !unchanged(effective)) return;
-
-    const next = 'refs/heads/' + branch;
-    const before = await entries(target);
-    fs.writeFileSync(lock, original);
-    // a final backslash can consume the first newline.
-    fs.appendFileSync(lock, '\n\n');
-    if (!base) await config('--file', lock, remoteKey, remote);
-    await config('--file', lock, mergeKey, next);
-    const after = await entries(lock);
-    const preserved = (list, merge, origin) => {
-      const rest = other(list, mergeKey, merge);
-      return rest && (base ? rest : other(rest, remoteKey, origin));
-    };
-    const expected = preserved(before, base || undefined);
-    const actual = preserved(after, next, remote);
-    if (!expected || !actual || expected.join('\0') !== actual.join('\0'))
-      throw new Error('Git changed unrelated settings');
-    if (!(await stillPublished()) || (await entries()).join('\0') !== effective.join('\0') ||
-        stopped || fs.realpathSync(logical) !== target ||
-        !fs.readFileSync(target).equals(original)) return;
-    fs.chmodSync(lock, fs.statSync(target).mode & 0o777);
-    fs.renameSync(lock, target);
-    published = true;
-  } finally {
-    if (!published) fs.unlinkSync(lock);
-  }
-}
-update().catch(error => {
-  process.stderr.write(error.code === 'EEXIST' ? 'Git config is locked' : 'Could not update Git config');
-  process.exitCode = 1;
-});
-`;
 
 /**
  * makes the checked-out branch of an open pull request track its own remote branch, since a push by commit ID records
@@ -271,88 +141,40 @@ export function watchUpstream(
       // first: a native run that starts in this phase has no clean memory baseline, so the writer lock has to refuse its tools
       if (!(await lock.write())) return {};
 
-      const config = await live(
-        'rev-parse',
-        '--path-format=absolute',
-        '--git-path',
-        'config',
-      );
-
-      const target = await realpath(config);
-
-      const digest = createHash('sha256')
-        .update(await readFile(target))
-        .digest('hex');
-
-      // config.lock covers only the local file. include the settings Git reads from elsewhere in the worker's check.
-      const { stdout } = await promisify(execFile)(
-        'git',
-        ['config', '--includes', '--null', '--list'],
-        { cwd, env, signal: checking, timeout: 60_000, encoding: 'buffer' },
-      );
-
-      const settings = createHash('sha256').update(stdout).digest('hex');
-
-      if ((await publishedRef(live, status)) !== ref) return {};
-
-      // one read checks the current branch, its tip and its effective upstream even before the watch catches up
-      const head = await live(
-        'for-each-ref',
-        '--format=%(HEAD) %(objectname) %(upstream:short)',
-        `refs/heads/${status.branch}`,
-      );
-
-      if (
-        head !== `* ${status.commit} ${status.upstream ?? ''}` ||
-        checking.aborted ||
-        repository.snapshot !== status
-      )
-        return {};
-
       const remote = ref.slice('refs/remotes/'.length, -branch.length - 1);
 
-      const workerEnv = {
-        ...env,
-        GIT_TERMINAL_PROMPT: '0',
-      } as NodeJS.ProcessEnv;
-
-      delete workerEnv.NODE_OPTIONS;
-
-      await run(
-        process.execPath,
-        [
-          '-e',
-          writeTracking,
-          '--',
-          config,
-          target,
-          digest,
+      const published = await publishTracking({
+        git: live,
+        env,
+        run,
+        lock,
+        signal: checking,
+        release: closing,
+        write: {
           branch,
           remote,
-          status.upstream ? `refs/heads/${base}` : '',
-          settings,
-          current.commit,
-        ],
-        {
-          cwd,
-          env: workerEnv,
-          timeout: 60_000,
-          killSignal: 'SIGTERM',
-          locks: lock.handles(),
-          release: closing,
+          base: status.upstream ? `refs/heads/${base}` : '',
+          commit: current.commit,
         },
-      ).catch((error: unknown) => {
-        // runCommand includes the inline program in its error.
-        if (
-          error instanceof Error &&
-          'stderr' in error &&
-          typeof error.stderr === 'string' &&
-          error.stderr
-        )
-          throw new Error(error.stderr, { cause: error });
+        verify: async () => {
+          if ((await publishedRef(live, status)) !== ref) return false;
 
-        throw error;
+          // one read checks the current branch, its tip and its effective upstream even before the watch catches up
+          const head = await live(
+            'for-each-ref',
+            '--format=%(HEAD) %(objectname) %(upstream:short)',
+            `refs/heads/${status.branch}`,
+          );
+
+          return !(
+            head !== `* ${status.commit} ${status.upstream ?? ''}` ||
+            checking.aborted ||
+            repository.snapshot !== status
+          );
+        },
       });
+
+      if (published !== 'published') return {};
 
       const effective = await open(
         cwd,

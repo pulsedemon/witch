@@ -2,10 +2,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { errorMessage } from '../../errors.js';
 import {
   branchExists,
+  branchLogArgs,
+  branchLogDigest,
   branchTarget,
   branchTip,
   hasBranchConfig,
   headGit,
+  refExists,
 } from './branch-refs.js';
 import {
   changed,
@@ -115,8 +118,11 @@ export interface HeadBinding extends BaseTracking {
 }
 
 /** the branch's `branch.<name>.merge` values, one per line, or '' when it has none. */
-const mergesOf = (git: Git, branch: string) =>
-  unlessExit1(git('config', '--get-all', `branch.${branch}.merge`), '');
+export const mergesOf = (git: Git, branch: string) =>
+  unlessExit1(
+    headGit(git, branch)('config', '--get-all', `branch.${branch}.merge`),
+    '',
+  );
 
 /** a head's `HeadBinding`, or nothing when no tracking ref was read, since a later read then has nothing to match. */
 export async function bindHead(
@@ -233,6 +239,114 @@ export async function baseTracking(
   const remote = await branchRemote(head, branch);
 
   if (remote && matchesGitHub(remote.url, request)) return remote;
+}
+
+/** with several remotes, which one the branch follows is the user's call, and another fetch mapping can put a different branch at the expected remote-tracking ref. */
+export async function soleFetchRemote(git: Git): Promise<string | undefined> {
+  const [remote, ...others] = (await git('remote')).split('\n');
+
+  if (!remote || others.length) return;
+
+  const mapping = await unlessExit1(
+    git('config', '--get-all', `remote.${remote}.fetch`),
+    '',
+  );
+
+  if (mapping === `+refs/heads/*:refs/remotes/${remote}/*`) return remote;
+}
+
+/** an empty value is still someone's setting, so the exit status answers, not the text. */
+const configured = (git: Git, key: string) =>
+  unlessExit1(
+    git('config', '--get-all', key).then(() => true),
+    false,
+  );
+
+/** whether `branch` has no upstream keys and `remote` fetches from the pull request's repository. */
+export async function unconfiguredRemote(
+  git: Git,
+  branch: string,
+  remote: string,
+  request: PullRequest,
+): Promise<boolean> {
+  const head = headGit(git, branch);
+
+  return (
+    !(await configured(head, `branch.${branch}.remote`)) &&
+    !(await configured(head, `branch.${branch}.merge`)) &&
+    matchesGitHub(await git('remote', 'get-url', '--', remote), request)
+  );
+}
+
+/** a matching upstream can enable a plain push to every push URL on the remote. */
+export async function pushesToRequest(
+  git: Git,
+  remote: string,
+  request: PullRequest,
+): Promise<boolean> {
+  const destinations = await git(
+    'remote',
+    'get-url',
+    '--push',
+    '--all',
+    '--',
+    remote,
+  );
+
+  return destinations.split('\n').every((url) => matchesGitHub(url, request));
+}
+
+/**
+ * whether the branch is at `commit` and its remote-tracking ref is a direct ref there. a merged pull request's remote
+ * head can already be deleted, so cleanup accepts the ref absent.
+ */
+export async function publishedAt(
+  git: Git,
+  branch: string,
+  remote: string,
+  commit: string,
+  absent = false,
+): Promise<boolean> {
+  git = headGit(git, branch);
+  const local = `refs/heads/${branch}`;
+  const ref = `refs/remotes/${remote}/${branch}`;
+
+  if (!absent) {
+    const at = (name: string) =>
+      unlessExit1(
+        git('rev-parse', '--verify', '--quiet', `${name}^{commit}`),
+        '',
+      );
+
+    const tip = await at(ref);
+
+    return (
+      (await at(local)) === commit &&
+      (await unlessExit1(git('symbolic-ref', '-q', ref), '')) === '' &&
+      tip === commit
+    );
+  }
+
+  const rows = (
+    await git(
+      'for-each-ref',
+      '--format=%(refname)%00%(objectname)%00%(symref)',
+      local,
+      ref,
+    )
+  )
+    .split('\n')
+    .map((row) => row.split('\0'));
+
+  const direct = (row: string[]) => row[1] === commit && row[2] === '';
+
+  if (!rows.some((row) => row[0] === local && direct(row))) return false;
+
+  const tracking = rows.find((row) => row[0] === ref);
+
+  if (tracking) return direct(tracking);
+
+  return !(await refExists(git, ref));
 }
 
 export function checkoutMove(base: string, progress?: MergeCleanup): string {
@@ -367,6 +481,42 @@ export function sameRemote(
   return current?.name === binding.name && current.url === binding.url;
 }
 
+/** the first URL after the last empty entry, which Git reads as a reset. */
+export async function registeredRemote(git: Git, name: string) {
+  const url = await git('remote', 'get-url', '--', name);
+
+  const entries = (
+    await unlessExit1(
+      git('config', '--get-all', '--null', `remote.${name}.url`),
+      '',
+    )
+  ).split('\0');
+
+  entries.pop();
+
+  return { name, url, configured: entries[entries.lastIndexOf('') + 1] ?? '' };
+}
+
+export async function matchesRegisteredHead(
+  git: Git,
+  branch: string,
+  binding: NonNullable<MergeCleanup['upstreamWritten']>,
+) {
+  const remote = await registeredRemote(git, binding.name).catch(
+    (error: unknown) => {
+      if (git.signal?.aborted || (error as { code?: unknown }).code !== 2)
+        throw error;
+    },
+  );
+
+  return (
+    !!remote &&
+    sameRemote(remote, binding) &&
+    remote.configured === binding.configured &&
+    branchLogDigest(await git(...branchLogArgs(branch))) === binding.reflog
+  );
+}
+
 export async function keepsBaseTracking(
   git: Git,
   request: PullRequest,
@@ -407,7 +557,7 @@ async function trackingChanged(
 export async function deletePullRequestBranch(
   git: Git,
   request: PullRequest,
-  { baseTracking: binding, retained, tracked }: MergeCleanup,
+  { baseTracking: binding, retained, tracked, upstreamWritten }: MergeCleanup,
   prepared?: () => void,
 ): Promise<string | undefined> {
   const { branch, commit } = request;
@@ -433,7 +583,22 @@ export async function deletePullRequestBranch(
 
   if (!tracked) return remoteChanged;
 
-  const approve = () => trackingChanged(headGit(git, branch), branch, tracked);
+  const approve = async () => {
+    const changed = await trackingChanged(
+      headGit(git, branch),
+      branch,
+      tracked,
+    );
+
+    if (changed) return changed;
+
+    if (
+      upstreamWritten &&
+      !(await matchesRegisteredHead(git, branch, upstreamWritten))
+    )
+      return 'its branch or remote changed';
+  };
+
   const restored = `fatal: prepare: cannot lock ref '${tracked.upstream}': reference already exists`;
   let locked = false;
 

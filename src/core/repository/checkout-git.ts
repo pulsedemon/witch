@@ -34,6 +34,7 @@ import { checkoutFiles } from './checkout-recovery.js';
 import type { BaseTracking } from './head-retention.js';
 import { holdIndex } from './lock-guard.js';
 import { runCommand } from './command.js';
+import { fetchPinnedBase } from './pinned-fetch.js';
 import { transactRefs } from './ref-transaction.js';
 
 /** a password prompt would draw over the TUI, and nothing could answer it. */
@@ -207,27 +208,9 @@ export async function fastForward(
   let target: string;
 
   if (fetched) target = fetched.target;
-  else if (typeof from === 'object') {
-    const verify = async () => {
-      if ((await git('remote', 'get-url', '--', from.name)) !== from.url)
-        throw new Error('the head remote changed during cleanup');
-    };
-
-    // a custom refspec can map another branch to origin/main. use this fetch's result.
-    const args = ['--porcelain', '--no-tags', '--no-prune', '--refmap=', '--'];
-    const ref = `refs/heads/${base}`;
-    await verify();
-    const request = remoteGit(git, 'fetch', ...args, from.url, ref);
-
-    // the command error can include credentials from the URL
-    const row = await request.catch(() => {
-      throw git.signal?.reason ?? new Error(`could not fetch ${ref}`);
-    });
-
-    await verify();
-    target = /^\* 0+ ([a-f0-9]+) FETCH_HEAD$/.exec(row)?.[1] ?? '';
-    checkObjectId(target);
-  } else if (from) target = await fetchBranch(git, from, base);
+  else if (typeof from === 'object')
+    target = await fetchPinnedBase(git, from, base);
+  else if (from) target = await fetchBranch(git, from, base);
   else {
     await fetchRemote(git);
     target = await commitAt(git, `${base}@{upstream}^{commit}`);
