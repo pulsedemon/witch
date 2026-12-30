@@ -102,8 +102,13 @@ export function reviewHold(
   const reading =
     'While /review runs, this turn can read, answer, and edit memory. Edits outside memory and every shell command are refused until it ends. Use mcp__witch_review_issues__issue for its supported actions. Defer other commands and edits until the review ends.';
 
-  const foreground = ({ names }: ReviewHold) =>
-    `Run this command in the foreground. A /review reads ${names.join(', ')} again when this turn ends, and a command still running then could change them.`;
+  const backgroundRefusal = (hold: ReviewHold) => {
+    const launches = familiarPrefix
+      ? `${planReviewForm(hold)} Defer other familiars until /review ends.`
+      : 'Defer all familiars until /review ends.';
+
+    return `${launches} Run ordinary commands in the foreground. The review reads ${hold.names.join(', ')} again when this turn ends, and a command still running then could change them.`;
+  };
 
   const refusal = async (
     name: string,
@@ -163,7 +168,7 @@ export function reviewHold(
 
     if (hold.prompt) return reading;
 
-    if (name === 'Monitor') return foreground(hold);
+    if (name === 'Monitor') return backgroundRefusal(hold);
 
     if (!background.safeParse(input).success) return undefined;
 
@@ -172,11 +177,7 @@ export function reviewHold(
 
     if (launchesPlanReview(command, familiarPrefix)) return undefined;
 
-    return familiarPrefix &&
-      command.includes(familiarPrefix) &&
-      command.includes('--review-plan')
-      ? planReviewForm(hold)
-      : foreground(hold);
+    return backgroundRefusal(hold);
   };
 
   const deny = (

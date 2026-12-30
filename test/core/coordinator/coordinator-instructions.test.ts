@@ -13,7 +13,10 @@ import {
   typedSend,
 } from '../../fixtures/claude-adapter.js';
 import { unreportedContextCatalog } from '../../fixtures/codex-adapter.js';
-import { coordinationFixture } from '../../fixtures/coordination.js';
+import {
+  coordinationFixture,
+  unitCoordinationFixture,
+} from '../../fixtures/coordination.js';
 import {
   answerTurns,
   ask,
@@ -131,6 +134,23 @@ for (const runtime of ['codex', 'claude'] as const) {
       /For a lean Claude review or investigation, omit explicit MCP configuration and agent definitions that supply MCP servers/,
     );
 
+    const delegationRule = context
+      .split('\n\n')
+      .find((paragraph) =>
+        paragraph.startsWith('Decide for each implementation task'),
+      );
+
+    assert.ok(delegationRule, context);
+
+    for (const part of [
+      'whether to keep it in this conversation or hand it to a familiar',
+      "Weigh the context that the task's reading, edits and test output would add to this conversation",
+      'against the detail a brief and a report drop',
+      "This applies in a turn Witch starts on its own too, such as a /review's continuation turn or a repair",
+      "Keep a /review correction turn's edits in this conversation",
+    ])
+      assert.ok(delegationRule.includes(part), part);
+
     assert.match(context, /# Global memory\n/);
     assert.match(context, /\(No saved essentials\.\)/);
     await coordinator.send(prompt);
@@ -141,6 +161,15 @@ for (const runtime of ['codex', 'claude'] as const) {
     );
   });
 }
+
+test('a session that cannot launch familiars is not told to hand implementation to one', async (t) => {
+  const f = await unitCoordinationFixture(t.onTestFinished);
+  const { coordinator, a } = await f.start('A');
+  await coordinator.send('turn text');
+  const context = a.inputs.at(-1)!.context!;
+  assert.match(context, /Control command:/);
+  assert.doesNotMatch(context, /hand it to a familiar/);
+});
 
 test('compaction restores the correction report access rule in the running turn', async () => {
   const { a, coordinator } = await unitFixture();
