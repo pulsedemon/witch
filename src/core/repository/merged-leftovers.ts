@@ -1,4 +1,5 @@
-import { basename } from 'node:path';
+import { realpath } from 'node:fs/promises';
+import { basename, resolve } from 'node:path';
 import { errorMessage } from '../../errors.js';
 import { holdBranchAbsence } from './branch-hold.js';
 import { branchConfig, headGit } from './branch-refs.js';
@@ -18,6 +19,53 @@ export const list = (items: string[]) =>
   items.length > 1
     ? `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`
     : items[0]!;
+
+const named = (paths: string[]) =>
+  `${paths.length > 1 ? 'plans' : 'plan'} ${list(paths.map((path) => basename(path)))}`;
+
+function configEntries(section: string): string[] {
+  const fields = section.split('\0');
+  const entries: string[] = [];
+
+  for (let i = 0; i + 1 < fields.length; i += 2)
+    entries.push(`${fields[i]}\0${fields[i + 1]}`);
+
+  return entries;
+}
+
+function hasNewConfig(section: string, baseline: string): boolean {
+  const expected = configEntries(baseline);
+  let next = 0;
+
+  return configEntries(section).some((entry) => {
+    const index = expected.indexOf(entry, next);
+    next = index + 1;
+
+    return index < 0;
+  });
+}
+
+async function survivingConfig(git: Git, section: string): Promise<string> {
+  const local = await realpath(
+    resolve(git.cwd, await git('rev-parse', '--git-path', 'config')),
+  );
+
+  const survivors: string[] = [];
+
+  for (const entry of configEntries(section)) {
+    const origin = entry.slice(0, entry.indexOf('\0'));
+
+    if (
+      origin.startsWith('file:') &&
+      (await realpath(resolve(git.cwd, origin.slice(5)))) === local
+    )
+      continue;
+
+    survivors.push(entry + '\0');
+  }
+
+  return survivors.join('');
+}
 
 /** cancellation identity keeps interrupted cleanup resumable. */
 export const failing =
@@ -47,7 +95,7 @@ export async function removeLeftovers(
 
   const unread = `${did}, but could not read its config`;
 
-  const before = await branchConfig(git, branch).catch(
+  const before = await branchConfig(git, branch, true).catch(
     failing(unread, git.signal),
   );
 
@@ -71,7 +119,21 @@ export async function removeLeftovers(
     if (await branchHeld(headGit(held, branch), branch).catch(unlisted))
       return heldBranch(pullRequest, progress);
 
-    const section = await branchConfig(held, branch).catch(stopped);
+    const section = await branchConfig(held, branch, true).catch(stopped);
+
+    if (
+      progress.unset === '' &&
+      hasNewConfig(section, progress.configAfterUnset ?? '')
+    ) {
+      const removed = progress.plans?.removed ?? [];
+
+      return {
+        text: removed.length
+          ? `${did}; removed ${named(removed)}, but its config was replaced, so its config and remaining plans stayed.`
+          : `${did}, but its config was replaced, so its config and plans stayed.`,
+        cleaned: false as const,
+      };
+    }
 
     // config Git doesn't lock can still change after this read
     if (section !== before)
@@ -79,6 +141,11 @@ export async function removeLeftovers(
         text: `${did}, but its config changed, so its config and plans stayed.`,
         cleaned: false as const,
       };
+
+    if (progress.unset === undefined)
+      progress.configAfterUnset = section
+        ? await survivingConfig(held, section).catch(stopped)
+        : '';
 
     return removeConfigAndPlans(held, branch, progress, did, section !== '');
   };
@@ -144,9 +211,6 @@ async function removeConfigAndPlans(
       signal,
     ),
   );
-
-  const named = (paths: string[]) =>
-    `${paths.length > 1 ? 'plans' : 'plan'} ${list(paths.map((path) => basename(path)))}`;
 
   return {
     plans: removed.length ? named(removed) : '',
