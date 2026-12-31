@@ -126,6 +126,7 @@ export interface MergeCleanup {
   left?: 'base' | 'elsewhere';
   /** the base's commit before a cleanup off the merged branch first fast-forwarded it. */
   baseHead?: string;
+  /** why the last attempt deferred, for the watch's notice. */
   deferred?: string;
 }
 
@@ -970,8 +971,7 @@ async function leaveBranch(
   )
     await fetchRemote(git, upstreamRemote).catch(stopped);
 
-  // a remote-tracking ref can hold another branch under a custom refspec. a failure waits for the keep-branch check,
-  // since a kept branch whose stacked base was deleted still says why it stays
+  // a remote-tracking ref can hold another branch under a custom refspec. a failure waits for the keep-branch check, which still says why a kept branch stays
   const fetchBase = () =>
     progress.upstreamWritten
       ? fetchPinnedBase(git, progress.upstreamWritten, base)
