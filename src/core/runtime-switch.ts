@@ -25,7 +25,11 @@ import {
   type WorkerContinuation,
   type PreparedSummary,
 } from './handoff.js';
-import { ChoiceRecord, waitForWork } from './runtime/choice-record.js';
+import {
+  ChoiceRecord,
+  type RouteWake,
+  waitForWork,
+} from './runtime/choice-record.js';
 import { lateReading, waited } from './late-reading.js';
 import { alone } from './queue.js';
 import {
@@ -777,7 +781,7 @@ export class RuntimeSwitch {
     draining: Promise<void> | undefined,
     ready: () => boolean,
     unchanged: () => boolean,
-    interrupt?: () => boolean,
+    interrupt?: RouteWake,
   ): Promise<boolean> {
     const host = this.host;
     const record = pending && this.choices.get(pending);

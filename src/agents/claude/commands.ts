@@ -272,6 +272,11 @@ export class ClaudeCommands {
           entry.background &&
           entry.status === 'running'
         ) {
+          const familiars = admitted(entry.familiars);
+
+          for (const familiar of familiars)
+            if (!familiar.planReview) familiar.owner?.awaitingFailedExit?.();
+
           if (!entry.exitWait) this.awaitExit(entry, true);
           else {
             entry.exitWait.failed = true;
@@ -279,7 +284,7 @@ export class ClaudeCommands {
           }
 
           // a plan review fails now so a later wrapper report keeps the failure; other familiars stay listed until the exit
-          for (const familiar of admitted(entry.familiars))
+          for (const familiar of familiars)
             if (familiar.planReview) familiar.end('failed', reportedFailure);
             else familiar.endInteraction();
 
@@ -369,9 +374,14 @@ export class ClaudeCommands {
       const shown = previous.background;
       previous.toolUse ??= input.toolUse;
       previous.background ||= input.background;
-
       // a listing can precede the start that names the command's tool call, which is what makes it a carrier
-      if (!shown || carried !== this.carries(previous)) this.publish(previous);
+      const confirmed = !carried && this.carries(previous);
+
+      if (!shown || confirmed) this.publish(previous);
+
+      if (confirmed && !ended(previous))
+        for (const familiar of admitted(previous.familiars))
+          familiar.owner?.carrierRegistered?.(previous.toolUse);
 
       return previous;
     }
