@@ -241,8 +241,10 @@ export class UpstreamObservations {
     return true;
   }
 
-  failure(identity: string): string | undefined {
-    return this.pending.get(identity)?.failure;
+  failure(request?: PullRequest): string | undefined {
+    const identity = request && pullRequestIdentity(request);
+
+    return identity ? this.pending.get(identity)?.failure : undefined;
   }
 
   close(): void {

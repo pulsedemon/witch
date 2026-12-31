@@ -249,6 +249,9 @@ export type Run = (
     env?: NodeJS.ProcessEnv;
     signal?: AbortSignal;
     maxBuffer?: number;
+    stdoutEncoding?: BufferEncoding;
+    /** let an unguarded command clean up before stopping its process group with SIGKILL. */
+    killGraceMs?: number;
     /** what stops the command on abort, timeout or overflow; SIGKILL unless given. */
     killSignal?: NodeJS.Signals;
     /**
@@ -770,11 +773,10 @@ export class RepositoryWatch {
 
         await settle();
 
-        if (value && !moved()) {
-          const recording = this.upstream.record(value, ordinal, this.snapshot);
-
-          if (recording) await recording.then(settle);
-        }
+        if (value && !moved())
+          await this.upstream
+            .record(value, ordinal, this.snapshot)
+            ?.then(settle);
 
         read = value;
 
@@ -1455,13 +1457,10 @@ export class RepositoryWatch {
 
     if (repository) {
       repository = { ...repository };
-      delete repository.upstreamObservationFailure;
+      const unrecorded = this.upstream.failure(repository.pullRequest);
 
-      const identity =
-        repository.pullRequest && pullRequestIdentity(repository.pullRequest);
-
-      if (identity)
-        repository.upstreamObservationFailure = this.upstream.failure(identity);
+      if (unrecorded) repository.upstreamObservationFailure = unrecorded;
+      else delete repository.upstreamObservationFailure;
 
       if (this.conflict?.branch === repository.branch)
         repository.conflict = this.conflict.conflict;
