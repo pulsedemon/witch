@@ -67,6 +67,8 @@ export interface PreparedSummary {
   fallback: boolean;
   summaryRows?: string[];
   idle?: boolean;
+  /** the summary is real and the transcript was appended to it. */
+  supplemental?: boolean;
 }
 
 interface HandoffOptions {
@@ -438,6 +440,8 @@ export async function handoff(
       else throw new Error(result.error ?? 'Handoff was interrupted');
     }
 
+    // a source run that finished while connect waited is missing from the summary
+    let supplemental = prepared?.supplemental ?? false;
     let preview: { items: readonly DisplayItem[]; text: string } | undefined;
 
     const transcript = (
@@ -457,6 +461,9 @@ export async function handoff(
         budget,
         positions,
         balancing,
+        false,
+        undefined,
+        supplemental,
       );
 
       preview = { items, text };
@@ -494,17 +501,63 @@ export async function handoff(
       ...(replaced?.activated && { previous: replaced }),
     };
 
+    // rows as the summary saw them, so output that lands during the save or later is told apart by id and text
+    const rowKey = (item: DisplayItem) =>
+      `${item.id}\0${item.text}\0${item.done}`;
+
+    const known = new Set(host.snapshot().items.map(rowKey));
+    const savedSummary = pending.summary;
     conversation.handoff = pending;
     await host.save();
 
     if (host.cancelled()) throw new Error('Handoff was interrupted');
 
+    const late = () =>
+      !balancing &&
+      host
+        .snapshot()
+        .items.some(
+          (item) => item.kind !== 'notice' && !known.has(rowKey(item)),
+        );
+
     const session = await host.connect(selection, canConnect, () => ({
       summary: pending.summary,
       idle: workers?.continuation === 'idle' || !!stops?.(),
-      fallback,
+      fallback: fallback || (!phase && late()),
+      ...((supplemental ||
+        (!fallback && !phase && late() && !!pending.summary)) && {
+        supplemental: true,
+      }),
       ...(summaryRows && { summaryRows }),
     }));
+
+    if (session && late()) {
+      if (phase) {
+        // text disconnect appended, such as interrupted familiars, stays after the rebuilt transcript
+        const added = pending.summary.startsWith(savedSummary)
+          ? pending.summary.slice(savedSummary.length)
+          : '';
+
+        const rebuilt = transcriptContext(
+          host.snapshot().items.slice(contextStart(host.snapshot().items)),
+          transcriptLimit - added.length,
+          undefined,
+          balancing,
+          true,
+          origin,
+        );
+
+        if (!rebuilt)
+          throw new Refusal(
+            'The phase handoff cannot retain the task directions and approvals.',
+          );
+
+        pending.summary = rebuilt + added;
+      } else if (!fallback) {
+        fallback = true;
+        supplemental = !!pending.summary;
+      }
+    }
 
     if (!session) {
       if (replaced) conversation.handoff = replaced;
@@ -861,6 +914,7 @@ export function transcriptContext(
   balancing?: HandoffOptions['balancing'],
   phase = false,
   origin?: string,
+  supplemental = false,
 ): string {
   const rows = items
     .toReversed()
@@ -1280,7 +1334,9 @@ export function transcriptContext(
   return [
     balancing
       ? `Witch moved this turn for capacity and rebuilt context from the conversation transcript.${omitted}`
-      : `The previous runtime could not summarize, so Witch rebuilt this from the conversation transcript.${omitted}`,
+      : supplemental
+        ? `Witch appended the conversation transcript after this summary.${omitted}`
+        : `The previous runtime could not summarize, so Witch rebuilt this from the conversation transcript.${omitted}`,
     ...[...kept]
       .sort(([left], [right]) => right - left)
       .map(([, text]) => text),
