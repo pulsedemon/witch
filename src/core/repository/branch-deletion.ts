@@ -351,7 +351,21 @@ async function sharedReflog(
         ),
       );
 
-      return !!mine && !!theirs && !mine.equals(theirs);
+      if (!mine || !theirs || mine.equals(theirs)) return false;
+
+      const minePath = mine.toString('latin1');
+      const theirPath = theirs.toString('latin1');
+
+      if (basename(minePath) !== basename(theirPath)) return true;
+
+      // a parent link can be retargeted while its cached identity still matches.
+      const [here, there] = await Promise.all(
+        [minePath, theirPath].map((resolved) =>
+          identity(Buffer.from(dirname(resolved), 'latin1')),
+        ),
+      );
+
+      return here !== undefined && there !== undefined && here !== there;
     }
 
     // keep the probe prefix shorter than logs/refs/heads/ when the log shares Git's volume.
