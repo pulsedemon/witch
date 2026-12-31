@@ -55,7 +55,7 @@ import type { TypedOptions } from './review/review-admission.js';
 import { FileReviews } from './review/file-reviews.js';
 import { Reviewers } from './review/reviewers.js';
 import { FamiliarLaunches } from './familiar-launches.js';
-import { interruptOnWork, routeChoice } from './runtime/choice-record.js';
+import { routeChoice, type RouteWake } from './runtime/choice-record.js';
 import { ModelCatalog, type ModelSelection } from './runtime/models.js';
 import { AccountUsage } from './runtime/usage.js';
 import type { Conflict } from './repository/repository.js';
@@ -759,7 +759,7 @@ export class Coordinator {
 
     const interrupt = () =>
       !this.pendingStops.size &&
-      !owned.registering &&
+      !owned.switchWaiting &&
       link.canInterrupt() &&
       (reviews.busy ||
         delivery.pausedReport ||
@@ -769,11 +769,9 @@ export class Coordinator {
           : this.snapshot.phase === 'running' && this.turns.turnOpen));
 
     if (cross || !link.takesModel(model) || busy) {
-      const wake = cross ? interrupt : undefined;
-
       return routeChoice(
-        wake,
-        () => this.released(model, wake),
+        cross ? interrupt : undefined,
+        (work) => this.released(model, work),
         () =>
           !!this.task ||
           (this.snapshot.phase === 'idle' && !link.modelReady(model)),
@@ -797,6 +795,7 @@ export class Coordinator {
                 ),
           );
         },
+        { link, subscribe: this.subscribe, hasTask: () => !!this.task },
       );
     }
 
@@ -814,10 +813,12 @@ export class Coordinator {
   }
 
   /** only a choice made during a stop or without a task can wake to interrupt at native idle. */
-  private released(pending?: ModelSelection, wake?: () => boolean) {
+  private released(pending?: ModelSelection, work?: RouteWake) {
     const { operations: ops, stops, pendingStops } = this;
     const idleWait = pendingStops.size > 0 || !this.task;
-    const idle = () => idleWait && this.snapshot.phase === 'idle' && !!wake?.();
+
+    const idle = () =>
+      idleWait && this.snapshot.phase === 'idle' && !!work?.wake();
 
     return this.runtimes.released(
       pending,
@@ -826,7 +827,7 @@ export class Coordinator {
       this.delivery.drained,
       () => !pending || this.link.modelReady(pending) || idle(),
       () => this.operations === ops && this.stops === stops && !this.halted(),
-      wake && interruptOnWork(this.link, wake),
+      work,
     );
   }
 

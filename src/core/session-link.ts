@@ -627,6 +627,9 @@ export class SessionLink {
 
     if (selection.agent !== state.conversation?.agent)
       return (
+        (!session ||
+          session.closed ||
+          !this.ownedFamiliars.awaitingCarrierExit) &&
         this.canInterrupt(this.keepsFamiliar) &&
         !agentWorking(state.phase) &&
         !state.nativeRunning
@@ -1334,6 +1337,8 @@ export class SessionLink {
 
       if (!this.switching?.receive(event.command) && this.live(agent))
         host.output.background(event, conversation.cwd);
+    } else if (event.type === 'workflow-started') {
+      if (currentConnection && this.live(agent)) host.publish({});
     } else if (event.type === 'running') {
       const live = this.live(agent);
 
