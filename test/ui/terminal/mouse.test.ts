@@ -661,13 +661,16 @@ function queries() {
   };
 }
 
-test('a delayed paste terminator delivers one paste and lets the next cursor reply place the frame', async () => {
+/** shows Ink with a paste handler and a measurement outstanding. `steps` run inside act, with timers faked. */
+async function pasteProbe(steps: (write: (data: string) => void) => unknown[]) {
   const pastes: string[] = [];
   const rows: number[] = [];
+  const pointers: Pointer[] = [];
 
   function Probe() {
     const { stdin } = useStdin();
     usePaste((text) => pastes.push(text));
+    usePointer((action) => pointers.push(action));
 
     useEffect(() => {
       (stdin as unknown as MouseInput).locate(() => (row) => rows.push(row));
@@ -680,22 +683,13 @@ test('a delayed paste terminator delivers one paste and lets the next cursor rep
   const ui = await act(async () => show(createElement(Probe)));
 
   try {
-    const text = 'draft\u001b[99;1R';
+    const write = (data: string) => ui.stdin.write(data);
 
     await act(async () => {
-      ui.stdin.write(`\u001b[200~${text}\u001b[201`);
-      vi.advanceTimersByTime(50);
+      steps(write);
     });
 
-    assert.deepEqual(pastes, []);
-    assert.deepEqual(rows, []);
-
-    await act(async () => {
-      ui.stdin.write('~\u001b[7;1R');
-    });
-
-    assert.deepEqual(pastes, [text]);
-    assert.deepEqual(rows, [6]);
+    return { pastes, rows, pointers };
   } finally {
     await act(async () => {
       ui.unmount();
@@ -703,6 +697,57 @@ test('a delayed paste terminator delivers one paste and lets the next cursor rep
 
     vi.useRealTimers();
   }
+}
+
+test('a delayed paste terminator delivers one paste and lets the next cursor reply place the frame', async () => {
+  const text = 'draft\u001b[99;1R\u001b[<0;4;7M';
+
+  const held = await pasteProbe((write) => [
+    write('\u001b[200~draft\u001b[99;1R\u001b['),
+    vi.advanceTimersByTime(25),
+    write('<0;4;7M\u001b[201'),
+    vi.advanceTimersByTime(50),
+  ]);
+
+  assert.deepEqual(held.pastes, []);
+  assert.deepEqual(held.rows, []);
+
+  const done = await pasteProbe((write) => [
+    write('\u001b[200~draft\u001b[99;1R\u001b['),
+    vi.advanceTimersByTime(25),
+    write('<0;4;7M\u001b[201'),
+    vi.advanceTimersByTime(50),
+    write('~\u001b[7;1R'),
+  ]);
+
+  assert.deepEqual(done.pastes, [text]);
+  assert.deepEqual(done.rows, [6]);
+  assert.deepEqual(done.pointers, []);
+});
+
+test('mouse and cursor reports inside one paste chunk reach Ink as pasted text', async () => {
+  const text = 'a\u001b[<0;4;7Mb\u001b[<65;4;7M\u001b[?999;2n\u001b[99;1Rc';
+
+  const { pastes, rows, pointers } = await pasteProbe((write) => [
+    write(`\u001b[200~${text}\u001b[201~\u001b[7;1R`),
+  ]);
+
+  assert.deepEqual(pastes, [text]);
+  assert.deepEqual(rows, [6]);
+  assert.deepEqual(pointers, []);
+});
+
+test('a paste opener split before its last digit survives the escape deadline', async () => {
+  const text = 'draft\u001b[99;1R';
+
+  const { pastes, rows } = await pasteProbe((write) => [
+    write('\u001b[20'),
+    vi.advanceTimersByTime(50),
+    write(`0~${text}\u001b[201~\u001b[7;1R`),
+  ]);
+
+  assert.deepEqual(pastes, [text]);
+  assert.deepEqual(rows, [6]);
 });
 
 test('a late cursor reply releases the queued measurement without placing it', () => {
