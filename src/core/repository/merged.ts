@@ -71,16 +71,15 @@ import { failing, list, removeLeftovers } from './merged-leftovers.js';
 import {
   publishRegisteredUpstream,
   rememberUpstream,
+  suppressObservedUpstream,
 } from './merged-upstream.js';
 import { pruneMerged, reconcilePruning } from './merged-pruning.js';
 import type { PlanRemoval } from './merged-plans.js';
 import { arrived, atSwitch, resumable, resumeCheck } from './merged-switch.js';
 import type { Conversation } from '../state.js';
 import { fetchPinnedBase } from './pinned-fetch.js';
-import { readRegisteredHead } from './registered-head.js';
-import type { RegisteredHead } from './registered-head.js';
-import { gitHubRepository } from './pull-requests.js';
-import type { PullRequest } from './pull-requests.js';
+import { readRegisteredHead, type RegisteredHead } from './registered-head.js';
+import { gitHubRepository, type PullRequest } from './pull-requests.js';
 
 export interface MergeCleanup {
   cwd?: string;
@@ -370,6 +369,7 @@ export async function cleanUpMerge(
 
   try {
     const stopped = stopping(pullRequest, signal);
+    await suppressObservedUpstream(git, pullRequest, progress).catch(stopped);
 
     if (await branchTarget(git, pullRequest.branch).catch(stopped))
       return keepBranch(
@@ -883,6 +883,7 @@ async function leaveBranch(
     blocked,
     progress,
     stopped,
+    commonDir,
     closing,
   );
 
@@ -965,8 +966,7 @@ async function leaveBranch(
   )
     await fetchRemote(git, upstreamRemote).catch(stopped);
 
-  // a remote-tracking ref can hold another branch under a custom refspec. a failure waits for the keep-branch check,
-  // since a kept branch whose stacked base was deleted still says why it stays
+  // a remote-tracking ref can hold another branch under a custom refspec. a failure waits for the keep-branch check, which still says why a kept branch stays
   const fetchBase = () =>
     progress.upstreamWritten
       ? fetchPinnedBase(git, progress.upstreamWritten, base)

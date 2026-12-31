@@ -1,3 +1,4 @@
+import type { PullRequest } from '../repository/pull-requests.js';
 import type { ConversationRecord } from '../state.js';
 import {
   claimReference,
@@ -22,12 +23,16 @@ export function openedPullRequest(reference: string): string {
 export class PullRequestWork {
   /** when this process first registered each pull request, by conversation. a registration it didn't witness has no entry. */
   private readonly registered = new Map<string, number>();
-  private readonly sawUpstream = new Set<string>();
 
   constructor(
     private readonly record: () => ConversationRecord | undefined,
     private readonly save: (retryable?: boolean) => Promise<void>,
   ) {}
+
+  readOpenedPullRequest?: (
+    url: string,
+    signal: AbortSignal,
+  ) => Promise<PullRequest>;
 
   private work(claim: TaskClaim | undefined): Work | undefined {
     const record = this.record();
@@ -49,8 +54,8 @@ export class PullRequestWork {
   }
 
   /** only the first registration can establish an upper bound on the branch's creation time. */
-  fresh(claim: TaskClaim, input: ClaimInput): boolean {
-    const key = taskReference(input.reference, claim.owner.project);
+  fresh(project: string, reference: string): boolean {
+    const key = taskReference(reference, project);
     const record = this.record();
 
     return (
@@ -61,24 +66,15 @@ export class PullRequestWork {
   }
 
   /** records the registration this process just made. */
-  witness(conversation: string, url: string, at: number): void {
-    this.registered.set(`${conversation}\n${claimReference(url, '')}`, at);
+  witness(conversation: string, identity: string, at: number): void {
+    const key = `${conversation}\n${identity}`;
+
+    if (!this.registered.has(key)) this.registered.set(key, at);
   }
 
-  /** when this process registered the pull request, unless its open head showed an upstream before or since. */
-  registeredAt(conversation: string, url: string): number | undefined {
-    const key = claimReference(url, '');
-
-    if (!key || this.sawUpstream.has(key)) return;
-
-    return this.registered.get(`${conversation}\n${key}`);
-  }
-
-  /** an open head can show tracking before or after the tool registers the pull request. */
-  observeUpstream(url: string): void {
-    const key = claimReference(url, '');
-
-    if (key) this.sawUpstream.add(key);
+  /** when this process registered the pull request. */
+  registeredAt(conversation: string, identity: string): number | undefined {
+    return this.registered.get(`${conversation}\n${identity}`);
   }
 
   /** the one expired opened item whose references can be restored without its original project. */

@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFile, realpath } from 'node:fs/promises';
+import { readFile, realpath, type FileHandle } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { hooklessRefs } from './branch-hold.js';
 import { branchLogArgs, branchSpelling } from './branch-refs.js';
@@ -259,6 +259,7 @@ export async function publishTracking({
   write,
   verify,
   starting,
+  observationLock,
 }: {
   git: Git;
   env: NodeJS.ProcessEnv;
@@ -270,6 +271,7 @@ export async function publishTracking({
   write: TrackingWrite;
   verify(): Promise<boolean>;
   starting?: () => void;
+  observationLock?: FileHandle;
 }): Promise<'published' | 'declined' | 'busy' | 'edited' | undefined> {
   const { cwd } = git;
 
@@ -344,7 +346,9 @@ export async function publishTracking({
       env: workerEnv,
       timeout: 60_000,
       killSignal: 'SIGTERM',
-      locks: lock.handles(),
+      locks: observationLock
+        ? [...lock.handles(), observationLock]
+        : lock.handles(),
       ...(release && { release }),
     },
   ).catch((error: unknown) => {
