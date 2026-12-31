@@ -46,7 +46,7 @@ interface Command {
   ended: boolean;
   interrupted?: boolean;
   done?: boolean;
-  exited?: boolean;
+  terminalGone?: boolean;
   terminated?: true;
   command?: BackgroundCommand;
   line: MarkerLine;
@@ -254,11 +254,12 @@ export class CodexCommands {
       }
 
       this.publish(entry, item.status === 'completed' ? 'completed' : 'failed');
-      // the parent reads a real exit from Codex's record, and once read its process id can be reused.
-      // codex never lists an exited record, so skipping terminal collection also spares a list read
-      entry.exited = typeof item.exitCode === 'number' && item.exitCode >= 0;
 
-      if (!entry.exited) void this.collect(entry);
+      // leave a real exit for the parent to read. Codex can reuse the process id after that read.
+      entry.terminalGone =
+        typeof item.exitCode === 'number' && item.exitCode >= 0;
+
+      if (!entry.terminalGone) void this.collect(entry);
     } else {
       this.publish(entry, status === 'completed' ? 'completed' : 'failed');
 
@@ -381,7 +382,7 @@ export class CodexCommands {
       [...this.entries]
         .filter(
           ([id, entry]) =>
-            !entry.exited &&
+            !entry.terminalGone &&
             (admitted(entry.familiars).some(({ owner }) => !owner?.released) ||
               (!entry.done && this.switching?.(id, entry.startedAt))),
         )
@@ -389,6 +390,28 @@ export class CodexCommands {
     );
 
     await this.stop();
+  }
+
+  /** Codex can unload a child after stopping its terminals without sending item/completed. */
+  unload(threadId: string): void {
+    if (this.stopped) return;
+
+    for (const [key, entry] of this.entries) {
+      if (entry.threadId !== threadId) continue;
+
+      entry.terminalGone = true;
+
+      if (this.closing || entry.done) continue;
+
+      entry.done = true;
+
+      for (const familiar of admitted(entry.familiars)) familiar.end('stopped');
+
+      this.publish(entry, 'stopped');
+
+      // keep the slots for terminal reports still in flight.
+      if (!entry.familiars.length) this.entries.delete(key);
+    }
   }
 
   stop(): Promise<void> | undefined {
@@ -454,7 +477,7 @@ export class CodexCommands {
 
   /**
    * completion and close can both reach one entry; they share its cleanup.
-   * codex reuses a freed process id, so only a record it still lists under this item is terminated.
+   * Codex reuses a freed process id, so only a record it still lists under this item is terminated.
    */
   private collect(entry: Command): Promise<void> {
     entry.cleanup ??= this.terminate(entry).catch((error: unknown) => {
@@ -476,8 +499,9 @@ export class CodexCommands {
   }
 
   private async terminate(entry: Command): Promise<void> {
-    // a real exit can be recorded while the list read is pending; its record is the parent's to read
-    if (!(await this.listed(entry)) || this.stopped || entry.exited) return;
+    // the command can exit or its child thread can unload during the list read.
+    if (!(await this.listed(entry)) || this.stopped || entry.terminalGone)
+      return;
 
     const result = await this.rpc.request(
       'thread/backgroundTerminals/terminate',

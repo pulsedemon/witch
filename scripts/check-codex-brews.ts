@@ -618,7 +618,6 @@ model_provider = "fixture"
 approval_policy = "never"
 sandbox_mode = "workspace-write"
 [features]
-multi_agent = true
 multi_agent_v2 = ${version === 'v2'}
 [agents]
 max_concurrent_threads_per_session = 3
@@ -916,37 +915,55 @@ supports_websockets = false
         (entry) => entry.value.threadId === first.threadId,
       );
 
-      assert.equal(ends.length, 1, `${name}: one native command end`);
-      const end = ends[0]!.value;
-
-      assert.equal(
-        end.turnId,
-        first.turnId,
-        `${name}: original turn owns completion`,
+      const updates = commands().filter(
+        (entry) => entry.value.id === brewId(name),
       );
 
-      assert.ok(['completed', 'failed'].includes(end.item.status));
+      const unloaded =
+        name === 'gamma' &&
+        frames('thread/status/changed').some(({ order, value }) => {
+          const { threadId, status } = object.parse(value.message.params);
 
-      if (name !== 'gamma') {
-        assert.equal(end.item.exitCode, name === 'alpha' ? 0 : 7);
+          return (
+            threadId === first.threadId &&
+            object.parse(status).type === 'notLoaded' &&
+            order > updates[0]!.order &&
+            order < updates[1]!.order &&
+            (!ends.length || order < ends[0]!.order)
+          );
+        });
 
-        assert.match(
-          end.item.aggregatedOutput ?? '',
-          new RegExp(`${name}-finished`),
+      if (!unloaded || ends.length) {
+        assert.equal(ends.length, 1, `${name}: one native command end`);
+        const end = ends[0]!.value;
+
+        assert.equal(
+          end.turnId,
+          first.turnId,
+          `${name}: original turn owns completion`,
         );
+
+        assert.ok(['completed', 'failed'].includes(end.item.status));
+
+        if (name !== 'gamma') {
+          assert.equal(
+            end.item.status,
+            name === 'alpha' ? 'completed' : 'failed',
+          );
+
+          assert.equal(end.item.exitCode, name === 'alpha' ? 0 : 7);
+
+          assert.match(
+            end.item.aggregatedOutput ?? '',
+            new RegExp(`${name}-finished`),
+          );
+        }
       }
 
-      const expected =
-        name === 'gamma'
-          ? end.item.status
-          : name === 'alpha'
-            ? 'completed'
-            : 'failed';
+      const expected = unloaded ? 'stopped' : ends[0]!.value.item.status;
 
       assert.deepEqual(
-        commands()
-          .filter((entry) => entry.value.id === brewId(name))
-          .map((entry) => entry.value.status),
+        updates.map((entry) => entry.value.status),
         ['running', expected],
       );
 

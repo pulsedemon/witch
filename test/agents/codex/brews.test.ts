@@ -389,6 +389,58 @@ test("a child's late command completion ends only its own brew", async () => {
   }
 });
 
+test('unloading a child stops only its brews and discards pending terminal discovery', async (t) => {
+  const f = await controlledFixture();
+  t.onTestFinished(() => close(f.session, f.cwd));
+  const threadId = 'child';
+
+  const status = (type: string) => ({
+    method: 'thread/status/changed',
+    params: { threadId, status: { type } },
+  });
+
+  await f.emit(
+    turnFrame('one', 'inProgress', threadId),
+    commandFrame('same', 'one', threadId),
+    turnFrame('one', 'completed', threadId),
+    turnFrame('other', 'inProgress', 'sibling'),
+    commandFrame('same', 'other', 'sibling'),
+    turnFrame('other', 'completed', 'sibling'),
+  );
+
+  await f.reply(1, { result: terminals(['same', 'child command']) });
+  await f.reply(2, { result: terminals(['same', 'sibling command']) });
+
+  await f.emit(
+    turnFrame('two', 'inProgress', threadId),
+    commandFrame('pending', 'two', threadId),
+    status('idle'),
+    turnFrame('two', 'completed', threadId),
+  );
+
+  await f.written('list-3.json');
+  assert.equal(f.commands().length, 2);
+  await f.emit(status('notLoaded'));
+  await f.reply(3, { result: terminals(['pending', 'late command']) });
+
+  await f.emit(
+    commandFrame('same', 'one', threadId, 'failed', 7),
+    commandFrame('same', 'other', 'sibling', 'completed'),
+  );
+
+  assert.deepEqual(
+    f.commands().map(({ id, status }) => [id, status]),
+    [
+      ['child/same', 'running'],
+      ['sibling/same', 'running'],
+      ['child/same', 'stopped'],
+      ['sibling/same', 'completed'],
+    ],
+  );
+
+  assert.equal(f.session.backgroundActive, false);
+});
+
 test('terminal discovery failure preserves the turn and retries at the next turn end', async () => {
   const f = await controlledFixture();
 

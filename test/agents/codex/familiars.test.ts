@@ -7,7 +7,7 @@ import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeMarker } from '../../fixtures/codex-markers.js';
 import { fileURLToPath } from 'node:url';
-import { test, vi } from 'vitest';
+import { onTestFinished, test, vi } from 'vitest';
 import { JsonRpc } from '../../../src/agents/codex/json-rpc.js';
 import { familiarMarker } from '../../../src/agents/familiar-report.js';
 import { running } from '../../../src/agents/shutdown.js';
@@ -442,7 +442,6 @@ test('a registration renamed after its command ended reports the ended command, 
       { message: 'The familiar command has already ended.' },
     );
 
-    // a familiar codex doesn't list is left alone
     await f.session.close();
     assert.equal((await listRequests(f.cwd)).length, 1);
     assert.deepEqual(await terminateRequests(f.cwd), []);
@@ -1322,7 +1321,7 @@ test('one native command registers each familiar whose marker appears in its out
 
     await f.list(1, f.own);
 
-    // a -1 whose record codex still lists, as when its exec-server stream closes first
+    // a -1 whose record Codex still lists, as when its exec-server stream closes first
     await f.emit({
       method: 'item/completed',
       params: {
@@ -1352,48 +1351,82 @@ test('one native command registers each familiar whose marker appears in its out
   }
 });
 
-test('known child-thread command deltas can register a nested reviewer without projecting its output into the main transcript', async () => {
+async function childFamiliar() {
   const f = await reportedFixture();
+  onTestFinished(() => f.session.close());
   const threadId = 'child-thread';
 
-  try {
-    await f.emit(
-      {
-        method: 'turn/started',
-        params: {
-          threadId,
-          turn: { id: f.params.turnId, status: 'inProgress' },
-        },
-      },
-      {
-        method: 'item/started',
-        params: { ...f.params, threadId, item: f.item },
-      },
-      f.output(f.marker, threadId),
-    );
+  await f.emit(
+    turnFrame(f.params.turnId, 'inProgress', threadId),
+    { method: 'item/started', params: { ...f.params, threadId, item: f.item } },
+    f.output(f.marker, threadId),
+  );
 
-    assert.equal((await f.register()).kind, 'familiar-registered');
-    assert.equal(f.familiarEvents()[0]!.parent, 'child-thread');
+  assert.equal((await f.register()).kind, 'familiar-registered');
 
-    assert.equal(
-      f.events.some((e) => e.type === 'tool' && e.id === f.item.id),
-      false,
-    );
+  return {
+    ...f,
+    threadId,
+    unload: () =>
+      f.emit({
+        method: 'thread/status/changed',
+        params: { threadId, status: { type: 'notLoaded' } },
+      }),
+  };
+}
 
-    await f.emit({
-      method: 'item/completed',
-      params: {
-        ...f.params,
-        threadId,
-        item: { ...f.item, status: 'failed', exitCode: 137 },
-      },
-    });
+test('known child-thread command deltas can register a nested reviewer without projecting its output into the main transcript', async () => {
+  const f = await childFamiliar();
+  assert.equal(f.familiarEvents()[0]!.parent, 'child-thread');
 
-    await f.received(() => f.familiarEvents().at(-1)?.status === 'failed');
-    assert.equal(f.familiarEvents()[0]!.status, 'running');
-  } finally {
-    await f.session.close();
-  }
+  assert.equal(
+    f.events.some((e) => e.type === 'tool' && e.id === f.item.id),
+    false,
+  );
+
+  await f.emit({
+    method: 'item/completed',
+    params: {
+      ...f.params,
+      threadId: f.threadId,
+      item: { ...f.item, status: 'failed', exitCode: 137 },
+    },
+  });
+
+  await f.received(() => f.familiarEvents().at(-1)?.status === 'failed');
+  assert.equal(f.familiarEvents()[0]!.status, 'running');
+});
+
+test('a child unload stops its familiar but keeps the final report and skips terminal lookup at close', async () => {
+  const f = await childFamiliar();
+  await f.unload();
+  assert.equal(f.familiarEvents().at(-1)?.status, 'stopped');
+
+  await f.session.familiar!.report(
+    {
+      kind: 'familiar-update',
+      run: f.run,
+      sequence: 0,
+      progress: { status: 'completed', report: 'done' },
+    },
+    Date.now() + 5000,
+  );
+
+  assert.equal(f.familiarEvents().at(-1)?.report, 'done');
+  await f.list(1);
+  await f.session.close();
+  assert.deepEqual(await listRequests(f.cwd), []);
+});
+
+test('a child unload during close invalidates a pending terminal list', async () => {
+  const f = await childFamiliar();
+  const closing = f.session.close();
+  await f.written('list-1.json');
+  await f.unload();
+  await f.list(1, f.own);
+  await closing;
+  assert.deepEqual(await terminateRequests(f.cwd), []);
+  assert.equal(f.familiarEvents().at(-1)?.status, 'stopped');
 });
 
 test("a Codex session's Codex familiar forwards its requests, which an answer or the familiar's end resolves", async () => {

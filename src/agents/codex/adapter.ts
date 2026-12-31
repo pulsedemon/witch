@@ -926,55 +926,53 @@ export class CodexSession implements AgentSession {
 
   /** posts one malformed-notification notice per method; reviewers reject malformed native evidence. */
   private receive(message: RpcMessage): void {
-    if (message.id !== undefined && message.method) {
-      this.requestInput(message);
+    const { method } = message;
 
-      return;
-    }
+    if (message.id !== undefined && method) return this.requestInput(message);
 
     const child = this.childThread(message);
 
     try {
-      if (message.method === 'item/commandExecution/outputDelta')
+      if (method === 'item/commandExecution/outputDelta')
         this.commands.output(message.params);
 
-      const item =
-        message.method === 'item/started' ||
-        message.method === 'item/completed';
+      if (child && method === 'thread/status/changed') {
+        const { status } = object.parse(message.params);
+
+        if (object.parse(status).type === 'notLoaded')
+          this.commands.unload(child);
+
+        return;
+      }
+
+      const item = method === 'item/started' || method === 'item/completed';
+      const turn = method === 'turn/started' || method === 'turn/completed';
 
       if (
         child &&
         !item &&
-        message.method !== 'turn/started' &&
-        message.method !== 'turn/completed' &&
-        message.method !== 'thread/settings/updated' &&
-        message.method !== 'model/rerouted'
+        !turn &&
+        method !== 'thread/settings/updated' &&
+        method !== 'model/rerouted'
       )
         return;
 
       const params =
-        message.params == null && !item && message.method !== 'turn/completed'
+        message.params == null && !item && method !== 'turn/completed'
           ? {}
           : object.parse(message.params);
 
       const notification: Notification = {
-        method: message.method,
+        method,
         params,
         item: item ? object.parse(params.item) : undefined,
       };
 
-      if (
-        this.options.reviewControlDirectory &&
-        (message.method === 'turn/started' ||
-          message.method === 'turn/completed')
-      )
-        checkReviewTurn(params, message.method, this.reviewed?.id);
+      if (turn) {
+        if (this.options.reviewControlDirectory)
+          checkReviewTurn(params, method, this.reviewed?.id);
 
-      if (
-        message.method === 'turn/started' ||
-        message.method === 'turn/completed'
-      ) {
-        this.requests.observe(message.method, params.turn);
+        this.requests.observe(method, params.turn);
         // before any subscriber sees the turn start, so none answers an approval by its old owner
         this.requests.settle();
       }
@@ -987,22 +985,21 @@ export class CodexSession implements AgentSession {
       if (child) this.familiars.receive(notification, child);
       else this.notification(notification, diff);
 
-      if (message.method === 'turn/started') this.requests.settle();
+      if (method === 'turn/started') this.requests.settle();
     } catch (error) {
-      const text = `Witch could not read Codex's ${message.method} notification: ${errorMessage(error)}`;
+      const text = `Witch could not read Codex's ${method} notification: ${errorMessage(error)}`;
 
       // a subagent's notification settles nothing of this thread's
       if (
         !child &&
-        (message.method === 'turn/completed' ||
-          (this.options.reviewControlDirectory &&
-            message.method === 'turn/started'))
+        (method === 'turn/completed' ||
+          (this.options.reviewControlDirectory && method === 'turn/started'))
       )
         this.finish('failed', text);
-      else if (!child && message.method === 'thread/settings/updated')
+      else if (!child && method === 'thread/settings/updated')
         this.settings.failed(new Error(text));
 
-      this.malformedNotice(message.method!, text);
+      this.malformedNotice(method!, text);
     }
   }
 
