@@ -301,7 +301,11 @@ export async function switched() {
   return state;
 }
 
-/** watch a regular file to avoid delayed directory events on macOS. both touch and an empty write move its mtime past zero. */
+/**
+ * runs a cleanup attempt with `progress`, aborts it once a hook writes or touches `marker`, and checks that the abort
+ * stopped it. `marker` exists beforehand with mtime 0, so hooks check its mtime, not its existence. watching a regular
+ * file avoids delayed directory events on macOS.
+ */
 export async function interrupt(
   signal: AbortSignal,
   checkout: string,

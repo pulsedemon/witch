@@ -1190,3 +1190,59 @@ test('a symlink to a ref directory does not own a branch log', async (t) => {
     tip,
   );
 });
+
+test('a dangling remote below a directory link whose text starts with refs/ keeps its shared log', async (t) => {
+  const { checkout, tip } = await merged();
+
+  if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
+    t.skip('requires loose reflogs');
+
+  const common = join(checkout, '.git');
+  const mirror = join(common, 'refs/remotes/refs/mirror');
+  await mkdir(mirror, { recursive: true });
+  await writeFile(join(mirror, 'topic'), 'ref: refs/heads/missing\n');
+  // relative to refs/remotes, so the link is a directory, not a symbolic ref
+  await symlink('refs/mirror', join(common, 'refs/remotes/upstream'));
+  const logs = join(common, 'logs/refs/remotes/upstream');
+  await mkdir(logs, { recursive: true });
+  await writeFile(join(logs, 'topic'), `${'0'.repeat(tip.length)} ${tip}\n`);
+  await symlink(logs, join(common, 'logs/refs/heads/local'));
+
+  await checkReflogOwner(
+    checkout,
+    tip,
+    'topic',
+    'refs/remotes/upstream/topic',
+    join(logs, 'topic'),
+  );
+});
+
+for (const contents of ['a wide object ID', 'an uppercase ref prefix'])
+  test(`a malformed loose remote with ${contents} doesn't own a branch log`, async (t) => {
+    const { checkout, tip } = await merged();
+
+    if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
+      t.skip('requires loose reflogs');
+
+    const common = join(checkout, '.git');
+    const local = join(common, 'logs/refs/heads/local');
+    await mkdir(local);
+    await symlink(local, join(common, 'logs/refs/remotes/mirror'));
+    await mkdir(join(common, 'refs/remotes/mirror'));
+
+    await writeFile(
+      join(common, 'refs/remotes/mirror/topic'),
+      contents === 'a wide object ID'
+        ? 'a'.repeat(tip.length === 40 ? 64 : 40) + '\n'
+        : 'REF: refs/heads/main\n',
+    );
+
+    await git(checkout, 'branch', 'local/topic', tip);
+
+    assert.equal(
+      await deleteDirectBranch(gitIn(checkout), 'local/topic', tip),
+      undefined,
+    );
+
+    assert.equal(await git(checkout, 'branch', '--list', 'local/topic'), '');
+  });

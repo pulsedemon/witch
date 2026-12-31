@@ -143,11 +143,11 @@ export async function sameEntry(common: string, ref: Buffer, other: Buffer) {
   // on macOS realpath returns the stored leaf spelling without lengthening a near-limit path for a probe.
   if (process.platform === 'darwin' && mine.isFile()) {
     const [left, right] = await Promise.all([
-      realpath(path, { encoding: 'buffer' }),
-      realpath(alias, { encoding: 'buffer' }),
+      unlessGone(realpath(path, { encoding: 'buffer' })),
+      unlessGone(realpath(alias, { encoding: 'buffer' })),
     ]);
 
-    return base(left).equals(base(right));
+    return !!left && !!right && base(left).equals(base(right));
   }
 
   // a child inherits the parent's case folding. probe the names without following either link.
