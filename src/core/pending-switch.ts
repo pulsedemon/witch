@@ -1,5 +1,4 @@
 import type { AgentSession, ExhaustedLimit } from '../agents/types.js';
-import type { PreparedSummary } from './handoff.js';
 import type { ConversationRecord } from './state.js';
 import type { PhaseResume } from './turn-options.js';
 
@@ -7,7 +6,6 @@ export interface PendingSwitch {
   phaseResume?: PhaseResume;
   conversation: ConversationRecord;
   sourceAgent: string;
-  prepared?: PreparedSummary;
   source: AgentSession | undefined;
   stopWatchingBackground?: () => void;
   background: boolean;
@@ -15,10 +13,9 @@ export interface PendingSwitch {
     phase: 'initial' | 'resumed';
     current(): boolean;
 
-    /** runs again before a switch retried after memory recovery, during which the checkout can change. */
+    /** binds the review again before retrying a deferred switch. */
     recheck?(): Promise<boolean>;
   };
-  recovering: boolean;
   moving: boolean;
   destinationRefusal?: { limit?: ExhaustedLimit };
   /** the refused runtime continued on another model, so its queue keeps draining. */

@@ -25,7 +25,7 @@ import {
 } from '../../../src/persistence/control-window.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
 import { TurnGate } from '../../fixtures/agent.js';
-import { unitFixture } from '../../fixtures/coordinator.js';
+import { quiescent, unitFixture } from '../../fixtures/coordinator.js';
 import {
   continuation,
   exhaustion,
@@ -998,6 +998,7 @@ test('the native agent running on its own keeps the session active until it idle
     assert.equal(coordinator.snapshot.phase, 'idle');
     assert.deepEqual(shown(), [true, true, true]);
     emitA({ type: 'running', running: false });
+    await until('native settlement', () => quiescent(coordinator));
     assert.deepEqual(shown(), [false, false, false]);
     emitA({ type: 'running', running: true });
     await coordinator.newConversation('b');

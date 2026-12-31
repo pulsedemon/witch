@@ -10,6 +10,7 @@ import {
   identifyProcess,
   identifyProcesses,
   processArguments,
+  processesWithEnvironment,
   ps,
   runs,
   settleBefore,
@@ -19,6 +20,32 @@ import {
 import { countProbes } from '../fixtures/probes.js';
 import { within } from '../fixtures/within.js';
 import { pollOnExit, seenExited } from '../fixtures/processes.js';
+
+test('only an exact environment entry identifies a process, even when argv contains the entry', async (t) => {
+  const entry = 'WITCH_FAMILIAR_RUN=expected';
+
+  const children = ['expected', 'expected-other'].map((run) =>
+    spawn(process.execPath, ['-e', 'process.stdin.resume()', '--', entry], {
+      env: { WITCH_FAMILIAR_RUN: run, OTHER: entry },
+    }),
+  );
+
+  const closed = children.map((child) => once(child, 'close'));
+
+  t.onTestFinished(async () => {
+    for (const child of children) child.kill();
+
+    await Promise.all(closed);
+  });
+
+  await Promise.all(children.map((child) => once(child, 'spawn')));
+  const pids = children.map((child) => child.pid!);
+
+  assert.deepEqual(
+    await processesWithEnvironment(pids, entry, 30_000),
+    new Set([pids[0]]),
+  );
+});
 
 test('process arguments preserve boundaries and omit exited processes', async (t) => {
   const args = [

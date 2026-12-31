@@ -103,7 +103,6 @@ export const phaseSchema = z.enum([
   'running',
   'compacting',
   'switching',
-  'recovery',
   'editing',
   'cleaning',
   'closing',
@@ -131,6 +130,7 @@ export const conversationRecordSchema = conversationSchema.extend({
     })
     .optional(),
   releasedPullRequests: z.array(z.string()).optional(),
+  previouslyOpenedPullRequests: z.array(z.string()).optional(),
   // the review watch's state for every author; the key predates that and renaming it would drop saved receipts
   copilotReviews: z
     .union([
@@ -139,14 +139,16 @@ export const conversationRecordSchema = conversationSchema.extend({
     ])
     .optional(),
   // each pull request head and base an automatic conflict repair was started for. a base tip, null when it couldn't be
-  // read, marks a turn that didn't complete: it covers that tip and reads that name none, so a new tip tries it again
-  // resumed marks the one attempt that continued a prepared merge after reopening.
+  // read, marks a turn that didn't complete: it covers that tip and reads that name none, so a new tip tries it again.
+  // resumed marks the one attempt that continued a prepared merge. left is the commit checked out when the attempt's
+  // repair turn ended, if that turn reached the agent.
   conflictRepairs: z
     .array(
       pullRequestSchema.pick({ url: true, commit: true, base: true }).extend({
         baseTip: z.string().nullable().optional(),
         resumed: z.literal(true).optional(),
         pendingResume: z.string().optional(),
+        left: z.string().optional(),
       }),
     )
     .optional(),
@@ -171,6 +173,7 @@ export const conversationRecordSchema = conversationSchema.extend({
     .object({
       id: z.string(),
       status: z.enum(['completed', 'interrupted', 'failed']),
+      row: z.string().optional(),
       continued: z.literal(true).optional(),
       // the saved images its prompt and accepted steers sent, which a handoff's continuation sends again
       images: z.array(z.string()).optional(),
@@ -283,6 +286,21 @@ export function unreadRows(
   }
 
   return rows;
+}
+
+export function lastTurnDetails(
+  items: readonly DisplayItem[],
+  row: string,
+): Pick<NonNullable<ConversationRecord['lastTurn']>, 'row' | 'images'> {
+  const start = items.findIndex(({ id }) => id === row);
+
+  if (start < 0) return {};
+
+  const images = items
+    .slice(start)
+    .flatMap((item) => (item.kind === 'user' ? (item.images ?? []) : []));
+
+  return { row, ...(images.length ? { images } : {}) };
 }
 
 export function contextStart(items: readonly DisplayItem[]): number {

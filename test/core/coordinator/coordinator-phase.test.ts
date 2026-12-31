@@ -1,80 +1,107 @@
-import { coordinationFixture } from '../../fixtures/coordination.js';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { png } from '../../fixtures/png.js';
-import { test, type TestContext } from 'vitest';
+import { growth } from '../../fixtures/codex-compaction.js';
+import { writeMarker } from '../../fixtures/codex-markers.js';
+import { test, vi, type TestContext } from 'vitest';
 import assert from 'node:assert/strict';
 import { notices } from '../../fixtures/coordinator.js';
 import { until } from '../../fixtures/within.js';
-import { harness } from '../../fixtures/review-harness.js';
 import { callControl } from '../../../src/persistence/control.js';
-import { models } from '../../fixtures/coordinator-exhaustion.js';
 import { reportsModel } from '../../../src/core/runtime/models.js';
 import { selectedModel } from '../../../src/core/runtime/selection.js';
 import type { AgentSession } from '../../../src/agents/types.js';
 
-async function setup(
-  t: TestContext,
-  startCodex = false,
-  realMemory = false,
-  /** `long` starts on a manual `[1m]` pick that the fixture reports bare, with the 1M window it runs on unless `window` says otherwise. */
-  {
-    long = false,
-    on = 'executor',
-    window = long ? 1_000_000 : 200000,
-  }: { long?: boolean; on?: 'executor' | 'planner'; window?: number } = {},
-) {
-  const listed = (ids: string[]) =>
-    models(ids).map((m) => ({
-      ...m,
-      efforts: ['medium', 'high'],
-      // a Codex phase switch needs a verified window at least as large as the current one
-      contextWindows: { default: 258400, maximum: 828400 },
-    }));
+import { setup, request } from './phase-fixture.js';
 
-  const account = {
-    limits: [{ window: '7D', percent: 10, observedAt: Date.now() }],
-  };
+for (const action of [
+  'halt',
+  'yield',
+  'yield then halt',
+  'yield then escape',
+] as const)
+  test(`Codex compaction recovery stops on ${action} without losing the submitted report`, async (t) => {
+    const halts = action.endsWith('halt');
+    const escapes = action === 'yield then escape';
+    const { h, c, codex, planner, executor } = await setup(t, true);
+    const { session, options } = codex.sessions.at(-1)!;
+    const native = await growth({ hold: true });
+    const seen: (string | undefined)[] = [];
 
-  const h = await harness(
-    t,
-    { usage: { account, contextWindow: window } },
-    realMemory ? coordinationFixture : undefined,
-  );
+    codex.onSend = async () => {
+      seen.push(c.snapshot.native?.model);
+    };
 
-  const { coordinator: c, claude, codex } = h;
+    const send = vi
+      .spyOn(session, 'send')
+      .mockImplementationOnce(async (prompt, input) => {
+        seen.push(c.snapshot.native?.model);
 
-  const sonnet = 'claude-sonnet-5',
-    fable = 'claude-fable-5-2',
-    astra = 'gpt-6.2-astra',
-    sol = 'gpt-6.2-sol';
+        const running = native.session.send(prompt, {
+          ...input,
+          familiarReports: ['original report'],
+        });
 
-  claude.catalog.splice(0, Infinity, ...listed([sonnet, fable]));
-  claude.latest = async () => ({ sonnet, fable });
-  codex.catalog.splice(0, Infinity, ...listed([astra, sol]));
+        await native.repeatCompaction(prompt);
 
-  const ca = {
-    ...account,
-    ordinaryUsage: { allowed: true, observedAt: Date.now() },
-  };
+        if (action !== 'halt') {
+          const turn = input?.context?.match(/--phase-turn ([a-f0-9-]+)/)?.[1];
+          assert.ok(turn);
 
-  claude.accountReading = account;
-  codex.accountReading = ca;
-  codex.connectUsage = { account: ca, contextWindow: 258400 };
-  await c.refreshModels();
-  const agent = startCodex ? codex : claude;
+          const result = await callControl(
+            await h.binding(),
+            { kind: 'phase', turn, phase: 'plan' },
+            undefined,
+            undefined,
+            true,
+          );
 
-  const planner = agent === codex ? astra : fable,
-    executor = agent === codex ? sol : sonnet;
+          assert.equal(result.kind, 'phase');
+          assert.equal(result.decision, 'yield');
+        }
 
-  const start = on === 'planner' ? planner : executor;
-  await c.selectModel({ agent: agent.id, id: long ? start + '[1m]' : start });
-  await c.send('setup');
-  c.accountUsage.report('claude', account);
-  c.accountUsage.report('codex', ca);
+        if (halts) {
+          vi.spyOn(c['files']!, 'save').mockRejectedValueOnce(
+            new Error('disk full'),
+          );
 
-  return { h, c, claude, codex, agent, planner, executor, astra, sol };
-}
+          options.onEvent({ type: 'compacted' });
+        }
+
+        await writeMarker(native.cwd, 'allow-interrupt');
+
+        if (!escapes) return running;
+
+        const result = await running;
+        void c.interrupt();
+
+        return result;
+      });
+
+    try {
+      await c.send('stalled');
+      const result = await send.mock.results[0]!.value;
+      assert.equal(result.familiarReportDelivery, 'consumed');
+      assert.ok(!result.inputUnsent);
+      assert.equal(result.status, halts ? 'failed' : 'completed');
+
+      if (halts) assert.match(c.snapshot.error!, /disk full/);
+      else if (escapes) {
+        assert.equal(c['current']().lastTurn?.status, 'interrupted');
+        assert.equal(c.snapshot.completedTurn, undefined);
+      } else assert.match(codex.inputs.at(-1)!.prompt, /plan phase/);
+
+      assert.equal(native.starts().length, 1);
+      assert.equal(native.unsubscribed(), false);
+
+      assert.deepEqual(
+        seen,
+        halts || escapes ? [executor] : [executor, planner],
+      );
+    } finally {
+      await native.shutdown();
+    }
+  });
 
 for (const mode of [
   'separate',
@@ -394,8 +421,13 @@ test('a planner resumed after memory recovery can yield to execution', async (t)
     };
 
   await c.send('plan and implement');
-  assert.equal(c.snapshot.phase, 'recovery');
-  await c.recoverMemory('accept');
+
+  assert.ok(
+    c.snapshot.items.some(({ text }) =>
+      text.includes('Using accepted memory.'),
+    ),
+  );
+
   assert.equal(codex.inputs.length, 2);
   assert.match(codex.inputs[0]!.prompt, /plan phase/);
   assert.match(codex.inputs[1]!.prompt, /execute phase/);
@@ -403,7 +435,7 @@ test('a planner resumed after memory recovery can yield to execution', async (t)
 });
 
 for (const between of ['nothing', '/clear', 'an unrelated request'] as const)
-  test(`execution after separate approval and ${between} carries only its own images`, async (t) => {
+  test(`execution after separate approval and ${between} keeps the planning images only when nothing intervenes`, async (t) => {
     const { h, c, claude, codex } = await setup(t);
     let n = 0;
 
@@ -485,30 +517,6 @@ test('a phase effort is never saved as the user pin, and /clear returns to the e
   assert.equal(stored()?.model, executor);
   assert.equal(stored()?.effort, undefined);
 });
-
-const request = async (
-  h: Awaited<ReturnType<typeof setup>>['h'],
-  agent: Awaited<ReturnType<typeof setup>>['claude'],
-  phase: 'plan' | 'execute',
-) => {
-  const turn = agent.inputs
-    .at(-1)
-    ?.context?.match(/--phase-turn ([a-f0-9-]+)/)?.[1];
-
-  assert.ok(turn);
-
-  const reply = await callControl(
-    await h.binding(),
-    { kind: 'phase', turn, phase },
-    undefined,
-    undefined,
-    true,
-  );
-
-  assert.equal(reply.kind, 'phase');
-
-  return reply.decision;
-};
 
 /** a launched `[1m]` session reports the suffix until a write switches it, after which Claude reports the bare id. */
 const reportSuffixUntilWrite = (session: AgentSession, model: string) => {

@@ -457,27 +457,6 @@ for (const replied of [false, true]) {
   });
 }
 
-test('clear refuses pending memory recovery without dropping its queued input', async () => {
-  const f = await fixture();
-
-  try {
-    f.a.interruptNext = true;
-    await f.coordinator.send('remember-port');
-    assert.equal(f.coordinator.snapshot.phase, 'recovery');
-    await assert.rejects(f.coordinator.clear(), /Resolve pending memory/);
-    await f.coordinator.send('retained input');
-    await assert.rejects(f.coordinator.clear(), /Resolve pending memory/);
-    assert.deepEqual(f.coordinator.snapshot.queue, ['retained input']);
-
-    assert.equal(
-      f.coordinator.snapshot.items.some((i) => i.contextCleared),
-      false,
-    );
-  } finally {
-    await f.coordinator.close();
-  }
-});
-
 test('clear refuses already queued input after a failed turn', async () => {
   const f = await unitFixture();
   const gate = new TurnGate();

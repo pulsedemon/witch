@@ -59,13 +59,13 @@ test('two new indexes merge as insertions into an empty base', () => {
   );
 });
 
-test('a line both sides changed differently is a conflict, which keep mine settles without dropping their other changes', () => {
+test('a line both sides changed differently is a conflict, and a resolver preserves the other changes', () => {
   const accepted = '# Index\n- one\n- 2 accepted\n- three\n- four\n';
   const mine = '# Index\n- one\n- 2 mine\n- 3\n';
   assert.equal(mergeIndex(base, accepted, mine), undefined);
 
   assert.equal(
-    mergeIndex(base, accepted, mine, true),
+    mergeIndex(base, accepted, mine, ({ mine }) => mine),
     '# Index\n- one\n- 2 mine\n- 3\n- four\n',
   );
 
@@ -102,7 +102,6 @@ test('a line both sides removed stays removed beside the other changes of either
 test('a removal yields only within the lines the other change removes beyond those it adds', () => {
   const reworded = '# Index\n- one\n- 3\n';
   assert.equal(mergeIndex(base, '# Index\n- one\n', reworded), undefined);
-  assert.equal(mergeIndex(base, '# Index\n- one\n', reworded, true), reworded);
   const replaced = '# Index\n- x\n- y\n';
 
   assert.equal(
@@ -110,40 +109,6 @@ test('a removal yields only within the lines the other change removes beyond tho
     undefined,
     'two removals share the one line a change spares',
   );
-
-  assert.equal(mergeIndex(base, '# Index\n- two\n', replaced, true), replaced);
-});
-
-test('keep mine leaves an index the merge settles as merged', () => {
-  assert.equal(
-    mergeIndex(
-      base,
-      '# Index\n- one\n- 3\n',
-      '# Index\n- one\n- three\n',
-      true,
-    ),
-    '# Index\n- one\n- 3\n',
-  );
-});
-
-test('keep mine takes mine only where the index still conflicts, beside an overlap the merge settles', () => {
-  const five = '# Index\n- one\n- two\n- three\n- four\n- five\n';
-
-  assert.equal(
-    mergeIndex(
-      five,
-      '# Index\n- one\n- 3\n- four\n- 5 by theirs\n',
-      '# Index\n- one\n- three\n- four\n- 5 by mine\n',
-      true,
-    ),
-    '# Index\n- one\n- 3\n- four\n- 5 by mine\n',
-  );
-});
-
-test('keep mine restores no line I removed inside a change of theirs it drops', () => {
-  const mine = '# Index\n- two\n- 3\n';
-  assert.equal(mergeIndex(base, '# Index\n- x\n- y\n', mine), undefined);
-  assert.equal(mergeIndex(base, '# Index\n- x\n- y\n', mine, true), mine);
 });
 
 test("a change that removes more than it adds stands over the other side's removal, whichever line it reworded", () => {

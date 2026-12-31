@@ -192,18 +192,16 @@ for (const completed of [true, false])
   });
 
 test('a finished cleanup away from its switch follows its install refresh only to a commit the refresh published', async () => {
-  const { checkout, tip, progress } = await switched();
-  await git(checkout, 'commit', '--allow-empty', '-m', 'on main');
-  const head = await git(checkout, 'rev-parse', 'HEAD');
+  const { checkout, other, tip, progress } = await switched();
+  const head = await advanceFromRemote(checkout, other);
   const request = pullRequest(tip);
   const result = await cleanUpMerge(checkout, request, idle, { progress });
   // the refresh planned a fast-forward and was interrupted before its ref update, and the base moved there since
-  await git(checkout, 'commit', '--allow-empty', '-m', 'planned target');
-  const target = await git(checkout, 'rev-parse', 'HEAD');
+  const target = await advanceFromRemote(checkout, other);
 
   const checkpoint: CheckoutProgress = {
     phase: 'checking',
-    head: target,
+    head,
     target,
   };
 
@@ -730,7 +728,10 @@ test('a resumed cleanup keeps a branch whose upstream a hook retargets while its
 });
 
 for (const [change, why] of [
-  ['back on its remote', 'feat/x is back on its remote'],
+  [
+    'back on its remote',
+    'its tracking ref refs/remotes/origin/feat/x came back',
+  ],
   ['retargeted to main', 'its upstream changed'],
 ] as const)
   test(`a resumed cleanup keeps a branch whose gone upstream is ${change}`, async () => {
@@ -1150,6 +1151,173 @@ for (const replacement of [false, true])
     );
 
     assert.equal(await exists(plan), replacement);
+  });
+
+for (const afterSwitch of [true, false])
+  test(`a cleanup interrupted after removing branch config keeps replacement config and plans ${afterSwitch ? 'after its switch' : 'when the branch was already gone'}`, async ({
+    signal,
+  }) => {
+    const { root, checkout, tip, plan, progress } = await (afterSwitch
+      ? switched()
+      : planned());
+
+    if (!afterSwitch) {
+      await git(checkout, 'switch', 'main');
+      await git(checkout, 'branch', '-D', 'feat/x');
+      await git(checkout, 'config', 'branch.feat/x.remote', 'origin');
+      await git(checkout, 'config', 'branch.feat/x.merge', 'refs/heads/feat/x');
+    }
+
+    const included = join(root, 'included');
+    await write(included, '[branch "feat/x"]\n description = retained\n');
+    await git(checkout, 'config', 'include.path', included);
+    const removed = join(root, 'config-removed');
+
+    await withGit(
+      root,
+      ['--remove-section'],
+      `
+if (!args.includes('--file') && args.includes('branch.feat/x')) {
+  const result = run(args);
+  if (result.status !== 0) process.exit(result.status ?? 1);
+  writeFileSync(${JSON.stringify(removed)}, '');
+  spawnSync('/bin/sleep', ['30']);
+  process.exit(0);
+}
+  `,
+      () => interrupt(signal, checkout, tip, removed, progress),
+    );
+
+    assert.equal(progress.unset, '');
+    assert.equal(await exists(plan), true);
+    await git(checkout, 'config', 'branch.feat/x.merge', 'refs/heads/main');
+
+    assert.deepEqual(
+      await cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
+      {
+        text: afterSwitch
+          ? '#7 merged: switched to main and deleted branch feat/x, but its config was replaced, so its config and plans stayed.'
+          : '#7 merged: stayed on main. feat/x was already gone, but its config was replaced, so its config and plans stayed.',
+        cleaned: false,
+      },
+    );
+
+    assert.equal(
+      await git(checkout, 'config', 'branch.feat/x.merge'),
+      'refs/heads/main',
+    );
+
+    assert.equal(await exists(plan), true);
+  });
+
+for (const replacement of [false, true])
+  test(`interruption during config verification ${replacement ? 'preserves an included replacement' : 'records the completed removal'}`, async ({
+    signal,
+  }) => {
+    const { root, checkout, tip, plan, progress } = await switched();
+    const included = join(root, 'included');
+    const removed = join(root, 'removed');
+    const verifying = join(root, 'verifying');
+    await write(included, '[branch "feat/x"]\n description = original\n');
+    await git(checkout, 'config', 'include.path', included);
+
+    await withGit(
+      root,
+      ['--remove-section', '--show-origin'],
+      `
+if (args.includes('--remove-section') && !args.includes('--file')) {
+  const result = run(args);
+  if (result.status !== 0) process.exit(result.status ?? 1);
+  writeFileSync(${JSON.stringify(removed)}, '');
+  process.exit(0);
+}
+if (args.includes('--show-origin') && existsSync(${JSON.stringify(removed)}) &&
+    readFileSync(${JSON.stringify(verifying)}, 'utf8') === 'waiting') {
+  ${replacement ? `writeFileSync(${JSON.stringify(included)}, '[branch "feat/x"]\\n description = replacement\\n');` : ''}
+  writeFileSync(${JSON.stringify(verifying)}, 'verifying');
+  spawnSync('/bin/sleep', ['30']);
+}
+`,
+      () => interrupt(signal, checkout, tip, verifying, progress),
+    );
+
+    assert.equal(await exists(plan), true);
+
+    if (replacement) {
+      assert.equal(progress.unset, '');
+      assert.equal(progress.unconfirmed, undefined);
+
+      assert.equal(
+        await git(checkout, 'config', 'branch.feat/x.description'),
+        'replacement',
+      );
+
+      await cleanUpMerge(checkout, pullRequest(tip), idle, { progress });
+      assert.equal(await exists(plan), true);
+    } else {
+      assert.equal(progress.unset, '');
+      assert.equal(progress.unconfirmed, undefined);
+
+      assert.equal(
+        await git(checkout, 'config', 'branch.feat/x.description'),
+        'original',
+      );
+
+      await cleanUpMerge(checkout, pullRequest(tip), idle, { progress });
+      assert.equal(await exists(plan), false);
+    }
+  });
+
+for (const replacement of [false, true])
+  test(`a cleanup interrupted between plans ${replacement ? 'keeps the remaining plan when included config changes' : 'resumes when included config survives unchanged'}`, async ({
+    signal,
+  }) => {
+    const { root, checkout, tip, plan, progress } = await switched();
+    const included = join(root, 'included');
+    const next = join(checkout, 'docs/superpowers/plans/z.md');
+    const checking = join(root, 'checking');
+    await write(included, '[branch "feat/x"]\n description = retained\n');
+    await git(checkout, 'config', '--add', 'include.path', included);
+    await write(next, 'git switch -c feat/x\n');
+
+    await withGit(
+      root,
+      ['check-ignore'],
+      `
+if (args.includes(${JSON.stringify(next)})) {
+  writeFileSync(${JSON.stringify(checking)}, '');
+  spawnSync('/bin/sleep', ['30']);
+  process.exit(0);
+}
+`,
+      () => interrupt(signal, checkout, tip, checking, progress),
+    );
+
+    assert.equal(progress.unset, '');
+    assert.equal(await exists(plan), false);
+    assert.equal(await exists(next), true);
+
+    if (replacement) await appendFile(included, ' merge = refs/heads/main\n');
+
+    assert.deepEqual(
+      await cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
+      replacement
+        ? {
+            text: '#7 merged: switched to main and deleted branch feat/x; removed plan x.md, but its config was replaced, so its config and remaining plans stayed.',
+            cleaned: false,
+          }
+        : {
+            text: '#7 merged: switched to main and pulled, deleted branch feat/x, and plans x.md and z.md.',
+            cleaned: true,
+          },
+    );
+
+    assert.equal(await exists(next), replacement);
+
+    assert.equal(
+      await git(checkout, 'config', 'branch.feat/x.description'),
+      'retained',
+    );
   });
 
 test('a resumed cleanup away from its switch finds the tracked edit a peer left before it excluded peers, with its deletion recorded', async ({

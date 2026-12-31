@@ -23,6 +23,7 @@ import { writeMarker } from '../../fixtures/codex-markers.js';
 import { drainShell, shellGate } from '../../fixtures/shell-gate.js';
 import {
   eventLog,
+  follow,
   onChange,
   settled,
   within,
@@ -357,7 +358,10 @@ test('closing the session during a shell command kills it, and the shell settles
   }
 });
 
-test('close waits for the interrupted command record when a detached child holds its output pipe', async () => {
+test('close waits for the interrupted command record when a detached child holds its output pipe', async ({
+  signal,
+  task,
+}) => {
   const seen = observe();
   const { session, cwd, child, gate } = await gatedFixture(seen);
   const done = join(cwd, 'done');
@@ -387,7 +391,14 @@ spawn('/bin/sh', ['-c', 'echo partial-output; read -r answer <&3; echo done >don
 
     started = true;
     const exited = Promise.all([gate.exited, once(child, 'close')]);
-    await drainShell(session.close(), exited, 3000);
+
+    // the drain mocks setTimeout, so a disabled runner timeout needs its own real clock.
+    const watchdog =
+      task.timeout > 0 && Number.isFinite(task.timeout)
+        ? signal
+        : AbortSignal.timeout(3000);
+
+    await drainShell(session.close(), exited, 3000, watchdog);
 
     assert.deepEqual(session.takeUnreadContext!(), [
       `<bash-input>${command}</bash-input>\n<bash-stdout></bash-stdout><bash-stderr>partial-output\n[Request interrupted by user]</bash-stderr>`,
@@ -534,25 +545,20 @@ test('missing shell events and file writes release the waiting test before teard
   await writeFile(file, '');
   const log = eventLog<string>();
   const matches = vi.fn(() => false);
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const ended = new AbortController();
+  follow(ended.signal);
+  const event = assert.rejects(log.received(matches), /timed out/);
 
-  try {
-    const event = assert.rejects(log.received(matches), /timed out/);
+  const output = assert.rejects(
+    written(file, async () => false),
+    /output timed out/,
+  );
 
-    const output = assert.rejects(
-      written(file, async () => false),
-      /output timed out/,
-    );
-
-    await vi.runOnlyPendingTimersAsync();
-    await Promise.all([event, output]);
-    log.record('late');
-    await tick();
-    assert.equal(matches.mock.calls.length, 0);
-    assert.equal(vi.getTimerCount(), 0);
-  } finally {
-    vi.useRealTimers();
-  }
+  ended.abort();
+  await Promise.all([event, output]);
+  log.record('late');
+  await tick();
+  assert.equal(matches.mock.calls.length, 0);
 });
 
 test('an already cancelled wait skips the file watch and the first read', async () => {

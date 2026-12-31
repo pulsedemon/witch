@@ -19,6 +19,7 @@ import { USAGE_CURRENT_MS } from '../../../src/core/runtime/usage.js';
 import type { Snapshot } from '../../../src/core/snapshot.js';
 import { FixtureAgent, TurnGate } from '../../fixtures/agent.js';
 import {
+  beforeReply,
   coordinationFixture,
   driveTransfer,
   fixedProjectScopes,
@@ -32,6 +33,27 @@ import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { selectionTurn } from '../../fixtures/task-selection.js';
 import { onChange, until, within } from '../../fixtures/within.js';
 import { pullRequest, repositoryRead } from '../../fixtures/repository.js';
+import { onlyMemoryArchive } from '../../fixtures/coordinator-memory.js';
+import { quiescent } from '../../fixtures/coordinator.js';
+
+function transferRequests(
+  registry: CoordinationStore,
+  first: Parameters<typeof onChange>[0],
+  second: Parameters<typeof onChange>[0],
+  defaultField: TransferField,
+) {
+  return (operation: Promise<unknown>, field = defaultField, index = 0) =>
+    beforeReply(
+      operation,
+      (signal) =>
+        onChange(
+          index ? second : first,
+          async () => (await registry.claims()).some((claim) => claim[field]),
+          signal,
+        ),
+      'transfer request',
+    );
+}
 
 async function transfer(
   t: TestContext,
@@ -47,10 +69,12 @@ async function transfer(
 
   assert.equal((await a.claim('task:shared', 'Shared work')).kind, 'claimed');
 
-  const requested = (field: TransferField = 'transfer') =>
-    until('transfer request', async () =>
-      (await f.registry.claims()).some((claim) => claim[field]),
-    );
+  const requested = transferRequests(
+    f.registry,
+    b.coordination.subscribe,
+    a.coordination.subscribe,
+    'transfer',
+  );
 
   return {
     ...f,
@@ -60,9 +84,15 @@ async function transfer(
     /** the first session's periodic tick, which `pauseDiscovery` holds back. */
     tick: () => ticks[0]!(),
     /** an exhausted owner's periodic tick must answer without a model turn. */
-    answer: async (field: TransferField = 'transfer', owner = 0) => {
-      await requested(field);
+    answer: async <T>(
+      operation: Promise<T>,
+      field?: TransferField,
+      owner = 0,
+    ) => {
+      await requested(operation, field, owner);
       ticks[owner]!();
+
+      return operation;
     },
   };
 }
@@ -75,9 +105,7 @@ test('a source reservation retains its claim and refuses a new one until release
   await assert.rejects(a.coordinator.takeTask('task:other'), /Wait for idle/);
 
   await assert.rejects(
-    driveTransfer(() =>
-      Promise.all([b.coordination.takeTask('task:shared'), answer()]),
-    ),
+    driveTransfer(() => answer(b.coordination.takeTask('task:shared'))),
     /steered prompt/,
   );
 
@@ -87,10 +115,7 @@ test('a source reservation retains its claim and refuses a new one until release
   );
 
   release();
-
-  await driveTransfer(() =>
-    Promise.all([b.coordination.takeTask('task:shared'), answer()]),
-  );
+  await driveTransfer(() => answer(b.coordination.takeTask('task:shared')));
 
   assert.equal(
     (await registry.claims())[0]?.owner.conversation,
@@ -105,11 +130,7 @@ test('an idle owner hands over its task without a model turn, and its next conte
   assert.equal(a.coordinator.snapshot.phase, 'idle');
   const [before] = await registry.claims();
   const turns = a.a.inputs.length;
-
-  await driveTransfer(() =>
-    Promise.all([b.coordination.takeTask('task:shared'), answer()]),
-  );
-
+  await driveTransfer(() => answer(b.coordination.takeTask('task:shared')));
   const taker = b.coordinator.snapshot.conversation!.id;
   const owned = b.coordination.snapshot.ownClaim!;
 
@@ -137,11 +158,8 @@ test('an idle owner hands over its task without a model turn, and its next conte
     'Only the owning conversation can release this task. Nothing was applied, so the command can be run again once its cause is fixed.',
   );
 
-  const [conflict] = await driveTransfer(() =>
-    Promise.all([
-      a.claim('task:shared', 'Shared work'),
-      answer('automaticTransfer', 1),
-    ]),
+  const conflict = await driveTransfer(() =>
+    answer(a.claim('task:shared', 'Shared work'), 'automaticTransfer', 1),
   );
 
   assert.equal(conflict.kind, 'conflict');
@@ -160,7 +178,7 @@ for (const lost of [false, true])
 
     const result = await driveTransfer(async () => {
       const claiming = b.claim('task:shared', 'B task');
-      await requested('automaticTransfer');
+      await requested(claiming, 'automaticTransfer');
 
       await registry.release(
         owned!.owner,
@@ -183,7 +201,7 @@ for (const lost of [false, true])
     assert.deepEqual(await registry.claims(), []);
   });
 
-test('a running turn, a native run, a running brew and memory recovery each refuse with their next action', async (t) => {
+test('running work refuses a transfer and completed archival allows it', async (t) => {
   const { a, b, answer, registry } = await transfer(t, coordinationFixture);
   const before = await registry.claims();
 
@@ -199,8 +217,7 @@ test('a running turn, a native run, a running brew and memory recovery each refu
         },
       );
 
-      await answer();
-      await taking;
+      await answer(taking);
     });
 
     assert.deepEqual(await registry.claims(), before);
@@ -209,7 +226,7 @@ test('a running turn, a native run, a running brew and memory recovery each refu
   const gate = new TurnGate();
   a.a.gate = gate;
   const sending = a.coordinator.send('Held work');
-  await within(gate.entered, 5000, 'held turn');
+  await within(gate.entered, 'held turn');
 
   await refuses(
     /It is running\. Wait for it to go idle or stop its turn there/,
@@ -221,6 +238,7 @@ test('a running turn, a native run, a running brew and memory recovery each refu
   emit({ type: 'running', running: true });
   await refuses(/It is running on its own\. Wait for it to go idle/);
   emit({ type: 'running', running: false });
+  await until('native settlement', () => quiescent(a.coordinator));
 
   emit({
     type: 'command',
@@ -246,8 +264,13 @@ test('a running turn, a native run, a running brew and memory recovery each refu
 
   a.a.interruptNext = true;
   await a.coordinator.send('remember-port');
-  assert.equal(a.coordinator.snapshot.phase, 'recovery');
-  await refuses(/It has unresolved memory recovery\. Resolve it there/);
+  await onlyMemoryArchive(a.coordinator['workspace']!);
+  await driveTransfer(() => answer(b.coordination.takeTask('task:shared')));
+
+  assert.equal(
+    (await registry.claims())[0]!.owner.conversation,
+    b.coordinator.snapshot.conversation!.id,
+  );
 });
 
 test('an owner that never reads the ledger times out and leaves no request', async (t) => {
@@ -359,7 +382,7 @@ test('an owner whose handover fails shows why until one succeeds', async (t) => 
     .takeTask('task:shared', 8000)
     .finally(() => (settled = true));
 
-  await requested();
+  await requested(taking);
 
   // a tick that lands while the owner's refresh is still running is dropped, so each wait keeps ticking
   await until('the failure', () => {
@@ -407,7 +430,7 @@ test('a failed handover stops showing once its request is gone', async (t) => {
         /did not answer/,
       );
 
-      await requested();
+      await requested(unanswered);
 
       await until('the failure', () => {
         tick();
@@ -455,7 +478,7 @@ test('a handover cut short by the owner quiescing is not shown as a failure', as
         /did not answer/,
       );
 
-      await requested();
+      await requested(taking);
 
       await until('the cut handover', () => {
         tick();
@@ -537,7 +560,7 @@ test('a requester that switches conversations stops waiting and withdraws its re
       /no longer current/,
     );
 
-    await requested();
+    await requested(taking);
     const switching = b.coordinator.newConversation();
     await taking;
     await switching;
@@ -556,7 +579,7 @@ test('an owner that closes while a request is pending reports the release', asyn
       /task:shared was released\. Claim it again\./,
     );
 
-    await requested();
+    await requested(taking);
     await a.coordinator.close();
     await taking;
   });
@@ -582,11 +605,8 @@ test('an agent control request cannot take a task', async (t) => {
 test('a conflict reply names /task take with the reference the agent used', async (t) => {
   const { b, answer } = await transfer(t);
 
-  const [conflict] = await driveTransfer(() =>
-    Promise.all([
-      b.claim('task:Shared', 'Other work'),
-      answer('automaticTransfer'),
-    ]),
+  const conflict = await driveTransfer(() =>
+    answer(b.claim('task:Shared', 'Other work'), 'automaticTransfer'),
   );
 
   assert.equal(conflict.kind, 'conflict');
@@ -656,31 +676,32 @@ async function automatic(
     },
   });
 
-  const requested = (field: TransferField = 'automaticTransfer', index = 0) =>
-    onChange(
-      (index ? owner : requester).coordination.subscribe,
-      async () => (await f.registry.claims()).some((claim) => claim[field]),
-      t.signal,
-    );
+  const requested = transferRequests(
+    f.registry,
+    requester.coordination.subscribe,
+    owner.coordination.subscribe,
+    'automaticTransfer',
+  );
 
-  const answer = async (field?: TransferField, index = 0) => {
-    await requested(field, index);
+  const answer = async <T>(
+    operation: Promise<T>,
+    field?: TransferField,
+    index = 0,
+  ) => {
+    await requested(operation, field, index);
     const c = (index ? requester : owner).coordination;
     // a tick during an earlier handover or its refresh skips the new request.
     await c['transfers']['handing'];
     await Promise.all([c['refreshing']?.promise, c.events.pending]);
     ticks[index]!();
+
+    return operation;
   };
 
-  // a claim that ends before its answer fails with its result; the unanswered wait ends with the test
   const attempt = () =>
-    driveTransfer(async () => {
-      const claim = requester.claim('task:shared', 'Requester summary');
-      const early = claim.then((result) => assert.fail(JSON.stringify(result)));
-      await Promise.race([early, answer()]);
-
-      return claim;
-    });
+    driveTransfer(() =>
+      answer(requester.claim('task:shared', 'Requester summary')),
+    );
 
   return {
     ...f,
@@ -714,10 +735,7 @@ test('an opened PR protects its bundle from automatic transfer and a returning c
   assert.equal((await f.owner.query()).ownClaim?.id, opened.claim.id);
 
   await driveTransfer(() =>
-    Promise.all([
-      f.requester.coordination.takeTask('task:shared'),
-      f.answer('transfer'),
-    ]),
+    f.answer(f.requester.coordination.takeTask('task:shared'), 'transfer'),
   );
 
   assert.equal((await f.requester.query()).ownClaim?.id, opened.claim.id);
@@ -731,10 +749,7 @@ test('an opened PR protects its bundle from automatic transfer and a returning c
   assert.equal(released.kind, 'references-released');
 
   await driveTransfer(() =>
-    Promise.all([
-      f.owner.coordination.takeTask('task:shared'),
-      f.answer('transfer', 1),
-    ]),
+    f.answer(f.owner.coordination.takeTask('task:shared'), 'transfer', 1),
   );
 
   const owner = f.owner.coordinator.snapshot.conversation!;
@@ -843,10 +858,7 @@ test('merged credits veto automatic transfer after a sparse reconnect, while man
     f.original.owner.conversation,
   );
 
-  await Promise.all([
-    f.requester.coordination.takeTask('task:shared'),
-    f.answer('transfer'),
-  ]);
+  await f.answer(f.requester.coordination.takeTask('task:shared'), 'transfer');
 
   assert.equal(
     (await f.registry.claims())[0]!.owner.conversation,
@@ -995,7 +1007,7 @@ test('automatic transfer requires an exhausted window whose reported reset is st
   assert.deepEqual(await f.registry.claims(), [f.original]);
 });
 
-test('automatic transfer keeps running turns, familiars, brews and recovery with their owner', async (t) => {
+test('automatic transfer waits for running work and can move an archived task', async (t) => {
   const f = await automatic(t, undefined, coordinationFixture);
 
   const refuses = async () => {
@@ -1061,8 +1073,8 @@ test('automatic transfer keeps running turns, familiars, brews and recovery with
 
   f.nativeOwner.interruptNext = true;
   await f.owner.coordinator.send('remember-port');
-  assert.equal(f.owner.coordinator.snapshot.phase, 'recovery');
-  await refuses();
+  await onlyMemoryArchive(f.owner.coordinator['workspace']!);
+  assert.equal((await f.attempt()).kind, 'claimed');
 });
 
 for (const change of ['report', 'reset'] as const)
@@ -1119,7 +1131,7 @@ for (const change of ['report', 'reset'] as const)
 test('an alias conflict transfers the original claim without reserving the caller metadata', async (t) => {
   const f = await automatic(t);
 
-  const [result] = await Promise.all([
+  const result = await f.answer(
     callControl(await f.requester.binding(), {
       kind: 'claim',
       input: {
@@ -1128,8 +1140,7 @@ test('an alias conflict transfers the original claim without reserving the calle
         summary: 'Other summary',
       },
     }),
-    f.answer(),
-  ]);
+  );
 
   if (result.kind !== 'claimed') assert.fail(JSON.stringify(result));
 
@@ -1159,7 +1170,7 @@ for (const alias of ['task:ALIAS', 'https://github.com/acme/queue/pull/7'])
       },
     });
 
-    const [result] = await Promise.all([
+    const result = await f.answer(
       callControl(await f.requester.binding(), {
         kind: 'claim',
         input: {
@@ -1168,8 +1179,7 @@ for (const alias of ['task:ALIAS', 'https://github.com/acme/queue/pull/7'])
           summary: 'Other work',
         },
       }),
-      f.answer(),
-    ]);
+    );
 
     if (result.kind !== 'conflict') assert.fail(JSON.stringify(result));
 
@@ -1178,12 +1188,7 @@ for (const alias of ['task:ALIAS', 'https://github.com/acme/queue/pull/7'])
     )?.[1];
 
     assert.equal(reference, alias);
-
-    await Promise.all([
-      f.requester.coordination.takeTask(reference!),
-      f.answer('transfer'),
-    ]);
-
+    await f.answer(f.requester.coordination.takeTask(reference!), 'transfer');
     const [owned] = await f.registry.claims();
     assert.equal(owned!.id, f.original.id);
 
@@ -1219,7 +1224,7 @@ test('an automatic request times out without granting ownership or leaving a req
 test('an automatic requester that switches conversations withdraws without admission', async (t) => {
   const f = await automatic(t);
   const claiming = f.requester.claim();
-  await f.requested();
+  await f.requested(claiming);
   const switching = f.requester.coordinator.newConversation();
   const result = await claiming;
   await switching;
@@ -1341,9 +1346,7 @@ test('a handover leaves the owner without the claim while its ledger reads run o
     });
 
   try {
-    await driveTransfer(() =>
-      Promise.all([b.coordination.takeTask('task:shared'), answer()]),
-    );
+    await driveTransfer(() => answer(b.coordination.takeTask('task:shared')));
 
     assert.equal(
       (await registry.claims())[0]!.owner.conversation,
@@ -1383,10 +1386,7 @@ test('taking the suggestion beside an active claim leaves the active claim with 
   const { b, answer, registry, suggestion, active } = await suggesting(t);
 
   await driveTransfer(() =>
-    Promise.all([
-      b.coordination.takeTask('https://github.com/acme/queue/issues/17'),
-      answer(),
-    ]),
+    answer(b.coordination.takeTask('https://github.com/acme/queue/issues/17')),
   );
 
   const taker = b.coordinator.snapshot.conversation!.id;
@@ -1406,11 +1406,7 @@ test('taking the suggestion beside an active claim leaves the active claim with 
 
 test('taking the active claim leaves the suggestion with its owner', async (t) => {
   const { a, b, answer, registry, suggestion, active } = await suggesting(t);
-
-  await driveTransfer(() =>
-    Promise.all([b.coordination.takeTask('task:shared'), answer()]),
-  );
-
+  await driveTransfer(() => answer(b.coordination.takeTask('task:shared')));
   const claims = await registry.claims();
 
   assert.equal(

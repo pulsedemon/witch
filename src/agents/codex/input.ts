@@ -3,6 +3,7 @@ import {
   pendingReportReceipt,
 } from '../familiar-report.js';
 import { randomUUID } from 'node:crypto';
+import { contextSeparator } from '../types.js';
 import { Placement } from '../placement.js';
 import { TurnText } from '../turn-text.js';
 import { errorMessage } from '../../errors.js';
@@ -10,7 +11,9 @@ import { z } from 'zod';
 import { object } from './config.js';
 import { readTurnStart, turnErrorCodes } from './items.js';
 import {
+  recordReviewAnswer,
   recordReviewStart,
+  reviewCompletes,
   reviewTurnResult,
   reviewDispatchDeadline,
   type ReviewTurn,
@@ -24,6 +27,28 @@ import type {
   TurnResult,
 } from '../types.js';
 import { RpcResponseError, type JsonRpc } from './json-rpc.js';
+
+class Messages extends TurnText {
+  private correction?: ReviewTurn & { id: string };
+  completedAnswer = '';
+
+  recordAnswer(message: Parameters<typeof recordReviewAnswer>[1]): void {
+    const correction = (this.correction ??= {
+      id: message.turnId,
+      reviewAnswers: new Map(),
+    });
+
+    recordReviewAnswer(correction, message);
+  }
+
+  confirmAnswer(turn: Record<string, unknown>): void {
+    const { correction } = this;
+
+    if (correction && reviewCompletes(correction, turn))
+      this.completedAnswer =
+        correction.reviewAnswers?.get(correction.id)?.text ?? '';
+  }
+}
 
 export interface Turn extends ReviewTurn {
   placement: Placement;
@@ -43,8 +68,9 @@ export interface Turn extends ReviewTurn {
 
   deferCompletion(id: string, finish: () => void): boolean;
 
-  readonly messages: TurnText;
-  messagesFor(turnId: unknown): TurnText | undefined;
+  readonly messages: Messages;
+  messagesFor(turnId: unknown): Messages | undefined;
+  requireFinalAnswer?: true;
   interrupted: boolean;
   /** the `turn/interrupt` request in flight, which a user's stop and Witch's own share. */
   interruptRequest?: Promise<void>;
@@ -62,8 +88,6 @@ export interface Turn extends ReviewTurn {
   counted: Set<string>;
   /** why Witch stops the turn itself, reported as its failure when that stop is what ends it. */
   stalled?: string;
-  /** the compaction guard initiated process shutdown for this turn. */
-  stallEscalated?: true;
   /** the user's `!` command this turn runs, as typed. */
   command?: string;
 }
@@ -74,8 +98,8 @@ export function createTurn(
   onBind?: () => void,
 ): Turn {
   // notifications can precede the dispatch reply that identifies this turn
-  const pending = new Map<string, TurnText>();
-  const messages = new TurnText();
+  const pending = new Map<string, Messages>();
+  const messages = new Messages();
   const completions = new Map<string, () => void>();
   let repliedId: string | undefined;
 
@@ -144,7 +168,7 @@ export function createTurn(
       if (this.resultId)
         return this.resultId === turnId ? this.messages : undefined;
 
-      if (!pending.has(turnId)) pending.set(turnId, new TurnText());
+      if (!pending.has(turnId)) pending.set(turnId, new Messages());
 
       return pending.get(turnId);
     },
@@ -192,6 +216,8 @@ export function requestInterrupt(
   threadId: string,
   turn: Turn,
 ): Promise<void> {
+  if (turn.interruptAccepted) return Promise.resolve();
+
   return (turn.interruptRequest ??= rpc
     .request(
       'turn/interrupt',
@@ -217,6 +243,25 @@ export function requestInterrupt(
     .finally(() => {
       turn.interruptRequest = undefined;
     }));
+}
+
+export async function waitForInterrupt(
+  rpc: JsonRpc,
+  turn: Turn,
+  currentThread: () => string | undefined,
+): Promise<void> {
+  const id = await turn.started.promise;
+  const thread = currentThread();
+
+  if (id && thread !== undefined && !rpc.inputEnded)
+    try {
+      await requestInterrupt(rpc, thread, turn);
+    } catch (error) {
+      // a completion or exit can precede the refusal in the same chunk.
+      if (currentThread() !== undefined) throw error;
+    }
+
+  await turn.finished.promise;
 }
 
 export interface SteeringInput {
@@ -257,6 +302,8 @@ export async function sendInput(
 ): Promise<TurnResult> {
   const receipt: Pick<TurnResult, 'familiarReportDelivery' | 'contextUnread'> =
     pendingReportReceipt(options.familiarReports);
+
+  turn.requireFinalAnswer = options.requireFinalAnswer;
 
   if (!review && !answer && options.recoverCompaction) {
     turn.recover = options.recoverCompaction;
@@ -348,6 +395,9 @@ export async function sendInput(
 
   return {
     ...result,
+    ...(options.requireFinalAnswer && {
+      final: (turn.continuation ?? turn).messages.completedAnswer,
+    }),
     ...(!turn.submitted && { inputUnsent: true }),
     ...receipt,
   };
@@ -389,18 +439,31 @@ async function prepare(
       context = rebuilt;
     }
 
+    // native approval history can truncate a capacity handoff inside a large context message.
+    const range = options.handoffRange?.();
+
+    const messages = range
+      ? [
+          ...(range.start
+            ? [context.slice(0, range.start - contextSeparator.length)]
+            : []),
+          context.slice(range.start, range.end),
+          ...(range.end < context.length
+            ? [context.slice(range.end + contextSeparator.length)]
+            : []),
+        ]
+      : [context];
+
     await rpc
       .request(
         'thread/inject_items',
         {
           threadId,
-          items: [
-            {
-              type: 'message',
-              role: 'user',
-              content: [{ type: 'input_text', text: context }],
-            },
-          ],
+          items: messages.map((text) => ({
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text }],
+          })),
         },
         { onWrite: () => onWrite?.('context') },
       )
@@ -604,6 +667,7 @@ export function resolveTurn(
     errorInfo,
     closed,
     timeout,
+    guardShutdown,
     answer,
   }: {
     status: TurnResult['status'];
@@ -611,6 +675,7 @@ export function resolveTurn(
     errorInfo?: unknown;
     closed: boolean;
     timeout: boolean;
+    guardShutdown?: { joined: boolean };
     answer: boolean;
   },
 ) {
@@ -626,15 +691,17 @@ export function resolveTurn(
     error = 'Codex ended compaction without confirming history replacement';
   }
 
+  const guardInterrupted = guardShutdown
+    ? !guardShutdown.joined
+    : turn.interruptAccepted;
+
   // only an accepted interrupt leaves a live thread for recovery. escalation ends the process.
   if (
     turn.stalled &&
     !turn.interrupted &&
-    (status === 'interrupted'
-      ? turn.interruptAccepted || turn.stallEscalated
-      : closed && turn.stallEscalated)
+    (status === 'interrupted' ? guardInterrupted : closed && guardShutdown)
   ) {
-    if (!closed && !turn.stallEscalated && !turn.pendingInput && turn.submitted)
+    if (!closed && !guardShutdown && !turn.pendingInput && turn.submitted)
       recover = turn.recover;
 
     status = 'failed';
@@ -680,7 +747,7 @@ export async function continueInput(
     active(): boolean;
 
     stalled?: string;
-    finish(status: 'failed' | 'interrupted', reason?: string): void;
+    finish(status: TurnResult['status'], reason?: string): void;
   },
 ) {
   let failure: string | undefined;
@@ -726,6 +793,7 @@ export async function continueInput(
       if (turn.interrupted || (!failure && !active())) finish('interrupted');
       else if (recovery?.waitingForReview?.())
         finish('interrupted', 'The turn yielded to its pending /review.');
+      else if (!failure && recovery?.phasePending?.()) finish('completed');
       else finish('failed', failure ? `${stalled} ${failure}` : stalled);
     }
   }

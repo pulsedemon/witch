@@ -1,7 +1,7 @@
 import type { Workspace } from '../memory/workspace.js';
 import type { ComposerHost } from './queue.js';
 import type { ReviewRequest } from './review/review-host.js';
-import type { FileReviews } from './review/review-run.js';
+import type { FileReviews } from './review/file-reviews.js';
 
 export interface DeliveryHost extends ComposerHost {
   task(): Promise<unknown> | undefined;

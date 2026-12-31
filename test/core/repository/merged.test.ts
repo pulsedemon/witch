@@ -1200,24 +1200,36 @@ test('a base that tracks another remote is brought up to date from it', async ()
 
 test('a stacked base that exists only on the remote is created from it and switched to', async () => {
   const { checkout, other, tip } = await merged();
-  await git(checkout, 'push', 'origin', 'main:stack');
+  // $& must stay literal when Git's wildcard expands to the branch name
+  const base = 'stack$&';
+  await git(checkout, 'push', 'origin', `main:${base}`);
   await git(other, 'fetch');
-  await git(other, 'switch', 'stack');
+  await git(other, 'switch', base);
   await git(other, 'merge', '--no-ff', '-m', 'merge feat/x', 'origin/feat/x');
-  await git(other, 'push', 'origin', 'stack');
+  await git(other, 'push', 'origin', base);
   await git(other, 'push', 'origin', '--delete', 'feat/x');
-  // a tag of the remote branch's short name makes `origin/stack` ambiguous to the switch
-  await git(checkout, 'tag', 'origin/stack', 'main');
+  // a tag of the remote branch's short name makes `origin/stack$&` ambiguous to the switch
+  await git(checkout, 'tag', `origin/${base}`, 'main');
+  await git(checkout, 'config', 'branch.autoSetupRebase', 'always');
+  const hooks = join(checkout, '.git/hooks');
+  await git(checkout, 'config', 'core.hooksPath', hooks);
+
+  await write(
+    join(hooks, 'post-checkout'),
+    `#!/bin/sh\ngit config 'branch.${base}.merge' > '${join(hooks, 'seen')}'\n`,
+  );
+
+  await execute('chmod', ['+x', join(hooks, 'post-checkout')]);
 
   assert.deepEqual(
-    await cleanUpMerge(checkout, { ...pullRequest(tip), base: 'stack' }, idle),
+    await cleanUpMerge(checkout, { ...pullRequest(tip), base }, idle),
     {
-      text: '#7 merged: switched to stack and pulled, deleted branch feat/x.',
+      text: '#7 merged: switched to stack$& and pulled, deleted branch feat/x.',
       cleaned: true,
     },
   );
 
-  assert.equal(await git(checkout, 'branch', '--show-current'), 'stack');
+  assert.equal(await git(checkout, 'branch', '--show-current'), base);
 
   assert.equal(
     await git(checkout, 'rev-parse', 'HEAD'),
@@ -1229,12 +1241,47 @@ test('a stacked base that exists only on the remote is created from it and switc
       checkout,
       'for-each-ref',
       '--format=%(upstream)',
-      'refs/heads/stack',
+      `refs/heads/${base}`,
     ),
-    'refs/remotes/origin/stack',
+    'refs/remotes/origin/stack$&',
   );
 
-  assert.deepEqual(await branches(checkout), ['main', 'stack']);
+  assert.equal(
+    await readFile(join(hooks, 'seen'), 'utf8'),
+    'refs/heads/stack$&\n',
+  );
+
+  assert.equal(await git(checkout, 'config', `branch.${base}.rebase`), 'true');
+  assert.deepEqual(await branches(checkout), ['main', base]);
+});
+
+test('a stacked base whose remote-tracking ref holds another branch is created at its own remote tip and tracks nothing', async () => {
+  const { checkout, other, tip } = await merged();
+  await git(checkout, 'push', 'origin', 'main:stack');
+  await git(other, 'fetch');
+  await git(other, 'switch', 'stack');
+  await git(other, 'merge', '--no-ff', '-m', 'merge feat/x', 'origin/feat/x');
+  await git(other, 'push', 'origin', 'stack');
+  const stack = await git(other, 'rev-parse', 'HEAD');
+  await git(other, 'commit', '--allow-empty', '-m', 'release');
+  await git(other, 'push', 'origin', 'HEAD:release');
+  await git(other, 'push', 'origin', '--delete', 'feat/x');
+  // release maps onto origin/stack, so only a fetch of stack itself reads stack's tip
+  await git(checkout, 'remote', 'set-branches', 'origin', 'feat/*');
+  const release = '+refs/heads/release:refs/remotes/origin/stack';
+  await git(checkout, 'config', '--add', 'remote.origin.fetch', release);
+
+  assert.deepEqual(
+    await cleanUpMerge(checkout, { ...pullRequest(tip), base: 'stack' }, idle),
+    {
+      text: '#7 merged: switched to stack and pulled, deleted branch feat/x.',
+      cleaned: true,
+    },
+  );
+
+  assert.equal(await git(checkout, 'branch', '--show-current'), 'stack');
+  assert.equal(await git(checkout, 'rev-parse', 'HEAD'), stack);
+  await assert.rejects(git(checkout, 'config', '--get', 'branch.stack.merge'));
 });
 
 test("a base that tracks nothing, as a push by commit ID leaves it, is switched to and pulled from the merged branch's remote", async () => {

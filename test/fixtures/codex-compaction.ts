@@ -1,7 +1,42 @@
+import { eventLog } from './within.js';
 import assert from 'node:assert/strict';
 import type { RpcMessage } from '../../src/agents/codex/json-rpc.js';
 import { close, fixture } from './codex-adapter.js';
 import { writeMarker } from './codex-markers.js';
+
+export const turn = (
+  method: string,
+  id: string,
+  status = 'completed',
+  error: { message: string; codexErrorInfo: string } | null = null,
+): RpcMessage => ({
+  method,
+  params: { threadId: 'native-thread', turn: { id, status, error } },
+});
+
+/** the stop deadline less the reserve kept for terminating the process. */
+export const stopWait = 5100;
+
+/** frames as one stdout chunk, which dispatches them without a microtask between. */
+export const chunk = (...frames: RpcMessage[]) =>
+  frames.map((frame) => `${JSON.stringify(frame)}\n`).join('');
+
+/** records each interrupt Witch asks for, so a test can answer one the fixture holds. */
+export function interrupts() {
+  const { events: asked, record, received } = eventLog<RpcMessage>();
+
+  return {
+    asked,
+    received,
+    onClient: (message: RpcMessage) => {
+      if (message.method === 'turn/interrupt') record(message);
+    },
+    refuse: (request: RpcMessage): RpcMessage => ({
+      id: request.id,
+      error: { code: -32600, message: 'no active turn to interrupt' },
+    }),
+  };
+}
 
 export const item = (
   method: string,

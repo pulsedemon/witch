@@ -1,3 +1,4 @@
+import { onlyMemoryArchive } from '../../fixtures/coordinator-memory.js';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -39,6 +40,7 @@ import { scratch } from '../../fixtures/scratch.js';
 import { seededMemory } from '../../fixtures/seeded-memory.js';
 import { until, within } from '../../fixtures/within.js';
 import { main } from '../../../src/memory/names.js';
+import { Workspace } from '../../../src/memory/workspace.js';
 
 async function relocatedFixture() {
   const f = await fixture();
@@ -166,7 +168,7 @@ test('recovered conversations reconnect with their saved IDs in the destination'
   }
 });
 
-test('directory recovery preserves pending memory and keeps a new turn queued', async () => {
+test('directory recovery archives pending memory and runs the next turn at the new location', async () => {
   const f = await relocatedFixture();
   const note = `${f.scope.project}/pending.md`;
   const dirty = await stranded(f, { [note]: 'committed' });
@@ -180,28 +182,21 @@ test('directory recovery preserves pending memory and keeps a new turn queued', 
 
   await dirty.files.save(dirty.files.record);
   await dirty.files.close();
-  const before = await readRecord(f.root, dirty.id);
   await f.move();
 
   try {
     await f.coordinator.initialize(f.destination, { continue: true });
+    assert.equal((await readRecord(f.root, dirty.id)).activity, undefined);
+    assert.equal(f.coordinator.snapshot.conversation!.id, dirty.id);
+    await f.coordinator.send('Continue');
 
     assert.deepEqual(
-      (await readRecord(f.root, dirty.id)).activity,
-      before.activity,
+      f.a.inputs.map(({ prompt }) => prompt),
+      ['Continue'],
     );
 
-    assert.equal(f.coordinator.snapshot.conversation!.id, dirty.id);
-    assert.equal(f.coordinator.snapshot.recovery?.kind, 'pending');
-    await f.coordinator.send('wait for memory recovery');
-    assert.equal(f.a.inputs.length, 0);
-
-    assert.deepEqual(f.coordinator.snapshot.queue, [
-      'wait for memory recovery',
-    ]);
-
     assert.equal(
-      await readFile(join(dirty.memory.root, note), 'utf8'),
+      await readFile(join(await onlyMemoryArchive(dirty.memory), note), 'utf8'),
       pending,
     );
   } finally {
@@ -306,6 +301,53 @@ test('a turn in a moved checkout repoints memory notes published after startup a
     );
   } finally {
     await f.coordinator.close();
+  }
+});
+
+test('startup guards adoption and archives the first unowned native write', async () => {
+  const f = await fixture();
+  await f.coordinator.close();
+
+  const coordinator = new Coordinator(f.store, f.memory, [
+    { adapter: f.a, executable: 'a' },
+  ]);
+
+  const before = await f.memory.resolve(main);
+  const order: string[] = [];
+  const adopt = Workspace.prototype.adoptCheckout;
+
+  const spy = vi
+    .spyOn(Workspace.prototype, 'adoptCheckout')
+    .mockImplementation(async function (this: Workspace, ...args) {
+      order.push(
+        coordinator['link'].settlement.active ? 'guarded' : 'unguarded',
+      );
+
+      return adopt.apply(this, args);
+    });
+
+  f.a.beforeConnect = async ({ memoryDirectories }) => {
+    order.push('connect');
+    await writeFile(join(memoryDirectories[0]!, 'native.md'), 'native draft');
+  };
+
+  try {
+    await coordinator.initialize(f.project, { continue: true });
+    assert.deepEqual(order, ['guarded', 'connect']);
+    assert.equal(coordinator.snapshot.error, undefined);
+    assert.equal(await f.memory.resolve(main), before);
+
+    const retained = await onlyMemoryArchive(
+      f.workspace(coordinator.snapshot.conversation!.id),
+    );
+
+    assert.equal(
+      await readFile(join(retained, 'global/native.md'), 'utf8'),
+      'native draft',
+    );
+  } finally {
+    spy.mockRestore();
+    await coordinator.close();
   }
 });
 
@@ -776,7 +818,7 @@ test("/sessions lists only this directory's conversations", async () => {
 
 test('continue into a held conversation shows the lock error with the launch report', async () => {
   const context = await fixture();
-  const { coordinator: first, store, root, project, a, memory } = context;
+  const { coordinator: first, store, root, project, a, memory, hook } = context;
   await first.close();
   await used(store, root, record('held', project), 1000);
   const holder = await store.claim('held');
@@ -787,6 +829,13 @@ test('continue into a held conversation shows the lock error with the launch rep
   await dirty.files.save(dirty.files.record);
   await dirty.files.close();
   await writeFile(join(dirty.memory.root, 'global', 'pending.md'), 'Pending.');
+
+  hook.current = (command, run, { cwd }) => {
+    if (command[0] === 'status' && cwd === dirty.memory.root)
+      throw new Error('Cannot read draft');
+
+    return run();
+  };
 
   const coordinator = new Coordinator(store, memory, [
     { adapter: a, executable: 'a' },
@@ -828,6 +877,9 @@ test('a publish failure while settling the launch is added to its report', async
   await own.files.close();
 
   hook.current = async (command, run, options) => {
+    if (command[0] === 'status' && options.cwd === dirty.memory.root)
+      throw new Error('Cannot read draft');
+
     if (command[0] !== 'update-ref' || options.cwd !== own.memory.root)
       return run();
 

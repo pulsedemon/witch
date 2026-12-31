@@ -5,6 +5,7 @@ import type {
   FamiliarAction,
   FamiliarOutcome,
   FamiliarProgress,
+  PlanReviewInputs,
   ReviewScope,
 } from './familiar-report.js';
 import type { FamiliarCleanup } from './familiar-process.js';
@@ -278,7 +279,7 @@ export interface Subagent {
   /** the run this state belongs to; a running start under another run is a restart. */
   run?: string;
   planReview?: true;
-  reviewInputs?: { plan: string; brief: string; scope: ReviewScope };
+  reviewInputs?: PlanReviewInputs & { scope: ReviewScope };
   reviewDigests?: FamiliarProgress['reviewDigests'];
   /** its latest tool call, titled as the transcript titles one. */
   activity?: string;
@@ -431,6 +432,7 @@ export type AgentEvent =
   | { type: 'spell'; cast: Cast }
   | { type: 'subagent'; subagent: Subagent }
   | { type: 'command'; command: BackgroundCommand }
+  | { type: 'workflow-started' }
   /**
    * the native agent reports whether it runs, which Claude Code also does on its own between turns. `run` ends a run
    * that started with no turn open: `completed` when it gave a result and every result succeeded. `background` marks
@@ -464,7 +466,7 @@ export type ReportDelivery = 'consumed' | 'unread' | 'unconfirmed';
 export interface TurnResult {
   status: 'completed' | 'interrupted' | 'failed';
   text: string;
-  /** Codex only: the turn's last non-empty agent message, apart from the progress messages `text` also joins. */
+  /** Codex's last non-empty message, or only the completed answer when `requireFinalAnswer` is set. */
   final?: string;
   /** Codex only: a completed answer and its observed model from the dispatched review turn. */
   reviewAnswer?: { text: string; model?: string };
@@ -531,6 +533,13 @@ export type TurnPurpose =
   | 'review-continuation'
   | 'review-correction';
 
+export const contextSeparator = '\n\n';
+
+export interface HandoffRange {
+  start: number;
+  end: number;
+}
+
 export interface SendOptions {
   /** ends the old native turn's resends before building context for its replacement. */
   recoverCompaction?: () => {
@@ -539,6 +548,9 @@ export interface SendOptions {
     /** a terminal failure would drop the review this turn requested. */
     waitingForReview?(): boolean;
 
+    /** true completes the stalled turn as a yield to its pending phase, which only a completed source turn hands off to. */
+    phasePending?(): boolean;
+
     /** a written feedback result leaves only reconciliation, even before a reload. */
     hasResult?(): Promise<boolean>;
 
@@ -546,6 +558,11 @@ export interface SendOptions {
   };
   skill?: SkillCall;
   context?: string;
+  /**
+   * read after refreshContext. context.slice(start, end) must contain exactly the handoff.
+   * contextSeparator must separate it from any immediately preceding or following text.
+   */
+  handoffRange?: () => HandoffRange | undefined;
   /** recheck after setup when the adapter writes context to history separately from the prompt. */
   canInjectContext?: () => Promise<boolean>;
   /** undefined admits the first write synchronously. after compaction, await the rebuilt context or cancel on false. */
@@ -564,6 +581,8 @@ export interface SendOptions {
   /** runs after native setup, immediately before writing the turn's input. false leaves it unsent. */
   canDispatch?: () => boolean;
   purpose?: TurnPurpose;
+  /** Codex must return an empty `final` if it received no completed final answer. */
+  requireFinalAnswer?: true;
   answer?: AnswerInput;
   images?: readonly string[];
   /** the prompt is text the person typed; the runtime keeps Witch-composed content apart from it. */
@@ -820,8 +839,6 @@ export interface SessionOptions {
   checkoutReady?: () => boolean | Promise<boolean>;
   /** Claude only: whether Witch is settling memory, when a run outside a turn may not use tools. */
   memorySettling?: () => boolean;
-  /** Claude only: what the agent is told about the pending memory recovery, once while `key` stays the same object. a key that was replaced must not come back, or its notice repeats. */
-  memoryRecovery?: () => { key: object; notice: string } | undefined;
   /** owned conversations use Witch's policy; isolated probes and answers retain native defaults. */
   automaticCompaction?: true;
   /**

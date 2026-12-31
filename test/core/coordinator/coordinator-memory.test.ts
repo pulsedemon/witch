@@ -1,12 +1,12 @@
+import { onlyMemoryArchive } from '../../fixtures/coordinator-memory.js';
 import assert from 'node:assert/strict';
 import { readFile, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, test, vi } from 'vitest';
+import { describe, test } from 'vitest';
 import { Coordinator } from '../../../src/core/coordinator.js';
 import { editorEnvironment } from '../../../src/core/editor.js';
 import { main } from '../../../src/memory/names.js';
-import { Workspace } from '../../../src/memory/workspace.js';
 import { holdConnect, TurnGate } from '../../fixtures/agent.js';
 import { fixture, readRecord, turns } from '../../fixtures/coordinator.js';
 import { until, within } from '../../fixtures/within.js';
@@ -72,84 +72,7 @@ test('a fresh conversation receives committed memory without a handoff', async (
   }
 });
 
-test('unfinished memory holds a prompt until recovery, which preserves the original attribution', async () => {
-  const { coordinator, memory, a, workspace, note, root } = await fixture();
-
-  try {
-    a.interruptNext = true;
-    await coordinator.send('remember-port');
-    assert.equal(coordinator.snapshot.phase, 'recovery');
-    const id = coordinator.snapshot.conversation!.id;
-    const origin = (await readRecord(root, id)).activity!;
-    await coordinator.send('unrelated task');
-    assert.deepEqual(coordinator.snapshot.queue, ['unrelated task']);
-    assert.equal(a.inputs.length, 1);
-    await coordinator.recoverMemory('accept');
-    const [recovered] = await memory.history(main, await note());
-
-    assert.equal(
-      (
-        await memory.git(memory.root, [
-          'log',
-          '-1',
-          '--format=%B',
-          recovered!.revision,
-        ])
-      ).trimEnd(),
-      `chore(memory): recover a changes\n\nconversation: ${id}\nturn: ${origin.id}`,
-    );
-
-    assert.equal(await workspace().isDirty(), false);
-
-    await until(
-      'the held prompt',
-      () => a.inputs.length === 2 && coordinator.snapshot.phase === 'idle',
-    );
-
-    assert.equal(a.inputs[1]!.prompt, 'unrelated task');
-  } finally {
-    await coordinator.close();
-  }
-});
-
-test("a run a closing session starts clears the record naming an earlier run's notes", async () => {
-  const f = await fixture();
-
-  try {
-    await f.coordinator.send('Prepare workspace');
-    const id = f.coordinator.snapshot.conversation!.id;
-    const { options, session } = f.a.sessions.at(-1)!;
-    const reads = vi.spyOn(Workspace.prototype, 'isDirty');
-    options.onEvent({ type: 'running', running: true });
-
-    await until('start read', () =>
-      reads.mock.settledResults.some(({ type }) => type === 'fulfilled'),
-    );
-
-    await writeFile(join(f.workspace().root, await f.note()), 'Run notes.');
-    options.onEvent({ type: 'running', running: false, run: 'unfinished' });
-
-    await until(
-      'the run recorded',
-      async () => !!(await readRecord(f.root, id)).notesRun,
-    );
-
-    const close = session.close.bind(session);
-
-    vi.spyOn(session, 'close').mockImplementation(async (stop) => {
-      options.onEvent({ type: 'running', running: true });
-
-      return close(stop);
-    });
-
-    await f.coordinator.close();
-    assert.equal((await readRecord(f.root, id)).notesRun, undefined);
-  } finally {
-    await f.coordinator.close();
-  }
-});
-
-test('memory recovery without recorded activity uses manual attribution', async () => {
+test('external edits are archived on reopening', async () => {
   const f = await fixture();
   let resumed: Coordinator | undefined;
 
@@ -159,31 +82,27 @@ test('memory recovery without recorded activity uses manual attribution', async 
     await f.coordinator.close();
     assert.equal((await readRecord(f.root, id)).activity, undefined);
     const note = await f.note();
+    const accepted = await f.memory.resolve(main);
     await writeFile(join(f.workspace().root, note), 'Manual notes.');
     resumed = await f.reopen();
-    assert.equal(resumed.snapshot.recovery?.kind, 'pending');
-    await resumed.recoverMemory('accept');
-    assert.equal(await f.memory.read(main, note), 'Manual notes.');
-    const [recovered] = await f.memory.history(main, note);
+    assert.equal(resumed.snapshot.phase, 'idle');
 
     assert.equal(
-      (
-        await f.memory.git(f.memory.root, [
-          'log',
-          '-1',
-          '--format=%B',
-          recovered!.revision,
-        ])
-      ).trimEnd(),
-      'chore(memory): recover manual changes\n\nconversation: manual\nturn: manual',
+      await readFile(
+        join(await onlyMemoryArchive(f.workspace()), note),
+        'utf8',
+      ),
+      'Manual notes.',
     );
+
+    assert.equal(await f.memory.resolve(main), accepted);
   } finally {
     await resumed?.close();
     await f.coordinator.close();
   }
 });
 
-test('discarding interrupted-turn memory resumes queued prompts', async () => {
+test('archiving interrupted-turn memory lets the next prompt run', async () => {
   const f = await fixture();
   const { coordinator, a } = f;
 
@@ -196,10 +115,8 @@ test('discarding interrupted-turn memory resumes queued prompts', async () => {
     await coordinator.send('Initial task');
     a.interruptNext = true;
     await coordinator.send('remember-port');
-    assert.equal(coordinator.snapshot.recovery?.kind, 'pending');
+    await onlyMemoryArchive(f.workspace());
     await coordinator.send('queued followup');
-    assert.deepEqual(coordinator.snapshot.queue, ['queued followup']);
-    await coordinator.recoverMemory('discard');
 
     await until(
       'the held prompt completes',
@@ -223,7 +140,7 @@ test('discarding interrupted-turn memory resumes queued prompts', async () => {
   }
 });
 
-test('pending discard after a failed turn corrects memory on persisted resume', async () => {
+test('archiving a failed turn corrects memory on persisted resume', async () => {
   const f = await fixture();
   const gate = new TurnGate();
 
@@ -254,8 +171,13 @@ test('pending discard after a failed turn corrects memory on persisted resume', 
 
     gate.open();
     await sending;
-    assert.equal(f.coordinator.snapshot.recovery?.kind, 'pending');
-    await f.coordinator.recoverMemory('discard');
+    const retained = await onlyMemoryArchive(f.workspace());
+
+    assert.equal(
+      await readFile(join(retained, 'global/discarded.md'), 'utf8'),
+      'Rejected new note 109.',
+    );
+
     assert.equal(await f.memory.resolve(main), accepted);
 
     assert.equal(
@@ -290,51 +212,46 @@ test('pending discard after a failed turn corrects memory on persisted resume', 
   }
 });
 
-for (const decision of ['accept', 'discard'] as const) {
-  test(`failed-turn ${decision} recovery holds queued prompts until resubmission`, async () => {
-    const { coordinator, a } = await fixture();
-    const gate = new TurnGate();
+test(`archiving a failed turn holds queued prompts until resubmission`, async () => {
+  const { coordinator, a } = await fixture();
+  const gate = new TurnGate();
 
-    try {
-      a.gate = gate;
-      a.failNext = true;
-      a.refuseSteer = true;
-      const sending = coordinator.send('remember-port');
-      await within(gate.entered, 3000, 'the gated turn');
-      await coordinator.send('/review');
-      await coordinator.send('queued followup');
-      gate.open();
-      await sending;
-      assert.equal(coordinator.snapshot.recovery?.kind, 'pending');
-      await coordinator.recoverMemory(decision);
-      assert.equal(coordinator.snapshot.phase, 'idle');
-      assert.equal(coordinator.snapshot.recovery, undefined);
+  try {
+    a.gate = gate;
+    a.failNext = true;
+    a.refuseSteer = true;
+    const sending = coordinator.send('remember-port');
+    await within(gate.entered, 3000, 'the gated turn');
+    await coordinator.send('/review');
+    await coordinator.send('queued followup');
+    gate.open();
+    await sending;
+    assert.equal(coordinator.snapshot.phase, 'idle');
 
-      assert.deepEqual(coordinator.snapshot.queue, [
-        '/review',
-        'queued followup',
-      ]);
+    assert.deepEqual(coordinator.snapshot.queue, [
+      '/review',
+      'queued followup',
+    ]);
 
-      assert.deepEqual(turns(a), [['remember-port', undefined]]);
+    assert.deepEqual(turns(a), [['remember-port', undefined]]);
 
-      const queued = coordinator.unqueue(
-        coordinator.snapshot.conversation!.id,
-        '',
-      );
+    const queued = coordinator.unqueue(
+      coordinator.snapshot.conversation!.id,
+      '',
+    );
 
-      assert.deepEqual(queued, ['/review', 'queued followup']);
-      await coordinator.send(queued.join('\n'));
+    assert.deepEqual(queued, ['/review', 'queued followup']);
+    await coordinator.send(queued.join('\n'));
 
-      assert.deepEqual(turns(a), [
-        ['remember-port', undefined],
-        ['/review\nqueued followup', undefined],
-      ]);
-    } finally {
-      gate.open();
-      await coordinator.close();
-    }
-  });
-}
+    assert.deepEqual(turns(a), [
+      ['remember-port', undefined],
+      ['/review\nqueued followup', undefined],
+    ]);
+  } finally {
+    gate.open();
+    await coordinator.close();
+  }
+});
 
 test('memory another conversation publishes refreshes an existing session before its next turn', async () => {
   const { coordinator, a, note, outsider } = await fixture();
@@ -738,7 +655,7 @@ test("opening Witch moves the notes keyed by its checkout's path to the origin's
   }
 });
 
-test('opening Witch on memory that conflicts with main leaves the move to recovery', async () => {
+test('reopening after a memory conflict adopts the accepted notes for the new project key', async () => {
   const context = await fixture();
   const { coordinator, a, notes, reopen, git, memory, workspace } = context;
   await git('init', '--quiet');
@@ -753,7 +670,14 @@ test('opening Witch on memory that conflicts with main leaves the move to recove
     await publishOutside(context, { [originalNote]: 'theirs' });
     gate.open();
     await sending;
-    assert.equal(coordinator.snapshot.recovery?.kind, 'conflict');
+
+    assert.equal(
+      await readFile(
+        join(await onlyMemoryArchive(workspace()), originalNote),
+        'utf8',
+      ),
+      'mine',
+    );
   } finally {
     gate.open();
     await coordinator.close();
@@ -765,20 +689,10 @@ test('opening Witch on memory that conflicts with main leaves the move to recove
   const reopened = await reopen();
 
   try {
-    assert.equal(reopened.snapshot.recovery?.kind, 'conflict');
     assert.equal(reopened.snapshot.error, undefined);
-    assert.equal(await memory.read(main, originalNote), 'theirs');
-
-    assert.equal(
-      await readFile(join(workspace().root, originalNote), 'utf8'),
-      'mine',
-    );
-
-    await assert.rejects(memory.read(main, migratedNote));
     assert.equal(a.inputs.length, inputs);
-    await reopened.recoverMemory('keep');
     await reopened.send('Continue');
-    assert.equal(await memory.read(main, migratedNote), 'mine');
+    assert.equal(await memory.read(main, migratedNote), 'theirs');
     await assert.rejects(memory.read(main, originalNote));
   } finally {
     await reopened.close();
@@ -823,10 +737,10 @@ describe('an interrupted moved-project reconnect leaves the prompt queued withou
           });
 
           const sending = coordinator.send('Queued');
-          await within(connecting.promise, 2000, 'the reconnect');
+          await within(connecting.promise, 'the reconnect');
           await coordinator.interrupt();
           release.resolve();
-          await within(sending, 2000, 'the send');
+          await within(sending, 'the send');
           assert.equal(coordinator.snapshot.phase, 'idle');
           assert.equal(coordinator.snapshot.error, undefined);
           assert.deepEqual(coordinator.snapshot.queue, ['Queued']);
@@ -865,12 +779,12 @@ describe('an unrelated reconnect failure after interrupt remains visible', () =>
 
           a.beforeConnect = holdConnect(entered, release, { failure });
           const sending = coordinator.send('Moved');
-          await within(entered.promise, 2000, 'the reconnect');
+          await within(entered.promise, 'the reconnect');
 
           if (interrupt) await coordinator.interrupt();
 
           release.resolve();
-          await within(sending, 2000, 'the send');
+          await within(sending, 'the send');
           assert.equal(coordinator.snapshot.error, failure.message);
           assert.deepEqual(coordinator.snapshot.queue, ['Moved']);
           assert.equal(a.inputs.length, 1);
@@ -881,22 +795,6 @@ describe('an unrelated reconnect failure after interrupt remains visible', () =>
         }
       },
     );
-});
-
-test('recovery has one owner and shutdown waits for its accepted commit', async () => {
-  const { coordinator, memory, a, workspace, note } = await fixture();
-  a.interruptNext = true;
-  await coordinator.send('remember-port');
-  const recovering = coordinator.recoverMemory('accept');
-
-  await assert.rejects(
-    coordinator.recoverMemory('discard'),
-    /Stop the current operation/,
-  );
-
-  await Promise.all([recovering, coordinator.close()]);
-  assert.equal(await workspace().isDirty(), false);
-  assert.match(await memory.read(main, await note()), /4567/);
 });
 
 test("the editor's environment drops TMPDIR and passes Node options under VS Code's names", () => {
@@ -1000,7 +898,7 @@ test('memory notices quote a note name on one line with its brackets escaped', a
 });
 
 for (const action of ['interrupt', 'close'] as const) {
-  test(`${action} cancels an open memory editor and preserves pending-write provenance`, async (t) => {
+  test(`${action} cancels an open memory editor and preserves unpublished edits`, async (t) => {
     const opened = Promise.withResolvers<void>();
 
     const { coordinator, store, memory, root, project, a, workspace, note } =
@@ -1040,40 +938,26 @@ for (const action of ['interrupt', 'close'] as const) {
     );
 
     assert.equal(coordinator.snapshot.error, undefined);
-    assert.equal(await workspace().isDirty(), true);
-
-    if (action === 'interrupt')
-      assert.equal(coordinator.snapshot.phase, 'recovery');
-
-    await coordinator.close();
     const id = coordinator.snapshot.conversation!.id;
+    await coordinator.close();
 
     const recovered = new Coordinator(store, memory, [
       { adapter: a, executable: 'a' },
     ]);
 
     try {
-      const origin = (await readRecord(root, id)).activity;
-      assert.ok(origin);
-      assert.equal(origin.kind, 'memory-edit');
       await recovered.initialize(project, { continue: true });
       assert.equal(recovered.snapshot.conversation!.id, id);
-      assert.equal(recovered.snapshot.phase, 'recovery');
-      assert.equal(recovered.snapshot.error, undefined);
-      await recovered.recoverMemory('accept');
-      const [latest] = await memory.history(main, await note());
+      assert.equal(recovered.snapshot.phase, 'idle');
+      assert.equal((await readRecord(root, id)).activity, undefined);
+      const retained = await onlyMemoryArchive(workspace());
 
       assert.equal(
-        (
-          await memory.git(memory.root, [
-            'log',
-            '-1',
-            '--format=%B',
-            latest!.revision,
-          ])
-        ).trimEnd(),
-        `chore(memory): recover manual changes\n\nconversation: ${id}\nturn: ${origin.id}`,
+        await readFile(join(retained, await note()), 'utf8'),
+        'Pending manual preference.',
       );
+
+      assert.equal(await workspace().isDirty(), false);
     } finally {
       await recovered.close();
     }
@@ -1119,13 +1003,30 @@ for (const interrupted of [true, false]) {
       finish.resolve();
       await editing;
       assert.equal(coordinator.snapshot.error, failure.message);
-      assert.equal(coordinator.snapshot.phase, 'recovery');
-      assert.equal(await workspace().isDirty(), true);
+      assert.equal(coordinator.snapshot.phase, 'idle');
+      assert.equal(await workspace().isDirty(), false);
 
       assert.equal(
-        await readFile(join(workspace().root, await note()), 'utf8'),
+        await readFile(
+          join(await onlyMemoryArchive(workspace()), await note()),
+          'utf8',
+        ),
         'Pending manual preference.',
       );
     },
   );
 }
+
+test('a memory view links the worktree only while it holds no draft', async () => {
+  const f = await fixture();
+
+  try {
+    await f.coordinator.send('Prepare workspace');
+    const root = f.workspace().root;
+    assert.equal((await f.coordinator.memoryView()).root, root);
+    await writeFile(join(root, await f.note()), 'Draft bytes.');
+    assert.equal((await f.coordinator.memoryView()).root, undefined);
+  } finally {
+    await f.coordinator.close();
+  }
+});

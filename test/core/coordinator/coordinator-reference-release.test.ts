@@ -215,7 +215,7 @@ for (const failure of ['conflict', 'checks'] as const)
 
     try {
       x.observe(repository);
-      await within(gate.entered, 5000, 'repair started');
+      await within(gate.entered, 'repair started');
       const claim = (await x.x.query()).ownClaim!;
 
       const result = await callControl(await x.x.binding(), {
@@ -227,7 +227,7 @@ for (const failure of ['conflict', 'checks'] as const)
       assert.equal(result.kind, 'references-released');
 
       assert.equal(
-        (await within(gate.result, 5000, 'repair stopped')).status,
+        (await within(gate.result, 'repair stopped')).status,
         'interrupted',
       );
 

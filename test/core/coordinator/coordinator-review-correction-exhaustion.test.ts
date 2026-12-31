@@ -349,7 +349,7 @@ test('a checkout that leaves the requesting branch during the refused correction
   assert.ok(reports(h.claude.inputs.at(-1)!).includes(usageStop));
 });
 
-test('a checkout that leaves the requesting branch during a memory decision stops the retried switch', async (t) => {
+test('a checkout that leaves the requesting branch during archival stops the pending switch', async (t) => {
   const h = await setup(t, true);
   h.claude.exhaust = (prompt) => prompt.startsWith(correction);
 
@@ -359,12 +359,23 @@ test('a checkout that leaves the requesting branch during a memory decision stop
       : {};
 
   holdSwitchForMemory(h);
+  const { session } = h.claude.sessions.at(-1)!;
+  const close = session.close.bind(session);
+
+  session.close = async (stop) => {
+    await close(stop);
+    await git(h.cwd, 'symbolic-ref', 'HEAD', 'refs/heads/other');
+  };
+
   await h.coordinator.send('Work');
-  assert.equal(h.coordinator.snapshot.phase, 'recovery');
-  await git(h.cwd, 'symbolic-ref', 'HEAD', 'refs/heads/other');
-  await h.coordinator.recoverMemory('accept');
   await settled(h);
-  assert.equal(h.codex.inputs.length, 0);
+  assert.equal(await git(h.cwd, 'symbolic-ref', '--short', 'HEAD'), 'other');
+
+  assert.deepEqual(
+    h.codex.inputs.map(({ purpose }) => purpose),
+    [],
+  );
+
   assert.equal(h.coordinator.snapshot.conversation!.agent, 'claude');
 
   assert.ok(
@@ -580,7 +591,13 @@ test.for(['batch', 'conflict', 'successor'] as const)(
   async (owner) => {
     const { continuation, result, refusal, switching } = await offerCorrection(
       owner === 'conflict'
-        ? { conflict: { published: 'published', head: 'tip' } }
+        ? {
+            conflict: {
+              published: 'published',
+              head: 'tip',
+              digest: 'a'.repeat(64),
+            },
+          }
         : {
             batch: feedbackBatch(),
             priorOutcome: owner === 'successor' ? 'Earlier outcome' : undefined,
@@ -814,16 +831,14 @@ test('a successor correction refused after memory recovery cannot switch back', 
   const switches = vi.spyOn(RuntimeSwitch.prototype, 'continueAfterExhaustion');
   codex.exhaust = (prompt) => prompt.startsWith(correction);
   assert.equal(await coordinator.feedback.observe(h.source), true);
+  await settled(h);
 
-  await when(
-    coordinator,
-    () =>
-      coordinator.snapshot.phase === 'recovery' &&
-      !coordinator.snapshot.automatic,
+  assert.ok(
+    coordinator.snapshot.items.some(({ text }) =>
+      text.includes('Using accepted memory.'),
+    ),
   );
 
-  await coordinator.recoverMemory('accept');
-  await settled(h);
   assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
 
   assert.ok(
@@ -910,16 +925,14 @@ test.for(['correction', 'follow-up'] as const)(
       prompt.startsWith(stage === 'correction' ? correction : follow);
 
     h.observe();
+    await settled(h);
 
-    await when(
-      coordinator,
-      () =>
-        coordinator.snapshot.phase === 'recovery' &&
-        !coordinator.snapshot.automatic,
+    assert.ok(
+      coordinator.snapshot.items.some(({ text }) =>
+        text.includes('Using accepted memory.'),
+      ),
     );
 
-    await coordinator.recoverMemory('accept');
-    await settled(h);
     assert.ok(reports(codex.inputs[0]!).includes(prepared));
 
     assert.match(
@@ -964,17 +977,14 @@ test('a repair review requested before the follow-up runs out shares its switch 
 
   codex.exhaust = (prompt) => prompt.startsWith(correction);
   h.observe();
+  await settled(h);
 
-  await when(
-    coordinator,
-    () =>
-      coordinator.snapshot.phase === 'recovery' &&
-      !coordinator.snapshot.automatic,
+  assert.ok(
+    coordinator.snapshot.items.some(({ text }) =>
+      text.includes('Using accepted memory.'),
+    ),
   );
 
-  assert.equal(h.rounds.length, 1);
-  await coordinator.recoverMemory('accept');
-  await settled(h);
   assert.match(codex.inputs[0]!.prompt, /Another review is already pending/);
   assert.match(reports(codex.inputs[1]!), /plan\.md:6/);
 

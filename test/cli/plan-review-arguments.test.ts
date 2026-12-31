@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
 import { test } from 'vitest';
 import { parseCommand } from '../../src/cli/cli-control.js';
 import { reviewArgs } from '../fixtures/plan-review-args.js';
@@ -105,5 +106,33 @@ test('the review preset requires all four values and rejects a flag as a model I
         '--review-effort=--help',
       ]),
     /Plan review needs a routed effort/,
+  );
+});
+
+test('plan review findings require an earlier draft and both paths reach the preset', () => {
+  const args = [
+    '--control-dir',
+    'control',
+    '--control-conversation',
+    'parent',
+    '--control-activation',
+    randomUUID(),
+    ...preset(),
+    '--review-findings',
+    'staged/blockers.json',
+  ];
+
+  assert.throws(
+    () => parseCommand(args),
+    /--review-findings requires --review-previous/,
+  );
+
+  assert.partialDeepStrictEqual(
+    parseCommand([...args, '--review-previous', 'staged/earlier.md']).familiar
+      ?.review,
+    {
+      previous: resolve('staged/earlier.md'),
+      findings: resolve('staged/blockers.json'),
+    },
   );
 });

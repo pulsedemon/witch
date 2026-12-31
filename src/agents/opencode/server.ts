@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { errorMessage } from '../../errors.js';
 import { interruptibleRead } from '../../core/review/review-files.js';
 import { openLocked, tryOpenLocked } from '../../persistence/lock.js';
+import { familiarRunVariable } from '../familiar-runtime.js';
 import { nativeLaunch } from '../native-launch.js';
 import { stopDeadline, terminateChild } from '../shutdown.js';
 import { readLines, watchChild, withTail } from '../stderr.js';
@@ -17,8 +18,20 @@ import type { FamiliarProvider } from './providers.js';
 
 /** the agent Witch defines for familiars; opencode's built-in agents allow its shell. */
 const agent = 'witch';
-/** the launching environment the server keeps; an inherited `OPENCODE_*` value could add MCP servers, plugins or agents. */
-const inherited = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE'];
+
+/**
+ * the launching environment the server keeps; an inherited `OPENCODE_*` value could add MCP servers, plugins or agents.
+ * the run marker lets Witch find a server whose detached runner died before reporting it.
+ */
+const inherited = [
+  'PATH',
+  'HOME',
+  'TMPDIR',
+  'LANG',
+  'LC_ALL',
+  'LC_CTYPE',
+  familiarRunVariable,
+];
 
 /**
  * a read-only agent on `model`. denying everything else denies `external_directory`, which opencode asks for a path

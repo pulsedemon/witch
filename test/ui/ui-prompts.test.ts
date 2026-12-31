@@ -400,7 +400,7 @@ test('a /sessions choice refused during a turn leaves queued prompts runnable', 
   }
 });
 
-test('accepting failed-turn memory returns queued prompts ahead of the draft', async () => {
+test('a failed turn archives its notes and returns queued prompts ahead of the draft', async () => {
   const { coordinator, a } = await fixture();
   const gate = new TurnGate();
   const ui = composer(coordinator);
@@ -422,13 +422,20 @@ test('accepting failed-turn memory returns queued prompts ahead of the draft', a
     gate.open();
     await ui.turn('the failed turn', sending, 5000);
 
-    await ui.rendered('the recovery page', () =>
-      ui.text().includes('Unfinished memory changes'),
+    const archive = coordinator.snapshot.items.find(
+      ({ kind, text }) =>
+        kind === 'notice' && text.startsWith('Memory archive '),
     );
 
-    vi.advanceTimersByTime(500);
-    await settle();
-    ui.stdin.write('a');
+    assert.match(
+      archive?.text ?? '',
+      /^Memory archive [\w-]+\/[\w-]+ kept locally\. Using accepted memory\.$/,
+    );
+
+    await ui.rendered('the archive notice', () =>
+      ui.text().includes('Memory archive '),
+    );
+
     const rows = ['┃ /audit', '┃ queued followup', '┃ unsent draft'];
 
     await ui.rendered('the restored draft', () =>

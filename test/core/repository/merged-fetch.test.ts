@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { watch } from 'node:fs';
-import { chmod, open, readFile } from 'node:fs/promises';
+import { chmod, open, readFile, symlink } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { Memory } from '../../../src/memory/memory.js';
 import { StateStore } from '../../../src/persistence/store.js';
 import { isFetchRefConflict } from '../../../src/core/repository/checkout-git.js';
+import * as commands from '../../../src/core/repository/command.js';
 import {
   installNotices,
   refreshInstall,
@@ -18,6 +19,8 @@ import { record } from '../../fixtures/store.js';
 import { git } from '../../fixtures/git.js';
 import {
   answering,
+  answeringHead,
+  baseTrackingMerge,
   branches,
   merge,
   merged,
@@ -68,6 +71,189 @@ const mismatch = (ref = 'refs/remotes/origin/main') =>
 
 const batchedMismatch = (ref = 'refs/remotes/origin/main') =>
   `error: fetching ref ${ref} failed: incorrect old value provided\n`;
+
+test('a late remote-tracking ref change explains why the upstream write retries', async (t) => {
+  vi.stubEnv('GIT_DEFAULT_REF_FORMAT', 'files');
+  t.onTestFinished(() => void vi.unstubAllEnvs());
+  const { root, checkout, other, origin, tip } = await baseTrackingMerge();
+  await git(checkout, 'branch', '--unset-upstream');
+  await merge(other, 'feat/x');
+  const progress: MergeCleanup = { openedAt: Date.now() + 1000 };
+  const cleanup = await operation(root, checkout);
+  const config = join(checkout, '.git/config');
+  const before = await readFile(config);
+  const base = await git(checkout, 'rev-parse', 'main');
+
+  const result = await withGh(root, answeringHead(origin), () =>
+    withGit(
+      root,
+      ['--file'],
+      `
+      if (args.includes('branch.feat/x.merge')) {
+        const moved = run(['update-ref', 'refs/remotes/origin/feat/x', ${JSON.stringify(base)}]);
+        if (moved.status !== 0) process.exit(1);
+      }
+    `,
+      () => cleanup.run({ ...pullRequest(tip), url, nodeId: 'PR_7' }, progress),
+    ),
+  );
+
+  assert.equal(result, 'retry');
+  assert.match(progress.deferred!, /remote-tracking ref/);
+
+  assert.equal(
+    await git(checkout, 'rev-parse', 'refs/remotes/origin/feat/x'),
+    base,
+  );
+
+  assert.deepEqual(await readFile(config), before);
+});
+
+test.for([
+  'archive',
+  'ref prepare',
+  'ref prepare interrupted',
+  'ref release interrupted',
+  'config rename',
+  'config unlock',
+  'missing receipt',
+  'missing exit code',
+] as const)(
+  'interruption after %s preserves the upstream write certainty',
+  async (failure) => {
+    const { root, checkout, other, origin, tip } = await baseTrackingMerge();
+    await git(checkout, 'branch', '--unset-upstream');
+    await merge(other, 'feat/x');
+    const progress: MergeCleanup = { openedAt: Date.now() + 1000 };
+    const cleanup = await operation(root, checkout);
+    const controller = new AbortController();
+    const config = join(checkout, '.git/config');
+    const before = await readFile(config);
+    const archive = join(root, 'proof-archive');
+    await symlink(config, archive);
+    const run = commands.runCommand;
+
+    const renameDenied =
+      failure === 'config rename' ||
+      failure === 'config unlock' ||
+      failure === 'ref release interrupted';
+
+    const prepareDenied = !renameDenied && failure !== 'archive';
+
+    const worker = vi
+      .spyOn(commands, 'runCommand')
+      .mockImplementation(async (command, args, options, input) => {
+        if (
+          command !== process.execPath ||
+          args[0] !== '-e' ||
+          !args[1]?.includes('Branch ref not held:')
+        )
+          return run(command, args, options, input);
+
+        if (failure === 'archive') {
+          const proof = JSON.parse(args.at(-1)!);
+
+          args = [
+            ...args.slice(0, -1),
+            JSON.stringify({ ...proof, archive: { file: archive } }),
+          ];
+        } else if (renameDenied) {
+          const denied =
+            "throw Object.assign(new Error('Permission denied'), { code: 'EACCES' });";
+
+          let program = args[1].replace('fs.renameSync(lock, target);', denied);
+
+          if (failure === 'config unlock')
+            program = program.replace(
+              'if (!published) fs.unlinkSync(lock);',
+              `if (!published) { ${denied} }`,
+            );
+
+          if (failure === 'ref release interrupted')
+            program = program.replace(
+              "if (alive()) child.stdin.end('abort\\n');",
+              "if (alive()) child.kill('SIGKILL');",
+            );
+
+          args = [args[0], program, ...args.slice(2)];
+        } else {
+          const prepare =
+            "process.stderr.write('Permission denied'); " +
+            (failure === 'ref prepare interrupted'
+              ? "process.kill(process.pid, 'SIGKILL');"
+              : 'process.exitCode = 128;');
+
+          const program = args[1].replace(
+            "spawn('git', [...guard.hooks, ...guard.spelling, 'update-ref', '--stdin'], {",
+            `spawn(process.execPath, ['-e', ${JSON.stringify(prepare)}], {`,
+          );
+
+          args = [args[0], program, ...args.slice(2)];
+        }
+
+        try {
+          return await run(command, args, options, input);
+        } catch (error) {
+          assert.ok(
+            error instanceof Error &&
+              'stderr' in error &&
+              typeof error.stderr === 'string',
+          );
+
+          assert.match(
+            error.stderr,
+            prepareDenied
+              ? /^Branch ref not held:.*Permission denied/s
+              : failure === 'archive'
+                ? /^Could not record the merged branch identity:/
+                : /^Could not update Git config$/,
+          );
+
+          controller.abort();
+
+          if (failure === 'missing receipt')
+            throw Object.assign(error, { stdout: '' });
+
+          if (failure === 'missing exit code')
+            throw Object.assign(error, { code: undefined });
+
+          throw error;
+        }
+      });
+
+    const request = { ...pullRequest(tip), url, nodeId: 'PR_7' };
+
+    const result = await withGh(root, answeringHead(origin), () =>
+      cleanup.run(request, progress, controller.signal),
+    ).finally(() => worker.mockRestore());
+
+    assert.deepEqual(await readFile(config), before);
+    assert.equal(await exists(config + '.lock'), failure === 'config unlock');
+
+    if (
+      failure === 'config unlock' ||
+      failure === 'ref prepare interrupted' ||
+      failure === 'ref release interrupted' ||
+      failure === 'missing receipt' ||
+      failure === 'missing exit code'
+    ) {
+      assert.equal(result, true);
+      assert.match(cleanup.notices.join('\n'), /won't resume/);
+    } else {
+      assert.equal(result, 'interrupted');
+      assert.equal(progress.upstreamWritten?.state, 'declined');
+
+      assert.equal(
+        await withGh(root, answeringHead(origin), () =>
+          cleanup.run(request, progress),
+        ),
+        true,
+      );
+
+      assert.equal(await git(checkout, 'branch', '--show-current'), 'main');
+    }
+  },
+);
 
 test('a cleanup losing a real fetch race retries after the sibling cleanup and removes both branches and plans', async (t) => {
   const { root, origin, launcher, checkout, other, tip } = await merged(

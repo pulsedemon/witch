@@ -41,6 +41,7 @@ import { instanceDirectory } from './persistence/instance.js';
 import { writeJson } from './persistence/json.js';
 import { SharedUsageStore } from './persistence/account-usage.js';
 import { DelegationStore } from './persistence/delegation.js';
+import { reconcileNotes } from './agents/local/reconcile.js';
 import { localAvailable } from './agents/local/connection.js';
 import { checkConnections } from './core/runtime/familiar-only.js';
 import type { LaunchCheck } from './core/runtime/familiar-only.js';
@@ -180,6 +181,7 @@ export async function runWitch(
   timing.mark('directories');
   process.env.TMPDIR = scratch.directory;
   const memory = new Memory(memoryRepository(store.root));
+  memory.reconcile = reconcileNotes(opencodeHomes);
   const controlDirectory = join(scratch.directory, 'control');
 
   const coordination = await SessionCoordination.open(
@@ -325,6 +327,10 @@ export async function runWitch(
   const stopMerges = watchMerges(repository, coordinator, install);
   const stopConflicts = watchConflicts(repository, coordinator);
   const stopUpstream = watchUpstream(repository, coordinator, process.cwd());
+
+  coordination.work.readOpenedPullRequest = (url, signal) =>
+    repository.readOpenedPullRequest(url, signal);
+
   coordinator.merges.setRead((url) => repository.closingIssues(url));
 
   coordinator.merges.setStatus((url, signal) =>
@@ -336,8 +342,8 @@ export async function runWitch(
   const build =
     buildFile && loadedBuild ? watchBuild(buildFile, loadedBuild) : undefined;
 
-  const screen = new Screen(process.stdout);
-  const stdin = new MouseInput(process.stdin);
+  const stdin = new MouseInput(process.stdin, process.stdout);
+  const screen = new Screen(process.stdout, stdin);
   // output can scroll another link under the pointer before the release, so a click opens the one it pressed
   let pressed: string | undefined;
 
@@ -395,6 +401,7 @@ export async function runWitch(
       onRestart={restart}
       initialPrompt={prompt || undefined}
       graphics={graphics}
+      screen={screen}
       copy={(text, copied) => {
         const child = execFile('/usr/bin/pbcopy', (error) => {
           if (error) warn(error);
@@ -419,6 +426,7 @@ export async function runWitch(
     },
   );
 
+  screen.locate();
   // Screen forgets every cell on a resize, and Ink skips the rows a wider or taller frame keeps, so their links would lose
   // their targets. clearing first, ahead of Ink's own listener, makes the resized frame a full one
   process.stdout.prependListener('resize', () => application.clear());
@@ -476,6 +484,10 @@ export async function runWitch(
   stopClaimed();
   stopCoordinationRepository();
   repository.close();
+
+  for (const failure of await repository.finishUpstreamObservations())
+    process.stderr.write(`witch: ${failure}\n`);
+
   changes.close();
   jobs.close();
 

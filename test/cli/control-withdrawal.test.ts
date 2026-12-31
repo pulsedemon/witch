@@ -19,7 +19,8 @@ import type {
 import { controlWindow } from '../../src/persistence/control-window.js';
 import { readJson, writeJson } from '../../src/persistence/json.js';
 import { binding } from '../fixtures/control-host.js';
-import { settled, within } from '../fixtures/within.js';
+import { testWait } from '../fixtures/probe-clock.js';
+import { settled } from '../fixtures/within.js';
 
 vi.mock('../../src/persistence/control-window.js', async (importOriginal) => ({
   ...(await importOriginal<typeof ControlWindow>()),
@@ -127,7 +128,7 @@ async function host(
 }
 
 /**
- * the command's exit code within 10 s, with `serve` answering its mailbox until it settles. the guard doesn't wait for a stuck
+ * the command's exit code, with `serve` answering its mailbox until it settles. the guard doesn't wait for a stuck
  * `serve`. after a failure the clock runs again, so the command's unanswered requests expire and it ends before teardown
  * restores the spies it writes through.
  */
@@ -135,7 +136,7 @@ async function settle(
   running: Promise<number>,
   serve: (done: () => boolean) => Promise<void> = async () => {},
 ) {
-  const guarded = within(running, 10_000, 'the command');
+  const guarded = testWait(running, 'the command', 10_000);
   const serving = serve(settled(guarded));
   serving.catch(() => {});
 

@@ -32,7 +32,7 @@ interface Owner {
 
   subscribe(listener: () => void): () => void;
 
-  idle(): Promise<boolean>;
+  idle(canDispatch: () => boolean): Promise<boolean>;
 
   changed(): void;
 
@@ -272,11 +272,6 @@ export class Compaction {
 
     if (state.closed) return Promise.resolve(false);
 
-    if (state.phase === 'recovery')
-      return Promise.reject(
-        new Error('Resolve pending memory before running another task'),
-      );
-
     if (state.phase === 'error') return Promise.resolve(false);
 
     const request: Request = {
@@ -320,6 +315,7 @@ export class Compaction {
     await exhaustion;
     let success: boolean | undefined;
     const state = this.owner.state();
+    const model = state.session?.info.model;
     let joinedExhaustion = false;
 
     if (this.running) {
@@ -369,34 +365,52 @@ export class Compaction {
 
     await parent?.catch(() => {});
     await draining;
-    const pendingExhaustion = this.owner.exhaustion();
-    await pendingExhaustion;
+    let pendingExhaustion = this.owner.exhaustion();
 
-    if (this.owner.state().reserved)
-      await waitWhile(
-        this.owner.subscribe,
-        () =>
-          !request.cancelled &&
-          !this.owner.state().closed &&
-          !!this.owner.state().reserved,
+    for (;;) {
+      await pendingExhaustion;
+
+      if (this.owner.state().reserved)
+        await waitWhile(
+          this.owner.subscribe,
+          () =>
+            !request.cancelled &&
+            !this.owner.state().closed &&
+            !!this.owner.state().reserved,
+        );
+
+      const next = this.owner.state();
+
+      if (
+        request.cancelled ||
+        next.closed ||
+        next.conversation !== request.conversation ||
+        next.phase !== 'idle' ||
+        ((parent || exhaustion || pendingExhaustion) && next.halted)
+      )
+        return false;
+
+      if (
+        success !== undefined &&
+        (!joinedExhaustion ||
+          (state.agent === next.agent &&
+            state.session === next.session &&
+            model === next.session?.info.model))
+      )
+        break;
+
+      // a writer can exhaust the source during memory setup. release the phase before waiting for its switch.
+      let deferred: Promise<void> | undefined;
+
+      success = await this.owner.idle(
+        () => !(deferred ??= this.owner.exhaustion()),
       );
 
-    const next = this.owner.state();
+      if (!deferred) break;
 
-    if (
-      request.cancelled ||
-      next.closed ||
-      next.conversation !== request.conversation ||
-      next.phase !== 'idle' ||
-      ((parent || exhaustion || pendingExhaustion) && next.halted)
-    )
-      return false;
-
-    if (
-      success === undefined ||
-      (joinedExhaustion && state.agent !== next.agent)
-    )
-      success = await this.owner.idle();
+      pendingExhaustion = deferred;
+      success = undefined;
+    }
 
     const settled = this.owner.state();
 

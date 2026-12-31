@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { writeSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import type { Readable } from 'node:stream';
+import { familiarRunVariable } from '../agents/familiar-runtime.js';
 
 /** where the runner sends its exit record, a pipe only its carrier reads. */
 const exitDescriptor = 3;
@@ -74,6 +75,8 @@ export const readerGone = ({ code }: NodeJS.ErrnoException) =>
 /** makes this process the runner its carrier named, whose readers can all be gone before it finishes. */
 export function becomeRunner(run: string, carrier: number): void {
   runner = { run, carrier };
+  // a child can outlive this runner before Witch sees its first process report
+  process.env[familiarRunVariable] = run;
 
   for (const stream of [process.stdout, process.stderr])
     stream.on('error', (error: NodeJS.ErrnoException) => {

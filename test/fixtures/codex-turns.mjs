@@ -1238,7 +1238,62 @@ async function scriptedFrames(context) {
   finish('completed');
 }
 
+/**
+ * a subagent turn withdraws a managed approval and asks another under the same RPC id, which outlives the dispatched
+ * turn, which fails when the prompt ends `after failure`; its answer resumes that turn, which then completes unless the answer declined.
+ */
+function managedApproval({ notify, send, finish }, _request, prompt) {
+  notify('turn/started', {
+    threadId: 'native-thread',
+    turn: { id: 'turn-sub', rootTurnId: 'turn-1', status: 'inProgress' },
+  });
+
+  for (const command of ['withdrawn command', 'deploy production']) {
+    send({
+      id: 78,
+      method: 'item/commandExecution/requestApproval',
+      params: {
+        threadId: 'native-thread',
+        turnId: 'turn-sub',
+        itemId: 'managed',
+        kind: 'humanCommand',
+        command,
+        availableDecisions: ['accept', 'decline'],
+      },
+    });
+
+    if (command === 'withdrawn command')
+      notify('serverRequest/resolved', {
+        threadId: 'native-thread',
+        requestId: 78,
+      });
+  }
+
+  finish(prompt.endsWith('after failure') ? 'failed' : 'completed');
+}
+
+/** records a scripted request's answer or error and returns the `finish` arguments of the turn it ends; a declined managed approval fails its subagent turn. */
+export function answered(request, record) {
+  if ([78, 88, 89, 91, 94].includes(request.id) && request.result) {
+    record(`response-${request.id}.json`, request.result);
+
+    if (request.id !== 78) return ['completed'];
+
+    const { decision } = request.result;
+
+    return [decision === 'accept' ? 'completed' : 'failed', null, 'turn-sub'];
+  }
+
+  if ([90, 92].includes(request.id) && request.error) {
+    record(`error-${request.id}.json`, request.error);
+
+    return ['completed'];
+  }
+}
+
 export const turns = {
+  'managed approval': managedApproval,
+  'managed approval after failure': managedApproval,
   'scripted frames': scriptedFrames,
   'effort changes': effortChanges,
   'exit when idle': exitWhenIdle,

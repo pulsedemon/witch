@@ -51,7 +51,7 @@ import {
 } from './queue.js';
 import { confirmed } from './runtime/balancing.js';
 import type { DeliveryHost } from './delivery-host.js';
-import type { FamiliarReport } from './report-inbox.js';
+import { fileReviewInstruction, type FamiliarReport } from './report-inbox.js';
 import type { RuntimeSwitch } from './runtime-switch.js';
 import type { SessionLink } from './session-link.js';
 import { holdsForNativeRun, type Snapshot } from './snapshot.js';
@@ -73,7 +73,6 @@ export class PromptDelivery {
   private readonly deliveryHolds = new Set<{ compacting?: () => boolean }>();
   private admissions = 0;
   private admitting: Promise<unknown> = Promise.resolve();
-  /** the native run start whose end was last reported or seen. */
   private settledStart = 0;
   /** a wake a native run outside a turn deferred. `submission` is the halt count when the user submitted into it: that submission runs past an earlier halt, as `send` would, and a later halt leaves it for the composer. */
   private deferred?: { submission?: number };
@@ -275,9 +274,16 @@ export class PromptDelivery {
     );
   }
 
-  /** halts raised so far, so work waiting across one can tell it was halted. */
   get haltCount(): number {
     return this.halts;
+  }
+
+  /** keeps a failed operation's queue with the composer when another operation clears its error. */
+  preserveFailedQueue(): void {
+    if (this.host.snapshot().queue.length) {
+      this.relinquished = true;
+      this.deferred = undefined;
+    }
   }
 
   /** a turn failed, a switch found nowhere to go or an error was reported, so a submission a native run held goes back to the composer. */
@@ -533,6 +539,7 @@ export class PromptDelivery {
         result.settled,
         result.blockers,
         repair,
+        continuation.verifiedStop,
       );
 
       if (limit) continuation.limit = true;
@@ -564,7 +571,7 @@ export class PromptDelivery {
   ): Promise<boolean> {
     if (this.continuing !== continuation) return false;
 
-    /** before activation, and again after a memory decision, since the checkout can leave the requesting branch meanwhile. */
+    /** rechecks the requesting branch before activation. */
     const bound = async () => {
       const lost =
         (await this.checkReviewBinding(continuation)) ?? this.revokedReview();
@@ -576,7 +583,7 @@ export class PromptDelivery {
     };
 
     await this.runtimes.continueAfterExhaustion(exhausted, {
-      // a successor shares the first switch even if memory recovery started a new drain
+      // a successor shares the first switch across drains
       phase: resumed ? 'resumed' : 'initial',
       current: () =>
         (continuation.typed || !this.automaticHeld) &&
@@ -639,10 +646,12 @@ export class PromptDelivery {
     const check = dispatchCheck(continuation, cwd, control);
     const waiting = this.admission.pending;
     this.reviewStep = { turn: reviewOrigin(review, continuation) };
+    const repair = review ? undefined : this.repair.reviewBinding();
     let attempt: Awaited<ReturnType<TurnRunner['continueReview']>> | undefined;
 
     try {
       attempt = await this.turns.continueReview(continuation, {
+        ...(repair && this.repair.continuing(repair)),
         checkTip:
           check &&
           ((recovery) =>
@@ -661,7 +670,7 @@ export class PromptDelivery {
         },
         ...(typed && { throughHold: true }),
         review,
-        repair: review ? undefined : this.repair.reviewBinding(),
+        repair,
         refused: (error) => this.stopNotice(continuation, error || unbound),
       });
     } finally {
@@ -836,14 +845,14 @@ export class PromptDelivery {
     return joinStops([checked, captures]);
   }
 
-  /** replays the wake a native run deferred, once the run has ended and no delivery hold remains. an operation that took the phase meanwhile, such as the run's own save, wakes delivery itself. */
-  replayDeferred(): void {
+  /** replays a native run's deferred wake after any pending save or delivery hold. */
+  replayDeferred(saving = false): void {
     const deferred = this.deferred;
 
     if (!deferred) return;
 
     if (this.host.snapshot().phase !== 'idle') {
-      this.defer(undefined);
+      if (!saving) this.defer(undefined);
 
       return;
     }
@@ -905,6 +914,7 @@ export class PromptDelivery {
     const held = holdsForNativeRun(this.host.snapshot());
     this.automaticHeld = false;
     this.relinquished = false;
+    this.host.failed(false);
     this.feedback.resume();
     this.repair.resume();
     this.merges.resume();
@@ -1001,6 +1011,7 @@ export class PromptDelivery {
       if (
         this.deferred &&
         !this.deliveryHeld &&
+        this.host.snapshot().phase === 'idle' &&
         !holdsForNativeRun(this.host.snapshot())
       )
         this.replayDeferred();
@@ -1017,7 +1028,6 @@ export class PromptDelivery {
 
     return (
       (!joined && (this.deliveryHolds.size > 0 || this.compaction.pending)) ||
-      this.runtimes.awaitingRecovery ||
       this.restoredQueue
     );
   }
@@ -1149,7 +1159,6 @@ export class PromptDelivery {
   private backgroundSwitchReady(): boolean {
     return (
       !this.runtimes.backgroundBusy &&
-      !this.runtimes.awaitingRecovery &&
       !this.pauses.held &&
       !this.host.snapshot().error &&
       this.idleForAutomaticWork(
@@ -1238,19 +1247,27 @@ export class PromptDelivery {
             attemptedReport !== nextReport
           ) {
             attemptedReport = nextReport;
+            let result: TurnResult | undefined;
 
             await this.host.operate(async () => {
-              await this.turns.run(
-                'Present any completed file review findings to the user. Leave corrections and further file review to the user. Use completed familiar reports to continue the current task.',
+              result = await this.turns.run(
+                `${fileReviewInstruction} Use completed familiar reports to continue the current task.`,
                 'turn',
-                { silent: 'reports' },
+                {
+                  silent: 'reports',
+                  reportTask: this.foreground.reportTaskOpening(),
+                },
               );
             });
+
+            if (this.foreground.phasePending)
+              await this.foreground.runPhases(result);
+            else this.foreground.finish();
 
             ran = this.turns.reports.pending[0] !== nextReport;
           } else if (!queued && this.answerReady() && !tried.has(answers)) {
             tried.add(answers);
-            ran = await this.runAutomatic(() => this.turns.answerPeers());
+            ran = await this.runAutomatic(() => this.turns.answerPeers(), true);
           } else if (!tried.has('review') && this.reviewWaiting) {
             tried.add('review');
 
@@ -1356,21 +1373,20 @@ export class PromptDelivery {
     } finally {
       if (!delivered) {
         this.taken = without(this.taken, taken);
-
-        this.host.publish({
-          queue: [...batch, ...this.host.snapshot().queue],
-        });
+        this.host.publish({ queue: [...batch, ...this.host.snapshot().queue] });
       }
     }
 
     return { delivered, result };
   }
 
-  /** an automatic turn's admission and reconciliation and a usage switch's checkout checks run at idle, so the flag marks what the phase doesn't. */
-  private runAutomatic(run: () => Promise<boolean>): Promise<boolean> {
-    this.host.publish({ automatic: true });
+  /** publish peer admission with automatic work so pending notifications can distinguish it at idle. */
+  private runAutomatic(run: () => Promise<boolean>, answering = false) {
+    this.host.publish({ automatic: true, answering });
 
-    return run().finally(() => this.host.publish({ automatic: false }));
+    return run().finally(() =>
+      this.host.publish({ automatic: false, answering: false }),
+    );
   }
 
   /** `typed` lets the user's typed review through an earlier Escape's hold. */

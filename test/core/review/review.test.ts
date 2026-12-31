@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { writeFile } from 'node:fs/promises';
@@ -538,7 +539,7 @@ test('a repair screens exactly the changed literal paths and raw checkout bytes'
   const digest =
     '6ccd8aad6389e2164ecbf3da997ee925b9def0a18d807b3e89934342938f60cd';
 
-  const reply = json({ declined: [], screened: { [file]: digest } });
+  const reply = json({ fixed: [], declined: [], screened: { [file]: digest } });
   assert.deepEqual(parseRepairCorrection(reply, [], before, after), []);
 
   for (const text of [before, { ...before, [file]: 'revision\n' }])
@@ -548,17 +549,42 @@ test('a repair screens exactly the changed literal paths and raw checkout bytes'
 test('screening rejects malformed replies and duplicate or unknown blocker numbers', () => {
   const before = { 'plan.md': 'same' };
   const reason = { blocker: 1, reason: 'already on base' };
+  const blockers = [finding(1, true), finding(2, true)];
+  const digest = createHash('sha256').update('edited').digest('hex');
+  const screened = { 'plan.md': digest };
+  const after = { 'plan.md': 'edited' };
+  const valid = { fixed: [2], declined: [reason], screened };
+
+  assert.deepEqual(
+    parseRepairCorrection(json(valid), blockers, before, after),
+    [{ finding: blockers[0], reason: reason.reason }],
+  );
 
   for (const block of [
-    { declined: [], screened: [] },
-    { declined: [reason, reason], screened: {} },
-    { declined: [{ ...reason, blocker: 2 }], screened: {} },
-    { screened: {} },
+    { ...valid, screened: [] },
+    { ...valid, fixed: [1] },
+    { ...valid, fixed: [3] },
+    { ...valid, fixed: [2, 2], declined: [] },
+    { ...valid, fixed: [], declined: [reason, reason] },
+    { ...valid, fixed: [] },
+    { ...valid, declined: [{ blocker: 1, reason: '  ' }] },
+    { declined: [reason], screened },
+    { fixed: [1, 2], screened },
+    { fixed: [1, 2], declined: [] },
   ])
     assert.ok(
-      'invalid' in
-        parseRepairCorrection(json(block), [finding(1, true)], before, before),
+      'invalid' in parseRepairCorrection(json(block), blockers, before, after),
     );
+
+  assert.ok(
+    'invalid' in
+      parseRepairCorrection(
+        json({ ...valid, screened: {} }),
+        blockers,
+        before,
+        before,
+      ),
+  );
 });
 
 test("reviewerCommand builds each wrapper's command", () => {
@@ -811,16 +837,19 @@ test('outside a repair, verification reports a new finding on an unreachable inp
     );
   }
 
-  for (const context of [undefined, 'merged-base comparison'])
-    assert.doesNotMatch(
-      brief({
-        texts,
-        known: [],
-        verification,
-        conflict: { published: 'a'.repeat(40), head: 'b'.repeat(40), context },
-      }),
-      /low-impact edge case/,
-    );
+  assert.doesNotMatch(
+    brief({
+      texts,
+      known: [],
+      conflict: {
+        published: 'a'.repeat(40),
+        head: 'b'.repeat(40),
+        log: 'screened changes',
+        directory: 'history',
+      },
+    }),
+    /low-impact edge case/,
+  );
 });
 
 test('a brief leaves staged targets out, whatever their length, and keeps every other target inline', () => {
@@ -964,110 +993,63 @@ test('both the brief and the correction report mark a patch without a final newl
   assert.ok(report.includes(section));
 });
 
-test('a checked repair comparison supports a cause decline without an outgoing patch', () => {
-  const conflict = {
-    published: 'a'.repeat(40),
-    head: 'b'.repeat(40),
-    context: 'merged-base comparison',
-  };
+test('discovery receives screened history and correction must reread it before accepting a prior decline', () => {
+  const range = { published: 'a'.repeat(40), head: 'b'.repeat(40) };
+  const log = 'commit ' + range.head + ' ' + range.published + '\n+changed\n';
+  const digest = createHash('sha256').update(log).digest('hex');
+  const declined = 'plan.md:1 already fails on the base, tracked in #12';
 
-  const declined = 'plan.md:1 already fails on the base';
-  const blocker = finding(1, true);
-
-  const input = {
+  const discovery = brief({
     texts: { 'plan.md': 'title' },
     known: [{ file: 'plan.md', line: 1, message: 'missing link' }],
-    conflict,
+    conflict: { ...range, log, directory: 'history' },
     declined,
-  };
+  });
 
-  const verification = {
-    diff: '',
-    blockers: [blocker],
-    declined: [{ finding: blocker, reason: declined }],
-  };
-
-  const verified = brief({ ...input, verification });
-
-  const correction = correctionPrompt({
+  const { instruction, report } = correctionPrompt({
     targets: ['plan.md'],
-    findings: [blocker],
-    conflict,
+    findings: [finding(1, true)],
+    conflict: { ...range, digest },
     declined,
   });
 
-  for (const prompt of [brief(input), verified, correction.instruction])
-    assert.match(prompt, /holds a repair comparison that still supports it/);
-
-  assert.match(
-    verified,
-    /inheritance decline holds only if the repair comparisons and review edits support its reason/,
-  );
-
-  assert.match(
-    correction.instruction,
-    /decline a blocker as inherited only with evidence/,
-  );
-
-  assert.ok(correction.report.includes(conflict.context));
-
-  assert.match(
-    verified,
-    /Assess these mechanical findings .*before any edit.*\n- plan\.md:1: missing link/,
-  );
-
-  const withheld = brief({
-    ...input,
-    conflict: { ...conflict, context: undefined },
-    verification,
-  });
-
-  assert.match(
-    withheld,
-    /A decline that rests only on what caused the defect does not hold/,
-  );
-
-  assert.doesNotMatch(withheld, /optional inherited field/);
-
-  assert.match(
-    verified,
-    /even when it cites an issue, requires proof from the current comparisons/,
-  );
-});
-
-test('without parent comparisons, an interaction with uncertain cause stays blocking in either pass', () => {
-  const input = {
-    texts: { 'ratio.js': 'const label = "combined";\n' },
-    known: [],
-    conflict: { published: 'a'.repeat(40), head: 'b'.repeat(40) },
-    outgoingPatch:
-      'diff --git a/helper.js b/helper.js\n--- a/helper.js\n+++ b/helper.js\n@@ -1 +1 @@\n-export const scale = 1;\n+export const scale = 3;\n',
-  };
-
-  const verification = {
-    diff: '@@ -1 +1 @@\n-const label = "combined";\n+const label = "corrected";\n',
-    blockers: [],
-    declined: [],
-  };
-
-  const texts = { 'ratio.js': 'const label = "corrected";\n' };
-
-  for (const prompt of [
-    brief(input),
-    brief({ ...input, texts, verification }),
-  ]) {
-    assert.match(
-      prompt,
-      /Keep verified interaction defects blocking while their cause is uncertain/,
-    );
+  for (const text of [discovery, instruction]) {
+    assert.match(text, /Reassess attribution against the current repair/);
+    assert.match(text, /missing evidence for an edit's effect as blocking/);
+    assert.match(text, /including unchanged callers and inbound links/);
+    assert.match(text, /added by later clean merges/);
+    assert.match(text, /proven resolved in the candidate is history only/);
 
     assert.match(
-      prompt,
-      /line 0 of the first target, even when the merge cause is uncertain\. Cite the actual paths and lines in the summary/,
+      text,
+      /vulnerability introduced or worsened at any step blocks even if later fixed/,
     );
 
-    assert.doesNotMatch(prompt, /outgoing change .*introduces the defect/);
+    assert.match(text, /combining untouched branches to project checks/);
+
+    assert.doesNotMatch(
+      text,
+      /Every other decline stands|real one that an issue tracks/,
+    );
   }
+
+  assert.ok(discovery.includes(log));
+  assert.match(discovery, /history\/index.json/);
+
+  assert.match(
+    discovery,
+    /Assess these mechanical findings .*\n- plan.md:1: missing link/,
+  );
+
+  assert.match(discovery, /line 0 of the first target/);
+  assert.match(discovery, /optional inherited field/);
+  assert.ok(report.includes(declined));
+  assert.ok(!report.includes(log));
+  assert.ok(instruction.includes(range.published + '..' + range.head));
+  assert.ok(instruction.includes(digest));
+  assert.match(instruction, /--remerge-diff/);
+  assert.match(instruction, /Leave unresolved blockers out of both lists/);
+  assert.match(instruction, /"fixed":\[1\],"declined":\[\],"screened":/);
 });
 
 test('a correction with an outgoing patch can decline a blocker on cause and handle it as non-blocking', () => {

@@ -322,9 +322,7 @@ test('a correction that edits a file outside the targets stops its review withou
   // the third stop is the one that edits caller.ts, so a count would end the loop there and a reset would defer it past the fourth
   assert.deepEqual(
     continuations.map(({ prompt }) =>
-      /3 \/review requests for this branch have stopped on blockers/.test(
-        prompt,
-      ),
+      prompt.includes('Witch ends the review loop here'),
     ),
     [false, false, false, true],
   );
@@ -372,6 +370,12 @@ test('a correction that renames a target stops its review with the blockers and 
   assert.ok(
     outcome.includes(
       'Files the correction edited outside the review targets: ["moved.md"]',
+    ),
+  );
+
+  assert.ok(
+    outcome.includes(
+      'Review targets that went missing during the correction: ["plan.md"]',
     ),
   );
 
@@ -451,6 +455,40 @@ test('a review a check repair requests keeps leaving an out-of-target fix to its
 test('a later request on a branch carries the blocking findings of its earlier unsettled requests, and the first request carries none', async (t) => {
   const { h, patch, summary } = await outsideFix(t, 3);
   await patchReviews(h, patch, 3);
+  const prompts = h.correctionPrompts();
+  assert.doesNotMatch(prompts[0]!, /Discovery blocker count/);
+
+  for (const prompt of prompts.slice(0, 2))
+    assert.match(
+      prompt,
+      /Start no code review of your own. Required plan reviews still apply. On Claude, stage its draft and brief in session scratch, not the checkout, and launch it in the background .* Once the launch starts a background task, keep this turn open: poll with foreground commands.*within 10 minutes after its output stops growing, the attempt failed. Only a completed notice with exit code 0 counts/,
+    );
+
+  assert.match(
+    prompts[1]!,
+    /earlier 1, now 1.*check citations to earlier corrections.*verified current blocker.*fix that cause/,
+  );
+
+  assert.match(
+    prompts[1]!,
+    /If the hold defers a required plan reviewer[^.]*reply only with `Plan review refused by the hold`[^.]*omitting the JSON/,
+  );
+
+  assert.match(
+    prompts[1]!,
+    /For every reply other than a required plan-review refusal, end with a fenced json block/,
+  );
+
+  const reports = h.correctionReports();
+  assert.doesNotMatch(reports[0]!, /Earlier discovery/);
+
+  assert.match(
+    reports[1]!,
+    /Earlier discovery for comparison only:\n\nRequest 1, round 1/,
+  );
+
+  assert.match(reports[2]!, /Request 2, round 1/);
+  assert.doesNotMatch(reports[2]!, /Request 1, round 1/);
 
   const [first, second, third] = h.rounds.map(({ brief }) => brief) as [
     string,

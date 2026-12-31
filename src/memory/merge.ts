@@ -95,18 +95,38 @@ const same = (a: Edit, b: Edit) =>
   a.lines.length === b.lines.length &&
   a.lines.every((line, index) => line === b.lines[index]);
 
-/**
- * the base lines with both sides' edits applied, and the accepted edits left out because one of mine clashes with
- * them. without `keepMine` the first clash returns undefined.
- */
+export interface Passage {
+  base: string;
+  accepted: string;
+  mine: string;
+}
+
+/** read successive passages before unshared trims deletions both sides made. */
+function passages(original: string[], side: Edit[]) {
+  let first = 0;
+
+  return (start: number, end: number) => {
+    while (first < side.length && side[first]!.end <= start) first++;
+
+    let text = '';
+
+    for (let i = first; i < side.length && side[i]!.start < end; i++) {
+      const edit = side[i]!;
+      text += original.slice(start, edit.start).join('') + edit.lines.join('');
+      start = edit.end;
+    }
+
+    return text + original.slice(start, end).join('');
+  };
+}
+
 function combine(
   original: string[],
   fromAccepted: Edit[],
   fromMine: Edit[],
-  keepMine: boolean,
+  resolve?: (start: number, end: number) => string,
 ) {
   const merged: string[] = [];
-  const clashing = new Set<Edit>();
   let position = 0;
   let i = 0;
   let j = 0;
@@ -150,10 +170,26 @@ function combine(
       }
 
       if (clash(a, m)) {
-        if (!keepMine) return undefined;
+        if (!resolve) return undefined;
 
-        clashing.add(a);
         i++;
+        j++;
+        const start = Math.min(a.start, m.start);
+        let end = Math.max(a.end, m.end);
+
+        // an edit can span several changes on the other side.
+        while (
+          (fromAccepted[i]?.start ?? Infinity) < end ||
+          (fromMine[j]?.start ?? Infinity) < end
+        ) {
+          if ((fromAccepted[i]?.start ?? Infinity) < end)
+            end = Math.max(end, fromAccepted[i++]!.end);
+
+          if ((fromMine[j]?.start ?? Infinity) < end)
+            end = Math.max(end, fromMine[j++]!.end);
+        }
+
+        apply({ start, end, lines: [resolve(start, end)] });
 
         continue;
       }
@@ -180,39 +216,43 @@ function combine(
     index < merged.length - 1 && !line.endsWith('\n') ? line + eol : line,
   );
 
-  return { merged: lines.join(''), clashing };
+  return lines.join('');
 }
 
 /**
  * a three-way merge of MEMORY.md by line: a change only one side made applies even beside the other side's, and lines
  * both sides inserted at one place are all kept, the accepted side's first and a shared line once. one side's removal
  * yields to the other side's overlapping edit within that edit's net removal, so a line both removed stays removed.
- * any other base line both sides changed differently returns undefined, or with `keepMine` takes mine there and
- * merges the rest as before.
+ * a callback replaces remaining clashes. without it, any unresolved clash leaves the merge unpublished.
  */
 export function mergeIndex(
   base: string | undefined,
   accepted: string,
   mine: string,
-  keepMine = false,
+  settle?: (passage: Passage) => string,
 ): string | undefined {
   const original = split(base ?? '');
+  const acceptedEdits = edits(original, split(accepted));
   const mineEdits = edits(original, split(mine));
-  let fromAccepted = unshared(edits(original, split(accepted)), mineEdits);
+  const fromAccepted = unshared(acceptedEdits, mineEdits);
+  const readAccepted = passages(original, acceptedEdits);
+  const readMine = passages(original, mineEdits);
 
-  for (;;) {
-    const combined = combine(
-      original,
-      fromAccepted,
-      unshared(mineEdits, fromAccepted),
-      keepMine,
-    );
+  const resolve = settle
+    ? (start: number, end: number) =>
+        settle({
+          base: original.slice(start, end).join(''),
+          accepted: readAccepted(start, end),
+          mine: readMine(start, end),
+        })
+    : undefined;
 
-    if (!combined?.clashing.size) return combined?.merged;
-
-    // a removal of mine that yielded to an edit dropped here applies again on the next pass
-    fromAccepted = fromAccepted.filter((edit) => !combined.clashing.has(edit));
-  }
+  return combine(
+    original,
+    fromAccepted,
+    unshared(mineEdits, fromAccepted),
+    resolve,
+  );
 }
 
 /** an index with each non-blank line of `added` it lacks appended once, in its own line endings. */
@@ -237,33 +277,4 @@ export function mergeLines(index: string, added: string): string {
   const kept = index.slice(0, end);
 
   return `${kept ? `${kept}${eol}` : ''}${missing.join(eol)}${eol}`;
-}
-
-/** `git merge-file` exits with its conflict count, capped at 127. */
-export const conflictCounts = Array.from({ length: 128 }, (_, count) => count);
-
-/**
- * whether each of a diff3 merge's `conflicts` hunks has an empty base. a separator line in the replayed side's
- * addition makes the hunk ambiguous, so it counts as a change.
- */
-export function onlyAdditions(
-  merged: string,
-  label: string,
-  conflicts: number,
-): boolean {
-  const lines = merged.split('\n');
-  let hunks = 0;
-
-  for (const [index, line] of lines.entries()) {
-    if (line !== `||||||| ${label}`) continue;
-
-    const end = lines.indexOf(`>>>>>>> ${label}`, index);
-    const hunk = lines.slice(index + 1, end);
-
-    if (hunk.lastIndexOf('=======') !== 0) return false;
-
-    hunks++;
-  }
-
-  return hunks === conflicts;
 }

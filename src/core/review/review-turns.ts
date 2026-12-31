@@ -1,8 +1,7 @@
 import type { ReviewHold, TurnResult } from '../../agents/types.js';
 import { errorMessage } from '../../errors.js';
-import type { Workspace } from '../../memory/workspace.js';
-import { settleMemory } from '../memory-settlement.js';
 import type { SessionLink } from '../session-link.js';
+import { MemoryPublicationError } from '../memory-settlement.js';
 import type { Snapshot } from '../snapshot.js';
 import type { ConversationRecord } from '../state.js';
 import type { TurnRunner } from '../turn-runner.js';
@@ -13,8 +12,6 @@ import type { Reviewers } from './reviewers.js';
 
 export interface ReviewTurnsHost {
   conversation(): ConversationRecord;
-
-  workspace(): Workspace;
 
   cancelled(): boolean;
 
@@ -49,14 +46,14 @@ interface Window {
 }
 
 const reading =
-  "A /review is still running. This turn can read and answer, but leave the working tree and the checked-out commit unchanged until Witch reports the review's outcome: a change to a reviewed file stops the review. Take up edits and commands on a later prompt.";
+  "A /review is still running. This turn can read and answer, but leave the working tree and the checked-out commit unchanged until Witch reports the review's outcome: a change to a reviewed file stops the review. Take up checkout work on a later prompt.";
 
 /** the turns that run inside a /review's operation: its corrections, and the user's prompts while its reviewers run. */
 export class ReviewTurns {
   constructor(
     private readonly host: ReviewTurnsHost,
     private readonly turns: Pick<TurnRunner, 'run'>,
-    private readonly link: Pick<SessionLink, 'settlement'>,
+    private readonly link: Pick<SessionLink, 'settlement' | 'settleNotes'>,
     private readonly prompts: {
       /** whether delivery could start a prompt turn now. */
       ready(): boolean;
@@ -178,13 +175,16 @@ export class ReviewTurns {
     window: Window,
     turn: { dispatched: boolean },
   ): Promise<boolean> {
-    // a native run's notes wait for the review's own settlement, and a turn's memory setup refuses them
-    if (await this.host.workspace().isDirty()) return false;
-
     if (!this.open(window) || !this.prompts.ready()) return false;
 
     turn.dispatched = true;
-    const { delivered, result } = await this.prompts.run(reading);
+
+    const { delivered, result } = await this.prompts.run(
+      reading +
+        (this.host.conversation().agent === 'claude'
+          ? ' Use mcp__witch_review_issues__issue for its supported actions under the standing issue rules. Defer other issue actions until the review ends.'
+          : ' For GitHub issue work under the standing issue rules, run gh from outside the checkout with an explicit repository.'),
+    );
 
     if (!delivered) return false;
 
@@ -207,13 +207,13 @@ export class ReviewTurns {
 
   /** the review's correction turn: its final answer once it and its memory publication settle, what kept a completed turn from settling, or the usage refusal of a correction whose review continues elsewhere. */
   async correction(
-    { instruction, report, check, continues }: Correction,
+    { instruction, report, byFile, check, continues }: Correction,
     delivered?: () => void,
   ): Promise<string | TurnResult | Unsettled | undefined> {
     const turn = await this.turns.run(instruction, 'correction', {
       silent: 'correction',
       delivered,
-      report: { text: report, check },
+      report: { text: report, check, requireFinalAnswer: byFile },
       continues,
     });
 
@@ -255,30 +255,24 @@ export class ReviewTurns {
             ? 'a failure or error is unresolved'
             : undefined;
 
-    const before = stopped() ?? (host.conversation().activity && unsaved);
+    const before = stopped();
 
     if (before) return before;
 
-    const settled = await this.link.settlement.run((beside) =>
-      settleMemory(host.workspace(), beside),
-    );
+    try {
+      const settled = await this.link.settlement.run(async (beside) => {
+        await this.link.settleNotes(beside);
 
-    if (settled?.failure)
-      host.notice(`Memory publication failed: ${settled.failure}`);
+        return !beside;
+      });
 
-    // a stop or error during memory settlement also ends the review.
-    const after = stopped();
+      return stopped() ?? (settled ? undefined : unsaved);
+    } catch (error) {
+      if (!(error instanceof MemoryPublicationError)) throw error;
 
-    if (after) return after;
+      host.notice(`Memory publication failed: ${errorMessage(error)}`);
 
-    // settlement is off outside a close only when the native session's shutdown is unconfirmed
-    if (!settled) return 'a failure or error is unresolved';
-
-    if (settled.failure) return 'memory publication failed';
-
-    if (settled.recovery)
-      return settled.recovery.kind === 'conflict'
-        ? "memory notes conflict with another conversation's"
-        : unsaved;
+      return stopped() ?? 'memory publication failed';
+    }
   }
 }

@@ -1009,12 +1009,12 @@ test('SDK shutdown releases an interrupt waiting for input dispatch', async () =
 
   try {
     const turn = session.send('wait');
-    await within(started.seen, 2000, 'initial input');
+    await within(started.seen, 'initial input');
     const admission = session.steer('unwritten follow-up');
     controller.abort();
     const interruption = session.interrupt();
     assert.equal(await admission, true);
-    await within(interruption, 2000, 'SDK shutdown interrupt');
+    await within(interruption, 'SDK shutdown interrupt');
     assert.equal((await turn).status, 'interrupted');
 
     assert.equal(

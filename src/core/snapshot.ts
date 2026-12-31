@@ -82,20 +82,7 @@ export interface Snapshot {
   automatic?: boolean;
   /** a Witch-started turn handling review feedback holds the phase. */
   reviewing?: boolean;
-  recovery?: Recovery;
   error?: string;
-}
-
-export interface Recovery {
-  /** identifies the pending edits or the main commit used for a conflict preview. */
-  identity?: string;
-  discardOnly?: boolean;
-  confirmDiscard?: boolean;
-  kind: 'pending' | 'conflict';
-  /** the conflicting paths; empty when the conflict has no single path. */
-  paths: string[];
-  diff: string;
-  root: string;
 }
 
 export function agentLabel(

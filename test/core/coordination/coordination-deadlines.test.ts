@@ -28,6 +28,7 @@ import {
   expireProbe,
   useProbeClock,
   waitForProbe,
+  testWait,
 } from '../../fixtures/probe-clock.js';
 import { pauseProbe } from '../../fixtures/processes.js';
 import type { RegisterCleanup } from '../../fixtures/cleanup.js';
@@ -54,7 +55,7 @@ const requestTimeout = 1500;
 const probeTimeout = /a coordination probe ran past its deadline/;
 
 function timedProbe(...args: Parameters<typeof pauseProbe>) {
-  useProbeClock();
+  useProbeClock(testWait);
 
   vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
     const controller = new AbortController();

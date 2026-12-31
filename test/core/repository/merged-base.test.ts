@@ -317,8 +317,8 @@ test('a base-tracking branch deleted right after the read that follows a failed 
     `if [ "$(git branch --show-current)" = main ]; then touch ${quote(failed)}; exit 1; else echo 0; fi`,
   );
 
-  // the lookup's failure marks the next read of the branch, which the ref is deleted right after
-  const script = `if (existsSync(${JSON.stringify(failed)}) && args.includes('--quiet') && args.at(-1) === 'refs/heads/feat/x') {
+  // the lookup's failure marks the next read of the branch's tip, which the ref is deleted right after
+  const script = `if (existsSync(${JSON.stringify(failed)}) && args.includes('show-ref') && args.includes('--hash') && args.at(-1) === 'refs/heads/feat/x') {
   require('node:fs').unlinkSync(${JSON.stringify(failed)});
   const read = run(args);
   run(['update-ref', '-d', 'refs/heads/feat/x'], 'ignore');
@@ -332,6 +332,11 @@ test('a base-tracking branch deleted right after the read that follows a failed 
   );
 
   assert.equal(result, 'retry');
+  assert.equal(await exists(failed), false);
+
+  await assert.rejects(
+    git(checkout, 'show-ref', '--verify', 'refs/heads/feat/x'),
+  );
 });
 
 test('a base-tracking branch that becomes a dangling symbolic ref during a failed open pr lookup stays as one', async () => {

@@ -66,6 +66,7 @@ async function fixture(
     'test/fixtures/cli-build.ts',
     'test/fixtures/suite-gate.ts',
     'test/fixtures/scratch.ts',
+    'test/fixtures/within.ts',
     'test/fixtures/cleanup.ts',
     'test/fixtures/native-markers.mjs',
   ]) {
@@ -439,13 +440,17 @@ for (const failure of [false, true])
       `import assert from 'node:assert/strict';
 import { appendFileSync } from 'node:fs';
 import { test, vi } from 'vitest';
+import { eventLog, settled } from './fixtures/within.js';
 const realDate = Date;
 const target = { value: () => 'original' };
 const report = value => appendFileSync(process.env.MARKERS, 'setup:' + JSON.stringify(value) + '\\n');
 test('resource cleanup retains its mock state', async context => {
   vi.useFakeTimers({ toFake: ['Date'], now: 1000 });
   vi.spyOn(target, 'value').mockReturnValue('mocked');
-  context.onTestFinished(() => report({phase:'resource', value:target.value(), now:Date.now()}));
+  const leftover = eventLog().received(() => false, 'the leftover event');
+  const done = settled(leftover);
+  leftover.catch(error => report({phase:'leftover', message:error.message}));
+  context.onTestFinished(() => report({phase:'resource', value:target.value(), now:Date.now(), pending:!done()}));
   ${failure ? "assert.fail('setup failure sentinel');" : ''}
 });
 test('the following case sees restored state', () => report({phase:'next', value:target.value(), sameDate:Date===realDate}));
@@ -462,7 +467,8 @@ test('the following case sees restored state', () => report({phase:'next', value
         .filter((line) => line.startsWith('setup:'))
         .map((line) => JSON.parse(line.slice('setup:'.length)) as unknown),
       [
-        { phase: 'resource', value: 'mocked', now: 1000 },
+        { phase: 'resource', value: 'mocked', now: 1000, pending: true },
+        { phase: 'leftover', message: 'the leftover event timed out' },
         { phase: 'next', value: 'original', sameDate: true },
       ],
     );

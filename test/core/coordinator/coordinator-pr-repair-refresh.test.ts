@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { test, vi } from 'vitest';
 import * as github from '../../../src/core/review/github-reviews.js';
 import { watchConflicts } from '../../../src/core/repository/pr-repair.js';
@@ -7,7 +8,7 @@ import { statusLines } from '../../../src/ui/status/status-rows.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { git, unitCoordinationFixture } from '../../fixtures/coordination.js';
-import { until, within } from '../../fixtures/within.js';
+import { onChange, until, within } from '../../fixtures/within.js';
 import { record as savedRecord } from '../../fixtures/feedback-reviews.js';
 import { reviewSource } from '../../fixtures/github-reviews.js';
 import { head, repairPrefix, setup } from '../../fixtures/pr-repair.js';
@@ -215,7 +216,20 @@ for (const mergeable of ['MERGEABLE', 'CONFLICTING'] as const) {
     );
 
     register(watchConflicts(watch, c));
-    await until('cached conflict', () => !!c.conflict);
+
+    // watchConflicts schedules its initial check and every update with setImmediate.
+    const conflict = (expected: boolean, what: string) =>
+      onChange(
+        watch.subscribe,
+        async () => {
+          await nextTurn();
+
+          return Boolean(c.conflict) === expected;
+        },
+        what,
+      );
+
+    await conflict(true, 'cached conflict');
 
     assert.match(
       statusLines(
@@ -232,8 +246,8 @@ for (const mergeable of ['MERGEABLE', 'CONFLICTING'] as const) {
       x.a.inputs.filter(({ prompt }) => prompt.startsWith(repairPrefix));
 
     if (mergeable === 'CONFLICTING') {
-      await until('fresh repair', () => repairs().length === 1);
-      await until('idle', () => c.snapshot.phase === 'idle');
+      await onChange(c.subscribe, () => repairs().length === 1, 'fresh repair');
+      await onChange(c.subscribe, () => c.snapshot.phase === 'idle', 'idle');
 
       assert.match(
         repairs()[0]!.prompt,
@@ -241,17 +255,18 @@ for (const mergeable of ['MERGEABLE', 'CONFLICTING'] as const) {
       );
 
       assert.deepEqual((await savedRecord(f, x)).conflictRepairs, [
-        { url, commit: current, base: 'main' },
+        { url, commit: current, base: 'main', left: current },
       ]);
     } else {
-      await until('resolution', () => c.conflict === undefined);
+      await conflict(false, 'resolution');
       await c.send('continue');
 
-      await until(
-        'user input completed',
+      await onChange(
+        c.subscribe,
         () =>
           x.a.inputs.some(({ prompt }) => prompt === 'continue') &&
           c.snapshot.phase === 'idle',
+        'user input completed',
       );
 
       assert.equal(repairs().length, 0);

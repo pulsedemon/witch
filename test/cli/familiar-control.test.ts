@@ -337,7 +337,7 @@ test('an explicit control deadline reaches the host and the client gives up at i
   let now: ReturnType<typeof vi.spyOn> | undefined;
 
   try {
-    await within(entered.promise, 3000, 'report arrival');
+    await within(entered.promise, 'report arrival');
     assert.equal(received, deadline);
     assert.equal(settled, false, 'the call is pending before its deadline');
     now = vi.spyOn(Date, 'now').mockReturnValue(deadline);
@@ -500,6 +500,11 @@ test('only a supporting session receives familiar instructions and the exact use
   assert.match(
     rule,
     /Resolve verified findings about settled decisions by making the decision in the plan/,
+  );
+
+  assert.match(
+    rule,
+    /by making the decision in the plan\. Before staging a revision that ends, stops or replaces an operation, check how the operation ends\. Trace what happens to each waiting caller, queued request and retained result\. Check what resumes, stays on hold or gets canceled\. For each delivery, verify what triggers it and which destination the caller selects after the wait\. Carry/,
   );
 
   assert.match(

@@ -1,228 +1,27 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import {
-  chmod,
-  mkdir,
-  readFile,
-  rename,
-  symlink,
-  unlink,
-  writeFile,
-} from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
-import { test, vi } from 'vitest';
+import { mkdir, open, readFile, stat, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { test, vi } from 'vitest';
 import { Coordinator } from '../../../src/core/coordinator.js';
-import { replaceIndex } from '../../../src/memory/index-files.js';
 import { main } from '../../../src/memory/names.js';
 import { FixtureAgent, TurnGate } from '../../fixtures/agent.js';
 import {
   activity,
   fixture,
-  readRecord,
   stranded,
+  when,
 } from '../../fixtures/coordinator.js';
 import { exhaustion } from '../../fixtures/coordinator-exhaustion.js';
-import { passThrough, identity } from '../../fixtures/git.js';
+import { identity } from '../../fixtures/git.js';
 import { within } from '../../fixtures/within.js';
 import {
   assertMemoryBaseline,
+  archivedWorktrees,
+  onlyMemoryArchive,
   publishOutside,
 } from '../../fixtures/coordinator-memory.js';
-
-test('an agent-created nested repository is refused on accept and removed on discard', async () => {
-  const { coordinator, a, workspace, note } = await fixture();
-
-  try {
-    a.interruptNext = true;
-    await coordinator.send('remember-port');
-    const nested = join(workspace().root, await note(), '..', 'nested');
-    await mkdir(nested);
-    await promisify(execFile)('git', ['init', '--quiet', nested]);
-    const child = join(nested, 'child.md');
-    await writeFile(child, 'old');
-
-    await assert.rejects(
-      coordinator.recoverMemory('accept'),
-      /regular file: .*nested/,
-    );
-
-    assert.equal(coordinator.snapshot.recovery?.kind, 'pending');
-    await writeFile(child, 'new');
-    await coordinator.recoverMemory('discard');
-    assert.equal(await readFile(child, 'utf8'), 'new');
-    await coordinator.recoverMemory('discard');
-    assert.equal(coordinator.snapshot.phase, 'idle');
-    assert.equal(await workspace().isDirty(), false);
-  } finally {
-    await coordinator.close();
-  }
-});
-
-test('a publish failure in settle is reported and the phase goes idle', async () => {
-  const { coordinator, hook, memory } = await fixture();
-
-  try {
-    const before = await memory.resolve(main);
-
-    hook.current = async (command, run) => {
-      if (command[0] !== 'update-ref') return run();
-
-      hook.current = passThrough;
-
-      return { stdout: Buffer.alloc(0), stderr: 'cannot lock ref', code: 1 };
-    };
-
-    await coordinator.send('remember-port');
-    assert.equal(coordinator.snapshot.phase, 'idle');
-    assert.match(coordinator.snapshot.error ?? '', /cannot lock ref/);
-    assert.equal(await memory.resolve(main), before);
-  } finally {
-    await coordinator.close();
-  }
-});
-
-test('a failed rebase abort stops in the error phase until restart', async () => {
-  const context = await fixture();
-  const { coordinator, hook } = context;
-
-  try {
-    const target = await stranded(context, { 'global/one.md': 'Mine.\n' });
-    await target.files.close();
-    await publishOutside(context, { 'global/one.md': 'Theirs.\n' });
-
-    hook.current = async (command, run) => {
-      if (command.join(' ') !== 'rebase --abort') return run();
-
-      hook.current = passThrough;
-
-      throw new Error('abort failed');
-    };
-
-    await assert.rejects(
-      coordinator.selectConversation(target.id),
-      /Restart Witch/,
-    );
-
-    assert.equal(coordinator.snapshot.phase, 'error');
-    await assert.rejects(coordinator.recoverMemory('accept'), /Restart Witch/);
-  } finally {
-    await coordinator.close().catch(() => {});
-  }
-});
-
-for (const decision of ['keep', 'discard'] as const) {
-  test(`a stale ${decision} refreshes the conflict without changing either side or memory delivery`, async () => {
-    const f = await fixture();
-    const { coordinator, a, memory } = f;
-    const gate = new TurnGate();
-
-    try {
-      await coordinator.send('Start');
-      const id = coordinator.snapshot.conversation!.id;
-      const path = await f.notes();
-      a.gate = gate;
-      const sending = coordinator.send('remember:mine');
-      await gate.entered;
-      await publishOutside(f, { [path]: 'theirs' });
-      gate.open();
-      await sending;
-      const shown = coordinator.snapshot.recovery;
-      assert.equal(shown?.kind, 'conflict');
-      assert.equal(shown.identity, await memory.resolve(main));
-      const head = await f.workspace().revision();
-
-      const delivered = (await readRecord(f.root, id)).sessions.a!
-        .deliveredRevision;
-
-      assert.ok(delivered);
-      await publishOutside(f, { [path]: 'newer' });
-      const latest = await memory.resolve(main);
-      await coordinator.recoverMemory(decision);
-      const fresh = coordinator.snapshot.recovery;
-      assert.equal(coordinator.snapshot.phase, 'recovery');
-      assert.notEqual(fresh, shown);
-      assert.equal(fresh?.kind, 'conflict');
-      assert.equal(fresh.identity, latest);
-      assert.equal(await f.workspace().revision(), head);
-      assert.equal(await memory.resolve(main), latest);
-
-      assert.equal(
-        (await readRecord(f.root, id)).sessions.a!.deliveredRevision,
-        delivered,
-      );
-
-      await coordinator.recoverMemory(decision);
-      assert.equal(coordinator.snapshot.phase, 'idle');
-
-      assert.equal(
-        await memory.read(main, path),
-        decision === 'keep' ? 'mine' : 'newer',
-      );
-    } finally {
-      gate.open();
-      await coordinator.close();
-    }
-  });
-
-  test(`recovery shows the blocked commit after a later local revert (${decision})`, async () => {
-    const f = await fixture();
-
-    try {
-      await publishOutside(f, { 'global/n.md': 'one\n' });
-      const target = await stranded(f, { 'global/n.md': 'a-change\n' });
-
-      try {
-        await writeFile(join(target.memory.root, 'global/n.md'), 'one\n');
-        await target.memory.commit('revert');
-      } finally {
-        await target.files.close();
-      }
-
-      await publishOutside(f, { 'global/n.md': 'b-change\n' });
-      await f.coordinator.selectConversation(target.id);
-      const recovery = f.coordinator.snapshot.recovery;
-      assert.equal(recovery?.kind, 'conflict');
-      assert.deepEqual(recovery.paths, ['global/n.md']);
-      assert.match(recovery.diff, /^-one$/m);
-      assert.match(recovery.diff, /^\+a-change$/m);
-      await f.coordinator.recoverMemory(decision);
-      assert.equal(f.coordinator.snapshot.phase, 'idle');
-      assert.equal(await f.memory.read(main, 'global/n.md'), 'b-change\n');
-    } finally {
-      await f.coordinator.close();
-    }
-  });
-}
-
-test('keep mine publishes with the attribution of the conversation that kept its side', async () => {
-  const context = await fixture();
-  const { coordinator, a, memory, notes } = context;
-  const gate = new TurnGate();
-
-  try {
-    await coordinator.send('Start');
-    a.gate = gate;
-    const sending = coordinator.send('remember:mine');
-    await within(gate.entered, 2000, 'the gated turn');
-    await publishOutside(context, { [await notes()]: 'theirs' });
-    gate.open();
-    await sending;
-    assert.equal(coordinator.snapshot.recovery?.kind, 'conflict');
-    await coordinator.recoverMemory('keep');
-    assert.equal(coordinator.snapshot.phase, 'idle');
-    assert.equal(await memory.read(main, await notes()), 'mine');
-
-    assert.match(
-      await memory.git(memory.root, ['log', '-1', '--format=%b', main]),
-      new RegExp(`conversation: ${coordinator.snapshot.conversation!.id}`),
-    );
-  } finally {
-    gate.open();
-    await coordinator.close();
-  }
-});
 
 test('two coordinators in two directories run turns at once and both publish', async () => {
   const context = await fixture();
@@ -282,7 +81,7 @@ test('two coordinators in two directories run turns at once and both publish', a
   }
 });
 
-test('discard mine after a conflict between two coordinators keeps the other side', async () => {
+test('a conflict between two coordinators archives the local batch and resumes on accepted memory', async () => {
   const context = await fixture();
   const { store, memory, project, notes } = context;
   const agents = [context.a, new FixtureAgent('a')];
@@ -332,8 +131,23 @@ test('discard mine after a conflict between two coordinators keeps the other sid
     await sends[0];
     gates[1]!.open();
     await sends[1];
-    assert.equal(second.snapshot.recovery?.kind, 'conflict');
-    await second.recoverMemory('discard');
+    const retained = await onlyMemoryArchive(losing);
+
+    assert.equal(
+      await readFile(join(retained, 'global/discarded.md'), 'utf8'),
+      'Rejected new note 109.',
+    );
+
+    assert.equal(
+      await readFile(join(retained, note), 'utf8'),
+      'Rejected project preference 83.',
+    );
+
+    assert.equal(
+      await memory.git(retained, ['show', 'HEAD:global/MEMORY.md']),
+      'Rejected global preference 71.',
+    );
+
     assert.equal(second.snapshot.phase, 'idle');
     assert.equal(await memory.read(main, await notes()), 'text-0');
 
@@ -346,7 +160,15 @@ test('discard mine after a conflict between two coordinators keeps the other sid
       code: 'ENOENT',
     });
 
-    await second.send('Continue after discard');
+    await second.send('Continue after archival');
+
+    assert.equal(
+      agents[1]!.inputs.filter(
+        ({ prompt }) => prompt === 'Continue after archival',
+      ).length,
+      1,
+    );
+
     const prompt = agents[1]!.inputs.at(-1)!.context!;
     assertMemoryBaseline(prompt);
     assert.match(prompt, /Global preference 17/);
@@ -356,210 +178,6 @@ test('discard mine after a conflict between two coordinators keeps the other sid
     for (const gate of gates) gate.open();
 
     for (const coordinator of coordinators) await coordinator.close();
-  }
-});
-
-test('discard after an activated handoff corrects both native sessions', async () => {
-  const f = await fixture();
-
-  try {
-    await publishOutside(f, {
-      'global/MEMORY.md': 'Global preference 17.',
-      [await f.note()]: 'Project preference 29.',
-      'global/reference.md': 'Reference detail 53.',
-    });
-
-    f.a.interruptNext = true;
-    await f.coordinator.send('Initial task');
-    const source = f.a.sessions.at(-1)!;
-    const sourceId = source.session.info.id;
-    const send = source.session.send.bind(source.session);
-
-    const writing = vi
-      .spyOn(source.session, 'send')
-      .mockImplementation(async (...args: Parameters<typeof send>) => {
-        await writeFile(
-          join(f.workspace().root, 'global/MEMORY.md'),
-          'Rejected global preference 71.',
-        );
-
-        await writeFile(
-          join(f.workspace().root, 'global/reference.md'),
-          'Rejected reference detail 97.',
-        );
-
-        await publishOutside(f, {
-          'global/reference.md': 'Winning reference detail 127.',
-        });
-
-        return send(...args);
-      });
-
-    await assert.rejects(
-      f.coordinator.selectModel({ agent: 'b', id: 'b-model' }),
-      /memory changes conflict/,
-    );
-
-    writing.mockRestore();
-    assert.equal(f.coordinator.snapshot.conversation?.agent, 'b');
-    assert.equal(f.coordinator.snapshot.recovery?.kind, 'conflict');
-    assert.equal(f.b.inputs.length, 0);
-    const destinationId = f.b.sessions.at(-1)!.session.info.id;
-    await f.coordinator.recoverMemory('discard');
-    await f.coordinator.send('Continue after discard');
-    assert.equal(f.b.inputs.at(-1)!.session, destinationId);
-    const destinationPrompt = f.b.inputs.at(-1)!.context!;
-    await f.coordinator.selectModel({ agent: 'a', id: 'a-model' });
-    await f.coordinator.send('Continue on the original runtime');
-    assert.equal(f.a.inputs.at(-1)!.session, sourceId);
-
-    for (const prompt of [destinationPrompt, f.a.inputs.at(-1)!.context!]) {
-      assertMemoryBaseline(prompt);
-      assert.match(prompt, /Global preference 17/);
-      assert.match(prompt, /Project preference 29/);
-      assert.doesNotMatch(prompt, /Rejected/);
-    }
-  } finally {
-    vi.restoreAllMocks();
-    await f.coordinator.close();
-  }
-});
-
-for (const kind of ['pending', 'conflict'] as const) {
-  test(`a failed ${kind} discard preserves memory delivery until retry`, async () => {
-    const f = await fixture();
-    const gate = new TurnGate();
-
-    try {
-      await publishOutside(f, {
-        'global/MEMORY.md': 'Global preference 17.',
-        [await f.note()]: 'Project preference 29.',
-      });
-
-      await f.coordinator.send('Initial task');
-      const id = f.coordinator.snapshot.conversation!.id;
-      f.a.failNext = kind === 'pending';
-      f.a.gate = gate;
-      const sending = f.coordinator.send('remember:mine');
-      await within(gate.entered, 3000, 'the writing turn');
-
-      if (kind === 'conflict')
-        await publishOutside(f, { [await f.notes()]: 'theirs' });
-
-      gate.open();
-      await sending;
-      assert.equal(f.coordinator.snapshot.recovery?.kind, kind);
-      const before = (await readRecord(f.root, id)).sessions;
-
-      f.hook.current = (command, run) => {
-        if (command[0] === 'reset') throw new Error('Discard reset failed');
-
-        return run();
-      };
-
-      await assert.rejects(
-        f.coordinator.recoverMemory('discard'),
-        /Discard reset failed/,
-      );
-
-      assert.equal(f.coordinator.snapshot.recovery?.kind, kind);
-      assert.deepEqual((await readRecord(f.root, id)).sessions, before);
-      f.hook.current = passThrough;
-      await f.coordinator.recoverMemory('discard');
-      await f.coordinator.send('Continue after retry');
-      const prompt = f.a.inputs.at(-1)!.context!;
-      assertMemoryBaseline(prompt);
-      assert.match(prompt, /Global preference 17/);
-      assert.match(prompt, /Project preference 29/);
-    } finally {
-      f.hook.current = passThrough;
-      gate.open();
-      await f.coordinator.close();
-    }
-  });
-}
-
-test('the launch sweep publishes what it can and reports the rest in one message', async () => {
-  const context = await fixture();
-  const { root, memory, store } = context;
-  await context.coordinator.close();
-
-  const conflict = await stranded(
-    context,
-    { 'global/one.md': 'Mine.\n' },
-    join(root, 'deleted-project'),
-  );
-
-  await conflict.files.close();
-  await publishOutside(context, { 'global/one.md': 'Theirs.\n' });
-
-  const unpublished = await stranded(
-    context,
-    { 'global/two.md': 'Two.' },
-    join(root, 'deleted-project'),
-  );
-
-  await unpublished.files.close();
-  const dirty = await stranded(context, {});
-  dirty.files.record.activity = activity();
-  await dirty.files.save(dirty.files.record);
-  await dirty.files.close();
-  await writeFile(join(dirty.memory.root, 'global', 'three.md'), 'Three.');
-  const stateless = randomUUID();
-  const orphan = await context.outsider(stateless);
-  await writeFile(join(orphan.root, 'global', 'four.md'), 'Four.');
-  await orphan.commit('chore(memory): save outside notes');
-  const fresh = join(root, 'fresh');
-  await mkdir(fresh);
-
-  for (const launch of [1, 2]) {
-    const coordinator = new Coordinator(store, memory, [
-      { adapter: context.a, executable: 'a' },
-    ]);
-
-    const reports: (string | undefined)[] = [];
-
-    coordinator.subscribe(() => {
-      if (coordinator.snapshot.phase !== 'starting')
-        reports.push(coordinator.snapshot.error);
-    });
-
-    try {
-      await coordinator.initialize(fresh);
-
-      if (launch === 1)
-        assert.equal(await memory.read(main, 'global/two.md'), 'Two.');
-
-      assert.ok(reports.length > 0);
-
-      for (const report of reports) {
-        assert.match(report ?? '', /Open each from \/sessions/);
-
-        assert.match(
-          report ?? '',
-          new RegExp(
-            `Title ${conflict.id} in .*deleted-project \\(start Witch in its new location\\): memory conflicts`,
-          ),
-        );
-
-        assert.match(
-          report ?? '',
-          new RegExp(`Title ${dirty.id} in [^(\n]*: unfinished`),
-        );
-
-        assert.doesNotMatch(
-          report ?? '',
-          new RegExp(`Title ${unpublished.id}`),
-        );
-
-        assert.match(
-          report ?? '',
-          new RegExp(`conversations/${stateless} has unpublished memory`),
-        );
-      }
-    } finally {
-      await coordinator.close();
-    }
   }
 });
 
@@ -616,7 +234,7 @@ test('a switch target with a broken worktree leaves the current conversation unt
   }
 });
 
-test('opening a conversation aborts its stopped rebase before classifying it', async () => {
+test('opening a conversation archives the stopped rebase and preserves its unmerged index', async () => {
   const context = await fixture();
   const { coordinator } = context;
 
@@ -630,9 +248,52 @@ test('opening a conversation aborts its stopped rebase before classifying it', a
     }).catch(() => {});
 
     assert.equal(await target.memory.rebaseStopped(), true);
+
+    const oldTip = await context.memory.resolve(
+      'refs/heads/conversations/' + target.id,
+    );
+
+    const stopped = await target.memory.revision();
+
+    const index = await context.memory.git(target.memory.root, [
+      'ls-files',
+      '--unmerged',
+    ]);
+
+    const edited = 'Written while rebase was stopped.';
+    await writeFile(join(target.memory.root, 'global/one.md'), edited);
     await coordinator.selectConversation(target.id);
     assert.equal(await target.memory.rebaseStopped(), false);
-    assert.equal(coordinator.snapshot.recovery?.kind, 'conflict');
+
+    const [stoppedWorktree, originalWorktree] = await archivedWorktrees(
+      target.memory,
+    );
+
+    const archives = [stoppedWorktree!, originalWorktree!];
+
+    const indexes = await Promise.all(
+      archives.map((path) =>
+        context.memory.git(path, ['ls-files', '--unmerged']),
+      ),
+    );
+
+    const archived = archives[indexes.indexOf(index)]!;
+
+    assert.equal(
+      await readFile(join(archived, 'global/one.md'), 'utf8'),
+      edited,
+    );
+
+    assert.equal(await context.memory.resolve('HEAD', archived), stopped);
+
+    const pinned = await context.memory.git(context.memory.root, [
+      'for-each-ref',
+      '--format=%(objectname)',
+      'refs/witch/memory-before-rebase',
+    ]);
+
+    assert.equal(pinned.trim(), oldTip);
+    assert.equal(await context.memory.read(main, 'global/one.md'), 'Theirs.\n');
   } finally {
     await coordinator.close();
   }
@@ -679,34 +340,6 @@ test('the memory view reads accepted memory, and links into the worktree only wh
   }
 });
 
-for (const decision of ['accept', 'discard'] as const) {
-  test(`a stale ${decision} shows the new notes and leaves them for a second decision`, async () => {
-    const { coordinator, a, workspace, memory, note } = await fixture();
-
-    try {
-      a.interruptNext = true;
-      await coordinator.send('remember-port');
-      const before = await workspace().revision();
-      const path = await note();
-      const file = join(workspace().root, path);
-      await writeFile(file, 'later edit\n');
-      await coordinator.recoverMemory(decision);
-      assert.match(coordinator.snapshot.recovery!.diff, /later edit/);
-      assert.equal(await workspace().revision(), before);
-      assert.equal(await readFile(file, 'utf8'), 'later edit\n');
-      await coordinator.recoverMemory(decision);
-      assert.equal(coordinator.snapshot.phase, 'idle');
-      assert.equal(await workspace().isDirty(), false);
-
-      if (decision === 'accept')
-        assert.equal(await memory.read(main, path), 'later edit\n');
-      else assert.equal(await workspace().revision(), before);
-    } finally {
-      await coordinator.close();
-    }
-  });
-}
-
 test('a native run starting at edit admission prevents a worktree fast-forward', async () => {
   const f = await fixture(async () => assert.fail('editor opened'));
   const { coordinator, a, workspace } = f;
@@ -729,158 +362,6 @@ test('a native run starting at edit admission prevents a worktree fast-forward',
     options.onEvent({ type: 'running', running: false });
     await editing;
     assert.equal(await workspace().revision(), before);
-  } finally {
-    await coordinator.close();
-  }
-});
-
-for (const kind of ['pending', 'conflict'] as const) {
-  test(`an active run blocks resets during ${kind} recovery`, async () => {
-    const f = await fixture();
-    const { coordinator, a, workspace } = f;
-    const gate = new TurnGate();
-
-    try {
-      a.failNext = kind === 'pending';
-      a.gate = gate;
-      const sending = coordinator.send('remember:mine');
-      await gate.entered;
-
-      if (kind === 'conflict')
-        await publishOutside(f, { [await f.notes()]: 'theirs' });
-
-      gate.open();
-      await sending;
-      assert.equal(coordinator.snapshot.recovery?.kind, kind);
-      const { options } = a.sessions.at(-1)!;
-      const before = await workspace().revision();
-      const shown = coordinator.snapshot.recovery!.diff;
-
-      const decisions =
-        kind === 'conflict'
-          ? (['keep', 'discard'] as const)
-          : (['discard'] as const);
-
-      for (const decision of decisions) {
-        options.onEvent({ type: 'running', running: true });
-
-        const blocked = assert.rejects(
-          coordinator.recoverMemory(decision),
-          /native run/,
-        );
-
-        await coordinator['link'].settlement.reached(coordinator['task']);
-        options.onEvent({ type: 'running', running: false });
-        await blocked;
-        assert.equal(await workspace().revision(), before);
-        assert.equal(coordinator.snapshot.recovery?.kind, kind);
-        assert.equal(coordinator.snapshot.recovery?.diff, shown);
-      }
-    } finally {
-      gate.open();
-      await coordinator.close();
-    }
-  });
-}
-
-test('keep mine leaves a newer note pending before resolving the conflict', async () => {
-  const f = await fixture();
-
-  try {
-    const target = await stranded(f, { 'global/a.md': 'mine' });
-    await target.files.close();
-    await publishOutside(f, { 'global/a.md': 'theirs' });
-    await f.coordinator.selectConversation(target.id);
-    assert.equal(f.coordinator.snapshot.recovery?.kind, 'conflict');
-    const path = join(target.memory.root, 'global/late.md');
-    await writeFile(path, 'newer');
-    await f.coordinator.recoverMemory('keep');
-    assert.equal(f.coordinator.snapshot.recovery?.kind, 'pending');
-    assert.equal(await readFile(path, 'utf8'), 'newer');
-  } finally {
-    await f.coordinator.close();
-  }
-});
-
-for (const decision of ['accept', 'discard'] as const) {
-  test(`a stale ${decision} cannot act on replacement bytes with the same UTF-8 rendering`, async () => {
-    const { coordinator, a, workspace, note } = await fixture();
-
-    try {
-      a.interruptNext = true;
-      await coordinator.send('remember-port');
-      const before = await workspace().revision();
-      const file = join(workspace().root, await note());
-      await writeFile(file, Buffer.from([0x80]));
-      await coordinator.recoverMemory(decision);
-      await writeFile(file, Buffer.from([0x81]));
-      await coordinator.recoverMemory(decision);
-      assert.equal(coordinator.snapshot.phase, 'recovery');
-      assert.equal(await workspace().revision(), before);
-      assert.deepEqual(await readFile(file), Buffer.from([0x81]));
-    } finally {
-      await coordinator.close();
-    }
-  });
-}
-
-test('a note changed during staging needs another accept', async () => {
-  const { coordinator, a, workspace, memory, note, hook } = await fixture();
-
-  try {
-    a.interruptNext = true;
-    await coordinator.send('remember-port');
-    const before = await workspace().revision();
-    const path = await note();
-    const index = () => memory.git(workspace().root, ['write-tree']);
-    const original = await index();
-
-    hook.current = async (args, run) => {
-      if (args[0] === 'add') {
-        hook.current = passThrough;
-        await writeFile(join(workspace().root, path), 'during staging');
-      }
-
-      return run();
-    };
-
-    await coordinator.recoverMemory('accept');
-    assert.equal(await workspace().revision(), before);
-    assert.equal(await index(), original);
-    assert.match(coordinator.snapshot.recovery!.diff, /during staging/);
-    await coordinator.recoverMemory('accept');
-    assert.equal(await memory.read(main, path), 'during staging');
-  } finally {
-    await coordinator.close();
-  }
-});
-
-test('an unreadable note needs a fresh discard and cannot be accepted', async () => {
-  const { coordinator, a, workspace, note } = await fixture();
-
-  try {
-    a.interruptNext = true;
-    await coordinator.send('remember-port');
-    const path = join(workspace().root, await note());
-    await chmod(path, 0);
-    await coordinator.recoverMemory('discard');
-
-    assert.match(
-      coordinator.snapshot.recovery!.diff,
-      /Cannot read pending notes/,
-    );
-
-    assert.equal(coordinator.snapshot.recovery?.discardOnly, true);
-    assert.equal(coordinator.snapshot.recovery?.confirmDiscard, true);
-
-    await assert.rejects(
-      coordinator.recoverMemory('accept'),
-      /Permission denied|unable to index/i,
-    );
-
-    await coordinator.recoverMemory('discard');
-    assert.equal(coordinator.snapshot.phase, 'idle');
-    assert.equal(await workspace().isDirty(), false);
   } finally {
     await coordinator.close();
   }
@@ -941,51 +422,6 @@ for (const operation of ['queued prompt', 'compaction'] as const) {
   });
 }
 
-test('discard clears a staged addition after the note disappears', async () => {
-  const { coordinator, a, workspace, note, memory } = await fixture();
-
-  try {
-    a.interruptNext = true;
-    await coordinator.send('remember-port');
-    const { root } = workspace();
-    await memory.git(root, ['add', '--all']);
-    await unlink(join(root, await note()));
-    await coordinator.recoverMemory('discard');
-    assert.equal(coordinator.snapshot.recovery?.discardOnly, true);
-    assert.match(coordinator.snapshot.recovery!.diff, /MEMORY.md/);
-    await coordinator.recoverMemory('discard');
-    assert.equal(await workspace().isDirty(), false);
-    await coordinator.send('next');
-    assert.equal(a.inputs.at(-1)?.prompt, 'next');
-  } finally {
-    await coordinator.close();
-  }
-});
-
-test('a file replacing a tracked directory can be discarded after a fresh preview', async () => {
-  const context = await fixture();
-  const { coordinator, a, workspace, note } = context;
-
-  try {
-    const path = await note();
-    await publishOutside(context, { [path]: 'original' });
-    a.interruptNext = true;
-    await coordinator.send('remember-port');
-    const file = join(workspace().root, path);
-    const directory = dirname(file);
-    await rename(directory, directory + '-old');
-    await writeFile(directory, 'replacement');
-    await coordinator.recoverMemory('discard');
-    assert.equal(coordinator.snapshot.phase, 'recovery');
-    assert.equal(await readFile(directory, 'utf8'), 'replacement');
-    await coordinator.recoverMemory('discard');
-    assert.equal(await readFile(file, 'utf8'), 'original');
-    assert.equal(await workspace().isDirty(), false);
-  } finally {
-    await coordinator.close();
-  }
-});
-
 test('a refused turn owns its notes after waiting for an independent run', async () => {
   const { coordinator, claude, memory } = await exhaustion();
 
@@ -1016,7 +452,6 @@ test('a refused turn owns its notes after waiting for an independent run', async
     await waiting.promise;
     options.onEvent({ type: 'running', running: false });
     await sent;
-    assert.equal(coordinator.snapshot.recovery, undefined);
 
     const message = await memory.git(memory.root, [
       'log',
@@ -1037,241 +472,228 @@ test('a refused turn owns its notes after waiting for an independent run', async
   }
 });
 
-test('accept preserves tracked executable notes when Git ignores mode changes', async () => {
-  const { coordinator, outsider, a, memory } = await fixture();
+test('admitting a prompt preserves staged and working bytes, ignored files and a staged nested repository', async () => {
+  const f = await fixture();
+  const workspace = f.workspace();
+  const note = 'global/draft.md';
+  const nested = join(workspace.root, 'global/nested');
 
   try {
-    const other = await outsider();
-    const path = 'global/executable.md';
-    await writeFile(join(other.root, path), 'exec', { mode: 0o755 });
-    await other.commit('add executable');
-    await other.publish();
-    await memory.git(memory.root, ['config', 'core.fileMode', 'false']);
-    a.interruptNext = true;
-    await coordinator.send('remember-port');
-    await coordinator.recoverMemory('accept');
-    assert.equal(coordinator.snapshot.phase, 'idle');
+    await f.coordinator.send('Start');
+    await writeFile(join(workspace.root, note), 'staged');
+    await f.memory.git(workspace.root, ['add', note]);
+    await writeFile(join(workspace.root, note), Buffer.from([0, 0xff]));
+    await writeFile(join(workspace.root, '.gitignore'), 'ignored\n');
+    await writeFile(join(workspace.root, 'ignored'), 'ignored draft');
+    await mkdir(nested);
+    await f.memory.git(nested, ['init', '--quiet']);
+    await writeFile(join(nested, 'nested.txt'), 'nested draft');
+    await f.memory.git(nested, ['add', 'nested.txt']);
 
-    assert.match(
-      await memory.git(memory.root, ['ls-tree', main, path]),
-      /^100755/,
+    await f.memory.git(nested, [
+      ...identity,
+      'commit',
+      '--quiet',
+      '-m',
+      'nested',
+    ]);
+
+    await f.memory.git(workspace.root, ['add', 'global/nested']);
+    await f.coordinator.send('Next');
+    const archive = await onlyMemoryArchive(workspace);
+
+    assert.deepEqual(
+      f.a.inputs.map(({ prompt }) => prompt),
+      ['Start', 'Next'],
     );
-  } finally {
-    await coordinator.close();
-  }
-});
 
-test('discard rechecks a staged version even when the worktree stays the same', async () => {
-  const { coordinator, a, memory, note, workspace } = await fixture();
+    assert.equal(await f.memory.git(archive, ['show', ':' + note]), 'staged');
 
-  try {
-    a.interruptNext = true;
-    await coordinator.send('remember-port');
-    const { root } = workspace();
-    const file = join(root, await note());
-    const current = await readFile(file);
-
-    for (const staged of ['first staged note', 'second staged note']) {
-      await writeFile(file, staged);
-      await memory.git(root, ['add', '--all']);
-      await writeFile(file, current);
-      await coordinator.recoverMemory('discard');
-      assert.ok(coordinator.snapshot.recovery!.diff.includes(staged));
-      assert.deepEqual(await readFile(file), current);
-    }
-
-    await coordinator.recoverMemory('discard');
-    assert.equal(await workspace().isDirty(), false);
-  } finally {
-    await coordinator.close();
-  }
-});
-
-test('discard skips tracked children when a symlink replaces their parent', async () => {
-  const f = await fixture();
-  const { coordinator, a, workspace, note } = f;
-  const target = join(f.root, 'inaccessible');
-  await mkdir(target, { mode: 0 });
-
-  try {
-    const path = await note();
-    await publishOutside(f, { [path]: 'original' });
-    a.interruptNext = true;
-    await coordinator.send('remember-port');
-    const file = join(workspace().root, path);
-    const directory = dirname(file);
-    await rename(directory, directory + '-old');
-    await symlink(target, directory);
-    await coordinator.recoverMemory('discard');
-    assert.equal(coordinator.snapshot.recovery?.discardOnly, true);
-    await coordinator.recoverMemory('discard');
-    assert.equal(await readFile(file, 'utf8'), 'original');
-  } finally {
-    await chmod(target, 0o700);
-    await coordinator.close();
-  }
-});
-
-test('the preview shows new notes and only replaced staged versions even with textconv', async () => {
-  const f = await fixture();
-  const { coordinator, a, memory, workspace } = f;
-
-  try {
-    a.interruptNext = true;
-    await coordinator.send('remember-port');
-    const { root } = workspace();
-    const kept = join(root, 'global', 'kept.md');
-    const replaced = join(root, 'global', 'replaced.md');
-    const attributes = join(f.root, 'attributes');
-    await writeFile(attributes, '*.md diff=hidden\nnew.md -diff\n');
-    await memory.git(root, ['config', 'core.attributesFile', attributes]);
-    await memory.git(root, ['config', 'diff.hidden.textconv', 'true']);
-    await writeFile(kept, 'staged and kept\n');
-    await writeFile(replaced, 'staged then edited\n');
-    await memory.git(root, ['add', '--all']);
-    await writeFile(replaced, 'edited after staging\n');
-    await writeFile(join(root, 'global', 'new.md'), 'new note\n');
-    await writeFile(join(root, 'global', 'converted.md'), 'unconverted\n');
-    await coordinator.recoverMemory('discard');
-
-    const [pending, staged] =
-      coordinator.snapshot.recovery!.diff.split('Staged versions');
-
-    assert.match(pending!, /\+new note/);
-    assert.match(pending!, /\+unconverted/);
-    assert.ok(staged);
-    assert.match(staged, /-staged then edited/);
-    assert.doesNotMatch(staged, /kept/);
-  } finally {
-    await coordinator.close();
-  }
-});
-
-test('recovery identifies opaque note bytes and accepts them unchanged', async () => {
-  const { coordinator, a, workspace, note } = await fixture();
-
-  try {
-    a.interruptNext = true;
-    await coordinator.send('remember-port');
-    const file = join(workspace().root, await note());
-    const bytes = Buffer.from([0x80, 0, 0x81]);
-    await writeFile(file, bytes);
-    await coordinator.recoverMemory('accept');
-    const diff = coordinator.snapshot.recovery!.diff;
-    assert.match(diff, /Binary or invalid UTF-8/);
-    assert.ok(diff.includes('\\x80\\x00\\x81'));
-    await coordinator.recoverMemory('accept');
-    assert.equal(coordinator.snapshot.phase, 'idle');
-    assert.equal(await workspace().isDirty(), false);
-    assert.deepEqual(await readFile(file), bytes);
-  } finally {
-    await coordinator.close();
-  }
-});
-
-test('the preview lists both names of a staged rename whose source the worktree restored', async () => {
-  const f = await fixture();
-  const { coordinator, a, memory, workspace } = f;
-
-  try {
-    await publishOutside(f, { 'global/source.md': 'moved note\n' });
-    a.interruptNext = true;
-    await coordinator.send('remember-port');
-    const { root } = workspace();
-    await memory.git(root, ['mv', 'global/source.md', 'global/target.md']);
-    await writeFile(join(root, 'global/source.md'), 'moved note\n');
-    await coordinator.recoverMemory('discard');
-
-    const [, staged] =
-      coordinator.snapshot.recovery!.diff.split('Staged versions');
-
-    assert.match(staged ?? '', /global\/source\.md/);
-  } finally {
-    await coordinator.close();
-  }
-});
-
-test('accept keeps a version staged after its preview and asks again', async () => {
-  const { coordinator, a, workspace, memory, note, hook } = await fixture();
-
-  try {
-    a.interruptNext = true;
-    await coordinator.send('remember-port');
-    const before = await workspace().revision();
-    const { root } = workspace();
-    const path = await note();
-
-    hook.current = async (args, run) => {
-      if (args.includes('--git-path') && args.includes('index')) {
-        hook.current = passThrough;
-        await writeFile(join(root, path), 'staged later\n');
-        await memory.git(root, ['add', '--', path]);
-      }
-
-      return run();
-    };
-
-    await coordinator.recoverMemory('accept');
-    assert.equal(await workspace().revision(), before);
+    assert.deepEqual(
+      await readFile(join(archive, note)),
+      Buffer.from([0, 0xff]),
+    );
 
     assert.equal(
-      await memory.git(root, ['show', `:${path}`]),
-      'staged later\n',
+      await readFile(join(archive, 'ignored'), 'utf8'),
+      'ignored draft',
     );
 
-    assert.match(coordinator.snapshot.recovery!.diff, /staged later/);
+    assert.equal(
+      await readFile(join(archive, 'global/nested/nested.txt'), 'utf8'),
+      'nested draft',
+    );
+
+    assert.match(
+      await f.memory.git(archive, ['ls-files', '--stage', 'global/nested']),
+      /^160000 /,
+    );
+
+    assert.equal(await workspace.isDirty(), false);
+    assert.equal(await workspace.revision(), await f.memory.resolve(main));
+    assertMemoryBaseline(f.a.inputs.at(-1)!.context!);
   } finally {
-    await coordinator.close();
+    await f.coordinator.close();
   }
 });
 
-test('a failed scratch index lookup leaves the live index available for accept', async () => {
-  const { coordinator, a, workspace, hook, memory } = await fixture();
+test('compaction settles a completed independent save before native work, then delivers the queued prompt once', async () => {
+  const f = await fixture();
 
   try {
-    a.interruptNext = true;
-    await coordinator.send('remember-port');
-    const { root } = workspace();
-    const staged = (await memory.git(root, ['write-tree'])).trim();
+    await f.coordinator.send('Start');
+    const workspace = f.coordinator['workspace']!;
+    const live = f.a.sessions.at(-1)!;
+    const started = Promise.withResolvers<void>();
+    const status = workspace.status.bind(workspace);
 
-    hook.current = async (args, run) => {
-      if (args.at(-1)?.startsWith('witch-index-')) {
-        hook.current = passThrough;
+    vi.spyOn(workspace, 'status').mockImplementationOnce(async () => {
+      const result = await status();
+      started.resolve();
 
-        throw new Error('scratch index unavailable');
-      }
+      return result;
+    });
 
-      return run();
+    live.options.onEvent({ type: 'running', running: true });
+    await started.promise;
+
+    await writeFile(
+      join(workspace.root, 'global/MEMORY.md'),
+      'Completed independent save.',
+    );
+
+    const waiting = Promise.withResolvers<void>();
+    const gate = f.coordinator['link'].settlement;
+    const run = gate.run.bind(gate);
+
+    vi.spyOn(gate, 'run').mockImplementationOnce((work) => {
+      const pending = run(work);
+      waiting.resolve();
+
+      return pending;
+    });
+
+    const compact = live.session.compact.bind(live.session);
+
+    live.session.compact = async () => {
+      assert.equal(
+        await f.memory.read(main, 'global/MEMORY.md'),
+        'Completed independent save.',
+      );
+
+      assert.equal(await workspace.isDirty(), false);
+
+      return compact();
     };
 
-    await assert.rejects(
-      replaceIndex(workspace(), staged, staged),
-      /scratch index unavailable/,
+    const compaction = f.coordinator.compact();
+    await waiting.promise;
+    await f.coordinator.send('After compaction');
+    live.options.onEvent({ type: 'running', running: false, run: 'completed' });
+    assert.equal(await compaction, true);
+
+    await within(
+      f.coordinator['delivery'].drained ?? Promise.resolve(),
+      5000,
+      'the queued prompt',
     );
 
-    await coordinator.recoverMemory('accept');
-    assert.equal(coordinator.snapshot.phase, 'idle');
+    assert.deepEqual(
+      f.a.inputs.map(({ prompt }) => prompt),
+      ['Start', 'After compaction'],
+    );
+
+    assert.equal(f.a.compactions.length, 1);
+
+    assert.match(
+      await f.memory.git(f.memory.root, ['log', '-1', '--format=%B', main]),
+      /save a notes/,
+    );
+
+    assert.deepEqual(await archivedWorktrees(workspace), []);
   } finally {
-    await coordinator.close();
+    await f.coordinator.close();
   }
 });
 
-test("accept leaves another Git process's index lock in place", async () => {
-  const { coordinator, a, workspace, memory } = await fixture();
+test('a background writer can keep its old file open and writes at the active path form a separate draft', async () => {
+  const f = await fixture();
 
   try {
-    a.interruptNext = true;
-    await coordinator.send('remember-port');
-    const before = await workspace().revision();
-    const { root } = workspace();
-    const index = await memory.git(root, ['rev-parse', '--git-path', 'index']);
-    const lock = `${resolve(root, index.trim())}.lock`;
-    await writeFile(lock, 'held');
-    await coordinator.recoverMemory('accept');
-    assert.equal(await workspace().revision(), before);
-    assert.equal(await readFile(lock, 'utf8'), 'held');
-    await unlink(lock);
+    const workspace = f.workspace();
+    const path = 'global/watcher.md';
+    await f.coordinator.send('Start');
+    const { onEvent } = f.a.sessions.at(-1)!.options;
+
+    onEvent({
+      type: 'command',
+      command: {
+        id: 'watcher',
+        status: 'running',
+        description: 'watcher',
+        startedAt: 0,
+      },
+    });
+
+    await using handle = await open(join(workspace.root, path), 'w');
+    await handle.write('first');
+    await f.coordinator.send('One');
+    const retained = await onlyMemoryArchive(workspace);
+    await handle.write(' later');
+    await writeFile(join(workspace.root, path), 'active path');
+    await f.coordinator.send('Two');
+
+    assert.deepEqual(
+      f.a.inputs.map(({ prompt }) => prompt),
+      ['Start', 'One', 'Two'],
+    );
+
+    assert.equal(
+      f.coordinator.snapshot.backgroundCommands.find(
+        ({ id }) => id === 'watcher',
+      )?.status,
+      'running',
+    );
+
+    assert.equal(await readFile(join(retained, path), 'utf8'), 'first later');
+
+    const [next] = (await archivedWorktrees(workspace)).filter(
+      (path) => path !== retained,
+    );
+
+    assert.equal(await readFile(join(next!, path), 'utf8'), 'active path');
+    assert.equal(await workspace.isDirty(), false);
   } finally {
-    await coordinator.close();
+    await f.coordinator.close();
+  }
+});
+
+test('a run that changes origin keeps its connected memory directories after archival', async () => {
+  const f = await fixture();
+
+  try {
+    const { memoryDirectories, onEvent } = f.a.sessions.at(-1)!.options;
+    const project = memoryDirectories[1]!;
+    onEvent({ type: 'running', running: true });
+    await f.git('init', '-b', 'main');
+
+    await f.git(
+      'remote',
+      'add',
+      'origin',
+      'https://example.invalid/new-origin.git',
+    );
+
+    assert.notEqual((await f.coordinator.memoryDirectories())[1], project);
+    await writeFile(join(project, 'draft.md'), 'unfinished');
+    onEvent({ type: 'running', running: false, run: 'unfinished' });
+    await when(f.coordinator, () => f.coordinator.snapshot.phase === 'idle');
+    assert.equal(f.coordinator.snapshot.error, undefined);
+    await onlyMemoryArchive(f.workspace());
+
+    for (const directory of memoryDirectories)
+      assert.ok((await stat(directory)).isDirectory());
+  } finally {
+    await f.coordinator.close();
   }
 });

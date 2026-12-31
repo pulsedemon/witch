@@ -446,12 +446,12 @@ for (const action of ['withdraw', 'close'] as const)
         action === 'withdraw' ? 'preview-withdrawn' : 'preview',
       );
 
-      await within(entered.promise, 2000, 'preview read');
+      await within(entered.promise, 'preview read');
 
       if (action === 'withdraw') await writeMarker(cwd, 'withdraw-preview');
-      else await within(session.close(), 2000, 'close during preview');
+      else await within(session.close(), 'close during preview');
 
-      await within(turn, 2000, 'cancelled turn');
+      await within(turn, 'cancelled turn');
       release.resolve();
       await tick();
       await tick();

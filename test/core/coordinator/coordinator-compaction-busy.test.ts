@@ -1,6 +1,8 @@
+import { onlyMemoryArchive } from '../../fixtures/coordinator-memory.js';
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import { test, vi } from 'vitest';
 import { Workspace } from '../../../src/memory/workspace.js';
 import {
@@ -129,7 +131,7 @@ for (const success of [true, false]) {
       await parent;
       const record = await readRecord(f.root, c.snapshot.conversation!.id);
       assert.equal(record.lastTurn?.status, 'completed');
-      assert.equal(c.snapshot.phase, success ? 'idle' : 'recovery');
+      assert.equal(c.snapshot.phase, 'idle');
 
       if (success) {
         assert.deepEqual(f.a.steers, ['later under new model']);
@@ -144,7 +146,14 @@ for (const success of [true, false]) {
       } else {
         assert.deepEqual(c.snapshot.queue, ['later under new model']);
         assert.deepEqual(steered, []);
-        assert.match(c.snapshot.recovery!.diff, /unfinished hook note/);
+        const archive = await onlyMemoryArchive(f.workspace());
+
+        assert.equal(
+          await readFile(join(archive, note), 'utf8'),
+          'unfinished hook note',
+        );
+
+        assert.equal(await f.memory.read('main', note), 'Use port 4567.');
       }
     } finally {
       gate.open();
@@ -170,8 +179,7 @@ test('busy foreground compact waits for parent settlement before admitting model
     const compact = c.compact();
     const isSettled = settled(compact);
     completed.resolve({ status: 'completed', text: '' });
-    await Promise.resolve();
-    await Promise.resolve();
+    await setImmediate();
     assert.equal(isSettled(), false);
     gate.open();
     assert.equal(await within(compact, 3000, 'parent settlement'), true);
@@ -202,15 +210,15 @@ test('a model choice after a busy compaction waits for the finished turn to sett
     native.compactDuringTurn = () =>
       Promise.resolve({ status: 'completed', text: '' });
 
-    assert.equal(await within(c.compact(), 3000, 'busy compact'), true);
+    assert.equal(await within(c.compact(), 'busy compact'), true);
     const before = f.a.selections.length;
     gate.open();
-    await within(settlement.entered, 2000, 'the post-turn save');
+    await within(settlement.entered, 'the post-turn save');
     assert.equal(c.snapshot.phase, 'running');
     assert.equal(native.replied, false);
     const choice = c.selectModel({ agent: 'a', id: 'a-big' });
     settlement.release();
-    await within(choice, 2000, 'the model choice');
+    await within(choice, 'the model choice');
     assert.equal(native.info.model, 'a-big');
     assert.deepEqual(f.a.selections.slice(before), [['a-big', undefined]]);
     assert.equal(c.snapshot.phase, 'idle');

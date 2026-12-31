@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { chmod, mkdir, readFile, rename, symlink } from 'node:fs/promises';
-import { join } from 'node:path';
-import { applyPatch, parsePatch, reversePatch } from 'diff';
-import { test, vi } from 'vitest';
+import { promises as fs } from 'node:fs';
+import {
+  access,
+  chmod,
+  mkdir,
+  readFile,
+  rename,
+  symlink,
+} from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { basename, join } from 'node:path';
+import { test, vi, type TestContext } from 'vitest';
 import {
   repairContinuation,
   repairInstruction,
@@ -22,7 +29,7 @@ import {
   merged,
   review,
   source,
-  type Report,
+  sha256,
 } from '../../fixtures/conflict-review.js';
 import { git } from '../../fixtures/coordination.js';
 import { identity } from '../../fixtures/git.js';
@@ -32,7 +39,9 @@ import {
   repairPrefix,
   setup,
 } from '../../fixtures/pr-repair.js';
-import { resolved, reviewedDigests } from '../../fixtures/review-harness.js';
+import { when } from '../../fixtures/coordinator.js';
+import { within } from '../../fixtures/within.js';
+import { claudeRoute, reviewedDigests } from '../../fixtures/review-harness.js';
 import { pullRequest } from '../../fixtures/repository.js';
 import { scratch } from '../../fixtures/scratch.js';
 
@@ -45,6 +54,87 @@ const label: Finding = {
   summary: 'stale label',
   correction: 'use the combined label',
 };
+
+test.for(['mkdtemp', 'rm'] as const)(
+  'Escape releases a repair stalled in %s on the temporary Git directory',
+  async (step, t) => {
+    const m = await merge(t);
+    const { s, published, tip: head } = m;
+    const digest = sha256(m.log(published, head));
+    const waiting = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const removed = Promise.withResolvers<string>();
+    const create = fs.mkdtemp;
+    const remove = fs.rm;
+
+    const creating = vi.spyOn(fs, 'mkdtemp').mockImplementation((async (
+      prefix: string,
+      ...options: never[]
+    ) => {
+      if (step === 'mkdtemp' && String(prefix).endsWith('/remerge-')) {
+        waiting.resolve();
+        await release.promise;
+      }
+
+      return create(prefix, ...options);
+    }) as typeof create);
+
+    const removing = vi
+      .spyOn(fs, 'rm')
+      .mockImplementation(async (path, options) => {
+        if (!basename(String(path)).startsWith('remerge-'))
+          return remove(path, options);
+
+        if (step === 'rm') {
+          waiting.resolve();
+          await release.promise;
+        }
+
+        await remove(path, options);
+        removed.resolve(String(path));
+
+        if (step === 'rm') throw new Error('late removal failure');
+      });
+
+    syncBuiltinESMExports();
+
+    s.x.coordination.router = async () => ({
+      kind: 'route',
+      routes: [claudeRoute],
+    });
+
+    const launch = vi.spyOn(s.c.reviewers, 'run').mockResolvedValue([]);
+
+    const reviewing = s.c.review(file, {
+      admittedHead: head,
+      conflict: { published, head, digest },
+      retain: () => {},
+      finalCorrection: () => assert.fail('received a correction'),
+      reviewed: () => assert.fail('received reviewed digests'),
+    });
+
+    try {
+      await within(waiting.promise, 5000, 'reaching the filesystem call');
+      await within(s.c.interrupt(), 3000, 'interrupting the repair');
+      assert.equal(await reviewing, false);
+      assert.equal(s.c.snapshot.phase, 'idle');
+      assert.equal(launch.mock.calls.length, 0);
+      release.resolve();
+      const directory = await within(removed.promise, 5000, 'late removal');
+      await assert.rejects(access(directory), { code: 'ENOENT' });
+
+      if (step === 'rm') {
+        const notice = `Could not remove the staged review directory ${directory}: late removal failure`;
+        await when(s.c, () => s.notices().includes(notice));
+      }
+    } finally {
+      release.resolve();
+      creating.mockRestore();
+      removing.mockRestore();
+      syncBuiltinESMExports();
+    }
+  },
+);
 
 test('repair links see only regular files and their directories in the screened commit', async (t) => {
   const m = await merge(t);
@@ -75,8 +165,6 @@ test('repair links see only regular files and their directories in the screened 
   const { rounds, result } = await review(m, () => ({ findings: [] }), {
     files: 'plan.md',
     repairHead: await m.head(),
-    repairContext: null,
-    outgoingPatch: null,
   });
 
   assert.equal(rounds.length, 1);
@@ -89,12 +177,13 @@ test('repair links see only regular files and their directories in the screened 
 });
 
 test.for(['HEAD^{tree}', 'HEAD:plan.md', 'HEAD:guide.md'])(
-  'a missing %s stops a repair with a staging refusal before reviewer launch',
+  'a missing %s prevents remerge screening before reviewer launch',
   async (revision, t) => {
     const m = await merge(t);
     await m.write('plan.md', '[Guide](guide.md#guide)\n');
     await m.write('guide.md', '# Guide\n');
     const repairHead = await m.commit('add linked guide');
+    const repairDigest = sha256(m.log(m.published, repairHead));
     const oid = (await m.at('rev-parse', revision)).trim();
 
     await rename(
@@ -102,26 +191,16 @@ test.for(['HEAD^{tree}', 'HEAD:plan.md', 'HEAD:guide.md'])(
       join(m.s.cwd, 'parked-object'),
     );
 
-    // without comparisons, the first read of the missing object belongs to staging
     const { rounds, corrections, result, prompt } = await review(
       m,
       () => ({ findings: [] }),
-      {
-        files: 'plan.md',
-        repairHead,
-        repairContext: null,
-        outgoingPatch: null,
-      },
+      { files: 'plan.md', repairHead, repairDigest },
     );
 
     assert.deepEqual(rounds, []);
     assert.deepEqual(corrections, []);
-    assert.match(prompt, /could not stage .* spell review/);
-
-    assert.match(
-      result,
-      /committed review context could not (?:read|be staged)/,
-    );
+    assert.doesNotMatch(prompt, /Staged commit|spell fallback/);
+    assert.match(result, /Could not verify the screened remerge log/);
   },
 );
 
@@ -140,7 +219,7 @@ test('a context object lost after reviewers launch stops a repair without a spel
 
       return { findings: [] };
     },
-    { files: 'plan.md', repairHead, repairContext: null, outgoingPatch: null },
+    { files: 'plan.md', repairHead },
   );
 
   assert.equal(rounds.length, 1);
@@ -148,33 +227,23 @@ test('a context object lost after reviewers launch stops a repair without a spel
   assert.doesNotMatch(prompt, /could not stage/);
 });
 
-test('a context object lost before verification launches stops it with the spell fallback', async (t) => {
+test('only a confirmed staging refusal before launch permits a spell fallback', async (t) => {
   const m = await merge(t);
-  await m.write('plan.md', '[Guide](guide.md#guide)\n');
-  await m.write('guide.md', '# Guide\n');
-  const repairHead = await m.commit('add linked guide');
-  const oid = (await m.at('rev-parse', 'HEAD:guide.md')).trim();
-  const object = join(m.s.cwd, '.git/objects', oid.slice(0, 2), oid.slice(2));
 
-  const { rounds, result, prompt } = await review(
-    m,
-    async () => {
-      await rename(object, join(m.s.cwd, 'parked-object'));
-
-      return { findings: [{ ...label, file: 'plan.md', blocking: true }] };
-    },
-    {
-      files: 'plan.md',
-      repairHead,
-      repairContext: null,
-      outgoingPatch: null,
-      correct: '[Guide](guide.md#guide) again\n',
-    },
+  vi.spyOn(expanded, 'stageCommit').mockRejectedValueOnce(
+    new Error('copy failed'),
   );
 
-  assert.equal(rounds.length, 1);
-  assert.match(result, /committed review context could not read guide\.md/);
-  assert.match(prompt, /could not stage .* spell review/);
+  const { rounds, prompt, result } = await review(m, () => ({ findings: [] }));
+  assert.deepEqual(rounds, []);
+  assert.match(result, /copy failed/);
+
+  assert.match(
+    prompt,
+    /committed context could not be staged.*single exact-change spell fallback/,
+  );
+
+  assert.doesNotMatch(prompt, /Staged commit/);
 });
 
 test('a repair whose checkout target differs from its screened commit gets no spell fallback', async (t) => {
@@ -186,8 +255,6 @@ test('a repair whose checkout target differs from its screened commit gets no sp
   const { rounds, result, prompt } = await review(m, () => ({ findings: [] }), {
     files: 'plan.md',
     repairHead,
-    repairContext: null,
-    outgoingPatch: null,
   });
 
   assert.deepEqual(rounds, []);
@@ -213,7 +280,7 @@ test('both check repair turns guard base merges, publish in one push and select 
   assert.doesNotMatch(continuation, mergeFirst);
 
   for (const prompt of [initial, continuation]) {
-    const [beforeReview] = prompt.split('If it merges release,');
+    const [beforeReview] = prompt.split('If that commit merges release,');
     assert.doesNotMatch(beforeReview!, /Pass --repair-head|--repair-context/);
     assert.doesNotMatch(prompt, /base merges without conflict edits/);
     let previous = -1;
@@ -232,9 +299,8 @@ test('both check repair turns guard base merges, publish in one push and select 
       /Repeat the checks and verification for every new tip\. Use only the verified ID for review and push\. Only then apply the push review rule's exemptions\./,
       /A later turn of this repair stops unless the pull request head is still a1b2c3, so publish the whole repair in one push\. While any part of it still needs a commit or a review, push none of it, not even a commit a settled review covers\./,
       /For a tip without a base merge, follow the ordinary push review rule and push without force, as a fast-forward only\. When the review used --outgoing, guard that fast-forward with the --force-with-lease that rule requires\. For a tip containing a base merge, use these push safeguards even when no review is required\. .*open into release with head feat\/x at a1b2c3 .*--force-with-lease=refs\/heads\/feat\/x:a1b2c3/,
-      /If review is required, choose its mode by the first outgoing commit\. If it does not merge release, request ordinary review without --repair-head\. The push review rule governs that review in full, its final correction digest exception included\. If it merges release, review every file the repair edits, including files edited during any base merge, under the following repair instructions, which bind only a repair that starts with that merge\. .*Pass --repair-head <full screened commit ID> to --review\. Keep a1b2c3 as the published head .*--repair-context/,
-      /merge's differing intermediate version of a regular UTF-8 target\. Use the screened --repair-context .*Start with the prepared commit's exact Git blob for the target\. Reverse the first-parent diffs after the initial merge, newest first\. .*matches the merge blob byte for byte\. If those comparisons are missing or the match fails, use the exact-change spell for the whole push instead of \/review\./,
-      /Never use a final correction digest exception for a repair whose first outgoing commit merges the base\./,
+      /If review is required and the first outgoing commit does not merge release, use ordinary review without --repair-head.*If that commit merges release, .*Use the merge section of the push review rule with published head a1b2c3/,
+      /Leave interactions caused solely by combining untouched branches to project checks/,
     ]) {
       const match = step.exec(prompt);
       assert.ok(match && match.index > previous, step.source);
@@ -276,7 +342,7 @@ test('both conflict turns merge the exact upstream base and guard the push to th
 
     assert.match(
       prompt,
-      /After the checks pass, verify that the outgoing history for the exact tip contains only this repair and its base merges\. Review any new resolutions .* Repeat for every new tip\./,
+      /After the checks pass, verify that the outgoing history for the exact tip contains only this repair and its base merges\. Apply the merge section of the push review rule.* Repeat checks for every new tip\./,
     );
 
     assert.match(
@@ -357,7 +423,7 @@ echo "$id"`,
 });
 
 test('a native run after the conflict repair settles cannot request its review', async (t) => {
-  const { s, published, tip, outgoingPatch, repairContext } = await merge(t);
+  const { s, published, tip, log } = await merge(t);
   const binding = await s.x.binding();
   s.observe(s.read({ commit: published }));
   await s.afterAutomatic(() => s.repairs().length === 1);
@@ -366,11 +432,10 @@ test('a native run after the conflict repair settles cannot request its review',
 
   try {
     const result = await callControl(binding, {
-      kind: 'review-repair',
+      kind: 'review-remerge',
       files: file,
       repairHead: tip,
-      outgoingPatch,
-      repairContext,
+      repairDigest: sha256(log(published, tip)),
     });
 
     assert.equal(result.kind, 'error');
@@ -390,7 +455,12 @@ test('an ordinary turn and a blocked-merge repair cannot supply a screened head,
       binding,
       prompt.startsWith(repairPrefix)
         ? { kind: 'review', files: file }
-        : { kind: 'review-repair', files: file, repairHead: 'a'.repeat(40) },
+        : {
+            kind: 'review-remerge',
+            files: file,
+            repairHead: 'a'.repeat(40),
+            repairDigest: 'b'.repeat(64),
+          },
     );
 
     if (result.kind === 'error') refusals.push(result.message);
@@ -411,176 +481,192 @@ test('an ordinary turn and a blocked-merge repair cannot supply a screened head,
   assert.match(refusals[2]!, /Only a conflict or check repair/);
 });
 
-test('a conflict review separates a base defect and publishes exactly the reviewed merge', async (t) => {
-  const m = await merge(t);
-  const remote = await scratch('conflict-remote-');
-  await git('init', '--bare', remote);
-  await m.at('push', remote, m.published + ':' + ref);
+const divisor: Finding = {
+  ...inherited,
+  blocking: true,
+  correction: 'keep the base divisor',
+};
 
-  const { rounds, corrections, result, prompt } = await review(m, (brief) => ({
-    findings: brief.includes('-const divisor = 0 + 0;')
-      ? [inherited]
-      : [{ ...inherited, blocking: true }],
-  }));
+test.for(['inherited', 'introduced'] as const)(
+  'a conflict with an %s zero divisor publishes only the exact covered result',
+  async (kind, t) => {
+    const fixed = kind === 'introduced';
+    const m = await merge(t, fixed ? '3' : '0');
+    const remote = await scratch('conflict-remote-');
+    await git('init', '--bare', remote);
+    await m.at('push', remote, m.published + ':' + ref);
+    const expected = fixed ? source('both', '3') : merged;
 
-  assert.equal(rounds.length, 1);
-  const pass = rounds[0]!;
-  assert.deepEqual(pass.targets, [file]);
-  assert.ok(pass.brief.includes(m.outgoingPatch));
-  assert.ok(pass.brief.includes(m.repairContext));
-  assert.ok(pass.brief.includes(merged));
-  assert.equal(pass.helper, 'export const scale = 3;\n');
-  assert.match(pass.brief, /even at an unchanged caller/);
-  assert.equal(corrections.length, 0);
-  assert.match(result, /Inherited from the merged base: .*division by zero/);
-  assert.ok(result.includes(inherited.inherited!));
-  assert.match(result, /settled: round 1 .*0 blockers sent/);
-
-  for (const instruction of [m.s.repairs()[0]!.prompt, prompt]) {
-    assert.match(instruction, /--repair-head .*--repair-context/);
-
-    assert.match(
-      instruction,
-      /exact-change spell review.*Give the spell the available screened evidence/,
+    const { rounds, corrections, result, prompt } = await review(
+      m,
+      () => ({
+        findings: fixed
+          ? [divisor]
+          : [
+              {
+                ...inherited,
+                inherited:
+                  'the base already divides by zero with its own label',
+              },
+            ],
+      }),
+      fixed
+        ? {
+            correct: expected,
+            reply: json({
+              fixed: [1],
+              declined: [],
+              screened: { [file]: sha256(expected) },
+            }),
+          }
+        : {},
     );
 
-    assert.match(
-      instruction,
-      /entire intended commit for secrets, even without a patch/,
+    assert.equal(rounds.length, 1);
+    const pass = rounds[0]!;
+    assert.deepEqual(pass.targets, [file]);
+    assert.equal(pass.prepared, merged);
+    assert.ok(pass.brief.includes(m.log(m.published, m.tip).toString()));
+    assert.ok(!pass.brief.includes(merged));
+    assert.equal(pass.helper, 'export const scale = 3;\n');
+    assert.equal(corrections.length, Number(fixed));
+    assert.match(result, /settled after one merge review/);
+    assert.ok(prompt.includes('published head ' + m.published));
+    const staged = /Staged commit ([a-f0-9]+)\./.exec(prompt)![1]!;
+    assert.equal(staged, m.tip);
+
+    assert.deepEqual(reviewedDigests(prompt, 'checkout'), {
+      [file]: sha256(merged),
+    });
+
+    const checked =
+      /Checked target SHA-256 digests by checkout-relative path: (.*)/.exec(
+        prompt,
+      );
+
+    if (fixed) {
+      assert.match(result, /Reported fixed/);
+      assert.doesNotMatch(result, /Independent inherited finding/);
+      assert.ok(checked);
+      assert.deepEqual(JSON.parse(checked[1]!), { [file]: sha256(expected) });
+
+      assert.ok(
+        corrections[0]!.prompt.includes(sha256(m.log(m.published, m.tip))),
+      );
+
+      assert.doesNotMatch(
+        corrections[0]!.familiarReports!.join(''),
+        /diff --git/,
+      );
+    } else {
+      assert.match(result, /Independent inherited finding: .*division by zero/);
+      assert.equal(checked, null);
+    }
+
+    const expectedTip = fixed ? await m.commit('restore the divisor') : m.tip;
+    const candidate = checked ? await m.head() : staged;
+
+    if (fixed) {
+      assert.equal(
+        (await m.at('show', '-s', '--format=%P', candidate)).trim(),
+        staged,
+      );
+
+      assert.equal(
+        await m.at('diff', '--name-only', staged, candidate),
+        file + '\n',
+      );
+
+      assert.equal(await m.at('diff', '--summary', staged, candidate), '');
+    }
+
+    assert.equal(await m.at('status', '--porcelain'), '');
+    await m.at('merge-base', '--is-ancestor', m.published, candidate);
+
+    await m.at(
+      'push',
+      `--force-with-lease=${ref}:${m.published}`,
+      remote,
+      candidate + ':' + ref,
     );
 
-    assert.match(
-      instruction,
-      /Screen the entire --declined file independently for secrets before passing it to --review\. Send only screened summaries of the findings and reasons\. Omit unsafe details/,
-    );
+    const read = async (...args: string[]) =>
+      (await git('--git-dir', remote, ...args)).stdout;
 
-    assert.match(instruction, /Never use a final correction digest exception/);
+    assert.equal((await read('rev-parse', ref)).trim(), expectedTip);
+    assert.equal(await read('show', ref + ':' + file), expected);
+    assert.equal(await read('show', ref + ':helper.js'), pass.helper);
+  },
+);
 
-    assert.match(
-      instruction,
-      /Withheld evidence does not authorize a spell fallback/,
-    );
-
-    assert.match(
-      instruction,
-      /For a settled Witch review, verify the staged commit in Witch's continuation instruction/,
-    );
-
-    assert.match(
-      instruction,
-      /If Witch's continuation instruction says staging failed .*verify the exact outgoing commit and its contents against what that spell reviewed/,
-    );
-  }
-
-  const staged = /outside the targets from commit ([a-f0-9]+)\./.exec(
-    prompt,
-  )![1]!;
-
-  assert.equal(staged, m.tip);
-  assert.equal(await m.at('status', '--porcelain'), '');
-  await m.at('push', remote, staged + ':' + ref);
-
-  const read = async (...args: string[]) =>
-    (await git('--git-dir', remote, ...args)).stdout;
-
-  assert.equal((await read('rev-parse', ref)).trim(), m.tip);
-  assert.equal(await read('show', ref + ':' + file), merged);
-  assert.equal(await read('show', ref + ':helper.js'), pass.helper);
-});
-
-test('the same hunk with a safe base value blocks at an unchanged caller even with an inherited tag', async (t) => {
-  const m = await merge(t, '1 + 1');
-
-  const { rounds, corrections, result } = await review(m, (brief) => ({
-    findings: [
-      { ...inherited, blocking: brief.includes('-const divisor = 1 + 1;') },
-    ],
-  }));
-
-  assert.ok(rounds[0]!.brief.includes(m.repairContext));
-  assert.equal(corrections.length, 1);
-
-  assert.match(
-    corrections[0]!.familiarReports!.join('\n'),
-    /1\. ratio.js:7: division by zero/,
-  );
-
-  assert.match(result, /the blockers were not applied/);
-  assert.doesNotMatch(result, /Inherited from the merged base/);
-});
-
-function divisor(brief: string): Report {
-  const latest = brief.split(/^latest-base /m)[1];
-  assert.ok(latest);
-
-  return {
-    findings: [{ ...inherited, blocking: /^\+const divisor/m.test(latest) }],
-  };
-}
-
-test('a check repair reconstructs the merge from its staged blob and leaves the inherited defect unedited in a CRLF checkout', async (t) => {
-  const fixed = source('fixed', '0 + 0');
+test('the check repair shows the exact earlier merge blob and keeps the CRLF checkout digest', async (t) => {
+  const fixed = source('repaired', '3');
   const m = await checkMerge(t, '0 + 0', fixed);
-  const checkout = fixed.replaceAll('\n', '\r\n');
   await m.at('config', 'core.autocrlf', 'true');
-  await m.write(file, checkout);
-  assert.match(m.outgoingPatch, /^\+const divisor = 0 \+ 0;$/m);
-  const { rounds, corrections, result, prompt } = await review(m, divisor);
+  const raw = fixed.replaceAll('\n', '\r\n');
+  await m.write(file, raw);
+  const parent = (await m.at('rev-parse', 'HEAD^')).trim();
+
+  const { rounds, corrections, prompt } = await review(
+    m,
+    () => ({ findings: [] }),
+    {
+      inspect: async (cwd, brief) => {
+        const folder = /Use (\S+)\/index.json for historical/.exec(brief)![1]!;
+
+        const index = JSON.parse(
+          await readFile(join(cwd, folder, 'index.json'), 'utf8'),
+        );
+
+        const entry = index[parent].find(([name]: string[]) => name === file);
+        assert.equal(entry[1], '100644');
+
+        assert.equal(
+          await readFile(join(cwd, folder, entry[2]), 'utf8'),
+          source('feature', '0 + 0'),
+        );
+      },
+    },
+  );
+
   assert.equal(rounds.length, 1);
-  const { brief, prepared } = rounds[0]!;
-  assert.ok(brief.includes(m.outgoingPatch));
-  assert.ok(brief.includes(m.repairContext));
-  assert.ok(brief.includes(checkout));
-  assert.equal(prepared, fixed);
+  assert.ok(rounds[0]!.brief.includes(raw));
 
-  assert.match(
-    brief,
-    /For merge reconstruction only, read the exact blob from the staged file at the target path\./,
+  assert.ok(
+    rounds[0]!.brief.includes(`commit ${parent} ${m.published} ${m.base}`),
   );
 
-  assert.match(
-    brief,
-    /Review the initial merge result even when a later commit changes the same target\. Start with the prepared commit's exact Git blob for the target\. Reverse the first-parent diffs after the initial merge, newest first\./,
-  );
-
-  const fix = /^first-parent [^\n]+\n([\s\S]+?)^latest-base /m.exec(brief)?.[1];
-  assert.ok(fix);
-  const [patch] = parsePatch(fix);
-  assert.ok(patch);
-  const mergeText = await m.at('show', `${m.tip}^:${file}`);
-  assert.notEqual(mergeText, fixed);
-  assert.equal(applyPatch(prepared, reversePatch(patch)), mergeText);
-
-  assert.match(
-    brief,
-    /with the prepared repair and subsequent review edits\. Block misleading or wrong behavior introduced or worsened by the merge, conflict resolutions, check fixes, other repair edits or review corrections,/,
-  );
-
-  assert.equal(corrections.length, 0);
-  assert.match(result, /Inherited from the merged base: .*division by zero/);
-  assert.match(result, /settled: round 1 .*0 blockers sent/);
-  assert.equal(await readFile(join(m.s.cwd, file), 'utf8'), checkout);
+  assert.equal(rounds[0]!.prepared, fixed);
+  assert.deepEqual(corrections, []);
 
   assert.deepEqual(reviewedDigests(prompt, 'checkout'), {
-    [file]: createHash('sha256').update(checkout).digest('hex'),
+    [file]: sha256(raw),
   });
 
-  assert.match(
-    prompt,
-    new RegExp(`outside the targets from commit ${m.tip}\\.`),
-  );
+  assert.equal(await readFile(join(m.s.cwd, file), 'utf8'), raw);
 });
 
-test("a defect a check repair's own fix introduces after its base merge blocks even with an inherited tag", async (t) => {
-  const m = await checkMerge(t, '1 + 1', source('feature', '1 - 1'));
-  const { corrections, result, prompt } = await review(m, divisor);
+test('a check fix that breaks the caller cannot hide behind a stale inheritance decline', async (t) => {
+  const m = await checkMerge(t, '4', merged);
+  const declined = 'division by zero previously inherited, tracked in #12';
+
+  const { rounds, corrections, prompt, result } = await review(
+    m,
+    () => ({ findings: [divisor] }),
+    { declined },
+  );
+
+  assert.equal(rounds.length, 1);
+  assert.ok(rounds[0]!.brief.includes(declined));
   assert.equal(corrections.length, 1);
-  const report = corrections[0]!.familiarReports!.join('\n');
-  assert.match(report, /Blocking:\n1\. ratio\.js:7: division by zero/);
-  assert.doesNotMatch(report, /Inherited from the merged base/);
-  assert.match(result, /the blockers were not applied/);
-  assert.doesNotMatch(result, /Inherited from the merged base/);
-  assert.doesNotMatch(prompt, /Reviewed target SHA-256 digests/);
+  assert.ok(corrections[0]!.familiarReports!.join('').includes(declined));
+  assert.match(result, /left a blocker unresolved/);
+  assert.doesNotMatch(result, /Independent inherited finding/);
+
+  assert.doesNotMatch(
+    prompt,
+    /digests by|ends the review loop|fix or decline each outstanding/,
+  );
 });
 
 test('a check repair that supplies a screened head without merging the base first stops before reviewers launch', async (t) => {
@@ -602,21 +688,12 @@ test('a check repair that supplies a screened head without merging the base firs
 test('a check repair that commits its fix before merging the base stops before reviewers launch', async (t) => {
   const m = await branches(t, source('original', '0 + 0'));
   await m.write(file, source('fixed', '2'));
-  const fix = await m.commit('fix the check');
+  await m.commit('fix the check');
   await m.at('merge', '--no-ff', '--no-edit', m.base);
   const tip = await m.head();
 
-  // the comparisons the repair steps build for this history, so only its order stops the review
   const { rounds, corrections, result } = await review(
-    {
-      ...m,
-      prefix: checkPrefix,
-      tip,
-      outgoingPatch: await m.patch(m.published, tip),
-      repairContext:
-        (await m.compare('first-parent', fix, tip)) +
-        (await m.compare('merged-base', m.base, tip)),
-    },
+    { ...m, prefix: checkPrefix, tip },
     () => ({ findings: [] }),
   );
 
@@ -629,167 +706,86 @@ test('a check repair that commits its fix before merging the base stops before r
   );
 });
 
-test('without a large outgoing patch, both parents still distinguish inheritance from a cross-file regression', async (t) => {
+test('a large untouched base file stays outside the log and the checked-out target stays in the staged tree', async (t) => {
   const m = await merge(t, '0 + 0', true);
-  assert.ok(Buffer.byteLength(m.outgoingPatch) > 512 * 1024);
+  const { rounds, result } = await review(m, () => ({ findings: [inherited] }));
+  assert.equal(rounds.length, 1);
+  assert.ok(rounds[0]!.helper.length > 512 * 1024);
 
-  const context =
-    (await m.compare('first-parent', m.published, m.tip)) + m.repairContext;
-
-  assert.ok(Buffer.byteLength(context) < 512 * 1024);
-
-  const { rounds, corrections, result } = await review(
-    m,
-    (brief) => ({
-      findings: [
-        inherited,
-        {
-          ...label,
-          line: 0,
-          blocking:
-            brief.includes('+export const scale = 3;') &&
-            brief.includes('+const limit = 3;'),
-          summary:
-            'helper.js:2 combined with client.js:3 makes the denominator zero',
-          correction: 'handle equal values',
-        },
-      ],
-    }),
-    { outgoingPatch: null, repairContext: context },
+  assert.doesNotMatch(
+    rounds[0]!.brief,
+    /diff --git a\/helper.js|diff --git a\/client.js/,
   );
 
-  const pass = rounds[0]!;
-  assert.equal(pass.helper, await m.at('show', m.tip + ':helper.js'));
-  assert.ok(pass.brief.includes(context));
-  assert.doesNotMatch(pass.brief, /Outgoing patch supplied/);
-  assert.match(pass.brief, /line 0 of the first target/);
-  assert.deepEqual(pass.targets, [file]);
-  const report = corrections[0]!.familiarReports!.join('\n');
-  assert.ok(report.includes(context));
-  assert.match(report, /helper\.js:2 combined with client\.js:3/);
-  assert.doesNotMatch(report, /division by zero/);
-  assert.match(result, /Inherited from the merged base/);
-  assert.match(result, /the blockers were not applied/);
+  assert.match(result, /settled after one merge review/);
 });
 
-test('without either comparison a claimed inheritance needs a local check against the screened merge', async (t) => {
-  const m = await merge(t);
-
-  const { rounds, corrections, result } = await review(
-    m,
-    () => ({ findings: [inherited] }),
-    { outgoingPatch: null, repairContext: null },
-  );
-
-  assert.equal(rounds[0]!.helper, 'export const scale = 3;\n');
-  assert.doesNotMatch(rounds[0]!.brief, /-const divisor = 0 \+ 0;/);
-
-  assert.match(
-    corrections[0]!.prompt,
-    /Verify suspected inheritance against local Git history/,
-  );
-
-  assert.match(corrections[0]!.familiarReports!.join('\n'), /division by zero/);
-  assert.doesNotMatch(result, /Inherited from the merged base/);
-  assert.ok(result.includes(m.tip));
-});
-
-test('a later merge can lose a base fix without changing the published target', async (t) => {
-  const m = await merge(t);
-  await m.at('switch', 'base');
-  await m.write(file, source('new main', '4'));
-  await m.write('helper.js', 'export const scale = 5;\n');
-  const fixed = await m.commit('fix base divisor');
-  await m.at('switch', 'feat/x');
-  await assert.rejects(m.at('merge', '--no-edit', fixed), { code: 1 });
-  await m.write(file, merged);
-  const tip = await m.commit('retain the published divisor');
-  const outgoingPatch = await m.patch(m.tip, tip);
-  assert.match(outgoingPatch, /helper\.js/);
-  assert.ok(!outgoingPatch.includes(file));
-
-  const declined =
-    'Issue #9 tracks the independent division by zero on the earlier base. This repair cannot change an inherited defect.';
-
-  const { rounds, corrections, result } = await review(
-    { ...m, published: m.tip, tip, outgoingPatch },
-    (_, round) =>
-      round === 1
-        ? { findings: [{ ...inherited, blocking: true }] }
-        : { findings: [], ...resolved('the corrected divisor is four') },
-    { repairContext: null, declined, correct: source('both', '4') },
-  );
-
-  assert.equal(rounds.length, 2);
-
-  for (const { brief } of rounds) {
-    assert.ok(brief.includes(outgoingPatch));
-    assert.ok(brief.includes(declined));
-
-    assert.match(
-      brief,
-      /Mark a finding blocking only when the text would mislead or act wrongly\./,
-    );
-
-    assert.match(
-      brief,
-      /Report the finding again for a fresh local history check/,
-    );
-
-    assert.doesNotMatch(
-      brief,
-      /Report a new blocker only when the outgoing change|holds an outgoing patch that still supports it/,
-    );
-  }
-
-  const correction = corrections[0]!.prompt;
-
-  assert.match(
-    correction,
-    /Recheck any earlier inheritance decline against current local history/,
-  );
-
-  assert.match(correction, /use an issue-backed decline/);
-  assert.doesNotMatch(correction, /neither the outgoing change nor an edit/);
-  assert.match(rounds[1]!.brief, /\+const divisor = 4;/);
-  assert.match(result, /settled: round 2/);
-});
-
-test('a local inheritance check can justify an issue-backed decline without sharing history', async (t) => {
+test('the publisher gets a reasoned decline without another discovery', async (t) => {
   const m = await merge(t);
 
   const reason =
-    'Issue #9 tracks the division by zero already present on the base. The independent defect is outside this repair.';
+    'the base already divides by 0 + 0 and the branch changed only the label';
 
-  const { rounds, corrections, result } = await review(
+  const { rounds, corrections, result, prompt } = await review(
     m,
-    (brief, round) =>
-      round === 1
-        ? { findings: [{ ...inherited, blocking: true }] }
-        : {
-            findings: [],
-            verdicts: [
-              {
-                blocker: 1,
-                verdict: brief.includes(reason) ? 'declined' : 'blocking',
-                evidence:
-                  'the issue tracks the independent defect outside the repair',
-              },
-            ],
-          },
+    () => ({ findings: [divisor] }),
     {
-      outgoingPatch: null,
-      repairContext: null,
-      reply: json({ declined: [{ blocker: 1, reason }], screened: {} }),
+      reply: json({
+        fixed: [],
+        declined: [{ blocker: 1, reason }],
+        screened: {},
+      }),
     },
   );
 
-  assert.match(corrections[0]!.prompt, /use an issue-backed decline/);
-  assert.match(rounds[1]!.brief, /locally confirmed inheritance/);
-  assert.doesNotMatch(rounds[1]!.brief, /-const divisor = 0 \+ 0;/);
-  assert.match(result, /settled: round 2/);
-  assert.ok(result.includes(reason));
-  assert.equal(await m.at('status', '--porcelain'), '');
+  assert.equal(rounds.length, 1);
+  assert.equal(corrections.length, 1);
+  assert.ok(result.includes('Declined: ' + reason));
+  assert.match(result, /1 declined/);
+
+  assert.deepEqual(reviewedDigests(prompt, 'checkout'), {
+    [file]: sha256(merged),
+  });
+
+  assert.doesNotMatch(prompt, /Checked target/);
+});
+
+test('a screened fix for one of two blockers leaves the branch unpushed', async (t) => {
+  const m = await merge(t, '2');
+  const remote = await scratch('incomplete-remote-');
+  await git('init', '--bare', remote);
+  await m.at('push', remote, m.published + ':' + ref);
+  const correct = source('both', '2');
+
+  const { rounds, prompt, result } = await review(
+    m,
+    () => ({ findings: [divisor, { ...label, blocking: true }] }),
+    {
+      correct,
+      reply: json({
+        fixed: [1],
+        declined: [],
+        screened: { [file]: sha256(correct) },
+      }),
+    },
+  );
+
+  assert.equal(rounds.length, 1);
+  assert.match(result, /left a blocker unresolved/);
+  assert.match(prompt, /leave the branch unpushed/);
+
+  assert.doesNotMatch(
+    prompt,
+    /Staged commit|SHA-256 digests|ends the review loop/,
+  );
+
+  assert.equal(
+    (await git('--git-dir', remote, 'rev-parse', ref)).stdout.trim(),
+    m.published,
+  );
+
+  assert.equal(await m.head(), m.tip);
+  assert.equal(await m.at('diff', '--name-only'), file + '\n');
 });
 
 test.for([
@@ -800,7 +796,7 @@ test.for([
     json({ declined: [{ blocker: 1, reason: 'withheld history' }] }),
   ],
 ] as const)(
-  'without edits, %s stops before settlement or verification',
+  'without edits, %s stops before settlement',
   async ([, blocking, reply], t) => {
     const m = await merge(t);
 
@@ -813,7 +809,11 @@ test.for([
     assert.equal(corrections.length, 1);
     assert.equal(rounds.length, 1);
     assert.match(result, /lacks a valid screening reply/);
-    assert.doesNotMatch(result, /withheld history|settled: round/);
+
+    assert.doesNotMatch(
+      result,
+      /withheld history|settled after one merge review/,
+    );
   },
 );
 
@@ -822,12 +822,13 @@ test.for([
   [
     'mismatched',
     json({
+      fixed: [],
       declined: [],
-      screened: { [file]: createHash('sha256').update(merged).digest('hex') },
+      screened: { [file]: sha256(merged) },
     }),
   ],
 ] as const)(
-  'a %s screening digest stops the correction before any verifier reads it',
+  'a %s screening digest stops the correction before publication',
   async ([, reply], t) => {
     const m = await merge(t);
 
@@ -849,7 +850,7 @@ test.for([
       /lacks a valid screening reply|do not match a screened correction/,
     );
 
-    assert.doesNotMatch(result, /withheld|settled: round/);
+    assert.doesNotMatch(result, /withheld|settled after one merge review/);
   },
 );
 
@@ -865,13 +866,13 @@ test.for(['current', 'stale'] as const)(
 
         return { findings: [inherited, label] };
       },
-      { failRound: 1 },
+      { failReviewer: true },
     );
 
     assert.equal(rounds.length, 1);
     assert.equal(corrections.length, 0);
     assert.match(result, /second reviewer failed/);
-    assert.doesNotMatch(result, /settled: round/);
+    assert.doesNotMatch(result, /settled after one merge review/);
     assert.equal(result.includes(inherited.inherited!), state === 'current');
 
     if (state === 'stale') {
@@ -879,13 +880,10 @@ test.for(['current', 'stale'] as const)(
 
       assert.doesNotMatch(
         result,
-        /Inherited from the merged base|division by zero|stale label/,
+        /Independent inherited finding|division by zero|stale label/,
       );
     } else {
-      assert.match(
-        result,
-        /Inherited from the merged base: .*division by zero/,
-      );
+      assert.match(result, /Independent inherited finding: .*division by zero/);
 
       assert.match(
         result,
@@ -895,77 +893,156 @@ test.for(['current', 'stale'] as const)(
   },
 );
 
-test('a current partial verification preserves inherited evidence without settling', async (t) => {
+test('a repair cannot settle a screened target when the correction also edits another file', async (t) => {
   const m = await merge(t);
 
-  const { rounds, result } = await review(
-    m,
-    (_, round) =>
-      round === 1
-        ? { findings: [{ ...label, blocking: true }] }
-        : { findings: [inherited], ...resolved('the label is combined') },
-    { correct: source('combined', '0'), failRound: 2 },
-  );
+  const write = async (name: string, text: string) => {
+    await m.write(name, text);
 
-  assert.equal(rounds.length, 2);
-  assert.match(result, /second reviewer failed/);
-  assert.match(result, /Inherited from the merged base: .*division by zero/);
-  assert.ok(result.includes(inherited.inherited!));
-  assert.doesNotMatch(result, /settled: round/);
-});
+    if (name === file) await m.write('client.js', 'extra\n');
+  };
 
-test('a discovery nit is reviewed once and a regression introduced by that correction blocks', async (t) => {
-  const m = await merge(t);
-
-  const { rounds, corrections, result, prompt } = await review(
-    m,
-    (_, number) => ({
-      findings:
-        number === 1
-          ? [inherited, label]
-          : [
-              {
-                ...label,
-                blocking: true,
-                line: 7,
-                summary: 'the correction broke the caller',
-              },
-            ],
-    }),
-    { correct: source('combined', 'missing') },
-  );
-
-  assert.equal(corrections.length, 1);
-  assert.equal(rounds.length, 2);
-  assert.equal(rounds[1]!.blockers, undefined);
-  assert.match(rounds[1]!.brief, /\+const divisor = missing;/);
-  assert.ok(rounds[1]!.brief.includes(m.repairContext));
-  assert.match(result, /verification found unresolved or new blockers/);
-  assert.match(result, /the correction broke the caller/);
-  assert.doesNotMatch(prompt, /Checked target SHA-256 digests/);
-});
-
-test('a separate inherited finding cannot hide a later staging failure', async (t) => {
-  const m = await merge(t);
-
-  const { result } = await review(
-    m,
-    () => {
-      const stage = vi
-        .spyOn(expanded, 'stageCommit')
-        .mockRejectedValueOnce(new Error('staging failed'));
-
-      t.onTestFinished(() => stage.mockRestore());
-
-      return { findings: [inherited, label] };
-    },
+  const { rounds, prompt, result } = await review(
+    { ...m, write },
+    () => ({ findings: [label] }),
     { correct: source('combined', '0') },
   );
 
-  assert.match(result, /Inherited from the merged base/);
-  assert.match(result, /could not complete .*staging failed/);
-  assert.doesNotMatch(result, /settled: round/);
+  assert.equal(rounds.length, 1);
+  assert.match(result, /edited files outside the review targets/);
+  assert.match(result, /client\.js/);
+  assert.doesNotMatch(prompt, /Staged commit|digests by/);
 });
+
+test.for([
+  ['unchanged', []],
+  ['mixed case', []],
+  ['visibility edits', ['local.txt', 'new.txt', 'original.txt', 'public.txt']],
+  ['ignored edit', ['.gitignore.local']],
+  ['ignored addition', ['new.local']],
+] as const)(
+  'a repair of .gitignore checks outside files (%s)',
+  async ([state, outside], t) => {
+    const m = await branches(t, source('original', '2'));
+    await m.at('merge', '--no-ff', '--no-edit', 'base');
+    const rules = state === 'mixed case' ? '.GitIgnore' : '.gitignore';
+    await m.write(rules, 'public.txt\n.gitignore.local\n');
+
+    if (
+      state === 'mixed case' &&
+      !(await fs.stat(join(m.s.cwd, '.gitignore')).catch(() => undefined))
+    )
+      t.skip('requires case-insensitive paths');
+
+    const tip = await m.commit('ignore the wrong file');
+    await m.write('.gitignore.local', 'build-output/\n');
+    await m.write('local.txt', 'local\n');
+    await m.write('public.txt', 'public\n');
+    await m.write('original.txt', 'original\n');
+    const correct = 'local.txt\n.gitignore.local\nnew.local\n';
+
+    const write = async (name: string, text: string) => {
+      await m.write(name, text);
+
+      if (name !== rules || !outside.length) return;
+
+      if (state === 'ignored addition')
+        return m.write('new.local', 'created\n');
+
+      if (state === 'ignored edit')
+        return m.write('.gitignore.local', 'build/\n');
+
+      await m.write('local.txt', 'rewritten and hidden\n');
+      await m.write('public.txt', 'rewritten and visible\n');
+      await rename(join(m.s.cwd, 'original.txt'), join(m.s.cwd, 'new.txt'));
+    };
+
+    const { rounds, corrections, result, prompt } = await review(
+      { ...m, tip, write, prefix: checkPrefix },
+      () => ({
+        findings: [
+          {
+            file: rules,
+            line: 1,
+            blocking: false,
+            summary: 'The ignore rule names the public file.',
+            correction: 'Ignore local.txt instead.',
+          },
+        ],
+      }),
+      { files: rules, correct },
+    );
+
+    assert.equal(rounds.length, 1);
+    assert.equal(corrections.length, 1);
+
+    if (!outside.length) {
+      assert.match(result, /settled after one merge review/);
+      assert.ok(prompt.includes(sha256(correct)));
+    } else {
+      assert.match(
+        result,
+        /^Witch ran \/review \.gitignore: the correction edited files outside the review targets ·/m,
+      );
+
+      assert.ok(
+        result.includes(
+          `Files the correction edited outside the review targets: ${JSON.stringify(outside)}`,
+        ),
+        result,
+      );
+
+      assert.doesNotMatch(prompt, /Staged commit|digests by/);
+    }
+  },
+);
+
+test.for(['mode', 'HEAD'] as const)(
+  'a %s change during a repair correction preserves the numbered discovery blockers',
+  async (change, t) => {
+    const m = await merge(t, '3');
+    const correct = source('combined', '3');
+
+    const write = async (name: string, text: string) => {
+      await m.write(name, text);
+
+      if (name !== file) return;
+
+      if (change === 'mode') await chmod(join(m.s.cwd, file), 0o755);
+      else await m.at('commit', '--allow-empty', '-m', 'move the tip');
+    };
+
+    const { result, prompt, corrections } = await review(
+      { ...m, write },
+      () => ({ findings: [divisor, { ...label, blocking: true }] }),
+      {
+        correct,
+        reply: json({
+          fixed: [1, 2],
+          declined: [],
+          screened: { [file]: sha256(correct) },
+        }),
+      },
+    );
+
+    assert.equal(corrections.length, 1);
+
+    assert.match(
+      result,
+      change === 'mode'
+        ? /a correction changed a target’s file mode/
+        : /the prepared review commit changed/,
+    );
+
+    assert.match(
+      result,
+      /Discovery blockers .*\n1\. ratio\.js:7: division by zero/,
+    );
+
+    assert.match(result, /\n2\. ratio\.js:1: stale label/);
+    assert.doesNotMatch(prompt, /Staged commit|digests by/);
+  },
+);
 
 test('a discovery correction that only makes the target executable stops the repair', async (t) => {
   const m = await merge(t);
@@ -979,7 +1056,7 @@ test('a discovery correction that only makes the target executable stops the rep
   const { rounds, corrections, result, prompt } = await review(
     { ...m, write },
     () => ({ findings: [label] }),
-    { correct: merged, reply: json({ declined: [], screened: {} }) },
+    { correct: merged, reply: json({ fixed: [], declined: [], screened: {} }) },
   );
 
   assert.equal(corrections.length, 1);
@@ -994,9 +1071,7 @@ test('a mode change while repair reviewers run stops before the correction', asy
 
   const { result, corrections } = await review(
     m,
-    async (_, number) => {
-      if (number > 1) return { findings: [], ...resolved('label is combined') };
-
+    async () => {
       await chmod(join(m.s.cwd, file), 0o755);
 
       return { findings: [{ ...label, blocking: true }] };
@@ -1006,53 +1081,13 @@ test('a mode change while repair reviewers run stops before the correction', asy
 
   assert.equal(corrections.length, 0);
   assert.match(result, /file mode changed while reviewers read it/);
-});
-
-test('verification accepts a discovery fix and reports inherited and new minor findings without another edit', async (t) => {
-  const m = await merge(t);
-  const correct = source('combined', '0');
-
-  const { rounds, corrections, result, prompt } = await review(
-    m,
-    (_, number) =>
-      number === 1
-        ? { findings: [{ ...label, blocking: true }] }
-        : {
-            findings: [
-              inherited,
-              { ...label, summary: 'additional wording defect' },
-            ],
-            ...resolved('label is combined'),
-          },
-    { correct },
-  );
-
-  assert.deepEqual(
-    rounds.map((r) => r.blockers),
-    [undefined, 1],
-  );
-
-  assert.ok(rounds[1]!.brief.includes(correct));
-  assert.equal(corrections.length, 1);
-  assert.match(result, /settled: round 2/);
-  assert.match(result, /Inherited from the merged base: .*division by zero/);
-
-  assert.deepEqual(reviewedDigests(prompt, 'checkout'), {
-    [file]: createHash('sha256').update(correct).digest('hex'),
-  });
-
-  assert.match(
-    result,
-    /Non-blocking verification finding: .*additional wording defect/,
-  );
-
-  assert.doesNotMatch(prompt, /Checked target SHA-256 digests/);
+  assert.match(result, /Discovery blockers .*\n1\. ratio\.js:1: stale label/);
 });
 
 test.for([
   ['screened head', /captured HEAD differs/],
   ['target', /reviewed bytes do not match/],
-  ['comparison', /comparison does not match Git/],
+  ['digest', /Could not verify the screened remerge log/],
 ] as const)(
   'rejects %s drift before giving reviewers any files',
   async ([fault, reason], t) => {
@@ -1062,16 +1097,11 @@ test.for([
       await m.at('commit', '--allow-empty', '-m', 'queued work');
 
     const options =
-      fault === 'screened head'
-        ? { outgoingPatch: null, repairContext: null }
-        : fault === 'target'
-          ? { drift: 'queued edit\n' }
-          : {
-              repairContext: m.repairContext.replace(
-                '-const divisor = 0 + 0;',
-                '-const divisor = 1 + 1;',
-              ),
-            };
+      fault === 'target'
+        ? { drift: 'queued edit\n' }
+        : fault === 'digest'
+          ? { repairDigest: sha256('different log') }
+          : {};
 
     const { rounds, result } = await review(
       m,
@@ -1081,77 +1111,178 @@ test.for([
 
     assert.equal(rounds.length, 0);
     assert.match(result, reason);
-    assert.doesNotMatch(result, /settled: round/);
+    assert.doesNotMatch(result, /settled after one merge review/);
   },
 );
 
-test('a later base merge and a correction restoring base text need their own comparisons', async (t) => {
-  const m = await merge(t);
-  await m.write(file, source('both', '4'));
-  const fixed = await m.commit('fix divisor');
+test('only a check repair without merge review retries a blocker stop', () => {
+  const binding = { owner: 'o', claim: 'c', pullRequest: pullRequest() };
+
+  const again =
+    " When the review stopped on blockers and Witch's instruction above doesn't end the review loop, that outcome authorizes no push: fix or decline each outstanding blocker, commit any fixes and apply the push review rule to the resulting change. End this turn once Witch admits a /review that rule calls for, and where the rule sends the change to a spell review of the exact outgoing change, push only after that review. ";
+
+  const check = { ...binding, failed: [{ name: 'verify' }] };
+  assert.ok(repairContinuation(check).includes(again));
+  assert.ok(!repairContinuation(check, false, true).includes(again));
+  assert.ok(!repairContinuation(binding).includes(again));
+  assert.ok(!repairContinuation({ ...binding, blocked: true }).includes(again));
+});
+
+test('the screened log preserves a modify/delete decision even with no hunk', async (t) => {
+  const m = await branches(t, source('main', '3'));
+  await m.at('rm', 'helper.js');
+  const published = await m.commit('drop helper');
+  await assert.rejects(m.at('merge', '--no-edit', 'base'), { code: 1 });
+  await m.write(file, source('both', '3'));
+  const tip = await m.commit('keep modified helper');
+
+  const { rounds, prompt } = await review(
+    { ...m, tip, published, prefix: repairPrefix },
+    () => ({ findings: [] }),
+    { files: file + ' helper.js' },
+  );
+
+  const { brief, helper } = rounds[0]!;
+
+  const header = brief.slice(
+    brief.indexOf('diff --git a/helper.js'),
+    brief.indexOf('diff --git a/ratio.js'),
+  );
+
+  assert.match(header, /remerge CONFLICT \(modify\/delete\)/);
+  assert.doesNotMatch(header, /@@/);
+  assert.equal(helper, 'export const scale = 3;\n');
+
+  assert.equal(
+    reviewedDigests(prompt, 'checkout')['helper.js'],
+    sha256(helper),
+  );
+});
+
+async function mergeGuide(t: TestContext, body: string) {
+  const m = await branches(t, source('original', '3'));
+  const guide = 'guide.md';
+  await m.write('index.md', '[Setup](guide.md#setup)\n');
+  await m.write(guide, '# Setup\nBranch\n');
+  const published = await m.commit('branch instructions');
   await m.at('switch', 'base');
-  await m.write('other.js', 'export const value = 9;\n');
-  const advanced = await m.commit('advance base');
+  await m.write(guide, '# Setup\nBase\n' + body);
+  const base = await m.commit('base instructions');
   await m.at('switch', 'feat/x');
-  await m.at('merge', '--no-edit', advanced);
-  const next = await m.head();
-  await m.write(file, merged);
-  const restored = await m.commit('restore broken divisor');
+  await assert.rejects(m.at('merge', '--no-edit', 'base'), { code: 1 });
+  await m.write(guide, '# Setup\nCombined\n' + body);
+  const tip = await m.commit('combine instructions');
 
-  await assert.rejects(
-    expanded.checkRepairComparisons(
-      m.s.cwd,
-      { published: m.published, head: restored },
-      m.outgoingPatch,
-      t.signal,
-    ),
-    /comparison does not match Git/,
-  );
+  return { ...m, tip, base, published, prefix: repairPrefix };
+}
 
-  const edits = [
-    await m.compare('first-parent', m.published, m.tip),
-    m.repairContext,
-    await m.compare('first-parent', m.tip, fixed),
-    await m.compare('first-parent', fixed, next),
-    await m.compare('merged-base', advanced, next),
-    await m.compare('first-parent', next, restored),
-    await m.compare('latest-base', advanced, restored),
-  ];
+test.for(['same', 'new'] as const)(
+  'the publisher sees each diagnostic when a label edit leaves the %s broken link',
+  async (kind, t) => {
+    const m = await mergeGuide(t, '[giude](missing.md)\n');
+    const files = 'guide.md';
 
-  const check = (context: string) =>
-    expanded.checkRepairComparisons(
-      m.s.cwd,
-      { published: m.published, head: restored, context },
-      undefined,
-      t.signal,
+    const correct =
+      '# Setup\nCombined\n[guide](missing.md)\n' +
+      (kind === 'new' ? '[extra](other.md)\n' : '');
+
+    const { rounds, corrections, prompt, result } = await review(
+      m,
+      () => ({
+        findings: [
+          {
+            file: files,
+            line: 3,
+            blocking: false,
+            summary: 'The link label misspells "guide" as "giude".',
+            correction: 'Correct the spelling in the label.',
+          },
+        ],
+      }),
+      { files, correct },
     );
 
-  for (const omit of [0, 1, 5, 6])
-    await assert.rejects(
-      check(edits.filter((_, i) => i !== omit).join('')),
-      /missing or out of order/,
+    assert.equal(rounds.length, 1);
+    assert.equal(corrections.length, 1);
+
+    const [before, after] = result.split(
+      'Mechanical findings on the final targets:',
     );
 
-  const { rounds, result } = await review(
+    for (const part of [before, after])
+      assert.match(part!, /guide.md:3: link target missing.md does not exist/);
+
+    assert.doesNotMatch(before!, /other.md/);
+
+    assert.equal(
+      after!.includes('guide.md:4: link target other.md does not exist'),
+      kind === 'new',
+    );
+
+    assert.match(
+      prompt,
+      /Verify the findings, dispositions and mechanical diagnostics/,
+    );
+
+    assert.ok(prompt.includes(sha256(correct)));
+  },
+);
+
+test('a correction can break an unchanged inbound link with no diagnostic on the target', async (t) => {
+  const m = await mergeGuide(t, '');
+  const correct = '# Installation\nCombined\n';
+
+  const { rounds, prompt, result } = await review(
     m,
-    (brief) => ({
-      findings: brief.includes('-const divisor = 4;')
-        ? [
-            {
-              ...label,
-              blocking: true,
-              summary: 'correction restored the defect',
-            },
-          ]
-        : [],
+    () => ({
+      findings: [
+        {
+          file: 'guide.md',
+          line: 1,
+          blocking: false,
+          summary: 'The setup heading needs to name the installation step.',
+          correction: 'Use Installation for the heading.',
+        },
+      ],
     }),
-    {
-      repairHead: restored,
-      repairContext: edits.join(''),
-      outgoingPatch: null,
-    },
+    { files: 'guide.md', correct },
   );
 
-  assert.ok(rounds[0]!.brief.includes(edits.join('')));
-  assert.match(result, /the blockers were not applied/);
+  assert.equal(rounds.length, 1);
+
+  assert.equal(
+    await m.at('show', m.tip + ':index.md'),
+    '[Setup](guide.md#setup)\n',
+  );
+
+  assert.match(result, /0 mechanical failures remain/);
+  assert.ok(prompt.includes(sha256(correct)));
+  assert.match(prompt, /Apply the merge section of the push review rule/);
+
+  assert.match(
+    m.s.repairs()[0]!.context!,
+    /including unchanged callers and inbound links, even with zero diagnostics/,
+  );
+});
+
+test('a conflict repair whose merge brief exceeds the reviewer input limit is sent to the exact-change spell', async (t) => {
+  const m = await merge(t);
+  await m.write('note.js', 'z'.repeat(1024 * 1024 - 1000) + '\n');
+  const tip = await m.commit('large edit');
+  // so the refusal comes from the assembled brief, not from the log alone
+  assert.ok(m.log(m.published, tip).length < 1024 * 1024);
+
+  const { rounds, prompt, result } = await review(
+    { ...m, tip },
+    () => ({ findings: [] }),
+    { files: `${file} note.js` },
+  );
+
+  assert.deepEqual(rounds, []);
+  assert.match(result, /base-merge brief too large/);
+
+  assert.match(
+    prompt,
+    /merge brief exceeded the reviewer input limit.*single exact-change spell fallback[^]*Witch started this turn to finish the conflict repair/,
+  );
 });

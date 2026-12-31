@@ -10,6 +10,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import type { Reconcile } from './reconcile.js';
 import { Workspace } from './workspace.js';
 import { branches, indexNote, main, notePath, printable } from './names.js';
 import { present } from '../persistence/directories.js';
@@ -168,6 +169,8 @@ function noteEntry(
 }
 
 export class Memory {
+  reconcile?: Reconcile;
+
   constructor(
     readonly root: string,
     private readonly runner: GitRunner = runGit,

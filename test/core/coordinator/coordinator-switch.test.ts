@@ -531,7 +531,12 @@ for (const prior of [false, true])
           'Queued during selection',
         ]);
 
-        assert.equal(coordinator.snapshot.recovery, undefined);
+        assert.ok(
+          !coordinator.snapshot.items.some(({ text }) =>
+            text.includes('Using accepted memory.'),
+          ),
+        );
+
         coordinator.unqueue(coordinator.snapshot.conversation!.id, '');
         await coordinator.send('Resume manually');
         assert.equal(a.inputs.at(-1)!.session, source);
@@ -1202,7 +1207,7 @@ test('a handoff cancelled during the continuation stays with the destination', a
       effort: 'high',
     });
 
-    await within(gate.entered, 2000, 'the continuation');
+    await within(gate.entered, 'the continuation');
 
     assert.ok(
       coordinator.snapshot.items.some(
@@ -1211,7 +1216,7 @@ test('a handoff cancelled during the continuation stays with the destination', a
     );
 
     await coordinator.interrupt();
-    await within(switching, 2000, 'the handoff');
+    await within(switching, 'the handoff');
     const conversation = coordinator.snapshot.conversation!;
     assert.equal(conversation.agent, 'b');
     assert.equal(conversation.handoff?.activated, true);
@@ -1293,39 +1298,6 @@ test('a /model switch whose summary fails activates with transcript context and 
     );
   } finally {
     gate.open();
-    await coordinator.close();
-  }
-});
-
-test('a /model switch whose failed summary leaves memory pending keeps the source', async () => {
-  const { coordinator, a, b } = await handoffFixture(fixture);
-
-  try {
-    const { session, options } = a.sessions.at(-1)!;
-    const send = session.send.bind(session);
-
-    vi.spyOn(session, 'send').mockImplementation(async (prompt, ...rest) => {
-      if (!prompt.includes('handoff summary')) return send(prompt, ...rest);
-
-      await writeFile(
-        join(options.memoryDirectories[1]!, 'notes.md'),
-        'half written',
-      );
-
-      return { status: 'failed', text: '', error: 'Overloaded' };
-    });
-
-    await assert.rejects(
-      coordinator.selectModel({ agent: 'b', id: 'b-model' }),
-      /Overloaded/,
-    );
-
-    assert.equal(coordinator.snapshot.conversation!.agent, 'a');
-    assert.equal(coordinator.snapshot.conversation!.handoff, undefined);
-    assert.equal(coordinator.snapshot.phase, 'recovery');
-    assert.equal(b.sessions.length, 0);
-  } finally {
-    vi.restoreAllMocks();
     await coordinator.close();
   }
 });

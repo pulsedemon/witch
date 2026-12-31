@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { open } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CodexAdapter, type CodexSession } from '../agents/codex/adapter.js';
@@ -114,18 +115,36 @@ export async function runCodexFamiliar(
   const tools = new Set<string>();
   const prompts: string[] = [];
 
+  /** keyed by Codex's RPC id, which it can reuse once a request resolves. */
   const requests = new Map<
     string,
     {
       input: UserRequest;
+      /** the host's id, distinct for each managed approval under a reused RPC id. */
+      mailbox: string;
+      /** the host holds `input` as it is now. */
+      sent: boolean;
       acknowledged: boolean;
       resolved: boolean;
       work: Promise<void>;
     }
   >();
 
+  const retired: Promise<void>[] = [];
+  /** an answered replayed approval let its native turn run on. */
+  let resumed = false;
+  /** a turn an answer resumed ended without completing. */
+  let unfinished = false;
+  let changed = Promise.withResolvers<void>();
+
+  const change = () => {
+    changed.resolve();
+    changed = Promise.withResolvers();
+  };
+
   const close = () => {
     shutdown.abort();
+    change();
 
     // Plan reviews never read stdin. Closing fd 0 can make process.execve fail with EBADF during a stalled exit.
     if (!review) process.stdin.destroy();
@@ -179,13 +198,19 @@ export async function runCodexFamiliar(
 
   const request = (input: UserRequest) => {
     const { signal } = shutdown;
+    const earlier = requests.get(input.id);
 
-    if (signal.aborted || requests.has(input.id)) return;
+    if (signal.aborted || (earlier && !earlier.resolved)) return;
 
     if (input.replyAsPrompt && questionFailure) return fail(questionFailure);
 
+    if (earlier) retired.push(earlier.work);
+
     const pending = {
       input,
+      // the host keeps a retired id, so a request under a reused RPC id needs a new one
+      mailbox: input.instance ?? (earlier ? randomUUID() : input.id),
+      sent: false,
       acknowledged: false,
       resolved: false,
       work: Promise.resolve(),
@@ -194,13 +219,17 @@ export async function runCodexFamiliar(
     requests.set(input.id, pending);
 
     pending.work = (async () => {
-      let action: FamiliarAction = {
-        kind: 'familiar-request',
-        run,
-        request: input,
-      };
-
       while (!pending.resolved && !signal.aborted) {
+        const action: FamiliarAction = pending.sent
+          ? { kind: 'familiar-request-poll', run, id: pending.mailbox }
+          : {
+              kind: 'familiar-request',
+              run,
+              request: { ...pending.input, id: pending.mailbox },
+            };
+
+        pending.sent = true;
+
         const outcome = await interruptibleRead(
           () =>
             reports.whileHostRuns((validated) =>
@@ -225,7 +254,7 @@ export async function runCodexFamiliar(
                 );
             } else if (outcome.response.decision === 'cancel') stop();
 
-            await resolveRequest(input.id);
+            await resolveRequest(pending.mailbox);
             pending.resolved = true;
           } else session!.respond(input.id, outcome.response);
 
@@ -235,12 +264,13 @@ export async function runCodexFamiliar(
         if (outcome.kind !== 'familiar-request-pending')
           throw new Error(`Unexpected familiar request reply: ${outcome.kind}`);
 
-        action = { kind: 'familiar-request-poll', run, id: input.id };
         await delay(100, undefined, { signal });
       }
-    })().catch((error: unknown) => {
-      if (!pending.resolved && !signal.aborted) fail(error);
-    });
+    })()
+      .catch((error: unknown) => {
+        if (!pending.resolved && !signal.aborted) fail(error);
+      })
+      .finally(change);
   };
 
   const commandOutput = new Map<string, MarkerLine>();
@@ -318,6 +348,16 @@ export async function runCodexFamiliar(
       event.type === 'request-resolved' ||
       event.type === 'requests-changed'
     ) {
+      if (event.type === 'requests-changed')
+        for (const update of event.updated) {
+          const pending = requests.get(update.id);
+
+          if (pending && !pending.resolved) {
+            pending.input = update;
+            pending.sent = false;
+          }
+        }
+
       for (const id of event.type === 'request-resolved'
         ? [event.id]
         : event.resolved) {
@@ -327,12 +367,20 @@ export async function runCodexFamiliar(
           pending.resolved = true;
 
           pending.work = pending.work
-            .then(() => resolveRequest(id))
+            .then(() => resolveRequest(pending.mailbox))
             .catch((error: unknown) => {
               if (!ending) fail(error);
             });
         }
       }
+
+      change();
+
+      return;
+    } else if (event.type === 'running') {
+      resumed = event.running;
+      unfinished ||= event.run === 'unfinished';
+      change();
 
       return;
     } else return;
@@ -493,6 +541,9 @@ export async function runCodexFamiliar(
             ? registration.warnings
             : undefined,
         lean,
+        // an older host drops a managed approval's decisions and command, or ignores its ownership updates
+        requiredHumanApproval:
+          !readOnlyReview && registration.managedApprovals === true,
         findingsTool: tool && {
           url: tool.url,
           authorization: tool.authorization,
@@ -590,20 +641,24 @@ export async function runCodexFamiliar(
 
       answer = result.final ?? '';
       await saveCheckpoint(file!, report, shutdown.signal);
+      const completed = result.status === 'completed';
 
-      if (result.status !== 'completed') break;
+      // a question's answer is the next prompt, which only a completed turn takes; a surviving approval's answer resumes its own native turn
+      while (
+        !prompts.length &&
+        !stopped &&
+        !failure &&
+        (resumed ||
+          [...requests.values()].some(
+            ({ input, resolved }) =>
+              !resolved &&
+              (input.instance !== undefined ||
+                (completed && input.replyAsPrompt)),
+          ))
+      )
+        await changed.promise;
 
-      while (!prompts.length && !stopped && !failure) {
-        const pending = [...requests.values()].filter(
-          (request) => request.input.replyAsPrompt && !request.resolved,
-        );
-
-        if (!pending.length) break;
-
-        await Promise.race(pending.map((request) => request.work));
-      }
-
-      if (stopped || failure || !prompts.length) break;
+      if (!completed || stopped || failure || !prompts.length) break;
 
       prompt = prompts.splice(0).join('\n');
     }
@@ -624,7 +679,11 @@ export async function runCodexFamiliar(
 
     ending = true;
     clearInterval(heartbeat);
-    await Promise.all([...requests.values()].map((pending) => pending.work));
+
+    await Promise.all([
+      ...retired,
+      ...[...requests.values()].map((pending) => pending.work),
+    ]);
 
     if (!review) {
       process.off('SIGINT', stop);
@@ -640,6 +699,9 @@ export async function runCodexFamiliar(
 
     if (status === 'completed' && rpcFailure)
       failure ??= withTail(rpcFailure.message, childExit?.tail ?? '');
+
+    if (unfinished)
+      failure ??= 'A native turn that an approval resumed did not finish.';
 
     if (stopped) status = 'stopped';
     else if (failure) status = 'failed';

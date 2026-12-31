@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   mkdir,
   readdir,
@@ -17,6 +18,7 @@ import {
   runCommand,
   streamCommand,
 } from '../../../src/core/repository/command.js';
+import { screeningCommand } from '../../../src/core/review/repair-evidence.js';
 import { checkTargets } from '../../../src/core/review/review-checks.js';
 import {
   readGitHubReviews,
@@ -25,6 +27,7 @@ import {
 import {
   checkExpandedReviewBinding,
   checkRepairTree,
+  repairEvidence,
   stageCommit,
   expandedTargets,
 } from '../../../src/core/review/expanded-review.js';
@@ -858,7 +861,7 @@ test('checkout, feedback and repair checks resolve dense headings and exact cite
 
   const snapshot = await snapshotTargets(root, ['plan.md'], [root]);
 
-  const checks = await checkRepairTree(
+  const { references: checks } = await checkRepairTree(
     root,
     commit,
     snapshot.texts,
@@ -886,7 +889,14 @@ test('checkout, feedback and repair checks resolve dense headings and exact cite
 test('repair reference reads preserve cancellation and unconfirmed Git cleanup', async () => {
   const { root, commit } = await committed({ a: 'x' });
   const controller = new AbortController();
-  const checks = await checkRepairTree(root, commit, {}, controller.signal);
+
+  const { references: checks } = await checkRepairTree(
+    root,
+    commit,
+    {},
+    controller.signal,
+  );
+
   const timeout = new NativeStopTimeout();
 
   vi.mocked(streamCommand).mockImplementationOnce(() => ({
@@ -911,7 +921,13 @@ test('staging and each repair check reject a blob larger than their remaining bu
   const { root, commit } = await committed({ a: 'x', b: 'y' });
   const stage = join(await scratch('review-tree-budget-'), 'stage');
   const { signal } = new AbortController();
-  const checks = await checkRepairTree(root, commit, {}, signal);
+
+  const { references: checks } = await checkRepairTree(
+    root,
+    commit,
+    {},
+    signal,
+  );
 
   const native = await vi.importActual<{ streamCommand: typeof streamCommand }>(
     '../../../src/core/repository/command.js',
@@ -993,4 +1009,120 @@ test('expansion selection uses the final parsed object rather than a quotation',
     ),
     [],
   );
+});
+
+test.for(['sha1', 'sha256'] as const)(
+  'the %s screening commands and host use one Git outside the configured merge driver',
+  async (format) => {
+    const parent = await scratch('repair-objects-');
+    const root = join(parent, 'objects: "sample"');
+    await mkdir(root);
+    await git(root, 'init', '--object-format=' + format);
+
+    const commit = async (text: string) => {
+      await writeFile(join(root, 'label'), text + '\n');
+      await git(root, 'add', '.');
+      await git(root, 'commit', '-m', text);
+
+      return git(root, 'rev-parse', 'HEAD');
+    };
+
+    await writeFile(join(root, '.gitattributes'), 'label merge=probe\n');
+    await commit('common');
+    await git(root, 'branch', 'base');
+    const published = await commit('published');
+    await git(root, 'switch', 'base');
+    const second = await commit('incoming');
+    await git(root, 'switch', 'main');
+    await assert.rejects(git(root, 'merge', '--no-edit', 'base'), { code: 1 });
+    const head = await commit('resolved');
+    const marker = join(parent, 'driver-marker');
+    await git(root, 'config', 'merge.probe.driver', 'touch ' + quote(marker));
+    const staging = await scratch('remerge-log-');
+    const cwd = await scratch('screened-log-');
+    const commands = screeningCommand().split('\n').slice(-2);
+
+    const env = {
+      published,
+      head,
+      format,
+      width: String(head.length),
+      alternate: JSON.stringify(
+        await git(
+          root,
+          'rev-parse',
+          '--path-format=absolute',
+          '--git-path',
+          'objects',
+        ),
+      ),
+      PATH: '/usr/bin:/bin',
+    };
+
+    const run = (line: string) =>
+      execFileSync('/bin/sh', ['-ec', line], {
+        cwd,
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+    run(commands[0]!);
+    const expected = run(commands[1]!);
+    const digest = createHash('sha256').update(expected).digest('hex');
+    const signal = new AbortController().signal;
+
+    const evidence = await repairEvidence(
+      root,
+      { published, head, digest },
+      signal,
+      { staging, contextCleanup: () => () => assert.fail('late removal') },
+      1024 * 1024,
+    );
+
+    assert.equal(evidence?.log, expected.toString());
+    assert.ok(evidence?.log.includes(`commit ${head} ${published} ${second}`));
+    assert.match(evidence!.log, /remerge CONFLICT/);
+
+    const hostGit = vi
+      .mocked(streamCommand)
+      .mock.calls.find(
+        ([, args, options]) =>
+          options.cwd?.startsWith(staging) && args.includes('--remerge-diff'),
+      )?.[0];
+
+    assert.ok(hostGit?.startsWith('/'));
+
+    for (const command of commands)
+      assert.ok(command.includes(quote(hostGit!)));
+
+    assert.deepEqual(await readdir(staging), []);
+    await assert.rejects(readFile(marker), { code: 'ENOENT' });
+  },
+);
+
+test('history staging refuses a collision with an existing prepared directory', async () => {
+  const { root, commit } = await committed({ a: 'before' });
+  await mkdir(join(root, 'versions'));
+  await writeFile(join(root, 'versions', 'note'), 'prepared');
+  await git(root, 'add', '.');
+  await git(root, 'commit', '-m', 'add note');
+  const tip = await git(root, 'rev-parse', 'HEAD');
+  const signal = new AbortController().signal;
+  const { entries } = await checkRepairTree(root, tip, {}, signal);
+  const stage = join(await scratch('history-name-'), 'copy');
+
+  await assert.rejects(
+    stageCommit(
+      root,
+      tip,
+      stage,
+      signal,
+      { kind: 'committed review context' },
+      undefined,
+      { directory: 'versions', commits: new Set([commit]), tip: entries },
+    ),
+    { code: 'EEXIST' },
+  );
+
+  assert.deepEqual(await readdir(join(stage, 'versions')), ['note']);
 });

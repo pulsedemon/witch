@@ -190,7 +190,10 @@ export async function setup(t: TestContext, name = 'A') {
       repairHead = (await git('-C', cwd, 'rev-parse', 'HEAD')).stdout.trim();
     }
 
-    await x.coordination.requestReview!('plan.md', undefined, { repairHead });
+    await x.coordination.requestReview!('plan.md', undefined, {
+      repairHead,
+      repairDigest: 'a'.repeat(64),
+    });
   };
 
   const repairs = (agent = x.a) =>

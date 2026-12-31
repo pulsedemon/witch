@@ -184,7 +184,7 @@ test('only a literal true cause marker in a deferring patch review records a cla
     { blocker: 3, reason: 'already fixed', cause: 'true' },
   ];
 
-  const reply = `\`\`\`json\n${JSON.stringify({ declined, screened: {} })}\n\`\`\``;
+  const reply = `\`\`\`json\n${JSON.stringify({ fixed: [], declined, screened: {} })}\n\`\`\``;
 
   const plain = [
     { finding: blockers[0], reason: 'user decision' },
@@ -654,11 +654,48 @@ const refusedCorrection: ReviewContinuation = {
   handoff: { kind: 'correction', instruction: 'REFUSED TURN' },
 };
 
+test('an interrupted merge correction needs fresh coverage and a pending review grants none', () => {
+  const interrupted = {
+    ...refusedCorrection,
+    mergeReview: { published: 'published', head: 'tip' },
+  };
+
+  const text = continuationInstruction(interrupted, { repair, pending: false });
+
+  assert.match(
+    text,
+    /stopped before its screening reply.*obtain fresh coverage/,
+  );
+
+  assert.match(text, /First run gh pr view/);
+
+  assert.doesNotMatch(
+    text,
+    /fix or decline each outstanding blocker|Staged commit/,
+  );
+
+  assert.ok(text.endsWith('REFUSED TURN'));
+
+  const waiting = continuationInstruction(interrupted, {
+    repair,
+    pending: true,
+  });
+
+  assert.doesNotMatch(
+    waiting,
+    /REFUSED TURN|obtain fresh coverage|Staged commit/,
+  );
+
+  assert.match(waiting, /Another review is already pending/);
+});
+
 test.for(['review', 'repair'] as const)(
   'a %s continuation quotes the refused correction only when it can act on it',
   (owner) => {
     const binding =
-      owner === 'review' ? { review: feedbackBatch() } : { repair };
+      owner === 'review'
+        ? { review: feedbackBatch() }
+        : { repair: { ...repair, failed: [{ name: 'verify' }] } };
 
     const instruction = continuationInstruction(refusedCorrection, {
       ...binding,

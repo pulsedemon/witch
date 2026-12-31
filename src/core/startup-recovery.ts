@@ -1,16 +1,26 @@
 import type { AgentRegistration } from '../agents/registry.js';
 import { realpath } from 'node:fs/promises';
+import { join } from 'node:path';
 import { errorMessage } from '../errors.js';
 import { branchOf } from '../memory/names.js';
 import type { Memory } from '../memory/memory.js';
-import { present } from '../persistence/directories.js';
-import { LockedElsewhere } from '../persistence/store.js';
+import {
+  hasMemoryArchive,
+  pendingMemoryArchives,
+} from '../memory/recovery-archive.js';
+import type { Workspace } from '../memory/workspace.js';
+import {
+  conversationsPath,
+  LockedElsewhere,
+  recordPath,
+} from '../persistence/store.js';
 import type {
   ConversationStore,
   RecordScan,
   StateStore,
 } from '../persistence/store.js';
 import { startupMoves } from './repository/move-repair.js';
+import { settleMemory } from './memory-settlement.js';
 import { createConversation } from './state.js';
 import type { Conversation } from './state.js';
 import type { StartupTiming } from './startup-timing.js';
@@ -36,6 +46,7 @@ export async function prepareLaunch(
   moved: string | undefined;
   target: { id: string } | { create: Conversation };
   report: string | undefined;
+  archives: Workspace[];
 }> {
   await memory.initialize();
   timing?.mark('memory');
@@ -55,13 +66,15 @@ export async function prepareLaunch(
     timing?.mark('listing');
   }
 
-  const report = await recoverConversations(store, memory, scan, id);
+  const archives: Workspace[] = [];
+  const report = await recoverConversations(store, memory, scan, id, archives);
   timing?.mark('recovery');
 
   return {
     moved,
     target: id ? { id } : { create: launchRecord(source, agents, cwd) },
     report,
+    archives,
   };
 }
 
@@ -86,34 +99,45 @@ export async function recoverConversations(
   memory: Memory,
   scan: RecordScan,
   skip: string | undefined,
+  archives?: Workspace[],
 ): Promise<string | undefined> {
   const ahead = new Set(await memory.unpublished());
   const scanned = new Set(scan.records.map(({ id }) => id));
   // a conversation another Witch created after the scan can already have unpublished memory
   const late = await store.records([...ahead].filter((id) => !scanned.has(id)));
   const records = [...scan.records, ...late.records];
-  const unreadable = [...scan.unreadable, ...late.unreadable];
+
+  // the late read retries a state file the scan failed on, and can succeed
+  const recovered = new Set(
+    late.records.map(({ id }) =>
+      recordPath(join(conversationsPath(store.root), id)),
+    ),
+  );
+
+  const unreadable = [
+    ...new Map(
+      [...scan.unreadable, ...late.unreadable]
+        .filter(({ file }) => !recovered.has(file))
+        .map((entry) => [entry.file, entry]),
+    ).values(),
+  ];
 
   const lines = unreadable.map(
     ({ file, error }) => `- ${file} can't be read: ${error}`,
   );
 
   const listed = new Set(records.map(({ id }) => id));
+  const unread = new Set(unreadable.map(({ file }) => file));
 
   for (const id of ahead)
-    if (!listed.has(id))
+    if (
+      !listed.has(id) &&
+      !unread.has(recordPath(join(conversationsPath(store.root), id)))
+    )
       lines.push(`- ${branchOf(id)} has unpublished memory but no state`);
 
   for (const record of records) {
-    if (
-      record.id === skip ||
-      (!record.process &&
-        !record.activity &&
-        !record.pendingNotes &&
-        record.notesRun?.refusalTree === undefined &&
-        !ahead.has(record.id))
-    )
-      continue;
+    if (record.id === skip) continue;
 
     let reason: string | undefined;
 
@@ -125,35 +149,31 @@ export async function recoverConversations(
     let files: ConversationStore | undefined;
 
     try {
-      files = await store.claim(record.id);
-      const workspace = memory.workspace(files.directory, record.id);
-      let pending = false;
+      const workspace = memory.workspace(
+        join(conversationsPath(store.root), record.id),
+        record.id,
+      );
 
-      if (await workspace.repairWorktree()) {
-        pending = await workspace.isDirty();
+      if (
+        !record.process &&
+        !record.activity &&
+        !record.pendingNotes &&
+        !record.notesRun?.refusalTree &&
+        !ahead.has(record.id) &&
+        !(await workspace.exists()) &&
+        !(await hasMemoryArchive(workspace))
+      )
+        continue;
 
-        if (pending) reason = 'unfinished memory changes';
-        else {
-          const base = await workspace.refusalBase();
+      files = await store.claim(record.id, 'recovery');
+      const before = JSON.stringify(files.record);
+      await settleMemory(workspace, false, true, files.record);
 
-          if ((await workspace.publish(base ?? null)) !== 'published')
-            reason = 'memory conflicts with another conversation';
-          else {
-            if (files.record.notesRun?.refusalTree !== undefined) {
-              delete files.record.notesRun;
-              await files.save(files.record);
-            }
-
-            if (base) await workspace.alignSettledRefusal();
-          }
-        }
-      }
-
-      if (!pending && (files.record.activity || files.record.pendingNotes)) {
-        delete files.record.activity;
-        delete files.record.pendingNotes;
+      if (before !== JSON.stringify(files.record))
         await files.save(files.record);
-      }
+
+      if (archives && (await pendingMemoryArchives(workspace)).length)
+        archives.push(workspace);
     } catch (error) {
       if (!(error instanceof LockedElsewhere)) problem(error);
     } finally {
@@ -162,15 +182,10 @@ export async function recoverConversations(
 
     if (!reason) continue;
 
-    const where = await present(record.cwd).then(
-      (found) => (found ? '' : ' (start Witch in its new location)'),
-      (error: unknown) => ` (can't be checked: ${errorMessage(error)})`,
-    );
-
-    lines.push(`- ${record.title} in ${record.cwd}${where}: ${reason}`);
+    lines.push(`- ${record.title} in ${record.cwd}: ${reason}`);
   }
 
   return lines.length
-    ? `These conversations need attention. Open each from /sessions in its directory:\n${lines.join('\n')}`
+    ? `Could not settle memory for these conversations. Witch will retry on reopen:\n${lines.join('\n')}`
     : undefined;
 }

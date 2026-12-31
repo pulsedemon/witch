@@ -184,7 +184,7 @@ export class SessionCoordination {
   private failures = new Map<FailureSource, Failure>();
   private turn?: SelectionScope;
   /** the latest turn offered the phase command; a run the native agent starts on its own after it may still use it. */
-  private phaseTurn?: string;
+  phaseTurn?: string;
   private cancellations = new Map<string, SelectionScope>();
   private claimReleases = new Set<string>();
   private readonly restoredReleases = new Map<string, TaskClaim>();
@@ -346,17 +346,18 @@ export class SessionCoordination {
     try {
       coordination.familiarHost = await ControlHost.open(
         join(directory, 'familiars'),
-        (request) =>
+        (request, onReply) =>
           dispatchFamiliar(
             request,
             coordination.ending || coordination.closed
               ? undefined
               : coordination.state?.conversation?.id,
             coordination.ownFamiliars,
-            () => coordination.admit(request),
+            () => coordination.admit(request, true),
             () => coordination.live?.(),
             dirname(coordination.host.directory),
             (cwd, signal) => coordination.memory.projectLocation(cwd, signal),
+            onReply,
           ),
         (error) => coordination.fail('familiar-control', error),
         () => coordination.recover('familiar-control'),
@@ -496,22 +497,16 @@ export class SessionCoordination {
     }
   }
 
-  /** returns a way to restore this activation's prior admission if the transition defers after draining. */
-  async quiesce(): Promise<() => void> {
-    const active = this.active;
-    const accepting = active?.accepting ?? false;
-
-    if (active) active.accepting = false;
-
-    this.familiarLaunch.revoke();
+  /** a reversible switch still owes the live source its familiar mailbox until disconnect. */
+  async quiesce(switching = false) {
+    const { active } = this;
+    const finish = this.familiarLaunch.quiesce(active, switching);
     await this.operations;
     await this.host.drain();
     await this.familiarHost.drain();
 
-    return () => {
-      if (active && this.active === active && !this.ending && !this.closed)
-        active.accepting = accepting;
-    };
+    return (commit?: 'disconnect') =>
+      finish(!commit && this.active === active && !this.ending && !this.closed);
   }
 
   async deactivate(): Promise<void> {
@@ -930,11 +925,15 @@ export class SessionCoordination {
     }
   }
 
-  private admit(request?: ControlRequest): Activation {
-    const active = this.active;
+  private admit(request?: ControlRequest, familiar = false): Activation {
+    const { active } = this;
 
     if (
-      !active?.accepting ||
+      !active ||
+      !(
+        active.accepting ||
+        (familiar && this.familiarLaunch.draining(active))
+      ) ||
       this.ending ||
       this.closed ||
       (request &&

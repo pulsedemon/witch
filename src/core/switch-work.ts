@@ -11,14 +11,20 @@ import { brews, hasFamiliar } from './background-activity.js';
 import type { ConversationOutput } from './conversation-output.js';
 import { interruptedFamiliarContext } from './handoff.js';
 import { readPlanInput, reviewDirectory } from './review/review-files.js';
+import type { OwnedFamiliars } from './owned-familiars.js';
 import type { Snapshot } from './snapshot.js';
 import type { ConversationRecord } from './state.js';
 
-/** the round header of a reviewer whose inputs still match the digests it reported. */
-async function roundHeader({ reviewInputs, reviewDigests }: Subagent) {
+/** the inputs of a reviewer whose files still match the digests it reported. */
+async function verifiedRound({ reviewInputs, reviewDigests }: Subagent) {
   if (!reviewInputs || !reviewDigests) return;
 
-  const { plan, brief, scope } = reviewInputs;
+  const { scope, ...inputs } = reviewInputs;
+  const { plan, brief, previous, findings } = inputs;
+
+  const { planSha256, briefSha256, previousSha256, findingsSha256 } =
+    reviewDigests;
+
   const directory = await reviewDirectory(scope.cwd, scope.identity);
 
   const read = (file: string) =>
@@ -28,7 +34,24 @@ async function roundHeader({ reviewInputs, reviewDigests }: Subagent) {
       join(scope.scratch, 'control'),
     );
 
-  const [draft, notes] = await Promise.all([read(plan), read(brief)]);
+  const digest = (bytes: Buffer) =>
+    createHash('sha256').update(bytes).digest('hex');
+
+  const matches = async (
+    path: string | undefined,
+    expected: string | undefined,
+  ) =>
+    path === undefined || expected === undefined
+      ? path === expected
+      : digest(await read(path)) === expected;
+
+  const [draft, notes, previousMatches, findingsMatch] = await Promise.all([
+    read(plan),
+    read(brief),
+    matches(previous, previousSha256),
+    matches(findings, findingsSha256),
+  ]);
+
   await directory.verify();
   const header = notes.toString('utf8').split('\n', 1)[0]!;
 
@@ -40,16 +63,24 @@ async function roundHeader({ reviewInputs, reviewDigests }: Subagent) {
   )
     return;
 
-  const digest = (bytes: Buffer) =>
-    createHash('sha256').update(bytes).digest('hex');
-
   if (
-    digest(draft) !== reviewDigests.planSha256 ||
-    digest(notes) !== reviewDigests.briefSha256
+    digest(draft) !== planSha256 ||
+    digest(notes) !== briefSha256 ||
+    !previousMatches ||
+    !findingsMatch
   )
     return;
 
-  return header;
+  return {
+    header,
+    planSha256,
+    briefSha256,
+    inputs: {
+      ...inputs,
+      ...(previousSha256 && { previousSha256 }),
+      ...(findingsSha256 && { findingsSha256 }),
+    },
+  };
 }
 
 /** a source can close on its interrupt receipt, before the handoff exists. */
@@ -58,9 +89,8 @@ export class SwitchWork {
   private readonly started = new Map<string, number>();
   private finished = false;
   private retained = false;
-  private closed = false;
+  private disconnecting = false;
   private stopped = false;
-  private readonly drained = new Set<string>();
   constructor(
     private readonly source: AgentSession,
     private readonly snapshot: () => Snapshot,
@@ -84,38 +114,63 @@ export class SwitchWork {
     if (!reviewer.planReview) return;
 
     const known = this.reviewers.get(reviewer.id);
-    // a completed reviewer keeps its inputs, since a buffered exit can still fail it
-    const overturned = known?.status === 'completed';
+
+    // a tracked row keeps its round when a later exit turns it into a failure
+    const retained =
+      known?.status === 'completed' ||
+      known?.status === 'failed' ||
+      known?.status === 'stopped';
+
     const ended = reviewer.status !== 'running';
-    // a stop is the switch's interrupt; once the switch closes the mailbox a failure can be the switch's too
     const stopped = reviewer.status === 'stopped';
 
     if (
       !ended ||
       (known &&
         (reviewer.status === 'completed' ||
-          overturned ||
+          retained ||
           stopped ||
-          this.closed))
-    ) {
-      if (ended && reviewer.status === 'failed' && !overturned)
-        this.drained.add(reviewer.id);
-
+          this.disconnecting ||
+          this.source.closed))
+    )
       this.reviewers.set(reviewer.id, { ...known, ...reviewer });
-    } else this.reviewers.delete(reviewer.id);
+    else this.reviewers.delete(reviewer.id);
   }
 
-  closeAdmission() {
-    this.closed = true;
+  /** keep admission open for native work. recheck command exits and late familiars after draining. */
+  drainPending(
+    detached: OwnedFamiliars,
+    kept: (id: string) => boolean,
+    drained: boolean,
+  ): boolean {
+    const state = this.snapshot();
+    const live = !this.source.closed;
+
+    if (live && (state.nativeRunning || detached.admitting)) return true;
+
+    if (!drained) return false;
+
+    const commands = state.backgroundCommands;
+
+    const owed = ({ awaitingExit, carrier, familiars }: BackgroundCommand) =>
+      awaitingExit && !(carrier && familiars?.every(kept));
+
+    const carried = new Set(commands.flatMap((c) => c.familiars ?? []));
+
+    return (
+      (live && (this.source.switchBlocked || commands.some(owed))) ||
+      state.subagents.some(
+        (item) =>
+          (carried.has(item.id) || detached.owns(item.id)) &&
+          (item.status === 'running' || state.exitingFamiliars?.has(item.id)) &&
+          !(item.planReview && item.reviewDigests) &&
+          !kept(item.id),
+      )
+    );
   }
 
-  /** a drain the switch rolls back closed nothing, so the failures seen during it are the reviewers' own. */
-  openAdmission() {
-    this.closed = false;
-
-    for (const id of this.drained) this.reviewers.delete(id);
-
-    this.drained.clear();
+  beginDisconnect() {
+    this.disconnecting = true;
   }
 
   private interrupted() {
@@ -207,27 +262,34 @@ export class SwitchWork {
     const deadline = stopDeadline();
 
     for (const reviewers of groups.values()) {
-      const headers = await Promise.all(
+      const copies = await Promise.all(
         reviewers.map((reviewer) =>
-          beforeDeadline(roundHeader(reviewer), deadline).catch(
+          beforeDeadline(verifiedRound(reviewer), deadline).catch(
             () => undefined,
           ),
         ),
       );
 
-      // equal digests mean equal briefs, so every copy that still verifies has the same header
-      const verified = reviewers.filter((_, index) => headers[index]);
-      const round = headers.find(Boolean);
+      const verified = copies.filter((copy) => copy !== undefined);
+      const first = verified[0];
+
+      const hasRevision = reviewers.some(
+        ({ reviewInputs }) => reviewInputs?.previous,
+      );
+
+      const hasBlockers = reviewers.some(
+        ({ reviewInputs }) => reviewInputs?.findings,
+      );
 
       const record =
-        round &&
+        first &&
+        (!hasRevision || verified.some(({ inputs }) => inputs.previous)) &&
+        (!hasBlockers || verified.some(({ inputs }) => inputs.findings)) &&
         JSON.stringify({
-          ...reviewers[0]!.reviewDigests,
-          round,
-          inputs: verified.map(({ reviewInputs }) => ({
-            plan: reviewInputs!.plan,
-            brief: reviewInputs!.brief,
-          })),
+          planSha256: first.planSha256,
+          briefSha256: first.briefSha256,
+          round: first.header,
+          inputs: verified.map(({ inputs }) => inputs),
         });
 
       const context = record

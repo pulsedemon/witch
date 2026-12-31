@@ -23,13 +23,18 @@ import {
   stopDeadline,
   terminateGraceMs,
 } from './shutdown.js';
-import type { AgentEvent, Subagent, UserResponse } from './types.js';
+import type {
+  AgentEvent,
+  Subagent,
+  UserRequest,
+  UserResponse,
+} from './types.js';
 
 /** how long a wrapper stopping with its command may still send progress; past it a refusal makes a survivor stop itself. */
 const lateProgressMs = 5 * terminateGraceMs;
 
 interface Request {
-  id: string;
+  shown: UserRequest;
   response?: UserResponse;
   resolved: boolean;
 }
@@ -38,6 +43,8 @@ interface Request {
 class FamiliarRequests {
   /** keyed by the familiar's own request ID. */
   private readonly requests = new Map<string, Request>();
+  /** no Witch turn owns the familiar, so none of its requests stops one. */
+  private independent = false;
 
   constructor(
     private readonly run: string,
@@ -67,22 +74,27 @@ class FamiliarRequests {
     }
 
     if (!request && action.kind === 'familiar-request') {
-      request = { id: `familiar/${this.run}/${id}`, resolved: false };
-      this.requests.set(id, request);
-
-      this.emit({
-        type: 'request',
-        request: {
+      request = {
+        shown: {
           ...action.request,
-          id: request.id,
+          id: `familiar/${this.run}/${id}`,
           replyAsPrompt: false,
           survivesTurn: true,
+          ...(this.independent && { replayed: true }),
         },
-      });
+        resolved: false,
+      };
+
+      this.requests.set(id, request);
+      this.emit({ type: 'request', request: request.shown });
     }
 
     if (!request || request.resolved)
       throw new Error('The familiar request is not pending.');
+
+    // a managed approval left open past its native turn is sent again as replayed
+    if (action.kind === 'familiar-request')
+      this.update([request], !!action.request.replayed || this.independent);
 
     return request.response
       ? { kind: 'familiar-response', response: request.response }
@@ -92,13 +104,32 @@ class FamiliarRequests {
   /** true when `id` names one of this familiar's pending requests. */
   respond(id: string, response: UserResponse): boolean {
     for (const request of this.requests.values())
-      if (request.id === id && !request.resolved) {
+      if (request.shown.id === id && !request.resolved) {
         request.response ??= response;
 
         return true;
       }
 
     return false;
+  }
+
+  /** a runtime switch took the familiar from the turn that launched it. */
+  detach(): void {
+    this.independent = true;
+    this.update([...this.requests.values()], true);
+  }
+
+  private update(requests: Request[], replayed: boolean): void {
+    const updated: UserRequest[] = [];
+
+    for (const request of requests)
+      if (!request.resolved && replayed !== !!request.shown.replayed) {
+        request.shown = { ...request.shown, replayed: replayed || undefined };
+        updated.push(request.shown);
+      }
+
+    if (updated.length)
+      this.emit({ type: 'requests-changed', resolved: [], updated });
   }
 
   resolveAll(): void {
@@ -109,7 +140,7 @@ class FamiliarRequests {
     if (request.resolved) return;
 
     request.resolved = true;
-    this.emit({ type: 'request-resolved', id: request.id });
+    this.emit({ type: 'request-resolved', id: request.shown.id });
   }
 }
 
@@ -174,6 +205,10 @@ export class FamiliarRun {
    */
   owner?: {
     readonly released: boolean;
+    carrierRegistered?(confirmedTool?: string): void;
+
+    awaitingFailedExit?(): void;
+
     commandEnded(): void;
 
     native(child: FamiliarProcesses['child']): void;

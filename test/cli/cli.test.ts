@@ -844,23 +844,19 @@ test('--review sends its file argument through the bound mailbox and prints the 
     await writeFile(patch, outgoingPatch);
     const outgoing = `${prefix} --review c.md --outgoing`;
     const repairHead = 'a4'.repeat(20);
-    const repair = `${prefix} --review c.md --repair-head ${repairHead}`;
+    const repairDigest = 'ce'.repeat(32);
+    const head = `${prefix} --review c.md --repair-head ${repairHead}`;
+    const repair = `${head} --repair-digest ${repairDigest}`;
     const expandedBase = 'b7'.repeat(20);
     const expanded = `${prefix} --review '' --expanded-base ${expandedBase}`;
     const missing = join(directory, 'missing.md');
-    const context = join(directory, 'repair.diff');
-
-    const repairContext =
-      'merged-base before after\n@@ -1 +1 @@\n-drop\n+keep\n';
-
-    await writeFile(context, repairContext);
 
     for (const command of [
       `${outgoing} ${quote(patch)}`,
       `${declined} ${quote(declines)}`,
       `${declined} ${quote(declines)} --outgoing ${quote(patch)}`,
       repair,
-      `${repair} --repair-context ${quote(context)} --outgoing ${quote(patch)} --declined ${quote(declines)}`,
+      `${repair} --declined ${quote(declines)}`,
       `${expanded} --declined ${quote(declines)} --outgoing ${quote(missing)}`,
     ]) {
       const carried = await run(`${command} --json`);
@@ -879,13 +875,12 @@ test('--review sends its file argument through the bound mailbox and prints the 
         declined: declinedText,
         outgoingPatch,
       },
-      { kind: 'review-repair', files: 'c.md', repairHead },
+      { kind: 'review-remerge', files: 'c.md', repairHead, repairDigest },
       {
-        kind: 'review-repair',
+        kind: 'review-remerge',
         files: 'c.md',
         repairHead,
-        repairContext,
-        outgoingPatch,
+        repairDigest,
         declined: declinedText,
       },
       {
@@ -924,7 +919,10 @@ test('--review sends its file argument through the bound mailbox and prints the 
         `${prefix} --repair-head ${repairHead}`,
         /--repair-head requires --review/,
       ],
-      [`${prefix} --review c.md --repair-head f00`, /full commit ID/],
+      [
+        `${prefix} --review c.md --repair-head f00 --repair-digest ${repairDigest}`,
+        /full commit ID/,
+      ],
       [`${prefix} --expanded-base ${expandedBase}`, /requires --review/],
       [`${prefix} --review c.md --expanded-base 123`, /full GitHub commit ID/],
       [`${expanded}${'a'.repeat(24)}`, /full GitHub commit ID/],
@@ -932,26 +930,21 @@ test('--review sends its file argument through the bound mailbox and prints the 
         `${repair} --expanded-base ${expandedBase}`,
         /cannot accompany --repair-head/,
       ],
+      [head, /requires --repair-digest/],
       [
-        `${prefix} --review c.md --repair-context ${quote(context)}`,
+        `${prefix} --review c.md --repair-digest ${repairDigest}`,
         /requires --repair-head/,
       ],
+      [`${head} --repair-digest f00`, /lowercase SHA-256/],
       [
-        `${repair} --repair-context ${quote(directory)}`,
-        /--repair-context file .*regular file/,
+        `${head} --repair-digest ${repairDigest.toUpperCase()}`,
+        /lowercase SHA-256/,
       ],
       [
-        `${repair} --repair-context ${quote(binary)}`,
-        /--repair-context file must use UTF-8/,
+        `${repair} --outgoing ${quote(missing)}`,
+        /cannot accompany --repair-head/,
       ],
-      [
-        `${repair} --repair-context ${quote(largePatch)}`,
-        /--repair-context file .*512 KiB/,
-      ],
-      [
-        `${repair} --repair-context ${quote(nul)}`,
-        /--repair-context file contains a NUL byte/,
-      ],
+      [`${head} --repair-context ${quote(patch)}`, /repair-context/],
       [`${declined} ${quote(blank)}`, /is blank/],
       [`${declined} ${quote(binary)}`, /UTF-8/],
       [`${declined} ${quote(large)}`, /64 KiB/],
@@ -979,16 +972,16 @@ test('--review sends its file argument through the bound mailbox and prints the 
       );
     }
 
-    older = ['review', 'review-declined'];
+    older = ['review', 'review-declined', 'review-repair'];
     const refusedRepair = await run(repair);
     assert.equal(refusedRepair.code, 1);
 
     assert.match(
       refusedRepair.stdout + refusedRepair.stderr,
-      /predates --repair-head.*\/restart/,
+      /predates --repair-digest.*\/restart/,
     );
 
-    older.push('review-repair');
+    older.push('review-remerge');
     const refusedExpansion = await run(expanded);
     assert.equal(refusedExpansion.code, 1);
 

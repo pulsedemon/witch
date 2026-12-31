@@ -525,29 +525,6 @@ test('Ctrl+C in the error phase keeps the recovered prompts', async () => {
   }
 });
 
-test('Ctrl+C in memory recovery quits at once, even with a request open', async () => {
-  const { ui, calls, state } = exiting({
-    phase: 'recovery',
-    recovery: {
-      kind: 'pending',
-      identity: 'shown',
-      paths: [],
-      diff: 'changed',
-      root: '/memory',
-    },
-    requests: [approval],
-  });
-
-  try {
-    await until('the recovery view', () => ui.text().startsWith(' RECOVERY'));
-    ui.stdin.write('\u0003');
-    await until('the exit', () => state.exits === 1);
-    assert.ok(!calls.some(([call]) => call === 'interrupt'));
-  } finally {
-    ui.unmount();
-  }
-});
-
 test('a second Ctrl+C after the window arms again instead of exiting', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const { ui, state } = exiting({});
@@ -610,6 +587,67 @@ test('Escape interrupts merge cleanup without exiting', async () => {
     await until('the cleanup interrupt', () => calls.length > 0);
     assert.deepEqual(calls, [['interrupt']]);
     assert.equal(exits, 0);
+  } finally {
+    ui.unmount();
+  }
+});
+
+for (const [name, input] of [
+  ['Escape', '\u001b'],
+  ['Ctrl+C', '\u0003'],
+] as const)
+  test(`${name} takes back a prompt queued behind a self-started run`, async () => {
+    const { app, calls } = fake({
+      phase: 'idle',
+      nativeRunning: true,
+      queue: ['queued prompt'],
+      queueOwned: true,
+    });
+
+    let exits = 0;
+
+    const ui = show(
+      createElement(App, {
+        coordinator: app,
+        onExit: () => {
+          exits++;
+        },
+      }),
+    );
+
+    try {
+      await settle();
+      ui.stdin.write(input);
+      await until('the interrupt', () => calls.length > 0);
+      assert.deepEqual(calls, [['interrupt']]);
+      assert.equal(exits, 0);
+    } finally {
+      ui.unmount();
+    }
+  });
+
+test('Ctrl+C arms exit once the queue behind a self-started run is no longer owned', async () => {
+  const { ui, state, calls } = exiting({
+    phase: 'idle',
+    nativeRunning: true,
+    queue: ['queued prompt'],
+    queueOwned: false,
+  });
+
+  try {
+    await settle();
+    // the first press clears the draft the unowned queue came back as
+    ui.stdin.write('\u0003');
+
+    await until(
+      'the cleared draft',
+      () => !ui.text().includes('queued prompt'),
+    );
+
+    ui.stdin.write('\u0003');
+    await until('the exit hint', () => ui.text().includes(hint));
+    assert.ok(!calls.some(([call]) => call === 'interrupt'));
+    assert.equal(state.exits, 0);
   } finally {
     ui.unmount();
   }
