@@ -1052,13 +1052,15 @@ test('a timely validation with delayed unlink still wakes a choice', async (t) =
 test('a timely validation still wakes a choice when the host reply callback runs after the deadline', async (t) => {
   const { f, a, binding, switching, mailbox } = await registering(t);
   const deadline = Date.now() + 30000;
+  const now = vi.spyOn(Date, 'now');
+  t.onTestFinished(() => now.mockRestore());
   const validated = Promise.withResolvers<void>();
   const held = Promise.withResolvers<() => void>();
   const reply = mailbox.reply.bind(mailbox);
 
   vi.spyOn(mailbox, 'reply').mockImplementationOnce((...args) => {
     const written = args[4]!;
-    args[4] = () => held.resolve(() => written(deadline + 1));
+    args[4] = () => held.resolve(() => written(Date.now()));
 
     return reply(...args);
   });
@@ -1073,9 +1075,11 @@ test('a timely validation still wakes a choice when the host reply callback runs
   );
 
   await within(validated.promise, 'client validation');
+  now.mockReturnValue(deadline + 1);
   (await within(held.promise, 'held callback'))();
   assert.equal((await registration).kind, 'familiar-registered');
   await within(switching, 'accepted reply');
+  await f.sending;
   assert.equal((await a.gate!.result).status, 'interrupted');
 });
 

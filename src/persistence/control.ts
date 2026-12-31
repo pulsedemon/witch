@@ -1320,7 +1320,7 @@ export class ControlHost {
       this.slow?.(controlTiming(exchange, request, 'replied'));
   }
 
-  /** only the v1 client removes its inbox entry before host expiry, after validating the reply. */
+  /** before host cleanup, a v1 client removes its inbox entry only after validating the reply. */
   private awaitReceipt(
     request: ControlRequest,
     outcome: ControlOutcome,
