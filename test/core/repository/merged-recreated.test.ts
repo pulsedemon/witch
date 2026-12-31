@@ -448,7 +448,7 @@ test('cleanup interrupted while its leftovers are held stops with the caller’s
   await withGit(
     root,
     ['--remove-section'],
-    `if (args[1] === '--remove-section' && !existsSync(${JSON.stringify(marker)})) {
+    `if (args[1] === '--remove-section') {
   writeFileSync(${JSON.stringify(marker)}, '');
   run(['-c', 'alias.hold=!sleep 30', 'hold']);
 }`,
