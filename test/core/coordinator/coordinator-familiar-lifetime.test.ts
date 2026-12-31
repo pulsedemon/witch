@@ -666,7 +666,6 @@ test('a cross-runtime choice made during a compaction waits for it and then for 
   a.gate!.open();
   await f.sending;
 
-  // a listed brew turns on the mid-operation wake
   source.options.onEvent({
     type: 'command',
     command: {
@@ -685,7 +684,6 @@ test('a cross-runtime choice made during a compaction waits for it and then for 
   a.gate.open();
   assert.equal(await compacting, true);
   await when(coordinator, () => coordinator.snapshot.phase === 'idle');
-  // an interrupt the idle publish woke would have started by now
   await settle();
   assert.ok(coordinator.snapshot.pendingModel);
   assert.equal(source.session.closed, false);
@@ -1279,14 +1277,17 @@ test('an idle choice reopens admission for a native run started during quiesce',
   };
 
   const restored = Promise.withResolvers<void>();
-  const reopen = SwitchWork.prototype.openAdmission;
+  const quiesce = coordination.quiesce.bind(coordination);
 
-  vi.spyOn(SwitchWork.prototype, 'openAdmission').mockImplementationOnce(
-    function (this: SwitchWork) {
-      reopen.call(this);
-      restored.resolve();
-    },
-  );
+  vi.spyOn(coordination, 'quiesce').mockImplementationOnce(async (mode) => {
+    const finish = await quiesce(mode);
+
+    return (commit) => {
+      finish(commit);
+
+      if (!commit) restored.resolve();
+    };
+  });
 
   const draining = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();

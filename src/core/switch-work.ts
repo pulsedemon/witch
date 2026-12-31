@@ -89,9 +89,8 @@ export class SwitchWork {
   private readonly started = new Map<string, number>();
   private finished = false;
   private retained = false;
-  private closed = false;
+  private disconnecting = false;
   private stopped = false;
-  private readonly drained = new Set<string>();
   constructor(
     private readonly source: AgentSession,
     private readonly snapshot: () => Snapshot,
@@ -115,25 +114,25 @@ export class SwitchWork {
     if (!reviewer.planReview) return;
 
     const known = this.reviewers.get(reviewer.id);
-    // a completed reviewer keeps its inputs, since a buffered exit can still fail it
-    const overturned = known?.status === 'completed';
+
+    // preserve an overturned completion when the same failed row is captured again
+    const retained =
+      known?.status === 'completed' || known?.status === 'failed';
+
     const ended = reviewer.status !== 'running';
-    // a stop is the switch's interrupt; once the switch closes the mailbox a failure can be the switch's too
+    // closing the native session can turn a running review into a failure
     const stopped = reviewer.status === 'stopped';
 
     if (
       !ended ||
       (known &&
         (reviewer.status === 'completed' ||
-          overturned ||
+          retained ||
           stopped ||
-          this.closed))
-    ) {
-      if (ended && reviewer.status === 'failed' && !overturned)
-        this.drained.add(reviewer.id);
-
+          this.disconnecting))
+    )
       this.reviewers.set(reviewer.id, { ...known, ...reviewer });
-    } else this.reviewers.delete(reviewer.id);
+    else this.reviewers.delete(reviewer.id);
   }
 
   /** keep admission open for native work. recheck command exits and late familiars after draining. */
@@ -168,17 +167,8 @@ export class SwitchWork {
     );
   }
 
-  closeAdmission() {
-    this.closed = true;
-  }
-
-  /** a drain the switch rolls back closed nothing, so the failures seen during it are the reviewers' own. */
-  openAdmission() {
-    this.closed = false;
-
-    for (const id of this.drained) this.reviewers.delete(id);
-
-    this.drained.clear();
+  beginDisconnect() {
+    this.disconnecting = true;
   }
 
   private interrupted() {
