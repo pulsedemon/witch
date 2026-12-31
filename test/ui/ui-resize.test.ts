@@ -397,8 +397,8 @@ for (const covered of [false, true]) {
       await openCommand(ui, '/help', 'Keyboard help');
       ui.stdin.write('\u001b[6~');
 
-      await until('shell command explanation', () =>
-        first().startsWith('sandbox, and the agent then replies'),
+      await until('scrolled help page', () =>
+        first().startsWith('Option+F as Option+'),
       );
 
       const before = first();
@@ -424,7 +424,7 @@ for (const covered of [false, true]) {
         coordinator.publish({ requests: [] });
       }
 
-      await until('narrow paragraph', () => first() === 'without a sandbox,');
+      await until('narrow paragraph', () => first() === 'Option+F as');
 
       assert.ok(
         ui
