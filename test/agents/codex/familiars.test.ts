@@ -1355,10 +1355,11 @@ async function childFamiliar() {
   const f = await reportedFixture();
   onTestFinished(() => f.session.close());
   const threadId = 'child-thread';
+  const params = { ...f.params, threadId };
 
   await f.emit(
-    turnFrame(f.params.turnId, 'inProgress', threadId),
-    { method: 'item/started', params: { ...f.params, threadId, item: f.item } },
+    turnFrame(params.turnId, 'inProgress', threadId),
+    { method: 'item/started', params: { ...params, item: f.item } },
     f.output(f.marker, threadId),
   );
 
@@ -1366,7 +1367,14 @@ async function childFamiliar() {
 
   return {
     ...f,
-    threadId,
+    fail: (exitCode: number) =>
+      f.emit({
+        method: 'item/completed',
+        params: {
+          ...params,
+          item: { ...f.item, status: 'failed', exitCode },
+        },
+      }),
     unload: () =>
       f.emit({
         method: 'thread/status/changed',
@@ -1384,15 +1392,7 @@ test('known child-thread command deltas can register a nested reviewer without p
     false,
   );
 
-  await f.emit({
-    method: 'item/completed',
-    params: {
-      ...f.params,
-      threadId: f.threadId,
-      item: { ...f.item, status: 'failed', exitCode: 137 },
-    },
-  });
-
+  await f.fail(137);
   await f.received(() => f.familiarEvents().at(-1)?.status === 'failed');
   assert.equal(f.familiarEvents()[0]!.status, 'running');
 });
@@ -1418,11 +1418,12 @@ test('a child unload stops its familiar but keeps the final report and skips ter
   assert.deepEqual(await listRequests(f.cwd), []);
 });
 
-test('a child unload during close invalidates a pending terminal list', async () => {
+test('a buffered -1 exit after child unload cannot revive a terminal during close', async () => {
   const f = await childFamiliar();
   const closing = f.session.close();
   await f.written('list-1.json');
   await f.unload();
+  await f.fail(-1);
   await f.list(1, f.own);
   await closing;
   assert.deepEqual(await terminateRequests(f.cwd), []);

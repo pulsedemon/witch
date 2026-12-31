@@ -10,6 +10,7 @@ import {
   fixture,
   close,
   controlledFixture,
+  stopCommands,
   commandFrame,
   turnFrame,
 } from '../../fixtures/codex-adapter.js';
@@ -440,6 +441,46 @@ test('unloading a child stops only its brews and discards pending terminal disco
 
   assert.equal(f.session.backgroundActive, false);
 });
+
+for (const stopped of [false, true])
+  test(`a child unload confirms a switching brew's shutdown ${stopped ? 'after' : 'before'} the command registry stops`, async (t) => {
+    const f = await controlledFixture();
+    t.onTestFinished(() => close(f.session, f.cwd));
+    const threadId = 'child';
+
+    await f.emit(
+      turnFrame('one', 'inProgress', threadId),
+      commandFrame('build', 'one', threadId),
+      turnFrame('one', 'completed', threadId),
+    );
+
+    const result = terminals(['build', 'child build']);
+    await f.reply(1, { result });
+    const [brew] = f.commands();
+    assert.ok(brew);
+    const commands = f.session.commands!;
+
+    commands.switching = (id, startedAt) =>
+      id === brew.id && startedAt === brew.startedAt;
+
+    const closing = f.session.close();
+    await f.written('list-2.json');
+
+    if (stopped) stopCommands(f.session);
+
+    await f.emit({
+      method: 'thread/status/changed',
+      params: { threadId, status: { type: 'notLoaded' } },
+    });
+
+    await writeMarker(f.cwd, 'list-reply-2.json', { result });
+    await closing;
+    assert.equal(commands.terminated?.(brew.id, brew.startedAt), true);
+
+    await assert.rejects(access(join(f.cwd, 'terminated.jsonl')), {
+      code: 'ENOENT',
+    });
+  });
 
 test('terminal discovery failure preserves the turn and retries at the next turn end', async () => {
   const f = await controlledFixture();

@@ -46,8 +46,7 @@ interface Command {
   ended: boolean;
   interrupted?: boolean;
   done?: boolean;
-  terminalGone?: boolean;
-  terminated?: true;
+  terminal?: 'exited' | 'terminated';
   command?: BackgroundCommand;
   line: MarkerLine;
   familiars: FamiliarSlot[];
@@ -256,10 +255,10 @@ export class CodexCommands {
       this.publish(entry, item.status === 'completed' ? 'completed' : 'failed');
 
       // leave a real exit for the parent to read. Codex can reuse the process id after that read.
-      entry.terminalGone =
-        typeof item.exitCode === 'number' && item.exitCode >= 0;
+      if (typeof item.exitCode === 'number' && item.exitCode >= 0)
+        entry.terminal ??= 'exited';
 
-      if (!entry.terminalGone) void this.collect(entry);
+      if (!entry.terminal) void this.collect(entry);
     } else {
       this.publish(entry, status === 'completed' ? 'completed' : 'failed');
 
@@ -382,7 +381,7 @@ export class CodexCommands {
       [...this.entries]
         .filter(
           ([id, entry]) =>
-            !entry.terminalGone &&
+            !entry.terminal &&
             (admitted(entry.familiars).some(({ owner }) => !owner?.released) ||
               (!entry.done && this.switching?.(id, entry.startedAt))),
         )
@@ -394,14 +393,13 @@ export class CodexCommands {
 
   /** Codex can unload a child after stopping its terminals without sending item/completed. */
   unload(threadId: string): void {
-    if (this.stopped) return;
-
     for (const [key, entry] of this.entries) {
       if (entry.threadId !== threadId) continue;
 
-      entry.terminalGone = true;
+      entry.terminal ??= 'terminated';
 
-      if (this.closing || entry.done) continue;
+      // a switch can still receive a buffered exit before it checks termination.
+      if (this.closing || this.stopped || entry.done) continue;
 
       entry.done = true;
 
@@ -500,8 +498,7 @@ export class CodexCommands {
 
   private async terminate(entry: Command): Promise<void> {
     // the command can exit or its child thread can unload during the list read.
-    if (!(await this.listed(entry)) || this.stopped || entry.terminalGone)
-      return;
+    if (!(await this.listed(entry)) || this.stopped || entry.terminal) return;
 
     const result = await this.rpc.request(
       'thread/backgroundTerminals/terminate',
@@ -513,13 +510,13 @@ export class CodexCommands {
         'The native terminal was not found; check remaining jobs.',
       );
 
-    entry.terminated = true;
+    entry.terminal = 'terminated';
   }
 
   terminated(id: string, startedAt: number): boolean {
     const entry = this.entries.get(id);
 
-    return entry?.startedAt === startedAt && !!entry.terminated;
+    return entry?.startedAt === startedAt && entry.terminal === 'terminated';
   }
 
   private async listed(entry: Command): Promise<boolean> {
