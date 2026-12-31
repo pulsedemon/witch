@@ -115,12 +115,13 @@ export class SwitchWork {
 
     const known = this.reviewers.get(reviewer.id);
 
-    // preserve an overturned completion when the same failed row is captured again
+    // a tracked row keeps its round when a later exit turns it into a failure
     const retained =
-      known?.status === 'completed' || known?.status === 'failed';
+      known?.status === 'completed' ||
+      known?.status === 'failed' ||
+      known?.status === 'stopped';
 
     const ended = reviewer.status !== 'running';
-    // closing the native session can turn a running review into a failure
     const stopped = reviewer.status === 'stopped';
 
     if (
@@ -129,7 +130,8 @@ export class SwitchWork {
         (reviewer.status === 'completed' ||
           retained ||
           stopped ||
-          this.disconnecting))
+          this.disconnecting ||
+          this.source.closed))
     )
       this.reviewers.set(reviewer.id, { ...known, ...reviewer });
     else this.reviewers.delete(reviewer.id);

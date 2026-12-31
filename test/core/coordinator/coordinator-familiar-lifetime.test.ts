@@ -684,6 +684,7 @@ test('a cross-runtime choice made during a compaction waits for it and then for 
   a.gate.open();
   assert.equal(await compacting, true);
   await when(coordinator, () => coordinator.snapshot.phase === 'idle');
+  // an interrupt the idle publish woke would have started by now
   await settle();
   assert.ok(coordinator.snapshot.pendingModel);
   assert.equal(source.session.closed, false);
@@ -1284,8 +1285,7 @@ test('an idle choice reopens admission for a native run started during quiesce',
 
     return (commit) => {
       finish(commit);
-
-      if (!commit) restored.resolve();
+      void (commit || restored.resolve());
     };
   });
 
