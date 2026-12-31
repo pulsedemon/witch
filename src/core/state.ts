@@ -131,6 +131,7 @@ export const conversationRecordSchema = conversationSchema.extend({
     })
     .optional(),
   releasedPullRequests: z.array(z.string()).optional(),
+  previouslyOpenedPullRequests: z.array(z.string()).optional(),
   // the review watch's state for every author; the key predates that and renaming it would drop saved receipts
   copilotReviews: z
     .union([

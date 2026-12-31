@@ -2,8 +2,6 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { errorMessage } from '../../errors.js';
 import {
   branchExists,
-  branchLogArgs,
-  branchLogDigest,
   branchTarget,
   branchTip,
   hasBranchConfig,
@@ -23,6 +21,7 @@ import { deleteDirectBranch } from './branch-deletion.js';
 import type { MergeCleanup } from './merged.js';
 import { runCommand } from './command.js';
 import { gitHubRepository } from './pull-requests.js';
+import { matchesRegisteredHead } from './registered-head.js';
 import { configFiles } from './tracking-stamp.js';
 import type { PullRequest } from './pull-requests.js';
 import type { Repository } from './repository.js';
@@ -481,42 +480,6 @@ export function sameRemote(
   return current?.name === binding.name && current.url === binding.url;
 }
 
-/** the first URL after the last empty entry, which Git reads as a reset. */
-export async function registeredRemote(git: Git, name: string) {
-  const url = await git('remote', 'get-url', '--', name);
-
-  const entries = (
-    await unlessExit1(
-      git('config', '--get-all', '--null', `remote.${name}.url`),
-      '',
-    )
-  ).split('\0');
-
-  entries.pop();
-
-  return { name, url, configured: entries[entries.lastIndexOf('') + 1] ?? '' };
-}
-
-export async function matchesRegisteredHead(
-  git: Git,
-  branch: string,
-  binding: NonNullable<MergeCleanup['upstreamWritten']>,
-) {
-  const remote = await registeredRemote(git, binding.name).catch(
-    (error: unknown) => {
-      if (git.signal?.aborted || (error as { code?: unknown }).code !== 2)
-        throw error;
-    },
-  );
-
-  return (
-    !!remote &&
-    sameRemote(remote, binding) &&
-    remote.configured === binding.configured &&
-    branchLogDigest(await git(...branchLogArgs(branch))) === binding.reflog
-  );
-}
-
 export async function keepsBaseTracking(
   git: Git,
   request: PullRequest,
@@ -557,9 +520,16 @@ async function trackingChanged(
 export async function deletePullRequestBranch(
   git: Git,
   request: PullRequest,
-  { baseTracking: binding, retained, tracked, upstreamWritten }: MergeCleanup,
+  progress: MergeCleanup,
   prepared?: () => void,
 ): Promise<string | undefined> {
+  const {
+    baseTracking: binding,
+    retained,
+    tracked,
+    upstreamWritten,
+  } = progress;
+
   const { branch, commit } = request;
   const tip = await branchTip(git, branch);
 
@@ -573,6 +543,7 @@ export async function deletePullRequestBranch(
       branch,
       commit,
       {
+        request,
         approve: async () =>
           (await keepsBaseTracking(git, request, binding))
             ? undefined
@@ -606,9 +577,13 @@ export async function deletePullRequestBranch(
     git,
     branch,
     commit,
-    { upstream: tracked.upstream, ...retained, approve },
-    () => {
+    { upstream: tracked.upstream, ...retained, approve, request },
+    (registered) => {
       locked = true;
+
+      // another worktree can publish the upstream after this cleanup chose the base remote.
+      if (registered) progress.baseRemote = registered;
+
       prepared?.();
     },
   ).catch((error: unknown) => {

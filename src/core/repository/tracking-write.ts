@@ -6,6 +6,7 @@ import { hooklessRefs } from './branch-hold.js';
 import { branchLogArgs, branchSpelling } from './branch-refs.js';
 import { refBusy } from './checkout-git.js';
 import type { Git, lockCheckout } from './checkout-git.js';
+import type { registrationProof } from './registered-head.js';
 import type { Run } from './repository.js';
 
 /** the guard can outlive Witch. only its child owns config.lock, including on first setup. */
@@ -15,7 +16,7 @@ const { createHash } = require('node:crypto');
 const { spawn, execFile } = require('node:child_process');
 const { createInterface } = require('node:readline');
 const exec = require('node:util').promisify(execFile);
-const [logical, target, digest, branch, remote, base, settings, commit, absent, proof] = process.argv.slice(1);
+const [logical, target, digest, branch, remote, base, settings, commit, proof] = process.argv.slice(1);
 const guard = proof ? JSON.parse(proof) : undefined;
 const lock = target + '.lock';
 const remoteKey = 'branch.' + branch + '.remote';
@@ -60,9 +61,9 @@ async function stillPublished() {
   const next = rows.get(tracking);
   if (rows.get(local) !== '*' + local + direct) return false;
   if (next !== undefined) return next === ' ' + tracking + direct;
-  if (absent !== '1') return false;
+  if (!guard) return false;
   try {
-    await exec('git', [...(guard?.spelling ?? []), 'show-ref', '--exists', tracking],
+    await exec('git', [...guard.spelling, 'show-ref', '--exists', tracking],
       { env: { ...process.env, LC_ALL: 'C' } });
     return false;
   } catch (error) {
@@ -76,7 +77,7 @@ async function stillPublished() {
 async function sameLog() {
   if (!guard) return true;
   const { stdout } = await exec('git', guard.log);
-  return createHash('sha256').update(stdout.replace(/\n$/, '')).digest('hex') === guard.digest;
+  return createHash('sha256').update(stdout.replace(/\n$/, '')).digest('hex') === guard.reflog;
 }
 
 // this child keeps the ref locked even when the guarded worker's caller closes.
@@ -114,6 +115,41 @@ async function withHead() {
   }
 }
 
+// only a previously published proof can reach the archive. config.lock serializes rotations.
+function archive({ file, digest, archived }) {
+  let previous;
+  try {
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      if (!fs.fstatSync(fd).isFile()) throw new Error('Invalid history file');
+      previous = fs.readFileSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  const hash = previous && createHash('sha256').update(previous).digest('hex');
+  if (hash !== digest) return false;
+  if (archived) return true;
+
+  const temp = file + '.' + require('node:crypto').randomUUID();
+  const fd = fs.openSync(temp, 'wx', 0o600);
+  try {
+    try {
+      if (previous) fs.writeFileSync(fd, previous);
+      fs.writeFileSync(fd, guard.previous + '\n');
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(temp, file);
+    return true;
+  } catch (error) {
+    fs.unlinkSync(temp);
+    throw error;
+  }
+}
+
 async function update(held) {
   const fd = fs.openSync(lock, 'wx', 0o600);
   let published = false;
@@ -128,20 +164,33 @@ async function update(held) {
 
     const next = 'refs/heads/' + branch;
     const before = await entries(target);
+    const retained = guard ? other(before, guard.key, guard.previous) : before;
+    if (!retained) return;
     fs.writeFileSync(lock, original);
     // a final backslash can consume the first newline.
     fs.appendFileSync(lock, '\n\n');
     if (!base) await config('--file', lock, remoteKey, remote);
     await config('--file', lock, mergeKey, next);
+    if (guard) await config('--file', lock, guard.key, guard.text);
     const after = await entries(lock);
     const preserved = (list, merge, origin) => {
       const rest = other(list, mergeKey, merge);
       return rest && (base ? rest : other(rest, remoteKey, origin));
     };
-    const expected = preserved(before, base || undefined);
-    const actual = preserved(after, next, remote);
+    const expected = preserved(retained, base || undefined);
+    const updated = guard ? other(after, guard.key, guard.text) : after;
+    const actual = updated && preserved(updated, next, remote);
     if (!expected || !actual || expected.join('\0') !== actual.join('\0'))
       throw new Error('Git changed unrelated settings');
+    if (guard?.archive) {
+      try {
+        if (!archive(guard.archive)) return;
+      } catch (error) {
+        process.stderr.write('Could not record the merged branch identity: ' + (error.code || error.message));
+        process.exitCode = 1;
+        return;
+      }
+    }
     if (guard) {
       // one status read for the branch, its tip and tracked edits. the checks below run after it
       const status = (await exec('git', ['-c', 'core.fsmonitor=false', ...guard.spelling, 'status', '--porcelain=v2', '--branch', '--untracked-files=no'],
@@ -168,20 +217,18 @@ withHead().catch(error => {
 });
 `;
 
-export interface TrackingWrite {
+interface TrackingWrite {
   branch: string;
   remote: string;
   /** the pull request's base when the branch already tracks it, '' when it has no upstream settings. */
   base: string;
   commit: string;
-  /** a merged pull request's remote head can already be deleted. */
-  allowAbsentRef?: boolean;
-  /** a registered cleanup must still hold this branch when it writes tracking. */
-  reflog?: string;
+  /** a registered merge can outlive its remote head and must hold the local ref through publication. */
+  registration?: Awaited<ReturnType<typeof registrationProof>>;
 }
 
 /**
- * one worker publishes both upstream keys under config.lock, so another checkout's write or a stop can't split them.
+ * one rename publishes both upstream keys and any registration proof together under config.lock.
  * `verify` runs after the config digests are read, and false means nothing was started. a worker that finds the config
  * changed exits without writing, and only one that renamed the file reports it.
  */
@@ -210,10 +257,10 @@ export async function publishTracking({
   const { cwd } = git;
 
   const proof =
-    write.reflog === undefined
+    write.registration === undefined
       ? ''
       : JSON.stringify({
-          digest: write.reflog,
+          ...write.registration,
           log: branchLogArgs(write.branch),
           spelling: branchSpelling(write.branch),
           hooks: (await hooklessRefs(git)).args,
@@ -236,7 +283,7 @@ export async function publishTracking({
   const { stdout } = await promisify(execFile)(
     'git',
     [
-      ...(write.reflog === undefined ? [] : branchSpelling(write.branch)),
+      ...(write.registration === undefined ? [] : branchSpelling(write.branch)),
       'config',
       '--includes',
       '--null',
@@ -251,7 +298,7 @@ export async function publishTracking({
 
   const workerEnv = { ...env, GIT_TERMINAL_PROMPT: '0' } as NodeJS.ProcessEnv;
   delete workerEnv.NODE_OPTIONS;
-  const { branch, remote, base, commit, allowAbsentRef } = write;
+  const { branch, remote, base, commit } = write;
 
   if (starting) {
     signal?.throwIfAborted();
@@ -273,7 +320,6 @@ export async function publishTracking({
       base,
       settings,
       commit,
-      allowAbsentRef ? '1' : '',
       proof,
     ],
     {
