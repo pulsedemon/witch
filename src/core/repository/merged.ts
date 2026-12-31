@@ -71,6 +71,7 @@ import { failing, list, removeLeftovers } from './merged-leftovers.js';
 import {
   publishRegisteredUpstream,
   rememberUpstream,
+  suppressObservedUpstream,
 } from './merged-upstream.js';
 import { pruneMerged, reconcilePruning } from './merged-pruning.js';
 import type { PlanRemoval } from './merged-plans.js';
@@ -79,8 +80,7 @@ import type { Conversation } from '../state.js';
 import { fetchPinnedBase } from './pinned-fetch.js';
 import { readRegisteredHead } from './registered-head.js';
 import type { RegisteredHead } from './registered-head.js';
-import { gitHubRepository } from './pull-requests.js';
-import type { PullRequest } from './pull-requests.js';
+import { gitHubRepository, type PullRequest } from './pull-requests.js';
 
 export interface MergeCleanup {
   cwd?: string;
@@ -371,6 +371,7 @@ export async function cleanUpMerge(
 
   try {
     const stopped = stopping(pullRequest, signal);
+    await suppressObservedUpstream(git, pullRequest, progress).catch(stopped);
 
     if (await branchTarget(git, pullRequest.branch).catch(stopped))
       return keepBranch(
@@ -887,6 +888,7 @@ async function leaveBranch(
     blocked,
     progress,
     stopped,
+    commonDir,
     closing,
   );
 

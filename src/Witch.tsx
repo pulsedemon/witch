@@ -327,6 +327,10 @@ export async function runWitch(
   const stopMerges = watchMerges(repository, coordinator, install);
   const stopConflicts = watchConflicts(repository, coordinator);
   const stopUpstream = watchUpstream(repository, coordinator, process.cwd());
+
+  coordination.work.readOpenedPullRequest = (url, signal) =>
+    repository.readOpenedPullRequest(url, signal);
+
   coordinator.merges.setRead((url) => repository.closingIssues(url));
 
   coordinator.merges.setStatus((url, signal) =>
@@ -480,6 +484,10 @@ export async function runWitch(
   stopClaimed();
   stopCoordinationRepository();
   repository.close();
+
+  for (const failure of await repository.finishUpstreamObservations())
+    process.stderr.write(`witch: ${failure}\n`);
+
   changes.close();
   jobs.close();
 

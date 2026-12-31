@@ -38,7 +38,7 @@ export const pullRequestSchema = z.object({
 });
 
 export type PullRequest = z.infer<typeof pullRequestSchema> & {
-  /** GitHub's identity from the same read as the merged head. */
+  /** GitHub's identity from the same read as the head. */
   nodeId?: string;
   /** GitHub's creation second and repository for a merged, same-repository pr. */
   creation?: { repositoryId: string; second: number };
@@ -86,6 +86,15 @@ export function gitHubRepository(
     /^https:\/\/([^/]+)\/([^/]+\/[^/]+)\/pull\//.exec(url) ?? [];
 
   return host && repository ? { host, repository } : undefined;
+}
+
+export function pullRequestIdentity({
+  url,
+  nodeId,
+}: PullRequest): string | undefined {
+  const host = gitHubRepository(url)?.host.toLowerCase();
+
+  if (host && nodeId) return JSON.stringify([host, nodeId]);
 }
 
 const creationSecond = z.iso
@@ -136,11 +145,12 @@ export function parsePullRequest(json: string): PullRequest {
 
   const pullRequest: PullRequest = {
     ...fromGitHub(view),
-    ...(state === 'MERGED' && view.id ? { nodeId: view.id } : {}),
+    ...(view.id ? { nodeId: view.id } : {}),
     ...(view.isCrossRepository ? { fork: true } : {}),
   };
 
   if (
+    state === 'MERGED' &&
     pullRequest.nodeId &&
     view.isCrossRepository === false &&
     view.headRepository?.id &&

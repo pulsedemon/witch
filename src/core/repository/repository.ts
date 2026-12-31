@@ -1,8 +1,6 @@
 import { execFile } from 'node:child_process';
-import { realpathSync, watch } from 'node:fs';
-import type { FSWatcher } from 'node:fs';
-import { stat } from 'node:fs/promises';
-import type { FileHandle } from 'node:fs/promises';
+import { realpathSync, watch, type FSWatcher } from 'node:fs';
+import { stat, type FileHandle } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import type { Writable } from 'node:stream';
 import { promisify } from 'node:util';
@@ -12,10 +10,12 @@ import { within } from '../../paths.js';
 import {
   checksExpected,
   parsePullRequest,
+  pullRequestIdentity,
   readBaseTip,
   readOnBase,
+  type PullRequest,
 } from './pull-requests.js';
-import type { PullRequest } from './pull-requests.js';
+import { UpstreamObservations } from './upstream-observation.js';
 
 const execute = promisify(execFile);
 
@@ -42,6 +42,7 @@ export interface Repository {
   pullRequestDropped?: PullRequest;
   /** why the branch's last pull request read, or its checks or base tip read, failed unexpectedly; unset once they work or while `gh` has no answer. */
   pullRequestFailure?: string;
+  upstreamObservationFailure?: string;
   /** the branch's pull request as last read conflicting, with its base's tip when that read looked it up. */
   conflict?: Conflict;
   /** open pull requests of branches this checkout left, newest first, and a merged one until its cleanup settles. */
@@ -343,6 +344,7 @@ const fallback = 60_000;
  */
 export class RepositoryWatch {
   snapshot?: Repository;
+  private readonly upstream: UpstreamObservations;
   private readonly listeners = new Set<() => void>();
   private readonly timer: ReturnType<typeof setInterval>;
   private readonly interval: number;
@@ -405,6 +407,7 @@ export class RepositoryWatch {
     options: { interval?: number } = {},
   ) {
     this.interval = options.interval ?? 5000;
+    this.upstream = new UpstreamObservations(cwd, run);
 
     if (process.platform === 'darwin')
       try {
@@ -425,8 +428,17 @@ export class RepositoryWatch {
     return () => this.listeners.delete(listener);
   };
 
+  upstreamObserved(identity: string): boolean {
+    return this.upstream.observed(identity);
+  }
+
+  finishUpstreamObservations(): Promise<string[]> {
+    return this.upstream.finish();
+  }
+
   close(): void {
     this.closed = true;
+    this.upstream.close();
     clearInterval(this.timer);
     clearTimeout(this.scheduled);
     this.unwatch();
@@ -620,6 +632,15 @@ export class RepositoryWatch {
     } catch (error) {
       // unavailable status leaves Git out, including when a partial clone lacks an object
       failure = error;
+    }
+
+    try {
+      const knownPr = this.pullRequest?.value;
+
+      if (await this.upstream.sample(repository, this.reads + 1, knownPr))
+        this.refreshPullRequest();
+
+      await this.upstream.flush();
     } finally {
       this.refreshing = undefined;
     }
@@ -741,14 +762,23 @@ export class RepositoryWatch {
       } else if (view) {
         value = await this.withChecks(view, report);
         const conflict = await this.conflicted(branch, value, report);
-        await settle();
-        read = value;
 
-        if (
+        const moved = () =>
           this.closed ||
           this.snapshot?.branch !== branch ||
-          this.snapshot.commit !== commit
-        ) {
+          this.snapshot.commit !== commit;
+
+        await settle();
+
+        if (value && !moved()) {
+          const recording = this.upstream.record(value, ordinal, this.snapshot);
+
+          if (recording) await recording.then(settle);
+        }
+
+        read = value;
+
+        if (moved()) {
           if (!this.closed && this.snapshot?.branch === branch) dropped = value;
 
           value = undefined;
@@ -902,6 +932,19 @@ export class RepositoryWatch {
     };
   }
 
+  async readOpenedPullRequest(
+    url: string,
+    signal: AbortSignal,
+  ): Promise<PullRequest> {
+    const request = await this.readPullRequestByUrl(url, signal);
+    signal.throwIfAborted();
+
+    if (this.upstream.invalidate(request, this.reads + 1))
+      this.refreshPullRequest();
+
+    return request;
+  }
+
   readPullRequestByUrl(url: string, signal: AbortSignal): Promise<PullRequest> {
     return this.view(url, signal);
   }
@@ -1041,7 +1084,16 @@ export class RepositoryWatch {
   }
 
   /** drops a followed pull request, as once its merge is cleaned up. */
-  unfollow(url: string): void {
+  unfollow(url: string, identity?: string): void {
+    if (
+      identity &&
+      this.followed.some(
+        ({ value }) =>
+          value.url === url && pullRequestIdentity(value) !== identity,
+      )
+    )
+      return;
+
     this.departed.set(url, Date.now());
 
     if (this.drop(url)) this.publish(this.snapshot);
@@ -1403,6 +1455,13 @@ export class RepositoryWatch {
 
     if (repository) {
       repository = { ...repository };
+      delete repository.upstreamObservationFailure;
+
+      const identity =
+        repository.pullRequest && pullRequestIdentity(repository.pullRequest);
+
+      if (identity)
+        repository.upstreamObservationFailure = this.upstream.failure(identity);
 
       if (this.conflict?.branch === repository.branch)
         repository.conflict = this.conflict.conflict;

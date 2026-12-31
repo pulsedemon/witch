@@ -10,7 +10,7 @@ import { peerTurnIn } from './merged.js';
 import { resumable } from './merged-switch.js';
 import type { MergeCleanup } from './merged.js';
 import type { Repository, RepositoryWatch } from './repository.js';
-import type { PullRequest } from './pull-requests.js';
+import { pullRequestIdentity, type PullRequest } from './pull-requests.js';
 
 const changedState =
   "the checkout isn't in the state the cleanup needs, so it waits for a repository update";
@@ -100,7 +100,8 @@ export function busy(
  * independently.
  */
 export function watchMerges(
-  repository: Pick<RepositoryWatch, 'snapshot' | 'subscribe' | 'unfollow'>,
+  repository: Pick<RepositoryWatch, 'snapshot' | 'subscribe' | 'unfollow'> &
+    Partial<Pick<RepositoryWatch, 'upstreamObserved'>>,
   coordinator: Pick<
     Coordinator,
     | 'snapshot'
@@ -118,9 +119,12 @@ export function watchMerges(
 ): () => void {
   const { coordination } = coordinator;
   const merges = new Map<string, Merge>();
+  const observationWarnings = new Set<string>();
   let pending: NodeJS.Immediate | undefined;
   let stopped = false;
-  const key = ({ url, commit }: PullRequest) => `${url}\n${commit}`;
+
+  const key = (request: PullRequest) =>
+    `${pullRequestIdentity(request) ?? request.url}\n${request.commit}`;
 
   /** a notice can't be saved before a conversation opens or while its files open or close. */
   const unsaveable = () => {
@@ -195,7 +199,8 @@ export function watchMerges(
 
     for (const followed of status?.followed ?? [])
       // the watch follows a merged pull request again after its own cleanup's switch
-      if (merges.get(key(followed))?.settled) repository.unfollow(followed.url);
+      if (merges.get(key(followed))?.settled)
+        repository.unfollow(followed.url, pullRequestIdentity(followed));
       else add(followed);
 
     const due = (candidate: PullRequest) =>
@@ -250,10 +255,12 @@ export function watchMerges(
     merge.timer = undefined;
     merge.waiting = true;
     merge.running = true;
+    const identity = pullRequestIdentity(pullRequest);
 
-    const openedAt = owner
-      ? coordination?.work.registeredAt(owner, pullRequest.url)
-      : undefined;
+    const openedAt =
+      owner && identity && !repository.upstreamObserved?.(identity)
+        ? coordination?.work.registeredAt(owner, identity)
+        : undefined;
 
     const work = merge.continuation ?? {
       request: pullRequest,
@@ -276,7 +283,7 @@ export function watchMerges(
       ended();
       merge.continuation = undefined;
       merge.settled = true;
-      repository.unfollow(pullRequest.url);
+      repository.unfollow(pullRequest.url, pullRequestIdentity(pullRequest));
     };
 
     void coordinator.cleanUpMerge(pullRequest, install, work.progress).then(
@@ -439,14 +446,23 @@ export function watchMerges(
 
   const observed = () => {
     const status = repository.snapshot;
-    const open = status?.pullRequest;
+    const request = status?.pullRequest;
+    const identity = request && pullRequestIdentity(request);
 
     if (
-      open?.state === 'OPEN' &&
-      status?.branch === open.branch &&
-      status.upstream !== undefined
-    )
-      coordination?.work.observeUpstream(open.url);
+      request &&
+      identity &&
+      status.upstreamObservationFailure &&
+      !unsaveable() &&
+      !observationWarnings.has(identity)
+    ) {
+      observationWarnings.add(identity);
+
+      coordinator.notice(
+        `Witch couldn't record upstream tracking for #${request.number}: ${status.upstreamObservationFailure}`,
+        { warning: true },
+      );
+    }
 
     retry();
   };

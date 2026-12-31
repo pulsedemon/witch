@@ -1,6 +1,12 @@
 import { errorMessage } from '../../errors.js';
 import { headGit } from './branch-refs.js';
-import { changed as edited, gitIn, read, unlessExit1 } from './checkout-git.js';
+import {
+  changed as edited,
+  commonDirectory,
+  gitIn,
+  read,
+  unlessExit1,
+} from './checkout-git.js';
 import type { Git, lockCheckout } from './checkout-git.js';
 import { runCommand } from './command.js';
 import {
@@ -23,6 +29,11 @@ import {
 import type { RegisteredHead } from './registered-head.js';
 import { configEnv } from './repository.js';
 import { publishTracking } from './tracking-write.js';
+import {
+  lockUpstreamObservation,
+  upstreamObservation,
+  upstreamUnseen,
+} from './upstream-observation.js';
 
 type CheckoutLock = NonNullable<Awaited<ReturnType<typeof lockCheckout>>>;
 
@@ -51,6 +62,18 @@ async function publishable(git: Git, request: PullRequest) {
     return remote;
 }
 
+export async function suppressObservedUpstream(
+  git: Git,
+  request: PullRequest,
+  progress: MergeCleanup,
+): Promise<void> {
+  if (progress.openedAt === undefined || progress.upstreamWritten) return;
+
+  const marker = upstreamObservation(await commonDirectory(git), request);
+
+  if (marker && !upstreamUnseen(marker)) delete progress.openedAt;
+}
+
 /** use one branch and remote witness for the write and every later deletion check. */
 export async function publishRegisteredUpstream(
   git: Git,
@@ -59,6 +82,7 @@ export async function publishRegisteredUpstream(
   blocked: () => Promise<boolean>,
   progress: MergeCleanup,
   stopped: (error: unknown) => never,
+  commonDir: string,
   closing?: AbortSignal,
 ): Promise<'blocked' | 'edited' | ReturnType<typeof keepBranch> | undefined> {
   const { branch, commit } = request;
@@ -98,6 +122,21 @@ export async function publishRegisteredUpstream(
     }
   }
 
+  const upstreamMarker = upstreamObservation(commonDir, request);
+
+  const upstreamVeto = () => {
+    if (pending) {
+      pending.state = 'declined';
+
+      return keep('its upstream changed');
+    }
+
+    delete progress.upstreamWritten;
+    delete progress.openedAt;
+  };
+
+  if (!upstreamMarker || !upstreamUnseen(upstreamMarker)) return upstreamVeto();
+
   const name = await publishable(git, request).catch(stopped);
 
   if (!name || (pending && name !== pending.name))
@@ -114,11 +153,11 @@ export async function publishRegisteredUpstream(
   // the watch's status is seconds old, and the write changes branch config before cleanup checks for edits
   if (edited(await read(git).catch(stopped))) return 'edited';
 
-  const write = (progress.upstreamWritten = pending ?? {
+  const write = pending ?? {
     ...(await registeredRemote(git, name).catch(stopped)),
     reflog,
-    state: 'declined',
-  });
+    state: 'declined' as const,
+  };
 
   const env = configEnv();
   const live = gitIn(git.cwd, git.signal, undefined, env);
@@ -137,27 +176,46 @@ export async function publishRegisteredUpstream(
 
     if (await blocked()) return 'blocked';
 
-    outcome = await publishTracking({
-      git: live,
-      env,
-      run: runCommand,
-      lock,
-      signal: git.signal,
-      release: closing,
-      write: {
-        branch,
-        remote: name,
-        base: '',
-        commit,
-        registration,
-      },
-      verify: async () =>
-        (await publishable(live, request)) === name &&
-        (await matchesRegisteredHead(live, branch, write)),
-      starting: () => {
-        write.state = 'writing';
-      },
-    });
+    const observationLock = await lockUpstreamObservation(upstreamMarker).catch(
+      () => undefined,
+    );
+
+    if (!observationLock) {
+      progress.deferred = 'upstream observation is pending or unavailable';
+
+      return 'blocked';
+    }
+
+    try {
+      if (!upstreamUnseen(upstreamMarker)) return upstreamVeto();
+
+      progress.upstreamWritten = write;
+
+      outcome = await publishTracking({
+        git: live,
+        env,
+        run: runCommand,
+        lock,
+        signal: git.signal,
+        release: closing,
+        write: {
+          branch,
+          remote: name,
+          base: '',
+          commit,
+          registration,
+        },
+        verify: async () =>
+          (await publishable(live, request)) === name &&
+          (await matchesRegisteredHead(live, branch, write)),
+        observationLock,
+        starting: () => {
+          write.state = 'writing';
+        },
+      });
+    } finally {
+      await observationLock.close();
+    }
   } catch (error) {
     if (/^Git config is locked$/.test(errorMessage(error))) {
       write.state = 'declined';
