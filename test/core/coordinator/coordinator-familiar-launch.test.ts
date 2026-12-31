@@ -24,7 +24,8 @@ import { sidebarWidth } from '../../../src/ui/status/sidebar-layout.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { unitCoordinationFixture } from '../../fixtures/coordination.js';
-import { when } from '../../fixtures/coordinator.js';
+import { unitFixture, when } from '../../fixtures/coordinator.js';
+import { launch } from '../../fixtures/coordinator-familiar.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { DOWN, requestReady, settle, show } from '../../fixtures/ui.js';
 import { eventually, within } from '../../fixtures/within.js';
@@ -944,4 +945,25 @@ test('jobs stop a granted worker after switching and conversation close reaps th
   const available = await writer();
   assert.ok(available);
   await available.close();
+});
+
+test('a detached registration with no further poll releases admission at its deadline', async (t) => {
+  const fixture = await unitFixture();
+  t.onTestFinished(() => fixture.coordinator.close());
+  const f = await launch(t, fixture);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+
+  try {
+    const publish = f.owner.registration(f.slot.run, Date.now() + 100);
+    publish({ kind: 'familiar-pending' });
+    vi.advanceTimersByTime(99);
+    assert.equal(f.owner.admitting, true);
+    vi.advanceTimersByTime(1);
+    assert.equal(f.owner.admitting, false);
+  } finally {
+    vi.useRealTimers();
+  }
+
+  f.a.gate!.open();
+  await f.sending;
 });

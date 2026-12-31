@@ -128,6 +128,7 @@ test('an active choice waits for the ordinary familiar, then interrupts without 
 
   session.interrupt = async (stop) => {
     await interrupt(stop);
+    await session.close(stop);
     onEvent({ type: 'closed' });
   };
 
@@ -426,8 +427,12 @@ test('a round survives memory recovery and rides the next prompt when the source
   };
 
   await c.selectModel(choice);
-  assert.equal(c.snapshot.phase, 'recovery');
-  await c.recoverMemory('accept');
+
+  assert.ok(
+    c.snapshot.items.some(({ text }) =>
+      text.includes('Using accepted memory.'),
+    ),
+  );
 
   await onChange(
     c.subscribe,

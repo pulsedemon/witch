@@ -1,3 +1,4 @@
+import { onlyMemoryArchive } from '../../fixtures/coordinator-memory.js';
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -901,13 +902,15 @@ for (const interrupted of [false, true]) {
         assert.equal((await f.inputs()).length, 3);
 
         if (interrupted) {
-          assert.equal(f.coordinator.snapshot.phase, 'recovery');
-          assert.equal(f.coordinator.snapshot.recovery?.kind, 'pending');
-          assert.equal((await f.record()).activity?.id, activity);
+          assert.equal(f.coordinator.snapshot.phase, 'idle');
+          assert.equal((await f.record()).activity, undefined);
           assert.equal(await accepted(), priorMain);
 
           assert.equal(
-            await readFile(join(workspace.root, note), 'utf8'),
+            await readFile(
+              join(await onlyMemoryArchive(workspace), note),
+              'utf8',
+            ),
             'Distinct follow-up memory.\n',
           );
 

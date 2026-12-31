@@ -235,7 +235,10 @@ export const sessionPresenceSchema = conversationSummarySchema.extend({
   project: z.string(),
   activation: z.string().uuid(),
   process: processIdentity,
-  phase: phaseSchema,
+  phase: z.preprocess(
+    (phase) => (phase === 'recovery' ? 'error' : phase),
+    phaseSchema,
+  ),
   nativeRunning: z.boolean().optional(),
   requests: z.number().int().nonnegative(),
   familiars: z.number().int().nonnegative(),
@@ -354,14 +357,8 @@ export function taskActivity(
 }
 
 export function checkTaskTake(snapshot: Snapshot | undefined): void {
-  if (
-    snapshot?.phase !== 'idle' ||
-    snapshot.sourceReserved ||
-    snapshot.recovery
-  )
-    throw new Error(
-      'Wait for idle and resolve memory recovery before taking a task.',
-    );
+  if (snapshot?.phase !== 'idle' || snapshot.sourceReserved)
+    throw new Error('Wait for idle before taking a task.');
 }
 
 export function checkTaskRelease(
@@ -372,12 +369,9 @@ export function checkTaskRelease(
     human &&
     (snapshot?.phase !== 'idle' ||
       snapshot.nativeRunning ||
-      snapshot.sourceReserved ||
-      snapshot.recovery)
+      snapshot.sourceReserved)
   )
-    throw new Error(
-      'Wait for idle and resolve memory recovery before releasing the task.',
-    );
+    throw new Error('Wait for idle before releasing the task.');
 
   if (snapshot && liveBackground(snapshot))
     throw new Error(

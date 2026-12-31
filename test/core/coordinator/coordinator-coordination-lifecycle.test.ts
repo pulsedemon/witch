@@ -61,12 +61,12 @@ test('Escape after memory preparation still prevents native startup', async (t) 
   ]);
 
   t.onTestFinished(() => coordinator.close());
+  const prepare = Workspace.prototype.prepare;
 
-  vi.spyOn(Workspace.prototype, 'alignSettledRefusal').mockImplementationOnce(
-    async () => {
+  vi.spyOn(Workspace.prototype, 'prepare').mockImplementationOnce(
+    async function (this: Workspace, scope) {
+      await prepare.call(this, scope);
       await coordinator.interrupt();
-
-      return false;
     },
   );
 

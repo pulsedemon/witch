@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { access } from 'node:fs/promises';
+import { access, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { beforeEach, test, vi } from 'vitest';
 import type { UserRequest } from '../../../src/agents/types.js';
@@ -23,6 +23,7 @@ import {
   git,
   refreshRequests,
 } from '../../fixtures/coordination.js';
+import { onlyMemoryArchive } from '../../fixtures/coordinator-memory.js';
 import { readRecord } from '../../fixtures/coordinator.js';
 import { pauseProbe } from '../../fixtures/processes.js';
 import { onChange } from '../../fixtures/within.js';
@@ -100,6 +101,81 @@ test('answer process registration preserves the owner identity and ignores repor
     await closed;
   }
 });
+
+test.for(['unfinished', 'completed'] as const)(
+  'a peer answer leaves the owner’s %s run to settle its own note',
+  async (run, t) => {
+    const { a, b, claim, f } = await owners(
+      t.onTestFinished,
+      'b-work',
+      coordinationFixture,
+    );
+
+    await b.coordinator.send('Seed owner history');
+
+    const receipt =
+      b.coordinator.snapshot.conversation!.sessions.a!.deliveredRevision;
+
+    assert.ok(receipt);
+    const gate = new TurnGate();
+    b.a.gate = gate;
+    const { options, session } = b.a.sessions.at(-1)!;
+    vi.spyOn(session, 'contextUsage').mockResolvedValue(90);
+    const accepted = await f.memory.resolve('main');
+    let admission: boolean | undefined;
+
+    const off = b.coordinator.subscribe(() => {
+      const { automatic, answering } = b.coordinator.snapshot;
+
+      if (automatic) admission ??= !!answering;
+    });
+
+    t.onTestFinished(off);
+    const question = await ask(a, claim, 'Which port?');
+    await refreshed(b);
+    await gate.entered;
+    options.onEvent({ type: 'running', running: true });
+
+    try {
+      await b.coordinator['workspace']!.baseline;
+
+      await writeFile(
+        join(options.memoryDirectories[0]!, 'owner.md'),
+        'owner draft',
+      );
+    } finally {
+      options.onEvent({ type: 'running', running: false, run });
+      gate.open();
+    }
+
+    await waitForAnswers(b, t.signal);
+    assert.equal(admission, true);
+    assert.equal((await stored(f, question)).answer?.message, 'Done.');
+    assert.equal(b.a.compactions.length, 0);
+
+    if (run === 'completed') {
+      assert.equal(
+        b.coordinator.snapshot.conversation!.sessions.a!.deliveredRevision,
+        receipt,
+      );
+
+      assert.equal(
+        await f.memory.git(f.memory.root, ['show', 'main:global/owner.md']),
+        'owner draft',
+      );
+
+      return;
+    }
+
+    assert.equal(await f.memory.resolve('main'), accepted);
+    const retained = await onlyMemoryArchive(b.coordinator['workspace']!);
+
+    assert.equal(
+      await readFile(join(retained, 'global', 'owner.md'), 'utf8'),
+      'owner draft',
+    );
+  },
+);
 
 test('idle owner answers in one attributed turn', async (t) => {
   const { f, a, b, claim } = await owners(t.onTestFinished);
@@ -300,20 +376,12 @@ test('busy owner answers after queued prompts', async (t) => {
   assert.deepEqual(prompts(b), ['one', 'two\nthree', 'answer']);
 });
 
-test('recovery, pending questions and failed turns hold answer turns until resolved', async (t) => {
+test('pending questions and failed turns hold answer turns until resolved', async (t) => {
   const { f, a, b, claim, seen } = await owners(
     t.onTestFinished,
     undefined,
     coordinationFixture,
   );
-
-  b.a.interruptNext = true;
-  await b.coordinator.send('remember-port');
-  assert.equal(b.coordinator.snapshot.phase, 'recovery');
-  await holds(f, b, await ask(a, claim, 'During recovery?'), seen);
-  await b.coordinator.recoverMemory('accept');
-  await waitForAnswers(b, t.signal);
-  seen.answering = false;
 
   const question: UserRequest = {
     id: 'question',
@@ -328,13 +396,13 @@ test('recovery, pending questions and failed turns hold answer turns until resol
   await holds(f, b, await ask(a, claim, 'During a question?'), seen);
   await b.coordinator.respond('question', { decision: 'decline' });
   await refreshed(b);
-  await waitForAnswers(b, t.signal, 2);
+  await waitForAnswers(b, t.signal, 1);
   seen.answering = false;
   b.a.failNext = true;
   await b.coordinator.send('fails');
   await holds(f, b, await ask(a, claim, 'After a failure?'), seen);
   await b.coordinator.send('next');
-  await waitForAnswers(b, t.signal, 3);
+  await waitForAnswers(b, t.signal, 2);
   assert.deepEqual(prompts(b).slice(-3), ['fails', 'next', 'answer']);
 });
 
@@ -610,7 +678,19 @@ for (const { before, refresh } of [
   });
 }
 
-for (const timing of ['context usage', 'native setup'])
+function duringAnswerSetup(b: Client, action: () => Promise<unknown>) {
+  const link = b.coordinator['link'];
+  const connect = link.connect.bind(link);
+
+  vi.spyOn(link, 'connect').mockImplementationOnce(async (...args) => {
+    const owner = await connect(...args);
+    await action();
+
+    return owner;
+  });
+}
+
+for (const timing of ['answer setup', 'native setup'])
   test(`an origin change during ${timing} keeps the admitted batch out of native input`, async (t) => {
     const { f, a, b, claim } = await owners(t.onTestFinished);
     const request = await ask(a, claim, 'Same project?');
@@ -627,12 +707,7 @@ for (const timing of ['context usage', 'native setup'])
       }),
     );
 
-    if (timing === 'context usage')
-      vi.spyOn(session, 'contextUsage').mockImplementationOnce(async () => {
-        await changeOrigin(f);
-
-        return undefined;
-      });
+    if (timing === 'answer setup') duringAnswerSetup(b, () => changeOrigin(f));
     else {
       const send = session.send.bind(session);
 
@@ -737,18 +812,12 @@ test('a refused answer retracts the start notice shown at the input write', asyn
   assert.ok(!items.some(({ text }) => text === start));
 });
 
-test('an owner session closed during the usage check reports no answer progress', async (t) => {
+test('an owner session closed during answer setup reports no answer progress', async (t) => {
   const { f, a, b, claim } = await owners(t.onTestFinished);
   const request = await ask(a, claim, 'Still there?');
   const answer = vi.spyOn(b.coordinator['turns'], 'answerPeers');
   const session = b.a.sessions.at(-1)!.session;
-
-  vi.spyOn(session, 'contextUsage').mockImplementationOnce(async () => {
-    await session.close();
-
-    return undefined;
-  });
-
+  duringAnswerSetup(b, () => session.close());
   await refreshRequests(b.coordination);
   await b.coordinator['delivery'].drained;
   assert.ok(session.closed);

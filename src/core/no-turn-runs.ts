@@ -1,187 +1,159 @@
 import { randomUUID } from 'node:crypto';
-import { errorMessage } from '../errors.js';
+import { rm } from 'node:fs/promises';
+import { previewIndex } from '../memory/index-files.js';
 import type { Workspace } from '../memory/workspace.js';
-import type { Snapshot } from './snapshot.js';
+import { notesMessage } from './activity.js';
 import type { ConversationRecord } from './state.js';
 
-/** a native run that started with no turn open while idle: whether the worktree was clean at its start, undefined when that read failed, and the read once it settles. */
-export interface NoTurnRun {
-  clean: Promise<boolean | undefined>;
-  read?: boolean;
+interface Run {
+  workspace: Workspace;
   record: ConversationRecord;
   agent: string;
-  /** the record's `notesRun` when the run's end named it as the notes' owner. */
-  notes?: ConversationRecord['notesRun'];
+  halt: number;
+  start: number;
+  owns: () => boolean;
+  base: Promise<string | undefined>;
 }
 
-interface Host {
-  record(): ConversationRecord | undefined;
-
-  workspace(): Workspace | undefined;
-
-  /** whether a run starting now has the conversation to itself. */
-  idle(): boolean;
-
-  /** whether an operation holds the conversation. */
-  busy(): boolean;
-
-  /** saves the current record while its store is open. */
-  save(): void;
-
-  /** posts a warning while `workspace` is still the conversation's; `save` keeps it in the history. */
-  warn(text: string, workspace: Workspace, save: boolean): void;
-
-  label(agent: string): string;
-}
-
-/** what a finished run's save waits on, besides a turn or operation that settles the notes itself. */
-export interface SaveHolders {
-  outcome: 'completed' | 'unfinished';
-  stopped: boolean;
-  halted: boolean;
-  paused: boolean;
-  compacting: boolean;
-  switching: boolean;
-  snapshot: Pick<Snapshot, 'requests' | 'automatic' | 'pendingModel' | 'phase'>;
-}
-
-/** the first holder that keeps a finished run's notes from saving, worded as a notice gives it. */
-export function saveHold(state: SaveHolders): string | undefined {
-  const { snapshot } = state;
-
-  if (state.outcome !== 'completed')
-    return "the run didn't finish successfully";
-
-  if (state.stopped) return 'a stop was asked during the run';
-
-  if (state.halted) return 'an earlier failure or error is still unresolved';
-
-  if (snapshot.requests.length) return 'a request is waiting for an answer';
-
-  if (snapshot.automatic) return "Witch's automatic work is running";
-
-  if (state.paused) return 'the conversation is paused';
-
-  if (snapshot.pendingModel) return 'a model change is pending';
-
-  if (state.compacting) return 'a compaction is pending';
-
-  if (state.switching) return 'a usage-limit switch is pending';
-
-  if (snapshot.phase !== 'idle')
-    return `the conversation is in its ${snapshot.phase} phase`;
-}
-
-/** tracks runs Claude Code starts on its own, and which one alone wrote the pending notes recovery may accept. */
+/** hands a successful independent run's save to the next writer admitted by the coordinator. save returns the saved run's start number. */
 export class NoTurnRuns {
-  current?: NoTurnRun;
-  /** the record whose unsaved notes a notice already explained, until a run starts from clean memory. */
-  private explained?: ConversationRecord;
+  private running?: Run;
+  private completed?: Run;
+  constructor(
+    private readonly readFailed: (workspace: Workspace, error: unknown) => void,
+  ) {}
 
-  constructor(private readonly host: Host) {}
+  started(
+    record: ConversationRecord,
+    workspace: Workspace,
+    halt: number,
+    owns: () => boolean,
+    start: number,
+  ): void {
+    this.clear();
 
-  /** reads whether the worktree is clean as a native run starts with no turn open, so its end can own every change. */
-  started(): void {
-    this.current = undefined;
-    const record = this.host.record();
-    const workspace = this.host.workspace();
-
-    if (record) this.forget(record);
-
-    if (!this.host.idle() || !record || record.activity || !workspace) return;
-
-    const run: NoTurnRun = {
-      // the notes wait for the next settlement, which recovers them
-      clean: workspace.isClean().catch((error: unknown) => {
-        this.host.warn(errorMessage(error), workspace, false);
+    const base = workspace.status().then(
+      ({ dirty, head }) => (dirty ? undefined : head),
+      (error: unknown) => {
+        this.readFailed(workspace, error);
 
         return undefined;
-      }),
+      },
+    );
+
+    workspace.baseline = base;
+
+    this.running = {
+      workspace,
       record,
       agent: record.agent,
+      halt,
+      start,
+      owns,
+      base,
     };
-
-    void run.clean.then((clean) => (run.read = clean));
-    this.current = run;
   }
 
-  /** takes the run that ended, naming it as the notes' owner when it started from memory read as clean; none while a turn or operation holds the conversation, since that settles the notes itself. */
-  ended(): NoTurnRun | undefined {
-    const run = this.current;
-    this.current = undefined;
+  ended(outcome: 'completed' | 'unfinished', halt: number): void {
+    const run = this.running;
+    this.running = undefined;
 
-    if (run?.read) this.explained = undefined;
+    if (outcome === 'completed' && run?.halt === halt && run.owns())
+      this.completed = run;
+  }
+
+  clear(): void {
+    this.running = undefined;
+    this.completed = undefined;
+  }
+
+  async save(
+    record: ConversationRecord,
+    workspace: Workspace,
+    failed: (error: unknown) => void,
+  ): Promise<number | undefined> {
+    const run = this.completed;
+    this.completed = undefined;
 
     if (
       !run ||
-      run.record !== this.host.record() ||
-      run.record.activity ||
-      this.host.busy()
+      run.record !== record ||
+      run.workspace !== workspace ||
+      !run.owns()
     )
       return;
 
-    if (run.read) {
-      run.record.notesRun = run.notes = { id: randomUUID(), agent: run.agent };
-      this.host.save();
+    const base = await run.base;
+
+    if (!base) return;
+
+    const start = await workspace.status();
+
+    if (start.head !== base || !run.owns()) return;
+
+    if (!start.dirty) return run.start;
+
+    const first = await previewIndex(workspace).catch(() => undefined);
+
+    if (!first) return;
+
+    if (!first.notes) {
+      const current = await workspace.status();
+
+      return current.head === base && !current.dirty && run.owns()
+        ? run.start
+        : undefined;
     }
 
-    return run;
-  }
+    if (first.notes.previous !== base) return;
 
-  /** a held save leaves the run's notes in place; names why once they're there, unless a newer run took them. */
-  held(run: NoTurnRun, reason: string): void {
-    const workspace = this.host.workspace();
+    const { notes, staged } = first;
 
-    if (!run.notes || !workspace) return;
+    const baseTree = (
+      await workspace.memory.git(workspace.root, [
+        'rev-parse',
+        base + '^{tree}',
+      ])
+    ).trim();
 
-    // a failed read leaves the notes to recovery like any other
-    void workspace.isDirty().then(
-      (dirty) => {
-        if (!dirty || run.record.notesRun !== run.notes) return;
+    if (staged !== baseTree && staged !== notes.tree) return;
 
-        this.explained = run.record;
-        this.explain(run, reason, workspace);
-      },
-      () => {},
-    );
-  }
+    const current = await previewIndex(workspace).catch(() => undefined);
 
-  /** a save that found memory unsaved at the run's start names that, unless a notice already explained those notes; a failed read reported itself. */
-  dirtyStart(run: NoTurnRun): void {
-    const workspace = this.host.workspace();
+    if (
+      current?.notes?.previous !== base ||
+      current?.notes.tree !== notes.tree ||
+      current.staged !== staged ||
+      !run.owns()
+    )
+      return;
 
-    if (run.read === false && workspace && this.explained !== run.record)
-      this.explain(
-        run,
-        'memory already had unsaved changes when the run started',
-        workspace,
+    // capture stages into a private index that replaces the live one only after HEAD moves
+    const captured = await workspace.capture(run.owns).catch(() => undefined);
+
+    if (captured?.previous !== base || captured.tree !== notes.tree) {
+      if (captured?.index) await rm(captured.index.path, { force: true });
+
+      return;
+    }
+
+    const written = await workspace
+      .commitCaptured(
+        captured,
+        notesMessage(record, run.agent, randomUUID()),
+        run.owns,
+      )
+      .then(
+        () => true,
+        (error: unknown) => {
+          failed(error);
+
+          return;
+        },
       );
-  }
 
-  /** a refused save names why when it left notes behind. */
-  async refused(run: NoTurnRun, reason: string): Promise<void> {
-    const workspace = this.host.workspace();
-
-    if (workspace && (await workspace.isDirty()))
-      this.explain(run, reason, workspace);
-  }
-
-  private explain(run: NoTurnRun, reason: string, workspace: Workspace): void {
-    if (run.record !== this.host.record()) return;
-
-    this.host.warn(
-      `${this.host.label(run.agent)}'s notes from its own run wait for recovery: ${reason}.`,
-      workspace,
-      true,
-    );
-  }
-
-  /** a native start means pending notes may no longer be one run's alone, so recovery stops naming that run. */
-  forget(record: ConversationRecord): void {
-    if (!record.notesRun) return;
-
-    delete record.notesRun;
-
-    if (record === this.host.record()) this.host.save();
+    return written && (await workspace.revision()) !== base
+      ? run.start
+      : undefined;
   }
 }

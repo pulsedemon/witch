@@ -337,17 +337,16 @@ test('an activation failure keeps its error and restores the source, noting a fa
   }
 });
 
-test('a summary that leaves memory pending, or is interrupted, keeps the source', async () => {
-  for (const [result, activity] of [
-    [{ status: 'failed', text: '', error: 'weekly limit' }, true],
-    [{ status: 'interrupted', text: '' }, false],
-  ] as const) {
-    const { host, conversation, events } = stubHost(result, activity);
-    await assert.rejects(handoff(host, selection));
-    assert.equal(conversation.agent, 'claude');
-    assert.equal(conversation.handoff, undefined);
-    assert.ok(!events.includes('activated'));
-  }
+test('an interrupted summary keeps the source', async () => {
+  const { host, conversation, events } = stubHost({
+    status: 'interrupted',
+    text: '',
+  });
+
+  await assert.rejects(handoff(host, selection));
+  assert.equal(conversation.agent, 'claude');
+  assert.equal(conversation.handoff, undefined);
+  assert.ok(!events.includes('activated'));
 });
 
 test('transcript context keeps the newest rows, tool titles and paths with their state, and skips an unread prompt', () => {

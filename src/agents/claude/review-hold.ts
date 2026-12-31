@@ -247,51 +247,6 @@ export function reviewHold(
   };
 }
 
-/**
- * refuses one call of the main agent for each preview of a pending memory recovery, with what to do meanwhile: a run
- * Claude Code starts on its own reads no prompt of Witch's, and a refusal is the answer it can't miss. a preview
- * rebuilt unchanged keeps its key and is not told again.
- */
-function recoveryTold(
-  guard: HookCallback | undefined,
-  pending: NonNullable<SessionOptions['memoryRecovery']>,
-): HookCallback {
-  let told: object | undefined;
-
-  return async (input, id, options) => {
-    const answer = (await guard?.(input, id, options)) ?? {};
-    const waiting = pending();
-
-    if (
-      input.agent_id !== undefined ||
-      options.signal.aborted ||
-      !waiting ||
-      waiting.key === told
-    )
-      return answer;
-
-    told = waiting.key;
-
-    const inner =
-      'hookSpecificOutput' in answer &&
-      answer.hookSpecificOutput?.hookEventName === 'PreToolUse'
-        ? answer.hookSpecificOutput
-        : undefined;
-
-    return {
-      hookSpecificOutput: {
-        ...inner,
-        hookEventName: 'PreToolUse',
-        permissionDecision: 'deny',
-        permissionDecisionReason:
-          inner?.permissionDecision === 'deny'
-            ? `${inner.permissionDecisionReason}\n\n${waiting.notice}`
-            : `${waiting.notice} Witch refused this call once to tell you. Repeat it if it still applies.`,
-      },
-    };
-  };
-}
-
 /** memory settlement, checkout access and the review hold are checked before spending a memory warning. */
 export function toolGuards(
   options: Pick<
@@ -299,7 +254,6 @@ export function toolGuards(
     | 'reviewHold'
     | 'checkoutReady'
     | 'memorySettling'
-    | 'memoryRecovery'
     | 'memoryDirectories'
     | 'commandPrefixes'
     | 'cwd'
@@ -322,11 +276,7 @@ export function toolGuards(
       planReviewPrefix(options.commandPrefixes?.familiar, options.cwd),
     );
 
-  const inner = hold?.tool ?? warnings;
-
-  const guard = options.memoryRecovery
-    ? recoveryTold(inner, options.memoryRecovery)
-    : inner;
+  const guard = hold?.tool ?? warnings;
 
   return {
     PreToolUse: [...first, ...(guard ? [{ hooks: [guard] }] : [])],

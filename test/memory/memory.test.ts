@@ -5,6 +5,7 @@ import {
   chmod,
   mkdir,
   readdir,
+  readlink,
   readFile,
   realpath,
   rename,
@@ -15,16 +16,26 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, join, relative } from 'node:path';
 import { test } from 'vitest';
 import { promisify } from 'node:util';
 import { settleMemory } from '../../src/core/memory-settlement.js';
+import { pendingMemoryArchives } from '../../src/memory/recovery-archive.js';
+import type { Workspace } from '../../src/memory/workspace.js';
 import { Memory } from '../../src/memory/memory.js';
 import { branchOf, main } from '../../src/memory/names.js';
 import { hookedGit, passThrough, identity } from '../fixtures/git.js';
 import { fixture, git, repository, save } from '../fixtures/memory.js';
 import type { GitHook } from '../fixtures/git.js';
 import { scratch } from '../fixtures/scratch.js';
+
+async function archivedWorktree(workspace: Workspace) {
+  const [id, ...rest] = await pendingMemoryArchives(workspace);
+  assert.ok(id);
+  assert.deepEqual(rest, []);
+
+  return join(workspace.root, '..', 'memory-recovery', id, 'worktree');
+}
 
 const execute = promisify(execFile);
 
@@ -83,6 +94,16 @@ test('memory works under user Git configuration with no identity, an empty templ
   await mkdir(template);
   const module = new URL('../../src/memory/memory.ts', import.meta.url).href;
 
+  const settlement = new URL(
+    '../../src/core/memory-settlement.ts',
+    import.meta.url,
+  ).href;
+
+  const recovery = new URL(
+    '../../src/memory/recovery-archive.ts',
+    import.meta.url,
+  ).href;
+
   const { stdout } = await execute(
     process.execPath,
     [
@@ -91,8 +112,10 @@ test('memory works under user Git configuration with no identity, an empty templ
       '--input-type=module',
       '-e',
       `import { Memory } from ${JSON.stringify(module)};
+       import { settleMemory } from ${JSON.stringify(settlement)};
        import { mkdir, rename, writeFile } from 'node:fs/promises';
        import { join } from 'node:path';
+       import { pendingMemoryArchives } from ${JSON.stringify(recovery)};
        const root = ${JSON.stringify(root)};
        const memory = new Memory(join(root, 'memory.git'));
        await memory.initialize();
@@ -118,13 +141,13 @@ test('memory works under user Git configuration with no identity, an empty templ
        await mine.commit('my preference');
        const conflict = await mine.publish();
        if (conflict === 'published') throw new Error('expected a conflict');
-       await mine.resolveConflict('keep', conflict.identity);
-       await mine.publish();
+       await settleMemory(mine);
        console.log(await memory.read('refs/heads/main', 'global/preference.md'));
+       const [archive] = await pendingMemoryArchives(mine);
+       console.log(await memory.read('refs/heads/witch-archive/' + archive, 'global/preference.md'));
        await rename(join(mine.root, 'global/mine.md'), join(mine.root, 'global/renamed.md'));
        await mine.commit('rename mine');
        await note(mine, 'global/renamed.md', 'Renamed.');
-       await mine.diff();
        await mine.commit('edit renamed');
        await mine.publish();
        const history = await memory.history('refs/heads/main', 'global/renamed.md');
@@ -157,6 +180,7 @@ test('memory works under user Git configuration with no identity, an empty templ
   );
 
   assert.deepEqual(stdout.trim().split('\n'), [
+    'Their preference.',
     'New preference.',
     'edit renamed, rename mine',
   ]);
@@ -165,7 +189,7 @@ test('memory works under user Git configuration with no identity, an empty templ
     join(root, 'memory.git'),
     'log',
     '--format=%an <%ae> | %cn <%ce>',
-    main,
+    '--all',
   );
 
   const identities = log.trim().split('\n');
@@ -175,19 +199,16 @@ test('memory works under user Git configuration with no identity, an empty templ
     assert.equal(identity, 'Witch <witch@localhost> | Witch <witch@localhost>');
 });
 
-test('pending notes show in the recovery diff, block the next turn and stay out of accepted snapshots', async () => {
+test('pending notes stay out of accepted snapshots', async () => {
   const { memory, open, project, begin } = await fixture();
   const { workspace, scope } = await open('a');
   await writeFile(join(scope.project, 'MEMORY.md'), 'Accepted project fact.');
   await workspace.commit('seed');
+  await workspace.publish();
   await writeFile(join(scope.project, 'MEMORY.md'), 'Unfinished project fact.');
   await writeFile(join(scope.project, 'pending.md'), 'Unfinished new note.');
   assert.equal(await workspace.isDirty(), true);
-  const diff = await workspace.diff();
-  assert.match(diff, /^--- projects\/[^/\n]+\/MEMORY\.md$/m);
-  assert.match(diff, /^\+Unfinished project fact\.$/m);
-  assert.match(diff, /pending\.md\nUnfinished new note\./);
-  await assert.rejects(begin(workspace, project), /Resolve pending memory/);
+  await assert.rejects(begin(workspace, project), /unpublished edits/);
 
   const snapshot = await memory.snapshot(
     await workspace.revision(),
@@ -197,7 +218,33 @@ test('pending notes show in the recovery diff, block the next turn and stay out 
 
   assert.match(snapshot, /Accepted project fact/);
   assert.doesNotMatch(snapshot, /Unfinished/);
-  await workspace.discardPending();
+  await settleMemory(workspace);
+  const archive = await archivedWorktree(workspace);
+
+  assert.equal(
+    await readFile(
+      join(archive, relative(workspace.root, scope.project), 'MEMORY.md'),
+      'utf8',
+    ),
+    'Unfinished project fact.',
+  );
+
+  assert.equal(
+    await readFile(
+      join(archive, relative(workspace.root, scope.project), 'pending.md'),
+      'utf8',
+    ),
+    'Unfinished new note.',
+  );
+
+  assert.equal(
+    await memory.read(
+      main,
+      relative(workspace.root, join(scope.project, 'MEMORY.md')),
+    ),
+    'Accepted project fact.',
+  );
+
   assert.equal(await workspace.isDirty(), false);
 
   assert.equal(
@@ -208,7 +255,7 @@ test('pending notes show in the recovery diff, block the next turn and stay out 
   await assert.rejects(readFile(join(scope.project, 'pending.md')));
 });
 
-test('a .gitignore inside memory hides no note from the recovery diff, discard, publishing or the symlink check', async () => {
+test('a .gitignore inside memory hides no note from archival, publishing or the symlink check', async () => {
   const { memory, open } = await fixture();
   const { workspace, scope } = await open('a');
   const ignore = join(workspace.root, '.gitignore');
@@ -216,8 +263,16 @@ test('a .gitignore inside memory hides no note from the recovery diff, discard, 
   await writeFile(ignore, '*\n');
   await writeFile(hidden, 'Hidden fact.');
   assert.equal(await workspace.isDirty(), true);
-  assert.match(await workspace.diff(), /hidden\.md\nHidden fact\./);
-  await workspace.discardPending();
+  await settleMemory(workspace);
+  const archive = await archivedWorktree(workspace);
+
+  assert.equal(
+    await readFile(join(archive, 'global/hidden.md'), 'utf8'),
+    'Hidden fact.',
+  );
+
+  assert.equal(await readFile(join(archive, '.gitignore'), 'utf8'), '*\n');
+  await assert.rejects(memory.read(main, 'global/hidden.md'));
   assert.equal(await workspace.isDirty(), false);
   await assert.rejects(readFile(hidden));
   await writeFile(ignore, '*\n');
@@ -737,6 +792,43 @@ test('restore recreates a deleted directory, produces a new accepted revision, a
   );
 });
 
+test('a vetoed capture leaves the staged version of a note in the index', async () => {
+  const { memory, open, project } = await fixture();
+  const { workspace, scope } = await open('a');
+  const paths = await memory.scopePaths(project);
+  const path = join(scope.project, 'MEMORY.md');
+  const note = `${paths.project}/MEMORY.md`;
+  await writeFile(path, 'Use value A.');
+  await memory.git(workspace.root, ['add', note]);
+  await writeFile(path, 'Use value B.');
+  let calls = 0;
+  assert.equal(await workspace.capture(() => ++calls < 2), undefined);
+
+  assert.equal(
+    (await memory.git(workspace.root, ['show', `:${note}`])).trim(),
+    'Use value A.',
+  );
+});
+
+test('restore leaves the file uncommitted once another writer takes over', async () => {
+  const { memory, open, project } = await fixture();
+  const { workspace, scope } = await open('a');
+  const paths = await memory.scopePaths(project);
+  const path = join(scope.project, 'MEMORY.md');
+  const note = `${paths.project}/MEMORY.md`;
+  await writeFile(path, 'Use value A.');
+  await workspace.commit('first preference');
+  const first = await workspace.revision();
+  await writeFile(path, 'Use value B.');
+  await workspace.commit('second preference');
+  const second = await workspace.revision();
+  let calls = 0;
+  assert.equal(await workspace.restore(note, first, () => ++calls < 3), false);
+  assert.equal(await workspace.revision(), second);
+  assert.equal(await readFile(path, 'utf8'), 'Use value A.');
+  assert.equal(await workspace.restore(note, first, () => false), false);
+});
+
 test('restore preserves note bytes in the working file and new commit', async () => {
   const { open } = await fixture();
   const { workspace } = await open('a');
@@ -836,7 +928,8 @@ for (const failure of ['refused', 'move'] as const)
     let accepted = true;
 
     hook.current = async (command, run) => {
-      if (command[0] === 'reset') throw new Error('reset failed');
+      if (command[0] === 'update-ref' && command[1] === 'HEAD')
+        throw new Error('HEAD update failed');
 
       const result = await run();
 
@@ -849,14 +942,24 @@ for (const failure of ['refused', 'move'] as const)
 
     const committing = workspace.commit('save', () => accepted);
 
-    if (failure === 'move') await assert.rejects(committing, /reset failed/);
+    if (failure === 'move')
+      await assert.rejects(committing, /HEAD update failed/);
     else await committing;
 
     hook.current = passThrough;
     assert.equal(await workspace.revision(), before);
-    const { recovery } = await settleMemory(workspace);
-    assert.ok(recovery?.kind === 'pending');
-    assert.match(recovery.diff, /Pending\./);
+    await settleMemory(workspace);
+
+    assert.equal(
+      await readFile(
+        join(await archivedWorktree(workspace), 'global/pending.md'),
+        'utf8',
+      ),
+      'Pending.',
+    );
+
+    assert.equal(await workspace.isDirty(), false);
+    assert.equal(await workspace.refusalBase(), undefined);
     assert.equal(await memory.resolve(main), before);
   });
 
@@ -916,27 +1019,30 @@ test('commit, restore, note preparation and the note list refuse symlinked desti
   }
 });
 
-test('pending symlinks cannot be accepted or read through a recovery preview', async () => {
+test('pending symlinks are archived intact', async () => {
   const { open, root } = await fixture();
   const { workspace, scope } = await open('a');
   const before = await workspace.revision();
   const target = join(root, 'private.txt');
   await writeFile(target, 'External private content.');
 
-  // the preview must not repeat a link carried in the name
-  await symlink(
-    target,
-    join(scope.project, '\u001b]8;;..:1\u0007reference\u001b]8;;\u0007.md'),
+  const path = join(
+    scope.project,
+    '\u001b]8;;..:1\u0007reference\u001b]8;;\u0007.md',
   );
 
+  await symlink(target, path);
   await assert.rejects(workspace.commit('accept link'), /regular file/);
   assert.equal(await workspace.revision(), before);
-  const diff = await workspace.diff();
-  assert.match(diff, /New file: .*reference/);
-  assert.match(diff, /regular file: .*reference/);
-  assert.ok(!diff.includes('\u001b'));
-  assert.doesNotMatch(diff, /External private content/);
-  await workspace.discardPending();
+  await settleMemory(workspace);
+
+  assert.equal(
+    await readlink(
+      join(await archivedWorktree(workspace), relative(workspace.root, path)),
+    ),
+    target,
+  );
+
   assert.equal(await workspace.isDirty(), false);
   assert.equal(await readFile(target, 'utf8'), 'External private content.');
 });
@@ -1085,14 +1191,22 @@ test('status gives no counts while the branch has another upstream', async () =>
   assert.deepEqual({ ahead, behind }, { ahead: undefined, behind: undefined });
 });
 
-test('discarding works when notes are named main and HEAD', async () => {
+test('archival preserves notes named main and HEAD', async () => {
   const { memory, open } = await fixture();
   const { workspace } = await open('a');
   await save(workspace, { main: 'A note named main.', HEAD: 'And HEAD.' });
   await writeFile(join(workspace.root, 'HEAD'), 'Pending.');
-  await workspace.discardPending();
+  await settleMemory(workspace);
+  const archive = await archivedWorktree(workspace);
+  assert.equal(await readFile(join(archive, 'HEAD'), 'utf8'), 'Pending.');
+
+  assert.equal(
+    await readFile(join(archive, 'main'), 'utf8'),
+    'A note named main.',
+  );
+
+  assert.equal(await memory.read(main, 'HEAD'), 'And HEAD.');
   assert.equal(await workspace.isDirty(), false);
-  await workspace.resolveConflict('discard', await memory.resolve(main));
   assert.equal(await workspace.revision(), await memory.resolve(main));
 });
 

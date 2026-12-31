@@ -244,7 +244,6 @@ export function fake(snapshot: Partial<Snapshot>, files: string[] = []) {
     },
     interrupt: record('interrupt'),
     respond: record('respond'),
-    recoverMemory: record('recoverMemory'),
     newConversation: record('newConversation'),
     selectConversation: record('selectConversation'),
     refreshModels: async () => {

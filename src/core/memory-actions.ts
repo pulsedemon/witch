@@ -1,13 +1,8 @@
 import { aborted } from '../errors.js';
-import { replaceIndex } from '../memory/index-files.js';
 import { main } from '../memory/names.js';
 import type { Memory, MemoryScope } from '../memory/memory.js';
 import type { Workspace } from '../memory/workspace.js';
 import type { editInVSCode } from './editor.js';
-import { capturePending, pendingNotes } from './memory-settlement.js';
-import { memoryAttribution } from './prompts.js';
-import type { Recovery } from './snapshot.js';
-import type { ConversationRecord } from './state.js';
 
 /** the revision one memory UI action reads, resolved once so a publish mid-action can't move it. */
 export interface MemoryView {
@@ -25,94 +20,23 @@ export async function memoryView(
   const revision = await memory.resolve(main);
   const scope = await memory.scopePaths(cwd);
 
-  // an idle worktree stays where its last turn left it, behind anything published since
+  // an idle worktree stays where its last turn left it, behind anything published since, and a dirty one shows draft bytes
   const linked =
-    (await workspace.exists()) && (await workspace.revision()) === revision;
+    (await workspace.isClean()) && (await workspace.revision()) === revision;
 
   return { revision, scope, ...(linked ? { root: workspace.root } : {}) };
 }
 
-/** stale decisions leave recovery to refresh the preview. only a completed discard invalidates memory delivery. */
-export async function recoverMemory(
-  workspace: Workspace,
-  conversation: ConversationRecord,
-  recovery: Recovery,
-  decision: 'accept' | 'discard' | 'keep',
-): Promise<void> {
-  if (recovery.kind === 'conflict') {
-    if (decision === 'accept')
-      throw new Error('Keep your memory changes or discard them.');
-
-    if (
-      !recovery.identity ||
-      !(await workspace.resolveConflict(decision, recovery.identity))
-    )
-      return;
-  } else {
-    if (decision === 'accept') {
-      const activity =
-        conversation.activity?.kind === 'refusal'
-          ? undefined
-          : conversation.activity;
-
-      const run = activity ? undefined : conversation.notesRun;
-      const owns = () => !run || conversation.notesRun === run;
-
-      const message = (origin?: { agent: string; id: string }) => {
-        const actor =
-          conversation.activity?.kind === 'memory-edit'
-            ? 'manual'
-            : (origin?.agent ?? 'manual');
-
-        return `chore(memory): recover ${actor} changes\n\n${memoryAttribution(origin ? conversation.id : 'manual', origin?.id ?? 'manual')}`;
-      };
-
-      const { notes, staged, identity } = await capturePending(workspace);
-
-      if (!notes || identity !== recovery.identity) return;
-
-      const refusal =
-        notes.tree === run?.refusalTree &&
-        conversation.activity?.baseRevision === notes.previous &&
-        !(await workspace.refusalBase());
-
-      if (!owns() || !(await replaceIndex(workspace, staged, notes.tree)))
-        return;
-
-      await workspace.commitCaptured(
-        notes,
-        message(
-          run?.refusalTree !== undefined && !refusal
-            ? undefined
-            : (activity ?? run),
-        ),
-        owns,
-        refusal,
-      );
-    } else if (decision === 'discard') {
-      if ((await pendingNotes(workspace))?.identity !== recovery.identity)
-        return;
-
-      await workspace.discardPending();
-    } else throw new Error('Accept these memory changes or discard them.');
-
-    delete conversation.activity;
-    delete conversation.notesRun;
-  }
-
-  if (decision === 'discard')
-    for (const reference of Object.values(conversation.sessions))
-      delete reference.deliveredRevision;
-}
-
-/** false when an interrupt lands before the editor opens or closes it while open, either way leaving the edit uncommitted. */
+/** leaves the edit for settlement if it is interrupted or another writer takes over. */
 export async function editNote(
   workspace: Workspace,
   note: string,
   editFile: typeof editInVSCode,
   signal: AbortSignal,
+  ownsWrites: () => boolean,
 ): Promise<boolean> {
-  const file = await workspace.prepareNote(note);
+  const accept = () => !signal.aborted && ownsWrites();
+  const file = await workspace.prepareNote(note, accept);
 
   try {
     await editFile(file, signal);
@@ -120,9 +44,7 @@ export async function editNote(
     if (!signal.aborted || !aborted(error)) throw error;
   }
 
-  if (signal.aborted) return false;
+  await workspace.commit('chore(memory): save edited notes', accept);
 
-  await workspace.commit('chore(memory): save edited notes');
-
-  return true;
+  return accept();
 }

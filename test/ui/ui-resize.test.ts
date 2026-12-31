@@ -246,7 +246,6 @@ for (const [columns, rows] of [
 
 for (const [mode, expected] of [
   ['approval', 'reading 28'],
-  ['recovery', 'reading 33'],
   ['diff', 'reading 27'],
 ] as const) {
   test(`${mode} preserves its source line across width changes`, async () => {
@@ -275,21 +274,7 @@ for (const [mode, expected] of [
       ];
     }
 
-    const { app, calls } = fake(
-      mode === 'recovery'
-        ? {
-            phase: 'recovery',
-            recovery: {
-              kind: 'pending',
-              identity: 'shown',
-              paths: [],
-              root: '/m',
-              diff: detail,
-            },
-          }
-        : { requests: [request] },
-    );
-
+    const { app, calls } = fake({ requests: [request] });
     const ui = show(createElement(App, { coordinator: app, onExit() {} }));
     const first = () => ui.text().match(/reading \d+/)?.[0];
 

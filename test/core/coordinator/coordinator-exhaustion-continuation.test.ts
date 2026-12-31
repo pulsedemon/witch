@@ -75,11 +75,12 @@ test.each(['failed', 'completed'] as const)(
       await coordinator.send('Start');
       assert.ok(recoveredBeforeReturn);
 
-      if (status === 'completed') {
-        assert.equal(coordinator.snapshot.phase, 'recovery');
-        assert.match(coordinator.snapshot.recovery!.diff, /Destination note/);
-        await coordinator.recoverMemory('accept');
-      }
+      if (status === 'completed')
+        assert.ok(
+          coordinator.snapshot.items.some(({ text }) =>
+            text.includes('Using accepted memory.'),
+          ),
+        );
 
       assert.equal(coordinator.snapshot.phase, 'idle');
       assert.equal(coordinator.snapshot.conversation?.agent, 'claude');

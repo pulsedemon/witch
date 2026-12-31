@@ -1,8 +1,7 @@
 import type { ReviewHold, TurnResult } from '../../agents/types.js';
 import { errorMessage } from '../../errors.js';
-import type { Workspace } from '../../memory/workspace.js';
-import { settleMemory } from '../memory-settlement.js';
 import type { SessionLink } from '../session-link.js';
+import { MemoryPublicationError } from '../memory-settlement.js';
 import type { Snapshot } from '../snapshot.js';
 import type { ConversationRecord } from '../state.js';
 import type { TurnRunner } from '../turn-runner.js';
@@ -13,8 +12,6 @@ import type { Reviewers } from './reviewers.js';
 
 export interface ReviewTurnsHost {
   conversation(): ConversationRecord;
-
-  workspace(): Workspace;
 
   cancelled(): boolean;
 
@@ -56,7 +53,7 @@ export class ReviewTurns {
   constructor(
     private readonly host: ReviewTurnsHost,
     private readonly turns: Pick<TurnRunner, 'run'>,
-    private readonly link: Pick<SessionLink, 'settlement'>,
+    private readonly link: Pick<SessionLink, 'settlement' | 'settleNotes'>,
     private readonly prompts: {
       /** whether delivery could start a prompt turn now. */
       ready(): boolean;
@@ -178,9 +175,6 @@ export class ReviewTurns {
     window: Window,
     turn: { dispatched: boolean },
   ): Promise<boolean> {
-    // a native run's notes wait for the review's own settlement, and a turn's memory setup refuses them
-    if (await this.host.workspace().isDirty()) return false;
-
     if (!this.open(window) || !this.prompts.ready()) return false;
 
     turn.dispatched = true;
@@ -261,30 +255,24 @@ export class ReviewTurns {
             ? 'a failure or error is unresolved'
             : undefined;
 
-    const before = stopped() ?? (host.conversation().activity && unsaved);
+    const before = stopped();
 
     if (before) return before;
 
-    const settled = await this.link.settlement.run((beside) =>
-      settleMemory(host.workspace(), beside),
-    );
+    try {
+      const settled = await this.link.settlement.run(async (beside) => {
+        await this.link.settleNotes(beside);
 
-    if (settled?.failure)
-      host.notice(`Memory publication failed: ${settled.failure}`);
+        return !beside;
+      });
 
-    // a stop or error during memory settlement also ends the review.
-    const after = stopped();
+      return stopped() ?? (settled ? undefined : unsaved);
+    } catch (error) {
+      if (!(error instanceof MemoryPublicationError)) throw error;
 
-    if (after) return after;
+      host.notice(`Memory publication failed: ${errorMessage(error)}`);
 
-    // settlement is off outside a close only when the native session's shutdown is unconfirmed
-    if (!settled) return 'a failure or error is unresolved';
-
-    if (settled.failure) return 'memory publication failed';
-
-    if (settled.recovery)
-      return settled.recovery.kind === 'conflict'
-        ? "memory notes conflict with another conversation's"
-        : unsaved;
+      return stopped() ?? 'memory publication failed';
+    }
   }
 }

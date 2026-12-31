@@ -18,7 +18,7 @@ import type { DOMElement, ElementMetrics } from 'ink';
 import stringWidth from 'string-width';
 import type { UserRequest } from '../agents/types.js';
 import type { Coordinator } from '../core/coordinator.js';
-import type { Snapshot } from '../core/snapshot.js';
+import { holdsForNativeRun, type Snapshot } from '../core/snapshot.js';
 import type { JobWatch } from '../core/jobs/jobs.js';
 import type { BuildWatch } from '../core/repository/build-watch.js';
 import type { RepositoryWatch } from '../core/repository/repository.js';
@@ -44,17 +44,11 @@ import { Preview } from './Preview.js';
 import type { PreviewHandle } from './Preview.js';
 import { usePreview } from './usePreview.js';
 import { previewLayout } from './preview-layout.js';
-import { Recovery, useDiscardPrompt } from './Recovery.js';
-import { pageStart } from './scroll-page-layout.js';
-import {
-  canExpandDiff,
-  diffExpansionHint,
-  diffCopyRows,
-} from './transcript/diff.js';
+import { canExpandDiff, diffExpansionHint } from './transcript/diff.js';
 import type { Graphics } from './transcript/images.js';
 import { TranscriptLayout } from './transcript/transcript-layout.js';
 import type { ScrollAnchor } from './transcript/transcript-layout.js';
-import { linkify, oneLine, plain } from './links.js';
+import { oneLine } from './links.js';
 import { useLiveState } from './useLiveState.js';
 import { useDrafts } from './input/useDrafts.js';
 import { usePromptHistory } from './input/usePromptHistory.js';
@@ -90,7 +84,6 @@ import { useToolFocus } from './transcript/useToolFocus.js';
 import { useExitConfirm } from './useExitConfirm.js';
 import { useFlash } from './useFlash.js';
 import { accent, colors, potion } from './theme.js';
-import { wrapSourceLines } from './wrap.js';
 
 const unwatched = () => () => {};
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
@@ -134,12 +127,6 @@ function queueMerges(
     safeQueueMerge(snapshot.queue, draft, snapshot.skills)
   );
 }
-
-/** the request the view draws: the head, or over recovery the head a native run asked, else the first no Witch turn owns. */
-const drawnRequest = ({ phase, nativeRunning, requests }: Snapshot) =>
-  phase !== 'recovery' || nativeRunning
-    ? requests[0]
-    : requests.find(({ replayed }) => replayed);
 
 function sameRequest(request: UserRequest, current?: UserRequest) {
   return request.instance
@@ -302,16 +289,8 @@ export function App({
     toEnd: () => setTop(null),
   });
 
-  const {
-    view,
-    viewRef,
-    leaving,
-    leavingRef,
-    batches,
-    dismissPicker,
-    pageScroll,
-    setPageScroll,
-  } = commandViews;
+  const { view, viewRef, leaving, leavingRef, batches, dismissPicker } =
+    commandViews;
 
   const toolFocus = useToolFocus(state.conversation?.id);
   const exit = useExitConfirm(onExit);
@@ -414,14 +393,8 @@ export function App({
       ? diffExpansionHint(toolFocus.fullDiffs.has(selectedTool.id))
       : undefined;
 
-  const recovering = state.phase === 'recovery';
-
-  const requestHidden = recovering
-    ? !drawnRequest(state)
-    : coversRequest(view, state);
-
-  const request = requestHidden ? undefined : drawnRequest(state);
-  const chat = view.kind === 'chat' && !request && !recovering;
+  const request = coversRequest(view, state) ? undefined : state.requests[0];
+  const chat = view.kind === 'chat' && !request;
   const toolHint = toolFocus.focused ? toolHintLines(bodyWidth, diffHint) : [];
 
   useFrame(() => {
@@ -630,8 +603,7 @@ export function App({
   const chatShown = () =>
     currentConversation() &&
     viewRef.current.kind === 'chat' &&
-    (viewRef.current.coversRequest || !coordinator.snapshot.requests.length) &&
-    coordinator.snapshot.phase !== 'recovery';
+    (viewRef.current.coversRequest || !coordinator.snapshot.requests.length);
 
   const onNewMessages = ({ column, row }: Cell) => {
     const drawn = drawnNewMessages.current;
@@ -898,62 +870,6 @@ export function App({
 
   // rechecked on every snapshot, since a hold can start and end between renders, and on every edit
   useEffect(giveBack, [state, draft]);
-  const recovery = recovering ? state.recovery : undefined;
-  const [submitted, setSubmitted] = useState<typeof recovery>();
-
-  const [confirming, confirmingRef, setConfirming] = useLiveState<
-    { recovery: NonNullable<typeof recovery> } | undefined
-  >(undefined);
-
-  const confirmDiscard = !!recovery && confirming?.recovery === recovery;
-  const changed = !!submitted && submitted !== recovery;
-  const ready = useRef(false);
-
-  useEffect(() => {
-    if (state.phase === 'recovery') setPageScroll(pageStart);
-  }, [state.phase]);
-
-  useLayoutEffect(() => {
-    if (!recovery) {
-      if (state.phase !== 'editing') setSubmitted(undefined);
-
-      return;
-    }
-
-    ready.current = false;
-
-    const timer = setTimeout(() => {
-      ready.current = true;
-    }, 500);
-
-    return () => clearTimeout(timer);
-  }, [recovery, state.phase]);
-
-  const conflict = recovery?.kind === 'conflict';
-  const waiting = !!recovery && !!state.nativeRunning;
-
-  const confirmation = useDiscardPrompt(
-    confirmDiscard && !waiting && !request ? confirming : undefined,
-    size,
-    bodyWidth,
-    bodyHeight,
-  );
-
-  const pageLines = useMemo(() => {
-    const root = recovery?.root ?? cwd;
-
-    const explanation = conflict
-      ? `${recovery.paths.length ? `Conflicting paths:\n${recovery.paths.map(plain).join('\n')}` : 'This conflict has no single path.'}\n\nCommit that could not be published:`
-      : '';
-
-    const diff = diffCopyRows(
-      wrapSourceLines(linkify(recovery?.diff ?? '', root), bodyWidth),
-    );
-
-    return explanation
-      ? [...wrapSourceLines(linkify(explanation, root), bodyWidth), ...diff]
-      : diff;
-  }, [recovery, conflict, cwd, bodyWidth]);
 
   usePointer((pointer, cell, presses) => {
     if (pointer === 'press')
@@ -979,6 +895,12 @@ export function App({
     if (tool) toolFocus.toggle(tool, transcript.members(tool.id));
   });
 
+  /** a prompt Witch still owns while a self-started run works, which Escape takes back without stopping the run. */
+  const queuedBehindRun = () =>
+    coordinator.snapshot.queue.length > 0 &&
+    !!coordinator.snapshot.queueOwned &&
+    holdsForNativeRun(coordinator.snapshot);
+
   const stopTurn = () => {
     run(coordinator.interrupt());
     batches.cancel();
@@ -1003,10 +925,10 @@ export function App({
       if (request) {
         if (!currentConversation()) return;
 
-        const first = drawnRequest(live);
+        const first = live.requests[0];
 
         if (first && sameRequest(request, first)) {
-          if (live.phase === 'recovery' || first.replayed)
+          if (first.replayed)
             run(
               coordinator.respond(first.id, {
                 decision:
@@ -1017,8 +939,6 @@ export function App({
             );
           else stopTurn();
         } else if (
-          !recovering &&
-          live.phase !== 'recovery' &&
           !request.replayed &&
           (agentWorking(live.phase) || live.nativeRunning)
         )
@@ -1027,14 +947,12 @@ export function App({
         return;
       }
 
-      if (recovering && drawnRequest(live)) return;
-
-      if (recovering) onExit();
-      else if (
+      if (
         busy ||
         state.requests.length ||
         batches.pending ||
-        coordinator.snapshot.waitingForUsage
+        coordinator.snapshot.waitingForUsage ||
+        queuedBehindRun()
       ) {
         stopTurn();
       } else if (
@@ -1052,78 +970,7 @@ export function App({
     if (selection.key(input, key)) return;
 
     if (request) {
-      if (!recovering && key.ctrl && input === 'p')
-        run(commandViews.showCommands(true));
-
-      return;
-    }
-
-    const modified = key.ctrl || key.meta || key.super;
-
-    if (state.phase === 'recovery') {
-      if (drawnRequest(coordinator.snapshot)) return;
-
-      if (
-        key.escape &&
-        !modified &&
-        (state.pendingModel ||
-          coordinator.switchAwaitingRecovery ||
-          coordinator.reviewFollowUpActive)
-      ) {
-        run(coordinator.interrupt());
-        batches.cancel();
-
-        return;
-      }
-
-      if (
-        !recovery ||
-        key.eventType === 'repeat' ||
-        modified ||
-        coordinator.snapshot.recovery !== recovery ||
-        coordinator.snapshot.nativeRunning
-      )
-        return;
-
-      if (!ready.current) return;
-
-      // plain terminals cannot distinguish a delayed repeat from a fresh press
-      if (changed) {
-        if (key.return) setSubmitted(undefined);
-
-        return;
-      }
-
-      // a cancel and a new discard can arrive in one read before Ink redraws.
-      const pending = confirmingRef.current;
-      const confirmingDiscard = pending?.recovery === recovery;
-
-      if (confirmingDiscard) {
-        if (key.escape || input === 'n') setConfirming(undefined);
-
-        if (input !== 'y' || !confirmation?.accepts(pending)) return;
-      } else if (input === 'd' && recovery.confirmDiscard) {
-        setConfirming({ recovery });
-
-        return;
-      }
-
-      const decision =
-        confirmingDiscard || input === 'd'
-          ? 'discard'
-          : input === 'a' &&
-              recovery.kind === 'pending' &&
-              !recovery.discardOnly
-            ? 'accept'
-            : input === 'k' && recovery.kind === 'conflict'
-              ? 'keep'
-              : undefined;
-
-      if (decision) {
-        setConfirming(undefined);
-        setSubmitted(recovery);
-        run(coordinator.recoverMemory(decision));
-      }
+      if (key.ctrl && input === 'p') run(commandViews.showCommands(true));
 
       return;
     }
@@ -1158,7 +1005,8 @@ export function App({
         coordinator.snapshot.sourceReserved ||
         // a memory edit can start or leave its pending row for editing before the next render
         coordinator.snapshot.pendingMemory ||
-        coordinator.snapshot.phase === 'editing'
+        coordinator.snapshot.phase === 'editing' ||
+        queuedBehindRun()
       ) {
         run(coordinator.interrupt());
         batches.cancel();
@@ -1197,11 +1045,10 @@ export function App({
       <Request
         key={request.instance ?? request.id}
         request={request}
-        recovering={recovering}
         copy={copySelection}
         current={() =>
           currentConversation() &&
-          sameRequest(request, drawnRequest(coordinator.snapshot))
+          sameRequest(request, coordinator.snapshot.requests[0])
         }
         preview={preview}
         previewHandle={previewHandle}
@@ -1209,13 +1056,9 @@ export function App({
         height={bodyHeight}
         cwd={cwd}
         respond={(response, failed) => {
-          const { snapshot } = coordinator;
-          const live = snapshot.requests.find(({ id }) => id === request.id);
-
           if (
-            (request.instance || live?.instance) &&
-            (!currentConversation() ||
-              !sameRequest(request, drawnRequest(snapshot)))
+            !currentConversation() ||
+            !sameRequest(request, coordinator.snapshot.requests[0])
           )
             return failed();
 
@@ -1223,37 +1066,13 @@ export function App({
         }}
       />
     );
-  else if (state.phase === 'recovery') {
-    body = (
-      <Recovery
-        confirmation={confirmation?.hints}
-        waiting={waiting}
-        discardOnly={recovery?.discardOnly}
-        changed={changed}
-        identity={recovery}
-        copy={copySelection}
-        current={() =>
-          currentConversation() &&
-          coordinator.snapshot.phase === 'recovery' &&
-          coordinator.snapshot.recovery === recovery &&
-          !drawnRequest(coordinator.snapshot)
-        }
-        conflict={conflict}
-        lines={pageLines}
-        height={bodyHeight}
-        width={bodyWidth}
-        scroll={pageScroll}
-        setScroll={setPageScroll}
-      />
-    );
-  } else if (view.kind !== 'chat') {
+  else if (view.kind !== 'chat') {
     body = (
       <CommandView
         views={commandViews}
         copy={copySelection}
         current={() =>
           currentConversation() &&
-          coordinator.snapshot.phase !== 'recovery' &&
           (!coordinator.snapshot.requests.length ||
             (viewRef.current.kind !== 'chat' &&
               coversRequest(viewRef.current, coordinator.snapshot)))

@@ -489,13 +489,27 @@ export class StateStore {
     return files;
   }
 
-  async claim(id: string): Promise<ConversationStore> {
+  async claim(id: string, mode?: 'recovery'): Promise<ConversationStore> {
     const directory = this.directory(id);
     const unlock = await hold(directory);
 
     try {
+      // a recovery save must not make an older queue or draft the next --continue target.
+      const times =
+        mode === 'recovery' ? await stat(recordPath(directory)) : undefined;
+
       const record = await readRecord(directory);
-      const files = new ConversationStore(directory, unlock, record);
+
+      const files = new ConversationStore(
+        directory,
+        unlock,
+        record,
+        times && {
+          atime: times.atimeMs / 1000,
+          mtime: times.mtimeMs / 1000,
+        },
+      );
+
       // rows the conversation adds go to `cwd`, so a move repair a crash stopped finishes before any are added
       const { historyMove } = record;
 
@@ -577,6 +591,7 @@ export class ConversationStore {
     readonly directory: string,
     private readonly unlock: () => Promise<void>,
     readonly record: ConversationRecord,
+    private readonly times?: { atime: number; mtime: number },
   ) {}
 
   get closed(): boolean {
@@ -623,7 +638,13 @@ export class ConversationStore {
     this.drainHistory();
 
     return this.enqueue(async () => {
-      await writeJson(recordPath(this.directory), captured);
+      await writeJson(
+        recordPath(this.directory),
+        captured,
+        undefined,
+        this.times,
+      );
+
       await stage?.();
     }, retryable);
   }

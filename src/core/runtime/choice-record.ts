@@ -20,7 +20,7 @@ export class ChoiceRecord {
     return this.saved;
   }
 
-  /** the first call writes, and so does a waiting choice's first interrupt; any other later call, such as the retry after memory recovery, writes nothing. */
+  /** the first call writes, and so does a waiting choice's first interrupt; any other later call writes nothing. */
   accept(timing?: 'waits' | 'interrupts'): void {
     if (this.state === 'accepted' && this.waiting && timing === 'interrupts') {
       this.waiting = false;

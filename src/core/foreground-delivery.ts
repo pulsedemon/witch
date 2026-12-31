@@ -68,7 +68,6 @@ export class ForegroundDelivery {
   private runPhase = false;
   /** a yielded turn that settled under a delivery hold, resumed once delivery reopens. */
   private parked?: TurnResult;
-  private parkedForRecovery = false;
 
   finish(): void {
     if (this.planRequested) this.planOrigin = this.planned();
@@ -104,7 +103,6 @@ export class ForegroundDelivery {
     if (this.parked) this.chain = undefined;
 
     this.parked = undefined;
-    this.parkedForRecovery = false;
     this.runPhase = false;
 
     if (this.pendingPhase) {
@@ -293,11 +291,6 @@ export class ForegroundDelivery {
     this.parked = undefined;
     this.runPhase = false;
 
-    if (this.parkedForRecovery && this.pendingPhase && this.link.session)
-      this.pendingPhase.source = this.link.session;
-
-    this.parkedForRecovery = false;
-
     if (result) await this.runPhases(result);
   }
 
@@ -466,12 +459,9 @@ export class ForegroundDelivery {
         });
       });
 
-      // memory recovery reconnects the conversation, so the phase resumes on whatever session it leaves
-      const recovering = !next && this.host.snapshot().phase === 'recovery';
-
       // a hold that won before the first native write keeps the phase for when delivery reopens
       if (
-        (next?.inputUnsent || recovering) &&
+        next?.inputUnsent &&
         this.phaseGeneration === generation &&
         this.host.record() === conversation &&
         !this.host.cancelled() &&
@@ -480,7 +470,6 @@ export class ForegroundDelivery {
       ) {
         this.pendingPhase = { phase, source, from, target, window, generation };
         this.parked = result;
-        this.parkedForRecovery = recovering;
 
         return;
       }
@@ -502,8 +491,6 @@ export class ForegroundDelivery {
 
         await this.runtimes.continueAfterExhaustion(result, undefined, resume);
         result = resume.result;
-
-        if (this.host.snapshot().phase === 'recovery') break;
       }
 
       if (!result || result.inputUnsent)

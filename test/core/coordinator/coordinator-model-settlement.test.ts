@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { Coordinator } from '../../../src/core/coordinator.js';
 import type { Refusal } from '../../../src/errors.js';
+import { Workspace } from '../../../src/memory/workspace.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
 import { TurnGate, holdConnect } from '../../fixtures/agent.js';
 import {
@@ -620,6 +621,7 @@ for (const stage of ['startup', 'recovery'])
     const h = await harness(t, undefined, coordinationFixture);
     const held = Promise.withResolvers<void>();
     const connecting = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
     h.state.hold = held.promise;
     const reviewing = h.coordinator.review('plan.md');
 
@@ -642,24 +644,31 @@ for (const stage of ['startup', 'recovery'])
 
           await close(stop);
         });
+
+        const status = Workspace.prototype.status;
+
+        vi.spyOn(Workspace.prototype, 'status').mockImplementation(
+          async function (this: Workspace) {
+            const result = await status.call(this);
+
+            if (result.dirty) {
+              connecting.resolve();
+              await release.promise;
+            }
+
+            return result;
+          },
+        );
       }
 
       const switching = h.coordinator
         .selectModel({ agent: 'codex', id: 'codex-model' })
         .catch(() => {});
 
-      if (stage === 'startup')
-        await within(connecting.promise, 2000, 'destination connect');
-      else
-        await until(
-          'held review switch',
-          () => h.coordinator.snapshot.phase === 'recovery',
-        );
-
-      await h.coordinator.interrupt();
-
-      if (stage === 'recovery') await h.coordinator.recoverMemory('accept');
-
+      await within(connecting.promise, 2000, stage);
+      const stopping = h.coordinator.interrupt();
+      release.resolve();
+      await stopping;
       await switching;
       assert.equal(h.coordinator.snapshot.conversation?.agent, 'claude');
       assert.equal(h.coordinator.snapshot.pendingModel, undefined);
@@ -667,6 +676,7 @@ for (const stage of ['startup', 'recovery'])
 
       if (stage === 'recovery') assert.equal(h.codex.sessions.length, 0);
     } finally {
+      release.resolve();
       held.resolve();
       await reviewing;
     }
@@ -791,7 +801,7 @@ test("a steered image whose reply lands after the turn's result joins the turn a
   }
 });
 
-test('a /model switch held by memory recovery is pending until a stop drops it', async () => {
+test('Escape cancels a /model switch during automatic archival', async () => {
   const { coordinator, claude, codex } = await exhaustion();
 
   try {
@@ -804,13 +814,30 @@ test('a /model switch held by memory recovery is pending until a stop drops it',
       await close(stop);
     });
 
+    const status = Workspace.prototype.status;
+    let stopping: Promise<void> | undefined;
+
+    vi.spyOn(Workspace.prototype, 'status').mockImplementation(async function (
+      this: Workspace,
+    ) {
+      const result = await status.call(this);
+
+      if (result.dirty) stopping ??= coordinator.interrupt();
+
+      return result;
+    });
+
     await coordinator.selectModel({ agent: 'codex', id: 'gpt-6.1-astra' });
-    assert.equal(coordinator.snapshot.phase, 'recovery');
+    assert.ok(stopping);
+    await stopping;
     assert.equal(coordinator.snapshot.pendingModel, undefined);
-    assert.ok(coordinator.switchAwaitingRecovery);
-    await coordinator.interrupt();
-    assert.ok(!coordinator.switchAwaitingRecovery);
-    await coordinator.recoverMemory('accept');
+
+    assert.ok(
+      coordinator.snapshot.items.some(({ text }) =>
+        text.includes('Using accepted memory.'),
+      ),
+    );
+
     assert.equal(coordinator.snapshot.phase, 'idle');
     assert.equal(coordinator.snapshot.conversation!.agent, 'claude');
     assert.equal(codex.sessions.length, 0);

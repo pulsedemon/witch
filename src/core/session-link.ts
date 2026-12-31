@@ -44,12 +44,7 @@ import {
 import type { ConversationOutput } from './conversation-output.js';
 import type { AccountUsage } from './runtime/usage.js';
 import { idleCompactionContext } from './compaction.js';
-import {
-  MemorySettlement,
-  publishOnClose,
-  recoveryKey,
-  recoveryNotice,
-} from './memory-settlement.js';
+import { MemorySettlement } from './memory-settlement.js';
 import { CheckoutUse } from './repository/checkout-git.js';
 import type { WorkTreeChanges } from './repository/work-tree-changes.js';
 
@@ -60,7 +55,7 @@ export type LinkJobs = Pick<
 
 type ToolEvent = Extract<AgentEvent, { type: 'tool' }>;
 
-type ConnectionAdmission = 'opening' | (() => boolean);
+type ConnectionAdmission = 'opening' | 'reconnect' | 'turn' | (() => boolean);
 
 interface LinkHost {
   conversation(): ConversationRecord;
@@ -72,6 +67,8 @@ interface LinkHost {
   files(): ConversationStore;
 
   workspace(): Workspace;
+
+  settleNotes(beside: boolean, deterministic?: boolean): Promise<void>;
 
   snapshot(): Snapshot;
 
@@ -95,7 +92,7 @@ interface LinkHost {
   /** a session no longer live, such as one closing, started a native run that can still write `conversation`'s memory. */
   unlistedRunStarted(conversation: ConversationRecord): void;
 
-  publish(update: Partial<Snapshot>): void;
+  publish(update: Partial<Snapshot>, independentEnd?: boolean): void;
 
   /** hands a familiar's report to the conversation it ran in, whatever runtime is live there now. */
   familiarReport(
@@ -135,7 +132,6 @@ export class SessionLink {
   private compactions = 0;
   private independentWrites = 0;
   private pendingTurnOwnership?: () => boolean;
-  /** a Witch turn's input started the active native run. */
   private turnOwnedRun = false;
   /** sessions that left the link whose process or shell may still write notes. */
   private readonly leaving = new Set<AgentSession>();
@@ -180,7 +176,7 @@ export class SessionLink {
       return { ...(await setup()), ownsWrites };
     };
 
-    if (kind === 'memory-edit' || !this.host.snapshot().nativeRunning)
+    if (kind === 'memory-edit' || !this.settlement.hasWriter)
       return this.settlement.exclusive(work);
 
     const result = await this.settlement.run(async (beside) => {
@@ -195,7 +191,7 @@ export class SessionLink {
   }
 
   /** tracks independent writes through staging; later worktree edits cannot change the captured tree. */
-  private memoryOwner(): () => boolean {
+  memoryOwner(independent = false): () => boolean {
     const starts = this.independentWrites;
 
     const noBackgroundWriter = () => {
@@ -210,7 +206,11 @@ export class SessionLink {
     };
 
     const { nativeRunning, sourceReserved } = this.host.snapshot();
-    const exclusive = !nativeRunning && !sourceReserved && noBackgroundWriter();
+
+    const exclusive =
+      (independent || !nativeRunning) &&
+      !sourceReserved &&
+      noBackgroundWriter();
 
     return () =>
       exclusive &&
@@ -227,17 +227,20 @@ export class SessionLink {
 
   private readonly answerUsage = new Set<Promise<void>>();
   private readonly compactedListeners = new Set<() => undefined>();
-  /** the project whose memory directories the live session was granted at connect. */
-  private sessionProject?: string;
+  sessionScope?: MemoryScope;
   /** the failure to read file changes each conversation last posted, until a success, so a repeat in a row stays quiet. */
   private readonly changeFailures = new WeakMap<ConversationStore, string>();
   /** watches accepted Claude familiars' native children past each session's close. */
   readonly familiarCleanup = new FamiliarCleanup(() => this.postCleanups());
   readonly checkout = new CheckoutUse((text) => this.host.notice(text));
+
+  get independentNativeRun(): boolean {
+    return !this.turnOwnedRun && this.pendingTurnOwnership?.() !== true;
+  }
+
   readonly settlement = new MemorySettlement({
     running: () => !!this.host.snapshot().nativeRunning,
-    independent: () =>
-      !this.turnOwnedRun && this.pendingTurnOwnership?.() !== true,
+    independent: () => this.independentNativeRun,
     abandoned: () =>
       !!this.unconfirmed || this.host.snapshot().phase === 'closing',
     subscribe: (listener) => this.host.subscribe(listener),
@@ -334,7 +337,6 @@ export class SessionLink {
     };
   }
 
-  /** a familiar Witch owns takes the answer whatever session is live. */
   respond(id: string, response: UserResponse): void {
     // the answer lets a native turn no Witch turn owns write, which a memory change under way can't share
     if (this.settlement.active && StartupRequests.replayed(this.host, id))
@@ -647,7 +649,6 @@ export class SessionLink {
     return this.connected;
   }
 
-  /** set while a connect runs, so a stop can abort it. */
   get connecting(): AbortController | undefined {
     return this.aborter;
   }
@@ -657,7 +658,6 @@ export class SessionLink {
     return this.compactions;
   }
 
-  /** calls `listener` after each native compaction until the returned function removes it. */
   onCompacted(listener: () => undefined): () => void {
     this.compactedListeners.add(listener);
 
@@ -673,23 +673,26 @@ export class SessionLink {
   }
 
   /** the conversation already published its activation. stopping startup must leave it live. */
-  open(scope: MemoryScope): Promise<AgentSession | undefined> {
-    return this.connect(undefined, scope, undefined, 'opening');
+  open(scope: MemoryScope, before?: () => Promise<boolean>) {
+    const adopt = before && (() => this.settlement.exclusive(before));
+
+    return this.connect(undefined, scope, undefined, 'opening', adopt);
   }
 
-  /** reuses the live session unless `scope` names project memory it was never granted. */
   async connect(
     agent = this.host.conversation().agent,
-    scope: MemoryScope | undefined,
+    named: MemoryScope | undefined,
     selection: ModelSelection | undefined,
     admission: ConnectionAdmission,
-    pendingMemory?: () => void,
+    afterDisconnect: () => boolean | Promise<boolean> = () =>
+      typeof admission !== 'function' || admission(),
   ): Promise<AgentSession | undefined> {
     if (this.unconfirmed) throw this.unconfirmed;
 
     const live = this.live(agent);
 
-    if (live && (!scope || scope.project === this.sessionProject)) return live;
+    if (live && (!named || named.project === this.sessionScope?.project))
+      return live;
 
     const conversation = this.host.conversation();
     const files = this.host.files();
@@ -697,17 +700,18 @@ export class SessionLink {
     const commands = new Set<string>();
     const { adapter, executable } = this.catalog.installed(agent);
     const workspace = this.host.workspace();
-    // prepared before the old session closes, so a failure here leaves the activation in place
-    await workspace.ensureWorktree();
 
-    if (scope) await workspace.prepare(scope);
-    else scope = await workspace.scope(conversation.cwd);
+    const settle =
+      admission === 'opening' ||
+      admission === 'reconnect' ||
+      named === undefined;
+
+    const scope =
+      named ?? (await workspace.memory.scopePaths(conversation.cwd));
 
     let finishDrain;
 
-    if (admission === 'opening') {
-      if (this.host.cancelled()) return;
-    } else {
+    if (typeof admission === 'function') {
       const stopped = () => this.host.closed() || this.host.cancelled();
 
       const pending = (drained: boolean) =>
@@ -750,38 +754,16 @@ export class SessionLink {
         finishDrain?.();
         drained = true;
       }
-    }
+    } else if (this.host.cancelled()) return;
 
-    // an initial connect keeps the activation published when its conversation opened; a runtime switch drops questions once it activates
+    const reconnecting = this.connected?.closed === true;
+
     await this.disconnect({
-      keepActivation: !this.connected,
+      keepActivation: !this.connected || reconnecting,
       keepQuestions: true,
       quiesced: !!finishDrain,
       handoff: !!selection && agent !== conversation.agent,
     });
-
-    await this.coordination?.activate(conversation, scope.project);
-
-    // after disconnect the source can no longer race the last check before the destination gets its memory grant
-    if (
-      selection &&
-      agent !== conversation.agent &&
-      (await workspace.isDirty())
-    ) {
-      if (!this.host.cancelled()) pendingMemory?.();
-
-      return;
-    }
-
-    if (
-      conversation.notesRun?.refusalTree !== undefined &&
-      (await workspace.refusalBase())
-    ) {
-      delete conversation.notesRun;
-      await files.save(conversation);
-    }
-
-    if (await workspace.alignSettledRefusal()) await workspace.prepare(scope);
 
     if (this.host.cancelled()) return;
 
@@ -791,7 +773,6 @@ export class SessionLink {
     try {
       const { signal } = this.aborter;
 
-      // settled before the session exists, so a command's edit can't land in the baseline; an abort ends the wait
       if (this.changes)
         await Promise.race([
           this.watched(files, this.changes.watch(conversation.cwd)),
@@ -802,6 +783,26 @@ export class SessionLink {
 
       if (signal.aborted)
         throw new DOMException('Connection was interrupted', 'AbortError');
+
+      if (settle)
+        await this.settlement.exclusive(async () => {
+          await this.host.settleNotes(false, admission === 'opening');
+          await workspace.ensureWorktree();
+          await workspace.refreshAccepted();
+          await workspace.prepare(scope);
+        });
+
+      if (signal.aborted || this.host.cancelled()) return;
+
+      if (reconnecting) await this.coordination?.deactivate();
+
+      await this.coordination?.activate(conversation, scope.project);
+
+      if (signal.aborted) return;
+
+      if (settle && !(await afterDisconnect())) return;
+
+      if (signal.aborted || this.host.cancelled()) return;
 
       const stored = conversation.sessions[agent];
 
@@ -849,17 +850,10 @@ export class SessionLink {
         warningStateRoot: this.host.warningStateRoot,
         reviewHold: () => this.host.reviewHold(),
         checkoutReady: () =>
-          this.connection === connection && this.checkout.ready(),
+          workspace.baseline.then(
+            () => this.connection === connection && this.checkout.ready(),
+          ),
         memorySettling: () => this.settlement.active,
-        memoryRecovery: () => {
-          const { phase, recovery } = this.host.snapshot();
-
-          return this.connection === connection &&
-            phase === 'recovery' &&
-            recovery
-            ? { key: recoveryKey(recovery), notice: recoveryNotice(recovery) }
-            : undefined;
-        },
         automaticCompaction: true,
         autoReview: true,
         requiredHumanApproval: true,
@@ -921,6 +915,7 @@ export class SessionLink {
       });
 
       this.connected = session;
+      this.sessionScope = scope;
       startup.release();
 
       this.stopWatchingBackground = session.onBackgroundSettled?.(() => {
@@ -930,25 +925,21 @@ export class SessionLink {
           this.host.publish({});
       });
 
-      const granted = scope;
-
       this.stopRestoring = session.restoreCompactionContext?.(async () =>
         this.connected === session
           ? idleCompactionContext(
               session,
               workspace.root,
-              granted,
+              scope,
               this.coordination,
             )
           : undefined,
       );
 
-      this.sessionProject = scope.project;
       recordSession(conversation, agent, session.info);
       await this.host.save();
       const { permissions } = session.info;
 
-      // once per connect; the page follows later changes
       if (permissions && !permissions.inForce)
         this.host.notice(
           `${agentLabel(this.host.snapshot().agents, agent)} does not run with the settings Witch asks for automatic review. ${[...(permissions.reviewer ? [permissions.reviewer] : []), ...permissions.restrictions].join(' ')} /permissions shows what is in force.`,
@@ -1089,6 +1080,7 @@ export class SessionLink {
     this.stopRestoring?.();
     this.stopRestoring = undefined;
     this.connected = undefined;
+    this.sessionScope = undefined;
     const keep = (id: string) => this.keepsFamiliar(id) || reviews.has(id);
     const ended = this.ended(keep);
     const snapshot = this.host.snapshot();
@@ -1165,29 +1157,20 @@ export class SessionLink {
     }
   }
 
-  /**
-   * closing a conversation publishes its accepted memory once every native writer it had has exited, whatever cleanup
-   * failed around that exit, since nothing settles its workspace afterwards.
-   */
+  settleNotes(beside: boolean): Promise<void> {
+    return this.host.settleNotes(beside);
+  }
+
+  /** settles memory after the last native writer exits, even when cleanup failed. */
   async disconnectAndPublish(stop?: AgentStopOptions): Promise<void> {
     const failures = await this.leave(stop);
-    const failed = (error: unknown) => failures.push(error);
     const workspace = this.host.workspace();
-    // a disconnect that failed before it reached the session leaves it connected
     const exited = !this.connected && !this.leaving.size && !this.unwatched;
 
-    if (exited && workspace !== this.closedOut) {
+    if (exited && workspace && workspace !== this.closedOut) {
+      const failed = (error: unknown) => failures.push(error);
       this.closedOut = workspace;
-
-      await publishOnClose(workspace).then((conflict) => {
-        // the next start settles a closing Witch's conflict, but nothing reopens a conversation the user only left
-        if (conflict && this.host.snapshot().phase !== 'closing')
-          failed(
-            new Error(
-              `The conversation you left has memory that conflicts with accepted memory in ${conflict.paths.join(', ')}. Reopen it so Witch can settle those changes.`,
-            ),
-          );
-      }, failed);
+      await this.host.settleNotes(false, true).catch(failed);
     }
 
     if (failures.length > 1)
@@ -1281,8 +1264,24 @@ export class SessionLink {
 
       host.publish({ requests: [...host.snapshot().requests, event.request] });
     } else if (event.type === 'closed') {
-      if (this.connected)
-        this.checkout.retainUntil(this.connected.checkoutStopped);
+      const session = this.connected;
+
+      if (session) {
+        const independent =
+          !!host.snapshot().nativeRunning && this.independentNativeRun;
+
+        const exit = session.checkoutStopped;
+        this.checkout.retainUntil(exit);
+
+        this.settlement.trackExit(
+          exit,
+          () => {
+            if (host.record() === conversation)
+              host.publish({}, independent && this.connected === session);
+          },
+          (error: unknown) => this.shutdownFailed(error, true),
+        );
+      }
 
       this.switching?.capture();
       const ended = this.ended();
@@ -1342,6 +1341,11 @@ export class SessionLink {
     } else if (event.type === 'running') {
       const live = this.live(agent);
 
+      const independentEnd =
+        !event.running &&
+        !!host.snapshot().nativeRunning &&
+        this.independentNativeRun;
+
       if (
         event.running &&
         !event.turnOwned &&
@@ -1361,11 +1365,11 @@ export class SessionLink {
           ((this.turnOwnedRun && !!host.snapshot().nativeRunning) ||
             !!event.turnOwned);
 
-        host.publish({
-          nativeRunning: event.running,
-          // a later run owns the next completion
-          ...(event.running && { completedRun: undefined }),
-        });
+        const update: Partial<Snapshot> = { nativeRunning: event.running };
+
+        if (event.running) update.completedRun = undefined;
+
+        host.publish(update, independentEnd);
       } else if (event.running) host.unlistedRunStarted(conversation);
     } else if (event.type === 'compacting') {
       if (this.live(agent))

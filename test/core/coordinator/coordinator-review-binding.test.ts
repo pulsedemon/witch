@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { Workspace } from '../../../src/memory/workspace.js';
 import { createHash } from 'node:crypto';
 import {
   mkdir,
@@ -802,10 +803,15 @@ test('a review requested before a memory conflict runs through continuation and 
 
   await h.coordinator.send('Next');
   assert.equal(h.claude.inputs.at(-1)?.prompt, 'Next');
-  assert.equal(h.coordinator.snapshot.recovery, undefined);
+
+  assert.ok(
+    !h.coordinator.snapshot.items.some(({ text }) =>
+      text.includes('Using accepted memory.'),
+    ),
+  );
 });
 
-test('a rejected correction merge stays in recovery when the review settles', async (t) => {
+test('a rejected correction merge is archived while the review settles', async (t) => {
   const h = await harness(t, undefined, coordinationFixture);
   const [, project] = await h.coordinator.memoryDirectories();
   const note = join(project!, 'notes.md');
@@ -817,8 +823,12 @@ test('a rejected correction merge stays in recovery when the review settles', as
     return calls === 1 ? undefined : ['Unexpected merge.'];
   };
 
-  h.state.outcome = (_, { runtime }) =>
-    runtime === 'claude' ? { findings: [{ line: 5, blocking: true }] } : {};
+  h.state.outcome = (round, { runtime }) =>
+    round === 2
+      ? resolved('line 5 is corrected')
+      : runtime === 'claude'
+        ? { findings: [{ line: 5, blocking: true }] }
+        : {};
 
   h.corrections.push(async () => {
     await h.setLines({ 5: 'corrected' });
@@ -826,10 +836,21 @@ test('a rejected correction merge stays in recovery when the review settles', as
     await writeFile(note, 'Local.\n');
   });
 
-  assert.equal(await h.coordinator.review('plan.md'), false);
+  assert.equal(
+    await h.coordinator.review('plan.md'),
+    true,
+    h.notices().join('\n'),
+  );
+
   assert.equal(calls, 1);
-  assert.equal(h.coordinator.snapshot.recovery?.kind, 'conflict');
-  assert.equal(await readFile(note, 'utf8'), 'Local.\n');
+
+  assert.ok(
+    h.coordinator.snapshot.items.some(({ text }) =>
+      text.includes('Using accepted memory.'),
+    ),
+  );
+
+  assert.equal(await readFile(note, 'utf8'), 'Accepted.\n');
   const scope = await h.f.memory.scopePaths(h.cwd);
 
   assert.equal(
@@ -838,7 +859,7 @@ test('a rejected correction merge stays in recovery when the review settles', as
   );
 });
 
-test('manual editing leaves an earlier agent conflict in recovery', async (t) => {
+test('memory editing archives an earlier agent conflict without reconciling it again', async (t) => {
   const h = await harness(t, undefined, coordinationFixture);
   const { id } = h.coordinator.snapshot.conversation!;
 
@@ -864,13 +885,27 @@ test('manual editing leaves an earlier agent conflict in recovery', async (t) =>
     return ['Unexpected merge.'];
   };
 
-  await assert.rejects(h.coordinator.editMemory(), /conflict/);
+  const reached = new Error('editor admission reached');
+
+  vi.spyOn(Workspace.prototype, 'prepareNote').mockImplementationOnce(
+    async () => {
+      assert.equal(await readFile(note, 'utf8'), 'Accepted.\n');
+
+      throw reached;
+    },
+  );
+
+  await assert.rejects(h.coordinator.editMemory(), reached);
   assert.equal(calls, 0);
-  assert.equal(h.coordinator.snapshot.recovery?.kind, 'conflict');
-  assert.equal(await readFile(note, 'utf8'), 'Local.\n');
+
+  assert.ok(
+    h.coordinator.snapshot.items.some(({ text }) =>
+      text.includes('Using accepted memory.'),
+    ),
+  );
 });
 
-test('a stale discard refreshes the memory conflict without asking the model again', async (t) => {
+test('archival refreshes to a newer accepted revision without retrying reconciliation', async (t) => {
   const h = await harness(t, undefined, coordinationFixture);
   const [, project] = await h.coordinator.memoryDirectories();
   const note = join(project!, 'notes.md');
@@ -879,23 +914,31 @@ test('a stale discard refreshes the memory conflict without asking the model aga
   h.f.memory.reconcile = async () => {
     calls++;
 
-    return calls === 1 ? undefined : ['Unexpected merge.'];
+    return undefined;
   };
 
   h.claude.onSend = async () => {
     await publishAgentNote(h, 'First.\n');
     await writeFile(note, 'Local.\n');
+    const refresh = Workspace.prototype.refreshAccepted;
+
+    vi.spyOn(Workspace.prototype, 'refreshAccepted').mockImplementationOnce(
+      async function (this: Workspace) {
+        await publishAgentNote(h, 'Second.\n');
+        await refresh.call(this);
+      },
+    );
   };
 
   await h.coordinator.send('Work');
-  assert.equal(h.coordinator.snapshot.recovery?.kind, 'conflict');
-  await publishAgentNote(h, 'Second.\n');
-  const latest = await h.f.memory.resolve('main');
-  await h.coordinator.recoverMemory('discard');
   assert.equal(calls, 1);
-  assert.equal(h.coordinator.snapshot.recovery?.identity, latest);
-  assert.equal(await h.f.memory.resolve('main'), latest);
-  assert.equal(await readFile(note, 'utf8'), 'Local.\n');
+  assert.equal(await readFile(note, 'utf8'), 'Second.\n');
+
+  assert.ok(
+    h.coordinator.snapshot.items.some(({ text }) =>
+      text.includes('Using accepted memory.'),
+    ),
+  );
 });
 
 test('Escape cancels publication and a new turn gets a fresh reconciliation signal', async (t) => {
@@ -922,9 +965,14 @@ test('Escape cancels publication and a new turn gets a fresh reconciliation sign
   reply.resolve(['Late']);
   await Promise.all([sending, stopping]);
   assert.equal(signal.aborted, true);
-  assert.equal(h.coordinator.snapshot.recovery?.kind, 'conflict');
-  assert.equal(await readFile(note, 'utf8'), 'Local.\n');
-  await h.coordinator.recoverMemory('discard');
+
+  assert.ok(
+    h.coordinator.snapshot.items.some(({ text }) =>
+      text.includes('Using accepted memory.'),
+    ),
+  );
+
+  assert.equal(await readFile(note, 'utf8'), 'First.\n');
 
   h.f.memory.reconcile = async (_, next) =>
     next.aborted ? undefined : ['Combined.'];
@@ -935,6 +983,5 @@ test('Escape cancels publication and a new turn gets a fresh reconciliation sign
   };
 
   await h.coordinator.send('Again');
-  assert.equal(h.coordinator.snapshot.recovery, undefined);
   assert.equal(await readFile(note, 'utf8'), 'Combined.\n');
 });

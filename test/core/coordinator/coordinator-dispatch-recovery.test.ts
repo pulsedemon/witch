@@ -1053,9 +1053,9 @@ for (const action of ['new', 'select'])
     },
   );
 
-test('dirty destination notes keep their author through rollback and memory recovery', async (t) => {
+test('rollback archives dirty destination notes and retries only the unread input', async (t) => {
   const h = await setup(t, coordinationFixture);
-  const { coordinator: c, claude, codex } = h;
+  const { coordinator: c, claude, codex, f } = h;
   await fromCodex(h, 'Protected');
   const notes = (await c.memoryDirectories())[1]!;
   const source = c.snapshot.native!.id;
@@ -1069,6 +1069,8 @@ test('dirty destination notes keep their author through rollback and memory reco
       try {
         await writeFile(join(notes, 'pending.md'), 'dirty');
         assert.equal(await opts!.canStart!(), false);
+        assert.equal(c['files']!.record.activity?.agent, 'claude');
+        c.accountUsage.report('codex', account(6));
         entered = true;
       } finally {
         options.onEvent({ type: 'running', running: false });
@@ -1080,15 +1082,17 @@ test('dirty destination notes keep their author through rollback and memory reco
 
   await c.send('Run checks');
   assert.ok(entered);
-  assert.equal(c.snapshot.phase, 'recovery');
-  assert.equal(c['files']!.record.activity?.agent, 'claude');
-  assert.deepEqual(c.snapshot.queue, ['Run checks']);
+  await settled(h);
+
+  assert.ok(
+    c.snapshot.items.some(({ text }) =>
+      text.includes('Using accepted memory.'),
+    ),
+  );
+
   assert.equal(c.snapshot.conversation!.agent, 'codex');
   assert.equal(c.snapshot.conversation!.handoff, undefined);
   assert.equal(claude.sessions.at(-1)!.session.closed, true);
-  c.accountUsage.report('codex', account(6));
-  await c.recoverMemory('discard');
-  await settled(h);
 
   assert.deepEqual(
     codex.inputs.map((i) => i.prompt),
@@ -1097,6 +1101,17 @@ test('dirty destination notes keep their author through rollback and memory reco
 
   assert.equal(codex.inputs[1]!.session, source);
   assert.deepEqual(claude.inputs, []);
+  const scope = await f.memory.scopePaths(c.snapshot.conversation!.cwd);
+
+  assert.equal(
+    await f.memory.git(f.memory.root, [
+      'ls-tree',
+      'main',
+      '--',
+      join(scope.project, 'pending.md'),
+    ]),
+    '',
+  );
 });
 
 for (const fits of [false, true])

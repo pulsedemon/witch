@@ -1127,7 +1127,6 @@ for (const name of ['claude', 'codex'] as const) {
         await within(closed, 'fixture exit');
         await within(turn, 'settled Witch turn');
         assert.equal(coordinator.snapshot.phase, 'idle');
-        assert.equal(coordinator.snapshot.recovery, undefined);
 
         assert.deepEqual(
           coordinator.snapshot.subagents.map(({ status }) => status),

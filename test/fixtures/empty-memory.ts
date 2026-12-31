@@ -13,7 +13,15 @@ export class EmptyMemory extends Memory {
   private readonly workspaces = new Map<string, EmptyWorkspace>();
 
   override async run(...args: Parameters<Memory['run']>) {
-    const [cwd] = args;
+    const [cwd, command] = args;
+
+    if (
+      cwd === this.root &&
+      command[0] === 'for-each-ref' &&
+      command.at(-1)?.startsWith('refs/witch/memory-recovery/')
+    )
+      return { stdout: Buffer.alloc(0), stderr: '', code: 0 };
+
     assert.ok(cwd !== this.root && !this.workspaces.has(cwd), integration);
 
     return super.run(...args);

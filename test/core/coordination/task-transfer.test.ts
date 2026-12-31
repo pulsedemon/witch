@@ -33,6 +33,8 @@ import { orderedCleanup } from '../../fixtures/cleanup.js';
 import { selectionTurn } from '../../fixtures/task-selection.js';
 import { onChange, until, within } from '../../fixtures/within.js';
 import { pullRequest, repositoryRead } from '../../fixtures/repository.js';
+import { onlyMemoryArchive } from '../../fixtures/coordinator-memory.js';
+import { quiescent } from '../../fixtures/coordinator.js';
 
 function transferRequests(
   registry: CoordinationStore,
@@ -199,7 +201,7 @@ for (const lost of [false, true])
     assert.deepEqual(await registry.claims(), []);
   });
 
-test('a running turn, a native run, a running brew and memory recovery each refuse with their next action', async (t) => {
+test('running work refuses a transfer and completed archival allows it', async (t) => {
   const { a, b, answer, registry } = await transfer(t, coordinationFixture);
   const before = await registry.claims();
 
@@ -236,6 +238,7 @@ test('a running turn, a native run, a running brew and memory recovery each refu
   emit({ type: 'running', running: true });
   await refuses(/It is running on its own\. Wait for it to go idle/);
   emit({ type: 'running', running: false });
+  await until('native settlement', () => quiescent(a.coordinator));
 
   emit({
     type: 'command',
@@ -261,8 +264,13 @@ test('a running turn, a native run, a running brew and memory recovery each refu
 
   a.a.interruptNext = true;
   await a.coordinator.send('remember-port');
-  assert.equal(a.coordinator.snapshot.phase, 'recovery');
-  await refuses(/It has unresolved memory recovery\. Resolve it there/);
+  await onlyMemoryArchive(a.coordinator['workspace']!);
+  await driveTransfer(() => answer(b.coordination.takeTask('task:shared')));
+
+  assert.equal(
+    (await registry.claims())[0]!.owner.conversation,
+    b.coordinator.snapshot.conversation!.id,
+  );
 });
 
 test('an owner that never reads the ledger times out and leaves no request', async (t) => {
@@ -999,7 +1007,7 @@ test('automatic transfer requires an exhausted window whose reported reset is st
   assert.deepEqual(await f.registry.claims(), [f.original]);
 });
 
-test('automatic transfer keeps running turns, familiars, brews and recovery with their owner', async (t) => {
+test('automatic transfer waits for running work and can move an archived task', async (t) => {
   const f = await automatic(t, undefined, coordinationFixture);
 
   const refuses = async () => {
@@ -1065,8 +1073,8 @@ test('automatic transfer keeps running turns, familiars, brews and recovery with
 
   f.nativeOwner.interruptNext = true;
   await f.owner.coordinator.send('remember-port');
-  assert.equal(f.owner.coordinator.snapshot.phase, 'recovery');
-  await refuses();
+  await onlyMemoryArchive(f.owner.coordinator['workspace']!);
+  assert.equal((await f.attempt()).kind, 'claimed');
 });
 
 for (const change of ['report', 'reset'] as const)

@@ -45,7 +45,7 @@ type HandoffHost = Pick<
   connect(
     selection: ModelSelection,
     ready: (() => boolean) | undefined,
-    prepared: () => PreparedSummary,
+    afterDisconnect?: () => boolean | Promise<boolean>,
   ): Promise<AgentSession | undefined>;
 
   select(
@@ -62,20 +62,10 @@ export interface WorkerContinuation {
   continuation: 'review' | 'task' | 'idle';
 }
 
-export interface PreparedSummary {
-  summary: string;
-  fallback: boolean;
-  summaryRows?: string[];
-  idle?: boolean;
-  /** the summary is real and the transcript was appended to it. */
-  supplemental?: boolean;
-}
-
 interface HandoffOptions {
   phase?: WorkPhase;
   /** the prompt row the phase's task starts at, which bounds what its transcript must carry whole. */
   origin?: string;
-  prepared?: PreparedSummary;
   balancing?: HandoffReplies;
   /** false skips asking the source, which usage exhaustion leaves unable to answer. */
   summarize?: boolean;
@@ -90,6 +80,8 @@ interface HandoffOptions {
 
   /** a usage switch can be canceled while the destination connects. */
   stillRequested?(): boolean;
+
+  recheck?(): Promise<boolean>;
 
   /** a review can lose its owner while the activation is being saved. */
   reviewCurrent?(): boolean;
@@ -351,10 +343,10 @@ export async function handoff(
     continueTask,
     ready,
     stillRequested,
+    recheck,
     reviewCurrent,
     workers,
     stops,
-    prepared,
   }: HandoffOptions = {},
 ): Promise<void | ProvisionalHandoff> {
   const { agent } = selection;
@@ -371,12 +363,9 @@ export async function handoff(
   let overwritten = false;
 
   try {
-    let summary = prepared?.summary ?? '';
-
-    let fallback =
-      prepared?.fallback ?? (!!balancing || continueTask === false);
-
-    let summaryRows = prepared?.summaryRows;
+    let summary = '';
+    let fallback = !!balancing || continueTask === false;
+    let summaryRows: string[] | undefined;
     const { items } = host.snapshot();
     const context = items.slice(contextStart(items));
 
@@ -402,10 +391,7 @@ export async function handoff(
       }
 
       fallback = false;
-    } else if (
-      !prepared &&
-      context.some((item) => item.kind === 'user' && !item.unread)
-    ) {
+    } else if (context.some((item) => item.kind === 'user' && !item.unread)) {
       const start = items.length;
 
       const result = summarize
@@ -430,18 +416,12 @@ export async function handoff(
 
           if (original) summaryRows = [original.id];
         }
-      }
-      // a remaining activity means memory is waiting on the user, which must settle before the source is left
-      else if (
-        !result ||
-        (result.status === 'failed' && !conversation.activity)
-      )
-        fallback = true;
+      } else if (!result || result.status === 'failed') fallback = true;
       else throw new Error(result.error ?? 'Handoff was interrupted');
     }
 
     // a source run that finished while connect waited is missing from the summary
-    let supplemental = prepared?.supplemental ?? false;
+    let supplemental = false;
     let preview: { items: readonly DisplayItem[]; text: string } | undefined;
 
     const transcript = (
@@ -512,24 +492,22 @@ export async function handoff(
 
     if (host.cancelled()) throw new Error('Handoff was interrupted');
 
+    // a balanced handoff outside a phase rereads the transcript when it connects
     const late = () =>
-      !balancing &&
+      (!balancing || !!phase) &&
       host
         .snapshot()
         .items.some(
           (item) => item.kind !== 'notice' && !known.has(rowKey(item)),
         );
 
-    const session = await host.connect(selection, canConnect, () => ({
-      summary: pending.summary,
-      idle: workers?.continuation === 'idle' || !!stops?.(),
-      fallback: fallback || (!phase && late()),
-      ...((supplemental ||
-        (!fallback && !phase && late() && !!pending.summary)) && {
-        supplemental: true,
-      }),
-      ...(summaryRows && { summaryRows }),
-    }));
+    const session = await host.connect(
+      selection,
+      canConnect,
+      recheck
+        ? async () => (await recheck()) && stillRequested?.() !== false
+        : stillRequested,
+    );
 
     if (session && late()) {
       if (phase) {
@@ -971,12 +949,14 @@ function classifyReplies(rows: readonly DisplayItem[], phase: boolean) {
     if (fromUser(row)) {
       const text = row.text.trim();
 
-      // a phase transfer reads replies as an arriving prompt is, except that with no question before it a
-      // leading "No", as in "No production changes.", is a direction
+      // a phase transfer reads replies as an arriving prompt is, except that "No" opening a phrase, as in
+      // "No production changes.", is a direction, and so is any leading "No" with no question before it
       replies[index] =
         openingReply(
           text,
-          phase && (anchor !== undefined || !/^no(?:pe)?\b/iu.test(text)),
+          phase &&
+            !/^no(?:pe)?\s+\p{L}/iu.test(text) &&
+            (anchor !== undefined || !/^no(?:pe)?\b/iu.test(text)),
         ) ?? (phase && /^approved[.!]?$/iu.test(text) ? text : undefined);
 
       questions.set(index, anchor);
@@ -1176,18 +1156,12 @@ export function transcriptContext(
     // an approval can authorize a plan from any earlier turn of its task, so the task's directions and answers
     // travel whole
     for (const [index, row] of rows.entries())
-      if (
-        row.kind === 'user' &&
-        unbound(index) &&
-        openingReply(row.text.trim()) === row.text.trim()
-      )
-        // an older answer that is nothing but a reply loses its meaning without its question
-        unboundReplies.add(index);
-      else if (answered(index)) {
-        // the answer travels only with its exchange, so this holds room for what the reply directs beyond it
+      if (answered(index) || unbound(index)) {
+        // the answer travels only with its exchange, and a reply whose question is hidden loses its meaning, so this keeps only what the reply directs beyond it
         const rest = row.text.trim().slice(replies[index]!.length).trim();
 
         if (rest) keep(index, userText(row, rest));
+        else if (unbound(index)) unboundReplies.add(index);
       } else if (fromUser(row) || (index < task && agentReply(row)))
         keep(index);
 

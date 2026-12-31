@@ -47,9 +47,6 @@ export function transferRefusal(
   automatic = false,
   now = Date.now(),
 ): string | undefined {
-  if (state?.recovery)
-    return 'It has unresolved memory recovery. Resolve it there, then run /task take again.';
-
   if (state?.phase === 'error')
     return 'It stopped with an error. Restart Witch there, then run /task take again.';
 

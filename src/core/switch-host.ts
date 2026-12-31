@@ -50,10 +50,12 @@ export interface SwitchHost {
   connect(
     selection: ModelSelection | undefined,
     ready?: () => boolean,
-    pendingMemory?: () => void,
+    afterDisconnect?: () => boolean | Promise<boolean>,
   ): Promise<AgentSession | undefined>;
 
   disconnect(quiesced?: boolean): Promise<void>;
+
+  settleMemory(): Promise<void>;
 
   save(): Promise<void>;
 
@@ -66,8 +68,6 @@ export interface SwitchHost {
 
   /** sets whether a failed turn holds the queue for the composer. */
   failed(failed: boolean): void;
-
-  resumeSelection(selection: ModelSelection): Promise<void>;
 
   changeModel(
     selection: ModelSelection,

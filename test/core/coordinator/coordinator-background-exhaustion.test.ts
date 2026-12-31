@@ -5,7 +5,7 @@ import { test, vi } from 'vitest';
 import type { AgentEvent } from '../../../src/agents/types.js';
 import { CommandBatches } from '../../../src/ui/commands/command-batches.js';
 import { Coordinator } from '../../../src/core/coordinator.js';
-import { Workspace } from '../../../src/memory/workspace.js';
+import { Memory } from '../../../src/memory/memory.js';
 import {
   ConversationStore,
   StateStore,
@@ -325,19 +325,18 @@ for (const [stage, writesMemory, finishes] of [
     }
 
     if (stage === 'connection') {
-      const scope = Workspace.prototype.scope;
+      const scope = Memory.prototype.scopePaths;
 
-      vi.spyOn(Workspace.prototype, 'scope').mockImplementation(async function (
-        this: Workspace,
-        cwd,
-      ) {
-        const result = await scope.call(this, cwd);
+      vi.spyOn(Memory.prototype, 'scopePaths').mockImplementation(
+        async function (this: Memory, cwd) {
+          const result = await scope.call(this, cwd);
 
-        if (coordinator.snapshot.conversation?.handoff?.to === 'codex')
-          await restart();
+          if (coordinator.snapshot.conversation?.handoff?.to === 'codex')
+            await restart();
 
-        return result;
-      });
+          return result;
+        },
+      );
     }
 
     if (stage.startsWith('quiescence')) {
@@ -359,45 +358,34 @@ for (const [stage, writesMemory, finishes] of [
     await coordinator.send('Queued after report');
     emit({ type: 'running', running: false });
 
-    if (writesMemory || !finishes) {
-      if (writesMemory)
-        await when(
-          coordinator,
-          () => restarted && coordinator.snapshot.phase === 'recovery',
-        );
-      else {
-        await when(
-          coordinator,
-          () => restarted && !!coordinator.snapshot.nativeRunning,
-        );
+    if (!finishes) {
+      await when(
+        coordinator,
+        () => restarted && !!coordinator.snapshot.nativeRunning,
+      );
 
-        const { settlement } = coordinator['link'];
-        await settlement.reached(coordinator['task']);
-        assert.ok(settlement['waiting']);
-      }
-
+      const { settlement } = coordinator['link'];
+      await settlement.reached(coordinator['task']);
+      assert.ok(settlement['waiting']);
       assert.equal(coordinator.snapshot.conversation!.agent, 'claude');
       assert.equal(source.session.closed, false);
       assert.equal(codex.inputs.length, 0);
       assert.deepEqual(coordination.familiarBinding(), binding);
-
-      if (writesMemory) {
-        assert.match(
-          coordinator.snapshot.recovery!.diff,
-          /Pending background notes/,
-        );
-
-        await coordinator.recoverMemory('discard');
-      } else {
-        emit({ type: 'running', running: false });
-        report();
-      }
+      emit({ type: 'running', running: false });
+      report();
     }
 
     await when(
       coordinator,
       () => codex.inputs.length === 2 && coordinator.snapshot.phase === 'idle',
     );
+
+    if (writesMemory)
+      assert.ok(
+        coordinator.snapshot.items.some(({ text }) =>
+          text.includes('Using accepted memory.'),
+        ),
+      );
 
     assert.match(codex.inputs[0]!.prompt, /^Continue the task/);
     assert.match(codex.inputs[0]!.context!, /Retain the migration lock/);
