@@ -4,6 +4,7 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  realpath,
   rmdir,
   stat,
 } from 'node:fs/promises';
@@ -58,7 +59,7 @@ export async function operationIn(
   return false;
 }
 
-/** keep branches owned by rebase or bisect; their detached HEADs are absent from %(worktreepath). */
+/** rebase and bisect can hold a branch with a detached HEAD absent from %(worktreepath). */
 export async function branchInOperation(
   common: string,
   name: string,
@@ -113,7 +114,7 @@ export async function worktreeAliases(
 }
 
 /** whether refs `ref` and `other` reach the same loose entry, the one Git would unlink to delete `ref`. */
-async function sameEntry(common: string, ref: Buffer, other: Buffer) {
+export async function sameEntry(common: string, ref: Buffer, other: Buffer) {
   const root = Buffer.from(common + sep);
   const path = Buffer.concat([root, ref]);
   const alias = Buffer.concat([root, other]);
@@ -123,7 +124,6 @@ async function sameEntry(common: string, ref: Buffer, other: Buffer) {
     looseEntry(alias),
   ]);
 
-  // a directory there holds descendants, not this branch
   if (!mine || mine.isDirectory()) return false;
 
   if (theirs?.dev !== mine.dev || theirs.ino !== mine.ino) return false;
@@ -139,6 +139,16 @@ async function sameEntry(common: string, ref: Buffer, other: Buffer) {
   if (!here || here !== there) return false;
 
   if (base(path).equals(base(alias))) return true;
+
+  // on macOS realpath returns the stored leaf spelling without lengthening a near-limit path for a probe.
+  if (process.platform === 'darwin' && mine.isFile()) {
+    const [left, right] = await Promise.all([
+      realpath(path, { encoding: 'buffer' }),
+      realpath(alias, { encoding: 'buffer' }),
+    ]);
+
+    return base(left).equals(base(right));
+  }
 
   // a child inherits the parent's case folding. probe the names without following either link.
   const probe = await mkdtemp(join(parent(path).toString(), '.witch-'));

@@ -6,11 +6,12 @@ import {
   mkdir,
   readFile,
   realpath,
+  rename,
   rm,
   symlink,
   writeFile,
 } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { onTestFinished, test, vi } from 'vitest';
 import { deleteDirectBranch } from '../../../src/core/repository/branch-deletion.js';
 import {
@@ -878,6 +879,32 @@ return;
     assert.equal(await git(checkout, 'rev-parse', 'HEAD'), tip);
   });
 
+async function checkReflogOwner(
+  checkout: string,
+  tip: string,
+  leaf: string,
+  owner: string,
+  log: string | Buffer,
+) {
+  const branch = `local/${leaf}`;
+  const separate = leaf === 'other' ? 'local/separate' : 'local/other';
+  await git(checkout, 'branch', branch, tip);
+  await git(checkout, 'branch', separate, tip);
+  const before = await readFile(log);
+  const repo = gitIn(checkout);
+
+  assert.equal(
+    await deleteDirectBranch(repo, branch, tip),
+    `it shares a reflog with ${owner}`,
+  );
+
+  assert.equal(await git(checkout, 'rev-parse', `refs/heads/${branch}`), tip);
+  assert.deepEqual(await readFile(log), before);
+  assert.equal(await deleteDirectBranch(repo, separate, tip), undefined);
+  assert.equal(await git(checkout, 'branch', '--list', separate), '');
+  assert.deepEqual(await readFile(log), before);
+}
+
 for (const owner of [
   'main-worktree/HEAD',
   'worktrees/checkout/refs/worktree/topic',
@@ -926,68 +953,217 @@ for (const owner of [
       );
 
     await symlink(directory, join(common, 'logs/refs/heads/local'));
-    await git(from, 'branch', `local/${leaf}`, tip);
-    await git(from, 'branch', 'local/other', tip);
-    const before = await readFile(join(directory, leaf));
-    const repo = gitIn(from);
-
-    assert.equal(
-      await deleteDirectBranch(repo, `local/${leaf}`, tip),
-      `it shares a reflog with ${owner}`,
-    );
-
-    assert.equal(await deleteDirectBranch(repo, 'local/other', tip), undefined);
-    assert.equal(await git(from, 'branch', '--list', 'local/other'), '');
-    assert.equal(await git(from, 'rev-parse', `refs/heads/local/${leaf}`), tip);
-    assert.deepEqual(await readFile(join(directory, leaf)), before);
+    await checkReflogOwner(from, tip, leaf, owner, join(directory, leaf));
   });
 
-test('a symlinked log directory with an invalid UTF-8 name keeps only the branch its dangling ref owns', async (t) => {
+test('a folded log name keeps the main worktree HEAD and ignores Git metadata', async (t) => {
   const { checkout, tip } = await merged();
+  const logs = join(checkout, '.git/logs');
+
+  if (!(await exists(join(logs, 'head'))))
+    t.skip('requires case-insensitive loose reflogs');
+
+  await symlink(logs, join(logs, 'refs/heads/local'));
+
+  await checkReflogOwner(
+    checkout,
+    tip,
+    'head',
+    'main-worktree/HEAD',
+    join(logs, 'HEAD'),
+  );
+
+  await git(checkout, 'branch', 'local/config', tip);
+
+  assert.equal(
+    await deleteDirectBranch(gitIn(checkout), 'local/config', tip),
+    undefined,
+  );
+
+  assert.equal(await git(checkout, 'branch', '--list', 'local/config'), '');
+});
+
+for (const owner of ['other', 'main-worktree/other', 'other/subdir/topic'])
+  test(`a literal shared ref keeps its log at logs/${owner}`, async (t) => {
+    const { checkout, tip } = await merged();
+
+    if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
+      t.skip('requires loose reflogs');
+
+    await git(checkout, 'update-ref', '--create-reflog', owner, tip);
+    const logs = join(checkout, '.git/logs');
+    const log = join(logs, owner);
+    await symlink(dirname(log), join(logs, 'refs/heads/local'));
+    await checkReflogOwner(checkout, tip, owner.split('/').at(-1)!, owner, log);
+  });
+
+for (const layout of [
+  'shared worktree root',
+  'remote linked to local',
+  'two links outside',
+])
+  test(`a dangling remote keeps a shared log with ${layout}`, async (t) => {
+    const shared = layout === 'shared worktree root';
+
+    const { checkout, launcher, root, tip } = shared
+      ? await merged({}, [], true)
+      : await merged();
+
+    const from = shared ? launcher : checkout;
+
+    if ((await git(from, 'rev-parse', '--show-ref-format')) === 'reftable')
+      t.skip('requires loose reflogs');
+
+    const common = join(from, '.git');
+    const logs = join(common, 'logs');
+    const local = join(logs, 'refs/heads/local');
+    const remote = join(logs, 'refs/remotes/mirror');
+    const owner = 'refs/remotes/mirror/topic';
+
+    if (shared) {
+      const peer = join(common, 'worktrees/checkout/logs');
+      await rename(peer, peer + '-original');
+      await symlink(logs, peer);
+      await symlink(remote, local);
+    } else if (layout === 'remote linked to local') {
+      await mkdir(local);
+      await symlink(local, remote);
+    } else {
+      const outside = join(root, 'outside');
+      await mkdir(outside);
+      await symlink(outside, remote);
+      await symlink(outside, local);
+    }
+
+    await git(from, 'update-ref', '--create-reflog', owner, tip);
+    await git(from, 'symbolic-ref', owner, 'refs/heads/missing');
+    await checkReflogOwner(from, tip, 'topic', owner, join(remote, 'topic'));
+  });
+
+test('a detached worktree with a raw byte in its ID keeps its HEAD log', async (t) => {
+  const { root, checkout, tip } = await merged();
 
   if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
     t.skip('requires loose reflogs');
 
-  const gitDirectory = join(checkout, '.git');
-  const remote = Buffer.from('refs/remotes/\xff', 'latin1');
+  const side = join(root, 'side');
+  await git(checkout, 'worktree', 'add', '--detach', side, tip);
+  const worktrees = join(checkout, '.git/worktrees');
 
-  const directory = Buffer.concat([
-    Buffer.from(gitDirectory + '/logs/'),
-    remote,
+  const admin = Buffer.concat([
+    Buffer.from(worktrees + '/'),
+    Buffer.from([0xff]),
   ]);
 
   try {
-    await mkdir(directory);
+    await rename(join(worktrees, 'side'), admin);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EILSEQ') throw error;
 
     t.skip('requires a volume that accepts invalid UTF-8 names');
   }
 
-  const ref = Buffer.concat([Buffer.from(gitDirectory + '/'), remote]);
-  await mkdir(ref);
-
   await writeFile(
-    Buffer.concat([ref, Buffer.from('/topic')]),
-    'ref: refs/heads/missing\n',
+    join(side, '.git'),
+    Buffer.concat([Buffer.from('gitdir: '), admin, Buffer.from('\n')]),
   );
 
-  const log = Buffer.concat([directory, Buffer.from('/topic')]);
-  await writeFile(log, '');
-  await symlink(directory, join(gitDirectory, 'logs/refs/heads/local'));
-  await git(checkout, 'branch', 'local/topic', tip);
-  await git(checkout, 'branch', 'local/other', tip);
-  const before = await readFile(log);
-  const repo = gitIn(checkout);
+  assert.equal(await git(side, 'rev-parse', 'HEAD'), tip);
+  const logs = Buffer.concat([admin, Buffer.from('/logs')]);
+  await symlink(logs, join(checkout, '.git/logs/refs/heads/local'));
+
+  await checkReflogOwner(
+    checkout,
+    tip,
+    'HEAD',
+    'worktrees/\\xff/HEAD',
+    Buffer.concat([logs, Buffer.from('/HEAD')]),
+  );
+});
+
+for (const kind of ['listed', 'dangling', 'replacement character'])
+  test(`pruning distinguishes a raw byte from U+FFFD for a ${kind} remote`, async (t) => {
+    const { checkout, tip } = await merged();
+
+    if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
+      t.skip('requires loose reflogs');
+
+    const common = join(checkout, '.git');
+    const remote = Buffer.from('refs/remotes/\xff', 'latin1');
+    const directory = Buffer.concat([Buffer.from(common + '/logs/'), remote]);
+
+    try {
+      await mkdir(directory);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EILSEQ') throw error;
+
+      t.skip('requires a volume that accepts invalid UTF-8 names');
+    }
+
+    const ref = Buffer.concat([Buffer.from(common + '/'), remote]);
+    await mkdir(ref);
+
+    await writeFile(
+      Buffer.concat([ref, Buffer.from('/topic')]),
+      kind === 'dangling' ? 'ref: refs/heads/missing\n' : tip + '\n',
+    );
+
+    const valid = 'refs/remotes/\ufffd/topic';
+    await git(checkout, 'update-ref', '--create-reflog', valid, tip);
+    const replacement = kind === 'replacement character';
+    const owner = replacement ? valid : 'refs/remotes/\\xff/topic';
+
+    const parent = replacement
+      ? Buffer.from(join(common, 'logs', dirname(valid)))
+      : directory;
+
+    await symlink(parent, join(common, 'logs/refs/heads/local'));
+
+    await checkReflogOwner(
+      checkout,
+      tip,
+      'topic',
+      owner,
+      Buffer.concat([parent, Buffer.from('/topic')]),
+    );
+  });
+
+test('a near-limit composed branch prunes despite a second hard link to its decomposed ref', async (t) => {
+  const { checkout, tip, root } = await merged();
+  const heads = join(checkout, '.git/refs/heads');
+
+  if (!(await exists(join(heads, 'feat/x')))) t.skip('requires loose refs');
+
+  const available = 1014 - Buffer.byteLength(heads + '/café');
+  const prefix = ('b'.repeat(179) + '/').repeat(Math.floor(available / 180));
+  const branch = prefix + 'b'.repeat(available % 180) + 'café';
+  const ref = 'refs/heads/' + branch;
+  await git(checkout, 'config', 'core.precomposeUnicode', 'true');
+
+  await git(
+    checkout,
+    '-c',
+    'core.precomposeUnicode=false',
+    'update-ref',
+    ref.normalize('NFD'),
+    tip,
+  );
+
+  const file = join(checkout, '.git', ref);
+
+  if (!(await exists(file)))
+    t.skip('requires normalization-insensitive lookup');
+
+  const extra = join(root, 'extra');
+  await link(file, extra);
 
   assert.equal(
-    await deleteDirectBranch(repo, 'local/topic', tip),
-    'it shares a reflog with refs/remotes/\ufffd/topic',
+    await deleteDirectBranch(gitIn(checkout), branch, tip),
+    undefined,
   );
 
-  assert.equal(await deleteDirectBranch(repo, 'local/other', tip), undefined);
-  assert.equal(await git(checkout, 'branch', '--list', 'local/other'), '');
-  assert.deepEqual(await readFile(log), before);
+  assert.equal(await exists(file), false);
+  assert.equal((await readFile(extra, 'utf8')).trim(), tip);
 });
 
 test('a symlink to a ref directory does not own a branch log', async (t) => {

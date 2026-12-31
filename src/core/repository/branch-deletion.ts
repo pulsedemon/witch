@@ -1,9 +1,11 @@
+import { isUtf8 } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { existsSync, type BigIntStats } from 'node:fs';
+import { constants, existsSync, type BigIntStats } from 'node:fs';
 import {
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readdir,
   readlink,
   realpath,
@@ -15,7 +17,9 @@ import {
 } from 'node:fs/promises';
 import { basename, dirname, join, relative } from 'node:path';
 import type { Readable } from 'node:stream';
+import { shownPath } from '../../paths.js';
 import { gone, unlessGone } from '../../persistence/json.js';
+import { sameEntry } from './branch-operations.js';
 import {
   branchHeld,
   checkObjectId,
@@ -300,7 +304,12 @@ async function* records(output: Readable) {
 }
 
 const perWorktree = /^refs\/(?:bisect|rewritten|worktree)\//;
-const rootRef = /^[A-Z_-]+$/;
+
+const privateRef = (name: string) =>
+  /^[A-Z_-]+$/.test(name) || perWorktree.test(name);
+
+const ownerName = (name: Buffer) =>
+  isUtf8(name) ? name.toString() : shownPath(name);
 
 const mark = (found: BigIntStats | undefined) =>
   found && `${found.dev}:${found.ino}:${found.size}:${found.ctimeNs}`;
@@ -336,7 +345,8 @@ async function sharedReflog(
   // firmlinks give one directory two canonical paths, so parents compare by identity
   const parent = await identity(dirname(path));
   const parents = new Map<string, Promise<string | undefined>>();
-  const target = Buffer.from(ref).toString('latin1');
+  const target = Buffer.from(ref);
+  const listedTarget = target.toString('latin1');
   const common = Buffer.from(logs + '/');
   let local: typeof common | undefined;
 
@@ -380,6 +390,16 @@ async function sharedReflog(
     }
   };
 
+  const sameLog = async (other: Buffer) => {
+    const found = await reachable(lstat(other, { bigint: true }));
+
+    return (
+      found?.dev === entry.dev &&
+      found.ino === entry.ino &&
+      !(await separate(other))
+    );
+  };
+
   const args = ['for-each-ref', '--format=%(refname)'];
 
   const read = streamCommand('git', args, {
@@ -393,7 +413,7 @@ async function sharedReflog(
 
   try {
     for await (const candidate of records(read.output)) {
-      if (candidate === target) continue;
+      if (candidate === listedTarget) continue;
 
       let root = common;
 
@@ -414,14 +434,7 @@ async function sharedReflog(
 
       if ((await parents.get(key)) !== parent) continue;
 
-      const found = await reachable(lstat(other, { bigint: true }));
-
-      if (
-        found?.dev === entry.dev &&
-        found.ino === entry.ino &&
-        !(await separate(other))
-      )
-        return { owner: name.toString(), unchanged };
+      if (await sameLog(other)) return { owner: ownerName(name), unchanged };
     }
 
     await read.finished;
@@ -429,91 +442,161 @@ async function sharedReflog(
     await read.close();
   }
 
-  return { owner: await linkedOwner(gitDirectory, ref), unchanged };
-}
-
-/**
- * the ref whose own log path is the entry `ref` reaches through a symlinked log directory. the listing misses HEAD,
- * other worktrees' private refs and dangling symbolic refs. Git keeps each of those loose, so its file shows it exists.
- */
-async function linkedOwner(gitDirectory: string, ref: string) {
-  const logs = join(gitDirectory, 'logs');
-  const parts = ref.split('/');
-  let linked = false;
-
-  for (let end = 1; end < parts.length && !linked; end++)
-    linked = !!(
-      await reachable(lstat(join(logs, ...parts.slice(0, end))))
-    )?.isSymbolicLink();
-
-  if (!linked) return undefined;
-
-  const resolved = await reachable(
-    realpath(join(logs, dirname(ref)), { encoding: 'buffer' }),
+  const owner = await looseOwner(
+    gitDirectory,
+    target,
+    parent,
+    sameLog,
+    git.signal,
   );
 
-  if (!resolved) return undefined;
+  return { owner, unchanged };
+}
 
-  // the main worktree's private refs share the common directory
-  const roots = new Map([
-    [await identity(logs), { refs: gitDirectory, prefix: 'main-worktree/' }],
-  ]);
+/** outside refs/, a matching loose name can also be an administrative file such as config. */
+async function hasRefContents(path: Buffer) {
+  const file = await unlessGone(
+    open(path, constants.O_RDONLY | constants.O_NONBLOCK),
+  );
 
-  const linkedRoots = join(gitDirectory, 'worktrees');
+  if (!file) return false;
 
-  for (const id of (await unlessGone(readdir(linkedRoots))) ?? [])
-    roots.set(await identity(join(linkedRoots, id, 'logs')), {
-      refs: join(linkedRoots, id),
-      prefix: `worktrees/${id}/`,
-    });
+  try {
+    const header = Buffer.alloc(65);
+    const { bytesRead } = await file.read(header);
 
-  roots.delete(undefined);
-  const location = resolved.toString('latin1');
+    return /^(?:ref:|(?:[a-f\d]{40}|[a-f\d]{64})(?:\s|$))/i.test(
+      header.toString('latin1', 0, bytesRead),
+    );
+  } finally {
+    await file.close();
+  }
+}
 
-  const rootOf = async (path: string) =>
-    roots.get(await identity(Buffer.from(path, 'latin1')));
+/** a dangling symref or another worktree's private ref can reach the log through a link on either side. */
+async function looseOwner(
+  common: string,
+  target: Buffer,
+  parent: string | undefined,
+  sameLog: (path: Buffer) => Promise<boolean>,
+  signal?: AbortSignal,
+) {
+  const bytes = (path: string) => Buffer.from(path, 'latin1');
+  const root = Buffer.from(common).toString('latin1');
+  const ancestors = new Set<string>();
 
-  let root = location;
-  let found = await rootOf(root);
+  async function search(
+    admin: string,
+    prefix: string,
+    directory: string,
+  ): Promise<string | undefined> {
+    signal?.throwIfAborted();
+    const logs = join(admin, 'logs', directory);
+    const logId = await identity(bytes(logs + '/'));
 
-  while (!found) {
-    if (root === dirname(root)) return undefined;
+    if (!logId) return;
 
-    root = dirname(root);
-    found = await rootOf(root);
+    const refs = bytes(join(admin, directory));
+    const refId = await identity(refs);
+
+    if (!refId) return;
+
+    // different loose directories can share a log root, and directory links can lead back to an ancestor.
+    const pair = refId + '/' + logId;
+
+    if (ancestors.has(pair)) return;
+
+    ancestors.add(pair);
+
+    const entries = await unlessGone(
+      readdir(refs, { encoding: 'buffer', withFileTypes: true }),
+    );
+
+    for (const entry of entries ?? []) {
+      signal?.throwIfAborted();
+
+      if (logId !== parent && entry.isFile()) continue;
+
+      const leaf = entry.name.toString('latin1');
+
+      if (leaf.startsWith('.') || leaf.endsWith('.lock')) continue;
+
+      const name = join(directory, leaf);
+      const path = bytes(join(admin, name));
+      const link = entry.isSymbolicLink();
+
+      const symbolic =
+        link && (await unlessGone(readlink(path)))?.startsWith('refs/');
+
+      const file = link && !symbolic ? await reachable(stat(path)) : entry;
+
+      if (file?.isDirectory()) {
+        if (admin !== root && name !== 'refs' && !perWorktree.test(name + '/'))
+          continue;
+
+        const owner = await search(admin, prefix, name);
+
+        if (owner) return owner;
+
+        continue;
+      }
+
+      if (logId !== parent || (!symbolic && !file?.isFile())) continue;
+
+      const local = privateRef(name);
+
+      if (admin !== root && !local) continue;
+
+      const candidate = bytes(name);
+
+      if (candidate.equals(target)) continue;
+
+      const qualified = /^(?:main-worktree|worktrees\/[^/]+)\/(.+)$/s.exec(
+        name,
+      );
+
+      if (qualified && privateRef(qualified[1]!)) continue;
+
+      if (!(await sameLog(bytes(join(logs, leaf))))) continue;
+
+      // Git can list a composed target whose loose filename is decomposed.
+      if (admin === root && (await sameEntry(common, target, candidate)))
+        continue;
+
+      if (
+        !symbolic &&
+        !name.startsWith('refs/') &&
+        !(await hasRefContents(path))
+      )
+        continue;
+
+      return ownerName(local ? bytes(prefix + name) : candidate);
+    }
+
+    ancestors.delete(pair);
   }
 
-  const leaf = Buffer.from(basename(ref)).toString('latin1');
-  const below = location.slice(root.length + 1);
-  const name = below ? `${below}/${leaf}` : leaf;
-  const shared = name.startsWith('refs/') && !perWorktree.test(name);
+  const owner = await search(root, 'main-worktree/', '');
 
-  // Git logs a worktree's private refs and root refs such as HEAD in its own directory, the rest in the common one
-  if (
-    shared
-      ? found.prefix !== 'main-worktree/'
-      : !perWorktree.test(name) && !rootRef.test(name)
-  )
-    return undefined;
+  if (owner) return owner;
 
-  const loose = Buffer.concat([
-    Buffer.from(found.refs + '/'),
-    Buffer.from(name, 'latin1'),
-  ]);
+  const worktrees = join(root, 'worktrees');
 
-  const file = await reachable(lstat(loose));
+  const ids = await unlessGone(
+    readdir(bytes(worktrees), { encoding: 'buffer' }),
+  );
 
-  if (!file || file.isDirectory()) return undefined;
+  for (const id of ids ?? []) {
+    const name = id.toString('latin1');
 
-  // Git reads refs/... links as symbolic refs even when their filesystem targets are missing.
-  if (
-    file.isSymbolicLink() &&
-    !(await readlink(loose)).startsWith('refs/') &&
-    !(await reachable(stat(loose)))?.isFile()
-  )
-    return undefined;
+    const found = await search(
+      join(worktrees, name),
+      'worktrees/' + name + '/',
+      '',
+    );
 
-  return (shared ? '' : found.prefix) + Buffer.from(name, 'latin1').toString();
+    if (found) return found;
+  }
 }
 
 /**
@@ -665,11 +748,14 @@ export async function deleteDirectBranch(
 
     if (await configChanged()) return changed;
 
+    const changedLog = 'its reflog changed while its deletion was checked';
     const rescan = await sharedReflog(git, ref);
 
-    if (rescan.owner) return `it shares a reflog with ${rescan.owner}`;
-
-    const changedLog = 'its reflog changed while its deletion was checked';
+    // the loose search can see a sibling created after Git listed the refs.
+    if (rescan.owner)
+      return (await rescan.unchanged())
+        ? `it shares a reflog with ${rescan.owner}`
+        : changedLog;
 
     if (before !== undefined) {
       if (!(await reflog.unchanged())) return changedLog;
