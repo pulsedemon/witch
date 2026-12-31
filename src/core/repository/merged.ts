@@ -110,6 +110,7 @@ export interface MergeCleanup {
   baseRemote?: string | BaseTracking;
   unset?: string;
   configAfterUnset?: string;
+  configRetry?: string;
   plans?: PlanRemoval;
   pull?: CheckoutProgress;
   deleted?: string[];
@@ -444,15 +445,9 @@ export async function cleanUpMerge(
       return 'retry';
     }
 
-    if (
-      error === signal?.reason &&
-      (progress.switchHead ||
-        (progress.configAfterUnset !== undefined &&
-          progress.unset === undefined))
-    ) {
+    if (error === signal?.reason && progress.switchHead) {
       const reconcile = AbortSignal.timeout(1000);
 
-      // a failed reconcile must not replace the interruption
       await reconcileCleanup(
         gitIn(cwd, reconcile),
         pullRequest,

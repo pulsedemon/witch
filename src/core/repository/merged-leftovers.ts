@@ -1,9 +1,11 @@
-import { realpath } from 'node:fs/promises';
-import { basename, resolve } from 'node:path';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
 import { errorMessage } from '../../errors.js';
+import { unlessGone } from '../../persistence/json.js';
 import { holdBranchAbsence } from './branch-hold.js';
 import { branchConfig, headGit } from './branch-refs.js';
-import { branchHeld } from './checkout-git.js';
+import { branchHeld, gitIn } from './checkout-git.js';
 import type { Git } from './checkout-git.js';
 import {
   heldBranch,
@@ -45,26 +47,187 @@ function hasNewConfig(section: string, baseline: string): boolean {
   });
 }
 
-async function survivingConfig(git: Git, section: string): Promise<string> {
-  const local = await realpath(
-    resolve(git.cwd, await git('rev-parse', '--git-path', 'config')),
+const effectiveConfig = (git: Git, branch: string) =>
+  branchConfig(
+    gitIn(git.cwd, git.signal, undefined, git.env, {
+      stdoutEncoding: 'latin1',
+    }),
+    branch,
+    true,
   );
 
-  const survivors: string[] = [];
+const localSection = (git: Git, branch: string, path: string) =>
+  branchConfig(
+    gitIn(git.cwd, git.signal, undefined, git.env, {
+      stdoutEncoding: 'latin1',
+    }),
+    branch,
+    false,
+    path,
+  );
 
-  for (const entry of configEntries(section)) {
-    const origin = entry.slice(0, entry.indexOf('\0'));
+const localBytes = (path: string, signal?: AbortSignal) =>
+  unlessGone(readFile(path, { signal })).catch((error: unknown) => {
+    signal?.throwIfAborted();
 
-    if (
-      origin.startsWith('file:') &&
-      (await realpath(resolve(git.cwd, origin.slice(5)))) === local
-    )
-      continue;
+    throw error;
+  });
 
-    survivors.push(entry + '\0');
+async function previewRemoval(git: Git, branch: string, input?: Buffer) {
+  const directory = await mkdtemp(join(tmpdir(), 'witch-config-'));
+
+  try {
+    const copy = join(directory, 'config');
+    await writeFile(copy, input ?? '');
+    const preview = headGit(gitIn(git.cwd, git.signal, 'C', git.env), branch);
+
+    const removed = await preview(
+      'config',
+      '--file',
+      copy,
+      '--remove-section',
+      `branch.${branch}`,
+    ).then(
+      () => true,
+      (error: unknown) => {
+        const { code, stderr } = error as { code?: number; stderr?: string };
+
+        if (
+          code === 128 &&
+          stderr
+            ?.split('\n')
+            .includes(`fatal: no such section: branch.${branch}`)
+        )
+          return false;
+
+        throw error;
+      },
+    );
+
+    return { removed, section: await localSection(git, branch, copy) };
+  } finally {
+    await rm(directory, { recursive: true });
   }
+}
 
-  return survivors.join('');
+async function removeConfig(
+  git: Git,
+  branch: string,
+  before: string,
+  progress: MergeCleanup,
+) {
+  const path = await git('rev-parse', '--git-path', 'config');
+  const localPath = path.startsWith('/') ? path : `${git.cwd}/${path}`;
+  const input = await localBytes(localPath, git.signal);
+  const preview = await previewRemoval(git, branch, input);
+  const inputSection = await localSection(git, branch, localPath);
+
+  if (
+    (await effectiveConfig(git, branch)) !== before ||
+    (await localSection(git, branch, localPath)) !== inputSection
+  )
+    return false;
+
+  let written = false;
+
+  const observe = async (read: Git) => {
+    const section = await effectiveConfig(read, branch);
+    const local = await localSection(read, branch, localPath);
+    const added = hasNewConfig(section, before);
+
+    if (written) {
+      if (!added && local === preview.section) return { removed: section };
+
+      // keep only what the removal left, so a resume recognizes the replacement
+      const left = configEntries(section).filter((entry) =>
+        configEntries(before).includes(entry),
+      );
+
+      return {
+        removed: left.map((entry) => `${entry}\0`).join(''),
+        replaced: true,
+      };
+    }
+
+    if (preview.removed && local === preview.section && !added)
+      return { removed: section };
+
+    if (section === before && local === inputSection) return 'unchanged';
+
+    return 'unconfirmed';
+  };
+
+  const checkpoint = (section: string) => {
+    progress.configAfterUnset = section;
+    progress.unset = '';
+    delete progress.configRetry;
+  };
+
+  const write = headGit(
+    gitIn(git.cwd, git.signal, undefined, git.env, {
+      killSignal: 'SIGTERM',
+      killGraceMs: 250,
+    }),
+    branch,
+  );
+
+  try {
+    const failure = await write(
+      'config',
+      '--remove-section',
+      `branch.${branch}`,
+    ).then(
+      () => {
+        written = true;
+      },
+      (error: unknown) => {
+        if (git.signal?.aborted) throw error;
+
+        return `config section branch.${branch} stayed: ${errorMessage(error).trim()}`;
+      },
+    );
+
+    const result = await observe(git);
+
+    if (typeof result === 'object') {
+      checkpoint(result.removed);
+
+      return 'replaced' in result ? 'replaced' : true;
+    }
+
+    if (failure && result === 'unchanged') {
+      progress.unset = failure;
+      delete progress.configRetry;
+
+      return true;
+    }
+
+    return false;
+  } catch (error) {
+    if (!git.signal?.aborted) throw error;
+
+    // a stop deadline can release the caller before the writer exits
+    if (error !== git.signal.reason) {
+      progress.unconfirmed = true;
+
+      throw git.signal.reason;
+    }
+
+    const recovery = gitIn(
+      git.cwd,
+      AbortSignal.timeout(1000),
+      undefined,
+      git.env,
+    );
+
+    const result = await observe(recovery).catch(() => 'unconfirmed' as const);
+
+    if (typeof result === 'object') checkpoint(result.removed);
+    else if (result === 'unchanged') progress.configRetry = before;
+    else progress.unconfirmed = true;
+
+    throw git.signal.reason;
+  }
 }
 
 /** cancellation identity keeps interrupted cleanup resumable. */
@@ -91,11 +254,11 @@ export async function removeLeftovers(
   const { branch } = pullRequest;
 
   if (progress.unset !== undefined && progress.plans?.done)
-    return removeConfigAndPlans(git, branch, progress, did, false);
+    return removeBranchPlans(git, branch, progress, did);
 
   const unread = `${did}, but could not read its config`;
 
-  const before = await branchConfig(git, branch, true).catch(
+  const before = await effectiveConfig(git, branch).catch(
     failing(unread, git.signal),
   );
 
@@ -119,7 +282,7 @@ export async function removeLeftovers(
     if (await branchHeld(headGit(held, branch), branch).catch(unlisted))
       return heldBranch(pullRequest, progress);
 
-    const section = await branchConfig(held, branch, true).catch(stopped);
+    const section = await effectiveConfig(held, branch).catch(stopped);
 
     if (
       progress.unset === '' &&
@@ -135,19 +298,31 @@ export async function removeLeftovers(
       };
     }
 
-    // config Git doesn't lock can still change after this read
-    if (section !== before)
+    if (
+      section !== before ||
+      (progress.configRetry !== undefined && progress.configRetry !== section)
+    )
       return {
         text: `${did}, but its config changed, so its config and plans stayed.`,
         cleaned: false as const,
       };
 
-    if (progress.unset === undefined)
-      progress.configAfterUnset = section
-        ? await survivingConfig(held, section).catch(stopped)
-        : '';
+    if (progress.unset === undefined && section !== '') {
+      const result = await removeConfig(held, branch, section, progress).catch(
+        stopped,
+      );
 
-    return removeConfigAndPlans(held, branch, progress, did, section !== '');
+      if (result !== true)
+        return {
+          text:
+            result === 'replaced'
+              ? `${did}. Removed its local config section, but its config changed, so its remaining config and plans stayed.`
+              : `${did}, but its config changed, so its config and plans stayed.`,
+          cleaned: false as const,
+        };
+    }
+
+    return removeBranchPlans(held, branch, progress, did);
   };
 
   const outcome = await holdBranchAbsence(git, branch, (held) =>
@@ -170,30 +345,14 @@ export async function removeLeftovers(
     : outcome;
 }
 
-async function removeConfigAndPlans(
+async function removeBranchPlans(
   git: Git,
   branch: string,
   progress: MergeCleanup,
   did: string,
-  configured: boolean,
 ): Promise<{ plans: string; kept: string }> {
   const { signal } = git;
-  const hasConfig = progress.unset === undefined && configured;
-
-  const unset = (progress.unset ??= hasConfig
-    ? await headGit(git, branch)(
-        'config',
-        '--remove-section',
-        `branch.${branch}`,
-      ).then(
-        () => '',
-        (error: unknown) => {
-          if (error === signal?.reason) throw error;
-
-          return `config section branch.${branch} stayed: ${errorMessage(error).trim()}`;
-        },
-      )
-    : '');
+  const unset = (progress.unset ??= '');
 
   const { removed, stayed, mentioned, reason, unlisted } = await removePlans(
     git,

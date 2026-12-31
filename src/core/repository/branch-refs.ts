@@ -107,10 +107,17 @@ const section = (branch: string) =>
   `^branch\\.${escapeRegExp(branch)}\\.[^.]+$`;
 
 /** NUL-separated branch config entries, optionally preceded by their origins. */
-export const branchConfig = (git: Git, branch: string, origins = false) =>
+export const branchConfig = (
+  git: Git,
+  branch: string,
+  origins = false,
+  /** reads this file alone, without its includes. */
+  file?: string,
+) =>
   unlessExit1(
     headGit(git, branch)(
       'config',
+      ...(file ? ['--file', file, '--no-includes'] : []),
       '--null',
       ...(origins ? ['--show-origin'] : []),
       '--get-regexp',
