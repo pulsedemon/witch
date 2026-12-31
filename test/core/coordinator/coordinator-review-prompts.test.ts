@@ -9,6 +9,7 @@ import {
 } from '../../../src/agents/claude/review-hold.js';
 import { InputWrites } from '../../../src/agents/claude/initial-input.js';
 import { createTurn } from '../../../src/agents/claude/turn.js';
+import { Refusal } from '../../../src/errors.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { NativeStopTimeout } from '../../../src/agents/shutdown.js';
 import type { TurnResult } from '../../../src/agents/types.js';
@@ -97,7 +98,7 @@ test('a review requested during connection credits Codex before the conversation
   );
 });
 
-test.for(['setup', 'display', 'enqueue', 'write'] as const)(
+test.for(['setup', 'compact', 'display', 'enqueue', 'write'] as const)(
   'a newly listed spell during review prompt %s appears once after review',
   async (stage, t) => {
     const h = await harness(t);
@@ -123,8 +124,28 @@ test.for(['setup', 'display', 'enqueue', 'write'] as const)(
       vi.spyOn(session, 'contextUsage').mockImplementationOnce(async () => {
         list();
 
-        return 0;
+        return 90;
       });
+
+    if (stage === 'compact') {
+      vi.spyOn(session, 'contextUsage').mockResolvedValueOnce(90);
+      const compact = session.compact.bind(session);
+
+      vi.spyOn(session, 'compact').mockImplementationOnce(
+        async (start, write) => {
+          try {
+            return await compact(start, (kind) => {
+              list();
+              write?.(kind);
+            });
+          } catch (error) {
+            if (!(error instanceof Refusal)) throw error;
+
+            return { status: 'interrupted', text: '', inputUnsent: true };
+          }
+        },
+      );
+    }
 
     const checked = Promise.withResolvers<boolean>();
     const queued = stage === 'enqueue' || stage === 'write';
@@ -169,9 +190,12 @@ test.for(['setup', 'display', 'enqueue', 'write'] as const)(
       });
     }
 
+    let compacting = false;
     let displayed = false;
 
     const off = coordinator.subscribe(() => {
+      compacting ||= coordinator.snapshot.phase === 'compacting';
+
       if (!shown().length) return;
 
       off();
@@ -181,6 +205,7 @@ test.for(['setup', 'display', 'enqueue', 'write'] as const)(
     });
 
     t.onTestFinished(off);
+    const noticesBefore = h.notices();
     await coordinator.send(prompt);
 
     if (queued && !(await checked.promise)) {
@@ -198,9 +223,14 @@ test.for(['setup', 'display', 'enqueue', 'write'] as const)(
 
     off();
     const during = shown();
+    const noticesDuring = h.notices();
+    const compactions = h.claude.compactions.length;
     reviewers.release();
     await review;
-    assert.equal(displayed, stage !== 'setup');
+    assert.equal(compacting, stage === 'compact');
+    assert.equal(compactions, 0);
+    assert.deepEqual(noticesDuring, noticesBefore);
+    assert.equal(displayed, stage !== 'setup' && stage !== 'compact');
     assert.deepEqual(during, []);
     assert.equal(shown().length, 1);
 
@@ -213,15 +243,23 @@ test.for(['setup', 'display', 'enqueue', 'write'] as const)(
 
 test("a prompt sent while reviewers run is answered before the review's outcome, and the review settles", async (t) => {
   const h = await harness(t);
-  const reviewers = held(h);
+  const reviewers = held(h, t.signal);
   const review = requestAndContinue(h);
-  await reviewers.running;
-  await h.coordinator.send('typed meanwhile');
-  await answered(h, 'typed meanwhile');
-  assert.equal(h.coordinator.snapshot.phase, 'running');
-  assert.deepEqual(h.coordinator.snapshot.queue, []);
-  assert.equal(h.notice('Review finished'), undefined);
-  reviewers.release();
+
+  try {
+    await reviewers.running;
+    const { session } = h.claude.sessions.at(-1)!;
+    vi.spyOn(session, 'contextUsage').mockResolvedValueOnce(90);
+    await h.coordinator.send('typed meanwhile');
+    await answered(h, 'typed meanwhile');
+    assert.deepEqual(h.claude.compactions, [session.info.id]);
+    assert.equal(h.coordinator.snapshot.phase, 'running');
+    assert.deepEqual(h.coordinator.snapshot.queue, []);
+    assert.equal(h.notice('Review finished'), undefined);
+  } finally {
+    reviewers.release();
+  }
+
   await review;
 
   const input = h.claude.inputs.find(

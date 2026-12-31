@@ -140,6 +140,10 @@ async function settleSteers(pending: readonly Promise<boolean>[] = []) {
   for (const steer of pending) await steer;
 }
 
+function guardCompaction({ workPhase, reviewPrompt }: CompactOptions) {
+  return !!workPhase || reviewPrompt !== undefined;
+}
+
 const headMoved = "its pull request's head changed";
 
 /** runs the open conversation's turns and compactions, and holds the Witch context they have yet to deliver. */
@@ -444,7 +448,7 @@ export class TurnRunner {
     const scope = await this.memory.scopePaths(this.host.conversation().cwd);
 
     const held = () =>
-      (options.workPhase && options.canDispatch?.() === false) ||
+      (guardCompaction(options) && options.canDispatch?.() === false) ||
       options.requests?.some(({ project }) => project !== scope.project) ||
       options.placement?.canStart() === false ||
       (options.queued && this.host.deliveryHeld());
@@ -1024,7 +1028,7 @@ export class TurnRunner {
                         choice,
                         repairAttempt: options.repairAttempt,
                         beforeContext: reserved?.beforeContext,
-                        phase: !!workPhase,
+                        guardWrite: !!workPhase,
                       },
                     )
                   : undefined;
@@ -1338,21 +1342,16 @@ export class TurnRunner {
 
   private async compactActivity(
     read: MemoryScope | undefined,
-    {
-      queued,
-      bound,
-      continues,
-      placement,
-      reviewPrompt,
-      workPhase,
-      canDispatch,
-    }: CompactOptions,
+    options: CompactOptions,
   ): Promise<TurnResult> {
+    const { queued, bound, continues, placement, reviewPrompt, canDispatch } =
+      options;
+
     const { activity, scope } = await this.host.beginActivity('turn', read);
-    const manual = read === undefined;
+    const guardWrite = guardCompaction(options);
 
     const admitted = () =>
-      ((!manual && !workPhase) || canDispatch?.() !== false) &&
+      ((read !== undefined && !guardWrite) || canDispatch?.() !== false) &&
       placement?.canStart(activity) !== false &&
       (!queued || !this.host.deliveryHeld(true));
 
@@ -1368,7 +1367,7 @@ export class TurnRunner {
           placement,
           admitted,
           'compact',
-          { phase: !!workPhase },
+          { guardWrite },
         ),
     );
 
