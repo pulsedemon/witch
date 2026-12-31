@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { test, vi } from 'vitest';
-import { act, createElement } from 'react';
-import { Text, useInput } from 'ink';
+import { act, createElement, useEffect } from 'react';
+import { Text, useInput, usePaste, useStdin } from 'ink';
 import type { Cell, Pointer } from '../../../src/ui/terminal/mouse.js';
 import {
   MouseInput,
@@ -660,6 +660,50 @@ function queries() {
     sent: () => output.split('\u001b[6n').length - 1,
   };
 }
+
+test('a delayed paste terminator delivers one paste and lets the next cursor reply place the frame', async () => {
+  const pastes: string[] = [];
+  const rows: number[] = [];
+
+  function Probe() {
+    const { stdin } = useStdin();
+    usePaste((text) => pastes.push(text));
+
+    useEffect(() => {
+      (stdin as unknown as MouseInput).locate(() => (row) => rows.push(row));
+    }, [stdin]);
+
+    return createElement(Text, null, 'probe');
+  }
+
+  vi.useFakeTimers();
+  const ui = await act(async () => show(createElement(Probe)));
+
+  try {
+    const text = 'draft\u001b[99;1R';
+
+    await act(async () => {
+      ui.stdin.write(`\u001b[200~${text}\u001b[201`);
+      vi.advanceTimersByTime(50);
+    });
+
+    assert.deepEqual(pastes, []);
+    assert.deepEqual(rows, []);
+
+    await act(async () => {
+      ui.stdin.write('~\u001b[7;1R');
+    });
+
+    assert.deepEqual(pastes, [text]);
+    assert.deepEqual(rows, [6]);
+  } finally {
+    await act(async () => {
+      ui.unmount();
+    });
+
+    vi.useRealTimers();
+  }
+});
 
 test('a late cursor reply releases the queued measurement without placing it', () => {
   vi.useFakeTimers();

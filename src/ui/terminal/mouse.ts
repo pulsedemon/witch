@@ -166,7 +166,7 @@ export class MouseInput extends EventEmitter {
     const text = this.text;
     this.text = '';
 
-    // leave the reports for Ink to consume, and pasted text for its paste handler.
+    // leave reports for Ink to consume and pasted text for its paste handler
     for (const [, paste, row] of text.matchAll(response)) {
       if (paste) this.pasting = paste === '200';
       else if (this.pasting) continue;
@@ -231,6 +231,16 @@ export class MouseInput extends EventEmitter {
     ) {
       this.escapeTimer = setTimeout(() => {
         this.escapeTimer = undefined;
+
+        // Ink waits for the paste to end, so keep its split terminator too.
+        if (
+          this.pasting &&
+          '\u001b[201~'.startsWith(
+            this.pending.slice(this.pending.lastIndexOf('\u001b')),
+          )
+        )
+          return;
+
         this.text += this.pending;
         this.pending = '';
         this.emit('readable');
