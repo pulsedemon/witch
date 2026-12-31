@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { promises as files } from 'node:fs';
 import {
   appendFile,
   chmod,
@@ -11,6 +12,7 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import { onTestFinished, test, vi } from 'vitest';
 import { deleteDirectBranch } from '../../../src/core/repository/branch-deletion.js';
@@ -367,6 +369,215 @@ test('a multiply linked loose branch a linked worktree reaches through a firmlin
   );
 
   assert.equal(await git(linked, 'rev-parse', '--verify', 'HEAD'), tip);
+});
+
+test('pruning distinguishes a firmlinked reflog from a separate hard link', async ({
+  skip,
+}) => {
+  const { root, checkout, tip } = await withRefFormat('files');
+  const shared = join(root, 'shared-logs');
+  await mkdir(shared);
+  const data = join('/System/Volumes/Data', await realpath(shared));
+  skip(!(await exists(data)), 'needs a macOS firmlink');
+  const logs = join(checkout, '.git/logs/refs/heads');
+  await symlink(shared, join(logs, 'keep'));
+  await symlink(data, join(logs, 'drop'));
+  await git(checkout, 'branch', 'keep/topic', tip);
+  await git(checkout, 'branch', 'drop/topic', tip);
+
+  await git(
+    checkout,
+    '-c',
+    'core.logAllRefUpdates=false',
+    'branch',
+    'drop/other',
+    tip,
+  );
+
+  const log = join(shared, 'topic');
+  const separate = join(shared, 'other');
+  await link(log, separate);
+
+  assert.notEqual(
+    await realpath(log),
+    await realpath(join(logs, 'drop/topic')),
+  );
+
+  const before = await readFile(log);
+  const repo = gitIn(checkout);
+
+  assert.equal(
+    await deleteDirectBranch(repo, 'drop/topic', tip),
+    'it shares a reflog with refs/heads/keep/topic',
+  );
+
+  assert.equal(await deleteDirectBranch(repo, 'drop/other', tip), undefined);
+  assert.equal(await git(checkout, 'branch', '--list', 'drop/other'), '');
+  assert.equal(await exists(separate), false);
+  assert.equal(await git(checkout, 'rev-parse', 'keep/topic'), tip);
+  assert.equal(await git(checkout, 'rev-parse', 'drop/topic'), tip);
+  assert.deepEqual(await readFile(log), before);
+});
+
+test('pruning removes a branch after its sibling log moves to a separate hard link', async () => {
+  const { root, checkout, tip } = await withRefFormat('files');
+  const logs = join(checkout, '.git/logs/refs/heads');
+  const log = join(logs, 'drop/topic');
+  const keep = join(logs, 'keep');
+  const siblingLog = join(keep, 'topic');
+  const replacement = join(root, 'replacement');
+  const redirect = join(logs, 'redirect');
+  await git(checkout, 'branch', 'drop/topic', tip);
+
+  await git(
+    checkout,
+    '-c',
+    'core.logAllRefUpdates=false',
+    'branch',
+    'keep/topic',
+    tip,
+  );
+
+  await mkdir(replacement);
+  await link(log, join(replacement, 'topic'));
+  await symlink('drop', keep);
+  await symlink(replacement, redirect);
+  const before = await readFile(log);
+  const lstat = files.lstat;
+  let retargeted = false;
+
+  const lookup = vi
+    .spyOn(files, 'lstat')
+    .mockImplementation(async (path, options) => {
+      if (!retargeted && path.toString() === siblingLog) {
+        await files.rename(redirect, keep);
+        retargeted = true;
+      }
+
+      return lstat(path, options);
+    });
+
+  syncBuiltinESMExports();
+
+  try {
+    assert.equal(
+      await deleteDirectBranch(gitIn(checkout), 'drop/topic', tip),
+      undefined,
+    );
+  } finally {
+    lookup.mockRestore();
+    syncBuiltinESMExports();
+  }
+
+  assert.equal(retargeted, true);
+  assert.equal(await git(checkout, 'branch', '--list', 'drop/topic'), '');
+  assert.equal(await exists(log), false);
+  assert.equal(await git(checkout, 'rev-parse', 'keep/topic'), tip);
+  assert.deepEqual(await readFile(siblingLog), before);
+});
+
+test('pruning keeps a shared reflog when its backing directory moves during the last scan', async ({
+  skip,
+}) => {
+  const { root, checkout, tip } = await withRefFormat('files');
+  const dataPrefix = '/System/Volumes/Data';
+
+  const alternate = root.startsWith(dataPrefix + '/')
+    ? root.slice(dataPrefix.length)
+    : join(dataPrefix, root);
+
+  skip(!(await exists(alternate)), 'needs a macOS firmlink');
+
+  const [here, there] = await Promise.all([
+    files.stat(root, { bigint: true }),
+    files.stat(alternate, { bigint: true }),
+  ]);
+
+  skip(
+    here.dev !== there.dev || here.ino !== there.ino,
+    'needs a macOS firmlink',
+  );
+
+  const logs = join(checkout, '.git/logs/refs/heads');
+  const keep = join(logs, 'keep');
+  const backing = join(root, 'backing');
+  const moved = join(root, 'moved');
+  const live = join(root, 'live');
+  const next = join(root, 'next');
+  await mkdir(backing);
+  await symlink('backing', live);
+  await symlink('moved', next);
+  await symlink(live, join(logs, 'drop'));
+  await git(checkout, 'branch', 'drop/topic', tip);
+
+  await git(
+    checkout,
+    '-c',
+    'core.logAllRefUpdates=false',
+    'branch',
+    'keep/topic',
+    tip,
+  );
+
+  const log = join(backing, 'topic');
+  await link(log, join(root, 'extra-log'));
+  const before = await readFile(log);
+
+  const parents = new Set(
+    await Promise.all(
+      [backing, join(alternate, 'backing')].map((directory) =>
+        realpath(directory),
+      ),
+    ),
+  );
+
+  assert.equal(parents.size, 2);
+  const stat = files.stat;
+  let scans = 0;
+  let firstParent: ReturnType<typeof stat> | undefined;
+
+  const lookup = vi
+    .spyOn(files, 'stat')
+    .mockImplementation(async (file, options) => {
+      const name = file.toString();
+
+      // an earlier scan would keep the shared log before the move.
+      if (name === keep && ++scans === 3)
+        await symlink(join(alternate, 'live'), keep);
+
+      if (scans === 3 && parents.has(name)) {
+        if (!firstParent) {
+          firstParent = stat(file, options);
+
+          return firstParent;
+        }
+
+        await firstParent;
+        await files.rename(backing, moved);
+        await files.rename(next, live);
+      }
+
+      return stat(file, options);
+    });
+
+  syncBuiltinESMExports();
+
+  try {
+    assert.equal(
+      await deleteDirectBranch(gitIn(checkout), 'drop/topic', tip, {
+        approve: async () => undefined,
+      }),
+      'its reflog changed while its deletion was checked',
+    );
+  } finally {
+    lookup.mockRestore();
+    syncBuiltinESMExports();
+  }
+
+  assert.equal(await exists(backing), false);
+  assert.equal(await git(checkout, 'rev-parse', 'keep/topic'), tip);
+  assert.equal(await git(checkout, 'rev-parse', 'drop/topic'), tip);
+  assert.deepEqual(await readFile(join(keep, 'topic')), before);
 });
 
 for (const bare of [false, true])
