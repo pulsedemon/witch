@@ -2,7 +2,7 @@ import type { AgentSession, TurnResult } from '../agents/types.js';
 import type { Memory } from '../memory/memory.js';
 import type { Workspace } from '../memory/workspace.js';
 import type { SessionCoordination } from './coordination/coordination.js';
-import type { WorkPhase } from './runtime/balancing.js';
+import type { TurnOptions } from './turn-options.js';
 import type { ModelSelection } from './runtime/models.js';
 import type { AccountUsage } from './runtime/usage.js';
 import type { Snapshot } from './snapshot.js';
@@ -39,10 +39,10 @@ export interface SwitchHost {
   send(
     prompt: string,
     kind: 'turn' | 'handoff',
-    options?: {
-      images?: readonly string[];
-      canDispatch?: () => boolean;
-      workPhase?: WorkPhase;
+    options?: Pick<
+      TurnOptions,
+      'images' | 'canDispatch' | 'workPhase' | 'phaseReports'
+    > & {
       silent?: 'phase';
     },
   ): Promise<TurnResult>;

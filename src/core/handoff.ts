@@ -901,22 +901,10 @@ export function interruptedFamiliarContext(
   ].join('\n');
 }
 
-/**
- * rebuild from the transcript when the source can't summarize or balancing skips the summary request.
- * the queue resends unread prompts. earlier user messages and their questions outrank recoverable tool output.
- * a phase transfer carries its task whole, from the `origin` request on, or returns nothing, and earlier exchanges
- * follow whole while they fit. with no known origin every agent reply belongs to the task.
- */
-export function transcriptContext(
-  items: readonly DisplayItem[],
-  budget = transcriptLimit,
-  carriedRows: ReadonlyMap<string, { length: number }> = new Map(),
-  balancing?: HandoffOptions['balancing'],
-  phase = false,
-  origin?: string,
-  supplemental = false,
-): string {
-  const rows = items
+const fromUser = (row: DisplayItem) => row.kind === 'user' && !row.title;
+
+function transcriptRows(items: readonly DisplayItem[]) {
+  return items
     .toReversed()
     .filter(
       (item) =>
@@ -924,84 +912,9 @@ export function transcriptContext(
         item.kind === 'assistant' ||
         item.kind === 'tool',
     );
+}
 
-  // a titled user row is a command an agent asked Witch to run
-  const command = (row: DisplayItem) => row.kind === 'user' && !!row.title;
-  const fromUser = (row: DisplayItem) => row.kind === 'user' && !row.title;
-
-  const userText = (item: DisplayItem, body: string) => {
-    const images =
-      balancing && item.images?.length
-        ? ` (saved images: ${JSON.stringify(item.images)})`
-        : '';
-
-    return `User${images}: ${body}`;
-  };
-
-  const texts = rows.map((item) => {
-    const body = item.reportRun === undefined ? item.text : '';
-
-    if (command(item)) return `${item.title} asked Witch to run: ${body}`;
-
-    if (item.kind === 'user') return userText(item, body);
-
-    if (item.kind === 'assistant')
-      return `${item.title ?? 'Assistant'}: ${body}`;
-
-    // a tool title usually already names its path
-    const path =
-      item.path && !item.title?.includes(item.path) ? item.path : undefined;
-
-    return [
-      'Tool',
-      item.failed ? ' (failed)' : item.done === false ? ' (unfinished)' : '',
-      ': ',
-      [item.title, path].filter(Boolean).join(' '),
-      ...(item.done && body ? ['\n', body] : []),
-    ].join('');
-  });
-
-  const kept = new Map<number, string>();
-  let size = 0;
-  const room = () => budget - size - 2;
-
-  const keep = (index: number, text = texts[index]!) => {
-    kept.set(index, text);
-    size += text.length + 2;
-  };
-
-  /** keeps rows while each fits whole and returns the position of the first that doesn't. */
-  const fill = (
-    indices: readonly number[],
-    rendered: readonly (string | undefined)[] = texts,
-  ) => {
-    for (const [position, index] of indices.entries()) {
-      if (rendered[index]!.length > room()) return position;
-
-      keep(index, rendered[index]!);
-    }
-
-    return indices.length;
-  };
-
-  /** keeps rows while each fits whole, then the start of the first that doesn't. */
-  const fillTruncating = (
-    indices: readonly number[],
-    rendered: readonly (string | undefined)[] = texts,
-  ) => {
-    const index = indices[fill(indices, rendered)];
-    const available = room();
-    const marker = ' [truncated]';
-
-    if (index !== undefined && available > marker.length)
-      keep(
-        index,
-        rendered[index]!.slice(0, available - marker.length) + marker,
-      );
-  };
-
-  const request = rows.findIndex(fromUser);
-
+function classifyReplies(rows: readonly DisplayItem[], phase: boolean) {
   const asksForReply = (text: string) => {
     const prose = text.replace(
       /(?:\b[a-z][\w+.-]*:\/\/|(?:^|[\s<(`"'*[])(?:\/|\.\.?\/|www\.))[^\s<>)`"'*\]]*/giu,
@@ -1084,6 +997,131 @@ export function transcriptContext(
     }
   }
 
+  return { replies, questions, anchor };
+}
+
+/** finds the request that opened the task containing the selected planning row. */
+export function phaseTaskOpening(
+  items: readonly DisplayItem[],
+  row: string | undefined,
+  images?: readonly string[],
+): string | undefined {
+  const rows = transcriptRows(items.slice(contextStart(items)));
+
+  const imageRow = images?.length
+    ? rows.findLast(({ images: attached }) =>
+        attached?.some((path) => images.includes(path)),
+      )?.id
+    : undefined;
+
+  const anchor = row ?? imageRow;
+
+  const first =
+    anchor === undefined
+      ? rows.findIndex(fromUser)
+      : rows.findIndex(({ id }) => id === anchor);
+
+  if (first < 0) return;
+
+  const { replies } = classifyReplies(rows, true);
+
+  return rows.find(
+    (item, index) => index >= first && fromUser(item) && !replies[index],
+  )?.id;
+}
+
+/**
+ * rebuild from the transcript when the source can't summarize or balancing skips the summary request.
+ * the queue resends unread prompts. earlier user messages and their questions outrank recoverable tool output.
+ * a phase transfer carries its task whole, from the `origin` request on, or returns nothing, and earlier exchanges
+ * follow whole while they fit. with no known origin every agent reply belongs to the task.
+ */
+export function transcriptContext(
+  items: readonly DisplayItem[],
+  budget = transcriptLimit,
+  carriedRows: ReadonlyMap<string, { length: number }> = new Map(),
+  balancing?: HandoffOptions['balancing'],
+  phase = false,
+  origin?: string,
+  supplemental = false,
+): string {
+  const rows = transcriptRows(items);
+  // a titled user row is a command an agent asked Witch to run
+  const command = (row: DisplayItem) => row.kind === 'user' && !!row.title;
+
+  const userText = (item: DisplayItem, body: string) => {
+    const images =
+      balancing && item.images?.length
+        ? ` (saved images: ${JSON.stringify(item.images)})`
+        : '';
+
+    return `User${images}: ${body}`;
+  };
+
+  const texts = rows.map((item) => {
+    const body = item.reportRun === undefined ? item.text : '';
+
+    if (command(item)) return `${item.title} asked Witch to run: ${body}`;
+
+    if (item.kind === 'user') return userText(item, body);
+
+    if (item.kind === 'assistant')
+      return `${item.title ?? 'Assistant'}: ${body}`;
+
+    // a tool title usually already names its path
+    const path =
+      item.path && !item.title?.includes(item.path) ? item.path : undefined;
+
+    return [
+      'Tool',
+      item.failed ? ' (failed)' : item.done === false ? ' (unfinished)' : '',
+      ': ',
+      [item.title, path].filter(Boolean).join(' '),
+      ...(item.done && body ? ['\n', body] : []),
+    ].join('');
+  });
+
+  const kept = new Map<number, string>();
+  let size = 0;
+  const room = () => budget - size - 2;
+
+  const keep = (index: number, text = texts[index]!) => {
+    kept.set(index, text);
+    size += text.length + 2;
+  };
+
+  /** keeps rows while each fits whole and returns the position of the first that doesn't. */
+  const fill = (
+    indices: readonly number[],
+    rendered: readonly (string | undefined)[] = texts,
+  ) => {
+    for (const [position, index] of indices.entries()) {
+      if (rendered[index]!.length > room()) return position;
+
+      keep(index, rendered[index]!);
+    }
+
+    return indices.length;
+  };
+
+  /** keeps rows while each fits whole, then the start of the first that doesn't. */
+  const fillTruncating = (
+    indices: readonly number[],
+    rendered: readonly (string | undefined)[] = texts,
+  ) => {
+    const index = indices[fill(indices, rendered)];
+    const available = room();
+    const marker = ' [truncated]';
+
+    if (index !== undefined && available > marker.length)
+      keep(
+        index,
+        rendered[index]!.slice(0, available - marker.length) + marker,
+      );
+  };
+
+  const request = rows.findIndex(fromUser);
+  const { replies, questions, anchor } = classifyReplies(rows, phase);
   const unboundReplies = new Set<number>();
   // what a phase transfer leaves out of the exchanges that don't fit: everything but the user's directions
   const withheld = new Set<number>();
@@ -1124,7 +1162,6 @@ export function transcriptContext(
       if ((start < 0 || index < start) && unbound(index)) return '';
 
     const first = rows.findIndex(({ id }) => id === origin);
-    // rows run newest first, so the task is every row down to its opening request. a reply opens no task
     const task = first >= 0 && standalone(first) ? first : rows.length;
 
     const agentReply = (row: DisplayItem) =>

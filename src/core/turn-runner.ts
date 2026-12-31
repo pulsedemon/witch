@@ -4,10 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { aborted, errorMessage } from '../errors.js';
 import type { AgentSession, TurnResult } from '../agents/types.js';
-import {
-  contextSeparator,
-  unreadAfterBackgroundExhaustion,
-} from '../agents/types.js';
+import { unreadAfterBackgroundExhaustion } from '../agents/types.js';
 import type { Memory, MemoryScope } from '../memory/memory.js';
 import type { Workspace } from '../memory/workspace.js';
 import type { ConversationStore } from '../persistence/store.js';
@@ -62,9 +59,10 @@ import type { Conflict } from './repository/repository.js';
 import type { SessionLink } from './session-link.js';
 import { ReportInboxes } from './report-inbox.js';
 import type { RuntimeSwitch } from './runtime-switch.js';
-import type { TurnPlacement } from './handoff.js';
+import { phaseTaskOpening, type TurnPlacement } from './handoff.js';
 import type { Snapshot } from './snapshot.js';
 import {
+  lastTurnDetails,
   recordDelivery,
   unreadRows,
   untitled,
@@ -152,6 +150,9 @@ export class TurnRunner {
   private directSteers?: Promise<boolean>[];
   /** the prompt row of the last ordinary user turn, where its images and steers start; not saved across restarts. */
   lastPrompt?: { conversation: string; row: string };
+  get reportPhaseReports() {
+    return this.reports.phaseFor(this.coordination?.phaseTurn);
+  }
   /** the turn in flight replies to a `!` command, so the prompts queued behind it wait for a later turn. */
   answeringCommand = false;
   private readonly pendingContext = new Map<string, string[]>();
@@ -638,8 +639,8 @@ export class TurnRunner {
 
     const phases =
       !!workPhase ||
-      (typed &&
-        ordinary &&
+      (((typed && ordinary) ||
+        (silent === 'reports' && !!conversation.lastTurn)) &&
         reviewPrompt === undefined &&
         !conversation.sessions[activity.agent]?.nextTurnChoice);
 
@@ -817,6 +818,16 @@ export class TurnRunner {
 
       if (!provisional) saveRow();
 
+      const phaseReports = this.reports.beginPhase(
+        answer ? undefined : activity.id,
+        session.info.id,
+        options.phaseReports,
+        ordinary && !command
+          ? phaseTaskOpening(this.host.snapshot().items, row.id)
+          : options.reportTask,
+        silent === 'reports',
+      );
+
       let result: TurnResult;
       let steering: Promise<void> | undefined;
       let sentContext: readonly string[] | undefined;
@@ -896,20 +907,17 @@ export class TurnRunner {
 
           while (ready && !contextCurrent()) ready = await rebuild();
 
-          const inbox = this.reports.get(conversation.id);
-
           const eligible =
             kind === 'turn' &&
             reviewPrompt === undefined &&
-            !!inbox?.pending.length &&
-            !checking.aborted;
+            this.reports.available(options.phaseReports, session.info.id);
 
           // Claude Code can list a prompt as a spell after delivery took it as text, and a spell waits for the review's end
-          const spell =
-            reviewPrompt !== undefined &&
-            !!skillCall(prompt, this.host.snapshot().skills);
-
-          if ((silent === 'reports' && !eligible) || spell)
+          if (
+            (silent === 'reports' && !eligible) ||
+            (reviewPrompt !== undefined &&
+              skillCall(prompt, this.host.snapshot().skills))
+          )
             return unsentInput();
 
           if (!ready)
@@ -922,13 +930,7 @@ export class TurnRunner {
 
             sentContext = pendingContext;
             let watch: ClaimPolicyWatch | undefined;
-
-            const withReportInstruction = (text?: string) =>
-              reserved?.instruction
-                ? [text, reserved.instruction]
-                    .filter(Boolean)
-                    .join(contextSeparator)
-                : text;
+            const attach = (text?: string) => reserved?.context(text) ?? text;
 
             const recovery = answer // answers run in a separate process, so only their project check needs cleanup here
               ? { finish: () => answer.abort(), refreshContext: undefined }
@@ -945,28 +947,29 @@ export class TurnRunner {
                     const restored = await context({ coordination: current });
 
                     return {
-                      text: withReportInstruction(restored.context),
+                      text: attach(restored.context),
                       policy: current?.snapshot,
                     };
                   },
                   (policy) => watch?.delivered(policy),
                   contextCurrent,
                   async () =>
-                    (await rebuild()) &&
-                    (withReportInstruction(input.context) ?? false),
+                    (await rebuild()) && (attach(input.context) ?? false),
                 );
 
             try {
               if (eligible)
                 reserved = this.reports.reserve(
-                  inbox,
+                  conversation.id,
                   checking,
                   unavailable,
                   silent === 'reports',
+                  phaseReports,
+                  session.info.id,
+                  !!workPhase,
                 );
 
-              const turnContext = withReportInstruction(input.context);
-              const beforeContext = reserved?.beforeContext;
+              const turnContext = attach(input.context);
 
               const dispatch = () => {
                 if (unavailable() || (bound && heldBack())) return false;
@@ -1023,7 +1026,7 @@ export class TurnRunner {
                         submitted: join,
                         choice,
                         repairAttempt: options.repairAttempt,
-                        beforeContext,
+                        beforeContext: reserved?.beforeContext,
                         phase: !!workPhase,
                       },
                     )
@@ -1249,26 +1252,16 @@ export class TurnRunner {
       this.retain(conversation.id, result.unreadContext);
 
       if (ordinary && !back && !unreadAfterBackgroundExhaustion(result)) {
-        const { items } = this.host.snapshot();
-        // the turn's own row and the steers accepted after it; an unread row's images were cleared above
-        const start = items.findIndex(({ id }) => id === row.id);
+        const details = lastTurnDetails(this.host.snapshot().items, row.id);
 
-        const sent =
-          start < 0
-            ? []
-            : items
-                .slice(start)
-                .flatMap((item) => (item.kind === 'user' && item.images) || []);
-
-        this.lastPrompt =
-          start < 0
-            ? undefined
-            : { conversation: conversation.id, row: row.id };
+        this.lastPrompt = details.row
+          ? { conversation: conversation.id, row: details.row }
+          : undefined;
 
         conversation.lastTurn = {
           id: activity.id,
           status: yielded() ? 'interrupted' : result.status,
-          ...(sent.length ? { images: sent } : {}),
+          ...details,
         };
       } else if (workPhase && !back && conversation.lastTurn)
         // the yielding turn left the user's task to this continuation, whose outcome a later handoff reads

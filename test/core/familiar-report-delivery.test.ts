@@ -271,9 +271,12 @@ test('a completed report turn leaves the interrupted user turn a handoff continu
   const f = fixture(() => Promise.resolve(results.shift()!));
   await f.delivery.send('Rename the column in [Image #1].');
   const userTurn = f.conversation.lastTurn;
+  const row = f.snapshot().items.find(({ kind }) => kind === 'user');
+  assert.ok(row);
 
   assert.deepEqual(userTurn, {
     id: '1',
+    row: row.id,
     status: 'interrupted',
     images: ['image-1.png'],
   });
