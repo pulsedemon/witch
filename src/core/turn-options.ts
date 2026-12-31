@@ -2,6 +2,7 @@ import type { TurnResult } from '../agents/types.js';
 import type { WorkPhase } from './runtime/balancing.js';
 import type { TurnNotice } from './conversation-output.js';
 import type { TurnPlacement } from './handoff.js';
+import type { PhaseReports } from './report-inbox.js';
 import type {
   ReviewRecovery,
   ReviewReport,
@@ -24,6 +25,8 @@ export interface TurnOptions extends TurnNotice {
   workPhase?: WorkPhase;
   /** the prompt row the phase's task starts at, when Witch recorded one. */
   phaseOrigin?: string;
+  phaseReports?: PhaseReports;
+  reportTask?: string;
   /** the turn answers a prompt sent while a /review's reviewers run: it carries this line as context, stays on the review's runtime and takes no familiar report. */
   reviewPrompt?: string;
   continuation?: 'review' | 'task';
@@ -60,6 +63,7 @@ export interface PhaseResume {
   phase: WorkPhase;
   /** the prompt row the phase's task starts at, when Witch recorded one. */
   origin?: string;
+  reports?: PhaseReports;
   prompt: string;
   current(): boolean;
   images?: readonly string[];

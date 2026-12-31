@@ -184,7 +184,7 @@ export class SessionCoordination {
   private failures = new Map<FailureSource, Failure>();
   private turn?: SelectionScope;
   /** the latest turn offered the phase command; a run the native agent starts on its own after it may still use it. */
-  private phaseTurn?: string;
+  phaseTurn?: string;
   private cancellations = new Map<string, SelectionScope>();
   private claimReleases = new Set<string>();
   private readonly restoredReleases = new Map<string, TaskClaim>();

@@ -1126,6 +1126,7 @@ export class RuntimeSwitch {
         ? await host.send(resume.prompt, kind, {
             ...options,
             workPhase: resume.phase,
+            phaseReports: resume.reports,
             silent: 'phase',
             images: resume.images,
           })

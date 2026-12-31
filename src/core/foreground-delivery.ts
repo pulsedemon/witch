@@ -1,5 +1,7 @@
 import { contextStart } from './state.js';
 import type { PhaseResume } from './turn-options.js';
+import type { PhaseReports } from './report-inbox.js';
+import { phaseTaskOpening } from './handoff.js';
 import type { AgentSession, TurnResult } from '../agents/types.js';
 import type { SessionCoordination } from './coordination/coordination.js';
 import type { DeliveryHost } from './delivery-host.js';
@@ -34,6 +36,7 @@ export class ForegroundDelivery {
     private readonly recordQueue: () => boolean,
   ) {}
   private phaseGeneration = 0;
+  private phaseWait = new AbortController();
   private pendingPhase?: {
     phase: WorkPhase;
     source: AgentSession;
@@ -48,7 +51,13 @@ export class ForegroundDelivery {
    * the turn's chain of phase requests: the latest, which a repeat can't change, and the first, with where the plan it
    * continues started. the first bounds the task a transfer carries whole.
    */
-  private chain?: { latest: WorkPhase; first: WorkPhase; plan?: string };
+  private chain?: {
+    latest: WorkPhase;
+    first: WorkPhase;
+    plan?: string;
+    reports?: PhaseReports;
+    reportDriven?: boolean;
+  };
   /**
    * the turns that requested planning since the last delivered execution or unrelated request. a later execution's
    * images start at `row`, the latest. the plan's task starts at `first`, the earliest, until a turn asks to execute.
@@ -88,6 +97,8 @@ export class ForegroundDelivery {
       ]);
 
     this.phaseGeneration++;
+    this.phaseWait.abort();
+    this.phaseWait = new AbortController();
 
     // finish() returns early while a turn is parked, so its attempt would otherwise refuse the next turn's request
     if (this.parked) this.chain = undefined;
@@ -139,6 +150,7 @@ export class ForegroundDelivery {
       this.runtimes.phaseChoice(phase);
 
     const plan = this.planOrigin;
+    const delivery = this.turns.reportPhaseReports;
 
     // later requests keep what the chain's first one recorded
     this.chain = {
@@ -147,6 +159,8 @@ export class ForegroundDelivery {
         plan.first && { plan: plan.first }),
       ...this.chain,
       latest: phase,
+      reports: this.chain?.reports ?? delivery?.reports,
+      reportDriven: this.chain?.reportDriven ?? delivery?.reportDriven,
     };
 
     this.runPhase ||= afterTurn;
@@ -225,6 +239,13 @@ export class ForegroundDelivery {
     return prompt?.conversation === this.host.current().id ? prompt : undefined;
   }
 
+  reportTaskOpening(row = this.turnOrigin()?.row): string | undefined {
+    const { items } = this.host.snapshot();
+    const saved = this.host.current().lastTurn;
+
+    return phaseTaskOpening(items, row ?? saved?.row, saved?.images);
+  }
+
   /** the turn as the latest that planned, keeping where the plan it continues started. */
   private planned() {
     const prompt = this.turnOrigin();
@@ -241,16 +262,17 @@ export class ForegroundDelivery {
   }
 
   /** the images of the prompt rows and steers from the phase's origin onward, within the current context. */
-  private images(phase: WorkPhase): string[] {
+  private images(phase: WorkPhase, opening?: string): string[] {
     const conversation = this.host.current();
     const { items } = this.host.snapshot();
     const rows = items.slice(contextStart(items));
     const plan = this.planOrigin;
 
     const origin =
-      phase === 'execute' && plan?.conversation === conversation.id
+      opening ??
+      (phase === 'execute' && plan?.conversation === conversation.id
         ? plan.row
-        : undefined;
+        : undefined);
 
     let start = rows.findIndex(({ id }) => id === origin);
 
@@ -288,9 +310,24 @@ export class ForegroundDelivery {
       !result.inputUnsent &&
       this.automaticReady()
     ) {
-      const { phase, source, from, target, window, generation } =
-        this.pendingPhase;
+      const pending = this.pendingPhase;
+      const reports = this.chain?.reports;
 
+      const waiting = AbortSignal.any([
+        this.phaseWait.signal,
+        this.turns.reports.signal,
+      ]);
+
+      if (reports) await reports.settleSteering(waiting);
+
+      if (
+        waiting.aborted ||
+        this.pendingPhase !== pending ||
+        !this.automaticReady()
+      )
+        break;
+
+      const { phase, source, from, target, window, generation } = pending;
       this.pendingPhase = undefined;
 
       const current = () =>
@@ -309,18 +346,22 @@ export class ForegroundDelivery {
       )
         break;
 
-      const images = this.images(phase);
       const turn = this.turnOrigin()?.row;
+      const reportDriven = this.chain?.reportDriven;
 
       // a chain that planned first works from its own turn on, or from the plan that turn continues. an execution
       // asked for first carries out the plan its reply approves; a standalone request names one no row identifies
-      const origin =
+      const row =
         this.chain?.first === 'plan'
           ? (this.chain.plan ?? turn)
-          : turn && this.replied()
-            ? this.chain?.plan
-            : undefined;
+          : reportDriven
+            ? (this.chain?.plan ?? turn)
+            : turn && this.replied()
+              ? this.chain?.plan
+              : undefined;
 
+      const origin = reportDriven ? this.reportTaskOpening(row) : row;
+      const images = this.images(phase, reportDriven ? origin : undefined);
       const prompt = `Continue the original user request in the ${phase} phase on the selected model. This phase was already requested. Keep all original constraints, approvals and follow-up audit obligations. Do only authorized work. Stop after delivering a plan when planning alone was requested.`;
       let next: TurnResult | undefined;
 
@@ -419,6 +460,7 @@ export class ForegroundDelivery {
           silent: 'phase',
           workPhase: phase,
           phaseOrigin: origin,
+          phaseReports: reports,
           images,
           canDispatch: dispatchable,
         });
@@ -445,8 +487,19 @@ export class ForegroundDelivery {
 
       result = next;
 
+      if (result?.exhausted && current() && reports)
+        await reports.settleSteering(waiting);
+
       if (result?.exhausted && current()) {
-        const resume: PhaseResume = { phase, origin, prompt, current, images };
+        const resume: PhaseResume = {
+          phase,
+          origin,
+          reports,
+          prompt,
+          current,
+          images,
+        };
+
         await this.runtimes.continueAfterExhaustion(result, undefined, resume);
         result = resume.result;
 
