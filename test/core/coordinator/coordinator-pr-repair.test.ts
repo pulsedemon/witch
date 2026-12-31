@@ -1404,7 +1404,7 @@ test.for([
       "Push only the repair: when an outgoing commit isn't part of it, such as one a queued prompt added, stop and leave the branch unpushed.",
       kind === 'conflict'
         ? 'Apply the merge section of the push review rule and the result above.'
-        : "When the outcome is a refused review, or one left incomplete by anything but its blockers or a correction turn's usage refusal that Witch's instruction above continues, report it and leave the repair unpushed, unless Witch's instruction above offers an exact-change spell review under the push review rule's staging exception.",
+        : "When the outcome is a refused review, or one left incomplete by anything but its blockers or a correction turn's usage refusal that Witch's instruction above continues, report it and leave the repair unpushed, unless Witch's instruction above continues a required plan-review refusal or offers an exact-change spell review under the push review rule's staging exception.",
       kind === 'check'
         ? 'push without force'
         : 'merge only when main has advanced again',

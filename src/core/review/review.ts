@@ -835,9 +835,11 @@ function outgoingPatchSection(patch: string, followed = false): string[] {
   ];
 }
 
+export const planReviewRefused = 'Plan review refused by the hold';
+
 /** a reply ends the correction's span, and the review hold refuses edits to the run that would deliver a later result. */
 const planReviewWait =
-  "On Claude, stage its draft and brief in session scratch, not the checkout, and launch it in the background as the plan review rules describe, as the familiar prefix exactly as given followed only by plan-review options, from the current directory, with no cd, assignment, redirect, stdin or chaining. Then keep this turn open until it ends: poll with foreground commands, each with a Bash timeout above its own wait and at most 600000 ms, until the task's notice arrives, whether completed, failed or stopped. If no notice arrives within 10 minutes after its output stops growing, the attempt failed. Only a completed notice with exit code 0 counts; then check its JSON receipt as the plan review rules require. Ending this reply first leaves the reviewer's result outside this turn, where the hold refuses edits.";
+  "On Claude, stage its draft and brief in session scratch, not the checkout, and launch it in the background as the plan review rules describe, as the familiar prefix exactly as given followed only by plan-review options, from the current directory, with no cd, assignment, redirect, stdin or chaining. Once the launch starts a background task, keep this turn open: poll with foreground commands, each with a Bash timeout above its own wait and at most 600000 ms, until the task's notice arrives, whether completed, failed or stopped. If no notice arrives within 10 minutes after its output stops growing, the attempt failed. Only a completed notice with exit code 0 counts; then check its JSON receipt as the plan review rules require. Ending this reply first leaves the reviewer's result outside this turn, where the hold refuses edits.";
 
 /** the turn that applies a round's findings, or fixes the mechanical failures before any reviewer reads the text. */
 export function correctionPrompt(
@@ -915,6 +917,7 @@ export function correctionPrompt(
     ...(!conflict && blockers.length
       ? [
           '',
+          `Identify and complete any required plan reviews before editing. If the hold defers a required plan reviewer until the review ends and the targets still match discovery, leave them unchanged, record no declines, and reply only with \`${planReviewRefused}\` after any required report acknowledgment, omitting the JSON below.${input.allowExpansion ? ' If a verified blocker needs an authorized edit outside the targets or removal of a target, record the expansion as the rule below says and leave every fix that depends on the refused plan review to the expansion continuation, which completes the review first.' : ''}`,
           ...(input.stalled
             ? [
                 `Discovery blocker count did not fall (earlier ${input.stalled.previous}, now ${blockers.length}). Before editing, check citations to earlier corrections against the actual fixes, including any proposed reversal. If two or more distinct findings or fix attempts trace to one design cause in code the change already modifies and that cause explains a verified current blocker, fix that cause instead of patching each symptom. Apply or decline only current blockers.`,
@@ -980,7 +983,7 @@ export function correctionPrompt(
         ]
       : blockers.length
         ? [
-            'End the reply with a fenced json block naming each blocker you declined by its number and reason, or an empty list:',
+            'For every reply other than a required plan-review refusal, end with a fenced json block naming each blocker you declined by its number and reason, or an empty list:',
             ...(input.allowExpansion
               ? [
                   'Under "screened", put the lowercase SHA-256 of the exact raw checkout bytes you screened for each target you changed, under its literal path from the report. Use an empty object for no edits.',

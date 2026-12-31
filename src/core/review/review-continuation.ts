@@ -40,6 +40,7 @@ export interface ReviewContinuation {
   stopReviewed?: ReviewedTargets;
   /** discovery sent only blockers for correction and the review did not settle. */
   deferred?: true;
+  planReviewRefused?: true;
   stagingFailed?: StagingKind;
   oversizedRepairBrief?: true;
   mergeReview?: { published: string; head: string };
@@ -49,7 +50,7 @@ export interface ReviewReport extends Pick<SendOptions, 'requireFinalAnswer'> {
   /** untrusted review text sent through the familiar-report channel. */
   text: string;
   check?: () => Promise<boolean>;
-  /** recheck the checkout at dispatch before sending the report of a retry, a successor or a refused correction. */
+  /** recheck the checkout at dispatch before sending the report of a retry, a successor, a refused correction or a refused plan review. */
   handoff?: boolean;
   /** the native result once a bound turn sends the report. */
   receipt?: TurnResult;
@@ -84,10 +85,11 @@ export const reviewReport = ({
   outcome,
   deferred,
   handoff,
+  planReviewRefused,
 }: ReviewContinuation): ReviewReport => ({
   text: [`Outcome of /review ${argument}:`, ...outcome].join('\n'),
   deferred,
-  handoff: !!handoff,
+  handoff: !!handoff || !!planReviewRefused,
 });
 
 /** keep the evidence with the continuation even when a review stops partway through. `switching` runs when a correction outside expanded verification is refused for usage, which leaves that refusal in `exhausted`. */
@@ -179,6 +181,7 @@ export async function runRequestedReview(
           continuation.verifiedStop = afterVerification;
         },
     deferredStop: () => (continuation.deferred = true),
+    planReviewRefused: () => (continuation.planReviewRefused = true),
     // only the continuation holding the expansion can request expanded verification again
     ...(switching &&
       !pending?.expansion && {
@@ -418,11 +421,14 @@ export function continuationInstruction(
       ' Treat only findings the quoted instruction directs you to handle under its Non-blocking section as received by a final correction. A blockers-only or mechanical correction leaves the separately deferred findings unedited.';
 
   if (expansion && review)
-    instruction += `\n\nWitch requires expanded verification for this batch. This outcome does not authorize a push. Recheck the numbered blockers and the authority for each fix. Finish the authorized fixes, verify them, and commit only this batch's changes on ${expansion.tip}. Query GitHub GraphQL once for the bound pull request's baseRef.target.oid. Use that exact ID for coverage and secret screening, then pass it as --expanded-base <full commit ID> with --review from the checkout root. Cover the union of paths changed by outgoing commits outside the published base's history and paths changed from each merge base of the published base and prepared tip to that tip. Include paths in the published pull request's diff whose entries changed between its published head and the prepared tip. Outgoing merge commits contribute paths that differ from all parents. Name every path in that union still present at the tip, including paths changed on the published pull request before this batch. Use --review '' only when the union contains deletions and no paths still present at the tip. Pass no --outgoing, which this review ignores. End this turn after admission without pushing, posting fix replies, or writing the receipt. If you cannot make the required fix or the request is refused, record the affected findings as blocked and give the reason.`;
+    instruction += `\n\nWitch requires expanded verification for this batch. This outcome does not authorize a push. Recheck the numbered blockers and the authority for each fix. Complete any required plan review before applying fixes. Finish the authorized fixes, verify them, and commit only this batch's changes on ${expansion.tip}. Query GitHub GraphQL once for the bound pull request's baseRef.target.oid. Use that exact ID for coverage and secret screening, then pass it as --expanded-base <full commit ID> with --review from the checkout root. Cover the union of paths changed by outgoing commits outside the published base's history and paths changed from each merge base of the published base and prepared tip to that tip. Include paths in the published pull request's diff whose entries changed between its published head and the prepared tip. Outgoing merge commits contribute paths that differ from all parents. Name every path in that union still present at the tip, including paths changed on the published pull request before this batch. Use --review '' only when the union contains deletions and no paths still present at the tip. Pass no --outgoing, which this review ignores. End this turn after admission without pushing, posting fix replies, or writing the receipt. If you cannot make the required fix or the request is refused, record the affected findings as blocked and give the reason.`;
   else if (published)
     instruction += '\n\n' + publicationInstruction(verification!, published);
   else if (verification)
     instruction += `\n\n${verificationInstruction(verification)}`;
+
+  if (continuation.planReviewRefused && !repair?.blocked)
+    instruction += `\n\nThe review hold refused a required plan review. This stop authorizes no push. ${repair ? 'First pass the live pull request check in the repair instruction below. ' : review ? 'First recheck that the pull request is open, its branch is checked out and your claim still holds it. ' : ''}Complete the required plan review now that the hold has ended. The correction turn's reply format and ban on starting a review no longer apply. Recheck each retained blocker against the current checkout, then finish only authorized fixes. Request fresh review only after applying the authorized changes that resolve the outstanding blockers. If you cannot make those changes, stop. ${review ? 'If a fix requires an edit outside the targets or removal of a target, record the affected findings as blocked because this stop provides no expanded verification. ' : ''}For an authorized push, verify and commit any fixes, then obtain fresh coverage under the push review rule. If Witch admits a review, end this turn${review ? ' without pushing, posting fix replies or writing the batch result' : ' without pushing'}. If the work cannot finish, ${review ? 'record the affected findings as blocked with the reason' : 'report why and leave the branch unpushed'}.`;
 
   if (stoppedOnOrdinaryBlockers(continuation, owner))
     instruction +=

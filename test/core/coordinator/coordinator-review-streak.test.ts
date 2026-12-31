@@ -357,6 +357,34 @@ test('a review stopped for a failed reviewer neither counts nor starts the count
   assert.deepEqual(limits, [false, false, false, false, true]);
 });
 
+test('a refused correction plan review keeps the blockers without counting toward the loop limit', async (t) => {
+  const r = await requesting(t, 'plan.md');
+  const ended = script(r, ['blocked', 'blocked', 'blocked', 'blocked']);
+  findingsPerRound(r, [3, 2, 2, 1]);
+
+  r.h.claude.reply = (prompt) => {
+    if (!prompt.startsWith('Witch review:')) return;
+
+    if (r.h.rounds.length === 1)
+      return 'I considered this reply:\n```\nPlan review refused by the hold\n```\n```json\n{"declined":[]}\n```';
+
+    if (r.h.rounds.length === 2) return 'Plan review refused by the hold';
+  };
+
+  r.gate.open();
+  assert.deepEqual(await ended(), [false, false, false, true]);
+  const refused = followUps(r.h)[1]!;
+  const report = refused.familiarReports!.join('\n');
+  assert.match(report, /the review hold refused a required plan review/);
+
+  assert.match(
+    refused.prompt,
+    /This stop authorizes no push\. Complete the required plan review now that the hold has ended\./,
+  );
+
+  assert.match(report, /Discovery blockers.*\n1\. plan\.md:5: issue on line 5/);
+});
+
 test('a settled review after two blocker stops starts the count over', async (t) => {
   const { limits } = await reviews(t, [
     'blocked',
